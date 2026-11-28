@@ -46,7 +46,8 @@ function readColors(tokens: string[], probe: HTMLElement) {
     const alpha = (channels(raw) ?? [0, 0, 0, fraction(raw.match(/\/\s*([\d.]+%?)\s*\)$/)?.[1])])[3]
     const opaque = relative ? resolve(`rgb(from var(${token}) r g b)`) : raw
     const [r, g, b] = channels(opaque) ?? sample(opaque)
-    result[token] = { rgb: [r / 255, g / 255, b / 255], hex: `#${hex(r)}${hex(g)}${hex(b)}${alpha < .995 ? ` · ${Math.round(alpha * 1000) / 10}%` : ''}` }
+    const unit = (channel: number) => Math.min(1, Math.max(0, channel / 255))
+    result[token] = { rgb: [unit(r), unit(g), unit(b)], hex: `#${hex(r)}${hex(g)}${hex(b)}${alpha < .995 ? ` · ${Math.round(alpha * 1000) / 10}%` : ''}` }
   }
   probe.style.color = ''
   return result
@@ -57,10 +58,9 @@ function useColors(tokens: string[]) {
   const probe = useRef<HTMLSpanElement>(null)
   const [colors, setColors] = useState<Record<string, Color>>({})
   const key = tokens.join(' ')
-  // After the theme provider's own layout effect has switched data-theme, and the frame has its new styles.
+  // ThemeProvider sets data-theme in a layout effect before this runs, so reading here avoids a post-paint frame lag.
   useEffect(() => {
-    const frame = requestAnimationFrame(() => { if (probe.current) setColors(readColors(key.split(' '), probe.current)) })
-    return () => cancelAnimationFrame(frame)
+    if (probe.current) setColors(readColors(key.split(' '), probe.current))
   }, [theme, key])
   return { probe: <span ref={probe} className="ds-probe" aria-hidden="true" />, colors }
 }
