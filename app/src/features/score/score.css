@@ -32,8 +32,8 @@
 .score-card__figure b { font-family: var(--font-mono); font-size: var(--text-display); line-height: 28px; font-weight: 400; letter-spacing: -.02em; }
 .score-card__grade { font-family: var(--font-mono); font-size: var(--text-section); line-height: 16px; font-weight: 700; }
 .score-card__note { min-width: 0; overflow: hidden; color: var(--soft); font-size: var(--text-xs); line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
-/* Before a grade: the sentence in the row's 28px (two lines), at the card's foot on a wide card. It reads whole. */
-.score-card__pending { min-height: 28px; color: var(--color-text); font-size: var(--text-xs); line-height: 14px; text-wrap: pretty; overflow-wrap: anywhere; }
+/* Before a grade: the sentence in the row's 28px, two lines at most, at the card's foot on a wide card. */
+.score-card__pending { display: -webkit-box; max-height: 28px; overflow: hidden; color: var(--color-text); font-size: var(--text-xs); line-height: 14px; text-wrap: pretty; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 
 /* Next steps: a short list of places to go; rows fade up in sequence. */
 .next-steps { display: flex; flex-direction: column; gap: var(--space-8); min-width: 0; }

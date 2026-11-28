@@ -33,7 +33,7 @@ button svg:not(:where(.ui-icon)), .ui-button svg:not(:where(.ui-icon)) { width: 
 .nav-group { display: flex; flex-direction: column; gap: var(--space-2); }
 .nav-group__label { display: flex; align-items: center; height: 20px; padding: 0 var(--sidebar-inset); color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-label); line-height: var(--leading-label); letter-spacing: var(--tracking-label); text-transform: uppercase; user-select: none; }
 /* The footer's Connect your agent and Help (.sidebar-action) are rows of the same kind. */
-:is(.main-navigation a, .sidebar-action) { display: flex; align-items: center; gap: var(--space-8); height: 28px; padding-inline: var(--sidebar-inset); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-md); line-height: 18px; text-decoration: none; transition: color var(--motion-duration) var(--ease-standard), background var(--motion-duration) var(--ease-standard); }
+:is(.main-navigation a, .sidebar-action) { display: flex; align-items: center; gap: var(--space-8); min-height: 28px; padding: var(--space-4) var(--sidebar-inset); border-radius: var(--radius-sm); color: var(--color-muted); font-size: var(--text-md); line-height: 18px; text-decoration: none; transition: color var(--motion-duration) var(--ease-standard), background var(--motion-duration) var(--ease-standard); }
 :is(.main-navigation a, .sidebar-action) > .ui-icon { --icon-size: 15px; color: var(--color-faint); transition: color var(--motion-duration) var(--ease-standard); }
 /* A row's G shortcut shows while the row is pointed at or focused (at once, fading out in 100 ms), never at rest: on every
    row it was noise, and ⌘K lists every page with its shortcut. */

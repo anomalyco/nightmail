@@ -229,7 +229,7 @@ function CardControl({ summary: b }: { summary: BillingSummary | undefined }) {
   const card = b.paymentMethod
   if (!card) return <Button variant="ghost" size="sm" className="billing-summary__add-card" loading={busy} onClick={() => void setup()}><CreditCard size={14} aria-hidden="true" />Add a card</Button>
   return <span className="billing-summary__card">
-    <span>{cardLabel(card)}</span>
+    <span className="billing-summary__card-label"><span className="billing-summary__card-brand">{cardBrand(card.brand)}</span><span className="billing-summary__card-digits">{'\u00a0••••\u00a0'}{card.last4}</span></span>
     <DropdownMenu label="Card actions" title={cardLabel(card)} trigger={<IconButton size="sm" label="Card actions"><MoreHorizontal size={16} aria-hidden="true" /></IconButton>} items={[{ label: 'Replace card', onSelect: () => void setup() }, { label: 'Remove card', destructive: true, onSelect: () => setRemoving(true) }]} />
     <ConfirmDialog open={removing} onOpenChange={setRemoving} danger title="Remove this card?" description={`${cardLabel(card)} is removed from Stripe and auto-recharge turns off.`} confirmLabel="Remove card"
       onConfirm={async () => { try { await billingApi.removeCard() } catch (cause) { throw new Error(errorText(cause)) } refresh(); toast('Card removed. Auto-recharge is off.', 'success') }} />

@@ -262,7 +262,8 @@
 .ui-split.logs-split > .ui-split__rail { min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin-inline: calc(-1 * var(--space-6)); padding: var(--space-4) var(--space-6); background: none; }
 .ui-split.logs-split > .ui-split__main { padding-left: 0; }
 .logs-split .ui-facets { gap: var(--space-12); padding-top: 0; }
-.logs-split .ui-facet { height: 26px; }
+.logs-split .ui-facet { min-height: 26px; }
+.logs-split li.ui-facet--slot { height: 26px; }
 .logs-page .logs-table .ui-table thead th { position: sticky; top: 0; z-index: 2; }
 .logs-page .logs-table .ui-table :is(th, td):first-child, .ov-table .ui-table :is(th, td):first-child { padding-left: var(--space-12); }
 .logs-page .logs-table + .ui-pagination, .logs-page .ui-pagination { min-height: 40px; padding: var(--space-4) 0 0 var(--space-12); }

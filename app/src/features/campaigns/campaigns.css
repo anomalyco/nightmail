@@ -159,7 +159,7 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 .campaign-audience-summary { display: flex; flex-direction: column; gap: 0; }
 .campaign-audience-summary > .campaign-progress-bar { margin-block: var(--space-8); }
 /* One reserved status row while preparing, sending, or paused so waiting/lag lines never shift layout (CLS 0). */
-.campaign-status-line { min-height: 20px; line-height: 20px; margin: 0 0 var(--space-4); overflow-wrap: anywhere; }
+.campaign-status-line { min-height: 20px; height: 20px; line-height: 20px; margin: 0 0 var(--space-4); overflow: clip; text-overflow: ellipsis; white-space: nowrap; }
 /* A summary line is a metric row: the label, then its mono figure on the right; rows part by their 32px rhythm, no rule. */
 .campaign-summary-line { display: flex; align-items: center; justify-content: space-between; gap: var(--space-16); min-height: 32px; }
 .campaign-summary-line > :last-child { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
@@ -170,7 +170,8 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 .campaign-summary-link:is(:hover, :focus-visible) { background: var(--color-hover); }
 .campaign-summary-link:is(:hover, :focus-visible) > :last-child { text-decoration-color: currentColor; }
 @media (pointer: coarse) { .campaign-audience-summary > .campaign-summary-line { min-height: 44px; } }
-.campaign-audience-source { min-height: 20px; margin: 0; overflow-wrap: anywhere; }
+/* The list's (and segment's) names on one reserved line, so a name arriving never makes it two; the title says it whole. */
+.campaign-audience-source { min-height: 20px; margin: 0; overflow: clip; text-overflow: ellipsis; white-space: nowrap; }
 
 @media (max-width: 1050px) {
   .campaign-review-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: 'recipients' 'message'; row-gap: var(--space-24); }

@@ -51,7 +51,7 @@
 .settings-address__value { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .settings-address > svg { flex: none; color: var(--color-muted); }
 .settings-readonly { min-width: 0; }
-.settings-readonly > span { min-width: 0; overflow-wrap: anywhere; }
+.settings-readonly > span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .settings-readonly > svg { flex: none; color: var(--color-muted); }
 .settings-row__error { color: var(--color-danger); font-size: var(--text-xs); line-height: var(--leading-xs); }
 .settings-score b { font-weight: var(--font-weight-bold); }

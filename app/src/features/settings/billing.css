@@ -24,7 +24,11 @@
 @media (hover: hover) and (pointer: fine) { .billing-summary__balance:hover > svg { color: var(--color-text); transform: translateX(2px); } }
 .billing-summary__balance:focus-visible > svg { color: var(--color-text); }
 .billing-summary__card { display: inline-flex; align-items: center; gap: var(--space-8); min-width: 0; }
-.billing-summary__card > span { min-width: 0; overflow-wrap: anywhere; }
+/* The card on the figure's one line: its brand gives way, so the last four digits (what tells two cards apart) always
+   show; the card's menu says it whole. */
+.billing-summary__card-label { display: flex; min-width: 0; white-space: nowrap; }
+.billing-summary__card-brand { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.billing-summary__card-digits { flex: none; }
 .billing-summary__add-card.ui-button { margin-inline-start: calc(-1 * var(--button-pad-x)); }
 
 /* This month's usage: one row per meter, the label and its price in the settings rows' 200px label column, the count
@@ -151,7 +155,7 @@
   .billing-summary__state { min-height: 20px; } /* a status badge's height (ui.css .ui-status) */
   .billing-summary__facts { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-16); }
   .billing-summary__facts > div:last-child:nth-child(odd) { grid-column: 1 / -1; }
-  .billing-meter { grid-template-columns: minmax(0, 1fr) 96px; grid-template-areas: "label cost" "figures figures" "bar bar" "terms terms"; grid-template-rows: var(--leading-md) var(--leading-md) 8px var(--leading-xs); column-gap: var(--space-12); }
+  .billing-meter { grid-template-columns: minmax(0, 1fr) 96px; grid-template-areas: "label cost" "figures figures" "bar bar" "terms terms"; grid-template-rows: minmax(var(--leading-md), auto) var(--leading-md) 8px minmax(var(--leading-xs), auto); column-gap: var(--space-12); }
   .billing-dollars { width: 104px; }
   .billing-choice { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
