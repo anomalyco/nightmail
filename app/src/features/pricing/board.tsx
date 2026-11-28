@@ -12,7 +12,7 @@ import { Features } from './features'
 import { FIRST_STEP } from './panels'
 import { FlapRow } from './splitflap'
 import { PRICE_LINKS } from './live'
-import { Bolts, keySound, reducedMotion, SoundSwitch, useReplay, useTypedWord } from './eggs'
+import { Bolts, keySound, reducedMotion, useReplay, useTypedWord } from './eggs'
 import { play, wake } from './sound'
 import { OFFERS } from './compare'
 import { ownPages } from './docs/registry'
@@ -33,7 +33,7 @@ import { claim, formatCount, listOf, money, nightmail, nightmailBill, offerSize,
 // (BoardEnd): Sources, the homepage's row of links, and the wordmark. The page is the same scene in either theme.
 // Every figure keeps the room of the widest it can show, so nothing moves as the fader does.
 // The board hangs on a dark wall under one pendant lamp, which comes down on its cord from the top of the window (the
-// page has no bar: PriceFrame's scene). Nightmail is named by its wordmark wherever it is a display word: the headline
+// site's bar lies over the wall: frame.tsx). Nightmail is named by its wordmark wherever it is a display word: the headline
 // and the board's lit row; each one's accessible name is "Nightmail".
 // (Its styles are board.css, loaded with this page only: board-page.tsx. This file imports none, so the pre-merge check
 // can render it.)
@@ -93,7 +93,7 @@ export const opensPainted = () => typeof document === 'undefined' || document.ge
 /** The way in (board-page.tsx gives it: the homepage's Get started, or Open dashboard for someone signed in), drawn in
  *  a class of the page's. Without it (the pre-merge check's render) the page has no button. full: no place is open, so
  *  a visitor's way in joins the waitlist (home/signups-open.ts), and the line under it says so. */
-export type Start = { signedIn: boolean; full?: boolean; button: (className: string) => ReactNode }
+export type Start = { signedIn: boolean; full?: boolean; button: (className: string) => ReactNode; /** Drawn at build time (page/prerender.tsx), where the reader isn't known: the way in for someone signed in too. */ member?: (className: string) => ReactNode }
 
 /** The hall's shared state for the board hung in it: `refresh` turns every tile over (the board clicked, "night" typed),
  *  `resend` is the board's click, and `sounding` says a board opening now should be heard: the reader moved to it from
@@ -107,7 +107,7 @@ export const keys = {
   onClick: (event: { nativeEvent: Event; type: string; target: EventTarget | null }) => { if ((event.nativeEvent as PointerEvent).pointerType !== 'mouse') keySound(event) },
 }
 
-/** The hall (scene.tsx hangs a board in it): the wall, the lamp and its surprises, the sound switch, and `children` (the
+/** The hall (scene.tsx hangs a board in it): the wall, the lamp and its surprises, and `children` (the
  *  page's headline, board and console) on the stage, then `below` under it. It stays as the reader moves between the
  *  price pages (`page` names the one shown); only the board changes. The surprises (eggs.tsx): the lamp swings when it's
  *  clicked, and three quick clicks pull its cord (and one more puts it back on); the board, clicked, turns every tile
@@ -136,7 +136,6 @@ export function Hall({ page, frame, children, below }: { page: string; frame?: s
     <div className="cb-stage">
       <div className="cb-backdrop" aria-hidden="true" data-swing={swing}><i className="cb-pool" /><i className="cb-lamp" /><i className="cb-dark" /></div>
       <i className="cb-lamp-hit" aria-hidden="true" onClick={lamp} />
-      <SoundSwitch />
       <div className="cb-wrap"><HallContext.Provider value={hall}>{children}</HallContext.Provider></div>
     </div>
     {below}
