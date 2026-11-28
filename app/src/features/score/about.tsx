@@ -70,7 +70,7 @@ export function ScoreAbout({ report, error, onRetry }: { report: SenderScore | u
   const limitLine = story && [...rest, story.next?.kind === 'raise' ? story.next.text : null].filter(Boolean).join(' ')
   const summary = graded ? `How well your mail lands, from ${number(report.emails.last30Days)} real emails in the last 30 days.${report.limit ? ' It sets your daily sending limit.' : ''}` : report ? untilGraded(report) : ''
   return <Dialog open={open} onOpenChange={next => { if (!next) closeScoreAbout() }} className="score-about" title="Sender score"
-    footer={<>{report && <span className="ui-dialog__footer-start score-about__updated">Updates hourly · last {clock(report.computedAt)}</span>}<Button variant="primary" onClick={closeScoreAbout}>Done</Button></>}>
+    footer={<><span className="ui-dialog__footer-start score-about__updated">{report && `Updates hourly · last ${clock(report.computedAt)}`}</span><Button variant="primary" onClick={closeScoreAbout}>Done</Button></>}>
     {!report ? error ? <ErrorState error={error} onRetry={onRetry} /> : <div className="score-about__hero"><SkeletonText width="60%" /></div> : <>
       <div className="score-about__hero">
         <div className="score-about__figure">

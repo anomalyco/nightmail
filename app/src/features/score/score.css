@@ -14,7 +14,7 @@
 :is(a, button).score-card { cursor: pointer; }
 :is(a, button).score-card:active { transform: scale(.98); }
 @media (hover: hover) and (pointer: fine) { :is(a, button).score-card:hover { background-color: var(--score-neutral-hover); } }
-:is(a, button).score-card:focus-visible { background-color: var(--score-neutral-hover); }
+:is(a, button).score-card:focus-visible { background-color: var(--score-neutral-focus, var(--score-neutral-hover)); }
 .score-card[data-loading] { animation: ui-pulse 1.2s ease-in-out infinite alternate; }
 .score-card__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); height: 16px; }
 .score-card__label { color: var(--color-muted); font-size: var(--text-xs); line-height: 16px; }
@@ -30,8 +30,10 @@
 .score-card__note { min-width: 0; overflow: hidden; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-label); line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
 /* Before a grade: the sentence in the row's 28px, two lines at most. */
 .score-card__pending { display: -webkit-box; max-height: 28px; overflow: hidden; color: var(--color-text); font-size: var(--text-xs); line-height: 14px; text-wrap: pretty; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
-/* The bar: the card's own corners clip it. */
-.score-card__bar { position: absolute; inset: auto 0 0; height: 2px; background: var(--color-deep-control-pressed); }
+/* The bar: the card's own corners clip it. Its track is the scope's pressed control step, past the card's fill wherever
+   the card sits (the frame's deep set, Overview's page, the More sheet's overlay set); the plain meter track is the
+   card's own fill on the frame. */
+.score-card__bar { position: absolute; inset: auto 0 0; height: 2px; background: var(--color-control-pressed); }
 .score-card__bar > i { position: absolute; inset: 0 auto 0 0; width: calc(clamp(0, var(--score, 0), 100) * 1%); background: var(--tone-marker); }
 .score-card__bar.ui-tone--neutral > i { background: var(--color-series-strong); }
 
@@ -122,9 +124,12 @@
 .score-about__factors .ui-metric__unit { margin-left: var(--space-8); }
 .score-about__none { color: var(--color-muted); font-family: var(--font-body); }
 /* The part's score in a fixed width, so every row's measured value ends on one line. */
-.score-about__part-score { display: inline-block; min-width: 6ch; color: var(--color-text); font-family: var(--font-mono); font-size: var(--text-sm); text-align: right; }
+.score-about__part-score { display: inline-block; min-width: 7ch; color: var(--color-text); font-family: var(--font-mono); font-size: var(--text-sm); text-align: right; }
 .score-about__out-of { color: var(--color-faint); }
+/* When it last updated, at the footer's start; a phone's sheet keeps its footer to Done at full width (the grading
+   notes say it updates hourly). Always rendered, so the footer never changes as the score arrives. */
 .score-about__updated { color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
+.score-about.ui-dialog--sheet .score-about__updated { display: none; }
 @media (max-width: 640px) {
   .score-about__factors { --metric-spark: 56px; --metric-value: 120px; }
   .score-about__band-label { font-size: var(--text-label); }

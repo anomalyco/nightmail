@@ -403,6 +403,8 @@ button.more-sheet__link { width: calc(100% + 2 * var(--focus-reach)); margin: 0;
 .more-sheet__footer { display: flex; flex-direction: column; gap: var(--space-12); margin-top: var(--space-16); padding-top: var(--space-8); }
 .more-sheet__footer:not(:has(> :not(.sidebar-quota:empty))) { display: none; }
 .more-sheet__footer .sidebar-score-slot { margin: 0; }
+/* On the sheet the score card takes the overlay's control steps, so it stands above the sheet in either theme. */
+.more-sheet__footer { --score-neutral: var(--color-control); --score-neutral-hover: var(--color-control-hover); --score-neutral-focus: var(--color-control-focus); }
 /* Touch targets: the legal links and privacy mode are full 44px rows here. */
 .more-sheet__footer { gap: 0; }
 .more-sheet__footer .legal-footer-links a { display: flex; align-items: center; min-height: 44px; }
