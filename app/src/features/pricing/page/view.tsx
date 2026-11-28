@@ -1,6 +1,7 @@
 import { useMemo } from 'react'
 import { PublicHeader } from '../../../components/PublicHeader'
 import { useSession } from '../../../data/context'
+import { sessionLikely } from '../../../data/live'
 import type { HomeStart } from '../../home'
 import { StartButton } from '../../home/start'
 import { useSignupsFull } from '../../home/signups-open'
@@ -23,7 +24,8 @@ import './page.css'
 
 function useStart(focus: PageDoc['focus']): Start {
   const session = useSession()
-  const start: HomeStart = session?.identity ? { signedIn: true }
+  const signedIn = Boolean(session && (session.identity || sessionLikely()))
+  const start: HomeStart = signedIn ? { signedIn: true }
     : { signedIn: false, onSignIn: () => session?.signIn(focus), onSignInIntent: event => session?.signInIntent(event, focus), busy: session?.signingIn ?? false, waitUntil: session?.signInWaitUntil ?? null }
   const full = useSignupsFull(!start.signedIn)
   return { signedIn: start.signedIn, full, button: className => <StartButton start={start} className={className} /> }

@@ -629,7 +629,10 @@ const More = ({ lead }: { lead?: boolean }) => <>{lead && <span aria-hidden="tru
 function takeOver(set: HTMLElement | null) {
   const shell = document.getElementById('home-shell')
   if (!shell) return
-  const focused = ['.chyp-go', '.chy-screen'].find(control => shell.contains(document.activeElement) && document.activeElement?.closest(control))
+  const active = shell.contains(document.activeElement) ? document.activeElement : null
+  const headerHref = active?.closest('.public-header a')?.getAttribute('href')
+  const focused = headerHref ? `.public-header a[href="${CSS.escape(headerHref)}"]`
+    : ['.public-header__action', '.chyp-go', '.chy-screen'].find(control => active?.closest(control))
   // Get started pressed there is on its way here too: its play mark goes on blinking in step (tv.css, chyp-play).
   const blink = shell.querySelector('.chyp-go[data-busy]')?.getAnimations({ subtree: true })[0]?.startTime
   if (blink != null) for (const label of set?.closest('.chy')?.querySelectorAll('.chyp-go[data-busy]') ?? []) for (const step of label.getAnimations({ subtree: true })) step.startTime = blink

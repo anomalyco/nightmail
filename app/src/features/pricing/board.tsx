@@ -186,9 +186,9 @@ export function ComparisonBoard({ comparison: c, start }: { comparison: Comparis
       <label className="cb-stencil" htmlFor={id}>{UNITS[c.offer.unit].label}</label>
       <Fader c={c} size={size} onChange={change} onStop={stop} bump={bump} id={id} />
       <Link className="cb-try" to={calculatorPath(p.usage)}>Try your numbers<ArrowRight size={17} strokeWidth={2} aria-hidden="true" /></Link>
-      {start?.button('cb-key cb-key-start')}
+      {start?.member ? <>{start.button('cb-key cb-key-start hs-visitor')}{start.member('cb-key cb-key-start hs-member')}</> : start?.button('cb-key cb-key-start')}
     </div>
-    {start && !start.signedIn && <><SignInConsent className="cb-consent cb-consent-hero" /><WaitlistLine className="cb-consent cb-consent-hero cb-full" full={start.full} /></>}
+    {start && !start.signedIn && <><SignInConsent className={`cb-consent cb-consent-hero${start.member ? ' hs-visitor' : ''}`} /><WaitlistLine className={`cb-consent cb-consent-hero cb-full${start.member ? ' hs-visitor' : ''}`} full={start.full} /></>}
   </>
 }
 
@@ -205,7 +205,7 @@ export function ComparisonBelow({ comparison: c, start }: { comparison: Comparis
       <h2 id="cb-close" className="cb-bill"><span><b>{nightmail.perThousand}</b> per 1,000 emails, sent or received.</span> <span>Contacts and teammates are free.</span></h2>
       <p className="cb-first">{FIRST_STEP[c.focus]}</p>
       {c.without?.length ? <p className="cb-without">Not in the box: {listOf(c.without)}.</p> : null}
-      {start && <>{start.button('cb-key cb-key-start')}{!start.signedIn && <SignInConsent className="cb-consent" />}</>}
+      {start && <>{start.member ? <>{start.button('cb-key cb-key-start hs-visitor')}{start.member('cb-key cb-key-start hs-member')}</> : start.button('cb-key cb-key-start')}{!start.signedIn && <SignInConsent className={`cb-consent${start.member ? ' hs-visitor' : ''}`} />}</>}
     </section>
   </>
 }
