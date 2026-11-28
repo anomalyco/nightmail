@@ -298,7 +298,7 @@ const day = (at: string | number) => date(typeof at === 'number' ? new Date(at).
 const SHOWN_STEPS = [30, 60, 120, 180, 240, 360, 720, 1440].map(minutes => minutes * 60_000), MAX_SHOWN = 60
 function displayBuckets(points: ChartPoint[]): { points: ChartPoint[]; step: number } {
   const raw = bucketOf(points)
-  const step = points.length <= MAX_SHOWN ? raw : SHOWN_STEPS.find(s => s >= raw && s % raw === 0 && points.length * raw / s <= MAX_SHOWN) ?? raw
+  const step = points.length <= MAX_SHOWN ? raw : SHOWN_STEPS.find(s => s >= raw && s % raw === 0 && (points.length - 1) * raw / s <= MAX_SHOWN) ?? raw
   if (step === raw) return { points, step }
   const out: ChartPoint[] = []
   let key = NaN
@@ -461,7 +461,7 @@ function ActivityChart({ data, points: target, step, empty = false }: { data: Ov
           onKeyDown={event => { const next = event.key === 'ArrowRight' ? Math.min(lastIdx, i + 1) : event.key === 'ArrowLeft' ? Math.max(0, i - 1) : event.key === 'Home' ? 0 : event.key === 'End' ? lastIdx : null; if (next === null) return; event.preventDefault(); event.currentTarget.parentElement?.querySelector<SVGElement>(`[data-point="${next}"]`)?.focus() }} />
       })}
     </svg>
-    {point && active !== null && <Readout point={point} label={bucketLabel(target, step, active, domainStart, domainEnd)} style={readoutAt(xs[active], width, compact ? 184 : 228)} />}
+    {point && active !== null && <Readout point={point} label={bucketLabel(target, step, active, domainStart, domainEnd)} compact={compact} style={readoutAt(xs[active], width, compact ? 196 : 228)} />}
   </div>
 }
 // One readout beside the crosshair, on the side with room for it and never past the plot's edges.
@@ -471,7 +471,7 @@ function readoutAt(x: number, width: number, readout: number): CSSProperties {
 }
 // Four rows in fixed columns: the key, the name, the count and its share of the emails sent, each figure right-aligned
 // in tabular mono so the digits line up down the column. A bucket with no mail has counts of 0 and no shares.
-function Readout({ point: p, label, style }: { point: ChartPoint; label: string; style: CSSProperties }) {
+function Readout({ point: p, label, compact, style }: { point: ChartPoint; label: string; compact: boolean; style: CSSProperties }) {
   const share = (part: number, digits: number) => p.sent ? rateText(part / p.sent, digits) : ''
   const rows = [
     { key: 'sent', name: 'Emails', count: p.sent, share: '' },
@@ -479,7 +479,7 @@ function Readout({ point: p, label, style }: { point: ChartPoint; label: string;
     { key: 'bounces', name: 'Bounced', count: p.bounced, share: share(p.bounced, 1), zone: zone(hourRate(p.bounced, p.sent), BOUNCE_LINE) },
     { key: 'complaints', name: 'Complaints', count: p.complaints, share: share(p.complaints, 2), zone: zone(hourRate(p.complaints, p.sent), COMPLAINT_LINE) },
   ]
-  return <div className="ov-readout" role="status" style={style}><strong>{label}</strong>
+  return <div className={compact ? 'ov-readout ov-readout--compact' : 'ov-readout'} role="status" style={style}><strong>{label}</strong>
     <div className="ov-readout__rows">{rows.map(row => <Fragment key={row.key}>
       <i className={`ov-key--${row.key}`} /><span>{row.name}</span><b>{number(row.count)}</b><em data-zone={row.share && row.zone !== 'ok' ? row.zone : undefined}>{row.share}</em>
     </Fragment>)}</div>

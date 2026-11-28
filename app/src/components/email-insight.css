@@ -94,6 +94,7 @@ a.ss__fix:focus-visible > svg { color: var(--color-text); }
 .ev-theme:active { transform: scale(.94); }
 @media (hover: hover) and (pointer: fine) { .ev-theme:hover { color: var(--color-text); } }
 .ev-theme:focus-visible { color: var(--color-text); }
+.ev-theme[aria-pressed='true']:focus-visible { background: var(--color-control-pressed); }
 .ev-issues-button { position: relative; display: inline-flex; flex: none; align-items: center; gap: var(--space-8); height: var(--control-height); padding: 0 var(--space-4); border: 0; border-radius: var(--radius-sm); background: none; color: var(--color-text); font: inherit; white-space: nowrap; }
 .ev-issues-button > svg { width: 14px; height: 14px; color: var(--color-success); }
 .ev-picker-sheet .ui-action-sheet__label { flex: 1 1 auto; min-width: 0; }
@@ -107,6 +108,7 @@ a.ss__fix:focus-visible > svg { color: var(--color-text); }
 :is(.ev-more[data-active], .ev-details[aria-expanded='true']) { background: var(--color-active-bg); color: var(--color-text); }
 @media (hover: hover) and (pointer: fine) { :is(.ev-more, .ev-details):hover { color: var(--color-text); transition-duration: 0ms, 0ms, 160ms; } }
 :is(.ev-more, .ev-details):focus-visible { color: var(--color-text); }
+:is(.ev-more[data-active], .ev-details[aria-expanded='true']):focus-visible { background: var(--color-control-pressed); }
 :is(.ev-more, .ev-details):active { transform: scale(.97); }
 /* The score's slot holds the widest score (100 · A+), so the button keeps its width while the check runs. */
 .ev-details__count { display: inline-flex; align-items: center; justify-content: flex-end; min-width: 7ch; height: var(--leading-sm); font-weight: var(--font-weight-regular); font-variant-numeric: tabular-nums; }

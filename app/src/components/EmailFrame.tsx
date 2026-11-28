@@ -158,19 +158,20 @@ export function useFrameSizes(requests: readonly { doc: string | null; width: nu
   return keys.map(key => key ? sizes.get(key) : undefined)
 }
 
-type Layer = { id: number; doc: string; scheme: FrameScheme; size: FrameSize; loaded: boolean }
+type Layer = { id: number; doc: string; scheme: FrameScheme; size: FrameSize; scale: number; loaded: boolean }
 let layerIds = 0
 /**
  * A document in a box `scale` times its shown span, cropped to it. A new document (another client, the other theme)
  * loads behind the one on screen, which stays on top until the new one has loaded and painted; then they swap in one
- * frame, with no fade and nothing blank between, and the box eases to the new size. Pending (the next columns still on
- * their way) dims the frame only once it lasts, so a quick switch never dims.
+ * frame, with no fade and nothing blank between, and the box eases to the new size. Each layer keeps its own size and
+ * scale, so the one on screen holds still while the next (a 600px table at .625 after a 375px email at 1) loads.
+ * Pending (the next columns still on their way) dims the frame only once it lasts, so a quick switch never dims.
  */
 export function EmailFrame({ doc, scheme, size, scale, title, pending = false }: { doc: string; scheme: FrameScheme; size: FrameSize; scale: number; title: string; pending?: boolean }) {
-  const [layers, setLayers] = useState<Layer[]>(() => [{ id: ++layerIds, doc, scheme, size, loaded: false }])
+  const [layers, setLayers] = useState<Layer[]>(() => [{ id: ++layerIds, doc, scheme, size, scale, loaded: false }])
   const top = layers[layers.length - 1]
-  if (top.doc !== doc || top.scheme !== scheme) setLayers([...layers.filter(layer => layer.loaded).slice(-1), { id: ++layerIds, doc, scheme, size, loaded: false }])
-  else if (top.size !== size) setLayers(layers.map(layer => layer === top ? { ...layer, size } : layer))
+  if (top.doc !== doc || top.scheme !== scheme) setLayers([...layers.filter(layer => layer.loaded).slice(-1), { id: ++layerIds, doc, scheme, size, scale, loaded: false }])
+  else if (top.size !== size || top.scale !== scale) setLayers(layers.map(layer => layer === top ? { ...layer, size, scale } : layer))
   const shown = [...layers].reverse().find(layer => layer.loaded) ?? top
   // Two frames after load, the new document has laid out and painted behind the shown one, so the swap shows it whole.
   const frames = useRef(new Map<number, number>())
@@ -183,9 +184,9 @@ export function EmailFrame({ doc, scheme, size, scale, title, pending = false }:
     }))))
   }
   return <div className="email-frame" data-pending={pending || shown !== top || undefined} data-first={!layers.some(layer => layer.loaded) || undefined}
-    style={{ width: Math.round(shownWidth(shown.size) * scale), height: Math.round(shown.size.height * scale) }}>
+    style={{ width: Math.round(shownWidth(shown.size) * shown.scale), height: Math.round(shown.size.height * shown.scale) }}>
     {layers.map(layer => <iframe key={layer.id} title={title} srcDoc={layer.doc} sandbox="" referrerPolicy="no-referrer" data-shown={layer === shown || undefined}
       aria-hidden={layer === shown ? undefined : true} tabIndex={layer === shown ? undefined : -1} onLoad={() => loaded(layer.id)}
-      style={{ colorScheme: layer.scheme, width: layer.size.width, height: layer.size.height, transform: `translateX(${-layer.size.left * scale}px) scale(${scale})` }} />)}
+      style={{ colorScheme: layer.scheme, width: layer.size.width, height: layer.size.height, transform: `translateX(${-layer.size.left * layer.scale}px) scale(${layer.scale})` }} />)}
   </div>
 }
