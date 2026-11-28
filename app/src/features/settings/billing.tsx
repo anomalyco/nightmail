@@ -161,7 +161,7 @@ function UsageMeter({ label, terms, used, free, unit, format = number, cost, una
   return <div className="billing-meter" role="group" aria-label={label}>
     <span className="billing-meter__label">{label}</span>
     <span className="billing-meter__terms">{terms}</span>
-    <span className="billing-meter__figures">{used !== undefined ? <><span><b>{format(used)}</b>{unit && <span className="muted"> {unit}</span>}</span><span className="muted">{detail}</span></>
+    <span className="billing-meter__figures">{used !== undefined ? <><span><b>{format(used)}</b>{unit && <span className="muted"> {unit}</span>}</span><span className="muted billing-meter__detail">{detail}</span></>
       : unavailable ? <span className="muted">Couldn’t load</span> : <Skeleton width={180} height={14} />}</span>
     <Meter className="billing-meter__bar" value={used ?? 0} max={Math.max(used ?? 0, free)} mark={over ? free : undefined} label={`${label}: ${used === undefined ? 'loading' : `${format(used)}, ${format(free)} free`}`} title={over ? `The first ${format(free)} are free` : undefined} />
     <span className="billing-meter__cost">{cost !== null ? usd(cost) : used !== undefined || unavailable ? '—' : <Skeleton width={56} height={16} />}</span>

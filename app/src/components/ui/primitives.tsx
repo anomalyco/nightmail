@@ -360,7 +360,7 @@ export function statusTone(status: string): Tone {
   if (['failed', 'complaint', 'complained', 'error', 'rejected', 'rendering_failed', 'suppressed', 'shutdown'].includes(value)) return 'danger';
   return 'neutral';
 }
-// A badge in a cell narrower than its label shortens the label with an ellipsis and says the whole of it on hover.
+// A status reads whole: in a cell narrower than its label, the label wraps under its dot.
 export function StatusBadge({ status, tone = statusTone(status) }: { status: string; tone?: Tone }) {
   const text = formatLabel(status);
   return <span data-component="StatusBadge" className={cx('ui-status', `ui-tone--${tone}`)} onPointerEnter={event => { const label = event.currentTarget.lastElementChild; event.currentTarget.title = label && label.scrollWidth > label.clientWidth ? text : ''; }}><span className="ui-status__dot" aria-hidden="true" /><span className="ui-status__label">{text}</span></span>;
