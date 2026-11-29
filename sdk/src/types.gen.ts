@@ -4498,11 +4498,11 @@ export type CreateEndpoint = {
 
 export type UpdatedEndpoint = Endpoint & {
     /**
-     * New webhook signing secret, shown once when moving an inbound-format webhook to a new URL or switching a webhook to inbound format.
+     * New webhook signing secret, shown once when moving an inbound-format webhook to a new URL.
      */
     secret?: string;
     /**
-     * New X-Webhook-Verification-Token for an inbound-format webhook, shown once when its URL changes or it becomes inbound format.
+     * New X-Webhook-Verification-Token for an inbound-format webhook, shown once when its URL changes.
      */
     verificationToken?: string;
 };
