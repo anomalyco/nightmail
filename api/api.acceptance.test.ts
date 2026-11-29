@@ -16853,7 +16853,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
       const kept = ['createAgentToken', 'createApiKey', 'updateApiKey', 'createContact', 'createContactList', 'createNewsletter', 'createSegment', 'createTopic', 'previewContactImport', 'planAudienceMutation', 'createCampaignTemplate',
         'uploadTemplateAsset', 'importTemplateImage', 'uploadAttachment', 'uploadAttachmentBytes', 'createCampaign', 'sendCampaign', 'scheduleCampaign', 'cancelCampaign', 'createWebhook',
         'createRoute', 'createRuleFromRecipe', 'createEndpoint', 'createInboxConnection', 'createInbox', 'createInboxFolder', 'createInboxAppPassword', 'createInboundSubdomain', 'createInboundAddress', 'createInboundWebhook',
-        'createWorkspace', 'sendFeedback', 'createBillingTopUp', 'createBillingTopUpLink'];
+        'createWorkspace', 'createWorkspaceInvitation', 'inviteWorkspaceMember', 'sendFeedback', 'createBillingTopUp', 'createBillingTopUpLink'];
       assert.deepEqual([...routes.keys()].sort(), [...expires, ...kept].sort(), 'every route that takes an Idempotency-Key is classified');
       // Paths one step off a send route.
       const near = ['/v1/campaigns/id1/id2/test', '/v1/campaigns/test', '/v1/domains/id1/id2/test-send', '/v1/inbound/threads/id1', '/v1/inbound/threads/id1/id2/reply',
