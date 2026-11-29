@@ -85,7 +85,7 @@ impl Pending {
         let (Some(ms), Some(hist)) = (ms, row.hist.as_mut()) else {
             return;
         };
-        row.ms += ms;
+        row.ms = row.ms.saturating_add(ms);
         row.slowest = row.slowest.max(ms);
         if let Some(bucket) = hist.get_mut(bucket(ms)) {
             *bucket += 1;
@@ -172,7 +172,7 @@ impl Counters {
         if tick < state.next_tick || state.pending.rows.is_empty() {
             return None;
         }
-        state.next_tick = tick + 1;
+        state.next_tick = tick.saturating_add(1);
         Some(std::mem::take(&mut state.pending).into_rows())
     }
 
@@ -185,7 +185,7 @@ impl Counters {
         if rows.is_empty() || db.write_health(&rows, deadline).await {
             return rows.len();
         }
-        self.lock().next_tick = tick + RESTING_TICKS;
+        self.lock().next_tick = tick.saturating_add(RESTING_TICKS);
         let fields = vec![
             ("code", "HEALTH_COUNTERS_DROPPED".into()),
             ("rows", rows.len().into()),
@@ -493,8 +493,8 @@ mod tests {
         let counters = reads(1);
         assert_eq!(counters.flush(&db, 0, SECOND).await, 0);
         assert!(counters.counted().is_empty(), "dropped");
-        // The connection goes back to the pool.
-        assert_eq!(db.connections(), 1);
+        // Its connection is closed: a request must never queue behind the refused transaction's rollback.
+        assert_eq!(db.connections(), 0);
         counters.count(200, Duration::ZERO, None, None);
         for tick in [1, 2] {
             assert_eq!(
@@ -505,8 +505,11 @@ mod tests {
         }
         assert_eq!(counters.flush(&db, 3, SECOND).await, 2);
         assert_eq!(counters.flush(&db, 4, SECOND).await, 0);
-        // The refused one rolled back on its own connection before the next began; the resting ticks sent nothing.
+        // The next write began on a connection of its own; the resting ticks sent nothing. The closed connection's
+        // rollback may or may not have left before it closed, so it is not part of what is asserted.
         let statements = drain(&mut seen);
+        let rollback = |seen: &&Seen| seen.parse.as_slice() == b"ROLLBACK\0";
+        let statements: Vec<_> = statements.iter().filter(|seen| !rollback(seen)).collect();
         let texts: Vec<_> = statements
             .iter()
             .filter(|seen| seen.tags == "Q")
@@ -516,13 +519,12 @@ mod tests {
             texts,
             [
                 &b"START TRANSACTION\0"[..],
-                b"ROLLBACK\0",
                 b"START TRANSACTION\0",
                 b"COMMIT\0"
             ]
         );
-        let expected = ["Q", "PBDES", "PBDES", "Q", "Q", "PBDES", "PBDES", "Q"];
-        assert_eq!(tags(&statements), expected);
+        let sent: Vec<_> = statements.iter().map(|seen| seen.tags.as_str()).collect();
+        assert_eq!(sent, ["Q", "PBDES", "PBDES", "Q", "PBDES", "PBDES", "Q"]);
     }
 
     #[tokio::test]
@@ -533,7 +535,7 @@ mod tests {
         let db = database(address);
         let counters = reads(1);
         // The stand-in never answers the insert, so any deadline is reached.
-        assert_eq!(counters.flush(&db, 0, SECOND).await, 0);
+        assert_eq!(counters.flush(&db, 0, Duration::from_millis(50)).await, 0);
         assert_eq!(
             db.connections(),
             0,

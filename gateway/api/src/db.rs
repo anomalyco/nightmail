@@ -265,8 +265,8 @@ impl Database {
     }
 
     /// Writes the health counters in a transaction of their own (flushCounters): START TRANSACTION, the limits, the insert, COMMIT, all
-    /// within `deadline` (the connection included). A connection that ran out of time is closed, not handed to a request
-    /// behind a statement that may still be running; one whose transaction failed rolls back and goes back to the pool.
+    /// within `deadline` (the connection included). A connection whose write did not commit is closed: its rollback, or a
+    /// statement still running, must never be in front of a request's statement on the same connection.
     pub async fn write_health(&self, rows: &[health::Row], deadline: Duration) -> bool {
         let end = Instant::now() + deadline;
         let Ok(Ok(mut connection)) = timeout_at(end, self.pool.get()).await else {
@@ -281,13 +281,11 @@ impl Database {
             transaction.commit().await
         })
         .await;
-        match written {
-            Ok(result) => result.is_ok(),
-            Err(_) => {
-                drop(Object::take(connection));
-                false
-            }
+        if matches!(written, Ok(Ok(()))) {
+            return true;
         }
+        drop(Object::take(connection));
+        false
     }
 
     /// The connections the pool holds.
@@ -507,13 +505,20 @@ pub(crate) mod tests {
                             message(b'E', fields.as_bytes())
                         }
                         Some(Reply::Held(released)) => {
-                            released.await.unwrap();
+                            // The test ended, or let go: either way this connection is done waiting.
+                            if released.await.is_err() {
+                                continue 'connections;
+                            }
                             rows(bound, &[], None)
                         }
                         Some(Reply::HangUp) | None => continue 'connections,
                     };
-                    stream.write_all(&answer).await.unwrap();
-                    stream.write_all(&message(b'Z', b"I")).await.unwrap();
+                    // A client that closed its connection (a write past its deadline) is not waiting for this.
+                    if stream.write_all(&answer).await.is_err()
+                        || stream.write_all(&message(b'Z', b"I")).await.is_err()
+                    {
+                        continue 'connections;
+                    }
                 }
             }
         });
