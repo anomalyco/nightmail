@@ -118,6 +118,7 @@ async fn run(config: config::Config) -> Result<(), Stopped> {
     // Ends with the runtime: nothing is written on the way out, as with the Node server.
     if let Some(owned) = &owned {
         tokio::spawn(health::flush_every(owned.clone()));
+        drop(owned.start());
     }
     tracing::info!(code = "API_READY", port);
     let stop = async {

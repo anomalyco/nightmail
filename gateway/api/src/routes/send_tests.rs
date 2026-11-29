@@ -10,11 +10,12 @@ use tokio::time::{sleep, timeout};
 use tokio_postgres::types::Type;
 
 use super::tests::{
-    Cells, Options, Server, jsonb, nothing, read, row, sent_as, server, serving_with, text,
+    Cells, Options, Server, jsonb, nothing, read, row, sent_as, serve_on, server, serving_with,
+    text,
 };
 use crate::auth::digest;
 use crate::db::tests::Reply;
-use crate::db::{SEND_KEY, SEND_NOKEY, SEND_WAKE};
+use crate::db::{JIT_SETTING, SEND_KEY, SEND_NOKEY, SEND_WAKE};
 use crate::proxy::tests::{WAIT, exchange, values};
 use crate::send;
 
@@ -955,5 +956,56 @@ async fn bytes_past_the_length_are_not_part_of_the_body() {
         .await
         .unwrap()
         .unwrap();
+    quiet(&mut server).await;
+}
+
+#[tokio::test]
+async fn with_sends_on_jit_is_read_once_at_start_and_warned_about_when_on() {
+    for (jit, expected) in [("on", Some("DATABASE_JIT_ON")), ("off", None)] {
+        let reply = row(vec![vec![("jit", Type::TEXT, text(jit))]]);
+        let mut server = serving_with(vec![reply], Options::default()).await;
+        let checked = server.owned.start().unwrap().await.unwrap();
+        assert_eq!(checked, expected, "{jit}");
+        sent_as(&JIT_SETTING, &server.statements.recv().await.unwrap());
+        quiet(&mut server).await;
+    }
+    // No row, or a refusal, is not knowing.
+    for reply in [nothing(), Reply::Error("42501", "x")] {
+        let mut server = serving_with(vec![reply], Options::default()).await;
+        assert_eq!(
+            server.owned.start().unwrap().await.unwrap(),
+            Some("DATABASE_JIT_UNKNOWN")
+        );
+        server.statements.recv().await.unwrap();
+        quiet(&mut server).await;
+    }
+}
+
+#[tokio::test]
+async fn a_database_away_at_start_is_one_line_and_no_retry() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let server = serve_on(
+        address,
+        tokio::sync::mpsc::unbounded_channel().1,
+        Options::default(),
+    )
+    .await;
+    let checked = timeout(WAIT, server.owned.start().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(checked, Some("DATABASE_JIT_UNKNOWN"));
+}
+
+#[tokio::test]
+async fn with_sends_off_nothing_is_read_at_start() {
+    let options = Options {
+        sends: false,
+        ..Options::default()
+    };
+    let mut server = serving_with(vec![], options).await;
+    assert!(server.owned.start().is_none());
     quiet(&mut server).await;
 }

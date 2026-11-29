@@ -123,6 +123,17 @@ impl Owned {
     }
 }
 
+impl Owned {
+    /// What runs once at start, in the background: with sends on, the jit check (admit.rs check_jit). Never awaited by
+    /// start-up.
+    pub fn start(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<Option<&'static str>>> {
+        let owned = self.clone();
+        self.settings
+            .sends
+            .then(|| tokio::spawn(async move { admit::check_jit(&owned.db).await }))
+    }
+}
+
 struct App {
     proxy: Proxy,
     owned: Option<Arc<Owned>>,
@@ -994,7 +1005,7 @@ pub(crate) mod tests {
         serve_on(postgres, statements, Options::default()).await
     }
 
-    async fn serve_on(
+    pub(crate) async fn serve_on(
         postgres: SocketAddr,
         statements: mpsc::UnboundedReceiver<Seen>,
         options: Options,

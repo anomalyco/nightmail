@@ -329,8 +329,16 @@ pub static SEND_WAKE: Statement = Statement {
     sql: "SELECT pg_notify('bane_priority', $1)",
 };
 
+/// Postgres's jit setting, read once at start when sends are on (admit.rs check_jit). A JIT-compiled S1 costs about 50 ms
+/// a send: it is sent unnamed, so planned (and compiled) every time.
+pub static JIT_SETTING: Statement = Statement {
+    name: "jit_setting",
+    params: &[],
+    sql: "SELECT current_setting('jit') AS jit",
+};
+
 /// Everything this server sends, for `--check-statements`.
-pub fn statements() -> [&'static Statement; 7] {
+pub fn statements() -> [&'static Statement; 8] {
     [
         &KEY_GET_EMAIL,
         &GRANT_GET_EMAIL,
@@ -339,6 +347,7 @@ pub fn statements() -> [&'static Statement; 7] {
         &SEND_WAKE,
         &HEALTH_LIMITS,
         &HEALTH_MINUTES,
+        &JIT_SETTING,
     ]
 }
 
@@ -502,6 +511,12 @@ impl Database {
             }
         };
         rows.first().map(send_row).transpose()
+    }
+
+    /// The jit setting, as current_setting gives it.
+    pub async fn jit(&self) -> Result<Option<String>, Failure> {
+        let rows = self.query(&JIT_SETTING, &[]).await?;
+        rows.first().map(|row| column(row, "jit")).transpose()
     }
 
     /// S2.
@@ -1221,18 +1236,7 @@ pub(crate) mod tests {
     async fn the_check_names_the_statement_that_failed() {
         let empty = || Reply::Rows(vec![], None);
         for (replies, expected) in [
-            (
-                vec![
-                    empty(),
-                    empty(),
-                    empty(),
-                    empty(),
-                    empty(),
-                    empty(),
-                    empty(),
-                ],
-                Ok(()),
-            ),
+            ((0..8).map(|_| empty()).collect(), Ok(())),
             (
                 vec![Reply::Error("42P01", "x")],
                 Err("key_get_email 42P01".to_owned()),
@@ -1345,15 +1349,7 @@ pub(crate) mod tests {
         let empty = || Reply::Rows(vec![], None);
         let (issuer, roots) = authority("test CA");
         let (chain, key) = server("localhost", &issuer);
-        let replies = vec![
-            empty(),
-            empty(),
-            empty(),
-            empty(),
-            empty(),
-            empty(),
-            empty(),
-        ];
+        let replies = (0..8).map(|_| empty()).collect();
         let (address, mut seen) = stand_in_tls(replies, chain, key).await;
         let trusted = |address| {
             let connection = connection(&tls_url(address, ""), "unnamed");

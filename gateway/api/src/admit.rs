@@ -233,7 +233,9 @@ fn read(row: Option<SendRow>, send: &Send, id: &str, now_ms: i64) -> Read {
             let (failure, note) = refusal(&decision);
             return decided(Err(failure), None, note);
         }
-        // Truthy but not true: TypeScript would answer 202, and the statement wrote rows only for the text 'true'.
+        // Truthy but not boolean true: unreachable today (send_admission returns the boolean). The statement writes rows
+        // when s->>'allowed' = 'true', JSON true or the string "true" alike, so they may have been written: a logged 500,
+        // not a guess.
         _ => {
             return decided(
                 Err(Failure::internal()),
@@ -248,6 +250,30 @@ fn read(row: Option<SendRow>, send: &Send, id: &str, now_ms: i64) -> Read {
         return decided(recipient_ineligible(rows), None, None);
     }
     decided(Ok(send.response(id)), wake_key(&decision), None)
+}
+
+/// Postgres's jit setting, read once when sends are on, in the background: with jit on, every S1 is JIT-compiled (about
+/// 53 ms a send where 2.4 ms is the work), so one warning line says so. One attempt, bounded by the pool's checkout
+/// wait; a database that cannot be read gets its own line. JIT is not turned off here: inside S1 the planner has
+/// already decided, and a session-level SET would leak to other clients of a transaction pooler's server connection.
+/// The code written, for tests.
+pub async fn check_jit(db: &Database) -> Option<&'static str> {
+    let (code, message) = match db.jit().await {
+        Ok(Some(jit)) if jit == "on" => (
+            "DATABASE_JIT_ON",
+            "Postgres has jit on: each send's admission statement is JIT-compiled (about 50 ms a send). Set jit = off for the API's database or role.",
+        ),
+        Ok(Some(_)) => return None,
+        Ok(None) | Err(_) => (
+            "DATABASE_JIT_UNKNOWN",
+            "The database's jit setting could not be read at start; with jit on, each send's admission statement is JIT-compiled.",
+        ),
+    };
+    log::write(
+        "warn",
+        vec![("code", code.into()), ("message", message.into())],
+    );
+    Some(code)
 }
 
 /// JavaScript's truthiness of a JSON value (absent is undefined).
