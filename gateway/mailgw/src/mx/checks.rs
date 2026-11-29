@@ -17,6 +17,8 @@ const BUDGET: Duration = Duration::from_secs(15);
 #[derive(Debug)]
 pub enum Checked {
     Verdicts(Verdicts),
+    /// The run took too long. These are recorded, but say nothing about whether the checks work.
+    CutOff(Verdicts),
     /// An official signature matched: the one refusal for good that is based on content.
     Virus,
     /// The scanners aren't working, which is not the same as slow: the sender keeps the message.
@@ -29,7 +31,7 @@ pub struct Mail<'a> {
     pub stored: &'a Stored,
     /// The length of the gateway's own `Received:` field, which the object starts with.
     pub received: usize,
-    /// How many From fields its header has.
+    /// How many From values the session took from the header: all of them, or none when the header can't be relied on.
     pub froms: usize,
     pub peer: IpAddr,
     pub helo: &'a str,
@@ -111,15 +113,15 @@ async fn both(
         match timeout(BUDGET, scan).await {
             Ok(Ok(scan)) => match scan.virus {
                 Virus::Found { official: true } => Err(Checked::Virus),
-                Virus::Found { official: false } => Ok((scan.spam, Verdict::Fail)),
-                Virus::Unfinished => Ok((scan.spam, Verdict::ProcessingFailed)),
-                Virus::Clean => Ok((scan.spam, Verdict::Pass)),
+                Virus::Found { official: false } => Ok(Some((scan.spam, Verdict::Fail))),
+                Virus::Unfinished => Ok(Some((scan.spam, Verdict::ProcessingFailed))),
+                Virus::Clean => Ok(Some((scan.spam, Verdict::Pass))),
             },
             Ok(Err(Unavailable)) => Err(Checked::Unavailable),
-            Err(_) => Ok((Verdict::ProcessingFailed, Verdict::ProcessingFailed)),
+            Err(_) => Ok(None),
         }
     };
-    let (auth, (spam, virus)) = match tokio::try_join!(auth, scan) {
+    let (auth, scan) = match tokio::try_join!(auth, scan) {
         Ok(checked) => checked,
         Err(decided) => return decided,
     };
@@ -128,17 +130,24 @@ async fn both(
         dkim: Verdict::ProcessingFailed,
         dmarc: Verdict::ProcessingFailed,
     });
-    // The verifier's header parser can end the header earlier than the one that counted these.
+    // The session's own reading of the From fields is what the commit has, and it is all of them or none.
     if mail.froms != 1 {
         (auth.dkim, auth.dmarc) = (Verdict::Fail, Verdict::Fail);
     }
-    Checked::Verdicts(Verdicts {
+    let (spam, virus) = scan.unwrap_or((Verdict::ProcessingFailed, Verdict::ProcessingFailed));
+    let verdicts = Verdicts {
         spf: auth.spf,
         dkim: auth.dkim,
         dmarc: auth.dmarc,
         spam,
         virus,
-    })
+    };
+    // A scan that was cut off says nothing about whether the scanners work; an authentication that was doesn't either,
+    // but the scanners' answer does.
+    match scan {
+        Some(_) => Checked::Verdicts(verdicts),
+        None => Checked::CutOff(verdicts),
+    }
 }
 
 #[cfg(test)]
@@ -152,11 +161,12 @@ pub mod tests {
             tests::{Act, Fakes, action, clamd_says, rspamd_says},
         },
         session::tests::{
-            BODY, LATER, Lab, REFUSED, Settings, TO, accepted, pass, soak_on, soak_settings,
+            BODY, LATER, Lab, REFUSED, Random, Settings, TO, accepted, pass, soak_on, soak_settings,
         },
         spool::Spool,
     };
     use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use std::{
         collections::{BTreeMap, VecDeque},
         net::UdpSocket,
@@ -396,15 +406,22 @@ pub mod tests {
         let signed = key.sign("example.org", &["From"], body);
         let expected = ["PASS", "PASS", "PASS", "PASS", "PASS"];
         assert_eq!(checking.verdicts(signed.as_bytes()).await, expected);
-        // The commit's own reading finds one From field; the verifier's finds the header unreliable.
-        let spaced = format!(" x\r\n{signed}");
         let expected = ["PASS", "FAIL", "FAIL", "PASS", "PASS"];
-        assert_eq!(checking.verdicts(spaced.as_bytes()).await, expected);
-        let commit = checking.lab.api.commits();
-        let froms = commit
-            .values()
-            .map(|c| c["headers"]["from"].as_array().unwrap().len());
-        assert!(froms.into_iter().all(|count| count == 1));
+        // The verifier and the commit's own reading both find these unreliable: the commit has no From value.
+        let spaced = format!(" x\r\n{signed}");
+        let bare = signed.replacen("\r\n", "\n", 1);
+        // Only the commit's reading does here: its header doesn't end within what the session keeps of it, so the From
+        // value the verifier checked isn't the one the commit would carry.
+        let pad = format!("X-Pad: {}\r\n", "x".repeat(4_000)).repeat(20);
+        let padded = format!("{pad}{signed}");
+        for message in [spaced, bare, padded] {
+            let reply = checking.lab.deliver(message.as_bytes()).await;
+            let commit = checking.lab.arrived(&reply, message.as_bytes());
+            let verdicts = ["spf", "dkim", "dmarc", "spam", "virus"]
+                .map(|name| commit["verdicts"][name].as_str().unwrap().to_owned());
+            assert_eq!(verdicts, expected, "{:?}", &message[..20]);
+            assert_eq!(commit["headers"]["from"], serde_json::json!([]));
+        }
         checking.lab.holds(&[]);
     }
     #[tokio::test]
@@ -588,7 +605,8 @@ pub mod tests {
     #[ignore = "minutes; run by hand in release"]
     async fn soak_with_real_checks() {
         let scanners = Fakes::start().await;
-        let records = [SPF, REJECT];
+        let key = Arc::new(Key::new());
+        let records = [SPF, REJECT, (KEY, &*key.record)];
         let (lab, _dns) = checked(
             soak_settings(),
             &records,
@@ -598,7 +616,23 @@ pub mod tests {
             Duration::ZERO,
         )
         .await;
-        let lab = soak_on(lab, 20_000, |_, random, calls| {
+        // A third are signed by the sender's domain, with a body of any size; the others are any bytes at all.
+        let message = move |n: usize| {
+            let bytes = Random(n as u64).body();
+            if !n.is_multiple_of(3) {
+                return bytes;
+            }
+            let text = STANDARD.encode(&bytes);
+            let lines: Vec<_> = text.as_bytes().chunks(76).map(str::from_utf8).collect();
+            let lines = lines.into_iter().map(Result::unwrap).collect::<Vec<_>>();
+            let body = format!(
+                "From: Ann <ann@example.org>\r\nSubject: {n}\r\n\r\n{}\r\n",
+                lines.join("\r\n")
+            );
+            key.sign("example.org", &["From", "Subject"], &body)
+                .into_bytes()
+        };
+        let lab = soak_on(lab, 20_000, message, |_, random, calls| {
             let clamd = (0..calls).map(|_| match random.below(1_000) {
                 0..5 => Act::Say(vec![]),
                 5..10 => clamd_says("stream: Local.1.UNOFFICIAL FOUND"),
@@ -615,21 +649,35 @@ pub mod tests {
             scanners.rspamd.script(rspamd.collect::<Vec<_>>());
         })
         .await;
+        let commits = lab.api.commits();
         let mut verdicts = BTreeMap::<String, usize>::new();
-        for commit in lab.api.commits().values() {
+        let mut signed = 0;
+        for commit in commits.values() {
+            let verdict = |name: &str| commit["verdicts"][name].as_str().unwrap().to_owned();
             for name in ["spf", "dkim", "dmarc", "spam", "virus"] {
-                let verdict = commit["verdicts"][name].as_str().unwrap();
-                *verdicts.entry(format!("{name} {verdict}")).or_default() += 1;
+                *verdicts
+                    .entry(format!("{name} {}", verdict(name)))
+                    .or_default() += 1;
+            }
+            // The signed ones are the ones with a From field; each passes, and only those do.
+            let from = commit["headers"]["from"].as_array().unwrap();
+            if from.is_empty() {
+                assert_eq!([verdict("dkim"), verdict("dmarc")], ["FAIL"; 2]);
+            } else {
+                assert_eq!(from[0], "Ann <ann@example.org>");
+                assert_eq!([verdict("dkim"), verdict("dmarc")], ["PASS"; 2]);
+                signed += 1;
             }
         }
-        println!("verdicts: {verdicts:?}");
+        println!("verdicts: {verdicts:?}; {signed} signed");
+        assert!(signed * 4 > commits.len() && signed * 2 < commits.len());
         // Every one was checked for real.
         let checked = scanners
             .clamd
             .calls()
             .len()
             .min(scanners.rspamd.calls().len());
-        assert!(checked >= lab.api.commits().len());
+        assert!(checked >= commits.len());
         assert!(verdicts.contains_key("virus FAIL") && verdicts.contains_key("spam GRAY"));
     }
     #[tokio::test]
@@ -652,8 +700,10 @@ pub mod tests {
         for (delay, passed) in [(14, true), (16, false)] {
             scripted.script([Scan::Delay(Duration::from_secs(delay))]);
             let start = Instant::now();
-            let Checked::Verdicts(verdicts) = fast(checks.run(&mail)).await else {
-                panic!("no verdicts")
+            let verdicts = match fast(checks.run(&mail)).await {
+                Checked::Verdicts(verdicts) if passed => verdicts,
+                Checked::CutOff(verdicts) if !passed => verdicts,
+                checked => panic!("{checked:?}"),
             };
             let took = start.elapsed();
             assert!(took < BUDGET + Duration::from_secs(1), "{took:?}");

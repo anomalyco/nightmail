@@ -315,7 +315,7 @@ impl Slot {
         })
     }
 }
-fn network_block(ip: IpAddr) -> IpAddr {
+pub fn network_block(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(a) => IpAddr::V4((u32::from(a) & (u32::MAX << 8)).into()),
         IpAddr::V6(a) => IpAddr::V6((u128::from(a) & (u128::MAX << 80)).into()),

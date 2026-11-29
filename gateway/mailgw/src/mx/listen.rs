@@ -4,7 +4,7 @@ use super::{
     checks::Checks,
     config::Config,
     ready::{Dependency, Ready},
-    session::{self, Server, UPLOADS, Uploads},
+    session::{self, HANDSHAKES, Networks, Server, UPLOADS, Uploads},
     store::Store,
 };
 use crate::admission::{Caps, Slot};
@@ -76,7 +76,9 @@ async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
         ready,
         scans: Arc::new(Semaphore::new(config.scan_slots)),
         uploads: Arc::new(Uploads::new(UPLOADS)),
+        handshakes: Semaphore::new(HANDSHAKES),
         spool: Arc::new(Semaphore::new(config.spool_bytes)),
+        networks: Networks::new((config.spool_bytes / 4).max(1)),
         connections: Arc::new(Mutex::new(crate::admission::Limits::new(Caps {
             total: config.connections,
             per_subnet: PER_SUBNET,
@@ -113,12 +115,19 @@ pub async fn serve(
             }
         }
     });
-    for dependency in [Dependency::Api, Dependency::Store, Dependency::Scanner] {
+    for dependency in [
+        Dependency::Lookup,
+        Dependency::Commit,
+        Dependency::Store,
+        Dependency::Scanner,
+    ] {
         let server = server.clone();
         background.spawn(async move {
             let probe = || async {
                 match dependency {
-                    Dependency::Api => server.api.probe(&server.hostname).await,
+                    Dependency::Lookup | Dependency::Commit => {
+                        server.api.probe(&server.hostname).await
+                    }
                     Dependency::Store => server.store.probe().await,
                     Dependency::Scanner => server.checks.probe().await,
                 }
@@ -140,8 +149,8 @@ pub async fn serve(
                     Some(slot) => {
                         let (server, stop) = (server.clone(), stop.clone());
                         connections.spawn(async move {
-                            let _slot = slot;
-                            if let Err(error) = session::serve(&server, tcp, peer.ip(), stop).await {
+                            let ended = session::serve(&server, tcp, peer.ip(), &slot.tls, stop);
+                            if let Err(error) = ended.await {
                                 tracing::debug!(%error, "connection ended before QUIT");
                             }
                         });

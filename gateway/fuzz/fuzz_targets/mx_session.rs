@@ -21,6 +21,16 @@ fn reply(bytes: &[u8]) {
     }
 }
 
+/// How long the first message in these DATA bytes is, with its end: to .CRLF at the very start, or to the first CRLF.CRLF.
+fn end(raw: &[u8]) -> Option<usize> {
+    if raw.starts_with(b".\r\n") {
+        return Some(3);
+    }
+    raw.windows(5)
+        .position(|w| w == b"\r\n.\r\n")
+        .map(|n| n + 5)
+}
+
 fuzz_target!(|input: &[u8]| {
     let Some((&n, rest)) = input.split_first() else {
         return;
@@ -38,6 +48,8 @@ fuzz_target!(|input: &[u8]| {
     let mut mx = Mx::new("mx.test", limits, choose() & 1 == 1, choose() & 1 == 0);
     reply(&mx.greeting());
     let (mut body, mut size, mut going, mut failed) = (vec![], 0u64, false, false);
+    // The bytes of the message being read, as fed; and, outside messages, lines fed against replies.
+    let (mut raw, mut commands, mut replies) = (vec![], 0, 0);
     let mut steps = 4 * wire.len() + 4;
     while !wire.is_empty() {
         let cut = match choose() {
@@ -48,13 +60,44 @@ fuzz_target!(|input: &[u8]| {
         wire = after;
         loop {
             steps = steps.checked_sub(1).expect("the session makes progress");
+            let (before, of_message) = (src, going);
+            assert!(body.is_empty());
             let asked = mx.next(&mut src, &mut body);
+            let fed = &before[..before.len() - src.len()];
+            if going {
+                raw.extend_from_slice(fed);
+                // Told at the end and only there, kept or not.
+                let ended = matches!(asked, Step::EndOfData { .. } | Step::Reply(_));
+                if ended {
+                    assert_eq!(end(&raw), Some(raw.len()));
+                } else if asked == Step::More && wire.is_empty() {
+                    assert_eq!(end(&raw), None);
+                }
+            } else {
+                let lines = fed.iter().filter(|&&b| b == b'\n').count();
+                match &asked {
+                    // These also empty the source, so what follows their line was never a command.
+                    Step::Close(r) if lines == 0 => {
+                        assert!(r.starts_with(b"500 "));
+                        commands += 1;
+                    }
+                    Step::Close(_) | Step::StartTls(_) => {
+                        assert!(src.is_empty() && lines > 0);
+                        commands += 1;
+                    }
+                    _ => {
+                        assert!(lines == 0 || fed.ends_with(b"\n"));
+                        commands += lines;
+                    }
+                }
+                assert!(mx.helo().is_ascii() && mx.helo().len() <= 255);
+            }
             assert!(body.len() <= BODY_STEP && body.is_empty() != (asked == Step::Body));
             let step = match asked {
                 Step::Rcpt(a) => {
                     assert!(!going && a.is_ascii() && a == a.to_ascii_lowercase());
                     assert!(
-                        a.split_once('@')
+                        a.rsplit_once('@')
                             .is_some_and(|(l, h)| !l.is_empty() && !h.is_empty())
                     );
                     let before = mx.recipients().len();
@@ -72,6 +115,7 @@ fuzz_target!(|input: &[u8]| {
                     assert!(!going && !mx.recipients().is_empty());
                     going = choose() % 4 != 0;
                     (size, failed) = (0, false);
+                    raw.clear();
                     mx.data(if going {
                         DataDecision::Go
                     } else {
@@ -103,13 +147,24 @@ fuzz_target!(|input: &[u8]| {
             };
             match step {
                 Step::More => {
-                    assert!(src.is_empty());
+                    assert!(src.is_empty() && commands == replies);
                     break;
                 }
-                Step::Reply(r) => reply(&r),
-                Step::Close(r) => return reply(&r),
+                Step::Reply(r) => {
+                    reply(&r);
+                    if !of_message {
+                        replies += 1;
+                    }
+                }
+                Step::Close(r) => {
+                    assert!(!going, "8 MiB of excess is out of reach");
+                    assert_eq!(commands, replies + 1);
+                    return reply(&r);
+                }
                 Step::StartTls(r) => {
                     reply(&r);
+                    replies += 1;
+                    assert_eq!(commands, replies);
                     assert!(!going);
                     mx.tls_established();
                     break;

@@ -24,6 +24,8 @@ const BUDGET: Duration = Duration::from_secs(8);
 const FIRST: Duration = Duration::from_secs(5);
 const PAUSE: Duration = Duration::from_millis(100);
 const PROBE: Duration = Duration::from_secs(5);
+/// The object's user metadata with the hex SHA-256 of its commit.
+const COMMIT: &str = "commit-sha256";
 
 pub struct Config {
     pub bucket: String,
@@ -67,26 +69,27 @@ impl Store {
             ready,
         }
     }
-    /// Writes the message to `staging/<id>`. The second write has the same key and bytes, so it can only replace the
-    /// first with itself.
-    pub async fn put(&self, id: &str, message: &Stored) -> Result<(), Temporary> {
+    /// Writes the message to `staging/<id>`, with the SHA-256 of the one commit that may record it. The second write has
+    /// the same key, bytes and commit, so it can only replace the first with itself.
+    pub async fn put(&self, id: &str, message: &Stored, commit: [u8; 32]) -> Result<(), Temporary> {
         let start = Instant::now();
-        if self.put_once(id, message, start + FIRST).await {
+        if self.put_once(id, message, commit, start + FIRST).await {
             return Ok(());
         }
         sleep(PAUSE).await;
-        if self.put_once(id, message, start + BUDGET).await {
+        if self.put_once(id, message, commit, start + BUDGET).await {
             return Ok(());
         }
         Err(Temporary)
     }
-    async fn put_once(&self, id: &str, message: &Stored, until: Instant) -> bool {
+    async fn put_once(&self, id: &str, message: &Stored, commit: [u8; 32], until: Instant) -> bool {
         let body = SdkBody::from_body_1_x(reqwest::Body::wrap_stream(message.chunks()));
         self.write(
             id,
             ByteStream::new(body),
             message.size,
             message.sha256,
+            Some(commit),
             until,
         )
         .await
@@ -99,6 +102,8 @@ impl Store {
             ByteStream::from_static(body),
             1,
             Sha256::digest(body).into(),
+            // No commit can name this key.
+            None,
             Instant::now() + PROBE,
         )
         .await
@@ -109,6 +114,7 @@ impl Store {
         body: ByteStream,
         size: u64,
         sha256: [u8; 32],
+        commit: Option<[u8; 32]>,
         until: Instant,
     ) -> bool {
         let Ok(size) = i64::try_from(size) else {
@@ -121,6 +127,7 @@ impl Store {
             .key(format!("staging/{id}"))
             .content_length(size)
             .checksum_sha256(STANDARD.encode(sha256))
+            .set_metadata(commit.map(|commit| [(COMMIT.into(), hex::encode(commit))].into()))
             .body(body)
             .send();
         let error = match timeout_at(until, write).await {
@@ -153,6 +160,7 @@ pub mod tests {
     use aws_sdk_s3::config::Credentials;
 
     const ID: &str = "mx-01JDK4Z0000000000000000000";
+    const NAMED: [u8; 32] = [0xab; 32];
 
     /// A store client on the fake, with credentials made up here rather than this machine's.
     pub async fn client(fake: &FakeStore, ready: &Arc<Ready>) -> Store {
@@ -191,11 +199,12 @@ pub mod tests {
         let store = client(&fake, &ready).await;
         for size in [0, 1, 70_000, 5 << 20] {
             let (stored, bytes) = message(size).await;
-            assert_eq!(store.put(ID, &stored).await, Ok(()));
+            assert_eq!(store.put(ID, &stored, NAMED).await, Ok(()));
             let object = fake.object(ID).unwrap();
             assert!(object.bytes == bytes);
             assert_eq!(object.sha256, STANDARD.encode(Sha256::digest(&bytes)));
             assert_eq!(object.sha256, STANDARD.encode(stored.sha256));
+            assert_eq!(object.commit, "ab".repeat(32));
         }
         assert_eq!(fake.put.calls(), 4);
         // The fake answers HEAD as the API's check expects.
@@ -206,6 +215,7 @@ pub mod tests {
             .unwrap();
         assert_eq!(head.status(), 200);
         assert!(head.headers().contains_key("x-amz-checksum-sha256"));
+        assert_eq!(head.headers()["x-amz-meta-commit-sha256"], "ab".repeat(32));
         assert_eq!(fake.refused(), Vec::<String>::new());
     }
     #[tokio::test]
@@ -220,9 +230,10 @@ pub mod tests {
             let store = client(&fake, &Arc::default()).await;
             let (stored, bytes) = message(200_000).await;
             fake.put.script([fault]);
-            assert_eq!(store.put(ID, &stored).await, Ok(()));
+            assert_eq!(store.put(ID, &stored, NAMED).await, Ok(()));
             assert_eq!(fake.put.calls(), 2);
             assert!(fake.object(ID).unwrap().bytes == bytes);
+            assert_eq!(fake.named(), vec!["ab".repeat(32); 2]);
             assert_eq!(fake.refused(), Vec::<String>::new());
         }
     }
@@ -233,7 +244,7 @@ pub mod tests {
             let store = client(&fake, &Arc::default()).await;
             let (stored, _) = message(200_000).await;
             fake.put.always(fault);
-            assert_eq!(store.put(ID, &stored).await, Err(Temporary));
+            assert_eq!(store.put(ID, &stored, NAMED).await, Err(Temporary));
             assert_eq!(fake.put.calls(), 2);
             assert!(fake.object(ID).is_none());
         }
@@ -245,7 +256,7 @@ pub mod tests {
         let (stored, bytes) = message(200_000).await;
         fake.put.script([Fault::Hang, Fault::Hang, Fault::Hang]);
         let start = Instant::now();
-        assert_eq!(fast(store.put(ID, &stored)).await, Err(Temporary));
+        assert_eq!(fast(store.put(ID, &stored, NAMED)).await, Err(Temporary));
         let took = start.elapsed();
         assert!(
             took >= BUDGET && took < BUDGET + Duration::from_secs(1),
@@ -253,7 +264,7 @@ pub mod tests {
         );
         assert_eq!(fake.put.calls(), 2);
         // A first write that hangs still leaves time for the second.
-        assert_eq!(fast(store.put(ID, &stored)).await, Ok(()));
+        assert_eq!(fast(store.put(ID, &stored, NAMED)).await, Ok(()));
         assert!(fake.object(ID).unwrap().bytes == bytes);
     }
     #[tokio::test]
@@ -263,18 +274,19 @@ pub mod tests {
         let store = client(&fake, &ready).await;
         let (stored, _) = message(10).await;
         fake.put.always(Fault::Status(500));
-        assert_eq!(store.put(ID, &stored).await, Err(Temporary));
+        assert_eq!(store.put(ID, &stored, NAMED).await, Err(Temporary));
         assert!(ready.ready());
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(30)).await;
         tokio::time::resume();
-        assert_eq!(store.put(ID, &stored).await, Err(Temporary));
+        assert_eq!(store.put(ID, &stored, NAMED).await, Err(Temporary));
         assert!(!ready.ready());
         assert!(!store.probe().await);
         assert!(!ready.ready());
         fake.put.always(Fault::None);
         assert!(store.probe().await);
         assert!(ready.ready());
-        assert_eq!(fake.object("mx-probe").unwrap().bytes.len(), 1);
+        let probe = fake.object("mx-probe").unwrap();
+        assert_eq!((probe.bytes.len(), &*probe.commit), (1, ""));
     }
 }

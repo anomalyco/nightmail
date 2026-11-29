@@ -14,7 +14,9 @@ const PROBE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug)]
 pub enum Dependency {
-    Api,
+    /// The API's host lookups and its commits are judged apart: either may work while the other fails.
+    Lookup,
+    Commit,
     Store,
     Scanner,
 }
@@ -28,20 +30,22 @@ struct State {
 
 #[derive(Default)]
 pub struct Ready {
-    api: watch::Sender<State>,
+    lookup: watch::Sender<State>,
+    commit: watch::Sender<State>,
     store: watch::Sender<State>,
     scanner: watch::Sender<State>,
 }
 impl Ready {
     fn state(&self, dependency: Dependency) -> &watch::Sender<State> {
         match dependency {
-            Dependency::Api => &self.api,
+            Dependency::Lookup => &self.lookup,
+            Dependency::Commit => &self.commit,
             Dependency::Store => &self.store,
             Dependency::Scanner => &self.scanner,
         }
     }
     pub fn ready(&self) -> bool {
-        [&self.api, &self.store, &self.scanner]
+        [&self.lookup, &self.commit, &self.store, &self.scanner]
             .iter()
             .all(|state| !state.borrow().down)
     }
@@ -108,13 +112,18 @@ mod tests {
             ready.report(Dependency::Scanner, true);
             assert!(ready.ready());
         }
-        ready.report(Dependency::Api, false);
+        ready.report(Dependency::Lookup, false);
         advance(secs(60)).await;
         assert!(ready.ready());
     }
     #[tokio::test(start_paused = true)]
     async fn half_a_minute_of_only_failures_turns_it_off_until_a_success() {
-        for dependency in [Dependency::Api, Dependency::Store, Dependency::Scanner] {
+        for dependency in [
+            Dependency::Lookup,
+            Dependency::Commit,
+            Dependency::Store,
+            Dependency::Scanner,
+        ] {
             let ready = Ready::default();
             for _ in 0..30 {
                 ready.report(dependency, false);
@@ -124,7 +133,12 @@ mod tests {
             ready.report(dependency, false);
             assert!(!ready.ready());
             // Another dependency's success says nothing about this one.
-            for other in [Dependency::Api, Dependency::Store, Dependency::Scanner] {
+            for other in [
+                Dependency::Lookup,
+                Dependency::Commit,
+                Dependency::Store,
+                Dependency::Scanner,
+            ] {
                 if other as u8 != dependency as u8 {
                     ready.report(other, true);
                 }
@@ -148,7 +162,7 @@ mod tests {
             let (ready, works, probes) = (ready.clone(), works.clone(), probes.clone());
             async move {
                 ready
-                    .watch(Dependency::Api, || async {
+                    .watch(Dependency::Lookup, || async {
                         probes.fetch_add(1, SeqCst);
                         works.load(SeqCst)
                     })
@@ -157,9 +171,9 @@ mod tests {
         });
         sleep(secs(60)).await;
         assert_eq!(probes.load(SeqCst), 0);
-        ready.report(Dependency::Api, false);
+        ready.report(Dependency::Lookup, false);
         sleep(secs(30)).await;
-        ready.report(Dependency::Api, false);
+        ready.report(Dependency::Lookup, false);
         assert!(!ready.ready());
         sleep(secs(21)).await;
         assert_eq!(probes.load(SeqCst), 5);
