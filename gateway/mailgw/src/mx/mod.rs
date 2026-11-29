@@ -3,6 +3,9 @@
 // The listener that calls this is the next change, which removes this line.
 #![allow(dead_code)]
 pub mod api;
+// Nothing calls it yet; the change that does removes this line.
+#[allow(dead_code)]
+pub mod auth;
 #[cfg(test)]
 pub mod fake;
 pub mod ready;

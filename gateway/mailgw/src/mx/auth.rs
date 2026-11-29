@@ -1,0 +1,1064 @@
+//! SPF, DKIM and DMARC for one received message, reported in the meanings Amazon SES's verdicts have. Customers' rules
+//! already depend on those. Nothing here refuses mail.
+//!
+//! | Verdict | SPF | DKIM | DMARC |
+//! | --- | --- | --- | --- |
+//! | `PASS` | pass | a signature verifies and its `d=` shares the From domain's organisational domain | SPF or DKIM passes, aligned with the From domain |
+//! | `FAIL` | fail | signed, but no aligned signature verifies; or no single valid From address | a policy is published and neither is aligned; or no single valid From address |
+//! | `GRAY` | softfail, neutral, none | not signed | no usable policy is published, whatever SPF and DKIM say |
+//! | `PROCESSING_FAILED` | temperror, permerror | none passed and a DNS error left one open; or not evaluated | a DNS error left it open; or not evaluated |
+//!
+//! - SPF is the envelope sender's, or the HELO name's for the null sender (RFC 7208).
+//! - A DKIM signature counts only if it covers the From field and the whole body (no `l=`), isn't SHA-1 and, for RSA,
+//!   has a key of at least 1024 bits (RFC 8301).
+//! - Organisational domains come from the DMARC records on the way up the DNS (RFC 9989), as the DMARC check finds
+//!   them. Where there are none, only the From domain itself or a parent of it is aligned.
+//! - "Not evaluated" is a message that couldn't be read, whose header is past `HEADER`, or that ran out of time.
+use super::{api::Verdict, spool::Stored};
+use futures_util::TryStreamExt;
+use mail_auth::{
+    AuthenticatedMessage, DkimOutput, DkimResult, DmarcResult, DnsCache, DnsError, Error,
+    MessageAuthenticator, NoCache, Parameters, SpfOutput, SpfResult,
+    crypto::Algorithm,
+    dkim::{DkimError, Signature},
+    dmarc::{DmarcRecord, Psd, verify::DmarcParameters},
+    hickory_resolver::{
+        config::{ResolverConfig, ResolverOpts},
+        system_conf::read_system_conf,
+    },
+    spf::verify::SpfParameters,
+    stream::{MessageStream, StreamedMessage},
+};
+use std::{net::IpAddr, pin::pin, sync::Arc, time::Duration};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::spawn_blocking,
+    time::{Instant, timeout_at},
+};
+
+/// The bytes of messages being verified at once, unless the caller says otherwise.
+pub const BUDGET: u32 = 256 << 20;
+/// All of one verification, with its wait for the budget.
+const TOTAL: Duration = Duration::from_secs(10);
+/// One try of a DNS lookup. There are two, so a lookup takes 3 s at most.
+const TRY: Duration = Duration::from_millis(1_500);
+const RETRIES: usize = 1;
+/// The largest header read: parsing one takes many times its size in memory.
+const HEADER: usize = 512 << 10;
+/// The signatures looked at, and the header fields one of them may cover: each is a search through the header.
+const SIGNATURES: usize = 10;
+const COVERED: usize = 128;
+
+pub struct Envelope<'a> {
+    pub peer: IpAddr,
+    pub helo: &'a str,
+    /// Empty for the null sender.
+    pub mail_from: &'a str,
+    /// The receiving host.
+    pub hostname: &'a str,
+}
+#[derive(Debug)]
+pub struct Verdicts {
+    pub spf: Verdict,
+    pub dkim: Verdict,
+    pub dmarc: Verdict,
+}
+
+/// A DNS error left the question open.
+struct Open;
+/// The message wasn't evaluated.
+struct Unread;
+
+/// The cache is the verifier's own seam for answering DNS from memory, which tests do. The resolver caches by itself.
+pub struct Auth<C = NoCache> {
+    dns: MessageAuthenticator,
+    budget: Arc<Semaphore>,
+    size: u32,
+    cache: C,
+}
+impl Auth {
+    /// Asks the host's own resolver.
+    pub fn system(budget: u32) -> anyhow::Result<Self> {
+        Self::new(read_system_conf()?.0, budget)
+    }
+    pub fn new(resolver: ResolverConfig, budget: u32) -> anyhow::Result<Self> {
+        Self::with_cache(resolver, budget, NoCache)
+    }
+}
+impl<C: DnsCache> Auth<C> {
+    fn with_cache(resolver: ResolverConfig, budget: u32, cache: C) -> anyhow::Result<Self> {
+        let mut options = ResolverOpts::default();
+        options.timeout = TRY;
+        options.attempts = RETRIES;
+        Ok(Self {
+            dns: MessageAuthenticator::new(resolver, options)?,
+            budget: Arc::new(Semaphore::new(budget as usize)),
+            size: budget,
+            cache,
+        })
+    }
+
+    /// `received` is the length of the gateway's own `Received:` field, which the object starts with and the sender
+    /// never signed.
+    pub async fn verify(
+        &self,
+        stored: &Stored,
+        received: usize,
+        envelope: &Envelope<'_>,
+    ) -> Verdicts {
+        let deadline = Instant::now() + TOTAL;
+        let (spf, message) = tokio::join!(
+            self.spf(envelope, deadline),
+            timeout_at(deadline, self.read(stored, received)),
+        );
+        // The message keeps its share of the budget until its verdicts are in.
+        let (dkim, dmarc) = match message.unwrap_or(Err(Unread)) {
+            Ok((_share, Some(message))) => self.message(message.message(), &spf, deadline).await,
+            Ok((_, None)) => (Verdict::Fail, Verdict::Fail),
+            Err(Unread) => (Verdict::ProcessingFailed, Verdict::ProcessingFailed),
+        };
+        Verdicts {
+            spf: match spf.result() {
+                SpfResult::Pass => Verdict::Pass,
+                SpfResult::Fail => Verdict::Fail,
+                SpfResult::SoftFail | SpfResult::Neutral | SpfResult::None => Verdict::Gray,
+                SpfResult::TempError | SpfResult::PermError => Verdict::ProcessingFailed,
+            },
+            dkim,
+            dmarc,
+        }
+    }
+
+    /// The header, and the hashes of the body its signatures name. The body goes through in pieces, off the runtime's
+    /// threads; only a message whose header doesn't end in CRLF CRLF is ever held whole. None has no header fields.
+    async fn read(
+        &self,
+        stored: &Stored,
+        received: usize,
+    ) -> Result<(OwnedSemaphorePermit, Option<StreamedMessage>), Unread> {
+        let share = u32::try_from(stored.size)
+            .unwrap_or(u32::MAX)
+            .min(self.size);
+        let share = self.budget.clone().acquire_many_owned(share).await;
+        let mut reading = Reading {
+            share: share.map_err(|_| Unread)?,
+            stream: MessageStream::new(),
+            skip: received,
+            header: Some((HEADER, Line::Empty)),
+        };
+        let mut chunks = pin!(stored.chunks());
+        while let Some(chunk) = chunks.try_next().await.map_err(|error| {
+            tracing::warn!(%error, "a message couldn't be read back to verify it");
+            Unread
+        })? {
+            reading = spawn_blocking(move || reading.write(&chunk))
+                .await
+                .map_err(|_| Unread)??;
+        }
+        spawn_blocking(move || (reading.share, reading.stream.finish().ok()))
+            .await
+            .map_err(|_| Unread)
+    }
+
+    async fn spf(&self, envelope: &Envelope<'_>, deadline: Instant) -> SpfOutput {
+        let Envelope {
+            helo,
+            mail_from,
+            hostname,
+            ..
+        } = *envelope;
+        let peer = envelope.peer.to_canonical();
+        let (domain, parameters) = match mail_from.rsplit_once('@') {
+            Some((_, domain)) => (
+                domain,
+                SpfParameters::mail_from(peer, helo, hostname, mail_from),
+            ),
+            None => (helo, SpfParameters::helo(peer, helo, hostname)),
+        };
+        let unchecked = SpfOutput::new(domain.to_owned());
+        // An address literal, or a name that can't be in the DNS, has no policy.
+        if !is_domain(domain) {
+            return unchecked;
+        }
+        let check = self
+            .dns
+            .check_host(Parameters::new(parameters).with_cache(&self.cache));
+        timeout_at(deadline, check)
+            .await
+            .unwrap_or_else(|_| unchecked.with_result(SpfResult::TempError))
+    }
+
+    async fn message(
+        &self,
+        mut message: AuthenticatedMessage<'_>,
+        spf: &SpfOutput,
+        deadline: Instant,
+    ) -> (Verdict, Verdict) {
+        let Some(from) = from_domain(&message) else {
+            return (Verdict::Fail, Verdict::Fail);
+        };
+        let signed = fields(&message, "DKIM-Signature") > 0;
+        let check = self.aligned(&message, &from);
+        let Ok((aligned, open)) = timeout_at(deadline, check).await else {
+            return (Verdict::ProcessingFailed, Verdict::ProcessingFailed);
+        };
+        // No other signature can change either verdict.
+        let mut left = SIGNATURES;
+        message.retain_dkim_signatures(|signature| {
+            if left > 0 && aligned.contains(&signature.d) && is_sound(signature) {
+                left -= 1;
+                Ok(())
+            } else {
+                Err(DkimError::UnsupportedAlgorithm)
+            }
+        });
+        let check = self
+            .dns
+            .verify_dkim(Parameters::new(&message).with_cache(&self.cache));
+        let Ok(dkim) = timeout_at(deadline, check).await else {
+            return (Verdict::ProcessingFailed, Verdict::ProcessingFailed);
+        };
+        let check = self.dns.verify_dmarc(
+            Parameters::new(DmarcParameters::new(&message, &dkim, spf.domain(), spf))
+                .with_cache(&self.cache),
+        );
+        let dmarc = match timeout_at(deadline, check)
+            .await
+            .map(|output| output.result())
+        {
+            Ok(DmarcResult::Pass) => Verdict::Pass,
+            // An alignment left open may have been the one that passes.
+            Ok(DmarcResult::Fail(_)) if open => Verdict::ProcessingFailed,
+            Ok(DmarcResult::Fail(_)) => Verdict::Fail,
+            Ok(DmarcResult::None | DmarcResult::PermError(_)) => Verdict::Gray,
+            Ok(DmarcResult::TempError(_)) | Err(_) => Verdict::ProcessingFailed,
+        };
+        (dkim_verdict(&dkim, signed, open), dmarc)
+    }
+
+    /// The signing domains aligned with the From domain, and whether a DNS error left one open.
+    async fn aligned(&self, message: &AuthenticatedMessage<'_>, from: &str) -> (Vec<String>, bool) {
+        let (mut aligned, mut open) = (vec![], false);
+        let mut seen: Vec<&str> = vec![];
+        for signature in message.dkim_signatures().iter().take(SIGNATURES) {
+            let domain = signature.header.d.as_str();
+            if seen.contains(&domain) {
+                continue;
+            }
+            seen.push(domain);
+            match self.is_aligned(domain, from).await {
+                Ok(true) => aligned.push(domain.to_owned()),
+                Ok(false) => {}
+                Err(Open) => open = true,
+            }
+        }
+        (aligned, open)
+    }
+    async fn is_aligned(&self, domain: &str, from: &str) -> Result<bool, Open> {
+        if domain == from {
+            return Ok(true);
+        }
+        if !is_domain(domain) {
+            return Ok(false);
+        }
+        Ok(match self.organisation(from).await? {
+            None => is_under(from, domain),
+            Some(organisation) => {
+                is_under(domain, organisation)
+                    && self.organisation(domain).await? == Some(organisation)
+            }
+        })
+    }
+    /// The organisational domain, by the DMARC records at a name and above it (RFC 9989, section 4.10).
+    async fn organisation<'d>(&self, domain: &'d str) -> Result<Option<&'d str>, Open> {
+        let labels = domain.split('.').count();
+        let (mut count, mut found) = (labels, None);
+        while count > 0 {
+            let name = last_labels(domain, count);
+            let record = self
+                .dns
+                .txt_lookup::<DmarcRecord>(format!("_dmarc.{name}."), self.cache.txt())
+                .await;
+            match record.map(|record| record.psd.clone()) {
+                Ok(Psd::Default) => found = Some(name),
+                Ok(Psd::Yes) if count < labels => return Ok(Some(last_labels(domain, count + 1))),
+                Ok(Psd::Yes | Psd::No) => return Ok(Some(name)),
+                Err(Error::Dns(DnsError::RecordNotFound(_) | DnsError::InvalidRecordType)) => {}
+                Err(Error::Dns(DnsError::Resolver(_))) => return Err(Open),
+                Err(_) => return Ok(None),
+            }
+            // A long name is asked itself, then from its seventh label up.
+            count = if count >= 8 { 7 } else { count - 1 };
+        }
+        Ok(found)
+    }
+}
+
+fn dkim_verdict(outputs: &[DkimOutput<'_>], signed: bool, open: bool) -> Verdict {
+    let any = |wanted: fn(&DkimResult) -> bool| outputs.iter().any(|o| wanted(o.result()));
+    if any(|result| matches!(result, DkimResult::Pass)) {
+        Verdict::Pass
+    } else if open || any(|result| matches!(result, DkimResult::TempError(_))) {
+        Verdict::ProcessingFailed
+    } else if signed {
+        Verdict::Fail
+    } else {
+        Verdict::Gray
+    }
+}
+fn is_sound(signature: &Signature) -> bool {
+    signature.h.len() <= COVERED
+        && signature
+            .h
+            .iter()
+            .any(|field| field.eq_ignore_ascii_case("from"))
+        && match signature.a {
+            // An RSA signature is as long as its key.
+            Algorithm::RsaSha256 => signature.b.len() >= 1024 / 8,
+            Algorithm::Ed25519Sha256 => true,
+            Algorithm::RsaSha1 | Algorithm::MlDsa44 => false,
+        }
+}
+fn fields(message: &AuthenticatedMessage<'_>, name: &str) -> usize {
+    let is = |field: &[u8]| field.trim_ascii().eq_ignore_ascii_case(name.as_bytes());
+    message
+        .headers()
+        .iter()
+        .filter(|(field, _)| is(field))
+        .count()
+}
+/// The domain of the one From address.
+fn from_domain(message: &AuthenticatedMessage<'_>) -> Option<String> {
+    let [address] = message.from_addresses() else {
+        return None;
+    };
+    let (local, domain) = address.split_once('@')?;
+    (fields(message, "From") == 1 && !local.is_empty() && is_domain(domain))
+        .then(|| domain.to_owned())
+}
+/// A name of at least two labels that can be in the DNS, as it is written there (no U-labels: SMTPUTF8 isn't offered).
+fn is_domain(name: &str) -> bool {
+    let label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    name.len() <= 253 && name.contains('.') && name.split('.').all(label)
+}
+fn is_under(name: &str, parent: &str) -> bool {
+    name.strip_suffix(parent)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+fn last_labels(domain: &str, count: usize) -> &str {
+    let skip = domain.split('.').count().saturating_sub(count);
+    domain.splitn(skip + 1, '.').last().unwrap_or(domain)
+}
+
+/// A message on its way through the hashes, with its share of the budget.
+struct Reading {
+    share: OwnedSemaphorePermit,
+    stream: MessageStream,
+    /// What is left of the gateway's own field.
+    skip: usize,
+    /// How much more the header may hold and where in its line it is; none once it has ended.
+    header: Option<(usize, Line)>,
+}
+enum Line {
+    Empty,
+    /// Only a carriage return so far.
+    Return,
+    Text,
+}
+impl Reading {
+    fn write(mut self, chunk: &[u8]) -> Result<Self, Unread> {
+        let (skipped, sent) = chunk.split_at(self.skip.min(chunk.len()));
+        self.skip -= skipped.len();
+        for &byte in sent {
+            let Some((left, line)) = self.header else {
+                break;
+            };
+            self.header = match (byte, line) {
+                (b'\n', Line::Empty | Line::Return) => None,
+                _ if left == 0 => return Err(Unread),
+                (b'\n', Line::Text) => Some((left - 1, Line::Empty)),
+                (b'\r', Line::Empty) => Some((left - 1, Line::Return)),
+                _ => Some((left - 1, Line::Text)),
+            };
+        }
+        self.stream.write(sent);
+        Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mx::spool::Spool;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use mail_auth::{
+        Negative, RecordSet, ResolverCache, TxtRecord,
+        crypto::Ed25519Key,
+        dkim::{Canonicalization, DkimSigner, DomainKey},
+        dns::TxtRecordParser,
+        headers::HeaderWriter,
+        hickory_resolver::{
+            config::{ConnectionConfig, NameServerConfig},
+            proto::op::ResponseCode,
+        },
+        spf::SpfRecord,
+    };
+    use std::{
+        borrow::Borrow,
+        collections::HashMap,
+        hash::Hash,
+        net::{Ipv4Addr, UdpSocket},
+        thread,
+    };
+    use tokio::time::{sleep, timeout};
+
+    const RECEIVED: &str = "Received: from a ([192.0.2.1])\r\n\tby mx1.example.net with ESMTP id mx-0;\r\n\tMon, 09 Nov 2026 08:04:05 +0000\r\n";
+    const MESSAGE: &str = "From: Ann <ann@example.org>\r\nTo: bob@example.net\r\nSubject: hi\r\nDate: Mon, 09 Nov 2026 08:04:05 +0000\r\n\r\nhello\r\nthere\r\n";
+    const SMALL: u32 = 1 << 20;
+
+    /// A zone in memory. A name that isn't in it doesn't exist; one without a record is asked of the resolver.
+    #[derive(Default)]
+    struct Zone(HashMap<Box<str>, Option<TxtRecord>>);
+    impl Zone {
+        fn new(records: &[(&str, &str)]) -> Self {
+            let mut zone = Self::default();
+            for (name, text) in records {
+                zone.set(name, text);
+            }
+            zone
+        }
+        fn set(&mut self, name: &str, text: &str) {
+            let bytes = text.as_bytes();
+            let record = match text {
+                "silent" => None,
+                "servfail" => Some(TxtRecord::Error(Error::Dns(DnsError::Resolver(
+                    "SERVFAIL".into(),
+                )))),
+                _ if text.starts_with("v=spf1") => Some(SpfRecord::parse(bytes).into()),
+                _ if text.starts_with("v=DMARC1") => Some(DmarcRecord::parse(bytes).into()),
+                _ => Some(DomainKey::parse(bytes).into()),
+            };
+            self.0.insert(format!("{name}.").into(), record);
+        }
+    }
+    const NXDOMAIN: Negative = Negative {
+        code: ResponseCode::NXDomain,
+    };
+    impl ResolverCache<Box<str>, TxtRecord> for Zone {
+        fn get<Q: Hash + Eq + ?Sized>(&self, name: &Q) -> Option<TxtRecord>
+        where
+            Box<str>: Borrow<Q>,
+        {
+            let missing = || Some(TxtRecord::Error(NXDOMAIN.into()));
+            self.0.get(name).cloned().unwrap_or_else(missing)
+        }
+        fn remove<Q: Hash + Eq + ?Sized>(&self, _: &Q) -> Option<TxtRecord>
+        where
+            Box<str>: Borrow<Q>,
+        {
+            None
+        }
+        fn insert(&self, _: Box<str>, _: TxtRecord, _: std::time::Instant) {}
+    }
+    /// Nothing has an address, a mail server or a name.
+    struct Nothing;
+    impl<K, T> ResolverCache<K, Result<RecordSet<T>, Negative>> for Nothing {
+        fn get<Q: Hash + Eq + ?Sized>(&self, _: &Q) -> Option<Result<RecordSet<T>, Negative>>
+        where
+            K: Borrow<Q>,
+        {
+            Some(Err(NXDOMAIN))
+        }
+        fn remove<Q: Hash + Eq + ?Sized>(&self, _: &Q) -> Option<Result<RecordSet<T>, Negative>>
+        where
+            K: Borrow<Q>,
+        {
+            None
+        }
+        fn insert(&self, _: K, _: Result<RecordSet<T>, Negative>, _: std::time::Instant) {}
+    }
+    impl DnsCache for Zone {
+        type Txt = Self;
+        type Mx = Nothing;
+        type Ipv4 = Nothing;
+        type Ipv6 = Nothing;
+        type Ptr = Nothing;
+        fn txt(&self) -> Option<&Self> {
+            Some(self)
+        }
+        fn mx(&self) -> Option<&Nothing> {
+            Some(&Nothing)
+        }
+        fn ipv4(&self) -> Option<&Nothing> {
+            Some(&Nothing)
+        }
+        fn ipv6(&self) -> Option<&Nothing> {
+            Some(&Nothing)
+        }
+        fn ptr(&self) -> Option<&Nothing> {
+            Some(&Nothing)
+        }
+    }
+
+    /// A resolver on this host that never answers, and what to ask it by.
+    fn silent() -> (UdpSocket, ResolverConfig) {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut connection = ConnectionConfig::udp();
+        connection.port = socket.local_addr().unwrap().port();
+        let mut server = NameServerConfig::udp(Ipv4Addr::LOCALHOST.into());
+        server.connections = vec![connection];
+        (
+            socket,
+            ResolverConfig::from_parts(None, vec![], vec![server]),
+        )
+    }
+    fn auth(zone: Zone, budget: u32) -> (UdpSocket, Auth<Zone>) {
+        let (socket, resolver) = silent();
+        (socket, Auth::with_cache(resolver, budget, zone).unwrap())
+    }
+    async fn stored(message: &[u8]) -> Stored {
+        let mut spool = Spool::new(RECEIVED.into()).await.unwrap();
+        spool.write(message.to_vec()).await.unwrap();
+        spool.finish().unwrap()
+    }
+    fn envelope<'a>(mail_from: &'a str, helo: &'a str) -> Envelope<'a> {
+        Envelope {
+            peer: "::ffff:192.0.2.1".parse().unwrap(),
+            helo,
+            mail_from,
+            hostname: "mx1.example.net",
+        }
+    }
+    fn names(verdicts: &Verdicts) -> [String; 3] {
+        [verdicts.spf, verdicts.dkim, verdicts.dmarc].map(|verdict| {
+            let name = serde_json::to_value(verdict).unwrap();
+            name.as_str().unwrap().to_owned()
+        })
+    }
+    /// SPF, DKIM and DMARC of a message from ann@example.org. The whole budget is free again afterwards.
+    async fn check(records: &[(&str, &str)], message: &str) -> [String; 3] {
+        check_from(records, message, "ann@example.org", "mail.example.org").await
+    }
+    async fn check_from(
+        records: &[(&str, &str)],
+        message: &str,
+        mail_from: &str,
+        helo: &str,
+    ) -> [String; 3] {
+        let (_socket, auth) = auth(Zone::new(records), SMALL);
+        let stored = stored(message.as_bytes()).await;
+        let verdicts = auth
+            .verify(&stored, RECEIVED.len(), &envelope(mail_from, helo))
+            .await;
+        assert_eq!(auth.budget.available_permits(), SMALL as usize);
+        names(&verdicts)
+    }
+
+    struct Key {
+        private: Vec<u8>,
+        record: String,
+    }
+    impl Key {
+        fn new() -> Self {
+            let private = Ed25519Key::generate_pkcs8().unwrap();
+            let public = Ed25519Key::from_pkcs8_der(&private).unwrap().public_key();
+            Self {
+                record: format!("v=DKIM1; k=ed25519; p={}", STANDARD.encode(public)),
+                private,
+            }
+        }
+        fn sign(&self, domain: &str, fields: &[&str], message: &str) -> String {
+            let signature =
+                DkimSigner::from_key(Ed25519Key::from_pkcs8_der(&self.private).unwrap())
+                    .domain(domain)
+                    .selector("s")
+                    .headers(fields.iter().copied())
+                    .body_canonicalization(Canonicalization::Simple)
+                    .sign(message.as_bytes())
+                    .unwrap();
+            signature.to_header() + message
+        }
+    }
+    const KEY: &str = "s._domainkey.example.org";
+    const SPF_OK: (&str, &str) = ("example.org", "v=spf1 ip4:192.0.2.1 -all");
+    const REJECT: (&str, &str) = ("_dmarc.example.org", "v=DMARC1; p=reject");
+    const SIGNED: &[&str] = &["From", "To", "Subject"];
+
+    #[tokio::test]
+    async fn spf_results_have_their_verdicts() {
+        for (record, expected) in [
+            ("v=spf1 ip4:192.0.2.1 -all", "PASS"),
+            ("v=spf1 ip4:192.0.2.9 -all", "FAIL"),
+            ("v=spf1 ~all", "GRAY"),
+            ("v=spf1 ?all", "GRAY"),
+            ("servfail", "PROCESSING_FAILED"),
+            ("silent", "PROCESSING_FAILED"),
+            ("v=spf1 bogus:x -all", "PROCESSING_FAILED"),
+            ("v=spf1 include:nowhere.example -all", "PROCESSING_FAILED"),
+        ] {
+            let [spf, ..] = check(&[("example.org", record)], MESSAGE).await;
+            assert_eq!(spf, expected, "{record}");
+        }
+        assert_eq!(check(&[], MESSAGE).await[0], "GRAY");
+    }
+    #[tokio::test]
+    async fn the_null_sender_is_checked_by_its_helo_name() {
+        let helo = ("mail.example.org", "v=spf1 ip4:192.0.2.1 -all");
+        let other = ("example.org", "v=spf1 -all");
+        for (mail_from, name, expected) in [
+            ("", "mail.example.org", "PASS"),
+            ("ann@example.org", "mail.example.org", "FAIL"),
+            ("", "example.org", "FAIL"),
+            // The HELO name's own failure says nothing about another sender.
+            ("ann@mail.example.org", "example.org", "PASS"),
+            ("", "[192.0.2.1]", "GRAY"),
+            ("", "localhost", "GRAY"),
+            ("", "", "GRAY"),
+        ] {
+            let [spf, ..] = check_from(&[helo, other], MESSAGE, mail_from, name).await;
+            assert_eq!(spf, expected, "{mail_from} {name}");
+        }
+        // And it is that name that DMARC aligns.
+        let [.., dmarc] = check_from(&[helo, REJECT], MESSAGE, "", "mail.example.org").await;
+        assert_eq!(dmarc, "PASS");
+    }
+
+    #[tokio::test]
+    async fn an_aligned_signature_passes() {
+        let key = Key::new();
+        let message = key.sign("example.org", SIGNED, MESSAGE);
+        let records = [(KEY, key.record.as_str())];
+        assert_eq!(check(&records, &message).await, ["GRAY", "PASS", "GRAY"]);
+        // A body that arrives in many pieces.
+        let long = MESSAGE.to_owned() + &"0123456789abcdef\r\n".repeat(20_000);
+        let message = key.sign("example.org", SIGNED, &long);
+        assert_eq!(check(&records, &message).await[1], "PASS");
+        // Among others, in front and behind.
+        let message = key.sign(
+            "other.example",
+            SIGNED,
+            &key.sign("example.org", SIGNED, MESSAGE),
+        );
+        let message = key.sign("third.example", SIGNED, &message);
+        assert_eq!(check(&records, &message).await[1], "PASS");
+    }
+    #[tokio::test]
+    async fn the_published_example_passes() {
+        // RFC 8463, appendix A: one Ed25519 and one RSA signature.
+        let message = "DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed;\n d=football.example.com; i=@football.example.com;\n q=dns/txt; s=brisbane; t=1528637909; h=from : to :\n subject : date : message-id : from : subject : date;\n bh=2jUSOH9NhtVGCQWNr9BrIAPreKQjO6Sn7XIkfJVOzv8=;\n b=/gCrinpcQOoIfuHNQIbq4pgh9kyIK3AQUdt9OdqQehSwhEIug4D11Bus\n Fa3bT3FY5OsU7ZbnKELq+eXdp1Q1Dw==\nDKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;\n d=football.example.com; i=@football.example.com;\n q=dns/txt; s=test; t=1528637909; h=from : to : subject :\n date : message-id : from : subject : date;\n bh=2jUSOH9NhtVGCQWNr9BrIAPreKQjO6Sn7XIkfJVOzv8=;\n b=F45dVWDfMbQDGHJFlXUNB2HKfbCeLRyhDXgFpEL8GwpsRe0IeIixNTe3\n DhCVlUrSjV4BwcVcOF6+FF3Zo9Rpo1tFOeS9mPYQTnGdaSGsgeefOsk2Jz\n dA+L10TeYt9BgDfQNZtKdN1WO//KgIqXP7OdEFE4LjFYNcUxZQ4FADY+8=\nFrom: Joe SixPack <joe@football.example.com>\nTo: Suzie Q <suzie@shopping.example.net>\nSubject: Is dinner ready?\nDate: Fri, 11 Jul 2003 21:00:37 -0700 (PDT)\nMessage-ID: <20030712040037.46341.5F8J@football.example.com>\n\nHi.\n\nWe lost the game.  Are you hungry yet?\n\nJoe.\n"
+            .replace('\n', "\r\n");
+        let edwards = (
+            "brisbane._domainkey.football.example.com",
+            "v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+        );
+        let rsa = (
+            "test._domainkey.football.example.com",
+            "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDkHlOQoBTzWRiGs5V6NpP3idY6Wk08a5qhdR6wy5bdOKb2jLQiY/J16JYi0Qvx/byYzCNb3W91y3FutACDfzwQ/BC/e/8uBsCR+yz1Lxj+PL6lHvqMKrM3rG4hstT5QjvHO9PzoxZyVYLzBfO2EeC3Ip3G+2kryOTIKT+l/K4w3QIDAQAB",
+        );
+        for record in [edwards, rsa] {
+            assert_eq!(check(&[record], &message).await[1], "PASS");
+        }
+        assert_eq!(check(&[], &message).await[1], "FAIL");
+    }
+    #[tokio::test]
+    async fn a_signature_that_does_not_hold_fails() {
+        let key = Key::new();
+        let records = [(KEY, key.record.as_str())];
+        let message = key.sign("example.org", SIGNED, MESSAGE);
+        for changed in [
+            message.replace("hello", "hullo"),
+            message.clone() + "more\r\n",
+            message.replace("Subject: hi", "Subject: ho"),
+            // Not over the From field.
+            key.sign("example.org", &["To", "Subject"], MESSAGE),
+            // Over only part of the body.
+            message.replace("v=1;", "v=1; l=5;"),
+            message.replace("a=ed25519-sha256", "a=rsa-sha1"),
+            // Not even a signature.
+            format!("DKIM-Signature: nonsense\r\n{MESSAGE}"),
+        ] {
+            assert_ne!(changed, message);
+            assert_eq!(check(&records, &changed).await[1], "FAIL", "{changed}");
+        }
+        assert_eq!(check(&[], &message).await[1], "FAIL");
+        assert_eq!(check(&records, MESSAGE).await[1], "GRAY");
+        // A valid signature, but someone else's.
+        let other = key.sign("other.example", SIGNED, MESSAGE);
+        let others = [("s._domainkey.other.example", key.record.as_str())];
+        assert_eq!(check(&others, &other).await[1], "FAIL");
+    }
+    #[tokio::test]
+    async fn a_key_that_could_not_be_asked_for_is_not_a_verdict() {
+        let key = Key::new();
+        let message = key.sign("example.org", SIGNED, MESSAGE);
+        for answer in ["silent", "servfail"] {
+            assert_eq!(
+                check(&[(KEY, answer), REJECT], &message).await[1..],
+                ["PROCESSING_FAILED"; 2]
+            );
+        }
+        // It doesn't matter when another signature passes, or when it isn't aligned.
+        let twice = key
+            .sign("example.org", SIGNED, &message)
+            .replacen("s=s;", "s=t;", 1);
+        let records = [
+            (KEY, key.record.as_str()),
+            ("t._domainkey.example.org", "servfail"),
+        ];
+        assert_eq!(check(&records, &twice).await[1], "PASS");
+        let other = key.sign("other.example", SIGNED, MESSAGE);
+        let records = [("s._domainkey.other.example", "servfail"), REJECT];
+        assert_eq!(check(&records, &other).await[1..], ["FAIL"; 2]);
+    }
+    #[tokio::test]
+    async fn the_gateways_own_received_line_is_not_part_of_the_message() {
+        // One of the sender's own hops is signed; ours would be taken for it.
+        let key = Key::new();
+        let hop = format!("Received: from x by y; Mon, 09 Nov 2026 08:04:05 +0000\r\n{MESSAGE}");
+        let fields = ["From", "Received", "Received"];
+        let message = key.sign("example.org", &fields, &hop);
+        let records = [(KEY, key.record.as_str())];
+        assert_eq!(check(&records, &message).await[1], "PASS");
+        let (_socket, auth) = auth(Zone::new(&records), SMALL);
+        let stored = stored(message.as_bytes()).await;
+        let envelope = envelope("", "mail.example.org");
+        let verdicts = auth.verify(&stored, 0, &envelope).await;
+        assert_eq!(names(&verdicts)[1], "FAIL");
+    }
+
+    #[tokio::test]
+    async fn dmarc_needs_one_aligned_pass() {
+        let key = Key::new();
+        let signed = key.sign("example.org", SIGNED, MESSAGE);
+        let other = key.sign("other.example", SIGNED, MESSAGE);
+        let public = (KEY, key.record.as_str());
+        let others = ("s._domainkey.other.example", key.record.as_str());
+        for (records, message, expected) in [
+            // SPF alone, DKIM alone, neither.
+            (vec![SPF_OK, REJECT], MESSAGE, ["PASS", "GRAY", "PASS"]),
+            (vec![public, REJECT], &signed, ["GRAY", "PASS", "PASS"]),
+            (vec![REJECT], MESSAGE, ["GRAY", "GRAY", "FAIL"]),
+            (vec![others, REJECT], &other, ["GRAY", "FAIL", "FAIL"]),
+            (
+                vec![("_dmarc.example.org", "v=DMARC1; p=none")],
+                MESSAGE,
+                ["GRAY", "GRAY", "FAIL"],
+            ),
+            // No policy, one that can't be read, one that couldn't be asked for.
+            (vec![SPF_OK, public], &signed, ["PASS", "PASS", "GRAY"]),
+            (vec![], MESSAGE, ["GRAY", "GRAY", "GRAY"]),
+            (
+                vec![("_dmarc.example.org", "v=DMARC1; p=bogus")],
+                MESSAGE,
+                ["GRAY", "GRAY", "GRAY"],
+            ),
+            (
+                vec![SPF_OK, public, ("_dmarc.example.org", "servfail")],
+                &signed,
+                ["PASS", "PASS", "PROCESSING_FAILED"],
+            ),
+            // An SPF answer that is missing could have been the aligned pass.
+            (
+                vec![("example.org", "servfail"), REJECT],
+                MESSAGE,
+                ["PROCESSING_FAILED", "GRAY", "PROCESSING_FAILED"],
+            ),
+        ] {
+            assert_eq!(check(&records, message).await, expected, "{records:?}");
+        }
+        // Someone else's SPF.
+        let spf = ("other.example", "v=spf1 ip4:192.0.2.1 -all");
+        let verdicts = check_from(&[spf, REJECT], MESSAGE, "x@other.example", "x").await;
+        assert_eq!(verdicts, ["PASS", "GRAY", "FAIL"]);
+    }
+    #[tokio::test]
+    async fn the_organisational_domain_aligns() {
+        let key = Key::new();
+        let from = |domain: &str| MESSAGE.replace("ann@example.org", &format!("ann@{domain}"));
+        let dkim = |domain: &str| (format!("s._domainkey.{domain}"), key.record.clone());
+        for (author, signer, policies, expected) in [
+            // The policy is the parent's: for its subdomain, and between two of them.
+            (
+                "news.example.org",
+                "example.org",
+                vec![REJECT],
+                ["PASS", "PASS"],
+            ),
+            (
+                "example.org",
+                "mail.example.org",
+                vec![REJECT],
+                ["PASS", "PASS"],
+            ),
+            (
+                "news.example.org",
+                "mail.example.org",
+                vec![REJECT],
+                ["PASS", "PASS"],
+            ),
+            (
+                "a.b.c.d.e.f.example.org",
+                "example.org",
+                vec![REJECT],
+                ["PASS", "PASS"],
+            ),
+            (
+                "example.org",
+                "badexample.org",
+                vec![REJECT],
+                ["FAIL", "FAIL"],
+            ),
+            (
+                "example.org",
+                "other.example",
+                vec![REJECT],
+                ["FAIL", "FAIL"],
+            ),
+            // A registry's policy doesn't make its customers one organisation.
+            (
+                "one.example.org",
+                "two.example.org",
+                vec![("_dmarc.example.org", "v=DMARC1; p=reject; psd=y")],
+                ["FAIL", "FAIL"],
+            ),
+            (
+                "one.example.org",
+                "example.org",
+                vec![
+                    REJECT,
+                    ("_dmarc.one.example.org", "v=DMARC1; p=reject; psd=n"),
+                ],
+                ["FAIL", "FAIL"],
+            ),
+            // DMARC wants the very same domain; the DKIM verdict doesn't.
+            (
+                "example.org",
+                "mail.example.org",
+                vec![("_dmarc.example.org", "v=DMARC1; p=reject; adkim=s")],
+                ["PASS", "FAIL"],
+            ),
+            // No policies: a parent speaks for its subdomains, and nobody else does.
+            ("news.example.org", "example.org", vec![], ["PASS", "GRAY"]),
+            ("example.org", "mail.example.org", vec![], ["FAIL", "GRAY"]),
+            (
+                "one.example.org",
+                "two.example.org",
+                vec![],
+                ["FAIL", "GRAY"],
+            ),
+            (
+                "example.org",
+                "mail.example.org",
+                vec![REJECT, ("_dmarc.mail.example.org", "servfail")],
+                ["PROCESSING_FAILED", "PROCESSING_FAILED"],
+            ),
+        ] {
+            let message = key.sign(signer, SIGNED, &from(author));
+            let (name, record) = dkim(signer);
+            let mut records = policies.clone();
+            records.push((&name, &record));
+            let verdicts = check(&records, &message).await;
+            assert_eq!(verdicts[1..], expected, "{author} {signer} {policies:?}");
+        }
+        // SPF of the parent, for a subdomain.
+        let message = from("news.example.org");
+        assert_eq!(
+            check(&[SPF_OK, REJECT], &message).await,
+            ["PASS", "GRAY", "PASS"]
+        );
+    }
+    #[tokio::test]
+    async fn a_message_without_one_from_address_fails() {
+        let key = Key::new();
+        let records = [SPF_OK, REJECT, (KEY, key.record.as_str())];
+        let field = "From: Ann <ann@example.org>\r\n";
+        for from in [
+            "",
+            "From: Ann <ann@example.org>\r\nFrom: Ann <ann@example.org>\r\n",
+            "From: Ann <ann@example.org>\r\nFROM : Eve <eve@example.net>\r\n",
+            "From: ann@example.org, eve@example.net\r\n",
+            "From: ann@example.org, eve@example.org\r\n",
+            "From: Ann\r\n",
+            "From: <>\r\n",
+            "From: ann@localhost\r\n",
+            "From: ann@eve.example@example.org\r\n",
+            "From: ann@ex\u{e4}mple.org\r\n",
+        ] {
+            let message = MESSAGE.replace(field, from);
+            let verdicts = check(&records, &message).await;
+            assert_eq!(verdicts, ["PASS", "FAIL", "FAIL"], "{from}");
+            if from.contains("example.org") {
+                let signed = key.sign("example.org", SIGNED, &message);
+                assert_eq!(check(&records, &signed).await[1..], ["FAIL"; 2], "{from}");
+            }
+        }
+        for nothing in ["", "\r\n", "\r\nbody only\r\n", "\u{0}"] {
+            assert_eq!(check(&records, nothing).await[1..], ["FAIL"; 2]);
+        }
+        let group = MESSAGE.replace(field, "from: Us: Ann <Ann@Example.Org>;\r\n");
+        assert_eq!(check(&records, &group).await[2], "PASS");
+    }
+    #[tokio::test]
+    async fn line_endings_are_taken_as_they_are() {
+        let key = Key::new();
+        let records = [SPF_OK, REJECT, (KEY, key.record.as_str())];
+        let bare = MESSAGE.replace("\r\n", "\n");
+        assert_eq!(check(&records, &bare).await, ["PASS", "GRAY", "PASS"]);
+    }
+    #[tokio::test]
+    async fn a_header_that_does_not_end_is_not_evaluated() {
+        let records = [SPF_OK, REJECT];
+        let header = MESSAGE.split_once("\r\n\r\n").unwrap().0;
+        let fill = |size: usize, end: &str| format!("{header}\r\nX: {}{end}", "x".repeat(size));
+        let fits = HEADER - 1_024;
+        for end in ["\r\n\r\n", "\n\n", "\n\r\n"] {
+            let body = "x".repeat(HEADER);
+            let message = fill(fits, end) + &body;
+            assert_eq!(check(&records, &message).await[2], "PASS", "{end:?}");
+        }
+        for end in ["\r\n\r\n", "", "\n\r\r\n"] {
+            let message = fill(HEADER, end);
+            let expected = ["PASS", "PROCESSING_FAILED", "PROCESSING_FAILED"];
+            assert_eq!(check(&records, &message).await, expected, "{end:?}");
+        }
+    }
+    #[tokio::test]
+    async fn many_signatures_are_not_all_tried() {
+        let key = Key::new();
+        let mut message = MESSAGE.to_owned();
+        for _ in 0..SIGNATURES {
+            message = format!(
+                "DKIM-Signature: v=1; a=ed25519-sha256; d=example.org; s=no; h=from; bh=AA==; b=AA==\r\n{message}"
+            );
+        }
+        let records = [(KEY, key.record.as_str())];
+        let last = key
+            .sign("example.org", SIGNED, MESSAGE)
+            .replace(MESSAGE, "");
+        let (head, _) = message.split_at(message.len() - MESSAGE.len());
+        let past = format!("{head}{last}{MESSAGE}");
+        assert_eq!(check(&records, &past).await[1], "FAIL");
+        let first = format!("{last}{message}");
+        assert_eq!(check(&records, &first).await[1], "PASS");
+    }
+
+    #[tokio::test]
+    async fn the_resolvers_own_answers_have_their_verdicts() {
+        for (code, expected) in [
+            (0, "GRAY"),
+            (2, "PROCESSING_FAILED"),
+            (3, "GRAY"),
+            (5, "PROCESSING_FAILED"),
+        ] {
+            let (socket, resolver) = silent();
+            thread::spawn(move || {
+                let mut query = [0; 512];
+                while let Ok((_, peer)) = socket.recv_from(&mut query) {
+                    let name = query[12..].iter().position(|&byte| byte == 0).unwrap();
+                    // The question back, with the code and no records.
+                    query[2] |= 0x80;
+                    query[3] = 0x80 | code;
+                    query[6..12].fill(0);
+                    let answer = &query[..12 + name + 5];
+                    socket.send_to(answer, peer).unwrap();
+                }
+            });
+            let auth = Auth::new(resolver, SMALL).unwrap();
+            let stored = stored(Key::new().sign("example.org", SIGNED, MESSAGE).as_bytes()).await;
+            let envelope = envelope("ann@example.org", "mail.example.org");
+            let verdicts = auth.verify(&stored, RECEIVED.len(), &envelope).await;
+            let dkim = if expected == "GRAY" { "FAIL" } else { expected };
+            assert_eq!(names(&verdicts), [expected, dkim, expected], "{code}");
+        }
+    }
+    #[tokio::test]
+    async fn a_resolver_that_never_answers_is_given_up_on() {
+        let (_socket, resolver) = silent();
+        let auth = Auth::new(resolver, SMALL).unwrap();
+        let stored = stored(Key::new().sign("example.org", SIGNED, MESSAGE).as_bytes()).await;
+        let started = Instant::now();
+        let spf = auth
+            .spf(&envelope("ann@example.org", "x"), started + TOTAL)
+            .await;
+        assert_eq!(spf.result(), SpfResult::TempError);
+        let one = started.elapsed();
+        assert!(one >= TRY && one < Duration::from_secs(4), "{one:?}");
+        let started = Instant::now();
+        let verdicts = auth
+            .verify(&stored, RECEIVED.len(), &envelope("ann@example.org", "x"))
+            .await;
+        assert_eq!(names(&verdicts), ["PROCESSING_FAILED"; 3]);
+        assert!(started.elapsed() < TOTAL + Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_second_large_message_waits_for_the_first() {
+        let key = Key::new();
+        let body = "x".repeat(SMALL as usize) + "\r\n";
+        let message = key.sign("example.org", SIGNED, &(MESSAGE.to_owned() + &body));
+        let mut zone = Zone::new(&[(KEY, &key.record)]);
+        zone.set("slow.example.org", "silent");
+        zone.set("t._domainkey.example.org", "silent");
+        let (_socket, auth) = auth(zone, SMALL);
+        let auth = Arc::new(auth);
+        // Held in its key lookup. It is also larger than the budget, which it then takes whole.
+        let held = stored(message.replace("s=s;", "s=t;").as_bytes()).await;
+        assert!(held.size > u64::from(SMALL));
+        let (first, stored) = (auth.clone(), Arc::new(stored(message.as_bytes()).await));
+        let first = tokio::spawn(async move {
+            let envelope = envelope("", "x");
+            first.verify(&held, RECEIVED.len(), &envelope).await
+        });
+        while auth.budget.available_permits() > 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        let envelope = envelope("", "x");
+        let wait = Duration::from_millis(200);
+        let second = auth.verify(&stored, RECEIVED.len(), &envelope);
+        assert!(timeout(wait, second).await.is_err());
+        assert_eq!(auth.budget.available_permits(), 0);
+        // Cancelled, the first lets the next one in.
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let verdicts = auth.verify(&stored, RECEIVED.len(), &envelope).await;
+        assert_eq!(names(&verdicts)[1], "PASS");
+        // And one cancelled while it is still reading.
+        for wait in [0, 1, 2, 5] {
+            let third = auth.verify(&stored, RECEIVED.len(), &envelope);
+            timeout(Duration::from_millis(wait), third).await.ok();
+        }
+        let all = auth.budget.acquire_many(SMALL);
+        assert!(timeout(Duration::from_secs(5), all).await.is_ok());
+    }
+    #[tokio::test]
+    async fn a_message_that_cannot_be_read_gives_its_share_back() {
+        let (_socket, auth) = auth(Zone::new(&[SPF_OK, REJECT]), SMALL);
+        let mut stored = stored(MESSAGE.as_bytes()).await;
+        // More than the file holds.
+        stored.size += 1;
+        let envelope = envelope("ann@example.org", "x");
+        let verdicts = auth.verify(&stored, RECEIVED.len(), &envelope).await;
+        let expected = ["PASS", "PROCESSING_FAILED", "PROCESSING_FAILED"];
+        assert_eq!(names(&verdicts), expected);
+        assert_eq!(auth.budget.available_permits(), SMALL as usize);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_the_budget_ends_with_the_verification() {
+        let (_socket, auth) = auth(Zone::new(&[SPF_OK, REJECT]), SMALL);
+        let stored = stored(MESSAGE.as_bytes()).await;
+        let all = auth.budget.acquire_many(SMALL).await.unwrap();
+        let started = Instant::now();
+        let envelope = envelope("ann@example.org", "x");
+        let verdicts = auth.verify(&stored, RECEIVED.len(), &envelope).await;
+        let expected = ["PASS", "PROCESSING_FAILED", "PROCESSING_FAILED"];
+        assert_eq!(names(&verdicts), expected);
+        assert!(started.elapsed() >= TOTAL && started.elapsed() < TOTAL * 2);
+        drop(all);
+        assert_eq!(auth.budget.available_permits(), SMALL as usize);
+    }
+}
