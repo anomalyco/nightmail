@@ -44,6 +44,8 @@ pub enum Fault {
     ApplyThenClose,
     /// Store: keep the object under another object's checksum, and answer success.
     WrongChecksum,
+    /// Store: keep the object as naming another commit, and answer success.
+    WrongCommit,
 }
 
 /// One operation's faults and calls.
@@ -112,6 +114,8 @@ pub struct Object {
     pub size: usize,
     /// Base64, as the store keeps it.
     pub sha256: String,
+    /// The hex SHA-256 of its commit, from its metadata; empty without it.
+    pub commit: String,
 }
 type Objects = Arc<Mutex<HashMap<String, Object>>>;
 type Log = Arc<Mutex<Vec<String>>>;
@@ -122,6 +126,7 @@ pub struct FakeStore {
     pub put: Script,
     objects: Objects,
     forget: Arc<AtomicBool>,
+    named: Log,
     refused: Log,
     _server: Server,
 }
@@ -129,9 +134,9 @@ impl FakeStore {
     pub async fn start() -> Self {
         let put = Script::default();
         let (objects, refused) = (Objects::default(), Log::default());
-        let forget = Arc::<AtomicBool>::default();
+        let (forget, named) = (Arc::<AtomicBool>::default(), Log::default());
         let handler = {
-            let (put, forget) = (put.clone(), forget.clone());
+            let (put, forget, named) = (put.clone(), forget.clone(), named.clone());
             let (objects, refused) = (objects.clone(), refused.clone());
             move |request: &Request| {
                 let objects = objects.clone();
@@ -145,6 +150,7 @@ impl FakeStore {
                             true => 1 << 10,
                             false => usize::MAX,
                         };
+                        named.lock().unwrap().push(commit_named(request));
                         put_object(objects, key, request, keep)
                     }),
                     _ => Err("a method the store's credential doesn't have"),
@@ -162,6 +168,7 @@ impl FakeStore {
             put,
             objects,
             forget,
+            named,
             refused,
             _server: server,
         }
@@ -179,6 +186,10 @@ impl FakeStore {
     pub fn objects(&self) -> usize {
         self.objects.lock().unwrap().len()
     }
+    /// The commit each write named, in order.
+    pub fn named(&self) -> Vec<String> {
+        self.named.lock().unwrap().clone()
+    }
     /// Why each request that broke the contract was refused.
     pub fn refused(&self) -> Vec<String> {
         self.refused.lock().unwrap().clone()
@@ -192,6 +203,11 @@ fn check_put(request: &Request) -> Result<(), &'static str> {
     if header("x-amz-checksum-sha256") != Some(&STANDARD.encode(Sha256::digest(&request.body))) {
         return Err("no checksum of the object");
     }
+    let named = commit_named(request);
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    if !(named.len() == 64 && named.bytes().all(hex)) && !request.path.contains("/mx-probe") {
+        return Err("no commit named");
+    }
     if header("if-match").or(header("if-none-match")).is_some() {
         return Err("a conditional write");
     }
@@ -200,9 +216,18 @@ fn check_put(request: &Request) -> Result<(), &'static str> {
     }
     Ok(())
 }
+fn commit_named(request: &Request) -> String {
+    let named = request.headers.get("x-amz-meta-commit-sha256");
+    named.cloned().unwrap_or_default()
+}
 fn put_object(objects: Objects, key: &str, request: &Request, keep: usize) -> Apply {
     let (key, mut bytes) = (key.to_owned(), request.body.clone());
+    let named = commit_named(request);
     Box::new(move |fault| {
+        let commit = match fault {
+            Fault::WrongCommit => hex::encode(Sha256::digest(b"another commit")),
+            _ => named,
+        };
         let sha256 = match fault {
             Fault::WrongChecksum => Sha256::digest(b"another object"),
             _ => Sha256::digest(&bytes),
@@ -214,6 +239,7 @@ fn put_object(objects: Objects, key: &str, request: &Request, keep: usize) -> Ap
             bytes,
             size,
             sha256,
+            commit,
         };
         objects.lock().unwrap().insert(key, object);
         Reply::new(200, vec![])
@@ -225,7 +251,10 @@ fn head_object(objects: &Objects, key: &str) -> Apply {
         None => Reply::new(404, vec![]),
         Some(object) => Reply {
             status: 200,
-            headers: format!("x-amz-checksum-sha256: {}\r\n", object.sha256),
+            headers: format!(
+                "x-amz-checksum-sha256: {}\r\nx-amz-meta-commit-sha256: {}\r\n",
+                object.sha256, object.commit
+            ),
             length: object.size,
             body: vec![],
         },
@@ -241,9 +270,11 @@ pub struct FakeApi {
     refused: Log,
     server: Server,
 }
-type Commits = Arc<Mutex<HashMap<String, Value>>>;
+/// The recorded messages by ID, with the hex SHA-256 of the body that recorded each.
+type Commits = Arc<Mutex<HashMap<String, (Value, String)>>>;
 impl FakeApi {
-    /// With a store, a commit is refused unless the object is there with its size and checksum, as the API does.
+    /// With a store, a commit is refused unless the object is there with its size and checksum and names this very body, as
+    /// the API does.
     pub async fn start(store: Option<&FakeStore>) -> Self {
         let (host, commit) = (Script::default(), Script::default());
         let claimed = Arc::<Mutex<HashSet<String>>>::default();
@@ -268,13 +299,14 @@ impl FakeApi {
                 }
                 let (objects, commits) = (objects.clone(), commits.clone());
                 let refused = refused.clone();
+                let sha256 = hex::encode(Sha256::digest(&request.body));
                 let apply: Apply = Box::new(move |_| {
                     let id = body["id"].as_str().unwrap_or_default().to_owned();
                     let kept = objects.is_none_or(|objects| {
                         let objects = objects.lock().unwrap();
                         objects
                             .get(&format!("staging/{id}"))
-                            .is_some_and(|object| same(object, &body))
+                            .is_some_and(|object| same(object, &body) && object.commit == sha256)
                     });
                     if !kept {
                         return Reply::new(409, vec![]);
@@ -284,8 +316,9 @@ impl FakeApi {
                         .count();
                     let mut commits = commits.lock().unwrap();
                     if recorded > 0 {
-                        let first = commits.entry(id).or_insert_with(|| body.clone());
-                        if *first != body {
+                        let commit = (body, sha256);
+                        let first = commits.entry(id).or_insert_with(|| commit.clone());
+                        if *first != commit {
                             refused.lock().unwrap().push("a repeat that differs".into());
                             return Reply::new(409, vec![]);
                         }
@@ -314,7 +347,16 @@ impl FakeApi {
     }
     /// The recorded messages by ID, each once however often it was sent.
     pub fn commits(&self) -> HashMap<String, Value> {
-        self.commits.lock().unwrap().clone()
+        let commits = self.commits.lock().unwrap();
+        let bodies = commits
+            .iter()
+            .map(|(id, (body, _))| (id.clone(), body.clone()));
+        bodies.collect()
+    }
+    /// The hex SHA-256 of the body that recorded this message.
+    pub fn applied(&self, id: &str) -> Option<String> {
+        let commits = self.commits.lock().unwrap();
+        commits.get(id).map(|(_, sha256)| sha256.clone())
     }
     /// Why each request that broke the contract was refused.
     pub fn refused(&self) -> Vec<String> {
@@ -347,8 +389,8 @@ fn check_signed(request: &Request) -> Result<Value, &'static str> {
     if request.method != "POST" || request.path != PATH {
         return Err("another path");
     }
-    if header("content-type") != "application/json" || request.body.len() > 64 << 10 {
-        return Err("not a JSON body of at most 64 KiB");
+    if header("content-type") != "application/json" || request.body.len() > 128 << 10 {
+        return Err("not a JSON body of at most 128 KiB");
     }
     let (at, content, scope) = (
         header("x-bane-timestamp"),
@@ -489,7 +531,7 @@ async fn answer(
     let request = read_request(stream).await?;
     let (fault, apply) = handler(&request);
     let reply = match &fault {
-        Fault::None | Fault::WrongChecksum => apply(&fault),
+        Fault::None | Fault::WrongChecksum | Fault::WrongCommit => apply(&fault),
         Fault::Delay(time) => {
             tokio::time::sleep(*time).await;
             apply(&fault)

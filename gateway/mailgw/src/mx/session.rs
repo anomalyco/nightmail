@@ -363,13 +363,6 @@ impl Server {
         };
         self.ready.report(Dependency::Scanner, true);
 
-        let start = Instant::now();
-        let put = self.store.put(&message.id, stored).await;
-        took.store = ms(start);
-        if put.is_err() {
-            return ("not stored", Outcome::Temporary);
-        }
-
         let commit = Commit {
             id: message.id.clone(),
             size: stored.size,
@@ -384,8 +377,18 @@ impl Server {
             helo: clean(mx.helo(), HELO),
             tls: peer.tls,
         };
+        // Before the message is stored, so that the object names the one commit that may record it.
+        let Some(request) = commit.request() else {
+            return ("commit too large", Outcome::Temporary);
+        };
         let start = Instant::now();
-        let recorded = self.api.commit(&commit).await;
+        let put = self.store.put(&commit.id, stored, request.sha256).await;
+        took.store = ms(start);
+        if put.is_err() {
+            return ("not stored", Outcome::Temporary);
+        }
+        let start = Instant::now();
+        let recorded = self.api.commit(&request).await;
         took.commit = ms(start);
         match recorded {
             Ok(1..) => ("accepted", Outcome::Accepted(commit.id)),
@@ -692,6 +695,7 @@ pub mod tests {
                     let object = self.store.object(id).unwrap();
                     let sha256 = hex::decode(commits[id]["sha256"].as_str().unwrap()).unwrap();
                     assert_eq!(object.sha256, STANDARD.encode(sha256));
+                    assert_eq!(Some(object.commit), self.api.applied(id));
                 }
                 if reply.starts_with('5') {
                     assert!(refusals.contains(&reply.as_str()), "{reply}");
@@ -946,6 +950,21 @@ pub mod tests {
             assert_eq!(lab.api.commits().len(), 2);
             lab.holds(&[]);
         }
+    }
+    #[tokio::test]
+    async fn an_object_names_its_own_commit() {
+        let lab = Lab::start().await;
+        let reply = lab.deliver(BODY).await;
+        lab.arrived(&reply, BODY);
+        let object = lab.store.object(accepted(&reply).unwrap()).unwrap();
+        let body = &lab.api.commit.bodies()[0];
+        assert_eq!(object.commit, hex::encode(Sha256::digest(body)));
+        // A commit the object doesn't name isn't recorded, and the sender keeps the message.
+        lab.store.put.script([Fault::WrongCommit]);
+        assert_eq!(lab.deliver(BODY).await, LATER);
+        assert_eq!((lab.store.objects(), lab.api.commits().len()), (2, 1));
+        lab.delivers().await;
+        lab.holds(&[]);
     }
     #[tokio::test]
     async fn a_failing_store_is_tried_twice_and_then_answered_451() {
@@ -1615,6 +1634,13 @@ pub mod tests {
 
     #[tokio::test]
     async fn the_largest_commit_fits() {
+        // Long text in the header fields, and then only characters that JSON writes as two.
+        let text = "\u{1f600}\0\u{1}\t\u{7f}\u{e9}".repeat(400);
+        for (local, text, most) in [("x", text, 64 << 10), ("\\", "\"".repeat(4_000), 128 << 10)] {
+            largest_commit(local, &text, most).await;
+        }
+    }
+    async fn largest_commit(local: &str, text: &str, most: usize) {
         let lab = Lab::start().await;
         let mut client = lab.connect().await;
         assert_eq!(client.reply().await, GREETING);
@@ -1624,7 +1650,7 @@ pub mod tests {
         assert!(client.reply().await.starts_with("250"));
         let host = format!("@{HOST}");
         let to: Vec<_> = (0..100)
-            .map(|i| format!("{i:0width$}{host}", width = 254 - host.len()))
+            .map(|i| format!("{}{i:02}{host}", local.repeat(252 - host.len())))
             .collect();
         assert!(to.iter().all(|to| to.len() == 254));
         let to: Vec<_> = to.iter().map(String::as_str).collect();
@@ -1633,7 +1659,7 @@ pub mod tests {
         for field in ["From"; 8].iter().chain(&["Subject", "Message-ID"]) {
             body.extend_from_slice(field.as_bytes());
             body.extend_from_slice(b": ");
-            body.extend_from_slice("\u{1f600}\0\u{1}\t\u{7f}\u{e9}".repeat(400).as_bytes());
+            body.extend_from_slice(text.as_bytes());
             body.extend_from_slice(b"\r\n");
         }
         body.extend_from_slice(b"\r\n");
@@ -1643,7 +1669,7 @@ pub mod tests {
         assert_eq!(commit["headers"]["from"].as_array().unwrap().len(), 8);
         let size = lab.api.commit.bodies()[0].len();
         println!("the largest commit: {size} bytes");
-        assert!(size < 64 << 10);
+        assert!(size < most);
         fn strings(value: &Value, each: &mut impl FnMut(&str)) {
             match value {
                 Value::String(text) => each(text),
@@ -1804,6 +1830,7 @@ pub mod tests {
             assert_eq!(commit["bodySha256"], hex::encode(Sha256::digest(&body)));
             let to = format!("a@h{}.example.net", n % HOSTS);
             assert_eq!(commit["recipients"], json!([to]));
+            assert_eq!(Some(object.commit), lab.api.applied(id));
         }
         let ids: HashSet<_> = acknowledged.iter().map(|(_, id)| id).collect();
         assert_eq!(ids.len(), acknowledged.len());

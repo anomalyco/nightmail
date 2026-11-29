@@ -14,7 +14,7 @@ use std::{
 };
 use tokio::{
     sync::Semaphore,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep_until, timeout},
 };
 use zeroize::Zeroizing;
 
@@ -30,11 +30,16 @@ const HOSTS: usize = 10_000;
 /// One try to record a message, and all of them.
 const TRY: Duration = Duration::from_secs(5);
 const COMMIT: Duration = Duration::from_secs(17);
+/// No try starts this late: the API may take seconds longer than a try waits, and a message recorded after its sender
+/// was told to try again arrives twice.
+const LAST: Duration = Duration::from_secs(12);
 /// Between tries, doubling up to the second.
 const BACKOFF: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(1);
-/// The most of an answer that is read, and the most the API takes.
-const BODY: usize = 64 << 10;
+/// The most of an answer that is read.
+const ANSWER: usize = 64 << 10;
+/// The most the API takes.
+const BODY: usize = 128 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Host {
@@ -76,7 +81,7 @@ pub struct Headers {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
 }
-/// A stored message to record. Every try sends the same bytes.
+/// A message to record.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Commit {
@@ -98,6 +103,41 @@ pub struct Commit {
     pub peer: IpAddr,
     pub helo: String,
     pub tls: bool,
+}
+impl Commit {
+    /// The exact body of its request, made before the message is stored so that the object can name it. Nothing when it
+    /// is more than the API takes.
+    pub fn request(&self) -> Option<Request> {
+        #[derive(Serialize)]
+        struct Op<'a> {
+            op: &'a str,
+            #[serde(flatten)]
+            commit: &'a Commit,
+        }
+        let scope = self.recipients.first()?.rsplit_once('@')?.1;
+        let body = serde_json::to_vec(&Op {
+            op: "commit",
+            commit: self,
+        })
+        .ok()
+        .filter(|body| body.len() <= BODY);
+        if body.is_none() {
+            tracing::warn!(id = self.id, "MX_COMMIT_TOO_LARGE");
+        }
+        let body = body?;
+        Some(Request {
+            scope: scope.to_ascii_lowercase(),
+            sha256: Sha256::digest(&body).into(),
+            body,
+        })
+    }
+}
+/// A commit as it is sent, the same bytes on every try.
+pub struct Request {
+    scope: String,
+    body: Vec<u8>,
+    /// What the stored object names.
+    pub sha256: [u8; 32],
 }
 fn hex_digest<S: Serializer>(digest: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(&hex::encode(digest))
@@ -173,37 +213,19 @@ impl Api {
     }
     /// Records a stored message: the number of receipts and holds that now exist for it, at least one. The API repeats
     /// its answer for a repeated ID, so a try whose answer was lost is sent again as it was.
-    pub async fn commit(&self, commit: &Commit) -> Result<u64, NotRecorded> {
-        #[derive(Serialize)]
-        struct Op<'a> {
-            op: &'a str,
-            #[serde(flatten)]
-            commit: &'a Commit,
-        }
+    pub async fn commit(&self, request: &Request) -> Result<u64, NotRecorded> {
         #[derive(Deserialize)]
         struct Counted {
             recorded: u64,
         }
-        let deadline = Instant::now() + COMMIT;
-        let scope = commit
-            .recipients
-            .first()
-            .and_then(|recipient| recipient.rsplit_once('@'))
-            .map(|(_, host)| host.to_ascii_lowercase())
-            .unwrap_or_default();
-        let op = Op {
-            op: "commit",
-            commit,
-        };
-        let body = serde_json::to_vec(&op).map_err(|_| NotRecorded)?;
-        if body.len() > BODY {
-            tracing::warn!(id = commit.id, "MX_COMMIT_TOO_LARGE");
-            return Err(NotRecorded);
-        }
+        let start = Instant::now();
         let mut backoff = BACKOFF;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.call(&scope, &body, TRY.min(left)).await {
+            let left = COMMIT.saturating_sub(start.elapsed());
+            match self
+                .call(&request.scope, &request.body, TRY.min(left))
+                .await
+            {
                 Answer::Http(200, answer) => {
                     let counted = serde_json::from_slice(&answer).ok();
                     self.ready.report(Dependency::Api, counted.is_some());
@@ -220,10 +242,14 @@ impl Api {
                     self.ready.report(Dependency::Api, false);
                 }
             }
-            if Instant::now() + backoff >= deadline {
+            let next = Instant::now() + backoff;
+            if next < start + LAST {
+                sleep_until(next).await;
+            }
+            // Also when the pause itself ran late.
+            if next.max(Instant::now()) >= start + LAST {
                 return Err(NotRecorded);
             }
-            sleep(backoff).await;
             backoff = (backoff * 2).min(BACKOFF_MAX);
         }
     }
@@ -290,7 +316,7 @@ impl Api {
             while status == 200
                 && let Some(chunk) = answer.chunk().await.ok()?
             {
-                if body.len() + chunk.len() > BODY {
+                if body.len() + chunk.len() > ANSWER {
                     return Some(Answer::Http(status, vec![]));
                 }
                 body.extend_from_slice(&chunk);
@@ -350,6 +376,9 @@ mod tests {
             helo: "mail.example.org".into(),
             tls: true,
         }
+    }
+    fn request() -> Request {
+        message().request().unwrap()
     }
     async fn claimed() -> FakeApi {
         let fake = FakeApi::start(None).await;
@@ -471,7 +500,7 @@ mod tests {
         let fake = claimed().await;
         let api = client(&fake, &Arc::default());
         // One of the two recipients' hosts is claimed.
-        assert_eq!(api.commit(&message()).await, Ok(1));
+        assert_eq!(api.commit(&request()).await, Ok(1));
         assert_eq!(fake.commit.calls(), 1);
         assert_eq!(fake.commits().len(), 1);
         assert_eq!(fake.refused(), Vec::<String>::new());
@@ -482,7 +511,7 @@ mod tests {
         let key = KEY.replace("test", "fake");
         let api = Api::new(&fake.url, key, Arc::default()).unwrap();
         assert_eq!(api.host("t1.example.net").await, Host::Unknown);
-        assert_eq!(api.commit(&message()).await, Err(NotRecorded));
+        assert_eq!(api.commit(&request()).await, Err(NotRecorded));
         assert_eq!(fake.refused(), ["a wrong signature"; 2]);
         assert!(fake.commits().is_empty());
     }
@@ -501,13 +530,35 @@ mod tests {
         let stored = spool.finish().unwrap();
         let mut commit = message();
         (commit.size, commit.sha256) = (stored.size, stored.sha256);
-        // Not stored at all, then under another checksum, then right.
-        assert_eq!(api.commit(&commit).await, Err(NotRecorded));
-        objects.put.script([Fault::WrongChecksum]);
-        store.put(&commit.id, &stored).await.unwrap();
-        assert_eq!(api.commit(&commit).await, Err(NotRecorded));
-        store.put(&commit.id, &stored).await.unwrap();
-        assert_eq!(api.commit(&commit).await, Ok(1));
+        let request = commit.request().unwrap();
+        let put = || async {
+            let put = store.put(&commit.id, &stored, request.sha256).await;
+            put.unwrap()
+        };
+        // Not stored at all, under another checksum, and naming another commit.
+        assert_eq!(api.commit(&request).await, Err(NotRecorded));
+        for fault in [Fault::WrongChecksum, Fault::WrongCommit] {
+            objects.put.script([fault]);
+            put().await;
+            assert_eq!(api.commit(&request).await, Err(NotRecorded));
+        }
+        assert!(fake.commits().is_empty());
+        put().await;
+        // The right object, for a body one byte away: another recipient.
+        let mut other = message();
+        (other.size, other.sha256) = (stored.size, stored.sha256);
+        other.received_at = commit.received_at;
+        other.recipients[0] = "c@T1.example.net".into();
+        let other = other.request().unwrap();
+        let changed = request.body.iter().zip(&other.body);
+        assert_eq!(changed.filter(|(a, b)| a != b).count(), 1);
+        assert_eq!(api.commit(&other).await, Err(NotRecorded));
+        assert!(fake.commits().is_empty());
+        assert_eq!(api.commit(&request).await, Ok(1));
+        // Recorded once, it still can't be recorded for anyone else.
+        assert_eq!(api.commit(&other).await, Err(NotRecorded));
+        assert_eq!(fake.commits().len(), 1);
+        assert_eq!(fake.applied(&commit.id), Some(hex::encode(request.sha256)));
         assert_eq!(fake.refused(), Vec::<String>::new());
     }
     #[tokio::test]
@@ -522,7 +573,7 @@ mod tests {
             let fake = claimed().await;
             let api = client(&fake, &Arc::default());
             fake.commit.script([fault.clone(), fault]);
-            assert_eq!(api.commit(&message()).await, Ok(1));
+            assert_eq!(api.commit(&request()).await, Ok(1));
             let bodies = fake.commit.bodies();
             assert_eq!(bodies.len(), 3);
             assert!(bodies.iter().all(|body| *body == bodies[0]));
@@ -536,7 +587,7 @@ mod tests {
         let api = client(&fake, &Arc::default());
         // The first try is applied after its client has gone.
         fake.commit.script([Fault::Delay(Duration::from_secs(6))]);
-        assert_eq!(fast(api.commit(&message())).await, Ok(1));
+        assert_eq!(fast(api.commit(&request())).await, Ok(1));
         assert_eq!(fake.commit.calls(), 2);
         assert_eq!(fake.commits().len(), 1);
     }
@@ -544,7 +595,7 @@ mod tests {
     async fn an_answer_that_records_nothing_ends_at_once() {
         let unclaimed = FakeApi::start(None).await;
         let api = client(&unclaimed, &Arc::default());
-        assert_eq!(api.commit(&message()).await, Err(NotRecorded));
+        assert_eq!(api.commit(&request()).await, Err(NotRecorded));
         assert_eq!(unclaimed.commit.calls(), 1);
         for fault in [
             Fault::Status(302),
@@ -566,7 +617,7 @@ mod tests {
             let fake = claimed().await;
             let api = client(&fake, &Arc::default());
             fake.commit.script([fault.clone()]);
-            assert_eq!(api.commit(&message()).await, Err(NotRecorded), "{fault:?}");
+            assert_eq!(api.commit(&request()).await, Err(NotRecorded), "{fault:?}");
             assert_eq!(fake.commit.calls(), 1, "{fault:?}");
         }
     }
@@ -576,42 +627,48 @@ mod tests {
         let api = client(&fake, &Arc::default());
         let huge = 10 << 20;
         fake.commit.script([Fault::Answer(200, vec![b'x'; huge])]);
-        assert_eq!(api.commit(&message()).await, Err(NotRecorded));
+        assert_eq!(api.commit(&request()).await, Err(NotRecorded));
         assert_eq!(fake.commit.calls(), 1);
         drop(api);
         // The fake couldn't send all of it, because the client closed the connection.
         assert!(fake.cut_off().await < huge);
     }
     #[tokio::test]
-    async fn an_api_that_only_fails_is_given_up_on_after_seventeen_seconds() {
+    async fn no_try_starts_after_twelve_seconds() {
         for fault in [Fault::Status(500), Fault::Hang, Fault::Close] {
             let fake = claimed().await;
             let ready = Arc::new(Ready::default());
             let api = client(&fake, &ready);
             fake.commit.always(fault.clone());
             let start = Instant::now();
-            assert_eq!(fast(api.commit(&message())).await, Err(NotRecorded));
+            assert_eq!(fast(api.commit(&request())).await, Err(NotRecorded));
             let took = start.elapsed();
-            assert!(
-                took > COMMIT - Duration::from_secs(2) && took < COMMIT + Duration::from_secs(1),
-                "{fault:?} {took:?}"
-            );
             let calls = fake.commit.calls();
             match fault {
-                Fault::Hang => assert_eq!(calls, 4),
-                _ => assert!((10..=25).contains(&calls), "{calls}"),
+                // They start after 0, 5 and 10 seconds; a fourth would after 15.
+                Fault::Hang => {
+                    assert_eq!(calls, 3);
+                    assert!(took > TRY * 3 && took < COMMIT, "{took:?}");
+                }
+                _ => {
+                    assert!((8..=18).contains(&calls), "{calls}");
+                    assert!(took > LAST - Duration::from_secs(2), "{took:?}");
+                    assert!(took < LAST + Duration::from_secs(1), "{took:?}");
+                }
             }
             assert!(fake.commits().is_empty());
         }
     }
     #[tokio::test]
-    async fn a_commit_the_api_could_not_take_is_never_sent() {
+    async fn a_commit_the_api_could_not_take_is_never_made() {
         let fake = claimed().await;
         let api = client(&fake, &Arc::default());
         let mut commit = message();
         commit.headers.from = vec!["x".repeat(BODY)];
-        assert_eq!(api.commit(&commit).await, Err(NotRecorded));
-        assert_eq!(fake.commit.calls(), 0);
+        assert!(commit.request().is_none());
+        commit.headers.from = vec!["x".repeat(BODY - 1_000)];
+        assert_eq!(api.commit(&commit.request().unwrap()).await, Ok(1));
+        assert_eq!(fake.refused(), Vec::<String>::new());
     }
     #[tokio::test]
     async fn a_failing_api_is_not_ready_until_a_probe_is_answered() {
@@ -642,9 +699,9 @@ mod tests {
         let api = client(&fake, &ready);
         for status in [409, 422] {
             fake.commit.always(Fault::Status(status));
-            assert_eq!(api.commit(&message()).await, Err(NotRecorded));
+            assert_eq!(api.commit(&request()).await, Err(NotRecorded));
             pass(Duration::from_secs(30)).await;
-            assert_eq!(api.commit(&message()).await, Err(NotRecorded));
+            assert_eq!(api.commit(&request()).await, Err(NotRecorded));
             assert!(ready.ready());
         }
     }
