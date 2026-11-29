@@ -168,7 +168,12 @@ fn the_row_is_read_in_the_contracts_order() {
         panic!()
     };
     assert_eq!(
-        (workspace.as_str(), result, wake.as_deref(), note),
+        (
+            workspace.as_str(),
+            result,
+            wake.first().map(String::as_str),
+            note
+        ),
         (
             "ws_0",
             Ok(send.response("email_1")),
@@ -176,4 +181,31 @@ fn the_row_is_read_in_the_contracts_order() {
             None
         )
     );
+}
+
+#[test]
+fn a_batch_wakes_each_region_its_mails_resolved_to_as_the_fixture_does() {
+    let file: Value =
+        serde_json::from_str(include_str!("../../fixtures/send/vectors-batch.json")).unwrap();
+    let mut checked = 0;
+    for vector in file["vectors"].as_array().unwrap() {
+        let wake = &vector["typescript"]["wake"];
+        if wake.is_null() {
+            continue;
+        }
+        // The fixture's fake row: each mail in the region it asked for, else us-east-1.
+        let body: Value = serde_json::from_str(vector["body"].as_str().unwrap()).unwrap();
+        let mails: Vec<Value> = body["emails"].as_array().unwrap().iter()
+            .map(|mail| json!({"region": mail["region"].as_str().unwrap_or("us-east-1"), "binding": null, "connection": null}))
+            .collect();
+        let decision = json!({"allowed": true, "mails": mails});
+        assert_eq!(
+            Value::from(wake_keys(decision.as_object().unwrap())),
+            *wake,
+            "{}",
+            vector["name"]
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 44);
 }
