@@ -1,10 +1,12 @@
-//! The MX mode's backends: the message on disk while it arrives, the object store it is written to, the API that
-//! records it, and whether those are working.
-// The listener that calls this is the next change, which removes this line.
-#![allow(dead_code)]
+//! The MX mode (`MAILGW_MODE=mx`): receives mail on port 25 and does nothing else. A message is written to disk while it
+//! arrives, checked, written to the object store and recorded by the API, and only then answered `250`.
 pub mod api;
+pub mod checks;
+pub mod config;
 #[cfg(test)]
 pub mod fake;
+pub mod listen;
 pub mod ready;
+pub mod session;
 pub mod spool;
 pub mod store;

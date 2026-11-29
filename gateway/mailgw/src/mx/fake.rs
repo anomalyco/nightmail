@@ -9,11 +9,14 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     pin::pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::watch,
     task::{JoinHandle, JoinSet, spawn_blocking},
@@ -50,7 +53,9 @@ pub struct Script(Arc<Mutex<Calls>>);
 struct Calls {
     next: VecDeque<Fault>,
     then: Fault,
+    count: usize,
     bodies: Vec<Vec<u8>>,
+    forget: bool,
 }
 impl Script {
     /// What happens to the next calls, one each.
@@ -62,7 +67,11 @@ impl Script {
         self.0.lock().unwrap().then = fault;
     }
     pub fn calls(&self) -> usize {
-        self.0.lock().unwrap().bodies.len()
+        self.0.lock().unwrap().count
+    }
+    /// Keeps no more bodies, for a run with more of them than fit in memory.
+    pub fn forget(&self) {
+        self.0.lock().unwrap().forget = true;
     }
     /// The body of every call, in order.
     pub fn bodies(&self) -> Vec<Vec<u8>> {
@@ -70,7 +79,10 @@ impl Script {
     }
     fn call(&self, body: &[u8]) -> Fault {
         let mut calls = self.0.lock().unwrap();
-        calls.bodies.push(body.to_vec());
+        calls.count += 1;
+        if !calls.forget {
+            calls.bodies.push(body.to_vec());
+        }
         let then = calls.then.clone();
         calls.next.pop_front().unwrap_or(then)
     }
@@ -95,7 +107,9 @@ pub async fn fast<F: Future>(work: F) -> F::Output {
 
 #[derive(Clone)]
 pub struct Object {
+    /// All of them, or only the first of them after `FakeStore::forget`.
     pub bytes: Vec<u8>,
+    pub size: usize,
     /// Base64, as the store keeps it.
     pub sha256: String,
 }
@@ -106,17 +120,18 @@ pub struct FakeStore {
     /// The endpoint; objects are at `/{BUCKET}/staging/{id}`.
     pub url: String,
     pub put: Script,
-    pub head: Script,
     objects: Objects,
+    forget: Arc<AtomicBool>,
     refused: Log,
-    server: Server,
+    _server: Server,
 }
 impl FakeStore {
     pub async fn start() -> Self {
-        let (put, head) = (Script::default(), Script::default());
+        let put = Script::default();
         let (objects, refused) = (Objects::default(), Log::default());
+        let forget = Arc::<AtomicBool>::default();
         let handler = {
-            let (put, head) = (put.clone(), head.clone());
+            let (put, forget) = (put.clone(), forget.clone());
             let (objects, refused) = (objects.clone(), refused.clone());
             move |request: &Request| {
                 let objects = objects.clone();
@@ -125,16 +140,18 @@ impl FakeStore {
                 let reply = match request.method.as_str() {
                     _ if key.is_empty() => Err("a bucket or a key that isn't ours"),
                     "HEAD" => Ok(head_object(&objects, key)),
-                    "PUT" => check_put(request).map(|()| put_object(objects, key, request)),
+                    "PUT" => check_put(request).map(|()| {
+                        let keep = match forget.load(Relaxed) {
+                            true => 1 << 10,
+                            false => usize::MAX,
+                        };
+                        put_object(objects, key, request, keep)
+                    }),
                     _ => Err("a method the store's credential doesn't have"),
                 };
-                let script = if request.method == "HEAD" {
-                    &head
-                } else {
-                    &put
-                };
                 match reply {
-                    Ok(apply) => (script.call(&request.body), apply),
+                    Ok(apply) if request.method == "HEAD" => (Fault::None, apply),
+                    Ok(apply) => (put.call(&request.body), apply),
                     Err(why) => refuse(&refused, 403, why),
                 }
             }
@@ -143,11 +160,17 @@ impl FakeStore {
         Self {
             url: server.url.clone(),
             put,
-            head,
             objects,
+            forget,
             refused,
-            server,
+            _server: server,
         }
+    }
+    /// Keeps only the start of every object from now on (and its checksum), for a run with more of them than fit in
+    /// memory.
+    pub fn forget(&self) {
+        self.forget.store(true, Relaxed);
+        self.put.forget();
     }
     pub fn object(&self, id: &str) -> Option<Object> {
         let objects = self.objects.lock().unwrap();
@@ -177,18 +200,22 @@ fn check_put(request: &Request) -> Result<(), &'static str> {
     }
     Ok(())
 }
-fn put_object(objects: Objects, key: &str, request: &Request) -> Apply {
-    let (key, bytes) = (key.to_owned(), request.body.clone());
+fn put_object(objects: Objects, key: &str, request: &Request, keep: usize) -> Apply {
+    let (key, mut bytes) = (key.to_owned(), request.body.clone());
     Box::new(move |fault| {
         let sha256 = match fault {
             Fault::WrongChecksum => Sha256::digest(b"another object"),
             _ => Sha256::digest(&bytes),
         };
-        let sha256 = STANDARD.encode(sha256);
-        objects
-            .lock()
-            .unwrap()
-            .insert(key, Object { bytes, sha256 });
+        let (size, sha256) = (bytes.len(), STANDARD.encode(sha256));
+        bytes.truncate(keep);
+        bytes.shrink_to_fit();
+        let object = Object {
+            bytes,
+            size,
+            sha256,
+        };
+        objects.lock().unwrap().insert(key, object);
         Reply::new(200, vec![])
     })
 }
@@ -199,7 +226,7 @@ fn head_object(objects: &Objects, key: &str) -> Apply {
         Some(object) => Reply {
             status: 200,
             headers: format!("x-amz-checksum-sha256: {}\r\n", object.sha256),
-            length: object.bytes.len(),
+            length: object.size,
             body: vec![],
         },
     })
@@ -310,7 +337,7 @@ fn host_of(address: &str) -> String {
 }
 fn same(object: &Object, body: &Value) -> bool {
     let sha256 = hex::decode(body["sha256"].as_str().unwrap_or_default()).unwrap_or_default();
-    body["size"] == object.bytes.len() && STANDARD.encode(sha256) == object.sha256
+    body["size"] == object.size && STANDARD.encode(sha256) == object.sha256
 }
 fn check_signed(request: &Request) -> Result<Value, &'static str> {
     let header = |name: &str| {
@@ -404,7 +431,7 @@ impl Reply {
 /// Does what the request asks and gives its answer.
 type Apply = Box<dyn FnOnce(&Fault) -> Reply + Send>;
 
-/// HTTP/1.1, one request per connection, until it is dropped.
+/// HTTP/1.1 until it is dropped. A connection is used again after a whole answer, so a long run doesn't use up the ports.
 struct Server {
     url: String,
     cut_off: watch::Receiver<Option<usize>>,
@@ -440,12 +467,26 @@ impl Drop for Server {
         self.task.abort();
     }
 }
-/// One request and its answer. How much of the answer was sent, when the client closed before all of it.
+/// One connection's requests and their answers. How much of an answer was sent, when the client closed before all of it.
 async fn exchange(
-    mut stream: TcpStream,
+    stream: TcpStream,
     handler: &impl Fn(&Request) -> (Fault, Apply),
 ) -> Option<usize> {
-    let request = read_request(&mut stream).await?;
+    stream.set_nodelay(true).ok()?;
+    let mut stream = BufReader::new(stream);
+    loop {
+        let sent = answer(&mut stream, handler).await?;
+        if sent.is_some() {
+            return sent;
+        }
+    }
+}
+/// Nothing at the end of the connection, and otherwise as `exchange`.
+async fn answer(
+    stream: &mut BufReader<TcpStream>,
+    handler: &impl Fn(&Request) -> (Fault, Apply),
+) -> Option<Option<usize>> {
+    let request = read_request(stream).await?;
     let (fault, apply) = handler(&request);
     let reply = match &fault {
         Fault::None | Fault::WrongChecksum => apply(&fault),
@@ -463,20 +504,20 @@ async fn exchange(
         }
     };
     let head = format!(
-        "HTTP/1.1 {} Scripted\r\n{}content-length: {}\r\nconnection: close\r\n\r\n",
+        "HTTP/1.1 {} Scripted\r\n{}content-length: {}\r\n\r\n",
         reply.status, reply.headers, reply.length
     );
     stream.write_all(head.as_bytes()).await.ok()?;
     let mut sent = 0;
     for chunk in reply.body.chunks(64 << 10) {
         if stream.write_all(chunk).await.is_err() {
-            return Some(sent);
+            return Some(Some(sent));
         }
         sent += chunk.len();
     }
-    None
+    Some(None)
 }
-async fn read_request(stream: &mut TcpStream) -> Option<Request> {
+async fn read_request(stream: &mut BufReader<TcpStream>) -> Option<Request> {
     let mut head = vec![];
     while !head.ends_with(b"\r\n\r\n") {
         head.push(stream.read_u8().await.ok()?);

@@ -40,3 +40,5 @@ workspace = true
 tokio = { version = "1", features = ["test-util"] }
 imap = "2.4"
 native-tls = "0.2"
+# A throwaway certificate for the MX mode's STARTTLS tests.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
