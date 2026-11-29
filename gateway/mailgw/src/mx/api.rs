@@ -363,7 +363,7 @@ impl Api {
     }
 }
 /// The places of one address or network, while any of them is held or waited for.
-fn place(
+pub fn place(
     places: &Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
     key: IpAddr,
     most: usize,
@@ -744,19 +744,28 @@ mod tests {
         let mut commit = message();
         (commit.size, commit.sha256) = (stored.size, stored.sha256);
         let request = commit.request().unwrap();
-        let put = || async {
-            let put = store.put(&commit.id, &stored, request.sha256).await;
-            put.unwrap()
-        };
-        // Not stored at all, under another checksum, and naming another commit.
+        // Not stored at all, under another checksum, and naming another commit. An object is written once, so each of
+        // these is in a store of its own.
         assert_eq!(api.commit(&request).await, Err(NotRecorded));
         for fault in [Fault::WrongChecksum, Fault::WrongCommit] {
+            let objects = FakeStore::start().await;
+            let store = store::tests::client(&objects, &Arc::default()).await;
+            let fake = FakeApi::start(Some(&objects)).await;
+            fake.claim("t1.example.net");
             objects.put.script([fault]);
-            put().await;
+            store
+                .put(&commit.id, &stored, request.sha256)
+                .await
+                .unwrap();
+            let api = client(&fake, &Arc::default());
             assert_eq!(api.commit(&request).await, Err(NotRecorded));
+            assert!(fake.commits().is_empty());
         }
         assert!(fake.commits().is_empty());
-        put().await;
+        store
+            .put(&commit.id, &stored, request.sha256)
+            .await
+            .unwrap();
         // The right object, for a body one byte away: another recipient.
         let mut other = message();
         (other.size, other.sha256) = (stored.size, stored.sha256);

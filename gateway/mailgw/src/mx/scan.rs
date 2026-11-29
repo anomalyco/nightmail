@@ -28,6 +28,8 @@ const CHUNK: usize = 64 << 10;
 /// The most of an answer that is read.
 const CLAMD_ANSWER: u64 = 4 << 10;
 const RSPAMD_ANSWER: usize = 1 << 20;
+/// What clamd names a message with content past its scan limits, with `AlertExceedsMax yes`.
+const LIMITS: &str = "Heuristics.Limits.Exceeded";
 /// The most of a HELO name that is passed on.
 const HELO: usize = 255;
 
@@ -54,7 +56,7 @@ pub enum Virus {
     Found {
         official: bool,
     },
-    /// The message is over ClamAV's size limit.
+    /// ClamAV didn't scan all of it: the message is over its stream size limit, or a part is past one of its scan limits.
     Unfinished,
 }
 
@@ -146,7 +148,9 @@ impl Scanner {
     /// | another action, an unreadable answer, any status but 200 and 5xx | PROCESSING_FAILED |
     ///
     /// A deployment must set rspamd's `max_message`, and clamd's `StreamMaxLength`, `MaxFileSize` and `MaxScanSize`, to at
-    /// least 40 MiB, the largest object there is.
+    /// least 40 MiB, the largest object there is, and clamd's `AlertExceedsMax yes`. Without that clamd answers `OK` for a
+    /// message with parts past its other limits (files in an archive, nesting, a file's size), which it never scanned;
+    /// with it, it names `Heuristics.Limits.Exceeded` instead, which is an unfinished scan.
     async fn checkv2(
         &self,
         chunks: impl Chunks + 'static,
@@ -271,6 +275,11 @@ async fn exchange(
     let Some(name) = found(&answer) else {
         bail!("unexpected answer: {shown:?}");
     };
+    // A limit, not a match: there was content clamd didn't scan.
+    if name.starts_with(LIMITS) {
+        tracing::warn!(id, name, "MX_VIRUS_SCAN_UNFINISHED");
+        return Ok(Virus::Unfinished);
+    }
     let official = official(name);
     tracing::info!(id, official, name, "MX_VIRUS_FOUND");
     Ok(Virus::Found { official })
@@ -715,6 +724,35 @@ pub mod tests {
             let scan = scan(&fakes.scanner(), &stored).await.unwrap();
             assert_eq!(scan.virus, Virus::Found { official }, "{found}");
         }
+    }
+    #[tokio::test]
+    async fn content_past_a_scan_limit_is_an_unfinished_scan_by_a_working_scanner() {
+        let fakes = Fakes::start().await;
+        let (stored, _) = message(1000).await;
+        let ready = Arc::new(Ready::default());
+        let scanner = fakes.scanner_on(&ready);
+        // A failure half a minute ago: a scan reported as a failure now would turn the server not ready.
+        fakes.clamd.script([Say(vec![])]);
+        assert!(scan(&scanner, &stored).await.is_err());
+        advance(30).await;
+        for limit in [
+            "Heuristics.Limits.Exceeded.MaxScanSize",
+            "Heuristics.Limits.Exceeded.MaxFiles",
+            "Heuristics.Limits.Exceeded.MaxRecursion",
+            "Heuristics.Limits.Exceeded.MaxFileSize",
+        ] {
+            fakes
+                .clamd
+                .script([clamd_says(&format!("stream: {limit} FOUND"))]);
+            let scan = scan(&scanner, &stored).await.unwrap();
+            assert_eq!(scan.virus, Virus::Unfinished, "{limit}");
+            assert!(ready.ready());
+        }
+        // Another heuristic is a match, if not an official one.
+        let answer = clamd_says("stream: Heuristics.Phishing.Email.SpoofedDomain FOUND");
+        fakes.clamd.script([answer]);
+        let scan = scan(&scanner, &stored).await.unwrap();
+        assert_eq!(scan.virus, Virus::Found { official: false });
     }
     #[tokio::test]
     async fn a_message_over_the_size_limit_is_an_unfinished_scan() {

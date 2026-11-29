@@ -15,6 +15,8 @@ pub struct Config {
     pub hostname: String,
     pub bind: Ipv4Addr,
     pub port: u16,
+    /// The health endpoint's own address, so port 25 can be on every interface and health on one; `bind` unless set.
+    pub health_bind: Ipv4Addr,
     pub health_port: u16,
     /// Without a certificate STARTTLS isn't offered.
     pub tls: Option<ServerConfig>,
@@ -99,9 +101,12 @@ impl Config {
             (1..=Semaphore::MAX_PERMITS).contains(&spool_bytes),
             invalid("MAILGW_MX_SPOOL_BYTES")
         );
+        let bind = number("MAILGW_BIND", optional("MAILGW_BIND")?, Ipv4Addr::LOCALHOST)?;
+        let health_bind = optional("MAILGW_HEALTH_BIND")?;
         Ok(Self {
             hostname,
-            bind: number("MAILGW_BIND", optional("MAILGW_BIND")?, Ipv4Addr::LOCALHOST)?,
+            bind,
+            health_bind: number("MAILGW_HEALTH_BIND", health_bind, bind)?,
             port: number("MAILGW_MX_PORT", optional("MAILGW_MX_PORT")?, 25)?,
             health_port: number("MAILGW_HEALTH_PORT", optional("MAILGW_HEALTH_PORT")?, 8080)?,
             tls,
@@ -218,6 +223,7 @@ mod tests {
     fn the_defaults() {
         let config = read(&[]).unwrap();
         assert_eq!(config.bind, Ipv4Addr::LOCALHOST);
+        assert_eq!(config.health_bind, Ipv4Addr::LOCALHOST);
         assert_eq!((config.port, config.health_port), (25, 8080));
         assert!(config.tls.is_none());
         assert!(config.store.endpoint.is_none() && !config.store.path_style);
@@ -241,7 +247,18 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(config.bind, Ipv4Addr::UNSPECIFIED);
+        // Unset, health follows MAILGW_BIND as before.
+        assert_eq!(config.health_bind, Ipv4Addr::UNSPECIFIED);
         assert_eq!((config.port, config.health_port), (2525, 8081));
+        let apart = read(&[
+            ("MAILGW_BIND", "0.0.0.0"),
+            ("MAILGW_HEALTH_BIND", "127.0.0.1"),
+        ]);
+        let apart = apart.unwrap();
+        assert_eq!(
+            (apart.bind, apart.health_bind),
+            (Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST)
+        );
         assert!(config.store.endpoint.is_some() && config.store.path_style);
         assert_eq!((config.scan_slots, config.connections), (1, 10));
         assert_eq!(config.spool_bytes, 1000);
@@ -258,6 +275,8 @@ mod tests {
             ("MAILGW_MX_HOSTNAME", "mx1 example"),
             ("MAILGW_MX_HOSTNAME", "mx1\r\n"),
             ("MAILGW_BIND", "everywhere"),
+            ("MAILGW_HEALTH_BIND", "localhost"),
+            ("MAILGW_HEALTH_BIND", "::1"),
             ("MAILGW_MX_PORT", "70000"),
             ("MAILGW_HEALTH_PORT", "x"),
             ("MAILGW_MX_API_URL", "http://api.example.net"),

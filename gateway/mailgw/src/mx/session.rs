@@ -1,6 +1,6 @@
 //! One inbound connection: carries out the steps of [`mailgw_core::mx`].
 use super::{
-    api::{Api, Commit, Headers, Host, NotRecorded},
+    api::{Api, Commit, Headers, Host, NotRecorded, place},
     checks::{Checked, Checks, Mail},
     listen::UNAVAILABLE,
     ready::Ready,
@@ -22,7 +22,7 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     net::TcpStream,
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    sync::{AcquireError, OwnedSemaphorePermit, Semaphore, watch},
     time::{Instant, sleep_until, timeout},
 };
 use tokio_rustls::TlsAcceptor;
@@ -43,6 +43,8 @@ const CONNECTION: Duration = Duration::from_secs(1800);
 const MESSAGES: u32 = 100;
 /// Messages one address may have in progress at once, from DATA to the reply.
 pub const UPLOADS: u32 = 8;
+/// The check slots one address may hold at once; one network may hold a quarter of them.
+pub const SLOTS_PER_ADDRESS: usize = 4;
 /// How long a whole message waits for a scan slot.
 const SLOT: Duration = Duration::from_secs(10);
 const BUFFER: usize = 8 << 10;
@@ -67,6 +69,8 @@ pub struct Server {
     /// One permit for each whole message being checked, stored or recorded. A message still arriving holds none, so slow
     /// senders can't use them up.
     pub scans: Arc<Semaphore>,
+    /// Each address's and network's share of them.
+    pub slots: Shares,
     pub uploads: Arc<Uploads>,
     pub handshakes: Semaphore,
     /// One permit for each byte of a message on disk.
@@ -131,15 +135,34 @@ impl Networks {
         }
     }
     fn of(&self, ip: IpAddr) -> Arc<Semaphore> {
-        let network = admission::network_block(ip);
-        let mut shares = self.shares.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(share) = shares.get(&network).and_then(Weak::upgrade) {
-            return share;
+        place(&self.shares, admission::network_block(ip), self.most)
+    }
+}
+
+/// The check slots one address and one network (IPv4 /24, IPv6 /48) may hold at once, so a few senders whose messages
+/// are slow to check can't hold all of them.
+pub struct Shares {
+    per_address: usize,
+    per_network: usize,
+    addresses: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
+    networks: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
+}
+impl Shares {
+    pub fn new(per_address: usize, per_network: usize) -> Self {
+        Self {
+            per_address,
+            per_network,
+            addresses: Mutex::default(),
+            networks: Mutex::default(),
         }
-        shares.retain(|_, share| share.strong_count() > 0);
-        let share = Arc::new(Semaphore::new(self.most));
-        shares.insert(network, Arc::downgrade(&share));
-        share
+    }
+    /// The share of this address, and of its network.
+    fn of(&self, ip: IpAddr) -> (Arc<Semaphore>, Arc<Semaphore>) {
+        let network = admission::network_block(ip);
+        (
+            place(&self.addresses, ip, self.per_address),
+            place(&self.networks, network, self.per_network),
+        )
     }
 }
 
@@ -384,7 +407,14 @@ impl Server {
         took: &mut Took,
     ) -> (&'static str, Outcome) {
         let start = Instant::now();
-        let slot = timeout(SLOT, self.scans.acquire()).await;
+        // The address's share, its network's and then one of all: first come, first served, all in the one wait.
+        let slot = timeout(SLOT, async {
+            let (address, network) = self.slots.of(peer.ip);
+            let address = address.acquire_owned().await?;
+            let network = network.acquire_owned().await?;
+            Ok::<_, AcquireError>((address, network, self.scans.acquire().await?))
+        })
+        .await;
         took.slot = ms(start);
         let Ok(Ok(_slot)) = slot else {
             return ("no free slot", Outcome::Temporary);
@@ -674,6 +704,8 @@ pub mod tests {
         pub spool: usize,
         /// A network's share of it; a quarter of it unless set.
         pub network: Option<usize>,
+        /// An address's and a network's share of the check slots; 4 and a quarter of them unless set.
+        pub slot_shares: Option<(usize, usize)>,
         pub limits: Limits,
         pub caps: Caps,
         pub tls: bool,
@@ -686,6 +718,7 @@ pub mod tests {
                 handshakes: HANDSHAKES,
                 spool: 1 << 30,
                 network: None,
+                slot_shares: None,
                 limits: listen::LIMITS,
                 caps: Caps {
                     total: 1000,
@@ -749,6 +782,12 @@ pub mod tests {
                 checks,
                 ready,
                 scans: Arc::new(Semaphore::new(settings.scans)),
+                slots: {
+                    let quarter = (settings.scans / 4).max(1);
+                    let (address, network) =
+                        settings.slot_shares.unwrap_or((SLOTS_PER_ADDRESS, quarter));
+                    Shares::new(address, network)
+                },
                 uploads: Arc::new(Uploads::new(settings.uploads)),
                 handshakes: Semaphore::new(settings.handshakes),
                 spool: Arc::new(Semaphore::new(settings.spool)),
@@ -1121,6 +1160,28 @@ pub mod tests {
         lab.holds(&[]);
     }
     #[tokio::test]
+    async fn a_message_is_written_once() {
+        let lab = Lab::start().await;
+        // The first write landed but its answer was lost; the second finds it there.
+        lab.store.put.script([Fault::ApplyThenClose]);
+        lab.delivers().await;
+        assert_eq!((lab.store.put.calls(), lab.store.objects()), (2, 1));
+        assert_eq!(lab.api.commits().len(), 1);
+        // A key that is taken on the first write, or after a write the store refused, isn't ours.
+        for faults in [
+            vec![Fault::Status(412)],
+            vec![Fault::Status(500), Fault::Status(412)],
+        ] {
+            let commits = lab.api.commit.calls();
+            lab.store.put.script(faults);
+            assert_eq!(lab.deliver(BODY).await, LATER);
+            assert_eq!(lab.api.commit.calls(), commits);
+        }
+        lab.delivers().await;
+        assert_eq!((lab.store.objects(), lab.api.commits().len()), (2, 2));
+        lab.holds(&[]);
+    }
+    #[tokio::test]
     async fn a_failing_store_is_tried_twice_and_then_answered_451() {
         let lab = Lab::start().await;
         lab.store.put.script([Fault::Status(500)]);
@@ -1285,11 +1346,24 @@ pub mod tests {
         assert_eq!((lab.store.objects(), lab.api.commits().len()), (4, 4));
         lab.holds(&[]);
     }
+    /// No check slot is held, nor any share of them.
+    fn slots_free(lab: &Lab) -> bool {
+        let shares = &lab.server.slots;
+        let free = |held: &Mutex<HashMap<IpAddr, Weak<Semaphore>>>| {
+            held.lock()
+                .unwrap()
+                .values()
+                .all(|share| share.strong_count() == 0)
+        };
+        lab.server.scans.available_permits() == 32
+            && free(&shares.addresses)
+            && free(&shares.networks)
+    }
     #[tokio::test]
-    async fn one_address_with_slow_checks_leaves_room_for_another() {
+    async fn one_address_holds_at_most_four_check_slots() {
         let lab = Lab::start().await;
-        let check = Scan::Delay(Duration::from_secs(10));
-        lab.checks.script([check; UPLOADS as usize]);
+        lab.checks
+            .script([Scan::Delay(Duration::from_secs(5)); SLOTS_PER_ADDRESS]);
         let mut checking = vec![];
         for _ in 0..UPLOADS {
             let mut client = lab.open().await;
@@ -1298,10 +1372,14 @@ pub mod tests {
             client.send(&stuffed(BODY)).await;
             checking.push(client);
         }
-        until(|| lab.server.scans.available_permits() == 32 - UPLOADS as usize).await;
+        until(|| lab.server.scans.available_permits() == 32 - SLOTS_PER_ADDRESS).await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(lab.server.scans.available_permits(), 32 - SLOTS_PER_ADDRESS);
+        // Its messages in progress are still eight, so a ninth isn't begun.
         let mut ninth = lab.open().await;
         ninth.envelope(&[TO]).await.unwrap();
         assert_eq!(ninth.say("DATA").await, "452 4.3.1 Busy, try again later");
+        // Another address is checked at once.
         let start = Instant::now();
         let mut other = lab.connect_from("192.0.2.2").await;
         other.hello().await;
@@ -1309,6 +1387,7 @@ pub mod tests {
         let reply = other.data(BODY).await;
         lab.arrived(&reply, BODY);
         assert!(start.elapsed() < Duration::from_secs(2));
+        // The rest of the first address's messages wait their turn, within the ten seconds.
         for mut client in checking {
             let reply = fast(client.reply()).await;
             lab.arrived(&reply, BODY);
@@ -1316,6 +1395,68 @@ pub mod tests {
         let reply = ninth.data(BODY).await;
         lab.arrived(&reply, BODY);
         assert!(lab.server.uploads.open.lock().unwrap().is_empty());
+        until(|| slots_free(&lab)).await;
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn one_network_holds_at_most_a_quarter_of_the_check_slots() {
+        let lab = Lab::start().await;
+        // Longer than the wait for a slot: the messages that don't get one in time are answered 451.
+        lab.checks.script([Scan::Delay(Duration::from_secs(12)); 8]);
+        let mut checking = vec![];
+        for i in 1..=8 {
+            for _ in 0..2 {
+                let mut client = lab.connect_from(&format!("203.0.113.{i}")).await;
+                client.hello().await;
+                client.envelope(&[TO]).await.unwrap();
+                client.begin().await;
+                client.send(&stuffed(BODY)).await;
+                checking.push(client);
+            }
+        }
+        until(|| lab.server.scans.available_permits() == 24).await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(lab.server.scans.available_permits(), 24);
+        // A sender in another network is checked at once.
+        let start = Instant::now();
+        let mut other = lab.connect_from("198.51.100.1").await;
+        other.hello().await;
+        other.envelope(&[TO]).await.unwrap();
+        let reply = other.data(BODY).await;
+        lab.arrived(&reply, BODY);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let replies = fast(futures_util::future::join_all(
+            checking.iter_mut().map(|client| client.reply()),
+        ))
+        .await;
+        let (done, waited): (Vec<_>, Vec<_>) = replies.iter().partition(|r| accepted(r).is_some());
+        assert_eq!((done.len(), waited.len()), (8, 8));
+        assert!(waited.iter().all(|reply| *reply == LATER), "{waited:?}");
+        for reply in done {
+            lab.arrived(reply, BODY);
+        }
+        until(|| slots_free(&lab)).await;
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn check_slot_shares_are_given_back_when_sessions_end() {
+        let lab = Lab::start().await;
+        lab.checks.always(Scan::Delay(Duration::from_secs(60)));
+        let mut clients = vec![];
+        for _ in 0..6 {
+            let mut client = lab.open().await;
+            client.envelope(&[TO]).await.unwrap();
+            client.begin().await;
+            client.send(&stuffed(BODY)).await;
+            clients.push(client);
+        }
+        // Four hold a slot and two wait for the address's share.
+        until(|| lab.server.scans.available_permits() == 32 - SLOTS_PER_ADDRESS).await;
+        assert!(!slots_free(&lab));
+        lab.task.abort();
+        drop(clients);
+        until(|| slots_free(&lab)).await;
+        assert_eq!((lab.store.put.calls(), lab.api.commit.calls()), (0, 0));
         lab.holds(&[]);
     }
     #[tokio::test]
@@ -2258,9 +2399,11 @@ pub mod tests {
         .await;
     }
     pub fn soak_settings() -> Settings {
+        // Every client of the soak is on one address.
         Settings {
             scans: 32,
             uploads: 40,
+            slot_shares: Some((32, 32)),
             ..Settings::default()
         }
     }

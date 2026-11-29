@@ -4,7 +4,7 @@ use super::{
     checks::Checks,
     config::Config,
     ready::{Dependency, Ready},
-    session::{self, HANDSHAKES, Networks, Server, UPLOADS, Uploads},
+    session::{self, HANDSHAKES, Networks, SLOTS_PER_ADDRESS, Server, Shares, UPLOADS, Uploads},
     store::Store,
 };
 use crate::admission::{Caps, Slot};
@@ -87,7 +87,7 @@ async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
     let ready = Arc::new(Ready::default());
     let checks = Checks::new(&config, ready.clone())?;
     let listener = TcpListener::bind((config.bind, config.port)).await?;
-    let health = TcpListener::bind((config.bind, config.health_port)).await?;
+    let health = TcpListener::bind((config.health_bind, config.health_port)).await?;
     let server = Server {
         hostname: config.hostname,
         limits: LIMITS,
@@ -97,6 +97,7 @@ async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
         checks,
         ready,
         scans: Arc::new(Semaphore::new(config.scan_slots)),
+        slots: Shares::new(SLOTS_PER_ADDRESS, (config.scan_slots / 4).max(1)),
         uploads: Arc::new(Uploads::new(UPLOADS)),
         handshakes: Semaphore::new(HANDSHAKES),
         spool: Arc::new(Semaphore::new(config.spool_bytes)),
@@ -356,6 +357,17 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn the_health_endpoint_may_listen_on_its_own_address() {
+        let (objects, scanners) = (FakeStore::start().await, Fakes::start().await);
+        let api = FakeApi::start(Some(&objects)).await;
+        let mut config = complete(&api, &objects, &scanners, "").unwrap();
+        config.bind = std::net::Ipv4Addr::UNSPECIFIED;
+        config.health_bind = std::net::Ipv4Addr::LOCALHOST;
+        let (_server, listener, health) = open(config).await.unwrap();
+        assert!(listener.local_addr().unwrap().ip().is_unspecified());
+        assert!(health.local_addr().unwrap().ip().is_loopback());
+    }
     #[tokio::test]
     async fn without_either_scanner_the_server_does_not_start() {
         let (objects, scanners) = (FakeStore::start().await, Fakes::start().await);
