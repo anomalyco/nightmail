@@ -207,9 +207,15 @@ impl Api {
             None => Host::Unknown,
         }
     }
-    /// A signed lookup of the server's own name, to see whether the API answers again.
+    /// A signed lookup of the server's own name, to see whether the API answers again. It doesn't see whether a commit
+    /// works, so when only that is broken the server turns ready here and not ready again 30 seconds of failures later.
+    /// Closing that needs a probe of the commit path, which the API doesn't offer.
     pub async fn probe(&self, hostname: &str) -> bool {
-        self.lookup(&hostname.to_ascii_lowercase()).await.is_some()
+        let answered = self.lookup(&hostname.to_ascii_lowercase()).await.is_some();
+        if answered {
+            self.ready.report(Dependency::Api, true);
+        }
+        answered
     }
     /// Records a stored message: the number of receipts and holds that now exist for it, at least one. The API repeats
     /// its answer for a repeated ID, so a try whose answer was lost is sent again as it was.
@@ -268,13 +274,18 @@ impl Api {
             }
             Answer::Nothing => None,
         };
-        self.ready.report(Dependency::Api, claimed.is_some());
+        // Only a failure counts: lookups may work while commits don't, and would hide that.
+        if claimed.is_none() {
+            self.ready.report(Dependency::Api, false);
+        }
         claimed
     }
-    /// A refusal of this one request comes from a working API, so one message can't turn the server not ready.
+    /// A refusal of this one request says nothing about the API: one message can't turn the server not ready, and can't
+    /// hide that the rest fail.
     fn refused(&self, status: u16) {
-        self.ready
-            .report(Dependency::Api, matches!(status, 400 | 409 | 413 | 422));
+        if !matches!(status, 400 | 409 | 413 | 422) {
+            self.ready.report(Dependency::Api, false);
+        }
         tracing::warn!(status, "MX_API_REFUSED");
     }
     fn remembered(&self, name: &str) -> Option<bool> {
@@ -711,6 +722,49 @@ mod tests {
             }
             assert!(ready.ready());
         }
+    }
+    #[tokio::test]
+    async fn a_refusal_of_one_message_does_not_hide_failures() {
+        for status in [400, 409, 413, 422] {
+            let fake = claimed().await;
+            let ready = Arc::new(Ready::default());
+            let api = client(&fake, &ready);
+            fake.commit.always(Fault::Status(status));
+            fake.host.always(Fault::Status(503));
+            assert_eq!(api.host("t1.example.net").await, Host::Unknown);
+            pass(Duration::from_secs(25)).await;
+            assert_eq!(api.host("t1.example.net").await, Host::Unknown);
+            assert_eq!(api.commit(&request()).await, Err(NotRecorded));
+            assert!(ready.ready());
+            pass(Duration::from_secs(5)).await;
+            assert_eq!(api.host("t1.example.net").await, Host::Unknown);
+            assert!(!ready.ready(), "{status}");
+            assert_eq!(api.commit(&request()).await, Err(NotRecorded));
+            assert!(!ready.ready(), "{status}");
+        }
+    }
+    #[tokio::test]
+    async fn lookups_that_work_do_not_hide_commits_that_fail() {
+        let fake = claimed().await;
+        let ready = Arc::new(Ready::default());
+        let api = client(&fake, &ready);
+        fake.commit.always(Fault::Status(503));
+        let start = Instant::now();
+        let mut looked = 0;
+        while ready.ready() {
+            assert_eq!(fast(api.commit(&request())).await, Err(NotRecorded));
+            looked += 1;
+            let host = format!("h{looked}.example.net");
+            assert_eq!(api.host(&host).await, Host::Unclaimed);
+            assert!(looked < 5);
+        }
+        assert_eq!(fake.host.calls(), looked);
+        assert!(start.elapsed() >= Duration::from_secs(30));
+        // Nor do they turn it ready again; only the probe does.
+        assert_eq!(api.host("t1.example.net").await, Host::Claimed);
+        assert!(!ready.ready());
+        assert!(api.probe("mx1.example.net").await);
+        assert!(ready.ready());
     }
     #[tokio::test]
     async fn a_refusal_of_one_message_leaves_the_api_ready() {

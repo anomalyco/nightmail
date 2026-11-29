@@ -16,6 +16,8 @@ const BUDGET: Duration = Duration::from_secs(15);
 #[cfg_attr(not(test), expect(dead_code, reason = "the real checks make these"))]
 pub enum Checked {
     Verdicts(Verdicts),
+    /// The run took too long. These are recorded, but say nothing about whether the checks work.
+    CutOff(Verdicts),
     /// An official signature matched: the one refusal for good that is based on content.
     Virus,
     /// The checks aren't working, which is not the same as slow: the sender keeps the message.
@@ -34,7 +36,7 @@ impl Checks {
     pub async fn run(&self, message: &Stored, peer: IpAddr, helo: &str, from: &str) -> Checked {
         timeout(BUDGET, self.scan(message, peer, helo, from))
             .await
-            .unwrap_or(Checked::Verdicts(Verdicts {
+            .unwrap_or(Checked::CutOff(Verdicts {
                 spf: Verdict::ProcessingFailed,
                 dkim: Verdict::ProcessingFailed,
                 dmarc: Verdict::ProcessingFailed,
@@ -148,8 +150,10 @@ pub mod tests {
         for (delay, passed) in [(14, true), (16, false)] {
             scripted.script([Scan::Delay(Duration::from_secs(delay))]);
             let start = Instant::now();
-            let Checked::Verdicts(verdicts) = fast(run()).await else {
-                panic!("no verdicts")
+            let verdicts = match fast(run()).await {
+                Checked::Verdicts(verdicts) if passed => verdicts,
+                Checked::CutOff(verdicts) if !passed => verdicts,
+                checked => panic!("{checked:?}"),
             };
             let took = start.elapsed();
             assert!(took < BUDGET + Duration::from_secs(1), "{took:?}");

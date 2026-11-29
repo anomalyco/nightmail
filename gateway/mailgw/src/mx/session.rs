@@ -35,10 +35,12 @@ const DATA_IDLE: Duration = Duration::from_secs(180);
 const DATA: Duration = Duration::from_secs(600);
 const DATA_RATE: u64 = 64 << 10;
 const HANDSHAKE: Duration = Duration::from_secs(10);
+/// Handshakes at once. One network's connections (PER_SUBNET) leave room for others.
+pub const HANDSHAKES: usize = 160;
 /// For a whole connection, and the messages on it.
 const CONNECTION: Duration = Duration::from_secs(1800);
 const MESSAGES: u32 = 100;
-/// Messages one address may be sending at once.
+/// Messages one address may have in progress at once, from DATA to the reply.
 pub const UPLOADS: u32 = 8;
 /// How long a whole message waits for a scan slot.
 const SLOT: Duration = Duration::from_secs(10);
@@ -65,12 +67,13 @@ pub struct Server {
     /// senders can't use them up.
     pub scans: Arc<Semaphore>,
     pub uploads: Arc<Uploads>,
+    pub handshakes: Semaphore,
     /// One permit for each byte of a message on disk.
     pub spool: Arc<Semaphore>,
     pub connections: Arc<Mutex<admission::Limits>>,
 }
 
-/// The messages arriving now, by the address they come from.
+/// The messages in progress, by the address they come from.
 pub struct Uploads {
     most: u32,
     open: Mutex<HashMap<IpAddr, u32>>,
@@ -129,8 +132,7 @@ struct Message {
     received: u64,
     started: Instant,
     last: Instant,
-    /// Until the message has arrived.
-    upload: Option<Upload>,
+    _upload: Upload,
 }
 /// How long each stage of a message took, in milliseconds.
 #[derive(Default)]
@@ -151,6 +153,8 @@ pub async fn serve(
     server: &Server,
     tcp: TcpStream,
     ip: IpAddr,
+    // The handshakes of this address.
+    handshakes: &Semaphore,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let end = Instant::now() + CONNECTION;
@@ -254,7 +258,12 @@ pub async fn serve(
                     write(&mut stream, &reply).await?;
                     // What was sent before the handshake is never looked at.
                     src = &[];
-                    stream = Box::new(timeout(HANDSHAKE, tls.accept(stream)).await??);
+                    let handshake = async {
+                        let _address = handshakes.acquire().await?;
+                        let _all = server.handshakes.acquire().await?;
+                        anyhow::Ok(tls.accept(stream).await?)
+                    };
+                    stream = Box::new(timeout(HANDSHAKE, handshake).await??);
                     peer.tls = true;
                     mx.tls_established();
                 }
@@ -302,12 +311,12 @@ impl Server {
             received: 0,
             started: Instant::now(),
             last: Instant::now(),
-            upload: Some(upload),
+            _upload: upload,
         })
     }
-    /// Checks, stores and records a whole message. Its file is gone when this returns.
+    /// Checks, stores and records a whole message. Its file, slot and place among its address's uploads are free again
+    /// when this returns, and not before, so one address can't take every slot.
     async fn finish(&self, mut message: Message, mx: &Mx, peer: &Peer) -> Outcome {
-        drop(message.upload.take());
         let mut took = Took {
             data: ms(message.started),
             ..Took::default()
@@ -351,7 +360,11 @@ impl Server {
             .await;
         took.checks = ms(start);
         let verdicts = match checked {
-            Checked::Verdicts(verdicts) => verdicts,
+            Checked::Verdicts(verdicts) => {
+                self.ready.report(Dependency::Scanner, true);
+                verdicts
+            }
+            Checked::CutOff(verdicts) => verdicts,
             Checked::Virus => {
                 self.ready.report(Dependency::Scanner, true);
                 return ("virus", Outcome::Virus);
@@ -361,7 +374,6 @@ impl Server {
                 return ("checks unavailable", Outcome::Temporary);
             }
         };
-        self.ready.report(Dependency::Scanner, true);
 
         let commit = Commit {
             id: message.id.clone(),
@@ -475,6 +487,8 @@ fn headers(head: &[u8]) -> Headers {
 /// The names and unfolded values of a message's header fields. A line with no end is a field that was cut off.
 fn fields(head: &[u8]) -> Vec<(&[u8], Vec<u8>)> {
     let mut fields: Vec<(&[u8], Vec<u8>)> = vec![];
+    // Whether the last line was a field's, so that an indented one continues it.
+    let mut open = false;
     for line in head.split_inclusive(|&b| b == b'\n') {
         let Some(line) = line.strip_suffix(b"\n") else {
             break;
@@ -484,14 +498,15 @@ fn fields(head: &[u8]) -> Vec<(&[u8], Vec<u8>)> {
             break;
         }
         if line.starts_with(b" ") || line.starts_with(b"\t") {
-            if let Some((_, value)) = fields.last_mut() {
-                // A fold is a space: a tab would go with the other control characters and join the words.
-                value.push(b' ');
-                value.extend_from_slice(&line[1..]);
+            if let Some((_, value)) = fields.last_mut().filter(|_| open) {
+                value.extend_from_slice(line);
             }
         } else if let Some(colon) = line.iter().position(|&b| b == b':') {
             let name = line[..colon].trim_ascii_end();
             fields.push((name, line[colon + 1..].to_vec()));
+            open = true;
+        } else {
+            open = false;
         }
     }
     fields
@@ -499,9 +514,10 @@ fn fields(head: &[u8]) -> Vec<(&[u8], Vec<u8>)> {
 fn text(value: &[u8]) -> String {
     clean(String::from_utf8_lossy(value).trim_ascii(), VALUE)
 }
-/// Without control characters (the database can't store a NUL), and at most this many bytes.
+/// With spaces for tabs, without other control characters (the database can't store a NUL), and at most this many bytes.
 fn clean(value: &str, most: usize) -> String {
-    let mut clean: String = value.chars().filter(|c| !c.is_ascii_control()).collect();
+    let mut clean = value.replace('\t', " ");
+    clean.retain(|c| !c.is_ascii_control());
     clean.truncate(clean.floor_char_boundary(most));
     clean
 }
@@ -517,6 +533,7 @@ pub mod tests {
     use super::*;
     use crate::admission::Caps;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use futures_util::future::join_all;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use std::{
@@ -547,6 +564,7 @@ pub mod tests {
     pub struct Settings {
         pub scans: usize,
         pub uploads: u32,
+        pub handshakes: usize,
         pub spool: usize,
         pub limits: Limits,
         pub caps: Caps,
@@ -557,6 +575,7 @@ pub mod tests {
             Self {
                 scans: 32,
                 uploads: UPLOADS,
+                handshakes: HANDSHAKES,
                 spool: 1 << 30,
                 limits: listen::LIMITS,
                 caps: Caps {
@@ -614,6 +633,7 @@ pub mod tests {
                 ready,
                 scans: Arc::new(Semaphore::new(settings.scans)),
                 uploads: Arc::new(Uploads::new(settings.uploads)),
+                handshakes: Semaphore::new(settings.handshakes),
                 spool: Arc::new(Semaphore::new(settings.spool)),
                 connections: Arc::new(Mutex::new(admission::Limits::new(settings.caps))),
             });
@@ -648,7 +668,8 @@ pub mod tests {
             let tcp = TcpStream::connect(listener.local_addr().unwrap()).await;
             let (server, stop) = (self.server.clone(), self.stop.subscribe());
             let (accepted, ip) = (listener.accept().await.unwrap().0, ip.parse().unwrap());
-            tokio::spawn(async move { serve(&server, accepted, ip, stop).await });
+            let handshakes = Semaphore::new(4);
+            tokio::spawn(async move { serve(&server, accepted, ip, &handshakes, stop).await });
             let stream: Stream = Box::new(tcp.unwrap());
             Client {
                 stream: BufReader::new(stream),
@@ -842,7 +863,9 @@ pub mod tests {
     }
     /// Until something is true that another task is about to make so.
     async fn until(what: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
         while !what() {
+            assert!(start.elapsed() < Duration::from_secs(20), "it never was");
             sleep(Duration::from_millis(5)).await;
         }
     }
@@ -1005,6 +1028,22 @@ pub mod tests {
         lab.holds(&[]);
     }
     #[tokio::test]
+    async fn a_scan_that_is_cut_off_does_not_hide_ones_that_fail() {
+        let lab = Lab::start().await;
+        lab.checks.always(Scan::Unavailable);
+        assert_eq!(lab.deliver(BODY).await, LATER);
+        pass(Duration::from_secs(25)).await;
+        assert_eq!(lab.deliver(BODY).await, LATER);
+        lab.checks.script([Scan::Delay(Duration::from_secs(60))]);
+        let reply = fast(lab.deliver(BODY)).await;
+        let commit = lab.arrived(&reply, BODY);
+        assert_eq!(commit["verdicts"]["virus"], "PROCESSING_FAILED");
+        assert!(lab.server.ready.ready());
+        assert_eq!(lab.deliver(BODY).await, LATER);
+        assert!(!lab.server.ready.ready());
+        lab.holds(&[]);
+    }
+    #[tokio::test]
     async fn checks_that_do_not_work_are_answered_451_and_then_421() {
         let lab = Lab::start().await;
         lab.checks.always(Scan::Unavailable);
@@ -1087,7 +1126,7 @@ pub mod tests {
         let commit = lab.arrived(&reply, BODY);
         assert_eq!(commit["peer"], "192.0.2.2");
         assert!(start.elapsed() < Duration::from_secs(2));
-        // An upload that ends, or whose client goes away, makes room again.
+        // A message that ends, or whose client goes away, makes room again.
         let first = &mut slow[0];
         first.send(b".\r\n").await;
         let reply = first.reply().await;
@@ -1114,6 +1153,39 @@ pub mod tests {
         lab.arrived(&reply, BODY);
         assert!(lab.server.uploads.open.lock().unwrap().is_empty());
         assert_eq!((lab.store.objects(), lab.api.commits().len()), (4, 4));
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn one_address_with_slow_checks_leaves_room_for_another() {
+        let lab = Lab::start().await;
+        let check = Scan::Delay(Duration::from_secs(10));
+        lab.checks.script([check; UPLOADS as usize]);
+        let mut checking = vec![];
+        for _ in 0..UPLOADS {
+            let mut client = lab.open().await;
+            client.envelope(&[TO]).await.unwrap();
+            client.begin().await;
+            client.send(&stuffed(BODY)).await;
+            checking.push(client);
+        }
+        until(|| lab.server.scans.available_permits() == 32 - UPLOADS as usize).await;
+        let mut ninth = lab.open().await;
+        ninth.envelope(&[TO]).await.unwrap();
+        assert_eq!(ninth.say("DATA").await, "452 4.3.1 Busy, try again later");
+        let start = Instant::now();
+        let mut other = lab.connect_from("192.0.2.2").await;
+        other.hello().await;
+        other.envelope(&[TO]).await.unwrap();
+        let reply = other.data(BODY).await;
+        lab.arrived(&reply, BODY);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        for mut client in checking {
+            let reply = fast(client.reply()).await;
+            lab.arrived(&reply, BODY);
+        }
+        let reply = ninth.data(BODY).await;
+        lab.arrived(&reply, BODY);
+        assert!(lab.server.uploads.open.lock().unwrap().is_empty());
         lab.holds(&[]);
     }
     #[tokio::test]
@@ -1447,6 +1519,82 @@ pub mod tests {
         lab.holds(&[]);
     }
     #[tokio::test]
+    async fn handshakes_past_the_limit_wait_their_turn_or_are_closed() {
+        // Below, at and above one address's own share of four.
+        for handshakes in [2, 4, 100] {
+            let lab = Lab::with(Settings {
+                tls: true,
+                handshakes,
+                ..Settings::default()
+            })
+            .await;
+            let start = |mut client: Client| async {
+                assert!(client.say("STARTTLS").await.starts_with("220"));
+                client
+            };
+            // Any number of clients that go on at once are all served.
+            let mut clients = vec![];
+            for _ in 0..12 {
+                clients.push(start(lab.open().await).await);
+            }
+            let shaken = clients.into_iter().map(|client| client.handshake(&lab));
+            for mut client in join_all(shaken).await {
+                assert!(client.say("EHLO c.example.org").await.starts_with("250"));
+            }
+            // Ones that don't hold every place, and nothing else.
+            let began = Instant::now();
+            let mut stalled = vec![];
+            for _ in 0..12 {
+                stalled.push(start(lab.open().await).await);
+            }
+            let held = handshakes.min(4);
+            until(|| lab.server.handshakes.available_permits() == handshakes - held).await;
+            lab.delivers().await;
+            pass(HANDSHAKE).await;
+            for mut client in stalled {
+                assert_eq!(client.reply().await, "");
+            }
+            assert!(began.elapsed() < HANDSHAKE + Duration::from_secs(5));
+            // All of them are free again.
+            assert_eq!(lab.server.handshakes.available_permits(), handshakes);
+            let mut client = start(lab.open().await).await.handshake(&lab).await;
+            assert!(client.say("EHLO c.example.org").await.starts_with("250"));
+            lab.holds(&[]);
+        }
+    }
+    #[tokio::test]
+    async fn plaintext_after_starttls_is_never_executed() {
+        let lab = Lab::with(Settings {
+            tls: true,
+            ..Settings::default()
+        })
+        .await;
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        assert_eq!(client.say("STARTTLS").await, "220 2.0.0 Ready to start TLS");
+        let start = Instant::now();
+        let mut answer = vec![];
+        let (mut read, mut write) = tokio::io::split(client.stream.into_inner());
+        let talk = async {
+            let transaction = format!(
+                "EHLO c.example.org\r\nMAIL FROM:<s@example.org>\r\nRCPT TO:<{TO}>\r\nDATA\r\nx\r\n.\r\n"
+            );
+            while write.write_all(transaction.as_bytes()).await.is_ok() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        // Whether it ends with a TLS alert or a reset, it ends.
+        tokio::join!(talk, async { read.read_to_end(&mut answer).await.ok() });
+        assert!(start.elapsed() < HANDSHAKE);
+        // At most one TLS alert, and no reply.
+        let alert = answer.len() == 7 && answer[0] == 21;
+        assert!(answer.is_empty() || alert, "{answer:?}");
+        assert_eq!((lab.store.put.calls(), lab.api.commit.calls()), (0, 0));
+        assert_eq!(lab.server.handshakes.available_permits(), HANDSHAKES);
+        lab.delivers().await;
+        lab.holds(&[]);
+    }
+    #[tokio::test]
     async fn a_handshake_that_stalls_is_closed() {
         let lab = Lab::with(Settings {
             tls: true,
@@ -1618,6 +1766,16 @@ pub mod tests {
         assert_eq!(headers(&b"From: a\r\n".repeat(20)).from.len(), 8);
         let long = format!("Subject: {}\r\n\r\n", "x".repeat(2_000));
         assert_eq!(headers(long.as_bytes()).subject.unwrap().len(), 998);
+        // An indented line after one that isn't a field continues nothing.
+        let found =
+            headers(b"Subject: a\r\n b\r\nnot a field\r\n c\r\n\td\r\nFrom: e\r\n f\r\n\r\n");
+        assert_eq!(found.subject.as_deref(), Some("a b"));
+        assert_eq!(found.from, ["e f"]);
+        assert_eq!(clean("Hello\tWorld\0\r\n", 998), "Hello World");
+        assert_eq!(
+            headers(b"Subject: Hello\tWorld\r\n\r\n").subject.as_deref(),
+            Some("Hello World")
+        );
         // Never inside a character, and without control characters.
         let wide = format!("Subject: x{}\r\n\r\n", "\u{1f600}".repeat(600));
         assert_eq!(headers(wide.as_bytes()).subject.unwrap().len(), 997);

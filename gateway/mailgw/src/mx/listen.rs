@@ -4,7 +4,7 @@ use super::{
     checks::Checks,
     config::Config,
     ready::{Dependency, Ready},
-    session::{self, Server, UPLOADS, Uploads},
+    session::{self, HANDSHAKES, Server, UPLOADS, Uploads},
     store::Store,
 };
 use crate::admission::{Caps, Slot};
@@ -60,6 +60,7 @@ pub async fn run() -> Result<()> {
         ready,
         scans: Arc::new(Semaphore::new(config.scan_slots)),
         uploads: Arc::new(Uploads::new(UPLOADS)),
+        handshakes: Semaphore::new(HANDSHAKES),
         spool: Arc::new(Semaphore::new(config.spool_bytes)),
         connections: Arc::new(Mutex::new(crate::admission::Limits::new(Caps {
             total: config.connections,
@@ -134,8 +135,8 @@ pub async fn serve(
                     Some(slot) => {
                         let (server, stop) = (server.clone(), stop.clone());
                         connections.spawn(async move {
-                            let _slot = slot;
-                            if let Err(error) = session::serve(&server, tcp, peer.ip(), stop).await {
+                            let ended = session::serve(&server, tcp, peer.ip(), &slot.tls, stop);
+                            if let Err(error) = ended.await {
                                 tracing::debug!(%error, "connection ended before QUIT");
                             }
                         });
