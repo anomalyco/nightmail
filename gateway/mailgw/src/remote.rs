@@ -2667,7 +2667,10 @@ mod tests {
         assert_eq!(&*store.materialize("INBOX", &e).unwrap().raw, b"Hello");
         assert_eq!(store.indexed("INBOX", Field::From, "x").unwrap(), None);
         assert_eq!(store.indexed("INBOX", Field::Subject, "x").unwrap(), None);
-        assert_eq!(store.indexed("INBOX", Field::Subject, "older-api").unwrap(), None);
+        assert_eq!(
+            store.indexed("INBOX", Field::Subject, "older-api").unwrap(),
+            None
+        );
         assert!(matches!(
             store.indexed("INBOX", Field::Subject, "revoked"),
             Err(store::Error::Denied)
