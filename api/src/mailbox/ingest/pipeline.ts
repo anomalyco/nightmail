@@ -107,7 +107,8 @@ function authenticatedFrom(email: Email | null, address: string, mail: ReceivedN
   // signature by a subdomain of the From domain, which DMARC still accepts, so for its mail SPF is aligned only by the envelope.
   const failedDkim = !ownMx && (verdicts.dkim === 'FAIL' || verdicts.dkim === 'GRAY');
   const alignedSpf = verdicts.spf === 'PASS' && (failedDkim || (envelope && ADDRESS.test(envelope) && envelope.split('@')[1] === domain));
-  if (dmarcPass && (alignedSpf || (!signatures.length && verdicts.dkim !== 'PASS'))) return true;
+  // With no signature DMARC passed through SPF; for our own mail server's mail its SPF verdict says so.
+  if (dmarcPass && (alignedSpf || (!signatures.length && verdicts.dkim !== 'PASS' && (!ownMx || verdicts.spf === 'PASS')))) return true;
   // SES doesn't identify the passing signature. With DMARC, require every candidate to
   // cover the date. Without DMARC, only a sole, strictly aligned signature is attributable.
   if (!signatures.length || (!dmarcPass && signatures.length !== 1)) return false;
