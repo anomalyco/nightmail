@@ -10,20 +10,21 @@
 //!
 //! - SPF is the envelope sender's, or the HELO name's for the null sender (RFC 7208).
 //! - A message without a single valid From address is `FAIL` for DKIM and DMARC.
-//! - A signing domain matches the From domain when they are equal, when one is a parent of the other, or when they have
-//!   the same organisational domain. DMARC's own alignment is narrower: it needs the last (RFC 9989), or with `adkim=s`
-//!   and `aspf=s` the very same domain.
+//! - A signing domain matches the From domain when it is that domain or a parent of it. A child or a sibling is another
+//!   domain. This is stricter than DMARC's own alignment, which the DMARC verdict has (RFC 9989: the organisational domain,
+//!   or with `adkim=s` and `aspf=s` the very same domain), so that whoever has a name under a shared parent can't
+//!   pass for it. What SES takes for a match isn't documented.
 //! - A signature is sound if it covers the From field and the whole body (no `l=`), isn't SHA-1 and, for RSA, has a key
 //!   of at least 1024 bits (RFC 8301). An unsound one never passes.
 //! - "Not evaluated" is a message that couldn't be read, whose header is past `HEADER`, or that ran out of time.
 use super::{api::Verdict, spool::Stored};
 use futures_util::TryStreamExt;
 use mail_auth::{
-    AuthenticatedMessage, DkimOutput, DkimResult, DmarcResult, DnsCache, DnsError, Error,
+    AuthenticatedMessage, DkimOutput, DkimResult, DmarcOutput, DmarcResult, DnsCache,
     MessageAuthenticator, NoCache, Parameters, SpfOutput, SpfResult,
     crypto::Algorithm,
     dkim::{DkimError, Signature},
-    dmarc::{DmarcRecord, Policy, Psd, verify::DmarcParameters},
+    dmarc::{Policy, verify::DmarcParameters},
     hickory_resolver::{
         config::{ResolverConfig, ResolverOpts},
         system_conf::read_system_conf,
@@ -66,8 +67,6 @@ pub struct Verdicts {
     pub dmarc: Verdict,
 }
 
-/// A DNS error left the question open.
-struct Open;
 /// The message wasn't evaluated.
 struct Unread;
 
@@ -209,37 +208,26 @@ impl<C: DnsCache> Auth<C> {
                 }
             }
         }
-        let parsed = message.dkim_signatures().iter();
-        let domains: Vec<_> = parsed.map(|s| &s.header.d).chain(&partial).collect();
-        let check = self.matching(&domains, &from);
-        let Ok((matching, open)) = timeout_at(deadline, check).await else {
-            return (Verdict::ProcessingFailed, Verdict::ProcessingFailed);
-        };
-        let matches = |domain: &String| matching.contains(&domain.as_str());
+        let matches = |domain: &str| is_under(&from, domain);
+        let mut parsed = message.dkim_signatures().iter();
+        let matching = parsed.any(|signature| matches(&signature.header.d))
+            || partial.iter().any(|domain| matches(domain));
 
         let mut own = message.clone();
         let mut left = SIGNATURES;
-        own.retain_dkim_signatures(|signature| {
-            let kept = left > 0 && matches(&signature.d) && is_sound(signature);
-            left -= usize::from(kept);
-            kept.then_some(()).ok_or(DkimError::UnsupportedAlgorithm)
-        });
-        let check = self
-            .dns
-            .verify_dkim(Parameters::new(&own).with_cache(&self.cache));
-        let Ok(outputs) = timeout_at(deadline, check).await else {
+        keep(&mut own, &mut left, |signature| matches(&signature.d));
+        let check = Parameters::new(&own).with_cache(&self.cache);
+        let check = timeout_at(deadline, self.dns.verify_dkim(check));
+        let Ok(mut outputs) = check.await else {
             return (Verdict::ProcessingFailed, Verdict::ProcessingFailed);
         };
-        let passed = any(&outputs, |result| matches!(result, DkimResult::Pass));
-        let dkim = if passed {
+        let dkim = if any(&outputs, is_pass) {
             Verdict::Pass
-        } else if open
-            || any(&outputs, |result| {
-                matches!(result, DkimResult::TempError(_))
-            })
-        {
+        } else if any(&outputs, |result| {
+            matches!(result, DkimResult::TempError(_))
+        }) {
             Verdict::ProcessingFailed
-        } else if !matching.is_empty() {
+        } else if matching {
             Verdict::Fail
         } else if unreadable {
             Verdict::ProcessingFailed
@@ -247,27 +235,40 @@ impl<C: DnsCache> Auth<C> {
             Verdict::Gray
         };
 
-        let check = self.dns.verify_dmarc(
-            Parameters::new(DmarcParameters::new(&own, &outputs, spf.domain(), spf))
-                .with_cache(&self.cache),
-        );
-        let Ok(output) = timeout_at(deadline, check).await else {
+        let Ok(mut output) = timeout_at(deadline, self.dmarc(&own, &outputs, spf)).await else {
             return (dkim, Verdict::ProcessingFailed);
         };
+        // A policy can be met by a domain that isn't a match: a child's or a sibling's.
+        let related = |signature: &Signature| {
+            !matches(&signature.d) && last_labels(&signature.d, 2) == last_labels(&from, 2)
+        };
+        let unmet = output.record().is_some() && output.result() != DmarcResult::Pass;
+        let mut kin = message.clone();
+        if unmet {
+            keep(&mut kin, &mut left, related);
+            let check = async {
+                let check = Parameters::new(&kin).with_cache(&self.cache);
+                outputs.extend(self.dns.verify_dkim(check).await);
+                self.dmarc(&own, &outputs, spf).await
+            };
+            output = match timeout_at(deadline, check).await {
+                Ok(output) => output,
+                Err(_) => return (dkim, Verdict::ProcessingFailed),
+            };
+        }
         let dmarc = match (output.result(), output.policy()) {
             (DmarcResult::Pass, _) => Verdict::Pass,
             (DmarcResult::TempError(_), _) => Verdict::ProcessingFailed,
-            // The alignment left open may have been the one that passes.
-            (DmarcResult::Fail(_), _) if open => Verdict::ProcessingFailed,
             (DmarcResult::Fail(_), Policy::Quarantine | Policy::Reject) => Verdict::Fail,
-            // No policy, or one that asks for nothing. Only here do other domains' signatures matter.
+            // No policy, or one that asks for nothing. Only here do unrelated domains' signatures matter.
             _ => {
-                let other = |s: &Signature| !matches(&s.d) && is_domain(&s.d) && is_sound(s);
+                let other = |s: &Signature| !matches(&s.d) && !(unmet && related(s)) && is_sound(s);
                 let verifies = async {
                     let check = self.any_verifies(&message, other, left);
                     timeout_at(deadline, check).await.unwrap_or(false)
                 };
-                if passed || spf.result() == SpfResult::Pass || verifies.await {
+                let passed = any(&outputs, is_pass) || spf.result() == SpfResult::Pass;
+                if passed || verifies.await {
                     Verdict::Gray
                 } else {
                     Verdict::Fail
@@ -275,6 +276,16 @@ impl<C: DnsCache> Auth<C> {
             }
         };
         (dkim, dmarc)
+    }
+    async fn dmarc(
+        &self,
+        message: &AuthenticatedMessage<'_>,
+        dkim: &[DkimOutput<'_>],
+        spf: &SpfOutput,
+    ) -> DmarcOutput {
+        let check = DmarcParameters::new(message, dkim, spf.domain(), spf);
+        let check = Parameters::new(check).with_cache(&self.cache);
+        self.dns.verify_dmarc(check).await
     }
 
     /// Whether one of the first few wanted signatures verifies, tried one at a time up to the first that does.
@@ -294,70 +305,29 @@ impl<C: DnsCache> Auth<C> {
                 kept.then_some(()).ok_or(DkimError::UnsupportedAlgorithm)
             });
             let check = Parameters::new(&one).with_cache(&self.cache);
-            if any(&self.dns.verify_dkim(check).await, |result| {
-                matches!(result, DkimResult::Pass)
-            }) {
+            if any(&self.dns.verify_dkim(check).await, is_pass) {
                 return true;
             }
         }
         false
     }
-
-    /// The signing domains that match the From domain, and whether a DNS error left one open.
-    async fn matching<'d>(&self, domains: &[&'d String], from: &str) -> (Vec<&'d str>, bool) {
-        let (mut matching, mut open) = (vec![], false);
-        let mut asked: Vec<&str> = vec![];
-        for domain in domains.iter().map(|domain| domain.as_str()) {
-            if matching.contains(&domain) || asked.contains(&domain) || !is_domain(domain) {
-                continue;
-            }
-            if is_under(domain, from) || is_under(from, domain) {
-                matching.push(domain);
-            } else if last_labels(domain, 2) == last_labels(from, 2) && asked.len() < SIGNATURES {
-                asked.push(domain);
-                match self.is_same_organisation(domain, from).await {
-                    Ok(true) => matching.push(domain),
-                    Ok(false) => {}
-                    Err(Open) => open = true,
-                }
-            }
-        }
-        (matching, open)
-    }
-    async fn is_same_organisation(&self, domain: &str, from: &str) -> Result<bool, Open> {
-        Ok(match self.organisation(from).await? {
-            None => false,
-            Some(organisation) => {
-                is_under(domain, organisation)
-                    && self.organisation(domain).await? == Some(organisation)
-            }
-        })
-    }
-    /// The organisational domain, by the DMARC records at a name and above it (RFC 9989, section 4.10).
-    async fn organisation<'d>(&self, domain: &'d str) -> Result<Option<&'d str>, Open> {
-        let labels = domain.split('.').count();
-        let (mut count, mut found) = (labels, None);
-        while count > 0 {
-            let name = last_labels(domain, count);
-            let record = self
-                .dns
-                .txt_lookup::<DmarcRecord>(format!("_dmarc.{name}."), self.cache.txt())
-                .await;
-            match record.map(|record| record.psd.clone()) {
-                Ok(Psd::Default) => found = Some(name),
-                Ok(Psd::Yes) if count < labels => return Ok(Some(last_labels(domain, count + 1))),
-                Ok(Psd::Yes | Psd::No) => return Ok(Some(name)),
-                Err(Error::Dns(DnsError::RecordNotFound(_) | DnsError::InvalidRecordType)) => {}
-                Err(Error::Dns(DnsError::Resolver(_))) => return Err(Open),
-                Err(_) => return Ok(None),
-            }
-            // A long name is asked itself, then from its seventh label up.
-            count = if count >= 8 { 7 } else { count - 1 };
-        }
-        Ok(found)
-    }
 }
 
+/// Keeps the sound ones of the wanted signatures, while there are some left to verify.
+fn keep(
+    message: &mut AuthenticatedMessage<'_>,
+    left: &mut usize,
+    wanted: impl Fn(&Signature) -> bool,
+) {
+    message.retain_dkim_signatures(|signature| {
+        let kept = *left > 0 && wanted(signature) && is_sound(signature);
+        *left -= usize::from(kept);
+        kept.then_some(()).ok_or(DkimError::UnsupportedAlgorithm)
+    });
+}
+fn is_pass(result: &DkimResult) -> bool {
+    matches!(result, DkimResult::Pass)
+}
 fn any(outputs: &[DkimOutput<'_>], wanted: fn(&DkimResult) -> bool) -> bool {
     outputs.iter().any(|output| wanted(output.result()))
 }
@@ -448,9 +418,10 @@ mod tests {
     use crate::mx::spool::Spool;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use mail_auth::{
-        Negative, RecordSet, ResolverCache, TxtRecord,
+        DnsError, Error, Negative, RecordSet, ResolverCache, TxtRecord,
         crypto::Ed25519Key,
         dkim::{Canonicalization, DkimSigner, DomainKey},
+        dmarc::DmarcRecord,
         dns::TxtRecordParser,
         headers::HeaderWriter,
         hickory_resolver::{
@@ -944,27 +915,22 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn parents_children_and_organisations_match() {
+    async fn a_parent_matches_and_dmarc_aligns_by_itself() {
         let key = Key::new();
         let from = |domain: &str| MESSAGE.replace("ann@example.org", &format!("ann@{domain}"));
         let dkim = |domain: &str| (format!("s._domainkey.{domain}"), key.record.clone());
+        let none = ("_dmarc.example.org", "v=DMARC1; p=none");
+        let strict = ("_dmarc.example.org", "v=DMARC1; p=reject; adkim=s");
+        let registry = ("_dmarc.example.org", "v=DMARC1; p=reject; psd=y");
+        let own = ("_dmarc.one.example.org", "v=DMARC1; p=reject; psd=n");
         for (author, signer, policies, expected) in [
-            // The policy is the parent's: for its subdomain, and between two of them.
+            // The domain itself, its parents, its children and siblings; without a policy and with the parent's.
+            ("example.org", "example.org", vec![], ["PASS", "GRAY"]),
+            ("example.org", "example.org", vec![REJECT], ["PASS", "PASS"]),
+            ("news.example.org", "example.org", vec![], ["PASS", "GRAY"]),
             (
                 "news.example.org",
                 "example.org",
-                vec![REJECT],
-                ["PASS", "PASS"],
-            ),
-            (
-                "example.org",
-                "mail.example.org",
-                vec![REJECT],
-                ["PASS", "PASS"],
-            ),
-            (
-                "news.example.org",
-                "mail.example.org",
                 vec![REJECT],
                 ["PASS", "PASS"],
             ),
@@ -974,6 +940,36 @@ mod tests {
                 vec![REJECT],
                 ["PASS", "PASS"],
             ),
+            ("example.org", "org", vec![], ["PASS", "GRAY"]),
+            ("example.org", "mail.example.org", vec![], ["GRAY", "GRAY"]),
+            (
+                "example.org",
+                "mail.example.org",
+                vec![REJECT],
+                ["GRAY", "PASS"],
+            ),
+            (
+                "example.org",
+                "mail.example.org",
+                vec![none],
+                ["GRAY", "PASS"],
+            ),
+            (
+                "one.example.org",
+                "two.example.org",
+                vec![],
+                ["GRAY", "GRAY"],
+            ),
+            (
+                "one.example.org",
+                "two.example.org",
+                vec![REJECT],
+                ["GRAY", "PASS"],
+            ),
+            // Names that only end alike, and others.
+            ("example.org", "ample.org", vec![], ["GRAY", "GRAY"]),
+            ("example.org", "ample.org", vec![REJECT], ["GRAY", "FAIL"]),
+            ("example.org", "notexample.org", vec![], ["GRAY", "GRAY"]),
             (
                 "example.org",
                 "notexample.org",
@@ -990,47 +986,46 @@ mod tests {
             (
                 "one.example.org",
                 "two.example.org",
-                vec![("_dmarc.example.org", "v=DMARC1; p=reject; psd=y")],
+                vec![registry],
                 ["GRAY", "FAIL"],
             ),
             (
                 "one.example.org",
                 "example.org",
-                vec![
-                    REJECT,
-                    ("_dmarc.one.example.org", "v=DMARC1; p=reject; psd=n"),
-                ],
+                vec![REJECT, own],
                 ["PASS", "FAIL"],
             ),
-            // DMARC wants the very same domain; a DKIM match doesn't.
+            (
+                "one.example.org",
+                "x.one.example.org",
+                vec![REJECT, own],
+                ["GRAY", "PASS"],
+            ),
+            // Strict DMARC wants the very same domain; a match doesn't.
+            (
+                "news.example.org",
+                "example.org",
+                vec![strict],
+                ["PASS", "FAIL"],
+            ),
             (
                 "example.org",
                 "mail.example.org",
-                vec![("_dmarc.example.org", "v=DMARC1; p=reject; adkim=s")],
-                ["PASS", "FAIL"],
+                vec![strict],
+                ["GRAY", "FAIL"],
             ),
-            // No policies: a parent and its child match, and nobody else does.
-            ("news.example.org", "example.org", vec![], ["PASS", "GRAY"]),
-            ("example.org", "mail.example.org", vec![], ["PASS", "GRAY"]),
-            ("example.org", "notexample.org", vec![], ["GRAY", "GRAY"]),
-            (
-                "one.example.org",
-                "two.example.org",
-                vec![],
-                ["GRAY", "GRAY"],
-            ),
+            // Which organisation it is couldn't be asked.
             (
                 "example.org",
                 "mail.example.org",
                 vec![REJECT, ("_dmarc.mail.example.org", "servfail")],
-                ["PASS", "PROCESSING_FAILED"],
+                ["GRAY", "PROCESSING_FAILED"],
             ),
-            // Siblings may be one organisation, but which it is couldn't be asked.
             (
                 "one.example.org",
                 "two.example.org",
                 vec![REJECT, ("_dmarc.two.example.org", "servfail")],
-                ["PROCESSING_FAILED", "PROCESSING_FAILED"],
+                ["GRAY", "PROCESSING_FAILED"],
             ),
             (
                 "one.example.org",
@@ -1046,6 +1041,35 @@ mod tests {
             let verdicts = check(&records, &message).await;
             assert_eq!(verdicts[1..], expected, "{author} {signer} {policies:?}");
         }
+        // A child's signature that doesn't hold, or whose key couldn't be asked for.
+        let child = key.sign("mail.example.org", SIGNED, MESSAGE);
+        let changed = child.replace("hello", "hullo");
+        let unsound = key.sign("mail.example.org", &["To"], MESSAGE);
+        let public = ("s._domainkey.mail.example.org", key.record.as_str());
+        let silent = ("s._domainkey.mail.example.org", "silent");
+        for (records, message, dmarc) in [
+            (vec![public], &changed, "FAIL"),
+            (vec![public, REJECT], &changed, "FAIL"),
+            (vec![public, REJECT], &unsound, "FAIL"),
+            (vec![silent], &child, "FAIL"),
+            (vec![silent, REJECT], &child, "PROCESSING_FAILED"),
+            (vec![silent, strict], &child, "FAIL"),
+        ] {
+            let expected = ["GRAY", "GRAY", dmarc];
+            assert_eq!(check(&records, message).await, expected, "{records:?}");
+        }
+        // It isn't asked for when the domain itself has signed, and then it can't hold up the verdict.
+        let both = key.sign("example.org", SIGNED, &child);
+        let started = Instant::now();
+        let records = [silent, REJECT, (KEY, key.record.as_str())];
+        assert_eq!(check(&records, &both).await, ["GRAY", "PASS", "PASS"]);
+        assert!(started.elapsed() < TRY);
+        // A match that fails stays a failure next to a child that passes.
+        let both = both.replace("d=example.org; s=s;", "d=example.org; s=no;");
+        assert_eq!(
+            check(&[public, REJECT], &both).await,
+            ["GRAY", "FAIL", "PASS"]
+        );
         // SPF of the parent, for a subdomain.
         let message = from("news.example.org");
         assert_eq!(
