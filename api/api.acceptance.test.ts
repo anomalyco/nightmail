@@ -43372,6 +43372,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       sent.push({ name, input: cmd.input });
       // The store's own conditions, as S3 applies them: an If-Match that holds wins over an unmodified-since that doesn't.
       const source = String(cmd.input.CopySource ?? '').split('/').slice(1).join('/'), copied = modified.get(source);
+      if ((cmd.input.IfMatch && cmd.input.IfMatch !== '"fixture"') || (cmd.input.CopySourceIfMatch && cmd.input.CopySourceIfMatch !== '"fixture"')) throw precondition();
       if (name === 'GetObjectCommand' && !cmd.input.IfMatch && cmd.input.IfUnmodifiedSince && (modified.get(cmd.input.Key) ?? 0) > cmd.input.IfUnmodifiedSince) throw precondition();
       if (cmd.input.CopySourceIfUnmodifiedSince && !cmd.input.CopySourceIfMatch && copied && copied > cmd.input.CopySourceIfUnmodifiedSince) throw precondition();
       if (name === 'HeadObjectCommand' || name === 'GetObjectCommand') assert.equal(cmd.input.Bucket, bucket);
@@ -43385,6 +43386,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         return { ContentLength: object.length, ETag: '"fixture"', LastModified: modified.get(cmd.input.Key), Metadata: metadata.get(cmd.input.Key), ...(check && !unsummed.has(cmd.input.Key) ? { ChecksumSHA256: createHash('sha256').update(object).digest('base64') } : {}) };
       }
       if (name === 'GetObjectCommand') return { Body: { transformToByteArray: async () => new Uint8Array(object!) } };
+      // A copy lands as a new object, written now.
+      if (name === 'CopyObjectCommand' && staged.has(source)) { staged.set(cmd.input.Key, staged.get(source)!); modified.set(cmd.input.Key, new Date()); }
       return {};
     });
     await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,receiving_state,inbound_bucket,inbound_topic_arn) VALUES($1,$2,'ready','ready',$3,$4)
@@ -43642,16 +43645,31 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.deepEqual((await f.receipts(p.id)).map(r => r.error), ['MAILBOX_VIRUS_QUARANTINED']);
         return p;
       };
-      const acceptSes = async (p: Json) => (await import('./src/mailbox/ingest/pipeline.js')).acceptInboundNotification(runtime, { topicArn: f.topic, region: f.region, message: { notificationType: 'Received',
+      const acceptSes = async (p: Json, orphan?: { etag: string; bindingWorkspace: null }) => (await import('./src/mailbox/ingest/pipeline.js')).acceptInboundNotification(runtime, { topicArn: f.topic, region: f.region, message: { notificationType: 'Received',
         mail: { messageId: p.id, source: p.mailFrom, timestamp: p.receivedAt, commonHeaders: p.headers },
         receipt: { timestamp: p.receivedAt, recipients: p.recipients, ...Object.fromEntries(Object.entries(p.verdicts as Record<string, string>).map(([k, v]) => [k + 'Verdict', { status: v }])),
-          action: { type: 'S3', bucketName: f.bucket, topicArn: f.topic, objectKey: 'staging/' + p.id } } } });
+          action: { type: 'S3', bucketName: f.bucket, topicArn: f.topic, objectKey: 'staging/' + p.id } } } }, orphan);
       // The latest an object of this ID may have been written: an hour after the ID was made.
       const bound = (id: string) => new Date([...id.slice(3, 13)].reduce((ms, c) => ms * 32 + crockford.indexOf(c), 0) + 60 * minute);
       const conditions = (id: string, name: string) => commands('staging/' + id).filter(c => c.name === name).map(c => c.input.CopySourceIfUnmodifiedSince?.getTime() ?? null);
       const ours = await quarantined('mx'), theirs = await quarantined('ses');
       assert.deepEqual(conditions(ours.id, 'CopyObjectCommand'), [bound(ours.id).getTime()]);
       assert.deepEqual(conditions(theirs.id, 'CopyObjectCommand'), [null]);
+      // The store refuses the quarantine copy of an object written after its hour (the copy comes before any head): read as
+      // a missing object, settled at once.
+      const virus = { spf: 'PASS', dkim: 'PASS', dmarc: 'PASS', spam: 'PASS', virus: 'PROCESSING_FAILED' };
+      const late = f.seal({ ...f.stage(mxMessage(to), [to]), verdicts: virus });
+      assert.deepEqual((await f.rpc(late)).body, { recorded: 1, queued: 1 });
+      f.modified.set('staging/' + late.id, new Date(bound(late.id).getTime() + minute));
+      await f.ingest(late.id);
+      assert.deepEqual((await f.receipts(late.id)).map(r => [r.status, r.error]), [['failed', 'RAW_MESSAGE_MISSING']]);
+      assert.deepEqual(commands('staging/' + late.id).filter(c => c.name !== 'HeadObjectCommand' || c.input.ChecksumMode !== 'ENABLED').map(c => c.name), ['CopyObjectCommand']);
+      assert.equal((await db.query("SELECT count(*)::int AS n FROM jobs WHERE workspace_id=$1 AND type='mailbox.ingest' AND payload->>'sesMessageId'=$2 AND status IN ('pending','running')", [f.wid, late.id])).rows[0].n, 0);
+      // An SES receipt's refused copy (its staged object no longer the one inspected) is a storage failure, retried as before.
+      const changed = f.seal({ ...f.stage(mxMessage(to), [to], unique('ses')), verdicts: virus });
+      assert.equal(await acceptSes(changed, { etag: '"inspected"', bindingWorkspace: null }), 1);
+      await assert.rejects(f.ingest(changed.id), (e: Json) => e.code === 'MAILBOX_RAW_UNAVAILABLE' && e.retryable === true && e.status === 503);
+      assert.deepEqual((await f.receipts(changed.id)).map(r => [r.status, r.error]), [['pending', null]]);
       // A billing hold parks the object under held/.
       await db.query("SELECT billing_post($1,'adjustment','adjustment:mx-hold',-100000,0,'{}','operator:fixture')", [f.wid]);
       await db.query("UPDATE billing_accounts SET mode='prepaid',unpaid_since=now()-interval '8 days' WHERE workspace_id=$1", [f.wid]);
@@ -43671,6 +43689,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // An own-MX object's read carries it.
       const read = f.stage(mxMessage(to), [to]);
       await db.query("UPDATE billing_config SET receive_hold=false");
+      // Released, the held receipt is read from its held/ copy, ours, whenever that was written: delivered.
+      f.modified.set('held/' + ourHold.id, new Date(bound(ourHold.id).getTime() + minute));
+      await db.query('SELECT billing_release_receive_holds($1,500)', [f.wid]);
+      await f.ingest(ourHold.id);
+      assert.deepEqual([(await f.receipts(ourHold.id)).map(r => [r.status, r.error]), (await f.messages(ourHold.id)).length], [[['processed', null]], 1]);
       assert.deepEqual((await f.rpc(read)).body, { recorded: 1, queued: 1 });
       await f.ingest(read.id);
       assert.deepEqual(commands('staging/' + read.id).filter(c => c.name === 'GetObjectCommand' || c.name === 'CopyObjectCommand').map(c => (c.input.IfUnmodifiedSince ?? c.input.CopySourceIfUnmodifiedSince)?.getTime()), commands('staging/' + read.id).filter(c => c.name === 'GetObjectCommand' || c.name === 'CopyObjectCommand').map(() => bound(read.id).getTime()));
