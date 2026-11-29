@@ -51,6 +51,10 @@ function clientEncoding(request: Request): 'br' | 'gzip' | null {
   return accepted.has('br') ? 'br' : accepted.has('gzip') ? 'gzip' : null;
 }
 
+// Our own inbound mail server's key (protocol/mx.ts), only while it is on, as loadConfig decides: no lane of its own otherwise.
+const mxInboundKey = (env: Env) => ('MULTI_TENANT' in env ? env.MULTI_TENANT : undefined) === 'true' && setting(env, 'MX_INBOUND_REGION')
+  && 'MX_INBOUND_TOKEN' in env ? env.MX_INBOUND_TOKEN : undefined;
+
 // /llms.txt: the API's, with the website's own pages under its title when the dashboard build lists them (site-index.ts).
 async function withSitePages(response: Response, assets: Fetcher, url: URL): Promise<Response> {
   const site = await assets.fetch(new Request(new URL(SITE_INDEX, url))).catch(() => null);
@@ -413,7 +417,7 @@ export default {
       // verifies the signature before looking up a topic or queuing feedback.
       const feedbackIngress = core.snsIngress(pathname) && request.method === 'POST';
       const lane = gatewayLane(request.method,pathname,request.headers,'MAILGW_API_TOKEN' in env ? env.MAILGW_API_TOKEN : undefined)
-        ?? mxLane(request.method,pathname,request.headers,'MX_INBOUND_TOKEN' in env ? env.MX_INBOUND_TOKEN : undefined);
+        ?? mxLane(request.method,pathname,request.headers,mxInboundKey(env));
       if (!feedbackIngress && !(await env.ADMISSION.limit({ key: lane ?? `bane:default:${peer}` })).success) return core.admissionDenied();
       const admissionMs = performance.now() - admissionStarted;
       const headers = new Headers(request.headers);

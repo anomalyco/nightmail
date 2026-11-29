@@ -43246,10 +43246,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // Our own inbound mail server (src/protocol/mx.ts): it stores a message in the pool's staging/ prefix, then commits it here.
   const mxPath = '/internal/v1/mx', mxHash = (s: string | Uint8Array) => createHash('sha256').update(s).digest('hex');
   const mxId = () => 'mx-' + Array.from(randomBytes(26), b => '0123456789ABCDEFGHJKMNPQRSTVWXYZ'[b % 32]).join('');
-  const mxHeaders = (body: string, host: string, key: string, at = Date.now()): Record<string, string> => {
+  const mxHeaders = (body: string, host: string, key: string, at = Date.now(), path = mxPath): Record<string, string> => {
     const ts = String(Math.floor(at / 1000)), content = mxHash(body), scope = mxHash(host);
     return { 'content-type': 'application/json', 'x-bane-timestamp': ts, 'x-bane-content': content, 'x-bane-scope': scope,
-      'x-bane-signature': createHmac('sha256', key).update(['POST', mxPath, ts, content, scope].join('\n')).digest('hex') };
+      'x-bane-signature': createHmac('sha256', key).update(['POST', path, ts, content, scope].join('\n')).digest('hex') };
   };
   const mxReceived = (id: string) => `Received: from mail.example.org ([203.0.113.9])\r\n\tby mx1.fixture.invalid with ESMTPS id ${id};\r\n\tSun, 29 Nov 2026 18:04:05 +0000\r\n`;
   // A Hosted workspace receiving on one host of the shared pool, staged and stored objects in memory, and a signed caller.
@@ -43260,13 +43260,21 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     Object.assign(runtime.config, { multiTenant: true, aws: { accessKeyId: 'synthetic', secretAccessKey: 'synthetic' }, mxInbound: { token: key, region } });
     const staged = new Map<string, Buffer>(), stored = new Map<string, Buffer>();
     runtime.mailR2 = { write: true, name: 'mx-fixture', bucket: { put: async (k: string, b: Uint8Array) => { stored.set(k, Buffer.from(b)); } } } as unknown as typeof runtime.mailR2;
-    t.mock.method(S3Client.prototype, 'send', async (cmd: any) => {
-      const object = staged.get(cmd.input.Key);
-      if (cmd.constructor.name === 'HeadObjectCommand') {
-        if (!object) throw Object.assign(new Error('missing'), { name: 'NotFound' });
-        return { ContentLength: object.length, ETag: '"fixture"', ...(cmd.input.ChecksumMode === 'ENABLED' ? { ChecksumSHA256: createHash('sha256').update(object).digest('base64') } : {}) };
+    // onCheck answers the commit's own check of an object instead; unsummed objects were stored without a SHA-256.
+    const s3: { onCheck?: (signal: AbortSignal) => unknown } = {}, unsummed = new Set<string>();
+    t.mock.method(S3Client.prototype, 'send', async (cmd: any, options?: { abortSignal?: AbortSignal }) => {
+      const object = staged.get(cmd.input.Key), name = cmd.constructor.name, check = name === 'HeadObjectCommand' && cmd.input.ChecksumMode === 'ENABLED';
+      if (name === 'HeadObjectCommand' || name === 'GetObjectCommand') assert.equal(cmd.input.Bucket, bucket);
+      if (check) {
+        assert.equal(cmd.input.ExpectedBucketOwner, account);
+        assert.ok(options?.abortSignal instanceof AbortSignal);
+        await s3.onCheck?.(options.abortSignal);
       }
-      if (cmd.constructor.name === 'GetObjectCommand') return { Body: { transformToByteArray: async () => new Uint8Array(object!) } };
+      if (name === 'HeadObjectCommand') {
+        if (!object) throw Object.assign(new Error('missing'), { name: 'NotFound' });
+        return { ContentLength: object.length, ETag: '"fixture"', ...(check && !unsummed.has(cmd.input.Key) ? { ChecksumSHA256: createHash('sha256').update(object).digest('base64') } : {}) };
+      }
+      if (name === 'GetObjectCommand') return { Body: { transformToByteArray: async () => new Uint8Array(object!) } };
       return {};
     });
     await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,receiving_state,inbound_bucket,inbound_topic_arn) VALUES($1,$2,'ready','ready',$3,$4)
@@ -43281,8 +43289,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,receiving_host,catch_all) VALUES($1,$2,$3,$4,$5,$6,$4,'store')", [unique('mdom'), wid, id, name, region, routing ? 'active' : 'waiting_for_mx']);
     };
     await domain(host);
-    const post = async (body: string, headers: Record<string, string>) => {
-      const response = await fetch(new Request(PUBLIC_ORIGIN + mxPath, { method: 'POST', body, headers }));
+    const post = async (body: string, headers: Record<string, string>, init: { path?: string; signal?: AbortSignal } = {}) => {
+      const response = await fetch(new Request(PUBLIC_ORIGIN + (init.path ?? mxPath), { method: 'POST', body, headers, signal: init.signal ?? null }));
       return { status: response.status, body: await response.json() as Json };
     };
     const rpc = (body: Json, name = String(body.host ?? body.recipients[0].split('@')[1]).toLowerCase()) => { const raw = JSON.stringify(body); return post(raw, mxHeaders(raw, name, key)); };
@@ -43309,7 +43317,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     // Everything a commit can write.
     const written = async () => (await db.query(`SELECT (SELECT count(*)::int FROM mail_receipts WHERE bucket=$1) AS receipts,(SELECT count(*)::int FROM mail_receipt_holds WHERE bucket=$1) AS holds,
       (SELECT count(*)::int FROM mail_ignored_staging WHERE bucket=$1) AS ignored,(SELECT count(*)::int FROM jobs WHERE workspace_id=$2 AND type='mailbox.ingest') AS jobs`, [bucket, wid])).rows[0];
-    return { wid, key, region, bucket, topic, host, staged, stored, domain, post, rpc, request, stage, ingest, receipts, holds, messages, inboxes, metered, written };
+    return { wid, key, region, bucket, topic, host, staged, stored, s3, unsummed, domain, post, rpc, request, stage, ingest, receipts, holds, messages, inboxes, metered, written };
   }
   const mxMessage = (to: string, body = 'Hello.\r\n') => `From: Sender <sender@example.org>\r\nTo: ${to}\r\nSubject: Hello\r\nDate: Sun, 29 Nov 2026 18:04:00 +0000\r\nMessage-ID: <${randomUUID()}@example.org>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${body}`;
 
@@ -43387,6 +43395,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const unrouted = f.stage(mxMessage(`a@${waiting}`), [`a@${waiting}`]);
       for (let i = 0; i < 2; i++) assert.deepEqual((await f.rpc(unrouted)).body, { recorded: 1, queued: 0 });
       assert.deepEqual([(await f.receipts(unrouted.id)).length, (await f.holds(unrouted.id)).map(h => h.status)], [0, ['held']]);
+      // One recipient that routes and one that waits: both are recorded, and counted the same again.
+      const both = f.stage(mxMessage(to), [to, `a@${waiting}`]);
+      await db.query('UPDATE mail_receive_limits SET message_limit=1000 WHERE workspace_id=$1', [f.wid]);
+      for (let i = 0; i < 2; i++) assert.equal((await f.rpc(both)).body.recorded, 2);
+      assert.deepEqual([(await f.receipts(both.id)).map(r => r.recipients), (await f.holds(both.id)).map(h => h.recipients)], [[[to]], [[`a@${waiting}`]]]);
       // Nobody's host: nothing is recorded, so the server never says it was accepted.
       const nobody = f.stage(mxMessage('a@unclaimed.invalid'), ['a@unclaimed.invalid']);
       assert.deepEqual((await f.rpc(nobody)).body, { recorded: 0, queued: 0 });
@@ -43410,6 +43423,17 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.deepEqual(answers.map(a => [a.status, a.body.recorded]), [[200, 1], [200, 1]]);
     assert.equal(answers.reduce((n, a) => n + a.body.queued, 0), 1);
     assert.deepEqual(await f.written(), { receipts: 1, holds: 0, ignored: 0, jobs: 1 });
+    // A commit that waits on another transaction's lock gives up within the server's patience, and writes nothing later.
+    const late = f.stage(mxMessage(`a@${f.host}`), [`a@${f.host}`]), started = performance.now();
+    await g.query('BEGIN');
+    try {
+      await g.query('UPDATE mail_receive_windows SET messages=messages WHERE workspace_id=$1', [w]);
+      const refused = await f.rpc(late), ms = performance.now() - started;
+      assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.retryable], [503, 'DATABASE_UNAVAILABLE', true]);
+      assert.ok(ms > 3500 && ms < 6000, `${ms.toFixed(0)} ms`);
+    } finally { await g.query('ROLLBACK'); }
+    assert.deepEqual(await f.receipts(late.id), []);
+    assert.deepEqual((await f.rpc(late)).body, { recorded: 1, queued: 1 });
   });
   test('own MX: nothing is written for an object, ID, time or signature that does not check out, or while it is off', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
@@ -43423,6 +43447,22 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await refused('missing object', f.rpc({ ...p, id: mxId() }), 409, 'MX_OBJECT_MISMATCH');
       await refused('wrong size', f.rpc({ ...p, size: p.size + 1 }), 409, 'MX_OBJECT_MISMATCH');
       await refused('wrong checksum', f.rpc({ ...p, sha256: mxHash('other') }), 409, 'MX_OBJECT_MISMATCH');
+      f.unsummed.add('staging/' + p.id);
+      await refused('stored without a checksum', f.rpc(p), 409, 'MX_OBJECT_MISMATCH');
+      f.unsummed.clear();
+      const failing = (name: string, httpStatusCode?: number) => () => { throw Object.assign(new Error('synthetic'), { name, ...(httpStatusCode ? { $metadata: { httpStatusCode } } : {}) }); };
+      for (const name of ['NotFound', 'NoSuchKey', 'UnknownError']) { f.s3.onCheck = failing(name, 404); await refused('404 ' + name, f.rpc(p), 409, 'MX_OBJECT_MISMATCH'); }
+      for (const [name, status] of [['ServiceUnavailable', 503], ['SlowDown', 503], ['InternalError', 500], ['AccessDenied', 403], ['403', 403], ['TimeoutError', undefined]] as const) { f.s3.onCheck = failing(name, status); await refused('S3 ' + name, f.rpc(p), 503, 'MX_OBJECT_UNAVAILABLE'); }
+      // A check that doesn't answer is given up after 3 seconds.
+      f.s3.onCheck = signal => new Promise((_, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))));
+      const started = performance.now();
+      await refused('S3 does not answer', f.rpc(p), 503, 'MX_OBJECT_UNAVAILABLE');
+      assert.ok(performance.now() - started > 2500 && performance.now() - started < 4500);
+      // The caller has gone by the time the object is checked: nothing is written for it.
+      const gone = new AbortController();
+      f.s3.onCheck = () => gone.abort();
+      await refused('caller gone', f.post(raw, mxHeaders(raw, f.host, f.key), { signal: gone.signal }), 503, 'MX_OBJECT_UNAVAILABLE');
+      f.s3.onCheck = undefined;
       // The ID: an SES object that exists is not ours to commit, whatever it is called.
       for (const id of ['o3vrnil0e2ic28trm7dfhrc2v0clambda4nbp0g1', 'mx-01JDK4Z000000000000000000', 'mx-01JDK4Z00000000000000000000', 'mx-01jdk4z0000000000000000000', 'mx-01JDK4Z000000000000000000U', 'MX-01JDK4Z0000000000000000000', 'mx-01JDK4Z0000000000000000000\n', '../mx-01JDK4Z0000000000000000000']) {
         f.staged.set('staging/' + id, f.staged.get('staging/' + p.id)!);
@@ -43432,10 +43472,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       for (const minutes of [-6, 6]) await refused(`${minutes} minutes`, f.rpc({ ...p, receivedAt: new Date(Date.now() + minutes * 60_000).toISOString() }), 422, 'INVALID_REQUEST');
       for (const [label, change] of [['size', { size: 40 * 1024 * 1024 + 1 }], ['no recipient', { recipients: [] }], ['101 recipients', { recipients: Array.from({ length: 101 }, (_, i) => `r${i}@${f.host}`) }], ['not an address', { recipients: [to, 'nobody'] }],
         ['a verdict of no known kind', { verdicts: { ...p.verdicts, spam: 'OK' } }], ['a missing verdict', { verdicts: { ...p.verdicts, virus: undefined } }], ['9 From fields', { headers: { ...p.headers, from: Array(9).fill('a@example.org') } }], ['long From', { headers: { ...p.headers, from: ['f'.repeat(999)] } }],
-        ['long subject', { headers: { ...p.headers, subject: 's'.repeat(999) } }], ['long Message-ID', { headers: { ...p.headers, messageId: 'm'.repeat(999) } }], ['long HELO', { helo: 'h'.repeat(256) }], ['long peer', { peer: '1'.repeat(65) }],
-        ...['\0', '\r\n', '\x1f', '\x7f'].flatMap(c => [['From', { headers: { ...p.headers, from: ['a' + c] } }], ['subject', { headers: { ...p.headers, subject: 'a' + c } }], ['Message-ID', { headers: { ...p.headers, messageId: 'a' + c } }], ['HELO', { helo: 'a' + c }]].map(([name, change]) => [`${name} with ${JSON.stringify(c)}`, change]))] as [string, Json][])
+        ['long subject', { headers: { ...p.headers, subject: 's'.repeat(999) } }], ['long Message-ID', { headers: { ...p.headers, messageId: 'm'.repeat(999) } }], ['long HELO', { helo: 'h'.repeat(256) }], ['long peer', { peer: '1'.repeat(65) }], ['no peer', { peer: '' }], ['a peer that is no IP address', { peer: 'mail.example.org' }], ['long sender', { mailFrom: 's'.repeat(321) }],
+        ...['\0', '\r\n', '\x1f', '\x7f'].flatMap(c => [['From', { headers: { ...p.headers, from: ['a' + c] } }], ['subject', { headers: { ...p.headers, subject: 'a' + c } }], ['Message-ID', { headers: { ...p.headers, messageId: 'a' + c } }], ['HELO', { helo: 'a' + c }], ['sender', { mailFrom: 'a' + c }]].map(([name, change]) => [`${name} with ${JSON.stringify(c)}`, change]))] as [string, Json][])
         await refused(label, f.rpc({ ...p, ...change }, f.host), 422, 'INVALID_REQUEST');
-      await refused('over 64 KiB', f.rpc({ ...p, headers: { ...p.headers, from: ['a'.repeat(64 * 1024)] } }), 413, 'REQUEST_TOO_LARGE');
+      await refused('over 128 KiB', f.rpc({ ...p, headers: { ...p.headers, from: ['a'.repeat(128 * 1024)] } }), 413, 'REQUEST_TOO_LARGE');
+      for (const body of ['', '{', raw.slice(0, -1), 'not JSON']) await refused('malformed ' + body.slice(0, 1), f.post(body, mxHeaders(body, f.host, f.key)), 400, 'INVALID_JSON');
       // The signature: missing, of another key, body, scope, path or time.
       const signed = mxHeaders(raw, f.host, f.key), denied = (label: string, headers: Record<string, string>, body = raw) => refused(label, f.post(body, headers), 403, 'PROTOCOL_DENIED');
       await denied('unsigned', { 'content-type': 'application/json' });
@@ -43445,6 +43486,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await denied('another host', mxHeaders(raw, 'other.example', f.key));
       await denied('61 seconds old', mxHeaders(raw, f.host, f.key, Date.now() - 62_000));
       await denied('another path', { ...signed, 'x-bane-signature': createHmac('sha256', f.key).update(['POST', '/internal/v1/mail', signed['x-bane-timestamp'], signed['x-bane-content'], signed['x-bane-scope']].join('\n')).digest('hex') });
+      // Each of the two private routes takes its own key only.
+      const mail = '/internal/v1/mail', mailKey = runtime.config.mailGatewayToken = randomUUID(), other = JSON.stringify({ op: 'host', host: f.host });
+      await denied("the mail gateway's key here", mxHeaders(raw, f.host, mailKey));
+      await refused('this key at the mail gateway', f.post(other, mxHeaders(other, f.host, f.key, Date.now(), mail), { path: mail }), 403, 'PROTOCOL_DENIED');
+      await refused("the mail gateway's key there", f.post(other, mxHeaders(other, f.host, mailKey, Date.now(), mail), { path: mail }), 422, 'INVALID_REQUEST');
+      assert.deepEqual((await f.post(other, mxHeaders(other, f.host, f.key))).body, { claimed: true });
       // Off: no region or key, or not a Hosted installation.
       const on = runtime.config.mxInbound;
       runtime.config.mxInbound = undefined; await denied('off', signed);
@@ -43452,6 +43499,36 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // The region doesn't receive: temporary.
       runtime.config.mxInbound = { ...on!, region: 'eu-south-2' };
       await refused('no pool there', f.rpc(p), 503, 'MX_REGION_UNAVAILABLE');
+    });
+  });
+  test('own MX: the null sender, a message with no From value, unfinished authentication and the longest request are recorded', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const f = await mxFixture(t, runtime, db, fetch), to = `inbox@${f.host}`;
+      const inbox = ok(await local('POST', '/v1/inbound/addresses', { address: to }), 201);
+      const deliver = async (change: Json, body = mxMessage(to)) => {
+        const p: Json = { ...f.stage(body, [to]), ...change };
+        assert.deepEqual(await f.rpc(p), { status: 200, body: { recorded: 1, queued: 1 } });
+        await f.ingest(p.id);
+        assert.deepEqual([(await f.receipts(p.id))[0].status, await f.inboxes(p.id)], ['processed', [inbox.id]]);
+        const [m, ...rest] = await f.messages(p.id);
+        assert.deepEqual(rest, []);
+        const [l] = (await db.query('SELECT reply_author_verified AS verified FROM mailbox_messages WHERE message_id=$1', [m.id])).rows;
+        return { ...m, ...l } as Json;
+      };
+      const verdicts = { spf: 'PASS', dkim: 'PASS', dmarc: 'PASS', spam: 'PASS', virus: 'PASS' };
+      assert.equal((await deliver({})).verified, true);
+      const bounce = await deliver({ mailFrom: '' });
+      assert.deepEqual([bounce.envelope_from, bounce.from_address], ['', 'sender@example.org']);
+      const nobody = await deliver({ headers: { from: [] } }, 'Subject: No author\r\n\r\nHello.\r\n');
+      assert.deepEqual([nobody.subject, nobody.from_address, nobody.verified], ['No author', 'sender@example.org', false]);
+      const unfinished = await deliver({ verdicts: { ...verdicts, spf: 'PROCESSING_FAILED', dkim: 'PROCESSING_FAILED', dmarc: 'PROCESSING_FAILED' } });
+      assert.deepEqual([unfinished.verified, unfinished.spam, unfinished.verdicts.dmarc], [false, false, 'PROCESSING_FAILED']);
+      // 100 recipients and 8 From values at their longest, full of characters JSON escapes.
+      const longest = f.stage(mxMessage(to), Array.from({ length: 100 }, (_, i) => { const tail = `${i}@${f.host}`; return '"'.repeat(320 - tail.length) + tail; }));
+      longest.headers = { from: Array(8).fill('"'.repeat(998)), subject: '"'.repeat(998), messageId: '"'.repeat(998) };
+      assert.ok(JSON.stringify(longest).length > 64 * 1024);
+      assert.deepEqual(await f.rpc(longest), { status: 200, body: { recorded: 1, queued: 1 } });
+      assert.equal((await f.receipts(longest.id))[0].recipients.length, 100);
     });
   });
   test('own MX: its key and lane are its own, and both its settings turn it on', async () => {
@@ -43465,6 +43542,20 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.deepEqual(loadConfig({ ...hosted, ...set }).mxInbound, { token: key, region: 'us-east-2' });
     for (const [label, input] of [['neither', hosted], ['no region', { ...hosted, MX_INBOUND_TOKEN: key }], ['no key', { ...hosted, NIGHTMAIL_MX_INBOUND_REGION: 'us-east-2' }], ['short key', { ...hosted, ...set, MX_INBOUND_TOKEN: 'short' }],
       ['not a region', { ...hosted, ...set, NIGHTMAIL_MX_INBOUND_REGION: 'ohio' }], ['self-hosted', { ...hosted, ...set, MULTI_TENANT: 'false' }]] as const) assert.equal(loadConfig(input).mxInbound, undefined, label);
+    // At the edge the lane exists only while all of it is on.
+    const { registerHooks } = await import('node:module');
+    const hook = registerHooks({ resolve(specifier, context, next) {
+      return specifier === 'cloudflare:workers' ? { shortCircuit: true, url: 'data:text/javascript,export class DurableObject {} export class WorkerEntrypoint {}' } : next(specifier, context);
+    } });
+    const worker = (await import('./src/worker.js').finally(() => hook.deregister())).default as unknown as { fetch(request: Request, env: unknown): Promise<Response> };
+    const keyFor = async (env: Json) => {
+      let limited = '';
+      const request = new Request('https://mx.example' + mxPath, { method: 'POST', body: '{}', headers: mxHeaders('{}', 'a.example', key) });
+      assert.equal((await worker.fetch(request, { PUBLIC_URL: 'https://mx.example', ADMISSION: { limit: async (input: { key: string }) => { limited = input.key; return { success: false }; } }, ...env })).status, 429);
+      return limited;
+    };
+    assert.equal(await keyFor({ MULTI_TENANT: 'true', ...set }), `bane:mx:${mxHash('a.example')}`);
+    for (const env of [{ ...set }, { MULTI_TENANT: 'true', MX_INBOUND_TOKEN: key }, { MULTI_TENANT: 'true', NIGHTMAIL_MX_INBOUND_REGION: 'us-east-2' }, { MULTI_TENANT: 'false', ...set }]) assert.match(await keyFor(env), /^bane:default:/);
     // The running server has neither setting.
     const response = await fetch(BASE + mxPath, { method: 'POST', body: '{}', headers: mxHeaders('{}', 'a.example', key), redirect: 'error' });
     assert.deepEqual([response.status, (await response.json() as Json).error.code], [403, 'PROTOCOL_DENIED']);
