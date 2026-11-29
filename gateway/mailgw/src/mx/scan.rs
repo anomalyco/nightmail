@@ -5,17 +5,24 @@ use super::{
     spool::Stored,
 };
 use anyhow::{Context, Result, bail, ensure};
-use futures_util::TryStreamExt;
-use reqwest::{Body, Client, Response, StatusCode, Url, header::CONTENT_LENGTH};
+use futures_util::{Stream, StreamExt, TryStreamExt};
+use reqwest::{
+    Body, Client, ClientBuilder, Response, StatusCode, Url, header::CONTENT_LENGTH,
+    redirect::Policy,
+};
 use serde::Deserialize;
 use std::{io, net::IpAddr, pin::pin, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
-    time::timeout,
+    sync::watch,
+    time::{sleep, timeout},
 };
 
 const CONNECT: Duration = Duration::from_secs(2);
+/// How long a scanner may take nothing of a message, or send nothing of its answer.
+const STALL: Duration = Duration::from_secs(10);
+const PROBE: Duration = Duration::from_secs(3);
 /// The most data in one INSTREAM chunk.
 const CHUNK: usize = 64 << 10;
 /// The most of an answer that is read.
@@ -47,11 +54,11 @@ pub enum Virus {
     Found {
         official: bool,
     },
-    /// ClamAV answered that it couldn't scan this message.
+    /// The message is over ClamAV's size limit.
     Unfinished,
 }
 
-/// A scanner can't be reached or broke off; the sender keeps the message and tries again.
+/// A scanner can't be reached, broke off, hangs or isn't doing its job; the sender keeps the message and tries again.
 #[derive(Debug, PartialEq)]
 pub struct Unavailable;
 
@@ -72,13 +79,7 @@ impl Scanner {
         Ok(Self {
             clamd: clamd.into(),
             rspamd: rspamd.trim_end_matches('/').into(),
-            client: Client::builder()
-                .connect_timeout(CONNECT)
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                // A message is streamed, so it can't be sent again when rspamd has just closed an idle connection.
-                .pool_max_idle_per_host(0)
-                .build()?,
+            client: client().build()?,
             ready,
         })
     }
@@ -112,63 +113,28 @@ impl Scanner {
             ensure!(answer.trim_ascii() == b"pong", "unexpected answer");
             Ok(())
         };
-        tokio::try_join!(clamd, rspamd).is_ok()
+        let both = timeout(PROBE, async { tokio::try_join!(clamd, rspamd) });
+        both.await.is_ok_and(|answers| answers.is_ok())
     }
 
     async fn connect(&self) -> Result<TcpStream> {
-        let clamd = timeout(CONNECT, TcpStream::connect(&self.clamd)).await??;
+        let clamd = connected(TcpStream::connect(&self.clamd)).await?;
         clamd.set_nodelay(true)?;
         Ok(clamd)
     }
     async fn virus(&self, stored: &Stored, id: &str) -> Result<Virus> {
-        self.instream(stored, id).await.context("clamd")
+        let scan = self.instream(stored.chunks(), id).await;
+        scan.context("clamd")
     }
-    async fn instream(&self, stored: &Stored, id: &str) -> Result<Virus> {
+    async fn instream(&self, chunks: impl Chunks, id: &str) -> Result<Virus> {
         let mut clamd = self.connect().await?;
-        let (read, mut write) = clamd.split();
-        let mut send = pin!(async {
-            let mut chunks = pin!(stored.chunks());
-            if write.write_all(b"zINSTREAM\0").await.is_err() {
-                return Ok(false);
-            }
-            // An error reading the message ends the scan. One writing it doesn't: the answer may say why.
-            while let Some(chunk) = chunks.try_next().await? {
-                for part in chunk.chunks(CHUNK) {
-                    let length = (part.len() as u32).to_be_bytes();
-                    if write.write_all(&length).await.is_err()
-                        || write.write_all(part).await.is_err()
-                    {
-                        return Ok(false);
-                    }
-                }
-            }
-            io::Result::Ok(write.write_all(&[0; 4]).await.is_ok())
-        });
-        // clamd answers and closes in the middle of a message over its limit, so the answer is awaited while sending.
-        let mut answer = pin!(clamd_answer(read));
-        let (whole, answer) = tokio::select! {
-            biased;
-            whole = &mut send => (whole?, answer.await?),
-            early = &mut answer => (false, early?),
-        };
-        if answer.ends_with("ERROR") {
-            tracing::warn!(id, answer, "MX_VIRUS_SCAN_UNFINISHED");
-            return Ok(Virus::Unfinished);
-        }
-        ensure!(whole, "an answer before the end of the message");
-        match answer.strip_prefix("stream: ") {
-            Some("OK") => Ok(Virus::Clean),
-            Some(found) if found.ends_with(" FOUND") => {
-                let official = official(found.trim_end_matches(" FOUND"));
-                tracing::info!(id, official, found, "MX_VIRUS_FOUND");
-                Ok(Virus::Found { official })
-            }
-            _ => bail!("unexpected answer"),
-        }
+        let (read, write) = clamd.split();
+        exchange(read, write, chunks, id).await
     }
 
     async fn spam(&self, stored: &Stored, meta: &Meta<'_>) -> Result<Verdict> {
-        self.checkv2(stored, meta).await.context("rspamd")
+        let scan = self.checkv2(stored.chunks(), stored.size, meta).await;
+        scan.context("rspamd")
     }
     /// rspamd's action, in SES's meanings. Spam never refuses a message during SMTP.
     ///
@@ -178,7 +144,15 @@ impl Scanner {
     /// | `greylist`, `soft reject` | GRAY |
     /// | `add header`, `rewrite subject`, `reject` | FAIL |
     /// | another action, an unreadable answer, any status but 200 and 5xx | PROCESSING_FAILED |
-    async fn checkv2(&self, stored: &Stored, meta: &Meta<'_>) -> Result<Verdict> {
+    ///
+    /// A deployment must set rspamd's `max_message`, and clamd's `StreamMaxLength`, `MaxFileSize` and `MaxScanSize`, to at
+    /// least 40 MiB, the largest object there is.
+    async fn checkv2(
+        &self,
+        chunks: impl Chunks + 'static,
+        size: u64,
+        meta: &Meta<'_>,
+    ) -> Result<Verdict> {
         #[derive(Deserialize)]
         struct Answer {
             action: String,
@@ -190,7 +164,7 @@ impl Scanner {
         let mut request = self
             .client
             .post(format!("{}/checkv2", self.rspamd))
-            .header(CONTENT_LENGTH, stored.size)
+            .header(CONTENT_LENGTH, size)
             .header("Ip", meta.peer.to_canonical().to_string())
             .header("Helo", value(meta.helo, HELO))
             .header("From", value(mail_from, usize::MAX))
@@ -198,10 +172,14 @@ impl Scanner {
         for recipient in meta.recipients {
             request = request.header("Rcpt", value(recipient, usize::MAX));
         }
-        let response = request
-            .body(Body::wrap_stream(stored.chunks()))
-            .send()
-            .await?;
+        let (progress, taken) = watch::channel(());
+        let body = chunks.inspect(move |_| {
+            progress.send_replace(());
+        });
+        let response = tokio::select! {
+            response = request.body(Body::wrap_stream(body)).send() => response?,
+            () = stalled(taken) => bail!("stalled"),
+        };
         let status = response.status();
         ensure!(!status.is_server_error(), "{status}");
         let answer = match status {
@@ -222,6 +200,101 @@ impl Scanner {
     }
 }
 
+/// A message's bytes as they are read.
+trait Chunks: Stream<Item = io::Result<Vec<u8>>> + Send {}
+impl<S: Stream<Item = io::Result<Vec<u8>>> + Send> Chunks for S {}
+
+fn client() -> ClientBuilder {
+    Client::builder()
+        .connect_timeout(CONNECT)
+        .redirect(Policy::none())
+        .no_proxy()
+        // A message is streamed, so it can't be sent again when rspamd has just closed an idle connection.
+        .pool_max_idle_per_host(0)
+}
+
+async fn connected<T>(connect: impl Future<Output = io::Result<T>>) -> Result<T> {
+    Ok(timeout(CONNECT, connect).await.context("no connection")??)
+}
+
+/// Ends once rspamd has taken nothing more of the body, or not answered its end, for [`STALL`].
+async fn stalled(mut taken: watch::Receiver<()>) {
+    loop {
+        match timeout(STALL, taken.changed()).await {
+            Ok(Ok(())) => {}
+            // The whole body is taken.
+            Ok(Err(_)) => return sleep(STALL).await,
+            Err(_) => return,
+        }
+    }
+}
+
+/// One INSTREAM command on a new connection.
+async fn exchange(
+    read: impl AsyncRead + Unpin,
+    mut write: impl AsyncWrite + Unpin,
+    chunks: impl Chunks,
+    id: &str,
+) -> Result<Virus> {
+    let mut send = pin!(async {
+        let mut chunks = pin!(chunks);
+        if !take(&mut write, b"zINSTREAM\0").await? {
+            return Ok(false);
+        }
+        while let Some(chunk) = chunks.try_next().await? {
+            for part in chunk.chunks(CHUNK) {
+                let length = (part.len() as u32).to_be_bytes();
+                if !take(&mut write, &length).await? || !take(&mut write, part).await? {
+                    return Ok(false);
+                }
+            }
+        }
+        take(&mut write, &[0; 4]).await
+    });
+    // clamd answers and closes in the middle of a message over its limit. Its answer is looked for before every write,
+    // as writing to a closed connection can lose it.
+    let mut answer = pin!(clamd_answer(read));
+    let (whole, answer) = tokio::select! {
+        biased;
+        early = &mut answer => (false, early?),
+        whole = &mut send => (whole?, timeout(STALL, answer).await.context("no answer")??),
+    };
+    if answer.ends_with(" ERROR") && answer.contains("size limit exceeded") {
+        tracing::warn!(id, answer, "MX_VIRUS_SCAN_UNFINISHED");
+        return Ok(Virus::Unfinished);
+    }
+    let shown = printable(answer.as_bytes());
+    ensure!(whole, "an answer before the end of the message: {shown:?}");
+    if answer == "stream: OK" {
+        return Ok(Virus::Clean);
+    }
+    let Some(name) = found(&answer) else {
+        bail!("unexpected answer: {shown:?}");
+    };
+    let official = official(name);
+    tracing::info!(id, official, name, "MX_VIRUS_FOUND");
+    Ok(Virus::Found { official })
+}
+
+/// Writes it all, and answers whether the connection took it: when it is broken, clamd's answer may still say why.
+async fn take(write: &mut (impl AsyncWrite + Unpin), mut data: &[u8]) -> Result<bool> {
+    while !data.is_empty() {
+        match timeout(STALL, write.write(data)).await.context("stalled")? {
+            Ok(written @ 1..) => data = &data[written..],
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// The signature's name in an answer that is exactly one match. The name decides whether mail is refused for good, so
+/// nothing that only resembles one passes.
+fn found(answer: &str) -> Option<&str> {
+    let name = answer.strip_prefix("stream: ")?.strip_suffix(" FOUND")?;
+    let plain = !name.is_empty() && name.trim() == name && !name.contains(char::is_control);
+    plain.then_some(name)
+}
+
 /// Whether a signature is one of ClamAV's own and not a heuristic. clamd can be set to write a hash and size in
 /// parentheses after the name, so `.UNOFFICIAL` counts anywhere in it.
 fn official(name: &str) -> bool {
@@ -237,19 +310,33 @@ fn value(text: &str, limit: usize) -> String {
         .collect()
 }
 
+/// The start of an answer, for the log.
+fn printable(answer: &[u8]) -> String {
+    let start = answer.iter().take(80).map(|byte| char::from(*byte));
+    start.filter(|c| matches!(c, ' '..='~')).collect()
+}
+
 async fn clamd_answer(read: impl AsyncRead + Unpin) -> Result<String> {
     let mut answer = vec![];
-    BufReader::new(read.take(CLAMD_ANSWER))
+    let read = BufReader::new(read.take(CLAMD_ANSWER))
         .read_until(0, &mut answer)
-        .await?;
-    ensure!(answer.pop() == Some(0), "the connection broke off");
+        .await;
+    if answer.pop_if(|last| *last == 0).is_none() {
+        bail!(
+            "an answer without its end: {:?} ({read:?})",
+            printable(&answer)
+        );
+    }
     Ok(String::from_utf8_lossy(&answer).into_owned())
 }
 
 /// The body of an answer, or nothing when it is past the limit, so it can't parse.
 async fn rspamd_answer(mut response: Response) -> Result<Vec<u8>> {
     let mut body = vec![];
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = timeout(STALL, response.chunk())
+        .await
+        .context("stalled")??
+    {
         if body.len() + chunk.len() > RSPAMD_ANSWER {
             return Ok(vec![]);
         }
@@ -260,10 +347,19 @@ async fn rspamd_answer(mut response: Response) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::spool::Spool;
+    use super::super::{fake::fast, spool::Spool};
     use super::*;
-    use std::{collections::VecDeque, sync::Mutex};
-    use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
+    use futures_util::stream;
+    use reqwest::dns::{Name, Resolve, Resolving};
+    use std::{
+        collections::VecDeque,
+        future::pending,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering::SeqCst},
+        },
+    };
+    use tokio::{net::TcpListener, sync::Notify, task::JoinHandle, time::Instant};
 
     const ID: &str = "mx-01JDK4Z0000000000000000000";
 
@@ -461,7 +557,7 @@ mod tests {
     async fn finish(stream: &mut TcpStream, answer: &[u8], close: bool) -> io::Result<()> {
         stream.write_all(answer).await?;
         if !close {
-            std::future::pending::<()>().await;
+            pending::<()>().await;
         }
         Ok(())
     }
@@ -511,6 +607,17 @@ mod tests {
     }
     async fn scan(scanner: &Scanner, stored: &Stored) -> Result<Scan, Unavailable> {
         scanner.scan(stored, &meta(&["a@example.com".into()])).await
+    }
+    const CHUNKS: usize = 640;
+    /// A 40 MiB message, and how many of its chunks have been read.
+    fn counted() -> (Arc<AtomicUsize>, impl Chunks + 'static) {
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let count = pulled.clone();
+        let chunks = stream::iter(0..CHUNKS).map(move |_| {
+            count.fetch_add(1, SeqCst);
+            Ok(vec![b'x'; CHUNK])
+        });
+        (pulled, chunks)
     }
     fn name(verdict: Verdict) -> String {
         format!("{verdict:?}")
@@ -573,6 +680,8 @@ mod tests {
             ),
             ("Heuristics.Phishing.Email.SpoofedDomain", false),
             ("PUA.Win.Packer.Upx-1", false),
+            ("Win.Test With Spaces-1", true),
+            ("Local With Spaces.UNOFFICIAL", false),
         ] {
             let answer = clamd_says(&format!("stream: {found} FOUND"));
             fakes.clamd.script([answer]);
@@ -581,19 +690,14 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn an_error_answer_is_an_unfinished_scan() {
+    async fn a_message_over_the_size_limit_is_an_unfinished_scan() {
         let fakes = Fakes::start().await;
         let (stored, _) = message(1000).await;
-        for answer in [
-            "INSTREAM size limit exceeded. ERROR",
-            "stream: Can't allocate memory ERROR",
-            "ERROR",
-        ] {
-            fakes.clamd.script([clamd_says(answer)]);
-            let scan = scan(&fakes.scanner(), &stored).await.unwrap();
-            assert_eq!(scan.virus, Virus::Unfinished, "{answer}");
-            assert_eq!(name(scan.spam), "Pass");
-        }
+        let answer = clamd_says("INSTREAM size limit exceeded. ERROR");
+        fakes.clamd.script([answer]);
+        let scan = scan(&fakes.scanner(), &stored).await.unwrap();
+        assert_eq!(scan.virus, Virus::Unfinished);
+        assert_eq!(name(scan.spam), "Pass");
     }
     #[tokio::test]
     async fn an_answer_before_the_end_of_the_message_counts_only_as_an_error() {
@@ -640,6 +744,21 @@ mod tests {
             clamd_says("stream: FOUND"),
             clamd_says("UNKNOWN COMMAND"),
             Say(vec![b'x'; 1 << 20]),
+            // Not doing its job.
+            clamd_says("stream: Can't allocate memory ERROR"),
+            clamd_says("Can't create temporary file ERROR"),
+            clamd_says("ERROR"),
+            clamd_says("INSTREAM size limit exceeded.FOOERROR"),
+            // Not exactly a match.
+            clamd_says("stream:  FOUND"),
+            clamd_says("stream:  Heuristics.Phishing.Email FOUND"),
+            clamd_says("stream: \tPUA.Win.Packer FOUND"),
+            clamd_says("stream: Eicar-Signature  FOUND"),
+            clamd_says("stream: Eicar\r\nSignature FOUND"),
+            clamd_says("stream: Eicar-Signature FOUND "),
+            clamd_says("stream: Eicar-SignatureFOUND"),
+            clamd_says("stream:Eicar-Signature FOUND"),
+            clamd_says(" stream: Eicar-Signature FOUND"),
         ] {
             let fakes = Fakes::start().await;
             fakes.clamd.script([act]);
@@ -651,6 +770,171 @@ mod tests {
         fakes.clamd_addr = refusing().await;
         let result = scan(&fakes.scanner(), &stored).await;
         assert_eq!(result.unwrap_err(), Unavailable);
+    }
+    #[tokio::test]
+    async fn an_answer_that_is_already_there_is_heard_before_anything_is_sent() {
+        for (answer, unfinished) in [
+            (&b"INSTREAM size limit exceeded. ERROR\0"[..], true),
+            (b"stream: OK\0", false),
+        ] {
+            let (pulled, chunks) = counted();
+            let mut sent = vec![];
+            let scan = exchange(answer, &mut sent, chunks, ID).await;
+            assert_eq!(scan.ok(), unfinished.then_some(Virus::Unfinished));
+            assert_eq!((sent.len(), pulled.load(SeqCst)), (0, 0));
+        }
+    }
+    #[tokio::test]
+    async fn an_answer_without_its_end_shows_in_the_error() {
+        let answer = ["COMMAND READ TIMED OUT\r\n\u{1b}é", &"x".repeat(100)].concat();
+        let error = clamd_answer(answer.as_bytes()).await.unwrap_err();
+        let shown = format!("\"COMMAND READ TIMED OUT{}\"", "x".repeat(53));
+        assert!(error.to_string().contains(&shown), "{error}");
+    }
+    #[tokio::test]
+    async fn a_message_is_read_only_as_fast_as_a_scanner_takes_it() {
+        let fakes = Fakes::start().await;
+        let scanner = fakes.scanner();
+        let recipients = ["a@example.com".to_owned()];
+        for clamd in [true, false] {
+            let script = if clamd { &fakes.clamd } else { &fakes.rspamd };
+            let told = Arc::new(Notify::new());
+            let act = script.then.lock().unwrap().clone();
+            script.script([Wait(told.clone(), Box::new(act))]);
+            let (pulled, chunks) = counted();
+            let call = async {
+                if clamd {
+                    let virus = scanner.instream(chunks, ID).await;
+                    assert_eq!(virus.unwrap(), Virus::Clean);
+                } else {
+                    let size = (CHUNKS * CHUNK) as u64;
+                    let spam = scanner.checkv2(chunks, size, &meta(&recipients)).await;
+                    assert_eq!(name(spam.unwrap()), "Pass");
+                }
+            };
+            let release = async {
+                sleep(Duration::from_millis(300)).await;
+                // What the sockets hold; the scanner has read nothing.
+                let before = pulled.load(SeqCst);
+                assert!((1..CHUNKS / 2).contains(&before), "{before}");
+                told.notify_one();
+            };
+            tokio::join!(call, release);
+            assert_eq!(pulled.load(SeqCst), CHUNKS);
+            assert_eq!(script.calls()[0].body.len(), CHUNKS * CHUNK);
+        }
+    }
+    #[tokio::test]
+    async fn a_scanner_that_hangs_is_a_failure_before_the_caller_gives_up() {
+        let never = || Wait(Arc::default(), Box::new(Hang));
+        let cut = http("200 OK", br#"{"action":"no action"}"#);
+        let cut = cut[..cut.len() - 5].to_vec();
+        for (clamd, act, size) in [
+            // Accepts and reads nothing: the answer stalls, or the message does.
+            (true, never(), 1000),
+            (true, never(), 12 << 20),
+            (true, Hang, 1000),
+            (true, Stall(usize::MAX, b"stream: O".to_vec()), 1000),
+            (false, never(), 1000),
+            (false, never(), 12 << 20),
+            (false, Hang, 1000),
+            (false, Stall(usize::MAX, cut), 1000),
+        ] {
+            let fakes = Fakes::start().await;
+            let (stored, _) = message(size).await;
+            let ready = Arc::new(Ready::default());
+            let scanner = fakes.scanner_on(&ready);
+            let script = if clamd { &fakes.clamd } else { &fakes.rspamd };
+            script.script([act, Say(vec![])]);
+            let start = Instant::now();
+            // The caller's budget.
+            let budget = timeout(Duration::from_secs(15), scan(&scanner, &stored));
+            let result = fast(budget)
+                .await
+                .expect("no answer within the caller's budget");
+            let took = start.elapsed();
+            assert_eq!(result.unwrap_err(), Unavailable);
+            assert!(took >= STALL && took < Duration::from_secs(15), "{took:?}");
+            // One failure leaves the server ready; another half a minute later doesn't.
+            assert!(ready.ready());
+            advance(30).await;
+            assert!(scan(&scanner, &stored).await.is_err());
+            assert!(!ready.ready());
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_clamd_that_makes_progress_is_not_a_hung_one() {
+        let (mut read, write) = tokio::io::duplex(1);
+        let (answers, mut answer) = tokio::io::duplex(CHUNK);
+        let start = Instant::now();
+        let chunks = stream::iter((0..4).map(|_| Ok(vec![b'x'; CHUNK])));
+        let clamd = async {
+            let mut whole = vec![0; b"zINSTREAM\0".len() + 4 * (4 + CHUNK) + 4];
+            for part in whole.chunks_mut(CHUNK / 2) {
+                sleep(STALL - Duration::from_secs(1)).await;
+                read.read_exact(part).await.unwrap();
+            }
+            answer.write_all(b"stream: OK\0").await.unwrap();
+        };
+        let (scan, ()) = tokio::join!(exchange(answers, write, chunks, ID), clamd);
+        assert_eq!(scan.unwrap(), Virus::Clean);
+        assert!(start.elapsed() > 2 * STALL);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_that_makes_progress_is_not_a_hung_one() {
+        let (progress, taken) = watch::channel(());
+        let start = Instant::now();
+        let pause = STALL - Duration::from_secs(1);
+        let upload = async move {
+            for _ in 0..5 {
+                sleep(pause).await;
+                progress.send_replace(());
+            }
+        };
+        tokio::join!(stalled(taken), upload);
+        assert!(start.elapsed().abs_diff(5 * pause + STALL) < Duration::from_millis(50));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_never_completes_is_given_up_on() {
+        struct Never;
+        impl Resolve for Never {
+            fn resolve(&self, _: Name) -> Resolving {
+                Box::pin(pending())
+            }
+        }
+        let start = Instant::now();
+        let connect = timeout(4 * CONNECT, connected(pending::<io::Result<()>>()));
+        assert!(connect.await.unwrap().is_err());
+        assert!(start.elapsed() < 2 * CONNECT);
+        // The HTTP client's connect time includes looking up the name.
+        let client = client().dns_resolver(Arc::new(Never)).build().unwrap();
+        let start = Instant::now();
+        let send = client.get("http://rspamd.test/").send();
+        let result = timeout(4 * CONNECT, send).await.unwrap();
+        assert!(result.unwrap_err().is_connect());
+        assert!(start.elapsed() < 2 * CONNECT);
+    }
+    #[tokio::test]
+    async fn an_early_status_ends_the_upload() {
+        let (stored, bytes) = message(20 << 20).await;
+        for (status, spam) in [
+            ("413 Payload Too Large", Some("ProcessingFailed")),
+            ("503 Service Unavailable", None),
+        ] {
+            for early in [Stall, Early] {
+                let fakes = Fakes::start().await;
+                fakes.rspamd.script([early(300_000, http(status, b""))]);
+                let scanner = fakes.scanner();
+                let scan = timeout(Duration::from_secs(5), scan(&scanner, &stored));
+                let scan = scan.await.unwrap().ok().map(|scan| name(scan.spam));
+                // A connection closed at once can break the upload before the status is read: the HTTP client then
+                // reports only the broken connection, and the scan is unavailable.
+                let broke = matches!(early(0, vec![]), Early(..)) && scan.is_none();
+                assert!(broke || scan.as_deref() == spam, "{status} {scan:?}");
+                let call = &fakes.rspamd.calls()[0];
+                assert!(!call.end && call.body.len() < bytes.len());
+            }
+        }
     }
     #[tokio::test]
     async fn every_action_has_a_verdict() {
@@ -832,6 +1116,17 @@ mod tests {
             advance(30).await;
             assert!(ready.ready());
         }
+        // Any other error is the scanner's own.
+        let error = || {
+            let answer = clamd_says("Can't create temporary file ERROR");
+            fakes.clamd.script([answer]);
+        };
+        error();
+        assert!(scan(&scanner, &stored).await.is_err());
+        advance(30).await;
+        error();
+        assert!(scan(&scanner, &stored).await.is_err());
+        assert!(!ready.ready());
     }
     #[tokio::test]
     async fn a_scan_the_caller_gives_up_on_is_no_report() {
@@ -889,6 +1184,20 @@ mod tests {
                 fakes.rspamd_url = format!("http://{}", refusing().await);
             }
             assert!(!fakes.scanner().probe().await);
+        }
+    }
+    #[tokio::test]
+    async fn a_probe_of_a_hung_scanner_ends() {
+        for clamd in [true, false] {
+            let fakes = Fakes::start().await;
+            let script = if clamd { &fakes.clamd } else { &fakes.rspamd };
+            script.script([Hang]);
+            fakes.clamd.script([clamd_says("PONG")]);
+            fakes.rspamd.script([rspamd_says("200 OK", "pong\r\n")]);
+            let start = Instant::now();
+            assert!(!fast(fakes.scanner().probe()).await);
+            let took = start.elapsed();
+            assert!(took >= PROBE && took < 2 * PROBE, "{took:?}");
         }
     }
     #[tokio::test]
