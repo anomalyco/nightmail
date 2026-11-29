@@ -12,6 +12,14 @@ mod log;
 mod proxy;
 mod respond;
 mod routes;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "POST /v1/emails/send is wired to it in routes.rs next"
+    )
+)]
+mod send;
 mod server;
 
 use std::env;
