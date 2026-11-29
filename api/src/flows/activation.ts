@@ -13,11 +13,7 @@ import { ApiError, denied, errors, notFound } from '../core/errors.js';
 import { IdParams, chargeBudget, id, isoTime, json, response, security } from '../core/http.js';
 import { IdempotencyHeaders, idempotent } from '../core/idempotency.js';
 import { interpolate } from '../sending/mime.js';
-import { CAMPAIGN_RENDERER_VERSION, keyed, unsubscribePlaceholder } from '../sending/schemas.js';
-import { footerParts } from '../sending/front-door.js';
-import { campaignMessage } from '../campaigns/views.js';
-import { foundLinkOrigin } from '../domains/link-domains.js';
-import type { CampaignDraft } from '../db/sending.js';
+import { CAMPAIGN_RENDERER_VERSION, keyed } from '../sending/schemas.js';
 import { RATES } from '../billing/rates.js';
 import { recordAudit } from '../auth/audit.js';
 import { apiKeys } from '../db/core.js';
@@ -25,19 +21,21 @@ import { workspaceMembers } from '../db/workspaces.js';
 import { flowReviews, flows, flowVersions } from '../db/flows.js';
 import { estimatedMaxSends, sendSteps, type FlowDefinition, type FlowSendStep } from './definition.js';
 import { bindValues } from './engine.js';
-import { flowDigest, validateDefinition, type FlowTemplateCopy } from './validate.js';
+import { flowDigest, validateDefinition, type FlowTemplateCopy, type FlowTopic } from './validate.js';
 import { FLOW_LIMITS } from './limits.js';
-import { findFlow, manage, reviewUrl, scoped, versionConflict, type FlowRow } from './store.js';
+import { findFlow, linkOriginNow, manage, reviewUrl, scoped, stepEmail, stepFooter, versionConflict, type FlowRow } from './store.js';
 
 const tags = ['Flows'];
 // The review and its confirmation are a person's, in the dashboard: no API key, agent token or MCP sign-in has a scheme here.
 const dashboard: Record<string, string[]>[] = [{ dashboardSession: [] }, { secureDashboardSession: [] }];
 type ReviewRow = typeof flowReviews.$inferSelect;
 type VersionRow = typeof flowVersions.$inferSelect;
-/** What a version keeps besides its definition: the copies, the postal address and the topic names its digest covers. */
-type Artifacts = { templates: Record<string, FlowTemplateCopy>; postalAddress: string | null; topics: Record<string, string> };
-/** What a person is shown and approves: a definition with everything its digest covers. */
-type Shown = Artifacts & { definition: FlowDefinition };
+/** What a version keeps besides its definition: the copies, the postal address and the topics its digest covers. */
+type Artifacts = { templates: Record<string, FlowTemplateCopy>; postalAddress: string | null; topics: Record<string, FlowTopic> };
+/** What a person is shown and approves: a definition with everything its digest covers, and the renderer that makes its mail. */
+type Shown = Artifacts & { definition: FlowDefinition; renderer: number };
+/** The renderers this release renders a stored version with (campaigns/materialize.ts supports the same). */
+const RENDERERS = new Set([1, CAMPAIGN_RENDERER_VERSION]);
 /** The address a sample email is rendered for. */
 const SAMPLE_ADDRESS = 'person@example.com';
 
@@ -53,10 +51,12 @@ const ActivationInput = z.object({
   digest: Digest.optional().describe('From simulateFlow: the request is refused (409 FLOW_DIGEST_MISMATCH) unless the draft and today’s templates still give it.'),
   resumeVersion: z.number().int().min(1).optional().describe('To resume a paused flow on its live version, instead of activating the draft.'),
 }).strict().openapi('FlowActivationInput', { example: { revision: 1 } });
+const Caps = z.object({ perContact24h: z.number().int().describe('The most emails one person gets from this flow in 24 hours.'), perFlow24h: z.number().int().describe('The most emails this flow sends in 24 hours.') })
+  .describe('The definition’s caps, as approved.');
 const ActivationRequest = z.object({
   reviewId: z.string(), reviewUrl: z.string().describe('Give this link to an owner or admin: they confirm in the dashboard. The link alone confers nothing.'),
   expiresAt: z.string(), digest: z.string(), firstSubjects: z.array(z.object({ node: z.string(), subject: z.string() })).describe('Each email’s subject with its fallbacks and literals filled in.'),
-  limits: Limits, estimatedReach: z.null(),
+  limits: Limits, caps: Caps, estimatedReach: z.null(),
 }).openapi('FlowActivationRequest');
 const Paused = z.object({ state: z.literal('paused'), held: z.number().int().describe('Enrollments waiting on a step, held until the flow resumes.'), inFlight: z.number().int().describe('Emails already queued, which still go out.') }).openapi('FlowPaused');
 const VersionParams = z.object({ id: z.string().min(1).max(120), version: z.coerce.number().int().min(1).max(2_147_483_647) });
@@ -65,19 +65,21 @@ const emailFields = { templateId: z.string(), templateRevision: z.number().int()
   sampleSubject: z.string().describe('With the step’s literals and fallbacks filled in: what a person without any of the values gets. {{email}} stays as written.'),
   previewText: z.string().nullable(), fromName: z.string().nullable().describe('The sender name this email shows.'), replyTo: z.array(z.string()),
   variables: z.array(z.object({ name: z.string(), source: z.string().describe('literal, or where the value is read: contact.email, contact.name, contact.properties.<key> or event.properties.<key>.'),
-    value: z.union([z.string(), z.number(), z.boolean()]).describe('The literal, or the fallback used when the person or the event has no value.') })) };
+    value: z.union([z.string(), z.number(), z.boolean()]).describe('The literal, or the fallback used when the person or the event has no value.') })),
+  topic: z.object({ id: z.string(), name: z.string(), subscribedByDefault: z.boolean().describe('True: it reaches everyone subscribed to marketing until they opt out of it; false: only those who opted in.') }).nullable() };
 // The sender name and reply-to are each email's own (its template sets them): they are listed with each email, not here.
 const sender = { from: z.string(), postalAddress: z.string().describe('The postal address every email’s footer shows.') };
-const EmailView = z.object({ node: z.string(), subject: z.string(), html: z.string().nullable().describe('The whole HTML message: show it only in a sandboxed frame.'), text: z.string() });
+const EmailView = z.object({ node: z.string(), subject: z.string(), html: z.string().nullable().describe('The whole HTML message: show it only in a sandboxed frame.'), text: z.string(),
+  unsubscribeHost: z.string().nullable().describe('The host of the footer’s Unsubscribe link, as a send would choose it now; null when a send now could not choose one (the footer then shows this installation’s own).') });
 const FlowVersion = z.object({ flowId: z.string(), version: z.number().int(), definition: z.record(z.string(), z.unknown()), digest: z.string(), publishedAt: z.string(),
-  approvedBy: z.string().describe('The user ID of the owner or admin who confirmed it.'), ...sender,
+  approvedBy: z.string().describe('The user ID of the owner or admin who confirmed it.'), ...sender, caps: Caps,
   emails: z.array(z.object({ node: z.string(), ...emailFields })).describe('The copy this version sends, kept when it was approved: later template changes do not reach it.') }).openapi('FlowVersion');
 const VersionEmailParams = VersionParams.extend({ node: z.string().min(1).max(48) });
 // The dashboard's own operations: inline schemas, so the published reference (which leaves these operations out) gains no components.
 const ReviewParams = z.object({ id: z.string().min(1).max(120), reviewId: z.string().min(1).max(120) });
 const ReviewEmailParams = ReviewParams.extend({ node: z.string().min(1).max(48) });
 const ReviewStep = z.union([
-  z.object({ node: z.string(), type: z.literal('send'), ...emailFields, skipIf: z.object({ tag: z.string() }).nullable(), topic: z.object({ id: z.string(), name: z.string() }).nullable() }),
+  z.object({ node: z.string(), type: z.literal('send'), ...emailFields, skipIf: z.object({ tag: z.string() }).nullable() }),
   z.object({ node: z.string(), type: z.literal('wait'), duration: z.string() }),
   z.object({ node: z.string(), type: z.literal('exit') }),
 ]);
@@ -85,7 +87,7 @@ const ReviewStep = z.union([
 const ReviewView = z.object({ id: z.string(), flowId: z.string(), flowName: z.string(), kind: z.enum(['activate', 'resume']), state: z.enum(['open', 'expired', 'consumed', 'stale']),
   requestedBy: z.object({ credential: z.string(), label: z.string().optional() }), requestedAt: z.string(), expiresAt: z.string(), digest: z.string(),
   from: sender.from.optional(), postalAddress: sender.postalAddress.optional(),
-  trigger: z.object({ type: z.literal('event'), name: z.string() }).optional(), steps: z.array(ReviewStep).describe('In the order a person meets them; empty unless the review is open.'),
+  trigger: z.object({ type: z.literal('event'), name: z.string() }).optional(), caps: Caps.optional(), steps: z.array(ReviewStep).describe('In the order a person meets them; empty unless the review is open.'),
   limits: Limits.optional(), enrolledNow: z.number().int().optional() });
 const ConfirmInput = z.object({ digest: Digest.describe('The digest the review showed.') }).strict();
 const Confirmed = z.object({ activeVersion: z.number().int(), digest: z.string(), activatedAt: z.string() });
@@ -106,11 +108,13 @@ const sampleValues = (step: FlowSendStep) => Object.fromEntries(Object.entries(s
 const sampleSubject = (step: FlowSendStep, copy: FlowTemplateCopy) => interpolate(copy.published.subject, { ...sampleValues(step), email: '{{email}}' }, false) ?? '';
 const firstSubjects = (def: FlowDefinition, templates: Readonly<Record<string, FlowTemplateCopy>>) => sendSteps(def).map(({ node, step }) => ({ node, subject: sampleSubject(step, templates[node]!) }));
 /** One email as its copy and its step make it, for the person approving it. */
-function emailView(step: FlowSendStep, copy: FlowTemplateCopy) {
-  const p = copy.published;
+function emailView(step: FlowSendStep, copy: FlowTemplateCopy, topics: Readonly<Record<string, FlowTopic>>) {
+  const p = copy.published, topic = step.topicId === undefined ? null : topics[step.topicId]!;
   return { templateId: copy.templateId, templateRevision: copy.publishedRevision, subject: p.subject, sampleSubject: sampleSubject(step, copy), previewText: p.previewText, fromName: p.fromName, replyTo: [...p.replyTo],
-    variables: Object.entries(step.variables).map(([name, binding]) => 'literal' in binding ? { name, source: 'literal', value: binding.literal } : { name, source: binding.ref, value: binding.fallback }) };
+    variables: Object.entries(step.variables).map(([name, binding]) => 'literal' in binding ? { name, source: 'literal', value: binding.literal } : { name, source: binding.ref, value: binding.fallback }),
+    topic: topic ? { id: step.topicId!, name: topic.name, subscribedByDefault: topic.subscribedByDefault } : null };
 }
+const capsOf = (def: FlowDefinition) => ({ perContact24h: def.caps.perContact24h, perFlow24h: def.caps.perFlow24h });
 /** The flow's sender address and the footer's postal address (each email's sender name and reply-to are its own: emailView). */
 const senderOf = (shown: Shown) => ({ from: shown.definition.from, postalAddress: shown.postalAddress! });
 /** The steps in the order a person meets them, as the review screen lists them. */
@@ -118,33 +122,30 @@ function pathSteps({ definition: def, templates, topics }: Shown) {
   const out: z.infer<typeof ReviewStep>[] = [], seen = new Set<string>();
   for (let node = def.start; Object.hasOwn(def.steps, node) && !seen.has(node);) {
     seen.add(node); const step = def.steps[node]!;
-    if (step.type === 'send') out.push({ node, type: 'send', ...emailView(step, templates[node]!), skipIf: step.skipIf ?? null, topic: step.topicId === undefined ? null : { id: step.topicId, name: topics[step.topicId]! } });
+    if (step.type === 'send') out.push({ node, type: 'send', ...emailView(step, templates[node]!, topics), skipIf: step.skipIf ?? null });
     else if (step.type === 'wait') out.push({ node, type: 'wait', duration: step.duration });
     else { out.push({ node, type: 'exit' }); break; }
     node = step.next;
   }
   return out;
 }
-const storedShown = (row: VersionRow): Shown => ({ definition: row.definition as FlowDefinition, ...row.artifacts as Artifacts });
+const storedShown = (row: VersionRow): Shown => ({ definition: row.definition as FlowDefinition, ...row.artifacts as Artifacts, renderer: row.rendererVersion });
 /**
- * One send step's email as a recipient would get it, from what the person is shown: the campaign renderer as a campaign
- * test uses it (campaignMessage, tracking off), the step's literals and fallbacks as its values and SAMPLE_ADDRESS as the
- * address, and the footer a marketing email gets with a placeholder unsubscribe link. 404 for a step that sends nothing.
+ * One send step's email as a recipient would get it, from what the person is shown (stepEmail, by its own renderer), with
+ * the step's literals and fallbacks as its values, SAMPLE_ADDRESS as the address, and the footer with a placeholder
+ * Unsubscribe link on the host a send would use now. 404 for a step that sends nothing; 409 for a stored version whose
+ * renderer this release does not have, rather than rendering it with another.
  */
 async function sampleEmail(runtime: Runtime, workspaceId: string, shown: Shown, node: string) {
   const def = shown.definition, step = Object.hasOwn(def.steps, node) ? def.steps[node]! : undefined;
   if (step?.type !== 'send') return notFound('Email');
+  if (!RENDERERS.has(shown.renderer)) throw new ApiError(409, 'FLOW_VERSION_RENDERER_UNSUPPORTED', `This version was approved with email renderer v${shown.renderer}, which this release cannot render. Its mail is not shown with another renderer.`);
   const copy = shown.templates[node]!.published;
   const values = bindValues(step.variables, { contact: { email: SAMPLE_ADDRESS, name: null, properties: {} }, event: { properties: {} } });
-  const draft: CampaignDraft = { name: def.name, from: def.from, ...copy.fromName ? { fromName: copy.fromName } : {}, ...copy.previewText !== null ? { previewText: copy.previewText } : {}, replyTo: copy.replyTo,
-    region: runtime.config.regions[0]!, subject: copy.subject, ...copy.html !== null ? { html: copy.html } : {}, attachments: [], tracking: false, ...copy.unsubscribePageUrl ? { unsubscribePageUrl: copy.unsubscribePageUrl } : {}, audience: {}, defaults: values };
-  const message = await campaignMessage(runtime, draft, { id: 'sample', email: SAMPLE_ADDRESS, properties: {} }, true, null);
-  // The link host recipients' links would use, as a campaign preview picks it; the link is a placeholder either way.
-  let origin = runtime.config.publicUrl;
-  try { origin = foundLinkOrigin(runtime.config, workspaceId, def.from, undefined); } catch { /* Never sent: shown on this installation's own. */ }
-  const parts = { html: message.html, text: message.text };
-  footerParts(parts, unsubscribePlaceholder(origin), { unsubscribePageUrl: copy.unsubscribePageUrl ?? undefined, postalAddress: shown.postalAddress });
-  return { node, subject: message.subject, html: parts.html ?? null, text: parts.text ?? '' };
+  const message = await stepEmail(runtime, def, copy, SAMPLE_ADDRESS, values, { region: runtime.config.regions[0]! }, shown.renderer);
+  const origin = await linkOriginNow(runtime, workspaceId, def.from);
+  stepFooter(message, shown.postalAddress, origin ?? runtime.config.publicUrl);
+  return { node, subject: message.subject, html: message.html ?? null, text: message.text ?? '', unsubscribeHost: origin ? new URL(origin).hostname : null };
 }
 const flowInvalid = (issues: unknown[]) => Object.assign(new ApiError(422, 'FLOW_INVALID', `This draft has ${issues.length} problem${issues.length === 1 ? '' : 's'} (in details); fix them first. validateFlow lists them too.`), { details: issues as Record<string, unknown>[] });
 async function versionOf(db: DbExecutor, workspaceId: string, flowId: string, version: number): Promise<VersionRow> {
@@ -175,7 +176,7 @@ async function opened(runtime: Runtime, db: DbExecutor, flow: FlowRow, review: R
   const judged = await judgeDraft(runtime, db, flow);
   if (!judged.ok || judged.digest !== review.digest) return { state: 'stale' };
   const { templates, postalAddress, topics } = judged.checked;
-  return { state: 'open', shown: { definition: judged.definition, templates, postalAddress, topics } };
+  return { state: 'open', shown: { definition: judged.definition, templates, postalAddress, topics, renderer: CAMPAIGN_RENDERER_VERSION } };
 }
 const notOpen = (state: ReviewState) => state === 'consumed' ? new ApiError(409, 'FLOW_REVIEW_CONSUMED', 'This review was already confirmed or replaced by a newer request.')
   : state === 'expired' ? new ApiError(409, 'FLOW_REVIEW_EXPIRED', 'This review expired. Ask for a new one.')
@@ -242,7 +243,7 @@ export function registerFlowActivation(app: App) {
       const [made] = await tx.insert(flowReviews).values({ workspaceId: a.workspaceId, id: id('frv'), flowId, kind: review.kind, revision: flow.revision, version: review.version, digest: review.digest,
         requester: await requesterOf(tx, a), expiresAt: sql`now() + make_interval(secs => ${FLOW_LIMITS.reviewMs / 1000})` }).returning();
       return { reviewId: made!.id, reviewUrl: reviewUrl(c.env.config.publicUrl, flowId, made!.id), expiresAt: isoTime(made!.expiresAt)!, digest: review.digest,
-        firstSubjects: firstSubjects(review.definition, review.templates), limits: limitsOf(review.definition), estimatedReach: null };
+        firstSubjects: firstSubjects(review.definition, review.templates), limits: limitsOf(review.definition), caps: capsOf(review.definition), estimatedReach: null };
     });
     return c.json(result, 202);
   });
@@ -257,7 +258,7 @@ export function registerFlowActivation(app: App) {
       requestedAt: isoTime(review.createdAt)!, expiresAt: isoTime(review.expiresAt)!, digest: review.digest };
     if (!shown) return c.json({ ...facts, steps: [] }, 200);
     const def = shown.definition;
-    return c.json({ ...facts, ...senderOf(shown), trigger: { type: def.trigger.type, name: def.trigger.name }, steps: pathSteps(shown), limits: limitsOf(def), enrolledNow: 0 }, 200);
+    return c.json({ ...facts, ...senderOf(shown), trigger: { type: def.trigger.type, name: def.trigger.name }, caps: capsOf(def), steps: pathSteps(shown), limits: limitsOf(def), enrolledNow: 0 }, 200);
   });
 
   app.openapi(createRoute({ method: 'get', path: '/v1/flows/{id}/approvals/{reviewId}/emails/{node}', operationId: 'getFlowActivationReviewEmail', tags, security: dashboard, summary: 'Get a flow activation review email',
@@ -332,8 +333,8 @@ export function registerFlowActivation(app: App) {
     const a = actor(c), { id: flowId, version } = c.req.valid('param');
     await findFlow(c.env.db, a.workspaceId, flowId);
     const row = await versionOf(c.env.db, a.workspaceId, flowId, version), shown = storedShown(row);
-    return c.json({ flowId, version: row.version, definition: row.definition, digest: row.digest, publishedAt: isoTime(row.publishedAt)!, approvedBy: row.approvedBy, ...senderOf(shown),
-      emails: sendSteps(shown.definition).map(({ node, step }) => ({ node, ...emailView(step, shown.templates[node]!) })) }, 200);
+    return c.json({ flowId, version: row.version, definition: row.definition, digest: row.digest, publishedAt: isoTime(row.publishedAt)!, approvedBy: row.approvedBy, ...senderOf(shown), caps: capsOf(shown.definition),
+      emails: sendSteps(shown.definition).map(({ node, step }) => ({ node, ...emailView(step, shown.templates[node]!, shown.topics) })) }, 200);
   });
 
   app.openapi(createRoute({ method: 'get', path: '/v1/flows/{id}/versions/{version}/emails/{node}', operationId: 'getFlowVersionEmail', tags, security, summary: 'Get a flow version email',

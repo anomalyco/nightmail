@@ -32,7 +32,8 @@ CREATE FUNCTION flow_versions_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   -- Nested: a TRUNCATE (a statement trigger) has no OLD row to read.
   IF TG_OP = 'DELETE' THEN
-    IF current_setting('nightmail.erasing_workspace', true) = OLD.workspace_id THEN RETURN OLD; END IF;
+    -- nullif: a setting once set and then ended reads as '' on that connection, which must never match.
+    IF nullif(current_setting('nightmail.erasing_workspace', true), '') = OLD.workspace_id THEN RETURN OLD; END IF;
   END IF;
   RAISE EXCEPTION 'flow_versions rows are never changed or deleted, except by erasing their workspace' USING ERRCODE = 'restrict_violation';
 END $$;

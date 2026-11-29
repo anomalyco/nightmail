@@ -1,9 +1,16 @@
 import { and, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
-import type { Ctx, DbExecutor } from '../core/types.js';
+import type { Ctx, DbExecutor, Runtime } from '../core/types.js';
 import { actor, lasting } from '../core/access.js';
 import { ApiError, notFound } from '../core/errors.js';
 import { isoTime } from '../core/http.js';
 import { flowReviews, flows, flowVersions } from '../db/flows.js';
+import type { CampaignDraft } from '../db/sending.js';
+import { campaignMessage } from '../campaigns/views.js';
+import { linkChoice } from '../domains/link-domains.js';
+import { footerParts } from '../sending/front-door.js';
+import { unsubscribePlaceholder } from '../sending/schemas.js';
+import type { FlowDefinition, FlowScalar } from './definition.js';
+import type { FlowTemplateCopy } from './validate.js';
 
 /** What the flows routes share: finding a flow in its workspace, who may save or activate one, and how a flow reads. */
 export type FlowRow = typeof flows.$inferSelect;
@@ -40,3 +47,26 @@ export async function flowViews(db: DbExecutor, publicUrl: string, workspaceId: 
       createdAt: isoTime(row.createdAt)!, updatedAt: isoTime(row.updatedAt)! };
   });
 }
+
+/**
+ * The origin of the links in a flow email from `from`, as the marketing send path would choose it now (linkChoice, as
+ * admitEmails asks it), or null when that path would refuse to choose one. Reads only: a marketing choice records nothing.
+ */
+export async function linkOriginNow(runtime: Runtime, workspaceId: string, from: string): Promise<string | null> {
+  try { return (await linkChoice(runtime, runtime.db, workspaceId, from, 'marketing')).origin; }
+  catch (error) { if (error instanceof ApiError) return null; throw error; }
+}
+/**
+ * One send step's email as a recipient gets it, for a preview or a test send: its published copy through the campaign
+ * renderer as a campaign test uses it (campaignMessage in test mode: transactional, no tracking), rendered by `renderer`,
+ * with the values the caller bound as the defaults; the renderer adds only the address it goes to. A template's own
+ * unsubscribe page is never used (flows refuse one: validate.ts). stepFooter adds the footer.
+ */
+export async function stepEmail(runtime: Runtime, def: FlowDefinition, copy: FlowTemplateCopy['published'], to: string, values: Record<string, FlowScalar>, region: { region: string; regionPinned?: boolean }, renderer: number) {
+  const draft: CampaignDraft = { name: def.name, from: def.from, ...copy.fromName ? { fromName: copy.fromName } : {}, ...copy.previewText !== null ? { previewText: copy.previewText } : {}, replyTo: copy.replyTo,
+    region: region.region, ...region.regionPinned === undefined ? {} : { regionPinned: region.regionPinned }, subject: copy.subject, ...copy.html !== null ? { html: copy.html } : {},
+    attachments: [], tracking: false, audience: {}, defaults: values };
+  return campaignMessage(runtime, draft, { id: 'test-recipient', email: to, properties: {} }, true, null, undefined, false, false, renderer);
+}
+/** The footer a flow email's recipients get, as a campaign test shows it: a placeholder Unsubscribe link on origin, and the postal address. */
+export const stepFooter = (parts: { html?: string; text?: string }, postalAddress: string | null, origin: string) => footerParts(parts, unsubscribePlaceholder(origin), { postalAddress });

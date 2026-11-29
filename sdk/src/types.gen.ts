@@ -1471,6 +1471,19 @@ export type FlowActivationRequest = {
          */
         maxSpend: string;
     };
+    /**
+     * The definition’s caps, as approved.
+     */
+    caps: {
+        /**
+         * The most emails one person gets from this flow in 24 hours.
+         */
+        perContact24h: number;
+        /**
+         * The most emails this flow sends in 24 hours.
+         */
+        perFlow24h: number;
+    };
     estimatedReach: null;
 };
 
@@ -1519,6 +1532,19 @@ export type FlowVersion = {
      */
     postalAddress: string;
     /**
+     * The definition’s caps, as approved.
+     */
+    caps: {
+        /**
+         * The most emails one person gets from this flow in 24 hours.
+         */
+        perContact24h: number;
+        /**
+         * The most emails this flow sends in 24 hours.
+         */
+        perFlow24h: number;
+    };
+    /**
      * The copy this version sends, kept when it was approved: later template changes do not reach it.
      */
     emails: Array<{
@@ -1550,6 +1576,14 @@ export type FlowVersion = {
              */
             value: string | number | boolean;
         }>;
+        topic: {
+            id: string;
+            name: string;
+            /**
+             * True: it reaches everyone subscribed to marketing until they opt out of it; false: only those who opted in.
+             */
+            subscribedByDefault: boolean;
+        } | null;
     }>;
 };
 
@@ -12244,6 +12278,19 @@ export type GetFlowActivationReviewResponses = {
             name: string;
         };
         /**
+         * The definition’s caps, as approved.
+         */
+        caps?: {
+            /**
+             * The most emails one person gets from this flow in 24 hours.
+             */
+            perContact24h: number;
+            /**
+             * The most emails this flow sends in 24 hours.
+             */
+            perFlow24h: number;
+        };
+        /**
          * In the order a person meets them; empty unless the review is open.
          */
         steps: Array<{
@@ -12276,12 +12323,16 @@ export type GetFlowActivationReviewResponses = {
                  */
                 value: string | number | boolean;
             }>;
-            skipIf: {
-                tag: string;
-            } | null;
             topic: {
                 id: string;
                 name: string;
+                /**
+                 * True: it reaches everyone subscribed to marketing until they opt out of it; false: only those who opted in.
+                 */
+                subscribedByDefault: boolean;
+            } | null;
+            skipIf: {
+                tag: string;
             } | null;
         } | {
             node: string;
@@ -12390,6 +12441,10 @@ export type GetFlowActivationReviewEmailResponses = {
          */
         html: string | null;
         text: string;
+        /**
+         * The host of the footer’s Unsubscribe link, as a send would choose it now; null when a send now could not choose one (the footer then shows this installation’s own).
+         */
+        unsubscribeHost: string | null;
     };
 };
 
@@ -12679,6 +12734,10 @@ export type GetFlowVersionEmailResponses = {
          */
         html: string | null;
         text: string;
+        /**
+         * The host of the footer’s Unsubscribe link, as a send would choose it now; null when a send now could not choose one (the footer then shows this installation’s own).
+         */
+        unsubscribeHost: string | null;
     };
 };
 

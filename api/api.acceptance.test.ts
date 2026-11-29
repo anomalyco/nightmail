@@ -16678,7 +16678,7 @@ describe('Flows activation', () => {
       const asked = ok(await ask({ revision: 1, digest: simulated.digest }), 202);
       assert.deepEqual({ ...asked, reviewId: undefined, expiresAt: undefined }, { reviewId: undefined, expiresAt: undefined, reviewUrl: `${PUBLIC_ORIGIN}/flows/${flow.id}/review/${asked.reviewId}`, digest: simulated.digest,
         firstSubjects: [{ node: 'welcome', subject: 'Welcome, there' }, { node: 'upgrade', subject: 'Ready to upgrade?' }, { node: 'tip', subject: 'One useful shortcut' }],
-        limits: { enrollments: { cap: 30, used: 0 }, sendsPerEnrollment: 3, maxSends: 90, maxSpend: '0.018' }, estimatedReach: null });
+        limits: { enrollments: { cap: 30, used: 0 }, sendsPerEnrollment: 3, maxSends: 90, maxSpend: '0.018' }, caps: { perContact24h: 1, perFlow24h: 30 }, estimatedReach: null });
       assert.ok(Math.abs(Date.parse(asked.expiresAt) - Date.now() - 86_400_000) < 60_000);
       assert.deepEqual(await facts(), { state: 'draft', live_version: null, revision: 1, trigger_key: null, versions: 0, open: [asked.reviewId] });
       assert.deepEqual(ok(await local('GET', `/v1/flows/${flow.id}`)).pendingReview, { id: asked.reviewId, kind: 'activate', expiresAt: asked.expiresAt, reviewUrl: asked.reviewUrl });
@@ -16830,6 +16830,10 @@ describe('Flows activation', () => {
       await refusedBy('erasing another workspace', [erasing('ws_someone_else'), remove], /never changed or deleted/);
       await refusedBy('update while erasing this one', [erasing(wid), update], /never changed or deleted/);
       await refusedBy('truncate while erasing this one', [erasing(wid), 'TRUNCATE flow_versions'], /never changed or deleted/);
+      // A setting that reads '' (as one set and ended does) names no workspace, not even a row whose workspace ID is empty.
+      await refusedBy('an empty setting', ["INSERT INTO flows(workspace_id,id,name,draft,created_by) VALUES ('','flw_empty','Empty','{}','k')",
+        "INSERT INTO flow_versions SELECT '','flw_empty',version,definition,artifacts,digest,renderer_version,authority,approved_by,published_at FROM flow_versions WHERE workspace_id='" + wid + "' AND flow_id='" + flow.id + "' AND version=1",
+        erasing(''), "DELETE FROM flow_versions WHERE workspace_id=''"], /never changed or deleted/);
       assert.equal(Number((await db.query('SELECT count(*) FROM flow_versions WHERE workspace_id=$1 AND flow_id=$2', [wid, flow.id])).rows[0].count), 2);
     });
   });
@@ -16873,7 +16877,7 @@ describe('Flows activation', () => {
 
   // ---- Flows activation: what the person approving sees, the per-event limit on resume, review growth, versions that only
   // erasing their workspace removes, and confirmations racing each other on real connections ----
-  const content = ['from', 'postalAddress', 'trigger', 'limits', 'enrolledNow'];
+  const content = ['from', 'postalAddress', 'trigger', 'caps', 'limits', 'enrolledNow'];
   const emailPath = (flowId: string, reviewId: string, node = 'welcome') => `/v1/flows/${flowId}/approvals/${reviewId}/emails/${node}`;
 
   test('switched on, an open review shows everything a recipient gets: each subject as written and with sample values, the variables and their sources, preview text, sender name, reply-to, topic and postal address, and each email rendered', async t => {
@@ -16893,7 +16897,7 @@ describe('Flows activation', () => {
           fromName: 'Acme Team', replyTo: ['help@flows.invalid'], variables: [{ name: 'firstName', source: 'contact.properties.firstName', value: 'there' }], skipIf: null, topic: null },
         { node: 'waitTwo', type: 'wait', duration: 'P2D' },
         { node: 'upgrade', type: 'send', templateId: ids.upgrade, templateRevision: d.steps.upgrade.template.revision, subject: 'Ready to upgrade?', sampleSubject: 'Ready to upgrade?', previewText: null,
-          fromName: null, replyTo: [], variables: [{ name: 'plan', source: 'literal', value: 'Pro' }], skipIf: { tag: 'upgraded' }, topic: { id: topic.id, name: 'Product news' } },
+          fromName: null, replyTo: [], variables: [{ name: 'plan', source: 'literal', value: 'Pro' }], skipIf: { tag: 'upgraded' }, topic: { id: topic.id, name: 'Product news', subscribedByDefault: true } },
         { node: 'waitThree', type: 'wait', duration: 'P3D' },
         { node: 'tip', type: 'send', templateId: ids.tip, templateRevision: d.steps.tip.template.revision, subject: 'One useful shortcut', sampleSubject: 'One useful shortcut', previewText: null, fromName: null, replyTo: [], variables: [], skipIf: null, topic: null },
         { node: 'done', type: 'exit' }]);
@@ -16953,7 +16957,7 @@ describe('Flows activation', () => {
       const v1 = ok(await local('GET', `/v1/flows/${flow.id}/versions/1`));
       assert.deepEqual([v1.from, v1.postalAddress, ['fromName', 'replyTo'].filter(key => key in v1)], ['team@flows.invalid', FIXTURE_POSTAL_ADDRESS, []]);
       assert.deepEqual(v1.emails[0], { node: 'welcome', templateId: ids.welcome, templateRevision: definition().steps.welcome.template.revision, subject: 'Welcome, {{firstName}}', sampleSubject: 'Welcome, there',
-        previewText: null, fromName: null, replyTo: [], variables: [{ name: 'firstName', source: 'contact.properties.firstName', value: 'there' }] });
+        previewText: null, fromName: null, replyTo: [], variables: [{ name: 'firstName', source: 'contact.properties.firstName', value: 'there' }], topic: null });
     });
   });
 
@@ -17083,6 +17087,107 @@ describe('Flows activation', () => {
       assert.deepEqual(other, unknown);
       for (const id of pages) assert.deepEqual(await answer(await request('GET', `/docs/operations/${id}.md`)), other, `on: ${id}`);
       assert.equal((await request('GET', '/docs/operations/listAgents.md')).status, 410);
+    });
+  });
+
+  // ---- Flows activation: what the person approving is shown equals what is stored and what will be sent (caps, topic
+  // reach, the unsubscribe link and its host, the stored renderer, and values that must be sendable) ----
+  test('switched on, a review, its request and a version carry the definition\'s caps as approved; a resume shows the stored version\'s', async t => {
+    await activationOn(t, async ({ ask, confirm, review, local, flow, definition }) => {
+      const tight = definition(); tight.caps = { perContact24h: 3, perFlow24h: 10 };
+      const other = ok(await local('POST', '/v1/flows', { definition: tight }), 201);
+      const [mine, theirs] = [ok(await ask(), 202), ok(await ask({ revision: 1 }, other.id), 202)];
+      assert.deepEqual([mine.caps, theirs.caps], [{ perContact24h: 1, perFlow24h: 30 }, { perContact24h: 3, perFlow24h: 10 }]);
+      assert.deepEqual([ok(await review(flow.id, mine.reviewId)).caps, ok(await review(other.id, theirs.reviewId)).caps], [mine.caps, theirs.caps]);
+      ok(await confirm(flow.id, mine.reviewId, mine.digest));
+      assert.deepEqual(ok(await local('GET', `/v1/flows/${flow.id}/versions/1`)).caps, { perContact24h: 1, perFlow24h: 30 });
+      ok(await local('POST', `/v1/flows/${flow.id}/pause`));
+      const edited = definition(); edited.caps = { perContact24h: 2, perFlow24h: 5 };
+      ok(await local('PUT', `/v1/flows/${flow.id}/draft`, { definition: edited }, undefined, { 'if-match': '1' }));
+      const resume = ok(await ask({ revision: 2, resumeVersion: 1 }), 202);
+      assert.deepEqual([resume.caps, ok(await review(flow.id, resume.reviewId)).caps], [{ perContact24h: 1, perFlow24h: 30 }, { perContact24h: 1, perFlow24h: 30 }]);
+    });
+  });
+
+  test('switched on, a step\'s topic is shown with whom it reaches, stored on the version and in its digest; a resume shows the stored reach', async t => {
+    await activationOn(t, async ({ ask, confirm, review, local, flow, db, wid, definition }) => {
+      const everyone = ok(await local('POST', '/v1/topics', { name: 'Product news' }), 201), chosen = ok(await local('POST', '/v1/topics', { name: 'Beta invites', subscribedByDefault: false }), 201);
+      const d = definition(); d.steps.upgrade.topicId = everyone.id; d.steps.tip.topicId = chosen.id;
+      ok(await local('PUT', `/v1/flows/${flow.id}/draft`, { definition: d }, undefined, { 'if-match': '1' }));
+      const asked = ok(await ask({ revision: 2 }), 202), topics = (shown: Json) => (shown.steps as Json[]).filter(step => step.type === 'send').map(step => step.topic);
+      const expected = [null, { id: everyone.id, name: 'Product news', subscribedByDefault: true }, { id: chosen.id, name: 'Beta invites', subscribedByDefault: false }];
+      assert.deepEqual(topics(ok(await review(flow.id, asked.reviewId))), expected);
+      // A topic's reach is fixed when it is made; were it different now, the review would be stale.
+      await db.query('UPDATE audience_topics SET subscribed_by_default=true WHERE workspace_id=$1 AND id=$2', [wid, chosen.id]);
+      assert.equal(ok(await review(flow.id, asked.reviewId)).state, 'stale');
+      await db.query('UPDATE audience_topics SET subscribed_by_default=false WHERE workspace_id=$1 AND id=$2', [wid, chosen.id]);
+      ok(await confirm(flow.id, asked.reviewId, asked.digest));
+      const [row] = (await db.query("SELECT artifacts->'topics' AS topics FROM flow_versions WHERE workspace_id=$1 AND flow_id=$2", [wid, flow.id])).rows;
+      assert.deepEqual(row.topics, { [everyone.id]: { name: 'Product news', subscribedByDefault: true }, [chosen.id]: { name: 'Beta invites', subscribedByDefault: false } });
+      assert.deepEqual(ok(await local('GET', `/v1/flows/${flow.id}/versions/1`)).emails.map((email: Json) => email.topic), expected);
+      ok(await local('POST', `/v1/flows/${flow.id}/pause`));
+      await db.query("UPDATE audience_topics SET subscribed_by_default=true, name='Renamed' WHERE workspace_id=$1 AND id=$2", [wid, chosen.id]);
+      const resume = ok(await ask({ revision: 2, resumeVersion: 1 }), 202);
+      assert.deepEqual(topics(ok(await review(flow.id, resume.reviewId))), expected);
+    });
+  });
+
+  test('switched on, a template with its own unsubscribe page is refused at its step, and such a draft cannot be put up for review', async t => {
+    await activationOn(t, async ({ ask, local, db, ids, definition, facts }) => {
+      await db.query(`UPDATE campaign_templates SET published = published || '{"unsubscribePageUrl":"https://brand.example/unsubscribe"}'::jsonb WHERE id=$1`, [ids.welcome]);
+      const checked = ok(await local('POST', '/v1/flows/validate', { definition: definition() }));
+      assert.deepEqual(checked.issues.map((i: Json) => [i.code, i.pointer, i.message]), [['UNSUPPORTED_IN_THIS_RELEASE', '/steps/welcome/template', 'This template sets its own unsubscribe page, which flows do not use yet. Remove it from the template, or use a template without one.']]);
+      const before = await facts();
+      assert.deepEqual(error(await ask(), 422, 'FLOW_INVALID').details.map((i: Json) => i.pointer), ['/steps/welcome/template']);
+      assert.deepEqual(await facts(), before);
+    });
+  });
+
+  test('switched on, the review email\'s Unsubscribe link is on the host a send would use now, named in unsubscribeHost, and reading it writes nothing', async t => {
+    await activationOn(t, async ({ ask, local, flow, db, wid, runtime }) => {
+      const asked = ok(await ask(), 202), read = async () => ok(await local('GET', emailPath(flow.id, asked.reviewId)));
+      const writes = async () => (await db.query("SELECT (SELECT count(*) FROM link_hosts WHERE workspace_id=$1)::int AS hosts, (SELECT count(*) FROM link_fallback_days WHERE workspace_id=$1)::int AS days, (SELECT coalesce(sum(used),0) FROM api_request_budgets WHERE workspace_id=$1)::int AS budgets", [wid])).rows[0];
+      const config = runtime.config as { linkHost?: string; linkHosts?: { zoneId: string; token: string; target: string } }, saved = { linkHost: config.linkHost, linkHosts: config.linkHosts };
+      cleanup(t, async () => { Object.assign(config, saved); });
+      const shows = async (host: string | null, label: string) => {
+        const before = await writes(), email = await read();
+        assert.equal(email.unsubscribeHost, host, label);
+        const origin = host ? `https://${host}` : runtime.config.publicUrl.replace(/\/$/, '');
+        for (const part of [email.html, email.text]) assert.ok(part.includes(`${origin}/unsubscribe/u_${'0'.repeat(64)}`), label);
+        assert.deepEqual(await writes(), before, `${label}: nothing written`);
+      };
+      // The link domain a send uses when the sender has no host of its own.
+      config.linkHost = 'links.fixture.test';
+      await shows('links.fixture.test', 'the shared link domain');
+      // Own link hosts, and the sender's domain has an active one.
+      config.linkHost = undefined; config.linkHosts = { zoneId: 'zone', token: 'fixture', target: 'target.fixture.test' };
+      await db.query("INSERT INTO link_hosts(workspace_id,domain,hostname,status) VALUES ($1,'flows.invalid','links.flows.invalid','active')", [wid]);
+      await shows('links.flows.invalid', 'the sender\'s own host');
+      // Own link hosts, none active for this sender and no link domain: a send now would be refused.
+      await db.query("DELETE FROM link_hosts WHERE workspace_id=$1 AND domain='flows.invalid'", [wid]);
+      await shows(null, 'none a send could use');
+    });
+  });
+
+  test('switched on, a stored version is rendered by its own renderer; one this release cannot render is refused, never rendered with another', async t => {
+    await activationOn(t, async ({ ask, confirm, local, flow, db, wid }) => {
+      const first = ok(await ask(), 202); ok(await confirm(flow.id, first.reviewId, first.digest));
+      await db.query('INSERT INTO flow_versions SELECT workspace_id,flow_id,2,definition,artifacts,digest,99,authority,approved_by,published_at FROM flow_versions WHERE workspace_id=$1 AND flow_id=$2 AND version=1', [wid, flow.id]);
+      assert.equal(ok(await local('GET', `/v1/flows/${flow.id}/versions/1/emails/welcome`)).subject, 'Welcome, there');
+      error(await local('GET', `/v1/flows/${flow.id}/versions/2/emails/welcome`), 409, 'FLOW_VERSION_RENDERER_UNSUPPORTED');
+      // A resume of it: its review opens, and its emails are refused the same way.
+      await db.query("UPDATE flows SET state='paused', live_version=2 WHERE workspace_id=$1 AND id=$2", [wid, flow.id]);
+      const resume = ok(await ask({ revision: 1, resumeVersion: 2 }), 202);
+      error(await local('GET', emailPath(flow.id, resume.reviewId)), 409, 'FLOW_VERSION_RENDERER_UNSUPPORTED');
+    });
+  });
+
+  test('switched on, a step whose literals or fallbacks make its email unsendable is refused at that variable', async t => {
+    await activationOn(t, async ({ local, definition }) => {
+      const issues = async (change: (d: Json) => void) => { const d = definition(); change(d); return ok(await local('POST', '/v1/flows/validate', { definition: d })).issues.map((i: Json) => `${i.code} ${i.pointer}`); };
+      assert.deepEqual(await issues(d => { d.steps.welcome.variables.firstName.fallback = 'there\nfriend'; }), ['TEMPLATE_CONTENT_INVALID /steps/welcome/variables/firstName']);
+      assert.deepEqual(await issues(d => { d.steps.welcome.variables.firstName = { literal: 'x'.repeat(1000) }; }), ['TEMPLATE_CONTENT_INVALID /steps/welcome/variables/firstName']);
+      assert.deepEqual(await issues(() => {}), []);
     });
   });
 
