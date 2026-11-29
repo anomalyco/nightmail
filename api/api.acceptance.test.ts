@@ -19672,6 +19672,66 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
     assert.deepEqual(await ids(key), before, 'The refused batches wrote nothing.');
   });
 
+  test('batch send with an API key over HTTP: one Idempotency-Key on both routes is two requests, each replaying its own receipt', async t => {
+    const { db, post, postBatch, idem, accepted, acceptedBatch, receipt, ids, hashOf, batchHash, keyed } = await emailBatches(t);
+    for (const singleFirst of [true, false]) {
+      const key = await keyed(), request = unique('both-routes'), single = mail(), batch = { emails: [mail(), mail()] };
+      const send = async () => accepted(await post(key.secret, single, idem(request))), sendBatch = async () => acceptedBatch(await postBatch(key.secret, batch, idem(request)), 2);
+      let id: string, sent: string[];
+      if (singleFirst) { id = await send(); sent = await sendBatch(); } else { sent = await sendBatch(); id = await send(); }
+      assert.ok(!sent.includes(id), 'The batch is a request of its own.');
+      assert.equal(await send(), id);
+      assert.deepEqual(await sendBatch(), sent);
+      assert.deepEqual(await ids(key), [id, ...sent].sort());
+      // The path is part of the claim: one per route for the one key.
+      assert.deepEqual((await db.query('SELECT path,request_hash,result FROM sending_idempotency WHERE workspace_id=$1 AND actor_key_id=$2 AND request_key=$3 ORDER BY path', [EMAIL_WORKSPACE, key.id, request])).rows,
+        [{ path: '/v1/emails/batch', request_hash: await batchHash(batch), result: { data: sent.map(receipt) } }, { path: '/v1/emails/send', request_hash: await hashOf(single), result: receipt(id) }]);
+    }
+  });
+
+  test('batch send with an API key over HTTP: mails in two regions, each row in its own, and a wake per region in the order first seen', async t => {
+    const { db, postBatch, idem, acceptedBatch } = await emailBatches(t), { digest } = await import('./src/core/http.js');
+    // A workspace of this test's own with two regions enabled, so the shared one keeps its single region.
+    const w = unique('ws-batch-regions'), second = REGION === 'eu-west-1' ? 'eu-central-1' : 'eu-west-1', keyId = unique('key'), secret = 'nm_' + Buffer.from(randomBytes(32)).toString('hex');
+    secrets.add(secret);
+    cleanup(t, async () => {
+      const tables = (await db.query(`SELECT c.table_name FROM information_schema.columns c JOIN information_schema.tables x USING (table_schema, table_name)
+        WHERE c.table_schema='public' AND c.column_name='workspace_id' AND x.table_type='BASE TABLE'`)).rows.map(r => r.table_name as string);
+      for (let pass = 0; pass < 3; pass++) for (const table of tables) await db.query(`DELETE FROM "${table}" WHERE workspace_id=$1`, [w]).catch(() => {});
+      await db.query('DELETE FROM workspaces WHERE id=$1', [w]);
+    });
+    await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [w]);
+    await db.query('INSERT INTO ses_installation_settings(workspace_id,installation_id,default_region,enabled_regions) VALUES($1,$1,$2,jsonb_build_array($2::text,$3::text))', [w, REGION, second]);
+    // An ordinary send key: no MCP approval behind it, no sender domains.
+    await db.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) VALUES($1,$2,'fixture',$3,'fixture','["send"]','[]')`, [keyId, w, await digest(secret)]);
+    const listener = await fixtureDatabase(t), heard: { payload: string; at: number }[] = [];
+    listener.on('notification', note => { if (note.channel === 'bane_priority') heard.push({ payload: note.payload ?? '', at: Date.now() }); });
+    await listener.query('LISTEN bane_priority');
+    const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+    const wakes = async <T>(work: () => Promise<T>, expected: string[]) => {
+      const from = Date.now(), done = await work(), since = () => heard.filter(note => note.at >= from);
+      for (const until = from + 2_000; since().length < expected.length && Date.now() < until;) await pause(20);
+      await pause(400);
+      assert.deepEqual(since().map(note => note.payload), expected);
+      for (const note of since()) assert.ok(note.at - from <= 2_000, String(note.at - from));
+      return done;
+    };
+    const request = unique('batch-regions'), body = { emails: [mail({ region: second }), mail({ region: undefined }), mail({ region: second }), mail({ region: REGION })] };
+    const sent = await wakes(async () => acceptedBatch(await postBatch(secret, body, idem(request)), 4), [':' + second, ':' + REGION]);
+    // Each mail in the region it resolved to (absent: the workspace's default), row and snapshot alike, by item.
+    const placed = async () => (await db.query('SELECT id,region,snapshot->>$3 AS snapshot_region,actor_key_id,status FROM sending_emails WHERE workspace_id=$1 AND id=ANY($2)', [w, sent, 'region'])).rows as Json[];
+    const byId = new Map((await placed()).map(row => [row.id, row]));
+    assert.deepEqual(sent.map(id => [byId.get(id)?.region, byId.get(id)?.snapshot_region, byId.get(id)?.actor_key_id]),
+      [[second, second, keyId], [REGION, REGION, keyId], [second, second, keyId], [REGION, REGION, keyId]]);
+    assert.deepEqual(await wakes(async () => acceptedBatch(await postBatch(secret, body, idem(request)), 4), []), sent);
+    // The shard's runner dispatches this workspace's mail in both regions (simulated SES): it ends in the states a sent email takes.
+    const SENDING = ['queued', 'attempting', 'accepted', 'sent', 'delivered', 'simulated'];
+    for (const until = Date.now() + 1_000; (await placed()).some(row => row.status === 'queued') && Date.now() < until;) await pause(50);
+    const statuses = (await placed()).map(row => row.region + ':' + row.status).sort();
+    t.diagnostic('two-region batch statuses: ' + statuses.join(', '));
+    for (const status of statuses) assert.ok(SENDING.includes(status.split(':')[1]!), status);
+  });
+
   test('SES wire limits are enforced at admission including generated headers and stored attachment metadata', async t => {
     await simulatedSesFixture(t, async ({runtime,local,db}) => {
       const headers = (n:number) => Array.from({length:n},(_,i)=>({name:`X-Fixture-${i}`,value:'v'}));
