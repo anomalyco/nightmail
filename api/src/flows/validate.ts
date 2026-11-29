@@ -79,6 +79,8 @@ function sendRefusals(subject: string, rendered: { html?: string; text?: string 
   }
   return [...reasons];
 }
+/** The variables tried, at most, to name the one that makes a step's filled-in email unsendable (templateIssues). */
+const BLAME_TRIES = 8;
 /** Why the copy, filled in with these values as a send fills it, could not be sent: the send's own checks, and its links. */
 async function filledRefusals(subject: string, rendered: { html?: string; text?: string }, values: Record<string, unknown>): Promise<string[]> {
   try {
@@ -119,11 +121,13 @@ async function templateIssues(runtime: Runtime, node: string, step: FlowSendStep
       `For example "${name}": {"ref": "contact.properties.${name}", "fallback": "..."} or {"literal": "..."}.`));
   if (preview.length || unbound.length) return [...preview, ...unbound];
   // Filled in with the step's literals and fallbacks (what the review shows, and what a person without the values gets),
-  // the email must still be sendable. The variable to blame is the one whose value, replaced, makes it so.
+  // the email must still be sendable: one filled render (one HTML parse) per step. The variable to blame is the one whose
+  // value, replaced, makes it so; each try is another filled render, and validateFlow is any reader's, so at most
+  // BLAME_TRIES of the variables the template uses are tried, in the step's order (else the template is named).
   const values = Object.fromEntries(Object.entries(step.variables).map(([name, binding]) => [name, 'literal' in binding ? binding.literal : binding.fallback]));
   const reasons = await filledRefusals(p.subject, rendered, values);
   if (!reasons.length) return [];
-  for (const [name, binding] of Object.entries(step.variables)) if (used.has(name) && !(await filledRefusals(p.subject, rendered, { ...values, [name]: 'x' })).length)
+  for (const [name, binding] of Object.entries(step.variables).filter(([name]) => used.has(name)).slice(0, BLAME_TRIES)) if (!(await filledRefusals(p.subject, rendered, { ...values, [name]: 'x' })).length)
     return [contextual(at(node, 'variables', name), node, 'TEMPLATE_CONTENT_INVALID', `With ${name}'s ${'literal' in binding ? 'literal' : 'fallback'} filled in, this email cannot be sent: ${reasons.join(' ')} Change the ${'literal' in binding ? 'literal' : 'fallback'}.`)];
   return [contextual(at(node, 'template'), node, 'TEMPLATE_CONTENT_INVALID', `With this step's literals and fallbacks filled in, this email cannot be sent: ${reasons.join(' ')} Change them or the template.`)];
 }

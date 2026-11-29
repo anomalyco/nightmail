@@ -17191,6 +17191,20 @@ describe('Flows activation', () => {
     });
   });
 
+  test('switched on, at most the first 8 variables a template uses are tried to name the unsendable one; past them the template is named', async t => {
+    await activationOn(t, async ({ local, ids, publish, definition }) => {
+      const names = Array.from({ length: 9 }, (_, i) => `v${i + 1}`);
+      const revision = await publish(ids.welcome, names.map(name => `{{${name}}}`).join(' '), '<p>Hello.</p>');
+      const issues = async (culprit: string) => {
+        const d = definition(); d.steps.welcome.template.revision = revision;
+        d.steps.welcome.variables = Object.fromEntries(names.map(name => [name, { ref: `contact.properties.${name}`, fallback: name === culprit ? 'two\nlines' : 'ok' }]));
+        return ok(await local('POST', '/v1/flows/validate', { definition: d })).issues.map((i: Json) => `${i.code} ${i.pointer}`);
+      };
+      assert.deepEqual(await issues('v8'), ['TEMPLATE_CONTENT_INVALID /steps/welcome/variables/v8']);
+      assert.deepEqual(await issues('v9'), ['TEMPLATE_CONTENT_INVALID /steps/welcome/template']);
+    });
+  });
+
   // committedFlows' workspaces made ready to activate flows on real connections: each a Hosted sender with its postal address,
   // the welcome flow's three published templates and its owner signed in to the dashboard. holder() is another connection
   // whose transaction is rolled back at the end; waiting(pid, n) returns once n backends wait for a lock that pid holds.
