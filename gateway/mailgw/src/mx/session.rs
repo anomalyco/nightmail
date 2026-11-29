@@ -12,7 +12,7 @@ use anyhow::{Result, bail};
 use chrono::Utc;
 use mailgw_core::mx::{DataDecision, Limits, Mx, Outcome, RcptDecision, Step};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     mem::take,
     net::IpAddr,
     sync::{Arc, Mutex},
@@ -38,12 +38,17 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 /// For a whole connection, and the messages on it.
 const CONNECTION: Duration = Duration::from_secs(1800);
 const MESSAGES: u32 = 100;
+/// Messages one address may be sending at once.
+pub const UPLOADS: u32 = 8;
+/// How long a whole message waits for a scan slot.
+const SLOT: Duration = Duration::from_secs(10);
 const BUFFER: usize = 8 << 10;
 /// How much of a message is kept in memory, for the header fields the commit has.
 const HEAD: usize = 64 << 10;
-/// The most From fields in a commit, and the length each value is cut at.
+/// The most From fields in a commit, and the bytes a header value and the HELO name are cut at.
 const FROMS: usize = 8;
 const VALUE: usize = 998;
+const HELO: usize = 255;
 const TIMED_OUT: &[u8] = b"421 4.4.2 Timeout\r\n";
 
 /// What every session shares.
@@ -56,11 +61,55 @@ pub struct Server {
     pub store: Store,
     pub checks: Checks,
     pub ready: Arc<Ready>,
-    /// One permit for each message being received, checked or recorded.
+    /// One permit for each whole message being checked, stored or recorded. A message still arriving holds none, so slow
+    /// senders can't use them up.
     pub scans: Arc<Semaphore>,
-    /// One permit for each byte of them on disk.
+    pub uploads: Arc<Uploads>,
+    /// One permit for each byte of a message on disk.
     pub spool: Arc<Semaphore>,
     pub connections: Arc<Mutex<admission::Limits>>,
+}
+
+/// The messages arriving now, by the address they come from.
+pub struct Uploads {
+    most: u32,
+    open: Mutex<HashMap<IpAddr, u32>>,
+}
+impl Uploads {
+    pub fn new(most: u32) -> Self {
+        Self {
+            most,
+            open: Mutex::default(),
+        }
+    }
+    fn begin(self: &Arc<Self>, ip: IpAddr) -> Option<Upload> {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let count = open.entry(ip).or_default();
+        if *count >= self.most {
+            return None;
+        }
+        *count += 1;
+        Some(Upload {
+            ip,
+            uploads: self.clone(),
+        })
+    }
+}
+/// One message's place among its address's uploads, given back when it is dropped.
+struct Upload {
+    ip: IpAddr,
+    uploads: Arc<Uploads>,
+}
+impl Drop for Upload {
+    fn drop(&mut self) {
+        let mut open = self.uploads.open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = open.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.ip);
+            }
+        }
+    }
 }
 
 /// Where the connection comes from and how.
@@ -80,12 +129,14 @@ struct Message {
     received: u64,
     started: Instant,
     last: Instant,
-    _slot: OwnedSemaphorePermit,
+    /// Until the message has arrived.
+    upload: Option<Upload>,
 }
 /// How long each stage of a message took, in milliseconds.
 #[derive(Default)]
 struct Took {
     data: u64,
+    slot: u64,
     checks: u64,
     store: u64,
     commit: u64,
@@ -225,7 +276,7 @@ impl Server {
     }
     /// A place for one more message, when there is one.
     async fn begin(&self, mx: &Mx, peer: &Peer) -> Option<Message> {
-        let slot = self.scans.clone().try_acquire_owned().ok()?;
+        let upload = self.uploads.begin(peer.ip)?;
         let now = Utc::now();
         let id = spool::new_id(now).ok()?;
         let received = spool::received(mx.helo(), peer.ip, &self.hostname, peer.tls, &id, now);
@@ -251,11 +302,12 @@ impl Server {
             received: 0,
             started: Instant::now(),
             last: Instant::now(),
-            _slot: slot,
+            upload: Some(upload),
         })
     }
     /// Checks, stores and records a whole message. Its file is gone when this returns.
     async fn finish(&self, mut message: Message, mx: &Mx, peer: &Peer) -> Outcome {
+        drop(message.upload.take());
         let mut took = Took {
             data: ms(message.started),
             ..Took::default()
@@ -284,6 +336,12 @@ impl Server {
         peer: &Peer,
         took: &mut Took,
     ) -> (&'static str, Outcome) {
+        let start = Instant::now();
+        let slot = timeout(SLOT, self.scans.acquire()).await;
+        took.slot = ms(start);
+        let Ok(Ok(_slot)) = slot else {
+            return ("no free slot", Outcome::Temporary);
+        };
         // Not when DATA began: the API takes a receive time of the last five minutes, and a slow message takes longer.
         let received_at = Utc::now();
         let start = Instant::now();
@@ -323,7 +381,7 @@ impl Server {
             verdicts,
             headers: headers(&message.head),
             peer: peer.ip,
-            helo: mx.helo().to_owned(),
+            helo: clean(mx.helo(), HELO),
             tls: peer.tls,
         };
         let start = Instant::now();
@@ -381,6 +439,7 @@ impl Message {
             size,
             outcome,
             data_ms = took.data,
+            slot_ms = took.slot,
             checks_ms = took.checks,
             store_ms = took.store,
             commit_ms = took.commit,
@@ -423,7 +482,9 @@ fn fields(head: &[u8]) -> Vec<(&[u8], Vec<u8>)> {
         }
         if line.starts_with(b" ") || line.starts_with(b"\t") {
             if let Some((_, value)) = fields.last_mut() {
-                value.extend_from_slice(line);
+                // A fold is a space: a tab would go with the other control characters and join the words.
+                value.push(b' ');
+                value.extend_from_slice(&line[1..]);
             }
         } else if let Some(colon) = line.iter().position(|&b| b == b':') {
             let name = line[..colon].trim_ascii_end();
@@ -432,16 +493,14 @@ fn fields(head: &[u8]) -> Vec<(&[u8], Vec<u8>)> {
     }
     fields
 }
-/// Cut so that it is short enough however its characters are counted.
 fn text(value: &[u8]) -> String {
-    let mut units = 0;
-    String::from_utf8_lossy(value.trim_ascii())
-        .chars()
-        .take_while(|c| {
-            units += c.len_utf16();
-            units <= VALUE
-        })
-        .collect()
+    clean(String::from_utf8_lossy(value).trim_ascii(), VALUE)
+}
+/// Without control characters (the database can't store a NUL), and at most this many bytes.
+fn clean(value: &str, most: usize) -> String {
+    let mut clean: String = value.chars().filter(|c| !c.is_ascii_control()).collect();
+    clean.truncate(clean.floor_char_boundary(most));
+    clean
 }
 
 #[cfg(test)]
@@ -484,6 +543,7 @@ pub mod tests {
 
     pub struct Settings {
         pub scans: usize,
+        pub uploads: u32,
         pub spool: usize,
         pub limits: Limits,
         pub caps: Caps,
@@ -493,6 +553,7 @@ pub mod tests {
         fn default() -> Self {
             Self {
                 scans: 32,
+                uploads: UPLOADS,
                 spool: 1 << 30,
                 limits: listen::LIMITS,
                 caps: Caps {
@@ -549,6 +610,7 @@ pub mod tests {
                 checks: Checks::Scripted(checks.clone()),
                 ready,
                 scans: Arc::new(Semaphore::new(settings.scans)),
+                uploads: Arc::new(Uploads::new(settings.uploads)),
                 spool: Arc::new(Semaphore::new(settings.spool)),
                 connections: Arc::new(Mutex::new(admission::Limits::new(settings.caps))),
             });
@@ -577,11 +639,23 @@ pub mod tests {
                 replies: self.replies.clone(),
             }
         }
+        /// A session past the listener, as if from this address.
+        async fn connect_from(&self, ip: &str) -> Client {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let tcp = TcpStream::connect(listener.local_addr().unwrap()).await;
+            let (server, stop) = (self.server.clone(), self.stop.subscribe());
+            let (accepted, ip) = (listener.accept().await.unwrap().0, ip.parse().unwrap());
+            tokio::spawn(async move { serve(&server, accepted, ip, stop).await });
+            let stream: Stream = Box::new(tcp.unwrap());
+            Client {
+                stream: BufReader::new(stream),
+                replies: self.replies.clone(),
+            }
+        }
         /// A connection that has said EHLO.
         pub async fn open(&self) -> Client {
             let mut client = self.connect().await;
-            assert_eq!(client.reply().await, GREETING);
-            assert!(client.say("EHLO c.example.org").await.starts_with("250"));
+            client.hello().await;
             client
         }
         /// One message to TO on a connection of its own: the reply it ended with.
@@ -680,6 +754,10 @@ pub mod tests {
         pub async fn say(&mut self, line: &str) -> String {
             self.send(format!("{line}\r\n").as_bytes()).await;
             self.reply().await
+        }
+        async fn hello(&mut self) {
+            assert_eq!(self.reply().await, GREETING);
+            assert!(self.say("EHLO c.example.org").await.starts_with("250"));
         }
         /// MAIL and RCPT; the first reply that isn't 250.
         pub async fn envelope(&mut self, to: &[&str]) -> Result<(), String> {
@@ -924,25 +1002,98 @@ pub mod tests {
         lab.holds(&[]);
     }
     #[tokio::test]
-    async fn no_free_slot_is_answered_452_before_the_message() {
+    async fn a_whole_message_waits_ten_seconds_for_a_slot() {
+        for (check, waits) in [(60, false), (5, true)] {
+            let lab = Lab::with(Settings {
+                scans: 1,
+                ..Settings::default()
+            })
+            .await;
+            lab.checks.script([Scan::Delay(Duration::from_secs(check))]);
+            let (mut first, mut second) = (lab.open().await, lab.open().await);
+            first.envelope(&[TO]).await.unwrap();
+            second.envelope(&[TO]).await.unwrap();
+            first.begin().await;
+            first.send(&stuffed(BODY)).await;
+            until(|| lab.server.scans.available_permits() == 0).await;
+            // DATA is taken all the same; it is the end of it that waits.
+            second.begin().await;
+            let start = Instant::now();
+            let waiting = async {
+                second.send(&stuffed(BODY)).await;
+                (second.reply().await, start.elapsed())
+            };
+            let (reply, (waited, took)) =
+                fast(async { tokio::join!(first.reply(), waiting) }).await;
+            lab.arrived(&reply, BODY);
+            if waits {
+                lab.arrived(&waited, BODY);
+                assert!(took < SLOT, "{took:?}");
+            } else {
+                assert_eq!(waited, LATER);
+                assert!(took >= SLOT && took < SLOT + Duration::from_secs(1));
+                assert_eq!((lab.store.put.calls(), lab.api.commit.calls()), (1, 1));
+                lab.delivers().await;
+            }
+            assert_eq!((lab.store.objects(), lab.api.commits().len()), (2, 2));
+            assert_eq!(lab.server.scans.available_permits(), 1);
+            lab.holds(&[]);
+        }
+    }
+    #[tokio::test]
+    async fn one_address_with_slow_uploads_leaves_room_for_another() {
         let lab = Lab::with(Settings {
             scans: 1,
             ..Settings::default()
         })
         .await;
-        let (mut first, mut second) = (lab.open().await, lab.open().await);
-        first.envelope(&[TO]).await.unwrap();
-        second.envelope(&[TO]).await.unwrap();
-        first.begin().await;
-        assert_eq!(second.say("DATA").await, "452 4.3.1 Busy, try again later");
-        assert_eq!((lab.store.put.calls(), lab.api.commit.calls()), (0, 0));
-        first.send(&stuffed(BODY)).await;
+        let mut slow = vec![];
+        for _ in 0..UPLOADS {
+            let mut client = lab.open().await;
+            client.envelope(&[TO]).await.unwrap();
+            client.begin().await;
+            client.send(b"Subject: x\r\n").await;
+            slow.push(client);
+        }
+        let busy = "452 4.3.1 Busy, try again later";
+        let mut ninth = lab.open().await;
+        ninth.envelope(&[TO]).await.unwrap();
+        assert_eq!(ninth.say("DATA").await, busy);
+        let start = Instant::now();
+        let mut other = lab.connect_from("192.0.2.2").await;
+        other.hello().await;
+        other.envelope(&[TO]).await.unwrap();
+        let reply = other.data(BODY).await;
+        let commit = lab.arrived(&reply, BODY);
+        assert_eq!(commit["peer"], "192.0.2.2");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // An upload that ends, or whose client goes away, makes room again.
+        let first = &mut slow[0];
+        first.send(b".\r\n").await;
         let reply = first.reply().await;
+        lab.arrived(&reply, b"Subject: x\r\n");
+        ninth.begin().await;
+        let mut tenth = lab.open().await;
+        tenth.envelope(&[TO]).await.unwrap();
+        assert_eq!(tenth.say("DATA").await, busy);
+        drop(slow);
+        let uploading = || {
+            lab.server
+                .uploads
+                .open
+                .lock()
+                .unwrap()
+                .values()
+                .sum::<u32>()
+        };
+        until(|| uploading() == 1).await;
+        let reply = tenth.data(BODY).await;
         lab.arrived(&reply, BODY);
-        // The envelope is still there, so DATA is enough.
-        let reply = second.data(BODY).await;
+        ninth.send(&stuffed(BODY)).await;
+        let reply = ninth.reply().await;
         lab.arrived(&reply, BODY);
-        assert_eq!(lab.server.scans.available_permits(), 1);
+        assert!(lab.server.uploads.open.lock().unwrap().is_empty());
+        assert_eq!((lab.store.objects(), lab.api.commits().len()), (4, 4));
         lab.holds(&[]);
     }
     #[tokio::test]
@@ -1074,7 +1225,7 @@ pub mod tests {
         assert_eq!((lab.store.put.calls(), lab.api.commit.calls()), (0, 0));
         // Its file and its share of the budget went with it.
         assert_eq!(lab.server.spool.available_permits(), 1 << 30);
-        assert_eq!(lab.server.scans.available_permits(), 32);
+        assert!(lab.server.uploads.open.lock().unwrap().is_empty());
         lab.holds(&[]);
         Lab::start().await.delivers().await;
     }
@@ -1416,7 +1567,7 @@ pub mod tests {
         assert_eq!(lines[0]["outcome"], "accepted");
         assert_eq!(lines[0]["hosts"], "t1.example.net,t2.example.net");
         assert_eq!(lines[0]["size"], lab.store.object(id).unwrap().bytes.len());
-        for stage in ["data_ms", "checks_ms", "store_ms", "commit_ms"] {
+        for stage in ["data_ms", "slot_ms", "checks_ms", "store_ms", "commit_ms"] {
             assert!(lines[0][stage].is_u64());
         }
         for private in ["secret", "Hello", "s@example.org"] {
@@ -1429,7 +1580,7 @@ pub mod tests {
         let found = headers(
             b"Received: x\r\nFROM : A\r\n\t<a@example.org>\r\nsubject:  one \r\nSubject: two\r\nFrom:b@example.org\r\nnot a field\r\nMessage-Id: <1@x>\r\n\r\nFrom: body\r\n",
         );
-        assert_eq!(found.from, ["A\t<a@example.org>", "b@example.org"]);
+        assert_eq!(found.from, ["A <a@example.org>", "b@example.org"]);
         assert_eq!(found.subject.as_deref(), Some("one"));
         assert_eq!(found.message_id.as_deref(), Some("<1@x>"));
 
@@ -1447,20 +1598,66 @@ pub mod tests {
         assert_eq!(headers(&b"From: a\r\n".repeat(20)).from.len(), 8);
         let long = format!("Subject: {}\r\n\r\n", "x".repeat(2_000));
         assert_eq!(headers(long.as_bytes()).subject.unwrap().len(), 998);
-        // At most 998 of UTF-16's units too, which is how the API counts.
-        let wide = format!("Subject: {}\r\n\r\n", "\u{1f600}".repeat(600));
+        // Never inside a character, and without control characters.
+        let wide = format!("Subject: x{}\r\n\r\n", "\u{1f600}".repeat(600));
+        assert_eq!(headers(wide.as_bytes()).subject.unwrap().len(), 997);
         assert_eq!(
-            headers(wide.as_bytes())
+            headers(b"Subject: \x01a\0b\x7f\x1b\r\n\r\n")
                 .subject
-                .unwrap()
-                .encode_utf16()
-                .count(),
-            998
+                .as_deref(),
+            Some("ab")
         );
         assert_eq!(
             headers(b"Subject: \xff\r\n\r\n").subject.as_deref(),
             Some("\u{fffd}")
         );
+    }
+
+    #[tokio::test]
+    async fn the_largest_commit_fits() {
+        let lab = Lab::start().await;
+        let mut client = lab.connect().await;
+        assert_eq!(client.reply().await, GREETING);
+        // Invalid UTF-8 grows threefold when it is read as text.
+        let hello = [b"EHLO ", &[0xff; 250][..], b"\r\n"].concat();
+        client.send(&hello).await;
+        assert!(client.reply().await.starts_with("250"));
+        let host = format!("@{HOST}");
+        let to: Vec<_> = (0..100)
+            .map(|i| format!("{i:0width$}{host}", width = 254 - host.len()))
+            .collect();
+        assert!(to.iter().all(|to| to.len() == 254));
+        let to: Vec<_> = to.iter().map(String::as_str).collect();
+        client.envelope(&to).await.unwrap();
+        let mut body = vec![];
+        for field in ["From"; 8].iter().chain(&["Subject", "Message-ID"]) {
+            body.extend_from_slice(field.as_bytes());
+            body.extend_from_slice(b": ");
+            body.extend_from_slice("\u{1f600}\0\u{1}\t\u{7f}\u{e9}".repeat(400).as_bytes());
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"\r\n");
+        let reply = client.data(&body).await;
+        let commit = lab.api.commits()[accepted(&reply).unwrap()].clone();
+        assert_eq!(commit["recipients"], json!(to));
+        assert_eq!(commit["headers"]["from"].as_array().unwrap().len(), 8);
+        let size = lab.api.commit.bodies()[0].len();
+        println!("the largest commit: {size} bytes");
+        assert!(size < 64 << 10);
+        fn strings(value: &Value, each: &mut impl FnMut(&str)) {
+            match value {
+                Value::String(text) => each(text),
+                Value::Array(list) => list.iter().for_each(|value| strings(value, each)),
+                Value::Object(map) => map.values().for_each(|value| strings(value, each)),
+                _ => (),
+            }
+        }
+        strings(&commit, &mut |text| {
+            assert!(!text.contains(|c: char| c.is_ascii_control()));
+            assert!(text.len() <= VALUE);
+        });
+        assert!(commit["helo"].as_str().unwrap().len() <= HELO);
+        lab.holds(&[]);
     }
 
     /// SplitMix64: the soak's random numbers, the same every time.
@@ -1520,7 +1717,8 @@ pub mod tests {
     async fn soak() {
         let lab = Arc::new(
             Lab::with(Settings {
-                scans: 56,
+                scans: 32,
+                uploads: 40,
                 ..Settings::default()
             })
             .await,
@@ -1557,7 +1755,7 @@ pub mod tests {
                     let reply = match client.envelope(&[&to]).await {
                         Ok(()) => loop {
                             let reply = client.data(&body).await;
-                            // No free slot, and the envelope is still there.
+                            // As many uploads as one address may have, and the envelope is still there.
                             if !reply.starts_with("452") {
                                 break reply;
                             }
@@ -1631,7 +1829,8 @@ pub mod tests {
         assert_eq!(codes["250 message"], acknowledged.len());
         assert_eq!(lab.store.refused(), Vec::<String>::new());
         assert_eq!(lab.api.refused(), Vec::<String>::new());
-        assert_eq!(lab.server.scans.available_permits(), 56);
+        assert_eq!(lab.server.scans.available_permits(), 32);
+        assert!(lab.server.uploads.open.lock().unwrap().is_empty());
         assert_eq!(lab.server.spool.available_permits(), 1 << 30);
     }
 }

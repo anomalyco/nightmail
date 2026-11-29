@@ -15,7 +15,7 @@ pub struct Config {
     pub api_url: String,
     pub api_token: String,
     pub store: store::Config,
-    /// Messages being received or checked at once.
+    /// Messages being checked, stored or recorded at once.
     pub scan_slots: usize,
     /// Bytes of messages on disk at once.
     pub spool_bytes: usize,
