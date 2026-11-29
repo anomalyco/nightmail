@@ -244,7 +244,7 @@ fn read_for(row: Option<SendRow>, mails: &dyn Submission, ids: &[String], now_ms
     match decision.get("allowed") {
         Some(Value::Bool(true)) => {}
         allowed if !truthy(allowed) => {
-            let (failure, note) = refusal(&decision, mails.batch());
+            let (failure, note) = refusal(&decision, mails.batch(), mails.count());
             return decided(Err(failure), Vec::new(), note);
         }
         // Truthy but not boolean true: unreachable today (send_admission returns the boolean). The statement writes rows
@@ -261,7 +261,11 @@ fn read_for(row: Option<SendRow>, mails: &dyn Submission, ids: &[String], now_ms
     if let Some(Value::Array(rows)) = &ineligible
         && !rows.is_empty()
     {
-        return decided(recipient_ineligible(rows, mails.batch()), Vec::new(), None);
+        return decided(
+            recipient_ineligible(rows, mails.batch(), mails.count()),
+            Vec::new(),
+            None,
+        );
     }
     decided(Ok(mails.answer(ids)), wake_keys(&decision), None)
 }
@@ -426,11 +430,13 @@ const TYPESCRIPT_REFUSALS: [&str; 40] = [
 fn refusal(
     decision: &Map<String, Value>,
     batch: bool,
+    count: usize,
 ) -> (Failure, Option<(&'static str, Option<String>)>) {
     let code = decision.get("code");
-    // d.item as admission.ts reads it: absent, or the mail's index send_admission counts from 0.
+    // d.item as admission.ts reads it: absent, or the mail's index send_admission counts from 0. One that names no mail
+    // of this request is never echoed (TypeScript does not check; send_admission never returns one).
     let item = match decision.get("item") {
-        Some(item) if batch => match item.as_u64().and_then(|item| u16::try_from(item).ok()) {
+        Some(item) if batch => match in_request(item, count) {
             Some(item) => Some(item),
             None => return unreproduced(code.and_then(Value::as_str).unwrap_or("item")),
         },
@@ -541,7 +547,7 @@ fn plain_code(text: &str) -> bool {
 
 /// front-door.ts recipientIneligibleError: the first recipient named, every one in details in (item, position) order. In
 /// a batch the field names the first one's item (emails.<ord>.to) and each detail its index.
-fn recipient_ineligible(rows: &[Value], batch: bool) -> Result<String, Failure> {
+fn recipient_ineligible(rows: &[Value], batch: bool, count: usize) -> Result<String, Failure> {
     let mut details = Vec::with_capacity(rows.len());
     for row in rows {
         let (Some(email), Some(reason)) = (
@@ -550,10 +556,12 @@ fn recipient_ineligible(rows: &[Value], batch: bool) -> Result<String, Failure> 
         ) else {
             return Err(Failure::internal());
         };
-        let index = match row.get("ord").and_then(Value::as_u64).map(u16::try_from) {
-            Some(Ok(ord)) => Some(ord),
-            _ if batch => return Err(Failure::internal()),
-            _ => None,
+        // A batch names each recipient's mail, so an ord that is no mail of this request is unreadable. A single send
+        // never writes the ord, so it is not read there.
+        let index = match row.get("ord").and_then(|ord| in_request(ord, count)) {
+            Some(ord) => Some(ord),
+            None if batch => return Err(Failure::internal()),
+            None => None,
         };
         details.push(Recipient {
             index: index.filter(|_| batch),
@@ -577,6 +585,14 @@ fn recipient_ineligible(rows: &[Value], batch: bool) -> Result<String, Failure> 
     failure.item = first.index;
     failure.details = Some(Box::new(Details::Recipients(details)));
     Err(failure)
+}
+
+/// An index the database gave, when it names a mail of this request (0 to count - 1).
+fn in_request(index: &Value, count: usize) -> Option<u16> {
+    index
+        .as_u64()
+        .filter(|index| usize::try_from(*index).is_ok_and(|index| index < count))
+        .and_then(|index| u16::try_from(index).ok())
 }
 
 /// The dispatcher's wakes after a new admission (app.ts: runtime.dispatch once per region the mails resolved to, first

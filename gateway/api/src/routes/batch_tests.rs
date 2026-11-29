@@ -498,7 +498,8 @@ async fn what_this_server_does_not_answer_reaches_the_upstream_as_it_came() {
             Some("k1"),
         ),
         post(r#"{"emails":[]}"#, Some("k1")),
-        post(&batch(1).replace("/v1/emails/batch", ""), Some("a b")),
+        // An Idempotency-Key TypeScript refuses (a space).
+        post(&batch(1), Some("a b")),
         post(&batch(2), Some("k1")).replacen(
             "Connection: close\r\n",
             "Connection: close, idempotency-key\r\n",
@@ -514,4 +515,86 @@ async fn what_this_server_does_not_answer_reaches_the_upstream_as_it_came() {
         assert!(relay.statements.try_recv().is_err(), "{request:.200}");
     }
     quiet(&mut relay).await;
+}
+
+/// An index the database gives that names no mail of this request is never written into the answer.
+#[tokio::test]
+async fn an_item_or_ord_outside_the_batch_is_the_logged_500() {
+    let internal = "Unexpected server failure. Use the request ID to locate the server log.";
+    let forbidden =
+        "This API key cannot send from this domain or its parent domain. Needs Send email.";
+    for n in [1_usize, 3] {
+        for item in [n - 1, n, n + 1] {
+            let decision =
+                format!(r#"{{"allowed":false,"code":"SENDER_DOMAIN_FORBIDDEN","item":{item}}}"#);
+            let mut server = server(vec![decided(&decision)]).await;
+            let answer = exchange(server.address, &post(&batch(n), Some("k1"))).await;
+            let (status, head, body) = read(&answer);
+            let expected = if item < n {
+                let extra = format!(
+                    r#","field":"emails.{item}.from","required":{{"permission":"sendEmail","level":"on"}}"#
+                );
+                (
+                    403,
+                    envelope(head, "SENDER_DOMAIN_FORBIDDEN", forbidden, false, &extra),
+                )
+            } else {
+                (500, envelope(head, "INTERNAL_ERROR", internal, false, ""))
+            };
+            assert_eq!(
+                (status, body),
+                (expected.0, expected.1.as_str()),
+                "{n} items, item {item}"
+            );
+            server.statements.recv().await.unwrap();
+            quiet(&mut server).await;
+        }
+        let row = |ord: usize| {
+            format!(r#"{{"ord":{ord},"email":"r@example.net","reason":"hard_bounce"}}"#)
+        };
+        for (rows, in_range) in [
+            (format!("[{}]", row(n - 1)), true),
+            (format!("[{}]", row(n)), false),
+            (format!("[{},{}]", row(0), row(n)), false),
+            (format!("[{},{}]", row(0), row(n + 1)), false),
+        ] {
+            let mut server = server(vec![
+                row_reply(&allowed(&vec!["us-east-1"; n]), &rows),
+                nothing(),
+            ])
+            .await;
+            let answer = exchange(server.address, &post(&batch(n), Some("k1"))).await;
+            let (status, head, body) = read(&answer);
+            if in_range {
+                let extra = format!(
+                    r#","field":"emails.{}.to","details":[{{"index":{},"email":"r@example.net","reason":"hard_bounce"}}]"#,
+                    n - 1,
+                    n - 1
+                );
+                let message = "Recipient r@example.net is not eligible for delivery (hard_bounce).";
+                assert_eq!(
+                    (status, body),
+                    (
+                        422,
+                        envelope(head, "RECIPIENT_INELIGIBLE", message, false, &extra).as_str()
+                    )
+                );
+            } else {
+                assert_eq!(
+                    (status, body),
+                    (
+                        500,
+                        envelope(head, "INTERNAL_ERROR", internal, false, "").as_str()
+                    ),
+                    "{rows}"
+                );
+            }
+            server.statements.recv().await.unwrap();
+            quiet(&mut server).await;
+        }
+    }
+}
+
+fn row_reply(decision: &str, ineligible: &str) -> Reply {
+    row(vec![s1(Some(1), Some(decision), Some(ineligible))])
 }
