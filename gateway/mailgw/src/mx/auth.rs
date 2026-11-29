@@ -11,7 +11,8 @@
 //! - SPF is the envelope sender's, or the HELO name's for the null sender (RFC 7208).
 //! - A message without a single valid From address is `FAIL` for DKIM and DMARC. So is one whose header can be read in
 //!   two ways, which is any that isn't lines ending in an empty one (CRLF CRLF) within `HEADER`, each a field with a
-//!   plain name or the continuation of one: whoever shows the message must see the From that was verified.
+//!   plain name or the continuation of one, and no more than `FIELDS` of them: whoever shows the message must see the
+//!   From that was verified, and a header of very many fields is only read so far.
 //! - A signing domain matches the From domain when it is that domain or a parent of it. A child or a sibling is another
 //!   domain. This is stricter than DMARC's own alignment, which the DMARC verdict has (RFC 9989: the organisational domain,
 //!   or with `adkim=s` and `aspf=s` the very same domain), so that whoever has a name under a shared parent can't
@@ -58,6 +59,8 @@ const RETRIES: usize = 1;
 const HEADER: usize = 512 << 10;
 /// The largest From field, and signature, of a usual size.
 const FIELD: usize = 8 << 10;
+/// The most fields a header may have: the verifier's parse of each takes memory.
+const FIELDS: usize = 10_000;
 /// The signatures verified, and the header fields one of them may cover: each is a search through the header.
 const SIGNATURES: usize = 10;
 const COVERED: usize = 128;
@@ -487,9 +490,13 @@ impl Head {
     /// sight if it is too much, by another field name: parsed signatures take many times their size in memory.
     fn read(header: &mut [u8]) -> Option<Self> {
         let (mut from, mut signed) = (None, vec![]);
-        let mut at = 0;
+        let (mut at, mut fields) = (0, 0);
         while let Some((name, value)) = field(header, at)? {
             at = value.end;
+            fields += 1;
+            if fields > FIELDS {
+                return None;
+            }
             let name = header.get(name)?;
             if name.eq_ignore_ascii_case(b"From") && from.replace(value.clone()).is_some() {
                 return None;
@@ -1486,10 +1493,28 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn a_header_of_too_many_fields_fails() {
+        let key = Key::new();
+        let records = [SPF_OK, REJECT, (KEY, key.record.as_str())];
+        let signature = key
+            .sign("example.org", SIGNED, MESSAGE)
+            .replace(MESSAGE, "");
+        // The signature and the message's own four are among them.
+        let header = |fields: usize| signature.clone() + &"X: y\r\n".repeat(fields - 5) + MESSAGE;
+        assert_eq!(check(&records, &header(FIELDS)).await, ["PASS"; 3]);
+        let started = Instant::now();
+        let verdicts = check(&records, &header(FIELDS + 1)).await;
+        assert_eq!(verdicts, ["PASS", "FAIL", "FAIL"]);
+        let small = "a:\n".repeat((HEADER - 4_096) / 3) + MESSAGE;
+        assert_eq!(check(&records, &small).await, ["PASS", "FAIL", "FAIL"]);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+    #[tokio::test]
     async fn a_hostile_header_takes_little_time() {
         let key = Key::new();
         let one = "DKIM-Signature: v=1; a=ed25519-sha256; d=example.org; s=s; h=from; bh=AA==; b=AA==\r\n";
-        let fill = |text: &str| text.repeat((HEADER - 4_096) / text.len());
+        // As many as the header holds, within the fields allowed.
+        let fill = |text: &str| text.repeat(((HEADER - 4_096) / text.len()).min(FIELDS - 10));
         let covering = |domain, items: &str| {
             format!(
                 "DKIM-Signature: v=1; a=ed25519-sha256; d={domain}; s=s; bh=AA==; b=AA==; h=from:{items}\r\n"
