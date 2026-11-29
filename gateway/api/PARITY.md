@@ -96,8 +96,8 @@ self-hosted simulated mode only:
 | sendEmailBatch | POST | /v1/emails/batch | typescript |
 | checkEmail | POST | /v1/emails/check | typescript |
 | previewEmail | POST | /v1/emails/preview | typescript |
-| sendEmail | POST | /v1/emails/send | rust: only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or "Name <address>" sender; at most 15 headers counting 2 for unsubscribe; strict JSON), no environment header, headers of at most 15,000 bytes |
-| getEmail | GET | /v1/emails/{id} | rust: bearer API key, ID of 1 to 120 letters, digits, _ or -, no body, no environment header, headers of at most 15,000 bytes (not HEAD) |
+| sendEmail | POST | /v1/emails/send | rust: only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or "Name <address>" sender; at most 15 headers counting 2 for unsubscribe; strict JSON), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes |
+| getEmail | GET | /v1/emails/{id} | rust: bearer API key, ID of 1 to 120 letters, digits, _ or -, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | cancelEmail | POST | /v1/emails/{id}/cancel | typescript |
 | getEmailContent | GET | /v1/emails/{id}/content | typescript |
 | getEmailDetail | GET | /v1/emails/{id}/detail | typescript |

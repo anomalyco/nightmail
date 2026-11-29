@@ -9,7 +9,8 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Request, State};
 use axum::http::header::{
-    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HOST, TRANSFER_ENCODING, UPGRADE,
+    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HOST, TRANSFER_ENCODING,
+    UPGRADE,
 };
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, Version};
@@ -42,13 +43,13 @@ const GET_EMAIL: Route = Route {
     operation_id: "getEmail",
     method: "GET",
     path: "/v1/emails/{id}",
-    shape: "bearer API key, ID of 1 to 120 letters, digits, _ or -, no body, no environment header, headers of at most 15,000 bytes (not HEAD)",
+    shape: "bearer API key, ID of 1 to 120 letters, digits, _ or -, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
 };
 const SEND_EMAIL: Route = Route {
     operation_id: "sendEmail",
     method: "POST",
     path: "/v1/emails/send",
-    shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or \"Name <address>\" sender; at most 15 headers counting 2 for unsubscribe; strict JSON), no environment header, headers of at most 15,000 bytes",
+    shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or \"Name <address>\" sender; at most 15 headers counting 2 for unsubscribe; strict JSON), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
 };
 pub const OWNED: [Route; 2] = [GET_EMAIL, SEND_EMAIL];
 
@@ -175,7 +176,6 @@ async fn guarded(
     let admitted = sns || owned.admission.admit(minute, &address);
     let peer_hash = digest(&address);
     let guard = Guard {
-        minute,
         admitted,
         peer_hash,
     };
@@ -191,9 +191,7 @@ async fn guarded(
         Ok(verdict) => verdict,
         Err(refused) => return *refused,
     };
-    let Guard {
-        minute, peer_hash, ..
-    } = guard;
+    let Guard { peer_hash, .. } = guard;
     let request_id = RequestId::new();
     // A task of its own: a client that goes away neither takes back the charge nor leaves its request unlogged.
     let answer = {
@@ -203,7 +201,7 @@ async fn guarded(
             let outcome = emails::get_email(&owned.db, &owned.settings, &key_hash, &id).await;
             let unauthorized = matches!(&outcome.result, Err(failure) if failure.status == StatusCode::UNAUTHORIZED);
             if unauthorized && verdict == Verdict::Counted {
-                owned.failures.failed(minute, &peer_hash);
+                owned.failures.failed((owned.clock)(), &peer_hash);
             }
             finish(
                 &GET_EMAIL_ANSWERS,
@@ -226,11 +224,11 @@ async fn guarded(
     })
 }
 
-/// The per-address guards of a request: whether admission let it in, and the hash of the address the failed-request
-/// budget counts.
+/// The per-address guards of a request: whether admission let it in (counted at its start), and the hash of the address
+/// the failed-request budget counts. That budget is always checked and charged in the minute read then, never one read
+/// before an await (api/src/core/http.ts guardPublicRequest reads it right before its check).
 #[derive(Clone)]
 struct Guard {
-    minute: u64,
     admitted: bool,
     peer_hash: String,
 }
@@ -245,7 +243,7 @@ impl Guard {
                 "Too many requests from this connection. Retry after one minute.",
             )));
         }
-        let verdict = owned.failures.check(self.minute, &self.peer_hash);
+        let verdict = owned.failures.check((owned.clock)(), &self.peer_hash);
         if verdict == Verdict::Refused {
             return Err(Box::new(refuse(
                 "public-failure",
@@ -266,10 +264,10 @@ async fn pass_through(
     request: Request,
 ) -> Response {
     let counted = counts_failures(request.uri().path(), request.headers())
-        && owned.failures.check(guard.minute, &guard.peer_hash) != Verdict::Uncounted;
+        && owned.failures.check((owned.clock)(), &guard.peer_hash) != Verdict::Uncounted;
     let response = forward(proxy, peer, request).await;
     if counted && response.status() == StatusCode::UNAUTHORIZED {
-        owned.failures.failed(guard.minute, &guard.peer_hash);
+        owned.failures.failed((owned.clock)(), &guard.peer_hash);
     }
     response
 }
@@ -352,7 +350,7 @@ async fn admitted(
     let unauthorized =
         matches!(&outcome.result, Err(failure) if failure.status == StatusCode::UNAUTHORIZED);
     if unauthorized && verdict == Verdict::Counted {
-        owned.failures.failed(guard.minute, &guard.peer_hash);
+        owned.failures.failed((owned.clock)(), &guard.peer_hash);
     }
     let response = finish(
         &SEND_ANSWERS,
@@ -481,7 +479,7 @@ fn only(request: &Request, name: axum::http::HeaderName) -> Option<&[u8]> {
 
 /// The hash of the bearer key of a request whose head this server may answer: HTTP/1.1, an origin-form target, one
 /// Host Node takes as it is, no environment header, a head of at most 15,000 bytes, no Transfer-Encoding, Expect or
-/// Upgrade, and one well-formed key.
+/// Upgrade, Connection naming nothing but close or keep-alive, and one well-formed key.
 fn credential(request: &Request) -> Option<String> {
     let (uri, headers) = (request.uri(), request.headers());
     if request.version() != Version::HTTP_11 || uri.scheme().is_some() || uri.authority().is_some()
@@ -494,6 +492,16 @@ fn credential(request: &Request) -> Option<String> {
     let framed = [TRANSFER_ENCODING, EXPECT, UPGRADE]
         .iter()
         .any(|name| headers.contains_key(name));
+    // The pass-through drops every header Connection names (proxy.rs end_to_end), so a request that names one is
+    // never owned: it would be read here with headers TypeScript does not get if it passed through later.
+    let hop_named = headers
+        .get_all(CONNECTION)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .map(<[u8]>::trim_ascii)
+        .any(|token| {
+            !token.eq_ignore_ascii_case(b"close") && !token.eq_ignore_ascii_case(b"keep-alive")
+        });
     let environment = ENVIRONMENT.iter().any(|name| headers.contains_key(*name));
     // As Node counts it: the method, the target with its query, " HTTP/1.1" and each line's ": " and line ending.
     let target = uri
@@ -506,7 +514,7 @@ fn credential(request: &Request) -> Option<String> {
         + target
         + request.method().as_str().len()
         + 14;
-    if framed || environment || head > HEAD_BYTES {
+    if framed || hop_named || environment || head > HEAD_BYTES {
         return None;
     }
     Some(digest(bearer_key(only(request, AUTHORIZATION)?)?))
@@ -897,6 +905,10 @@ pub(crate) mod tests {
             ("range", "bytes=0-1"),
             ("accept-encoding", "gzip"),
             ("connection", "close"),
+            ("connection", "keep-alive"),
+            ("connection", "Keep-Alive, close"),
+            ("connection", " close ,keep-alive"),
+            ("keep-alive", "timeout=5"),
         ] {
             assert!(owns("GET", "/v1/emails/abc", &[header]), "{header:?}");
         }
@@ -907,6 +919,11 @@ pub(crate) mod tests {
             ("transfer-encoding", "chunked"),
             ("expect", "100-continue"),
             ("upgrade", "h2c"),
+            // A header the pass-through would drop is never read here.
+            ("connection", "authorization"),
+            ("connection", "close, Authorization"),
+            ("connection", "x-anything"),
+            ("connection", "close,"),
             ("x-nightmail-environment", "live"),
             ("x-bane-environment", ""),
             ("x-opensend-environment", "test"),
@@ -980,6 +997,8 @@ pub(crate) mod tests {
         pub(crate) sends: bool,
         pub(crate) checkout: Duration,
         pub(crate) body_deadline: Duration,
+        /// The minute now, as the guards read it.
+        pub(crate) clock: fn() -> u64,
     }
 
     impl Default for Options {
@@ -988,6 +1007,7 @@ pub(crate) mod tests {
                 sends: true,
                 checkout: Duration::from_secs(10),
                 body_deadline: BODY_DEADLINE,
+                clock: || 7,
             }
         }
     }
@@ -1058,7 +1078,7 @@ pub(crate) mod tests {
             admission: Admission::default(),
             failures: Failures::default(),
             health: Counters::default(),
-            clock: || 7,
+            clock: options.clock,
             body_deadline: options.body_deadline,
         });
         let app = App {

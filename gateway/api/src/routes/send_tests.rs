@@ -1009,3 +1009,203 @@ async fn with_sends_off_nothing_is_read_at_start() {
     assert!(server.owned.start().is_none());
     quiet(&mut server).await;
 }
+
+/// The same bytes must be owned or passed through whatever happens later: a header Connection names is dropped by the
+/// pass-through, so such a request is never owned.
+#[tokio::test]
+async fn a_request_whose_connection_header_names_a_header_passes_through() {
+    let owned = post(BODY, Some("k1"));
+    let named = |connection: &str| owned.replacen("Connection: close\r\n", connection, 1);
+    let mut relay = server(vec![]).await;
+    for (request, dropped) in [
+        (
+            named("Connection: close, idempotency-key\r\n"),
+            "idempotency-key",
+        ),
+        (named("Connection: Idempotency-Key\r\n"), "idempotency-key"),
+        (
+            named("Connection: close\r\nConnection: authorization\r\n"),
+            "authorization",
+        ),
+        (
+            named("Connection: close\r\nConnection: content-type\r\n"),
+            "content-type",
+        ),
+        (
+            named("Connection: close\r\nConnection: content-length\r\n"),
+            "content-length",
+        ),
+        (
+            named("Connection: close, x-anything\r\nX-Anything: 1\r\n"),
+            "x-anything",
+        ),
+        (named("Connection: x-anything\r\n"), "x-anything"),
+    ] {
+        let mut client = TcpStream::connect(relay.address).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let seen = timeout(WAIT, relay.upstream.recv()).await.unwrap().unwrap();
+        assert_eq!(
+            seen.lines().next(),
+            Some("POST /v1/emails/send HTTP/1.1"),
+            "{request:.300}"
+        );
+        // The client's Content-Length is dropped too; the proxy's HTTP client writes the length of the body it sends.
+        if dropped != "content-length" {
+            assert!(
+                values(&seen, dropped).is_empty(),
+                "{dropped} reached the upstream"
+            );
+        }
+        if dropped == "idempotency-key" {
+            assert!(seen.ends_with(BODY), "the body as sent, without its key");
+        }
+        drop(client);
+        assert!(relay.statements.try_recv().is_err(), "{request:.300}");
+    }
+    let get = format!(
+        "GET /v1/emails/em_1 HTTP/1.1\r\nHost: api.example\r\nConnection: authorization\r\nAuthorization: Bearer {KEY}\r\n\r\n"
+    );
+    let mut client = TcpStream::connect(relay.address).await.unwrap();
+    client.write_all(get.as_bytes()).await.unwrap();
+    let seen = timeout(WAIT, relay.upstream.recv()).await.unwrap().unwrap();
+    assert!(seen.starts_with("GET /v1/emails/em_1 HTTP/1.1\r\n"));
+    drop(client);
+    quiet(&mut relay).await;
+    // Close and keep-alive name no header: still owned.
+    for connection in [
+        "Connection: close\r\n",
+        "Connection: keep-alive\r\n",
+        "Connection: Keep-Alive, close\r\n",
+        "",
+    ] {
+        let mut server = server(vec![decided(ALLOWED), nothing()]).await;
+        let request = named(connection);
+        let mut client = TcpStream::connect(server.address).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        sent_as(
+            &SEND_KEY,
+            &timeout(WAIT, server.statements.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        sent_as(
+            &SEND_WAKE,
+            &timeout(WAIT, server.statements.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        drop(client);
+        quiet(&mut server).await;
+    }
+}
+
+static MINUTE_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(8);
+static MINUTE_STALLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(8);
+
+/// Forty 401s relayed for a credentialed request: the failed-request budget of this minute, used up.
+async fn fail_forty(server: &mut Server) {
+    let me = format!(
+        "GET /v1/me HTTP/1.1\r\nHost: a\r\nConnection: close\r\nAuthorization: Bearer {KEY}\r\n\r\n"
+    );
+    for _ in 0..40 {
+        assert!(exchange(server.address, &me).await.ends_with("upstream"));
+        server.upstream.recv().await.unwrap();
+    }
+    assert_eq!(server.owned.failures.count(&digest("127.0.0.1")), 40);
+}
+
+/// The next failed request of the minute, owned: refused, and the database untouched.
+async fn refused_41st(server: &mut Server) {
+    let get = format!(
+        "GET /v1/emails/em_1 HTTP/1.1\r\nHost: a\r\nConnection: close\r\nAuthorization: Bearer {KEY}\r\n\r\n"
+    );
+    let answer = exchange(server.address, &get).await;
+    let (status, _, body) = read(&answer);
+    assert_eq!(status, 429);
+    assert!(
+        body.starts_with(r#"{"error":{"code":"PUBLIC_RATE_LIMITED","#),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_request_that_began_a_minute_earlier_does_not_reset_the_failed_request_budget() {
+    let clock = || MINUTE_HELD.load(std::sync::atomic::Ordering::SeqCst);
+    let set = |minute| MINUTE_HELD.store(minute, std::sync::atomic::Ordering::SeqCst);
+    let mut held = Vec::new();
+    let mut replies = Vec::new();
+    for _ in 0..2 {
+        let (release, released) = oneshot::channel();
+        held.push(release);
+        replies.push(Reply::Held(released));
+    }
+    // The second request's S1 runs once the first's connection is back: one fails (no row), one is admitted.
+    let options = Options {
+        clock,
+        ..Options::default()
+    };
+    let (postgres, statements) = crate::db::tests::stand_in(replies).await;
+    let mut server = serve_on(postgres, statements, Options { ..options }).await;
+    set(8);
+    let first = {
+        let address = server.address;
+        tokio::spawn(async move { exchange(address, &post(BODY, Some("k1"))).await })
+    };
+    sent_as(
+        &SEND_KEY,
+        &timeout(WAIT, server.statements.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    set(9);
+    fail_forty(&mut server).await;
+    for release in held {
+        release.send(()).unwrap();
+    }
+    let (status, ..) = read(&first.await.unwrap());
+    assert_eq!(status, 401, "began in minute 8, failed in minute 9");
+    assert_eq!(server.owned.failures.count(&digest("127.0.0.1")), 40);
+    refused_41st(&mut server).await;
+    quiet(&mut server).await;
+}
+
+#[tokio::test]
+async fn a_send_body_held_across_the_minute_is_checked_in_the_minute_it_arrives() {
+    let clock = || MINUTE_STALLED.load(std::sync::atomic::Ordering::SeqCst);
+    let set = |minute| MINUTE_STALLED.store(minute, std::sync::atomic::Ordering::SeqCst);
+    let options = Options {
+        clock,
+        ..Options::default()
+    };
+    let mut server = serving_with(vec![decided(ALLOWED), nothing()], options).await;
+    set(8);
+    let request = post(BODY, Some("k1"));
+    let (first, rest) = request.split_at(request.len() - 20);
+    let mut client = TcpStream::connect(server.address).await.unwrap();
+    client.write_all(first.as_bytes()).await.unwrap();
+    sleep(Duration::from_millis(100)).await;
+    set(9);
+    fail_forty(&mut server).await;
+    client.write_all(rest.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    timeout(
+        WAIT,
+        tokio::io::AsyncReadExt::read_to_string(&mut client, &mut answer),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (status, _, body) = read(&answer);
+    assert_eq!(status, 429, "{body}");
+    assert!(body.starts_with(r#"{"error":{"code":"PUBLIC_RATE_LIMITED","#));
+    assert_eq!(
+        server.owned.failures.count(&digest("127.0.0.1")),
+        40,
+        "minute 9's budget kept"
+    );
+    refused_41st(&mut server).await;
+    quiet(&mut server).await;
+}
