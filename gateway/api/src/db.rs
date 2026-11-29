@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
 use serde_json::Value;
 use tokio::time::{Instant, timeout, timeout_at};
-use tokio_postgres::config::{SslMode, SslNegotiation};
+use tokio_postgres::config::SslMode;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, Json, ToSql, Type};
 use tokio_postgres::{Error, NoTls, Row};
@@ -214,8 +214,7 @@ impl Database {
         let postgres = connection.postgres.clone();
         // Only "require" gets a TLS connector: tokio-postgres never falls back to clear text then. Anything else never TLS.
         let manager = if postgres.get_ssl_mode() == SslMode::Require {
-            let direct = postgres.get_ssl_negotiation() == SslNegotiation::Direct;
-            let tls = MakeRustlsConnect::new(tls(roots, direct)?);
+            let tls = MakeRustlsConnect::new(tls(roots)?);
             Manager::from_config(postgres, tls, recycling)
         } else {
             Manager::from_config(postgres, NoTls, recycling)
@@ -352,17 +351,14 @@ impl Database {
 }
 
 /// The server's chain verified against `roots` and its host name always, no client certificate, on the crypto provider
-/// installed at start (main). Direct negotiation names the protocol in ALPN, as Postgres 17 requires.
-fn tls(roots: RootCertStore, direct: bool) -> Option<ClientConfig> {
+/// installed at start (main).
+fn tls(roots: RootCertStore) -> Option<ClientConfig> {
     let provider = CryptoProvider::get_default()?.clone();
-    let mut config = ClientConfig::builder_with_provider(provider)
+    let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .ok()?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    if direct {
-        config.alpn_protocols = vec![b"postgresql".to_vec()];
-    }
     Some(config)
 }
 
@@ -539,20 +535,18 @@ pub(crate) mod tests {
         serve(replies, None).await
     }
 
-    /// The same behind TLS with this certificate chain. Each connection is seen first as "tls" (after a request for it) or
-    /// "direct" (none), with the protocol agreed in ALPN.
+    /// The same behind TLS with this certificate chain. Each connection is seen first as "tls", after its request for it.
     async fn stand_in_tls(
         replies: Vec<Reply>,
         chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> (SocketAddr, mpsc::UnboundedReceiver<Seen>) {
-        let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(chain, key)
             .unwrap();
-        config.alpn_protocols = vec![b"postgresql".to_vec()];
         serve(replies, Some(TlsAcceptor::from(Arc::new(config)))).await
     }
 
@@ -583,11 +577,7 @@ pub(crate) mod tests {
             let tags = tags.to_owned();
             sender.send(Seen { tags, parse, bind }).unwrap_or_default();
         };
-        let mut first = [0];
-        stream.peek(&mut first).await.ok()?;
-        // A TLS handshake record: direct negotiation, no request first.
-        let direct = first == [0x16];
-        let requested = !direct && startup(&mut stream).await? == TLS_REQUEST;
+        let requested = startup(&mut stream).await? == TLS_REQUEST;
         let Some(acceptor) = tls else {
             if !requested {
                 return session(stream, replies, sender).await;
@@ -598,14 +588,12 @@ pub(crate) mod tests {
             seen("N", after);
             return None;
         };
-        if requested {
-            stream.write_all(b"S").await.ok()?;
-        } else if !direct {
+        if !requested {
             return None;
         }
+        stream.write_all(b"S").await.ok()?;
         let mut stream = acceptor.accept(stream).await.ok()?;
-        let alpn = stream.get_ref().1.alpn_protocol().unwrap_or_default();
-        seen(if direct { "direct" } else { "tls" }, alpn.to_vec());
+        seen("tls", Vec::new());
         startup(&mut stream).await?;
         session(stream, replies, sender).await
     }
@@ -983,7 +971,6 @@ pub(crate) mod tests {
         assert_eq!(trusted(address).check().await, Ok(()));
         let handshake = seen.recv().await.unwrap();
         assert_eq!(handshake.tags, "tls");
-        assert_eq!(handshake.parse, b"", "no ALPN without direct negotiation");
         assert_eq!(seen.recv().await.unwrap().tags, "PDS");
 
         // From the trusted authority, for another name.
@@ -1059,21 +1046,6 @@ pub(crate) mod tests {
         assert_eq!(code_of(&failed), unavailable);
     }
 
-    #[tokio::test]
-    async fn direct_negotiation_starts_with_tls_and_names_postgresql() {
-        crypto();
-        let (issuer, roots) = authority("test CA");
-        let (chain, key) = server("localhost", &issuer);
-        let replies = (0..4).map(|_| Reply::Rows(vec![], None)).collect();
-        let (address, mut seen) = stand_in_tls(replies, chain, key).await;
-        let url = tls_url(address, "&sslnegotiation=direct");
-        let database = Database::trusting(&connection(&url, "unnamed"), roots);
-        assert_eq!(database.unwrap().check().await, Ok(()));
-        let handshake = seen.recv().await.unwrap();
-        assert_eq!(handshake.tags, "direct");
-        assert_eq!(handshake.parse, b"postgresql");
-    }
-
     #[test]
     fn production_trusts_the_built_in_roots() {
         crypto();
@@ -1103,14 +1075,14 @@ pub(crate) mod tests {
         let name = prepare.parse[..name_end].to_vec();
         assert!(!name.is_empty(), "named");
         assert!(
-            prepare.parse[name_end..].starts_with(format!(" {} ", KEY_GET_EMAIL.sql).as_bytes())
+            prepare.parse[name_end..].starts_with(format!("\0{}\0", KEY_GET_EMAIL.sql).as_bytes())
         );
         let mut types = vec![0, 4];
         for kind in KEY_GET_EMAIL.params {
             types.extend(kind.oid().to_be_bytes());
         }
         assert_eq!(declared(&prepare.parse), types.as_slice(), "declared types");
-        let by_name = [&b" "[..], &name, b" "].concat();
+        let by_name = [&b"\0"[..], &name, b"\0"].concat();
         let execute = seen.recv().await.unwrap();
         assert_eq!(execute.tags, "BES");
         assert!(execute.bind.starts_with(&by_name));

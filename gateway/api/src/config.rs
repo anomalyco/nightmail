@@ -164,6 +164,8 @@ fn https(text: &str) -> bool {
 /// and its host name, and never falls back to clear text. Without TLS only to this machine, or where the URL says in so many
 /// words that there is none ("disable"). An address in `hostaddr` is the one connected to, whatever the host says; with TLS
 /// the host is the name verified. sslrootcert=system is the built-in roots and, as in libpq, makes verify-full the default.
+/// TLS is asked for the Postgres way; sslnegotiation=direct is refused, because nothing here would check the server's ALPN
+/// answer.
 fn postgres(url: &str) -> Option<tokio_postgres::Config> {
     let rest = url
         .strip_prefix("postgres://")
@@ -221,12 +223,8 @@ fn postgres(url: &str) -> Option<tokio_postgres::Config> {
         (None | Some("prefer"), false) if local => false,
         _ => return None,
     };
-    let direct = match negotiation.as_deref() {
-        None | Some("postgres") => false,
-        Some("direct") if tls => true,
-        _ => return None,
-    };
-    if tls && !verifiable {
+    let asked_first = matches!(negotiation.as_deref(), None | Some("postgres"));
+    if !asked_first || tls && !verifiable {
         return None;
     }
     config.ssl_mode(if tls {
@@ -234,11 +232,7 @@ fn postgres(url: &str) -> Option<tokio_postgres::Config> {
     } else {
         SslMode::Disable
     });
-    config.ssl_negotiation(if direct {
-        SslNegotiation::Direct
-    } else {
-        SslNegotiation::Postgres
-    });
+    config.ssl_negotiation(SslNegotiation::Postgres);
     Some(config)
 }
 
@@ -424,14 +418,6 @@ mod tests {
             ["192.0.2.1".parse::<IpAddr>().unwrap()]
         );
         for url in [
-            "postgres://db.example/db?sslmode=require&sslnegotiation=direct",
-            "postgres://db.example/db?sslnegotiation=direct&sslrootcert=system",
-        ] {
-            let direct = postgres(url).expect(url);
-            assert_eq!(direct.get_ssl_mode(), SslMode::Require);
-            assert_eq!(direct.get_ssl_negotiation(), SslNegotiation::Direct);
-        }
-        for url in [
             // Modes this server does not have, or does not spell that way.
             "postgres://db.example/db?sslmode=allow",
             "postgres://db.example/db?sslmode=verify-ca",
@@ -459,7 +445,10 @@ mod tests {
             // The system roots with a mode that does not verify.
             "postgres://localhost/db?sslmode=disable&sslrootcert=system",
             "postgres://localhost/db?sslmode=prefer&sslrootcert=system",
-            // Direct negotiation is TLS or nothing.
+            // TLS first, with no request for it: not offered.
+            "postgres://db.example/db?sslmode=require&sslnegotiation=direct",
+            "postgres://db.example/db?sslnegotiation=direct&sslrootcert=system",
+            "postgres://db.example/db?sslmode=require&sslnegotiation=%64irect",
             "postgres://localhost/db?sslnegotiation=direct",
             "postgres://localhost/db?sslmode=disable&sslnegotiation=direct",
             "postgres://db.example/db?sslmode=require&sslnegotiation=Direct",
