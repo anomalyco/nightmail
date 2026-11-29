@@ -29603,11 +29603,14 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       // The handler fails its own queue row with the region, under the lock a selection takes: a selection that arrives
       // before the runner has settled the failed run rearms the job instead of finding a running row it cannot touch.
       ok(await select(vaId),202);denyProvision=true;
-      const id=`byo.provision:${v5.id}:${va}`,claimed=(await db.query("UPDATE jobs SET status='running',attempts=1,lease_until=now()+interval '3 minutes' WHERE id=$1 AND status='pending' RETURNING *",[id])).rows[0];
+      // Claimed and read as run() does: the standalone harness runner may briefly own this job for its flag-off deferral.
+      const id=`byo.provision:${v5.id}:${va}`,wait=()=>new Promise(r=>setTimeout(r,10));let claimed:Json|undefined;
+      for(let n=0;n<100&&!claimed;n++){claimed=(await db.query("UPDATE jobs SET status='running',attempts=1,lease_until=now()+interval '3 minutes' WHERE id=(SELECT id FROM jobs WHERE id=$1 AND status='pending' FOR UPDATE SKIP LOCKED) RETURNING *",[id])).rows[0];if(!claimed)await wait();}
+      assert.ok(claimed,id);
       try {await assert.rejects(regionalByoJobs['byo.provision']!(runtime,claimed.payload,{workspaceId:wid,id,attempts:1}),{code:'AWS_ACCESS_DENIED'});} finally {denyProvision=false;}
       assert.deepEqual((await db.query('SELECT status,last_error,lease_until FROM jobs WHERE id=$1',[id])).rows[0],{status:'failed',last_error:'AWS_ACCESS_DENIED',lease_until:null},'Failed with the region, before the runner settles it.');
       ok(await select(vaId),202);
-      const rearmed=(await db.query("SELECT status,attempts,last_error,payload->>'run' AS run FROM jobs WHERE id=$1",[id])).rows[0];
+      let rearmed:Json;for(let n=0;;n++){rearmed=(await db.query("SELECT status,attempts,last_error,payload->>'run' AS run FROM jobs WHERE id=$1",[id])).rows[0];if(rearmed.status==='pending'||n>=100)break;await wait();}
       assert.deepEqual([rearmed.status,rearmed.attempts,rearmed.last_error,rearmed.run!==claimed.payload.run],['pending',0,null,true]);
       // The runner's settlement of the failed run, fenced as src/core/jobs.ts fences it, finds nothing to overwrite.
       assert.equal((await db.query("UPDATE jobs SET status='failed' WHERE id=$1 AND status='running' AND attempts=1 AND lease_until=$2 AND payload->>'run'=$3",[id,claimed.lease_until,claimed.payload.run])).rowCount,0);
