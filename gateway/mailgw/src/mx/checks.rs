@@ -168,7 +168,7 @@ pub mod tests {
     use super::*;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use std::{
-        collections::{BTreeMap, VecDeque},
+        collections::{BTreeMap, HashMap, VecDeque},
         net::UdpSocket,
         sync::Mutex,
     };
@@ -616,11 +616,16 @@ pub mod tests {
             Duration::ZERO,
         )
         .await;
-        // A third are signed by the sender's domain, with a body of any size; the others are any bytes at all.
+        // A third are signed by the sender's domain, with a body of any size; the others are any bytes at all. A signature
+        // has the time it was made, so a signed message is kept from when it is sent until it is checked.
+        let kept = Arc::new(Mutex::new(HashMap::<usize, Vec<u8>>::new()));
         let message = move |n: usize| {
             let bytes = Random(n as u64).body();
             if !n.is_multiple_of(3) {
                 return bytes;
+            }
+            if let Some(sent) = kept.lock().unwrap().remove(&n) {
+                return sent;
             }
             let text = STANDARD.encode(&bytes);
             let lines: Vec<_> = text.as_bytes().chunks(76).map(str::from_utf8).collect();
@@ -629,8 +634,11 @@ pub mod tests {
                 "From: Ann <ann@example.org>\r\nSubject: {n}\r\n\r\n{}\r\n",
                 lines.join("\r\n")
             );
-            key.sign("example.org", &["From", "Subject"], &body)
-                .into_bytes()
+            let signed = key
+                .sign("example.org", &["From", "Subject"], &body)
+                .into_bytes();
+            kept.lock().unwrap().insert(n, signed.clone());
+            signed
         };
         let lab = soak_on(lab, 20_000, message, |_, random, calls| {
             let clamd = (0..calls).map(|_| match random.below(1_000) {
