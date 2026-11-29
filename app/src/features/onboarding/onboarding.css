@@ -6,6 +6,9 @@
 .onboarding-header { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: var(--space-16); min-height: 48px; padding: var(--space-8) var(--space-12) var(--space-8) var(--space-16); }
 /* What a new customer is told about our own email, at the foot's left. */
 .onboarding-news { flex: none; margin: 0; padding: var(--space-8) var(--space-16) var(--space-12); color: var(--color-faint); font-size: var(--text-sm); line-height: var(--leading-sm); }
+/* Help's launcher (styles/app.css) stands in the news line, at its right end: the line is tall enough to hold it, with the
+   words beside it, centred on it. */
+.onboarding-shell--support .onboarding-news { display: flex; align-items: center; min-height: calc(var(--help-size) + 2 * var(--launcher-inset) + env(safe-area-inset-bottom)); padding: var(--space-8) calc(var(--help-right) + var(--help-size) + var(--space-16)) calc(var(--space-8) + env(safe-area-inset-bottom)) var(--space-16); }
 .onboarding-header .wordmark, .onboarding-header .theme-toggle { position: relative; inset: auto; }
 .onboarding-signout > svg { display: none; }
 .onboarding-header-actions { display: flex; align-items: center; gap: var(--space-8); min-width: 0; }
