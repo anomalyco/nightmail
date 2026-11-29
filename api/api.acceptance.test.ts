@@ -4061,6 +4061,21 @@ describe('Public contract and authentication', () => {
     }
     assert.equal((await fetch(BASE + path, { method: 'HEAD', headers })).status, 200);
   });
+  test('Node server: only a test deployment on loopback takes the client address from a front', async () => {
+    const { clientAddress, trustedFront } = await import('./src/adapters/node.js'), { admissionPeer } = await import('./src/core/http.js');
+    const on = { NIGHTMAIL_TEST_TRUSTED_FRONT: '1', HOST: '127.0.0.1', ENABLE_LIVE_SES: 'false' };
+    assert.deepEqual([trustedFront({}), trustedFront({ HOST: '0.0.0.0', ENABLE_LIVE_SES: 'true' }), trustedFront(on), trustedFront({ ...on, HOST: '::1' })], [false, false, true, true]);
+    for (const bad of [{ ENABLE_LIVE_SES: 'true' }, { ENABLE_LIVE_SES: undefined }, { HOST: '0.0.0.0' }, { HOST: undefined }, { HOST: '' }, { HOST: '::' }, { HOST: '192.0.2.1' }, { HOST: '127.example.com' }, { HOST: 'localhost' },
+      { NIGHTMAIL_TEST_TRUSTED_FRONT: '' }, { NIGHTMAIL_TEST_TRUSTED_FRONT: 'true' }])
+      assert.throws(() => trustedFront({ ...on, ...bad }), (e: Json) => e.code === 'TEST_TRUSTED_FRONT_REFUSED', JSON.stringify(bad));
+    // Off, or asked by anyone but a loopback peer, the header is ignored.
+    assert.equal(clientAddress(trustedFront({}), '127.0.0.1', '203.0.113.7'), '127.0.0.1');
+    for (const peer of ['192.0.2.1', '::ffff:192.0.2.1', '2001:db8::1', '::', 'unknown', undefined]) assert.equal(clientAddress(true, peer, '203.0.113.7'), peer);
+    for (const peer of ['127.0.0.1', '127.1.2.3', '::1', '::ffff:127.0.0.1']) assert.equal(clientAddress(true, peer, '203.0.113.7'), '203.0.113.7', peer);
+    assert.equal(admissionPeer(clientAddress(true, '127.0.0.1', '2001:db8::ffff:abcd')!), admissionPeer('2001:db8::1'));
+    assert.equal(admissionPeer(clientAddress(true, '127.0.0.1', '::ffff:203.0.113.7')!), '203.0.113.7');
+    for (const header of [null, '', 'unknown', '203.0.113', '203.0.113.7:443', '[2001:db8::1]', '203.0.113.7, 203.0.113.8']) assert.equal(clientAddress(true, '127.0.0.1', header), '127.0.0.1', String(header));
+  });
   test('public reference: only dashboard-session operations leave discovery; their old pages never serve the shell', async () => {
     const { registeredDocument } = await import('./scripts/registered-document.js');
     const { dashboardReference } = await import('./src/docs/dashboard-reference.js');
