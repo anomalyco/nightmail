@@ -43,8 +43,8 @@ const ENVIRONMENT: [&str; 3] = [
     "x-bane-environment",
     "x-opensend-environment",
 ];
-/// Node refuses more than 16 KiB.
-const HEADER_BYTES: usize = 15_000;
+/// Node refuses a request whose head (request line and header lines) is more than 16 KiB.
+const HEAD_BYTES: usize = 15_000;
 
 /// What answering requests takes.
 pub struct Owned {
@@ -101,7 +101,13 @@ async fn guarded(
     let started = Instant::now();
     let minute = (owned.clock)();
     let address = admission_peer(peer);
-    let admitted = owned.admission.admit(minute, &address);
+    // AWS publishes from few addresses: its callbacks are not counted (api/src/server.ts, snsIngress).
+    let sns = request.method() == Method::POST
+        && matches!(
+            request.uri().path(),
+            "/v1/events/ses" | "/v1/events/cloudformation"
+        );
+    let admitted = sns || owned.admission.admit(minute, &address);
     let peer_hash = digest(&address);
     let Some(target) = get_email_target(&request) else {
         let counted = counts_failures(request.uri().path(), request.headers())
@@ -228,11 +234,17 @@ fn get_email_target(request: &Request) -> Option<Target> {
             .iter()
             .all(|length| length == "0");
     let environment = ENVIRONMENT.iter().any(|name| headers.contains_key(*name));
-    let bytes: usize = headers
+    // As Node counts it: "GET ", the target with its query, " HTTP/1.1" and each line's ": " and line ending.
+    let target = uri
+        .path_and_query()
+        .map_or(0, |target| target.as_str().len());
+    let head = headers
         .iter()
-        .map(|(name, value)| name.as_str().len() + value.len())
-        .sum();
-    if !bodiless || environment || bytes > HEADER_BYTES {
+        .map(|(name, value)| name.as_str().len() + value.len() + 4)
+        .sum::<usize>()
+        + target
+        + 17;
+    if !bodiless || environment || head > HEAD_BYTES {
         return None;
     }
     let key = bearer_key(only(AUTHORIZATION)?)?;
@@ -582,11 +594,24 @@ mod tests {
         ] {
             assert!(!owns("GET", "/v1/emails/abc", &[header]), "{header:?}");
         }
-        // host and its value 4 + 14, authorization and its value 13 + 74, x and its value.
-        let filler = "a".repeat(15_000 - 18 - 87 - 1);
+        // The request line 4 + 14 + 11 and the last line ending 2; each header line its name, value and 4:
+        // host 4 + 14, authorization 13 + 74, x and its value.
+        let filler = "a".repeat(15_000 - 31 - 22 - 91 - 5);
         assert!(owns("GET", "/v1/emails/abc", &[("x", &filler)]));
-        let filler = format!("{filler}a");
-        assert!(!owns("GET", "/v1/emails/abc", &[("x", &filler)]));
+        let longer = format!("{filler}a");
+        assert!(!owns("GET", "/v1/emails/abc", &[("x", &longer)]));
+        // The query is part of the head, and so is the framing of many small headers.
+        let query = format!("/v1/emails/abc?q={}", "a".repeat(15_000));
+        assert!(!owns("GET", &query, &[]));
+        let many: Vec<(String, &str)> = (0..2_000)
+            .map(|n| format!("x{n}"))
+            .map(|name| (name, "y"))
+            .collect();
+        let many: Vec<(&str, &str)> = many
+            .iter()
+            .map(|(name, value)| (name.as_str(), *value))
+            .collect();
+        assert!(!owns("GET", "/v1/emails/abc", &many));
     }
 
     fn openapi() -> Value {
@@ -1008,14 +1033,23 @@ mod tests {
     #[tokio::test]
     async fn admission_counts_everything_and_refuses_owned_requests_only() {
         let server = server(vec![]).await;
-        for _ in 0..5999 {
+        for _ in 0..5998 {
             assert!(server.owned.admission.admit(7, "127.0.0.1"));
         }
+        // AWS's callbacks are relayed uncounted, as the Node server leaves them out.
+        let callback = get("/v1/events/ses").replace("GET ", "POST ");
+        assert!(
+            exchange(server.address, &callback)
+                .await
+                .ends_with("upstream")
+        );
         assert!(
             exchange(server.address, &get("/health"))
                 .await
                 .ends_with("upstream")
         );
+        // The pass-through request was the 5999th, so this is the 6000th and the last one admitted.
+        assert!(server.owned.admission.admit(7, "127.0.0.1"));
         let answer = exchange(server.address, &get_email()).await;
         let (status, head, body) = read(&answer);
         assert_eq!(status, 429);
