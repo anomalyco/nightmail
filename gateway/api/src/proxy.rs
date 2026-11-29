@@ -132,7 +132,14 @@ fn outgoing(
     );
     parts.uri = Uri::from_parts(uri).ok()?;
     parts.version = Version::HTTP_11;
+    let chunked = parts.headers.contains_key(TRANSFER_ENCODING);
     parts.headers = end_to_end(&parts.headers, &CLIENT_ADDRESS);
+    // Named again for the next hop: hyper sends a body of unknown length on GET or HEAD as no body at all otherwise.
+    if chunked {
+        parts
+            .headers
+            .insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+    }
     let address = HeaderValue::from_str(&admission_peer(peer)).ok()?;
     parts.headers.insert(CLIENT_IP, address);
     // The connection's own state: none of it belongs to the upstream request.
@@ -592,6 +599,20 @@ mod tests {
             assert!(answer.starts_with("HTTP/1.") && answer.contains(" 200 OK\r\n"));
             assert!(answer.ends_with("\r\n\r\nok"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_chunked_body_on_get_still_reaches_the_upstream() {
+        let request = "GET /health HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n";
+        let (_client, mut upstream, seen) = connected(request).await;
+        assert_eq!(values(&seen, "transfer-encoding"), ["chunked"]);
+        assert!(values(&seen, "content-length").is_empty());
+        let mut body = Vec::new();
+        while !body.ends_with(b"0\r\n\r\n") {
+            let byte = timeout(WAIT, upstream.read_u8()).await.unwrap().unwrap();
+            body.push(byte);
+        }
+        assert_eq!(body, b"1\r\nx\r\n0\r\n\r\n");
     }
 
     #[tokio::test]

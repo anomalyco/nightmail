@@ -27,6 +27,12 @@ impl Config {
         let host: IpAddr = read("HOST", "127.0.0.1")?
             .parse()
             .map_err(|_| Invalid("HOST"))?;
+        // Loopback only, for now. The TypeScript server behind this one takes the client's address from its own socket,
+        // which is this process, unless it runs as a test fixture: on a public address every caller would share one
+        // rate-limit and audit identity. This goes when the two servers have an authenticated way to pass the address.
+        if !host.is_loopback() {
+            return Err(Invalid("HOST"));
+        }
         let port: u16 = read("PORT", "8788")?.parse().map_err(|_| Invalid("PORT"))?;
         let upstream =
             origin(&read("NIGHTMAIL_TS_UPSTREAM", "")?).ok_or(Invalid("NIGHTMAIL_TS_UPSTREAM"))?;
@@ -91,7 +97,10 @@ mod tests {
     #[test]
     fn invalid_values_are_refused() {
         for (name, values) in [
-            ("HOST", &["", "nowhere", "127.0.0.1:80"][..]),
+            (
+                "HOST",
+                &["", "nowhere", "127.0.0.1:80", "0.0.0.0", "::", "192.0.2.1"][..],
+            ),
             ("PORT", &["", "-1", "65536", "http"]),
             (
                 "NIGHTMAIL_TS_UPSTREAM",
