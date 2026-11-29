@@ -1,6 +1,6 @@
 //! In-process stand-ins for the object store (S3's PutObject and HeadObject) and for `POST /internal/v1/mx`, which fail
 //! on request. Each operation has a [`Script`]: what happens to its next calls, then to every later one.
-use super::api::PATH;
+use super::api::{BODY, PATH};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
@@ -347,8 +347,8 @@ fn check_signed(request: &Request) -> Result<Value, &'static str> {
     if request.method != "POST" || request.path != PATH {
         return Err("another path");
     }
-    if header("content-type") != "application/json" || request.body.len() > 64 << 10 {
-        return Err("not a JSON body of at most 64 KiB");
+    if header("content-type") != "application/json" || request.body.len() > BODY {
+        return Err("not a JSON body of at most 128 KiB");
     }
     let (at, content, scope) = (
         header("x-bane-timestamp"),

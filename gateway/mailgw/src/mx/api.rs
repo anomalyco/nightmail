@@ -34,7 +34,7 @@ const COMMIT: Duration = Duration::from_secs(17);
 const BACKOFF: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(1);
 /// The most of an answer that is read, and the most the API takes.
-const BODY: usize = 64 << 10;
+pub const BODY: usize = 128 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Host {

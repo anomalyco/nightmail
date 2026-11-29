@@ -1624,17 +1624,21 @@ pub mod tests {
         assert!(client.reply().await.starts_with("250"));
         let host = format!("@{HOST}");
         let to: Vec<_> = (0..100)
-            .map(|i| format!("{i:0width$}{host}", width = 254 - host.len()))
+            .map(|i| format!("{i:03}{}{host}", "\\".repeat(251 - host.len())))
             .collect();
         assert!(to.iter().all(|to| to.len() == 254));
         let to: Vec<_> = to.iter().map(String::as_str).collect();
         client.envelope(&to).await.unwrap();
         let mut body = vec![];
-        for field in ["From"; 8].iter().chain(&["Subject", "Message-ID"]) {
-            body.extend_from_slice(field.as_bytes());
-            body.extend_from_slice(b": ");
-            body.extend_from_slice("\u{1f600}\0\u{1}\t\u{7f}\u{e9}".repeat(400).as_bytes());
-            body.extend_from_slice(b"\r\n");
+        // JSON doubles these as well as the recipients' backslashes.
+        body.extend(
+            format!("From: {}\r\n", "\"".repeat(1_200))
+                .repeat(8)
+                .bytes(),
+        );
+        for field in ["Subject", "Message-ID"] {
+            let value = "\u{1f600}\0\u{1}\t\u{7f}\u{e9}".repeat(400);
+            body.extend(format!("{field}: {value}\r\n").bytes());
         }
         body.extend_from_slice(b"\r\n");
         let reply = client.data(&body).await;
@@ -1643,7 +1647,7 @@ pub mod tests {
         assert_eq!(commit["headers"]["from"].as_array().unwrap().len(), 8);
         let size = lab.api.commit.bodies()[0].len();
         println!("the largest commit: {size} bytes");
-        assert!(size < 64 << 10);
+        assert!(size > 64 << 10 && size < super::super::api::BODY);
         fn strings(value: &Value, each: &mut impl FnMut(&str)) {
             match value {
                 Value::String(text) => each(text),
