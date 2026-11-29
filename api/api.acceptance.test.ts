@@ -18542,11 +18542,33 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
   const lower = (prefix: string, domain = 'example.com') => `${unique(prefix).toLowerCase()}@${domain}`;
 
   test('send with an API key over HTTP: the exact 202 and its headers, and the row and snapshot stored for each shape a front may own', async t => {
-    const { post, idem, accepted, rows, claims, used, stored, snapshotOf, keyed } = await emailSends(t);
+    const { post, idem, accepted, refused, rows, claims, used, stored, snapshotOf, suppressed, keyed } = await emailSends(t);
+    // The dispatch wake: a NOTIFY reaches every session listening on the channel, the runner's and this one. Only the HTTP
+    // server notifies on bane_priority (its runtime.dispatch, src/server.ts; the runner only listens), only after a send it
+    // queued, and these tests run one at a time, so the notifications counted from a request's start are that request's.
+    const listener = await fixtureDatabase(t), heard: { payload: string; at: number }[] = [];
+    listener.on('notification', note => { if (note.channel === 'bane_priority') heard.push({ payload: note.payload ?? '', at: Date.now() }); });
+    await listener.query('LISTEN bane_priority');
+    const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+    const wakes = async <T>(work: () => Promise<T>, expected: string[]) => {
+      const from = Date.now(), done = await work(), since = () => heard.filter(note => note.at >= from);
+      for (const until = from + 2_000; since().length < expected.length && Date.now() < until;) await pause(20);
+      await pause(400); // and nothing more in the next 400 ms
+      assert.deepEqual(since().map(note => note.payload), expected);
+      for (const note of since()) assert.ok(note.at - from <= 2_000, String(note.at - from));
+      return done;
+    };
     const key = await keyed();
-    const minimal = mail();
-    const id = accepted(await post(key.secret, minimal, idem(unique('minimal'))));
+    const minimal = mail(), first = unique('minimal');
+    // dispatchWakeKey(region, account) with no connection account (self-hosted): ':' + region.
+    const id = await wakes(async () => accepted(await post(key.secret, minimal, idem(first))), [':' + REGION]);
     await stored(id, key, minimal, snapshotOf(minimal));
+    // A replay queues nothing, and neither does a refusal: no wake.
+    assert.equal(await wakes(async () => accepted(await post(key.secret, minimal, idem(first))), []), id);
+    const bounced = lower('wake-bounced', 'example.net');
+    await suppressed(bounced, 'hard_bounce');
+    await wakes(async () => refused(await post(key.secret, mail({ to: bounced })), 422, 'RECIPIENT_INELIGIBLE', `Recipient ${bounced} is not eligible for delivery (hard_bounce).`,
+      { field: 'to', details: [{ email: bounced, reason: 'hard_bounce' }] }), []);
     // Addresses as sent: case kept, arrays as given, Reply-To stored only in the snapshot.
     const listed = mail({ to: [lower('a'), `${unique('Mixed')}@Example.NET`], cc: [lower('c', 'example.org')], bcc: [`${unique('Blind')}@EXAMPLE.ORG`], replyTo: ['Replies@Example.com'] });
     await stored(accepted(await post(key.secret, listed)), key, listed, snapshotOf(listed));
@@ -18567,7 +18589,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
     await stored(accepted(await post(key.secret, risky), [{ email: typo, risk: 'typo_domain', suggestion: typo.replace('@gmial.com', '@gmail.com') }, { email: role, risk: 'role', suggestion: null },
       { email: disposable, risk: 'disposable', suggestion: null }]), key, risky, snapshotOf(risky));
     assert.equal((await rows(key)).length, 7);
-    assert.equal(await used(key), 7);
+    assert.equal(await used(key), 9, 'Seven admissions, the replay and the refusal.');
     assert.equal((await claims(key)).length, 1, 'Only the request with an Idempotency-Key claims one.');
   });
 
