@@ -10,8 +10,9 @@ set -euo pipefail
 die() { echo "local.sh: $*" >&2; exit 2; }
 ROOT=$PWD
 : "${DATABASE_URL:?an empty, disposable Postgres on loopback}" "${NIGHTMAIL_API_BIN:?}" "${BENCH:?}"
-# user:password@host:port/database, the host exactly loopback: a URL that merely contains "@localhost:" somewhere does not pass.
-PGHOSTPORT=$(printf %s "$DATABASE_URL" | sed -nE 's#^postgres(ql)?://[^/@]+@((127\.0\.0\.1|localhost):[0-9]+)/[^/?@]+(\?[^@]*)?$#\2#p')
+# user:password@host:port/database and nothing after it, the host exactly loopback: a URL that merely contains
+# "@localhost:" somewhere, or names another host in a query string, does not pass.
+PGHOSTPORT=$(printf %s "$DATABASE_URL" | sed -nE 's#^postgres(ql)?://[^/@]+@((127\.0\.0\.1|localhost):[0-9]+)/[^/?@]+$#\2#p')
 [ -n "$PGHOSTPORT" ] || die "DATABASE_URL must be postgres://user:password@127.0.0.1:PORT/database"
 [ "$(psql "$DATABASE_URL" -XAtc "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")" = 0 ] || die "the database is not empty: this script migrates, seeds and changes settings of an empty one only"
 DB=$(psql "$DATABASE_URL" -XAtc "SELECT current_database()")
@@ -61,15 +62,17 @@ rc=0
 DATABASE_URL=$DIRECT TS_URL=http://127.0.0.1:8787 RS_URL=http://127.0.0.1:8788 TS_COUNT_URL=http://127.0.0.1:8789 RS_COUNT_URL=http://127.0.0.1:8790 \
   PG_ADDR=$PGHOSTPORT OUT="$WORK/out" bash run.sh || rc=$?
 echo "run.sh exit=$rc"
+# From here on only reporting: a missing file or a server that already exited must not stop it.
+set +e +o pipefail
 echo "cpu seconds over the whole run: typescript $(awk -v a="$ts0" -v b="$(cpu "$PID_TS")" 'BEGIN{print b-a}'), rust $(awk -v a="$rs0" -v b="$(cpu "$PID_RS")" 'BEGIN{print b-a}')"
 echo "memory: typescript $(rss "$PID_TS")| rust $(rss "$PID_RS")"
-for f in "$WORK"/out/load-*.json; do [ -f "$f" ] && echo "$(basename "$f") $(jq -c '{rate_achieved, requests, status, transport_errors, warmup_p50_us, latency_us, sources: (.sources // {} | length)}' "$f")"; done
-if [ "${FLOOR:-1}" = 1 ]; then
+for f in "$WORK"/out/load-*.json; do [ -f "$f" ] || continue; echo "$(basename "$f") $(jq -c '{rate_achieved, requests, status, transport_errors, warmup_p50_us, latency_us, sources: (.sources // {} | length)}' "$f")"; done
+if [ "${FLOOR:-1}" = 1 ] && [ "$rc" -eq 0 ]; then
   # What this machine adds by itself: the TypeScript server's /health asks the database nothing.
   bind=""; [ -z "${BIND_FROM:-}" ] || bind="--bind-from $BIND_FROM --bind-count ${BIND_COUNT:-1}"
   for rate in ${RATES:-1 50 500}; do
     # shellcheck disable=SC2086
-    echo "floor /health typescript rate $rate: $("$BENCH" load --url http://127.0.0.1:8787 --path /health --rate "$rate" --seconds 10 --warmup 2 $bind | jq -c '{requests, transport_errors, p50_us: .latency_us.p50, p90_us: .latency_us.p90, p99_us: .latency_us.p99}' || true)"
+    echo "floor /health typescript rate $rate: $("$BENCH" load --url http://127.0.0.1:8787 --path /health --rate "$rate" --seconds 10 --warmup 2 --connections "${CONNECTIONS:-32}" $bind | jq -c '{requests, transport_errors, p50_us: .latency_us.p50, p90_us: .latency_us.p90, p99_us: .latency_us.p99}' || true)"
   done
 fi
 if [ "$rc" -ne 0 ]; then tail -n 5 "$WORK"/ts-8787.log "$WORK"/rs-8788.log "$WORK"/ts-8789.log "$WORK"/rs-8790.log "$WORK"/out/pgcount-*.err 2>/dev/null | cut -c1-300; fi
