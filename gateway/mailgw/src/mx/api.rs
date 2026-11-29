@@ -238,8 +238,9 @@ impl Api {
         }
         answered
     }
-    /// Records a stored message: the number of receipts and holds that now exist for it, at least one. The API repeats
-    /// its answer for a repeated ID, so a try whose answer was lost is sent again as it was.
+    /// Records a stored message: the number of receipts and holds that now exist for it, which is zero when the API
+    /// answered that it recorded nothing. The API repeats its answer for a repeated ID, so a try whose answer was lost is
+    /// sent again as it was.
     pub async fn commit(&self, request: &Request) -> Result<u64, NotRecorded> {
         #[derive(Deserialize)]
         struct Counted {
@@ -257,8 +258,8 @@ impl Api {
                     let counted = serde_json::from_slice(&answer).ok();
                     self.ready.report(Dependency::Commit, counted.is_some());
                     return match counted {
-                        Some(Counted { recorded: n @ 1.. }) => Ok(n),
-                        _ => Err(NotRecorded),
+                        Some(Counted { recorded }) => Ok(recorded),
+                        None => Err(NotRecorded),
                     };
                 }
                 // A throttle of this host's lane, not an outage: tried again, and reported as nothing.
@@ -676,9 +677,11 @@ mod tests {
             let ready = Arc::new(Ready::default());
             let api = client(&fake, &ready);
             fake.commit.always(Fault::Answer(200, answer.to_vec()));
-            assert_eq!(api.commit(&request()).await, Err(NotRecorded));
+            // A readable answer of nothing recorded is a count, not a failure.
+            let answered = if works { Ok(0) } else { Err(NotRecorded) };
+            assert_eq!(api.commit(&request()).await, answered);
             pass(Duration::from_secs(30)).await;
-            assert_eq!(api.commit(&request()).await, Err(NotRecorded));
+            assert_eq!(api.commit(&request()).await, answered);
             assert_eq!(ready.ready(), works, "{answer:?}");
         }
     }
@@ -805,7 +808,7 @@ mod tests {
     async fn an_answer_that_records_nothing_ends_at_once() {
         let unclaimed = FakeApi::start(None).await;
         let api = client(&unclaimed, &Arc::default());
-        assert_eq!(api.commit(&request()).await, Err(NotRecorded));
+        assert_eq!(api.commit(&request()).await, Ok(0));
         assert_eq!(unclaimed.commit.calls(), 1);
         for fault in [
             Fault::Status(302),

@@ -1,6 +1,6 @@
 //! One inbound connection: carries out the steps of [`mailgw_core::mx`].
 use super::{
-    api::{Api, Commit, Headers, Host},
+    api::{Api, Commit, Headers, Host, NotRecorded},
     checks::{Checked, Checks, Mail},
     listen::UNAVAILABLE,
     ready::Ready,
@@ -15,6 +15,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     mem::take,
     net::IpAddr,
+    ops::RangeInclusive,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
@@ -307,6 +308,9 @@ pub async fn serve(
 impl Server {
     async fn recipient(&self, address: &str, from: IpAddr) -> RcptDecision {
         let host = address.rsplit_once('@').map_or("", |(_, host)| host);
+        if !recordable(address) {
+            return RcptDecision::Unclaimed;
+        }
         match self.api.host(host, from).await {
             Host::Claimed => RcptDecision::Accept,
             Host::Unclaimed => RcptDecision::Unclaimed,
@@ -438,9 +442,24 @@ impl Server {
         took.commit = ms(start);
         match recorded {
             Ok(1..) => ("accepted", Outcome::Accepted(commit.id)),
-            _ => ("not recorded", Outcome::Temporary),
+            Ok(0) => ("not_recorded", Outcome::Temporary),
+            Err(NotRecorded) => ("commit failed", Outcome::Temporary),
         }
     }
+}
+/// The bytes the API's commit takes in a recipient, on both sides of its one `@`: printable ASCII but the space and the
+/// `@` (`api/src/protocol/mx.ts`, the `recipients` pattern `^[!-?A-~]+@[!-?A-~]+$`).
+const RECIPIENT: [RangeInclusive<u8>; 2] = [b'!'..=b'?', b'A'..=b'~'];
+/// Whether the API can record mail for this address. It refuses the whole commit for one it can't, on every retry, so
+/// such an address is refused here for good, like a host nobody claims.
+fn recordable(address: &str) -> bool {
+    let part = |part: &str| {
+        let taken = |b: u8| RECIPIENT.iter().any(|range| range.contains(&b));
+        !part.is_empty() && part.bytes().all(taken)
+    };
+    address
+        .split_once('@')
+        .is_some_and(|(local, host)| part(local) && part(host))
 }
 /// Bytes of the disk budget and of a network's share of it, when there are that many.
 fn share(
@@ -1856,31 +1875,131 @@ pub mod tests {
         lab.holds(&[]);
     }
     #[tokio::test]
-    async fn the_log_line_has_hosts_but_no_addresses_and_no_content() {
-        #[derive(Clone, Default)]
-        struct Log(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Log {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let log = Log::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .flatten_event(true)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+    async fn a_recipient_the_api_cannot_take_is_refused_without_a_lookup() {
         let lab = Lab::start().await;
-        // The line's first use may be another test's, whose thread has no subscriber and turns it off.
-        lab.delivers().await;
-        tracing::callsite::rebuild_interest_cache();
-        log.0.lock().unwrap().clear();
+        let refusal = "550 5.7.1 No mail is received here for that domain";
+        let mut client = lab.open().await;
+        assert_eq!(
+            client.say("MAIL FROM:<s@example.org>").await,
+            "250 2.1.0 Sender ok"
+        );
+        for quoted in ["\"a b\"", "\"a@b\""] {
+            let reply = client.say(&format!("RCPT TO:<{quoted}@{HOST}>")).await;
+            assert_eq!(reply, refusal, "{quoted}");
+        }
+        assert_eq!(lab.api.host.calls(), 0);
+        assert!(
+            client
+                .say(&format!("RCPT TO:<{TO}>"))
+                .await
+                .starts_with("250")
+        );
+        let reply = client.data(BODY).await;
+        // Only the ordinary recipient is in the commit.
+        lab.arrived(&reply, BODY);
+        assert_eq!(lab.api.host.calls(), 1);
+        // They count toward the unknown recipients a connection may have.
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        for _ in 0..2 {
+            let reply = client.say(&format!("RCPT TO:<\"a b\"@{HOST}>")).await;
+            assert_eq!(reply, refusal);
+        }
+        let last = client.say(&format!("RCPT TO:<\"a@b\"@{HOST}>")).await;
+        assert_eq!(last, "421 4.7.0 Too many unknown recipients");
+        assert_eq!(client.reply().await, "");
+        assert_eq!(lab.api.host.calls(), 1);
+        lab.holds(&[refusal]);
+    }
+    #[test]
+    fn a_recordable_recipient_has_the_shape_the_api_takes() {
+        for address in [
+            "a@b",
+            "a.b+c@t1.example.net",
+            "!#$%&'*+-/=?^_`{|}~@x",
+            "[a]@[127.0.0.1]",
+        ] {
+            assert!(recordable(address), "{address}");
+        }
+        for address in [
+            "\"a b\"@x",
+            "\"a@b\"@x",
+            "a@b@c",
+            "@x",
+            "a@",
+            "a",
+            "a\u{e9}@x",
+            "a@x y",
+            "a\0@x",
+        ] {
+            assert!(!recordable(address), "{address:?}");
+        }
+    }
+    /// What this thread logs while its guard lives.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Log {
+        /// A server whose log lines are kept, from after its first message.
+        async fn lab() -> (Self, tracing::subscriber::DefaultGuard, Lab) {
+            let log = Self::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .flatten_event(true)
+                .with_writer(move || writer.clone())
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            let lab = Lab::start().await;
+            // The line's first use may be another test's, whose thread has no subscriber and turns it off.
+            lab.delivers().await;
+            tracing::callsite::rebuild_interest_cache();
+            log.0.lock().unwrap().clear();
+            (log, guard, lab)
+        }
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+        /// The lines about finished messages.
+        fn messages(&self) -> Vec<Value> {
+            let text = self.text();
+            let lines = text.lines().map(|line| serde_json::from_str(line).unwrap());
+            lines
+                .filter(|line: &Value| line["message"] == "MX_MESSAGE")
+                .collect()
+        }
+    }
+    #[tokio::test]
+    async fn the_log_line_tells_a_message_recorded_nowhere_from_a_failed_commit() {
+        let (log, _guard, lab) = Log::lab().await;
+        // The API answers that it recorded nothing.
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        lab.api.unclaim(HOST);
+        assert_eq!(client.data(BODY).await, LATER);
+        // It doesn't answer.
+        lab.api.claim(HOST);
+        lab.api.commit.always(Fault::Status(500));
+        assert_eq!(fast(lab.deliver(BODY)).await, LATER);
+        let outcomes: Vec<_> = log
+            .messages()
+            .iter()
+            .map(|l| l["outcome"].clone())
+            .collect();
+        assert_eq!(outcomes, ["not_recorded", "commit failed"]);
+        lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn the_log_line_has_hosts_but_no_addresses_and_no_content() {
+        let (log, _guard, lab) = Log::lab().await;
         lab.api.claim("t2.example.net");
         let mut client = lab.open().await;
         let to = [
@@ -1891,12 +2010,7 @@ pub mod tests {
         client.envelope(&to).await.unwrap();
         let reply = client.data(BODY).await;
         let id = accepted(&reply).unwrap();
-        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-        let lines: Vec<Value> = text
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .filter(|line: &Value| line["message"] == "MX_MESSAGE")
-            .collect();
+        let (text, lines) = (log.text(), log.messages());
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["id"], id);
         assert_eq!(lines[0]["outcome"], "accepted");
