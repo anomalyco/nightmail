@@ -268,8 +268,86 @@ export async function policySettings() {
   settings.mode = Object.fromEntries(MODE.map(env => [env, { default: 'false', owned: 'unset or "false"', keys: keys.filter(k => declared.get(k)!.has(env)).sort() }]));
   return settings;
 }
+// ----- What the Rust server checks at start -------------------------------------------------------------------------------
+// Rust owns sends only on the owned base: the fixture's environment with MULTI_TENANT and ENABLE_LIVE_SES absent or
+// "false". policy.json's startup says, from probes over that base: which values of those two keep the default policy
+// (mode), which settings change the policy there with some value (refuse: Rust refuses to start with any of them present),
+// and why each other setting the policy names cannot change it there (ignored).
+const ABSENT = '(absent)';
+const without = (env: Env, ...names: string[]) => Object.fromEntries(Object.entries(env).filter(([k]) => !names.includes(k)));
+const OWNED_ENV = without(FIXTURE_ENV, ...MODE);
+const OWNED_BASES: Env[] = [OWNED_ENV, { ...OWNED_ENV, MULTI_TENANT: 'false', ENABLE_LIVE_SES: 'false' }];
+const setTo = (env: Env, name: string, value: string): Env => value === ABSENT ? without(env, name) : { ...env, [name]: value };
+// What a mode value is judged over: the owned base, and the owned base with each setting that changes the policy only together with a mode.
+const MODE_COMPANIONS: Env[] = [{}, CREDS, { AWS_RUNTIME_CREDENTIALS: RUNTIME_CREDS }, { NIGHTMAIL_PLATFORM_AWS_ACCOUNT: PLATFORM_ACCOUNT },
+  { NIGHTMAIL_REGIONAL_SENDING: 'true', NIGHTMAIL_PLATFORM_AWS_ACCOUNT: PLATFORM_ACCOUNT }, { NIGHTMAIL_REQUIRE_DMARC_FOR_BULK: 'true' },
+  { NIGHTMAIL_BUILTIN_DOMAIN: BUILTIN }, { NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE: WS }, { TYPESAFE_API_KEY: 'fixture-typesafe' }];
+const MODE_VALUES = [ABSENT, '', 'false', 'true', 'FALSE', 'True', '0', '1', 'off', 'no', ' false'];
+export async function startupPolicy(settings: Record<string, Json>) {
+  const problems: string[] = [];
+  const owned = await policyFor(OWNED_ENV);
+  for (const base of OWNED_BASES) if (stable(await policyFor(base)) !== stable(owned)) problems.push('the owned base ' + JSON.stringify(without(base, ...Object.keys(OWNED_ENV))) + ' does not render the default policy');
+  // mode: each value of each mode setting (the other one absent), over every companion.
+  const mode: Record<string, Json> = {};
+  for (const name of MODE) {
+    const values: string[] = [], other: Record<string, Json> = {};
+    for (const value of MODE_VALUES) {
+      if (!await tryPolicy(setTo(OWNED_ENV, name, value))) { other[value] = 'refused: the configuration does not load'; continue; }
+      let change: Json = null;
+      for (const companion of MODE_COMPANIONS) {
+        const before = await tryPolicy({ ...OWNED_ENV, ...companion }), after = await tryPolicy(setTo({ ...OWNED_ENV, ...companion }, name, value));
+        if (before && !after) { change = 'refused over ' + JSON.stringify(companion) + ': the configuration does not load'; break; }
+        const keys = before && after ? changedKeys(before, after) : [];
+        if (keys.length) { change = { changes: keys, over: companion }; break; }
+      }
+      if (change === null) values.push(value); else other[value] = change;
+    }
+    if (!values.includes(ABSENT) || !values.includes('false')) problems.push(name + ': absent and "false" must keep the default policy');
+    if (Object.keys(other).length < 2) problems.push(name + ': fewer than two values change the policy or are refused');
+    mode[name] = { default: values, other };
+  }
+  // refuse: every name config.ts reads (earlier names included), set to every probe value or removed, over each owned base.
+  const values = [...new Set([ABSENT, ...PROBE_VALUES, ...PROOFS.map(p => p[2])])];
+  const refuse: Record<string, Json> = {}, changing = new Set<string>();
+  for (const base of OWNED_BASES) for (const name of CONFIG_KEYS) {
+    if (MODE.includes(name)) continue;
+    for (const value of values) {
+      if (value === (base[name] ?? ABSENT)) continue;
+      const after = await tryPolicy(setTo(base, name, value)), keys = after ? changedKeys(owned, after) : [];
+      if (!keys.length) continue;
+      changing.add(name);
+      // The example is a value someone would set; the empty one is reported on its own (empty).
+      if (!refuse[name] || ((refuse[name] as { example: string }).example === '' && value !== '')) refuse[name] = { example: value, key: keys[0]! };
+    }
+  }
+  for (const name of Object.keys(refuse)) {
+    const after = await tryPolicy(setTo(OWNED_ENV, name, '')), keys = after ? changedKeys(owned, after) : [];
+    (refuse[name] as Record<string, Json>).empty = !after ? 'refused: the configuration does not load' : keys.length ? { changes: keys } : 'no change';
+  }
+  // ignored: the other names settings lists, with the modes their proofs needed.
+  const named = [...new Set(Object.entries(settings).filter(([k]) => k !== 'constant' && k !== 'mode').flatMap(([, v]) => v as string[]))].sort();
+  const ignored: Record<string, Json> = {};
+  for (const name of named) {
+    if (MODE.includes(name) || changing.has(name)) continue;
+    if (!CONFIG_KEYS.includes(name)) { problems.push(name + ' is in settings but not in CONFIG_KEYS, so no probe covers it'); continue; }
+    const proofs = PROOFS.filter(([, env]) => aliases(env).includes(name));
+    const gates = [...new Set(proofs.flatMap(([, , , base]) => MODE.filter(m => base[m] === 'true')))].sort();
+    if (!gates.length || proofs.some(([, , , base]) => !MODE.some(m => base[m] === 'true'))) { problems.push(name + ': a proof changes the policy without MULTI_TENANT or ENABLE_LIVE_SES, yet no probe on the owned base does'); continue; }
+    const keys = [...new Set(proofs.map(([key]) => key))].sort();
+    ignored[name] = 'changes the policy (' + keys.join(', ') + ') only with ' + gates.map(g => g + '=true').join(' or ') + '; no probe value changes it on the owned base';
+  }
+  for (const name of named) if (!MODE.includes(name) && !(name in refuse) && !(name in ignored)) problems.push(name + ' is in settings but in none of startup.mode, startup.refuse, startup.ignored');
+  for (const name of Object.keys(refuse)) if (!named.includes(name)) problems.push(name + ' changes the policy on the owned base but settings does not list it');
+  if (problems.length) throw new Error('startup:\n  ' + [...new Set(problems)].join('\n  '));
+  return { base: 'the fixture environment (.github/scripts/acceptance.sh, fixed stand-ins) with MULTI_TENANT and ENABLE_LIVE_SES absent or "false"',
+    rule: 'refuse to start when the send opt-in is on and any refuse name is present with any value (empty included), or a mode name holds a value outside its default list; ' + ABSENT + ' means the variable is not set',
+    mode, refuse, ignored };
+}
+/** Both parts of policy.json that load configurations by the thousand. */
+export async function policyFacts() { const settings = await policySettings(); return { settings, startup: await startupPolicy(settings) as unknown as Json }; }
+type Facts = Awaited<ReturnType<typeof policyFacts>>;
 const SETTINGS_MARK = 'RUST_SEND_FIXTURE_SETTINGS ';
-function settingsInChild(): Record<string, Json> {
+function settingsInChild(): Facts {
   let out: string;
   try {
     out = execFileSync(process.execPath, ['--import', 'tsx', fileURLToPath(import.meta.url), '--settings'],
@@ -280,7 +358,7 @@ function settingsInChild(): Record<string, Json> {
   }
   const line = out.split('\n').find(l => l.startsWith(SETTINGS_MARK));
   if (!line) throw new Error('The settings process printed no result.');
-  return JSON.parse(line.slice(SETTINGS_MARK.length)) as Record<string, Json>;
+  return JSON.parse(line.slice(SETTINGS_MARK.length)) as Facts;
 }
 
 // ----- 3. The body corpus ----------------------------------------------------------------------------------------------
@@ -609,7 +687,7 @@ async function vectorFile() {
 }
 
 // ----- The files ------------------------------------------------------------------------------------------------------
-async function policyFile(settings: Record<string, Json>) {
+async function policyFile({ settings, startup }: Facts) {
   // From the statement: the policy parameter of a fixture send over the general path, without the request's own keys.
   const run = await harness(loadConfig(FIXTURE_ENV))(STATEMENT_BODY, 'policy-key'), statement = admissionOf(run), raw = statement && policyParam(statement);
   if (run.status !== 202 || !raw) throw new Error('The policy send answered ' + run.status + '.');
@@ -618,11 +696,11 @@ async function policyFile(settings: Record<string, Json>) {
   if (stable(policy) !== stable(await policyFor(FIXTURE_ENV))) throw new Error('The policy a send sends differs from what admission() renders for the same configuration.');
   const constant = settings.constant as Record<string, Json>;
   for (const key of Object.keys(policy)) if (!OUTSIDE_SETTINGS.includes(key) && !(key in settings) && !(key in constant)) throw new Error('policy.' + key + ' has no settings entry.');
-  return stable({ generated: COMMAND + ' (in api/); do not edit', policy, settings });
+  return stable({ generated: COMMAND + ' (in api/); do not edit', policy, settings, startup });
 }
-async function generate(settings: Record<string, Json>) {
+async function generate(facts: Facts) {
   const { files } = await statementFiles();
-  return { ...files, [DIR + '/policy.json']: await policyFile(settings), [DIR + '/vectors.json']: await vectorFile() };
+  return { ...files, [DIR + '/policy.json']: await policyFile(facts), [DIR + '/vectors.json']: await vectorFile() };
 }
 /** Every generated file, path from the repository root to content, as TypeScript generates it now. */
 export async function rustSendFixtures(): Promise<Record<string, string>> { return generate(settingsInChild()); }
@@ -642,12 +720,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const quiet = () => { for (const level of ['info', 'warn', 'error', 'log'] as const) console[level] = () => {}; };
   if (process.argv.includes('--settings')) {
     quiet();
-    process.stdout.write(SETTINGS_MARK + JSON.stringify(await policySettings()) + '\n');
+    process.stdout.write(SETTINGS_MARK + JSON.stringify(await policyFacts()) + '\n');
     process.exit(0);
   }
   const say = { log: console.log, error: console.error };
   quiet();
-  const generated = await generate(await policySettings());
+  const generated = await generate(await policyFacts());
   if (process.argv.includes('--check')) {
     const stale = staleRustSendFixture(generated);
     if (stale) { say.error(stale + ' is stale: run ' + COMMAND + ' in api/ and commit the result.'); process.exit(1); }

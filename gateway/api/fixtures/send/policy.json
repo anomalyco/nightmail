@@ -164,5 +164,98 @@
       "NIGHTMAIL_REGIONAL_SENDING",
       "NIGHTMAIL_TRUSTED_POOL"
     ]
+  },
+  "startup": {
+    "base": "the fixture environment (.github/scripts/acceptance.sh, fixed stand-ins) with MULTI_TENANT and ENABLE_LIVE_SES absent or \"false\"",
+    "ignored": {
+      "AWS_ACCESS_KEY_ID": "changes the policy (readiness, simulated) only with ENABLE_LIVE_SES=true; no probe value changes it on the owned base",
+      "AWS_RUNTIME_CREDENTIALS": "changes the policy (readiness, simulated) only with ENABLE_LIVE_SES=true; no probe value changes it on the owned base",
+      "AWS_SECRET_ACCESS_KEY": "changes the policy (readiness, simulated) only with ENABLE_LIVE_SES=true; no probe value changes it on the owned base",
+      "AWS_SESSION_TOKEN": "changes the policy (readiness) only with ENABLE_LIVE_SES=true; no probe value changes it on the owned base",
+      "BANE_BUILTIN_DOMAIN": "changes the policy (builtin) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "BANE_BUILTIN_SEND_SCOPE": "changes the policy (builtin) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "BANE_PLATFORM_DOMAIN_WORKSPACE": "changes the policy (platform, platformWorkspace) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "BANE_REGIONAL_SENDING": "changes the policy (platform, regional, trustedPool) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "BANE_REQUIRE_DMARC_FOR_BULK": "changes the policy (requireDmarc) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "BANE_TRUSTED_POOL": "changes the policy (trustedPool) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "MX_BUILTIN_DOMAIN": "changes the policy (builtin) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "MX_BUILTIN_SEND_SCOPE": "changes the policy (builtin) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "MX_PLATFORM_DOMAIN_WORKSPACE": "changes the policy (platform, platformWorkspace) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "MX_REGIONAL_SENDING": "changes the policy (platform, regional, trustedPool) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "MX_REQUIRE_DMARC_FOR_BULK": "changes the policy (requireDmarc) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "MX_TRUSTED_POOL": "changes the policy (trustedPool) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "NIGHTMAIL_BUILTIN_DOMAIN": "changes the policy (builtin) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "NIGHTMAIL_BUILTIN_SEND_SCOPE": "changes the policy (builtin) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE": "changes the policy (platform, platformWorkspace) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "NIGHTMAIL_REGIONAL_SENDING": "changes the policy (platform, regional, trustedPool) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "NIGHTMAIL_REQUIRE_DMARC_FOR_BULK": "changes the policy (requireDmarc) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "NIGHTMAIL_TRUSTED_POOL": "changes the policy (trustedPool) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "PREVIOUS_PUBLIC_URLS": "changes the policy (builtin) only with MULTI_TENANT=true; no probe value changes it on the owned base",
+      "PUBLIC_URL": "changes the policy (builtin, platform, readiness) only with ENABLE_LIVE_SES=true or MULTI_TENANT=true; no probe value changes it on the owned base",
+      "SES_FEEDBACK_URL": "changes the policy (readiness) only with ENABLE_LIVE_SES=true; no probe value changes it on the owned base"
+    },
+    "mode": {
+      "ENABLE_LIVE_SES": {
+        "default": [
+          "(absent)",
+          "false"
+        ],
+        "other": {
+          "0": "refused: the configuration does not load",
+          "1": "refused: the configuration does not load",
+          "": "refused: the configuration does not load",
+          " false": "refused: the configuration does not load",
+          "FALSE": "refused: the configuration does not load",
+          "True": "refused: the configuration does not load",
+          "no": "refused: the configuration does not load",
+          "off": "refused: the configuration does not load",
+          "true": {
+            "changes": [
+              "simulated",
+              "readiness"
+            ],
+            "over": {
+              "AWS_ACCESS_KEY_ID": "AKIDFIXTURE",
+              "AWS_SECRET_ACCESS_KEY": "fixture-secret"
+            }
+          }
+        }
+      },
+      "MULTI_TENANT": {
+        "default": [
+          "(absent)",
+          "false"
+        ],
+        "other": {
+          "0": "refused: the configuration does not load",
+          "1": "refused: the configuration does not load",
+          "": "refused: the configuration does not load",
+          " false": "refused: the configuration does not load",
+          "FALSE": "refused: the configuration does not load",
+          "True": "refused: the configuration does not load",
+          "no": "refused: the configuration does not load",
+          "off": "refused: the configuration does not load",
+          "true": {
+            "changes": [
+              "multiTenant",
+              "platform"
+            ],
+            "over": {}
+          }
+        }
+      }
+    },
+    "refuse": {
+      "DISPATCH_DAILY_HEADROOM_PERCENT": {
+        "empty": {
+          "changes": [
+            "headroom"
+          ]
+        },
+        "example": "0",
+        "key": "headroom"
+      }
+    },
+    "rule": "refuse to start when the send opt-in is on and any refuse name is present with any value (empty included), or a mode name holds a value outside its default list; (absent) means the variable is not set"
   }
 }
