@@ -450,6 +450,8 @@ impl Server {
 /// The bytes the API's commit takes in a recipient, on both sides of its one `@`: printable ASCII but the space and the
 /// `@` (`api/src/protocol/mx.ts`, the `recipients` pattern `^[!-?A-~]+@[!-?A-~]+$`).
 const RECIPIENT: [RangeInclusive<u8>; 2] = [b'!'..=b'?', b'A'..=b'~'];
+/// The longest recipient the API's commit takes, in bytes (the same schema's `max(320)`).
+const RECIPIENT_LENGTH: usize = 320;
 /// Whether the API can record mail for this address. It refuses the whole commit for one it can't, on every retry, so
 /// such an address is refused here for good, like a host nobody claims.
 fn recordable(address: &str) -> bool {
@@ -457,9 +459,9 @@ fn recordable(address: &str) -> bool {
         let taken = |b: u8| RECIPIENT.iter().any(|range| range.contains(&b));
         !part.is_empty() && part.bytes().all(taken)
     };
-    address
-        .split_once('@')
-        .is_some_and(|(local, host)| part(local) && part(host))
+    let parts = address.split_once('@');
+    address.len() <= RECIPIENT_LENGTH
+        && parts.is_some_and(|(local, host)| part(local) && part(host))
 }
 /// Bytes of the disk budget and of a network's share of it, when there are that many.
 fn share(
@@ -845,18 +847,9 @@ pub mod tests {
             let shares = self.server.networks.shares.lock().unwrap();
             shares.values().all(|share| share.strong_count() == 0)
         }
-        pub async fn health(&self) -> String {
-            let mut tcp = TcpStream::connect(self.health).await.unwrap();
-            tcp.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
-            let mut answer = String::new();
-            tcp.read_to_string(&mut answer).await.unwrap();
-            answer[9..12].to_owned()
-        }
         /// Waits for the health endpoint to say so.
         pub async fn healthy(&self, status: &str) {
-            while self.health().await != status {
-                sleep(Duration::from_millis(50)).await;
-            }
+            healthy(self.health, status).await
         }
     }
 
@@ -949,6 +942,20 @@ pub mod tests {
                 stream: BufReader::new(stream),
                 replies: self.replies,
             }
+        }
+    }
+    /// The status of a health endpoint's answer.
+    pub async fn health(addr: SocketAddr) -> String {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
+        let mut answer = String::new();
+        tcp.read_to_string(&mut answer).await.unwrap();
+        answer[9..12].to_owned()
+    }
+    /// Waits for a health endpoint to say so.
+    pub async fn healthy(addr: SocketAddr, status: &str) {
+        while health(addr).await != status {
+            sleep(Duration::from_millis(50)).await;
         }
     }
     pub fn accepted(reply: &str) -> Option<&str> {
@@ -1921,6 +1928,9 @@ pub mod tests {
         ] {
             assert!(recordable(address), "{address}");
         }
+        let longest = format!("{}@x", "a".repeat(RECIPIENT_LENGTH - 2));
+        assert!(recordable(&longest));
+        assert!(!recordable(&format!("a{longest}")));
         for address in [
             "\"a b\"@x",
             "\"a@b\"@x",

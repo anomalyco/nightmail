@@ -584,6 +584,36 @@ pub mod tests {
         checking.lab.holds(&[]);
     }
     #[tokio::test]
+    async fn a_real_scan_still_making_progress_is_cut_off_and_reports_nothing() {
+        let checking = Checking::start(&[SPF]).await;
+        let down = || checking.scanners.clamd.script([Act::Say(vec![])]);
+        down();
+        assert_eq!(checking.lab.deliver(BODY).await, LATER);
+        pass(Duration::from_secs(30)).await;
+        // rspamd's answer comes a byte every half second: never a stall, never in time.
+        let Act::Say(answer) = action("no action") else {
+            panic!()
+        };
+        let head = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert!((answer.len() - head) / 2 > BUDGET.as_secs() as usize);
+        let trickle = Act::Trickle(answer, head, Duration::from_millis(500));
+        checking.scanners.rspamd.script([trickle]);
+        let start = Instant::now();
+        let verdicts = fast(checking.verdicts(BODY)).await;
+        let took = start.elapsed();
+        assert!(
+            took >= BUDGET && took < BUDGET + Duration::from_secs(2),
+            "{took:?}"
+        );
+        assert_eq!(verdicts, ["PASS", "GRAY", "GRAY", FAILED, FAILED]);
+        assert!(checking.lab.server.ready.ready());
+        // Had it reported a success, the half minute would start again; a failure, and the server would be down.
+        down();
+        assert_eq!(checking.lab.deliver(BODY).await, LATER);
+        assert!(!checking.lab.server.ready.ready());
+        checking.lab.holds(&[]);
+    }
+    #[tokio::test]
     async fn a_scan_that_is_cut_off_says_nothing_about_the_scanners() {
         // The scripted scan reports as the scanner does, so this is the session's part: it reports nothing itself.
         let lab = Lab::start().await;

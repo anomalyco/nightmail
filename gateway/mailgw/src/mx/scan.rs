@@ -376,6 +376,8 @@ pub mod tests {
         Wait(Arc<Notify>, Box<Act>),
         /// Read it all and never answer.
         Hang,
+        /// Read it all, then send this: so many bytes of it at once, and then one at a time, this far apart.
+        Trickle(Vec<u8>, usize, Duration),
     }
     use Act::*;
 
@@ -499,12 +501,14 @@ pub mod tests {
         (addr, server)
     }
     /// Waits if the act says so: how much of the message to read, what to say then, and whether to close.
-    async fn begin(act: Act) -> (usize, Vec<u8>, bool) {
+    async fn begin(act: Act) -> (usize, Answer, bool) {
+        let all = |answer: Vec<u8>| Answer(answer, usize::MAX, Duration::ZERO);
         match act {
-            Say(answer) => (usize::MAX, answer, true),
-            Early(limit, answer) => (limit, answer, true),
-            Stall(limit, answer) => (limit, answer, false),
-            Hang => (usize::MAX, vec![], false),
+            Say(answer) => (usize::MAX, all(answer), true),
+            Early(limit, answer) => (limit, all(answer), true),
+            Stall(limit, answer) => (limit, all(answer), false),
+            Hang => (usize::MAX, all(vec![]), false),
+            Trickle(answer, at_once, apart) => (usize::MAX, Answer(answer, at_once, apart), true),
             Wait(told, act) => {
                 told.notified().await;
                 Box::pin(begin(*act)).await
@@ -569,8 +573,16 @@ pub mod tests {
         script.record(call);
         finish(stream.get_mut(), &answer, close).await
     }
-    async fn finish(stream: &mut TcpStream, answer: &[u8], close: bool) -> io::Result<()> {
-        stream.write_all(answer).await?;
+    /// What to send, how much of it at once, and how far apart the bytes after that.
+    struct Answer(Vec<u8>, usize, Duration);
+    async fn finish(stream: &mut TcpStream, answer: &Answer, close: bool) -> io::Result<()> {
+        let Answer(answer, at_once, apart) = answer;
+        let (now, later) = answer.split_at((*at_once).min(answer.len()));
+        stream.write_all(now).await?;
+        for byte in later {
+            sleep(*apart).await;
+            stream.write_all(&[*byte]).await?;
+        }
         if !close {
             pending::<()>().await;
         }
