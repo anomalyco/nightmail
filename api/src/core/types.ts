@@ -82,6 +82,8 @@ export interface Config {
   workspaceId: string;
   authSecret: string;
   mailGatewayToken?:string;
+  /** Our own inbound mail server (src/protocol/mx.ts), hosted only; absent while it is off. */
+  mxInbound?: { token: string; region: string };
   /** The mail gateway's IMAP and SMTP hosts for mail clients (MAILGW_PUBLIC_DOMAIN); set only while the gateway is. */
   mailServers?: { imap: string; smtp: string };
   previousAuthSecret?: string;
@@ -288,7 +290,9 @@ export type SupportScope = { userId: string; contentWorkspaceId: string | null;
   workspaces: { id: string; name: string; role: 'owner' | 'admin' | 'member' }[];
   conversation: { id: string; channel: 'chat' | 'email'; verification: string; workspaceId: string | null } };
 export type AccountRequestMetrics = { discoveryCacheHit?: boolean; parRequests?: number; tokenRequests?: number };
-export type AppEnv = { Bindings: Runtime; Variables: { actor: Actor; boundedBody?: boolean; importLease?: import('./isolate-memory.js').MemoryLease; importLeaseTransferred?: boolean; requestId: string; serverTimings: { name: string; durationMs: number }[]; mailboxAccess?: MailboxAccess;
+/** How long named steps of a request took: its log line's `timings` and its Server-Timing header (app.ts). */
+export type ServerTimings = { name: string; durationMs: number }[];
+export type AppEnv = { Bindings: Runtime; Variables: { actor: Actor; boundedBody?: boolean; importLease?: import('./isolate-memory.js').MemoryLease; importLeaseTransferred?: boolean; requestId: string; serverTimings: ServerTimings; mailboxAccess?: MailboxAccess;
   /** Elapsed time asleep between long-poll reads; queries and reauthorization are active request time. */
   pollWaitMs?: number;
   accountRequestMetrics?: AccountRequestMetrics;
