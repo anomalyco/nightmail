@@ -1,5 +1,5 @@
 //! The MX mode's configuration: everything from the environment, checked before anything starts.
-use super::store;
+use super::{auth, store};
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{env::VarError, fs, net::Ipv4Addr, num::NonZero, str::FromStr};
 use tokio::sync::Semaphore;
@@ -15,6 +15,12 @@ pub struct Config {
     pub api_url: String,
     pub api_token: String,
     pub store: store::Config,
+    /// ClamAV's daemon, as `host:port`.
+    pub clamd_addr: String,
+    /// rspamd's normal worker.
+    pub rspamd_url: String,
+    /// Bytes of messages whose authentication is verified at once.
+    pub auth_bytes: u32,
     /// Messages being checked, stored or recorded at once.
     pub scan_slots: usize,
     /// Bytes of messages on disk at once.
@@ -70,6 +76,22 @@ impl Config {
             endpoint.as_deref().is_none_or(private),
             invalid("MAILGW_MX_S3_ENDPOINT")
         );
+        let clamd_addr = required("MAILGW_MX_CLAMD_ADDR")?;
+        ensure!(
+            clamd_addr.rsplit_once(':').is_some_and(|(host, port)| {
+                !host.is_empty() && port.parse::<NonZero<u16>>().is_ok()
+            }),
+            invalid("MAILGW_MX_CLAMD_ADDR")
+        );
+        let rspamd_url = required("MAILGW_MX_RSPAMD_URL")?;
+        ensure!(
+            reqwest::Url::parse(&rspamd_url)
+                .is_ok_and(|url| matches!(url.scheme(), "http" | "https")),
+            invalid("MAILGW_MX_RSPAMD_URL")
+        );
+        let auth_bytes = optional("MAILGW_MX_AUTH_BYTES")?;
+        let auth_bytes = number("MAILGW_MX_AUTH_BYTES", auth_bytes, auth::BUDGET)?;
+        ensure!(auth_bytes > 0, invalid("MAILGW_MX_AUTH_BYTES"));
         let spool_bytes = optional("MAILGW_MX_SPOOL_BYTES")?;
         let spool_bytes = number("MAILGW_MX_SPOOL_BYTES", spool_bytes, 2 << 30)?;
         ensure!(
@@ -90,6 +112,9 @@ impl Config {
                 path_style: endpoint.is_some(),
                 endpoint,
             },
+            clamd_addr,
+            rspamd_url,
+            auth_bytes,
             scan_slots: number(
                 "MAILGW_MX_SCAN_SLOTS",
                 optional("MAILGW_MX_SCAN_SLOTS")?,
@@ -138,12 +163,14 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    const REQUIRED: [(&str, &str); 5] = [
+    const REQUIRED: [(&str, &str); 7] = [
         ("MAILGW_MX_HOSTNAME", "mx1.example.net"),
         ("MAILGW_MX_API_URL", "https://api.example.net"),
         ("MAILGW_MX_API_TOKEN", "test-key-test-key-test-key-test-key"),
         ("MAILGW_MX_BUCKET", "inbound"),
         ("MAILGW_MX_REGION", "us-east-2"),
+        ("MAILGW_MX_CLAMD_ADDR", "127.0.0.1:3310"),
+        ("MAILGW_MX_RSPAMD_URL", "http://127.0.0.1:11333"),
     ];
     fn read(more: &[(&str, &str)]) -> Result<Config> {
         let env: HashMap<_, _> = REQUIRED.into_iter().chain(more.iter().copied()).collect();
@@ -165,6 +192,7 @@ mod tests {
         assert!(config.store.endpoint.is_none() && !config.store.path_style);
         assert_eq!((config.scan_slots, config.connections), (32, 4096));
         assert_eq!(config.spool_bytes, 2 << 30);
+        assert_eq!(config.auth_bytes, 256 << 20);
     }
     #[test]
     fn what_is_set_is_used() {
@@ -175,6 +203,9 @@ mod tests {
             ("MAILGW_MX_S3_ENDPOINT", "http://127.0.0.1:9000"),
             ("MAILGW_MX_SCAN_SLOTS", "1"),
             ("MAILGW_MX_SPOOL_BYTES", "1000"),
+            ("MAILGW_MX_CLAMD_ADDR", "clamd:3311"),
+            ("MAILGW_MX_RSPAMD_URL", "https://rspamd.example.net"),
+            ("MAILGW_MX_AUTH_BYTES", "2000"),
             ("MAILGW_MX_CONNECTIONS", "10"),
         ])
         .unwrap();
@@ -183,6 +214,9 @@ mod tests {
         assert!(config.store.endpoint.is_some() && config.store.path_style);
         assert_eq!((config.scan_slots, config.connections), (1, 10));
         assert_eq!(config.spool_bytes, 1000);
+        assert_eq!(config.clamd_addr, "clamd:3311");
+        assert_eq!(config.rspamd_url, "https://rspamd.example.net");
+        assert_eq!(config.auth_bytes, 2000);
     }
     #[test]
     fn what_is_missing_or_wrong_is_named() {
@@ -204,6 +238,14 @@ mod tests {
             ("MAILGW_MX_SPOOL_BYTES", "0"),
             ("MAILGW_MX_SPOOL_BYTES", "18446744073709551615"),
             ("MAILGW_MX_CONNECTIONS", "0"),
+            ("MAILGW_MX_CLAMD_ADDR", "clamd"),
+            ("MAILGW_MX_CLAMD_ADDR", ":3310"),
+            ("MAILGW_MX_CLAMD_ADDR", "clamd:0"),
+            ("MAILGW_MX_CLAMD_ADDR", "/run/clamd.sock"),
+            ("MAILGW_MX_RSPAMD_URL", "rspamd:11333"),
+            ("MAILGW_MX_RSPAMD_URL", "ftp://rspamd"),
+            ("MAILGW_MX_AUTH_BYTES", "0"),
+            ("MAILGW_MX_AUTH_BYTES", "4294967296"),
         ] {
             assert_eq!(error(&[(name, value)]), format!("Invalid {name}"));
         }

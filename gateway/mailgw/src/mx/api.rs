@@ -50,7 +50,6 @@ pub struct NotRecorded;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-#[cfg_attr(not(test), expect(dead_code, reason = "the real checks make these"))]
 pub enum Verdict {
     Pass,
     Fail,

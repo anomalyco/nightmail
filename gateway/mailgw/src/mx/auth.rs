@@ -413,7 +413,7 @@ impl Reading {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::mx::spool::Spool;
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -442,13 +442,13 @@ mod tests {
 
     const RECEIVED: &str = "Received: from a ([192.0.2.1])\r\n\tby mx1.example.net with ESMTP id mx-0;\r\n\tMon, 09 Nov 2026 08:04:05 +0000\r\n";
     const MESSAGE: &str = "From: Ann <ann@example.org>\r\nTo: bob@example.net\r\nSubject: hi\r\nDate: Mon, 09 Nov 2026 08:04:05 +0000\r\n\r\nhello\r\nthere\r\n";
-    const SMALL: u32 = 1 << 20;
+    pub const SMALL: u32 = 1 << 20;
 
     /// A zone in memory. A name that isn't in it doesn't exist; one without a record is asked of the resolver.
     #[derive(Default)]
-    struct Zone(HashMap<Box<str>, Option<TxtRecord>>);
+    pub struct Zone(HashMap<Box<str>, Option<TxtRecord>>);
     impl Zone {
-        fn new(records: &[(&str, &str)]) -> Self {
+        pub fn new(records: &[(&str, &str)]) -> Self {
             let mut zone = Self::default();
             for (name, text) in records {
                 zone.set(name, text);
@@ -489,7 +489,7 @@ mod tests {
         fn insert(&self, _: Box<str>, _: TxtRecord, _: std::time::Instant) {}
     }
     /// Nothing has an address, a mail server or a name.
-    struct Nothing;
+    pub struct Nothing;
     impl<K, T> ResolverCache<K, Result<RecordSet<T>, Negative>> for Nothing {
         fn get<Q: Hash + Eq + ?Sized>(&self, _: &Q) -> Option<Result<RecordSet<T>, Negative>>
         where
@@ -540,7 +540,7 @@ mod tests {
             ResolverConfig::from_parts(None, vec![], vec![server]),
         )
     }
-    fn auth(zone: Zone, budget: u32) -> (UdpSocket, Auth<Zone>) {
+    pub fn auth(zone: Zone, budget: u32) -> (UdpSocket, Auth<Zone>) {
         let (socket, resolver) = silent();
         (socket, Auth::with_cache(resolver, budget, zone).unwrap())
     }
@@ -582,12 +582,12 @@ mod tests {
         names(&verdicts)
     }
 
-    struct Key {
+    pub struct Key {
         private: Vec<u8>,
-        record: String,
+        pub record: String,
     }
     impl Key {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let private = Ed25519Key::generate_pkcs8().unwrap();
             let public = Ed25519Key::from_pkcs8_der(&private).unwrap().public_key();
             Self {
@@ -595,7 +595,7 @@ mod tests {
                 private,
             }
         }
-        fn sign(&self, domain: &str, fields: &[&str], message: &str) -> String {
+        pub fn sign(&self, domain: &str, fields: &[&str], message: &str) -> String {
             let signer = self.signer(domain, fields);
             signer.sign(message.as_bytes()).unwrap().to_header() + message
         }
@@ -607,7 +607,7 @@ mod tests {
                 .body_canonicalization(Canonicalization::Simple)
         }
     }
-    const KEY: &str = "s._domainkey.example.org";
+    pub const KEY: &str = "s._domainkey.example.org";
     const SPF_OK: (&str, &str) = ("example.org", "v=spf1 ip4:192.0.2.1 -all");
     const REJECT: (&str, &str) = ("_dmarc.example.org", "v=DMARC1; p=reject");
     const SIGNED: &[&str] = &["From", "To", "Subject"];

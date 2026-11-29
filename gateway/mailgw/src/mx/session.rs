@@ -1,9 +1,9 @@
 //! One inbound connection: carries out the steps of [`mailgw_core::mx`].
 use super::{
     api::{Api, Commit, Headers, Host},
-    checks::{Checked, Checks},
+    checks::{Checked, Checks, Mail},
     listen::UNAVAILABLE,
-    ready::{Dependency, Ready},
+    ready::Ready,
     spool::{self, Spool, Stored},
     store::Store,
 };
@@ -123,6 +123,8 @@ struct Message {
     id: String,
     /// The recipients' hosts, for the log.
     hosts: String,
+    /// The length of the `Received:` line its file starts with.
+    line: usize,
     /// Its file and its share of the disk budget. Gone once a write failed.
     kept: Option<(Spool, OwnedSemaphorePermit)>,
     head: Vec<u8>,
@@ -280,7 +282,8 @@ impl Server {
         let now = Utc::now();
         let id = spool::new_id(now).ok()?;
         let received = spool::received(mx.helo(), peer.ip, &self.hostname, peer.tls, &id, now);
-        let share = share(&self.spool, received.len())?;
+        let line = received.len();
+        let share = share(&self.spool, line)?;
         let spool = match Spool::new(received).await {
             Ok(spool) => spool,
             Err(error) => {
@@ -297,6 +300,7 @@ impl Server {
         Some(Message {
             id,
             hosts: hosts.into_iter().collect::<Vec<_>>().join(","),
+            line,
             kept: Some((spool, share)),
             head: vec![],
             received: 0,
@@ -344,24 +348,26 @@ impl Server {
         };
         // Not when DATA began: the API takes a receive time of the last five minutes, and a slow message takes longer.
         let received_at = Utc::now();
+        let headers = headers(&message.head);
         let start = Instant::now();
-        let checked = self
-            .checks
-            .run(stored, peer.ip, mx.helo(), mx.mail_from())
-            .await;
+        let mail = Mail {
+            id: &message.id,
+            stored,
+            received: message.line,
+            froms: headers.from.len(),
+            peer: peer.ip,
+            helo: mx.helo(),
+            mail_from: mx.mail_from(),
+            recipients: mx.recipients(),
+            hostname: &self.hostname,
+        };
+        let checked = self.checks.run(&mail).await;
         took.checks = ms(start);
         let verdicts = match checked {
             Checked::Verdicts(verdicts) => verdicts,
-            Checked::Virus => {
-                self.ready.report(Dependency::Scanner, true);
-                return ("virus", Outcome::Virus);
-            }
-            Checked::Unavailable => {
-                self.ready.report(Dependency::Scanner, false);
-                return ("checks unavailable", Outcome::Temporary);
-            }
+            Checked::Virus => return ("virus", Outcome::Virus),
+            Checked::Unavailable => return ("checks unavailable", Outcome::Temporary),
         };
-        self.ready.report(Dependency::Scanner, true);
 
         let start = Instant::now();
         let put = self.store.put(&message.id, stored).await;
@@ -379,7 +385,7 @@ impl Server {
             recipients: mx.recipients().to_vec(),
             received_at,
             verdicts,
-            headers: headers(&message.head),
+            headers,
             peer: peer.ip,
             helo: clean(mx.helo(), HELO),
             tls: peer.tls,
@@ -538,7 +544,7 @@ pub mod tests {
         b"From: Sender <s@example.org>\r\nSubject: Hello\r\nMessage-ID: <x@example.org>\r\n\r\nHi\r\n.\r\n..two\r\n";
     const GREETING: &str = "220 mx.example.net ESMTP";
     pub const REFUSED: &str = "421 4.3.2 Service not available";
-    const LATER: &str = "451 4.3.0 Try again later";
+    pub const LATER: &str = "451 4.3.0 Try again later";
     const LOOKUP_LATER: &str = "451 4.4.3 Try again later";
 
     pub struct Settings {
@@ -585,6 +591,16 @@ pub mod tests {
             Self::with(Settings::default()).await
         }
         pub async fn with(settings: Settings) -> Self {
+            let ready = Arc::<Ready>::default();
+            let scripted = Scripted::new(ready.clone());
+            let checks = Checks::Scripted(scripted.clone());
+            let mut lab = Self::checked(settings, ready, checks).await;
+            lab.checks = scripted;
+            lab
+        }
+        /// With other checks than the scripted ones.
+        pub async fn checked(settings: Settings, ready: Arc<Ready>, checks: Checks) -> Self {
+            let scripted = Scripted::new(ready.clone());
             tokio_rustls::rustls::crypto::ring::default_provider()
                 .install_default()
                 .ok();
@@ -599,15 +615,13 @@ pub mod tests {
             let store = FakeStore::start().await;
             let api = FakeApi::start(Some(&store)).await;
             api.claim(HOST);
-            let checks = Scripted::default();
-            let ready = Arc::<Ready>::default();
             let server = Arc::new(Server {
                 hostname: "mx.example.net".into(),
                 limits: settings.limits,
                 tls: settings.tls.then(|| TlsAcceptor::from(Arc::new(tls))),
                 api: Api::new(&api.url, KEY.into(), ready.clone()).unwrap(),
                 store: store::tests::client(&store, &ready).await,
-                checks: Checks::Scripted(checks.clone()),
+                checks,
                 ready,
                 scans: Arc::new(Semaphore::new(settings.scans)),
                 uploads: Arc::new(Uploads::new(settings.uploads)),
@@ -620,7 +634,7 @@ pub mod tests {
             Self {
                 store,
                 api,
-                checks,
+                checks: scripted,
                 addr: listener.local_addr().unwrap(),
                 health: health.local_addr().unwrap(),
                 task: tokio::spawn(listen::serve(server.clone(), listener, health, stopping)),
@@ -631,13 +645,7 @@ pub mod tests {
             }
         }
         pub async fn connect(&self) -> Client {
-            let tcp = TcpStream::connect(self.addr).await.unwrap();
-            tcp.set_nodelay(true).unwrap();
-            let stream: Stream = Box::new(tcp);
-            Client {
-                stream: BufReader::new(stream),
-                replies: self.replies.clone(),
-            }
+            Client::connect(self.addr, self.replies.clone()).await
         }
         /// A session past the listener, as if from this address.
         async fn connect_from(&self, ip: &str) -> Client {
@@ -726,6 +734,15 @@ pub mod tests {
         replies: Arc<Mutex<Vec<String>>>,
     }
     impl Client {
+        pub async fn connect(addr: SocketAddr, replies: Arc<Mutex<Vec<String>>>) -> Self {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            tcp.set_nodelay(true).unwrap();
+            let stream: Stream = Box::new(tcp);
+            Self {
+                stream: BufReader::new(stream),
+                replies,
+            }
+        }
         /// The next whole reply, its lines joined; empty once the server has closed.
         pub async fn reply(&mut self) -> String {
             let mut reply = String::new();
@@ -822,7 +839,7 @@ pub mod tests {
         wire
     }
     /// A stored object without its Received field, which is three lines.
-    fn sent(object: &[u8]) -> &[u8] {
+    pub fn sent(object: &[u8]) -> &[u8] {
         let mut rest = object;
         assert!(rest.starts_with(b"Received: from "));
         for _ in 0..3 {

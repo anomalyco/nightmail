@@ -259,7 +259,7 @@ async fn rspamd_answer(mut response: Response) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::super::spool::Spool;
     use super::*;
     use std::{collections::VecDeque, sync::Mutex};
@@ -269,7 +269,7 @@ mod tests {
 
     /// What a scanner does with one call.
     #[derive(Clone)]
-    enum Act {
+    pub enum Act {
         /// Read it all, then send this.
         Say(Vec<u8>),
         /// Read this much of the message, send this, and close with the rest unread.
@@ -285,17 +285,17 @@ mod tests {
 
     /// One call, as it arrived. A message cut short by the fake or the client has no `end`.
     #[derive(Clone, Default)]
-    struct Call {
+    pub struct Call {
         /// clamd's command, or the request line.
         line: String,
         headers: Vec<(String, String)>,
         /// The sizes of clamd's chunks.
         chunks: Vec<usize>,
-        body: Vec<u8>,
+        pub body: Vec<u8>,
         end: bool,
     }
     impl Call {
-        fn header(&self, name: &str) -> Vec<&str> {
+        pub fn header(&self, name: &str) -> Vec<&str> {
             let named = self.headers.iter().filter(|(n, _)| n == name);
             named.map(|(_, value)| value.as_str()).collect()
         }
@@ -303,7 +303,7 @@ mod tests {
 
     /// Scripted per call; the calls after the script get the default.
     #[derive(Clone)]
-    struct Script {
+    pub struct Script {
         next: Arc<Mutex<VecDeque<Act>>>,
         then: Arc<Mutex<Act>>,
         calls: Arc<Mutex<Vec<Call>>>,
@@ -319,14 +319,18 @@ mod tests {
                 whole: Arc::default(),
             }
         }
-        fn script(&self, acts: impl IntoIterator<Item = Act>) {
+        pub fn script(&self, acts: impl IntoIterator<Item = Act>) {
             self.next.lock().unwrap().extend(acts);
+        }
+        /// What every call after those gets.
+        pub fn always(&self, act: Act) {
+            *self.then.lock().unwrap() = act;
         }
         fn act(&self) -> Act {
             let next = self.next.lock().unwrap().pop_front();
             next.unwrap_or_else(|| self.then.lock().unwrap().clone())
         }
-        fn calls(&self) -> Vec<Call> {
+        pub fn calls(&self) -> Vec<Call> {
             self.calls.lock().unwrap().clone()
         }
         fn record(&self, call: Call) {
@@ -339,19 +343,20 @@ mod tests {
     }
 
     /// Both scanners, speaking their real protocols.
-    struct Fakes {
-        clamd: Script,
-        rspamd: Script,
-        clamd_addr: String,
-        rspamd_url: String,
+    pub struct Fakes {
+        pub clamd: Script,
+        pub rspamd: Script,
+        pub clamd_addr: String,
+        pub rspamd_url: String,
         servers: [JoinHandle<()>; 2],
     }
     impl Fakes {
-        async fn start() -> Self {
+        pub async fn start() -> Self {
+            let any = "127.0.0.1:0";
             let clamd = Script::new(clamd_says("stream: OK"));
             let rspamd = Script::new(action("no action"));
-            let (clamd_addr, clamd_server) = serve(clamd.clone(), serve_clamd).await;
-            let (rspamd_addr, rspamd_server) = serve(rspamd.clone(), serve_rspamd).await;
+            let (clamd_addr, clamd_server) = serve(any, clamd.clone(), serve_clamd).await;
+            let (rspamd_addr, rspamd_server) = serve(any, rspamd.clone(), serve_rspamd).await;
             Self {
                 clamd,
                 rspamd,
@@ -360,10 +365,19 @@ mod tests {
                 servers: [clamd_server, rspamd_server],
             }
         }
+        /// From now on nothing listens on clamd's port.
+        pub async fn stop_clamd(&mut self) {
+            self.servers[0].abort();
+            (&mut self.servers[0]).await.ok();
+        }
+        pub async fn start_clamd(&mut self) {
+            let (_, server) = serve(&self.clamd_addr, self.clamd.clone(), serve_clamd).await;
+            self.servers[0] = server;
+        }
         fn scanner(&self) -> Scanner {
             self.scanner_on(&Arc::default())
         }
-        fn scanner_on(&self, ready: &Arc<Ready>) -> Scanner {
+        pub fn scanner_on(&self, ready: &Arc<Ready>) -> Scanner {
             Scanner::new(&self.clamd_addr, &self.rspamd_url, ready.clone()).unwrap()
         }
     }
@@ -374,10 +388,11 @@ mod tests {
     }
 
     async fn serve<F: Future<Output = io::Result<()>> + Send + 'static>(
+        addr: &str,
         script: Script,
         call: impl Fn(Script, Act, TcpStream) -> F + Send + 'static,
     ) -> (String, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind(addr).await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let server = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -466,7 +481,7 @@ mod tests {
         Ok(())
     }
 
-    fn clamd_says(answer: &str) -> Act {
+    pub fn clamd_says(answer: &str) -> Act {
         Say(format!("{answer}\0").into_bytes())
     }
     fn http(status: &str, body: &[u8]) -> Vec<u8> {
@@ -476,10 +491,10 @@ mod tests {
         );
         [head.as_bytes(), body].concat()
     }
-    fn rspamd_says(status: &str, body: &str) -> Act {
+    pub fn rspamd_says(status: &str, body: &str) -> Act {
         Say(http(status, body.as_bytes()))
     }
-    fn action(action: &str) -> Act {
+    pub fn action(action: &str) -> Act {
         rspamd_says(
             "200 OK",
             &format!(
