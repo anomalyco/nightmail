@@ -207,13 +207,14 @@ impl Api {
             None => Host::Unknown,
         }
     }
-    /// A signed lookup of the server's own name, to see whether the API answers again. It doesn't see whether a commit
-    /// works, so when only that is broken the server turns ready here and not ready again 30 seconds of failures later.
-    /// Closing that needs a probe of the commit path, which the API doesn't offer.
+    /// A signed lookup of the server's own name, to see whether the API answers again; an answer clears the failures of
+    /// lookups and of commits. It doesn't see whether a commit works, so when only that is broken the server turns ready
+    /// here and not ready again 30 seconds of failures later. Closing that needs a probe of the commit path, which the API
+    /// doesn't offer.
     pub async fn probe(&self, hostname: &str) -> bool {
         let answered = self.lookup(&hostname.to_ascii_lowercase()).await.is_some();
         if answered {
-            self.ready.report(Dependency::Api, true);
+            self.ready.report(Dependency::Commit, true);
         }
         answered
     }
@@ -233,18 +234,18 @@ impl Api {
             match self.call(&request.scope, &request.body, within).await {
                 Answer::Http(200, answer) => {
                     let counted = serde_json::from_slice(&answer).ok();
-                    self.ready.report(Dependency::Api, counted.is_some());
+                    self.ready.report(Dependency::Commit, true);
                     return match counted {
                         Some(Counted { recorded: n @ 1.. }) => Ok(n),
                         _ => Err(NotRecorded),
                     };
                 }
                 Answer::Http(status, _) if status != 429 && status < 500 => {
-                    self.refused(status);
+                    self.refused(Dependency::Commit, status);
                     return Err(NotRecorded);
                 }
                 Answer::Http(..) | Answer::Nothing => {
-                    self.ready.report(Dependency::Api, false);
+                    self.ready.report(Dependency::Commit, false);
                 }
             }
             let next = Instant::now() + backoff;
@@ -269,22 +270,20 @@ impl Api {
                 .ok()
                 .map(|claim: Claim| claim.claimed),
             Answer::Http(status, _) => {
-                self.refused(status);
+                self.refused(Dependency::Lookup, status);
                 return None;
             }
             Answer::Nothing => None,
         };
-        // Only a failure counts: lookups may work while commits don't, and would hide that.
-        if claimed.is_none() {
-            self.ready.report(Dependency::Api, false);
-        }
+        // Lookups only: they may work while commits don't, and mustn't hide that.
+        self.ready.report(Dependency::Lookup, claimed.is_some());
         claimed
     }
     /// A refusal of this one request says nothing about the API: one message can't turn the server not ready, and can't
     /// hide that the rest fail.
-    fn refused(&self, status: u16) {
+    fn refused(&self, dependency: Dependency, status: u16) {
         if !matches!(status, 400 | 409 | 413 | 422) {
-            self.ready.report(Dependency::Api, false);
+            self.ready.report(dependency, false);
         }
         tracing::warn!(status, "MX_API_REFUSED");
     }
@@ -765,6 +764,49 @@ mod tests {
         assert!(!ready.ready());
         assert!(api.probe("mx1.example.net").await);
         assert!(ready.ready());
+    }
+    #[tokio::test]
+    async fn lookups_and_commits_are_judged_apart() {
+        // Two lookup failures 40 seconds apart, with lookups that work between them.
+        let fake = claimed().await;
+        let ready = Arc::new(Ready::default());
+        let api = client(&fake, &ready);
+        fake.host.script([Fault::Status(503)]);
+        assert_eq!(api.host("a.example.net").await, Host::Unknown);
+        pass(Duration::from_secs(20)).await;
+        assert_eq!(api.host("b.example.net").await, Host::Unclaimed);
+        pass(Duration::from_secs(20)).await;
+        fake.host.script([Fault::Status(503)]);
+        assert_eq!(api.host("c.example.net").await, Host::Unknown);
+        assert!(ready.ready());
+
+        // Lookups failing for 30 seconds, with nothing else, or while commits are recorded.
+        for commits in [false, true] {
+            let fake = claimed().await;
+            let ready = Arc::new(Ready::default());
+            let api = client(&fake, &ready);
+            fake.host.always(Fault::Status(503));
+            // The same message each time, as a repeat must be.
+            let commit = request();
+            let start = Instant::now();
+            let mut tries = 0;
+            while ready.ready() {
+                assert_eq!(
+                    api.host(&format!("h{tries}.example.net")).await,
+                    Host::Unknown
+                );
+                if commits {
+                    assert_eq!(api.commit(&commit).await, Ok(1));
+                }
+                pass(Duration::from_secs(10)).await;
+                tries += 1;
+                assert!(tries < 5);
+            }
+            assert!(start.elapsed() >= Duration::from_secs(30));
+            fake.host.always(Fault::None);
+            assert!(api.probe("mx1.example.net").await);
+            assert!(ready.ready());
+        }
     }
     #[tokio::test]
     async fn a_refusal_of_one_message_leaves_the_api_ready() {

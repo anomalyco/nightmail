@@ -108,12 +108,19 @@ pub async fn serve(
             }
         }
     });
-    for dependency in [Dependency::Api, Dependency::Store, Dependency::Scanner] {
+    for dependency in [
+        Dependency::Lookup,
+        Dependency::Commit,
+        Dependency::Store,
+        Dependency::Scanner,
+    ] {
         let server = server.clone();
         background.spawn(async move {
             let probe = || async {
                 match dependency {
-                    Dependency::Api => server.api.probe(&server.hostname).await,
+                    Dependency::Lookup | Dependency::Commit => {
+                        server.api.probe(&server.hostname).await
+                    }
                     Dependency::Store => server.store.probe().await,
                     Dependency::Scanner => server.checks.probe().await,
                 }
