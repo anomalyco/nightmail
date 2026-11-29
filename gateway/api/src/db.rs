@@ -472,7 +472,12 @@ fn refused(code: &str, message: &str) -> Failure {
             _ => Failure::internal(),
         }
         };
-    failure.database_code = Some(code.to_owned());
+    // Logged only in the shape Postgres gives it: a server that puts other text there does not write our log lines.
+    let shaped = code.len() == 5
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit());
+    failure.database_code = shaped.then(|| code.to_owned());
     failure
 }
 
@@ -776,6 +781,11 @@ pub(crate) mod tests {
                 assert_eq!(failure.database_code.as_deref(), Some(*code));
                 assert!(!failure.message.contains("never shown"));
             }
+        }
+        for code in ["", "42P0", "42P011", "42p01", "42P0\n", "\"x\":1"] {
+            let failure = refused(code, "never shown");
+            assert_eq!(code_of(&failure), internal, "{code:?}");
+            assert_eq!(failure.database_code, None, "{code:?}");
         }
         assert_eq!(
             refused("08006", "").message,

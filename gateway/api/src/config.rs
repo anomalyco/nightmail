@@ -101,6 +101,11 @@ impl Connection {
         }
         let url = read(&env, "DATABASE_URL", "")?;
         let postgres = postgres(&url).ok_or(Invalid("DATABASE_URL"))?;
+        // A named statement behind a transaction pooler that does not track them can be bound on a server connection where
+        // another client gave a different statement the same name. 6432 is the pooler's port (PgBouncer's, and PlanetScale's).
+        if statements == Statements::Prepared && postgres.get_ports().contains(&6432) {
+            return Err(Invalid("NIGHTMAIL_DB_STATEMENTS"));
+        }
         Ok(Some(Self {
             postgres,
             pool,
@@ -477,6 +482,17 @@ mod tests {
         assert_eq!(mode(&[UPSTREAM, LOCAL, unnamed]), Ok(Statements::Unnamed));
         let prepared = ("NIGHTMAIL_DB_STATEMENTS", "prepared");
         assert_eq!(mode(&[UPSTREAM, LOCAL, prepared]), Ok(Statements::Prepared));
+        // Never through the pooler's port, whichever of the hosts has it.
+        for url in [
+            "postgres://localhost:6432/db",
+            "postgres://localhost:5432,localhost:6432/db",
+            "postgres://db.example/db?sslmode=require&port=6432",
+        ] {
+            let pooled = ("DATABASE_URL", url);
+            let refused = mode(&[UPSTREAM, pooled, prepared]);
+            assert_eq!(refused, Err(Invalid("NIGHTMAIL_DB_STATEMENTS")), "{url}");
+            assert_eq!(mode(&[UPSTREAM, pooled]), Ok(Statements::Unnamed));
+        }
     }
 
     #[test]
