@@ -61,6 +61,7 @@ fuzz_target!(|input: &[u8]| {
         loop {
             steps = steps.checked_sub(1).expect("the session makes progress");
             let (before, of_message) = (src, going);
+            assert!(body.is_empty());
             let asked = mx.next(&mut src, &mut body);
             let fed = &before[..before.len() - src.len()];
             if going {

@@ -17,7 +17,7 @@
 //! | `StartTls(bytes)` | writes them, discards every byte it has already read, does the handshake, calls `tls_established()` (which does nothing at any other time) |
 //! | `Rcpt(address)` | decides about a valid, lower-cased recipient and calls `rcpt()` |
 //! | `Data` | decides whether it can take a message now and calls `data()` |
-//! | `Body` | takes (and clears) `body`: at most BODY_STEP bytes were appended. If it can't keep them it calls `fail_body()` |
+//! | `Body` | takes `body` (at most BODY_STEP bytes) and must clear it before it calls `next()` again: a `body` that isn't empty is answered `421` and Close. If it can't keep the bytes it calls `fail_body()` |
 //! | `EndOfData { size }` | stores and commits the message of `size` bytes, then calls `finish()` |
 //!
 //! `rcpt()`, `data()` and `finish()` answer a Step (`Reply` or `Close`) that is carried out like any other, and each must
@@ -37,7 +37,7 @@
 //! CRLF.CRLF ends a message. There is no AUTH, and TLS is never required.
 //!
 //! The connection is closed with 421 by the `max_unclaimed`th unclaimed recipient, by the tenth command that would be
-//! answered 500, 502 or 503 (the 503s of RCPT and DATA behind a MAIL answered 503, 552, 553 or 555 don't count, until the
+//! answered 500, 502 or 503 (the 503s of RCPT and DATA behind a MAIL answered 500, 503, 552, 553 or 555 don't count, until the
 //! next MAIL, RSET, HELO or EHLO), and by the command after the 1,000th, whatever it is; and with 500 once 64 KiB of one
 //! command line has been thrown away. These counts outlive the handshake. The shell limits time and messages itself.
 //!
@@ -191,12 +191,14 @@ impl Mx {
     /// Consumes from `src`. Decoded message bytes are appended to `body`.
     pub fn next(&mut self, src: &mut &[u8], body: &mut Vec<u8>) -> Step {
         let step = match self.phase {
-            Phase::Command => self.command(src),
-            Phase::Body(_) => self.body(src, body),
             Phase::Tls | Phase::Closed => {
                 *src = &[];
                 Step::More
             }
+            // The shell did not take the bytes of the last Body.
+            _ if !body.is_empty() => self.misused(),
+            Phase::Command => self.command(src),
+            Phase::Body(_) => self.body(src, body),
             Phase::Rcpt(_) | Phase::Data | Phase::Finish => self.misused(),
         };
         if matches!(step, Step::Close(_) | Step::StartTls(_)) {
@@ -342,15 +344,18 @@ impl Mx {
         }
     }
     fn execute(&mut self, command: &[u8]) -> Step {
-        if command.iter().any(u8::is_ascii_control) {
-            return self.refuse("500 5.5.2 Syntax error");
-        }
         let space = memchr::memchr(b' ', command).unwrap_or(command.len());
         let (verb, args) = command.split_at(space);
         let args = args.trim_ascii();
         let verb = verb.to_ascii_uppercase();
-        if matches!(verb.as_slice(), b"MAIL" | b"RSET" | b"HELO" | b"EHLO") {
-            self.mail_refused = false;
+        match verb.as_slice() {
+            // Until it is accepted.
+            b"MAIL" => self.mail_refused = true,
+            b"RSET" | b"HELO" | b"EHLO" => self.mail_refused = false,
+            _ => (),
+        }
+        if command.iter().any(u8::is_ascii_control) {
+            return self.refuse("500 5.5.2 Syntax error");
         }
         match (verb.as_slice(), args) {
             (b"EHLO", [_, ..]) if args.len() <= MAX_HELO => {
@@ -404,11 +409,9 @@ impl Mx {
     }
     fn mail(&mut self, args: &[u8]) -> Step {
         if self.helo.is_empty() {
-            self.mail_refused = true;
             return self.refuse("503 5.5.1 Send EHLO first");
         }
         if self.from.is_some() {
-            self.mail_refused = true;
             return self.refuse("503 5.5.1 A transaction is already open");
         }
         let Some((path, params)) = path(args, b"FROM:") else {
@@ -424,13 +427,13 @@ impl Mx {
                     // Digits that don't fit a u64 are over any limit.
                     let size = str::from_utf8(value).ok().and_then(|v| v.parse().ok());
                     if size.is_none_or(|n: u64| n > self.limits.max_size) {
-                        return self.refuse_mail(TOO_LARGE);
+                        return reply(TOO_LARGE);
                     }
                 }
                 b"BODY"
                     if value.eq_ignore_ascii_case(b"7BIT")
                         || value.eq_ignore_ascii_case(b"8BITMIME") => {}
-                _ => return self.refuse_mail("555 5.5.4 Parameter not supported"),
+                _ => return reply("555 5.5.4 Parameter not supported"),
             }
         }
         let sender = if path.is_empty() {
@@ -439,9 +442,10 @@ impl Mx {
             address(path)
         };
         let Some(sender) = sender else {
-            return self.refuse_mail("553 5.1.7 Invalid sender address");
+            return reply("553 5.1.7 Invalid sender address");
         };
         self.from = Some(sender.to_owned());
+        self.mail_refused = false;
         reply("250 2.1.0 Sender ok")
     }
     fn recipient(&mut self, args: &[u8]) -> Step {
@@ -488,11 +492,6 @@ impl Mx {
         if self.errors >= MAX_ERRORS {
             return self.close("421 4.7.0 Too many errors");
         }
-        reply(text)
-    }
-    /// A MAIL that was understood and refused.
-    fn refuse_mail(&mut self, text: &str) -> Step {
-        self.mail_refused = true;
         reply(text)
     }
     /// The 503 of RCPT or DATA.
@@ -1142,6 +1141,8 @@ mod tests {
             ("MAIL FROM:<> SIZE=1001\r\n", TOO_LARGE),
             ("MAIL FROM:<s>\r\n", "553 5.1.7 Invalid sender address"),
             ("MAIL FROM:<> RET=FULL\r\n", PARAM),
+            ("MAIL FROM:s@c.test\r\n", SYNTAX),
+            ("MAIL FROM:<s\t@c.test>\r\n", SYNTAX),
         ] {
             check(
                 "behind a refused MAIL",
@@ -1167,7 +1168,8 @@ mod tests {
                         &[EHLO, reply],
                         &refused[..],
                         &answer,
-                        &[NO_MAIL; 9],
+                        // The MAIL itself counts when it was answered 500.
+                        &refused[..if reply == SYNTAX { 8 } else { 9 }],
                         &[close],
                     ]
                     .concat(),
@@ -1538,6 +1540,45 @@ mod tests {
             panic!()
         };
         assert!(r.ends_with(b"250 STARTTLS\r\n"));
+    }
+    /// A shell that doesn't take the bytes of a Body can't go on: the vector never grows past one Body step.
+    #[test]
+    fn a_body_not_taken_closes() {
+        let closed = Step::Close(b"421 4.3.0 Try again later\r\n".to_vec());
+        let mut mx = Mx::new(
+            "mx.test",
+            Limits {
+                max_size: 1 << 20,
+                ..limits()
+            },
+            false,
+            true,
+        );
+        let wire = [START.as_bytes(), &[b'a'; 131_072]].concat();
+        let (mut src, mut body) = (&wire[..], vec![]);
+        loop {
+            match mx.next(&mut src, &mut body) {
+                Step::Rcpt(_) => drop(mx.rcpt(RcptDecision::Accept)),
+                Step::Data => drop(mx.data(DataDecision::Go)),
+                Step::Body => break,
+                _ => (),
+            }
+        }
+        assert_eq!((body.len(), src.len()), (BODY_STEP, 131_072 - BODY_STEP));
+        assert_eq!(mx.next(&mut src, &mut body), closed);
+        assert_eq!((body.len(), src.len()), (BODY_STEP, 0));
+        // A closed session, and one waiting for its handshake, still ignore what they are given.
+        let mut src: &[u8] = b"NOOP\r\n";
+        assert_eq!((mx.next(&mut src, &mut body), src), (Step::More, &b""[..]));
+        let mut mx = Mx::new("mx.test", limits(), false, true);
+        let mut src: &[u8] = b"STARTTLS\r\n";
+        assert!(matches!(mx.next(&mut src, &mut vec![]), Step::StartTls(_)));
+        let mut src: &[u8] = b"NOOP\r\n";
+        assert_eq!((mx.next(&mut src, &mut body), src), (Step::More, &b""[..]));
+        // The same between messages: no command runs.
+        mx.tls_established();
+        let mut src: &[u8] = b"NOOP\r\n";
+        assert_eq!((mx.next(&mut src, &mut body), src), (closed, &b""[..]));
     }
     #[test]
     fn helo_names_are_kept_as_ascii() {
