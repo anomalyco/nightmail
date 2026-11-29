@@ -359,12 +359,18 @@ impl Send {
     /// The receipt the Idempotency-Key's claim holds (front-door.ts admitSends), or None for a request without a key.
     /// Owned sends are simulated (pr3-send-contract.md section 1).
     pub(crate) fn claim_receipt(&self, id: &str) -> Option<String> {
-        self.key.as_ref().map(|_| receipt(id))
+        self.key.as_ref().map(|_| receipt(id, true))
     }
 
     /// The 202 body TypeScript's general path answers (routes.ts sendEmail: SingleReceipt of the receipt and its
     /// warnings), for a new admission or a replay of the receipt with this id.
     pub(crate) fn response(&self, id: &str) -> String {
+        self.response_as(id, true)
+    }
+
+    /// The same for a replayed receipt that says whether it was simulated: a key first used while this installation sent
+    /// live mail keeps the receipt it got then.
+    pub(crate) fn response_as(&self, id: &str, simulated: bool) -> String {
         let mut warnings = String::new();
         for email in self.recipients() {
             let Some((risk, suggestion)) = hygiene::classify(email) else {
@@ -384,7 +390,7 @@ impl Send {
             }
             warnings.push('}');
         }
-        let mut out = receipt(id);
+        let mut out = receipt(id, simulated);
         if !warnings.is_empty() {
             // Before the receipt's closing brace: SingleReceipt's keys in schema order, warnings last.
             out.pop();
@@ -396,11 +402,15 @@ impl Send {
     }
 }
 
-/// The receipt of a simulated single send.
-fn receipt(id: &str) -> String {
+/// The receipt of a single send.
+fn receipt(id: &str, simulated: bool) -> String {
     let mut out = String::from("{\"id\":");
     string_json(&mut out, id);
-    out.push_str(",\"status\":\"queued\",\"simulated\":true}");
+    out.push_str(if simulated {
+        ",\"status\":\"queued\",\"simulated\":true}"
+    } else {
+        ",\"status\":\"queued\",\"simulated\":false}"
+    });
     out
 }
 

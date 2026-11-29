@@ -1,6 +1,7 @@
 //! Nightmail's Rust API server. It answers the requests its route table owns; every other one passes through to the
 //! TypeScript API (api/src/server.ts).
 
+mod admit;
 mod auth;
 mod clock;
 mod config;
@@ -12,13 +13,6 @@ mod log;
 mod proxy;
 mod respond;
 mod routes;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "POST /v1/emails/send is wired to it in routes.rs next"
-    )
-)]
 mod send;
 mod server;
 
