@@ -1,11 +1,9 @@
-import { Button, Checkbox, ControlSkeleton, FieldSkeleton, LoadingRegion, PageHeader, SectionHeader, Skeleton, SkeletonText, TableSkeleton, Tabs, type SkeletonColumn } from '../../components/ui'
+import { Button, Checkbox, ControlSkeleton, FieldSkeleton, Identifier, LoadingRegion, PageHeader, SectionHeader, Skeleton, SkeletonText, TableSkeleton, Tabs, type SkeletonColumn } from '../../components/ui'
 import { useRegion, useSession, useWorkspaceAccess } from '../../data/context'
 import { MailCards, SmtpImapHeader } from './mail-cards'
-import { Row, SettingsCard, SettingsFrame, useSettingsSection } from './sections'
+import { ownersOnly, Row, SettingsCard, SettingsFrame, useSettingsSection } from './sections'
 import { AdminOnly } from './admin-only'
 import './settings.css'
-// Every page header's line; why it loads here is in the file.
-import '../../components/ui/patterns.css'
 import './domain-records.css'
 import './api-keys.css'
 
@@ -189,7 +187,7 @@ export function SmtpImapRouteSkeleton() {
   return <LoadingRegion className="stack mail-page" label="Loading SMTP and IMAP">
     <SmtpImapHeader />
     <MailCards />
-    <section className="section stack mail-passwords"><SectionHeader title="App passwords" /><TableSkeleton className="keys-table ui-table--two-line" columns={settingsColumns.keys.filter(column => column.key !== 'type')} rows={3} /></section>
+    <section className="section stack"><SectionHeader title="App passwords" /><TableSkeleton className="keys-table ui-table--two-line" columns={settingsColumns.keys.filter(column => column.key !== 'type')} rows={3} /></section>
   </LoadingRegion>
 }
 
@@ -198,24 +196,28 @@ export function SmtpImapRouteSkeleton() {
 function HostedSettingsSkeleton() {
   const { section, label, locked, nav } = useSettingsSection()
   const { canAdminister } = useWorkspaceAccess()
-  const edit = canAdminister ? <Button disabled>Edit</Button> : undefined
+  const identity = useSession()?.identity, id = identity?.workspaceId
+  const name = identity?.workspaces?.find(workspace => workspace.id === id)?.name
+  const edit = canAdminister ? <Button disabled>Edit</Button> : ownersOnly
   return <SettingsFrame nav={nav} section={section}>
     {locked ? <AdminOnly title={label} /> : section === 'members' ? <TeamSkeleton /> : section === 'general' && <LoadingRegion label="Loading settings" className="settings-loading-body">
       <SettingsCard title="Workspace">
-        <Row title="Name">{canAdminister ? <div className="settings-name"><ControlSkeleton width={360} /></div> : <SkeletonText width={160} />}</Row>
+        <Row title="Name">{canAdminister ? <div className="settings-name"><ControlSkeleton width={360} /></div> : name ? <span className="cluster settings-inline settings-readonly"><span>{name}</span>{ownersOnly}</span> : <SkeletonText width={160} />}</Row>
         <Row title="Postal address" action={edit}><span className="settings-address"><SkeletonText width={200} /></span></Row>
         <Row title="Focus" action={edit}><span className="settings-address"><SkeletonText width={140} /></span></Row>
       </SettingsCard>
-      <SettingsCard title="Developer"><Row title="Workspace ID"><SkeletonText width={240} /></Row></SettingsCard>
+      <SettingsCard title="Developer"><Row title="Workspace ID">{id ? <Identifier value={id} head={id.length} copyLabel="Copy workspace ID" /> : <SkeletonText width={240} />}</Row></SettingsCard>
     </LoadingRegion>}
   </SettingsFrame>
 }
 
-export function SettingsRouteSkeleton({ kind, isNew = false }: { kind: 'keys' | 'domains' | 'domain' | 'settings' | 'webhook'; isNew?: boolean }) {
+export function SettingsRouteSkeleton({ kind, isNew = false }: { kind: 'keys' | 'domains' | 'domain' | 'settings' | 'mcp' | 'webhook'; isNew?: boolean }) {
   const { regionId } = useRegion()
   const { multiTenant } = useWorkspaceAccess()
   if (kind === 'domain') return <DomainDetailSkeleton />
   if (kind === 'webhook') return <LoadingRegion className="stack settings-page" label="Loading webhook"><PageHeader title={isNew ? 'Add webhook' : <SkeletonText width={240} lineHeight={28} />} backTo="/settings#webhooks" actions={isNew ? undefined : <><Skeleton width={70} /><ControlSkeleton width="calc(5ch + 26px)" /><ControlSkeleton width={128} /></>} /><WebhookBodySkeleton isNew={isNew} /></LoadingRegion>
+  // A connected agent's page (mcp-approval.tsx) as it loads: its title and its account row to come.
+  if (kind === 'mcp') return <LoadingRegion className="stack mcp-approval" label="Loading connected agent"><PageHeader title="Connected agent" backTo="/settings#account" /><SectionHeader title="Account" /><div className="settings-rows"><div className="settings-row"><Skeleton width={220} height={20} /></div></div></LoadingRegion>
   if (kind === 'settings' && multiTenant) return <HostedSettingsSkeleton />
   if (kind === 'settings') return <LoadingRegion className="stack settings-ses settings-page" label="Loading settings"><PageHeader title="Settings" />{!multiTenant && <><SesSendingSkeleton regionId={regionId} /><WorkspaceFormSkeleton /></>}</LoadingRegion>
   if (kind === 'keys') return <LoadingRegion className="stack" label="Loading API keys"><PageHeader title="API keys" actions={<Button variant="primary" disabled>Create key</Button>} /><div className="keys-sections"><section className="section stack"><div className="data-toolbar keys-toolbar"><Tabs label="Type" value="all" onValueChange={() => {}} disabled items={keyTypes.filter(item => item.value !== 'app')} /><div className="keys-inactive"><Checkbox label="Show inactive" checked={false} onCheckedChange={() => {}} disabled /></div></div><TableSkeleton className="keys-table ui-table--two-line" columns={settingsColumns.keys} rows={3} /></section></div></LoadingRegion>

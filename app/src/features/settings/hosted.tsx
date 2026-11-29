@@ -23,7 +23,7 @@ import { BillingSection } from './billing'
 import { WebhooksSection } from './webhooks'
 import { ActivitySection } from './activity'
 import { Invitations, InviteDialog, Members } from './workspace-members'
-import { Row, SettingsCard, SettingsFrame, useSettingsSection } from './sections'
+import { ownersOnly, Row, SettingsCard, SettingsFrame, useSettingsSection } from './sections'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { connectionTitle } from './key-labels'
 import { hostedHosts, productName } from '../../../../api/src/brand'
@@ -62,7 +62,6 @@ function WorkspaceRows() {
     </SettingsCard>
   </>
 }
-const ownersOnly = <Lock size={12} aria-label="Owners and admins only" />
 // The address every campaign footer shows, on one line; owners and admins change it in a dialog (a campaign's Send asks
 // for it too when it is missing). Edit keeps its place and label whatever loads, so nothing moves.
 function PostalAddressRow({ canEdit }: { canEdit: boolean }) {
@@ -205,6 +204,7 @@ function AccountRows() {
     {Boolean(accountApps || apps?.length || agents.error || revoke.error) && <SettingsCard title="Connected apps" actions={accountApps && <a className="settings-card__link" href={accountApps}>Manage at Anomaly account<ArrowUpRight size={14} aria-hidden="true" /></a>}>
       {apps?.map(app=>app.status==='expired'||app.status==='revoked'?<Row key={app.id} title={connectionTitle(app)}>{app.status==='expired'?'Expired · reconnect the client':'Revoked · reconnect the client'}</Row>
         :<McpApproval key={`${app.id}:${app.workspaceId}`} app={app} workspaces={session.identity?.workspaces??[]} onRevoke={()=>revoke.mutate(app.id)} />)}
+      {accountApps && agents.isPending && <Row title="Agents"><SkeletonText width={160} /></Row>}
       {accountApps && !apps?.length && !agents.isPending && <Row title="Agents"><span className="muted">None connected</span></Row>}
       {agents.error && <ErrorState error={agents.error} onRetry={() => void agents.refetch()} />}
       <MutationError error={revoke.error}/>

@@ -45,6 +45,9 @@ export function SettingsFrame({ nav, section, children }: { nav: SubNavGroup[]; 
   </SubNav>
 }
 
+/** What a member sees in place of an owner's or admin's action. */
+export const ownersOnly = <Lock size={12} aria-label="Owners and admins only" />
+
 /** A group of settings on one borderless card: an optional title (with `actions` at its end), then its rows. A danger
  *  card holds only what can't be undone. */
 export function SettingsCard({ title, actions, danger, children }: { title?: ReactNode; actions?: ReactNode; danger?: boolean; children: ReactNode }) {

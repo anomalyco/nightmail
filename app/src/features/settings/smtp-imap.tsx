@@ -37,7 +37,7 @@ function SmtpImap() {
     <MailCards onCreate={setCreating} />
     {/* App passwords are ordinary credentials, listed as on API keys' App passwords tab; which of them open which inbox
         is the Inbox line of each row. */}
-    <section className="section stack mail-passwords" aria-label="App passwords">
+    <section className="section stack" aria-label="App passwords">
       <SectionHeader title="App passwords" />
       <KeyTable type="app" showRevoked={false} />
     </section>
