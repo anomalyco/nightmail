@@ -43537,6 +43537,36 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.deepEqual(await f.receipts(late.id), []);
     assert.deepEqual((await f.rpc(late)).body, { recorded: 1, queued: 1 });
   });
+  test('own MX: a Date no signature covers is trusted only when the delivery itself is authenticated; SES receipts as before', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const { acceptInboundNotification } = await import('./src/mailbox/ingest/pipeline.js');
+      const f = await mxFixture(t, runtime, db, fetch), to = `inbox@${f.host}`;
+      ok(await local('POST', '/v1/inbound/addresses', { address: to }), 201);
+      // SPF passed for the envelope, DKIM is GRAY (the one signature is by a subdomain of the From domain) and DMARC passed.
+      const verdicts = { spf: 'PASS', dkim: 'GRAY', dmarc: 'PASS', spam: 'PASS', virus: 'PASS' };
+      // Whether the message's From counts as authenticated: then it clears an older bounce suppression of its author.
+      const cleared = async (via: 'mx' | 'ses', signed: string, envelopeDomain: string) => {
+        const author = `${unique('author')}@example.net`, subject = unique('date'), messageId = `<${randomUUID()}@example.net>`;
+        await db.query("INSERT INTO audience_contacts(id,workspace_id,email,suppressed,suppression_reason,suppressed_at,marketing_consent) VALUES($1,$2,$3,true,'hard_bounce',now()-interval '1 day','unknown')", [unique('contact'), f.wid, author]);
+        const body = `From: Sender <${author}>\r\nTo: ${to}\r\nSubject: ${subject}\r\nDate: ${new Date().toUTCString()}\r\nMessage-ID: ${messageId}\r\n`
+          + `DKIM-Signature: v=1; a=rsa-sha256; d=news.example.net; s=s1; h=${signed}; bh=YWJj; b=YWJj\r\nContent-Type: text/plain\r\n\r\nHello.\r\n`;
+        const staged = f.stage(body, [to], via === 'mx' ? mxId() : unique('ses'));
+        const p = f.seal({ ...staged, mailFrom: `bounce@${envelopeDomain}`, verdicts, headers: { from: [`Sender <${author}>`], subject, messageId } });
+        if (via === 'mx') assert.deepEqual((await f.rpc(p)).body, { recorded: 1, queued: 1 });
+        else assert.equal(await acceptInboundNotification(runtime, { topicArn: f.topic, region: f.region, message: { notificationType: 'Received',
+          mail: { messageId: p.id, source: p.mailFrom, timestamp: p.receivedAt, commonHeaders: p.headers },
+          receipt: { timestamp: p.receivedAt, recipients: [to], ...Object.fromEntries(Object.entries(verdicts).map(([k, v]) => [k + 'Verdict', { status: v }])),
+            action: { type: 'S3', bucketName: f.bucket, topicArn: f.topic, objectKey: 'staging/' + p.id } } } }), 1);
+        await f.ingest(p.id);
+        assert.equal((await f.messages(p.id)).length, 1);
+        return !(await db.query('SELECT suppressed FROM audience_contacts WHERE workspace_id=$1 AND email=$2', [f.wid, author])).rows[0].suppressed;
+      };
+      assert.equal(await cleared('mx', 'from:subject', 'mailer.example.org'), false, 'The signature does not cover Date and SPF is for another domain.');
+      assert.equal(await cleared('mx', 'from:date:subject', 'mailer.example.org'), true, 'The signature covers Date.');
+      assert.equal(await cleared('mx', 'from:subject', 'example.net'), true, 'SPF passed for the From domain itself.');
+      assert.equal(await cleared('ses', 'from:subject', 'mailer.example.org'), true, 'An SES receipt with the same verdicts is read as before.');
+    });
+  });
   test('own MX: a stored message is recorded only for the envelope it was stored with, also after it was recorded', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
       const f = await mxFixture(t, runtime, db, fetch), to = `a@${f.host}`, other = unique('ws-mx'), elsewhere = `${unique('mx-other')}.example`;

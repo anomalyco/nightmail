@@ -20,7 +20,7 @@ import { mailAttachments, mailReceipts, type MailAddress, type MailHeader, type 
 import { mailboxS3, STAGING_PREFIX, refreshMailboxDns } from '../setup.js';
 import { ADDRESS, messageIdListCounted, normalizeMessageId, snippetOf, type Scope } from '../store.js';
 import { INBOUND_ADDRESS_ADDR_LIMIT, INBOUND_ADDRESS_NAME_LIMIT, INBOUND_ADDRESS_STORE_LIMIT } from '../inbound/bounds.js';
-import type { ReceivedNotification } from './receipts.js';
+import { mxIdPattern, type ReceivedNotification } from './receipts.js';
 import { scheduleMailRecovery, stagingJobs } from './staging.js';
 import { billed } from '../../billing/gate.js';
 import { loopHeaderNames } from '../../brand.js';
@@ -92,7 +92,7 @@ export function authorRefusals(email: Email | null, address: string, mail: Recei
   if (!email || v.dmarc !== 'PASS' || replyAuthorVerified(email, address, mail, v)) return [];
   return [...email.headers.every(h => FIELD_NAME.test(h.key)) ? [] : ['AUTHOR_UNVERIFIED_HEADER_NAME'], ...mail?.commonHeaders?.from ? [] : ['AUTHOR_UNVERIFIED_SES_FROM_MISSING']];
 }
-function authenticatedFrom(email: Email | null, address: string, mail: ReceivedNotification['mail'], verdicts: Verdicts) {
+function authenticatedFrom(email: Email | null, address: string, mail: ReceivedNotification['mail'], verdicts: Verdicts, ownMx = false) {
   const dmarcPass = verdicts.dmarc === 'PASS', noDmarc = verdicts.dmarc === undefined || verdicts.dmarc === 'GRAY';
   if (!dmarcPass && !(noDmarc && verdicts.dkim === 'PASS')) return false;
   // DKIM signs the bottommost occurrence; the MIME parser reads the first Date. Reject ambiguity.
@@ -103,7 +103,9 @@ function authenticatedFrom(email: Email | null, address: string, mail: ReceivedN
   // DMARC through SPF authenticates this delivery. If it could instead be a replay of a
   // passing DKIM signature, do not trust an unsigned Date even when DMARC passed.
   const envelope = mail?.source?.toLowerCase();
-  const failedDkim = verdicts.dkim === 'FAIL' || verdicts.dkim === 'GRAY';
+  // SES: DMARC passed without a passing DKIM verdict, so through SPF. Our own mail server's DKIM verdict is GRAY for a
+  // signature by a subdomain of the From domain, which DMARC still accepts, so for its mail SPF is aligned only by the envelope.
+  const failedDkim = !ownMx && (verdicts.dkim === 'FAIL' || verdicts.dkim === 'GRAY');
   const alignedSpf = verdicts.spf === 'PASS' && (failedDkim || (envelope && ADDRESS.test(envelope) && envelope.split('@')[1] === domain));
   if (dmarcPass && (alignedSpf || (!signatures.length && verdicts.dkim !== 'PASS'))) return true;
   // SES doesn't identify the passing signature. With DMARC, require every candidate to
@@ -583,7 +585,7 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
   const from = flatten(email?.from)[0] ?? { name: null, address: (commonFrom?.address ?? notification.mail?.source ?? '').trim().toLowerCase() };
   const refs = messageIdListCounted(email?.references);
   const text = cap(email?.text), html = cap(email?.html);
-  const verifiedFrom = !!p.sesTimestamp && authenticatedFrom(email, from.address, notification.mail, verdicts);
+  const verifiedFrom = !!p.sesTimestamp && authenticatedFrom(email, from.address, notification.mail, verdicts, mxIdPattern.test(sesMessageId));
   // The store reads years 1 to 9999. A Date header outside them says nothing about when the mail was sent.
   const sentMs = email?.date ? Date.parse(email.date) : NaN;
   const sentAt = sentMs >= -62135596800000 && sentMs <= 253402300799999 ? new Date(sentMs).toISOString() : null;

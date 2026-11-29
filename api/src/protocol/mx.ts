@@ -10,7 +10,7 @@ import { poolReceives } from '../core/states.js';
 import type { App, Config, Runtime } from '../core/types.js';
 import { builtinApex } from '../domains/builtin-limits.js';
 import { log } from '../log.js';
-import { acceptInboundNotification, wakeReceivedMail } from '../mailbox/ingest/receipts.js';
+import { acceptInboundNotification, mxIdPattern, wakeReceivedMail } from '../mailbox/ingest/receipts.js';
 import { storageBinding } from '../mailbox/ingest/input.js';
 import { mailboxS3, STAGING_PREFIX } from '../mailbox/setup.js';
 import type { ReadyConnection } from '../ses/byo/credentials.js';
@@ -35,7 +35,7 @@ const text = (max: number) => z.string().max(max).regex(/^[^\x00-\x1f\x7f]*$/);
 const host = z.object({ op: z.literal('host'), host: z.string().max(255).regex(/^[!-~]+$/) });
 const commit = z.object({
   op: z.literal('commit'),
-  id: z.string().regex(/^mx-[0-9A-HJKMNP-TV-Z]{26}$/),
+  id: z.string().regex(mxIdPattern),
   size: z.number().int().positive().max(MAX_OBJECT),
   sha256: digest,
   bodySha256: digest,

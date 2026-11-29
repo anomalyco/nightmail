@@ -15,6 +15,8 @@ export type ReceivedNotification = {
     action?: { type?: string; bucketName?: string; objectKey?: string; topicArn?: string } };
 };
 export const sesIdPattern=/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}$/;
+/** The ID of a message our own mail server recorded (protocol/mx.ts). */
+export const mxIdPattern=/^mx-[0-9A-HJKMNP-TV-Z]{26}$/;
 
 // Both live SNS and held envelopes pass through exactly the same ownership and receipt fences.
 // One statement can create receipts in several workspaces (and a replay, several messages). Its
