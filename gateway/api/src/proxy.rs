@@ -709,12 +709,20 @@ mod tests {
 
     #[tokio::test]
     async fn an_upload_is_not_held_in_memory() {
-        let request = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 67108864\r\n\r\n";
-        let (mut client, _upstream, _) = connected(request).await;
-        // An upstream that reads nothing stops the client once the buffers between them are full.
-        let all = vec![0; 67_108_864];
-        let sent = timeout(Duration::from_secs(1), client.write_all(&all)).await;
-        assert!(sent.is_err(), "64 MiB were taken with nowhere to go");
+        // More than the four socket buffers between the client and the upstream hold on any kernel, however it is tuned.
+        const LIMIT: usize = 1 << 30;
+        let request = format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {LIMIT}\r\n\r\n");
+        let (mut client, _upstream, _) = connected(&request).await;
+        // An upstream that reads nothing stops the client once those buffers are full: a write that waits a second has
+        // nowhere to go. One that fails, or a server that keeps taking the upload, is the proxy's doing.
+        let piece = vec![0; 1 << 20];
+        let mut taken = 0;
+        while let Ok(written) = timeout(Duration::from_secs(1), client.write(&piece)).await {
+            let written = written.unwrap();
+            assert!(written > 0, "the upload was closed after {taken} bytes");
+            taken += written;
+            assert!(taken < LIMIT, "{LIMIT} bytes were taken with nowhere to go");
+        }
     }
 
     #[tokio::test]
