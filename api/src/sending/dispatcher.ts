@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import type { SESv2Client, SendEmailCommandInput, SendBulkEmailCommandInput, BulkEmailEntryResult } from '@aws-sdk/client-sesv2';
+import type { SESv2Client, SendEmailCommandInput, BulkEmailEntryResult } from '@aws-sdk/client-sesv2';
 import { ModuleLoadError, ApiError, logError, databaseCodeOf } from '../core/errors.js';
 import { isSimulatedSes } from '../core/ses.js';
 import { log } from '../log.js';
@@ -14,7 +14,7 @@ import { SEND_LIMITS } from './limits.js';
 import { SesBodyError } from '../ses/body.js';
 import { withMemory, sendReservation } from '../core/isolate-memory.js';
 import { type GateState, type Prepared, type Outcome, jittered, THROTTLE_MS, THROTTLE_MAX_MS, type Pacing, type Mail, type Trace, txReadyAt, mktReadyAt, reserve, brake, OUTAGE_MAX_MS, OUTAGE_MS, type Leased, type Owner, observeQuota, ensureQuota, QUOTA_STALE_MS, QUOTA_RETRY_MS, dailyRemaining, STORAGE_MS, STORAGE_MAX_MS, requeued, CLAIM_BUSY_MS, MAX_PRE_SEND_MS, shardRate, marketingShardRate, loadDispatchTransport, initialGate } from './quota.js';
-import { type SendUnit, type BulkPlan, sendUnits, bulkKey, BULK_MAX_ENTRIES, BULK_REFUSED_MS } from './bulk.js';
+import { type SendUnit, type BulkPlan, sendUnits, bulkKey, bulkRequest, emailTags, trackingOverrides, BULK_MAX_ENTRIES, BULK_REFUSED_MS } from './bulk.js';
 import { redactDenial, type DeferredStream, type CampaignRef, batchAttachments, prepareMail, HeldForScreen, rejectPreflight, recordOutcomes, interleaveByOwner, claimGroup, originDecisions, deferBurst, finishSettledCampaigns, type Allowance, MAX_ENVELOPE, leaseDue } from './claim.js';
 
 // The dispatcher is a long-lived loop, hosted by a Durable Object on Cloudflare and by the
@@ -70,8 +70,6 @@ function throttled(item: Prepared): Outcome {
 // which gives the verdict a single message gets.
 const bulkRefused = (mail: Mail, refusal: string, extra: Record<string, unknown> = {}): Outcome => ({ mail, type: 'dispatch_deferred', errorCode: 'SES_BULK_REFUSED',
   data: { code: 'SES_BULK_REFUSED', providerCalled: true, retryable: true, refusal, ...extra }, requeueAt: new Date(Date.now() + jittered(THROTTLE_MS, THROTTLE_MAX_MS)).toISOString() });
-const tags = (item: Prepared) => [{ Name: 'bane_email_id', Value: item.mail.id }, { Name: 'bane_workspace_id', Value: item.owner.a.workspaceId }, { Name: 'bane_priority', Value: item.snapshot.kind }];
-const tracking = (item: Prepared) => ({ Tracking: { OpenTrackingEnabled: item.snapshot.tracking ? 'ENABLED' as const : 'DISABLED' as const, ClickTrackingEnabled: item.snapshot.tracking ? 'ENABLED' as const : 'DISABLED' as const } });
 /** The SES client an email is sent with: its sending domain's own session for a v5 BYO connection, else the owner's. */
 const clientOf = (item: Prepared) => item.owner.sendClient?.((item.review?.draft.binding ?? item.mail.snapshot.binding)?.domain ?? '') ?? item.owner.ses;
 
@@ -113,7 +111,7 @@ async function sendOne(runtime: Runtime, item: Prepared): Promise<Outcome> {
   const s = item.snapshot, mail = item.mail;
   if (Date.now()>=pauseExpiry(mail)) return pauseExpired(mail, false);
   const request: SendEmailCommandInput = { FromEmailAddress: formattedSender(s.from, s.fromName), Destination: { ToAddresses: s.to, CcAddresses: s.cc, BccAddresses: s.bcc }, ReplyToAddresses: s.replyTo,
-    ConfigurationSetName: runtime.config.configurationSets[s.kind], EmailTags: tags(item), ConfigurationOverrides: tracking(item),
+    ConfigurationSetName: runtime.config.configurationSets[s.kind], EmailTags: emailTags(item), ConfigurationOverrides: trackingOverrides(item),
     ...(item.owner.tenantName ? { TenantName: item.owner.tenantName } : {}), Content: item.content,
   };
   const command = new item.owner.transport.SendEmailCommand(request);
@@ -151,16 +149,7 @@ async function sendBulk(runtime: Runtime, items: Prepared[], plan: BulkPlan): Pr
   for (const item of items) if (Date.now() >= pauseExpiry(item.mail)) outcomes.set(item, pauseExpired(item.mail, false)); else live.push(item);
   if (live.length === 1) outcomes.set(live[0]!, await sendOne(runtime, live[0]!));
   else if (live.length) {
-    const first = live[0]!, s = first.snapshot;
-    const request: SendBulkEmailCommandInput = { FromEmailAddress: formattedSender(s.from, s.fromName), ReplyToAddresses: s.replyTo,
-      ConfigurationSetName: runtime.config.configurationSets[s.kind], DefaultEmailTags: tags(first).slice(1), ConfigurationOverrides: tracking(first),
-      ...(first.owner.tenantName ? { TenantName: first.owner.tenantName } : {}),
-      DefaultContent: { Template: { TemplateContent: plan.template, TemplateData: plan.defaults } },
-      // Every entry names all of its tags and headers: whether SES merges them with the defaults or replaces them, each email is tagged and headed as its SendEmail would be.
-      BulkEmailEntries: live.map(item => { const headers = item.content?.Simple?.Headers ?? []; return { Destination: { ToAddresses: item.snapshot.to, CcAddresses: item.snapshot.cc, BccAddresses: item.snapshot.bcc },
-        ReplacementTags: tags(item), ...(headers.length ? { ReplacementHeaders: headers } : {}),
-        ReplacementEmailContent: { ReplacementTemplate: { ReplacementTemplateData: plan.data.get(item.mail.id)! } } }; }),
-    };
+    const first = live[0]!, s = first.snapshot, request = bulkRequest(live, plan);
     try {
       const results = (await clientOf(first).send(new first.owner.transport.SendBulkEmailCommand(request))).BulkEmailEntryResults ?? [];
       // One result per entry, in order. Any other count can't be matched to the entries, and none is replayed.
@@ -260,6 +249,9 @@ function pacedSender(gate: GateState, options: DispatcherOptions, pacing: Pacing
       (plan && items.length > 1 ? sendBulk(owner.runtime, items, plan) : sendOne(owner.runtime, items[0]!).then(outcome => [outcome])).then(outcomes => {
         outcomes.forEach((outcome, i) => { const trace = items[i]!.trace; trace.sesMs = Date.now() - sendAt; outcome.trace = trace; });
         // Acceptances first: in a bulk call whose entries disagree, a throttle, pause or ambiguous answer is the one the gate keeps.
+        // An account pause any entry reported stands, whatever the other entries said.
+        const accountPause = (o: Outcome) => o.errorCode==='SES_ACCOUNT_SENDING_PAUSED' || (o.errorCode==='SES_ACCOUNT_PAUSE_EXPIRED' && !!o.data.providerCalled);
+        const paused = outcomes.some(accountPause);
         for (const outcome of [...outcomes].sort((x, y) => Number(y.type === 'accepted') - Number(x.type === 'accepted'))) {
           if (outcome.type === 'provider_throttled' && outcome.errorCode !== 'SES_DAILY_QUOTA_EXHAUSTED') brake(gate, s.kind);
           if (outcome.type === 'accepted') delete gate.outageStreak;
@@ -271,10 +263,10 @@ function pacedSender(gate: GateState, options: DispatcherOptions, pacing: Pacing
             gate.brakeUntil = gate.nextAllowedAt = Math.max(gate.nextAllowedAt, gate.outageUntil);
             counters.paceRetryAt = gate.nextAllowedAt;
           }
-          if (outcome.errorCode==='SES_ACCOUNT_SENDING_PAUSED' || (outcome.errorCode==='SES_ACCOUNT_PAUSE_EXPIRED' && outcome.data.providerCalled)) {
+          if (accountPause(outcome)) {
             gate.accountPauseAt=Date.now();gate.brakeUntil=gate.nextAllowedAt=Math.max(gate.nextAllowedAt,gate.accountPauseAt+300000);
             counters.paceRetryAt=gate.nextAllowedAt;
-          } else if (outcome.data.providerCalled!==false) delete gate.accountPauseAt;
+          } else if (outcome.data.providerCalled!==false && !paused) delete gate.accountPauseAt;
           if (outcome.errorCode === 'SES_DAILY_QUOTA_EXHAUSTED') {
             const period = Math.max(options.accountId ? 1000 : 0, options.quotaRefreshMs ?? QUOTA_REFRESH_MS);
             gate.refreshAt = gate.dailyBlockedUntil = Math.ceil(Math.max(Date.now() + period, gate.refreshAt ?? 0, gate.dailyBlockedUntil ?? 0));

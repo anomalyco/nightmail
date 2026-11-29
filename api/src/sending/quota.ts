@@ -43,7 +43,8 @@ export type Owner = { runtime: Runtime; a: Actor; ses: SESv2Client; transport: D
 export type LeaseQuota = { rate: number; max: number; sent: number; customer: number; checked: string; age_ms: number };
 /** Where one email's time goes in a run, filled in stage by stage for its DISPATCH_EMAIL line (logEmail). */
 export type Trace = { leasedAt: number; shard?: number; paceMs?: number; sesMs?: number };
-export type Leased = { mail: Mail; contentBytes: number; review: Review | null; owner: Owner | null; rateRetries: number; quota?: LeaseQuota; trace: Trace };
+// `bulkRefused`: SES refused this email in a SendBulkEmail call on an earlier attempt, so it goes as SendEmail (src/sending/bulk.ts).
+export type Leased = { mail: Mail; contentBytes: number; review: Review | null; owner: Owner | null; rateRetries: number; bulkRefused?: boolean; quota?: LeaseQuota; trace: Trace };
 export type Prepared = Leased & { owner: Owner; snapshot: EmailSnapshot; content: SendEmailCommandInput['Content']; unsubscribe?: { tokenHash: string; email: string; page?: string }; stored?: Partial<EmailSnapshot> };
 export type Outcome = { mail: Mail; type: 'accepted' | 'reject' | 'acceptance_unknown' | 'provider_throttled' | 'dispatch_deferred'; providerId?: string; errorCode?: string; data: Record<string, unknown>; requeueAt?: string; trace?: Trace };
 export const requeued = (o: Outcome) => o.type === 'provider_throttled' || o.type === 'dispatch_deferred';

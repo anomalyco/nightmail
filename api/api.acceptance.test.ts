@@ -50331,7 +50331,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const template = calls[0]!.input.DefaultContent.Template;
       assert.deepEqual(Object.values(JSON.parse(template.TemplateData)).filter(value => value !== ''), [], 'The default values name no recipient.');
       assert.doesNotMatch(JSON.stringify(template.TemplateContent), /Ada|Zoë|unsubscribe\/u_|@example\.com/, 'The shared template holds nothing of one recipient.');
+      const { bulkRequestBytes, BULK_REQUEST_BYTES } = await import('./src/sending/bulk.js');
       for (const call of named('SendBulkEmailCommand')) {
+        assert.ok(bulkRequestBytes(call.input) <= BULK_REQUEST_BYTES, 'The request on the wire is the one measured, under the ceiling.');
         assert.match(call.input.ConfigurationSetName, /^bane-[0-9a-f]+-marketing$/);
         assert.deepEqual(call.input.ConfigurationOverrides, { Tracking: { OpenTrackingEnabled: 'ENABLED', ClickTrackingEnabled: 'ENABLED' } });
       }
@@ -50412,9 +50414,50 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
 
+  test('bulk send: an account pause one entry reports holds the shard even when later entries are throttled or refused', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, run }) => {
+      const [{ dispatchDue }, { initialGate }] = await Promise.all([import('./src/sending/dispatcher.js'), import('./src/sending/quota.js')]);
+      runtime.config.dispatch.bulk = true;
+      Object.assign(runtime.config.simulatedSes, { bulkStatuses: ['ACCOUNT_SENDING_PAUSED', 'ACCOUNT_THROTTLED', 'MESSAGE_REJECTED'] });
+      const { calls, copies } = await bulkCalls(t);
+      const campaign = await bulkCampaign(db, runtime, local, ['Ada', 'Bo', 'Cy']);
+      await run('campaign.run');
+      const gate = initialGate(), before = Date.now();
+      await dispatchDue(runtime, REGION, { gate });
+      assert.deepEqual(calls.map(call => call.name), ['SendBulkEmailCommand']);
+      const order = copies(calls[0]!).map((copy: { id: string }) => copy.id), rows = new Map((await emailsOf(db, campaign.id)).map(row => [row.id, [row.status, row.error_code]]));
+      assert.deepEqual(order.map((id: string) => rows.get(id)), [['queued', 'SES_ACCOUNT_SENDING_PAUSED'], ['queued', 'SES_THROTTLED'], ['queued', 'SES_BULK_REFUSED']]);
+      assert.ok((gate.accountPauseAt ?? 0) >= before, 'The throttled and refused entries after it do not clear the pause.');
+      assert.ok(gate.nextAllowedAt >= gate.accountPauseAt! + 300_000, 'The shard waits out the pause.');
+    });
+  });
+
+  test('bulk send: an email SES refused in a bulk call stays on SendEmail after a later attempt is throttled', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, run }) => {
+      const { dispatchDue } = await import('./src/sending/dispatcher.js');
+      runtime.config.dispatch.bulk = true;
+      const sequence = (outcomes: string[], bulkStatuses: string[] = []) => Object.assign(runtime.config.simulatedSes, { outcomes, bulkStatuses });
+      const { calls, copies } = await bulkCalls(t);
+      const campaign = await bulkCampaign(db, runtime, local, ['Ada', 'Bo', 'Cy', 'Di']);
+      await run('campaign.run');
+      sequence([], ['SUCCESS', 'MESSAGE_REJECTED', 'MESSAGE_REJECTED', 'SUCCESS']);
+      await dispatchDue(runtime, REGION);
+      const refused = copies(calls[0]!).map((copy: { id: string }) => copy.id).filter((_: string, i: number) => i === 1 || i === 2).sort();
+      // Their SendEmail attempt is throttled: error_code becomes SES_THROTTLED, and nothing on the row says bulk any more.
+      await dueNow(db, campaign.id); sequence(['throttle', 'throttle']);
+      await dispatchDue(runtime, REGION);
+      assert.deepEqual((await emailsOf(db, campaign.id)).filter(row => refused.includes(row.id)).map(row => [row.status, row.error_code]), [['queued', 'SES_THROTTLED'], ['queued', 'SES_THROTTLED']]);
+      await dueNow(db, campaign.id); sequence([]);
+      await dispatchDue(runtime, REGION);
+      assert.deepEqual(calls.map(call => call.name), ['SendBulkEmailCommand', 'SendEmailCommand', 'SendEmailCommand', 'SendEmailCommand', 'SendEmailCommand'], 'Two refused copies never share a bulk call again.');
+      assert.deepEqual(calls.slice(1).map(call => call.input.EmailTags.find((tag: Json) => tag.Name === 'bane_email_id').Value).sort(), [...refused, ...refused].sort());
+      assert.ok((await emailsOf(db, campaign.id)).every(row => row.status === 'accepted'));
+    });
+  });
+
   test('bulk send: only copies one escape-proof template reproduces exactly share a call; anything else, and a copy alone, is a SendEmail', async t => {
-    const { bulkKey, bulkPlan, sendUnits, BULK_MAX_ENTRIES } = await import('./src/sending/bulk.js'), { renderSimulatedTemplate } = await import('./src/adapters/simulated-ses.js');
-    const owner = {}, client = {};
+    const { bulkKey, bulkPlan, sendUnits, bulkRequest, bulkRequestBytes, BULK_MAX_ENTRIES, BULK_REQUEST_BYTES } = await import('./src/sending/bulk.js'), { renderSimulatedTemplate } = await import('./src/adapters/simulated-ses.js');
+    const owner = { a: { workspaceId: 'ws_1' }, runtime: { config: { configurationSets: { transactional: 'set-tx', marketing: 'set-mkt' } } } }, client = {};
     const copy = (id: string, html: string | undefined, extra: { kind?: string; campaignId?: string | null; errorCode?: string; headers?: Json[]; attachments?: Json[]; raw?: boolean; subject?: string; text?: string; to?: string[] } = {}): any => ({
       owner, mail: { id, campaignId: extra.campaignId === undefined ? 'cmp_1' : extra.campaignId, workspaceId: 'ws_1', errorCode: extra.errorCode ?? null },
       snapshot: { kind: extra.kind ?? 'marketing', to: extra.to ?? [id + '@example.com'], cc: [], bcc: [], from: 'sender@example.com', replyTo: [], tracking: true, region: REGION },
@@ -50454,6 +50497,20 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     // A template over the ceiling halves until it fits; one that never fits goes copy by copy.
     const huge = (id: string) => copy(id, '<p>' + 'x'.repeat(410 * 1024) + '</p><a href="' + id + '">u</a>');
     assert.deepEqual(sendUnits([huge('h1'), huge('h2')], 50, key).map(unit => [unit.items.length, !!unit.plan]), [[1, false], [1, false]]);
+    // The request is measured as the JSON it is sent as: 30 copies with a 30 KB word each are over the ceiling, so they halve.
+    const word = (n: number) => Array.from({ length: 30 * 1024 }, (_, i) => String.fromCharCode(97 + (i * 7 + n) % 26)).join('');
+    const wordy = Array.from({ length: 30 }, (_, i) => copy('w' + i, '<p>' + word(i) + '</p>'));
+    const whole = bulkPlan(wordy);
+    assert.equal(whole, 'large');
+    const halves = sendUnits(wordy, 1000, key);
+    assert.deepEqual(halves.map(unit => [unit.items.length, !!unit.plan]), [[15, true], [15, true]]);
+    for (const unit of halves) assert.ok(bulkRequestBytes(bulkRequest(unit.items, unit.plan!)) <= BULK_REQUEST_BYTES);
+    // Quotes in the template double in JSON: raw parts under the ceiling, the request over it, so no shared call.
+    const quoted = (id: string) => copy(id, '<p title="' + '"'.repeat(390 * 1024) + '">' + id + 'x</p>');
+    const pair = [quoted('q1'), quoted('q2')];
+    assert.ok(pair.reduce((n, item) => n + Buffer.byteLength(item.content.Simple.Body.Html.Data), 0) / 2 < BULK_REQUEST_BYTES);
+    assert.equal(bulkPlan(pair), 'large');
+    assert.deepEqual(sendUnits(pair, 50, key).map(unit => [unit.items.length, !!unit.plan]), [[1, false], [1, false]]);
   });
 
   test('campaign detail counts a large sending campaign once per cache window, keeps delivery current and is exact once done', async t => {
