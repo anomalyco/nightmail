@@ -1,4 +1,4 @@
-import { sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { ApiError } from '../core/errors.js';
 import { digest } from '../core/http.js';
 import { canonical } from '../core/idempotency.js';
@@ -7,6 +7,7 @@ import { topicRule } from '../audience/topics.js';
 import { placeholderKeys } from '../campaigns/materialize.js';
 import { renderCampaignContent } from '../campaigns/views.js';
 import type { TemplateDraft } from '../db/templates.js';
+import { topics as topicTable } from '../db/audience.js';
 import { actorJson, admission, refusal, type Admitted, type Refused } from '../sending/admission.js';
 import { workspacePostalAddress } from '../sending/front-door.js';
 import { validateInterpolationTemplate } from '../sending/mime.js';
@@ -22,7 +23,8 @@ import { FLOW_LIMITS } from './limits.js';
 /** What a flow email copies from its template's published version: everything a recipient sees but the footer. */
 export type FlowTemplateCopy = { templateId: string; publishedRevision: number; published: { subject: string; previewText: string | null; fromName: string | null; replyTo: string[]; html: string | null; unsubscribePageUrl: string | null } };
 export type FlowEmail = { templateId: string; templateRevision: number; subject: string };
-export type FlowValidation = { definition: FlowDefinition | null; issues: FlowIssue[]; emails: Record<string, FlowEmail>; templates: Record<string, FlowTemplateCopy>; postalAddress: string | null };
+/** topics: the name of each topic the steps name, by ID, as the review shows it. */
+export type FlowValidation = { definition: FlowDefinition | null; issues: FlowIssue[]; emails: Record<string, FlowEmail>; templates: Record<string, FlowTemplateCopy>; postalAddress: string | null; topics: Record<string, string> };
 
 // The refusals of the sender check that are about the From address itself: not verified (built-in domain rules
 // included), refused by policy or outside the region, or without the DMARC that bulk mail needs. Holds, balance and setup
@@ -102,8 +104,8 @@ async function templateIssues(runtime: Runtime, node: string, step: FlowSendStep
 
 /** The structural and contextual issues of a candidate flow, every one at once. A definition is valid when issues is empty. */
 export async function validateDefinition(runtime: Runtime, db: DbExecutor, workspaceId: string, input: unknown): Promise<FlowValidation> {
-  const { definition, issues } = checkDefinition(input), emails: Record<string, FlowEmail> = {}, templates: Record<string, FlowTemplateCopy> = {};
-  if (!definition) return { definition, issues, emails, templates, postalAddress: null };
+  const { definition, issues } = checkDefinition(input), emails: Record<string, FlowEmail> = {}, templates: Record<string, FlowTemplateCopy> = {}, topics: Record<string, string> = {};
+  if (!definition) return { definition, issues, emails, templates, postalAddress: null, topics };
   const found: FlowIssue[] = [];
   const fromIssue = await senderRefusal(runtime, db, workspaceId, definition.from);
   if (fromIssue) found.push(contextual('/from', undefined, 'FROM_NOT_VERIFIED', fromIssue, 'Verify the domain with POST /v1/domains, or send from a domain this workspace has verified.'));
@@ -134,19 +136,24 @@ export async function validateDefinition(runtime: Runtime, db: DbExecutor, works
       const missing = await topicRule(db, workspaceId, topicId, true).then(() => false, (error: unknown) => { if (error instanceof ApiError && error.code === 'TOPIC_NOT_FOUND') return true; throw error; });
       if (missing) for (const [node, step] of sends) if (step.topicId === topicId) found.push(contextual(at(node, 'topicId'), node, 'TOPIC_NOT_FOUND', `Topic ${topicId} was not found in this workspace or is archived. Use one of its active topics, or remove topicId.`));
     }
+    // Their names, for the person approving: a version keeps them, so a later rename does not change what its review showed.
+    const named = [...new Set(sends.flatMap(([, step]) => step.topicId === undefined ? [] : [step.topicId]))];
+    if (named.length) for (const row of await db.select({ id: topicTable.id, name: topicTable.name }).from(topicTable).where(and(eq(topicTable.workspaceId, workspaceId), inArray(topicTable.id, named)))) topics[row.id] = row.name;
   }
-  return { definition, issues: [...issues, ...found], emails, templates, postalAddress };
+  return { definition, issues: [...issues, ...found], emails, templates, postalAddress, topics };
 }
 
 /**
  * What a person approving a flow approves, as one sha256 hex: the definition, each send step's published copy (in path
- * order), the postal address its footer shows and the renderer that turns them into mail. Any change to one changes it.
+ * order), the postal address its footer shows, the names of the topics it is about (the review shows them) and the
+ * renderer that turns them into mail. Any change to one changes it.
  */
-export async function flowDigest(definition: FlowDefinition, templates: Readonly<Record<string, FlowTemplateCopy>>, postalAddress: string | null): Promise<string> {
+export async function flowDigest(definition: FlowDefinition, templates: Readonly<Record<string, FlowTemplateCopy>>, postalAddress: string | null, topics: Readonly<Record<string, string>>): Promise<string> {
   const pinned = sendSteps(definition).map(({ node }) => {
     if (!Object.hasOwn(templates, node)) throw new Error(`No template copy for send step ${node}`);
     const copy = templates[node]!;
     return { node, templateId: copy.templateId, publishedRevision: copy.publishedRevision, published: copy.published };
   });
-  return digest(canonical({ v: 1, definition, templates: pinned, postalAddress, rendererVersion: CAMPAIGN_RENDERER_VERSION }));
+  const named = [...new Set(sendSteps(definition).flatMap(({ step }) => step.topicId === undefined ? [] : [step.topicId]))].sort().map(id => ({ id, name: topics[id] ?? null }));
+  return digest(canonical({ v: 1, definition, templates: pinned, postalAddress, topics: named, rendererVersion: CAMPAIGN_RENDERER_VERSION }));
 }
