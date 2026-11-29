@@ -18,7 +18,7 @@ RATES=${RATES:-1 50 500}
 BENCH_SECONDS=${BENCH_SECONDS:-60}
 WARMUP=${WARMUP:-10}
 CONNECTIONS=${CONNECTIONS:-32}
-COUNT_RATE=${COUNT_RATE:-10}
+COUNT_RATE=${COUNT_RATE:-50}
 COUNT_SECONDS=${COUNT_SECONDS:-20}
 EMAILS=${EMAILS:-100000}
 KEYS=${KEYS:-50}
@@ -53,8 +53,12 @@ live=$(sql "SELECT count(*) FROM generate_series(1, $KEYS) AS i
 case $ROUTE in
   getEmail)
     METHOD=GET EXPECT=200
+    [ "$EMAILS" -ge "$PATHS" ] || die "EMAILS ($EMAILS) must be at least PATHS ($PATHS)"
+    # One email from each stretch of EMAILS / PATHS, at a position that moves with n: a fixed stride of 100 would
+    # pick only rows with the same status, recipients and subject (seed.sql varies them by i % 100, 5, 7, 9, 13).
     sql "SELECT '/v1/emails/' || e.id FROM generate_series(0, $PATHS - 1) AS n
-      JOIN sending_emails e ON e.id = 'em_' || lpad(to_hex(1 + n * ($EMAILS / $PATHS)), 32, '0') ORDER BY n" > "$OUT/paths"
+      JOIN sending_emails e ON e.id = 'em_' || lpad(to_hex(1 + n * ($EMAILS / $PATHS) + n % ($EMAILS / $PATHS)), 32, '0')
+      ORDER BY n" > "$OUT/paths"
     ;;
   *) die "unknown ROUTE: $ROUTE" ;;
 esac
@@ -89,7 +93,8 @@ snapshot() {  # pid log: ask for the counters (which resets them) and print the 
   for _ in $(seq 100); do [ "$(wc -l < "$2")" -gt "$before" ] && { tail -n 1 "$2"; return; }; sleep 0.1; done
   die "pgcount did not answer SIGUSR1"
 }
-# Round trips (simple queries + Syncs) per request in a short low-rate pass through pgcount.
+# Round trips (simple queries + Syncs) per request in a short pass through pgcount. Each server also writes its health
+# counters every 20 seconds (4 round trips): at the default 50 a second for 20 seconds that adds at most 0.01.
 round_trips() {  # name count_url pgcount_pid
   [ -n "$2" ] || { echo "n/a"; return; }
   local log="$OUT/pgcount-$1.jsonl"
@@ -99,6 +104,9 @@ round_trips() {  # name count_url pgcount_pid
   sleep 1; snapshot "$3" "$log" > /dev/null
   load "$2" "$COUNT_RATE" "$COUNT_SECONDS" 0 > "$OUT/count-$1.json"
   sleep 1; snapshot "$3" "$log" > "$OUT/counts-$1.json"
+  # A request that failed before Postgres would still be divided by: every one must have been answered as expected.
+  jq -e --arg expect "$EXPECT" '.requests > 0 and .transport_errors == 0 and (.status | keys == [$expect])' \
+    "$OUT/count-$1.json" > /dev/null || die "the count pass on $2 had failures: $(cat "$OUT/count-$1.json")"
   jq -rn --slurpfile run "$OUT/count-$1.json" --slurpfile counts "$OUT/counts-$1.json" \
     '$counts[0].round_trips / $run[0].requests * 100 | round / 100 | tostring'
 }
