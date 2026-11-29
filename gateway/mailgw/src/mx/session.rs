@@ -1682,7 +1682,7 @@ pub mod tests {
     }
 
     /// SplitMix64: the soak's random numbers, the same every time.
-    struct Random(u64);
+    pub struct Random(pub u64);
     impl Random {
         fn next(&mut self) -> u64 {
             self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -1691,7 +1691,7 @@ pub mod tests {
             z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             z ^ (z >> 31)
         }
-        fn below(&mut self, n: u64) -> u64 {
+        pub fn below(&mut self, n: u64) -> u64 {
             self.next() % n
         }
         /// Any size up to 256 KiB, mostly small, of any bytes; a quarter are nothing but line ends and dots.
@@ -1736,14 +1736,26 @@ pub mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "minutes; run by hand in release"]
     async fn soak() {
-        let lab = Arc::new(
-            Lab::with(Settings {
-                scans: 32,
-                uploads: 40,
-                ..Settings::default()
-            })
-            .await,
-        );
+        let lab = Lab::with(soak_settings()).await;
+        soak_on(lab, TRANSACTIONS, |lab, random, calls| {
+            lab.checks.script((0..calls).map(|_| random.scan()));
+        })
+        .await;
+    }
+    pub fn soak_settings() -> Settings {
+        Settings {
+            scans: 32,
+            uploads: 40,
+            ..Settings::default()
+        }
+    }
+    /// The soak on this server: `checks` scripts its checks, given the calls each backend may get. Returns the server.
+    pub async fn soak_on(
+        lab: Lab,
+        transactions: usize,
+        checks: impl FnOnce(&Lab, &mut Random, usize),
+    ) -> Arc<Lab> {
+        let lab = Arc::new(lab);
         lab.store.forget();
         lab.api.commit.forget();
         lab.api.host.forget();
@@ -1751,11 +1763,11 @@ pub mod tests {
             lab.api.claim(&format!("h{host}.example.net"));
         }
         let mut random = Random(1);
-        let calls = 3 * TRANSACTIONS;
+        let calls = 3 * transactions;
         lab.store.put.script((0..calls).map(|_| random.fault()));
         lab.api.commit.script((0..calls).map(|_| random.fault()));
         lab.api.host.script((0..calls).map(|_| random.fault()));
-        lab.checks.script((0..calls).map(|_| random.scan()));
+        checks(&lab, &mut random, calls);
 
         let next = Arc::new(AtomicUsize::new(0));
         let acknowledged = Arc::new(Mutex::new(vec![]));
@@ -1768,7 +1780,7 @@ pub mod tests {
                 let mut client = lab.open().await;
                 loop {
                     let n = next.fetch_add(1, Relaxed);
-                    if n >= TRANSACTIONS {
+                    if n >= transactions {
                         break;
                     }
                     let to = format!("a@h{}.example.net", n % HOSTS);
@@ -1791,7 +1803,11 @@ pub mod tests {
                         client = lab.open().await;
                     } else {
                         assert!(reply.starts_with('4'), "{reply:?}");
-                        assert_eq!(client.say("RSET").await, "250 2.0.0 Ok", "{reply:?}");
+                        // After the connection's hundredth message the next command is refused, whatever its answer was.
+                        match &*client.say("RSET").await {
+                            REFUSED => client = lab.open().await,
+                            reset => assert_eq!(reset, "250 2.0.0 Ok", "{reply:?}"),
+                        }
                     }
                     if n % 20 == 0 {
                         let bye = client.say("QUIT").await;
@@ -1836,8 +1852,8 @@ pub mod tests {
         }
         println!("replies: {codes:?}");
         println!(
-            "{TRANSACTIONS} transactions in {took:.1?}: {:.0}/s; {} acknowledged, {} MiB; {} commits, {} objects; calls: {} put, {} commit, {} host",
-            TRANSACTIONS as f64 / took.as_secs_f64(),
+            "{transactions} transactions in {took:.1?}: {:.0}/s; {} acknowledged, {} MiB; {} commits, {} objects; calls: {} put, {} commit, {} host",
+            transactions as f64 / took.as_secs_f64(),
             acknowledged.len(),
             bytes >> 20,
             commits.len(),
@@ -1853,5 +1869,6 @@ pub mod tests {
         assert_eq!(lab.server.scans.available_permits(), 32);
         assert!(lab.server.uploads.open.lock().unwrap().is_empty());
         assert_eq!(lab.server.spool.available_permits(), 1 << 30);
+        lab
     }
 }
