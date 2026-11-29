@@ -310,11 +310,11 @@ jobs:
       - run: for pkg in api .github/s3-fixture; do (cd "$pkg" && bun install --frozen-lockfile); done
         timeout-minutes: 3
       - name: Build the Rust front
-        timeout-minutes: 7
+        timeout-minutes: 5
         working-directory: gateway
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal && cargo build --release --locked --bin nightmail-api
       - name: Run all acceptance tests through the Rust front
-        timeout-minutes: 10
+        timeout-minutes: 8
         run: bash ../.github/scripts/acceptance.sh
         working-directory: api
         env:
