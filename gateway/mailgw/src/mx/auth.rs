@@ -605,6 +605,12 @@ mod tests {
             assert_eq!(spf, expected, "{record}");
         }
         assert_eq!(check(&[], MESSAGE).await[0], "GRAY");
+        // An IPv4 peer of an IPv6 socket is an IPv4 peer.
+        let family = [
+            ("example.org", "v=spf1 include:%{v}.example.org -all"),
+            ("in-addr.example.org", "v=spf1 +all"),
+        ];
+        assert_eq!(check(&family, MESSAGE).await[0], "PASS");
     }
     #[tokio::test]
     async fn the_null_sender_is_checked_by_its_helo_name() {
@@ -883,6 +889,7 @@ mod tests {
             "From: Ann <ann@example.org>\r\nFROM : Eve <eve@example.net>\r\n",
             "From: ann@example.org, eve@example.net\r\n",
             "From: ann@example.org, eve@example.org\r\n",
+            "From: Ann <ann@example.org>\r\nFrom: Eve\r\n",
             "From: Ann\r\n",
             "From: <>\r\n",
             "From: ann@localhost\r\n",
