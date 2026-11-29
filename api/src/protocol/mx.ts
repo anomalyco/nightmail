@@ -19,7 +19,7 @@ import { mxLane } from './admission.js';
 const loadS3 = lazyModule(() => import('@aws-sdk/client-s3'));
 const bad = () => new ApiError(403, 'PROTOCOL_DENIED', 'Protocol access denied.');
 const unavailable = () => new ApiError(503, 'MX_OBJECT_UNAVAILABLE', 'The staged object could not be checked.', undefined, true);
-const mismatch = () => new ApiError(409, 'MX_OBJECT_MISMATCH', 'The staged object is missing or differs from the request.');
+const mismatch = () => new ApiError(409, 'MX_OBJECT_MISMATCH', 'The staged object is missing or is not the one this request describes.');
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
 const MAX_OBJECT = 40 * 1024 * 1024; // Ingest reads no larger staged object (mailbox/mime.ts).
@@ -61,7 +61,7 @@ async function claimed(runtime: Runtime, name: string) {
   return row!.claimed;
 }
 
-async function record(runtime: Runtime, { region }: NonNullable<Config['mxInbound']>, p: z.infer<typeof commit>, caller: AbortSignal) {
+async function record(runtime: Runtime, { region }: NonNullable<Config['mxInbound']>, p: z.infer<typeof commit>, content: string, caller: AbortSignal) {
   const signal = AbortSignal.any([caller, AbortSignal.timeout(CHECK_MS)]), wid = runtime.config.workspaceId;
   const { rows: [pool] } = await runtime.db.execute<{ bucket: string; topic: string; account: string; binding: ReadyConnection | null }>(sql`SELECT inbound_bucket AS bucket,inbound_topic_arn AS topic,aws_account_id AS account,
     ${storageBinding(wid, sql`p.region`, sql`p.inbound_bucket`)} AS binding
@@ -77,6 +77,8 @@ async function record(runtime: Runtime, { region }: NonNullable<Config['mxInboun
       throw unavailable();
     }).finally(() => s3.destroy());
   if (head?.ContentLength !== p.size || head.ChecksumSHA256 !== Buffer.from(p.sha256, 'hex').toString('base64')) throw mismatch();
+  // The object names the one request body that may record it, so no other envelope can be given to a stored message.
+  if (head.Metadata?.['commit-sha256'] !== content) throw mismatch();
   if (signal.aborted) throw unavailable(); // The caller has gone, or is about to: write nothing.
   const scan = (status: z.infer<typeof verdict>) => ({ status });
   const message = {
@@ -106,12 +108,12 @@ export function registerMxInbound(app: App) {
     if (!on || !mxLane(c.req.method, c.req.path, c.req.raw.headers, on.token)) throw bad();
     const caller = c.req.raw.signal; // The bounded body's request is another one.
     await boundRequestBody(c, 128 * 1024);
-    const raw = await c.req.text();
-    if (sha256(raw) !== c.req.header('x-bane-content')) throw bad();
+    const raw = await c.req.text(), content = sha256(raw);
+    if (content !== c.req.header('x-bane-content')) throw bad();
     const q = rpc.safeParse(JSON.parse(raw));
     if (!q.success) throw new ApiError(422, 'INVALID_REQUEST', 'Invalid inbound mail RPC.');
     const p = q.data, name = (p.op === 'host' ? p.host : hostOf(p.recipients[0]!)).toLowerCase();
     if (sha256(name) !== c.req.header('x-bane-scope')) throw bad();
-    return c.json(p.op === 'host' ? { claimed: await claimed(runtime, name) } : await record(runtime, on, p, caller));
+    return c.json(p.op === 'host' ? { claimed: await claimed(runtime, name) } : await record(runtime, on, p, content, caller));
   });
 }

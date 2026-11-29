@@ -43261,7 +43261,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const staged = new Map<string, Buffer>(), stored = new Map<string, Buffer>();
     runtime.mailR2 = { write: true, name: 'mx-fixture', bucket: { put: async (k: string, b: Uint8Array) => { stored.set(k, Buffer.from(b)); } } } as unknown as typeof runtime.mailR2;
     // onCheck answers the commit's own check of an object instead; unsummed objects were stored without a SHA-256.
-    const s3: { onCheck?: (signal: AbortSignal) => unknown } = {}, unsummed = new Set<string>();
+    const s3: { onCheck?: (signal: AbortSignal) => unknown } = {}, unsummed = new Set<string>(), metadata = new Map<string, Record<string, string>>();
     t.mock.method(S3Client.prototype, 'send', async (cmd: any, options?: { abortSignal?: AbortSignal }) => {
       const object = staged.get(cmd.input.Key), name = cmd.constructor.name, check = name === 'HeadObjectCommand' && cmd.input.ChecksumMode === 'ENABLED';
       if (name === 'HeadObjectCommand' || name === 'GetObjectCommand') assert.equal(cmd.input.Bucket, bucket);
@@ -43272,7 +43272,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       }
       if (name === 'HeadObjectCommand') {
         if (!object) throw Object.assign(new Error('missing'), { name: 'NotFound' });
-        return { ContentLength: object.length, ETag: '"fixture"', ...(check && !unsummed.has(cmd.input.Key) ? { ChecksumSHA256: createHash('sha256').update(object).digest('base64') } : {}) };
+        return { ContentLength: object.length, ETag: '"fixture"', Metadata: metadata.get(cmd.input.Key), ...(check && !unsummed.has(cmd.input.Key) ? { ChecksumSHA256: createHash('sha256').update(object).digest('base64') } : {}) };
       }
       if (name === 'GetObjectCommand') return { Body: { transformToByteArray: async () => new Uint8Array(object!) } };
       return {};
@@ -43281,12 +43281,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       ON CONFLICT(region) DO UPDATE SET aws_account_id=$2,receiving_state='ready',inbound_bucket=$3,inbound_topic_arn=$4`, [region, account, bucket, topic]);
     await db.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES($1,$1,$2,'ready','shared',$3,'ready')", [wid, region, account]);
     // A verified domain that receives on its own name, or (routing: false) is only claimed, its MX not seen yet.
-    const domain = async (name: string, routing = true) => {
+    const domain = async (name: string, routing = true, owner = wid) => {
       const id = unique('dom');
       await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state,receiving_state,receiving_host,ever_proven,identity,receiving_proved_at,receiving_identity_at)
-        VALUES($1,$2,$2,'verified',$3,$4,true,'{}',now(),now())`, [name, wid, routing ? 'active' : 'pending', routing ? name : null]);
-      await db.query('INSERT INTO operation_domains(id,workspace_id,name,region) VALUES($1,$2,$3,$4)', [id, wid, name, region]);
-      await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,receiving_host,catch_all) VALUES($1,$2,$3,$4,$5,$6,$4,'store')", [unique('mdom'), wid, id, name, region, routing ? 'active' : 'waiting_for_mx']);
+        VALUES($1,$2,$2,'verified',$3,$4,true,'{}',now(),now())`, [name, owner, routing ? 'active' : 'pending', routing ? name : null]);
+      await db.query('INSERT INTO operation_domains(id,workspace_id,name,region) VALUES($1,$2,$3,$4)', [id, owner, name, region]);
+      await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,receiving_host,catch_all) VALUES($1,$2,$3,$4,$5,$6,$4,'store')", [unique('mdom'), owner, id, name, region, routing ? 'active' : 'waiting_for_mx']);
     };
     await domain(host);
     const post = async (body: string, headers: Record<string, string>, init: { path?: string; signal?: AbortSignal } = {}) => {
@@ -43298,10 +43298,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const request = (raw: Buffer, recipients: string[], extra: Json = {}): Json => ({ op: 'commit', id: mxId(), size: raw.length, sha256: mxHash(raw), bodySha256: mxHash(raw), mailFrom: 'sender@example.org', recipients,
       receivedAt: new Date().toISOString(), verdicts: { spf: 'PASS', dkim: 'PASS', dmarc: 'PASS', spam: 'PASS', virus: 'PASS' },
       headers: { from: ['Sender <sender@example.org>'], subject: 'Hello', messageId: '<fixture@example.org>' }, peer: '203.0.113.9', helo: 'mail.example.org', tls: true, ...extra });
+    // The object's metadata names the commit it was stored for: this one.
+    const seal = (p: Json): Json => { metadata.set('staging/' + p.id, { 'commit-sha256': mxHash(JSON.stringify(p)) }); return p; };
     const stage = (body: string, recipients: string[], id = mxId()) => {
       const raw = Buffer.from(mxReceived(id) + body, 'latin1');
       staged.set('staging/' + id, raw);
-      return request(raw, recipients, { id });
+      return seal(request(raw, recipients, { id }));
     };
     // As the runner does: its queued job, claimed (a quarantined receipt is settled only by its own).
     const ingest = async (id: string) => {
@@ -43317,7 +43319,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     // Everything a commit can write.
     const written = async () => (await db.query(`SELECT (SELECT count(*)::int FROM mail_receipts WHERE bucket=$1) AS receipts,(SELECT count(*)::int FROM mail_receipt_holds WHERE bucket=$1) AS holds,
       (SELECT count(*)::int FROM mail_ignored_staging WHERE bucket=$1) AS ignored,(SELECT count(*)::int FROM jobs WHERE workspace_id=$2 AND type='mailbox.ingest') AS jobs`, [bucket, wid])).rows[0];
-    return { wid, key, region, bucket, topic, host, staged, stored, s3, unsummed, domain, post, rpc, request, stage, ingest, receipts, holds, messages, inboxes, metered, written };
+    return { wid, key, region, bucket, topic, host, staged, stored, s3, unsummed, metadata, seal, domain, post, rpc, request, stage, ingest, receipts, holds, messages, inboxes, metered, written };
   }
   const mxMessage = (to: string, body = 'Hello.\r\n') => `From: Sender <sender@example.org>\r\nTo: ${to}\r\nSubject: Hello\r\nDate: Sun, 29 Nov 2026 18:04:00 +0000\r\nMessage-ID: <${randomUUID()}@example.org>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${body}`;
 
@@ -43356,12 +43358,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual([committed[0]!.recorded, committed[0]!.queued, committed[0]!.peer, committed[0]!.bodySha256.length], [1, 1, '203.0.113.9', 32]);
       assert.doesNotMatch(JSON.stringify(committed[0]), /@|Hello|\[redacted\]/);
       // A verdict the scanner couldn't finish is quarantined, as SES's is.
-      const p = f.stage(mxMessage(to), [to]);
-      assert.deepEqual((await f.rpc({ ...p, verdicts: { ...p.verdicts, virus: 'PROCESSING_FAILED' } })).body, { recorded: 1, queued: 1 });
+      const clean = f.stage(mxMessage(to), [to]), p = f.seal({ ...clean, verdicts: { ...clean.verdicts, virus: 'PROCESSING_FAILED' } });
+      assert.deepEqual((await f.rpc(p)).body, { recorded: 1, queued: 1 });
       await f.ingest(p.id);
       const [quarantined] = await f.receipts(p.id);
       assert.deepEqual([quarantined.status, quarantined.error, (await f.messages(p.id)).length], ['failed', 'MAILBOX_VIRUS_QUARANTINED', 0]);
-      assert.deepEqual((await f.rpc({ ...p, verdicts: { ...p.verdicts, virus: 'PROCESSING_FAILED' } })).body, { recorded: 1, queued: 0 }, 'A receipt in any state counts.');
+      assert.deepEqual((await f.rpc(p)).body, { recorded: 1, queued: 0 }, 'A receipt in any state counts.');
     });
   });
   test('own MX: a repeated commit records one receipt and answers the same, also when the mail was held', async t => {
@@ -43435,6 +43437,27 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.deepEqual(await f.receipts(late.id), []);
     assert.deepEqual((await f.rpc(late)).body, { recorded: 1, queued: 1 });
   });
+  test('own MX: a stored message is recorded only for the envelope it was stored with, also after it was recorded', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
+      const f = await mxFixture(t, runtime, db, fetch), to = `a@${f.host}`, other = unique('ws-mx'), elsewhere = `${unique('mx-other')}.example`;
+      await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [other]);
+      await db.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES($1,$1,$2,'ready','shared','111122223333','ready')", [other, f.region]);
+      await f.domain(elsewhere, true, other);
+      const theirs = f.stage(mxMessage(`b@${elsewhere}`), [`b@${elsewhere}`]);
+      assert.deepEqual((await f.rpc(theirs)).body, { recorded: 1, queued: 1 }, 'The other workspace receives its own mail.');
+      assert.deepEqual((await f.receipts(theirs.id)).map(r => r.workspace_id), [other]);
+      const p = f.stage(mxMessage(to), [to]), changed = { ...p, recipients: [`b@${elsewhere}`] };
+      const refused = async (request: Json) => { const r = await f.rpc(request); assert.deepEqual([r.status, r.body.error?.code], [409, 'MX_OBJECT_MISMATCH']); };
+      await refused(changed);
+      assert.deepEqual(await f.receipts(p.id), []);
+      assert.deepEqual((await f.rpc(p)).body, { recorded: 1, queued: 1 });
+      const before = { rows: await f.receipts(p.id), written: await f.written() };
+      assert.deepEqual(before.rows.map(r => [r.workspace_id, r.recipients]), [[f.wid, [to]]]);
+      for (const request of [changed, { ...p, recipients: [to, `b@${elsewhere}`] }, { ...p, recipients: [to, `c@${f.host}`] }]) await refused(request);
+      assert.deepEqual((await f.rpc(p)).body, { recorded: 1, queued: 0 });
+      assert.deepEqual({ rows: await f.receipts(p.id), written: await f.written() }, before);
+    });
+  });
   test('own MX: nothing is written for an object, ID, time or signature that does not check out, or while it is off', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
       const f = await mxFixture(t, runtime, db, fetch), to = `inbox@${f.host}`, p = f.stage(mxMessage(to), [to]), raw = JSON.stringify(p);
@@ -43445,8 +43468,19 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       };
       // The object.
       await refused('missing object', f.rpc({ ...p, id: mxId() }), 409, 'MX_OBJECT_MISMATCH');
-      await refused('wrong size', f.rpc({ ...p, size: p.size + 1 }), 409, 'MX_OBJECT_MISMATCH');
-      await refused('wrong checksum', f.rpc({ ...p, sha256: mxHash('other') }), 409, 'MX_OBJECT_MISMATCH');
+      await refused('wrong size', f.rpc(f.seal({ ...p, size: p.size + 1 })), 409, 'MX_OBJECT_MISMATCH');
+      await refused('wrong checksum', f.rpc(f.seal({ ...p, sha256: mxHash('other') })), 409, 'MX_OBJECT_MISMATCH');
+      f.seal(p);
+      // Only the request the object was stored for, byte for byte, may record it.
+      for (const [label, change] of [['recipients', { recipients: [`other@${f.host}`] }], ['one more recipient', { recipients: [to, `other@${f.host}`] }], ['sender', { mailFrom: 'other@example.org' }], ['verdicts', { verdicts: { ...p.verdicts, dmarc: 'FAIL' } }]] as [string, Json][])
+        await refused('other ' + label, f.rpc({ ...p, ...change }), 409, 'MX_OBJECT_MISMATCH');
+      const spaced = JSON.stringify(p, null, 1);
+      await refused('the same request written differently', f.post(spaced, mxHeaders(spaced, f.host, f.key)), 409, 'MX_OBJECT_MISMATCH');
+      for (const named of [undefined, {}, { 'commit-sha256': '' }, { 'commit-sha256': mxHash(raw).slice(0, 63) }, { 'commit-sha256': mxHash(raw) + '0' }, { 'commit-sha256': mxHash(raw).toUpperCase() }, { other: mxHash(raw) }] as (Record<string, string> | undefined)[]) {
+        if (named) f.metadata.set('staging/' + p.id, named); else f.metadata.delete('staging/' + p.id);
+        await refused('metadata ' + JSON.stringify(named), f.rpc(p), 409, 'MX_OBJECT_MISMATCH');
+      }
+      f.seal(p);
       f.unsummed.add('staging/' + p.id);
       await refused('stored without a checksum', f.rpc(p), 409, 'MX_OBJECT_MISMATCH');
       f.unsummed.clear();
@@ -43466,7 +43500,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // The ID: an SES object that exists is not ours to commit, whatever it is called.
       for (const id of ['o3vrnil0e2ic28trm7dfhrc2v0clambda4nbp0g1', 'mx-01JDK4Z000000000000000000', 'mx-01JDK4Z00000000000000000000', 'mx-01jdk4z0000000000000000000', 'mx-01JDK4Z000000000000000000U', 'MX-01JDK4Z0000000000000000000', 'mx-01JDK4Z0000000000000000000\n', '../mx-01JDK4Z0000000000000000000']) {
         f.staged.set('staging/' + id, f.staged.get('staging/' + p.id)!);
-        await refused(JSON.stringify(id), f.rpc({ ...p, id }), 422, 'INVALID_REQUEST');
+        await refused(JSON.stringify(id), f.rpc(f.seal({ ...p, id })), 422, 'INVALID_REQUEST');
       }
       // The time, and the rest of the request.
       for (const minutes of [-6, 6]) await refused(`${minutes} minutes`, f.rpc({ ...p, receivedAt: new Date(Date.now() + minutes * 60_000).toISOString() }), 422, 'INVALID_REQUEST');
@@ -43506,7 +43540,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const f = await mxFixture(t, runtime, db, fetch), to = `inbox@${f.host}`;
       const inbox = ok(await local('POST', '/v1/inbound/addresses', { address: to }), 201);
       const deliver = async (change: Json, body = mxMessage(to)) => {
-        const p: Json = { ...f.stage(body, [to]), ...change };
+        const p = f.seal({ ...f.stage(body, [to]), ...change });
         assert.deepEqual(await f.rpc(p), { status: 200, body: { recorded: 1, queued: 1 } });
         await f.ingest(p.id);
         assert.deepEqual([(await f.receipts(p.id))[0].status, await f.inboxes(p.id)], ['processed', [inbox.id]]);
@@ -43526,7 +43560,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // 100 recipients and 8 From values at their longest, full of characters JSON escapes.
       const longest = f.stage(mxMessage(to), Array.from({ length: 100 }, (_, i) => { const tail = `${i}@${f.host}`; return '"'.repeat(320 - tail.length) + tail; }));
       longest.headers = { from: Array(8).fill('"'.repeat(998)), subject: '"'.repeat(998), messageId: '"'.repeat(998) };
-      assert.ok(JSON.stringify(longest).length > 64 * 1024);
+      assert.ok(JSON.stringify(f.seal(longest)).length > 64 * 1024);
       assert.deepEqual(await f.rpc(longest), { status: 200, body: { recorded: 1, queued: 1 } });
       assert.equal((await f.receipts(longest.id))[0].recipients.length, 100);
     });
