@@ -438,7 +438,7 @@ fn refusal(
     let item = match decision.get("item") {
         Some(item) if batch => match in_request(item, count) {
             Some(item) => Some(item),
-            None => return unreproduced(code.and_then(Value::as_str).unwrap_or("item")),
+            None => return unreproduced(code.and_then(Value::as_str).unwrap_or_default()),
         },
         _ => None,
     };
@@ -533,7 +533,11 @@ fn refusal(
 
 /// A refusal TypeScript knows that this mode does not reach: answered as an unexpected failure, and written down.
 fn unreproduced(code: &str) -> (Failure, Option<(&'static str, Option<String>)>) {
-    let note = ("ADMISSION_REFUSAL_UNREPRODUCED", Some(code.to_owned()));
+    // The code comes from the database: written only when it reads as a refusal code, as the unknown-code branch does.
+    let note = (
+        "ADMISSION_REFUSAL_UNREPRODUCED",
+        Some(code.to_owned()).filter(|code| plain_code(code)),
+    );
     (Failure::internal(), Some(note))
 }
 

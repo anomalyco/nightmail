@@ -427,8 +427,11 @@ async fn admitted(
 
 /// S2, best effort: one statement for every region woken; the mail is durable, and the dispatcher's poll finds it if
 /// the wake is lost.
-async fn wake_dispatcher(owned: Arc<Owned>, keys: Vec<String>, request_id: RequestId) {
-    if owned.db.send_wake(&keys).await.is_err() {
+/// The lines it wrote (0 or 1), for tests.
+async fn wake_dispatcher(owned: Arc<Owned>, keys: Vec<String>, request_id: RequestId) -> usize {
+    let (kept, dropped) = notifiable(keys);
+    let failed = !kept.is_empty() && owned.db.send_wake(&kept).await.is_err();
+    if dropped || failed {
         let fields = vec![
             ("requestId", request_id.to_string().into()),
             ("code", "DISPATCH_WAKE_FAILED".into()),
@@ -438,7 +441,19 @@ async fn wake_dispatcher(owned: Arc<Owned>, keys: Vec<String>, request_id: Reque
             ),
         ];
         log::write("warn", fields);
+        return 1;
     }
+    0
+}
+
+/// Postgres refuses a NOTIFY payload of 8000 bytes or more, and one refused payload would fail S2 for every region:
+/// such a key is left out (TypeScript wakes each region on its own, so its failure is that region's alone). The keys
+/// that fit, in order, and whether any was left out.
+fn notifiable(keys: Vec<String>) -> (Vec<String>, bool) {
+    let count = keys.len();
+    let kept: Vec<String> = keys.into_iter().filter(|key| key.len() < 8000).collect();
+    let dropped = kept.len() < count;
+    (kept, dropped)
 }
 
 /// The response, its line and its count; without an outcome the request's task died.

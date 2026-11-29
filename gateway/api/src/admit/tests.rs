@@ -209,3 +209,24 @@ fn a_batch_wakes_each_region_its_mails_resolved_to_as_the_fixture_does() {
     }
     assert_eq!(checked, 44);
 }
+
+#[test]
+fn a_database_code_reaches_a_log_line_only_as_a_refusal_code() {
+    let nasty = format!("lower@case\n{}", "X".repeat(200));
+    let decision = json!({"allowed": false, "code": nasty, "item": 7});
+    let (failure, note) = refusal(decision.as_object().unwrap(), true, 3);
+    assert_eq!(failure, Failure::internal());
+    assert_eq!(note, Some(("ADMISSION_REFUSAL_UNREPRODUCED", None)));
+    let decision = json!({"allowed": false, "code": "REGION_NOT_CONFIGURED", "item": 7});
+    let (_, note) = refusal(decision.as_object().unwrap(), true, 3);
+    assert_eq!(
+        note,
+        Some((
+            "ADMISSION_REFUSAL_UNREPRODUCED",
+            Some("REGION_NOT_CONFIGURED".to_owned())
+        ))
+    );
+    let decision = json!({"allowed": false, "code": nasty});
+    let (_, note) = refusal(decision.as_object().unwrap(), true, 3);
+    assert_eq!(note, Some(("ADMISSION_REFUSAL_UNKNOWN", None)));
+}

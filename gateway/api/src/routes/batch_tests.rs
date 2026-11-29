@@ -598,3 +598,95 @@ async fn an_item_or_ord_outside_the_batch_is_the_logged_500() {
 fn row_reply(decision: &str, ineligible: &str) -> Reply {
     row(vec![s1(Some(1), Some(decision), Some(ineligible))])
 }
+
+#[test]
+fn a_wake_key_postgres_would_refuse_is_left_out_and_the_rest_kept_in_order() {
+    let key = |n: usize| "r".repeat(n);
+    let (kept, dropped) = super::notifiable(vec![
+        ":a".into(),
+        key(8000),
+        ":b".into(),
+        key(7999),
+        key(9000),
+    ]);
+    assert_eq!(kept, [":a".to_owned(), ":b".to_owned(), key(7999)]);
+    assert!(dropped);
+    // UTF-8 bytes, not characters.
+    let (kept, dropped) = super::notifiable(vec!["é".repeat(3999), "é".repeat(4000)]);
+    assert_eq!((kept.len(), dropped), (1, true));
+    assert_eq!(
+        super::notifiable(vec![":a".into()]),
+        (vec![":a".to_owned()], false)
+    );
+}
+
+#[tokio::test]
+async fn one_over_long_wake_does_not_cancel_the_others() {
+    let long = format!(":{}", "r".repeat(8000));
+    // Some fit: one statement with those, in order, and the line once.
+    let mut some = server(vec![nothing()]).await;
+    let keys = vec![
+        ":eu-west-1".to_owned(),
+        long.clone(),
+        ":us-east-1".to_owned(),
+    ];
+    let lines =
+        super::wake_dispatcher(some.owned.clone(), keys, crate::respond::RequestId::new()).await;
+    assert_eq!(lines, 1);
+    let wake = some.statements.recv().await.unwrap();
+    sent_as(&SEND_WAKE, &wake);
+    let at = |key: &[u8]| wake.bind.windows(key.len()).position(|w| w == key).unwrap();
+    assert!(at(b":eu-west-1") < at(b":us-east-1"));
+    assert_eq!(holds(&wake.bind, &"r".repeat(100)), 0);
+    quiet(&mut some).await;
+    // None fit: no statement, the line once.
+    let mut none = server(vec![]).await;
+    let lines = super::wake_dispatcher(
+        none.owned.clone(),
+        vec![long.clone(), long.clone()],
+        crate::respond::RequestId::new(),
+    )
+    .await;
+    assert_eq!(lines, 1);
+    quiet(&mut none).await;
+    // All fit and S2 succeeds: no line.
+    let mut all = server(vec![nothing()]).await;
+    let lines = super::wake_dispatcher(
+        all.owned.clone(),
+        vec![":us-east-1".into()],
+        crate::respond::RequestId::new(),
+    )
+    .await;
+    assert_eq!(lines, 0);
+    all.statements.recv().await.unwrap();
+    quiet(&mut all).await;
+}
+
+#[tokio::test]
+async fn a_send_whose_region_cannot_be_notified_answers_202_and_sends_no_wake() {
+    let region = "r".repeat(8000);
+    let decision =
+        format!(r#"{{"allowed":true,"mails":[{{"region":"{region}","connection":null}}]}}"#);
+    let single = r#"{"from":"sender@example.com","to":"r0@example.net","subject":"Hello 0","text":"Hi there"}"#;
+    let send = format!(
+        "POST /v1/emails/send HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nAuthorization: Bearer {KEY}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{single}",
+        single.len()
+    );
+    for request in [post(&batch(1), Some("k1")), send] {
+        let mut answered = server(vec![decided(&decision), nothing()]).await;
+        let answer = exchange(answered.address, &request).await;
+        assert_eq!(read(&answer).0, 202, "{request:.80}");
+        answered.statements.recv().await.unwrap();
+        quiet(&mut answered).await;
+    }
+    // The line for it is wake_dispatcher's, once: one_over_long_wake_does_not_cancel_the_others.
+    let mut once = server(vec![]).await;
+    let lines = super::wake_dispatcher(
+        once.owned.clone(),
+        vec![format!(":{region}")],
+        crate::respond::RequestId::new(),
+    )
+    .await;
+    assert_eq!(lines, 1);
+    quiet(&mut once).await;
+}
