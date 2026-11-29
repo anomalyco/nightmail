@@ -1379,14 +1379,18 @@ pub mod tests {
         let mut ninth = lab.open().await;
         ninth.envelope(&[TO]).await.unwrap();
         assert_eq!(ninth.say("DATA").await, "452 4.3.1 Busy, try again later");
-        // Another address is checked at once.
-        let start = Instant::now();
-        let mut other = lab.connect_from("192.0.2.2").await;
-        other.hello().await;
-        other.envelope(&[TO]).await.unwrap();
-        let reply = other.data(BODY).await;
-        lab.arrived(&reply, BODY);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        // Another address is checked at once, also one of the same network: the address's queued messages wait on its
+        // own share before they take any of the network's.
+        for other in ["192.0.2.2", "127.0.0.9"] {
+            let start = Instant::now();
+            let mut other = lab.connect_from(other).await;
+            other.hello().await;
+            other.envelope(&[TO]).await.unwrap();
+            let reply = other.data(BODY).await;
+            lab.arrived(&reply, BODY);
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(2), "{took:?}");
+        }
         // The rest of the first address's messages wait their turn, within the ten seconds.
         for mut client in checking {
             let reply = fast(client.reply()).await;
@@ -2088,7 +2092,7 @@ pub mod tests {
     }
     /// What this thread logs while its guard lives.
     #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
+    pub struct Log(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Log {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             self.0.lock().unwrap().extend_from_slice(bytes);
@@ -2099,8 +2103,8 @@ pub mod tests {
         }
     }
     impl Log {
-        /// A server whose log lines are kept, from after its first message.
-        async fn lab() -> (Self, tracing::subscriber::DefaultGuard, Lab) {
+        /// What this thread logs from now on, while the guard lives.
+        pub fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
             let log = Self::default();
             let writer = log.clone();
             let subscriber = tracing_subscriber::fmt()
@@ -2109,6 +2113,21 @@ pub mod tests {
                 .with_writer(move || writer.clone())
                 .finish();
             let guard = tracing::subscriber::set_default(subscriber);
+            // A line's first use may be another test's, whose thread has no subscriber and turns it off.
+            tracing::callsite::rebuild_interest_cache();
+            (log, guard)
+        }
+        /// The lines with this message.
+        pub fn lines(&self, message: &str) -> Vec<Value> {
+            let text = self.text();
+            let lines = text.lines().map(|line| serde_json::from_str(line).unwrap());
+            lines
+                .filter(|line: &Value| line["message"] == message)
+                .collect()
+        }
+        /// A server whose log lines are kept, from after its first message.
+        async fn lab() -> (Self, tracing::subscriber::DefaultGuard, Lab) {
+            let (log, guard) = Self::capture();
             let lab = Lab::start().await;
             // The line's first use may be another test's, whose thread has no subscriber and turns it off.
             lab.delivers().await;
@@ -2121,11 +2140,7 @@ pub mod tests {
         }
         /// The lines about finished messages.
         fn messages(&self) -> Vec<Value> {
-            let text = self.text();
-            let lines = text.lines().map(|line| serde_json::from_str(line).unwrap());
-            lines
-                .filter(|line: &Value| line["message"] == "MX_MESSAGE")
-                .collect()
+            self.lines("MX_MESSAGE")
         }
     }
     #[tokio::test]

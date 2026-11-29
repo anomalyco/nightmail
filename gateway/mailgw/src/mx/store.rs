@@ -89,7 +89,7 @@ impl Store {
         match first {
             Written::Stored => return Ok(()),
             // The key isn't ours to use; the sender's next attempt has another ID.
-            Written::Exists => return Err(Temporary),
+            Written::Exists => return taken(id),
             Written::Refused | Written::Unknown => (),
         }
         sleep(PAUSE).await;
@@ -97,7 +97,8 @@ impl Store {
             Written::Stored => Ok(()),
             // The first write landed after all. The API checks the object's size, checksum and commit before it records it.
             Written::Exists if first == Written::Unknown => Ok(()),
-            _ => Err(Temporary),
+            Written::Exists => taken(id),
+            Written::Refused | Written::Unknown => Err(Temporary),
         }
     }
     async fn put_once(
@@ -164,8 +165,9 @@ impl Store {
                 let status = error.raw_response().map(|answer| answer.status().as_u16());
                 let written = match status {
                     Some(412) => Written::Exists,
+                    // A success whose answer broke off: the object may well be there.
+                    Some(200..=299) | None => Written::Unknown,
                     Some(_) => Written::Refused,
-                    None => Written::Unknown,
                 };
                 (written, Some(DisplayErrorContext(error).to_string()))
             }
@@ -174,11 +176,18 @@ impl Store {
         // An object that is there already is an answer from a working store.
         let answered = matches!(written, Written::Stored | Written::Exists);
         self.ready.report(Dependency::Store, answered);
-        if let Some(error) = &error {
+        // Whether an object that is there already is a failure is for the caller to say.
+        if let Some(error) = error.filter(|_| written != Written::Exists) {
             tracing::warn!(id, error, ?written, "MX_STORE_FAILED");
         }
         written
     }
+}
+
+/// A message whose key is taken by an object that isn't its own.
+fn taken(id: &str) -> Result<(), Temporary> {
+    tracing::warn!(id, written = ?Written::Exists, "MX_STORE_FAILED");
+    Err(Temporary)
 }
 
 /// The SDK on the ring-based rustls the rest of the gateway uses.
@@ -192,6 +201,7 @@ fn http() -> aws_sdk_s3::config::SharedHttpClient {
 pub mod tests {
     use super::super::{
         fake::{BUCKET, FakeStore, Fault, fast},
+        session::tests::Log,
         spool::Spool,
     };
     use super::*;
@@ -305,6 +315,38 @@ pub mod tests {
             assert_eq!(fake.put.calls(), tries);
         }
         assert_eq!(fake.refused(), Vec::<String>::new());
+    }
+    #[tokio::test]
+    async fn a_success_whose_answer_broke_off_may_have_landed() {
+        let (log, _guard) = Log::capture();
+        let fake = FakeStore::start().await;
+        let store = client(&fake, &Arc::default()).await;
+        let (stored, bytes) = message(200_000).await;
+        fake.put.script([Fault::ApplyThenCut]);
+        assert_eq!(store.put(ID, &stored, NAMED).await, Ok(()));
+        assert_eq!((fake.put.calls(), fake.objects()), (2, 1));
+        assert!(fake.object(ID).unwrap().bytes == bytes);
+        // The first write's lost answer is a failure in the log; the second's 412, which is the message stored, isn't.
+        let failed = log.lines("MX_STORE_FAILED");
+        let written: Vec<_> = failed.iter().map(|line| line["written"].clone()).collect();
+        assert_eq!(written, ["Unknown"]);
+    }
+    #[tokio::test]
+    async fn only_a_write_that_failed_is_logged_as_one() {
+        let (log, _guard) = Log::capture();
+        let fake = FakeStore::start().await;
+        let store = client(&fake, &Arc::default()).await;
+        // The probe's object is there after the first probe; the store refusing to replace it is an answer.
+        assert!(store.probe().await && store.probe().await);
+        assert_eq!(fake.put.calls(), 2);
+        assert_eq!(log.lines("MX_STORE_FAILED").len(), 0);
+        // A key taken on the first write is a failure.
+        let (stored, _) = message(10).await;
+        fake.put.script([Fault::Status(412)]);
+        assert_eq!(store.put(ID, &stored, NAMED).await, Err(Temporary));
+        let failed = log.lines("MX_STORE_FAILED");
+        let written: Vec<_> = failed.iter().map(|line| line["written"].clone()).collect();
+        assert_eq!(written, ["Exists"]);
     }
     #[tokio::test]
     async fn a_write_that_could_replace_an_object_is_refused() {

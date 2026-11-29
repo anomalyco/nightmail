@@ -42,6 +42,8 @@ pub enum Fault {
     Close,
     /// Apply, then close the connection without answering.
     ApplyThenClose,
+    /// Apply, answer `200` and close the connection before the end of the answer.
+    ApplyThenCut,
     /// Store: keep the object under another object's checksum, and answer success.
     WrongChecksum,
     /// Store: keep the object as naming another commit, and answer success.
@@ -558,6 +560,12 @@ async fn answer(
         Fault::Close => return None,
         Fault::ApplyThenClose => {
             apply(&fault);
+            return None;
+        }
+        Fault::ApplyThenCut => {
+            apply(&fault);
+            let head = b"HTTP/1.1 200 Scripted\r\ncontent-length: 64\r\n\r\n{";
+            stream.write_all(head).await.ok()?;
             return None;
         }
     };
