@@ -1,18 +1,20 @@
-//! SPF, DKIM and DMARC for one received message, reported in the meanings Amazon SES's verdicts have. Customers' rules
-//! already depend on those. Nothing here refuses mail.
+//! SPF, DKIM and DMARC for one received message, reported in the meanings Amazon SES documents for its receipt
+//! verdicts. Customers' rules already depend on those. Nothing here refuses mail.
 //!
 //! | Verdict | SPF | DKIM | DMARC |
 //! | --- | --- | --- | --- |
-//! | `PASS` | pass | a signature verifies and its `d=` shares the From domain's organisational domain | SPF or DKIM passes, aligned with the From domain |
-//! | `FAIL` | fail | signed, but no aligned signature verifies; or no single valid From address | a policy is published and neither is aligned; or no single valid From address |
-//! | `GRAY` | softfail, neutral, none | not signed | no usable policy is published, whatever SPF and DKIM say |
-//! | `PROCESSING_FAILED` | temperror, permerror | none passed and a DNS error left one open; or not evaluated | a DNS error left it open; or not evaluated |
+//! | `PASS` | pass | a sound signature of a matching domain verifies | a policy is published, and SPF or a sound signature passes aligned |
+//! | `FAIL` | fail | signed by a matching domain, and none of those signatures verifies | not aligned, and the policy that applies is quarantine or reject; or it is none or missing, and neither SPF nor any sound signature passed |
+//! | `GRAY` | softfail, neutral, none | not signed, or only by other domains, valid or not | not aligned or no policy; the policy is none or missing, and SPF or a sound signature of any domain passed |
+//! | `PROCESSING_FAILED` | temperror, permerror | a DNS error left a matching signature open and no other passed; or, with none of a matching domain, a signature that can't be parsed; or not evaluated | the policy couldn't be asked for; or one is published and a DNS error left an alignment open; or not evaluated |
 //!
 //! - SPF is the envelope sender's, or the HELO name's for the null sender (RFC 7208).
-//! - A DKIM signature counts only if it covers the From field and the whole body (no `l=`), isn't SHA-1 and, for RSA,
-//!   has a key of at least 1024 bits (RFC 8301).
-//! - Organisational domains come from the DMARC records on the way up the DNS (RFC 9989), as the DMARC check finds
-//!   them. Where there are none, only the From domain itself or a parent of it is aligned.
+//! - A message without a single valid From address is `FAIL` for DKIM and DMARC.
+//! - A signing domain matches the From domain when they are equal, when one is a parent of the other, or when they have
+//!   the same organisational domain. DMARC's own alignment is narrower: it needs the last (RFC 9989), or with `adkim=s`
+//!   and `aspf=s` the very same domain.
+//! - A signature is sound if it covers the From field and the whole body (no `l=`), isn't SHA-1 and, for RSA, has a key
+//!   of at least 1024 bits (RFC 8301). An unsound one never passes.
 //! - "Not evaluated" is a message that couldn't be read, whose header is past `HEADER`, or that ran out of time.
 use super::{api::Verdict, spool::Stored};
 use futures_util::TryStreamExt;
@@ -21,7 +23,7 @@ use mail_auth::{
     MessageAuthenticator, NoCache, Parameters, SpfOutput, SpfResult,
     crypto::Algorithm,
     dkim::{DkimError, Signature},
-    dmarc::{DmarcRecord, Psd, verify::DmarcParameters},
+    dmarc::{DmarcRecord, Policy, Psd, verify::DmarcParameters},
     hickory_resolver::{
         config::{ResolverConfig, ResolverOpts},
         system_conf::read_system_conf,
@@ -45,7 +47,7 @@ const TRY: Duration = Duration::from_millis(1_500);
 const RETRIES: usize = 1;
 /// The largest header read: parsing one takes many times its size in memory.
 const HEADER: usize = 512 << 10;
-/// The signatures looked at, and the header fields one of them may cover: each is a search through the header.
+/// The signatures verified, and the header fields one of them may cover: each is a search through the header.
 const SIGNATURES: usize = 10;
 const COVERED: usize = 128;
 
@@ -190,79 +192,141 @@ impl<C: DnsCache> Auth<C> {
 
     async fn message(
         &self,
-        mut message: AuthenticatedMessage<'_>,
+        message: AuthenticatedMessage<'_>,
         spf: &SpfOutput,
         deadline: Instant,
     ) -> (Verdict, Verdict) {
         let Some(from) = from_domain(&message) else {
             return (Verdict::Fail, Verdict::Fail);
         };
-        let signed = fields(&message, "DKIM-Signature") > 0;
-        let check = self.aligned(&message, &from);
-        let Ok((aligned, open)) = timeout_at(deadline, check).await else {
+        // What the parser refused: signatures over part of the body, whose domain still counts, and unreadable ones.
+        let (mut partial, mut unreadable) = (vec![], false);
+        for field in message.errors() {
+            if is_named(field.name, "DKIM-Signature") {
+                match Signature::parse(field.value) {
+                    Ok(signature) => partial.push(signature.d),
+                    Err(_) => unreadable = true,
+                }
+            }
+        }
+        let parsed = message.dkim_signatures().iter();
+        let domains: Vec<_> = parsed.map(|s| &s.header.d).chain(&partial).collect();
+        let check = self.matching(&domains, &from);
+        let Ok((matching, open)) = timeout_at(deadline, check).await else {
             return (Verdict::ProcessingFailed, Verdict::ProcessingFailed);
         };
-        // No other signature can change either verdict.
+        let matches = |domain: &String| matching.contains(&domain.as_str());
+
+        let mut own = message.clone();
         let mut left = SIGNATURES;
-        message.retain_dkim_signatures(|signature| {
-            if left > 0 && aligned.contains(&signature.d) && is_sound(signature) {
-                left -= 1;
-                Ok(())
-            } else {
-                Err(DkimError::UnsupportedAlgorithm)
-            }
+        own.retain_dkim_signatures(|signature| {
+            let kept = left > 0 && matches(&signature.d) && is_sound(signature);
+            left -= usize::from(kept);
+            kept.then_some(()).ok_or(DkimError::UnsupportedAlgorithm)
         });
         let check = self
             .dns
-            .verify_dkim(Parameters::new(&message).with_cache(&self.cache));
-        let Ok(dkim) = timeout_at(deadline, check).await else {
+            .verify_dkim(Parameters::new(&own).with_cache(&self.cache));
+        let Ok(outputs) = timeout_at(deadline, check).await else {
             return (Verdict::ProcessingFailed, Verdict::ProcessingFailed);
         };
+        let passed = any(&outputs, |result| matches!(result, DkimResult::Pass));
+        let dkim = if passed {
+            Verdict::Pass
+        } else if open
+            || any(&outputs, |result| {
+                matches!(result, DkimResult::TempError(_))
+            })
+        {
+            Verdict::ProcessingFailed
+        } else if !matching.is_empty() {
+            Verdict::Fail
+        } else if unreadable {
+            Verdict::ProcessingFailed
+        } else {
+            Verdict::Gray
+        };
+
         let check = self.dns.verify_dmarc(
-            Parameters::new(DmarcParameters::new(&message, &dkim, spf.domain(), spf))
+            Parameters::new(DmarcParameters::new(&own, &outputs, spf.domain(), spf))
                 .with_cache(&self.cache),
         );
-        let dmarc = match timeout_at(deadline, check)
-            .await
-            .map(|output| output.result())
-        {
-            Ok(DmarcResult::Pass) => Verdict::Pass,
-            // An alignment left open may have been the one that passes.
-            Ok(DmarcResult::Fail(_)) if open => Verdict::ProcessingFailed,
-            Ok(DmarcResult::Fail(_)) => Verdict::Fail,
-            Ok(DmarcResult::None | DmarcResult::PermError(_)) => Verdict::Gray,
-            Ok(DmarcResult::TempError(_)) | Err(_) => Verdict::ProcessingFailed,
+        let Ok(output) = timeout_at(deadline, check).await else {
+            return (dkim, Verdict::ProcessingFailed);
         };
-        (dkim_verdict(&dkim, signed, open), dmarc)
+        let dmarc = match (output.result(), output.policy()) {
+            (DmarcResult::Pass, _) => Verdict::Pass,
+            (DmarcResult::TempError(_), _) => Verdict::ProcessingFailed,
+            // The alignment left open may have been the one that passes.
+            (DmarcResult::Fail(_), _) if open => Verdict::ProcessingFailed,
+            (DmarcResult::Fail(_), Policy::Quarantine | Policy::Reject) => Verdict::Fail,
+            // No policy, or one that asks for nothing. Only here do other domains' signatures matter.
+            _ => {
+                let other = |s: &Signature| !matches(&s.d) && is_domain(&s.d) && is_sound(s);
+                let verifies = async {
+                    let check = self.any_verifies(&message, other, left);
+                    timeout_at(deadline, check).await.unwrap_or(false)
+                };
+                if passed || spf.result() == SpfResult::Pass || verifies.await {
+                    Verdict::Gray
+                } else {
+                    Verdict::Fail
+                }
+            }
+        };
+        (dkim, dmarc)
     }
 
-    /// The signing domains aligned with the From domain, and whether a DNS error left one open.
-    async fn aligned(&self, message: &AuthenticatedMessage<'_>, from: &str) -> (Vec<String>, bool) {
-        let (mut aligned, mut open) = (vec![], false);
-        let mut seen: Vec<&str> = vec![];
-        for signature in message.dkim_signatures().iter().take(SIGNATURES) {
-            let domain = signature.header.d.as_str();
-            if seen.contains(&domain) {
+    /// Whether one of the first few wanted signatures verifies, tried one at a time up to the first that does.
+    async fn any_verifies(
+        &self,
+        message: &AuthenticatedMessage<'_>,
+        wanted: impl Fn(&Signature) -> bool,
+        few: usize,
+    ) -> bool {
+        let signatures = message.dkim_signatures().iter().enumerate();
+        let wanted = signatures.filter(|(_, signature)| wanted(&signature.header));
+        for (index, _) in wanted.take(few) {
+            let mut one = message.clone();
+            let mut at = 0..;
+            one.retain_dkim_signatures(|_| {
+                let kept = at.next() == Some(index);
+                kept.then_some(()).ok_or(DkimError::UnsupportedAlgorithm)
+            });
+            let check = Parameters::new(&one).with_cache(&self.cache);
+            if any(&self.dns.verify_dkim(check).await, |result| {
+                matches!(result, DkimResult::Pass)
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The signing domains that match the From domain, and whether a DNS error left one open.
+    async fn matching<'d>(&self, domains: &[&'d String], from: &str) -> (Vec<&'d str>, bool) {
+        let (mut matching, mut open) = (vec![], false);
+        let mut asked: Vec<&str> = vec![];
+        for domain in domains.iter().map(|domain| domain.as_str()) {
+            if matching.contains(&domain) || asked.contains(&domain) || !is_domain(domain) {
                 continue;
             }
-            seen.push(domain);
-            match self.is_aligned(domain, from).await {
-                Ok(true) => aligned.push(domain.to_owned()),
-                Ok(false) => {}
-                Err(Open) => open = true,
+            if is_under(domain, from) || is_under(from, domain) {
+                matching.push(domain);
+            } else if last_labels(domain, 2) == last_labels(from, 2) && asked.len() < SIGNATURES {
+                asked.push(domain);
+                match self.is_same_organisation(domain, from).await {
+                    Ok(true) => matching.push(domain),
+                    Ok(false) => {}
+                    Err(Open) => open = true,
+                }
             }
         }
-        (aligned, open)
+        (matching, open)
     }
-    async fn is_aligned(&self, domain: &str, from: &str) -> Result<bool, Open> {
-        if domain == from {
-            return Ok(true);
-        }
-        if !is_domain(domain) {
-            return Ok(false);
-        }
+    async fn is_same_organisation(&self, domain: &str, from: &str) -> Result<bool, Open> {
         Ok(match self.organisation(from).await? {
-            None => is_under(from, domain),
+            None => false,
             Some(organisation) => {
                 is_under(domain, organisation)
                     && self.organisation(domain).await? == Some(organisation)
@@ -294,17 +358,8 @@ impl<C: DnsCache> Auth<C> {
     }
 }
 
-fn dkim_verdict(outputs: &[DkimOutput<'_>], signed: bool, open: bool) -> Verdict {
-    let any = |wanted: fn(&DkimResult) -> bool| outputs.iter().any(|o| wanted(o.result()));
-    if any(|result| matches!(result, DkimResult::Pass)) {
-        Verdict::Pass
-    } else if open || any(|result| matches!(result, DkimResult::TempError(_))) {
-        Verdict::ProcessingFailed
-    } else if signed {
-        Verdict::Fail
-    } else {
-        Verdict::Gray
-    }
+fn any(outputs: &[DkimOutput<'_>], wanted: fn(&DkimResult) -> bool) -> bool {
+    outputs.iter().any(|output| wanted(output.result()))
 }
 fn is_sound(signature: &Signature) -> bool {
     signature.h.len() <= COVERED
@@ -319,13 +374,8 @@ fn is_sound(signature: &Signature) -> bool {
             Algorithm::RsaSha1 | Algorithm::MlDsa44 => false,
         }
 }
-fn fields(message: &AuthenticatedMessage<'_>, name: &str) -> usize {
-    let is = |field: &[u8]| field.trim_ascii().eq_ignore_ascii_case(name.as_bytes());
-    message
-        .headers()
-        .iter()
-        .filter(|(field, _)| is(field))
-        .count()
+fn is_named(field: &[u8], name: &str) -> bool {
+    field.trim_ascii().eq_ignore_ascii_case(name.as_bytes())
 }
 /// The domain of the one From address.
 fn from_domain(message: &AuthenticatedMessage<'_>) -> Option<String> {
@@ -333,8 +383,9 @@ fn from_domain(message: &AuthenticatedMessage<'_>) -> Option<String> {
         return None;
     };
     let (local, domain) = address.split_once('@')?;
-    (fields(message, "From") == 1 && !local.is_empty() && is_domain(domain))
-        .then(|| domain.to_owned())
+    let fields = message.headers().iter();
+    let fields = fields.filter(|(field, _)| is_named(field, "From")).count();
+    (fields == 1 && !local.is_empty() && is_domain(domain)).then(|| domain.to_owned())
 }
 /// A name of at least two labels that can be in the DNS, as it is written there (no U-labels: SMTPUTF8 isn't offered).
 fn is_domain(name: &str) -> bool {
@@ -406,6 +457,7 @@ mod tests {
             config::{ConnectionConfig, NameServerConfig},
             proto::op::ResponseCode,
         },
+        signer::Ready,
         spf::SpfRecord,
     };
     use std::{
@@ -573,15 +625,15 @@ mod tests {
             }
         }
         fn sign(&self, domain: &str, fields: &[&str], message: &str) -> String {
-            let signature =
-                DkimSigner::from_key(Ed25519Key::from_pkcs8_der(&self.private).unwrap())
-                    .domain(domain)
-                    .selector("s")
-                    .headers(fields.iter().copied())
-                    .body_canonicalization(Canonicalization::Simple)
-                    .sign(message.as_bytes())
-                    .unwrap();
-            signature.to_header() + message
+            let signer = self.signer(domain, fields);
+            signer.sign(message.as_bytes()).unwrap().to_header() + message
+        }
+        fn signer(&self, domain: &str, fields: &[&str]) -> DkimSigner<Ed25519Key, Ready> {
+            DkimSigner::from_key(Ed25519Key::from_pkcs8_der(&self.private).unwrap())
+                .domain(domain)
+                .selector("s")
+                .headers(fields.iter().copied())
+                .body_canonicalization(Canonicalization::Simple)
         }
     }
     const KEY: &str = "s._domainkey.example.org";
@@ -672,31 +724,120 @@ mod tests {
         assert_eq!(check(&[], &message).await[1], "FAIL");
     }
     #[tokio::test]
-    async fn a_signature_that_does_not_hold_fails() {
+    async fn a_matching_signature_that_does_not_hold_fails() {
         let key = Key::new();
         let records = [(KEY, key.record.as_str())];
         let message = key.sign("example.org", SIGNED, MESSAGE);
+        let more = message.clone() + "more\r\n";
         for changed in [
             message.replace("hello", "hullo"),
-            message.clone() + "more\r\n",
             message.replace("Subject: hi", "Subject: ho"),
-            // Not over the From field.
-            key.sign("example.org", &["To", "Subject"], MESSAGE),
-            // Over only part of the body.
-            message.replace("v=1;", "v=1; l=5;"),
-            message.replace("a=ed25519-sha256", "a=rsa-sha1"),
-            // Not even a signature.
-            format!("DKIM-Signature: nonsense\r\n{MESSAGE}"),
+            // Nor do an unreadable one and someone else's change that.
+            format!("DKIM-Signature: nonsense\r\n{more}"),
+            key.sign("other.example", SIGNED, &more),
+            more,
         ] {
             assert_ne!(changed, message);
             assert_eq!(check(&records, &changed).await[1], "FAIL", "{changed}");
         }
         assert_eq!(check(&[], &message).await[1], "FAIL");
         assert_eq!(check(&records, MESSAGE).await[1], "GRAY");
-        // A valid signature, but someone else's.
+    }
+    #[tokio::test]
+    async fn an_unsound_signature_counts_by_its_domain_only() {
+        // Each of these verifies, but for what makes it unsound. The RSA ones are over the From field and the whole
+        // body, by keys that are gone.
+        let key = Key::new();
+        let short = "v=DKIM1; p=MFwwDQYJKoZIhvcNAQEBBQADSwAwSAJBALMWehEVPoJjwY+9tSxe9n/JSOGvf14z1hT24OeTxKHFtXk8ctYClUt5BN0f0JZlZlFdViznG8E5WmuhVDZfWi8CAwEAAQ==";
+        let sha1 = "v=DKIM1; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC7zE5z1rlOo4nvL5RTnVCtxpWsvbdPHdieiIrdpjc5TMgM8VYo07W8zu+FtlLBKLP6bO/Yt/sjnrjw6QT4gV0hfsHx6RcdZpReMQL7DtlF2hfPAVkDt3WrjfCVYgAKGcnqhjFtIwaLM0tcVMzbaopMCbTRqriu4wSR1yvXQW60ewIDAQAB";
+        for (domain, by_short, by_sha1, verdict) in [
+            (
+                "example.org",
+                "Cqb8P4Zgrgf2iJFcc+rnq+lJ8CjtiX1lPQLv6X1DxaMsgGJnHD1TR01TN5F+dL4wYKcnwSvJLoD+C44sz9RxdA==",
+                "BTS2RK8lIhJUCzjTn2BbO7AT3LM0/2Fz2NhhbyPufZZiKyTRvYFr/sjKh1HQqRh8mvQ/4jiSG/99upMfo/w5gSj6/vuZZXP05MNJzJDJjQHGApsUBPvv8TAFF0au1qqsYzUhDGGBw/AaN88wkcFzsd3FhBjwWtzj8SQwzvl1UJU=",
+                "FAIL",
+            ),
+            (
+                "other.example",
+                "Jqe9GbvIFTX+CbFWKUVcZEi66QN+rP19eEymvuVV3mklGIMZXhxe9fPWBqJ0bNOpdNHkV/oVEaKp8/T1sUwbug==",
+                "GHmAHDJ2jdb5dxWXzqtWdArByAc2E1XyW5Balc3oeyxK4wlHTzZuZcFvCaZPyP5UItdj/CdDCPbpERQJwOivS9xyyBJ0K3H0PfkxkPmNAmVNdejhshvuU7z0nFdfAuCDqtWs7gta59C9hiGqM05MJkR/+k09HT1oPeEGGJm/dow=",
+                "GRAY",
+            ),
+        ] {
+            let part = key
+                .signer(domain, SIGNED)
+                .body_length(true)
+                .sign(MESSAGE.as_bytes())
+                .unwrap();
+            let rsa = |algorithm, hash, signature| {
+                format!(
+                    "DKIM-Signature:v=1; a=rsa-{algorithm}; c=relaxed/simple; d={domain}; s=s; h=from; bh={hash}; b={signature}\r\n{MESSAGE}"
+                )
+            };
+            let hash = "Z9oXjrOPV5quwLoI8qTv5jWvnouko3uYQi+PyGUoYOc=";
+            for (message, record) in [
+                (key.sign(domain, &["To", "Subject"], MESSAGE), &*key.record),
+                (part.to_header() + MESSAGE, &*key.record),
+                (rsa("sha256", hash, by_short), short),
+                (rsa("sha1", "7EDactuaoA18UkUSp5z5HlHsX4c=", by_sha1), sha1),
+            ] {
+                let name = format!("s._domainkey.{domain}");
+                let verdicts = check(&[(&name, record)], &message).await;
+                // Without a policy DMARC asks whether anything passed, and nothing did.
+                assert_eq!(verdicts, ["GRAY", verdict, "FAIL"], "{message}");
+            }
+        }
+    }
+    #[tokio::test]
+    async fn a_signature_of_another_domain_is_gray() {
+        let key = Key::new();
+        let valid = key.sign("other.example", SIGNED, MESSAGE);
+        let invalid = valid.replace("hello", "hullo");
+        let public = ("s._domainkey.other.example", key.record.as_str());
+        let servfail = ("s._domainkey.other.example", "servfail");
+        let silent = ("s._domainkey.other.example", "silent");
+        let none = ("_dmarc.example.org", "v=DMARC1; p=none");
+        for (records, message, dmarc) in [
+            (vec![public], &valid, "GRAY"),
+            (vec![public, none], &valid, "GRAY"),
+            (vec![public, REJECT], &valid, "FAIL"),
+            (vec![public], &invalid, "FAIL"),
+            (vec![public, none], &invalid, "FAIL"),
+            (vec![servfail], &valid, "FAIL"),
+            (vec![silent, none], &valid, "FAIL"),
+        ] {
+            let expected = ["GRAY", "GRAY", dmarc];
+            assert_eq!(check(&records, message).await, expected, "{records:?}");
+        }
+        // Where the answer doesn't depend on it, its key isn't asked for.
+        let started = Instant::now();
+        let verdicts = check(&[silent, REJECT], &valid).await;
+        assert_eq!(verdicts, ["GRAY", "GRAY", "FAIL"]);
+        assert!(started.elapsed() < TRY);
+        // The first that verifies is enough, but only so many are tried.
+        let others = |count| {
+            let bad = "DKIM-Signature: v=1; a=ed25519-sha256; d=no.example; s=s; h=from; bh=AA==; b=AA==\r\n";
+            bad.repeat(count) + &valid
+        };
+        assert_eq!(check(&[public], &others(SIGNATURES - 1)).await[2], "GRAY");
+        assert_eq!(check(&[public], &others(SIGNATURES)).await[2], "FAIL");
+        let after = valid.replace(MESSAGE, &key.sign("slow.example", SIGNED, MESSAGE));
+        let records = [public, ("s._domainkey.slow.example", "silent")];
+        let started = Instant::now();
+        assert_eq!(check(&records, &after).await, ["GRAY"; 3]);
+        assert!(started.elapsed() < TRY);
+    }
+    #[tokio::test]
+    async fn a_signature_that_cannot_be_parsed_is_not_a_verdict() {
+        let key = Key::new();
+        let unreadable = |message: &str| format!("DKIM-Signature: nonsense\r\n{message}");
+        let records = [(KEY, key.record.as_str())];
+        let expected = ["GRAY", "PROCESSING_FAILED", "FAIL"];
+        assert_eq!(check(&records, &unreadable(MESSAGE)).await, expected);
         let other = key.sign("other.example", SIGNED, MESSAGE);
-        let others = [("s._domainkey.other.example", key.record.as_str())];
-        assert_eq!(check(&others, &other).await[1], "FAIL");
+        assert_eq!(check(&records, &unreadable(&other)).await, expected);
+        let passing = key.sign("example.org", SIGNED, MESSAGE);
+        assert_eq!(check(&records, &unreadable(&passing)).await[1], "PASS");
     }
     #[tokio::test]
     async fn a_key_that_could_not_be_asked_for_is_not_a_verdict() {
@@ -708,7 +849,7 @@ mod tests {
                 ["PROCESSING_FAILED"; 2]
             );
         }
-        // It doesn't matter when another signature passes, or when it isn't aligned.
+        // It doesn't matter when another signature passes, or when its domain doesn't match.
         let twice = key
             .sign("example.org", SIGNED, &message)
             .replacen("s=s;", "s=t;", 1);
@@ -719,7 +860,7 @@ mod tests {
         assert_eq!(check(&records, &twice).await[1], "PASS");
         let other = key.sign("other.example", SIGNED, MESSAGE);
         let records = [("s._domainkey.other.example", "servfail"), REJECT];
-        assert_eq!(check(&records, &other).await[1..], ["FAIL"; 2]);
+        assert_eq!(check(&records, &other).await[1..], ["GRAY", "FAIL"]);
     }
     #[tokio::test]
     async fn the_gateways_own_received_line_is_not_part_of_the_message() {
@@ -749,19 +890,31 @@ mod tests {
             (vec![SPF_OK, REJECT], MESSAGE, ["PASS", "GRAY", "PASS"]),
             (vec![public, REJECT], &signed, ["GRAY", "PASS", "PASS"]),
             (vec![REJECT], MESSAGE, ["GRAY", "GRAY", "FAIL"]),
-            (vec![others, REJECT], &other, ["GRAY", "FAIL", "FAIL"]),
+            (vec![others, REJECT], &other, ["GRAY", "GRAY", "FAIL"]),
             (
                 vec![("_dmarc.example.org", "v=DMARC1; p=none")],
                 MESSAGE,
                 ["GRAY", "GRAY", "FAIL"],
             ),
+            (
+                vec![("_dmarc.example.org", "v=DMARC1; p=quarantine")],
+                MESSAGE,
+                ["GRAY", "GRAY", "FAIL"],
+            ),
+            (
+                vec![SPF_OK, ("_dmarc.example.org", "v=DMARC1; p=none")],
+                MESSAGE,
+                ["PASS", "GRAY", "PASS"],
+            ),
             // No policy, one that can't be read, one that couldn't be asked for.
+            (vec![SPF_OK], MESSAGE, ["PASS", "GRAY", "GRAY"]),
+            (vec![public], &signed, ["GRAY", "PASS", "GRAY"]),
             (vec![SPF_OK, public], &signed, ["PASS", "PASS", "GRAY"]),
-            (vec![], MESSAGE, ["GRAY", "GRAY", "GRAY"]),
+            (vec![], MESSAGE, ["GRAY", "GRAY", "FAIL"]),
             (
                 vec![("_dmarc.example.org", "v=DMARC1; p=bogus")],
                 MESSAGE,
-                ["GRAY", "GRAY", "GRAY"],
+                ["GRAY", "GRAY", "FAIL"],
             ),
             (
                 vec![SPF_OK, public, ("_dmarc.example.org", "servfail")],
@@ -779,11 +932,19 @@ mod tests {
         }
         // Someone else's SPF.
         let spf = ("other.example", "v=spf1 ip4:192.0.2.1 -all");
-        let verdicts = check_from(&[spf, REJECT], MESSAGE, "x@other.example", "x").await;
-        assert_eq!(verdicts, ["PASS", "GRAY", "FAIL"]);
+        for (policy, dmarc) in [
+            ("v=DMARC1; p=reject", "FAIL"),
+            ("v=DMARC1; p=quarantine", "FAIL"),
+            ("v=DMARC1; p=quarantine; t=y", "GRAY"),
+            ("v=DMARC1; p=none", "GRAY"),
+        ] {
+            let records = [spf, ("_dmarc.example.org", policy)];
+            let verdicts = check_from(&records, MESSAGE, "x@other.example", "x").await;
+            assert_eq!(verdicts, ["PASS", "GRAY", dmarc], "{policy}");
+        }
     }
     #[tokio::test]
-    async fn the_organisational_domain_aligns() {
+    async fn parents_children_and_organisations_match() {
         let key = Key::new();
         let from = |domain: &str| MESSAGE.replace("ann@example.org", &format!("ann@{domain}"));
         let dkim = |domain: &str| (format!("s._domainkey.{domain}"), key.record.clone());
@@ -815,22 +976,22 @@ mod tests {
             ),
             (
                 "example.org",
-                "badexample.org",
+                "notexample.org",
                 vec![REJECT],
-                ["FAIL", "FAIL"],
+                ["GRAY", "FAIL"],
             ),
             (
                 "example.org",
                 "other.example",
                 vec![REJECT],
-                ["FAIL", "FAIL"],
+                ["GRAY", "FAIL"],
             ),
             // A registry's policy doesn't make its customers one organisation.
             (
                 "one.example.org",
                 "two.example.org",
                 vec![("_dmarc.example.org", "v=DMARC1; p=reject; psd=y")],
-                ["FAIL", "FAIL"],
+                ["GRAY", "FAIL"],
             ),
             (
                 "one.example.org",
@@ -839,29 +1000,43 @@ mod tests {
                     REJECT,
                     ("_dmarc.one.example.org", "v=DMARC1; p=reject; psd=n"),
                 ],
-                ["FAIL", "FAIL"],
+                ["PASS", "FAIL"],
             ),
-            // DMARC wants the very same domain; the DKIM verdict doesn't.
+            // DMARC wants the very same domain; a DKIM match doesn't.
             (
                 "example.org",
                 "mail.example.org",
                 vec![("_dmarc.example.org", "v=DMARC1; p=reject; adkim=s")],
                 ["PASS", "FAIL"],
             ),
-            // No policies: a parent speaks for its subdomains, and nobody else does.
+            // No policies: a parent and its child match, and nobody else does.
             ("news.example.org", "example.org", vec![], ["PASS", "GRAY"]),
-            ("example.org", "mail.example.org", vec![], ["FAIL", "GRAY"]),
+            ("example.org", "mail.example.org", vec![], ["PASS", "GRAY"]),
+            ("example.org", "notexample.org", vec![], ["GRAY", "GRAY"]),
             (
                 "one.example.org",
                 "two.example.org",
                 vec![],
-                ["FAIL", "GRAY"],
+                ["GRAY", "GRAY"],
             ),
             (
                 "example.org",
                 "mail.example.org",
                 vec![REJECT, ("_dmarc.mail.example.org", "servfail")],
+                ["PASS", "PROCESSING_FAILED"],
+            ),
+            // Siblings may be one organisation, but which it is couldn't be asked.
+            (
+                "one.example.org",
+                "two.example.org",
+                vec![REJECT, ("_dmarc.two.example.org", "servfail")],
                 ["PROCESSING_FAILED", "PROCESSING_FAILED"],
+            ),
+            (
+                "one.example.org",
+                "other.example",
+                vec![("_dmarc.one.example.org", "servfail")],
+                ["GRAY", "PROCESSING_FAILED"],
             ),
         ] {
             let message = key.sign(signer, SIGNED, &from(author));
@@ -979,8 +1154,9 @@ mod tests {
             let stored = stored(Key::new().sign("example.org", SIGNED, MESSAGE).as_bytes()).await;
             let envelope = envelope("ann@example.org", "mail.example.org");
             let verdicts = auth.verify(&stored, RECEIVED.len(), &envelope).await;
-            let dkim = if expected == "GRAY" { "FAIL" } else { expected };
-            assert_eq!(names(&verdicts), [expected, dkim, expected], "{code}");
+            // A key that doesn't exist is a signature that doesn't verify.
+            let rest = if expected == "GRAY" { "FAIL" } else { expected };
+            assert_eq!(names(&verdicts), [expected, rest, rest], "{code}");
         }
     }
     #[tokio::test]
