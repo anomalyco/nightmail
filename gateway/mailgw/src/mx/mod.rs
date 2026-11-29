@@ -6,5 +6,6 @@ pub mod api;
 #[cfg(test)]
 pub mod fake;
 pub mod ready;
+pub mod scan;
 pub mod spool;
 pub mod store;
