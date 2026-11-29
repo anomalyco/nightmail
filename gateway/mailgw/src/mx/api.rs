@@ -27,12 +27,12 @@ const CLAIMED: Duration = Duration::from_secs(60);
 const UNCLAIMED: Duration = Duration::from_secs(2);
 /// Hosts remembered at once.
 const HOSTS: usize = 10_000;
-/// One try to record a message, and all of them.
+/// One try to record a message, the last of them, and all of them. The last waits as long as the API may take, and no
+/// try starts too late for that: a message recorded after its sender was told to try again arrives twice.
 const TRY: Duration = Duration::from_secs(5);
+const LAST_TRY: Duration = Duration::from_secs(7);
 const COMMIT: Duration = Duration::from_secs(17);
-/// No try starts this late: the API may take seconds longer than a try waits, and a message recorded after its sender
-/// was told to try again arrives twice.
-const LAST: Duration = Duration::from_secs(12);
+const LAST_START: Duration = COMMIT.saturating_sub(LAST_TRY);
 /// Between tries, doubling up to the second.
 const BACKOFF: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(1);
@@ -221,11 +221,10 @@ impl Api {
         let start = Instant::now();
         let mut backoff = BACKOFF;
         loop {
-            let left = COMMIT.saturating_sub(start.elapsed());
-            match self
-                .call(&request.scope, &request.body, TRY.min(left))
-                .await
-            {
+            // Waiting the usual time would leave none for another try.
+            let last = start.elapsed() + TRY + backoff >= LAST_START;
+            let within = if last { LAST_TRY } else { TRY };
+            match self.call(&request.scope, &request.body, within).await {
                 Answer::Http(200, answer) => {
                     let counted = serde_json::from_slice(&answer).ok();
                     self.ready.report(Dependency::Api, counted.is_some());
@@ -243,11 +242,11 @@ impl Api {
                 }
             }
             let next = Instant::now() + backoff;
-            if next < start + LAST {
+            if next < start + LAST_START {
                 sleep_until(next).await;
             }
             // Also when the pause itself ran late.
-            if next.max(Instant::now()) >= start + LAST {
+            if next.max(Instant::now()) >= start + LAST_START {
                 return Err(NotRecorded);
             }
             backoff = (backoff * 2).min(BACKOFF_MAX);
@@ -634,7 +633,7 @@ mod tests {
         assert!(fake.cut_off().await < huge);
     }
     #[tokio::test]
-    async fn no_try_starts_after_twelve_seconds() {
+    async fn no_try_starts_after_ten_seconds_and_the_last_waits_seven() {
         for fault in [Fault::Status(500), Fault::Hang, Fault::Close] {
             let fake = claimed().await;
             let ready = Arc::new(Ready::default());
@@ -645,19 +644,40 @@ mod tests {
             let took = start.elapsed();
             let calls = fake.commit.calls();
             match fault {
-                // They start after 0, 5 and 10 seconds; a fourth would after 15.
+                // They start after 0 and 5 seconds, so the second is the last.
                 Fault::Hang => {
-                    assert_eq!(calls, 3);
-                    assert!(took > TRY * 3 && took < COMMIT, "{took:?}");
+                    assert_eq!(calls, 2);
+                    assert!(took > TRY + LAST_TRY, "{took:?}");
+                    assert!(took < TRY + LAST_TRY + Duration::from_secs(1), "{took:?}");
                 }
                 _ => {
-                    assert!((8..=18).contains(&calls), "{calls}");
-                    assert!(took > LAST - Duration::from_secs(2), "{took:?}");
-                    assert!(took < LAST + Duration::from_secs(1), "{took:?}");
+                    assert!((6..=16).contains(&calls), "{calls}");
+                    assert!(took > LAST_START - Duration::from_secs(2), "{took:?}");
+                    assert!(took < LAST_START + Duration::from_secs(1), "{took:?}");
                 }
             }
             assert!(fake.commits().is_empty());
         }
+    }
+    #[tokio::test]
+    async fn an_api_slower_than_a_try_is_heard_by_the_last_one() {
+        let fake = claimed().await;
+        let api = client(&fake, &Arc::default());
+        // Cut off after 5 seconds and repeated; the last try hears an answer that takes 6.
+        fake.commit
+            .script([Fault::Hang, Fault::Delay(Duration::from_secs(6))]);
+        assert_eq!(fast(api.commit(&request())).await, Ok(1));
+        assert_eq!((fake.commit.calls(), fake.commits().len()), (2, 1));
+        let fake = claimed().await;
+        let api = client(&fake, &Arc::default());
+        // One that starts late (failing at once, the eleventh after about 7.5 seconds) still has all of its seven.
+        fake.commit.script(vec![Fault::Status(503); 10]);
+        fake.commit.always(Fault::Hang);
+        let start = Instant::now();
+        assert_eq!(fast(api.commit(&request())).await, Err(NotRecorded));
+        let took = start.elapsed();
+        assert_eq!(fake.commit.calls(), 11);
+        assert!(took > LAST_TRY * 2 && took < COMMIT, "{took:?}");
     }
     #[tokio::test]
     async fn a_commit_the_api_could_not_take_is_never_made() {

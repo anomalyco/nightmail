@@ -934,7 +934,8 @@ pub mod tests {
             while lab.server.ready.ready() {
                 assert_eq!(fast(lab.deliver(BODY)).await, LATER);
                 tries += 1;
-                assert!(tries < 3);
+                // Each is given up on after 10 to 13 seconds.
+                assert!(tries < 4);
             }
             assert!(start.elapsed() >= Duration::from_secs(30));
             fast(lab.healthy("503")).await;
@@ -1644,7 +1645,6 @@ pub mod tests {
         let lab = Lab::start().await;
         let mut client = lab.connect().await;
         assert_eq!(client.reply().await, GREETING);
-        // Invalid UTF-8 grows threefold when it is read as text.
         let hello = [b"EHLO ", &[0xff; 250][..], b"\r\n"].concat();
         client.send(&hello).await;
         assert!(client.reply().await.starts_with("250"));
