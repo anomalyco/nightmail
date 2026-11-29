@@ -1,5 +1,6 @@
 //! The signed client of `POST /internal/v1/mx`: is a host claimed, and record a message that is already stored.
 use super::ready::{Dependency, Ready};
+use crate::admission::network_block;
 use anyhow::{Result, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use hmac::{Hmac, Mac};
@@ -24,6 +25,8 @@ const LOOKUP: Duration = Duration::from_secs(2);
 /// "unknown".
 const LOOKUPS: usize = 64;
 const PER_ADDRESS: usize = 4;
+/// And from one network (IPv4 /24, IPv6 /48), so a few of its addresses can't hold every place.
+const PER_NETWORK: usize = 16;
 const WAIT: Duration = Duration::from_secs(1);
 /// How long an answer is reused.
 const CLAIMED: Duration = Duration::from_secs(60);
@@ -164,6 +167,7 @@ pub struct Api {
     lookups: Semaphore,
     /// Each client address's share of them, while it has lookups waiting or in flight.
     addresses: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
+    networks: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
     ready: Arc<Ready>,
 }
 impl Api {
@@ -185,6 +189,7 @@ impl Api {
             hosts: Mutex::default(),
             lookups: Semaphore::new(LOOKUPS),
             addresses: Mutex::default(),
+            networks: Mutex::default(),
             ready,
         })
     }
@@ -201,8 +206,12 @@ impl Api {
         }
         // First come, first served: a waiting lookup gets the next free place.
         let place = timeout(WAIT, async {
-            let own = self.address(from).acquire_owned().await?;
-            Ok::<_, AcquireError>((own, self.lookups.acquire().await?))
+            let from = from.to_canonical();
+            let own = place(&self.addresses, from, PER_ADDRESS);
+            let own = own.acquire_owned().await?;
+            let network = place(&self.networks, network_block(from), PER_NETWORK);
+            let network = network.acquire_owned().await?;
+            Ok::<_, AcquireError>((own, network, self.lookups.acquire().await?))
         });
         let Ok(Ok(_place)) = place.await else {
             return Host::Unknown;
@@ -245,8 +254,9 @@ impl Api {
             let within = if last { LAST_TRY } else { TRY };
             match self.call(&request.scope, &request.body, within).await {
                 Answer::Http(200, answer) => {
+                    // An answer that can't be read isn't from a working API, whatever its status.
                     let counted = serde_json::from_slice(&answer).ok();
-                    self.ready.report(Dependency::Commit, true);
+                    self.ready.report(Dependency::Commit, counted.is_some());
                     return match counted {
                         Some(Counted { recorded: n @ 1.. }) => Ok(n),
                         _ => Err(NotRecorded),
@@ -301,17 +311,6 @@ impl Api {
         }
         tracing::warn!(status, "MX_API_REFUSED");
     }
-    fn address(&self, from: IpAddr) -> Arc<Semaphore> {
-        let from = from.to_canonical();
-        let mut addresses = self.addresses.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(own) = addresses.get(&from).and_then(Weak::upgrade) {
-            return own;
-        }
-        addresses.retain(|_, own| own.strong_count() > 0);
-        let own = Arc::new(Semaphore::new(PER_ADDRESS));
-        addresses.insert(from, Arc::downgrade(&own));
-        own
-    }
     fn remembered(&self, name: &str) -> Option<bool> {
         let hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         hosts.get(name).filter(|answer| fresh(answer)).map(|a| a.1)
@@ -363,6 +362,21 @@ impl Api {
         .unwrap_or(Answer::Nothing)
     }
 }
+/// The places of one address or network, while any of them is held or waited for.
+fn place(
+    places: &Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
+    key: IpAddr,
+    most: usize,
+) -> Arc<Semaphore> {
+    let mut places = places.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(place) = places.get(&key).and_then(Weak::upgrade) {
+        return place;
+    }
+    places.retain(|_, place| place.strong_count() > 0);
+    let place = Arc::new(Semaphore::new(most));
+    places.insert(key, Arc::downgrade(&place));
+    place
+}
 fn fresh((at, claimed): &(Instant, bool)) -> bool {
     at.elapsed() < if *claimed { CLAIMED } else { UNCLAIMED }
 }
@@ -377,6 +391,15 @@ mod tests {
     use super::*;
     use futures_util::future::join_all;
 
+    impl Api {
+        fn no_place_is_held(&self) -> bool {
+            let held = |places: &Mutex<HashMap<IpAddr, Weak<Semaphore>>>| {
+                let places = places.lock().unwrap();
+                places.values().all(|place| place.strong_count() == 0)
+            };
+            held(&self.addresses) && held(&self.networks)
+        }
+    }
     fn client(fake: &FakeApi, ready: &Arc<Ready>) -> Api {
         Api::new(&fake.url, KEY.into(), ready.clone()).unwrap()
     }
@@ -414,6 +437,10 @@ mod tests {
     /// A client address, one of many.
     fn ip(n: u32) -> IpAddr {
         IpAddr::V4((0xc000_0200 + n).into())
+    }
+    /// An address in one of many /24 networks.
+    fn net(network: u32, n: u32) -> IpAddr {
+        IpAddr::V4((0xc612_0000 + (network << 8) + n).into())
     }
     fn request() -> Request {
         message().request().unwrap()
@@ -531,7 +558,8 @@ mod tests {
             .map(|i| format!("h{i}.example.net"))
             .collect();
         let lookups = names.iter().enumerate();
-        let answers = join_all(lookups.map(|(i, name)| api.host(name, ip(i as u32)))).await;
+        let lookups = lookups.map(|(i, name)| api.host(name, net(i as u32 / 16, i as u32 % 16)));
+        let answers = join_all(lookups).await;
         // The ones that found the cap full waited a second for a place.
         let unknown = answers.iter().filter(|a| **a == Host::Unknown).count();
         assert_eq!((unknown, fake.host.calls()), (6, LOOKUPS));
@@ -544,10 +572,11 @@ mod tests {
         let api = client(&fake, &Arc::default());
         let slow = Fault::Delay(Duration::from_millis(500));
         fake.host.script(vec![slow; LOOKUPS]);
-        // The cap held by four lookups from each of sixteen addresses.
+        // The cap held by four lookups from each of four addresses in each of four networks.
         let names: Vec<_> = (0..LOOKUPS).map(|i| format!("h{i}.example.net")).collect();
         let held = names.iter().enumerate();
-        let held = join_all(held.map(|(i, name)| api.host(name, ip(i as u32 % 16))));
+        let held = held.map(|(i, name)| api.host(name, net(i as u32 / 16, i as u32 % 4)));
+        let held = join_all(held);
         let other = async {
             sleep_until(Instant::now() + Duration::from_millis(100)).await;
             assert_eq!(api.lookups.available_permits(), 0);
@@ -604,8 +633,55 @@ mod tests {
             assert!(task.await.is_err());
         }
         assert_eq!(api.lookups.available_permits(), LOOKUPS);
-        let addresses = api.addresses.lock().unwrap();
-        assert!(addresses.values().all(|own| own.strong_count() == 0));
+        assert!(api.no_place_is_held());
+    }
+    #[tokio::test]
+    async fn one_network_has_sixteen_lookups_in_flight() {
+        let fake = claimed().await;
+        let api = Arc::new(client(&fake, &Arc::default()));
+        fake.host.always(Fault::Hang);
+        let mut tasks = vec![];
+        for i in 0..64 {
+            let api = api.clone();
+            let name = format!("h{i}.example.net");
+            // Four from each of sixteen addresses in one /24.
+            tasks.push(tokio::spawn(
+                async move { api.host(&name, ip(i % 16)).await },
+            ));
+        }
+        sleep_until(Instant::now() + Duration::from_millis(200)).await;
+        assert_eq!(fake.host.calls(), PER_NETWORK);
+        assert_eq!(api.lookups.available_permits(), LOOKUPS - PER_NETWORK);
+        // Another network is answered at once.
+        fake.host.always(Fault::None);
+        let start = Instant::now();
+        assert_eq!(api.host("t1.example.net", net(1, 1)).await, Host::Claimed);
+        assert!(start.elapsed() < Duration::from_millis(200));
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            assert!(task.await.is_err());
+        }
+        assert_eq!(api.lookups.available_permits(), LOOKUPS);
+        assert!(api.no_place_is_held());
+    }
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_read_is_no_working_api() {
+        for (answer, works) in [
+            (&b"{}"[..], false),
+            (b"\xff{", false),
+            (b"{\"recorded\":0,\"queued\":0}", true),
+        ] {
+            let fake = claimed().await;
+            let ready = Arc::new(Ready::default());
+            let api = client(&fake, &ready);
+            fake.commit.always(Fault::Answer(200, answer.to_vec()));
+            assert_eq!(api.commit(&request()).await, Err(NotRecorded));
+            pass(Duration::from_secs(30)).await;
+            assert_eq!(api.commit(&request()).await, Err(NotRecorded));
+            assert_eq!(ready.ready(), works, "{answer:?}");
+        }
     }
     #[tokio::test]
     async fn a_throttled_host_says_nothing_about_the_api() {

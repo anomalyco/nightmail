@@ -549,7 +549,15 @@ fn fields(head: &[u8]) -> Header<'_> {
         let Some(line) = line.strip_suffix(b"\n") else {
             break;
         };
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        // Every line ends with CRLF and has no other CR. A bare LF or CR is read differently by different programs, so
+        // nothing after it can be trusted to be the header.
+        let Some(line) = line
+            .strip_suffix(b"\r")
+            .filter(|line| !line.contains(&b'\r'))
+        else {
+            header.plain = false;
+            break;
+        };
         if line.is_empty() {
             header.ended = true;
             break;
@@ -577,11 +585,12 @@ fn fields(head: &[u8]) -> Header<'_> {
     }
     header
 }
-/// A From value as written, or nothing when it is too long or holds a control character besides folding whitespace.
+/// A From value as written, with tabs as spaces, or nothing when it is too long, isn't UTF-8 or holds a control character
+/// besides a tab. It is checked before anything is trimmed, and only spaces and tabs are.
 fn exact(value: &[u8]) -> Option<String> {
-    let value = String::from_utf8_lossy(value);
-    let value = value.trim_ascii().replace('\t', " ");
-    (value.len() <= VALUE && !value.contains(|c: char| c.is_ascii_control())).then_some(value)
+    let value = str::from_utf8(value).ok()?.trim_matches([' ', '\t']);
+    let control = |c: char| c.is_ascii_control() && c != '\t';
+    (value.len() <= VALUE && !value.contains(control)).then(|| value.replace('\t', " "))
 }
 fn text(value: &[u8]) -> String {
     clean(String::from_utf8_lossy(value).trim_ascii(), VALUE)
@@ -1899,10 +1908,9 @@ pub mod tests {
             (none.from.len(), none.subject, none.message_id),
             (0, None, None)
         );
-        assert_eq!(
-            headers(b"From: a\nSubject: b\n\nx").subject.as_deref(),
-            Some("b")
-        );
+        // Lines that end in a bare LF are no header to trust.
+        let bare = headers(b"From: a\nSubject: b\n\nx");
+        assert_eq!((bare.from.len(), bare.subject), (0, None));
         let eight = [&b"From: a\r\n".repeat(8)[..], b"\r\n"].concat();
         assert_eq!(headers(&eight).from.len(), 8);
         let long = format!("Subject: {}\r\n\r\n", "x".repeat(2_000));
@@ -1932,6 +1940,15 @@ pub mod tests {
             b"From: a\0b\r\n\r\n",
             b"From: a\rb\r\n\r\n",
             b"From: a\r\nSubject: b",
+            b"From:\x0cgood@example.org\r\n\r\n",
+            b"From:\x0bgood@example.org\r\n\r\n",
+            b"From: \rgood@example.org\r\n\r\n",
+            b"From: good@example.org\r\r\n\r\n",
+            b"From: good@example.org\n\n",
+            b"From: good@example.org\r\n\n",
+            b"From: good@example.org\r\n\r\r\n",
+            b"From: g\xffood@example.org\r\n\r\n",
+            b"From: good\x7f@example.org\r\n\r\n",
             &[&b"From: a\r\n".repeat(9)[..], b"\r\n"].concat(),
         ] {
             let found = headers(head);
@@ -1951,28 +1968,34 @@ pub mod tests {
     async fn the_from_values_are_whole_or_none() {
         let lab = Lab::start().await;
         let pad = format!("X-Pad: {}\r\n", "x".repeat(70_000));
-        let cases = [
+        let cases: [Vec<u8>; 11] = [
             // The second From beyond the first 64 KiB.
-            format!("From: a@example.org\r\n{pad}From: b@example.org\r\n\r\nhi\r\n"),
+            format!("From: a@example.org\r\n{pad}From: b@example.org\r\n\r\nhi\r\n").into(),
             "From : a@example.org\r\n\r\nhi\r\n".into(),
-            format!("{}\r\nhi\r\n", "From: a@example.org\r\n".repeat(9)),
-            format!("From: {}\r\n\r\nhi\r\n", "a".repeat(2_000)),
+            format!("{}\r\nhi\r\n", "From: a@example.org\r\n".repeat(9)).into(),
+            format!("From: {}\r\n\r\nhi\r\n", "a".repeat(2_000)).into(),
             "From: a\0@example.org\r\n\r\nhi\r\n".into(),
             // No empty line within 64 KiB, and none at all.
-            format!("From: a@example.org\r\n{}", "X: y\r\n".repeat(12_000)),
+            format!("From: a@example.org\r\n{}", "X: y\r\n".repeat(12_000)).into(),
             "From: a@example.org\r\n".into(),
+            // Control characters at either end, bare line feeds, and bytes that aren't UTF-8.
+            "From:\x0cgood@example.org\r\n\r\nhi\r\n".into(),
+            "From:\rgood@example.org\r\r\n\r\nhi\r\n".into(),
+            "From: good@example.org\n\nhi\r\n".into(),
+            b"From: g\xffood@example.org\r\n\r\nhi\r\n".to_vec(),
         ];
         for body in cases {
-            let reply = lab.deliver(body.as_bytes()).await;
-            let commit = lab.arrived(&reply, body.as_bytes());
-            assert_eq!(commit["headers"]["from"], json!([]), "{}", &body[..20]);
+            let reply = lab.deliver(&body).await;
+            let commit = lab.arrived(&reply, &body);
+            let start = String::from_utf8_lossy(&body[..20]);
+            assert_eq!(commit["headers"]["from"], json!([]), "{start:?}");
         }
-        let body = b"From: Sender\r\n <s@example.org>\r\nSubject: Hi\r\n\r\nhi\r\n";
+        let body = b"From: \tThe\tSender\r\n <s@example.org> \r\nSubject: Hi\r\n\r\nhi\r\n";
         let reply = lab.deliver(body).await;
         let commit = lab.arrived(&reply, body);
         assert_eq!(
             commit["headers"],
-            json!({"from":["Sender <s@example.org>"],"subject":"Hi"})
+            json!({"from":["The Sender <s@example.org>"],"subject":"Hi"})
         );
         lab.holds(&[]);
     }
