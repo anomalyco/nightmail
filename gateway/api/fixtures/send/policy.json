@@ -1,0 +1,168 @@
+{
+  "generated": "node --import tsx scripts/rust-send-fixtures.ts (in api/); do not edit",
+  "policy": {
+    "builtin": null,
+    "caps": {
+      "firstWeek": 500
+    },
+    "emailUc": "20000",
+    "headroom": 10,
+    "limits": {
+      "attachmentBytes": 26214400,
+      "attachmentCacheBytes": 33554432,
+      "attachments": 100,
+      "batchContentChars": 10485760,
+      "builtin": {
+        "anyone": {
+          "perDay": 100,
+          "perMinute": 10
+        },
+        "members": {
+          "perDay": 10,
+          "perMinute": 3
+        }
+      },
+      "bulkVolume": 5000,
+      "campaignPendingKey": 2000000,
+      "campaignPendingWorkspace": 4000000,
+      "dmarcMaxAgeHours": 48,
+      "encodedBytes": 40000000,
+      "isolateWorkingBytes": 67108864,
+      "jsonAttachmentBytes": 8388608,
+      "laneBytes": 8388608,
+      "mime": {
+        "bodyFactor": 1.4,
+        "envelope": 16384,
+        "lineFactor": 1.04,
+        "perAttachment": 2048
+      },
+      "mimeFieldChars": 78,
+      "pendingCeiling": 200000,
+      "pendingFloor": 10000,
+      "schedule": {
+        "horizonSeconds": 2592000,
+        "skewSeconds": 60,
+        "workspace": 100000
+      },
+      "screen": {
+        "campaignBytes": 131072,
+        "linkHostBytes": 3000,
+        "linkHosts": 150,
+        "messageBytes": 65536
+      },
+      "storedAttachmentBytes": 107374182400
+    },
+    "locks": "take",
+    "multiTenant": false,
+    "platform": null,
+    "platformWorkspace": null,
+    "readiness": null,
+    "regional": false,
+    "requireDmarc": false,
+    "simulated": true,
+    "stage": "send",
+    "trustedPool": false
+  },
+  "settings": {
+    "builtin": [
+      "BANE_BUILTIN_DOMAIN",
+      "BANE_BUILTIN_SEND_SCOPE",
+      "MULTI_TENANT",
+      "MX_BUILTIN_DOMAIN",
+      "MX_BUILTIN_SEND_SCOPE",
+      "NIGHTMAIL_BUILTIN_DOMAIN",
+      "NIGHTMAIL_BUILTIN_SEND_SCOPE",
+      "PREVIOUS_PUBLIC_URLS",
+      "PUBLIC_URL"
+    ],
+    "constant": {
+      "caps": "hostedSendCaps is { firstWeek: EVALUATION.limit }, a code constant (src/config.ts, src/standing-model.ts).",
+      "emailUc": "RATES.emailUc, a code constant (src/billing/rates.ts)."
+    },
+    "headroom": [
+      "DISPATCH_DAILY_HEADROOM_PERCENT"
+    ],
+    "mode": {
+      "ENABLE_LIVE_SES": {
+        "default": "false",
+        "keys": [
+          "readiness",
+          "requireDmarc",
+          "simulated"
+        ],
+        "owned": "unset or \"false\""
+      },
+      "MULTI_TENANT": {
+        "default": "false",
+        "keys": [
+          "builtin",
+          "multiTenant",
+          "platform",
+          "platformWorkspace",
+          "readiness",
+          "regional",
+          "requireDmarc",
+          "trustedPool"
+        ],
+        "owned": "unset or \"false\""
+      }
+    },
+    "multiTenant": [
+      "MULTI_TENANT"
+    ],
+    "platform": [
+      "BANE_PLATFORM_DOMAIN_WORKSPACE",
+      "BANE_REGIONAL_SENDING",
+      "MULTI_TENANT",
+      "MX_PLATFORM_DOMAIN_WORKSPACE",
+      "MX_REGIONAL_SENDING",
+      "NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE",
+      "NIGHTMAIL_REGIONAL_SENDING",
+      "PUBLIC_URL"
+    ],
+    "platformWorkspace": [
+      "BANE_PLATFORM_DOMAIN_WORKSPACE",
+      "MULTI_TENANT",
+      "MX_PLATFORM_DOMAIN_WORKSPACE",
+      "NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE"
+    ],
+    "readiness": [
+      "AWS_ACCESS_KEY_ID",
+      "AWS_RUNTIME_CREDENTIALS",
+      "AWS_SECRET_ACCESS_KEY",
+      "AWS_SESSION_TOKEN",
+      "ENABLE_LIVE_SES",
+      "MULTI_TENANT",
+      "PUBLIC_URL",
+      "SES_FEEDBACK_URL"
+    ],
+    "regional": [
+      "BANE_REGIONAL_SENDING",
+      "MULTI_TENANT",
+      "MX_REGIONAL_SENDING",
+      "NIGHTMAIL_REGIONAL_SENDING"
+    ],
+    "requireDmarc": [
+      "BANE_REQUIRE_DMARC_FOR_BULK",
+      "ENABLE_LIVE_SES",
+      "MULTI_TENANT",
+      "MX_REQUIRE_DMARC_FOR_BULK",
+      "NIGHTMAIL_REQUIRE_DMARC_FOR_BULK"
+    ],
+    "simulated": [
+      "AWS_ACCESS_KEY_ID",
+      "AWS_RUNTIME_CREDENTIALS",
+      "AWS_SECRET_ACCESS_KEY",
+      "ENABLE_LIVE_SES"
+    ],
+    "trustedPool": [
+      "BANE_REGIONAL_SENDING",
+      "BANE_TRUSTED_POOL",
+      "MULTI_TENANT",
+      "MX_REGIONAL_SENDING",
+      "MX_TRUSTED_POOL",
+      "NIGHTMAIL_REGIONAL_SENDING",
+      "NIGHTMAIL_TRUSTED_POOL"
+    ]
+  }
+}

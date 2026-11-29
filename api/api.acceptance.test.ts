@@ -752,6 +752,13 @@ test('ritual regex tests run on a bounded matcher: its state is charged as steps
     assert.ok(r.steps<=Math.ceil((text.length+1)/32)+2500,`${p} on ${text.length} characters: ${r.steps} steps`);
   }
 });
+// The fixtures the Rust send path is built against (gateway/api/fixtures/send) are TypeScript's own output: its admission
+// statement, its policy and the settings that feed it, and what it does with each body. A TypeScript change shows here first.
+test('Rust send fixtures: gateway/api/fixtures/send is what TypeScript generates now',async()=>{
+  const {rustSendFixtures,staleRustSendFixture,RUST_SEND_FIXTURES_COMMAND}=await import('./scripts/rust-send-fixtures.js');
+  const stale=staleRustSendFixture(await rustSendFixtures());
+  assert.equal(stale,null,`${stale} is stale: run ${RUST_SEND_FIXTURES_COMMAND} in api/ and commit the result; the Rust send path's tests then say what Rust must follow.`);
+});
 test('MCP: every API operation is a tool or a documented human step, and docs/mcp-coverage.md is generated',async()=>{
   const {createOpenApiApp}=await import('./src/app.js'),{buildMcpCatalog,coverageMarkdown,READ_ONLY_POSTS,TOOLSETS}=await import('./src/mcp/catalog.js'),app=await createOpenApiApp();const catalog=buildMcpCatalog(app),spec=app.getOpenAPI31Document({openapi:'3.1.0',info:{title: 'Nightmail API',version:'0.1.0'}});
   assert.ok((spec.paths as Json)['/v1/emails/send']?.post?.responses?.['402'], 'OpenAPI documents 402 BALANCE_EXHAUSTED');
