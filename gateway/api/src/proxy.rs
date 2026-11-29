@@ -79,7 +79,6 @@ pub fn router(config: &Config) -> Router {
     let client = Client::builder(TokioExecutor::new())
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(POOL_IDLE)
-        .set_host(false)
         .build(connector);
     Router::new().fallback(forward).with_state(Arc::new(Proxy {
         client,
@@ -97,6 +96,10 @@ async fn forward(
     let method = request.method().clone();
     if method == Method::CONNECT {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    // Node refuses an HTTP/1.1 request that names no host; only HTTP/1.0 may leave it out.
+    if request.version() != Version::HTTP_10 && !request.headers().contains_key(HOST) {
+        return StatusCode::BAD_REQUEST.into_response();
     }
     let progress = Arc::new(Progress::new(started));
     let Some(outgoing) = outgoing(request, &proxy.upstream, peer, progress.clone()) else {
@@ -554,6 +557,51 @@ mod tests {
         ] {
             assert!(values(&seen, name).is_empty(), "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_clients_host_arrives_exactly_as_sent() {
+        let (proxy, mut heads) = answering(OK).await;
+        for target in ["/", "http://example.org/path"] {
+            let request = format!(
+                "GET {target} HTTP/1.1\r\nHost: attacker.example\r\nConnection: close\r\n\r\n"
+            );
+            assert!(exchange(proxy, &request).await.ends_with("\r\n\r\nok"));
+            let seen = heads.recv().await.unwrap();
+            assert_eq!(values(&seen, "host"), ["attacker.example"], "{target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_host_names_the_upstream() {
+        for (request, line) in [
+            ("GET /health HTTP/1.0\r\n\r\n", "GET /health HTTP/1.1"),
+            (
+                "GET http://example.org/path HTTP/1.0\r\n\r\n",
+                "GET /path HTTP/1.1",
+            ),
+        ] {
+            let (mut client, mut upstream, seen) = connected(request).await;
+            assert_eq!(seen.lines().next().unwrap(), line);
+            let address = upstream.local_addr().unwrap().to_string();
+            assert_eq!(values(&seen, "host"), [address]);
+            upstream.write_all(OK.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            let read = timeout(WAIT, client.read_to_string(&mut answer));
+            read.await.unwrap().unwrap();
+            assert!(answer.starts_with("HTTP/1.") && answer.contains(" 200 OK\r\n"));
+            assert!(answer.ends_with("\r\n\r\nok"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_http_1_1_request_without_a_host_is_refused_as_node_refuses_it() {
+        let (proxy, mut heads) = answering(OK).await;
+        for target in ["/health", "http://example.org/path"] {
+            let request = format!("GET {target} HTTP/1.1\r\nConnection: close\r\n\r\n");
+            assert!(exchange(proxy, &request).await.starts_with("HTTP/1.1 400 "));
+        }
+        assert!(heads.try_recv().is_err());
     }
 
     #[tokio::test]
