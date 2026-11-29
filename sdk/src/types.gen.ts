@@ -5704,7 +5704,7 @@ export type InboundMessage = {
     receivedAt: string;
     bodyTruncated: boolean;
     /**
-     * Best-effort detection of hidden, styled or invisible content stripped from text. False does not guarantee visibility.
+     * Best-effort detection of hidden, styled or invisible content in the message or its subject and names. The body text is returned as written, not stripped: true means treat it as untrusted. False does not guarantee visibility.
      */
     hiddenContent?: boolean;
     attachmentCount: number;
@@ -6538,7 +6538,7 @@ export type InboundWebhookList = {
 
 export type UpdatedInboundWebhook = InboundWebhook & {
     /**
-     * New signing secret, shown once when moving an inbound-format webhook to a new URL.
+     * New signing secret, shown once when moving an inbound-format webhook to a new URL or switching to or from inbound format.
      */
     secret?: string;
     /**
@@ -9047,7 +9047,7 @@ export type CreateContactData = {
             [key: string]: string | number | boolean | null;
         };
         /**
-         * Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission.
+         * Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission. A contact on more than 200 lists is not replaced this way (409 CONTACT_LISTS_TOO_MANY): use addListMembers and removeListMember.
          */
         listIds?: Array<string>;
     };
@@ -9265,7 +9265,7 @@ export type UpdateContactData = {
          */
         riskAllowed?: boolean;
         /**
-         * Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission.
+         * Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission. A contact on more than 200 lists is not replaced this way (409 CONTACT_LISTS_TOO_MANY): use addListMembers and removeListMember.
          */
         listIds?: Array<string>;
     };
