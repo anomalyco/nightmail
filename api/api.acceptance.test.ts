@@ -4066,7 +4066,7 @@ describe('Public contract and authentication', () => {
     const on = { NIGHTMAIL_TEST_TRUSTED_FRONT: '1', HOST: '127.0.0.1', PUBLIC_URL: 'http://127.0.0.1:8787', ENABLE_LIVE_SES: 'false' };
     assert.deepEqual([trustedFront({}), trustedFront({ HOST: '0.0.0.0', ENABLE_LIVE_SES: 'true' }), trustedFront(on), trustedFront({ ...on, HOST: '::1', PUBLIC_URL: 'http://[::1]:8787' })], [false, false, true, true]);
     for (const bad of [{ ENABLE_LIVE_SES: 'true' }, { ENABLE_LIVE_SES: undefined }, { HOST: '0.0.0.0' }, { HOST: undefined }, { HOST: '' }, { HOST: '::' }, { HOST: '192.0.2.1' }, { HOST: '127.example.com' }, { HOST: 'localhost' }, { HOST: '::1%lo0' },
-      { PUBLIC_URL: undefined }, { PUBLIC_URL: 'https://mail.example.org' }, { PUBLIC_URL: 'http://localhost:8787' }, { PUBLIC_URL: 'http://127.0.0.1.example.org' }, { PUBLIC_URL: 'not a url' },
+      { PUBLIC_URL: undefined }, { PUBLIC_URL: 'https://mail.example.org' }, { PUBLIC_URL: 'http://localhost:8787' }, { PUBLIC_URL: 'http://127.0.0.1.example.org' }, { PUBLIC_URL: 'ftp://127.0.0.1' }, { PUBLIC_URL: 'not a url' },
       { NIGHTMAIL_TEST_TRUSTED_FRONT: '' }, { NIGHTMAIL_TEST_TRUSTED_FRONT: '0' }, { NIGHTMAIL_TEST_TRUSTED_FRONT: 'true' }])
       assert.throws(() => trustedFront({ ...on, ...bad }), (e: Json) => e.code === 'TEST_TRUSTED_FRONT_REFUSED', JSON.stringify(bad));
     // Off, or asked by anyone but a loopback peer, the header is ignored.

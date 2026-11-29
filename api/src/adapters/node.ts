@@ -32,7 +32,7 @@ export function isGlobalAddress(ip: string): boolean {
 // client in clientIpHeader. Trusting it is for that fixture only: server.ts refuses to start with the setting anywhere else.
 // An address with a zone (fe80::1%en0) is never one of these.
 const isLoopback = (address: string) => isIP(address) !== 0 && !address.includes('%') && /^(?:(?:::ffff:)?127\.|::1$)/i.test(address);
-const loopbackOrigin = (url: string | undefined) => { try { return isLoopback(new URL(url ?? '').hostname.replace(/^\[|\]$/g, '')); } catch { return false; } };
+const loopbackOrigin = (url: string | undefined) => { try { const { protocol, hostname } = new URL(url ?? ''); return /^https?:$/.test(protocol) && isLoopback(hostname.replace(/^\[|\]$/g, '')); } catch { return false; } };
 export function trustedFront(env: Record<string, string | undefined>): boolean {
   if (env.NIGHTMAIL_TEST_TRUSTED_FRONT === undefined) return false;
   // PUBLIC_URL too: an installation people reach by name behind a proxy on the same host listens on loopback as well.
