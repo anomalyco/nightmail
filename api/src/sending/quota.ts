@@ -20,16 +20,17 @@ const loadSimulatedSes = lazyModule(() => import('../adapters/simulated-ses.js')
 export type DispatchTransport = {
   GetAccountCommand: typeof import('@aws-sdk/client-sesv2').GetAccountCommand;
   SendEmailCommand: typeof import('@aws-sdk/client-sesv2').SendEmailCommand;
+  SendBulkEmailCommand: typeof import('@aws-sdk/client-sesv2').SendBulkEmailCommand;
   clientFor: (runtime: Runtime, region: string, connection?: ReadyConnection, runClients?: Map<string, SESv2Client>) => SESv2Client;
 };
 export function loadDispatchTransport(runtime: Runtime): Promise<DispatchTransport> {
   return wrapModuleLoad(async () => {
     if (isSimulatedSes(runtime)) {
-      const [{ GetAccountCommand, SendEmailCommand }, { simulatedSes }] = await Promise.all([loadSesv2(), loadSimulatedSes()]);
-      return { GetAccountCommand, SendEmailCommand, clientFor: (rt, reg) => simulatedSes(rt, reg) };
+      const [{ GetAccountCommand, SendEmailCommand, SendBulkEmailCommand }, { simulatedSes }] = await Promise.all([loadSesv2(), loadSimulatedSes()]);
+      return { GetAccountCommand, SendEmailCommand, SendBulkEmailCommand, clientFor: (rt, reg) => simulatedSes(rt, reg) };
     }
-    const { sesv2: { GetAccountCommand, SendEmailCommand }, getSesSync } = await preloadSesTransport(runtime.config.multiTenant);
-    return { GetAccountCommand, SendEmailCommand, clientFor: getSesSync };
+    const { sesv2: { GetAccountCommand, SendEmailCommand, SendBulkEmailCommand }, getSesSync } = await preloadSesTransport(runtime.config.multiTenant);
+    return { GetAccountCommand, SendEmailCommand, SendBulkEmailCommand, clientFor: getSesSync };
   });
 }
 
@@ -37,7 +38,8 @@ export type Mail = typeof emails.$inferSelect;
 export type Review = { version:number; draft: CampaignDraft; rendered: { html?: string; text?: string }; assets:AttachmentRow[]; contentHash: string | null; recipient: ReviewedRecipient; screen?: CampaignScreen | null; reviewHash?: string };
 // `probation`: a Hosted sender still in its evaluation, growth pace or below good standing (src/sending/hosted-sending.ts probationReason).
 // `customer`: an outside workspace on the shared account (Hosted, live, not exempt), whose marketing waits for the customer share.
-export type Owner = { runtime: Runtime; a: Actor; ses: SESv2Client; transport: DispatchTransport; sendClient?:(domainId:string)=>SESv2Client; poolTier?: string | null; legacyNames?: boolean | null; probation?:boolean; customer?: boolean; tenantName?: string; feedbackTopic?: string };
+// `bulk`: its campaign copies may share SendBulkEmail calls (DISPATCH_BULK_SEND, and never a BYO account: its role grants SendEmail only).
+export type Owner = { runtime: Runtime; a: Actor; ses: SESv2Client; transport: DispatchTransport; sendClient?:(domainId:string)=>SESv2Client; poolTier?: string | null; legacyNames?: boolean | null; probation?:boolean; customer?: boolean; tenantName?: string; feedbackTopic?: string; bulk?: boolean };
 export type LeaseQuota = { rate: number; max: number; sent: number; customer: number; checked: string; age_ms: number };
 /** Where one email's time goes in a run, filled in stage by stage for its DISPATCH_EMAIL line (logEmail). */
 export type Trace = { leasedAt: number; shard?: number; paceMs?: number; sesMs?: number };
@@ -49,7 +51,7 @@ export const requeued = (o: Outcome) => o.type === 'provider_throttled' || o.typ
 // customerSent: what outside workspaces on a shared account used of its daily limit (migration 401), read with the sample.
 export interface QuotaSnapshot { maxSendRate: number; max24HourSend: number; sentLast24Hours: number; customerSent?: number; checkedAt: number }
 // Serializable pacing state so a Durable Object survives eviction without bursting.
-export interface GateState { nextAllowedAt: number; txAllowedAt?: number; marketingAllowedAt?: number; quota: QuotaSnapshot | null; refreshAt?: number; sentSinceRefresh: number; brakeUntil?: number; marketingBrakeUntil?: number; recentTxUntil?: number; accountPauseAt?:number; outageUntil?: number; outageStreak?: number; storageUntil?: number; storageStreak?: number; dailyBlockedUntil?: number; ownerCursor?: string }
+export interface GateState { nextAllowedAt: number; txAllowedAt?: number; marketingAllowedAt?: number; quota: QuotaSnapshot | null; refreshAt?: number; sentSinceRefresh: number; brakeUntil?: number; marketingBrakeUntil?: number; recentTxUntil?: number; accountPauseAt?:number; outageUntil?: number; outageStreak?: number; storageUntil?: number; storageStreak?: number; dailyBlockedUntil?: number; ownerCursor?: string; bulkRefusedUntil?: number }
 export const initialGate = (): GateState => ({ nextAllowedAt: 0, quota: null, sentSinceRefresh: 0 });
 /** Target per-shard SES send rate (emails/sec). A Durable Object holds 6 simultaneous outbound connections (~35/s ceiling
  *  at 170 ms SES RTT), so 25/s per shard gives 8 shards at 200/s and scales smoothly to 40 shards at 1,000/s. */
