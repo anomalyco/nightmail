@@ -1,4 +1,4 @@
-import {gatewayLane} from './protocol/admission.js';
+import {gatewayLane,mxLane} from './protocol/admission.js';
 import { getPath } from 'hono/utils/url';
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import type { Config, FeedbackItem, Runtime } from './core/types.js';
@@ -412,7 +412,8 @@ export default {
       // SNS shares egress IPs across subscriptions. This byte-bounded route
       // verifies the signature before looking up a topic or queuing feedback.
       const feedbackIngress = core.snsIngress(pathname) && request.method === 'POST';
-      const lane = gatewayLane(request.method,pathname,request.headers,'MAILGW_API_TOKEN' in env ? env.MAILGW_API_TOKEN : undefined);
+      const lane = gatewayLane(request.method,pathname,request.headers,'MAILGW_API_TOKEN' in env ? env.MAILGW_API_TOKEN : undefined)
+        ?? mxLane(request.method,pathname,request.headers,'MX_INBOUND_TOKEN' in env ? env.MX_INBOUND_TOKEN : undefined);
       if (!feedbackIngress && !(await env.ADMISSION.limit({ key: lane ?? `bane:default:${peer}` })).success) return core.admissionDenied();
       const admissionMs = performance.now() - admissionStarted;
       const headers = new Headers(request.headers);
