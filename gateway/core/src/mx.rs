@@ -14,7 +14,7 @@
 //! | `More` | reads more bytes: `src` is used up |
 //! | `Reply(bytes)` | writes them |
 //! | `Close(bytes)` | writes them and closes |
-//! | `StartTls(bytes)` | writes them, discards every byte it has already read, does the handshake, calls `tls_established()` |
+//! | `StartTls(bytes)` | writes them, discards every byte it has already read, does the handshake, calls `tls_established()` (which does nothing at any other time) |
 //! | `Rcpt(address)` | decides about a valid, lower-cased recipient and calls `rcpt()` |
 //! | `Data` | decides whether it can take a message now and calls `data()` |
 //! | `Body` | takes (and clears) `body`: at most BODY_STEP bytes were appended. If it can't keep them it calls `fail_body()` |
@@ -24,17 +24,25 @@
 //! be called before `next()` is called again. Calling one at another time, or `next()` too early, answers `421` and Close.
 //! `mail_from()`, `recipients()` and `helo()` describe the current transaction until `finish()` is called.
 //!
-//! Every byte of `src` after a step belongs to what follows: commands pipelined after the one that was answered, or after
-//! the end of a message. While a handshake is due the session ignores what it is given, so a command sent before the
-//! handshake is never executed even if the shell didn't discard it.
+//! `Close` and `StartTls` from `next()` also empty `src`, and the session ignores whatever it is given after a Close and
+//! while a handshake is due, so nothing sent before a handshake or after a close is executed even if the shell didn't
+//! discard it. After any other step, what is left in `src` belongs to what follows: commands pipelined after the one that
+//! was answered, or after the end of a message.
 //!
 //! # Rules the session enforces itself
 //!
-//! Command order; one reply per command, in order; SIZE; `max_recipients` per transaction (then 452); the
-//! `max_unclaimed`th unclaimed recipient of a connection is answered 421 and closes it, and so is its tenth command that
-//! would be answered 500, 502 or 503. A message over `max_size` is read to its end without Body steps and answered 552;
-//! past 8 MiB of excess the answer is Close with that 552. After `fail_body()` the rest is read the same way and answered
-//! 451 (552 if it also turns out too large). Only CRLF.CRLF ends a message. There is no AUTH, and TLS is never required.
+//! Command order; one reply per command, in order; SIZE; `max_recipients` per transaction (then 452). A message over
+//! `max_size` is read to its end without Body steps and answered 552; past 8 MiB of excess the answer is Close with that
+//! 552. After `fail_body()` the rest is read the same way and answered 451 (552 if it also turns out too large). Only
+//! CRLF.CRLF ends a message. There is no AUTH, and TLS is never required.
+//!
+//! The connection is closed with 421 by the `max_unclaimed`th unclaimed recipient, by the tenth command that would be
+//! answered 500, 502 or 503 (the 503s of RCPT and DATA behind a MAIL answered 503, 552, 553 or 555 don't count, until the
+//! next MAIL, RSET, HELO or EHLO), and by the command after the 1,000th, whatever it is; and with 500 once 64 KiB of one
+//! command line has been thrown away. These counts outlive the handshake. The shell limits time and messages itself.
+//!
+//! An address is ASCII and at most 254 bytes, with its host after the last `@` and a local part that is one quoted string
+//! or has no space, quote or `@`. A source route before it is ignored. `helo()` is ASCII and at most 255 bytes.
 //!
 //! # Memory
 //!
@@ -53,6 +61,10 @@ const MAX_ADDRESS: usize = 254;
 const MAX_HELO: usize = 255;
 /// The command answered 500, 502 or 503 that ends the connection.
 const MAX_ERRORS: u8 = 10;
+/// Commands per connection.
+const MAX_COMMANDS: u16 = 1000;
+/// How much of one command line is thrown away before the connection is closed.
+const MAX_DISCARD: usize = 64 << 10;
 
 const TOO_LARGE: &str = "552 5.3.4 Message too large";
 
@@ -131,12 +143,16 @@ pub struct Mx {
     tls_offered: bool,
     phase: Phase,
     line: Vec<u8>,
-    overlong: bool,
+    /// How much of the current line was thrown away, once it is too long.
+    discarded: usize,
     helo: String,
     from: Option<String>,
     rcpt: Vec<String>,
     unclaimed: u8,
     errors: u8,
+    commands: u16,
+    /// The 503s that follow a refused MAIL don't count.
+    mail_refused: bool,
 }
 impl Mx {
     pub fn new(hostname: &str, limits: Limits, tls_active: bool, tls_offered: bool) -> Self {
@@ -147,12 +163,14 @@ impl Mx {
             tls_offered,
             phase: Phase::Command,
             line: vec![],
-            overlong: false,
+            discarded: 0,
             helo: String::new(),
             from: None,
             rcpt: vec![],
             unclaimed: 0,
             errors: 0,
+            commands: 0,
+            mail_refused: false,
         }
     }
     pub fn greeting(&self) -> Vec<u8> {
@@ -166,13 +184,13 @@ impl Mx {
     pub fn recipients(&self) -> &[String] {
         &self.rcpt
     }
-    /// The HELO or EHLO name as the client sent it (at most 255 bytes, no ASCII controls; invalid UTF-8 is replaced).
+    /// The HELO or EHLO name as the client sent it: at most 255 bytes, no controls, and `?` for each byte that isn't ASCII.
     pub fn helo(&self) -> &str {
         &self.helo
     }
     /// Consumes from `src`. Decoded message bytes are appended to `body`.
     pub fn next(&mut self, src: &mut &[u8], body: &mut Vec<u8>) -> Step {
-        match self.phase {
+        let step = match self.phase {
             Phase::Command => self.command(src),
             Phase::Body(_) => self.body(src, body),
             Phase::Tls | Phase::Closed => {
@@ -180,14 +198,20 @@ impl Mx {
                 Step::More
             }
             Phase::Rcpt(_) | Phase::Data | Phase::Finish => self.misused(),
+        };
+        if matches!(step, Step::Close(_) | Step::StartTls(_)) {
+            *src = &[];
         }
+        step
     }
-    /// The handshake is done: the session starts over, with TLS.
+    /// The handshake is done: the session starts over, with TLS. Does nothing unless a handshake is due.
     pub fn tls_established(&mut self) {
+        if !matches!(self.phase, Phase::Tls) {
+            return;
+        }
         self.tls_active = true;
         self.phase = Phase::Command;
-        self.line.clear();
-        self.overlong = false;
+        self.mail_refused = false;
         self.helo.clear();
         self.reset();
     }
@@ -291,9 +315,12 @@ impl Mx {
         let n = memchr::memchr(b'\n', src).map_or(src.len(), |n| n + 1);
         let (chunk, rest) = src.split_at(n);
         *src = rest;
-        if self.overlong || self.line.len() + n > MAX_LINE {
-            self.overlong = true;
+        if self.discarded > 0 || self.line.len() + n > MAX_LINE {
+            self.discarded += self.line.len() + n;
             self.line.clear();
+            if self.discarded >= MAX_DISCARD {
+                return self.close("500 5.5.2 Line too long");
+            }
         } else {
             self.line.extend_from_slice(chunk);
         }
@@ -301,7 +328,12 @@ impl Mx {
             return Step::More;
         }
         let bytes = std::mem::take(&mut self.line);
-        if std::mem::take(&mut self.overlong) {
+        let discarded = std::mem::take(&mut self.discarded);
+        if self.commands >= MAX_COMMANDS {
+            return self.close("421 4.7.0 Too many commands");
+        }
+        self.commands += 1;
+        if discarded > 0 {
             return self.refuse("500 5.5.2 Line too long");
         }
         match bytes.strip_suffix(b"\r\n") {
@@ -316,7 +348,11 @@ impl Mx {
         let space = memchr::memchr(b' ', command).unwrap_or(command.len());
         let (verb, args) = command.split_at(space);
         let args = args.trim_ascii();
-        match (verb.to_ascii_uppercase().as_slice(), args) {
+        let verb = verb.to_ascii_uppercase();
+        if matches!(verb.as_slice(), b"MAIL" | b"RSET" | b"HELO" | b"EHLO") {
+            self.mail_refused = false;
+        }
+        match (verb.as_slice(), args) {
             (b"EHLO", [_, ..]) if args.len() <= MAX_HELO => {
                 self.hello(args);
                 let mut r = line(&format!("250-{}", self.hostname));
@@ -346,7 +382,7 @@ impl Mx {
             (b"RCPT", _) => self.recipient(args),
             (b"DATA", []) => {
                 if self.rcpt.is_empty() {
-                    return self.refuse("503 5.5.1 Send RCPT first");
+                    return self.out_of_order("503 5.5.1 Send RCPT first");
                 }
                 self.phase = Phase::Data;
                 Step::Data
@@ -368,9 +404,11 @@ impl Mx {
     }
     fn mail(&mut self, args: &[u8]) -> Step {
         if self.helo.is_empty() {
+            self.mail_refused = true;
             return self.refuse("503 5.5.1 Send EHLO first");
         }
         if self.from.is_some() {
+            self.mail_refused = true;
             return self.refuse("503 5.5.1 A transaction is already open");
         }
         let Some((path, params)) = path(args, b"FROM:") else {
@@ -386,13 +424,13 @@ impl Mx {
                     // Digits that don't fit a u64 are over any limit.
                     let size = str::from_utf8(value).ok().and_then(|v| v.parse().ok());
                     if size.is_none_or(|n: u64| n > self.limits.max_size) {
-                        return reply(TOO_LARGE);
+                        return self.refuse_mail(TOO_LARGE);
                     }
                 }
                 b"BODY"
                     if value.eq_ignore_ascii_case(b"7BIT")
                         || value.eq_ignore_ascii_case(b"8BITMIME") => {}
-                _ => return reply("555 5.5.4 Parameter not supported"),
+                _ => return self.refuse_mail("555 5.5.4 Parameter not supported"),
             }
         }
         let sender = if path.is_empty() {
@@ -401,14 +439,14 @@ impl Mx {
             address(path)
         };
         let Some(sender) = sender else {
-            return reply("553 5.1.7 Invalid sender address");
+            return self.refuse_mail("553 5.1.7 Invalid sender address");
         };
         self.from = Some(sender.to_owned());
         reply("250 2.1.0 Sender ok")
     }
     fn recipient(&mut self, args: &[u8]) -> Step {
         if self.from.is_none() {
-            return self.refuse("503 5.5.1 Send MAIL first");
+            return self.out_of_order("503 5.5.1 Send MAIL first");
         }
         let Some((path, params)) = path(args, b"TO:") else {
             return self.refuse("500 5.5.2 Syntax error");
@@ -428,7 +466,10 @@ impl Mx {
     }
     fn hello(&mut self, name: &[u8]) {
         self.reset();
-        self.helo = String::from_utf8_lossy(name).into_owned();
+        self.helo = name
+            .iter()
+            .map(|&b| if b.is_ascii() { char::from(b) } else { '?' })
+            .collect();
     }
     /// Ends the transaction. The connection's counts stay.
     fn reset(&mut self) {
@@ -443,11 +484,23 @@ impl Mx {
     }
     /// A 500, 502 or 503, or the end of the connection when it has had too many.
     fn refuse(&mut self, text: &str) -> Step {
-        self.errors += 1;
+        self.errors = self.errors.saturating_add(1);
         if self.errors >= MAX_ERRORS {
             return self.close("421 4.7.0 Too many errors");
         }
         reply(text)
+    }
+    /// A MAIL that was understood and refused.
+    fn refuse_mail(&mut self, text: &str) -> Step {
+        self.mail_refused = true;
+        reply(text)
+    }
+    /// The 503 of RCPT or DATA.
+    fn out_of_order(&mut self, text: &str) -> Step {
+        if self.mail_refused {
+            return reply(text);
+        }
+        self.refuse(text)
     }
     fn close(&mut self, text: &str) -> Step {
         self.phase = Phase::Closed;
@@ -465,44 +518,69 @@ fn line(text: &str) -> Vec<u8> {
 fn reply(text: &str) -> Step {
     Step::Reply(line(text))
 }
-/// The path between angle brackets after `keyword`, and the parameters after it. A quoted local part may hold a `>`.
+/// The path between angle brackets after `keyword`, and the parameters after it. Only a quoted local part may hold a `>`.
 fn path<'a>(args: &'a [u8], keyword: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
     let (head, rest) = args.split_at_checked(keyword.len())?;
     if !head.eq_ignore_ascii_case(keyword) {
         return None;
     }
     let rest = rest.trim_ascii_start().strip_prefix(b"<")?;
-    let mut quoted = false;
-    let mut escaped = false;
-    let end = rest.iter().position(|&b| {
-        match b {
-            _ if escaped => escaped = false,
-            b'\\' if quoted => escaped = true,
-            b'"' => quoted = !quoted,
-            b'>' => return !quoted,
-            _ => (),
-        }
-        false
-    })?;
+    let mut skip = route(rest);
+    if rest[skip..].starts_with(b"\"") {
+        skip += quoted(&rest[skip..])?;
+    }
+    let end = skip + memchr::memchr(b'>', &rest[skip..])?;
     let params = &rest[end + 1..];
     (params.is_empty() || params.starts_with(b" ")).then(|| (&rest[..end], params.trim_ascii()))
 }
-/// An address a message may come from or go to: ASCII, one `@`, something on both sides of it. A space is only allowed
-/// in a quoted local part.
-fn address(path: &[u8]) -> Option<&str> {
-    let text = str::from_utf8(path).ok()?;
-    let (local, host) = text.split_once('@')?;
-    let graphic = |s: &str, space: bool| {
-        s.bytes()
-            .all(|b| b.is_ascii_graphic() || (space && b == b' '))
+/// The length of the source route a path starts with (`@relay.example,@other.example:`), or 0.
+fn route(path: &[u8]) -> usize {
+    let mut literal = false;
+    let colon = path.iter().position(|&b| {
+        match b {
+            b'[' => literal = true,
+            b']' => literal = false,
+            _ => (),
+        }
+        b == b':' && !literal
+    });
+    let Some(colon) = colon else { return 0 };
+    let hop = |h: &[u8]| {
+        h.len() > 1
+            && h[0] == b'@'
+            && h[1..]
+                .iter()
+                .all(|b| b.is_ascii_graphic() && !b"@<>\"".contains(b))
     };
-    (text.len() <= MAX_ADDRESS
-        && !local.is_empty()
-        && !host.is_empty()
-        && !host.contains(['@', '"'])
-        && graphic(local, local.starts_with('"'))
-        && graphic(host, false))
-    .then_some(text)
+    if path[..colon].split(|&b| b == b',').all(hop) {
+        colon + 1
+    } else {
+        0
+    }
+}
+/// The length of the quoted string `text` starts with: to the first quote that isn't escaped by a backslash.
+fn quoted(text: &[u8]) -> Option<usize> {
+    let mut escaped = false;
+    let end = text.strip_prefix(b"\"")?.iter().position(|&b| {
+        let end = b == b'"' && !escaped;
+        escaped = b == b'\\' && !escaped;
+        end
+    })?;
+    Some(end + 2)
+}
+/// The address of a path, without its source route: ASCII, with a host after the last `@` and a local part before it that
+/// is one quoted string or has no space, quote or `@`.
+fn address(path: &[u8]) -> Option<&str> {
+    let text = str::from_utf8(&path[route(path)..]).ok()?;
+    let (local, host) = text.rsplit_once('@')?;
+    let graphic = |s: &str| s.bytes().all(|b| b.is_ascii_graphic() && b != b'"');
+    let local_ok = if local.starts_with('"') {
+        quoted(local.as_bytes()) == Some(local.len())
+            && local.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+    } else {
+        !local.is_empty() && !local.contains('@') && graphic(local)
+    };
+    (local_ok && !host.is_empty() && graphic(host) && text.len() <= MAX_ADDRESS).then_some(text)
 }
 
 #[cfg(test)]
@@ -543,8 +621,14 @@ mod tests {
             max_unclaimed: 3,
         }
     }
-    /// A scripted shell. Recipients at "none.test" are unclaimed and at "later.test" temporary; every other decision
-    /// comes from a list, with the good answer once it is used up.
+    /// A scripted shell. Recipients at "none.test" are unclaimed and at "later.test" temporary; DATA with one
+    /// at "busy.test" is busy; every other decision comes from a list, with the good answer once it is used up.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fail {
+        Never,
+        AtGo,
+        AtBody,
+    }
     #[derive(Clone)]
     struct Shell {
         limits: Limits,
@@ -552,7 +636,7 @@ mod tests {
         tls_offered: bool,
         data: Vec<DataDecision>,
         outcomes: Vec<Outcome>,
-        fail_body: bool,
+        fail: Fail,
     }
     impl Default for Shell {
         fn default() -> Self {
@@ -562,7 +646,7 @@ mod tests {
                 tls_offered: false,
                 data: vec![],
                 outcomes: vec![],
-                fail_body: false,
+                fail: Fail::Never,
             }
         }
     }
@@ -574,6 +658,8 @@ mod tests {
         messages: Vec<Vec<u8>>,
         /// Every byte kept, also of messages refused later.
         body: Vec<u8>,
+        /// How much was left to hand over when each message ended.
+        left: Vec<usize>,
         /// The longest command line buffer seen.
         line: usize,
     }
@@ -594,6 +680,9 @@ mod tests {
                     loop {
                         let before = src.len();
                         let asked = mx.next(&mut src, &mut body);
+                        if matches!(asked, Step::Close(_) | Step::StartTls(_)) {
+                            assert!(src.is_empty());
+                        }
                         log.line = log.line.max(mx.line.capacity());
                         let step = match asked {
                             Step::Rcpt(a) => {
@@ -607,12 +696,22 @@ mod tests {
                             }
                             Step::Data => {
                                 log.steps.push("data".into());
-                                mx.data(data.next().unwrap_or(DataDecision::Go))
+                                let busy = |r: &String| r.ends_with("@busy.test");
+                                let step = if mx.recipients().iter().any(busy) {
+                                    mx.data(DataDecision::Busy)
+                                } else {
+                                    mx.data(data.next().unwrap_or(DataDecision::Go))
+                                };
+                                if self.fail == Fail::AtGo {
+                                    mx.fail_body();
+                                }
+                                step
                             }
                             Step::EndOfData { size } => {
                                 assert_eq!(size, kept.len() as u64);
                                 log.steps.push(format!("end {size}"));
                                 log.messages.push(std::mem::take(&mut kept));
+                                log.left.push(src.len() + rest.len());
                                 let o = outcomes.next();
                                 let step = mx.finish(o.unwrap_or(Outcome::Accepted("mx-1".into())));
                                 assert_eq!((mx.mail_from(), mx.recipients().len()), ("", 0));
@@ -652,7 +751,7 @@ mod tests {
                                 if log.steps.last().is_none_or(|s| s != "body") {
                                     log.steps.push("body".into());
                                 }
-                                if self.fail_body {
+                                if self.fail == Fail::AtBody {
                                     mx.fail_body();
                                 }
                             }
@@ -846,12 +945,11 @@ mod tests {
             (
                 "RCPT syntax",
                 &[
-                    "EHLO c\r\nMAIL FROM:<>\r\nRCPT TO:<>\r\nRCPT TO:<a>\r\nRCPT TO:<@d.test>\r\nRCPT TO:<a@>\r\nRCPT TO:<a@b@d.test>\r\nRCPT TO:<@x.test:a@d.test>\r\nRCPT TO:<\u{fc}@d.test>\r\nRCPT TO:<a b@d.test>\r\nRCPT TO:<a@d test>\r\nRCPT TO:<a@d.test> NOTIFY=NEVER\r\nRCPT\r\nRCPT TO:a@d.test\r\nRCPT TO:<\"a>b \\\" c\"@d.test>\r\n",
+                    "EHLO c\r\nMAIL FROM:<>\r\nRCPT TO:<>\r\nRCPT TO:<a>\r\nRCPT TO:<@d.test>\r\nRCPT TO:<a@>\r\nRCPT TO:<a@b@d.test>\r\nRCPT TO:<\u{fc}@d.test>\r\nRCPT TO:<a b@d.test>\r\nRCPT TO:<a@d test>\r\nRCPT TO:<a@d.test> NOTIFY=NEVER\r\nRCPT\r\nRCPT TO:a@d.test\r\nRCPT TO:<\"a>b \\\" c\"@d.test>\r\n",
                 ],
                 &[
                     EHLO,
                     FROM,
-                    RCPT_BAD,
                     RCPT_BAD,
                     RCPT_BAD,
                     RCPT_BAD,
@@ -976,6 +1074,59 @@ mod tests {
                 ],
             ),
             (
+                "quoted local parts",
+                &[
+                    "EHLO c\r\nMAIL FROM:<\"a@b\"@example.com> SIZE=1\r\nRCPT TO:<\"a@b>\\\\c\"@d.test>\r\nRCPT TO:<\"\"@d.test>\r\nRCPT TO:<\"a\\\\\"@d.test>\r\nRCPT TO:<\"a\" b@d.test>\r\nRCPT TO:<\"a\"b\"@d.test>\r\nRCPT TO:<\"a\"@b@d.test>\r\nRCPT TO:<\"a\"@\"b\"@d.test>\r\nRCPT TO:<\"a\"@\"b>\r\nRCPT TO:<a\"b@d.test>\r\nRCPT TO:<a\"b>c\"@d.test>\r\nRCPT TO:<\"a@d.test>\r\nRCPT TO:<\"a\\\"@d.test>\r\nRCPT TO:<\">\r\n",
+                ],
+                &[
+                    EHLO,
+                    FROM,
+                    "rcpt \"a@b>\\\\c\"@d.test",
+                    RCPT,
+                    "rcpt \"\"@d.test",
+                    RCPT,
+                    "rcpt \"a\\\\\"@d.test",
+                    RCPT,
+                    RCPT_BAD,
+                    RCPT_BAD,
+                    RCPT_BAD,
+                    RCPT_BAD,
+                    RCPT_BAD,
+                    RCPT_BAD,
+                    SYNTAX,
+                    SYNTAX,
+                    SYNTAX,
+                    SYNTAX,
+                ],
+            ),
+            (
+                "a source route is ignored",
+                &[
+                    "EHLO c\r\nMAIL FROM:<@relay.example:>\r\nMAIL FROM:<@relay.example:user@host> SIZE=1\r\nRCPT TO:<@a.test,@b.test:U@d.test>\r\nRCPT TO:<@[IPv6:::1]:u@d.test>\r\nRCPT TO:<@a.test:\"x>y\"@d.test>\r\nRCPT TO:<@:u@d.test>\r\nRCPT TO:<@a.test,b.test:u@d.test>\r\nRCPT TO:<@a.test:@b.test:u@d.test>\r\nRCPT TO:<@a@b:u@d.test>\r\nRCPT TO:<@a.test:>\r\n",
+                ],
+                &[
+                    EHLO,
+                    "553 5.1.7 Invalid sender address",
+                    FROM,
+                    "rcpt u@d.test",
+                    RCPT,
+                    "rcpt u@d.test",
+                    RCPT,
+                    "rcpt \"x>y\"@d.test",
+                    RCPT,
+                    RCPT_BAD,
+                    RCPT_BAD,
+                    RCPT_BAD,
+                    RCPT_BAD,
+                    RCPT_BAD,
+                ],
+            ),
+            (
+                "a close drops what came with it",
+                &["EHLO c\r\nQUIT\r\nMAIL FROM:<>\r\nNOOP\r\n"],
+                &[EHLO, BYE],
+            ),
+            (
                 "STARTTLS when it is not offered",
                 &["STARTTLS\r\nEHLO c\r\nSTARTTLS\r\nMAIL FROM:<>\r\n"],
                 &[NO_TLS, EHLO, NO_TLS, FROM],
@@ -984,6 +1135,98 @@ mod tests {
         for (name, writes, expected) in cases {
             check(name, &plain, writes, expected);
         }
+        // RCPT and DATA pipelined behind a refused MAIL don't count as errors, up to the next MAIL, RSET, HELO or EHLO.
+        let followers = format!("{}DATA\r\n", "RCPT TO:<a@d.test>\r\n".repeat(15));
+        let refused = after(&[NO_MAIL; 15], &[NO_RCPT]);
+        for (mail, reply) in [
+            ("MAIL FROM:<> SIZE=1001\r\n", TOO_LARGE),
+            ("MAIL FROM:<s>\r\n", "553 5.1.7 Invalid sender address"),
+            ("MAIL FROM:<> RET=FULL\r\n", PARAM),
+        ] {
+            check(
+                "behind a refused MAIL",
+                &plain,
+                &[&format!(
+                    "EHLO c\r\n{mail}{followers}{mail}{followers}NOOP\r\n"
+                )],
+                &[&[EHLO, reply], &refused[..], &[reply], &refused[..], &[OK]].concat(),
+            );
+            let close = "close 421 4.7.0 Too many errors";
+            for (next, answer) in [
+                ("RSET\r\n", Some(OK)),
+                ("HELO c\r\n", Some("250 mx.test")),
+                ("EHLO c\r\n", Some(EHLO)),
+                ("MAIL FROM:<>\r\nRSET\r\n", None),
+            ] {
+                let answer = answer.map_or(vec![FROM, OK], |a| vec![a]);
+                check(
+                    "counting resumes",
+                    &plain,
+                    &[&format!("EHLO c\r\n{mail}{followers}{next}{followers}")],
+                    &[
+                        &[EHLO, reply],
+                        &refused[..],
+                        &answer,
+                        &[NO_MAIL; 9],
+                        &[close],
+                    ]
+                    .concat(),
+                );
+            }
+        }
+        check(
+            "behind a MAIL before EHLO, and a second MAIL",
+            &plain,
+            &[&format!(
+                "MAIL FROM:<>\r\n{followers}EHLO c\r\nMAIL FROM:<>\r\nMAIL FROM:<>\r\n{}NOOP\r\n",
+                "DATA\r\n".repeat(15)
+            )],
+            &[
+                &[NO_EHLO],
+                &refused[..],
+                &[EHLO, FROM, OPEN],
+                &[NO_RCPT; 15],
+                &[OK],
+            ]
+            .concat(),
+        );
+        check(
+            "a command that can't be read still counts behind a refused MAIL",
+            &plain,
+            &[&format!(
+                "EHLO c\r\nMAIL FROM:<s>\r\n{}",
+                "DATA x\r\n".repeat(11)
+            )],
+            &[
+                &[EHLO, "553 5.1.7 Invalid sender address"],
+                &[SYNTAX; 9][..],
+                &["close 421 4.7.0 Too many errors"],
+            ]
+            .concat(),
+        );
+        // Every command counts, whatever its reply; message bytes don't.
+        check(
+            "1,000 commands",
+            &plain,
+            &[&format!(
+                "{START}{}.\r\n{}QUIT\r\n",
+                "NOOP\r\n".repeat(3),
+                "VRFY x\r\n".repeat(996)
+            )],
+            &[
+                STARTED,
+                &["body", "end 18", SENT],
+                &["252 2.5.2 Send the message to find out"; 996][..],
+                &["close 421 4.7.0 Too many commands"],
+            ]
+            .concat(),
+        );
+        check(
+            "the thousandth command",
+            &plain,
+            &[&format!("{}QUIT\r\nNOOP\r\n", "NOOP\r\n".repeat(999))],
+            &[&[OK; 999][..], &[BYE]].concat(),
+        );
         check(
             "STARTTLS starts over, drops what came with it, and is not offered twice",
             &tls,
@@ -1081,7 +1324,7 @@ mod tests {
         check(
             "a body the shell could not keep",
             &Shell {
-                fail_body: true,
+                fail: Fail::AtBody,
                 ..plain.clone()
             },
             &[&format!("{START}one\r\ntwo\r\n.\r\nDATA\r\n")],
@@ -1112,7 +1355,7 @@ mod tests {
         check(
             "not kept, and over the limit",
             &Shell {
-                fail_body: true,
+                fail: Fail::AtBody,
                 ..shell.clone()
             },
             &[&format!("{START}{line}{line}x\r\n.\r\n")],
@@ -1120,9 +1363,9 @@ mod tests {
         );
         // Exactly 8 MiB over is still read to its end; a byte more closes.
         for (extra, last) in [(0, TOO_LARGE), (1, "close 552 5.3.4 Message too large")] {
-            for fail_body in [false, true] {
+            for fail in [Fail::Never, Fail::AtBody] {
                 let shell = Shell {
-                    fail_body,
+                    fail,
                     ..shell.clone()
                 };
                 let body = vec![b'a'; 1000 + (8 << 20) - 2 + extra];
@@ -1199,6 +1442,26 @@ mod tests {
             &[&format!("{}\nNOOP\r\n", "x".repeat(9000))],
             &[LONG, OK],
         );
+        // 64 KiB of one line, its end included.
+        let long = |len: usize| "x".repeat(len);
+        check(
+            "just under the discard limit, twice",
+            &shell,
+            &[&format!("{0}\r\n{0}\r\nNOOP\r\n", long((64 << 10) - 3))],
+            &[LONG, LONG, OK],
+        );
+        for line in [
+            format!("{}\r\nNOOP\r\n", long((64 << 10) - 2)),
+            long(64 << 10),
+            long(70_000),
+        ] {
+            check(
+                "a line that does not end",
+                &shell,
+                &[&line],
+                &["close 500 5.5.2 Line too long"],
+            );
+        }
     }
     /// The command buffer never grows past a line, and a message line of any length is not buffered at all.
     #[test]
@@ -1211,8 +1474,11 @@ mod tests {
             },
             ..Shell::default()
         };
-        let log = shell.run(&[&long, b"\r\nNOOP\r\n"], |_| 1000);
+        let log = shell.run(&[&long[..60_000], b"\r\nNOOP\r\n"], |_| 1000);
         assert_eq!(log.steps, [LONG, OK]);
+        assert!(log.line <= 2 * MAX_LINE, "{}", log.line);
+        let log = shell.run(&[&long], |_| 1000);
+        assert_eq!(log.steps, ["close 500 5.5.2 Line too long"]);
         assert!(log.line <= 2 * MAX_LINE, "{}", log.line);
         let log = shell.run(&[START.as_bytes(), &long, b"\r\n.\r\n"], |n| {
             if n < 2 { usize::MAX } else { 5 }
@@ -1239,9 +1505,58 @@ mod tests {
         let mut m = mx();
         let mut src: &[u8] = b"STARTTLS\r\nEHLO c\r\nMAIL FROM:<>\r\n";
         assert!(matches!(m.next(&mut src, &mut body), Step::StartTls(_)));
+        assert!(src.is_empty());
+        let mut src: &[u8] = b"EHLO c\r\nMAIL FROM:<>\r\n";
         assert_eq!(m.next(&mut src, &mut body), Step::More);
         m.tls_established();
         assert_eq!((m.helo(), src), ("", &b""[..]));
+        // A close answered by rcpt(), which has no source to empty: what follows is ignored.
+        let mut m = Mx::new(
+            "mx.test",
+            Limits {
+                max_unclaimed: 1,
+                ..limits()
+            },
+            false,
+            true,
+        );
+        let mut src: &[u8] = b"EHLO c\r\nMAIL FROM:<>\r\nRCPT TO:<a@d.test>\r\nNOOP\r\n";
+        while !matches!(m.next(&mut src, &mut body), Step::Rcpt(_)) {}
+        assert!(matches!(m.rcpt(RcptDecision::Unclaimed), Step::Close(_)));
+        assert_eq!((m.next(&mut src, &mut body), src), (Step::More, &b""[..]));
+        // No handshake is due: the transaction goes on, and a closed session stays closed.
+        m.tls_established();
+        let mut src: &[u8] = b"NOOP\r\n";
+        assert_eq!(m.next(&mut src, &mut body), Step::More);
+        let mut m = mx();
+        let mut src: &[u8] = b"EHLO c\r\nMAIL FROM:<@r.test:s@c.test>\r\n";
+        while m.next(&mut src, &mut body) != Step::More {}
+        m.tls_established();
+        assert_eq!((m.helo(), m.mail_from()), ("c", "s@c.test"));
+        let mut src: &[u8] = b"EHLO c\r\n";
+        let Step::Reply(r) = m.next(&mut src, &mut body) else {
+            panic!()
+        };
+        assert!(r.ends_with(b"250 STARTTLS\r\n"));
+    }
+    #[test]
+    fn helo_names_are_kept_as_ascii() {
+        for (name, kept) in [
+            (&b"c.test"[..], "c.test".to_owned()),
+            (b" my host ", "my host".into()),
+            ("b\u{fc}ro".as_bytes(), "b??ro".into()),
+            (&[0xff; 255], "?".repeat(255)),
+        ] {
+            for verb in [b"HELO ", b"EHLO "] {
+                let mut mx = Mx::new("mx.test", limits(), false, false);
+                let line = [verb, name, b"\r\n"].concat();
+                assert!(matches!(
+                    mx.next(&mut &line[..], &mut vec![]),
+                    Step::Reply(_)
+                ));
+                assert_eq!(mx.helo(), kept);
+            }
+        }
     }
 
     /// The message a whole DATA stream holds and what follows it, found without the decoder: the first .CRLF at the very
@@ -1340,8 +1655,89 @@ mod tests {
                     });
                     assert_eq!((&cut.steps, &cut.messages), (&log.steps, &log.messages));
                 }
+                // The same with the body at max_size when the form begins, past it, and not kept: still one end.
+                let room = start.len() as u64;
+                for (max_size, fail, last) in [
+                    (room, Fail::Never, TOO_LARGE),
+                    (room.saturating_sub(1), Fail::Never, TOO_LARGE),
+                    (room, Fail::AtGo, TOO_LARGE),
+                    (1000, Fail::AtGo, LATER),
+                    (1000, Fail::AtBody, LATER),
+                ] {
+                    let shell = Shell {
+                        limits: Limits {
+                            max_size,
+                            ..limits()
+                        },
+                        fail,
+                        ..Shell::default()
+                    };
+                    let mut steps = started(max_size);
+                    if fail != Fail::AtGo && max_size > 0 {
+                        steps.push("body".into());
+                    }
+                    steps.extend([last.to_owned(), OK.into()]);
+                    for cut in 1..script.len() {
+                        let cut =
+                            shell.run(
+                                &[script.as_bytes()],
+                                |n| {
+                                    if n == 0 { cut } else { usize::MAX }
+                                },
+                            );
+                        assert_eq!(cut.steps, steps, "{start}{form:?}");
+                        assert!(cut.messages.is_empty());
+                    }
+                    assert_eq!(shell.run(&[script.as_bytes()], |_| 1).steps, steps);
+                }
             }
         }
+    }
+    /// STARTED with another SIZE.
+    fn started(max_size: u64) -> Vec<String> {
+        STARTED
+            .iter()
+            .map(|s| s.replace("SIZE 1000", &format!("SIZE {max_size}")))
+            .collect()
+    }
+    /// The steps of these commands on a connection that has only said EHLO, as after a message.
+    fn fresh(shell: &Shell, commands: &[u8]) -> Vec<String> {
+        let log = shell.run(&[b"EHLO c\r\n", commands], |_| usize::MAX);
+        log.steps[1..].to_vec()
+    }
+    /// Pieces of a script that always mean the same, with the replies each of their commands may get, in order.
+    fn pieces() -> Vec<(String, Vec<Vec<&'static str>>)> {
+        let one = |line: &str, replies: &[&'static str]| (line.to_owned(), vec![replies.to_vec()]);
+        let sequence = "503 5.5.1 ";
+        vec![
+            one("EHLO c\r\n", &["250-mx.test|"]),
+            one("HELO c\r\n", &["250 mx.test"]),
+            one("MAIL FROM:<s@c.test>\r\n", &[FROM, sequence]),
+            one("MAIL FROM:<> SIZE=9999\r\n", &[TOO_LARGE, sequence]),
+            one("MAIL FROM:<s>\r\n", &["553 5.1.7 ", sequence]),
+            one("RCPT TO:<a@busy.test>\r\n", &[RCPT, NO_MAIL]),
+            one("RCPT TO:<c@later.test>\r\n", &[RCPT_LATER, NO_MAIL]),
+            one("RCPT TO:<>\r\n", &[RCPT_BAD, NO_MAIL]),
+            one("DATA\r\n", &["452 4.3.1 ", NO_RCPT]),
+            one("RSET\r\n", &[OK]),
+            one("NOOP\r\n", &[OK]),
+            one("VRFY x\r\n", &["252 2.5.2 "]),
+            one("STARTTLS\r\n", &[NO_TLS]),
+            one("AUTH\r\n", &[UNSUPPORTED]),
+            one("BOGUS\r\n", &[SYNTAX]),
+            one("NOOP\n", &[LF]),
+            one(&format!("{}\r\n", "x".repeat(5000)), &[LONG]),
+            (
+                format!("{START}MAIL FROM:<>\r\n.\r\n"),
+                vec![
+                    vec!["250-mx.test|"],
+                    vec![FROM],
+                    vec![RCPT],
+                    vec![GO],
+                    vec![SENT],
+                ],
+            ),
+        ]
     }
 
     /// Bytes that are often the ones the decoder looks at.
@@ -1404,26 +1800,64 @@ mod tests {
         }
         #[test]
         fn any_bytes_decode_as_the_reference_does(wire in bytes(300), sizes in prop::collection::vec(1..40usize, 1..20)) {
+            let shell = Shell::default();
             let script = [START.as_bytes(), &wire].concat();
-            let log = Shell::default().run(&[&script], |n| sizes[n % sizes.len()]);
+            let log = shell.run(&[&script], |n| sizes[n % sizes.len()]);
             match reference(&wire) {
-                Some((message, _)) => prop_assert_eq!(&log.messages[0], &message),
+                Some((message, rest)) => {
+                    prop_assert_eq!(&log.messages[0], &message);
+                    prop_assert_eq!(log.left[0], rest.len());
+                    let reply = log.steps.iter().position(|s| s == SENT).unwrap();
+                    prop_assert_eq!(&log.steps[reply + 1..], &fresh(&shell, rest));
+                }
                 None => prop_assert!(log.messages.is_empty()),
             }
         }
-        /// A message refused as too large is refused at its end, wherever the limit falls, and nothing past it is kept.
+        /// A message refused as too large is refused at its end, wherever the limit falls, nothing past the limit is kept,
+        /// and the commands after it run as on a fresh connection.
         #[test]
-        fn the_limit_is_exact(wire in bytes(120), max_size in 0..60u64) {
+        fn the_limit_is_exact(wire in bytes(120), max_size in 0..60u64, sizes in prop::collection::vec(1..40usize, 1..20)) {
             let shell = Shell { limits: Limits { max_size, ..limits() }, ..Shell::default() };
-            let log = shell.run(&[START.as_bytes(), &wire, b"\r\n.\r\n"], |_| usize::MAX);
-            let wire = [&wire[..], b"\r\n.\r\n"].concat();
-            let Some((message, _)) = reference(&wire) else { panic!("no end") };
-            let over = message.len() as u64 > max_size;
-            if over {
-                prop_assert!(log.body.starts_with(&message[..max_size as usize]));
+            let wire = [&wire[..], b"\r\n.\r\nNOOP\r\nMAIL FROM:<>\r\nRSET\r\nVRFY\r\n"].concat();
+            let Some((message, rest)) = reference(&wire) else { panic!("no end") };
+            let kept = message.len().min(max_size as usize);
+            let mut steps = started(max_size);
+            if kept > 0 {
+                steps.push("body".into());
             }
-            let first = log.steps.iter().skip(STARTED.len()).find(|s| *s != "body").cloned();
-            prop_assert_eq!(first, Some(if over { TOO_LARGE.into() } else { format!("end {}", message.len()) }));
+            if kept < message.len() {
+                steps.push(TOO_LARGE.into());
+            } else {
+                steps.extend([format!("end {kept}"), SENT.into()]);
+            }
+            steps.extend(fresh(&shell, rest));
+            let script = [START.as_bytes(), &wire].concat();
+            for whole in [true, false] {
+                let log = shell.run(&[&script], |n| if whole { usize::MAX } else { sizes[n % sizes.len()] });
+                prop_assert_eq!(&log.steps, &steps);
+                prop_assert_eq!(&log.body, &message[..kept]);
+            }
+        }
+        /// One reply per command, in order, whatever is pipelined. A connection that closes answers no command after that.
+        #[test]
+        fn every_command_gets_one_reply(
+            script in prop::collection::vec(prop::sample::select(pieces()), 0..20),
+            sizes in prop::collection::vec(1..400usize, 1..20),
+        ) {
+            let wire: String = script.iter().map(|(text, _)| text.as_str()).collect();
+            let log = Shell::default().run(&[wire.as_bytes()], |n| sizes[n % sizes.len()]);
+            let asked = |s: &str| s == "data" || s == "body" || s.starts_with("rcpt ") || s.starts_with("end ");
+            let mut replies: Vec<_> = log.steps.iter().filter(|s| !asked(s)).collect();
+            let commands: Vec<_> = script.iter().flat_map(|(_, replies)| replies).collect();
+            if replies.last().is_some_and(|r| r.starts_with("close ")) {
+                prop_assert_eq!(replies.pop().unwrap(), "close 421 4.7.0 Too many errors");
+                prop_assert!(replies.len() < commands.len());
+            } else {
+                prop_assert_eq!(replies.len(), commands.len());
+            }
+            for (reply, allowed) in replies.iter().zip(commands) {
+                prop_assert!(allowed.iter().any(|a| reply.starts_with(a)), "{} not in {:?}", reply, allowed);
+            }
         }
     }
 }
