@@ -4,7 +4,7 @@ use super::{
     checks::Checks,
     config::Config,
     ready::{Dependency, Ready},
-    session::{self, HANDSHAKES, Server, UPLOADS, Uploads},
+    session::{self, HANDSHAKES, Networks, Server, UPLOADS, Uploads},
     store::Store,
 };
 use crate::admission::{Caps, Slot};
@@ -62,6 +62,7 @@ pub async fn run() -> Result<()> {
         uploads: Arc::new(Uploads::new(UPLOADS)),
         handshakes: Semaphore::new(HANDSHAKES),
         spool: Arc::new(Semaphore::new(config.spool_bytes)),
+        networks: Networks::new((config.spool_bytes / 4).max(1)),
         connections: Arc::new(Mutex::new(crate::admission::Limits::new(Caps {
             total: config.connections,
             per_subnet: PER_SUBNET,

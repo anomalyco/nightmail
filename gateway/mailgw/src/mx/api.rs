@@ -9,19 +9,22 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     net::IpAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::{
-    sync::Semaphore,
+    sync::{AcquireError, Semaphore},
     time::{Instant, sleep_until, timeout},
 };
 use zeroize::Zeroizing;
 
 pub const PATH: &str = "/internal/v1/mx";
 const LOOKUP: Duration = Duration::from_secs(2);
-/// Lookups in flight at once; one more is answered "unknown" rather than queued.
+/// Lookups in flight at once, and from one client address. One more waits its turn for at most WAIT, then is answered
+/// "unknown".
 const LOOKUPS: usize = 64;
+const PER_ADDRESS: usize = 4;
+const WAIT: Duration = Duration::from_secs(1);
 /// How long an answer is reused.
 const CLAIMED: Duration = Duration::from_secs(60);
 const UNCLAIMED: Duration = Duration::from_secs(2);
@@ -159,6 +162,8 @@ pub struct Api {
     key: Zeroizing<String>,
     hosts: Mutex<HashMap<String, (Instant, bool)>>,
     lookups: Semaphore,
+    /// Each client address's share of them, while it has lookups waiting or in flight.
+    addresses: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
     ready: Arc<Ready>,
 }
 impl Api {
@@ -179,11 +184,13 @@ impl Api {
             key: Zeroizing::new(key),
             hosts: Mutex::default(),
             lookups: Semaphore::new(LOOKUPS),
+            addresses: Mutex::default(),
             ready,
         })
     }
-    /// Whether any workspace claims the host. Anything but a clear answer is `Unknown`, which is never remembered.
-    pub async fn host(&self, name: &str) -> Host {
+    /// Whether any workspace claims the host, asked for a client at this address. Anything but a clear answer is
+    /// `Unknown`, which is never remembered.
+    pub async fn host(&self, name: &str, from: IpAddr) -> Host {
         let name = name.to_ascii_lowercase();
         if let Some(claimed) = self.remembered(&name) {
             return if claimed {
@@ -192,7 +199,12 @@ impl Api {
                 Host::Unclaimed
             };
         }
-        let Ok(_lookup) = self.lookups.try_acquire() else {
+        // First come, first served: a waiting lookup gets the next free place.
+        let place = timeout(WAIT, async {
+            let own = self.address(from).acquire_owned().await?;
+            Ok::<_, AcquireError>((own, self.lookups.acquire().await?))
+        });
+        let Ok(Ok(_place)) = place.await else {
             return Host::Unknown;
         };
         match self.lookup(&name).await {
@@ -240,7 +252,9 @@ impl Api {
                         _ => Err(NotRecorded),
                     };
                 }
-                Answer::Http(status, _) if status != 429 && status < 500 => {
+                // A throttle of this host's lane, not an outage: tried again, and reported as nothing.
+                Answer::Http(429, _) => (),
+                Answer::Http(status, _) if status < 500 => {
                     self.refused(Dependency::Commit, status);
                     return Err(NotRecorded);
                 }
@@ -279,13 +293,24 @@ impl Api {
         self.ready.report(Dependency::Lookup, claimed.is_some());
         claimed
     }
-    /// A refusal of this one request says nothing about the API: one message can't turn the server not ready, and can't
-    /// hide that the rest fail.
+    /// A refusal of this one request, or a throttle of its host's lane, says nothing about the API: one message or host
+    /// can't turn the server not ready, and can't hide that the rest fail.
     fn refused(&self, dependency: Dependency, status: u16) {
-        if !matches!(status, 400 | 409 | 413 | 422) {
+        if !matches!(status, 400 | 409 | 413 | 422 | 429) {
             self.ready.report(dependency, false);
         }
         tracing::warn!(status, "MX_API_REFUSED");
+    }
+    fn address(&self, from: IpAddr) -> Arc<Semaphore> {
+        let from = from.to_canonical();
+        let mut addresses = self.addresses.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(own) = addresses.get(&from).and_then(Weak::upgrade) {
+            return own;
+        }
+        addresses.retain(|_, own| own.strong_count() > 0);
+        let own = Arc::new(Semaphore::new(PER_ADDRESS));
+        addresses.insert(from, Arc::downgrade(&own));
+        own
     }
     fn remembered(&self, name: &str) -> Option<bool> {
         let hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
@@ -386,6 +411,10 @@ mod tests {
             tls: true,
         }
     }
+    /// A client address, one of many.
+    fn ip(n: u32) -> IpAddr {
+        IpAddr::V4((0xc000_0200 + n).into())
+    }
     fn request() -> Request {
         message().request().unwrap()
     }
@@ -424,12 +453,12 @@ mod tests {
     async fn a_claimed_host_is_remembered_for_a_minute() {
         let fake = claimed().await;
         let api = client(&fake, &Arc::default());
-        assert_eq!(api.host("T1.Example.net").await, Host::Claimed);
+        assert_eq!(api.host("T1.Example.net", ip(1)).await, Host::Claimed);
         pass(Duration::from_secs(59)).await;
-        assert_eq!(api.host("t1.example.net").await, Host::Claimed);
+        assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Claimed);
         assert_eq!(fake.host.calls(), 1);
         pass(Duration::from_secs(2)).await;
-        assert_eq!(api.host("t1.example.net").await, Host::Claimed);
+        assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Claimed);
         assert_eq!(fake.host.calls(), 2);
         assert_eq!(fake.refused(), Vec::<String>::new());
     }
@@ -437,11 +466,11 @@ mod tests {
     async fn an_unclaimed_host_is_remembered_for_two_seconds() {
         let fake = FakeApi::start(None).await;
         let api = client(&fake, &Arc::default());
-        assert_eq!(api.host("t1.example.net").await, Host::Unclaimed);
+        assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Unclaimed);
         fake.claim("t1.example.net");
-        assert_eq!(api.host("t1.example.net").await, Host::Unclaimed);
+        assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Unclaimed);
         pass(Duration::from_secs(2)).await;
-        assert_eq!(api.host("t1.example.net").await, Host::Claimed);
+        assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Claimed);
         assert_eq!(fake.host.calls(), 2);
     }
     #[tokio::test]
@@ -465,8 +494,16 @@ mod tests {
             let fake = claimed().await;
             let api = client(&fake, &Arc::default());
             fake.host.script([fault.clone()]);
-            assert_eq!(api.host("t1.example.net").await, Host::Unknown, "{fault:?}");
-            assert_eq!(api.host("t1.example.net").await, Host::Claimed, "{fault:?}");
+            assert_eq!(
+                api.host("t1.example.net", ip(1)).await,
+                Host::Unknown,
+                "{fault:?}"
+            );
+            assert_eq!(
+                api.host("t1.example.net", ip(1)).await,
+                Host::Claimed,
+                "{fault:?}"
+            );
             assert_eq!(fake.host.calls(), 2);
         }
     }
@@ -476,7 +513,7 @@ mod tests {
         let api = client(&fake, &Arc::default());
         fake.host.script([Fault::Hang]);
         let start = Instant::now();
-        assert_eq!(fast(api.host("t1.example.net")).await, Host::Unknown);
+        assert_eq!(fast(api.host("t1.example.net", ip(1))).await, Host::Unknown);
         let took = start.elapsed();
         assert!(
             took >= LOOKUP && took < LOOKUP + Duration::from_secs(1),
@@ -487,14 +524,103 @@ mod tests {
     async fn lookups_in_flight_are_capped() {
         let fake = FakeApi::start(None).await;
         let api = client(&fake, &Arc::default());
-        fake.host.always(Fault::Delay(Duration::from_millis(500)));
+        // Longer than a lookup waits for a place, shorter than the lookup's own limit.
+        fake.host.always(Fault::Delay(Duration::from_millis(1_500)));
+        // From as many addresses, so that only the cap holds them.
         let names: Vec<_> = (0..LOOKUPS + 6)
             .map(|i| format!("h{i}.example.net"))
             .collect();
-        let answers = join_all(names.iter().map(|name| api.host(name))).await;
+        let lookups = names.iter().enumerate();
+        let answers = join_all(lookups.map(|(i, name)| api.host(name, ip(i as u32)))).await;
+        // The ones that found the cap full waited a second for a place.
         let unknown = answers.iter().filter(|a| **a == Host::Unknown).count();
         assert_eq!((unknown, fake.host.calls()), (6, LOOKUPS));
-        assert_eq!(api.host("h69.example.net").await, Host::Unclaimed);
+        fake.host.always(Fault::None);
+        assert_eq!(api.host("h69.example.net", ip(1)).await, Host::Unclaimed);
+    }
+    #[tokio::test]
+    async fn a_waiting_lookup_gets_the_next_free_place() {
+        let fake = claimed().await;
+        let api = client(&fake, &Arc::default());
+        let slow = Fault::Delay(Duration::from_millis(500));
+        fake.host.script(vec![slow; LOOKUPS]);
+        // The cap held by four lookups from each of sixteen addresses.
+        let names: Vec<_> = (0..LOOKUPS).map(|i| format!("h{i}.example.net")).collect();
+        let held = names.iter().enumerate();
+        let held = join_all(held.map(|(i, name)| api.host(name, ip(i as u32 % 16))));
+        let other = async {
+            sleep_until(Instant::now() + Duration::from_millis(100)).await;
+            assert_eq!(api.lookups.available_permits(), 0);
+            let start = Instant::now();
+            let answer = api.host("t1.example.net", ip(99)).await;
+            (answer, start.elapsed())
+        };
+        let (answers, (answer, took)) = tokio::join!(held, other);
+        assert!(answers.iter().all(|a| *a == Host::Unclaimed));
+        assert_eq!(answer, Host::Claimed);
+        assert!(took > Duration::from_millis(300) && took < WAIT, "{took:?}");
+        assert_eq!(api.lookups.available_permits(), LOOKUPS);
+    }
+    #[tokio::test]
+    async fn one_address_has_four_lookups_in_flight() {
+        let fake = FakeApi::start(None).await;
+        let api = client(&fake, &Arc::default());
+        fake.host.always(Fault::Delay(Duration::from_millis(300)));
+        let names: Vec<_> = (0..12).map(|i| format!("h{i}.example.net")).collect();
+        let start = Instant::now();
+        let lookups = join_all(names.iter().map(|name| api.host(name, ip(1))));
+        let watch = async {
+            sleep_until(start + Duration::from_millis(150)).await;
+            fake.host.calls()
+        };
+        let (answers, in_flight) = tokio::join!(lookups, watch);
+        assert_eq!(in_flight, PER_ADDRESS);
+        // The rest waited their turn, each less than a second.
+        assert!(answers.iter().all(|a| *a == Host::Unclaimed));
+        assert!(start.elapsed() >= Duration::from_millis(900));
+        assert_eq!(fake.host.calls(), 12);
+    }
+    #[tokio::test]
+    async fn lookups_that_are_dropped_or_aborted_give_their_places_back() {
+        let fake = FakeApi::start(None).await;
+        let api = Arc::new(client(&fake, &Arc::default()));
+        fake.host.always(Fault::Hang);
+        let names: Vec<_> = (0..8).map(|i| format!("h{i}.example.net")).collect();
+        let dropped = join_all(names.iter().map(|name| api.host(name, ip(1))));
+        assert!(timeout(Duration::from_millis(200), dropped).await.is_err());
+        let mut aborted = vec![];
+        for i in 0..8 {
+            let api = api.clone();
+            aborted.push(tokio::spawn(async move {
+                api.host(&format!("a{i}.example.net"), ip(2)).await
+            }));
+        }
+        sleep_until(Instant::now() + Duration::from_millis(200)).await;
+        assert_eq!(api.lookups.available_permits(), LOOKUPS - PER_ADDRESS);
+        for task in &aborted {
+            task.abort();
+        }
+        for task in aborted {
+            assert!(task.await.is_err());
+        }
+        assert_eq!(api.lookups.available_permits(), LOOKUPS);
+        let addresses = api.addresses.lock().unwrap();
+        assert!(addresses.values().all(|own| own.strong_count() == 0));
+    }
+    #[tokio::test]
+    async fn a_throttled_host_says_nothing_about_the_api() {
+        let fake = claimed().await;
+        let ready = Arc::new(Ready::default());
+        let api = client(&fake, &ready);
+        fake.host.always(Fault::Status(503));
+        assert_eq!(api.host("a.example.net", ip(1)).await, Host::Unknown);
+        pass(Duration::from_secs(30)).await;
+        fake.host.always(Fault::Status(429));
+        fake.commit.always(Fault::Status(429));
+        assert_eq!(api.host("b.example.net", ip(1)).await, Host::Unknown);
+        assert!(fast(api.commit(&request())).await.is_err());
+        assert!(fake.commit.calls() > 1);
+        assert!(ready.ready());
     }
     #[test]
     fn the_hosts_remembered_are_bounded() {
@@ -519,7 +645,7 @@ mod tests {
         let fake = claimed().await;
         let key = KEY.replace("test", "fake");
         let api = Api::new(&fake.url, key, Arc::default()).unwrap();
-        assert_eq!(api.host("t1.example.net").await, Host::Unknown);
+        assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Unknown);
         assert_eq!(api.commit(&request()).await, Err(NotRecorded));
         assert_eq!(fake.refused(), ["a wrong signature"; 2]);
         assert!(fake.commits().is_empty());
@@ -707,9 +833,9 @@ mod tests {
             let ready = Arc::new(Ready::default());
             let api = client(&fake, &ready);
             fake.host.always(fault);
-            assert_eq!(api.host("t1.example.net").await, Host::Unknown);
+            assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Unknown);
             pass(Duration::from_secs(30)).await;
-            assert_eq!(api.host("t1.example.net").await, Host::Unknown);
+            assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Unknown);
             assert!(!ready.ready());
             assert!(!api.probe("mx1.example.net").await);
             assert!(!ready.ready());
@@ -730,13 +856,13 @@ mod tests {
             let api = client(&fake, &ready);
             fake.commit.always(Fault::Status(status));
             fake.host.always(Fault::Status(503));
-            assert_eq!(api.host("t1.example.net").await, Host::Unknown);
+            assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Unknown);
             pass(Duration::from_secs(25)).await;
-            assert_eq!(api.host("t1.example.net").await, Host::Unknown);
+            assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Unknown);
             assert_eq!(api.commit(&request()).await, Err(NotRecorded));
             assert!(ready.ready());
             pass(Duration::from_secs(5)).await;
-            assert_eq!(api.host("t1.example.net").await, Host::Unknown);
+            assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Unknown);
             assert!(!ready.ready(), "{status}");
             assert_eq!(api.commit(&request()).await, Err(NotRecorded));
             assert!(!ready.ready(), "{status}");
@@ -754,13 +880,13 @@ mod tests {
             assert_eq!(fast(api.commit(&request())).await, Err(NotRecorded));
             looked += 1;
             let host = format!("h{looked}.example.net");
-            assert_eq!(api.host(&host).await, Host::Unclaimed);
+            assert_eq!(api.host(&host, ip(1)).await, Host::Unclaimed);
             assert!(looked < 5);
         }
         assert_eq!(fake.host.calls(), looked);
         assert!(start.elapsed() >= Duration::from_secs(30));
         // Nor do they turn it ready again; only the probe does.
-        assert_eq!(api.host("t1.example.net").await, Host::Claimed);
+        assert_eq!(api.host("t1.example.net", ip(1)).await, Host::Claimed);
         assert!(!ready.ready());
         assert!(api.probe("mx1.example.net").await);
         assert!(ready.ready());
@@ -772,12 +898,12 @@ mod tests {
         let ready = Arc::new(Ready::default());
         let api = client(&fake, &ready);
         fake.host.script([Fault::Status(503)]);
-        assert_eq!(api.host("a.example.net").await, Host::Unknown);
+        assert_eq!(api.host("a.example.net", ip(1)).await, Host::Unknown);
         pass(Duration::from_secs(20)).await;
-        assert_eq!(api.host("b.example.net").await, Host::Unclaimed);
+        assert_eq!(api.host("b.example.net", ip(1)).await, Host::Unclaimed);
         pass(Duration::from_secs(20)).await;
         fake.host.script([Fault::Status(503)]);
-        assert_eq!(api.host("c.example.net").await, Host::Unknown);
+        assert_eq!(api.host("c.example.net", ip(1)).await, Host::Unknown);
         assert!(ready.ready());
 
         // Lookups failing for 30 seconds, with nothing else, or while commits are recorded.
@@ -792,7 +918,7 @@ mod tests {
             let mut tries = 0;
             while ready.ready() {
                 assert_eq!(
-                    api.host(&format!("h{tries}.example.net")).await,
+                    api.host(&format!("h{tries}.example.net"), ip(1)).await,
                     Host::Unknown
                 );
                 if commits {
