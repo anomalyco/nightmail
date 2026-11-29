@@ -20,7 +20,7 @@ import { mailAttachments, mailReceipts, type MailAddress, type MailHeader, type 
 import { mailboxS3, STAGING_PREFIX, refreshMailboxDns } from '../setup.js';
 import { ADDRESS, messageIdListCounted, normalizeMessageId, snippetOf, type Scope } from '../store.js';
 import { INBOUND_ADDRESS_ADDR_LIMIT, INBOUND_ADDRESS_NAME_LIMIT, INBOUND_ADDRESS_STORE_LIMIT } from '../inbound/bounds.js';
-import { mxIdPattern, type ReceivedNotification } from './receipts.js';
+import { MX_STORE_MS, mxIdPattern, mxIdTime, type ReceivedNotification } from './receipts.js';
 import { scheduleMailRecovery, stagingJobs } from './staging.js';
 import { billed } from '../../billing/gate.js';
 import { loopHeaderNames } from '../../brand.js';
@@ -464,14 +464,22 @@ const claimToken=(job:JobContext)=>`${job.id}|${job.leaseFence??''}`;
 // same pool bucket, with no lifecycle rule, and the receipt waits as held/BILLING_HOLD until a credit releases it
 // (billing_release_receive_holds). Decided by the reservation, before anything is copied to the workspace.
 const HELD_PREFIX='held/';
+/** The latest time our own mail server may have written a staged object (protocol/mx.ts). A later one is not the message
+ *  its receipt names: it is read as missing. Undefined for any other object. */
+const stagedBy=(sourceKey:string,mid:string)=>{const made=sourceKey.startsWith(STAGING_PREFIX)?mxIdTime(mid):null;return made===null?undefined:new Date(made+MX_STORE_MS);};
+const rewritten=(error:unknown,notAfter?:Date)=>notAfter && error instanceof Error && (error.name==='PreconditionFailed' || (error as {$metadata?:{httpStatusCode?:number}}).$metadata?.httpStatusCode===412)
+  ? new ApiError(404,'RAW_MESSAGE_MISSING','The staging object is missing.') : error;
 /** Parks a receipt for billing: copies the raw message to held/ (unless it is already there), then one statement. */
 async function parkHeld(runtime:Runtime,s3:S3,receipt:IngestInput,sourceKey:string,workspaceId:string,sesMessageId:string){
+  const notAfter=stagedBy(sourceKey,sesMessageId);
   try {
     if(!sourceKey.startsWith(HELD_PREFIX)){
       const {CopyObjectCommand}=await loadIngestS3();
-      await s3.send(new CopyObjectCommand({Bucket:receipt.bucket,Key:HELD_PREFIX+sesMessageId,CopySource:`${receipt.bucket}/${sourceKey}`,CopySourceIfMatch:receipt.notification.stagingEtag as string|undefined,TaggingDirective:'REPLACE'}));
+      await s3.send(new CopyObjectCommand({Bucket:receipt.bucket,Key:HELD_PREFIX+sesMessageId,CopySource:`${receipt.bucket}/${sourceKey}`,CopySourceIfMatch:receipt.notification.stagingEtag as string|undefined,...notAfter && {CopySourceIfUnmodifiedSince:notAfter},TaggingDirective:'REPLACE'}));
     }
-  } catch (error) {
+  } catch (failure) {
+    const error=rewritten(failure,notAfter);
+    if (error instanceof ApiError) throw error;
     if (error instanceof ModuleLoadError) throw error;
     if (error instanceof Error && ['NoSuchKey','NotFound'].includes(error.name)) throw new ApiError(404,'RAW_MESSAGE_MISSING','The staging object is missing.');
     throw new ApiError(503,'MAILBOX_HOLD_UNAVAILABLE','The received message could not be parked for the billing hold; retrying.',undefined,true);
@@ -530,13 +538,13 @@ async function planIngest(runtime:Runtime,job:JobContext,sesMessageId:string,poo
   if(receipt.delivery?.drop){await settleUnstored(runtime,job,sesMessageId,receipt.recipients,sql`error='EPHEMERAL_RETIRED',dropped_recipients=jsonb_array_length(recipients)`);return;}
   const notification = receipt.notification as ReceivedNotification;
   const sourceKey=(receipt.objectKey.startsWith(HELD_PREFIX)?HELD_PREFIX:!runtime.config.multiTenant && (receipt.notification.legacy || receipt.objectKey.startsWith('raw/'))?'raw/':STAGING_PREFIX)+sesMessageId;
-  const messageRowId = `msg_${(await digest(`${workspaceId}:${sesMessageId}`)).slice(0, 32)}`;
+  const messageRowId = `msg_${(await digest(`${workspaceId}:${sesMessageId}`)).slice(0, 32)}`, notAfter = stagedBy(sourceKey, sesMessageId);
   const verdicts: Verdicts = { spf: verdict(notification.receipt?.spfVerdict), dkim: verdict(notification.receipt?.dkimVerdict), dmarc: verdict(notification.receipt?.dmarcVerdict), spam: verdict(notification.receipt?.spamVerdict), virus: verdict(notification.receipt?.virusVerdict) };
   const spam=verdicts.spam!=='PASS';
   const quarantine=verdicts.virus!=='PASS'?'MAILBOX_VIRUS_QUARANTINED':spam && receipt.spamPolicy==='quarantine'?'MAILBOX_SPAM_QUARANTINED':null;
   if(quarantine){
     const {CopyObjectCommand}=await loadIngestS3();
-    await (await pool.get(receipt)).send(new CopyObjectCommand({Bucket:receipt.bucket,Key:'quarantine/'+sesMessageId,CopySource:`${receipt.bucket}/${sourceKey}`,CopySourceIfMatch:receipt.notification.stagingEtag as string|undefined,TaggingDirective:'REPLACE'})).catch(error=>{throw mapS3ReadError(error);});
+    await (await pool.get(receipt)).send(new CopyObjectCommand({Bucket:receipt.bucket,Key:'quarantine/'+sesMessageId,CopySource:`${receipt.bucket}/${sourceKey}`,CopySourceIfMatch:receipt.notification.stagingEtag as string|undefined,...notAfter && {CopySourceIfUnmodifiedSince:notAfter},TaggingDirective:'REPLACE'})).catch(error=>{throw mapS3ReadError(rewritten(error,notAfter));});
     log('warn',{code:quarantine,workspaceId,virus:verdicts.virus??'missing',spam:verdicts.spam??'missing'});
     await runtime.db.update(mailReceipts).set({status:'failed',error:quarantine,processedAt:new Date().toISOString(),settledBy:claimToken(job)}).where(and(eq(mailReceipts.workspaceId,workspaceId),eq(mailReceipts.sesMessageId,sesMessageId),claimedBy(receipt.recipients)));
     return;
@@ -565,7 +573,7 @@ async function planIngest(runtime:Runtime,job:JobContext,sesMessageId:string,poo
   if(initiallyKept&&unverifiedKept)throw new JobDeferred(new Date(Date.now()+60000).toISOString());
   const client=await pool.get(receipt);
   const stores=(input:IngestInput)=>receivedMailStore(runtime,workspaceId,input,client,{messageId:messageRowId,sesMessageId},possibleKept);
-  return {workspaceId,receipt,notification,sesMessageId,sourceKey,messageRowId,verdicts,spam,sesTimestamp,receivedAt,plan,initiallyKept,unverifiedKept,mightKeep:initiallyKept||possibleKept,s3:client,
+  return {workspaceId,receipt,notification,sesMessageId,sourceKey,notAfter,messageRowId,verdicts,spam,sesTimestamp,receivedAt,plan,initiallyKept,unverifiedKept,mightKeep:initiallyKept||possibleKept,s3:client,
     store:stores(initiallyKept?keptReceipt:needsDefault||receipt.delivery?.lifecycle==='kept'?{...receipt,delivery:undefined}:receipt),keptStore:stores(keptReceipt)};
 }
 type Prepared=Awaited<ReturnType<typeof prepareMessage>>;
@@ -577,7 +585,7 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
   const {workspaceId,receipt,notification,store,keptStore,verdicts,messageRowId,sesMessageId,sourceKey,s3}=p;
   const copyRaw=(key:string,kind:'raw'|'kept',to:typeof store)=>transferWorkspaceRaw(s3,receipt.region,receipt.bucket,sourceKey,key,receipt.recipients,kind,head,to.r2?to.objects:undefined);
   const started=performance.now();
-  const copied=await copyRaw(store.rawKey,p.initiallyKept?'kept':'raw',store).catch(error=>{throw mapS3ReadError(error);});
+  const copied=await copyRaw(store.rawKey,p.initiallyKept?'kept':'raw',store).catch(error=>{throw mapS3ReadError(rewritten(error,p.notAfter));});
   const rawMs=performance.now()-started,{bytes:raw,sizeBytes}=copied;
   const email = copied.large ? null : await parseInboundMime(raw);
   const status = email ? 'received' : 'unparsed';
@@ -641,7 +649,7 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
   if(!p.initiallyKept&&keptRoute(receipt,plan)){
     if(p.unverifiedKept)throw new JobDeferred(new Date(Date.now()+60000).toISOString());
     // A denied or missing object fails now instead of retrying as an outage for two days.
-    await (copied.large?copyRaw(keptStore.rawKey,'kept',keptStore):keptStore.objects.put(keptStore.rawKey,raw,'message/rfc822')).catch(error=>{throw mapS3ReadError(error);});
+    await (copied.large?copyRaw(keptStore.rawKey,'kept',keptStore):keptStore.objects.put(keptStore.rawKey,raw,'message/rfc822')).catch(error=>{throw mapS3ReadError(rewritten(error,p.notAfter));});
     Object.assign(message,{rawKey:keptStore.rawKey,rawBucket:keptStore.bucket,lifecycle:'kept'});
   }
   const preview=message.lifecycle==='kept'?wirePreview(raw,sizeBytes):undefined;
@@ -762,7 +770,7 @@ async function ingestBatch(runtime: Runtime, items: JobBatchItem[]): Promise<Job
     await Promise.all(planned.map(async st => {
       const started = performance.now(), { s3, receipt, sourceKey } = st.p!;
       try {
-        st.head = await headWorkspaceRaw(s3, receipt.bucket, sourceKey, receipt.notification.stagingEtag as string | undefined);
+        st.head = await headWorkspaceRaw(s3, receipt.bucket, sourceKey, receipt.notification.stagingEtag as string | undefined, st.p!.notAfter);
         st.reserved = reserveMime(st.head.size);
         st.headMs = performance.now() - started;
         headed.push(st);
