@@ -660,9 +660,11 @@ export async function applyCheckoutSession(runtime: Runtime, attemptId: string, 
     await failAttempt(runtime, attemptId, 'expired', 'The Checkout page closed without a payment.', 'expired', false);
   } else if (final && session.status === 'complete') {
     const intent = ref(session.payment_intent) ? await stripeRequest(stripeConfig(runtime), 'GET', `/v1/payment_intents/${encodeURIComponent(ref(session.payment_intent)!)}`) : null;
-    // A bank debit settles in days (or waits on microdeposit verification): it stays open for the async payment events.
+    // A bank debit settles in days (or waits on microdeposit verification), and its PaymentIntent can read succeeded
+    // before the session reads paid: any live intent stays open for the async payment events or the next reconcile.
+    // Only a failed or missing payment closes the attempt, since a closed attempt never credits.
     if (intent?.status === 'requires_payment_method' || intent?.status === 'canceled') await failAttempt(runtime, attemptId, 'async_payment_failed', 'The payment did not complete.', 'failed', false);
-    else if (intent?.status !== 'processing' && intent?.status !== 'requires_action') await failAttempt(runtime, attemptId, 'expired', 'The Checkout page closed without a payment.', 'expired', false);
+    else if (!intent) await failAttempt(runtime, attemptId, 'expired', 'The Checkout page closed without a payment.', 'expired', false);
   }
   return (await readAttempt(runtime.db, attemptId))?.status ?? 'missing';
 }

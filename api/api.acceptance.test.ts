@@ -23033,6 +23033,21 @@ describe('Billing: Stripe', () => {
     try { assert.equal((await deliver('checkout.session.async_payment_succeeded', failed.s)).body.outcome, 'processed'); } finally { errors.mock.restore(); }
     assert.ok(errors.mock.calls.some(c => String(c.arguments[0]).includes('BILLING_LATE_PAYMENT')));
     assert.deepEqual([(await account()).balance, (await ledger()).length], [String(10_000n * UC), 1], 'A failed debit never credits, even after a late event.');
+
+    // The PaymentIntent can read succeeded while Checkout still reads unpaid: payment_intent.succeeded and reconciliation
+    // in that gap keep the attempt open, and the session's own paid event credits it once.
+    const ahead = await open();
+    await deliver('checkout.session.completed', ahead.s);
+    ahead.pi.status = 'succeeded';
+    assert.equal((await deliver('payment_intent.succeeded', ahead.pi)).body.outcome, 'processed');
+    await backdate(ahead.attemptId, 3600);
+    assert.equal(await stripe.reconcileAttempt(runtime, ahead.attemptId), 'pending', 'A settled intent behind an unpaid session is not closed.');
+    assert.deepEqual([(await attempt(ahead.attemptId)).status, (await account()).balance], ['pending', String(10_000n * UC)]);
+    ahead.s.payment_status = 'paid';
+    for (let i = 0; i < 2; i++) assert.equal((await deliver('checkout.session.async_payment_succeeded', ahead.s)).body.outcome, 'processed');
+    assert.equal(await stripe.reconcileAttempt(runtime, ahead.attemptId), 'succeeded');
+    assert.deepEqual([(await attempt(ahead.attemptId)).status, (await account()).balance], ['succeeded', String(20_000n * UC)]);
+    assert.deepEqual((await ledger()).map(r => r.source_id).sort(), [`attempt:${ahead.attemptId}`, `attempt:${bank.attemptId}`].sort(), 'Credited once.');
   });
 
   test('Stripe webhook: a bad or stale signature and the other Stripe mode are refused; events that are not Nightmail\'s are ignored', async t => {
