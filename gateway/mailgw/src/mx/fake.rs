@@ -1,0 +1,505 @@
+//! In-process stand-ins for the object store (S3's PutObject and HeadObject) and for `POST /internal/v1/mx`, which fail
+//! on request. Each operation has a [`Script`]: what happens to its next calls, then to every later one.
+use super::api::PATH;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::{DateTime, Utc};
+use hmac::{Hmac, Mac};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    pin::pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    task::{JoinHandle, JoinSet, spawn_blocking},
+};
+
+pub const KEY: &str = "test-key-test-key-test-key-test-key";
+pub const BUCKET: &str = "inbound";
+
+/// What happens to one call.
+#[derive(Clone, Debug, Default)]
+pub enum Fault {
+    #[default]
+    None,
+    /// Wait, then apply and answer, also when the client has given up by then.
+    Delay(Duration),
+    /// Read the request and never answer.
+    Hang,
+    /// Answer with this status, not applied.
+    Status(u16),
+    /// Answer with this status and body, not applied.
+    Answer(u16, Vec<u8>),
+    /// Close the connection, not applied.
+    Close,
+    /// Apply, then close the connection without answering.
+    ApplyThenClose,
+    /// Store: keep the object under another object's checksum, and answer success.
+    WrongChecksum,
+}
+
+/// One operation's faults and calls.
+#[derive(Clone, Default)]
+pub struct Script(Arc<Mutex<Calls>>);
+#[derive(Default)]
+struct Calls {
+    next: VecDeque<Fault>,
+    then: Fault,
+    bodies: Vec<Vec<u8>>,
+}
+impl Script {
+    /// What happens to the next calls, one each.
+    pub fn script(&self, faults: impl IntoIterator<Item = Fault>) {
+        self.0.lock().unwrap().next.extend(faults);
+    }
+    /// What happens to every call after those.
+    pub fn always(&self, fault: Fault) {
+        self.0.lock().unwrap().then = fault;
+    }
+    pub fn calls(&self) -> usize {
+        self.0.lock().unwrap().bodies.len()
+    }
+    /// The body of every call, in order.
+    pub fn bodies(&self) -> Vec<Vec<u8>> {
+        self.0.lock().unwrap().bodies.clone()
+    }
+    fn call(&self, body: &[u8]) -> Fault {
+        let mut calls = self.0.lock().unwrap();
+        calls.bodies.push(body.to_vec());
+        let then = calls.then.clone();
+        calls.next.pop_front().unwrap_or(then)
+    }
+}
+
+/// Runs a future with the clock paused and 25 times faster than real time, with loopback calls still answered in time:
+/// the clock only moves after a real pause in which they can be.
+pub async fn fast<F: Future>(work: F) -> F::Output {
+    let mut work = pin!(work);
+    tokio::time::pause();
+    let output = loop {
+        // A blocking task in flight keeps Tokio from jumping to the next timer by itself.
+        let real = spawn_blocking(|| std::thread::sleep(Duration::from_millis(2)));
+        tokio::select! {
+            output = &mut work => break output,
+            _ = real => tokio::time::advance(Duration::from_millis(50)).await,
+        }
+    };
+    tokio::time::resume();
+    output
+}
+
+#[derive(Clone)]
+pub struct Object {
+    pub bytes: Vec<u8>,
+    /// Base64, as the store keeps it.
+    pub sha256: String,
+}
+type Objects = Arc<Mutex<HashMap<String, Object>>>;
+type Log = Arc<Mutex<Vec<String>>>;
+
+pub struct FakeStore {
+    /// The endpoint; objects are at `/{BUCKET}/staging/{id}`.
+    pub url: String,
+    pub put: Script,
+    pub head: Script,
+    objects: Objects,
+    refused: Log,
+    server: Server,
+}
+impl FakeStore {
+    pub async fn start() -> Self {
+        let (put, head) = (Script::default(), Script::default());
+        let (objects, refused) = (Objects::default(), Log::default());
+        let handler = {
+            let (put, head) = (put.clone(), head.clone());
+            let (objects, refused) = (objects.clone(), refused.clone());
+            move |request: &Request| {
+                let objects = objects.clone();
+                let key = request.path.split('?').next().unwrap_or_default();
+                let key = key.strip_prefix(&format!("/{BUCKET}/")).unwrap_or_default();
+                let reply = match request.method.as_str() {
+                    _ if key.is_empty() => Err("a bucket or a key that isn't ours"),
+                    "HEAD" => Ok(head_object(&objects, key)),
+                    "PUT" => check_put(request).map(|()| put_object(objects, key, request)),
+                    _ => Err("a method the store's credential doesn't have"),
+                };
+                let script = if request.method == "HEAD" {
+                    &head
+                } else {
+                    &put
+                };
+                match reply {
+                    Ok(apply) => (script.call(&request.body), apply),
+                    Err(why) => refuse(&refused, 403, why),
+                }
+            }
+        };
+        let server = Server::start(handler).await;
+        Self {
+            url: server.url.clone(),
+            put,
+            head,
+            objects,
+            refused,
+            server,
+        }
+    }
+    pub fn object(&self, id: &str) -> Option<Object> {
+        let objects = self.objects.lock().unwrap();
+        objects.get(&format!("staging/{id}")).cloned()
+    }
+    pub fn objects(&self) -> usize {
+        self.objects.lock().unwrap().len()
+    }
+    /// Why each request that broke the contract was refused.
+    pub fn refused(&self) -> Vec<String> {
+        self.refused.lock().unwrap().clone()
+    }
+}
+fn check_put(request: &Request) -> Result<(), &'static str> {
+    let header = |name: &str| request.headers.get(name).map(String::as_str);
+    if header("content-length") != Some(&request.body.len().to_string()) {
+        return Err("no content length");
+    }
+    if header("x-amz-checksum-sha256") != Some(&STANDARD.encode(Sha256::digest(&request.body))) {
+        return Err("no checksum of the object");
+    }
+    if header("if-match").or(header("if-none-match")).is_some() {
+        return Err("a conditional write");
+    }
+    if !header("authorization").is_some_and(|value| value.starts_with("AWS4-HMAC-SHA256 ")) {
+        return Err("no signature");
+    }
+    Ok(())
+}
+fn put_object(objects: Objects, key: &str, request: &Request) -> Apply {
+    let (key, bytes) = (key.to_owned(), request.body.clone());
+    Box::new(move |fault| {
+        let sha256 = match fault {
+            Fault::WrongChecksum => Sha256::digest(b"another object"),
+            _ => Sha256::digest(&bytes),
+        };
+        let sha256 = STANDARD.encode(sha256);
+        objects
+            .lock()
+            .unwrap()
+            .insert(key, Object { bytes, sha256 });
+        Reply::new(200, vec![])
+    })
+}
+fn head_object(objects: &Objects, key: &str) -> Apply {
+    let object = objects.lock().unwrap().get(key).cloned();
+    Box::new(move |_| match object {
+        None => Reply::new(404, vec![]),
+        Some(object) => Reply {
+            status: 200,
+            headers: format!("x-amz-checksum-sha256: {}\r\n", object.sha256),
+            length: object.bytes.len(),
+            body: vec![],
+        },
+    })
+}
+
+pub struct FakeApi {
+    pub url: String,
+    pub host: Script,
+    pub commit: Script,
+    claimed: Arc<Mutex<HashSet<String>>>,
+    commits: Commits,
+    refused: Log,
+    server: Server,
+}
+type Commits = Arc<Mutex<HashMap<String, Value>>>;
+impl FakeApi {
+    /// With a store, a commit is refused unless the object is there with its size and checksum, as the API does.
+    pub async fn start(store: Option<&FakeStore>) -> Self {
+        let (host, commit) = (Script::default(), Script::default());
+        let claimed = Arc::<Mutex<HashSet<String>>>::default();
+        let (commits, refused) = (Commits::default(), Log::default());
+        let objects = store.map(|store| store.objects.clone());
+        let handler = {
+            let (host, commit, claimed) = (host.clone(), commit.clone(), claimed.clone());
+            let (commits, refused) = (commits.clone(), refused.clone());
+            move |request: &Request| {
+                let body = match check_signed(request) {
+                    Ok(body) => body,
+                    Err(why) => return refuse(&refused, 403, why),
+                };
+                let hosts = claimed.lock().unwrap().clone();
+                if body["op"] == "host" {
+                    let claimed = hosts.contains(body["host"].as_str().unwrap_or_default());
+                    let apply: Apply = Box::new(move |_| Reply::json(json!({"claimed":claimed})));
+                    return (host.call(&request.body), apply);
+                }
+                if let Err(why) = check_commit(&body) {
+                    return refuse(&refused, 422, why);
+                }
+                let (objects, commits) = (objects.clone(), commits.clone());
+                let refused = refused.clone();
+                let apply: Apply = Box::new(move |_| {
+                    let id = body["id"].as_str().unwrap_or_default().to_owned();
+                    let kept = objects.is_none_or(|objects| {
+                        let objects = objects.lock().unwrap();
+                        objects
+                            .get(&format!("staging/{id}"))
+                            .is_some_and(|object| same(object, &body))
+                    });
+                    if !kept {
+                        return Reply::new(409, vec![]);
+                    }
+                    let recorded = recipients(&body)
+                        .filter(|address| hosts.contains(&host_of(address)))
+                        .count();
+                    let mut commits = commits.lock().unwrap();
+                    if recorded > 0 {
+                        let first = commits.entry(id).or_insert_with(|| body.clone());
+                        if *first != body {
+                            refused.lock().unwrap().push("a repeat that differs".into());
+                            return Reply::new(409, vec![]);
+                        }
+                    }
+                    Reply::json(json!({"recorded":recorded,"queued":recorded}))
+                });
+                (commit.call(&request.body), apply)
+            }
+        };
+        let server = Server::start(handler).await;
+        Self {
+            url: server.url.clone(),
+            host,
+            commit,
+            claimed,
+            commits,
+            refused,
+            server,
+        }
+    }
+    pub fn claim(&self, host: &str) {
+        self.claimed.lock().unwrap().insert(host.to_owned());
+    }
+    pub fn unclaim(&self, host: &str) {
+        self.claimed.lock().unwrap().remove(host);
+    }
+    /// The recorded messages by ID, each once however often it was sent.
+    pub fn commits(&self) -> HashMap<String, Value> {
+        self.commits.lock().unwrap().clone()
+    }
+    /// Why each request that broke the contract was refused.
+    pub fn refused(&self) -> Vec<String> {
+        self.refused.lock().unwrap().clone()
+    }
+    /// Waits for a client to close before it took a whole answer: how much of it was sent.
+    pub async fn cut_off(&self) -> usize {
+        let mut cut_off = self.server.cut_off.clone();
+        let sent = cut_off.wait_for(Option::is_some).await.unwrap();
+        sent.unwrap_or_default()
+    }
+}
+fn recipients(body: &Value) -> impl Iterator<Item = &str> {
+    let list = body["recipients"].as_array();
+    list.into_iter().flatten().filter_map(Value::as_str)
+}
+fn host_of(address: &str) -> String {
+    let host = address.rsplit_once('@').map(|(_, host)| host);
+    host.unwrap_or_default().to_ascii_lowercase()
+}
+fn same(object: &Object, body: &Value) -> bool {
+    let sha256 = hex::decode(body["sha256"].as_str().unwrap_or_default()).unwrap_or_default();
+    body["size"] == object.bytes.len() && STANDARD.encode(sha256) == object.sha256
+}
+fn check_signed(request: &Request) -> Result<Value, &'static str> {
+    let header = |name: &str| {
+        let value = request.headers.get(name).map(String::as_str);
+        value.unwrap_or_default()
+    };
+    if request.method != "POST" || request.path != PATH {
+        return Err("another path");
+    }
+    if header("content-type") != "application/json" || request.body.len() > 64 << 10 {
+        return Err("not a JSON body of at most 64 KiB");
+    }
+    let (at, content, scope) = (
+        header("x-bane-timestamp"),
+        header("x-bane-content"),
+        header("x-bane-scope"),
+    );
+    let seconds: i64 = at.parse().unwrap_or_default();
+    if at.len() != 10 || (Utc::now().timestamp() - seconds).abs() > 60 {
+        return Err("a timestamp that isn't now");
+    }
+    if content != hex::encode(Sha256::digest(&request.body)) {
+        return Err("a body that isn't the one signed");
+    }
+    let mut mac = Hmac::<Sha256>::new_from_slice(KEY.as_bytes()).unwrap();
+    mac.update(format!("POST\n{PATH}\n{at}\n{content}\n{scope}").as_bytes());
+    if header("x-bane-signature") != hex::encode(mac.finalize().into_bytes()) {
+        return Err("a wrong signature");
+    }
+    let body: Value = serde_json::from_slice(&request.body).map_err(|_| "not JSON")?;
+    let host = match body["op"].as_str() {
+        Some("host") => body["host"].as_str().unwrap_or_default().to_owned(),
+        Some("commit") => host_of(recipients(&body).next().unwrap_or_default()),
+        _ => return Err("an unknown operation"),
+    };
+    if scope != hex::encode(Sha256::digest(host.to_ascii_lowercase())) {
+        return Err("a scope that isn't the host's");
+    }
+    Ok(body)
+}
+fn check_commit(body: &Value) -> Result<(), &'static str> {
+    let id = body["id"].as_str().and_then(|id| id.strip_prefix("mx-"));
+    let crockford = |c: char| "0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(c);
+    if !id.is_some_and(|id| id.len() == 26 && id.chars().all(crockford)) {
+        return Err("an ID that isn't ours");
+    }
+    if !(1..=40 << 20).contains(&body["size"].as_u64().unwrap_or_default()) {
+        return Err("a size outside the limits");
+    }
+    let at = body["receivedAt"].as_str().unwrap_or_default();
+    let at: DateTime<Utc> = at.parse().map_err(|_| "no receive time")?;
+    if (Utc::now() - at).abs() > chrono::Duration::minutes(5) {
+        return Err("a receive time that isn't now");
+    }
+    if !(1..=100).contains(&recipients(body).count()) {
+        return Err("not 1 to 100 recipients");
+    }
+    Ok(())
+}
+fn refuse(log: &Log, status: u16, why: &str) -> (Fault, Apply) {
+    log.lock().unwrap().push(why.to_owned());
+    (Fault::None, Box::new(move |_| Reply::new(status, vec![])))
+}
+
+struct Request {
+    method: String,
+    path: String,
+    /// Names in lower case.
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+struct Reply {
+    status: u16,
+    headers: String,
+    length: usize,
+    body: Vec<u8>,
+}
+impl Reply {
+    fn new(status: u16, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            headers: String::new(),
+            length: body.len(),
+            body,
+        }
+    }
+    fn json(body: Value) -> Self {
+        Self::new(200, body.to_string().into_bytes())
+    }
+}
+/// Does what the request asks and gives its answer.
+type Apply = Box<dyn FnOnce(&Fault) -> Reply + Send>;
+
+/// HTTP/1.1, one request per connection, until it is dropped.
+struct Server {
+    url: String,
+    cut_off: watch::Receiver<Option<usize>>,
+    task: JoinHandle<()>,
+}
+impl Server {
+    async fn start(handler: impl Fn(&Request) -> (Fault, Apply) + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (cut_off, watching) = watch::channel(None);
+        let shared = Arc::new((handler, cut_off));
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let shared = shared.clone();
+                connections.spawn(async move {
+                    let (handler, cut_off) = &*shared;
+                    if let Some(sent) = exchange(stream, handler).await {
+                        cut_off.send_replace(Some(sent));
+                    }
+                });
+            }
+        });
+        Self {
+            url,
+            cut_off: watching,
+            task,
+        }
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+/// One request and its answer. How much of the answer was sent, when the client closed before all of it.
+async fn exchange(
+    mut stream: TcpStream,
+    handler: &impl Fn(&Request) -> (Fault, Apply),
+) -> Option<usize> {
+    let request = read_request(&mut stream).await?;
+    let (fault, apply) = handler(&request);
+    let reply = match &fault {
+        Fault::None | Fault::WrongChecksum => apply(&fault),
+        Fault::Delay(time) => {
+            tokio::time::sleep(*time).await;
+            apply(&fault)
+        }
+        Fault::Hang => std::future::pending().await,
+        Fault::Status(status) => Reply::new(*status, vec![]),
+        Fault::Answer(status, body) => Reply::new(*status, body.clone()),
+        Fault::Close => return None,
+        Fault::ApplyThenClose => {
+            apply(&fault);
+            return None;
+        }
+    };
+    let head = format!(
+        "HTTP/1.1 {} Scripted\r\n{}content-length: {}\r\nconnection: close\r\n\r\n",
+        reply.status, reply.headers, reply.length
+    );
+    stream.write_all(head.as_bytes()).await.ok()?;
+    let mut sent = 0;
+    for chunk in reply.body.chunks(64 << 10) {
+        if stream.write_all(chunk).await.is_err() {
+            return Some(sent);
+        }
+        sent += chunk.len();
+    }
+    None
+}
+async fn read_request(stream: &mut TcpStream) -> Option<Request> {
+    let mut head = vec![];
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.ok()?);
+    }
+    let head = String::from_utf8(head).ok()?;
+    let mut lines = head.lines();
+    let mut start = lines.next()?.split(' ');
+    let (method, path) = (start.next()?.to_owned(), start.next()?.to_owned());
+    let headers: HashMap<String, String> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
+        .collect();
+    if headers.contains_key("expect") {
+        let go_on = b"HTTP/1.1 100 Continue\r\n\r\n";
+        stream.write_all(go_on).await.ok()?;
+    }
+    let length = headers.get("content-length").map_or(Ok(0), |v| v.parse());
+    let mut body = vec![0; length.ok().filter(|length: &usize| *length <= 64 << 20)?];
+    stream.read_exact(&mut body).await.ok()?;
+    Some(Request {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
