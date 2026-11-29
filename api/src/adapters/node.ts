@@ -30,16 +30,19 @@ export function isGlobalAddress(ip: string): boolean {
 }
 // The acceptance suite's Rust front (.github/scripts/acceptance.sh, API_TARGET=rust) connects over loopback and names the
 // client in clientIpHeader. Trusting it is for that fixture only: server.ts refuses to start with the setting anywhere else.
-const isLoopback = (address: string) => isIP(address) !== 0 && /^(?:(?:::ffff:)?127\.|::1$)/i.test(address);
+// An address with a zone (fe80::1%en0) is never one of these.
+const isLoopback = (address: string) => isIP(address) !== 0 && !address.includes('%') && /^(?:(?:::ffff:)?127\.|::1$)/i.test(address);
+const loopbackOrigin = (url: string | undefined) => { try { return isLoopback(new URL(url ?? '').hostname.replace(/^\[|\]$/g, '')); } catch { return false; } };
 export function trustedFront(env: Record<string, string | undefined>): boolean {
   if (env.NIGHTMAIL_TEST_TRUSTED_FRONT === undefined) return false;
-  if (env.NIGHTMAIL_TEST_TRUSTED_FRONT !== '1' || !isLoopback(env.HOST ?? '') || env.ENABLE_LIVE_SES !== 'false')
-    throw new ApiError(503, 'TEST_TRUSTED_FRONT_REFUSED', 'NIGHTMAIL_TEST_TRUSTED_FRONT is for tests: it must be 1, with a loopback address in HOST and ENABLE_LIVE_SES=false. Unset it.');
+  // PUBLIC_URL too: an installation people reach by name behind a proxy on the same host listens on loopback as well.
+  if (env.NIGHTMAIL_TEST_TRUSTED_FRONT !== '1' || !isLoopback(env.HOST ?? '') || !loopbackOrigin(env.PUBLIC_URL) || env.ENABLE_LIVE_SES !== 'false')
+    throw new ApiError(503, 'TEST_TRUSTED_FRONT_REFUSED', 'NIGHTMAIL_TEST_TRUSTED_FRONT is for tests: it must be 1, with a loopback address in HOST and in PUBLIC_URL and ENABLE_LIVE_SES=false. Unset it.');
   return true;
 }
 /** The client's address: the socket's peer, or the one a trusted front on loopback names. */
 export const clientAddress = (front: boolean, socket: string | undefined, header: string | null) =>
-  front && header !== null && isLoopback(socket ?? '') && isIP(header) !== 0 ? header : socket;
+  front && header !== null && isLoopback(socket ?? '') && isIP(header) !== 0 && !header.includes('%') ? header : socket;
 const guardedLookup: LookupFunction = (hostname, options, callback) => {
   dns.lookup(hostname, { ...options, all: true }, (error, addresses) => {
     if (error) return callback(error, '');
