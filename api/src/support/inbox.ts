@@ -793,7 +793,7 @@ export function registerSupportInbox(app: App) {
         concat_ws(E'\n', c.subject, (SELECT string_agg(m.text, E'\n' ORDER BY m.seq) FROM support_messages m WHERE m.conversation_id = c.id AND m.author = 'customer')) AS written,
         (SELECT name FROM nightmail_users WHERE id = ${operator.userId}) AS own
       FROM c`);
-    const checked = operatorAgentGate(text, { emails: scope!.emails, allowedIds: scope!.ids, allowedNames: scope!.names, theirs: namedIn(scope!.written), promptFragments: [], supportAddress: addresses.support,
+    const checked = operatorAgentGate(text, { emails: scope!.emails, allowedIds: scope!.ids, allowedNames: scope!.names, theirs: namedIn(scope!.written), supportAddress: addresses.support,
       linkOrigins: LINK_ORIGINS, ownName: scope!.own });
     if (!checked.ok) throw new CheckRefusal(checked.reasons, `Nothing was sent. The reply has ${listed(checked.reasons.map(reason => CHECK_WORDS[reason] ?? reason))}. Send it from the dashboard if it is intended.`);
   }
@@ -839,7 +839,7 @@ export function registerSupportInbox(app: App) {
     const draft = await heldDraft(tx, id, messageId), written = draft.text.trim(), asWritten = conversation.channel === 'email' ? plainText(written) : written;
     // What the check held stays held for an agent, as written or edited: a person sends it from the dashboard.
     if (operator.agent && draft.reason === 'gate') throw new CheckRefusal(['held by the output check'],
-      'Nothing was sent. The support AI’s answer was held by the same check, so only a person can send it, from the dashboard. Write a fresh reply instead.');
+      'Nothing was sent. The support AI’s answer was held by its own output check, so only a person can send it, from the dashboard. Write a fresh reply instead.');
     const unchanged = edited === undefined || edited === written || edited === asWritten, fresh = draft.reason ? FRESH_REPLY[draft.reason] : undefined;
     if (fresh && unchanged) throw new ApiError(409, 'SUPPORT_DRAFT_FRESH_REPLY', `${fresh}, so it can’t be sent. Write a fresh reply.`, 'text');
     // As written, it would answer an earlier moment than a reply the customer already has: staff edit it, or discard it.

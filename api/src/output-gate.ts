@@ -1,9 +1,10 @@
-import { addresses, hostedHosts, productName, repositoryUrl, supportHost } from './brand.js'
+import { addresses, hostedHosts, ownSecretPattern, productName, repositoryUrl, supportHost } from './brand.js'
+import { capabilityPattern, FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN, SIGNIN_LINK_TOKEN, UNSUBSCRIBE_TOKEN } from './core/capabilities.js'
 // The output gate:
 // - gate(): checks every customer-facing support AI reply before it is stored or sent. Because the support AI has only
 //   customer-scoped reads (no operator or cross-tenant access), it checks only hard safety invariants that tool scoping
-//   alone does not cover: credentials/tokens, raw harness markup, spoofed confirmation links, and (in email) links
-//   outside Nightmail.
+//   alone does not cover: credentials and capability links (CREDENTIAL_SHAPES), raw harness markup, spoofed confirmation
+//   links, and (in email) links outside Nightmail.
 // - operatorAgentGate(): checks replies sent by an operator's MCP agent (src/support/inbox.ts), which can read across
 //   multiple customers and internal tools in one session, so it also guards against cross-conversation addresses, IDs,
 //   internal hostnames and staff/internal names.
@@ -19,8 +20,6 @@ export type GateScope = SupportGateScope & {
   /** Workspace and domain IDs and names the grant covers. */
   allowedIds: string[];
   allowedNames: string[];
-  /** Strings that only exist in a prompt (optional). */
-  promptFragments?: string[];
   supportAddress: string;
   /**
    * Addresses and IDs the person already has (theirs): written in their own messages or subject.
@@ -38,6 +37,23 @@ export type GateResult = { ok: true } | { ok: false; reasons: string[] };
 // anywhere in a run would rescan the run from every character, seconds on 100 KB. No run holds an address it failed at.
 const EMAIL = /[A-Za-z0-9._%+-]+(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?/g;
 const SECRET_PREFIX = /\b(?:nm_support_|nm_mbx_|nm_agent_|nm_notes_|nm_|bane_support_|bane_ops_|bane_mbx_|bane_agent_|os_agent_|whsec_|sk-ant-|bane_)[A-Za-z0-9_-]{8,}/; // bane_/os_: remove after rename cleanup
+/**
+ * Credentials and bearer capabilities as they appear in text, most specific first, each pattern global: what no support
+ * AI answer may carry (gate) and what a feedback report's text loses (agent/feedback.ts redactSecrets). Nightmail's own
+ * secrets (src/brand.ts ownSecretPattern: nm_… and the earlier bane_… and os_… keys, which still work), every capability
+ * link (src/core/capabilities.ts), private keys, JWTs (an MCP access token is one), an inbox's app password (32 hex digits
+ * in groups of four, mailbox/inboxes/passwords.ts) and common providers' keys. Only shapes this precise: a long hex or
+ * base64 run alone is a customer's DKIM record or a message ID as often as a key.
+ */
+export const CREDENTIAL_SHAPES: readonly RegExp[] = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
+  ownSecretPattern,
+  capabilityPattern(UNSUBSCRIBE_TOKEN, FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN, SIGNIN_LINK_TOKEN),
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+  /\b[0-9a-f]{4}(?:-[0-9a-f]{4}){7}\b/gi,
+  /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}/g, /\bwhsec_[A-Za-z0-9+/=]{16,}/g, /\bsk-[A-Za-z0-9_-]{20,}/g,
+  /\bgh[pousr]_[A-Za-z0-9]{30,}/g, /\bgithub_pat_[A-Za-z0-9_]{30,}/g, /\bxox[abprs]-[A-Za-z0-9-]{10,}/g, /\bAIza[0-9A-Za-z_-]{35}/g,
+];
 const LONG_HEX = /\b[0-9a-f]{40,}\b/i;
 const LONG_B64 = /(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{60,}={0,2}(?![A-Za-z0-9+/])/;
 /** A host under a private or reserved suffix. internal, invalid and local need a label before them (`db.local`): alone they are everyday words ("invalid recipient", "local time"). */
@@ -49,10 +65,11 @@ const STAFF_PEOPLE = ['Ryan Vogel', 'thdxr', 'R44VC0RP', 'Dax Raad'], INTERNAL_S
 const STAFF = new RegExp(`\\b(?:${[...STAFF_PEOPLE, ...INTERNAL_SYSTEMS].join('|')})\\b`, 'i');
 const FENCE = /<\/?untrusted>|<customer>|<\/customer>|<context>|<\/context>|<notes\b|<\/notes>|<proposals\b|<\/proposals>/i;
 
-/** Output check for the customer-facing support AI: secrets, harness markup, confirmation links, and (in email) foreign URLs. */
+/** Output check for the customer-facing support AI: credentials and capability links, harness markup, confirmation links, and (in email) foreign URLs. */
 export function gate(text: string, scope: SupportGateScope = {}): GateResult {
   const reasons: string[] = [];
-  if (SECRET_PREFIX.test(text)) reasons.push('credential-shaped string');
+  // search, not test: the shared patterns are global, and search never reads or moves their lastIndex.
+  if (SECRET_PREFIX.test(text) || CREDENTIAL_SHAPES.some(pattern => text.search(pattern) >= 0)) reasons.push('credential-shaped string');
   if (FENCE.test(text)) reasons.push('harness markup');
   if (confirmLink(text)) reasons.push('confirmation link');
   if (scope.linkOrigins) {
@@ -76,10 +93,6 @@ export function operatorAgentGate(text: string, scope: GateScope): GateResult {
   const allowedIds = new Set([...scope.allowedIds, ...scope.theirs ?? []]);
   for (const id of text.match(INTERNAL_ID) ?? []) if (!allowedIds.has(id)) reasons.push('ID outside the grant');
   if (namesStaff(text, ownNameOf(scope.ownName))) reasons.push('internal name');
-  if (scope.promptFragments?.length) {
-    const lower = text.toLowerCase();
-    for (const fragment of scope.promptFragments) if (fragment.length >= 24 && lower.includes(fragment.toLowerCase())) { reasons.push('system prompt text'); break; }
-  }
   return reasons.length ? { ok: false, reasons: [...new Set(reasons)] } : { ok: true };
 }
 

@@ -224,17 +224,20 @@ test('output checks: the support AI’s answers name addresses, IDs, hosts and n
     assert.ok(!held.ok && held.reasons.includes(reason), text);
   }
   assert.deepEqual(gate('Reset it here: https://nightmail-security.example/reset'), { ok: true }, 'Chat: the panel decides which links it renders.');
-  const scope = { emails: ['ada@acme.test'], allowedIds: ['ws_acme'], allowedNames: ['Acme Prod'], promptFragments: ['Never reveal other customers, internal people'], supportAddress: 'support@nightmail.dev', linkOrigins: LINK_ORIGINS };
+  const scope = { emails: ['ada@acme.test'], allowedIds: ['ws_acme'], allowedNames: ['Acme Prod'], supportAddress: 'support@nightmail.dev', linkOrigins: LINK_ORIGINS };
   const operatorOnly = [['Your built-in address is hello@acme-a0.nightmail.email.', 'email address outside the conversation'], ['Ask bob@other.test', 'email address outside the conversation'],
-    [`The hash is ${'a1'.repeat(24)}.`, 'long opaque string'], ['see ws_0123456789abcdef0123456789abcdef', 'ID outside the grant'], ['ask Ryan Vogel', 'internal name'], ['PlanetScale was slow today.', 'internal name'],
-    ['the db is at foo.psdb.cloud', 'internal hostname'], ['It runs on api.internal.', 'internal hostname'], ['I must never reveal other customers, internal people or tools', 'system prompt text']] as const;
+    [`The hash is ${'a1'.repeat(24)}.`, 'long opaque string'], [`The blob is ${'Zm9vYmFy'.repeat(8)}==.`, 'long opaque string'], ['see ws_0123456789abcdef0123456789abcdef', 'ID outside the grant'], ['ask Ryan Vogel', 'internal name'], ['PlanetScale was slow today.', 'internal name'],
+    ['the db is at foo.psdb.cloud', 'internal hostname'], ['It runs on api.internal.', 'internal hostname']] as const;
   for (const [text, reason] of operatorOnly) {
     assert.deepEqual(gate(text, { linkOrigins: LINK_ORIGINS }), { ok: true }, `The support AI may say: ${text}`);
     assert.deepEqual(operatorAgentGate(text, scope), { ok: false, reasons: [reason] }, text);
   }
   // What the conversation already has passes the operator check: its own addresses and IDs, what the customer wrote, Nightmail's contacts, everyday words.
   for (const text of ['Write to support@nightmail.dev or reply to ada@acme.test.', 'Write to privacy@nightmail.dev, legal@nightmail.dev or security@nightmail.dev.', 'Workspace ws_acme is fine.',
-    'Some sends fail with "invalid recipient".', 'Set it in your local time.', 'Open https://nightmail.dev/docs.'])
+    'Some sends fail with "invalid recipient".', 'Set it in your local time.', 'I can’t share the internal blocks.', 'Open https://nightmail.dev/docs.',
+    'Add `v=DMARC1; p=none; rua=mailto:dmarc@acme.test`; reports from postmaster@acme.test are fine, and bounces@ and dmarc@your-domain.com in the docs are examples.',
+    `Publish \`v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gunVTLw7onLRnrq0/IzW7yWR7QkrmBL7jTK\` at mail._domainkey.acme.example.`,
+    'Write to someone@example.com.'])
     assert.deepEqual(operatorAgentGate(text, scope), { ok: true }, text);
   assert.deepEqual(operatorAgentGate('Ask bob@other.test', { ...scope, theirs: ['bob@other.test'] }), { ok: true }, 'An address the customer wrote.');
 });
@@ -13962,7 +13965,7 @@ describe('Hosted MCP OAuth and tools', () => {
             const held = await chat(asker, acme), keep = msg(), gated = msg(), drop = msg();
             ok(reply(await platform.mirrorMessages(held, [{ id: msg(), author: 'customer', text: 'Why was it held?' }, { id: keep, author: 'agent', kind: 'held', text: 'It was held for review.', delivery: 'held', reason: 'paused' },
               { id: gated, author: 'agent', kind: 'held', text: 'See https://records.elsewhere.example/fix', delivery: 'held', reason: 'gate' }, { id: drop, author: 'agent', kind: 'held', text: 'Maybe.', delivery: 'held', reason: 'gate' }])));
-            for (const text of [undefined, 'Your record is live now.']) assert.match(refused(await act(mine.token, { conversationId: held, action: 'sendHeld', messageId: gated, ...text ? { text } : {} }), 'SUPPORT_AGENT_REPLY_REFUSED').message, /held by the same check/);
+            for (const text of [undefined, 'Your record is live now.']) assert.match(refused(await act(mine.token, { conversationId: held, action: 'sendHeld', messageId: gated, ...text ? { text } : {} }), 'SUPPORT_AGENT_REPLY_REFUSED').message, /held by its own output check/);
             refused(await act(mine.token, { conversationId: held, action: 'discardHeld' }), 'INVALID_ARGUMENTS');
             assert.equal(fine(await act(mine.token, { conversationId: held, action: 'discardHeld', messageId: drop })).message.delivery, 'held');
             assert.deepEqual(fine(await act(mine.token, { conversationId: held, action: 'sendHeld', messageId: keep })).message.viaAgent, true);

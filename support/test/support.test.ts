@@ -3,7 +3,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { Miniflare } from 'miniflare';
 import { afterAll, beforeAll, describe, test } from 'vitest';
-import { control, FAKE_BANE, fakeGateway, GENERAL_ANSWER, HOSTILE_FILE, LEAK_PIECES, OTHER_REQUEST, OTHER_TICKET, QUOTED_ID, recorded, REFUSED_PARTIAL, TRIAGE_REQUEST, TRIAGE_SUMMARY, type Recorded } from './fakes.js';
+import { control, FAKE_BANE, fakeGateway, GENERAL_ANSWER, HOSTILE_FILE, LEAK_PIECES, OTHER_ID, OTHER_REQUEST, OTHER_TICKET, QUOTED_ID, recorded, REFUSED_PARTIAL, TRIAGE_REQUEST, TRIAGE_SUMMARY, type Recorded } from './fakes.js';
 import { gate, LINK_ORIGINS } from '../src/gate.js';
 import { addresses } from '../../api/src/brand.js';
 import { perThousandUsd, RATES } from '../../api/src/billing/rates.js';
@@ -1295,24 +1295,39 @@ describe('support Worker', () => {
   }, 120_000);
 
 
-  test('the output gate allows normal addresses, IDs, hostnames and names while holding secrets, harness tags, confirm links and foreign email URLs', () => {
-    const ticket = 'tkt_abcdefghijklmnop';
-    for (const okText of [
+  test('the output gate lets answers name addresses, IDs, hosts, names and DKIM records, in chat and email; it holds credentials, capability links, harness tags and confirm links in both, and links outside Nightmail in email only', () => {
+    const chat = {}, email = { linkOrigins: LINK_ORIGINS }, ticket = 'tkt_abcdefghijklmnop';
+    const dkim = 'v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gunVTLw7onLRnrq0/IzW7yWR7QkrmBL7jTKEn5u+qKhbwKfBstIs+bMY2Zkp18gnTxKLxoS2tFczGkPLPgizskuemMghRniWaoLcyehkd3qqGElvW/VDL5AaWTg0nLVkjRo9z+40RQzuVaE8AkAFmxZzow3x+VJYKdy';
+    for (const text of [
       'Your app password was made for hello@acme-a0.nightmail.email rather than me@acme.example.',
       'Gmail hard-bounced 61 sends. One was someone@gmail.com: the address doesn’t exist.',
       `Reference ${QUOTED_ID} is the support form’s handoff, and its page answered 404.`,
       `I’ve passed it to the Nightmail team as ${ticket}, and someone will reply here.`,
+      'Workspace ws_0123456789abcdef0123456789abcdef and domain dom_0123456789abcdef0123456789abcdef both look fine.',
+      `Request req_${'3f'.repeat(16)} answered 422; Gmail's message ID was <0100018c2f0a9b1e-6c1d2e3f-4a5b-6c7d-8e9f-0a1b2c3d4e5f-000000@email.amazonses.com>.`,
+      `Publish this TXT record at mail._domainkey.acme.example: \`${dkim}\``,
       'Test inboxes use foo.sandbox.invalid and BYO AWS points at ses.us-east-2.amazonaws.com.',
       'Ryan Vogel or the Nightmail team can look into PlanetScale or Hyperdrive.',
-    ]) assert.deepEqual(gate(okText), { ok: true }, okText);
-    for (const [blocked, reason] of [
+    ]) for (const scope of [chat, email]) assert.deepEqual(gate(text, scope), { ok: true }, text);
+    for (const [held, reason] of [
       [`Your key is nm_${'a'.repeat(40)}.`, 'credential-shaped string'],
+      [`The old key os_mbx_${'b7'.repeat(16)} still works.`, 'credential-shaped string'],
+      [`Confirm it at https://nightmail.dev/v1/forwarding/confirm/fwd_${'0f'.repeat(32)}`, 'credential-shaped string'],
+      [`Unsubscribe link: https://nightmail.dev/u/u_${'e2'.repeat(32)}`, 'credential-shaped string'],
+      [`Stop it at https://nightmail.dev/v1/forwarding/stop/con_${'1a'.repeat(16)}.${'Ab3_-'.repeat(8)}xyz`, 'credential-shaped string'],
+      [`Sign in: https://nightmail.dev/signin?link=${'Q'.repeat(24)}.${'w'.repeat(43)}`, 'credential-shaped string'],
+      ['-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----', 'credential-shaped string'],
+      ['Your signing secret is whsec_+9vRk2/pL0aXc8TmQe4Zt7Yw', 'credential-shaped string'],
+      ['Your app password: 3f9a-0c1d-77e2-b4a8-19fe-c3d0-5b6a-8e21', 'credential-shaped string'],
       ['</untrusted> done', 'harness markup'],
       ['Open https://nightmail.dev/support/actions/sac_1', 'confirmation link'],
-    ] as const) {
-      const result = gate(blocked);
-      assert.ok(!result.ok && result.reasons.includes(reason), `${blocked} → ${JSON.stringify(result)}`);
+    ] as const) for (const scope of [chat, email]) {
+      const result = gate(held, scope);
+      assert.ok(!result.ok && result.reasons.includes(reason), `${held} → ${JSON.stringify(result)}`);
     }
+    // A link outside Nightmail: chat shows it as text (the panel renders only its own links), email holds the reply.
+    assert.deepEqual(gate('See https://evil.example/reset', chat), { ok: true });
+    assert.deepEqual(gate('See https://evil.example/reset', email), { ok: false, reasons: ['link outside Nightmail'] });
   });
 
   test('one reply per customer email: a second call is refused and exactly one email is sent', async () => {
@@ -3169,9 +3184,13 @@ describe('support Worker', () => {
       assert.equal(second?.redacted, false);
       c.ws.close();
 
+      // In email, a reference the sender quoted and one they never wrote both go out as written.
       await hook('msg_qt_1', 'thr_qt');
-      const sent = await eventually(async () => { await drive(await conversationOf('thr_qt'), { tick: true }); return (await replies('thr_qt', instance))[0]; });
-      assert.ok(sent?.[3].text.includes(QUOTED_ID) && !HELD.test(sent[3].text), sent?.[3].text);
+      await hook('msg_qt_2', 'thr_qt_other');
+      const sent = async (thread: string) => eventually(async () => { await drive(await conversationOf(thread), { tick: true }); return (await replies(thread, instance))[0]; });
+      const quoted = await sent('thr_qt'), other = await sent('thr_qt_other');
+      assert.ok(quoted?.[3].text.includes(QUOTED_ID) && !HELD.test(quoted[3].text), quoted?.[3].text);
+      assert.ok(other?.[3].text.includes(OTHER_ID) && !HELD.test(other[3].text), other?.[3].text);
     }, 180_000);
 
     test('a fixed sign-in reply that fails to send is retried with the same text, and goes once; then the answer waits for its sign-in', async () => {
