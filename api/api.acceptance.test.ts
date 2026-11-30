@@ -800,10 +800,16 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
     assert.deepEqual({ ...listed, annotations: undefined }, { ...tool, annotations: undefined }, tool.name);
   }
   for (const {name,action,operation} of resourceInventory()) {
-    const schema = plain.find(t=>t.name===name)!.inputSchema as Json;
-    // A resource with one action (sendFeedback) lists that action's arguments without a branch.
-    const branch = schema.oneOf ? schema.oneOf.find((v:Json)=>v.properties.action.const===action) : schema;
-    assert.ok(branch, `${name}.${action}`); assert.deepEqual(branch.required ?? [], catalog.get(operation)!.tool.inputSchema.required ?? []);
+    const schema = plain.find(t=>t.name===name)!.inputSchema as Json, required: string[] = catalog.get(operation)!.tool.inputSchema.required ?? [];
+    // A resource with one action (sendFeedback) lists that action's arguments, with their required list. Any other names each
+    // action's arguments in its action argument's description: every required one, as name or name.field, and confirm.
+    if (!schema.properties.action) assert.deepEqual(schema.required ?? [], required, `${name}.${action}`);
+    else {
+      assert.ok(schema.properties.action.enum.includes(action), `${name}.${action}`);
+      const listed = (schema.properties.action.description ?? '').split('; ').find((x: string) => x.startsWith(action + ': '))?.slice(action.length + 2).split(', ') ?? [];
+      for (const k of required) assert.ok(listed.some((x: string) => x === k || x.startsWith(k + '.')), `${name}.${action} lists ${k}`);
+      for (const k of required) if (k !== 'confirm') assert.ok(schema.properties[k], `${name}.${action}: ${k} is a property`);
+    }
     // Every required field and required array item in the plain summary keeps a concrete schema (never empty {}).
     const checkReq = (node: Json, at: string) => {
       for (const req of (node?.required ?? []) as string[]) {
@@ -814,11 +820,68 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
         checkReq(prop, `${at}.${req}`);
       }
     };
-    checkReq(branch, `${name}.${action}`);
+    checkReq({ properties: schema.properties, required: required.filter(k => k !== 'confirm') }, `${name}.${action}`);
   }
   for (const tool of [...plain, ...[...catalog.values()].map(op=>op.tool)]) assert.ok(tool.description && tool.description.length <= 400, tool.name);
   // Campaign delivery controls are owner/admin only; MCP listings follow REST, so a member's grant is never offered them.
   for (const name of ['sendCampaign', 'scheduleCampaign', 'unscheduleCampaign', 'rescheduleCampaign', 'pauseCampaign', 'resumeCampaign', 'setCampaignPacing', 'cancelCampaign']) assert.equal(catalog.get(name)?.ownerOnly, true, name);
+});
+/**
+ * What a tool's input schema must be for the model APIs agents run on to accept it, as their documentation and error
+ * messages state it (checked November 2026). Every listing (root rules):
+ * - MCP: inputSchema is an object schema (type "object"). https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/schema/2025-11-25/schema.ts
+ * - Anthropic Messages API: input_schema has type "object"; a 400 "input_schema does not support oneOf, allOf, or anyOf at
+ *   the top level" refuses a union at the root. https://platform.claude.com/docs/en/api/messages/create (Tool.input_schema),
+ *   https://github.com/anthropics/claude-code/issues/4886
+ * - OpenAI: "Root objects must not be anyOf and must be an object" (https://platform.openai.com/docs/guides/structured-outputs);
+ *   function parameters are refused with 400 "schema must have type 'object' and not have 'oneOf'/'anyOf'/'allOf'/'enum'/'not'
+ *   at the top level" (https://github.com/langchain-ai/langchainjs/issues/9804, https://github.com/openai/codex/issues/27877).
+ * The grouped listing (/mcp) is for any client, so it also keeps to the strictest of them (subset rules): Gemini's
+ * FunctionDeclaration.parameters, a 22-field OpenAPI 3.0 subset (https://ai.google.dev/api/caching#Schema). Its fields
+ * only, so no const, oneOf, allOf, $ref, $defs or additionalProperties; one type, required, from its Type list (a schema
+ * that is only an anyOf goes without); enum on strings only; an object lists its properties ("should be non-empty for
+ * OBJECT type", https://discuss.ai.google.dev/t/gemini-api-2-0-flash-exp-requires-non-empty-properties-for-open-ended-object-parameters/64086); required names its properties; property names as Gemini's
+ * parameter names (https://googleapis.github.io/dotnet-genai/api/Google.GenAI.Types.FunctionDeclaration.html).
+ * openMaps names the arguments that are open maps by design (metadata, a recipe's params, a flow definition): no
+ * property list can describe them, so they stay objects without properties, a known limit for that one API.
+ */
+const GEMINI_SCHEMA_FIELDS = new Set(['type', 'format', 'title', 'description', 'nullable', 'enum', 'items', 'maxItems', 'minItems', 'properties', 'required', 'minProperties', 'maxProperties', 'minimum', 'maximum', 'minLength', 'maxLength', 'pattern', 'example', 'anyOf', 'propertyOrdering', 'default']);
+function portableSchemaIssues(root: Json, at: string, rules: 'root' | 'subset', openMaps: ReadonlySet<string> = new Set()): string[] {
+  const issues: string[] = [];
+  if (root?.type !== 'object') issues.push(`${at}: type is ${JSON.stringify(root?.type)}, not object`);
+  for (const k of ['oneOf', 'anyOf', 'allOf', 'not', 'enum', 'const', 'if', 'then', 'else']) if (root && k in root) issues.push(`${at}: ${k} at the root`);
+  if (rules === 'root') return issues;
+  const walk = (s: Json, path: string, name: string) => {
+    if (!s || typeof s !== 'object' || Array.isArray(s)) return void issues.push(`${path}: not a schema`);
+    for (const k of Object.keys(s)) if (!GEMINI_SCHEMA_FIELDS.has(k)) issues.push(`${path}: ${k}`);
+    if (s.type === undefined ? !s.anyOf : !['string', 'number', 'integer', 'boolean', 'array', 'object', 'null'].includes(s.type)) issues.push(`${path}: type ${JSON.stringify(s.type)}`);
+    if (s.enum && (s.type !== 'string' || !s.enum.every((v: unknown) => typeof v === 'string'))) issues.push(`${path}: enum of ${s.type}`);
+    if (s.type === 'object' && path !== at && !Object.keys(s.properties ?? {}).length && !openMaps.has(name)) issues.push(`${path}: object without properties`);
+    for (const k of s.required ?? []) if (!Object.hasOwn(s.properties ?? {}, k)) issues.push(`${path}: required ${k} is not a property`);
+    for (const [k, v] of Object.entries<Json>(s.properties ?? {})) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(k)) issues.push(`${path}: property name ${k}`);
+      walk(v, `${path}.${k}`, k);
+    }
+    if (s.items) walk(s.items, `${path}[]`, name);
+    (s.anyOf ?? []).forEach((v: Json, i: number) => walk(v, `${path}|${i}`, name));
+  };
+  walk(root, at, '');
+  return issues;
+}
+test('MCP: every listed input schema is one the model APIs accept: plain listing in their common subset, Code Mode at the root', async t => {
+  const { createOpenApiApp } = await import('./src/app.js'), { buildMcpCatalog } = await import('./src/mcp/catalog.js');
+  const { resourceTools } = await import('./src/mcp/resources.js'), { workspaceTools, workspaceResource } = await import('./src/mcp/server.js'), { supportTools } = await import('./src/mcp/support.js');
+  // The whole catalog: flows, self-hosted and Hosted-only operations included, as some listing may carry each.
+  const catalog = buildMcpCatalog(await createOpenApiApp()), codeMode = [...[...catalog.values()].map(op => op.tool), ...workspaceTools, ...supportTools];
+  const openMaps = new Set(['metadata', 'params', 'senderLists', 'definition', 'data']);
+  // A sign-in's plain tools each take workspace as { type: 'string' } (server.ts), within the subset.
+  const plain = [...resourceTools(catalog), workspaceResource];
+  assert.deepEqual(plain.flatMap(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'subset', openMaps)), []);
+  assert.deepEqual(codeMode.flatMap(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'root')), []);
+  // Code Mode's complete schemas (constraints, $defs, additionalProperties: false) are outside the stricter subset; the
+  // clients that ask for it pass them on in their own way. Count them, so a change shows here.
+  const outside = codeMode.filter(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'subset', openMaps).length);
+  t.diagnostic(`Code Mode tools outside the subset: ${outside.length} of ${codeMode.length}; support tools are listed to staff in both listings`);
 });
 // Flows core (definition.ts, engine.ts, simulate.ts): pure functions, no server. The simulator and the runner share decide.
 const flowsCore = async () => ({ ...await import('./src/flows/definition.js'), ...await import('./src/flows/engine.js'), ...await import('./src/flows/simulate.js') });
@@ -7304,12 +7367,12 @@ describe('Hosted MCP OAuth and tools', () => {
     assert.deepEqual((await rpc(token, 'tools/list', {}, '/mcp?toolsets=all')).tools, catalog.tools);
     assert.ok(defaults.some((tool:Json)=>tool.name==='describe_tool') && defaults.some((tool:Json)=>tool.name==='workspaces'));
     // Every plain tool but describe_tool, workspaces and single-action tools (sendFeedback, connections) has actions.
-    assert.ok(defaults.every((tool:Json)=>(['describe_tool','workspaces','sendFeedback','connections'].includes(tool.name) || tool.inputSchema.oneOf?.length) && !tool.outputSchema));
+    assert.ok(defaults.every((tool:Json)=>(['describe_tool','workspaces','sendFeedback','connections'].includes(tool.name) || tool.inputSchema.properties.action?.enum?.length) && !tool.outputSchema));
     // Every workspace tool takes the workspace it acts in; the account service's token names a person, not a workspace.
     assert.ok(defaults.every((tool:Json)=>tool.name==='describe_tool' || tool.inputSchema.properties.workspace?.type==='string'));
     assert.ok(catalog.tools.every((tool:Json)=>tool.name==='workspaces' || tool.inputSchema.properties.workspace?.type==='string'));
-    const listContactsBranch = defaults.find((tool:Json)=>tool.name==='contacts').inputSchema.oneOf.find((b:Json)=>b.properties.action.const==='list');
-    assert.equal(listContactsBranch.properties.email, undefined);
+    // listContacts' email filter is an option describe_tool shows, not a listed argument.
+    assert.equal(defaults.find((tool:Json)=>tool.name==='contacts').inputSchema.properties.email, undefined);
     const tools = new Map<string, Json>(catalog.tools.map((tool: Json) => [tool.name, tool]));
     for (const name of ['search_tools', 'describe_tool']) assert.ok(!tools.has(name), name);
     // Receiving follows the role: the person owns the workspace and approved bane:manage, so the receiving tools are listed.
@@ -7939,7 +8002,7 @@ describe('Hosted MCP OAuth and tools', () => {
     assert.deepEqual([await offered(issued.token), await offered(grantKey.secret), await offered(agent.token)], [true, true, false]);
     // The plain listing offers it as keys · update to the person's sign-in too.
     const keysTool = (await rpc(issued.token, 'tools/list', {}, '/mcp')).tools.find((tool: Json) => tool.name === 'keys');
-    assert.ok(keysTool.inputSchema.oneOf.some((branch: Json) => branch.properties.action.const === 'update'), 'keys · update is listed');
+    assert.ok(keysTool.inputSchema.properties.action.enum.includes('update'), 'keys · update is listed');
     // Edits kept every tie: revoking the editing approval ends only the key it made and an ended key isn't changed;
     // revoking the approval that made the other agent's key ends that one, and the dashboard key keeps working.
     assert.equal(ok(await http('POST', `/v1/agents/${agentId}/revoke`, MANAGER)).scope, 'agent');
@@ -8333,7 +8396,7 @@ describe('Hosted MCP OAuth and tools', () => {
       const send = (bearer: string, method: string, params: Json = {}, path = '/mcp?codemode=false') => request('POST', path, bearer, { jsonrpc: '2.0', id: 1, method, params }, rpcHeaders);
       const listed = async (bearer: string, codemode = true) => {
         const tools = ok(await send(bearer, 'tools/list', {}, codemode ? '/mcp?codemode=false' : '/mcp')).result.tools as Json[];
-        const actionsOf = (tool: Json) => (tool.inputSchema?.properties?.action?.enum ?? tool.inputSchema?.oneOf?.map((branch: Json) => branch.properties.action.const) ?? []) as string[];
+        const actionsOf = (tool: Json) => (tool.inputSchema?.properties?.action?.enum ?? []) as string[];
         return { tools, ops: new Set(codemode ? tools.map(x => x.name as string) : tools.flatMap(x => actionsOf(x).map(a => actions.get(`${x.name}.${a}`)!).filter(Boolean))) };
       };
       const call = async (bearer: string, name: string, args: Json = {}) => ok(await send(bearer, 'tools/call', { name, arguments: args })).result;
@@ -8523,7 +8586,7 @@ describe('Hosted MCP OAuth and tools', () => {
         }
         for (const tool of grouped) {
           if (tool.name === 'describe_tool') continue;
-          const action = tool.inputSchema.properties?.action?.enum?.[0] ?? tool.inputSchema.oneOf?.[0]?.properties?.action?.const;
+          const action = tool.inputSchema.properties?.action?.enum?.[0];
           const refused = await call(tool.name, { action: tool.name === 'workspaces' ? 'setDefault' : action, workspace: foreign }, '/mcp');
           assert.deepEqual(failure(refused), [true, 'WORKSPACE_ACCESS_DENIED', 403], `${tool.name}.${action}: ${redact(refused)}`);
         }
@@ -14906,7 +14969,7 @@ describe('Hosted MCP OAuth and tools', () => {
     assert.equal(denied.structuredContent.error.code, 'TOOL_UNAVAILABLE', redact(denied));
     const plainTools = (await rpc(token, 'tools/list', {}, '/mcp')).tools;
     const contacts = plainTools.find((tool:Json) => tool.name === 'contacts');
-    const actions = contacts.inputSchema.oneOf.map((branch:Json) => branch.properties.action.const);
+    const actions = contacts.inputSchema.properties.action.enum as string[];
     assert.ok(actions.includes('get') && !actions.includes('create'));
     await t.test('L1: read-only descriptions omit contact writes, credential creation and inbound keys', () => {
       assert.match(contacts.description, /list contacts/i);

@@ -130,52 +130,98 @@ type Schema = Record<string, any>;
 // Listing only: show required fields and everyday options without copying entire DTOs.
 // Omitted properties remain valid in their normal positions. Dispatch always validates
 // against the full operation, never against this deliberately open summary.
-// A field's type alone (no properties or variants), for fields below the summarised depth.
+// Every summary is in the JSON Schema subset that the model APIs agents run on all accept (the acceptance test's
+// portableSchemaIssues names each rule and its source): one type per schema, a union only as anyOf, enums of strings, and
+// no const, oneOf, allOf, $ref or additionalProperties.
+const jsonType = (value: unknown) => value === null ? 'null' : Number.isInteger(value) ? 'integer' : typeof value;
+/** One schema from alternatives: nested unions flattened, duplicates dropped. */
+function anyOf(variants: Schema[]): Schema {
+  const flat = variants.flatMap(v => v.anyOf && Object.keys(v).length === 1 ? v.anyOf as Schema[] : [v]);
+  const unique = [...new Map(flat.map(v => [JSON.stringify(v), v])).values()];
+  return unique.length === 1 ? unique[0]! : { anyOf: unique };
+}
+/** The values an enum or a const allows: string values as an enum, others by their type. */
+function valuesOf(values: unknown[]): Schema {
+  const strings = values.filter(v => typeof v === 'string');
+  return anyOf([...strings.length ? [{ type: 'string', enum: strings }] : [], ...[...new Set(values.filter(v => typeof v !== 'string').map(jsonType))].map(type => ({ type }))]);
+}
+/** A field with its allOf members (how a described $ref is written) folded into it. */
+function folded(field: Schema, defs: Schema): Schema {
+  if (field.$ref) return folded(defs[field.$ref.slice('#/$defs/'.length)], defs);
+  if (!Array.isArray(field.allOf)) return field;
+  const { allOf, ...rest } = field;
+  return (allOf as Schema[]).map(member => folded(member, defs)).reduce((into, member) => ({ ...into, ...member,
+    ...into.properties || member.properties ? { properties: { ...into.properties, ...member.properties } } : {},
+    ...into.required || member.required ? { required: [...new Set([...into.required ?? [], ...member.required ?? []])] } : {} }), rest);
+}
+const typesOf = (schema: Schema): string[] => schema.anyOf ? (schema.anyOf as Schema[]).flatMap(typesOf) : schema.type ? [schema.type] : [];
+// A field's type alone (an object's properties by type, no enums, required or constraints), for fields below the summarised depth.
 function typeOnly(field: Schema, defs: Schema): Schema {
-  if (field.$ref) return typeOnly(defs[field.$ref.slice('#/$defs/'.length)], defs);
-  if (field.type === 'array' && field.items) { const items = typeOnly(field.items, defs); return items.type ? { type: 'array', items } : { type: 'array' }; }
+  if (field.$ref || field.allOf) return typeOnly(folded(field, defs), defs);
+  if (field.type === 'array' && field.items) { const items = typeOnly(field.items, defs); return typesOf(items).length ? { type: 'array', items } : { type: 'array' }; }
+  if (Array.isArray(field.type)) return anyOf(field.type.map((type: string) => typeOnly({ ...field, type }, defs)));
+  // An object keeps its properties, each by type alone: some model APIs refuse an object schema without properties.
+  if (field.type === 'object' && field.properties && Object.keys(field.properties).length) return { type: 'object', properties: Object.fromEntries(Object.entries<Schema>(field.properties).map(([k, v]) => [k, typeOnly(v, defs)])) };
   if (field.type) return { type: field.type };
-  if (Array.isArray(field.enum) && field.enum.every((x: unknown) => typeof x === 'string')) return { type: 'string' };
-  const types = [...new Set(((field.oneOf ?? field.anyOf) as Schema[] | undefined ?? []).flatMap(v => [typeOnly(v, defs).type ?? []].flat()))];
-  const arrays = ((field.oneOf ?? field.anyOf) as Schema[] | undefined ?? []).map(v => v.$ref ? defs[v.$ref.slice('#/$defs/'.length)] : v).filter(v => v.type === 'array' && v.items);
-  const items = arrays.length === 1 ? typeOnly(arrays[0].items, defs) : {};
-  return types.length ? { type: types.length === 1 ? types[0] : types, ...(items.type ? { items } : {}) } : {};
+  if (field.const !== undefined || Array.isArray(field.enum)) return anyOf([...new Set((field.enum ?? [field.const]).map(jsonType))].map(type => ({ type })));
+  const variants = ((field.oneOf ?? field.anyOf) as Schema[] | undefined ?? []).map(v => typeOnly(v, defs)).filter(v => typesOf(v).length);
+  return variants.length ? anyOf(variants) : {};
 }
 function fieldSummary(field: Schema, defs: Schema, depth = 0): Schema {
-  if (field.$ref) return fieldSummary(defs[field.$ref.slice('#/$defs/'.length)], defs, depth);
-  if (field.const !== undefined) return { const: field.const };
+  if (field.$ref || field.allOf) return fieldSummary(folded(field, defs), defs, depth);
+  if (field.const !== undefined) return valuesOf([field.const]);
   // Long enums nested in a request (e.g. email clients in each preview source variant) belong in describe_tool.
-  if (field.enum) return depth >= 1 && field.enum.length > 8 && field.type === 'string' ? { type: 'string' } : { enum: field.enum };
+  if (field.enum) return depth >= 1 && field.enum.length > 8 && field.type === 'string' ? { type: 'string' } : valuesOf(field.enum);
   const variants: Schema[] | undefined = field.oneOf ?? field.anyOf;
   if (variants) {
     const resolved = variants.map(v => v.$ref ? defs[v.$ref.slice('#/$defs/'.length)] : v);
     if (resolved.every(v => v.type === 'string' || (Array.isArray(v.enum) && v.enum.every((x: unknown) => typeof x === 'string')))) return { type: 'string' };
     if (resolved.length === 2 && resolved.some(v => v.type === 'null')) {
       const other = resolved.find(v => v.type !== 'null');
-      if (other && typeof other.type === 'string' && !other.properties && !other.items && !other.enum && !other.oneOf && !other.anyOf) return { type: [other.type, 'null'] };
+      if (other && typeof other.type === 'string' && !other.properties && !other.items && !other.enum && !other.oneOf && !other.anyOf) return anyOf([{ type: other.type }, { type: 'null' }]);
     }
     // Nested unions (e.g. segment rule ASTs) belong in describe_tool rather than duplicating every variant in tools/list.
-    if (depth >= 1) return resolved.every(v => v.type === 'object' || v.properties) ? { type: 'object' } : typeOnly(field, defs);
-    return { anyOf: variants.map(v => fieldSummary(v, defs, depth + 1)) };
+    if (depth >= 1) return typeOnly(field, defs);
+    return anyOf(variants.map(v => fieldSummary(v, defs, depth + 1)));
   }
+  if (Array.isArray(field.type)) return anyOf(field.type.map((type: string) => fieldSummary({ ...field, type }, defs, depth)));
   const schema: Schema = field.type ? { type: field.type } : {};
-  if (field.items) schema.items = depth < 1 ? fieldSummary(field.items, defs, depth + 1) : typeOnly(field.items, defs);
+  if (field.items && field.type !== 'null') schema.items = depth < 1 ? fieldSummary(field.items, defs, depth + 1) : typeOnly(field.items, defs);
+  if (field.type === 'null') return schema;
   if (depth < 1 && field.properties) {
     const required: string[] = field.required ?? [];
     const properties = Object.entries<Schema>(field.properties).filter(([k]) => required.includes(k) || commonBodyFields.has(k));
-    if (properties.length) schema.properties = Object.fromEntries(properties.map(([k, v]) => [k, fieldSummary(v, defs, depth + 1)]));
+    schema.properties = properties.length ? Object.fromEntries(properties.map(([k, v]) => [k, fieldSummary(v, defs, depth + 1)])) : typeOnly(field, defs).properties;
     if (required.length) schema.required = required;
   } else if (depth === 1 && field.properties && field.required?.length) {
     // One level further: a nested object's required fields, by type only.
     schema.properties = Object.fromEntries((field.required as string[]).filter(k => field.properties[k]).map(k => [k, typeOnly(field.properties[k], defs)]));
     schema.required = field.required;
+  } else if (field.properties) return typeOnly(field, defs);
+  return schema;
+}
+/** One argument as several actions summarise it: the same schema, or one that admits each (properties and enum values
+ *  joined, required only what all require), or their union. */
+function merged(a: Schema, b: Schema): Schema {
+  if (JSON.stringify(a) === JSON.stringify(b)) return a;
+  if (typeof a.type !== 'string' || a.type !== b.type || a.anyOf || b.anyOf) return anyOf([a, b]);
+  const schema: Schema = { type: a.type };
+  if (a.enum && b.enum) schema.enum = [...new Set([...a.enum, ...b.enum])];
+  if (a.items || b.items) schema.items = a.items && b.items ? merged(a.items, b.items) : a.items ?? b.items;
+  if (a.properties || b.properties) {
+    const properties: Schema = { ...a.properties };
+    for (const [k, v] of Object.entries<Schema>(b.properties ?? {})) properties[k] = Object.hasOwn(properties, k) ? merged(properties[k], v) : v;
+    schema.properties = properties;
+    const required = (a.required ?? []).filter((k: string) => (b.required ?? []).includes(k));
+    if (required.length) schema.required = required;
   }
   return schema;
 }
 
 export const describeTool: Tool = {
   name: 'describe_tool', description: 'The full input and output schemas of a resource action, optional fields included, and the permission it needs.',
-  inputSchema: { type: 'object', properties: { resource: { type: 'string' }, action: { type: 'string' } }, required: ['resource', 'action'], additionalProperties: false },
+  // No additionalProperties: some model APIs refuse it in a tool's schema. The call itself takes exactly these two (server.ts).
+  inputSchema: { type: 'object', properties: { resource: { type: 'string' }, action: { type: 'string' } }, required: ['resource', 'action'] },
   annotations: { readOnlyHint: true, openWorldHint: false },
 };
 
@@ -184,7 +230,10 @@ export function describeAction(resource: string, action: string, op: McpOperatio
   return { name: resource, description: op.tool.description, ...(op.requires ? { permission: op.requires } : {}), inputSchema: { ...input, properties: { action: { const: action }, ...input.properties }, required: ['action', ...(input.required ?? [])] }, outputSchema: op.tool.outputSchema };
 }
 
-/** Build the discriminated union *after* filtering operations by grant and requested toolsets. */
+/** Build the listing *after* filtering operations by grant and requested toolsets. A tool's input schema is one plain
+ *  object, never a union of its actions (model APIs refuse a union at the root): action, then every argument any listed
+ *  action takes, each summarised once. The action argument's description gives each action's arguments, ? marking an
+ *  optional one. A call is still validated against its own action's full schema (server.ts). */
 export function resourceTools(operations: ReadonlyMap<string, McpOperation>): Tool[] {
   return Object.entries(resources).flatMap<Tool>(([name, { label, actions }]) => {
     const visible = Object.entries(actions).flatMap(([action, id]) => {
@@ -197,22 +246,33 @@ export function resourceTools(operations: ReadonlyMap<string, McpOperation>): To
     const retired = visible.filter(({ op }) => retiringOperations.has(op.tool.name));
     if (retired.length) notes.push(retired.length === visible.length ? 'Deprecated' : 'Deprecated: ' + retired.map(({ action }) => action).join(', '));
     const description = [label,...notes].join('. ')+'.';
-    const oneOf = visible.map(({ action, op }) => {
-      const { $defs = {}, properties = {}, required = [] } = op.tool.inputSchema;
-      const fields = Object.entries(properties).filter(([k]) => k !== 'confirm' && (required.includes(k) || commonArgs.has(k)));
-      return { properties: { action: { const: action }, ...Object.fromEntries(fields.map(([k, v]) => [k, fieldSummary(v as Schema, $defs as Schema)])) }, ...(required.length ? { required } : {}) };
+    const summaries = visible.map(({ action, op }) => {
+      const { $defs = {}, properties = {}, required = [] } = op.tool.inputSchema as Schema;
+      const fields = Object.entries<Schema>(properties).filter(([k]) => k !== 'confirm' && (required.includes(k) || commonArgs.has(k)));
+      return { action, required: required as string[], fields: fields.map(([k, v]) => [k, fieldSummary(v, $defs)] as [string, Schema]) };
     });
     // The optional retry key and the write confirmation, like pagination, are uniform. List them once per resource instead
-    // of on every write, each by name alone (describe_tool has their schemas); each write's branch still requires confirm.
-    const shared=Object.fromEntries(['cursor','limit','idempotencyKey','confirm'].flatMap(k=>{const op=visible.find(x=>x.op.tool.inputSchema.properties?.[k])?.op;return op?[[k,k==='confirm'?{const:true}:{}]]:[]}));
+    // of on every write, each by its type alone (describe_tool has their schemas); each write still requires confirm.
+    const shared = Object.fromEntries(['cursor', 'limit', 'idempotencyKey', 'confirm'].flatMap(k => {
+      const op = visible.find(x => x.op.tool.inputSchema.properties?.[k])?.op;
+      return op ? [[k, typeOnly(op.tool.inputSchema.properties![k] as Schema, (op.tool.inputSchema as Schema).$defs ?? {})]] : [];
+    }));
+    const annotations = { readOnlyHint: visible.every(x => x.op.tool.annotations?.readOnlyHint), destructiveHint: visible.some(x => x.op.tool.annotations?.destructiveHint), openWorldHint: true };
     // A resource with one action (sendFeedback) takes that action's arguments, summarized the same way, and no action.
     if (Object.keys(actions).length === 1) {
-      const { properties: { action: _action, ...fields }, required } = oneOf[0]! as { properties: Schema; required?: string[] };
-      return [{ name, description, inputSchema: { type: 'object' as const, properties: { ...shared, ...fields }, ...(required ? { required } : {}) },
-      annotations: { readOnlyHint: visible.every(x => x.op.tool.annotations?.readOnlyHint), destructiveHint: visible.some(x => x.op.tool.annotations?.destructiveHint), openWorldHint: true } }];
+      const { fields, required } = summaries[0]!;
+      return [{ name, description, inputSchema: { type: 'object' as const, properties: { ...shared, ...Object.fromEntries(fields) }, ...(required.length ? { required } : {}) }, annotations }];
     }
-    return [{ name, description, inputSchema: { type: 'object' as const, properties: { action: { enum: visible.map(x => x.action) },...shared }, required: ['action'], oneOf },
-      annotations: { readOnlyHint: visible.every(x => x.op.tool.annotations?.readOnlyHint), destructiveHint: visible.some(x => x.op.tool.annotations?.destructiveHint), openWorldHint: true } }];
+    const properties: Schema = {};
+    for (const { fields } of summaries) for (const [k, v] of fields) properties[k] = Object.hasOwn(properties, k) ? merged(properties[k], v) : v;
+    // Each action's arguments: required ones by name (with a required argument's own required fields, as body.email),
+    // optional ones with ?, and confirm where a write requires it.
+    const args = summaries.flatMap(({ action, required, fields }) => {
+      const names = fields.flatMap(([k, v]) => !required.includes(k) ? [k + '?'] : v.required?.length ? (v.required as string[]).map(f => k + '.' + f) : [k]);
+      if (required.includes('confirm')) names.push('confirm');
+      return names.length ? [action + ': ' + names.join(', ')] : [];
+    });
+    return [{ name, description, inputSchema: { type: 'object' as const, properties: { action: { type: 'string', enum: visible.map(x => x.action), ...(args.length ? { description: args.join('; ') } : {}) }, ...shared, ...properties }, required: ['action'] }, annotations }];
   }).concat([describeTool]);
 }
 
