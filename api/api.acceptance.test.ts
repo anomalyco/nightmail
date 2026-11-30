@@ -47126,6 +47126,145 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(commands('staging/' + read.id).filter(c => c.name === 'GetObjectCommand' || c.name === 'CopyObjectCommand').map(c => (c.input.IfUnmodifiedSince ?? c.input.CopySourceIfUnmodifiedSince)?.getTime()), commands('staging/' + read.id).filter(c => c.name === 'GetObjectCommand' || c.name === 'CopyObjectCommand').map(() => bound(read.id).getTime()));
     });
   });
+  // Deliveries of one Message-ID (ingest's store step): through SES's notification or our own mail server's commit, two
+  // addresses of one workspace, and what each address's inbox shows.
+  async function deliveriesFixture(t: TestContext, runtime: import('./src/core/types.js').Runtime, db: pg.Client, local: (method: string, path: string, body?: Json) => Promise<Reply>, fetch: (request: Request) => Promise<Response>) {
+    const [{ acceptInboundNotification, mailboxIngestJobs }, { replyRecipients }] = await Promise.all([import('./src/mailbox/ingest/pipeline.js'), import('./src/mailbox/send.js')]);
+    const f = await mxFixture(t, runtime, db, fetch), inbox = `inbox@${f.host}`, second = `second@${f.host}`, author = 'alice@sender.example';
+    const boxes = { inbox: ok(await local('POST', '/v1/inbound/addresses', { address: inbox }), 201).id as string, second: ok(await local('POST', '/v1/inbound/addresses', { address: second }), 201).id as string };
+    type Verdicts = { spf: string; dkim: string; dmarc: string; spam: string; virus: string };
+    type Copy = { replyTo?: string; signed?: boolean; envelope: string; verdicts: Verdicts };
+    const pass: Verdicts = { spf: 'PASS', dkim: 'PASS', dmarc: 'PASS', spam: 'PASS', virus: 'PASS' };
+    // Signed by the author's domain, replies to the author; and the same message unsigned, from another envelope, replies elsewhere.
+    const signed: Copy = { replyTo: author, signed: true, envelope: author, verdicts: pass };
+    const unsigned: Copy = { replyTo: 'collect@other.example', envelope: 'bounce@other.example', verdicts: { ...pass, dkim: 'GRAY', dmarc: 'FAIL' } };
+    // One message: a Message-ID, From, Subject, Date and body shared by every copy of it.
+    const message = () => {
+      const messageId = `${randomUUID()}@sender.example`, sent: string[] = [];
+      const body = (c: Copy) => `From: Alice <${author}>\r\nTo: ${inbox}, ${second}\r\n` + (c.replyTo ? `Reply-To: ${c.replyTo}\r\n` : '')
+        + `Subject: Quarterly figures\r\nDate: Sun, 29 Nov 2026 18:04:00 +0000\r\nMessage-ID: <${messageId}>\r\n`
+        + (c.signed ? 'DKIM-Signature: v=1; a=rsa-sha256; d=sender.example; s=s1; h=from:reply-to:subject:date:message-id; bh=YWJj; b=YWJj\r\n' : '')
+        + 'Content-Type: text/plain; charset=utf-8\r\n\r\nThe figures are in.\r\n';
+      // Stores one delivery and records it. Ingested now unless told otherwise; the ID is the delivery's.
+      const deliver = async (via: 'ses' | 'mx', c: Copy, recipients: string[], o: { id?: string; ingest?: boolean } = {}) => {
+        const id = o.id ?? (via === 'mx' ? mxId() : unique('ses'));
+        const p = f.seal({ ...f.stage(body(c), recipients, id), mailFrom: c.envelope, verdicts: c.verdicts, headers: { from: [`Alice <${author}>`], subject: 'Quarterly figures', messageId: `<${messageId}>` } });
+        if (via === 'mx') assert.equal((await f.rpc(p)).status, 200);
+        else await acceptInboundNotification(runtime, { topicArn: f.topic, region: f.region, message: { notificationType: 'Received',
+          mail: { messageId: p.id, source: p.mailFrom, timestamp: p.receivedAt, commonHeaders: p.headers },
+          receipt: { timestamp: p.receivedAt, recipients: p.recipients, ...Object.fromEntries(Object.entries(c.verdicts).map(([k, v]) => [k + 'Verdict', { status: v }])),
+            action: { type: 'S3', bucketName: f.bucket, topicArn: f.topic, objectKey: 'staging/' + p.id } } } });
+        sent.push(id);
+        if (o.ingest !== false && (await db.query("SELECT FROM jobs WHERE workspace_id=$1 AND type='mailbox.ingest' AND payload->>'sesMessageId'=$2 AND status='pending'", [f.wid, id])).rowCount) await f.ingest(id);
+        return id;
+      };
+      // Both deliveries ingested together, as the runner claims several jobs of a workspace at once.
+      const ingestTogether = async (ids: string[]) => {
+        const { rows } = await db.query("UPDATE jobs SET status='running',attempts=attempts+1 WHERE workspace_id=$1 AND type='mailbox.ingest' AND payload->>'sesMessageId'=ANY($2) AND status='pending' RETURNING id,payload", [f.wid, ids]);
+        assert.equal(rows.length, ids.length);
+        const outcomes = await mailboxIngestJobs['mailbox.ingest']!.batch!(runtime, rows.map(r => ({ payload: r.payload, job: { id: r.id, workspaceId: f.wid, attempts: 1 } })));
+        assert.deepEqual(outcomes.map(o => o.error), rows.map(() => undefined));
+        await db.query("UPDATE jobs SET status='completed' WHERE id=ANY($1)", [rows.map(r => r.id)]);
+      };
+      const rows = async () => (await db.query('SELECT * FROM mail_messages WHERE workspace_id=$1 AND message_id=$2 ORDER BY received_at,id', [f.wid, messageId])).rows;
+      // What an address's inbox shows of this message: one entry per message row, with its Reply-To, authentication, spam
+      // mark, raw bytes, which delivery stored it and the entry's author-verified result.
+      const seen = async (address: keyof typeof boxes) => (await db.query(`SELECT m.ses_message_id,m.reply_to,m.verdicts,m.spam,m.raw_key,m.thread_id,l.reply_author_verified,l.labels
+        FROM mailbox_messages l JOIN mail_messages m ON m.id=l.message_id WHERE l.mailbox_id=$1 AND m.message_id=$2 ORDER BY m.received_at,m.id`, [boxes[address], messageId])).rows.map(r => ({
+          delivery: r.ses_message_id, replyTo: r.reply_to.map((a: Json) => a.address), auth: [r.verdicts.spf, r.verdicts.dkim, r.verdicts.dmarc].join('/'), spam: r.spam,
+          signedBytes: Buffer.from(f.stored.get(r.raw_key)!).toString('latin1').includes('DKIM-Signature'), verified: r.reply_author_verified, spamLabel: r.labels.includes('spam') }));
+      return { messageId, sent, deliver, ingestTogether, rows, seen };
+    };
+    // What each copy shows, as seen through an inbox, without the delivery it came from.
+    const looks = (c: Copy) => ({ replyTo: c.replyTo ? [c.replyTo] : [], auth: [c.verdicts.spf, c.verdicts.dkim, c.verdicts.dmarc].join('/'), spam: c.verdicts.spam !== 'PASS',
+      signedBytes: !!c.signed, verified: c.verdicts.dmarc === 'PASS', spamLabel: false });
+    const own = (id: string, c: Copy) => ({ delivery: id, ...looks(c) });
+    const replyTo = (row: Json) => replyRecipients({ direction: 'inbound', replyTo: row.reply_to, fromName: row.from_name, fromAddress: row.from_address, to: row.to, cc: row.cc } as never, [inbox, second], false).to;
+    return { f, inbox, second, boxes, author, pass, signed, unsigned, message, looks, own, replyTo };
+  }
+  for (const via of ['ses', 'mx'] as const) {
+    const source = via === 'ses' ? 'SES' : 'our own mail server';
+    test(`received mail through ${source}: a later delivery of a stored Message-ID is kept apart unless it agrees on who it is from, where replies go and how it was authenticated`, async t => {
+      await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+        const { inbox, second, signed, unsigned, message, own, pass } = await deliveriesFixture(t, runtime, db, local, fetch);
+        await t.test('the same address: two messages, each as it was received', async () => {
+          const m = message(), a = await m.deliver(via, unsigned, [inbox]), b = await m.deliver(via, signed, [inbox]);
+          assert.deepEqual(await m.seen('inbox'), [own(a, unsigned), own(b, signed)]);
+        });
+        await t.test('the same address, both ingested together', async () => {
+          const m = message(), a = await m.deliver(via, unsigned, [inbox], { ingest: false }), b = await m.deliver(via, signed, [inbox], { ingest: false });
+          await m.ingestTogether([a, b]);
+          assert.deepEqual(await m.seen('inbox'), [own(a, unsigned), own(b, signed)]);
+        });
+        await t.test('a second address shows the message it received, with its own author-verified result', async () => {
+          const m = message(), a = await m.deliver(via, unsigned, [inbox]), b = await m.deliver(via, signed, [second]);
+          assert.deepEqual([await m.seen('inbox'), await m.seen('second')], [[own(a, unsigned)], [own(b, signed)]]);
+        });
+        await t.test('the later delivery to both addresses at once', async () => {
+          const m = message(), a = await m.deliver(via, unsigned, [inbox]), b = await m.deliver(via, signed, [inbox, second]);
+          assert.deepEqual([await m.seen('inbox'), await m.seen('second')], [[own(a, unsigned), own(b, signed)], [own(b, signed)]]);
+        });
+        await t.test('the authenticated delivery first, the other to the same and a second address', async () => {
+          const m = message(), a = await m.deliver(via, signed, [inbox]), b = await m.deliver(via, unsigned, [inbox, second]);
+          assert.deepEqual([await m.seen('inbox'), await m.seen('second')], [[own(a, signed), own(b, unsigned)], [own(b, unsigned)]]);
+        });
+        await t.test('a difference in the spam verdict alone', async () => {
+          const junk = { ...signed, verdicts: { ...pass, spam: 'FAIL' } }, m = message(), a = await m.deliver(via, junk, [inbox]), b = await m.deliver(via, signed, [second]);
+          const [spammed, clean] = [await m.seen('inbox'), await m.seen('second')];
+          assert.deepEqual([spammed.map(e => [e.delivery, e.spam]), clean], [[[a, true]], [own(b, signed)]]);
+        });
+        await t.test('a difference in Reply-To alone, or in one authentication verdict alone', async () => {
+          for (const other of [{ ...signed, replyTo: 'team@sender.example' }, { ...signed, verdicts: { ...pass, dkim: 'GRAY' } }]) {
+            const m = message(), a = await m.deliver(via, signed, [inbox]), b = await m.deliver(via, other, [inbox]);
+            assert.deepEqual(await m.seen('inbox'), [own(a, signed), own(b, other)], JSON.stringify(other));
+          }
+        });
+      });
+    });
+    test(`received mail through ${source}: deliveries that agree in everything are one message, as before`, async t => {
+      await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+        const { inbox, second, signed, message, own, author } = await deliveriesFixture(t, runtime, db, local, fetch);
+        await t.test('the same message delivered twice', async () => {
+          const m = message(), a = await m.deliver(via, signed, [inbox]);
+          await m.deliver(via, signed, [inbox]);
+          assert.deepEqual([(await m.rows()).length, await m.seen('inbox')], [1, [own(a, signed)]]);
+        });
+        await t.test(via === 'ses' ? 'the same notification delivered again' : 'the same message sent again after the connection dropped, and the same commit repeated', async () => {
+          const m = message(), a = await m.deliver(via, signed, [inbox]);
+          await m.deliver(via, signed, [inbox], { id: a });
+          if (via === 'mx') await m.deliver(via, signed, [inbox]);
+          assert.deepEqual([(await m.rows()).length, await m.seen('inbox')], [1, [own(a, signed)]]);
+        });
+        await t.test('one message to two addresses arriving as two deliveries, each with its own envelope sender', async () => {
+          const m = message(), a = await m.deliver(via, signed, [inbox]);
+          await m.deliver(via, { ...signed, envelope: author.replace('alice@', 'alice+second=t1@') }, [second]);
+          assert.deepEqual([(await m.rows()).length, await m.seen('inbox'), await m.seen('second')], [1, [own(a, signed)], [own(a, signed)]]);
+        });
+      });
+    });
+    test(`received mail through ${source}: copies kept apart share one thread, and a reply to either goes where that copy says`, async t => {
+      await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+        const { f, inbox, second, signed, unsigned, message, author, replyTo } = await deliveriesFixture(t, runtime, db, local, fetch);
+        const m = message();
+        await m.deliver(via, unsigned, [inbox]);
+        await m.deliver(via, signed, [second]);
+        const copies = await m.rows();
+        assert.equal(copies.length, 2);
+        assert.equal(copies[1].thread_id, copies[0].thread_id, 'Both copies are in one thread.');
+        assert.deepEqual(copies.map(replyTo), [['collect@other.example'], [author]], 'A reply to each copy goes to its own Reply-To.');
+        assert.deepEqual(copies.map(c => c.message_id), [m.messageId, m.messageId], 'and names the same Message-ID in In-Reply-To.');
+        // A later message answering that Message-ID joins the same thread, beside both copies.
+        const answer = `From: Bob <bob@elsewhere.example>\r\nTo: ${inbox}\r\nSubject: Re: Quarterly figures\r\nDate: Sun, 29 Nov 2026 19:00:00 +0000\r\nMessage-ID: <${randomUUID()}@elsewhere.example>\r\nIn-Reply-To: <${m.messageId}>\r\nReferences: <${m.messageId}>\r\n\r\nThanks.\r\n`;
+        const p = f.seal({ ...f.stage(answer, [inbox], via === 'mx' ? mxId() : unique('ses')), mailFrom: 'bob@elsewhere.example', headers: { from: ['Bob <bob@elsewhere.example>'], subject: 'Re: Quarterly figures' } });
+        if (via === 'mx') assert.equal((await f.rpc(p)).status, 200);
+        else await (await import('./src/mailbox/ingest/pipeline.js')).acceptInboundNotification(runtime, { topicArn: f.topic, region: f.region, message: { notificationType: 'Received',
+          mail: { messageId: p.id, source: p.mailFrom, timestamp: p.receivedAt, commonHeaders: p.headers }, receipt: { timestamp: p.receivedAt, recipients: p.recipients, ...cleanScans,
+            action: { type: 'S3', bucketName: f.bucket, topicArn: f.topic, objectKey: 'staging/' + p.id } } } });
+        await f.ingest(p.id);
+        assert.equal((await f.messages(p.id))[0].thread_id, copies[0].thread_id);
+      });
+    });
+  }
   test('own MX: a stored message is recorded only for the envelope it was stored with, also after it was recorded', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
       const f = await mxFixture(t, runtime, db, fetch), to = `a@${f.host}`, other = unique('ws-mx'), elsewhere = `${unique('mx-other')}.example`;
