@@ -256,10 +256,7 @@ export type AnswerRow = {
   /** The held entry (staff inbox) that keeps what the model wrote when the gate held it: the email sends HELD instead. */
   gatedDraft?: string;
   ticketed?: boolean; fixed?: 'help' | 'busy' | 'decline'; text?: string | null; held?: string;
-  /**
-   * Staff had paused the agent: nothing was written or sent (compose), or a sign-in answer's reply didn't go (answer).
-   * False on a sign-in answer: checked before its reply, and staff hadn't.
-   */
+  /** Staff had paused the agent: nothing was written or sent (compose), or a sign-in answer's reply didn't go (answer). */
   paused?: boolean;
   /**
    * The ticket caps let no ticket be filed for this email (the agent's, or the busy reply's): its busy reply is recorded

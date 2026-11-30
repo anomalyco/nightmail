@@ -590,7 +590,9 @@ const MESSAGES = {
   msg_uc_auto: ['thr_uc_auto', 'ugo@acme.test', 'PASS', null, 'Out of office', 'I am away until Monday.'],
   // Mail that proves nothing while staff hold the conversation (paused the agent): an account's address without a DMARC
   // pass (no general answer), one that passed but binds nobody (a general answer after the claim wait), one while
-  // Nightmail can't say whether the agent is paused, and two around a hand back.
+  // Nightmail can't say whether the agent is paused, one whose sign-in reply fails before staff take over, and two around a
+  // hand back.
+  msg_ts_1: ['thr_ts', 'tess@acme.test', 'FAIL', null, 'Re: My bounces', 'Takeover probe: thanks, that fixed it.'],
   msg_to_1: ['thr_to', 'tove@acme.test', 'FAIL', null, 'Re: My bounces', 'Takeover probe: thanks, that fixed it.'],
   msg_tg_1: ['thr_tg', 'tilda@acme.test', 'PASS', null, 'Re: My bounces', 'Takeover probe: thanks, that fixed it.'],
   msg_tq_1: ['thr_tq', 'tomas@acme.test', 'FAIL', null, 'Re: My bounces', 'Takeover probe: thanks, that fixed it.'],

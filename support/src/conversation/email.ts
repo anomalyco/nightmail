@@ -244,11 +244,11 @@ export class Email {
     if (job.kind === 'signin' && !progress.challenged) {
       // Staff took the conversation over: a person is answering them, so no sign-in reply goes (it would promise an answer
       // nothing writes while staff hold it: compose). It ends here with nothing, as compose's paused answer does, and nothing
-      // waits to answer it later. Decided once, before that reply; when Nightmail can't say, it waits and is retried. A
-      // ticket's pause is not a take-over: its sign-in reply still goes.
-      if (progress.paused === undefined) { progress.paused = await this.i.pausedBy(meta, true) === 'staff'; save(); }
-      if (progress.paused) {
-        progress.text = null; save();
+      // waits to answer it later. Asked again before every try of that reply, as before any send (a reply whose first try
+      // failed may meet a take-over on the next); once skipped, it stays skipped. When Nightmail can't say, it waits and is
+      // retried. A ticket's pause is not a take-over: its sign-in reply still goes.
+      if (progress.paused || await this.i.pausedBy(meta, true) === 'staff') {
+        progress.paused = true; progress.text = null; save();
         log('info', { event: 'email', code: 'SIGNIN_REPLY_SKIPPED_PAUSED', conversation: meta.conversationId });
         return { result: progress };
       }

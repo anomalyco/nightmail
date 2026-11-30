@@ -3121,6 +3121,26 @@ describe('support Worker', () => {
       assert.deepEqual(await sentKeys('thr_tq'), []);
     }, 180_000);
 
+    test('staff took the conversation over after a sign-in reply’s first try failed: the retry sends nothing, records no sign-in reply line and ends', async () => {
+      await fakeHook('/__account', { userId: 'usr_tess', email: 'tess@acme.test', role: 'owner' }, instance);
+      const path = '/v1/inbound/threads/thr_ts/reply';
+      await hook('msg_ts_1', 'thr_ts', 'tess@acme.test');
+      const id = await conversationOf('thr_ts');
+      await setInbox({ id, channel: 'email' });
+      // Nobody has paused: its sign-in reply is tried, and refused before anything is sent.
+      await outage(path, 503);
+      let run = await drive(id, { tick: true });
+      assert.equal(states(run)['answer:msg_ts_1'], 'pending', 'Refused: to be retried.');
+      // Staff see the message and take over before the retry.
+      await setInbox({ id, paused: true });
+      await outage(path);
+      run = await drive(id, { expire: 'answer:msg_ts_1', tick: true });
+      assert.equal(states(run)['answer:msg_ts_1'], 'done');
+      assert.deepEqual((await sends('reply-msg_ts_1:signin')).map(c => c[6]), [503], 'Only the refused first try: nothing sent.');
+      const box = await eventually(async () => { const b = await inboxOf(id); return b?.messages.length ? b : undefined; });
+      assert.deepEqual(box.messages.map((m: any) => [m.author, m.kind ?? null, m.source ?? null]), [['customer', null, 'msg_ts_1']], 'No sign-in reply line.');
+    }, 180_000);
+
     test('staff took the conversation over, then handed it back: the email that came while they held it stays unanswered, as any email then does, and the next one gets its sign-in reply as before', async () => {
       await fakeHook('/__account', { userId: 'usr_tara', email: 'Tara@acme.test', role: 'owner' }, instance);
       await hook('msg_tr_1', 'thr_tr', 'tara@acme.test');
