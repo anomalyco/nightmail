@@ -1,5 +1,3 @@
-import type { Config } from '../core/types.js';
-
 /**
  * Flows (automations), first release: every number the pilot is held to, in one place. They are code, not settings: a
  * change is a pull request. The switch itself is NIGHTMAIL_FLOWS (config.ts); with it off none of this is reachable.
@@ -34,11 +32,13 @@ export const FLOW_LIMITS = {
  * an attempt at its email already under way (keys.ts). The one place that decides it. Not so: a send step parks (runner.ts), and the answers
  * below say it.
  */
-export const flowsSend = (config: Pick<Config, 'flows' | 'claimFence'>) => config.flows === true && config.claimFence === true;
+/** The two switches, as Config holds them. The dashboard reads this file (features/flows), so it imports nothing of the server's. */
+type Switches = { flows?: boolean; claimFence?: boolean };
+export const flowsSend = (config: Switches) => config.flows === true && config.claimFence === true;
 /** What getFlowSchema, simulateFlow and requestFlowActivation answer with while flows do not send (note), so that an agent building a
  *  flow does not tell its person that people will now get emails. */
 export const FLOW_SENDS_NOTHING_YET = 'In this release a send step does not send yet: people who reach it wait there, and the flow emails nobody.';
-export const sendsNote = (config: Pick<Config, 'flows' | 'claimFence'>) => flowsSend(config) ? {} : { note: FLOW_SENDS_NOTHING_YET };
+export const sendsNote = (config: Switches) => flowsSend(config) ? {} : { note: FLOW_SENDS_NOTHING_YET };
 /** The path every flow step's send keeps its retry key under (keys.ts). No request can use it: no route has it. */
 export const FLOW_STEP_PATH = '/v1/flows/steps';
 export const FLOW_INPUT_LIMITS = {
