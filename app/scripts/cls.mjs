@@ -24,7 +24,7 @@
 // (`conflict`: the card offering their version or yours opens over the editor's corner). The pages' long poll on
 // /v1/rules/version is always open by design, so it is left out of the network-idle wait.
 //
-// Support chat: the page loads, then Help (the sidebar's row; the top bar's button on a phone) opens the chat (the scripted demo conversation) and the agent's
+// Support chat: the page loads, then Help (the launcher in the page's bottom-right corner) opens the chat (the scripted demo conversation) and the agent's
 // greeting streams in to its end; in-app, the chat stays open on Overview while the sidebar link goes to Logs (on a
 // phone, where the chat is a sheet over the page, the tab bar's link closes it).
 //
@@ -284,7 +284,10 @@ const pages = ids => [
   ['Support · all', '/support?view=all', { from: '/support', click: 'All' }],
   ['Support · conversation', `/support/${ids.supportConversation}`, { from: '/support', row: 'DKIM will not verify' }],
   ['Support · email conversation', `/support/${ids.supportEmail}`, { from: '/support?view=all', row: 'Why did my test email bounce?' }],
-  ['Support · agent report', `/support/${ids.supportFeedback}`, {}],
+  // Agent feedback, out of Support (Operator → Feedback): the reports, every report, and one opened from the list.
+  ['Operator · feedback', '/operator/feedback', { from: '/operator', click: 'Feedback' }],
+  ['Operator · feedback · all', '/operator/feedback?view=all', { from: '/operator/feedback', click: 'All' }],
+  ['Operator · feedback · report', `/operator/feedback/${ids.supportFeedback}`, { from: '/operator/feedback', row: 'listContacts paged past' }],
   ['Support · details', `/support/${ids.supportConversation}`, { dialog: 'Details' }],
   ['Support · details sheet', `/support/${ids.supportConversation}`, { dialog: 'Sam Okafor', phoneOnly: true }],
   // A change support proposed, from its emailed link: the dialog over Overview opens once Nightmail's record has loaded.
@@ -627,6 +630,9 @@ const phonePages = new Set([
   'Operator · UI notes',
   'Operator · agents',
   'Operator · agents · approve',
+  'Operator · feedback',
+  'Operator · feedback · all',
+  'Operator · feedback · report',
   'Operator · waitlist',
   'Operator · health',
   'Operator · sign-ups',
@@ -642,7 +648,6 @@ const phonePages = new Set([
   'Support · all',
   'Support · conversation',
   'Support · email conversation',
-  'Support · agent report',
   'Support · details sheet',
   'Support · confirm a change',
   'Overview · UI notes mode',
@@ -1396,7 +1401,7 @@ async function measure(browser, job, fx) {
       if (job.firstTouch === 'copy') { const copies = await page.evaluate(() => window.__clsCopies); if (copies !== 1) problems.push(`the agent prompt was copied ${copies} times for one press`); }
     }
     if (job.support) {
-      // Open the chat and let the greeting finish: the panel is idle and no caret is left in it: from the sidebar's Help, the
+      // Open the chat and let the greeting finish: the panel is idle and no caret is left in it: from the corner's Help, the
       // phone's More, or the workspace menu (a dropdown opens on pointer down, the phone's sheet on click).
       const opened = job.support === 'menu'
         ? await page.evaluate(() => { const trigger = document.querySelector('#sidebar-workspace'); trigger?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerType: 'mouse' })); trigger?.click(); return Boolean(trigger); })
@@ -1532,14 +1537,14 @@ async function measure(browser, job, fx) {
     if (job.notFound ? broken !== 'Page not found' : broken) problems.push(broken ?? `expected "Page not found", found ${JSON.stringify(await page.evaluate(() => ({ headings: [...document.querySelectorAll('h1,h2')].map(h => h.textContent.slice(0, 60)), text: document.body.innerText.slice(0, 120) })))}`);
     problems.push(...await masking(page, job.mode === 'load' && job.device === 'desktop', job.user !== null));
     // Overview's latest emails reserve as many 32px rows as reach the page's bottom edge (features/overview/latest.ts):
-    // the list must end less than a row above it (Help's taller bottom padding only applies in one column) and never
-    // past it.
+    // the list must end less than a row above it and never past it. In one column the list keeps room below it for Help's
+    // launcher (its bottom margin, styles/app.css), which latest.ts counts too, so the room is part of what must fit.
     if (job.device === 'desktop' && job.path === '/overview') {
       const gap = await page.evaluate(() => {
         const list = document.querySelector('.ov-latest'), surface = document.querySelector('.page-surface');
         if (!list || !surface) return null;
         const bottom = surface.getBoundingClientRect().bottom - parseFloat(getComputedStyle(surface).paddingTop);
-        return Math.round(bottom - list.getBoundingClientRect().bottom - surface.scrollTop);
+        return Math.round(bottom - list.getBoundingClientRect().bottom - parseFloat(getComputedStyle(list).marginBottom) - surface.scrollTop);
       });
       if (gap !== null && (gap < 0 || gap >= 32)) problems.push(`Latest emails end ${gap}px above the page's bottom edge (expected 0–31): latest.ts's fixed heights are out of date`);
     }
