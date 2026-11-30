@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { authenticate } from '../auth/keys.js';
 import { ANALYTICS_ROOT, analyticsStore, attribution, expireSalts, logAnalyticsFailure, publicRows, trafficRows } from './traffic.js';
-import { exportRange, exportRollups, partition, pushDue, rollupHour } from './rollups.js';
+import { exportRange, exportRollups, partition, pushDue, recordSignUps, rollupHour } from './rollups.js';
 import { sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { ApiError } from '../core/errors.js';
@@ -231,6 +231,7 @@ export async function compactAnalytics(runtime: Runtime, now = Date.now()) {
   const cutoff = new Date(now - ANALYTICS_RETENTION_DAYS*DAY_MS).toISOString().slice(0,10)+'T00:00:00Z';
   await runtime.db.execute(sql`DELETE FROM analytics_hours WHERE hour < ${cutoff}`);
   await runtime.db.execute(sql`DELETE FROM analytics_funnel_first WHERE hour < ${cutoff}`);
+  await recordSignUps(runtime, new Date(Math.floor((now-SETTLE_MS)/3_600_000)*3_600_000).toISOString());
   if (runtime.config.analyticsPush) {
     const latest = (Math.floor((now-SETTLE_MS)/3_600_000)-1)*3_600_000;
     if (!hours.has(partition(latest))) await rollupHour(runtime,latest);

@@ -9,7 +9,8 @@ import type { AnalyticsRow } from './routes.js';
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
 export const partition = (ms: number) => 'dt=' + isoTime(ms).slice(0,10) + '/h=' + isoTime(ms).slice(11,13);
-const milestones = new Set(['signed_up','domain_verified','first_send']);
+// What a dashboard observes. signed_up is not among them: it is the workspace's creation (recordSignUps).
+const milestones = new Set(['domain_verified','first_send']);
 // Anyone can post, and most dimensions are free-form (referrer host, UTM tags, path slugs, click targets): bound an hour's
 // rows, visitor codes and memory. Past a metric's group limit the rest of its events fold into one overflow group.
 export const ROLLUP_LIMITS = { events: 250_000, groups: 1_000, visitors: 50_000 } as const;
@@ -86,6 +87,23 @@ export async function rollupHour(runtime: Runtime, ms: number) {
         SELECT workspace,step,${hour} FROM (${real}) n ORDER BY workspace,step
         ON CONFLICT(workspace,step) DO UPDATE SET hour=excluded.hour WHERE excluded.hour<analytics_funnel_first.hour`);
     }
+  });
+}
+
+/** signed_up, from the workspaces themselves: the hour each was created, since analytics began, up to `settled`. A browser
+ *  can't be what says it: it was read from /v1/me's answer, and stopped the day that answer changed shape (25 Nov 2026).
+ *  Writes only what is missing or at another hour, so a run that was skipped or cut short is made up by the next. */
+export async function recordSignUps(runtime: Runtime, settled: string) {
+  if (!runtime.config.multiTenant) return;
+  const due = runtime.config.analyticsPush ? sql`'-infinity'::timestamptz` : sql`NULL::timestamptz`;
+  await runtime.db.transaction(async tx => {
+    // The same lock as rollupHour's milestones; a correction sends both hours again.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(420364,1)`);
+    await tx.execute(sql`WITH missing AS MATERIALIZED (SELECT w.id,c.hour,f.hour AS was FROM workspaces w CROSS JOIN LATERAL (SELECT date_trunc('hour',w.created_at,'UTC') AS hour) c
+        LEFT JOIN analytics_funnel_first f ON f.workspace=w.id AND f.step='signed_up'
+        WHERE w.created_at>=(SELECT min(hour) FROM analytics_hours) AND w.created_at<${settled} AND f.hour IS DISTINCT FROM c.hour),
+      written AS (INSERT INTO analytics_funnel_first(workspace,step,hour) SELECT id,'signed_up',hour FROM missing ON CONFLICT (workspace,step) DO UPDATE SET hour=excluded.hour)
+      UPDATE analytics_hours SET revision=revision+1,push_after=${due},attempts=0 WHERE hour IN (SELECT hour FROM missing UNION SELECT was FROM missing)`);
   });
 }
 

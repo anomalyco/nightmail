@@ -60205,7 +60205,7 @@ describe('dashboard analytics', () => {
     const { tracker, listeners, sent, fire } = page();
     // Until the API says analytics are on, events wait in memory and nothing listens or sends.
     tracker.route('/settings');
-    tracker.apiResult('GET', '/v1/me', { multiTenant: true, connection: null });
+    tracker.apiResult('GET', '/v1/me', { multiTenant: true, connection: { kind: 'byo', state: 'ready' } });
     assert.equal(listeners.size, 0);
     tracker.configure({ enabled: true, ws, uid, app: 'abc123def456' });
     assert.deepEqual([...listeners.keys()].sort(), ['click', 'invalid', 'submit', 'visibilitychange']);
@@ -60239,7 +60239,7 @@ describe('dashboard analytics', () => {
     const { events, ...envelope } = batches[0]!;
     assert.deepEqual(envelope, { v: 1, sid: 'id0000000001', ws, uid, app: 'abc123def456', vp: 'phone' });
     assert.deepEqual(events.map(event => [event.type, event.name ?? (event.role ?? '') + ':' + (event.label ?? event.step ?? event.code ?? '')]), [
-      ['page_view', ':'], ['track', ':signed_up'], ['click', 'textbox:[email]'], ['form_invalid', 'members/invite'], ['form_invalid', 'field:Email'], ['form_submit', 'members/invite'],
+      ['page_view', ':'], ['track', ':byo_connected'], ['click', 'textbox:[email]'], ['form_invalid', 'members/invite'], ['form_invalid', 'field:Email'], ['form_submit', 'members/invite'],
       ['click', 'button:Invite [email]'], ['click', 'button:'], ['click', 'link:/audience/contacts/:id'], ['click', 'button:'], ['click', 'inbound/message'], ['click', 'none:'],
       ['dialog_open', 'dialog:Invite [email]'], ['dialog_close', 'dialog:Invite [email]'], ['api_error', ':VALIDATION_FAILED'], ['page_view', ':'], ['page_hide', ':'],
     ]);
@@ -60347,7 +60347,7 @@ describe('dashboard analytics', () => {
     assert.equal((await post(page,headers,ip)).status,204);
     assert.equal((await post({...page,c:'sign-in'},headers,ip)).status,204);
     runtime.analyticsPeer.bot=false;
-    const steps=['signed_up','domain_verified','first_send'].map((step,i)=>({id:'funnel-id-'+i,seq:i,t:Date.now(),route:'/overview',type:'track',step}));
+    const steps=['domain_verified','first_send'].map((step,i)=>({id:'funnel-id-'+i,seq:i,t:Date.now(),route:'/overview',type:'track',step}));
     assert.equal((await post(envelope(steps),headers,ip)).status,204);
     // A forged batch can name any well-formed workspace: its milestones never reach the funnel.
     assert.equal((await post({...envelope(steps.map(x=>({...x,id:x.id+'f'}))),ws:'ws_'+'f'.repeat(32)},headers,ip)).status,204);
@@ -60370,8 +60370,14 @@ describe('dashboard analytics', () => {
       for(const table of ['analytics_hours','analytics_hourly','analytics_funnel_first'])
         await client.query('CREATE TEMP TABLE '+table+' (LIKE public.'+table+' INCLUDING ALL) ON COMMIT DROP');
       await client.query("INSERT INTO platform_operators(user_id,role,reason) VALUES($1,'operator:read','Synthetic analytics fixture')",[session.userId]);
-      await client.query('INSERT INTO workspaces(id,slug,name) VALUES($1,$1,$1) ON CONFLICT DO NOTHING',['ws_'+'a'.repeat(32)]);
-      cleanup(t,()=>client.query('DELETE FROM workspaces WHERE id=$1',['ws_'+'a'.repeat(32)]).then(()=>{}));
+      // Workspaces and when each was created: only the first has a dashboard that posted anything; the last one's hour isn't settled.
+      const [observed,quiet,late,open]=['a','b','c','d'].map(x=>'ws_'+x.repeat(32)) as [string,string,string,string];
+      const made=(id:string,hours:number)=>client.query('INSERT INTO workspaces(id,slug,name,created_at) VALUES($1,$1,$1,$2)',[id,new Date(start+hours*3600000)]);
+      cleanup(t,()=>client.query('DELETE FROM workspaces WHERE id=ANY($1)',[[observed,quiet,late,open]]).then(()=>{}));
+      await made(observed,1.5);await made(quiet,2.9);await made(open,25.1);
+      // Seen by a dashboard an hour after it was created, the way the milestone used to be written.
+      await client.query("INSERT INTO analytics_funnel_first(workspace,step,hour) VALUES($1,'signed_up',$2)",[observed,new Date(start+2*3600000)]);
+      const signedUp=async()=>Object.fromEntries((await client.query("SELECT workspace,hour FROM analytics_funnel_first WHERE step='signed_up' AND workspace=ANY($1)",[[observed,quiet,late,open]])).rows.map(r=>[r.workspace,(r.hour.getTime()-start)/3600000]));
       cleanup(t,()=>client.query('DELETE FROM platform_operators WHERE user_id=$1',[session.userId]).then(()=>{}));
       const day=new Date(start).toISOString().slice(0,10), next=new Date(start+86400000).toISOString().slice(0,10);
       const exportUrl=origin+path+'/export?from='+day+'&to='+next+'&grain=day';
@@ -60387,12 +60393,24 @@ describe('dashboard analytics', () => {
       assert.deepEqual(report.rows.filter((r:Json)=>r.dimensions.path==='/docs/api/sendEmail').map((r:Json)=>[r.metric,r.events,r.visitors]),[['bot_view',1,null]]);
       assert.equal(report.rows.find((r:Json)=>r.metric==='bot_view' && r.dimensions.path==='/pricing').events,2);
       assert.deepEqual(by('page_view').dimensions,{path:'/pricing',referrer:'search.example',source:'newsletter',medium:'email',campaign:'launch',device:'phone',country:'CA',viewport:'phone'});
-      assert.deepEqual(steps.map(s=>by(s.step).events),[1,1,1]);
+      assert.deepEqual(steps.map(s=>by(s.step).events),[1,1]);
+      // Every new workspace's sign-up is recorded at the hour it was created, whatever its dashboard posted or didn't.
+      assert.deepEqual(await signedUp(),{[observed]:1,[quiet]:2});
+      assert.ok(by('signed_up').events>=2);
+      // One an earlier run missed (its transaction committed late) is made up by the next, and its hour is sent again.
+      const revision=async()=>(await client.query('SELECT revision FROM analytics_hours WHERE hour=$1',[new Date(start+2*3600000)])).rows[0].revision;
+      const revised=await revision();
+      await made(late,2.2);await compactAnalytics(runtime,Date.now());
+      assert.deepEqual([await signedUp(),await revision()],[{[observed]:1,[quiet]:2,[late]:2},revised+1]);
+      await compactAnalytics(runtime,Date.now());
+      assert.equal(await revision(),revised+1,'Nothing new: nothing sent again.');
+      const settled=await (await get(operatorCookie)).json() as Json;
+      assert.deepEqual(settled.rows.filter((r:Json)=>r.metric!=='signed_up'),report.rows.filter((r:Json)=>r.metric!=='signed_up'));
       assert.doesNotMatch(JSON.stringify(report),new RegExp(String(vid)));
       // An interrupted delete leaves one old batch beside the larger compacted part. Re-fold it and push one snapshot.
       map.set(replay[0],replay[1]); runtime.config.analyticsPush={url:'http://127.0.0.1:'+(receiver.address() as {port:number}).port,secret};
       const now=Date.now(); await compactAnalytics(runtime,now);
-      assert.deepEqual(await (await get(operatorCookie)).json(),report);
+      assert.deepEqual(await (await get(operatorCookie)).json(),settled);
       assert.ok(deliveries.length>=1); const failed=deliveries[0]!;
       const before=deliveries.length;await pushDue(runtime,now+3599999);assert.equal(deliveries.length,before);
       await pushDue(runtime,now+3600001);assert.equal(deliveries.length,before+1);
