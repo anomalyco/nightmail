@@ -779,8 +779,8 @@ export function registerSupportInbox(app: App) {
     if (used!.count >= allowance.limit) throw Object.assign(new ApiError(429, allowance.code, allowance.message), { retryAfterSeconds: Math.max(1, used!.wait ?? 60) });
   }
   /**
-   * What an agent sends a customer passes the support AI's own output check (src/output-gate.ts) before anything is
-   * queued, scoped to this conversation: its customer's addresses; its ID, its ticket and the workspaces (IDs and names)
+   * What an agent sends a customer passes the operator agent's output check (src/output-gate.ts `operatorAgentGate`,
+   * stricter than the support AI's own) before anything is queued, scoped to this conversation: its customer's addresses; its ID, its ticket and the workspaces (IDs and names)
    * staff see on it, the one in scope and the customer's own; what the customer wrote in it (their messages and the
    * subject); links only to Nightmail's own sites; no prompt to leak. The staff member's own name is theirs to sign with.
    */

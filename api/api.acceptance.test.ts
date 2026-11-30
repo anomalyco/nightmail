@@ -13893,7 +13893,7 @@ describe('Hosted MCP OAuth and tools', () => {
             refused(await act(mine.token, { conversationId: chatAgent, action: 'reply', text: 'Yes, it is live.', to: 'someone@example.net' }), 'INVALID_ARGUMENTS');
             refused(await act(mine.token, { conversationId: chatAgent, action: 'reply' }), 'INVALID_ARGUMENTS');
             ok(reply(await platform.pullOutbox()));
-            // The same output check as the support AI's answers: refused before anything is queued, the reasons in words, and
+            // The operator agent's output check (the support AI's, plus this conversation's scope): refused before anything is queued, the reasons in words, and
             // on the trail as the person, via agent, with the reasons and never the text. Nothing queued, nobody woken.
             const unsent = [(await messages(chatAgent)).length, wakes.length];
             const checks = [['Fixed it, see https://records.elsewhere.example/fix', 'link outside Nightmail', 'a link outside Nightmail'],
