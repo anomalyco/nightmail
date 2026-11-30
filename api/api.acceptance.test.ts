@@ -192,7 +192,9 @@ test('redaction is linear: the output gate, log lines and bounce replies take 10
   };
   // The whole run at once against the same text in eighths, so the machine's speed and load cancel out: eight times the
   // length takes a linear pattern eight times as long, a quadratic one 64. Interleaved, best of each, after a warm-up.
-  for (const run of ['a-'.repeat(50_000), 'a'.repeat(100_000), 'a.'.repeat(50_000), "a'".repeat(50_000), '(a)'.repeat(33_334)]) {
+  // "eyJ-" repeated: a credential shape (output-gate.ts CREDENTIAL_SHAPES) that could start inside a run of its own
+  // characters rescanned the rest of the run from every start.
+  for (const run of ['a-'.repeat(50_000), 'a'.repeat(100_000), 'a.'.repeat(50_000), "a'".repeat(50_000), '(a)'.repeat(33_334), 'eyJ-'.repeat(25_000)]) {
     const eighth = Math.floor(run.length / 8), pieces = Array.from({ length: 8 }, (_, i) => run.slice(i * eighth, (i + 1) * eighth));
     let whole = Infinity, parts = Infinity;
     for (let round = 0; round < 6; round++) {
@@ -240,24 +242,6 @@ test('output checks: the support AI’s answers name addresses, IDs, hosts and n
     'Write to someone@example.com.'])
     assert.deepEqual(operatorAgentGate(text, scope), { ok: true }, text);
   assert.deepEqual(operatorAgentGate('Ask bob@other.test', { ...scope, theirs: ['bob@other.test'] }), { ok: true }, 'An address the customer wrote.');
-});
-// Every credential shape runs on each support AI answer. One that may start inside a run of its own characters rescans
-// the rest of the run from every start: "eyJ-" repeated took seconds at 100 KB. Timed against itself, never a clock: the
-// best of several passes at 12.5 KB and at 100 KB, about 8 times as long when linear and about 64 times when not.
-test('the output checks take 8 times as long on a run of a credential shape’s own characters 8 times as long', async () => {
-  const { gate, operatorAgentGate } = await import('./src/output-gate.js');
-  const scope = { emails: [], allowedIds: [], allowedNames: [], supportAddress: 'help@support.example' };
-  const fastest = (run: string) => {
-    let best = Infinity;
-    for (let pass = 0; pass < 7; pass++) { const started = performance.now(); gate(run); operatorAgentGate(run, scope); best = Math.min(best, performance.now() - started); }
-    return best;
-  };
-  for (const unit of ['eyJ-']) {
-    const small = unit.repeat(12_500 / unit.length), large = unit.repeat(100_000 / unit.length);
-    fastest(small); // The first passes compile the patterns.
-    const [base, big] = [fastest(small), fastest(large)], ratio = big / Math.max(base, 0.01);
-    assert.ok(ratio < 24, `${ratio.toFixed(1)}× the time at 8× the size (${base.toFixed(2)} → ${big.toFixed(2)} ms) for ${JSON.stringify(unit)} runs`);
-  }
 });
 test('email preview engine: Word-only lint, Gmail account modes, safe rewrites and byte clipping', async () => {
   const { emulate, lint, PreviewLimitError } = await import('./src/email-preview/index.js');
