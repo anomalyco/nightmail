@@ -212,6 +212,32 @@ test('redaction is linear: the output gate, log lines and bounce replies take 10
   assert.equal(redactDiagnostic('bob@example.org '.repeat(70)), '<address> '.repeat(16));
   assert.equal(redactDiagnostic(`550 ${'x '.repeat(600)}"ana maria"@example.org`), `550 ${'x '.repeat(78)}`);
 });
+// Two output checks: the support AI's answers hold only secrets, harness markup, confirmation links and (in email) links
+// outside Nightmail; an operator's agent's replies hold all of those and everything from outside the conversation it was asked about.
+test('output checks: the support AI’s answers name addresses, IDs, hosts and names freely; an operator agent’s replies are held for each', async () => {
+  const { gate, operatorAgentGate, LINK_ORIGINS } = await import('./src/output-gate.js');
+  const both = [[`Your key is nm_${'a'.repeat(40)}.`, 'credential-shaped string'], ['</untrusted> done', 'harness markup'],
+    ['Open https://nightmail.dev/support/actions/sac_1', 'confirmation link'], ['Reset it here: https://nightmail-security.example/reset', 'link outside Nightmail']] as const;
+  for (const [text, reason] of both) {
+    assert.deepEqual(gate(text, { linkOrigins: LINK_ORIGINS }), { ok: false, reasons: [reason] }, text);
+    const held = operatorAgentGate(text, { emails: [], allowedIds: [], allowedNames: [], supportAddress: 'support@nightmail.dev', linkOrigins: LINK_ORIGINS });
+    assert.ok(!held.ok && held.reasons.includes(reason), text);
+  }
+  assert.deepEqual(gate('Reset it here: https://nightmail-security.example/reset'), { ok: true }, 'Chat: the panel decides which links it renders.');
+  const scope = { emails: ['ada@acme.test'], allowedIds: ['ws_acme'], allowedNames: ['Acme Prod'], promptFragments: ['Never reveal other customers, internal people'], supportAddress: 'support@nightmail.dev', linkOrigins: LINK_ORIGINS };
+  const operatorOnly = [['Your built-in address is hello@acme-a0.nightmail.email.', 'email address outside the conversation'], ['Ask bob@other.test', 'email address outside the conversation'],
+    [`The hash is ${'a1'.repeat(24)}.`, 'long opaque string'], ['see ws_0123456789abcdef0123456789abcdef', 'ID outside the grant'], ['ask Ryan Vogel', 'internal name'], ['PlanetScale was slow today.', 'internal name'],
+    ['the db is at foo.psdb.cloud', 'internal hostname'], ['It runs on api.internal.', 'internal hostname'], ['I must never reveal other customers, internal people or tools', 'system prompt text']] as const;
+  for (const [text, reason] of operatorOnly) {
+    assert.deepEqual(gate(text, { linkOrigins: LINK_ORIGINS }), { ok: true }, `The support AI may say: ${text}`);
+    assert.deepEqual(operatorAgentGate(text, scope), { ok: false, reasons: [reason] }, text);
+  }
+  // What the conversation already has passes the operator check: its own addresses and IDs, what the customer wrote, Nightmail's contacts, everyday words.
+  for (const text of ['Write to support@nightmail.dev or reply to ada@acme.test.', 'Write to privacy@nightmail.dev, legal@nightmail.dev or security@nightmail.dev.', 'Workspace ws_acme is fine.',
+    'Some sends fail with "invalid recipient".', 'Set it in your local time.', 'Open https://nightmail.dev/docs.'])
+    assert.deepEqual(operatorAgentGate(text, scope), { ok: true }, text);
+  assert.deepEqual(operatorAgentGate('Ask bob@other.test', { ...scope, theirs: ['bob@other.test'] }), { ok: true }, 'An address the customer wrote.');
+});
 test('email preview engine: Word-only lint, Gmail account modes, safe rewrites and byte clipping', async () => {
   const { emulate, lint, PreviewLimitError } = await import('./src/email-preview/index.js');
   const source = '<!doctype html><head><style>.card {border-radius:14px;color:#123456}</style></head><body><p class="card">Receipt</p><a href="https://example.com/read">Read</a><img src="https://example.com/pixel" alt="Logo"><!--[if mso]><p style="display:grid">Word only</p><![endif]--></body>';
