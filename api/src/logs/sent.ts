@@ -112,7 +112,7 @@ function drainSentPass(db:Database,workspace:string,cap:number) {
       SELECT id,writer_xid,region,minute,source_at,kind,status,delta,sent_ids,
         (source_at<${c.floor}::timestamptz OR ${fast}) AS direct FROM log_facet_changes
       WHERE workspace_id=${workspace} AND source='sent' ${eligible}
-      ORDER BY ${order} LIMIT ${CHANGE_PACKETS} FOR UPDATE SKIP LOCKED
+      ORDER BY ${order} LIMIT ${Math.min(cap,CHANGE_PACKETS)} FOR UPDATE SKIP LOCKED
     ), keys AS MATERIALIZED (
       SELECT p.id,p.delta,k.mail_id,coalesce(w.seed_snapshot,${c.tail}::pg_snapshot) AS seed,p.writer_xid
       FROM (SELECT * FROM chosen WHERE NOT direct) p CROSS JOIN LATERAL unnest(p.sent_ids) k(mail_id)
