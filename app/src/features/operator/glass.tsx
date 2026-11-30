@@ -172,10 +172,10 @@ function board(g: Glass): GlassBoardFill {
     funnel: (key, period) => {
       const step = funnelStep(signups.funnel[period], key)
       if (!step) return { value: '—', meter: { value: 0, max: 1 } }
-      const { count: c, since } = step, first = key === 'visited' || key === 'signedUp'
+      const { count: c, since } = step
       return { value: c.atLeast ? count(c, 'told apart among the first 50,000 visitor codes of a day') : <Tick value={c.n} />,
         note: since && `since ${date(since, { month: 'short', day: 'numeric', timeZone: 'UTC' })}`,
-        share: step.share === null ? undefined : percent(step.share, 0), meter: { value: first ? Math.min(1, c.n) : step.share ?? 0, max: 1 } }
+        share: step.share === null ? undefined : percent(step.share, 0), meter: { value: key === 'visited' ? Math.min(1, c.n) : step.share ?? 0, max: 1 } }
     },
     regions: ses.regions.map(regionFill),
     total: { region: 'Total', place: plural(ses.regions.filter(r => r.sending).length, 'sending region'), sending: '', receiving: '', rate: `${number(ses.total.maxSendRate)}/s`,

@@ -67,8 +67,8 @@ export type GlassDay = { last: number; previous: number }
 export type GlassAiPeriod = { costUsd: number; turns: number; conversations: number }
 export type GlassRequests = { requests: number; errors4xx: number; errors5xx: number }
 export type GlassRegion = { region: string; place: string; sending: boolean; receiving: boolean; maxSendRate: number | null; max24HourSend: number | null; sentLast24Hours: number | null; checkedAt: string | null }
-/** Public-page visitors (each UTC day's added up; since: the first hour counted, when the period started before it) and the workspaces created in a period. */
-export type GlassFunnel = { visitors: { visited: GlassCount; clickedSignIn: GlassCount; since: string | null } | null
+/** Public-page visitors (each UTC day's added up; signedUp: workspaces created in the hours counted; since: the first hour counted, when the period started a day or more before it) and the workspaces created in a period. */
+export type GlassFunnel = { visitors: { visited: GlassCount; clickedSignIn: GlassCount; signedUp: number; since: string | null } | null
   signedUp: number; domainAdded: number; domainVerified: number; builtinReady: number; keyCreated: number; firstSend: number }
 export interface Glass {
   generatedAt: string

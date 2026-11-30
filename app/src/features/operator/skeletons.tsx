@@ -338,10 +338,10 @@ export const glassTiles: readonly (readonly [key: string, label: string, to?: st
   ['health', 'Health'], ['errors', 'API errors'], ['delivered', 'Delivered'], ['bounced', 'Bounced'],
   ['complained', 'Complained'], ['sent', 'Sent · 24 h'], ['support', 'Support', '/support'], ['signups', 'Sign-ups · 24\u00a0h'],
 ]
-// The funnel: a row of visitors and a row of sign-ups, each step a share of its own row's first. Built-in ready is no step
+// The funnel: a row of getting in, its steps shares of the visitors, and a row of what the sign-ups did. Built-in ready is no step
 // of it (Nightmail makes it), so it stands after the row, without a well. Every period has the same boxes.
-export const glassFunnel = [[['visited', 'Visited'], ['clickedSignIn', 'Clicked sign in']],
-  [['signedUp', 'Signed up'], ['domainAdded', 'Added a domain'], ['domainVerified', 'Verified it'], ['keyCreated', 'Created a key'], ['firstSend', 'Sent mail'], ['builtinReady', 'Built-in ready']]] as const
+export const glassFunnel = [[['visited', 'Visited'], ['clickedSignIn', 'Clicked sign in'], ['signedUp', 'Signed up']],
+  [['domainAdded', 'Added a domain'], ['domainVerified', 'Verified it'], ['keyCreated', 'Created a key'], ['firstSend', 'Sent mail'], ['builtinReady', 'Built-in ready']]] as const
 export type GlassPeriod = 'today' | 'week' | 'month'
 const glassPeriods: { value: GlassPeriod; label: string }[] = [{ value: 'today', label: 'Today' }, { value: 'week', label: '7 days' }, { value: 'month', label: '30 days' }]
 /** /glass?funnel=today or month; the last 7 days without it. */
@@ -422,7 +422,7 @@ export function GlassBoard({ fill, feed, live, period, onPeriod }: { fill?: Glas
       <section className="glass-tiles" aria-label="Now">{glassTiles.map(([key, label, to]) => <GlassTile key={key} label={label} to={to} fill={fill?.tile(key)} />)}</section>
       <section className="glass-section glass-funnels" aria-label="Funnel">
         <SectionHeader title="Funnel" actions={<><Tabs value={period} onValueChange={next => onPeriod?.(next as GlassPeriod)} items={glassPeriods} label="Funnel period" disabled={!onPeriod} />{groupLink(['/operator?view=signups', 'Workspaces'])}</>} />
-        {glassFunnel.map((steps, i) => <ol key={i} className="glass-funnel" data-steps={steps.length} aria-label={i ? 'New workspaces' : 'Visitors'}>{steps.map(([key, label]) => { const step = fill?.funnel(key, period); return <li key={key} data-step={key}>
+        {glassFunnel.map((steps, i) => <ol key={i} className="glass-funnel" data-steps={steps.length} aria-label={i ? 'What new workspaces did' : 'Getting in'}>{steps.map(([key, label]) => { const step = fill?.funnel(key, period); return <li key={key} data-step={key}>
           <span className="glass-funnel__label">{label}{step?.note && <span className="glass-funnel__note"> {step.note}</span>}</span>
           <span className="glass-funnel__figure">{step ? step.value : <Skeleton width={48} height={16} />}<span className="glass-funnel__share">{step?.share}</span></span>
           <Meter value={step?.meter.value ?? 0} max={step?.meter.max ?? 1} />

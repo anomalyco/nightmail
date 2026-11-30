@@ -64,6 +64,7 @@ const GLASS_CACHE = 'operator-glass:2';
 const Funnel = z.object({
   visitors: z.object({ visited: Count.describe('Public pages: each UTC day\u2019s visitors added up (codes change daily, so a return on another day counts again).'),
     clickedSignIn: Count.describe('Of them, who pressed a way to sign in on any of them; counted the same way.'),
+    signedUp: int.describe('Workspaces created in the period\u2019s counted hours: from the first hour rolled up to the end of the last.'),
     since: z.string().nullable().describe('The first hour counted, when a whole UTC day of the period came before it.') }).nullable().describe('Null until an hour of the period is rolled up.'),
   signedUp: int, domainAdded: int, domainVerified: int, builtinReady: int.describe('Workspaces whose built-in domain sends.'), keyCreated: int, firstSend: int,
 });
@@ -138,7 +139,7 @@ const Glass = z.object({
 export type Glass = z.infer<typeof Glass>;
 
 type Raw = {
-  places: Omit<Places, 'open'>; joined: { today: z.infer<typeof Split>; week: z.infer<typeof Split>; last: number; previous: number }; joined_daily: number[]; joined_hourly: number[]; funnel: Record<keyof typeof FUNNEL_DAYS, Omit<z.infer<typeof Funnel>, 'visitors'>>; visitors_day: string; visitors_from: string | null; visitors_key: string;
+  places: Omit<Places, 'open'>; joined: { today: z.infer<typeof Split>; week: z.infer<typeof Split>; last: number; previous: number }; joined_daily: number[]; joined_hourly: number[]; funnel: Record<keyof typeof FUNNEL_DAYS, Omit<z.infer<typeof Funnel>, 'visitors'> & { counted: number }>; visitors_day: string; visitors_from: string | null; visitors_key: string;
   mail_previous: Glass['sending']['previous'] | null; steps: Glass['delivery']['steps']; ramp: { ramping: number; waiting: number };
   received_day: { last: number; previous: number }; builtin: { active: number; revoked: number; ready: number }; parent: Glass['builtin']['parent'];
   support: { open: number; ticketed: number; last: number; previous: number; no_reply: number; staff_mail_failed: number; over_limit: number }; support_hourly: number[];
@@ -196,7 +197,8 @@ export async function readGlass(runtime: Pick<Runtime, 'db' | 'config'>): Promis
       ${series(sql`t.day`, 'hour', 24, sql`SELECT date_trunc('hour',s.at,'UTC') AS at,count(*) AS n FROM nightmail_signups s WHERE s.at>=t.day GROUP BY 1`)} AS joined_hourly,
       ${series(sql`t.today-interval '13 days'`, 'day', 14, sql`SELECT date_trunc('day',s.at,'UTC') AS at,count(*) AS n FROM nightmail_signups s WHERE s.at>=t.today-interval '13 days' GROUP BY 1`)} AS joined_daily,
       (SELECT json_object_agg(p.name,(SELECT json_build_object('signedUp',count(*),'domainAdded',count(*) FILTER (WHERE f.domain),'domainVerified',count(*) FILTER (WHERE f.verified),
-          'builtinReady',count(*) FILTER (WHERE f.builtin),'keyCreated',count(*) FILTER (WHERE f.keyed),'firstSend',count(*) FILTER (WHERE f.sent)) FROM fresh f WHERE f.created_at>=t.today-make_interval(hours=>24*p.back)))
+          'builtinReady',count(*) FILTER (WHERE f.builtin),'keyCreated',count(*) FILTER (WHERE f.keyed),'firstSend',count(*) FILTER (WHERE f.sent),
+          'counted',count(*) FILTER (WHERE f.created_at>=(SELECT min(hour) FROM analytics_hours) AND f.created_at<(SELECT max(hour)+interval '1 hour' FROM analytics_hours))) FROM fresh f WHERE f.created_at>=t.today-make_interval(hours=>24*p.back)))
         FROM (VALUES ${sql.join(Object.entries(FUNNEL_DAYS).map(([name, back]) => sql`(${name}::text,${back}::int)`), sql`,`)}) p(name,back)) AS funnel,
       ${series(sql`t.minute-interval '60 minutes'`, 'minute', 60, sql`SELECT minute AS at,accepted AS n FROM public_stats_minutes WHERE minute>=t.minute-interval '60 minutes' AND minute<t.minute`)} AS minutes,
       (SELECT json_build_object('transactional',coalesce(sum(accepted) FILTER (WHERE NOT marketing),0),'marketing',coalesce(sum(accepted) FILTER (WHERE marketing),0)) FROM mail WHERE hour>=t.today) AS today,
@@ -305,8 +307,8 @@ function apiFigures(r: Pick<Raw, 'api' | 'api_recent'>): Glass['api'] {
 function funnelPeriod(r: Raw, days: VisitorDay[], name: keyof typeof FUNNEL_DAYS): z.infer<typeof Funnel> {
   const back = FUNNEL_DAYS[name], from = new Date(Date.parse(r.visitors_day) - back * 86_400_000).toISOString(), at = (time: string | null) => time ? Date.parse(time) : -Infinity;
   const total = (key: keyof VisitorDay) => ({ n: days.slice(-1 - back).reduce((sum, day) => sum + Math.abs(day[key]), 0), atLeast: days.slice(-1 - back).some(day => day[key] < 0) });
-  const { signedUp, domainAdded, domainVerified, builtinReady, keyCreated, firstSend } = r.funnel[name];
-  return { visitors: at(r.views_through) > at(from) ? { visited: total('visited'), clickedSignIn: total('clicked'), since: at(r.visitors_from) >= at(from) + 86_400_000 ? r.visitors_from : null } : null,
+  const { signedUp, domainAdded, domainVerified, builtinReady, keyCreated, firstSend, counted } = r.funnel[name];
+  return { visitors: at(r.views_through) > at(from) ? { visited: total('visited'), clickedSignIn: total('clicked'), signedUp: counted, since: at(r.visitors_from) >= at(from) + 86_400_000 ? r.visitors_from : null } : null,
     signedUp, domainAdded, domainVerified, builtinReady, keyCreated, firstSend };
 }
 
