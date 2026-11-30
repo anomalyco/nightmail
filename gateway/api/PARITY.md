@@ -8,7 +8,9 @@ the operation passes through.
 
 A Rust answer is counted in `health_minutes` as the TypeScript server counts it. The database is reached over TLS, always
 verified, or without it on this machine; statements are unnamed unless NIGHTMAIL_DB_STATEMENTS=prepared (a comparison for
-direct connections, never behind a pooler). Still to come for the Rust rows: benchmark tooling.
+direct connections, never behind a pooler). A pooled connection closes after 30 s idle (NIGHTMAIL_DB_IDLE_MS, as
+node-postgres's idleTimeoutMillis) or 30 minutes after it was made (NIGHTMAIL_DB_LIFETIME_MS; node-postgres keeps one
+while it works). Still to come for the Rust rows: benchmark tooling.
 
 Every request, owned or not, meets these limits before it is routed:
 - A head of more than 16,384 bytes as sent (the request line and header lines with their padding and line endings) or

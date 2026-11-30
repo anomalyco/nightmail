@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
+use deadpool_postgres::{Hook, HookError, Manager, ManagerConfig, Object, Pool, RecyclingMethod};
 use serde_json::Value;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_postgres::config::SslMode;
@@ -373,6 +373,9 @@ pub struct Database {
     statements: Statements,
     /// How long a request waits for a connection.
     checkout: Duration,
+    /// How long a connection may idle, and be used at all from its start, before it is closed.
+    idle: Duration,
+    lifetime: Duration,
 }
 
 impl Database {
@@ -395,12 +398,43 @@ impl Database {
         } else {
             Manager::from_config(postgres, NoTls, recycling)
         };
-        let pool = Pool::builder(manager).max_size(connection.pool);
+        let (idle, lifetime) = (connection.idle, connection.lifetime);
+        // Checked as a connection is taken: one past either limit is closed and the next (or a new one) taken instead.
+        let fresh = Hook::sync_fn(move |_, metrics| {
+            if metrics.last_used() < idle && metrics.age() < lifetime {
+                Ok(())
+            } else {
+                Err(HookError::message("expired"))
+            }
+        });
+        let pool = Pool::builder(manager)
+            .max_size(connection.pool)
+            .pre_recycle(fresh);
         Some(Self {
             pool: pool.build().ok()?,
             statements: connection.statements,
             checkout: CHECKOUT_TIMEOUT,
+            idle,
+            lifetime,
         })
+    }
+
+    /// Closes the idle connections past either limit, so none is held open long after its last use: in the background,
+    /// for as long as the process runs.
+    pub async fn sweep_every(&self) {
+        let every = (self.idle.min(self.lifetime) / 2).max(Duration::from_secs(1));
+        loop {
+            tokio::time::sleep(every).await;
+            self.sweep();
+        }
+    }
+
+    fn sweep(&self) {
+        let (idle, lifetime) = (self.idle, self.lifetime);
+        let swept = self
+            .pool
+            .retain(|_, metrics| metrics.last_used() < idle && metrics.age() < lifetime);
+        drop(swept.removed);
     }
 
     /// The same with a shorter wait for a connection: a test's.
@@ -439,19 +473,20 @@ impl Database {
                 let prepared = connection
                     .prepare_typed_cached(statement.sql, statement.params)
                     .await;
-                let rows = match prepared {
+                match prepared {
                     Ok(prepared) => connection.query(&prepared, values).await,
                     Err(error) => Err(error),
-                };
-                // The server no longer knows a statement this connection's cache holds (a pooler that does not track them):
-                // every later use of the connection would fail the same way.
-                let unknown = rows.as_ref().err().and_then(Error::code);
-                if unknown == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) {
-                    drop(Object::take(connection));
                 }
-                rows
             }
         };
+        // The server no longer knows a statement this connection's cache holds (a pooler that does not track them):
+        // every later use of the connection would fail the same way. Any other refusal of a statement sent outside a
+        // transaction (57014 cancelled, 55P03 a lock wait cut short, ...) leaves the connection as it was: Postgres ends
+        // the statement's implicit transaction with it and is ready for the next. A lost connection is never taken again.
+        let unknown = rows.as_ref().err().and_then(Error::code);
+        if unknown == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) {
+            drop(Object::take(connection));
+        }
         rows.map_err(|error| failure(&error))
     }
 
@@ -1279,6 +1314,8 @@ pub(crate) mod tests {
             postgres: url.parse().unwrap(),
             pool: 1,
             statements: Statements::Unnamed,
+            idle: Duration::from_secs(30),
+            lifetime: Duration::from_secs(1800),
         })
         .unwrap()
     }
@@ -1492,5 +1529,85 @@ pub(crate) mod tests {
         assert_eq!(seen.recv().await.unwrap().tags, "PDS");
         assert_eq!(seen.recv().await.unwrap().tags, "BES");
         assert_eq!(database.connections(), 1);
+    }
+    fn limited(address: SocketAddr, idle: Duration, lifetime: Duration) -> Database {
+        let url = format!("postgres://api@{address}/test");
+        Database::new(&Connection {
+            postgres: url.parse().unwrap(),
+            pool: 1,
+            statements: Statements::Unnamed,
+            idle,
+            lifetime,
+        })
+        .unwrap()
+    }
+
+    impl Database {
+        /// When the connection a request would be given now was made.
+        async fn made(&self) -> std::time::Instant {
+            Object::metrics(&self.pool.get().await.unwrap()).created
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_idle_past_its_limit_is_replaced() {
+        let (address, _seen) = stand_in(vec![]).await;
+        let database = limited(address, Duration::from_secs(1), Duration::from_secs(60));
+        let first = database.made().await;
+        assert_eq!(database.made().await, first, "used again within the limit");
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        // The stand-in serves one connection at a time: the new one is answered only once the old one has closed.
+        let second = database.made().await;
+        assert_ne!(second, first);
+        assert_eq!(database.connections(), 1);
+        // The sweep closes an idle one without waiting for a request.
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        database.sweep();
+        assert_eq!(database.connections(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_connection_past_its_lifetime_is_replaced_however_busy() {
+        let (address, _seen) = stand_in(vec![]).await;
+        let database = limited(address, Duration::from_secs(60), Duration::from_secs(2));
+        let born = tokio::time::Instant::now();
+        let first = database.made().await;
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(database.made().await, first);
+        }
+        tokio::time::sleep_until(born + Duration::from_millis(2300)).await;
+        database.sweep();
+        assert_eq!(database.connections(), 0);
+        assert_ne!(database.made().await, first);
+    }
+
+    #[tokio::test]
+    async fn a_refused_statement_leaves_a_usable_connection_and_an_unknown_name_none() {
+        let replies = vec![
+            Reply::Error("55P03", "canceling statement due to lock timeout"),
+            Reply::Error("57014", "canceling statement due to user request"),
+            Reply::Rows(vec![], None),
+            Reply::Error("26000", "prepared statement \"s9\" does not exist"),
+        ];
+        let (address, mut seen) = stand_in(replies).await;
+        let database = database(address);
+        let get = || database.key_get_email(1200, "hash", "em_1");
+        let first = database.made().await;
+        for code in ["55P03", "57014"] {
+            let failed = get().await.unwrap_err();
+            assert_eq!(code_of(&failed).0, 503);
+            assert_eq!(failed.database_code.as_deref(), Some(code));
+            assert_eq!(database.made().await, first, "kept after {code}");
+        }
+        assert!(get().await.unwrap().is_none());
+        assert_eq!(
+            get().await.unwrap_err().database_code.as_deref(),
+            Some("26000")
+        );
+        assert_eq!(database.connections(), 0, "closed after 26000");
+        for _ in 0..4 {
+            assert_eq!(seen.recv().await.unwrap().tags, "PBDES");
+        }
     }
 }
