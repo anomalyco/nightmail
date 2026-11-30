@@ -16478,6 +16478,19 @@ describe('Flows inputs', () => {
     });
   });
 
+  test('GET /v1/me says flows: true only where flows are on, and is the same answer otherwise', async t => {
+    await flowsOn(t, async ({ local, runtime }) => {
+      const on = ok(await local('GET', '/v1/me'));
+      runtime.config.flows = false;
+      const off = ok(await local('GET', '/v1/me'));
+      runtime.config.flows = true;
+      assert.equal(on.flows, true);
+      assert.equal(Object.hasOwn(off, 'flows'), false);
+      const { flows: _, ...rest } = on;
+      assert.deepEqual(rest, off);
+    });
+  });
+
   test('switched on, MCP lists and calls identify and trackEvent in both forms', async t => {
     await flowsOn(t, async ({ request }) => {
       const made = ok(await request('POST', '/v1/api-keys', MANAGER, { name: unique('flows-mcp'), permissions: ['read', 'send', 'manage'] }), 201), secret = made.secret as string;

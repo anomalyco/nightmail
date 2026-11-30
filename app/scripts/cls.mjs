@@ -192,6 +192,30 @@ const pages = ids => [
   // made a moment ago; the form that makes one; the composer as "New issue" opens it; Campaigns beside two newsletters,
   // without their issues; and the list a workspace with more than three gets in place of their names.
   ['Newsletter', `/newsletters/${ids.newsletter}`, { user: 'mara', from: '/campaigns' }],
+  // Flows (features/flows): the list, a live flow, its pending review and one in each other state, a paused flow and one with nothing waiting.
+  ['Flows', '/flows', { from: '/audience' }],
+  ['Flow', `/flows/${ids.flow}`, { from: '/flows' }],
+  // One person's steps, waiting at an email.
+  ['Flow · person', `/flows/${ids.flow}?person=${ids.flowPerson}`, { from: '/flows' }],
+  ['Flow · review', `/flows/${ids.flow}/review/${ids.flowReview}`, { from: `/flows/${ids.flow}` }],
+  ['Flow · review expired', `/flows/${ids.expiredFlow}/review/${ids.expiredReview}`, { from: '/flows' }],
+  ['Flow · review resume', `/flows/${ids.resumeFlow}/review/${ids.resumeReview}`, { from: `/flows/${ids.resumeFlow}` }],
+  ['Flow · review stale', `/flows/${ids.staleFlow}/review/${ids.staleReview}`, { from: '/flows' }],
+  ['Flow · review consumed', `/flows/${ids.steadyFlow}/review/${ids.consumedReview}`, { from: '/flows' }],
+  ['Flow · paused', `/flows/${ids.pausedFlow}`, { from: '/flows' }],
+  // A draft's flowchart as an agent builds it (trigger alone, partial with an issue on a node, complete) and a hostile draft.
+  // The gate measures each state on its own; an edit arriving mid-measure is drawn the same way (FlowGraph).
+  ['Flow · draft trigger only', `/flows/${ids.buildTrigger}`, { from: '/flows' }],
+  ['Flow · draft partial', `/flows/${ids.buildPartial}`, { from: '/flows' }],
+  ['Flow · draft complete', `/flows/${ids.buildComplete}`, { from: '/flows' }],
+  ['Flow · draft odd', `/flows/${ids.oddDraft}`, { from: '/flows' }],
+  ['Flow · draft two conditions', `/flows/${ids.twinDraft}`, { from: '/flows' }],
+  ['Flow · draft eight steps', `/flows/${ids.eightDraft}`, { from: '/flows' }],
+  ['Flow · long words', `/flows/${ids.wordyFlow}`, { from: '/flows' }],
+  ['Flow · nothing waiting', `/flows/${ids.steadyFlow}`, { from: '/flows' }],
+  ['Flow · member', `/flows/${ids.flow}`, { user: 'flo', from: '/flows' }],
+  ['Flow · review · member', `/flows/${ids.flow}/review/${ids.flowReview}`, { user: 'flo', from: `/flows/${ids.flow}` }],
+  ['Flows · none', '/flows', { user: 'ash', from: '/audience' }],
   ['Newsletter · one draft', `/newsletters/${ids.newsletterDraft}`, { user: 'lou', from: `/newsletters/${ids.newsletterSecond}` }],
   ['Newsletter · new', `/newsletters/${ids.newsletterNew}`, { user: 'sol', from: '/campaigns' }],
   ['New newsletter', '/newsletters/new', { user: 'mara', from: '/campaigns', click: 'New newsletter' }],
@@ -529,6 +553,7 @@ const televisionPages = [
 ];
 // The phone pass: the pages someone opens on a phone (every list as cards, the details they open, Settings), light only.
 const phonePages = new Set([
+  'Flows', 'Flow', 'Flow · person', 'Flow · review', 'Flow · review expired', 'Flow · review resume', 'Flow · review stale', 'Flow · review consumed', 'Flow · paused', 'Flow · draft trigger only', 'Flow · draft partial', 'Flow · draft complete', 'Flow · draft odd', 'Flow · draft two conditions', 'Flow · draft eight steps', 'Flow · long words', 'Flow · nothing waiting', 'Flow · member', 'Flow · review · member', 'Flows · none',
   'Segment · property rules',
   'Newsletter',
   'Newsletter · one draft',
