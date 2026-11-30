@@ -139,6 +139,8 @@ a.op-cluster-rail__row[aria-current='page']:focus-visible { background: var(--co
 .glass-tile__arrow { flex: none; margin-left: auto; color: var(--color-faint); }
 .glass-tile__head { display: flex; align-items: center; gap: var(--space-8); min-height: 14px; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-label); line-height: 14px; letter-spacing: var(--tracking-label); text-transform: uppercase; white-space: nowrap; }
 .glass-tile__label { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+/* Where "Sign-ups · 24 h" doesn't fit beside its change on one line (two tiles to a row, then four), it is Sign-ups. */
+@container (max-width: 371px) or ((min-width: 560px) and (max-width: 751px)) { .glass-tile__span { display: none; } }
 /* The change is laid out from the head's right edge and pulled back by its own width (a transform), so it never moves a box. */
 .glass-delta { position: relative; flex: 1 0 40px; align-self: stretch; letter-spacing: 0; text-transform: none; font-variant-numeric: tabular-nums; }
 .glass-delta > span { position: absolute; top: 0; left: 100%; transform: translateX(-100%); color: var(--color-faint); }
