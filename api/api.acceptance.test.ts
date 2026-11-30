@@ -26651,47 +26651,116 @@ describe('Sealed Logs facets', () => {
     assert.equal((await db.query("SELECT id FROM jobs WHERE workspace_id=$1 AND type='logs.facetFold'",[wid])).rowCount,0);
   });
 
+  // Workspaces whose sent-change backlog the tests below drain with real aggregate turns on one dedicated session, which
+  // holds each workspace's worker lock so the live runner leaves them alone. Bucket writes for the workspace named in
+  // nightmail.facet_fixture_ws on that session can be slowed (slowBuckets), to make a drain pass reach its time limit.
+  async function facetBacklogFixture(t: TestContext) {
+    const [{drizzle},{runFacetAggregateTurn,maintainFacetAggregates},{drainSentFacetPackets},{readCertifiedRollingFacet}]=await Promise.all([
+      import('drizzle-orm/node-postgres'),import('./src/logs/worker.js'),import('./src/logs/sent.js'),import('./src/logs/view.js'),
+    ]);
+    const db=await fixtureDatabase(t),worker=await fixtureDatabase(t),workerDb=drizzle(worker);
+    const workspace=async()=>{
+      const wid=unique('logs-backlog');
+      await worker.query('SELECT pg_advisory_lock(712008,hashtext($1))',[wid]);
+      await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)',[wid]);
+      cleanup(t,async()=>{
+        for(const name of ['sending_emails','log_facet_changes','log_facet_buckets','log_facet_sent_seeds','log_facet_deadlines','log_facet_dirty_messages',
+          'log_facet_message_facts','log_facet_inbound_progress','log_facet_results','log_facet_rolling','log_facet_demands','log_facet_wakes',
+          'log_facet_retired_generations','log_facet_generations','log_facet_coverage'])
+          await db.query(`DELETE FROM ${name} WHERE workspace_id=$1`,[wid]);
+        await db.query('DELETE FROM workspaces WHERE id=$1',[wid]);
+      });
+      return wid;
+    };
+    // One email per step, as the dispatcher writes them: each email and each status move is its own packet.
+    const send=async(wid:string,n:number,stepSeconds=1)=>(await db.query<{id:string}>(`INSERT INTO sending_emails (id,workspace_id,region,
+        actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,status,created_at)
+      SELECT $1||'-'||i,$2,$3,'fixture','fixture@example.org','["synthetic@example.net"]','[]','[]','Backlog fixture',
+        jsonb_build_object('kind','transactional'),true,'queued',statement_timestamp()-i*$5::int*interval '1 second'
+      FROM generate_series(1,$4::int) i RETURNING id`,[unique('backlog-send'),wid,REGION,n,stepSeconds])).rows.map(r=>r.id);
+    // Seed and certify; the seed witnesses retire on a later snapshot, after which every packet is a signed total.
+    const retire=async(wid:string)=>{
+      await send(wid,3);
+      for(let i=0;i<60;i++){
+        const turn=await runFacetAggregateTurn(workerDb,wid);
+        if(turn?.ready&&(await db.query('SELECT sent_witnesses_retired AS r FROM log_facet_coverage WHERE workspace_id=$1',[wid])).rows[0]?.r===true)return;
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
+      assert.fail('The fixture generation did not certify and retire its seed witnesses');
+    };
+    const pending=async(wid:string)=>(await db.query("SELECT count(*)::int AS n FROM log_facet_changes WHERE workspace_id=$1 AND source='sent'",[wid])).rows[0].n as number;
+    const slowBuckets=async(wid:string,secondsPerCell:number)=>{
+      const name='facet_fixture_slow_'+randomUUID().replaceAll('-','');
+      await db.query(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+          IF NEW.workspace_id=current_setting('nightmail.facet_fixture_ws',true) THEN
+            PERFORM pg_sleep(current_setting('nightmail.facet_fixture_sleep')::float8); END IF;
+          RETURN NEW; END $$;
+        CREATE TRIGGER ${name} BEFORE INSERT ON log_facet_buckets FOR EACH ROW EXECUTE FUNCTION ${name}()`);
+      cleanup(t,async()=>{await db.query(`DROP TRIGGER IF EXISTS ${name} ON log_facet_buckets; DROP FUNCTION IF EXISTS ${name}()`);});
+      await worker.query("SELECT set_config('nightmail.facet_fixture_ws',$1,false),set_config('nightmail.facet_fixture_sleep',$2,false)",[wid,String(secondsPerCell)]);
+    };
+    return {db,workerDb,workspace,send,retire,pending,slowBuckets,runFacetAggregateTurn,maintainFacetAggregates,drainSentFacetPackets,readCertifiedRollingFacet,drizzle};
+  }
+
   // An active sender's status moves pile up between scheduler turns (seven packets per email). A viewer waited for its
   // turns to drain them 128 packets at a time, one turn a second: 18 seconds for a few hours of mail.
   test('one aggregate turn drains an active sender\'s whole backlog of status changes and certifies', {timeout:25_000}, async t=>{
     if(!fixtureWorker||!FIXTURE_DATABASE_URL)return t.skip('requires isolated loopback database and simulated installation');
-    const [{drizzle},{runFacetAggregateTurn},{readCertifiedRollingFacet}]=await Promise.all([
-      import('drizzle-orm/node-postgres'),import('./src/logs/worker.js'),import('./src/logs/view.js'),
-    ]);
-    const db=await fixtureDatabase(t),worker=await fixtureDatabase(t),workerDb=drizzle(worker),wid=unique('logs-backlog');
-    // Keep the live runner off this workspace: the turns below take its worker lock reentrantly on this session.
-    await worker.query('SELECT pg_advisory_lock(712008,hashtext($1))',[wid]);
-    await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)',[wid]);
-    cleanup(t,async()=>{
-      for(const name of ['sending_emails','log_facet_changes','log_facet_buckets','log_facet_sent_seeds','log_facet_deadlines','log_facet_dirty_messages',
-        'log_facet_message_facts','log_facet_inbound_progress','log_facet_results','log_facet_rolling','log_facet_demands','log_facet_wakes',
-        'log_facet_retired_generations','log_facet_generations','log_facet_coverage'])
-        await db.query(`DELETE FROM ${name} WHERE workspace_id=$1`,[wid]);
-      await db.query('DELETE FROM workspaces WHERE id=$1',[wid]);
-    });
-    // One email per second, as the dispatcher writes them: each email and each status move is its own packet.
-    const send=async(n:number)=>(await db.query<{id:string}>(`INSERT INTO sending_emails (id,workspace_id,region,actor_key_id,from_address,to_addresses,
-        cc_addresses,bcc_addresses,subject,snapshot,simulated,status,created_at)
-      SELECT $1||'-'||i,$2,$3,'fixture','fixture@example.org','["synthetic@example.net"]','[]','[]','Backlog fixture',
-        jsonb_build_object('kind','transactional'),true,'queued',statement_timestamp()-i*interval '1 second'
-      FROM generate_series(1,$4::int) i RETURNING id`,[unique('backlog-send'),wid,REGION,n])).rows.map(r=>r.id);
-    await send(3);
-    // Seed and certify; the seed witnesses retire on a later snapshot, after which every packet is a signed total.
-    let retired=false;
-    for(let i=0;i<60&&!retired;i++){
-      const turn=await runFacetAggregateTurn(workerDb,wid);
-      retired=turn?.ready===true&&(await db.query('SELECT sent_witnesses_retired AS r FROM log_facet_coverage WHERE workspace_id=$1',[wid])).rows[0]?.r===true;
-      if(!retired)await new Promise(resolve=>setTimeout(resolve,50));
-    }
-    assert(retired,'The fixture generation did not certify and retire its seed witnesses');
-    const ids=await send(600);
-    await db.query("UPDATE sending_emails SET status='delivered' WHERE workspace_id=$1 AND id=ANY($2::text[])",[wid,ids]);
-    assert.equal((await db.query("SELECT count(*)::int AS n FROM log_facet_changes WHERE workspace_id=$1 AND source='sent'",[wid])).rows[0].n,1800);
-    const turn=await runFacetAggregateTurn(workerDb,wid);
+    const f=await facetBacklogFixture(t),wid=await f.workspace();
+    await f.retire(wid);
+    const ids=await f.send(wid,600);
+    await f.db.query("UPDATE sending_emails SET status='delivered' WHERE workspace_id=$1 AND id=ANY($2::text[])",[wid,ids]);
+    assert.equal(await f.pending(wid),1800);
+    const turn=await f.runFacetAggregateTurn(f.workerDb,wid);
     assert.equal(turn?.ready,true,'A backlog of 1,800 packets certifies in one turn');
     assert.equal(turn.work.packets,1800);
-    const certified=await readCertifiedRollingFacet(drizzle(db),wid,null,'24h');
+    const certified=await f.readCertifiedRollingFacet(f.drizzle(f.db),wid,null,'24h');
     assert.deepEqual(certified?.cut.sent,[{kind:'transactional',status:'delivered',n:600},{kind:'transactional',status:'queued',n:3}]);
+  });
+
+  // Until the seed witnesses retire, a packet may unpack up to 128 email IDs: that path stays at 128 packets a pass.
+  test('a Logs drain still checked against seed witnesses takes 128 packets a pass', {timeout:25_000}, async t=>{
+    if(!fixtureWorker||!FIXTURE_DATABASE_URL)return t.skip('requires isolated loopback database and simulated installation');
+    const f=await facetBacklogFixture(t),wid=await f.workspace();
+    await f.retire(wid);
+    await f.db.query('UPDATE log_facet_coverage SET sent_witnesses_retired=false WHERE workspace_id=$1',[wid]);
+    await f.send(wid,600);
+    assert.equal((await f.drainSentFacetPackets(f.workerDb,wid))?.packets,128);
+    assert.equal(await f.pending(wid),472);
+  });
+
+  // A slice of costly packets must not fail the turn on the same rows every time: a pass past its time limit is undone and
+  // repeated at half the size, down to 128 with the turn's own limit.
+  test('a Logs drain pass past its time limit is repeated smaller and the turn still makes progress', {timeout:30_000}, async t=>{
+    if(!fixtureWorker||!FIXTURE_DATABASE_URL)return t.skip('requires isolated loopback database and simulated installation');
+    const f=await facetBacklogFixture(t),wid=await f.workspace();
+    await f.retire(wid);
+    // 600 emails a minute apart: a pass writes one bucket cell per minute (and per hour), 5 ms each. 128 packets take
+    // under a second; every larger pass runs past its own limit.
+    await f.send(wid,600,60);
+    await f.slowBuckets(wid,0.005);
+    const turn=await f.runFacetAggregateTurn(f.workerDb,wid);
+    assert.equal(turn?.ready,false);
+    assert.equal(turn.work.packets,128);
+    assert.equal(await f.pending(wid),472);
+  });
+
+  // One workspace whose turn keeps failing (here: every pass, even 128 packets, runs past 2 s) must not stop the scheduled
+  // upkeep of every other workspace, and must not keep the first place in the queue.
+  test('a failing Logs aggregate turn is logged and skipped; the other workspaces\' turns still run', {timeout:40_000}, async t=>{
+    if(!fixtureWorker||!FIXTURE_DATABASE_URL)return t.skip('requires isolated loopback database and simulated installation');
+    const f=await facetBacklogFixture(t),failing=await f.workspace(),healthy=await f.workspace(),logs:Json[]=[];
+    await f.retire(failing);await f.retire(healthy);
+    await f.send(failing,300,60);await f.send(healthy,10);
+    await f.slowBuckets(failing,0.1);
+    await f.db.query("UPDATE log_facet_generations SET next_at='2000-01-01' WHERE workspace_id=$1",[failing]);
+    await f.db.query("UPDATE log_facet_generations SET next_at='2000-01-02' WHERE workspace_id=$1",[healthy]);
+    t.mock.method(console,'warn',(line:string)=>{try{logs.push(JSON.parse(line));}catch{}});
+    assert.equal(await f.maintainFacetAggregates(f.workerDb,6_000,false),true);
+    assert.equal(await f.pending(healthy),0,'The healthy workspace was drained after the failing one');
+    assert.equal(await f.pending(failing),300,'The failing turn was rolled back');
+    assert.deepEqual(logs.filter(line=>line.code==='LOG_FACET_TURN_FAILED').map(line=>[line.workspaceId,line.databaseCode]),[[failing,'57014']]);
+    assert.equal((await f.db.query('SELECT next_at>now() AS later FROM log_facet_generations WHERE workspace_id=$1',[failing])).rows[0].later,true);
   });
 
   test('busy dashboard Logs responds pending, with only a freshly authorized historical cut for the same view', {timeout:15_000}, async t=>{
