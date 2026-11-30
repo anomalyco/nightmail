@@ -150,7 +150,7 @@ impl Scanner {
     /// | `no action` | PASS |
     /// | `greylist` | GRAY |
     /// | `add header`, `rewrite subject`, `reject` | FAIL |
-    /// | `soft reject`, which is about now; another action, an unreadable answer, one that says it skipped the message or failed, 413 | PROCESSING_FAILED |
+    /// | `soft reject`, which is about now; another action, an unreadable answer, one that says it failed or skipped the message with `no action`, 413 | PROCESSING_FAILED |
     ///
     /// Any other status is an rspamd that isn't working, as one that can't be reached is: it is no answer about this message.
     ///
@@ -221,11 +221,12 @@ impl Scanner {
         };
         let (id, status) = (meta.id, status.as_u16());
         Ok(match answer {
+            // Skipped with an action: a rule decided before the others ran (GTUBE is one). Skipped with none: nobody did.
             Some(Answer {
                 action,
-                is_skipped: false,
+                is_skipped,
                 error: None,
-            }) => Some(action),
+            }) if !is_skipped || action != "no action" => Some(action),
             Some(Answer {
                 is_skipped, error, ..
             }) => {
@@ -1162,9 +1163,17 @@ pub mod tests {
                 ),
                 "ProcessingFailed",
             ),
+            // A rule decided before the others ran: rspamd 4.3's answer for GTUBE.
             (
-                rspamd_says("200 OK", r#"{"is_skipped":true,"action":"reject"}"#),
-                "ProcessingFailed",
+                rspamd_says(
+                    "200 OK",
+                    r#"{"is_skipped":true,"score":15.0,"action":"reject","symbols":{"GTUBE":{}}}"#,
+                ),
+                "Fail",
+            ),
+            (
+                rspamd_says("200 OK", r#"{"is_skipped":true,"action":"add header"}"#),
+                "Fail",
             ),
             (
                 rspamd_says(
