@@ -146,7 +146,10 @@ JS
 # three selectors for nightly and both whole fixtures for local runs. New names fall in a rest shard.
 sim='^(SIMULATED SES:|Hosted account re-home:)'
 heavy='^(Hosted account re-home:|SIMULATED SES: .* (campaign screen:|hosted campaigns? |cold isolates ))'
-contract='^(Hosted MCP OAuth and tools|Dashboard API capabilities|Public contract and authentication)( |$)'
+# The integration fixture's two shards: the contract tests, and the rest. The Hosted send tests that each start their own
+# server and database (the claim fence's, and flows sending on overlapping connections) run with the contract tests, the
+# shorter of the two.
+contract='^(Hosted MCP OAuth and tools|Dashboard API capabilities|Public contract and authentication|hosted screened send over HTTP: the claim fence|flows: sending on overlapping connections)( |$)'
 a_h='^SIMULATED SES: real SDK transport and direct event fanout [a-hA-H]'
 flaky='\[flaky #[0-9]+\]'
 if [[ -n ${ACCEPTANCE_JUNIT:-} ]]; then mkdir -p "$ACCEPTANCE_JUNIT"; fi
