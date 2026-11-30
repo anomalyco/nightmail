@@ -733,6 +733,13 @@ Every request, owned or not, meets these limits before it is routed:
   of more than 100 headers is answered 431 and the connection closes. Node counts its 16 KiB over fewer of the same bytes
   (the target, header names and values) and keeps any number of headers, so a head between the two limits passes Node
   but not this server: never one Node refuses.
+- At most NIGHTMAIL_MAX_CONNECTIONS (1,024) connections at once: past it nothing more is accepted until one ends, and
+  the next clients wait in the listen queue. Node takes any number.
+- A head must arrive within 30 s of the wait for it starting (a new connection, or the end of the previous response),
+  or the connection closes without an answer; Node allows 60 s, checks every 30 s, and answers 408.
+- Between requests a connection closes after 5 s without a byte, as Node's keepAliveTimeout; a request may take as long
+  as it takes.
+- A write the client leaves waiting for 60 s ends the connection; Node waits for as long as the client does.
 
 sendEmailBatch, where this server owns it, is sendEmail's flow for many mails: one statement and one Idempotency-Key
 claim for the whole batch, admitted all or nothing (a refusal of one mail, or one ineligible recipient, admits none).
@@ -1182,7 +1189,8 @@ pub(crate) mod tests {
         let address = listener.local_addr().unwrap();
         let never = std::future::pending();
         tokio::spawn(async move {
-            crate::server::serve(listener, router, never, Duration::ZERO).await;
+            let limits = crate::server::Limits::new(1024);
+            crate::server::serve(listener, router, never, Duration::ZERO, limits).await;
         });
         Server {
             address,

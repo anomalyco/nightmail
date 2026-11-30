@@ -117,6 +117,16 @@ impl Connection {
     }
 }
 
+/// NIGHTMAIL_MAX_CONNECTIONS: client connections served at once, 1,024 unless set (1 to 65,536). Each can hold one more
+/// descriptor to the upstream, so the process needs about twice as many file descriptors, plus the pool's.
+pub fn max_connections(env: impl Fn(&str) -> Option<OsString>) -> Result<usize, Invalid> {
+    read(&env, "NIGHTMAIL_MAX_CONNECTIONS", "1024")?
+        .parse()
+        .ok()
+        .filter(|cap| (1..=65_536).contains(cap))
+        .ok_or(Invalid("NIGHTMAIL_MAX_CONNECTIONS"))
+}
+
 fn read(
     env: impl Fn(&str) -> Option<OsString>,
     name: &'static str,
@@ -736,5 +746,24 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         let refused = Config::load(|_| Some(OsString::from_vec(vec![0xff])));
         assert_eq!(refused, Err(Invalid("HOST")));
+    }
+
+    #[test]
+    fn the_connection_cap_is_1024_unless_set() {
+        let cap = |value: Option<&str>| {
+            max_connections(|name| {
+                assert_eq!(name, "NIGHTMAIL_MAX_CONNECTIONS");
+                value.map(OsString::from)
+            })
+        };
+        assert_eq!(cap(None), Ok(1024));
+        assert_eq!(cap(Some("1")), Ok(1));
+        assert_eq!(cap(Some("65536")), Ok(65_536));
+        for refused in ["0", "65537", "-1", "", "1k"] {
+            assert_eq!(
+                cap(Some(refused)),
+                Err(Invalid("NIGHTMAIL_MAX_CONNECTIONS"))
+            );
+        }
     }
 }
