@@ -11609,19 +11609,24 @@ describe('Hosted MCP OAuth and tools', () => {
       });
 
       await t.test('8b shared content follows the public API’s visibility: a sealed notice’s capability reaches no role; an app unsubscribe link is redacted for a member and shown to a manager', async () => {
+        // A workspace of its own with an owner, an admin and a member.
+        const people = { owner: await sessionFixture(t), admin: await sessionFixture(t), member: await sessionFixture(t) }, kappa = unique('kappa-ws');
+        await db.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1)', [kappa]);
+        for (const [role, person] of Object.entries(people)) await db.query('INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES ($1,$2,$3,$4)', [unique('mem'), kappa, person.userId, role]);
+        await db.query("DELETE FROM workspace_members WHERE workspace_id='default' AND user_id=ANY($1)", [Object.values(people).map(p => p.userId)]);
         const confirm = `fwd_${'0f'.repeat(32)}`, unsubscribe = `u_${'e2'.repeat(32)}`, sealed = unique('email'), news = unique('email');
         const sent = (emailId: string, subject: string, snapshot: Json) => db.query(`INSERT INTO sending_emails(id, workspace_id, region, actor_key_id, from_address, to_addresses, cc_addresses, bcc_addresses, subject, status, snapshot, simulated)
           VALUES ($1, $2, $3, 'fixture', 'sender@example.com', '["someone@example.org"]', '[]', '[]', $4, 'delivered', $5, true)`,
-          [emailId, acme, REGION, subject, JSON.stringify({ from: 'sender@example.com', to: ['someone@example.org'], cc: [], bcc: [], replyTo: [], region: REGION, kind: 'transactional', subject, attachments: [], tracking: false, ...snapshot })]);
+          [emailId, kappa, REGION, subject, JSON.stringify({ from: 'sender@example.com', to: ['someone@example.org'], cc: [], bcc: [], replyTo: [], region: REGION, kind: 'transactional', subject, attachments: [], tracking: false, ...snapshot })]);
         await sent(sealed, 'Allow forwarding?', { sealed: true, text: `Open https://nightmail.dev/v1/forwarding/confirm/${confirm} and choose Allow.`, html: `<a href="https://nightmail.dev/v1/forwarding/confirm/${confirm}">Allow</a>` });
         await sent(news, `News ${unsubscribe}`, { text: `Unsubscribe: https://nightmail.dev/u/${unsubscribe}`, html: `<a href="https://nightmail.dev/u/${unsubscribe}">Unsubscribe</a>` });
-        await db.query(`INSERT INTO sending_email_events(id, workspace_id, email_id, type, simulated, data) VALUES ($1, $2, $3, 'click', true, $4)`, [unique('evt'), acme, news, JSON.stringify({ link: `https://nightmail.dev/u/${unsubscribe}` })]);
-        for (const [role, person] of [['owner', owner], ['admin', admin], ['member', member]] as const) {
-          const id = await chat(person, acme, { shareContent: true });
+        await db.query(`INSERT INTO sending_email_events(id, workspace_id, email_id, type, simulated, data) VALUES ($1, $2, $3, 'click', true, $4)`, [unique('evt'), kappa, news, JSON.stringify({ link: `https://nightmail.dev/u/${unsubscribe}` })]);
+        for (const [role, person] of Object.entries(people)) {
+          const id = await chat(person, kappa, { shareContent: true });
           const notice = ok(await stamped(id, 'GET', `/v1/support/emails/${sealed}`));
           assert.ok(notice.content.text.includes('/v1/forwarding/confirm/') && !JSON.stringify(notice).includes(confirm), `${role}: a sealed notice’s capability is withheld`);
-          const reads = [ok(await stamped(id, 'GET', `/v1/support/emails/${news}`)), ok(await stamped(id, 'GET', `/v1/support/emails?workspaceId=${acme}`)).data.find((e: Json) => e.id === news),
-            ok(await stamped(id, 'GET', `/v1/support/events?workspaceId=${acme}&emailId=${news}`))].map(read => JSON.stringify(read));
+          const reads = [ok(await stamped(id, 'GET', `/v1/support/emails/${news}`)), ok(await stamped(id, 'GET', `/v1/support/emails?workspaceId=${kappa}`)).data.find((e: Json) => e.id === news),
+            ok(await stamped(id, 'GET', `/v1/support/events?workspaceId=${kappa}&emailId=${news}`))].map(read => JSON.stringify(read));
           assert.deepEqual(reads.map(read => read.includes(unsubscribe)), [role !== 'member', role !== 'member', role !== 'member'], `${role}: the API’s rule for an unsubscribe link`);
           if (role === 'member') assert.ok(reads.every(read => read.includes('[redacted]')), 'Redacted, as the API redacts it.');
           ok(reply(await platform.closeConversation(id)));
@@ -11668,7 +11673,7 @@ describe('Hosted MCP OAuth and tools', () => {
         assert.deepEqual(await notes(inGamma), expected);
         assert.deepEqual(await notes(inDelta), [['Delta sends receipts.', delta]]);
         // An untagged note (one written in a chat about no workspace) is shown in every chat of theirs.
-        await db.query(`INSERT INTO support_notes(id, user_id, workspace_id, conversation_id, author, text) VALUES ($1, $2, NULL, $3, 'agent', 'Untagged.')`, [unique('snt'), writer.userId, inGamma]);
+        await db.query(`INSERT INTO support_notes(id, user_id, workspace_id, conversation_id, author, text) VALUES ('snt_' || md5(random()::text), $1, NULL, $2, 'agent', 'Untagged.')`, [writer.userId, inGamma]);
         assert.deepEqual([(await notes(inGamma)).at(-1), (await notes(inDelta)).at(-1)], [['Untagged.', null], ['Untagged.', null]]);
         await db.query("DELETE FROM support_notes WHERE user_id = $1 AND text = 'Untagged.'", [writer.userId]);
         const colleagues = await chat(colleague, gamma);
