@@ -231,7 +231,8 @@ export async function compactAnalytics(runtime: Runtime, now = Date.now()) {
   const cutoff = new Date(now - ANALYTICS_RETENTION_DAYS*DAY_MS).toISOString().slice(0,10)+'T00:00:00Z';
   await runtime.db.execute(sql`DELETE FROM analytics_hours WHERE hour < ${cutoff}`);
   await runtime.db.execute(sql`DELETE FROM analytics_funnel_first WHERE hour < ${cutoff}`);
-  await recordSignUps(runtime, new Date(Math.floor((now-SETTLE_MS)/3_600_000)*3_600_000).toISOString());
+  // Best-effort, like the steps beside this one: it catches up next hour, and never keeps a rolled-up hour from being sent.
+  await recordSignUps(runtime, new Date(Math.floor((now-SETTLE_MS)/3_600_000)*3_600_000).toISOString()).catch(error => logAnalyticsFailure(error, 'ANALYTICS_SIGN_UPS_FAILED', {}));
   if (runtime.config.analyticsPush) {
     const latest = (Math.floor((now-SETTLE_MS)/3_600_000)-1)*3_600_000;
     if (!hours.has(partition(latest))) await rollupHour(runtime,latest);

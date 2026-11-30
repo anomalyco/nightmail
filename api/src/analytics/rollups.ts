@@ -92,19 +92,39 @@ export async function rollupHour(runtime: Runtime, ms: number) {
 
 /** signed_up, from the workspaces themselves: the hour each was created, since analytics began, up to `settled`. A browser
  *  can't be what says it: it was read from /v1/me's answer, and stopped the day that answer changed shape (25 Nov 2026).
- *  Writes only what is missing or at another hour, so a run that was skipped or cut short is made up by the next. */
-export async function recordSignUps(runtime: Runtime, settled: string) {
+ *  In creation order, at most SIGN_UPS.batches batches a run, each its own short transaction that also keeps how far it got
+ *  (sending_upload_reconcile, 'analytics-sign-ups'): a run that times out or stops at its cap is continued by the next. A day
+ *  before that point is looked at again, for a workspace whose transaction committed late. The read takes no lock; it is a
+ *  scan of workspaces by created_at (no index), which joins only the ones created since. */
+export const SIGN_UPS = { batch: 500, batches: 10, statementMs: 5_000 } as const;
+export async function recordSignUps(runtime: Pick<Runtime, 'db' | 'config'>, settled: string, limits: { batch: number; batches: number; statementMs: number } = SIGN_UPS) {
   if (!runtime.config.multiTenant) return;
   const due = runtime.config.analyticsPush ? sql`'-infinity'::timestamptz` : sql`NULL::timestamptz`;
-  await runtime.db.transaction(async tx => {
-    // The same lock as rollupHour's milestones; a correction sends both hours again.
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(420364,1)`);
-    await tx.execute(sql`WITH missing AS MATERIALIZED (SELECT w.id,c.hour,f.hour AS was FROM workspaces w CROSS JOIN LATERAL (SELECT date_trunc('hour',w.created_at,'UTC') AS hour) c
-        LEFT JOIN analytics_funnel_first f ON f.workspace=w.id AND f.step='signed_up'
-        WHERE w.created_at>=(SELECT min(hour) FROM analytics_hours) AND w.created_at<${settled} AND f.hour IS DISTINCT FROM c.hour),
-      written AS (INSERT INTO analytics_funnel_first(workspace,step,hour) SELECT id,'signed_up',hour FROM missing ON CONFLICT (workspace,step) DO UPDATE SET hour=excluded.hour)
-      UPDATE analytics_hours SET revision=revision+1,push_after=${due},attempts=0 WHERE hour IN (SELECT hour FROM missing UNION SELECT was FROM missing)`);
-  });
+  const bounds = sql`SELECT set_config('lock_timeout','2s',true),set_config('statement_timeout',${`${limits.statementMs}ms`},true)`;
+  for (let n = 0; n < limits.batches; n++) {
+    const missing = await runtime.db.transaction(async tx => {
+      await tx.execute(bounds);
+      return (await tx.execute<{ workspace: string; hour: string }>(sql`SELECT w.id AS workspace,to_json(c.hour)#>>'{}' AS hour FROM workspaces w CROSS JOIN LATERAL (SELECT date_trunc('hour',w.created_at,'UTC') AS hour) c
+          LEFT JOIN LATERAL (SELECT f.hour FROM analytics_funnel_first f WHERE f.workspace=w.id AND f.step='signed_up' OFFSET 0) f ON true
+        WHERE w.created_at>=greatest((SELECT min(hour) FROM analytics_hours),(SELECT after::timestamptz-interval '1 day' FROM sending_upload_reconcile WHERE id='analytics-sign-ups'))
+          AND w.created_at<${settled} AND EXISTS (SELECT FROM analytics_hours) AND f.hour IS DISTINCT FROM c.hour
+        ORDER BY w.created_at,w.id LIMIT ${limits.batch}`)).rows;
+    });
+    const last = missing.length < limits.batch, covered = last ? settled : missing.at(-1)!.hour;
+    await runtime.db.transaction(async tx => {
+      await tx.execute(bounds);
+      // The same lock as rollupHour's milestones; a row that moves sends both its hours again.
+      if (missing.length) {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(420364,1)`);
+        await tx.execute(sql`WITH due AS MATERIALIZED (SELECT n.workspace,n.hour,f.hour AS was FROM jsonb_to_recordset(${JSON.stringify(missing)}::jsonb) AS n(workspace text,hour timestamptz)
+            LEFT JOIN analytics_funnel_first f ON f.workspace=n.workspace AND f.step='signed_up' WHERE f.hour IS DISTINCT FROM n.hour),
+          written AS (INSERT INTO analytics_funnel_first(workspace,step,hour) SELECT workspace,'signed_up',hour FROM due ON CONFLICT (workspace,step) DO UPDATE SET hour=excluded.hour)
+          UPDATE analytics_hours SET revision=revision+1,push_after=${due},attempts=0 WHERE hour IN (SELECT hour FROM due UNION SELECT was FROM due)`);
+      }
+      await tx.execute(sql`INSERT INTO sending_upload_reconcile(id,after) VALUES('analytics-sign-ups',${covered}) ON CONFLICT(id) DO UPDATE SET after=excluded.after`);
+    });
+    if (last) return;
+  }
 }
 
 export function exportRange(from: string | undefined, to: string | undefined, grain = 'hour') {
