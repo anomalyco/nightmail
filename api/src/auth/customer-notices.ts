@@ -120,8 +120,8 @@ const limitNow = (c: ScoreCard) => c.daily === null ? 'No daily limit' : `A dail
 // The size the email shows the picture at (drawn larger, src/standing/score-card.ts SCORE_CARD, in the same shape): declared on each
 // picture and set nowhere in CSS. Our own mail goes through the content screen like any sender's, and a picture a style
 // can resize counts there as a full-width one (src/screening/screened-html.ts), which this email's few words can't carry.
-// 320 fits the column of a 360 px phone, as a picture that can't shrink must.
-const CARD = { width: 320, height: 173 } as const;
+// 280 is the column of a 320 px screen (renderNotice's 20 px on each side): a picture that can't shrink must fit the narrowest.
+const CARD = { width: 280, height: 152 } as const;
 /** The card's words as the text part says them. */
 const cardText = (c: ScoreCard) => `Sender score: ${c.score} (grade ${c.grade}), ${limitNow(c).replace(/^./, x => x.toLowerCase())}\nAs of ${moment(c.at)}`;
 function cardHtml(c: ScoreCard, origin: string) {
