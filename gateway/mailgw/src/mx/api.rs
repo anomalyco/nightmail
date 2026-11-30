@@ -5,7 +5,7 @@ use crate::admission::network_block;
 use anyhow::{Result, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use hmac::{Hmac, Mac};
-use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -236,8 +236,17 @@ impl Api {
         let (spam, virus) = (verdicts.spam, verdicts.virus);
         let body = json!({"op":"drops","recipients":recipients,"spam":spam,"virus":virus});
         let (host, body) = (host.to_ascii_lowercase(), body.to_string());
-        let answer = self.ask(&host, &body).await;
-        answer.is_some_and(|Drops { dropped }| dropped)
+        // Reported as nothing: the server takes mail without this answer.
+        match self.call(&host, body.as_bytes(), LOOKUP).await {
+            Answer::Http(200, answer) => {
+                serde_json::from_slice(&answer).is_ok_and(|Drops { dropped }| dropped)
+            }
+            Answer::Http(status, _) => {
+                tracing::warn!(status, "MX_API_REFUSED");
+                false
+            }
+            Answer::Nothing => false,
+        }
     }
     /// A signed lookup of the server's own name, to see whether the API answers again; an answer clears the failures of
     /// lookups and of commits. It doesn't see whether a commit works, so when only that is broken the server turns ready
@@ -303,15 +312,15 @@ impl Api {
             ask: bool,
         }
         let body = json!({"op":"host","host":name}).to_string();
-        Some(match self.ask(name, &body).await? {
-            Claim { claimed: true, ask } => Host::Claimed { ask },
-            Claim { claimed: false, .. } => Host::Unclaimed,
-        })
-    }
-    /// The answer to a question that changes nothing, when there is a clear one.
-    async fn ask<T: DeserializeOwned>(&self, scope: &str, body: &str) -> Option<T> {
-        let answer = match self.call(scope, body.as_bytes(), LOOKUP).await {
-            Answer::Http(200, answer) => serde_json::from_slice(&answer).ok(),
+        let host = match self.call(name, body.as_bytes(), LOOKUP).await {
+            Answer::Http(200, answer) => {
+                serde_json::from_slice(&answer)
+                    .ok()
+                    .map(|claim: Claim| match claim {
+                        Claim { claimed: true, ask } => Host::Claimed { ask },
+                        Claim { claimed: false, .. } => Host::Unclaimed,
+                    })
+            }
             Answer::Http(status, _) => {
                 self.refused(Dependency::Lookup, status);
                 return None;
@@ -319,8 +328,8 @@ impl Api {
             Answer::Nothing => None,
         };
         // Lookups only: they may work while commits don't, and mustn't hide that.
-        self.ready.report(Dependency::Lookup, answer.is_some());
-        answer
+        self.ready.report(Dependency::Lookup, host.is_some());
+        host
     }
     /// A refusal of this one request, or a throttle of its host's lane, says nothing about the API: one message or host
     /// can't turn the server not ready, and can't hide that the rest fail.
@@ -539,12 +548,21 @@ mod tests {
         assert!(!api.drops(&[], &message.verdicts).await);
         assert_eq!((fake.drops.calls(), fake.commit.calls()), (2, 0));
         assert_eq!(fake.refused(), Vec::<String>::new());
-        // A question the API fails to answer is a lookup it fails to answer.
-        fake.drops.always(Fault::Status(503));
-        assert!(!api.drops(&message.recipients, &message.verdicts).await);
+        // The server takes mail without an answer, and an answer says nothing about the lookups.
+        for fault in [Fault::Status(503), Fault::Close, Fault::Answer(200, vec![])] {
+            fake.drops.always(fault);
+            for _ in 0..2 {
+                assert!(!api.drops(&message.recipients, &message.verdicts).await);
+                pass(Duration::from_secs(30)).await;
+            }
+            assert!(ready.ready());
+        }
+        fake.drops.always(Fault::None);
+        fake.host.always(Fault::Status(503));
+        assert_eq!(api.host("a.example.net", ip(1)).await, Host::Unknown);
         pass(Duration::from_secs(30)).await;
-        assert!(ready.ready());
-        assert!(!api.drops(&message.recipients, &message.verdicts).await);
+        assert!(api.drops(&message.recipients, &message.verdicts).await);
+        assert_eq!(api.host("a.example.net", ip(1)).await, Host::Unknown);
         assert!(!ready.ready());
     }
     #[tokio::test]

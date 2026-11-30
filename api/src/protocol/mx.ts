@@ -66,10 +66,11 @@ async function claimed(runtime: Runtime, name: string) {
 }
 
 /** Whether route() drops a message for every one of its recipients. The server asks before it stores one, because it can't
- * remove what it has stored. */
+ * remove what it has stored. A quoted address at the built-in parent may spell one of its role addresses, which route()
+ * doesn't read it as, so it is no clear drop. */
 async function dropped(runtime: Runtime, p: z.infer<typeof drops>) {
   const { rows: [row] } = await runtime.db.execute<{ dropped: boolean }>(sql`SELECT NOT EXISTS(SELECT FROM jsonb_array_elements_text(${JSON.stringify(p.recipients.map(r => r.toLowerCase()))}::jsonb) e(addr)
-    WHERE ${takenIn(runtime.config, sql`addr`, sql`${p.spam}::text`, sql`${p.virus}::text`)}) AS dropped`);
+    WHERE (${takenIn(runtime.config, sql`addr`, sql`${p.spam}::text`, sql`${p.virus}::text`)}) OR starts_with(addr,'"') AND split_part(addr,'@',2)=${builtinApex(runtime.config).parent}::text) AS dropped`);
   return { dropped: row!.dropped };
 }
 

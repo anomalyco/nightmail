@@ -451,7 +451,7 @@ pub mod tests {
         for (act, spam) in [
             (action("no action"), "PASS"),
             (action("greylist"), "GRAY"),
-            (action("soft reject"), "GRAY"),
+            (action("soft reject"), FAILED),
             (action("add header"), "FAIL"),
             (action("rewrite subject"), "FAIL"),
             (action("reject"), "FAIL"),

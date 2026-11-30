@@ -49013,6 +49013,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await check('spam to a role address', [`postmaster@${parent}`], spam, false);
       await check('role address, in capitals', [`ABUSE@${parent.toUpperCase()}`], {}, false);
       for (const local of ['inbox', 'postmasters', 'postmaster+x']) await check(local, [`${local}@${parent}`], {}, true);
+      // A quoted one may spell a role address. It is recorded for nobody, but that is no clear drop.
+      for (const local of ['"postmaster"', '"inbox"']) await check(local, [`${local}@${parent}`], {}, false, 0);
+      await check('quoted, spam to a built-in recipient', [`"x"@${builtin}`], spam, true);
       await check('another and a role address', [`inbox@${parent}`, `abuse@${parent}`], {}, false);
       await check('another and a built-in recipient', [`inbox@${parent}`, b], {}, false);
       await check('another and spam to a built-in recipient', [`inbox@${parent}`, b], spam, true);

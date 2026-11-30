@@ -144,15 +144,14 @@ impl Scanner {
     /// | rspamd | verdict |
     /// |---|---|
     /// | `no action` | PASS |
-    /// | `greylist`, `soft reject` | GRAY |
+    /// | `greylist` | GRAY |
     /// | `add header`, `rewrite subject`, `reject` | FAIL |
-    /// | another action, an unreadable answer, any status but 200 and 5xx | PROCESSING_FAILED |
+    /// | `soft reject`, which is about now; another action, an unreadable answer, any status but 200 and 5xx | PROCESSING_FAILED |
     ///
     /// A deployment must set rspamd's `max_message`, and clamd's `StreamMaxLength`, `MaxFileSize` and `MaxScanSize`, to at
     /// least 40 MiB, the largest object there is, and clamd's `AlertExceedsMax yes`. Without that clamd answers `OK` for a
     /// message with parts past its other limits (files in an archive, nesting, a file's size), which it never scanned;
-    /// with it, it names `Heuristics.Limits.Exceeded` instead, which is an unfinished scan. It must also leave rspamd's
-    /// greylisting, rate limits and `soft_reject_on_timeout` off: their `soft reject` is about now, and a GRAY is not.
+    /// with it, it names `Heuristics.Limits.Exceeded` instead, which is an unfinished scan.
     async fn checkv2(
         &self,
         chunks: impl Chunks + 'static,
@@ -195,7 +194,7 @@ impl Scanner {
         let action = answer.map(|answer: Answer| answer.action);
         Ok(match action.as_deref() {
             Some("no action") => Verdict::Pass,
-            Some("greylist" | "soft reject") => Verdict::Gray,
+            Some("greylist") => Verdict::Gray,
             Some("add header" | "rewrite subject" | "reject") => Verdict::Fail,
             action => {
                 let (id, status) = (meta.id, status.as_u16());
@@ -1103,7 +1102,7 @@ pub mod tests {
         for (act, verdict) in [
             (action("no action"), "Pass"),
             (action("greylist"), "Gray"),
-            (action("soft reject"), "Gray"),
+            (action("soft reject"), "ProcessingFailed"),
             (action("add header"), "Fail"),
             (action("rewrite subject"), "Fail"),
             (action("reject"), "Fail"),
