@@ -99,6 +99,8 @@ export async function rollupHour(runtime: Runtime, ms: number) {
 export const SIGN_UPS = { batch: 500, batches: 10, statementMs: 5_000 } as const;
 export async function recordSignUps(runtime: Pick<Runtime, 'db' | 'config'>, settled: string, limits: { batch: number; batches: number; statementMs: number } = SIGN_UPS) {
   if (!runtime.config.multiTenant) return;
+  // Before the first hour is rolled up nothing is covered: a place kept here would skip the workspaces of hours that come later.
+  if (!(await runtime.db.execute(sql`SELECT 1 FROM analytics_hours LIMIT 1`)).rows.length) return;
   const due = runtime.config.analyticsPush ? sql`'-infinity'::timestamptz` : sql`NULL::timestamptz`;
   const bounds = sql`SELECT set_config('lock_timeout','2s',true),set_config('statement_timeout',${`${limits.statementMs}ms`},true)`;
   for (let n = 0; n < limits.batches; n++) {
@@ -121,7 +123,8 @@ export async function recordSignUps(runtime: Pick<Runtime, 'db' | 'config'>, set
           written AS (INSERT INTO analytics_funnel_first(workspace,step,hour) SELECT workspace,'signed_up',hour FROM due ON CONFLICT (workspace,step) DO UPDATE SET hour=excluded.hour)
           UPDATE analytics_hours SET revision=revision+1,push_after=${due},attempts=0 WHERE hour IN (SELECT hour FROM due UNION SELECT was FROM due)`);
       }
-      await tx.execute(sql`INSERT INTO sending_upload_reconcile(id,after) VALUES('analytics-sign-ups',${covered}) ON CONFLICT(id) DO UPDATE SET after=excluded.after`);
+      await tx.execute(sql`INSERT INTO sending_upload_reconcile(id,after) VALUES('analytics-sign-ups',${covered}) ON CONFLICT(id) DO UPDATE SET after=excluded.after
+        WHERE sending_upload_reconcile.after::timestamptz<excluded.after::timestamptz`);
     });
     if (last) return;
   }

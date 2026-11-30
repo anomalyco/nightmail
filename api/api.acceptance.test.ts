@@ -60441,6 +60441,21 @@ describe('dashboard analytics', () => {
       await made('late', 2.2);
       await recordSignUps(runtime, settled);
       assert.deepEqual(await rows(), { ...all, 'late signed_up': 2 });
+      // Another isolate's older run never takes the place back.
+      await recordSignUps(runtime, at(6).toISOString());
+      assert.deepEqual(await cursor(), [8]);
+      // Two made in one instant, on either side of a batch's edge.
+      await client.query('DELETE FROM sending_upload_reconcile'); await made('twin-a', 5); await made('twin-b', 5);
+      for (let run = 0; run < 2; run++) await recordSignUps(runtime, settled, { ...SIGN_UPS, batch: 1, batches: 1 });
+      const twins = { ...all, 'late signed_up': 2, 'twin-a signed_up': 5, 'twin-b signed_up': 5 };
+      assert.deepEqual(await rows(), twins);
+      // No hour rolled up yet: no place is kept, so the workspaces of hours that come later are written then.
+      await client.query('DELETE FROM sending_upload_reconcile'); await client.query('DELETE FROM analytics_hours'); await made('early', 1.2);
+      await recordSignUps(runtime, at(48).toISOString());
+      assert.deepEqual([await rows(), await cursor()], [twins, []]);
+      await client.query("INSERT INTO analytics_hours(hour,snapshot) VALUES($1,'s')", [at(0)]);
+      await recordSignUps(runtime, at(48).toISOString());
+      assert.deepEqual([await rows(), await cursor()], [{ ...twins, 'early signed_up': 1, 'open signed_up': 8 }, [48]]);
     });
   });
 
@@ -60558,6 +60573,14 @@ describe('dashboard analytics', () => {
       assert.ok(deliveries.every(d=>d.valid)); assert.equal(failed.body.grain,'hour');
       const hour=await app.fetch(new Request(origin+path+'/export?from='+failed.body.from+'&to='+failed.body.to,{headers:{cookie:operatorCookie}}),runtime);
       assert.deepEqual((await hour.json() as Json).rows,failed.body.rows);
+      // Sign-ups that can't be written this time don't keep an hour that is due from being sent in the same run.
+      await client.query("CREATE FUNCTION pg_temp.refuse() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''refused''; END'");
+      await client.query('CREATE TRIGGER refuse BEFORE INSERT ON analytics_funnel_first FOR EACH ROW EXECUTE FUNCTION pg_temp.refuse()');
+      await client.query('DELETE FROM analytics_funnel_first WHERE workspace=$1',[quiet]);
+      await client.query("UPDATE analytics_hours SET push_after='-infinity' WHERE hour=$1",[new Date(start+3600000)]);
+      const sentBefore=deliveries.length;
+      await compactAnalytics(runtime,now);
+      assert.deepEqual([deliveries.length>sentBefore,deliveries.slice(sentBefore).some(d=>d.body.from===new Date(start+3600000).toISOString()),quiet in await signedUp()],[true,true,false]);
     });
   });
 });
