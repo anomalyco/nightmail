@@ -58814,6 +58814,8 @@ const HOSTED_DEADLINE_MS = 490;
 const hostedScreenMs = (r: HostedReply) => Number(/screen;dur=([\d.]+)/.exec(r.headers.get('server-timing') ?? '')?.[1] ?? 0);
 const hostedOutran = (r: HostedReply) => r.status === 202 && !r.raw.includes('"screen"') && hostedScreenMs(r) >= HOSTED_DEADLINE_MS;
 async function hostedHarness(fixtureUrl: string, rustFront: string | null) {
+  // It creates and drops a database, with the admin login where the fixture role may not: only ever on a loopback server.
+  assert.ok(['localhost', '127.0.0.1', '[::1]'].includes(new URL(fixtureUrl).hostname), 'The hosted harness runs only against a loopback database.');
   const started = Date.now(), timings: Record<string, number> = {};
   const lap = (name: string, since: number) => { timings[name] = Date.now() - since; return Date.now(); };
   const [{ spawn, execFileSync }, { readFileSync, mkdtempSync, rmSync }, { tmpdir }, { join }, { fileURLToPath }, https] = await Promise.all([
@@ -58979,7 +58981,8 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
     h = await hostedHarness(FIXTURE_DATABASE_URL!, HOSTED_RUST ? process.env.NIGHTMAIL_API_BIN! : null);
     console.log('hosted screened send over HTTP: harness started in ' + h.timings.total + ' ms ' + JSON.stringify(h.timings) + ', database ' + h.database + ' created by ' + h.createdBy + (HOSTED_RUST ? ', through the Rust front' : ''));
   });
-  after(async () => { await h?.stop(); });
+  // Checked again after the servers stopped: a connection refused by the guard during shutdown is still a failure.
+  after(async () => { const harness = h; await harness?.stop(); if (harness) assert.deepEqual(harness.refused(), []); });
   const MAIN = 'main', main = () => hostedWorkspace(MAIN);
   const mail = (subject: string, more: Record<string, unknown> = {}) => ({ from: 'sender@example.com', to: 'reader@example.net', subject, text: 'Text of ' + subject, ...more });
   const q = async (text: string, params: unknown[] = []) => (await h.db.query(text, params)).rows;
@@ -59071,7 +59074,13 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
     assert.ok(call.body.endsWith(',"questions":' + request.questionsJson + '}'));
     const named = sent.headersAsSent.map(([n]: [string]) => n.toLowerCase());
     assert.deepEqual(named, request.classifiers.jev.sent.headerNames);
-    assert.deepEqual(Object.keys(call.headers).sort(), [...named, 'accept', 'accept-encoding', 'accept-language', 'connection', 'content-length', 'host', 'sec-fetch-mode', 'user-agent'].sort());
+    // The fixture's headers, and what any HTTP/1.1 client must add. A client's own transport defaults (undici's are listed) may
+    // be there or not: another implementation of this send is held to this test and sends none of them.
+    const sentNames = Object.keys(call.headers), needed = [...named, 'host', 'content-length'];
+    const transport = ['accept', 'accept-encoding', 'accept-language', 'connection', 'sec-fetch-mode', 'user-agent'];
+    for (const n of needed) assert.ok(sentNames.includes(n), 'the classifier request carries ' + n);
+    assert.deepEqual(sentNames.filter(n => !needed.includes(n) && !transport.includes(n)), [], 'no header beyond the fixture\'s, host, content-length and transport defaults');
+    assert.equal(Number(call.headers['content-length']), Buffer.byteLength(call.body));
     assert.equal(call.headers['content-type'], Object.fromEntries(sent.headersAsSent)['content-type']);
     // The digest, by fields.outcomeCacheKey: the vector's preimage with its workspace and required, rebuilt for this run.
     // This run's workspace is never the fixture's and its policy key names the stub's endpoint (position 1), so both are this
