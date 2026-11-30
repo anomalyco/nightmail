@@ -842,8 +842,12 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
  * that is only an anyOf goes without); enum on strings only; an object lists its properties ("should be non-empty for
  * OBJECT type", https://discuss.ai.google.dev/t/gemini-api-2-0-flash-exp-requires-non-empty-properties-for-open-ended-object-parameters/64086); required names its properties; property names as Gemini's
  * parameter names (https://googleapis.github.io/dotnet-genai/api/Google.GenAI.Types.FunctionDeclaration.html).
- * openMaps names the arguments that are open maps by design (metadata, a recipe's params, a flow definition): no
- * property list can describe them, so they stay objects without properties, a known limit for that one API.
+ * Refused here too, though no provider documents them: an empty anyOf or enum, anyOf beside other keywords, anyOf more than
+ * one level inside another, an array without items, and an action description over 1,024 characters (the length OpenAI
+ * allows a function's description; a property's has no limit we found).
+ * openMaps names, by full path, the arguments that are open maps by design (metadata, a recipe's params, a flow
+ * definition) and the one object kept short on purpose (a segment rule's nested rules, whole in describe_tool): no
+ * property list can describe them, so they are objects without properties, a known limit for Gemini.
  */
 const GEMINI_SCHEMA_FIELDS = new Set(['type', 'format', 'title', 'description', 'nullable', 'enum', 'items', 'maxItems', 'minItems', 'properties', 'required', 'minProperties', 'maxProperties', 'minimum', 'maximum', 'minLength', 'maxLength', 'pattern', 'example', 'anyOf', 'propertyOrdering', 'default']);
 function portableSchemaIssues(root: Json, at: string, rules: 'root' | 'subset', openMaps: ReadonlySet<string> = new Set()): string[] {
@@ -851,37 +855,113 @@ function portableSchemaIssues(root: Json, at: string, rules: 'root' | 'subset', 
   if (root?.type !== 'object') issues.push(`${at}: type is ${JSON.stringify(root?.type)}, not object`);
   for (const k of ['oneOf', 'anyOf', 'allOf', 'not', 'enum', 'const', 'if', 'then', 'else']) if (root && k in root) issues.push(`${at}: ${k} at the root`);
   if (rules === 'root') return issues;
-  const walk = (s: Json, path: string, name: string) => {
+  if ((root.properties?.action?.description ?? '').length > 1024) issues.push(`${at}: action description over 1,024 characters`);
+  const walk = (s: Json, path: string, unions: number) => {
     if (!s || typeof s !== 'object' || Array.isArray(s)) return void issues.push(`${path}: not a schema`);
     for (const k of Object.keys(s)) if (!GEMINI_SCHEMA_FIELDS.has(k)) issues.push(`${path}: ${k}`);
     if (s.type === undefined ? !s.anyOf : !['string', 'number', 'integer', 'boolean', 'array', 'object', 'null'].includes(s.type)) issues.push(`${path}: type ${JSON.stringify(s.type)}`);
-    if (s.enum && (s.type !== 'string' || !s.enum.every((v: unknown) => typeof v === 'string'))) issues.push(`${path}: enum of ${s.type}`);
-    if (s.type === 'object' && path !== at && !Object.keys(s.properties ?? {}).length && !openMaps.has(name)) issues.push(`${path}: object without properties`);
+    if (s.enum && (s.type !== 'string' || !s.enum.length || !s.enum.every((v: unknown) => typeof v === 'string'))) issues.push(`${path}: enum ${JSON.stringify(s.enum)} of ${s.type}`);
+    if (s.anyOf && (!s.anyOf.length || Object.keys(s).length > 1)) issues.push(`${path}: anyOf empty or beside other keywords`);
+    if (s.anyOf && unions >= 2) issues.push(`${path}: anyOf inside two other anyOfs`);
+    if (s.type === 'array' && !s.items) issues.push(`${path}: array without items`);
+    if (s.type === 'object' && path !== at && !Object.keys(s.properties ?? {}).length && !openMaps.has(path)) issues.push(`${path}: object without properties`);
+    if ('properties' in s && (!s.properties || typeof s.properties !== 'object')) issues.push(`${path}: properties is not an object`);
     for (const k of s.required ?? []) if (!Object.hasOwn(s.properties ?? {}, k)) issues.push(`${path}: required ${k} is not a property`);
     for (const [k, v] of Object.entries<Json>(s.properties ?? {})) {
       if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(k)) issues.push(`${path}: property name ${k}`);
-      walk(v, `${path}.${k}`, k);
+      walk(v, `${path}.${k}`, unions);
     }
-    if (s.items) walk(s.items, `${path}[]`, name);
-    (s.anyOf ?? []).forEach((v: Json, i: number) => walk(v, `${path}|${i}`, name));
+    if (s.items) walk(s.items, `${path}[]`, unions);
+    (s.anyOf ?? []).forEach((v: Json, i: number) => walk(v, `${path}|${i}`, unions + 1));
   };
-  walk(root, at, '');
+  walk(root, at, 0);
   return issues;
+}
+// A JSON Schema's $ref (missing: anything) and allOf folded in, for the samples below.
+function foldSchema(s: Json, defs: Json): Json {
+  if (!s || typeof s !== 'object') return {};
+  if (s.$ref) return foldSchema(defs[String(s.$ref).slice('#/$defs/'.length)], defs);
+  if (!Array.isArray(s.allOf)) return s;
+  const { allOf, ...rest } = s;
+  return allOf.map((m: Json) => foldSchema(m, defs)).reduce((into: Json, m: Json) => ({ ...into, ...m, properties: { ...into.properties, ...m.properties }, required: [...into.required ?? [], ...m.required ?? []] }), rest);
+}
+const SAMPLE_STRINGS = ['a', 'a1', 'ab-c', 'abc', 'A', '1', '42', 'a@example.com', 'https://example.com/a', '2026-12-01T00:00:00Z', '2026-12-01', 'example.com', 'a.example.com', 'usr_42', 'mbx_a', '#a1b2c3', 'a b', 'us-east-1', 'aqp_' + '0'.repeat(32)];
+// One value of a schema: required properties only, unless all is set, which adds every optional one down to depth 2.
+function sampleValue(s: Json, defs: Json, all = false, depth = 0): unknown {
+  s = foldSchema(s, defs);
+  if (s.const !== undefined) return s.const;
+  if (Array.isArray(s.enum) && s.enum.length) return s.enum.find((v: unknown) => v !== null) ?? s.enum[0];
+  const variants = s.oneOf ?? s.anyOf;
+  if (variants?.length) return sampleValue(variants.find((v: Json) => foldSchema(v, defs).type !== 'null') ?? variants[0], defs, all, depth);
+  const type = Array.isArray(s.type) ? s.type.find((t: string) => t !== 'null') ?? 'null' : s.type ?? (s.properties ? 'object' : s.items ? 'array' : 'string');
+  if (type === 'string') {
+    const fits = (x: string) => x.length >= (s.minLength ?? 0) && x.length <= (s.maxLength ?? Infinity) && (!s.pattern || new RegExp(s.pattern, 'u').test(x));
+    return SAMPLE_STRINGS.find(fits) ?? 'a'.repeat(Math.max(1, s.minLength ?? 1));
+  }
+  if (type === 'integer' || type === 'number') return Math.min(s.maximum ?? Infinity, s.minimum ?? (s.exclusiveMinimum !== undefined ? Math.floor(s.exclusiveMinimum) + 1 : 1));
+  if (type === 'boolean') return true;
+  if (type === 'null') return null;
+  if (type === 'array') return s.maxItems === 0 ? [] : Array.from({ length: Math.max(1, s.minItems ?? 1) }, (_, i) => { const v = sampleValue(s.items ?? {}, defs, all, depth); return typeof v === 'string' && s.uniqueItems && i ? v + i : v; });
+  if (type === 'object') return Object.fromEntries(Object.entries<Json>(s.properties ?? {}).filter(([k]) => (s.required ?? []).includes(k) || (all && depth <= 2)).map(([k, v]) => [k, sampleValue(v, defs, all, depth + 1)]));
+  return 'a';
+}
+// Values of a schema to try: the required-only value, then that value with one more part each: every optional property
+// of the objects down to depth 2 (the arguments, body's fields and theirs), every variant of a union, at any depth.
+function sampleValues(s: Json, defs: Json, depth = 0): unknown[] {
+  s = foldSchema(s, defs);
+  const out: unknown[] = [sampleValue(s, defs)];
+  const variants = s.oneOf ?? s.anyOf;
+  if (variants?.length) for (const v of variants) out.push(...sampleValues(v, defs, depth));
+  const type = Array.isArray(s.type) ? null : s.type ?? (s.properties ? 'object' : s.items ? 'array' : null);
+  if (Array.isArray(s.type)) for (const t of s.type) out.push(...sampleValues({ ...s, type: t }, defs, depth));
+  if (type === 'array' && s.items) for (const v of sampleValues(s.items, defs, depth)) out.push([v]);
+  if (type === 'object' && depth <= 2) {
+    const base = out[0] as Json;
+    for (const [k, v] of Object.entries<Json>(s.properties ?? {})) for (const value of sampleValues(v, defs, depth + 1)) out.push({ ...base, [k]: value });
+  }
+  return [...new Map(out.map(v => [JSON.stringify(v), v])).values()].slice(0, 4000);
 }
 test('MCP: every listed input schema is one the model APIs accept: plain listing in their common subset, Code Mode at the root', async t => {
   const { createOpenApiApp } = await import('./src/app.js'), { buildMcpCatalog } = await import('./src/mcp/catalog.js');
   const { resourceTools } = await import('./src/mcp/resources.js'), { workspaceTools, workspaceResource } = await import('./src/mcp/server.js'), { supportTools } = await import('./src/mcp/support.js');
   // The whole catalog: flows, self-hosted and Hosted-only operations included, as some listing may carry each.
-  const catalog = buildMcpCatalog(await createOpenApiApp()), codeMode = [...[...catalog.values()].map(op => op.tool), ...workspaceTools, ...supportTools];
-  const openMaps = new Set(['metadata', 'params', 'senderLists', 'definition', 'data']);
-  // A sign-in's plain tools each take workspace as { type: 'string' } (server.ts), within the subset.
-  const plain = [...resourceTools(catalog), workspaceResource];
+  const catalog = buildMcpCatalog(await createOpenApiApp()), codeMode = [...[...catalog.values()].map(op => op.tool), ...workspaceTools];
+  const openMaps = new Set(['addresses.body.metadata', 'addresses.body.split|0.params', 'domains.body.metadata', 'rules.body.params', 'rules.body.senderLists', 'rules.body.recipe|0.params',
+    'rules.body.rules[].recipe.params', 'rules.body.rituals[].recipe.params', 'flows.body.definition', 'flows.body.contact.properties', 'send.body|1.emails[].template.data', 'segments.body.rule.rules[]']);
+  // A sign-in's plain tools each take workspace as { type: 'string' } (server.ts), within the subset; staff sign-ins add the support tools.
+  const plain = [...resourceTools(catalog), workspaceResource, ...supportTools];
   assert.deepEqual(plain.flatMap(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'subset', openMaps)), []);
   assert.deepEqual(codeMode.flatMap(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'root')), []);
   // Code Mode's complete schemas (constraints, $defs, additionalProperties: false) are outside the stricter subset; the
   // clients that ask for it pass them on in their own way. Count them, so a change shows here.
   const outside = codeMode.filter(tool => portableSchemaIssues(tool.inputSchema, tool.name, 'subset', openMaps).length);
-  t.diagnostic(`Code Mode tools outside the subset: ${outside.length} of ${codeMode.length}; support tools are listed to staff in both listings`);
+  t.diagnostic(`Code Mode tools outside the subset: ${outside.length} of ${codeMode.length}`);
+});
+test('MCP: a plain tool\'s listed schema admits every call its actions\' own schemas admit', async t => {
+  const { createOpenApiApp } = await import('./src/app.js'), { buildMcpCatalog } = await import('./src/mcp/catalog.js'), { Validator } = await import('@cfworker/json-schema');
+  const { resourceTools, resourceInventory } = await import('./src/mcp/resources.js');
+  const catalog = buildMcpCatalog(await createOpenApiApp()), plain = new Map(resourceTools(catalog).map(tool => [tool.name, tool]));
+  const listed = new Map([...plain].map(([name, tool]) => [name, new Validator(structuredClone(tool.inputSchema) as Json, '2020-12', false)]));
+  const refused: string[] = [], unsampled: string[] = [];
+  let calls = 0;
+  for (const { name, action, operation } of resourceInventory()) {
+    const op = catalog.get(operation)!, input = op.tool.inputSchema as Json, defs = input.$defs ?? {};
+    // Calls the action's own schema (as dispatch validates it) admits: the required-only call, each optional part added
+    // in turn, and every optional part at once.
+    const samples = [...sampleValues(input, defs), sampleValue(input, defs, true)].filter(args => op.validate(args));
+    if (!op.validate(sampleValue(input, defs))) unsampled.push(`${name}.${action}`);
+    const named = !!plain.get(name)!.inputSchema.properties?.action;
+    // In a plain tool, action names the action: an operation's own argument of that name (listActivity's filter) can't
+    // be passed there.
+    for (const args of samples.filter(args => !named || !Object.hasOwn(args as Json, 'action'))) {
+      calls++;
+      const call = named ? { action, ...(args as Json) } : args;
+      if (!listed.get(name)!.validate(call).valid) refused.push(`${name}.${action} ${JSON.stringify(args).slice(0, 300)}`);
+    }
+  }
+  t.diagnostic(`${calls} calls the actions' own schemas admit, checked against the listed schemas`);
+  assert.deepEqual(refused.slice(0, 20), []);
+  assert.deepEqual(unsampled, [], 'Every action has a required-only call its schema admits');
 });
 // Flows core (definition.ts, engine.ts, simulate.ts): pure functions, no server. The simulator and the runner share decide.
 const flowsCore = async () => ({ ...await import('./src/flows/definition.js'), ...await import('./src/flows/engine.js'), ...await import('./src/flows/simulate.js') });
