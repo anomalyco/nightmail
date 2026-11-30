@@ -9,10 +9,9 @@
 .app-shell--compact .sinbox-chat__column { max-width: none; padding-inline: var(--page-pad); }
 .sinbox-raised { --color-hover: var(--color-raised-hover); --color-active-bg: var(--color-raised-active); --color-pressed: var(--color-raised-active); --color-control: var(--color-raised-control); --color-control-hover: var(--color-raised-control-hover); --color-control-focus: var(--color-raised-control-focus); --color-control-pressed: var(--color-raised-control-pressed); --color-well: var(--color-surface); }
 
-/* The header: back, who (opens Details) and where it stands, then Details, Done and the menu. On a wide window back sits
-   in the margin, so who lines up with the thread. On a phone who is two lines with a chevron, and Details is that tap. */
+/* The header: back, who (opens Details) and where it stands, then Details, Done and the menu, all inside the thread's
+   column at every width. On a phone who is two lines with a chevron, and Details is that tap. */
 .sinbox-chat__header { display: flex; flex: none; align-items: center; gap: var(--space-12); min-width: 0; padding-block: var(--space-12); }
-@media (min-width: 1080px) { .app-shell:not(.app-shell--compact) .sinbox-chat__header > :first-child { margin-left: calc(-1 * (var(--control-height) + var(--space-12))); } }
 .sinbox-chat__who { display: flex; flex: 1 1 auto; align-items: center; gap: var(--space-12); min-width: 0; padding: 0; border: 0; background: none; color: var(--color-text); font: inherit; text-align: left; cursor: pointer; }
 .sinbox-chat__who:disabled { cursor: default; }
 /* One line's height, loaded or not (the skeleton's bar is shorter than the name). */
