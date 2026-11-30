@@ -10,9 +10,9 @@ import { ApiError } from '../../data/types'
 import { usd } from '../../data/billing'
 import { conversationPath, type Channel } from '../../data/support-inbox'
 import { operatorApi, type Glass, type GlassCount, type GlassEvent, type GlassGrade, type GlassRegion } from '../../data/operator'
-import { ago, number, percent, time } from '../../lib/format'
+import { ago, date, number, percent, time } from '../../lib/format'
 import { DeliverabilityView, useDeliverability } from './deliverability'
-import { GLASS_EVENT_HEIGHT, GlassAsOf, GlassBoard, GlassHeaderActions, GlassTabs, glassView, StaffOnly, type GlassBoardFill, type GlassFill, type GlassRegionFill, type GlassTileFill } from './skeletons'
+import { GLASS_EVENT_HEIGHT, GlassAsOf, GlassBoard, GlassHeaderActions, GlassTabs, glassPeriod, glassView, StaffOnly, type GlassBoardFill, type GlassFill, type GlassRegionFill, type GlassTileFill } from './skeletons'
 
 // Glass (/glass): a live board of everything going on in Nightmail, for operators only (anyone else gets the app's "Page
 // not found", and the API the refusal of an operator path that doesn't exist). The figures are one read
@@ -115,7 +115,7 @@ const regionFill = (r: GlassRegion): GlassRegionFill => {
 
 function board(g: Glass): GlassBoardFill {
   const { signups, sending: s, delivery, receiving, builtin, money, screening, system, visitors, supportAi: ai } = g
-  const f = signups.funnel, ses = system.ses, used = share(ses.total.sentLast24Hours, ses.total.max24HourSend)
+  const ses = system.ses, used = share(ses.total.sentLast24Hours, ses.total.max24HourSend)
   const tripped = builtin.parent?.trippedAt && (!builtin.parent.resetAt || builtin.parent.resetAt < builtin.parent.trippedAt)
   const counts = (p: Glass['supportAi']['today']) => `${plural(p.turns, 'turn')} · ${plural(p.conversations, 'conversation')}`
   const rows: Record<string, Record<string, GlassFill>> = {
@@ -168,7 +168,14 @@ function board(g: Glass): GlassBoardFill {
   }
   return {
     tile: tiles(g),
-    funnel: key => { const n = f[key as keyof typeof f]; return { value: <Tick value={n} />, share: key === 'signedUp' || !f.signedUp ? undefined : percent(share(n, f.signedUp), 0), meter: { value: n, max: Math.max(1, f.signedUp) } } },
+    funnel: (key, period) => {
+      const { visitors: v, ...f } = signups.funnel[period], visitor = key === 'visited' || key === 'clickedSignIn'
+      if (visitor && !v) return { value: '—', meter: { value: 0, max: 1 } }
+      const c = visitor ? v![key] : { n: f[key as keyof typeof f], atLeast: false }, whole = visitor ? v!.visited.n : f.signedUp
+      return { value: c.atLeast ? count(c, 'told apart among the first 50,000 visitor codes of a day') : <Tick value={c.n} />,
+        note: visitor && v!.since && `since ${date(v!.since, { month: 'short', day: 'numeric', timeZone: 'UTC' })}`,
+        share: key === 'visited' || key === 'signedUp' || !whole ? undefined : percent(share(c.n, whole), 0), meter: { value: c.n, max: Math.max(1, whole) } }
+    },
     regions: ses.regions.map(regionFill),
     total: { region: 'Total', place: plural(ses.regions.filter(r => r.sending).length, 'sending region'), sending: '', receiving: '', rate: `${number(ses.total.maxSendRate)}/s`,
       quota: `${compact(ses.total.sentLast24Hours)} of ${compact(ses.total.max24HourSend)}`, share: ses.total.max24HourSend ? percent(used, used && used < 0.01 ? 2 : 0) : '',
@@ -255,6 +262,7 @@ function GlassView() {
     <GlassTabs value={view} onValueChange={next => navigate(next === 'live' ? '/glass' : '/glass?view=deliverability')} />
     {view === 'deliverability' ? <DeliverabilityView />
       : query.isError && !glass ? <ErrorState error={query.error} onRetry={() => void query.refetch()} />
-      : <GlassBoard fill={glass && board(glass)} feed={activity.events && <Feed events={activity.events} fresh={activity.fresh} />} />}
+      : <GlassBoard fill={glass && board(glass)} feed={activity.events && <Feed events={activity.events} fresh={activity.fresh} />} period={glassPeriod(search)}
+          onPeriod={next => navigate(next === 'week' ? '/glass' : `/glass?funnel=${next}`, { replace: true })} />}
   </>
 }

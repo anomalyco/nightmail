@@ -331,14 +331,21 @@ export type GlassTileFill = { value: ReactNode; hint?: ReactNode; tone?: Tone; d
   spark?: readonly number[]; note?: ReactNode; parts?: { value: number; tone: Tone; label: string }[]; meter?: { value: number; max: number; tone?: Tone; label: string } }
 export type GlassRegionFill = { region: ReactNode; place: ReactNode; sending: ReactNode; receiving: ReactNode; rate: ReactNode; quota: ReactNode; share: ReactNode
   meter?: { value: number; max: number; tone?: Tone; label: string }; checked: ReactNode; empty?: boolean }
-export type GlassBoardFill = { tile: (key: string) => GlassTileFill; funnel: (key: string) => { value: ReactNode; share?: ReactNode; meter: { value: number; max: number } }
+export type GlassBoardFill = { tile: (key: string) => GlassTileFill; funnel: (key: string, period: GlassPeriod) => { value: ReactNode; note?: ReactNode; share?: ReactNode; meter: { value: number; max: number } }
   regions: GlassRegionFill[]; total: GlassRegionFill; row: (group: string, row: string) => GlassFill }
 // Eight health-first tiles (2×4 desktop, 4×2 phone): Health leads so an operator on a phone sees platform status at once.
 export const glassTiles: readonly (readonly [key: string, label: string, to?: string])[] = [
   ['health', 'Health'], ['errors', 'API errors'], ['delivered', 'Delivered'], ['bounced', 'Bounced'],
   ['complained', 'Complained'], ['sent', 'Sent · 24 h'], ['support', 'Support', '/support'], ['signups', 'Sign-ups'],
 ]
-export const glassFunnel = [['signedUp', 'Signed up'], ['domainAdded', 'Added a domain'], ['domainVerified', 'Verified it'], ['builtinReady', 'Built-in ready'], ['keyCreated', 'Created a key'], ['firstSend', 'Sent mail']] as const
+// The funnel: a row of visitors and a row of sign-ups, each step a share of its own row's first. Built-in ready is no step
+// of it (Nightmail makes it), so it stands after the row, without a well. Every period has the same boxes.
+export const glassFunnel = [[['visited', 'Visited'], ['clickedSignIn', 'Clicked sign in']],
+  [['signedUp', 'Signed up'], ['domainAdded', 'Added a domain'], ['domainVerified', 'Verified it'], ['keyCreated', 'Created a key'], ['firstSend', 'Sent mail'], ['builtinReady', 'Built-in ready']]] as const
+export type GlassPeriod = 'today' | 'week' | 'month'
+const glassPeriods: { value: GlassPeriod; label: string }[] = [{ value: 'today', label: 'Today' }, { value: 'week', label: '7 days' }, { value: 'month', label: '30 days' }]
+/** /glass?funnel=today or month; the last 7 days without it. */
+export const glassPeriod = (search: string) => glassPeriods.find(p => p.value === new URLSearchParams(search).get('funnel'))?.value ?? 'week'
 /** Region rows are kept for at least this many regions, so a page with fewer draws the same height. */
 export const GLASS_REGION_SLOTS = 2
 const STEP_SLOTS = ['OK', 'Notice', 'Warn', 'Restrict', 'Pause']
@@ -407,19 +414,19 @@ function GlassGroupList({ groups, row: fillRow }: { groups: GlassGroupDef[]; row
 }
 const groupLink = (to?: [string, string]) => to && <ButtonLink variant="ghost" size="sm" to={to[0]}>{to[1]} <ArrowUpRight size={16} aria-hidden="true" /></ButtonLink>
 /** The board, filled by `fill`; without it, every figure is a placeholder of its own size. `feed`: the activity column's rows. */
-export function GlassBoard({ fill, feed, live }: { fill?: GlassBoardFill; feed?: ReactNode; live?: ReactNode }) {
+export function GlassBoard({ fill, feed, live, period, onPeriod }: { fill?: GlassBoardFill; feed?: ReactNode; live?: ReactNode; period: GlassPeriod; onPeriod?: (period: GlassPeriod) => void }) {
   const regions = fill ? [...fill.regions, ...Array.from({ length: Math.max(0, GLASS_REGION_SLOTS - fill.regions.length) }, (): GlassRegionFill => ({ region: '', place: '', sending: '', receiving: '', rate: '', quota: '', share: '', checked: '', empty: true }))]
     : Array.from({ length: GLASS_REGION_SLOTS }, () => regionSkeleton)
   return <div className="glass-board">
     <div className="glass-main">
       <section className="glass-tiles" aria-label="Now">{glassTiles.map(([key, label, to]) => <GlassTile key={key} label={label} to={to} fill={fill?.tile(key)} />)}</section>
-      <section className="glass-section" aria-label="Funnel · 30 days">
-        <SectionHeader title="Funnel · 30 days" actions={groupLink(['/operator?view=signups', 'Workspaces'])} />
-        <ol className="glass-funnel">{glassFunnel.map(([key, label]) => { const step = fill?.funnel(key); return <li key={key}>
-          <span className="glass-funnel__label">{label}</span>
+      <section className="glass-section glass-funnels" aria-label="Funnel">
+        <SectionHeader title="Funnel" actions={<><Tabs value={period} onValueChange={next => onPeriod?.(next as GlassPeriod)} items={glassPeriods} label="Period" disabled={!onPeriod} />{groupLink(['/operator?view=signups', 'Workspaces'])}</>} />
+        {glassFunnel.map((steps, i) => <ol key={i} className="glass-funnel" data-steps={steps.length}>{steps.map(([key, label]) => { const step = fill?.funnel(key, period); return <li key={key} data-step={key}>
+          <span className="glass-funnel__label">{label}{step?.note && <span className="glass-funnel__note"> {step.note}</span>}</span>
           <span className="glass-funnel__figure">{step ? step.value : <Skeleton width={48} height={16} />}<span className="glass-funnel__share">{step?.share}</span></span>
           <Meter value={step?.meter.value ?? 0} max={step?.meter.max ?? 1} />
-        </li> })}</ol>
+        </li> })}</ol>)}
       </section>
       <section className="glass-section" aria-label="SES regions">
         <SectionHeader title="SES regions" />
@@ -453,9 +460,9 @@ export function GlassHeaderActions({ asOf }: { asOf: ReactNode }) {
   return <div className="cluster">{asOf}<ButtonLink variant="ghost" size="sm" to="/operator">Operator <ArrowUpRight size={16} aria-hidden="true" /></ButtonLink></div>
 }
 export function GlassSkeleton() {
-  const view = glassView(useLocation().search)
+  const { search } = useLocation(), view = glassView(search)
   return <><PageHeader title="Glass" actions={<GlassHeaderActions asOf={<GlassAsOf />} />} /><GlassTabs value={view} />
-    <LoadingRegion label={view === 'live' ? 'Loading glass' : 'Loading deliverability'}>{view === 'live' ? <GlassBoard /> : <DeliverabilityBoard controls={<DeliverabilityControls {...deliverabilitySettings(useLocation().search)} />} />}</LoadingRegion></>
+    <LoadingRegion label={view === 'live' ? 'Loading glass' : 'Loading deliverability'}>{view === 'live' ? <GlassBoard period={glassPeriod(search)} /> : <DeliverabilityBoard controls={<DeliverabilityControls {...deliverabilitySettings(search)} />} />}</LoadingRegion></>
 }
 
 // The Deliverability board: a control strip (period, stream, region), eight tiles, the providers worst first, groups of
