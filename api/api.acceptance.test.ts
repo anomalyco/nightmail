@@ -26651,6 +26651,49 @@ describe('Sealed Logs facets', () => {
     assert.equal((await db.query("SELECT id FROM jobs WHERE workspace_id=$1 AND type='logs.facetFold'",[wid])).rowCount,0);
   });
 
+  // An active sender's status moves pile up between scheduler turns (seven packets per email). A viewer waited for its
+  // turns to drain them 128 packets at a time, one turn a second: 18 seconds for a few hours of mail.
+  test('one aggregate turn drains an active sender\'s whole backlog of status changes and certifies', {timeout:25_000}, async t=>{
+    if(!fixtureWorker||!FIXTURE_DATABASE_URL)return t.skip('requires isolated loopback database and simulated installation');
+    const [{drizzle},{runFacetAggregateTurn},{readCertifiedRollingFacet}]=await Promise.all([
+      import('drizzle-orm/node-postgres'),import('./src/logs/worker.js'),import('./src/logs/view.js'),
+    ]);
+    const db=await fixtureDatabase(t),worker=await fixtureDatabase(t),workerDb=drizzle(worker),wid=unique('logs-backlog');
+    // Keep the live runner off this workspace: the turns below take its worker lock reentrantly on this session.
+    await worker.query('SELECT pg_advisory_lock(712008,hashtext($1))',[wid]);
+    await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)',[wid]);
+    cleanup(t,async()=>{
+      for(const name of ['sending_emails','log_facet_changes','log_facet_buckets','log_facet_sent_seeds','log_facet_deadlines','log_facet_dirty_messages',
+        'log_facet_message_facts','log_facet_inbound_progress','log_facet_results','log_facet_rolling','log_facet_demands','log_facet_wakes',
+        'log_facet_retired_generations','log_facet_generations','log_facet_coverage'])
+        await db.query(`DELETE FROM ${name} WHERE workspace_id=$1`,[wid]);
+      await db.query('DELETE FROM workspaces WHERE id=$1',[wid]);
+    });
+    // One email per second, as the dispatcher writes them: each email and each status move is its own packet.
+    const send=async(n:number)=>(await db.query<{id:string}>(`INSERT INTO sending_emails (id,workspace_id,region,actor_key_id,from_address,to_addresses,
+        cc_addresses,bcc_addresses,subject,snapshot,simulated,status,created_at)
+      SELECT $1||'-'||i,$2,$3,'fixture','fixture@example.org','["synthetic@example.net"]','[]','[]','Backlog fixture',
+        jsonb_build_object('kind','transactional'),true,'queued',statement_timestamp()-i*interval '1 second'
+      FROM generate_series(1,$4::int) i RETURNING id`,[unique('backlog-send'),wid,REGION,n])).rows.map(r=>r.id);
+    await send(3);
+    // Seed and certify; the seed witnesses retire on a later snapshot, after which every packet is a signed total.
+    let retired=false;
+    for(let i=0;i<60&&!retired;i++){
+      const turn=await runFacetAggregateTurn(workerDb,wid);
+      retired=turn?.ready===true&&(await db.query('SELECT sent_witnesses_retired AS r FROM log_facet_coverage WHERE workspace_id=$1',[wid])).rows[0]?.r===true;
+      if(!retired)await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    assert(retired,'The fixture generation did not certify and retire its seed witnesses');
+    const ids=await send(600);
+    await db.query("UPDATE sending_emails SET status='delivered' WHERE workspace_id=$1 AND id=ANY($2::text[])",[wid,ids]);
+    assert.equal((await db.query("SELECT count(*)::int AS n FROM log_facet_changes WHERE workspace_id=$1 AND source='sent'",[wid])).rows[0].n,1800);
+    const turn=await runFacetAggregateTurn(workerDb,wid);
+    assert.equal(turn?.ready,true,'A backlog of 1,800 packets certifies in one turn');
+    assert.equal(turn.work.packets,1800);
+    const certified=await readCertifiedRollingFacet(drizzle(db),wid,null,'24h');
+    assert.deepEqual(certified?.cut.sent,[{kind:'transactional',status:'delivered',n:600},{kind:'transactional',status:'queued',n:3}]);
+  });
+
   test('busy dashboard Logs responds pending, with only a freshly authorized historical cut for the same view', {timeout:15_000}, async t=>{
     await facetFixture(t,async({runtime,db,local,jobs})=>{
       const {enrollLogFacet,foldLogFacetSlot,releaseLogFacetTicket}=await import('./src/logs/fold.js');

@@ -1,7 +1,11 @@
 import { sql } from 'drizzle-orm';
 import type { Database, DbExecutor } from '../core/types.js';
 
-const SOURCE_PAGE = 2048, CHANGE_PACKETS = 128;
+// A packet still checked against the seed's witnesses unpacks its email IDs (up to 128), so that path drains 128 packets
+// at a time. Once the witnesses are retired each packet is a signed total, cheap to sum: one pass takes 4,096 of them,
+// hours of an active sender's status moves (about seven packets per email), so a Logs viewer waits for one turn, not one
+// turn per 128 packets.
+const SOURCE_PAGE = 2048, CHANGE_PACKETS = 128, DIRECT_PACKETS = 4096;
 type Coverage = { generation:string; floor:string; after_at:string|null; after_id:string|null; done:boolean;
   tail:string|null; xmax:string|null; retired:boolean };
 
@@ -61,10 +65,10 @@ export async function seedSentFacetPage(db:Database,workspace:string,limit=SOURC
 /** A visible journal row isn't necessarily newer than the source page. Its top-level XID and
  * exact (source_at,id) say whether that page already includes the change. New transactions after
  * a completed seed take the packet's signed total directly, without inspecting individual IDs. */
-export async function drainSentFacetPackets(db:Database,workspace:string,limit=CHANGE_PACKETS) {
-  if (!Number.isInteger(limit)||limit<1||limit>CHANGE_PACKETS) throw new RangeError('Invalid Logs change batch');
+export async function drainSentFacetPackets(db:Database,workspace:string) {
   return db.transaction(async tx=>{
     const c=await lockFacetCoverage(tx,workspace);if(!c)return null;
+    const limit=c.retired ? DIRECT_PACKETS : CHANGE_PACKETS;
     const eligible=c.done ? sql`` : c.after_at===null ? sql`AND source_at<${c.floor}::timestamptz`
       : sql`AND (source_at,sent_ids[1])<=(${c.after_at}::timestamptz,${c.after_id}::text)`;
     const order=c.done ? sql`id` : sql`source_at,sent_ids[1],id`;
