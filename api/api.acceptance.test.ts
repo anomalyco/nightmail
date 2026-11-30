@@ -47133,22 +47133,31 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const f = await mxFixture(t, runtime, db, fetch), inbox = `inbox@${f.host}`, second = `second@${f.host}`, author = 'alice@sender.example';
     const boxes = { inbox: ok(await local('POST', '/v1/inbound/addresses', { address: inbox }), 201).id as string, second: ok(await local('POST', '/v1/inbound/addresses', { address: second }), 201).id as string };
     type Verdicts = { spf: string; dkim: string; dmarc: string; spam: string; virus: string };
-    type Copy = { replyTo?: string; signed?: boolean; envelope: string; verdicts: Verdicts };
+    // extra: header lines added after the Message-ID; parts: sent as multipart, with this many attachments after the text.
+    type Copy = { replyTo?: string; signed?: boolean; envelope: string; verdicts: Verdicts; extra?: string; parts?: number };
     const pass: Verdicts = { spf: 'PASS', dkim: 'PASS', dmarc: 'PASS', spam: 'PASS', virus: 'PASS' };
     // Signed by the author's domain, replies to the author; and the same message unsigned, from another envelope, replies elsewhere.
     const signed: Copy = { replyTo: author, signed: true, envelope: author, verdicts: pass };
     const unsigned: Copy = { replyTo: 'collect@other.example', envelope: 'bounce@other.example', verdicts: { ...pass, dkim: 'GRAY', dmarc: 'FAIL' } };
+    // Only DKIM speaks for the author: its one aligned signature verifies the author; with a second signature it does not.
+    const sole: Copy = { ...signed, verdicts: { ...pass, spf: 'GRAY', dmarc: 'GRAY' } };
+    const doubled: Copy = { ...sole, extra: 'DKIM-Signature: v=1; a=rsa-sha256; d=sender.example; s=s2; h=from:subject; bh=YWJj; b=YWJj\r\n' };
+    // Every delivery is received at least a millisecond after the one before (and not before now), so the order copies are
+    // listed in is the order they came.
+    let clock = 0;
     // One message: a Message-ID, From, Subject, Date and body shared by every copy of it.
     const message = () => {
       const messageId = `${randomUUID()}@sender.example`, sent: string[] = [];
       const body = (c: Copy) => `From: Alice <${author}>\r\nTo: ${inbox}, ${second}\r\n` + (c.replyTo ? `Reply-To: ${c.replyTo}\r\n` : '')
-        + `Subject: Quarterly figures\r\nDate: Sun, 29 Nov 2026 18:04:00 +0000\r\nMessage-ID: <${messageId}>\r\n`
+        + `Subject: Quarterly figures\r\nDate: Sun, 29 Nov 2026 18:04:00 +0000\r\nMessage-ID: <${messageId}>\r\n` + (c.extra ?? '')
         + (c.signed ? 'DKIM-Signature: v=1; a=rsa-sha256; d=sender.example; s=s1; h=from:reply-to:subject:date:message-id; bh=YWJj; b=YWJj\r\n' : '')
-        + 'Content-Type: text/plain; charset=utf-8\r\n\r\nThe figures are in.\r\n';
+        + (c.parts === undefined ? 'Content-Type: text/plain; charset=utf-8\r\n\r\nThe figures are in.\r\n'
+          : 'Content-Type: multipart/mixed; boundary="part"\r\n\r\n--part\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe figures are in.\r\n'
+            + Array.from({ length: c.parts }, (_, i) => `--part\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename="figures-${i}.txt"\r\n\r\n${i}\r\n`).join('') + '--part--\r\n');
       // Stores one delivery and records it. Ingested now unless told otherwise; the ID is the delivery's.
       const deliver = async (via: 'ses' | 'mx', c: Copy, recipients: string[], o: { id?: string; ingest?: boolean } = {}) => {
         const id = o.id ?? (via === 'mx' ? mxId() : unique('ses'));
-        const p = f.seal({ ...f.stage(body(c), recipients, id), mailFrom: c.envelope, verdicts: c.verdicts, headers: { from: [`Alice <${author}>`], subject: 'Quarterly figures', messageId: `<${messageId}>` } });
+        const p = f.seal({ ...f.stage(body(c), recipients, id), receivedAt: new Date(clock = Math.max(Date.now(), clock + 1)).toISOString(), mailFrom: c.envelope, verdicts: c.verdicts, headers: { from: [`Alice <${author}>`], subject: 'Quarterly figures', messageId: `<${messageId}>` } });
         if (via === 'mx') assert.equal((await f.rpc(p)).status, 200);
         else await acceptInboundNotification(runtime, { topicArn: f.topic, region: f.region, message: { notificationType: 'Received',
           mail: { messageId: p.id, source: p.mailFrom, timestamp: p.receivedAt, commonHeaders: p.headers },
@@ -47180,13 +47189,13 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       signedBytes: !!c.signed, verified: c.verdicts.dmarc === 'PASS', spamLabel: false });
     const own = (id: string, c: Copy) => ({ delivery: id, ...looks(c) });
     const replyTo = (row: Json) => replyRecipients({ direction: 'inbound', replyTo: row.reply_to, fromName: row.from_name, fromAddress: row.from_address, to: row.to, cc: row.cc } as never, [inbox, second], false).to;
-    return { f, inbox, second, boxes, author, pass, signed, unsigned, message, looks, own, replyTo };
+    return { f, inbox, second, boxes, author, pass, signed, unsigned, sole, doubled, message, looks, own, replyTo };
   }
   for (const via of ['ses', 'mx'] as const) {
     const source = via === 'ses' ? 'SES' : 'our own mail server';
     test(`received mail through ${source}: a later delivery of a stored Message-ID is kept apart unless it agrees on who it is from, where replies go and how it was authenticated`, async t => {
       await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
-        const { inbox, second, signed, unsigned, message, own, pass } = await deliveriesFixture(t, runtime, db, local, fetch);
+        const { f, inbox, second, signed, unsigned, sole, doubled, message, own, pass } = await deliveriesFixture(t, runtime, db, local, fetch);
         await t.test('the same address: two messages, each as it was received', async () => {
           const m = message(), a = await m.deliver(via, unsigned, [inbox]), b = await m.deliver(via, signed, [inbox]);
           assert.deepEqual(await m.seen('inbox'), [own(a, unsigned), own(b, signed)]);
@@ -47219,6 +47228,30 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
             assert.deepEqual(await m.seen('inbox'), [own(a, signed), own(b, other)], JSON.stringify(other));
           }
         });
+        await t.test('the envelope sender domain is the part after its last @, and an empty sender is not a bare name', async () => {
+          for (const [first, later] of [['alice@sender.example@other.example', 'alice@sender.example'], ['', 'mailer-daemon']]) {
+            const one = { ...signed, envelope: first! }, two = { ...signed, envelope: later! }, m = message(), a = await m.deliver(via, one, [inbox]), b = await m.deliver(via, two, [inbox]);
+            assert.deepEqual((await m.rows()).map(r => [r.ses_message_id, r.envelope_from]), [[a, first], [b, later]]);
+          }
+        });
+        await t.test('a message stored without its attachments, as one with too many is, is not one that had none', async () => {
+          const many = { ...signed, parts: 101 }, none = { ...signed, parts: 0 }, m = message(), a = await m.deliver(via, many, [inbox]), b = await m.deliver(via, none, [inbox]);
+          assert.deepEqual((await m.rows()).map(r => [r.ses_message_id, r.attachment_count, r.body_truncated]), [[a, 0, true], [b, 0, false]]);
+        });
+        await t.test('a copy stored for an address with no inbox does not take a later delivery whose author is verified', async () => {
+          const m = message(), a = await m.deliver(via, doubled, [`nobody@${f.host}`]), b = await m.deliver(via, sole, [inbox]);
+          assert.deepEqual([(await m.rows()).map(r => r.ses_message_id), await m.seen('inbox')], [[a, b], [{ ...own(b, sole), verified: true }]]);
+        });
+        await t.test('a copy stored for an address with no inbox still takes a later delivery whose author is not verified', async () => {
+          const m = message(), a = await m.deliver(via, doubled, [`nobody@${f.host}`]);
+          await m.deliver(via, doubled, [inbox]);
+          assert.deepEqual([(await m.rows()).map(r => r.ses_message_id), await m.seen('inbox')], [[a], [own(a, doubled)]]);
+        });
+        await t.test('a third copy becomes the earlier copy it agrees with', async () => {
+          const m = message(), a = await m.deliver(via, unsigned, [inbox]), b = await m.deliver(via, signed, [inbox]);
+          await m.deliver(via, signed, [second]);
+          assert.deepEqual([(await m.rows()).length, await m.seen('inbox'), await m.seen('second')], [2, [own(a, unsigned), own(b, signed)], [own(b, signed)]]);
+        });
       });
     });
     test(`received mail through ${source}: deliveries that agree in everything are one message, as before`, async t => {
@@ -47239,6 +47272,32 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           const m = message(), a = await m.deliver(via, signed, [inbox]);
           await m.deliver(via, { ...signed, envelope: author.replace('alice@', 'alice+second=t1@') }, [second]);
           assert.deepEqual([(await m.rows()).length, await m.seen('inbox'), await m.seen('second')], [1, [own(a, signed)], [own(a, signed)]]);
+        });
+        await t.test('one message to two addresses, both deliveries ingested together', async () => {
+          const m = message(), a = await m.deliver(via, signed, [inbox], { ingest: false }), b = await m.deliver(via, signed, [second], { ingest: false });
+          await m.ingestTogether([a, b]);
+          assert.deepEqual([(await m.rows()).length, await m.seen('inbox'), await m.seen('second')], [1, [own(a, signed)], [own(a, signed)]]);
+        });
+      });
+    });
+    test(`received mail through ${source}: with routing on, the author-verified result recorded with a message keeps deliveries apart`, async t => {
+      await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+        const { f, inbox, second, sole, doubled, message } = await deliveriesFixture(t, runtime, db, local, fetch);
+        const recorded = async (m: ReturnType<typeof message>) => (await m.rows()).map(r => [r.ses_message_id, r.verdicts.ritualVerified]);
+        await t.test('routing switched on between two deliveries of one message', async () => {
+          const m = message(), a = await m.deliver(via, sole, [inbox]);
+          await db.query('INSERT INTO mail_routing_state(workspace_id,version) VALUES ($1,1)', [f.wid]);
+          const b = await m.deliver(via, sole, [second]);
+          assert.deepEqual(await recorded(m), [[a, undefined], [b, true]]);
+        });
+        await t.test('a difference in the author-verified result alone', async () => {
+          const m = message(), a = await m.deliver(via, doubled, [inbox]), b = await m.deliver(via, sole, [second]);
+          assert.deepEqual([await recorded(m), [await m.seen('inbox'), await m.seen('second')].map(l => l.map(e => [e.delivery, e.verified]))], [[[a, false], [b, true]], [[[a, false]], [[b, true]]]]);
+        });
+        await t.test('deliveries that agree, routing on throughout, are one message', async () => {
+          const m = message(), a = await m.deliver(via, sole, [inbox]);
+          await m.deliver(via, sole, [second]);
+          assert.deepEqual(await recorded(m), [[a, true]]);
         });
       });
     });
@@ -47262,6 +47321,14 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
             action: { type: 'S3', bucketName: f.bucket, topicArn: f.topic, objectKey: 'staging/' + p.id } } } });
         await f.ingest(p.id);
         assert.equal((await f.messages(p.id))[0].thread_id, copies[0].thread_id);
+        // A copy kept apart joins the first copy's thread even when its own In-Reply-To and References name another thread.
+        const other = message();
+        await other.deliver(via, signed, [inbox]);
+        const [elsewhere] = await other.rows(), n = message();
+        await n.deliver(via, unsigned, [inbox]);
+        await n.deliver(via, { ...signed, extra: `In-Reply-To: <${other.messageId}>\r\nReferences: <${other.messageId}>\r\n` }, [inbox]);
+        const pair = await n.rows();
+        assert.deepEqual([pair.length, pair[1].thread_id === pair[0].thread_id, pair[1].thread_id === elsewhere.thread_id], [2, true, false]);
       });
     });
   }

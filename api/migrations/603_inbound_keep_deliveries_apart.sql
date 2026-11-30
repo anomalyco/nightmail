@@ -1,10 +1,12 @@
 SET LOCAL lock_timeout='2s';
 -- Received mail: a later delivery of a stored Message-ID becomes that stored message only when the two agree on who it is
 -- from, where replies go, how it was addressed and dated, its content and attachments, and how it was authenticated and
--- scanned (SPF, DKIM, DMARC, spam, virus, the forward check and the author-verified result of its inbox entries).
+-- scanned (SPF, DKIM, DMARC, spam, virus, the forward check and the author-verified result).
 -- Otherwise it is stored as a message of its own, as a delivery with a different Subject always was, in the thread of
 -- the first copy. Deliveries of one message that agree (the same message delivered again, a delivery repeated after a
--- lost reply, one message to several addresses arriving separately) are still one message.
+-- lost reply, one message to several addresses arriving separately) are still one message. A delivery is compared with
+-- the first copy and with at most 8 other copies among the thread's 200 most recent messages, so in a very long thread an
+-- agreeing copy that is neither is not found and the delivery is stored as a message of its own.
 -- Only mail_store_ritual_plan is replaced: 392's definition with the known and thread steps changed. No data changes.
 CREATE OR REPLACE FUNCTION public.mail_store_ritual_plan(msg jsonb, file_items jsonb, refs_json jsonb, envelopes jsonb, authenticated_from boolean, can_create boolean, plan jsonb)
  RETURNS TABLE(queued_count integer, wait_ms double precision, hold_ms double precision)
@@ -46,26 +48,39 @@ BEGIN
   ), known AS MATERIALIZED (
     -- A delivery is the stored message only if they agree on everything a recipient sees: who it is from, where replies
     -- go, its addressing and dates, its content and attachments, and how it was authenticated and scanned. Otherwise it
-    -- is stored as its own message. Copies kept apart share the first's thread (below): the copy it agrees with is there.
+    -- is stored as its own message. Copies kept apart share the first copy's thread (below), so the copies compared are
+    -- the first copy and, of the thread's 200 most recent messages, the 8 most recent other copies of this Message-ID; in
+    -- a longer thread an agreeing copy outside those is not found and the delivery is stored as a message of its own.
+    -- The earliest agreeing copy is the one it becomes.
     SELECT old.* FROM input x JOIN mail_message_ids i USING(workspace_id,message_id)
     JOIN mail_messages first ON first.id=i.mail_message_id AND first.workspace_id=x.workspace_id AND first.direction='inbound'
-    CROSS JOIN LATERAL (SELECT o.* FROM mail_messages o WHERE o.thread_id=first.thread_id AND o.workspace_id=x.workspace_id AND o.message_id=x.message_id AND o.direction='inbound'
-    AND x.status<>'unparsed' AND o.status<>'unparsed' AND (o.lifecycle=x.lifecycle OR o.lifecycle='default' AND x.lifecycle='ephemeral') AND o.from_address=x.from_address AND o.subject=x.subject AND o.text IS NOT DISTINCT FROM x.text AND o.html IS NOT DISTINCT FROM x.html
-    AND o.attachment_count=x.attachment_count
-    AND ARRAY(SELECT jsonb_build_array(sha256,filename,content_type,disposition,content_id) FROM mail_attachments WHERE message_id=o.id ORDER BY 1)
-      =ARRAY(SELECT jsonb_build_array(f->>'sha256',f->>'filename',f->>'contentType',f->>'disposition',f->>'contentId') FROM jsonb_array_elements(file_items) f ORDER BY 1)
-    AND o.from_name IS NOT DISTINCT FROM x.from_name AND o.reply_to IS NOT DISTINCT FROM x.reply_to AND o."to" IS NOT DISTINCT FROM x."to" AND o.cc IS NOT DISTINCT FROM x.cc
-    AND o.sent_at IS NOT DISTINCT FROM x.sent_at AND o.in_reply_to IS NOT DISTINCT FROM x.in_reply_to AND o."references" IS NOT DISTINCT FROM x."references"
-    AND o.spam=x.spam AND o.automated=x.automated
-    -- The envelope sender's domain, which SPF speaks for; its local part may name each recipient.
-    AND lower(split_part(o.envelope_from,'@',2)) IS NOT DISTINCT FROM lower(split_part(x.envelope_from,'@',2))
-    -- The verdicts as received, and those worked out from the headers compared above; not a workspace program's results.
-    AND ARRAY(SELECT o.verdicts->k FROM unnest(ARRAY['spf','dkim','dmarc','spam','virus','simulated','forwardEligible','toCount','ccCount','replyToCount','referencesCount']) k)
-      =ARRAY(SELECT x.verdicts->k FROM unnest(ARRAY['spf','dkim','dmarc','spam','virus','simulated','forwardEligible','toCount','ccCount','replyToCount','referencesCount']) k)
-    -- The author-verified result, as recorded on the message and on each of its inbox entries.
-    AND coalesce((o.verdicts->>'ritualVerified')::boolean,coalesce((msg->>'reply_author_verified')::boolean,false))=coalesce((msg->>'reply_author_verified')::boolean,false)
-    AND NOT EXISTS(SELECT FROM mailbox_messages e WHERE e.message_id=o.id AND e.reply_author_verified IS DISTINCT FROM coalesce((msg->>'reply_author_verified')::boolean,false))
-    ORDER BY o.received_at,o.id LIMIT 1) old
+    CROSS JOIN LATERAL (SELECT o.id FROM (
+        SELECT first.id
+        UNION ALL (SELECT w.id FROM (SELECT m.id,m.received_at,m.message_id,m.direction FROM mail_messages m
+            WHERE m.thread_id=first.thread_id AND m.workspace_id=x.workspace_id ORDER BY m.received_at DESC LIMIT 200) w
+          WHERE w.message_id=x.message_id AND w.direction='inbound' AND w.id<>first.id ORDER BY w.received_at DESC LIMIT 8)
+      ) c JOIN mail_messages o ON o.id=c.id AND o.workspace_id=x.workspace_id
+      -- CASE evaluates in order: the bodies and the per-message lookups only for a copy that agrees on everything else.
+      WHERE CASE WHEN x.status<>'unparsed' AND o.status<>'unparsed' AND (o.lifecycle=x.lifecycle OR o.lifecycle='default' AND x.lifecycle='ephemeral')
+        AND o.spam=x.spam AND o.automated=x.automated AND o.body_truncated IS NOT DISTINCT FROM x.body_truncated AND o.attachment_count=x.attachment_count
+        AND o.sent_at IS NOT DISTINCT FROM x.sent_at AND o.from_address=x.from_address AND o.from_name IS NOT DISTINCT FROM x.from_name AND o.subject=x.subject
+        AND o.in_reply_to IS NOT DISTINCT FROM x.in_reply_to AND o.reply_to IS NOT DISTINCT FROM x.reply_to AND o."to" IS NOT DISTINCT FROM x."to"
+        AND o.cc IS NOT DISTINCT FROM x.cc AND o."references" IS NOT DISTINCT FROM x."references"
+        -- The envelope sender's domain (after its last @), which SPF speaks for; its local part may name each recipient.
+        AND CASE WHEN strpos(o.envelope_from,'@')>0 THEN '@'||lower(split_part(o.envelope_from,'@',-1)) ELSE lower(o.envelope_from) END IS NOT DISTINCT FROM CASE WHEN strpos(x.envelope_from,'@')>0 THEN '@'||lower(split_part(x.envelope_from,'@',-1)) ELSE lower(x.envelope_from) END
+        -- The verdicts as received, the author-verified result recorded with them, and those worked out from the headers
+        -- compared here; not a workspace program's results.
+        AND ARRAY(SELECT o.verdicts->k FROM unnest(ARRAY['spf','dkim','dmarc','spam','virus','simulated','forwardEligible','ritualVerified','toCount','ccCount','replyToCount','referencesCount']) k)=ARRAY(SELECT x.verdicts->k FROM unnest(ARRAY['spf','dkim','dmarc','spam','virus','simulated','forwardEligible','ritualVerified','toCount','ccCount','replyToCount','referencesCount']) k)
+        AND octet_length(o.text) IS NOT DISTINCT FROM octet_length(x.text) AND octet_length(o.html) IS NOT DISTINCT FROM octet_length(x.html)
+      THEN CASE WHEN ARRAY(SELECT jsonb_build_array(sha256,filename,content_type,disposition,content_id) FROM mail_attachments WHERE message_id=o.id ORDER BY 1)
+          =ARRAY(SELECT jsonb_build_array(f->>'sha256',f->>'filename',f->>'contentType',f->>'disposition',f->>'contentId') FROM jsonb_array_elements(file_items) f ORDER BY 1)
+        -- Its inbox entries were filed with this delivery's author-verified result; a verified delivery needs that result
+        -- on record (recorded with the verdicts, or an inbox entry), so a copy stored without one takes only an unverified one.
+        AND NOT EXISTS(SELECT FROM mailbox_messages e WHERE e.message_id=o.id AND e.reply_author_verified IS DISTINCT FROM coalesce((msg->>'reply_author_verified')::boolean,false))
+        AND (NOT coalesce((msg->>'reply_author_verified')::boolean,false) OR (o.verdicts->>'ritualVerified')::boolean IS TRUE OR EXISTS(SELECT FROM mailbox_messages e WHERE e.message_id=o.id))
+      THEN o.text IS NOT DISTINCT FROM x.text AND o.html IS NOT DISTINCT FROM x.html ELSE false END ELSE false END
+      ORDER BY o.received_at,o.id LIMIT 1) pick
+    JOIN mail_messages old ON old.id=pick.id
   ), thread AS (
     INSERT INTO mail_threads AS t(id,workspace_id,message_count,last_message_at)
     -- A copy of a stored Message-ID joins that message's thread, so the thread shows both and a reply is shown with both.
