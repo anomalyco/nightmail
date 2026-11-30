@@ -138,7 +138,8 @@ impl Scanner {
         let scan = self.checkv2(stored.chunks(), stored.size, meta).await;
         scan.context("rspamd")
     }
-    /// rspamd's action, in SES's meanings. Spam never refuses a message during SMTP.
+    /// rspamd's action, in SES's meanings. It doesn't refuse a message during SMTP by itself, but the API drops mail for
+    /// some hosts by it (`Api::drops`), which does.
     ///
     /// | rspamd | verdict |
     /// |---|---|
@@ -150,7 +151,8 @@ impl Scanner {
     /// A deployment must set rspamd's `max_message`, and clamd's `StreamMaxLength`, `MaxFileSize` and `MaxScanSize`, to at
     /// least 40 MiB, the largest object there is, and clamd's `AlertExceedsMax yes`. Without that clamd answers `OK` for a
     /// message with parts past its other limits (files in an archive, nesting, a file's size), which it never scanned;
-    /// with it, it names `Heuristics.Limits.Exceeded` instead, which is an unfinished scan.
+    /// with it, it names `Heuristics.Limits.Exceeded` instead, which is an unfinished scan. It must also leave rspamd's
+    /// greylisting, rate limits and `soft_reject_on_timeout` off: their `soft reject` is about now, and a GRAY is not.
     async fn checkv2(
         &self,
         chunks: impl Chunks + 'static,
