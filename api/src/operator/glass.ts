@@ -59,10 +59,12 @@ const Day = z.object({ last: int.describe('The last 24 hours (the current hour a
 // The funnel's periods, each from UTC midnight: the days before today it starts at.
 const FUNNEL_DAYS = { today: 0, week: 6, month: 29 } as const;
 const VISITORS_SECONDS = 3600;
+// The scope changes with the payload's shape, so a deploy never serves the last build's payload to this one's dashboard.
+const GLASS_CACHE = 'operator-glass:2';
 const Funnel = z.object({
   visitors: z.object({ visited: Count.describe('Public pages: each UTC day\u2019s visitors added up (codes change daily, so a return on another day counts again).'),
-    clickedSignIn: Count.describe('Of them, who pressed the homepage\u2019s sign-in button; counted the same way.'),
-    since: z.string().nullable().describe('The first hour counted, when that is after the period\u2019s start.') }).nullable().describe('Null until an hour of the period is rolled up.'),
+    clickedSignIn: Count.describe('Of them, who pressed a way to sign in on any of them; counted the same way.'),
+    since: z.string().nullable().describe('The first hour counted, when a whole UTC day of the period came before it.') }).nullable().describe('Null until an hour of the period is rolled up.'),
   signedUp: int, domainAdded: int, domainVerified: int, builtinReady: int.describe('Workspaces whose built-in domain sends.'), keyCreated: int, firstSend: int,
 });
 const AiPeriod = z.object({ costUsd: z.number().describe('US dollars.'), turns: int, conversations: int });
@@ -268,15 +270,16 @@ export async function readGlass(runtime: Pick<Runtime, 'db' | 'config'>): Promis
 }
 
 type VisitorDay = { visited: number; clicked: number };
-/** The last 30 UTC days' visitors and the ones who pressed the homepage's sign-in button, oldest first. Codes are salted
+/** The last 30 UTC days' visitors and the ones who pressed a way to sign in on any public page, oldest first. Codes are salted
  *  per day, so days add up and are never told apart from each other. The codes are read again only when an hour was rolled
- *  up since (once an hour): each of a day's hours by its key, and at most GLASS_VISITOR_CODES + 1 codes of it. */
+ *  up since (once an hour): an hour's visit group by its key and its click groups (at most 1,000) by its hour, and at most
+ *  GLASS_VISITOR_CODES + 1 codes of a day. */
 async function visitorDays(runtime: Pick<Runtime, 'db' | 'config'>, { visitors_day, visitors_key }: Pick<Raw, 'visitors_day' | 'visitors_key'>) {
-  const codes = (metric: string, dimensions: object) => sql`(WITH codes AS MATERIALIZED (SELECT v FROM generate_series(d.day,d.day+interval '23 hours',interval '1 hour') h
-      CROSS JOIN LATERAL unnest((SELECT a.visitor_ids FROM analytics_hourly a WHERE a.hour=h AND a.metric=${metric} AND a.dimensions=${JSON.stringify(dimensions)}::jsonb)) v LIMIT ${GLASS_VISITOR_CODES + 1})
+  const codes = (metric: string, which: SQL) => sql`(WITH codes AS MATERIALIZED (SELECT v FROM generate_series(d.day,d.day+interval '23 hours',interval '1 hour') h
+      CROSS JOIN LATERAL (SELECT a.visitor_ids FROM analytics_hourly a WHERE a.hour=h AND a.metric=${metric} AND ${which} OFFSET 0) a CROSS JOIN LATERAL unnest(a.visitor_ids) v LIMIT ${GLASS_VISITOR_CODES + 1})
     SELECT CASE WHEN (SELECT count(*) FROM codes)>${GLASS_VISITOR_CODES} THEN -1 ELSE 1 END*count(*) FROM (SELECT DISTINCT v FROM codes) u)`;
   const { value } = await cachedDashboardRead(new URL(runtime.config.publicUrl).origin, 'operator-glass-visitors', async () => (await runtime.db.execute<VisitorDay>(sql`SELECT
-      ${codes('visit', {})}::int AS visited,${codes('cta', { path: '/', target: 'sign-in' })}::int AS clicked
+      ${codes('visit', sql`a.dimensions='{}'::jsonb`)}::int AS visited,${codes('cta', sql`a.dimensions->>'target'='sign-in'`)}::int AS clicked
     FROM generate_series(${visitors_day}::timestamptz-make_interval(hours=>${24 * FUNNEL_DAYS.month}),${visitors_day}::timestamptz,interval '24 hours') d(day) ORDER BY d.day`)).rows,
   VISITORS_SECONDS, { revision: `${visitors_day} ${visitors_key}` });
   return value;
@@ -303,7 +306,7 @@ function funnelPeriod(r: Raw, days: VisitorDay[], name: keyof typeof FUNNEL_DAYS
   const back = FUNNEL_DAYS[name], from = new Date(Date.parse(r.visitors_day) - back * 86_400_000).toISOString(), at = (time: string | null) => time ? Date.parse(time) : -Infinity;
   const total = (key: keyof VisitorDay) => ({ n: days.slice(-1 - back).reduce((sum, day) => sum + Math.abs(day[key]), 0), atLeast: days.slice(-1 - back).some(day => day[key] < 0) });
   const { signedUp, domainAdded, domainVerified, builtinReady, keyCreated, firstSend } = r.funnel[name];
-  return { visitors: at(r.views_through) > at(from) ? { visited: total('visited'), clickedSignIn: total('clicked'), since: at(r.visitors_from) > at(from) ? r.visitors_from : null } : null,
+  return { visitors: at(r.views_through) > at(from) ? { visited: total('visited'), clickedSignIn: total('clicked'), since: at(r.visitors_from) >= at(from) + 86_400_000 ? r.visitors_from : null } : null,
     signedUp, domainAdded, domainVerified, builtinReady, keyCreated, firstSend };
 }
 
@@ -434,7 +437,7 @@ export function registerGlass(app: App) {
     description: `Everything going on in the installation, for operators: sign-ups, sending, delivery, receiving, money, the system and visitors. One statement over rollups and bounded heads, cached ${GLASS_TTL_SECONDS} seconds.`,
     responses: { 200: response(Glass), ...errors } }), async c => {
     await operatorActor(c, 'operator:read');
-    const { value, hit } = await cachedDashboardRead(new URL(c.env.config.publicUrl).origin, 'operator-glass', () => readGlass(c.env), GLASS_TTL_SECONDS);
+    const { value, hit } = await cachedDashboardRead(new URL(c.env.config.publicUrl).origin, GLASS_CACHE, () => readGlass(c.env), GLASS_TTL_SECONDS);
     c.header('cache-control', 'private, no-store');
     c.header('x-nightmail-glass-cache', hit ? 'hit' : 'miss');
     return c.json(value, 200);

@@ -336,7 +336,7 @@ export type GlassBoardFill = { tile: (key: string) => GlassTileFill; funnel: (ke
 // Eight health-first tiles (2×4 desktop, 4×2 phone): Health leads so an operator on a phone sees platform status at once.
 export const glassTiles: readonly (readonly [key: string, label: string, to?: string])[] = [
   ['health', 'Health'], ['errors', 'API errors'], ['delivered', 'Delivered'], ['bounced', 'Bounced'],
-  ['complained', 'Complained'], ['sent', 'Sent · 24 h'], ['support', 'Support', '/support'], ['signups', 'Sign-ups'],
+  ['complained', 'Complained'], ['sent', 'Sent · 24 h'], ['support', 'Support', '/support'], ['signups', 'Sign-ups · 24\u00a0h'],
 ]
 // The funnel: a row of visitors and a row of sign-ups, each step a share of its own row's first. Built-in ready is no step
 // of it (Nightmail makes it), so it stands after the row, without a well. Every period has the same boxes.
@@ -421,8 +421,8 @@ export function GlassBoard({ fill, feed, live, period, onPeriod }: { fill?: Glas
     <div className="glass-main">
       <section className="glass-tiles" aria-label="Now">{glassTiles.map(([key, label, to]) => <GlassTile key={key} label={label} to={to} fill={fill?.tile(key)} />)}</section>
       <section className="glass-section glass-funnels" aria-label="Funnel">
-        <SectionHeader title="Funnel" actions={<><Tabs value={period} onValueChange={next => onPeriod?.(next as GlassPeriod)} items={glassPeriods} label="Period" disabled={!onPeriod} />{groupLink(['/operator?view=signups', 'Workspaces'])}</>} />
-        {glassFunnel.map((steps, i) => <ol key={i} className="glass-funnel" data-steps={steps.length}>{steps.map(([key, label]) => { const step = fill?.funnel(key, period); return <li key={key} data-step={key}>
+        <SectionHeader title="Funnel" actions={<><Tabs value={period} onValueChange={next => onPeriod?.(next as GlassPeriod)} items={glassPeriods} label="Funnel period" disabled={!onPeriod} />{groupLink(['/operator?view=signups', 'Workspaces'])}</>} />
+        {glassFunnel.map((steps, i) => <ol key={i} className="glass-funnel" data-steps={steps.length} aria-label={i ? 'New workspaces' : 'Visitors'}>{steps.map(([key, label]) => { const step = fill?.funnel(key, period); return <li key={key} data-step={key}>
           <span className="glass-funnel__label">{label}{step?.note && <span className="glass-funnel__note"> {step.note}</span>}</span>
           <span className="glass-funnel__figure">{step ? step.value : <Skeleton width={48} height={16} />}<span className="glass-funnel__share">{step?.share}</span></span>
           <Meter value={step?.meter.value ?? 0} max={step?.meter.max ?? 1} />

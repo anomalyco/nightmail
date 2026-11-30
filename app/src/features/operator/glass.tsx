@@ -12,6 +12,7 @@ import { conversationPath, type Channel } from '../../data/support-inbox'
 import { operatorApi, type Glass, type GlassCount, type GlassEvent, type GlassGrade, type GlassRegion } from '../../data/operator'
 import { ago, date, number, percent, time } from '../../lib/format'
 import { DeliverabilityView, useDeliverability } from './deliverability'
+import { funnelStep, visitorsToday } from './funnel'
 import { GLASS_EVENT_HEIGHT, GlassAsOf, GlassBoard, GlassHeaderActions, GlassTabs, glassPeriod, glassView, StaffOnly, type GlassBoardFill, type GlassFill, type GlassRegionFill, type GlassTileFill } from './skeletons'
 
 // Glass (/glass): a live board of everything going on in Nightmail, for operators only (anyone else gets the app's "Page
@@ -115,7 +116,7 @@ const regionFill = (r: GlassRegion): GlassRegionFill => {
 
 function board(g: Glass): GlassBoardFill {
   const { signups, sending: s, delivery, receiving, builtin, money, screening, system, visitors, supportAi: ai } = g
-  const ses = system.ses, used = share(ses.total.sentLast24Hours, ses.total.max24HourSend)
+  const today = visitorsToday(g), ses = system.ses, used = share(ses.total.sentLast24Hours, ses.total.max24HourSend)
   const tripped = builtin.parent?.trippedAt && (!builtin.parent.resetAt || builtin.parent.resetAt < builtin.parent.trippedAt)
   const counts = (p: Glass['supportAi']['today']) => `${plural(p.turns, 'turn')} · ${plural(p.conversations, 'conversation')}`
   const rows: Record<string, Record<string, GlassFill>> = {
@@ -161,20 +162,20 @@ function board(g: Glass): GlassBoardFill {
       usage: { value: usd(money.usageMonth) },
     },
     visitors: {
-      views: { hint: `${number(visitors.views)} views${visitors.through ? ` · through ${time(visitors.through).slice(0, 5)} UTC` : ''}`, spark: visitors.hourly,
-        value: visitors.visitors.atLeast ? count(visitors.visitors, 'told apart among the first 50,000 visitor codes') : number(visitors.visitors.n) },
+      views: { hint: [today && `${number(visitors.views)} views`, visitors.through && `through ${time(visitors.through).slice(0, 5)} UTC`].filter(Boolean).join(' · '), spark: visitors.hourly,
+        value: !today ? '—' : today.atLeast ? count(today, 'told apart among the first 50,000 visitor codes') : number(today.n) },
       ...Object.fromEntries([0, 1, 2].map(i => { const r = visitors.referrers[i]; return [`referrer:${i}`, r ? { label: r.host, value: number(r.views) } : empty(i === 0, 'No referrers yet')] })),
     },
   }
   return {
     tile: tiles(g),
     funnel: (key, period) => {
-      const { visitors: v, ...f } = signups.funnel[period], visitor = key === 'visited' || key === 'clickedSignIn'
-      if (visitor && !v) return { value: '—', meter: { value: 0, max: 1 } }
-      const c = visitor ? v![key] : { n: f[key as keyof typeof f], atLeast: false }, whole = visitor ? v!.visited.n : f.signedUp
+      const step = funnelStep(signups.funnel[period], key)
+      if (!step) return { value: '—', meter: { value: 0, max: 1 } }
+      const { count: c, since } = step, first = key === 'visited' || key === 'signedUp'
       return { value: c.atLeast ? count(c, 'told apart among the first 50,000 visitor codes of a day') : <Tick value={c.n} />,
-        note: visitor && v!.since && `since ${date(v!.since, { month: 'short', day: 'numeric', timeZone: 'UTC' })}`,
-        share: key === 'visited' || key === 'signedUp' || !whole ? undefined : percent(share(c.n, whole), 0), meter: { value: c.n, max: Math.max(1, whole) } }
+        note: since && `since ${date(since, { month: 'short', day: 'numeric', timeZone: 'UTC' })}`,
+        share: step.share === null ? undefined : percent(step.share, 0), meter: { value: first ? Math.min(1, c.n) : step.share ?? 0, max: 1 } }
     },
     regions: ses.regions.map(regionFill),
     total: { region: 'Total', place: plural(ses.regions.filter(r => r.sending).length, 'sending region'), sending: '', receiving: '', rate: `${number(ses.total.maxSendRate)}/s`,

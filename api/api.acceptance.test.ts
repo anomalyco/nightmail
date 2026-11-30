@@ -731,6 +731,23 @@ test('dashboard receiving health: stale proof and identity show repair actions; 
 });
 // PR #139 review: the dashboard sends a write once while the same one is in flight, keyed by the workspace it is sent
 // for, its operation, its target and its input (app/src/lib/single-flight.ts); the entry leaves when it settles.
+test('Glass funnel figures: a share only where it is true, and no figure, never an error, from an answer without the period', async () => {
+  const { funnelStep, visitorsToday } = await import('../app/src/features/operator/funnel.js');
+  const count = (n: number, atLeast = false) => ({ n, atLeast }), steps = { signedUp: 40, domainAdded: 10, domainVerified: 5, builtinReady: 39, keyCreated: 12, firstSend: 8 };
+  const period = (visited = count(200), clickedSignIn = count(90)) => ({ visitors: { visited, clickedSignIn, since: null }, ...steps });
+  assert.deepEqual([funnelStep(period(), 'visited'), funnelStep(period(), 'clickedSignIn'), funnelStep(period(), 'signedUp'), funnelStep(period(), 'domainAdded')].map(s => [s!.count.n, s!.share]), [[200, null], [90, .45], [40, null], [10, .25]]);
+  // More pressed than were seen, or a bound on either: the count stands, its share doesn't.
+  for (const f of [period(count(80)), period(count(200, true)), period(count(200), count(90, true)), period(count(0), count(0))])
+    assert.deepEqual([funnelStep(f, 'clickedSignIn')!.share, funnelStep(f, 'clickedSignIn')!.count], [null, f.visitors.clickedSignIn]);
+  assert.equal(funnelStep({ ...period(), signedUp: 0 }, 'domainAdded')!.share, null);
+  // An API of before (a rollback) has one flat funnel, so no period; a period with no hour yet has no visitors.
+  for (const key of ['visited', 'clickedSignIn', ...Object.keys(steps)]) assert.equal(funnelStep((steps as unknown as Record<string, undefined>).week, key), null);
+  assert.deepEqual(['visited', 'signedUp'].map(key => funnelStep({ ...period(), visitors: null }, key)?.count.n), [undefined, 40]);
+  // The Visitors group says the same of today: no figure before an hour is counted, whatever its own count says.
+  const board = (today: object | undefined) => ({ signups: { funnel: { today } }, visitors: { visitors: count(0) } });
+  assert.deepEqual([visitorsToday(board({ ...steps, visitors: null })), visitorsToday(board(period())), visitorsToday(board(undefined))], [null, count(0), count(0)]);
+});
+
 test('dashboard in-flight writes: one per workspace, operation, target and input, released when they settle', async () => {
   const { once, flightKey } = await import('../app/src/lib/flight.js');
   const client = {}; // The app's QueryClient: any object scopes a registry.
@@ -41389,6 +41406,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.ok(after.visitors.referrers[0]!.views >= 1000000);
 
       // The route: an operator reads the same figures, every series its full length, cached for the next read.
+      // A payload an earlier build cached (its funnel was flat) is not this build's answer.
+      const { cachedDashboardRead } = await import('./src/auth/dashboard-cache.js');
+      await cachedDashboardRead(new URL(runtime.config.publicUrl).origin, 'operator-glass', async () => ({ signups: { funnel: { signedUp: 1 } } }), 60);
       const first = await local('GET', path), page = ok(first);
       assert.deepEqual([first.headers.get('x-nightmail-glass-cache'), first.headers.get('cache-control')], ['miss', 'private, no-store']);
       assert.deepEqual(Object.keys(page), ['generatedAt', 'signups', 'sending', 'delivery', 'receiving', 'builtin', 'support', 'supportAi', 'screening', 'api', 'money', 'system', 'visitors']);
@@ -41439,7 +41459,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
 
-  test('Glass funnel: who visited, who pressed sign in and the workspaces made in a period, by UTC day; a person back on another day counts again, and a period analytics began inside says since when', async t => {
+  test('Glass funnel: who visited, who pressed a way to sign in and the workspaces made in a period, by UTC day; a person back on another day counts again, and a period analytics began inside says since when', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
       Object.assign(runtime.config, { multiTenant: true });
       const { readGlass, GLASS_VISITOR_CODES } = await import('./src/operator/glass.js');
@@ -41457,25 +41477,37 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await rolled(day(1, 10), ['a', 'b'], [[signIn, ['a']]]);
       let now = await funnel();
       assert.deepEqual(figures(now), { today: null, week: [2, 1], month: [2, 1] });
-      assert.deepEqual([now.week.visitors!.since, now.month.visitors!.since], Array(2).fill(day(1, 10).toISOString().replace('.000Z', 'Z')), 'Counting began inside the period.');
-      // Two hours of today share a visitor. Another button, and the same button on another page, are not the homepage's sign-in.
+      const iso = (at: Date) => at.toISOString().replace('.000Z', 'Z'), since = (f: typeof now) => Object.values(f).map(p => p.visitors?.since);
+      assert.deepEqual(since(now), [undefined, iso(day(1, 10)), iso(day(1, 10))], 'Whole days of the period came before.');
+      // Begun within the period's own first day: the period says as much. A day later, it doesn't.
+      await db.query('DELETE FROM analytics_hours'); await rolled(day(6, 21), ['a']);
+      assert.deepEqual(since(await funnel()), [undefined, null, iso(day(6, 21))]);
+      await db.query('DELETE FROM analytics_hours'); await rolled(day(5, 0), ['a']);
+      assert.deepEqual(since(await funnel()), [undefined, iso(day(5, 0)), iso(day(5, 0))]);
+      await db.query('DELETE FROM analytics_hours'); await rolled(day(1, 10), ['a', 'b'], [[signIn, ['a']]]);
+      // Two hours of today share a visitor. The way in on another page is one too; another button is not. The hours at the
+      // periods' edges: yesterday's and the 8th day's last (and the 31st's), the 7th and 30th day's first.
       await rolled(day(0, 0), ['a', 'b'], [[signIn, ['a']], [{ path: '/', target: '/pricing' }, ['x', 'y']], [{ path: '/pricing', target: 'sign-in' }, ['z']]]);
       await rolled(day(0, 1), ['b', 'c'], [[signIn, ['a', 'b']]]);
+      await rolled(day(1, 23), ['a', 'k']); await rolled(day(7, 23), ['m'], [[signIn, ['m']]]); await rolled(day(30, 23), ['n'], [[signIn, ['n']]]);
       await rolled(day(6), ['a']); await rolled(day(7), ['a', 'd'], [[signIn, ['a']]]); await rolled(day(29), ['a']); await rolled(day(30), ['e', 'f', 'g'], [[signIn, ['e']]]);
       now = await funnel();
-      assert.deepEqual(figures(now), { today: [3, 2], week: [3 + 2 + 1, 2 + 1], month: [6 + 2 + 1, 3 + 1] }, 'Each day told apart on its own, then added up.');
-      assert.deepEqual(Object.values(now).map(f => f.visitors!.since), [null, null, null], 'Covered whole.');
+      assert.deepEqual(figures(now), { today: [3, 3], week: [3 + 3 + 1, 3 + 1], month: [7 + 3 + 1, 4 + 2] }, 'Each day told apart on its own, then added up.');
+      assert.deepEqual(since(now), [null, null, null], 'Covered whole.');
       assert.equal((await readGlass(runtime)).visitors.visitors.n, 3, 'The Visitors group says the same of today.');
       // An hour rolled up again is counted again; one day past the bound makes its periods lower bounds.
       await db.query('UPDATE analytics_hourly SET visitor_ids=$2 WHERE hour=$1 AND metric=$3', [day(6), ['a', 'h'], 'visit']);
       assert.deepEqual(figures(await funnel()), figures(now), 'No hour rolled up since: not read again.');
       await db.query('UPDATE analytics_hours SET snapshot=$2 WHERE hour=$1', [day(6), unique('funnel')]);
-      assert.deepEqual(figures(await funnel()).week, [7, 3]);
+      assert.deepEqual(figures(await funnel()).week, [8, 4]);
       await db.query("INSERT INTO analytics_hours(hour,snapshot) VALUES($1,$2)", [day(3), snapshot]);
       await db.query("INSERT INTO analytics_hourly(hour,metric,dimensions,events,visitor_ids) SELECT $1,'visit','{}',0,array_agg('v'||n) FROM generate_series(1,$2::int) n", [day(3), GLASS_VISITOR_CODES + 5]);
       const bound = await funnel();
       assert.deepEqual(Object.values(bound).map(f => f.visitors!.visited.atLeast), [false, true, true]);
       assert.equal(bound.week.visitors!.clickedSignIn.atLeast, false);
+      await db.query('INSERT INTO analytics_hours(hour,snapshot) VALUES($1,$2)', [day(0, 2), snapshot]);
+      await db.query("INSERT INTO analytics_hourly(hour,metric,dimensions,events,visitor_ids) SELECT $1,'cta',$3::jsonb,0,array_agg('v'||n) FROM generate_series(1,$2::int) n", [day(0, 2), GLASS_VISITOR_CODES + 5, signIn]);
+      assert.deepEqual(Object.values((await funnel()).today.visitors!).slice(0, 2).map(c => (c as { atLeast: boolean }).atLeast), [false, true], 'A bound on either figure is its own.');
 
       // The account steps: each period's own workspaces.
       const before = await funnel(), ids = Object.fromEntries([['today', 0], ['days', 3], ['weeks', 10], ['old', 40]].map(([name, back]) => [name, { id: unique('ws'), at: back ? day(back as number, 12) : day(0) }])) as Record<string, { id: string; at: Date }>;
@@ -41484,6 +41516,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await db.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,tenant_state) VALUES ($1,$1,$2,'ready','shared','ready')", [id, REGION]);
         await db.query('INSERT INTO domain_claims(name,workspace_id,connection_id) VALUES ($1,$2,$2)', [`${unique('own')}.invalid`, id]);
       }
+      // The edges: yesterday's and the 8th and 31st days' last minute, the 7th and 30th day's first.
+      for (const at of [day(1, 23.99), day(6), day(7, 23.99), day(29), day(30, 23.99)]) await db.query('INSERT INTO workspaces(id,name,slug,created_at) VALUES($1,$1,$1,$2)', [unique('ws'), at]);
       await db.query("UPDATE domain_claims SET sending_state='verified' WHERE workspace_id=ANY($1)", [[ids.days!.id, ids.old!.id]]);
       await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,identity) VALUES ($1,$2,$2,'{"builtin":true}')`, [`${unique('built')}.invalid`, ids.today!.id]);
       await db.query("UPDATE domain_claims SET sending_state='verified' WHERE workspace_id=$1 AND identity ? 'builtin'", [ids.today!.id]);
@@ -41491,7 +41525,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query("INSERT INTO sending_metrics_hourly(workspace_id,region,kind,hour,emails,accepted) VALUES ($1,$2,'transactional',$3,1,1)", [ids.days!.id, REGION, ids.days!.at]);
       await db.query("INSERT INTO analytics_funnel_first(workspace,step,hour) VALUES ($1,'first_send',$2)", [ids.weeks!.id, ids.weeks!.at]);
       const after = await funnel(), gained = (period: 'today' | 'week' | 'month') => (['signedUp', 'domainAdded', 'domainVerified', 'keyCreated', 'firstSend', 'builtinReady'] as const).map(step => after[period][step] - before[period][step]);
-      assert.deepEqual([gained('today'), gained('week'), gained('month')], [[1, 1, 0, 0, 0, 1], [2, 2, 1, 0, 1, 1], [3, 3, 1, 1, 2, 1]]);
+      assert.deepEqual([gained('today'), gained('week'), gained('month')], [[1, 1, 0, 0, 0, 1], [4, 2, 1, 0, 1, 1], [7, 3, 1, 1, 2, 1]]);
     });
   });
 
