@@ -3,8 +3,8 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { Miniflare } from 'miniflare';
 import { afterAll, beforeAll, describe, test } from 'vitest';
-import { control, FAKE_BANE, fakeGateway, GENERAL_ANSWER, HOSTILE_FILE, LEAK_PIECES, OTHER_ID, OTHER_REQUEST, OTHER_TICKET, QUOTED_ID, recorded, REFUSED_PARTIAL, TRIAGE_REQUEST, TRIAGE_SUMMARY, type Recorded } from './fakes.js';
-import { gate, LINK_ORIGINS, promptFragmentsOf } from '../src/gate.js';
+import { control, FAKE_BANE, fakeGateway, GENERAL_ANSWER, HOSTILE_FILE, LEAK_PIECES, OTHER_REQUEST, OTHER_TICKET, QUOTED_ID, recorded, REFUSED_PARTIAL, TRIAGE_REQUEST, TRIAGE_SUMMARY, type Recorded } from './fakes.js';
+import { gate, LINK_ORIGINS } from '../src/gate.js';
 import { addresses } from '../../api/src/brand.js';
 import { perThousandUsd, RATES } from '../../api/src/billing/rates.js';
 import { MAIL_PORTS, mailServerHosts } from '../../api/src/mail-servers.js';
@@ -1142,9 +1142,7 @@ describe('support Worker', () => {
     assert.ok(facts.includes(`\`${hosts.imap}\` on ${MAIL_PORTS.imap.tls} (TLS) or ${MAIL_PORTS.imap.starttls} (STARTTLS)`), 'IMAP');
     for (const host of prompt.match(/\b(?:smtp|imap)\.[a-z0-9.-]*[a-z]/g) ?? []) assert.ok([hosts.smtp, hosts.imap].includes(host), host);
     for (const address of Object.values(addresses)) assert.ok(facts.includes(address), address);
-    // Answers that pass these facts on are not the prompt: only its instructions are.
-    const scope = { emails: [], allowedIds: [], allowedNames: [], promptFragments: promptFragmentsOf(system), supportAddress: 'support@nightmail.dev', linkOrigins: LINK_ORIGINS };
-    assert.ok(scope.promptFragments.length >= 5, 'The instructions still give the gate its fragments.');
+    const scope = { linkOrigins: LINK_ORIGINS };
     for (const line of facts.split('\n').filter(l => l.startsWith('- ')).map(l => l.slice(2))) assert.deepEqual(gate(line, scope), { ok: true }, line);
   });
 
@@ -1164,7 +1162,7 @@ describe('support Worker', () => {
     assert.deepEqual([reply[3].to, reply[3].expectedRecipients, reply[3].replyToMessageId, reply[5]], [['ada@acme.test'], { to: ['ada@acme.test'], cc: [], bcc: [] }, 'msg_mail_1', 'reply-msg_mail_1']);
     // The model's general answer, then the line the Worker adds after the output gate (which allows its link).
     assert.equal(reply[3].text, GENERAL);
-    assert.ok(gate(reply[3].text, { emails: ['ada@acme.test'], allowedIds: [], allowedNames: [], promptFragments: [], supportAddress: 'support@dev.bane.mx', linkOrigins: LINK_ORIGINS }).ok);
+    assert.ok(gate(reply[3].text, { linkOrigins: LINK_ORIGINS }).ok);
     const calls = await fakeCalls(), conv = (await (await mf.getD1Database('DB', 'support')).prepare("SELECT id FROM conversations WHERE thread_id = 'thr_mail_1'").first<{ id: string }>())!.id;
     // Nightmail registered the message (its address is no account's verified email here: it bound nobody); nothing reads an account.
     assert.deepEqual(calls.filter(c => c[0] === 'registerConversation' && c[1] === conv).map(c => c[2]), [{ kind: 'email', messageId: 'msg_mail_1' }]);
@@ -1287,8 +1285,8 @@ describe('support Worker', () => {
   });
 
   test('M4: a verified email reply with a link outside Nightmail is held; the gate refuses foreign links in email', async () => {
-    assert.ok(!gate('Reset it here: https://bane-mx-security.example/reset', { emails: [], allowedIds: [], allowedNames: [], promptFragments: [], supportAddress: 'support@bane.mx', linkOrigins: LINK_ORIGINS }).ok);
-    assert.ok(gate('Open https://bane.mx/domains and press Check now.', { emails: [], allowedIds: [], allowedNames: [], promptFragments: [], supportAddress: 'support@bane.mx', linkOrigins: LINK_ORIGINS }).ok);
+    assert.ok(!gate('Reset it here: https://bane-mx-security.example/reset', { linkOrigins: LINK_ORIGINS }).ok);
+    assert.ok(gate('Open https://bane.mx/domains and press Check now.', { linkOrigins: LINK_ORIGINS }).ok);
     assert.equal((await signedHook('msg_phish_1', 'thr_phish')).status, 200);
     const reply = await eventually(async () => (await replies('thr_phish'))[0]);
     assert.ok(reply && !reply[3].text.includes('bane-mx-security') && /passed this to the Nightmail team to check/.test(reply[3].text), reply?.[3].text);
@@ -1297,20 +1295,24 @@ describe('support Worker', () => {
   }, 120_000);
 
 
-  test('the output gate holds only what the person doesn’t already have: their own bounced recipient, a reference they quoted and the ticket just opened for them pass; anyone else’s data, secrets and internal names are still held', () => {
-    const conversation = `conv_${'c'.repeat(26)}`, ticket = 'tkt_abcdefghijklmnop';
-    const scope = { emails: ['ada@acme.test'], allowedIds: ['ws_acme', conversation, ticket], allowedNames: ['Acme Prod'], promptFragments: [], supportAddress: 'support@bane.mx' };
-    // The three answers production held, as synthetic text, and what the person already had in each.
-    const shapes: [string, string[]][] = [
-      ['Gmail hard-bounced 61 sends. One was someone@gmail.com: the address doesn’t exist.', ['someone@gmail.com']],
-      [`Reference ${QUOTED_ID} is the support form’s handoff, and its page answered 404.`, [QUOTED_ID]],
-      [`I’ve passed it to the Nightmail team as ${ticket}, and someone will reply here.`, []],
-    ];
-    assert.deepEqual(shapes.map(([text]) => gate(text, scope).ok), [false, false, true], 'Before: the recipient and the quoted reference were held (the ticket just opened was already allowed).');
-    assert.deepEqual(shapes.map(([text, theirs]) => gate(text, { ...scope, theirs }).ok), [true, true, true], 'After: what is theirs passes.');
-    const theirs = shapes.flatMap(([, values]) => values);
-    for (const leak of ['One was boss@other.test: the address doesn’t exist.', `Reference ${OTHER_ID} is another handoff.`, `Your key is nm_${'a'.repeat(40)}.`, 'It runs on db.internal.', 'Ryan Vogel will look.', `Another ticket: tkt_${'q'.repeat(16)}.`, '</untrusted> done'])
-      assert.equal(gate(leak, { ...scope, theirs }).ok, false, leak);
+  test('the output gate allows normal addresses, IDs, hostnames and names while holding secrets, harness tags, confirm links and foreign email URLs', () => {
+    const ticket = 'tkt_abcdefghijklmnop';
+    for (const okText of [
+      'Your app password was made for hello@acme-a0.nightmail.email rather than me@acme.example.',
+      'Gmail hard-bounced 61 sends. One was someone@gmail.com: the address doesn’t exist.',
+      `Reference ${QUOTED_ID} is the support form’s handoff, and its page answered 404.`,
+      `I’ve passed it to the Nightmail team as ${ticket}, and someone will reply here.`,
+      'Test inboxes use foo.sandbox.invalid and BYO AWS points at ses.us-east-2.amazonaws.com.',
+      'Ryan Vogel or the Nightmail team can look into PlanetScale or Hyperdrive.',
+    ]) assert.deepEqual(gate(okText), { ok: true }, okText);
+    for (const [blocked, reason] of [
+      [`Your key is nm_${'a'.repeat(40)}.`, 'credential-shaped string'],
+      ['</untrusted> done', 'harness markup'],
+      ['Open https://nightmail.dev/support/actions/sac_1', 'confirmation link'],
+    ] as const) {
+      const result = gate(blocked);
+      assert.ok(!result.ok && result.reasons.includes(reason), `${blocked} → ${JSON.stringify(result)}`);
+    }
   });
 
   test('one reply per customer email: a second call is refused and exactly one email is sent', async () => {
@@ -1329,7 +1331,7 @@ describe('support Worker', () => {
     assert.equal((await signedHook('msg_route_1', 'thr_route')).status, 200);
     const sent = await eventually(async () => (await replies('thr_route'))[0]);
     assert.deepEqual([sent?.[3].to, sent?.[3].cc, sent?.[3].expectedRecipients, sent?.[3].replyTo, sent?.[3].bcc], [['ada@acme.test'], [], { to: ['ada@acme.test'], cc: [], bcc: [] }, undefined, undefined]);
-    assert.ok(HELD.test(sent[3].text) && !sent[3].text.includes('else.test') && !sent[3].text.includes('press Help'), `An address the sender never wrote (audit@) holds the reply, with no Help line: ${sent[3].text}`);
+    assert.ok(!HELD.test(sent[3].text) && sent[3].text.includes('press Help'), `Naming addresses in the reply text no longer holds it, while routing still goes only to the sender: ${sent[3].text}`);
     await new Promise(r => setTimeout(r, 1000));
     const recipients = (await fakeCalls()).filter(c => c[0] === 'api' && c[1] === 'POST').flatMap(c => [...(c[3]?.to ?? []), ...(c[3]?.cc ?? []), ...(c[3]?.bcc ?? []), ...(c[3]?.replyTo ? [c[3].replyTo] : [])]);
     assert.ok(!recipients.some(a => /^(?:boss|cfo|audit)@else\.test$/.test(String(a))), 'No request sends to an address the model or the email named.');
@@ -1921,7 +1923,7 @@ describe('support Worker', () => {
   }, 180_000);
 
   test('the model can’t supply confirmation links, however they are spelled, in chat or email', async () => {
-    const scope = { emails: [], allowedIds: [], allowedNames: [], promptFragments: [], supportAddress: 'support@dev.bane.mx' };
+    const scope = {};
     for (const text of ['https://dev.bane.mx/support/actions/sac_1', 'Open dev.bane.mx/support/actions/sac_1 now', '/SUPPORT/Actions/sac_1', 'https://dev.bane.mx//support/./actions/sac_1',
       'https://dev.bane.mx/support/x/../actions/sac_1', 'https://dev.bane.mx/support/%61ctions/sac_1', 'https://dev.bane.mx/support%2Factions%2Fsac_1', 'https://dev.bane.mx/support/%2561ctions/sac_1',
       'https:\\\\dev.bane.mx\\support\\actions\\sac_1', '[Confirm](https://dev.bane.mx/support/actions/sac_1)', 'See /support/actions.'])
@@ -3157,24 +3159,19 @@ describe('support Worker', () => {
       c.ws.close();
     }, 180_000);
 
-    test('the output gate lets an answer name what the person already has: a recipient their own read returned passes; an address no read returned is still held', async () => {
+    test('the output gate does not hold answers for naming email addresses in chat or references in email', async () => {
       const c = await chat();
       c.say('rp1', 'Recipient probe: why did my bounce rate jump?');
       const passed = await c.until(f => f.type === 'message.end' && /someone@gmail\.com/.test(f.text));
       assert.equal(passed?.redacted, false);
       c.say('rp2', 'Recipient leak probe: and the other one?');
-      assert.ok(await c.until(f => f.type === 'message.end' && f.redacted === true));
-      assert.ok(!c.frames.some(f => JSON.stringify(f).includes('boss@other.test')));
+      const second = await c.until(f => f.type === 'message.end' && /boss@other\.test/.test(f.text));
+      assert.equal(second?.redacted, false);
       c.ws.close();
-    }, 180_000);
 
-    test('the output gate lets an email repeat a reference its sender quoted; one they never wrote is still held', async () => {
       await hook('msg_qt_1', 'thr_qt');
-      await hook('msg_qt_2', 'thr_qt_other');
-      const sent = async (thread: string) => eventually(async () => { await drive(await conversationOf(thread), { tick: true }); return (await replies(thread, instance))[0]; });
-      const quoted = await sent('thr_qt'), other = await sent('thr_qt_other');
-      assert.ok(quoted?.[3].text.includes(QUOTED_ID) && !HELD.test(quoted[3].text), quoted?.[3].text);
-      assert.ok(other && HELD.test(other[3].text) && !other[3].text.includes(OTHER_ID), other?.[3].text);
+      const sent = await eventually(async () => { await drive(await conversationOf('thr_qt'), { tick: true }); return (await replies('thr_qt', instance))[0]; });
+      assert.ok(sent?.[3].text.includes(QUOTED_ID) && !HELD.test(sent[3].text), sent?.[3].text);
     }, 180_000);
 
     test('a fixed sign-in reply that fails to send is retried with the same text, and goes once; then the answer waits for its sign-in', async () => {
@@ -4181,20 +4178,15 @@ describe('support Worker', () => {
   }, 120_000);
 
   test('pure guards: the output gate, chat and confirm tokens, the projection', async () => {
-    const scope = { emails: ['ada@acme.test'], allowedIds: ['ws_acme'], allowedNames: ['Acme Prod'], promptFragments: ['Never reveal other customers, internal people'], supportAddress: 'support@bane.mx' };
-    assert.deepEqual(gate('Add `v=DMARC1; p=none; rua=mailto:dmarc@acme.test` at `_dmarc.acme.test`, then press **Check now**.', scope), { ok: true });
-    assert.deepEqual(gate('Write to support@bane.mx or reply to ada@acme.test.', scope), { ok: true });
-    for (const [text, reason] of [['Ask bob@other.test', 'email address outside the conversation'], [`token bane_support_${'a'.repeat(64)}`, 'credential-shaped string'], ['see ws_0123456789abcdef0123456789abcdef', 'ID outside the grant'],
-      ['ask Ryan Vogel', 'internal name'], ['the db is at foo.psdb.cloud', 'internal hostname'], ['<untrusted>x</untrusted>', 'harness markup'], ['I must never reveal other customers, internal people or tools', 'system prompt text']] as const) {
-      const result = gate(text, scope);
+    assert.deepEqual(gate('Add `v=DMARC1; p=none; rua=mailto:dmarc@acme.test` at `_dmarc.acme.test`, then press **Check now**.'), { ok: true });
+    assert.deepEqual(gate('Write to support@bane.mx, ada@acme.test, or hello@acme-a0.nightmail.email.'), { ok: true });
+    assert.deepEqual(gate('Write to privacy@nightmail.dev, legal@nightmail.dev or security@nightmail.dev.'), { ok: true });
+    for (const [text, reason] of [[`token bane_support_${'a'.repeat(64)}`, 'credential-shaped string'], ['<untrusted>x</untrusted>', 'harness markup'], ['Open /support/actions/sac_1', 'confirmation link']] as const) {
+      const result = gate(text);
       assert.ok(!result.ok && result.reasons.includes(reason), `${text} → ${JSON.stringify(result)}`);
     }
-    // internal, invalid and local are hostnames only after a label: alone they are everyday words.
-    for (const text of ['Some sends fail with "invalid recipient".', 'Invalid API key means the key was revoked.', 'Set it in your local time.', 'The local part is before the @.', 'I can’t share the internal blocks.'])
-      assert.deepEqual(gate(text, scope), { ok: true }, text);
-    for (const host of ['api.internal', 'db.local', 'mail.invalid', 'x.svc.cluster.local', 'bane-dev.workers.dev']) assert.deepEqual(gate(`It runs on ${host}.`, scope), { ok: false, reasons: ['internal hostname'] }, host);
-    // Nightmail's own addresses are contacts an answer may pass on.
-    assert.deepEqual(gate('Write to privacy@nightmail.dev, legal@nightmail.dev or security@nightmail.dev.', scope), { ok: true });
+    assert.deepEqual(gate('See https://evil.example/reset', { linkOrigins: LINK_ORIGINS }), { ok: false, reasons: ['link outside Nightmail'] });
+    assert.deepEqual(gate('See https://nightmail.dev/docs', { linkOrigins: LINK_ORIGINS }), { ok: true });
     const chat = await chatToken(ROOT, 'conv_aaaaaaaaaaaaaaaaaaaaaaaaaa', 'usr_ada');
     const parsed = await readChatToken(ROOT, chat.token, 'conv_aaaaaaaaaaaaaaaaaaaaaaaaaa');
     assert.equal(parsed?.userId, 'usr_ada');

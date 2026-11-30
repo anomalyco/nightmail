@@ -417,7 +417,7 @@ export class Email {
     if (!this.s.env.CONSOLE_GATEWAY_KEY) throw new MissingSecret('CONSOLE_GATEWAY_KEY');
     if (meta.email !== answer.sender) throw new Error('An answer goes only to the address that wrote');
     // Email gets the link rule too: any URL outside Nightmail's own sites holds the reply.
-    const gateScope = () => ({ ...this.a.gateScope(this.s.meta()!, progress.mode === 'verified'), emails: [answer.sender], linkOrigins: LINK_ORIGINS });
+    const gateScope = () => ({ linkOrigins: LINK_ORIGINS });
     if (progress.model === undefined) {
       // A claim that came while this waited on Nightmail (signIns) is in the stored row, never in this copy: taken now,
       // before whom it is written for is decided.

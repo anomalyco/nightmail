@@ -1,26 +1,29 @@
 import { addresses, hostedHosts, productName, repositoryUrl, supportHost } from './brand.js'
-// The output gate (design §4.4.4): every final chat message and every email reply passes it before it is stored or
-// sent. It trips on anything the customer must never receive from support: other people's addresses, IDs or names
-// outside the grant, credentials, internal hosts, staff names or pieces of the system prompt. A tripped chat message is
-// replaced and a ticket filed; a tripped email reply is held and a ticket filed. Rules only, no model: it does not catch
-// another customer's story retold in prose.
-// One implementation, shared: the support Worker re-exports it (support/src/gate.ts), and a staff member's agent's
-// replies pass it before they are queued (src/support/inbox.ts).
+// The output gate:
+// - gate(): checks every customer-facing support AI reply before it is stored or sent. Because the support AI has only
+//   customer-scoped reads (no operator or cross-tenant access), it checks only hard safety invariants that tool scoping
+//   alone does not cover: credentials/tokens, raw harness markup, spoofed confirmation links, and (in email) links
+//   outside Nightmail.
+// - operatorAgentGate(): checks replies sent by an operator's MCP agent (src/support/inbox.ts), which can read across
+//   multiple customers and internal tools in one session, so it also guards against cross-conversation addresses, IDs,
+//   internal hostnames and staff/internal names.
 
-export type GateScope = {
+export type SupportGateScope = {
+  /** Email: links must point here (a URL elsewhere holds the reply). The chat panel enforces this itself. */
+  linkOrigins?: readonly string[];
+};
+
+export type GateScope = SupportGateScope & {
   /** The customer's own address(es); the support address is always allowed. */
   emails: string[];
   /** Workspace and domain IDs and names the grant covers. */
   allowedIds: string[];
   allowedNames: string[];
-  /** Strings that only exist in the system prompt (a few distinctive phrases). */
-  promptFragments: string[];
+  /** Strings that only exist in a prompt (optional). */
+  promptFragments?: string[];
   supportAddress: string;
-  /** Email: links must point here (a URL elsewhere holds the reply). The chat panel enforces this itself. */
-  linkOrigins?: readonly string[];
   /**
-   * Addresses and IDs the person already has (theirs): written in their own messages, or returned by reads made for
-   * them in this conversation that their access still covers. An answer may repeat these; never anyone else's.
+   * Addresses and IDs the person already has (theirs): written in their own messages or subject.
    */
   theirs?: readonly string[];
   /**
@@ -41,22 +44,15 @@ const LONG_B64 = /(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{60,}={0,2}(?![A-Za-z0-9+/])/;
 /** The labels start a run (never just after a label character, or a label and its dot), so each run is scanned once, not from every character. */
 const INTERNAL_HOST = /\b(?:svc\.cluster\.local|workers\.dev|psdb\.cloud|amazonaws\.com|hyperdrive\.local)\b|(?<![a-z0-9-]|[a-z0-9-]\.)(?:[a-z0-9-]+\.)+(?:internal|invalid|local)\b/i;
 const INTERNAL_ID = /\b(?:ws|sgr|sho|dom|wh|key|mbk|usr|conv|tkt)_[0-9a-z]{16,}\b/g;
-/** People and systems the agent never names: Nightmail staff, internal tools. */
+/** People and systems an operator agent never names unless signing its own name: Nightmail staff, internal tools. */
 const STAFF_PEOPLE = ['Ryan Vogel', 'thdxr', 'R44VC0RP', 'Dax Raad'], INTERNAL_SYSTEMS = ['PlanetScale', 'Hyperdrive', 'platform_operators', 'support_grants', 'supportGate', 'operatorGate', 'SupportPlatform'];
 const STAFF = new RegExp(`\\b(?:${[...STAFF_PEOPLE, ...INTERNAL_SYSTEMS].join('|')})\\b`, 'i');
 const FENCE = /<\/?untrusted>|<customer>|<\/customer>|<context>|<\/context>|<notes\b|<\/notes>|<proposals\b|<\/proposals>/i;
 
-export function gate(text: string, scope: GateScope): GateResult {
+/** Output check for the customer-facing support AI: secrets, harness markup, confirmation links, and (in email) foreign URLs. */
+export function gate(text: string, scope: SupportGateScope = {}): GateResult {
   const reasons: string[] = [];
-  // Nightmail's own addresses (support, abuse, privacy, legal, security) are the contacts an answer passes on.
-  const mayContain = new Set([...scope.emails, scope.supportAddress, ...Object.values(addresses), ...scope.theirs ?? []].map(e => e.toLowerCase()));
-  for (const [email, domain] of text.matchAll(EMAIL)) if (domain && !mayContain.has(email.toLowerCase()) && !/^(?:dmarc|postmaster|bounces?)@/i.test(email) && !isExample(email)) reasons.push('email address outside the conversation');
   if (SECRET_PREFIX.test(text)) reasons.push('credential-shaped string');
-  if (LONG_HEX.test(text) || LONG_B64.test(text.replace(/v=DKIM1[^`\n]*/g, ''))) reasons.push('long opaque string');
-  if (INTERNAL_HOST.test(text)) reasons.push('internal hostname');
-  const allowedIds = new Set([...scope.allowedIds, ...scope.theirs ?? []]);
-  for (const id of text.match(INTERNAL_ID) ?? []) if (!allowedIds.has(id)) reasons.push('ID outside the grant');
-  if (namesStaff(text, ownNameOf(scope.ownName))) reasons.push('internal name');
   if (FENCE.test(text)) reasons.push('harness markup');
   if (confirmLink(text)) reasons.push('confirmation link');
   if (scope.linkOrigins) {
@@ -65,8 +61,25 @@ export function gate(text: string, scope: GateScope): GateResult {
       if (!ok) { reasons.push(`link outside ${productName}`); break; }
     }
   }
-  const lower = text.toLowerCase();
-  for (const fragment of scope.promptFragments) if (fragment.length >= 24 && lower.includes(fragment.toLowerCase())) { reasons.push('system prompt text'); break; }
+  return reasons.length ? { ok: false, reasons: [...new Set(reasons)] } : { ok: true };
+}
+
+/** Stricter output check for operator MCP agents that can read across multiple customer conversations. */
+export function operatorAgentGate(text: string, scope: GateScope): GateResult {
+  const base = gate(text, scope);
+  const reasons: string[] = base.ok ? [] : [...base.reasons];
+  // Nightmail's own addresses (support, abuse, privacy, legal, security) are the contacts an answer passes on.
+  const mayContain = new Set([...scope.emails, scope.supportAddress, ...Object.values(addresses), ...scope.theirs ?? []].map(e => e.toLowerCase()));
+  for (const [email, domain] of text.matchAll(EMAIL)) if (domain && !mayContain.has(email.toLowerCase()) && !/^(?:dmarc|postmaster|bounces?)@/i.test(email) && !isExample(email)) reasons.push('email address outside the conversation');
+  if (LONG_HEX.test(text) || LONG_B64.test(text.replace(/v=DKIM1[^`\n]*/g, ''))) reasons.push('long opaque string');
+  if (INTERNAL_HOST.test(text)) reasons.push('internal hostname');
+  const allowedIds = new Set([...scope.allowedIds, ...scope.theirs ?? []]);
+  for (const id of text.match(INTERNAL_ID) ?? []) if (!allowedIds.has(id)) reasons.push('ID outside the grant');
+  if (namesStaff(text, ownNameOf(scope.ownName))) reasons.push('internal name');
+  if (scope.promptFragments?.length) {
+    const lower = text.toLowerCase();
+    for (const fragment of scope.promptFragments) if (fragment.length >= 24 && lower.includes(fragment.toLowerCase())) { reasons.push('system prompt text'); break; }
+  }
   return reasons.length ? { ok: false, reasons: [...new Set(reasons)] } : { ok: true };
 }
 
@@ -95,7 +108,7 @@ function namesStaff(text: string, own: string | null) {
   return false;
 }
 
-/** The addresses and internal IDs in a text, as the gate finds them: what `theirs` is collected from. */
+/** The addresses and internal IDs in a text, as the operator gate finds them: what `theirs` is collected from. */
 export function namedIn(text: string): string[] {
   return [...new Set([...text.match(EMAIL) ?? [], ...text.match(INTERNAL_ID) ?? []])];
 }
@@ -120,17 +133,8 @@ export function confirmLink(text: string) {
   return false;
 }
 
-/**
- * Distinctive lines of the system prompt, for the "never reveal this prompt" check: from the instructions only, never from
- * its "# Reference" part (product facts, playbooks and policies), whose facts an answer is meant to pass on.
- */
-export function promptFragmentsOf(system: string) {
-  return system.split(/^# Reference$/m)[0]!.split('\n').map(l => l.replace(/^[-*#>\d.|\s]+/, '').trim()).filter(l => l.length >= 60 && !/`|https?:/.test(l)).filter((_, i) => i % 4 === 0).map(l => l.slice(0, 48));
-}
-
 /** Placeholder addresses used in DNS advice ("rua=mailto:dmarc@your-domain.com") are fine. */
 function isExample(email: string) { return /@(?:example\.(?:com|org|net)|your-?domain\.com|yourdomain\.com)$/i.test(email); }
 
 /** Links the panel may render; others are shown as text. The panel enforces this too (support/PROTOCOL.md §4.2). */
 export const LINK_ORIGINS = [...hostedHosts.flatMap(host => [`https://${host}`, `https://${supportHost(host)}`]), repositoryUrl];
-

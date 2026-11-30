@@ -116,8 +116,7 @@ export class ConversationStore {
       CREATE TABLE IF NOT EXISTS _support_client_ids (id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS _support_attachments (id TEXT PRIMARY KEY, key TEXT NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL, width INTEGER, height INTEGER, source TEXT NOT NULL, name TEXT NOT NULL, message_id TEXT, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS _support_consent (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, workspace_name TEXT NOT NULL, why TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS _support_actions (id TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_check_at INTEGER NOT NULL DEFAULT 0);
-      CREATE TABLE IF NOT EXISTS _support_theirs (value TEXT NOT NULL, access TEXT NOT NULL, PRIMARY KEY (value, access));`);
+      CREATE TABLE IF NOT EXISTS _support_actions (id TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_check_at INTEGER NOT NULL DEFAULT 0);`);
     // A staff reply's author, an entry that arrived by email (the inbox marks a delivered agent answer sent), a customer
     // email's Nightmail message, and why an answer was held.
     const columns = new Set(this.sql.exec<{ name: string }>('PRAGMA table_info(_support_transcript)').toArray().map(c => c.name));
@@ -173,7 +172,6 @@ export class ConversationStore {
   /** The model session ends for good: its history (and anything it read) is never used for another turn. */
   async retireModel() {
     this.context = null; this.booting = null;
-    this.sql.exec('DELETE FROM _support_theirs');
     this.update(m => { m.modelRetired = true; });
     await this.ctx.storage.delete(['support:opencode-session', 'support:opencode-model']);
   }
@@ -366,7 +364,6 @@ export class ConversationStore {
   /** A fresh model session for a general turn, so nothing an account turn read reaches it (the conversation goes on). */
   async freshSession() {
     this.context = null;
-    this.sql.exec('DELETE FROM _support_theirs');
     this.update(m => { m.accountRead = false; });
     await this.ctx.storage.delete(['support:opencode-session', 'support:opencode-tools']);
   }

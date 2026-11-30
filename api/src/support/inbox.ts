@@ -20,7 +20,7 @@ import { EVENT_KINDS, HELD_REASONS, TICKET_TYPES, TRIAGE_REASONS, type Brief as 
 export { TRIAGE_REASONS };
 import { EXPIRES_MS, heldWhy, isKind, KINDS, validToken } from './approvals.js';
 import { agentOperator, SUPPORT_AGENT_CLOSES_PER_HOUR, SUPPORT_AGENT_REPLIES_PER_HOUR } from './agents.js';
-import { gate, LINK_ORIGINS, namedIn } from '../output-gate.js';
+import { LINK_ORIGINS, namedIn, operatorAgentGate } from '../output-gate.js';
 import { addresses, productName } from '../brand.js';
 
 // The support inbox (api/README.md "Support integration"): every support conversation, its transcript and the staff
@@ -793,7 +793,7 @@ export function registerSupportInbox(app: App) {
         concat_ws(E'\n', c.subject, (SELECT string_agg(m.text, E'\n' ORDER BY m.seq) FROM support_messages m WHERE m.conversation_id = c.id AND m.author = 'customer')) AS written,
         (SELECT name FROM nightmail_users WHERE id = ${operator.userId}) AS own
       FROM c`);
-    const checked = gate(text, { emails: scope!.emails, allowedIds: scope!.ids, allowedNames: scope!.names, theirs: namedIn(scope!.written), promptFragments: [], supportAddress: addresses.support,
+    const checked = operatorAgentGate(text, { emails: scope!.emails, allowedIds: scope!.ids, allowedNames: scope!.names, theirs: namedIn(scope!.written), promptFragments: [], supportAddress: addresses.support,
       linkOrigins: LINK_ORIGINS, ownName: scope!.own });
     if (!checked.ok) throw new CheckRefusal(checked.reasons, `Nothing was sent. The reply has ${listed(checked.reasons.map(reason => CHECK_WORDS[reason] ?? reason))}. Send it from the dashboard if it is intended.`);
   }

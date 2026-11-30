@@ -179,14 +179,14 @@ test('self-hosted DMARC: a failed lookup is never cached and keeps the last answ
 });
 // Each pattern used to restart at every character of a run that held no address or host: seconds of CPU on 100 KB.
 test('redaction is linear: the output gate, log lines and bounce replies take 100 KB adversarial runs in milliseconds and redact as before', async t => {
-  const [{ gate }, { log }, { redactDiagnostic }] = await Promise.all([import('./src/output-gate.js'), import('./src/log.js'), import('./src/standing/deliverability.js')]);
+  const [{ gate, operatorAgentGate }, { log }, { redactDiagnostic }] = await Promise.all([import('./src/output-gate.js'), import('./src/log.js'), import('./src/standing/deliverability.js')]);
   const scope = { emails: [], allowedIds: [], allowedNames: [], promptFragments: [], supportAddress: 'help@support.example' };
   const lines: string[] = [];
   t.mock.method(console, 'warn', (line: string) => { lines.push(String(line)); });
   const note = (value: string) => { log('warn', { code: 'LOG_SCRUB_FIXTURE', note: value }); return JSON.parse(lines.at(-1)!).note as string; };
   const took = (run: string) => {
     const started = performance.now();
-    gate(run, scope); note(run); redactDiagnostic(run);
+    gate(run); operatorAgentGate(run, scope); note(run); redactDiagnostic(run);
     const ms = performance.now() - started;
     return ms;
   };
@@ -203,9 +203,9 @@ test('redaction is linear: the output gate, log lines and bounce replies take 10
     assert.ok(growth < 24, `Eight times the length took ${growth.toFixed(1)} times as long (${(parts / 8).toFixed(2)} ms, then ${whole.toFixed(2)} ms) for ${JSON.stringify(run.slice(0, 6))}…`);
   }
   const outside = { ok: false, reasons: ['email address outside the conversation'] };
-  assert.deepEqual(gate(`${'a-'.repeat(50_000)} ops@elsewhere.example`, scope), outside);
-  assert.deepEqual(gate('Write to bob@example.com+ana@elsewhere.example.', scope), outside, 'An address glued to the one before it.');
-  for (const host of ['db-1.internal', 'my-workers.dev', '..db.internal']) assert.deepEqual(gate(`It runs on ${host} now.`, scope), { ok: false, reasons: ['internal hostname'] }, host);
+  assert.deepEqual(operatorAgentGate(`${'a-'.repeat(50_000)} ops@elsewhere.example`, scope), outside);
+  assert.deepEqual(operatorAgentGate('Write to bob@example.com+ana@elsewhere.example.', scope), outside, 'An address glued to the one before it.');
+  for (const host of ['db-1.internal', 'my-workers.dev', '..db.internal']) assert.deepEqual(operatorAgentGate(`It runs on ${host} now.`, scope), { ok: false, reasons: ['internal hostname'] }, host);
   // A log line keeps 2,000 characters of a string, scrubbed as if all of it were, even when redaction shrank it.
   assert.equal(note(`${'k1'.repeat(30)} `.repeat(100) + 'to ana@example.org'), '[redacted] '.repeat(100) + 'to [email]');
   assert.equal(note(`${'word '.repeat(1000)}ana@example.org`), 'word '.repeat(400));
