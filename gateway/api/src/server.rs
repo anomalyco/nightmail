@@ -22,6 +22,12 @@ use tokio::time::{Sleep, sleep, timeout};
 pub struct Peer(pub SocketAddr);
 
 const REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Node's http.maxHeaderSize (16 KiB), counted here over the head's bytes as they arrive: the request line, every header
+/// line with its padding and line ending, and the blank line. Node counts less of the same head (the target and the
+/// header names and values, not leading padding, the method, the version or the line endings), so every head this
+/// server takes is one Node takes too. A longer one is answered 431 and the connection closes, as Node does, before
+/// anything routes it.
+const MAX_HEAD: usize = 16 * 1024;
 
 /// Serves until `stop`, then lets requests in flight finish for up to `drain`.
 pub async fn serve(
@@ -79,6 +85,7 @@ async fn connection(
         http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(REQUEST_HEADER_TIMEOUT)
+            .max_header_size(MAX_HEAD)
             .serve_connection(TokioIo::new(StagedClose::new(stream)), service)
     );
     // An error is the client hanging up, malformed HTTP or a response cut short: the connection ends with it.
@@ -170,6 +177,7 @@ impl AsyncWrite for StagedClose {
 mod tests {
     use super::*;
     use axum::routing::get;
+    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
 
@@ -248,5 +256,95 @@ mod tests {
         let mut answer = String::new();
         client.read_to_string(&mut answer).await.unwrap();
         assert!(answer.starts_with("HTTP/1.1 413"));
+    }
+    /// Everything the server writes back to one request, up to its close (or 2 s).
+    async fn exchange(address: SocketAddr, request: &[u8]) -> String {
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(request).await.unwrap_or_default();
+        let mut answer = Vec::new();
+        timeout(Duration::from_secs(2), client.read_to_end(&mut answer))
+            .await
+            .unwrap()
+            .unwrap_or_default();
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+
+    /// A GET whose head is exactly `bytes` long: Host and one header padded to it.
+    fn head_of(bytes: usize, pad: &str) -> Vec<u8> {
+        let fixed = "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nX: v\r\n\r\n".len();
+        let padding = pad.repeat(bytes - fixed);
+        format!("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nX: v{padding}\r\n\r\n")
+            .into_bytes()
+    }
+
+    fn many(count: usize) -> Vec<u8> {
+        let headers = "a: b\r\n".repeat(count - 2);
+        format!("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n{headers}\r\n").into_bytes()
+    }
+
+    const REFUSED: &str = "HTTP/1.1 431 Request Header Fields Too Large\r\n";
+
+    #[tokio::test]
+    async fn a_head_over_16_kib_is_refused_before_it_is_routed() {
+        let routed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = routed.clone();
+        let router = Router::new().fallback(get(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { "ok" }
+        }));
+        let (address, _stop, _task) = start(router, Duration::from_secs(1)).await;
+        // One long value, and the padding hyper would trim from it, which Node counts.
+        for pad in ["v", " "] {
+            for (bytes, served) in [
+                (MAX_HEAD - 1, true),
+                (MAX_HEAD, true),
+                (MAX_HEAD + 1, false),
+            ] {
+                let answer = exchange(address, &head_of(bytes, pad)).await;
+                if served {
+                    assert!(
+                        answer.starts_with("HTTP/1.1 200 OK\r\n"),
+                        "{bytes} {pad:?}: {answer}"
+                    );
+                } else {
+                    assert!(answer.starts_with(REFUSED), "{bytes} {pad:?}: {answer}");
+                    assert!(answer.ends_with("\r\n\r\n"), "no body: {answer}");
+                }
+            }
+        }
+        assert_eq!(routed.load(std::sync::atomic::Ordering::SeqCst), 4);
+        // A head that never ends is refused once 16 KiB of it have arrived, and the connection closes.
+        let mut endless = b"GET / HTTP/1.1\r\nHost: a\r\nX: ".to_vec();
+        endless.resize(MAX_HEAD + 4096, b'v');
+        assert!(exchange(address, &endless).await.starts_with(REFUSED));
+        // The target counts too.
+        let long = format!("GET /{} HTTP/1.1\r\nHost: a\r\n\r\n", "p".repeat(MAX_HEAD));
+        assert!(
+            exchange(address, long.as_bytes())
+                .await
+                .starts_with(REFUSED)
+        );
+        assert_eq!(routed.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn at_most_100_headers() {
+        let router = Router::new().fallback(get(async || "ok"));
+        let (address, _stop, _task) = start(router, Duration::from_secs(1)).await;
+        assert!(
+            exchange(address, &many(100))
+                .await
+                .starts_with("HTTP/1.1 200 OK\r\n")
+        );
+        assert!(exchange(address, &many(101)).await.starts_with(REFUSED));
+        // Fewer than 100, but more than 16 KiB of them.
+        let wide = format!("x-wide: {}\r\n", "w".repeat(200)).repeat(90);
+        let request = format!("GET / HTTP/1.1\r\nHost: a\r\n{wide}\r\n");
+        assert!(request.len() > MAX_HEAD);
+        assert!(
+            exchange(address, request.as_bytes())
+                .await
+                .starts_with(REFUSED)
+        );
     }
 }

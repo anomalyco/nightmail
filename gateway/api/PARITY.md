@@ -10,6 +10,12 @@ A Rust answer is counted in `health_minutes` as the TypeScript server counts it.
 verified, or without it on this machine; statements are unnamed unless NIGHTMAIL_DB_STATEMENTS=prepared (a comparison for
 direct connections, never behind a pooler). Still to come for the Rust rows: benchmark tooling.
 
+Every request, owned or not, meets these limits before it is routed:
+- A head of more than 16,384 bytes as sent (the request line and header lines with their padding and line endings) or
+  of more than 100 headers is answered 431 and the connection closes. Node counts its 16 KiB over fewer of the same bytes
+  (the target, header names and values) and keeps any number of headers, so a head between the two limits passes Node
+  but not this server: never one Node refuses.
+
 sendEmailBatch, where this server owns it, is sendEmail's flow for many mails: one statement and one Idempotency-Key
 claim for the whole batch, admitted all or nothing (a refusal of one mail, or one ineligible recipient, admits none).
 A batch body over 65,536 bytes passes through.
