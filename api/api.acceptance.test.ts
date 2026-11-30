@@ -62244,9 +62244,65 @@ const hostedOutran = (r: HostedReply) => r.status === 202 && !r.raw.includes('"s
 type HostedRustMode = 'pass' | 'answer';
 /** The largest body the Rust server reads (gateway/api/src/send.rs MAX_BODY): a larger one passes through. */
 const HOSTED_RUST_BODY = 64 * 1024;
-async function hostedHarness(fixtureUrl: string, rustFront: { bin: string; mode: HostedRustMode } | null, settings: Record<string, string> = {}) {
-  // It creates and drops a database, with the admin login where the fixture role may not: only ever on a loopback server.
+const hostedRun = async (connectionString: string, text: string) => { const c = new pg.Client({ connectionString, connectionTimeoutMillis: 5_000 }); await c.connect(); try { await c.query(text); } finally { await c.end(); } };
+const hostedEnvFile = async () => Object.fromEntries((await import('node:fs')).readFileSync(new URL('hosted.env', HOSTED_FIXTURES), 'utf8').split('\n').filter(l => /^[A-Z]/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+// Every migration and seed.sql, run once in this process into a database nothing connects to again; each Hosted group's database
+// is a copy of it (CREATE DATABASE … TEMPLATE), so a group pays for the copy, not for the migrations. Dropped with the suite.
+let hostedTemplate: Promise<{ name: string; drop: () => Promise<void> }> | undefined;
+after(async () => { const made = await hostedTemplate?.catch(() => undefined); await made?.drop().catch(() => {}); });
+/** A new database on the suite's server with every migration and the Hosted seed, owned by the fixture role, for one test group. */
+async function hostedDatabase(fixtureUrl: string) {
+  // It creates and drops databases, with the admin login where the fixture role may not: only ever on a loopback server.
   assert.ok(['localhost', '127.0.0.1', '[::1]'].includes(new URL(fixtureUrl).hostname), 'The hosted harness runs only against a loopback database.');
+  const owner = decodeURIComponent(new URL(fixtureUrl).username), at = (name: string) => { const u = new URL(fixtureUrl); u.pathname = '/' + name; return u; };
+  let createdBy = owner;
+  // The fixture role may lack CREATEDB (CI's has none: .github/scripts/acceptance.sh); the server's admin login there is the one
+  // acceptance.sh's admin() uses.
+  const create = async (name: string, template?: string) => {
+    const text = 'CREATE DATABASE ' + name + ' OWNER "' + owner.replaceAll('"', '""') + '"' + (template ? ' TEMPLATE ' + template : '');
+    try { await hostedRun(fixtureUrl, text); } catch (error) {
+      if ((error as { code?: string }).code !== '42501') throw error;
+      createdBy = 'postgres (the fixture role has no CREATEDB)';
+      const admin = new URL(fixtureUrl); admin.username = 'postgres'; admin.password = 'fixture-admin'; admin.pathname = '/postgres';
+      await hostedRun(admin.href, text);
+    }
+  };
+  hostedTemplate ??= (async () => {
+    const [{ spawn }, { readFileSync, mkdtempSync, rmSync }, { tmpdir }, { join }, { fileURLToPath }] = await Promise.all([import('node:child_process'), import('node:fs'), import('node:os'), import('node:path'), import('node:url')]);
+    const name = 'hosted_template_' + Buffer.from(randomBytes(6)).toString('hex'), work = mkdtempSync(join(tmpdir(), 'hosted-template-'));
+    await create(name);
+    const drop = () => hostedRun(fixtureUrl, 'DROP DATABASE IF EXISTS ' + name + ' WITH (FORCE)');
+    try {
+      // The migrations' environment: hosted.env and the database. Nothing else from this process's environment.
+      const env: Record<string, string> = { PATH: process.env.PATH ?? '', HOME: work, TMPDIR: work, ...await hostedEnvFile(), DATABASE_URL: at(name).href };
+      const migrate = spawn(process.execPath, ['--import', 'tsx', 'src/migrate.ts'], { cwd: fileURLToPath(new URL('./', import.meta.url)), env: env as NodeJS.ProcessEnv, stdio: ['ignore', 'pipe', 'pipe'] as const });
+      let out = ''; migrate.stdout.on('data', (d: Buffer) => { out += d; }); migrate.stderr.on('data', (d: Buffer) => { out += d; });
+      if (await new Promise<number | null>(resolve => migrate.once('exit', code => resolve(code))) !== 0) throw new Error('The hosted database did not migrate:\n' + out.slice(-3000));
+      await hostedRun(at(name).href, readFileSync(new URL('seed.sql', HOSTED_FIXTURES), 'utf8'));
+    } catch (error) { await drop().catch(() => {}); throw error; } finally { rmSync(work, { recursive: true, force: true }); }
+    return { name, drop };
+  })();
+  const name = 'hosted_http_' + Buffer.from(randomBytes(6)).toString('hex');
+  await create(name, (await hostedTemplate).name);
+  return { name, url: at(name), createdBy, drop: () => hostedRun(fixtureUrl, 'DROP DATABASE IF EXISTS ' + name + ' WITH (FORCE)') };
+}
+/** A database's deadlocks, read once every other connection to it has closed: a backend reports its counters as it exits (the
+ *  suite's deadlock guard waits for the same, .github/scripts/acceptance.sh), so the count is exact without waiting out the
+ *  statistics interval. */
+async function settledDeadlocks(url: URL) {
+  const c = new pg.Client({ connectionString: url.href, connectionTimeoutMillis: 5_000 });
+  await c.connect();
+  try {
+    for (const until = Date.now() + 30_000; ; await new Promise(r => setTimeout(r, 20))) {
+      const open = (await c.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'")).rows[0].n as number;
+      if (!open) break;
+      if (Date.now() > until) throw new Error(open + ' connections to ' + url.pathname + ' stayed open');
+    }
+    await c.query('SELECT pg_stat_clear_snapshot()');
+    return Number((await c.query('SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()')).rows[0].deadlocks);
+  } finally { await c.end(); }
+}
+async function hostedHarness(fixtureUrl: string, rustFront: { bin: string; mode: HostedRustMode } | null, settings: Record<string, string> = {}) {
   const started = Date.now(), timings: Record<string, number> = {};
   const lap = (name: string, since: number) => { timings[name] = Date.now() - since; return Date.now(); };
   const [{ spawn, execFileSync }, { readFileSync, writeFileSync, mkdtempSync, rmSync }, { tmpdir }, { join }, { fileURLToPath }, https, http] = await Promise.all([
@@ -62255,34 +62311,15 @@ async function hostedHarness(fixtureUrl: string, rustFront: { bin: string; mode:
   const cleanups: (() => Promise<unknown> | unknown)[] = [() => rmSync(work, { recursive: true, force: true })];
   const stop = async () => { for (const c of cleanups.splice(0).reverse()) await Promise.resolve().then(c).catch(() => {}); };
   try {
-    // (a) A new empty database on the suite's server, owned by the fixture role. The fixture role may lack CREATEDB (CI's has
-    // none: .github/scripts/acceptance.sh); the server's admin login there is the one acceptance.sh's admin() uses.
+    // (a) Its own database, migrated and seeded (hostedDatabase).
     let t = Date.now();
-    const url = new URL(fixtureUrl), name = 'hosted_http_' + Buffer.from(randomBytes(6)).toString('hex'), owner = decodeURIComponent(url.username);
-    const run = async (connectionString: string, text: string) => { const c = new pg.Client({ connectionString, connectionTimeoutMillis: 5_000 }); await c.connect(); try { await c.query(text); } finally { await c.end(); } };
-    const create = 'CREATE DATABASE ' + name + ' OWNER "' + owner.replaceAll('"', '""') + '"';
-    let createdBy = owner;
-    try { await run(fixtureUrl, create); } catch (error) {
-      if ((error as { code?: string }).code !== '42501') throw error;
-      createdBy = 'postgres (the fixture role has no CREATEDB)';
-      const admin = new URL(fixtureUrl); admin.username = 'postgres'; admin.password = 'fixture-admin'; admin.pathname = '/postgres';
-      await run(admin.href, create);
-    }
-    cleanups.push(() => run(fixtureUrl, 'DROP DATABASE IF EXISTS ' + name + ' WITH (FORCE)'));
-    const dbUrl = new URL(fixtureUrl); dbUrl.pathname = '/' + name;
-    t = lap('createDb', t);
+    const database = await hostedDatabase(fixtureUrl), { name, createdBy } = database, dbUrl = database.url;
+    cleanups.push(database.drop);
+    t = lap('database', t);
     // The server's environment: hosted.env, then what this run sets. Nothing else from this process's environment.
-    const hostedEnv = Object.fromEntries(readFileSync(new URL('hosted.env', HOSTED_FIXTURES), 'utf8').split('\n').filter(l => /^[A-Z]/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+    const hostedEnv = await hostedEnvFile();
     const base: Record<string, string> = { PATH: process.env.PATH ?? '', HOME: work, TMPDIR: work, ...hostedEnv, ...settings, DATABASE_URL: dbUrl.href };
     const exited = (child: import('node:child_process').ChildProcess) => new Promise<number | null>(resolve => child.once('exit', code => resolve(code)));
-    {
-      const migrate = spawn(process.execPath, ['--import', 'tsx', 'src/migrate.ts'], { cwd: apiDir, env: base as NodeJS.ProcessEnv, stdio: ['ignore', 'pipe', 'pipe'] as const });
-      let out = ''; migrate.stdout.on('data', (d: Buffer) => { out += d; }); migrate.stderr.on('data', (d: Buffer) => { out += d; });
-      if (await exited(migrate) !== 0) throw new Error('The hosted database did not migrate:\n' + out.slice(-3000));
-    }
-    t = lap('migrate', t);
-    await run(dbUrl.href, readFileSync(new URL('seed.sql', HOSTED_FIXTURES), 'utf8'));
-    t = lap('seed', t);
     // (b) The classifier stub: https on 127.0.0.1. Its certificate: one for 127.0.0.1 that a root of this run's own signed. Two
     // certificates, because a CA is no server's certificate (the Rust server's TLS refuses one). Both servers trust the root: the
     // TypeScript one through NODE_EXTRA_CA_CERTS, the Rust one through NIGHTMAIL_LAB_CLASSIFIER_CA. The extensions come from a file
@@ -62954,10 +62991,11 @@ describe('flows: sending on overlapping connections', { skip: !FIXTURE_DATABASE_
   type Ref = import('./src/flows/runner.js').RunRef;
   type Intent = import('./src/flows/runner.js').Intent;
   const GATE = 7_205_118, w = hostedWorkspace('main'), secret = 'nm_' + Buffer.from(randomBytes(32)).toString('hex');
-  let h: HostedHarness, side: pg.Pool, one: Run, two: Run, closing: (() => Promise<unknown>)[] = [], runner: typeof import('./src/flows/runner.js'), app: { fetch: (request: Request, runtime: Run) => Response | Promise<Response> };
+  // Its own database (it adds triggers to two tables), and two runtimes in this process on it: no Hosted server of its own.
+  let database: Awaited<ReturnType<typeof hostedDatabase>>, side: pg.Pool, one: Run, two: Run, closing: (() => Promise<unknown>)[] = [], runner: typeof import('./src/flows/runner.js'), app: { fetch: (request: Request, runtime: Run) => Response | Promise<Response> };
   before(async () => {
-    h = await hostedHarness(FIXTURE_DATABASE_URL!, null, { NIGHTMAIL_FLOWS: 'on', NIGHTMAIL_CLAIM_FENCE: 'on' });
-    const url = new URL(FIXTURE_DATABASE_URL!); url.pathname = '/' + h.database;
+    database = await hostedDatabase(FIXTURE_DATABASE_URL!);
+    const url = database.url;
     side = new pg.Pool({ connectionString: url.href, max: 16, connectionTimeoutMillis: 5_000, statement_timeout: 20_000 });
     const [{ readFileSync }, { nodeRuntime }, { createApp }] = await Promise.all([import('node:fs'), import('./src/adapters/node.js'), import('./src/app.js')]);
     runner = await import('./src/flows/runner.js'); app = createApp() as unknown as typeof app;
@@ -62971,7 +63009,11 @@ describe('flows: sending on overlapping connections', { skip: !FIXTURE_DATABASE_
     for (const [i, table] of ['flow_step_runs', 'sending_idempotency'].entries()) await side.query(`CREATE FUNCTION hold_${table}() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_advisory_xact_lock_shared(${GATE + i}); RETURN NULL; END';
       CREATE CONSTRAINT TRIGGER hold_commit AFTER UPDATE ON ${table} DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_${table}()`);
   });
-  after(async () => { for (const close of closing) await close().catch(() => {}); await side?.end().catch(() => {}); const harness = h; await harness?.stop(); if (harness) assert.deepEqual(harness.refused(), []); });
+  // No test here deadlocked, the race at the end included: counted exactly once every connection to the database has closed.
+  after(async () => {
+    for (const close of closing) await close().catch(() => {}); await side?.end().catch(() => {});
+    if (database) try { assert.equal(await settledDeadlocks(database.url), 0, 'deadlocks among the overlapping connections'); } finally { await database.drop().catch(() => {}); }
+  });
   // The classifier: every email is clean, and what it was asked is not kept.
   const clean = (t: TestContext) => { t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => { assert.ok(String(url).startsWith('https://screen.synthetic.invalid'), String(url)); return Response.json({ model: 'fixture', answers: { harm: { noul: 0.01 } } }); }); };
   const q = async (text: string, params: unknown[] = []) => (await side.query(text, params)).rows;
@@ -63024,7 +63066,6 @@ describe('flows: sending on overlapping connections', { skip: !FIXTURE_DATABASE_
   const keyOf = async (p: Person) => (await q("SELECT request_hash AS hash, result FROM sending_idempotency WHERE workspace_id=$1 AND path='/v1/flows/steps' AND request_key=$2", [w, 'flow:' + p.ref.enrollmentId + ':welcome']))[0] as { hash: string; result: Json | null } | undefined;
   const tally = async (flowId: string) => (await q('SELECT count(*)::int AS n FROM flow_send_tally WHERE workspace_id=$1 AND flow_id=$2', [w, flowId]))[0].n as number;
   const charged = async () => (await q('SELECT coalesce(sum(recipients),0)::int AS n FROM hosted_usage_hourly WHERE workspace_id=$1', [w]))[0].n as number;
-  const deadlocks = async () => { await new Promise(r => setTimeout(r, 1_100)); return Number((await q('SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()'))[0].deadlocks); };
   const code = (admission: import('./src/flows/runner.js').Admission) => 'error' in admission.outcome ? admission.outcome.error.code : 'admitted';
   const closedAs = (step: string) => ({ hash: 'flow-step-closed', result: { closed: true, step } });
   // An attempt that stops after its claim has committed and its email was screened, before the transaction that writes it; go
@@ -63272,7 +63313,8 @@ describe('flows: sending on overlapping connections', { skip: !FIXTURE_DATABASE_
 
   // Every email races, on two workers at once, one of the ways its step ends, its contact's deletion or nothing. FLOW_SEND_RACES runs more.
   test('sends racing every way their step ends, their contact\'s deletion and the workspace eraser: each step has exactly one outcome, charges equal emails, and nothing deadlocks', async t => {
-    clean(t); const errors = unlinked(t), races = Number(process.env.FLOW_SEND_RACES ?? 48), cycles = await deadlocks(), before = await charged(), outcomes = new Map<string, number>();
+    // Nothing deadlocks: this group's after hook counts its database's deadlocks once every connection has closed.
+    clean(t); const errors = unlinked(t), races = Number(process.env.FLOW_SEND_RACES ?? 48), before = await charged(), outcomes = new Map<string, number>();
     const run = async (i: number, flow: { flowId: string; userId: string }, at: number) => {
       const p = await enter(flow.flowId), ways = ENDS.filter(([what]) => !what.includes('approver')), way = ways[i % (ways.length + 2)];
       // i past the ways: the contact is deleted; past that, nothing happens to the step.
@@ -63307,7 +63349,6 @@ describe('flows: sending on overlapping connections', { skip: !FIXTURE_DATABASE_
     let next = 0, sent = 0;
     await Promise.all(Array.from({ length: 8 }, async () => { while (next < races) { const n = await run(next++, flow, Math.random() * 60); sent += n; } }));
     assert.deepEqual([await charged() - before, await tally(flow.flowId)], [sent, sent], 'charged and counted once for each email');
-    assert.equal(await deadlocks(), cycles);
     // The eraser beside runs under way: it waits for each, or they find their rows gone. (It is called with the workspace's jobs
     // stopped; here they are not, so an attempt that had not claimed its key may still send: at most one email a step all the same.)
     const [{ drizzle }, { eraseWorkspaceFlows }] = await Promise.all([import('drizzle-orm/node-postgres'), import('./src/flows/erase.js')]);
@@ -63322,7 +63363,6 @@ describe('flows: sending on overlapping connections', { skip: !FIXTURE_DATABASE_
       assert.equal(await charged() - began, each.flat().length, 'charges equal emails');
       assert.deepEqual(await q('SELECT 1 FROM flow_step_runs WHERE workspace_id=$1', [w]), []);
     }
-    assert.equal(await deadlocks(), cycles);
     console.log('flows: sending on overlapping connections: ' + races + ' races, ' + sent + ' sent, ' + wiped + ' erasures; ' + JSON.stringify(Object.fromEntries(outcomes)));
     assert.deepEqual(errors(), []);
   });
