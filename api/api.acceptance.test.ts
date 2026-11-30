@@ -58522,10 +58522,11 @@ type HostedReply = { status: number; raw: string; body: any; headers: Headers };
 const HOSTED_FIXTURES = new URL('./test-fixtures/hosted/', import.meta.url);
 const hostedToken = (name: string) => 'nm_' + createHash('sha256').update('hosted-http-key-' + name).digest('hex');
 const hostedWorkspace = (name: string) => 'ws_' + createHash('md5').update('hosted-http-' + name).digest('hex');
-async function freePort() {
-  const { createServer } = await import('node:net');
-  return new Promise<number>((resolve, reject) => { const s = createServer().once('error', reject).listen(0, '127.0.0.1', () => { const { port } = s.address() as { port: number }; s.close(() => resolve(port)); }); });
-}
+/** TypeScript's 500 ms classifier deadline (classifier.ts DEADLINE_MS) passed before the stub's answer was read: held, at least that
+ *  late. 490: the deadline's timer and this clock may differ by a few milliseconds. A mail held sooner is held for another reason. */
+const HOSTED_DEADLINE_MS = 490;
+const hostedScreenMs = (r: HostedReply) => Number(/screen;dur=([\d.]+)/.exec(r.headers.get('server-timing') ?? '')?.[1] ?? 0);
+const hostedOutran = (r: HostedReply) => r.status === 202 && !r.raw.includes('"screen"') && hostedScreenMs(r) >= HOSTED_DEADLINE_MS;
 async function hostedHarness(fixtureUrl: string, rustFront: string | null) {
   const started = Date.now(), timings: Record<string, number> = {};
   const lap = (name: string, since: number) => { timings[name] = Date.now() - since; return Date.now(); };
@@ -58600,28 +58601,36 @@ async function hostedHarness(fixtureUrl: string, rustFront: string | null) {
       cleanups.push(async () => { child.kill('SIGTERM'); const timer = setTimeout(() => child.kill('SIGKILL'), 5_000); await gone; clearTimeout(timer); });
       return gone;
     };
-    const ready = async (label: string, origin: string, gone: Promise<unknown>) => {
+    // Each server binds port 0 and logs the port it got (API_READY: src/server.ts, gateway/api/src/main.rs): no port is chosen
+    // here and handed over, so none can be taken in between. Then /health, polled; a minute for both on a busy machine.
+    const ready = async (label: string, gone: Promise<unknown>) => {
       let over = false; void gone.then(() => { over = true; });
-      for (const deadline = Date.now() + 30_000; Date.now() < deadline && !over;) {
-        if (await fetch(origin + '/health', { signal: AbortSignal.timeout(1_000) }).then(r => r.ok, () => false)) return;
-        await new Promise(r => setTimeout(r, 100));
+      const until = Date.now() + 60_000, pause = (ms: number) => new Promise(r => setTimeout(r, ms));
+      let origin: string | undefined;
+      while (!over && Date.now() < until && !origin) {
+        const port = /API_READY[^\n]*?\bport\W{0,3}(\d+)/.exec(logs[label]!)?.[1];
+        if (port) origin = 'http://127.0.0.1:' + port; else await pause(50);
       }
-      throw new Error(label + ' did not start:\n' + logs[label]!.slice(-4000));
+      while (origin && !over && Date.now() < until) {
+        if (await fetch(origin + '/health', { signal: AbortSignal.timeout(2_000) }).then(r => r.ok, () => false)) return origin;
+        await pause(100);
+      }
+      throw new Error(label + (over ? ' exited' : ' did not start within 60 s') + ':\n' + logs[label]!.slice(-4000));
     };
-    const nodePort = await freePort(), nodeBase = 'http://127.0.0.1:' + nodePort;
-    const nodeEnv = { ...base, HOST: '127.0.0.1', PORT: String(nodePort), PUBLIC_URL: nodeBase, BANE_ROOT_SECRET: Buffer.from(randomBytes(36)).toString('hex'),
+    // PUBLIC_URL without a port (the port is the server's to choose): it only names the installation in links (the balance
+    // refusal's) and /health; nothing on this path compares it with the request's Host.
+    const publicUrl = 'http://127.0.0.1';
+    const nodeEnv = { ...base, HOST: '127.0.0.1', PORT: '0', PUBLIC_URL: publicUrl, BANE_ROOT_SECRET: Buffer.from(randomBytes(36)).toString('hex'),
       JEV_ENDPOINT: 'https://127.0.0.1:' + stubPort + '/v1/systemone', NODE_EXTRA_CA_CERTS: certFile,
       ...(process.env.ACCOUNT_ISSUER ? { ACCOUNT_ISSUER: process.env.ACCOUNT_ISSUER } : {}) };
-    await ready('node', nodeBase, start('node', process.execPath, ['--import', 'tsx', '--import', fileURLToPath(new URL('loopback-only.mjs', HOSTED_FIXTURES)), 'src/server.ts'], nodeEnv));
+    const nodeBase = await ready('node', start('node', process.execPath, ['--import', 'tsx', '--import', fileURLToPath(new URL('loopback-only.mjs', HOSTED_FIXTURES)), 'src/server.ts'], nodeEnv));
     if (!logs.node!.includes('HOSTED_TEST_NETWORK_GUARD on')) throw new Error('The hosted server started without loopback-only.mjs.');
     t = lap('node', t);
     let origin = nodeBase;
     if (rustFront) {
       // As .github/scripts/acceptance.sh starts it before a shard's Node server, with its send mode off (NIGHTMAIL_RS_SENDS
       // unset: it refuses its send mode with MULTI_TENANT on), so every request passes through to the Hosted server.
-      const rustPort = await freePort();
-      origin = 'http://127.0.0.1:' + rustPort;
-      await ready('rust', origin, start('rust', rustFront, [], { PATH: base.PATH!, HOME: work, HOST: '127.0.0.1', PORT: String(rustPort), NIGHTMAIL_DB_POOL: '4',
+      origin = await ready('rust', start('rust', rustFront, [], { PATH: base.PATH!, HOME: work, HOST: '127.0.0.1', PORT: '0', NIGHTMAIL_DB_POOL: '4',
         NIGHTMAIL_TS_UPSTREAM: nodeBase, DATABASE_URL: dbUrl.href, MULTI_TENANT: 'true', ENABLE_LIVE_SES: 'true', API_RATE_LIMIT_PER_MINUTE: hostedEnv.API_RATE_LIMIT_PER_MINUTE!,
         ACCOUNT_ISSUER: nodeEnv.ACCOUNT_ISSUER!, AUTH_ALLOWED_SUBJECTS: hostedEnv.AUTH_ALLOWED_SUBJECTS! }));
       t = lap('rust', t);
@@ -58633,25 +58642,40 @@ async function hostedHarness(fixtureUrl: string, rustFront: string | null) {
     await listener.connect(); cleanups.push(() => listener.end());
     listener.on('notification', n => { if (n.channel === 'bane_priority') wakes.push({ at: Date.now(), payload: n.payload ?? '' }); });
     await listener.query('LISTEN bane_priority');
-    let sent = 0;
-    const send = async (workspace: string, body: unknown, headers: Record<string, string> = {}): Promise<HostedReply> => {
-      sent++;
-      const response = await fetch(origin + '/v1/emails/send', { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(15_000),
-        headers: { authorization: 'Bearer ' + hostedToken(workspace), 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
+    // A fresh send key of a seeded workspace, so that a test's budget row and claims are its own.
+    const key = async (workspace: string) => {
+      const token = 'nm_' + Buffer.from(randomBytes(32)).toString('hex'), id = 'key_' + Buffer.from(randomBytes(16)).toString('hex');
+      await pool.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) VALUES($1,$2,'Hosted HTTP test key',$3,$4,'["send"]'::jsonb,'[]'::jsonb)`,
+        [id, hostedWorkspace(workspace), createHash('sha256').update(token).digest('hex'), token.slice(0, 11)]);
+      return { id, token, workspaceId: hostedWorkspace(workspace) };
+    };
+    const send = async (token: string, body: unknown, headers: Record<string, string> = {}): Promise<HostedReply> => {
+      const response = await fetch(origin + '/v1/emails/send', { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(30_000),
+        headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
       const raw = await response.text();
       let parsed: unknown = raw; try { parsed = JSON.parse(raw); } catch { /* compared as text */ }
       return { status: response.status, raw, body: parsed, headers: response.headers };
     };
     // The server's first screened send imports the sending, screening and SES modules: pay for it here, not in a test.
-    const warm = await send('warm', { from: 'sender@hosted-http-warm.example', to: 'reader@example.net', subject: 'Warm-up', text: 'Warming up.' });
-    if (warm.status !== 202 || calls.length !== 1) throw new Error('The warm-up send answered ' + warm.status + ' ' + warm.raw + ' with ' + calls.length + ' classifier requests:\n' + logs.node!.slice(-4000));
+    // Its classifier request opens the first TLS connection under the 500 ms deadline: on a slow machine it may be held, and is made again.
+    for (let n = 1; ; n++) {
+      calls.length = 0;
+      const warm = await send(hostedToken('warm'), { from: 'sender@hosted-http-warm.example', to: 'reader@example.net', subject: 'Warm-up ' + n, text: 'Warming up.' });
+      if (hostedOutran(warm) && n < 5) continue;
+      if (warm.status !== 202 || !warm.raw.includes('"screen"') || calls.length !== 1) throw new Error('The warm-up send answered ' + warm.status + ' ' + warm.raw + ' with ' + calls.length + ' classifier requests:\n' + logs.node!.slice(-4000));
+      break;
+    }
     calls.length = 0;
+    // Its wake too, so that it cannot arrive inside a test's window.
+    for (const until = Date.now() + 30_000; !wakes.length && Date.now() < until;) await new Promise(r => setTimeout(r, 20));
+    if (wakes.length !== 1) throw new Error('The warm-up send woke ' + wakes.length + ' times.');
+    wakes.length = 0;
     t = lap('warm', t);
     timings.total = Date.now() - started;
     const nextCall = () => new Promise<HostedCall>(resolve => waiting.push(resolve));
     const refused = () => (logs.node ?? '').split('\n').filter(l => l.includes('HOSTED_TEST_NETWORK_REFUSED'));
-    return { origin, db: pool, calls, answers, wakes, nextCall, send, logs, refused, timings, stop, database: name, jevEndpoint: nodeEnv.JEV_ENDPOINT, publicUrl: nodeBase, createdBy,
-      sends: () => sent, stopNode: async () => { children.node!.child.kill('SIGTERM'); await children.node!.gone; } };
+    return { origin, db: pool, calls, answers, wakes, nextCall, send, logs, refused, timings, stop, database: name, jevEndpoint: nodeEnv.JEV_ENDPOINT, publicUrl, createdBy,
+      key, stopNode: async () => { children.node!.child.kill('SIGTERM'); await children.node!.gone; } };
   } catch (error) { await stop(); throw error; }
 }
 type HostedHarness = Awaited<ReturnType<typeof hostedHarness>>;
@@ -58663,6 +58687,7 @@ type HostedHarness = Awaited<ReturnType<typeof hostedHarness>>;
 const HOSTED_RUST = process.env.API_TARGET === 'rust' && process.env.ACCEPTANCE_HOSTED_RUST === '1';
 describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database (API_FIXTURE_DATABASE_URL, or DATABASE_URL with a local API)' }, () => {
   let h: HostedHarness;
+  type HostedKey = Awaited<ReturnType<HostedHarness['key']>>;
   before(async () => {
     if (HOSTED_RUST && !process.env.NIGHTMAIL_API_BIN) throw new Error('ACCEPTANCE_HOSTED_RUST=1 needs NIGHTMAIL_API_BIN, the Rust server to put in front.');
     h = await hostedHarness(FIXTURE_DATABASE_URL!, HOSTED_RUST ? process.env.NIGHTMAIL_API_BIN! : null);
@@ -58690,16 +58715,57 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
   const emailRow = async (id: string) => (await q("SELECT status, screened, region, simulated, snapshot->'screenVerdict' AS verdict FROM sending_emails WHERE id=$1", [id]))[0];
   // What the mail room leases (src/sending/claim.ts:37): queued AND screened. A held row (screened false) is never leased.
   const sendable = async (id: string) => (await q("SELECT count(*)::int AS n FROM sending_emails WHERE id=$1 AND status='queued' AND screened", [id]))[0].n === 1;
+  // A wake that must come: polled for until it does (10 s), so a slow machine cannot fail it. One that must not: whatever came
+  // in 400 ms, which can only miss a late wake, never see one that was not sent (every test before waits for its own wakes).
+  const wakesFor = async (since: number, n: number) => { for (const until = Date.now() + 10_000; h.wakes.length - since < n && Date.now() < until;) await new Promise(r => setTimeout(r, 20)); return h.wakes.slice(since).map(w => w.payload); };
   const wakesWithin = async (since: number, ms = 400) => { await new Promise(r => setTimeout(r, ms)); return h.wakes.slice(since).map(w => w.payload); };
+  // gateway/api/fixtures/hosted: a vector by name, from whichever vectors-screen part file holds it, and the classifier request facts.
+  const fixture = async (file: string) => JSON.parse(await readFile(new URL('../gateway/api/fixtures/hosted/' + file, import.meta.url), 'utf8'));
+  const vector = async (name: string) => {
+    const { readdirSync } = await import('node:fs'), parts = readdirSync(new URL('../gateway/api/fixtures/hosted/', import.meta.url)).filter(f => /^vectors-screen(-\d+)?\.json$/.test(f)).sort();
+    assert.ok(parts.length, 'gateway/api/fixtures/hosted has no vectors-screen part files');
+    const found = (await Promise.all(parts.map(fixture))).flatMap(p => p.vectors).filter((v: { name: string }) => v.name === name);
+    assert.equal(found.length, 1, 'vector ' + name + ' in gateway/api/fixtures/hosted/vectors-screen*.json');
+    return found[0];
+  };
+  const withoutIds = (raw: string) => raw.replace(/email_[0-9a-f]{32}/g, 'email_<ID>').replace(/req_[0-9a-f]{32}/g, 'req_<ID>');
   const emails = async () => (await q('SELECT count(*)::int AS n FROM sending_emails'))[0].n as number;
-  const claims = (key: string) => q('SELECT request_hash, result FROM sending_idempotency WHERE workspace_id=$1 AND request_key=$2', [main(), key]);
+  const claims = (key: HostedKey, idempotencyKey: string) => q('SELECT request_hash, result FROM sending_idempotency WHERE workspace_id=$1 AND actor_key_id=$2 AND request_key=$3', [key.workspaceId, key.id, idempotencyKey]);
+  // What the requests made in run cost the key's minute budget (api_request_budgets). Every bracket holds one charge at most, so a
+  // minute boundary cannot make it ambiguous: in the same window used rose by exactly cost; in a new one (or with no row
+  // before) this request opened it, so used is 1 - and a request that costs nothing leaves the row as it was, whatever the minute.
+  const budget = async (key: HostedKey) => (await q("SELECT window_start::text AS window, used, window_start=date_trunc('minute',window_start) AS whole FROM api_request_budgets WHERE workspace_id=$1 AND key_id=$2", [key.workspaceId, key.id]))[0] as { window: string; used: number; whole: boolean } | undefined;
+  const costing = async <T>(key: HostedKey, cost: 0 | 1, run: () => Promise<T>): Promise<T> => {
+    const before = await budget(key), result = await run(), after = await budget(key);
+    if (cost === 0) assert.deepEqual(after, before, 'This request costs the key nothing.');
+    else {
+      assert.ok(after, 'This request costs the key 1, and it has no budget row.');
+      assert.equal(after.whole, true, 'The budget window is a minute.');
+      assert.equal(after.used, after.window === before?.window ? before.used + 1 : 1, 'This request costs the key 1: before ' + JSON.stringify(before) + ', after ' + JSON.stringify(after));
+    }
+    return result;
+  };
+  // A request costs its key 1, whatever it is answered, taken before anything else is read (auth/keys.ts credentialCtes) and never
+  // given back. The one exception is a duplicate that finds its Idempotency-Key's lock held (cost 0, the idempotency test).
+  const send = (key: HostedKey, body: unknown, headers: Record<string, string> = {}, cost: 0 | 1 = 1) => costing(key, cost, () => h.send(key.token, body, headers));
+  // TypeScript's 500 ms classifier deadline is not configurable and the stub answers from this process: on a machine that stalls
+  // for longer, a send meant to be judged is held. That attempt proves nothing either way, so the whole test body runs again
+  // (fresh key, fresh content), at most three times. A mail held sooner than the deadline is not such an attempt: it fails.
+  class Outrun extends Error {}
+  const judged = (r: HostedReply) => { if (hostedOutran(r)) throw new Outrun('The classifier deadline passed before the stub answered: ' + r.headers.get('server-timing')); return r; };
+  const patiently = async (body: (n: number) => Promise<void>) => {
+    for (let n = 1; ; n++) {
+      try { return await body(n); } catch (error) { if (!(error instanceof Outrun) || n === 3) throw error; }
+      await new Promise(r => setTimeout(r, 250)); h.answers.length = 0;
+    }
+  };
   const hourly = async (workspace = main()) => (await q('SELECT coalesce(sum(screened),0)::int AS screened, coalesce(sum(rejected),0)::int AS rejected FROM hosted_screen_hourly WHERE workspace_id=$1', [workspace]))[0];
 
-  test('hosted screened send over HTTP: passed: exact 202, timing names, the screened row with its verdict, one classifier request, a wake', async () => {
+  test('hosted screened send over HTTP: passed: exact 202, timing names, the screened row with its verdict, one classifier request, a wake', async () => patiently(async () => {
     const calls = h.calls.length, wakes = h.wakes.length;
     // The mail of gateway/api/fixtures/hosted vector "minimal".
-    const body = { from: 'sender@example.com', to: 'reader@example.net', subject: 'Hello', text: 'Hi there' };
-    const r = await h.send(MAIN, body), id = accepted(r, true);
+    const key = await h.key(MAIN), body = { from: 'sender@example.com', to: 'reader@example.net', subject: 'Hello', text: 'Hi there' };
+    const r = judged(await send(key, body)), id = accepted(r, true);
     assert.deepEqual(timingNames(r), ['budget-db', 'precheck-db', 'eligible-db', 'screen', 'admit-db']);
     const row = await emailRow(id);
     // The verdict's digest is its cache key (classifier.ts screenSnapshot): the sender's workspace, the policy key (Jev alone,
@@ -58711,31 +58777,43 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
     const call = h.calls.at(-1)!;
     assert.equal(call.method, 'POST'); assert.equal(call.path, '/v1/systemone');
     assert.equal(call.headers.authorization, 'Bearer made-up-classifier-key'); assert.equal(call.headers['content-type'], 'application/json');
-    const fixtures = new URL('../gateway/api/fixtures/hosted/', import.meta.url), { existsSync, readdirSync, readFileSync } = await import('node:fs');
-    if (existsSync(fixtures)) {
-      const vector = readdirSync(fixtures).filter(f => /^vectors-screen(-\d+)?\.json$/.test(f)).flatMap(f => JSON.parse(readFileSync(new URL(f, fixtures), 'utf8')).vectors as { name: string; requests: { body: string }[] }[]).find(v => v.name === 'minimal');
-      assert.ok(vector, 'gateway/api/fixtures/hosted has no vector "minimal"');
-      assert.equal(call.body, vector!.requests[0]!.body);
-    } else {
-      // TODO(rust-api hosted fixtures, 387d264d2): once gateway/api/fixtures/hosted is on this branch the branch above runs and
-      // compares these bytes with vector "minimal" requests[0].body (equal today, 1,023 bytes); then drop this fallback.
-      const sent = JSON.parse(call.body);
-      assert.equal(JSON.stringify(sent), call.body);
-      assert.deepEqual(Object.keys(sent), ['model', 'state', 'questions']);
-      assert.equal(sent.model, 'jev-latest');
-      assert.deepEqual(sent.state, { email: { from: 'sender@example.com', kind: 'transactional', subject: 'Hello', body: 'Hi there' }, signals: { recipients: 1 } });
-      assert.equal(sent.questions.harm.type, 'noul');
-      assert.equal(Buffer.byteLength(call.body), 1023);
-    }
-    assert.deepEqual(await wakesWithin(wakes), ['111122223333:us-east-2']);
+    // The request, against vector "minimal" (gateway/api/fixtures/hosted, TypeScript on the production vars with a fake database):
+    // the same bytes, the fixtures' header names plus undici's own, and the questions as classifier.json states them.
+    const v = await vector('minimal'), request = (await fixture('classifier.json')).request, sent = v.requests[0];
+    assert.equal(v.body, JSON.stringify(body)); assert.equal(v.requests.length, 1);
+    assert.equal(call.body, sent.body);
+    assert.ok(call.body.endsWith(',"questions":' + request.questionsJson + '}'));
+    const named = sent.headersAsSent.map(([n]: [string]) => n.toLowerCase());
+    assert.deepEqual(named, request.classifiers.jev.sent.headerNames);
+    assert.deepEqual(Object.keys(call.headers).sort(), [...named, 'accept', 'accept-encoding', 'accept-language', 'connection', 'content-length', 'host', 'sec-fetch-mode', 'user-agent'].sort());
+    assert.equal(call.headers['content-type'], Object.fromEntries(sent.headersAsSent)['content-type']);
+    // The digest, by fields.outcomeCacheKey: the vector's preimage with its workspace and required, rebuilt for this run.
+    // This run's workspace is never the fixture's and its policy key names the stub's endpoint (position 1), so both are this
+    // run's; the rule itself is checked first, on the fixture's own run.
+    const pass = v.outcomes.pass, rebuilt = (workspace: string, policy: unknown) => {
+      const preimage = JSON.parse(v.cacheKey.preimage);
+      preimage[0] = workspace; preimage[1] = policy; preimage[2] = pass.cacheKey.required;
+      for (const [at, value] of Object.entries(pass.cacheKey.preimageDiffers)) preimage[Number(at)] = value;
+      return createHash('sha256').update(JSON.stringify(preimage)).digest('hex');
+    };
+    const fixturePolicy = JSON.parse(v.cacheKey.preimage)[1], ourPolicy = ['harm-v1', 'jev', null, [h.jevEndpoint, 'jev-latest', 0.7]];
+    assert.equal(rebuilt(pass.cacheKey.workspace, fixturePolicy), pass.cacheKey.sha256);
+    assert.equal(pass.screenVerdict.digest, pass.cacheKey.sha256);
+    assert.equal(row.verdict.digest, main() === pass.cacheKey.workspace && JSON.stringify(ourPolicy) === JSON.stringify(fixturePolicy) ? pass.cacheKey.sha256 : rebuilt(main(), ourPolicy));
+    assert.equal(row.verdict.digest, digest);
+    // The verdict but its digest, the response but its id, the flags: the fixture's. (Its wake names production's account.)
+    assert.deepEqual({ ...row.verdict, digest: undefined }, { ...pass.screenVerdict, digest: undefined });
+    assert.equal(withoutIds(r.raw), pass.response);
+    assert.deepEqual([{ screened: row.screened }], pass.rowFlags.map((x: { screened: boolean }) => ({ screened: x.screened })));
+    assert.deepEqual(await wakesFor(wakes, 1), ['111122223333:us-east-2']);
     // The request's record, written inline on Node before the admission (calls.ts flushScreenCalls).
     assert.deepEqual(await q("SELECT outcome, http_status, window_index, windows, required, kind, region, request_bytes FROM content_screen_calls WHERE email_id=$1", [id]),
       [{ outcome: 'ok', http_status: 200, window_index: 0, windows: 1, required: true, kind: 'transactional', region: 'us-east-2', request_bytes: 1023 }]);
-  });
+  }));
 
-  test('hosted screened send over HTTP: the verdict cache: the same content again asks no classifier and passes', async () => {
-    const first = accepted(await h.send(MAIN, mail('Cached')), true), calls = h.calls.length, counted = await hourly();
-    const r = await h.send(MAIN, mail('Cached')), id = accepted(r, true);
+  test('hosted screened send over HTTP: the verdict cache: the same content again asks no classifier and passes', async () => patiently(async n => {
+    const key = await h.key(MAIN), wakes = h.wakes.length, first = accepted(judged(await send(key, mail('Cached ' + n))), true), calls = h.calls.length, counted = await hourly();
+    const r = await send(key, mail('Cached ' + n)), id = accepted(r, true);
     assert.notEqual(id, first);
     assert.equal(h.calls.length, calls);
     assert.deepEqual(timingNames(r), ['budget-db', 'precheck-db', 'eligible-db', 'screen', 'admit-db']);
@@ -58743,91 +58821,131 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
     assert.equal(b.screened, true); assert.deepEqual(b.verdict, a.verdict);
     // A cached verdict still counts as a screened Hosted send (the admission's screen_counted CTE).
     assert.deepEqual(await hourly(), { screened: counted.screened + 1, rejected: counted.rejected });
-  });
+    assert.deepEqual(await wakesFor(wakes, 2), ['111122223333:us-east-2', '111122223333:us-east-2']);
+  }));
 
-  test('hosted screened send over HTTP: rejected: exact 422, no row, the rejection counted, the claim released, the key free again', async () => {
-    const before = await emails(), counted = await hourly(), calls = h.calls.length, wakes = h.wakes.length;
+  test('hosted screened send over HTTP: rejected: exact 422, no row, the rejection counted, the claim released, the key free again', async () => patiently(async n => {
+    const key = await h.key(MAIN), before = await emails(), counted = await hourly(), calls = h.calls.length, wakes = h.wakes.length;
     h.answers.push({ score: 0.99 });
-    const r = await h.send(MAIN, mail('Rejected'), { 'idempotency-key': 'hosted-rejected' });
+    const r = judged(await send(key, mail('Rejected ' + n), { 'idempotency-key': 'hosted-rejected' }));
     refusal(r, 422, '{"error":{"code":"CONTENT_REJECTED_SPAM","message":"The content classifier judged this message to be deceptive or harmful.","requestId":"req_<ID>","retryable":false}}');
     assert.deepEqual(timingNames(r), ['budget-db', 'claim-db', 'precheck-db', 'eligible-db', 'screen', 'release-db']);
+    // The fixture's rejection (vector "minimal", outcomes.reject): the same bytes but the request id, and no row, receipt or wake.
+    const reject = (await vector('minimal')).outcomes.reject;
+    assert.equal(withoutIds(r.raw), reject.response); assert.equal(reject.rowFlags, null); assert.equal(reject.receipt, null); assert.equal(reject.wake, null);
     assert.equal(h.calls.length - calls, 1);
     assert.equal(await emails(), before);
     assert.deepEqual(await hourly(), { screened: counted.screened + 1, rejected: counted.rejected + 1 });
-    assert.deepEqual(await claims('hosted-rejected'), []);
+    assert.deepEqual(await claims(key, 'hosted-rejected'), []);
     // The rejection is a cached verdict too: the same content again is refused without asking the classifier.
-    const again = await h.send(MAIN, mail('Rejected'), { 'idempotency-key': 'hosted-rejected' });
+    const again = await send(key, mail('Rejected ' + n), { 'idempotency-key': 'hosted-rejected' });
     assert.equal(again.status, 422); assert.equal(again.body.error.code, 'CONTENT_REJECTED_SPAM'); assert.equal(h.calls.length - calls, 1);
     // The same key then admits a clean send.
-    const id = accepted(await h.send(MAIN, mail('Clean after a rejection'), { 'idempotency-key': 'hosted-rejected' }), true);
-    assert.equal((await claims('hosted-rejected'))[0]?.result?.id, id);
-    assert.deepEqual(await wakesWithin(wakes), ['111122223333:us-east-2']);
-  });
+    const id = accepted(judged(await send(key, mail('Clean after a rejection ' + n), { 'idempotency-key': 'hosted-rejected' })), true);
+    assert.equal((await claims(key, 'hosted-rejected'))[0]?.result?.id, id);
+    assert.deepEqual(await wakesFor(wakes, 1), ['111122223333:us-east-2']);
+  }));
 
-  for (const [kind, answer, ms] of [['HTTP 500', { status: 500, body: 'upstream failure' }, 0], ['a timeout past the 500 ms deadline (the stub never answers)', { hang: true }, 500],
-    ['a malformed answer', { raw: '{"answers":' }, 0], ['a connection reset', { reset: true }, 0]] as const)
-    test('hosted screened send over HTTP: held, ' + kind + ': 202 without screen, screened false, no verdict, no wake, not sendable', async () => {
-      const calls = h.calls.length, wakes = h.wakes.length, started = Date.now();
+  // hangs: answered no sooner than the deadline (and no upper bound: a busy machine is only slower). The others must be held for
+  // their own reason, so one that only the deadline held is made again.
+  for (const [kind, answer, hangs] of [['HTTP 500', { status: 500, body: 'upstream failure' }, false], ['a timeout past the 500 ms deadline (the stub never answers)', { hang: true }, true],
+    ['a malformed answer', { raw: '{"answers":' }, false], ['a connection reset', { reset: true }, false]] as const)
+    test('hosted screened send over HTTP: held, ' + kind + ': 202 without screen, screened false, no verdict, no wake, not sendable', async () => patiently(async n => {
+      const key = await h.key(MAIN), calls = h.calls.length, wakes = h.wakes.length;
       h.answers.push(answer);
-      const r = await h.send(MAIN, mail('Held after ' + kind)), took = Date.now() - started, id = accepted(r, false);
+      const r = await send(key, mail('Held after ' + kind + ' ' + n));
+      if (!hangs) judged(r); else if (h.calls.length === calls) throw new Outrun('The request did not reach the stub before the deadline.');
+      const id = accepted(r, false);
       assert.deepEqual(timingNames(r), ['budget-db', 'precheck-db', 'eligible-db', 'screen', 'admit-db']);
-      assert.ok(took >= ms, 'answered in ' + took + ' ms');
-      if (ms) assert.ok(Number(/screen;dur=([\d.]+)/.exec(r.headers.get('server-timing')!)![1]) >= 500, r.headers.get('server-timing')!);
+      if (hangs) assert.ok(hostedScreenMs(r) >= HOSTED_DEADLINE_MS, r.headers.get('server-timing')!);
       assert.equal(h.calls.length - calls, 1);
-      assert.deepEqual(await emailRow(id), { status: 'queued', screened: false, region: 'us-east-2', simulated: false, verdict: null });
+      const row = await emailRow(id);
+      assert.deepEqual(row, { status: 'queued', screened: false, region: 'us-east-2', simulated: false, verdict: null });
+      // The fixture's held mail (vector "minimal", outcomes.held: a network failure): the same response but the id, flags and verdict.
+      const held = (await vector('minimal')).outcomes.held;
+      assert.equal(withoutIds(r.raw), held.response); assert.equal(row.screened, held.rowFlags[0].screened); assert.equal(row.verdict, held.screenVerdict); assert.equal(held.wake, null);
       assert.equal(await sendable(id), false);
       assert.deepEqual(await wakesWithin(wakes), []);
-    });
+    }));
 
-  test('hosted screened send over HTTP: idempotency: the claim commits before the classifier, a duplicate meanwhile is 409, one request and one row for both', async () => {
-    const calls = h.calls.length, key = { 'idempotency-key': 'hosted-keyed' };
-    let release!: () => void;
-    h.answers.push({ hold: new Promise<void>(resolve => { release = resolve; }), then: { score: 0.01 } });
-    const arrived = h.nextCall(), first = h.send(MAIN, mail('Keyed'), key);
+  // The stub holds the request on a barrier the test releases, never a sleep, while look reads. The held request is charged before the
+  // classifier is asked (cost 1 once the stub has it) and nothing more when it ends.
+  const underTheClassifier = async (key: HostedKey, subject: string, idempotencyKey: string, then: HostedAnswer, look: () => Promise<void>) => {
+    let release!: () => void, first!: Promise<HostedReply>;
+    h.answers.push({ hold: new Promise<void>(resolve => { release = resolve; }), then });
     try {
-      await arrived;
-      // While the classifier holds the request (well inside its 500 ms deadline), another connection sees the pending claim.
-      const pending = await claims('hosted-keyed');
+      const arrived = h.nextCall();
+      // Or its answer, if it never reaches the stub: never a wait without an end.
+      await costing(key, 1, async () => { first = h.send(key.token, mail(subject), { 'idempotency-key': idempotencyKey }); await Promise.race([arrived, first]); });
+      await look();
+    } catch (error) { release(); judged(await first); throw error; }
+    return judged(await costing(key, 0, () => { release(); return first; }));
+  };
+  const IN_PROGRESS = '{"error":{"code":"IDEMPOTENCY_IN_PROGRESS","message":"Another request with this Idempotency-Key is still running. Retry with the same key after Retry-After; do not repeat the request with a new key.","requestId":"req_<ID>","retryable":true}}';
+
+  test('hosted screened send over HTTP: idempotency: the claim commits before the classifier, a duplicate meanwhile is 409, one request and one row for both', async () => patiently(async n => {
+    const key = await h.key(MAIN), subject = 'Keyed ' + n, idem = { 'idempotency-key': 'hosted-keyed' }, calls = h.calls.length, wakes = h.wakes.length;
+    const r = await underTheClassifier(key, subject, 'hosted-keyed', { score: 0.01 }, async () => {
+      // While the classifier holds the request, another connection sees the pending claim.
+      const pending = await claims(key, 'hosted-keyed');
       assert.equal(pending.length, 1); assert.equal(pending[0].result, null); assert.match(pending[0].request_hash, /^[0-9a-f]{64}$/);
-      const duplicate = await h.send(MAIN, mail('Keyed'), key);
-      refusal(duplicate, 409, '{"error":{"code":"IDEMPOTENCY_IN_PROGRESS","message":"Another request with this Idempotency-Key is still running. Retry with the same key after Retry-After; do not repeat the request with a new key.","requestId":"req_<ID>","retryable":true}}');
+      // The duplicate finds the committed claim (idempotency_admits), so it is charged like any request.
+      const duplicate = await send(key, mail(subject), idem);
+      refusal(duplicate, 409, IN_PROGRESS);
       assert.equal(duplicate.headers.get('retry-after'), '1');
       assert.deepEqual(timingNames(duplicate), ['budget-db', 'claim-db']);
-    } finally { release(); }
-    const r = await first, id = accepted(r, true);
+    });
+    const id = accepted(r, true);
     assert.deepEqual(timingNames(r), ['budget-db', 'claim-db', 'precheck-db', 'eligible-db', 'screen', 'admit-db']);
-    const replay = await h.send(MAIN, mail('Keyed'), key);
+    const replay = await send(key, mail(subject), idem);
     assert.equal(replay.status, 202); assert.equal(replay.raw, r.raw);
     assert.deepEqual(timingNames(replay), ['budget-db', 'claim-db']);
     assert.equal(h.calls.length - calls, 1);
-    assert.deepEqual(await q("SELECT id FROM sending_emails WHERE workspace_id=$1 AND subject='Keyed'", [main()]), [{ id }]);
-    assert.deepEqual((await claims('hosted-keyed'))[0].result, JSON.parse(r.raw));
+    assert.deepEqual(await q('SELECT id FROM sending_emails WHERE workspace_id=$1 AND subject=$2', [main(), subject]), [{ id }]);
+    const receipt = (await claims(key, 'hosted-keyed'))[0].result;
+    assert.deepEqual(receipt, JSON.parse(r.raw));
+    // The receipt the claim keeps is the fixture's (vector "minimal", outcomes.pass.receipt) but the id (as jsonb: keys reordered).
+    assert.deepEqual(JSON.parse(withoutIds(JSON.stringify(receipt))), (await vector('minimal')).outcomes.pass.receipt);
+    assert.deepEqual(await wakesFor(wakes, 1), ['111122223333:us-east-2']);
+  }));
+
+  test('hosted screened send over HTTP: idempotency: a duplicate that finds the key locked (the first request\'s claim not committed yet) is 409 and costs nothing', async () => {
+    const key = await h.key(MAIN), calls = h.calls.length, before = await emails(), other = await h.db.connect();
+    try {
+      // What another request's credential or claim statement holds until its transaction ends (idempotency_lock, migration 317).
+      await other.query('BEGIN');
+      assert.equal((await other.query('SELECT idempotency_lock($1,$2,$3,$4) AS held', [key.workspaceId, key.id, '/v1/emails/send', 'hosted-locked'])).rows[0].held, true);
+      const r = await send(key, mail('Locked'), { 'idempotency-key': 'hosted-locked' }, 0);
+      refusal(r, 409, IN_PROGRESS);
+      assert.equal(r.headers.get('retry-after'), '1');
+      assert.deepEqual(timingNames(r), ['budget-db', 'claim-db']);
+    } finally { await other.query('ROLLBACK').finally(() => other.release()); }
+    assert.equal(await budget(key), undefined, 'Not even a budget row.');
+    assert.deepEqual(await claims(key, 'hosted-locked'), []);
+    assert.equal(h.calls.length, calls); assert.equal(await emails(), before);
   });
 
-  test('hosted screened send over HTTP: a failure after the claim (the classifier rejects) releases the claim', async () => {
-    let release!: () => void;
-    h.answers.push({ hold: new Promise<void>(resolve => { release = resolve; }), then: { score: 0.95 } });
-    const arrived = h.nextCall(), sent = h.send(MAIN, mail('Released'), { 'idempotency-key': 'hosted-released' });
-    try { await arrived; assert.equal((await claims('hosted-released'))[0]?.result, null); } finally { release(); }
-    const r = await sent;
+  test('hosted screened send over HTTP: a failure after the claim (the classifier rejects) releases the claim', async () => patiently(async n => {
+    const key = await h.key(MAIN);
+    const r = await underTheClassifier(key, 'Released ' + n, 'hosted-released', { score: 0.95 }, async () => { assert.equal((await claims(key, 'hosted-released'))[0]?.result, null); });
     assert.equal(r.status, 422); assert.equal(r.body.error.code, 'CONTENT_REJECTED_SPAM');
-    assert.deepEqual(await claims('hosted-released'), []);
-  });
+    assert.deepEqual(await claims(key, 'hosted-released'), []);
+  }));
 
   test('hosted screened send over HTTP: too large to screen: exact 422, nothing written, no classifier request', async () => {
-    const before = await emails(), calls = h.calls.length, records = (await q('SELECT count(*)::int AS n FROM content_screen_calls'))[0].n;
-    const r = await h.send(MAIN, mail('Too large', { text: 'x'.repeat(65_537) }), { 'idempotency-key': 'hosted-too-large' });
+    const key = await h.key(MAIN), before = await emails(), calls = h.calls.length, records = (await q('SELECT count(*)::int AS n FROM content_screen_calls'))[0].n;
+    const r = await send(key, mail('Too large', { text: 'x'.repeat(65_537) }), { 'idempotency-key': 'hosted-too-large' });
     refusal(r, 422, '{"error":{"code":"CONTENT_TOO_LARGE_TO_SCREEN","message":"The screened text is 65,537 UTF-8 bytes; Hosted sending screens at most 65,536 per message. It counts the HTML\'s text (with its alt and title text), the text part and raw MIME. Shorten the copy by 1 bytes.","requestId":"req_<ID>","retryable":false,"details":[{"screenedBytes":65537,"limitBytes":65536}]}}');
     // Refused by the precheck (send_admission), before eligibility and the classifier; the claim is released.
     assert.deepEqual(timingNames(r), ['budget-db', 'claim-db', 'precheck-db', 'release-db']);
     assert.equal(h.calls.length, calls); assert.equal(await emails(), before);
     assert.equal((await q('SELECT count(*)::int AS n FROM content_screen_calls'))[0].n, records);
-    assert.deepEqual(await claims('hosted-too-large'), []);
+    assert.deepEqual(await claims(key, 'hosted-too-large'), []);
   });
 
   test('hosted screened send over HTTP: a suppressed recipient: 422 RECIPIENT_INELIGIBLE, eligibility before the screen, no classifier request', async () => {
-    const calls = h.calls.length, before = await emails();
-    const r = await h.send(MAIN, mail('Suppressed', { to: 'suppressed@example.net' }));
+    const key = await h.key(MAIN), calls = h.calls.length, before = await emails();
+    const r = await send(key, mail('Suppressed', { to: 'suppressed@example.net' }));
     refusal(r, 422, '{"error":{"code":"RECIPIENT_INELIGIBLE","message":"Recipient suppressed@example.net is not eligible for delivery (bounce).","requestId":"req_<ID>","retryable":false,"field":"to","details":[{"email":"suppressed@example.net","reason":"bounce"}]}}');
     // front-door.ts prepareFrontDoor: precheck-db, then eligible-db, then screen.
     assert.deepEqual(timingNames(r), ['budget-db', 'precheck-db', 'eligible-db']);
@@ -58836,7 +58954,7 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
 
   test('hosted screened send over HTTP: a paused sender: exact 409, no classifier request', async () => {
     const calls = h.calls.length;
-    const r = await h.send('paused', { from: 'sender@hosted-http-paused.example', to: 'reader@example.net', subject: 'Paused', text: 'Paused text' });
+    const r = await send(await h.key('paused'), { from: 'sender@hosted-http-paused.example', to: 'reader@example.net', subject: 'Paused', text: 'Paused text' });
     refusal(r, 409, '{"error":{"code":"HOSTED_SENDING_PAUSED","message":"Paused by the hosted HTTP test fixture.","requestId":"req_<ID>","retryable":false}}');
     assert.deepEqual(timingNames(r), ['budget-db', 'precheck-db']);
     assert.equal(h.calls.length, calls);
@@ -58844,7 +58962,7 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
 
   test('hosted screened send over HTTP: a balance in debt: exact refusal, no classifier request', async () => {
     const calls = h.calls.length;
-    const r = await h.send('broke', { from: 'sender@hosted-http-broke.example', to: 'reader@example.net', subject: 'Broke', text: 'Broke text' });
+    const r = await send(await h.key('broke'), { from: 'sender@hosted-http-broke.example', to: 'reader@example.net', subject: 'Broke', text: 'Broke text' });
     // A balance of 0 still sends the free allowance; a debt blocks even that (billing_gate, migration 593).
     refusal(r, 402, '{"error":{"code":"BALANCE_EXHAUSTED","message":"Sending is paused: this workspace\'s Nightmail balance is empty. Add credit at ' + h.publicUrl + '/settings#billing. Required $0.00, available −$0.01.","requestId":"req_<ID>","retryable":true}}');
     assert.deepEqual(timingNames(r), ['budget-db', 'precheck-db']);
@@ -58852,14 +58970,15 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
   });
 
   test('hosted screened send over HTTP: the daily limit: exact 429, the limit_reached account notice, no classifier request', async () => {
-    const calls = h.calls.length, workspace = hostedWorkspace('limited');
-    const r = await h.send('limited', { from: 'sender@hosted-http-limited.example', to: ['one@example.net', 'two@example.net'], subject: 'Limited', text: 'Limited text' });
+    const calls = h.calls.length, workspace = hostedWorkspace('limited'), day = () => 'limit:' + workspace + ':' + new Date().toISOString().slice(0, 10), from = day();
+    const r = await send(await h.key('limited'), { from: 'sender@hosted-http-limited.example', to: ['one@example.net', 'two@example.net'], subject: 'Limited', text: 'Limited text' });
     refusal(r, 429, '{"error":{"code":"SEND_LIMIT_REACHED","message":"Hosted sending is limited to 1 recipients per rolling 24 hours; 0 are used. This submission exceeds the available limit.","requestId":"req_<ID>","retryable":false}}');
     assert.deepEqual(timingNames(r), ['budget-db', 'precheck-db']);
     assert.equal(h.calls.length, calls);
     // app.ts onError, after the refusal: one notice a UTC day (auth/notices.ts limitReached).
-    assert.deepEqual(await q('SELECT kind, dedupe_key, data, status FROM account_notices WHERE workspace_id=$1', [workspace]),
-      [{ kind: 'limit_reached', dedupe_key: 'limit:' + workspace + ':' + new Date().toISOString().slice(0, 10), data: {}, status: 'pending' }]);
+    const notices = await q('SELECT kind, dedupe_key, data, status FROM account_notices WHERE workspace_id=$1', [workspace]);
+    assert.ok([from, day()].includes(notices[0]?.dedupe_key), JSON.stringify(notices)); // either day, across midnight UTC
+    assert.deepEqual(notices, [{ kind: 'limit_reached', dedupe_key: notices[0]!.dedupe_key, data: {}, status: 'pending' }]);
   });
 
   test('hosted screened send over HTTP: nothing left loopback', () => {
@@ -58871,7 +58990,7 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
     // Every send above went to this origin and was answered by TypeScript (its rows, verdicts and claims). With TypeScript
     // stopped, the origin answers the front's own 503 (gateway/api/src/proxy.rs unavailable): the sends passed through it.
     await h.stopNode();
-    const r = await h.send(MAIN, mail('Upstream gone'));
+    const r = await h.send(hostedToken(MAIN), mail('Upstream gone'));
     assert.equal(r.status, 503, r.raw); assert.equal(r.body.error.code, 'UPSTREAM_UNAVAILABLE'); assert.equal(r.headers.get('retry-after'), '1');
   });
 });
