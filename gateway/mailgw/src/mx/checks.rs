@@ -52,7 +52,7 @@ impl Mail<'_> {
     }
     fn meta(&self) -> Meta<'_> {
         Meta {
-            peer: self.peer,
+            peer: Some(self.peer),
             helo: self.helo,
             mail_from: self.mail_from,
             recipients: self.recipients,
@@ -89,7 +89,7 @@ impl Checks {
             Self::Scripted(scripted) => both(mail, scripted.verify(), scripted.scan(mail)).await,
         }
     }
-    /// Whether the scanners answer again.
+    /// Whether the scanners scan again.
     pub async fn probe(&self) -> bool {
         match self {
             Self::Real(_, scanner) => scanner.probe().await,

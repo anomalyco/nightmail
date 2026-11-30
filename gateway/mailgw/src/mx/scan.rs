@@ -11,13 +11,7 @@ use reqwest::{
     redirect::Policy,
 };
 use serde::Deserialize;
-use std::{
-    io,
-    net::{IpAddr, Ipv4Addr},
-    pin::pin,
-    sync::Arc,
-    time::Duration,
-};
+use std::{io, net::IpAddr, pin::pin, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
@@ -43,7 +37,8 @@ const HELO: usize = 255;
 
 /// What rspamd is told about a message besides its bytes.
 pub struct Meta<'a> {
-    pub peer: IpAddr,
+    /// Nobody's for a probe, so that rspamd looks up nothing about it.
+    pub peer: Option<IpAddr>,
     pub helo: &'a str,
     /// Empty for the null sender.
     pub mail_from: &'a str,
@@ -110,9 +105,9 @@ impl Scanner {
     /// Whether both scanners scan: one that answers a ping may still fail every message.
     pub async fn probe(&self) -> bool {
         let chunks = || stream::iter([Ok(SMALL.to_vec())]);
-        // An address for documentation, and no name to look up.
+        // Nothing for rspamd to look up: a resolver or a list that is slow is no scanner that doesn't work.
         let meta = Meta {
-            peer: Ipv4Addr::new(192, 0, 2, 1).into(),
+            peer: None,
             helo: "[192.0.2.1]",
             mail_from: "",
             recipients: &[],
@@ -124,8 +119,8 @@ impl Scanner {
             Ok(())
         };
         let rspamd = async {
-            let spam = self.checkv2(chunks(), SMALL.len() as u64, &meta).await?;
-            ensure!(!matches!(spam, Verdict::ProcessingFailed), "not scanned");
+            let action = self.checkv2(chunks(), SMALL.len() as u64, &meta).await?;
+            ensure!(action.is_some(), "not scanned");
             Ok(())
         };
         let both = timeout(PROBE, async { tokio::try_join!(clamd, rspamd) });
@@ -147,10 +142,6 @@ impl Scanner {
         exchange(read, write, chunks, id).await
     }
 
-    async fn spam(&self, stored: &Stored, meta: &Meta<'_>) -> Result<Verdict> {
-        let scan = self.checkv2(stored.chunks(), stored.size, meta).await;
-        scan.context("rspamd")
-    }
     /// rspamd's action, in SES's meanings. It doesn't refuse a message during SMTP by itself, but the API drops mail for
     /// some hosts by it (`Api::drops`), which does.
     ///
@@ -167,12 +158,28 @@ impl Scanner {
     /// least 40 MiB, the largest object there is, and clamd's `AlertExceedsMax yes`. Without that clamd answers `OK` for a
     /// message with parts past its other limits (files in an archive, nesting, a file's size), which it never scanned;
     /// with it, it names `Heuristics.Limits.Exceeded` instead, which is an unfinished scan.
+    async fn spam(&self, stored: &Stored, meta: &Meta<'_>) -> Result<Verdict> {
+        let scan = self.checkv2(stored.chunks(), stored.size, meta).await;
+        let action = scan.context("rspamd")?;
+        Ok(match action.as_deref() {
+            Some("no action") => Verdict::Pass,
+            Some("greylist") => Verdict::Gray,
+            Some("add header" | "rewrite subject" | "reject") => Verdict::Fail,
+            Some(action) => {
+                tracing::warn!(id = meta.id, action, "MX_SPAM_SCAN_UNFINISHED");
+                Verdict::ProcessingFailed
+            }
+            // checkv2 has said why.
+            None => Verdict::ProcessingFailed,
+        })
+    }
+    /// The action for a message that rspamd scanned.
     async fn checkv2(
         &self,
         chunks: impl Chunks + 'static,
         size: u64,
         meta: &Meta<'_>,
-    ) -> Result<Verdict> {
+    ) -> Result<Option<String>> {
         #[derive(Deserialize)]
         struct Answer {
             action: String,
@@ -188,10 +195,12 @@ impl Scanner {
             .client
             .post(format!("{}/checkv2", self.rspamd))
             .header(CONTENT_LENGTH, size)
-            .header("Ip", meta.peer.to_canonical().to_string())
             .header("Helo", value(meta.helo, HELO))
             .header("From", value(mail_from, usize::MAX))
             .header("Queue-Id", value(meta.id, usize::MAX));
+        if let Some(peer) = meta.peer {
+            request = request.header("Ip", peer.to_canonical().to_string());
+        }
         for recipient in meta.recipients {
             request = request.header("Rcpt", value(recipient, usize::MAX));
         }
@@ -210,16 +219,23 @@ impl Scanner {
             StatusCode::PAYLOAD_TOO_LARGE => None,
             _ => bail!("{status}"),
         };
-        let answer = answer.filter(|answer: &Answer| !answer.is_skipped && answer.error.is_none());
-        let action = answer.map(|answer| answer.action);
-        Ok(match action.as_deref() {
-            Some("no action") => Verdict::Pass,
-            Some("greylist") => Verdict::Gray,
-            Some("add header" | "rewrite subject" | "reject") => Verdict::Fail,
-            action => {
-                let (id, status) = (meta.id, status.as_u16());
-                tracing::warn!(id, status, action, "MX_SPAM_SCAN_UNFINISHED");
-                Verdict::ProcessingFailed
+        let (id, status) = (meta.id, status.as_u16());
+        Ok(match answer {
+            Some(Answer {
+                action,
+                is_skipped: false,
+                error: None,
+            }) => Some(action),
+            Some(Answer {
+                is_skipped, error, ..
+            }) => {
+                let failed = error.is_some();
+                tracing::warn!(id, status, is_skipped, failed, "MX_SPAM_NOT_SCANNED");
+                None
+            }
+            None => {
+                tracing::warn!(id, status, "MX_SPAM_NOT_SCANNED");
+                None
             }
         })
     }
@@ -683,7 +699,7 @@ pub mod tests {
     }
     fn meta(recipients: &[String]) -> Meta<'_> {
         Meta {
-            peer: "203.0.113.9".parse().unwrap(),
+            peer: Some("203.0.113.9".parse().unwrap()),
             helo: "mail.example.org",
             mail_from: "sender@example.org",
             recipients,
@@ -924,7 +940,7 @@ pub mod tests {
                 } else {
                     let size = (CHUNKS * CHUNK) as u64;
                     let spam = scanner.checkv2(chunks, size, &meta(&recipients)).await;
-                    assert_eq!(name(spam.unwrap()), "Pass");
+                    assert_eq!(spam.unwrap().as_deref(), Some("no action"));
                 }
             };
             let release = async {
@@ -1224,7 +1240,7 @@ pub mod tests {
         let scanner = fakes.scanner();
         scanner.scan(&stored, &meta(&recipients)).await.unwrap();
         let null = Meta {
-            peer: "::ffff:203.0.113.9".parse().unwrap(),
+            peer: Some("::ffff:203.0.113.9".parse().unwrap()),
             mail_from: "",
             ..meta(&recipients[..1])
         };
@@ -1374,8 +1390,8 @@ pub mod tests {
             (clean.clone(), scanned.clone(), true),
             // Whatever rspamd makes of a message without much in it.
             (clean.clone(), action("reject"), true),
-            // They answer, and scan nothing, or not now.
-            (clean.clone(), action("soft reject"), false),
+            (clean.clone(), action("soft reject"), true),
+            // They answer, and scan nothing.
             (clamd_says("PONG"), scanned.clone(), false),
             (clamd_says("UNKNOWN COMMAND"), scanned.clone(), false),
             (
@@ -1414,13 +1430,17 @@ pub mod tests {
             ),
             (clean.clone(), Say(vec![]), false),
         ] {
-            fakes.clamd.script([clamd.clone()]);
-            fakes.rspamd.script([rspamd]);
-            let Say(said) = clamd else { panic!() };
-            let said = String::from_utf8(said).unwrap();
+            // Not scripted: when one fails, the other may not have been called yet.
+            fakes.clamd.always(clamd.clone());
+            fakes.rspamd.always(rspamd.clone());
+            let said = [clamd, rspamd].map(|act| match act {
+                Say(answer) => String::from_utf8(answer).unwrap(),
+                _ => panic!(),
+            });
             assert_eq!(scanner.probe().await, works, "{said:?}");
         }
         let (clamd, rspamd) = (&fakes.clamd.calls()[0], &fakes.rspamd.calls()[0]);
+        assert_eq!(rspamd.header("ip"), [""; 0]);
         assert_eq!(clamd.line, "zINSTREAM\0");
         assert_eq!(rspamd.line, "POST /checkv2 HTTP/1.1");
         assert!(clamd.end && clamd.body == rspamd.body && clamd.body.ends_with(b"\r\n"));
