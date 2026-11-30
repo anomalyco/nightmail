@@ -228,7 +228,7 @@ pub async fn serve(
     let mut body = vec![];
     let mut message: Option<Message> = None;
     let mut messages = 0;
-    // Whether a recipient's host so far is one the API wants to be asked about.
+    // Whether a recipient's host of this transaction is one the API wants to be asked about.
     let mut ask = false;
     loop {
         let until = message.as_ref().map_or(deadline, Message::deadline);
@@ -262,6 +262,8 @@ pub async fn serve(
             let step = match mx.next(&mut src, &mut body) {
                 Step::Rcpt(address) => {
                     let host = server.recipient(&address, peer.ip).await;
+                    // The first accepted recipient is a new transaction's.
+                    ask &= !mx.recipients().is_empty();
                     ask |= host == Host::Claimed { ask: true };
                     mx.rcpt(match host {
                         Host::Claimed { .. } => RcptDecision::Accept,
@@ -2312,6 +2314,28 @@ pub mod tests {
         // Recorded nothing without saying why: not a refusal.
         assert_eq!(lab.deliver(BODY).await, LATER);
         assert_eq!(lab.api.drops.calls(), 0);
+        // Nor about the later messages of a connection that had a recipient of such a host.
+        lab.api.claim("t2.example.net");
+        lab.api.ask("t2.example.net");
+        let mut client = lab.open().await;
+        let (one, asked) = ("b@t1.example.net", "b@t2.example.net");
+        for (to, reset, calls) in [
+            (vec![asked], false, 1),
+            (vec![one], false, 1),
+            (vec![one, asked], false, 2),
+            (vec![asked, one], false, 3),
+            (vec![asked], true, 3),
+            (vec![one], false, 3),
+        ] {
+            client.envelope(&to).await.unwrap();
+            if reset {
+                assert_eq!(client.say("RSET").await, "250 2.0.0 Ok");
+                continue;
+            }
+            let reply = client.data(BODY).await;
+            assert!(accepted(&reply).is_some(), "{reply}");
+            assert_eq!(lab.api.drops.calls(), calls, "{to:?}");
+        }
         lab.holds(&[]);
     }
     #[tokio::test]

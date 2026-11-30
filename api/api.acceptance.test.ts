@@ -48957,6 +48957,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // On: some of their mail is dropped, so the server asks first.
       runtime.config.builtinDomain = parent;
       assert.deepEqual([await claimed(builtin), await claimed(builtin.toUpperCase()), await claimed(parent)], [{ claimed: true, ask: true }, { claimed: true, ask: true }, { claimed: false }]);
+      // Turned off for abuse, it is still a built-in name (route() holds its mail as for any removed host).
+      await db.query("UPDATE builtin_domains SET revoked_at=now(),revoked_reason='fixture' WHERE workspace_id=$1", [other]);
+      assert.deepEqual(await claimed(builtin), { claimed: true, ask: true });
+      runtime.config.builtinDomain = undefined;
+      assert.deepEqual(await claimed(builtin), { claimed: false });
+      runtime.config.builtinDomain = parent;
+      // A name's receiving row counts whatever its claim is, as it does for route()'s hold.
+      await db.query('INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,receiving_host) VALUES($1,$2,$3,$4,$5,$6,NULL)', [unique('mdom'), f.wid, unique('dom'), sends, f.region, 'disabled']);
+      assert.deepEqual(await claimed(sends), { claimed: true });
+      await db.query('DELETE FROM mailbox_domains WHERE name=$1', [sends]);
       runtime.config.platformDomainWorkspace = other;
       assert.deepEqual(await claimed(parent), { claimed: true, ask: true });
       for (const host of [f.host, only]) assert.deepEqual(await claimed(host), { claimed: true }, host);
@@ -48998,8 +49008,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // A domain of a workspace's own keeps its spam, and keeps the message of a mixed transaction.
       await check('own domain', [to], spam, false);
       await check('both', [b, to], spam, false);
-      // The parent's own name: its role addresses only, and not their spam either.
+      // The parent's own name: its role addresses only, their spam too.
       await check('role address', [`postmaster@${parent}`], {}, false);
+      await check('spam to a role address', [`postmaster@${parent}`], spam, false);
       await check('role address, in capitals', [`ABUSE@${parent.toUpperCase()}`], {}, false);
       for (const local of ['inbox', 'postmasters', 'postmaster+x']) await check(local, [`${local}@${parent}`], {}, true);
       await check('another and a role address', [`inbox@${parent}`, `abuse@${parent}`], {}, false);
