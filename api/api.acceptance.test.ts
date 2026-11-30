@@ -11663,17 +11663,23 @@ describe('Hosted MCP OAuth and tools', () => {
         error(await send('GET', '/v1/support/notes', session(colleague, gamma)), 403, 'SUPPORT_GRANT_REQUIRED');
         error(await send('POST', '/v1/support/notes', { authorization: `Bearer nm_support_${hex()}` }, { text: 'With a bearer.' }), 403, 'SUPPORT_GRANT_REQUIRED');
 
-        // Shown to the same person in any of their conversations, never to another member of the workspace.
-        const expected = [['Prefers short answers.', gamma], ['Query ignored.', gamma], ['Delta sends receipts.', delta], ['y'.repeat(1000), gamma]];
+        // Shown to the same person in their conversations about the workspace each was written in, never to another member of it.
+        const expected = [['Prefers short answers.', gamma], ['Query ignored.', gamma], ['y'.repeat(1000), gamma]];
         assert.deepEqual(await notes(inGamma), expected);
-        assert.deepEqual(await notes(inDelta), expected);
+        assert.deepEqual(await notes(inDelta), [['Delta sends receipts.', delta]]);
+        // An untagged note (one written in a chat about no workspace) is shown in every chat of theirs.
+        await db.query(`INSERT INTO support_notes(id, user_id, workspace_id, conversation_id, author, text) VALUES ($1, $2, NULL, $3, 'agent', 'Untagged.')`, [unique('snt'), writer.userId, inGamma]);
+        assert.deepEqual([(await notes(inGamma)).at(-1), (await notes(inDelta)).at(-1)], [['Untagged.', null], ['Untagged.', null]]);
+        await db.query("DELETE FROM support_notes WHERE user_id = $1 AND text = 'Untagged.'", [writer.userId]);
         const colleagues = await chat(colleague, gamma);
         assert.deepEqual(await notes(colleagues), []);
         await write(colleagues, 'The colleague’s own note.');
         assert.deepEqual(await notes(inGamma), expected);
-        // Once the person leaves Delta, its notes disappear; the others remain.
+        // Once the person leaves Delta, its notes are read back nowhere, not even in the conversation about Delta.
         await db.query('DELETE FROM workspace_members WHERE user_id = $1 AND workspace_id = $2', [writer.userId, delta]);
-        assert.deepEqual(await notes(inGamma), expected.filter(([, workspace]) => workspace !== delta));
+        assert.deepEqual(await notes(inGamma), expected);
+        const left = await stamped(inDelta, 'GET', '/v1/support/notes');
+        assert.ok(left.status !== 200 || !left.body.data.some((n: Json) => n.workspaceId === delta), JSON.stringify(left.body));
         ok(reply(await platform.closeConversation(inDelta)));
         error(await stamped(inDelta, 'POST', '/v1/support/notes', { text: 'After the end.' }), 403, 'SUPPORT_GRANT_REQUIRED');
 
