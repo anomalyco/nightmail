@@ -59745,6 +59745,7 @@ async function hostedHarness(fixtureUrl: string, rustFront: { bin: string; mode:
     openssl('req', '-x509', ...newKey, '-extensions', 'root', '-subj', '/CN=hosted-http test root', '-days', '1', '-keyout', tls('root.key'), '-out', tls('root.crt'));
     openssl('req', '-new', ...newKey, '-subj', '/CN=127.0.0.1', '-keyout', tls('stub.key'), '-out', tls('stub.csr'));
     openssl('x509', '-req', '-in', tls('stub.csr'), '-CA', tls('root.crt'), '-CAkey', tls('root.key'), '-set_serial', '1', '-days', '1', '-extfile', tls('tls.cnf'), '-extensions', 'leaf', '-out', tls('stub.crt'));
+    rmSync(tls('root.key')); // the root's key has signed its one leaf: nothing more can be issued under this root
     const calls: HostedCall[] = [], answers: HostedAnswer[] = [], sockets = new Set<import('node:net').Socket>(), waiting: ((call: HostedCall) => void)[] = [];
     const stub = https.createServer({ key: readFileSync(tls('stub.key')), cert: readFileSync(tls('stub.crt')) }, (req, res) => {
       const chunks: Buffer[] = [];
@@ -59796,7 +59797,8 @@ async function hostedHarness(fixtureUrl: string, rustFront: { bin: string; mode:
     const publicUrl = 'http://127.0.0.1';
     const nodeEnv = { ...base, HOST: '127.0.0.1', PORT: '0', PUBLIC_URL: publicUrl, BANE_ROOT_SECRET: Buffer.from(randomBytes(36)).toString('hex'),
       JEV_ENDPOINT: 'https://127.0.0.1:' + stubPort + '/v1/systemone', NODE_EXTRA_CA_CERTS: tls('root.crt'),
-      ...(process.env.ACCOUNT_ISSUER ? { ACCOUNT_ISSUER: process.env.ACCOUNT_ISSUER } : {}) };
+      // The shard's issuer when it is a loopback one; a caller's real issuer never reaches the children (hosted.env's stands).
+      ...(process.env.ACCOUNT_ISSUER && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(process.env.ACCOUNT_ISSUER).hostname) ? { ACCOUNT_ISSUER: process.env.ACCOUNT_ISSUER } : {}) };
     const nodeBase = await ready('node', start('node', process.execPath, ['--import', 'tsx', '--import', fileURLToPath(new URL('loopback-only.mjs', HOSTED_FIXTURES)), 'src/server.ts'], nodeEnv));
     if (!logs.node!.includes('HOSTED_TEST_NETWORK_GUARD on')) throw new Error('The hosted server started without loopback-only.mjs.');
     t = lap('node', t);
@@ -59899,6 +59901,7 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
     const harness = h; await harness?.stop(); if (!harness) return;
     console.log('hosted screened send over HTTP: the screen step of the passed sends that asked the classifier, ms: ' + harness.sent.filter(x => x.asked && x.screenMs).map(x => x.screenMs).join(' '));
     assert.deepEqual(harness.refused(), []);
+    assert.ok(outruns <= 2, 'The stub outran the classifier deadline ' + outruns + ' times in this group: more than a busy machine explains.');
   });
   const MAIN = 'main', main = () => hostedWorkspace(MAIN);
   const mail = (subject: string, more: Record<string, unknown> = {}) => ({ from: 'sender@example.com', to: 'reader@example.net', subject, text: 'Text of ' + subject, ...more });
@@ -59957,11 +59960,14 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
   // TypeScript's 500 ms classifier deadline is not configurable and the stub answers from this process: on a machine that stalls
   // for longer, a send meant to be judged is held. That attempt proves nothing either way, so the whole test body runs again
   // (fresh key, fresh content), at most three times. A mail held sooner than the deadline is not such an attempt: it fails.
+  // Every such retry is printed and counted; more than two in the group is a failure (the after hook), so a real timeout that
+  // only happens sometimes cannot hide behind them.
+  let outruns = 0;
   class Outrun extends Error {}
   const judged = (r: HostedReply) => { if (hostedOutran(r)) throw new Outrun('The classifier deadline passed before the stub answered: ' + r.headers.get('server-timing')); return r; };
   const patiently = async (body: (n: number) => Promise<void>) => {
     for (let n = 1; ; n++) {
-      try { return await body(n); } catch (error) { if (!(error instanceof Outrun) || n === 3) throw error; }
+      try { return await body(n); } catch (error) { if (!(error instanceof Outrun) || n === 3) throw error; outruns++; console.log('hosted screened send over HTTP: attempt ' + n + ' outran the classifier deadline, running again: ' + error.message); }
       await new Promise(r => setTimeout(r, 250)); h.answers.length = 0;
     }
   };
