@@ -10980,6 +10980,8 @@ describe('Hosted MCP OAuth and tools', () => {
         ok(await stamped(chats.member, 'GET', `/v1/support/emails/${routed}`));
         error(await stamped(chats.member, 'GET', `/v1/support/emails/${stored}`), 404);
         ok(await stamped(chats.owner, 'GET', `/v1/support/emails/${stored}`));
+        await db.query(`UPDATE mail_messages SET verdicts='{"dmarc":"PASS","author":{"verified":true}}' WHERE id=$1`, [stored]);
+        assert.deepEqual(ok(await stamped(chats.owner, 'GET', `/v1/support/emails/${stored}`)).authentication, { dmarc: 'PASS' });
       });
 
       await t.test('4 removal: the next request drops a workspace the person left, and scope reports shrunk once it had been read', async () => {
@@ -47330,8 +47332,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   // addresses of one workspace, and what each address's inbox shows.
   async function deliveriesFixture(t: TestContext, runtime: import('./src/core/types.js').Runtime, db: pg.Client, local: (method: string, path: string, body?: Json) => Promise<Reply>, fetch: (request: Request) => Promise<Response>) {
     const [{ acceptInboundNotification, mailboxIngestJobs }, { replyRecipients }] = await Promise.all([import('./src/mailbox/ingest/pipeline.js'), import('./src/mailbox/send.js')]);
-    const f = await mxFixture(t, runtime, db, fetch), inbox = `inbox@${f.host}`, second = `second@${f.host}`, author = 'alice@sender.example';
-    const boxes = { inbox: ok(await local('POST', '/v1/inbound/addresses', { address: inbox }), 201).id as string, second: ok(await local('POST', '/v1/inbound/addresses', { address: second }), 201).id as string };
+    const f = await mxFixture(t, runtime, db, fetch), inbox = `inbox@${f.host}`, second = `second@${f.host}`, third = `third@${f.host}`, author = 'alice@sender.example';
+    const boxes = { inbox: ok(await local('POST', '/v1/inbound/addresses', { address: inbox }), 201).id as string, second: ok(await local('POST', '/v1/inbound/addresses', { address: second }), 201).id as string, third: ok(await local('POST', '/v1/inbound/addresses', { address: third }), 201).id as string };
     type Verdicts = { spf: string; dkim: string; dmarc: string; spam: string; virus: string };
     // extra: header lines added after the Message-ID; parts: sent as multipart, with this many attachments after the text.
     type Copy = { replyTo?: string; signed?: boolean; envelope: string; verdicts: Verdicts; extra?: string; parts?: number };
@@ -47382,14 +47384,23 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         FROM mailbox_messages l JOIN mail_messages m ON m.id=l.message_id WHERE l.mailbox_id=$1 AND m.message_id=$2 ORDER BY m.received_at,m.id`, [boxes[address], messageId])).rows.map(r => ({
           delivery: r.ses_message_id, replyTo: r.reply_to.map((a: Json) => a.address), auth: [r.verdicts.spf, r.verdicts.dkim, r.verdicts.dmarc].join('/'), spam: r.spam,
           signedBytes: Buffer.from(f.stored.get(r.raw_key)!).toString('latin1').includes('DKIM-Signature'), verified: r.reply_author_verified, spamLabel: r.labels.includes('spam') }));
-      return { messageId, sent, deliver, ingestTogether, rows, seen };
+      // Makes every stored copy a message stored before results were recorded.
+      const unrecorded = () => db.query("UPDATE mail_messages SET verdicts=verdicts-'author' WHERE workspace_id=$1 AND message_id=$2", [f.wid, messageId]);
+      return { messageId, sent, deliver, ingestTogether, rows, seen, unrecorded };
     };
     // What each copy shows, as seen through an inbox, without the delivery it came from.
     const looks = (c: Copy) => ({ replyTo: c.replyTo ? [c.replyTo] : [], auth: [c.verdicts.spf, c.verdicts.dkim, c.verdicts.dmarc].join('/'), spam: c.verdicts.spam !== 'PASS',
       signedBytes: !!c.signed, verified: c.verdicts.dmarc === 'PASS', spamLabel: false });
     const own = (id: string, c: Copy) => ({ delivery: id, ...looks(c) });
     const replyTo = (row: Json) => replyRecipients({ direction: 'inbound', replyTo: row.reply_to, fromName: row.from_name, fromAddress: row.from_address, to: row.to, cc: row.cc } as never, [inbox, second], false).to;
-    return { f, inbox, second, boxes, author, pass, signed, unsigned, sole, doubled, message, looks, own, replyTo };
+    // Runs what follows with the store function as it was before migration 603 (392's), then puts 603's back.
+    const asBefore = async (run: () => Promise<unknown>) => {
+      const definition = async (file: string) => { const sql = await readFile(`migrations/${file}`, 'utf8'), at = sql.indexOf('CREATE OR REPLACE FUNCTION public.mail_store_ritual_plan('), end = 'END $function$;'; return sql.slice(at, sql.indexOf(end, at) + end.length); };
+      await db.query(await definition('392_time_ordered_ids.sql'));
+      await run();
+      await db.query(await definition('603_inbound_keep_deliveries_apart.sql'));
+    };
+    return { f, inbox, second, third, boxes, author, pass, signed, unsigned, sole, doubled, message, looks, own, replyTo, asBefore };
   }
   for (const via of ['ses', 'mx'] as const) {
     const source = via === 'ses' ? 'SES' : 'our own mail server';
@@ -47477,6 +47488,80 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           const m = message(), a = await m.deliver(via, signed, [inbox], { ingest: false }), b = await m.deliver(via, signed, [second], { ingest: false });
           await m.ingestTogether([a, b]);
           assert.deepEqual([(await m.rows()).length, await m.seen('inbox'), await m.seen('second')], [1, [own(a, signed)], [own(a, signed)]]);
+        });
+      });
+    });
+    test(`received mail through ${source}: a later delivery becomes a stored message only on the author-verified result recorded with that message`, async t => {
+      await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+        const { f, inbox, second, third, boxes, signed, sole, doubled, message, own, asBefore } = await deliveriesFixture(t, runtime, db, local, fetch);
+        const nobody = `nobody@${f.host}`, verified = (id: string) => ({ ...own(id, sole), verified: true });
+        const ids = async (m: ReturnType<typeof message>) => (await m.rows()).map(r => r.ses_message_id);
+        const recorded = async (m: ReturnType<typeof message>) => (await m.rows()).map(r => [r.ses_message_id, r.verdicts.author]);
+        await t.test('every stored message records its own result, ingested alone or together with others', async () => {
+          const one = message(), two = message(), three = message(), a = await one.deliver(via, sole, [inbox]);
+          const b = await two.deliver(via, sole, [inbox], { ingest: false }), c = await three.deliver(via, doubled, [nobody], { ingest: false });
+          await two.ingestTogether([b, c]);
+          assert.deepEqual([await recorded(one), await recorded(two), await recorded(three)], [[[a, { verified: true }]], [[b, { verified: true }]], [[c, { verified: false }]]]);
+        });
+        await t.test('the record is in no response', async () => {
+          const m = message();
+          await m.deliver(via, sole, [inbox]);
+          const [row] = await m.rows(), detail = ok(await local('GET', `/v1/inbound/messages/${row.id}?includeDelivery=true&includeAuthentication=true`));
+          assert.deepEqual(detail.verdicts, { ...sole.verdicts, forwardEligible: true });
+          assert.ok(!('author' in detail) && !('author' in detail.authentication));
+        });
+        // The state the previous store function left: a message stored before results were recorded, whose own author was
+        // not verified, with an inbox entry a later verified delivery filed as verified.
+        await t.test('a message stored before results were recorded, with an inbox entry filed as verified, does not take a verified delivery', async () => {
+          const m = message(), a = await m.deliver(via, doubled, [nobody]);
+          await asBefore(() => m.deliver(via, sole, [inbox]));
+          await m.unrecorded();
+          assert.deepEqual([await ids(m), (await m.seen('inbox')).map(e => [e.delivery, e.verified])], [[a], [[a, true]]]);
+          const b = await m.deliver(via, sole, [second]);
+          assert.deepEqual([await ids(m), await m.seen('second')], [[a, b], [verified(b)]]);
+        });
+        await t.test('nor does it once its unverified entries were removed', async () => {
+          const m = message(), a = await m.deliver(via, doubled, [inbox]);
+          await asBefore(() => m.deliver(via, sole, [second]));
+          await m.unrecorded();
+          await db.query('DELETE FROM mailbox_messages l USING mail_messages m WHERE m.id=l.message_id AND l.mailbox_id=$1 AND m.message_id=$2', [boxes.inbox, m.messageId]);
+          assert.deepEqual([await ids(m), (await m.seen('second')).map(e => [e.delivery, e.verified])], [[a], [[a, true]]]);
+          const b = await m.deliver(via, sole, [third]);
+          assert.deepEqual([await ids(m), await m.seen('third')], [[a, b], [verified(b)]]);
+        });
+        await t.test('a message without a recorded result takes an unverified delivery', async () => {
+          const m = message(), a = await m.deliver(via, doubled, [nobody]);
+          await m.unrecorded();
+          await m.deliver(via, doubled, [inbox]);
+          await m.deliver(via, doubled, [second]);
+          assert.deepEqual([await ids(m), await m.seen('inbox'), await m.seen('second')], [[a], [own(a, doubled)], [own(a, doubled)]]);
+        });
+        await t.test('and not a verified one, also when its own entry is verified; the next becomes the copy that has the record', async () => {
+          const m = message(), a = await m.deliver(via, sole, [inbox]);
+          await m.unrecorded();
+          const b = await m.deliver(via, sole, [second]);
+          await m.deliver(via, sole, [third]);
+          assert.deepEqual([await ids(m), await m.seen('inbox'), await m.seen('second'), await m.seen('third')], [[a, b], [verified(a)], [verified(b)], [verified(b)]]);
+        });
+        for (const [label, copy] of [['DMARC', signed], ['one aligned signature', sole]] as const) await t.test(`one message, verified by ${label}, to two addresses as two deliveries is one message`, async () => {
+          const m = message(), a = await m.deliver(via, copy, [inbox]);
+          await m.deliver(via, copy, [second]);
+          const entry = [{ ...own(a, copy), verified: true }];
+          assert.deepEqual([await recorded(m), await m.seen('inbox'), await m.seen('second')], [[[a, { verified: true }]], entry, entry]);
+        });
+        await t.test('a verified message stored for an address with no inbox takes a later verified delivery', async () => {
+          const m = message(), a = await m.deliver(via, sole, [nobody]);
+          await m.deliver(via, sole, [inbox]);
+          assert.deepEqual([await ids(m), await m.seen('inbox')], [[a], [verified(a)]]);
+        });
+        await t.test('with routing on: one message to two addresses is one message, and a message without a recorded result takes no verified delivery', async () => {
+          await db.query('INSERT INTO mail_routing_state(workspace_id,version) VALUES ($1,1)', [f.wid]);
+          const m = message(), a = await m.deliver(via, sole, [inbox]);
+          await m.deliver(via, sole, [second]);
+          assert.deepEqual([await recorded(m), await m.seen('inbox'), await m.seen('second')], [[[a, { verified: true }]], [verified(a)], [verified(a)]]);
+          await m.unrecorded();
+          const b = await m.deliver(via, sole, [third]);
+          assert.deepEqual([await ids(m), await m.seen('third')], [[a, b], [verified(b)]]);
         });
       });
     });
@@ -47976,7 +48061,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         for(const {type,payload} of items){if(payload.mid==='spoof')await assert.rejects(run(type,payload),{code:'MAILBOX_STAGING_ENVELOPE_UNKNOWN'});else {await run(type,payload);await run(type,payload);}}
         assert.deepEqual(quarantined,['quarantine/spoof']);assert.equal((await jobs('mailbox.ingest')).length,1);
         await run('mailbox.ingest',{sesMessageId:'orphan'});
-        assert.deepEqual((await db.query("SELECT envelope_to,verdicts FROM mail_messages WHERE workspace_id=$1 AND ses_message_id='orphan'",[wid])).rows,[{envelope_to:['blind@receive.example'],verdicts:{spam:'FAIL',virus:'PASS',forwardEligible:false}}]);
+        assert.deepEqual((await db.query("SELECT envelope_to,verdicts FROM mail_messages WHERE workspace_id=$1 AND ses_message_id='orphan'",[wid])).rows,[{envelope_to:['blind@receive.example'],verdicts:{spam:'FAIL',virus:'PASS',forwardEligible:false,author:{verified:false}}}]);
         const spoof=items.find(j=>j.payload.mid==='spoof')!;
         for(stageError of ['NoSuchKey','NotFound','PreconditionFailed']) await run(spoof.type,spoof.payload);
         stageError='AccessDenied';for(const item of [j,spoof])await assert.rejects(run(item.type,item.payload),{code:'MAILBOX_STAGING_ACCESS_DENIED',retryable:false});

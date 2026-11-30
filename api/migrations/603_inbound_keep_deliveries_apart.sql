@@ -1,7 +1,9 @@
 SET LOCAL lock_timeout='2s';
 -- Received mail: a later delivery of a stored Message-ID becomes that stored message only when the two agree on who it is
--- from, where replies go, how it was addressed and dated, its content and attachments, and how it was authenticated and
--- scanned (SPF, DKIM, DMARC, spam, virus, the forward check and the author-verified result).
+-- from (address, display name, envelope sender domain), where replies go, how it was addressed and dated, its stored text,
+-- HTML and attachments, and how it was authenticated and scanned (SPF, DKIM, DMARC, spam, virus, the forward check and the
+-- author-verified result recorded with the stored message; one stored without a recorded result takes only a delivery
+-- whose author is not verified). Other headers, the MIME layout and the raw message are not compared.
 -- Otherwise it is stored as a message of its own, as a delivery with a different Subject always was, in the thread of
 -- the first copy. Deliveries of one message that agree (the same message delivered again, a delivery repeated after a
 -- lost reply, one message to several addresses arriving separately) are still one message. A delivery is compared with
@@ -46,11 +48,11 @@ BEGIN
   ), extended AS (UPDATE mail_messages old SET envelope_to=(SELECT jsonb_agg(a ORDER BY n) FROM (SELECT a,min(n) AS n FROM jsonb_array_elements_text(old.envelope_to||x.envelope_to) WITH ORDINALITY e(a,n) GROUP BY a) u),lifecycle=CASE WHEN 'kept' IN (old.lifecycle,x.lifecycle) THEN 'kept' WHEN x.lifecycle='default' THEN 'default' ELSE old.lifecycle END,raw_bucket=CASE WHEN (old.lifecycle='ephemeral' OR x.lifecycle='kept') THEN x.raw_bucket ELSE old.raw_bucket END,raw_key=CASE WHEN (old.lifecycle='ephemeral' OR x.lifecycle='kept') THEN x.raw_key ELSE old.raw_key END FROM delivery x WHERE old.workspace_id=x.workspace_id AND old.id=x.id RETURNING old.*
   ), promoted_files AS (UPDATE mail_attachments a SET bucket=f->>'bucket',storage_key=f->>'storageKey' FROM extended x,jsonb_array_elements(file_items) f WHERE x.lifecycle IN ('default','kept') AND a.workspace_id=x.workspace_id AND a.message_id=x.id AND a.id=f->>'id' AND a.storage_key LIKE 'e/%'), input AS MATERIALIZED (SELECT x.* FROM delivery x WHERE NOT EXISTS(SELECT FROM extended)
   ), known AS MATERIALIZED (
-    -- A delivery is the stored message only if they agree on everything a recipient sees: who it is from, where replies
-    -- go, its addressing and dates, its content and attachments, and how it was authenticated and scanned. Otherwise it
-    -- is stored as its own message. Copies kept apart share the first copy's thread (below), so the copies compared are
-    -- the first copy and, of the thread's 200 most recent messages, the 8 most recent other copies of this Message-ID; in
-    -- a longer thread an agreeing copy outside those is not found and the delivery is stored as a message of its own.
+    -- A delivery is the stored message only if they agree on who it is from, where replies go, its addressing and dates,
+    -- its stored text, HTML and attachments, and how it was authenticated and scanned. Otherwise it is stored as its own
+    -- message. Copies kept apart share the first copy's thread (below), so the copies compared are the first copy and, of
+    -- the thread's 200 most recent messages, the 8 most recent other copies of this Message-ID; in a longer thread an
+    -- agreeing copy outside those is not found and the delivery is stored as a message of its own.
     -- The earliest agreeing copy is the one it becomes.
     SELECT old.* FROM input x JOIN mail_message_ids i USING(workspace_id,message_id)
     JOIN mail_messages first ON first.id=i.mail_message_id AND first.workspace_id=x.workspace_id AND first.direction='inbound'
@@ -74,10 +76,10 @@ BEGIN
         AND octet_length(o.text) IS NOT DISTINCT FROM octet_length(x.text) AND octet_length(o.html) IS NOT DISTINCT FROM octet_length(x.html)
       THEN CASE WHEN ARRAY(SELECT jsonb_build_array(sha256,filename,content_type,disposition,content_id) FROM mail_attachments WHERE message_id=o.id ORDER BY 1)
           =ARRAY(SELECT jsonb_build_array(f->>'sha256',f->>'filename',f->>'contentType',f->>'disposition',f->>'contentId') FROM jsonb_array_elements(file_items) f ORDER BY 1)
-        -- Its inbox entries were filed with this delivery's author-verified result; a verified delivery needs that result
-        -- on record (recorded with the verdicts, or an inbox entry), so a copy stored without one takes only an unverified one.
+        -- The copy's own author-verified result, recorded when it was stored, is this delivery's; a copy stored without one
+        -- takes only an unverified delivery. None of its inbox entries was filed with the other result.
         AND NOT EXISTS(SELECT FROM mailbox_messages e WHERE e.message_id=o.id AND e.reply_author_verified IS DISTINCT FROM coalesce((msg->>'reply_author_verified')::boolean,false))
-        AND (NOT coalesce((msg->>'reply_author_verified')::boolean,false) OR (o.verdicts->>'ritualVerified')::boolean IS TRUE OR EXISTS(SELECT FROM mailbox_messages e WHERE e.message_id=o.id))
+        AND coalesce((o.verdicts#>>'{author,verified}')::boolean,false)=coalesce((msg->>'reply_author_verified')::boolean,false)
       THEN o.text IS NOT DISTINCT FROM x.text AND o.html IS NOT DISTINCT FROM x.html ELSE false END ELSE false END
       ORDER BY o.received_at,o.id LIMIT 1) pick
     JOIN mail_messages old ON old.id=pick.id
