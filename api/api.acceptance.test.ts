@@ -11621,6 +11621,15 @@ describe('Hosted MCP OAuth and tools', () => {
         await sent(sealed, 'Allow forwarding?', { sealed: true, text: `Open https://nightmail.dev/v1/forwarding/confirm/${confirm} and choose Allow.`, html: `<a href="https://nightmail.dev/v1/forwarding/confirm/${confirm}">Allow</a>` });
         await sent(news, `News ${unsubscribe}`, { text: `Unsubscribe: https://nightmail.dev/u/${unsubscribe}`, html: `<a href="https://nightmail.dev/u/${unsubscribe}">Unsubscribe</a>` });
         await db.query(`INSERT INTO sending_email_events(id, workspace_id, email_id, type, simulated, data) VALUES ($1, $2, $3, 'click', true, $4)`, [unique('evt'), kappa, news, JSON.stringify({ link: `https://nightmail.dev/u/${unsubscribe}` })]);
+        // Subjects the screen and campaign reads cut to 120 characters: one whose link straddles the cut (122 characters,
+        // ending in a whole unsubscribe token), and a short one holding a whole token.
+        const straddle = `u_${'c3'.repeat(32)}`, cutSubject = `${'Weekly update for our readers, with news and offers: '.padEnd(56, '.')}${straddle}`, rejected = unique('email');
+        assert.equal(cutSubject.length, 122);
+        await sent(rejected, cutSubject, {});
+        await db.query("UPDATE sending_emails SET status = 'rejected', error_code = 'CONTENT_REJECTED_SPAM' WHERE id = $1", [rejected]);
+        const campaign = async (subject: string) => { const id = unique('cmp'); await db.query('INSERT INTO sending_campaigns(id, workspace_id, draft) VALUES ($1, $2, $3)', [id, kappa,
+          { name: 'Update', from: 'news@shop.example.com', fromName: 'Shop', region: REGION, subject, html: '<p>Updates.</p>', audience: {}, attachments: [], defaults: {}, tracking: false }]); return id; };
+        const cutCampaign = await campaign(cutSubject), wholeCampaign = await campaign(`News ${unsubscribe}`);
         for (const [role, person] of Object.entries(people)) {
           const id = await chat(person, kappa, { shareContent: true });
           const notice = ok(await stamped(id, 'GET', `/v1/support/emails/${sealed}`));
@@ -11629,6 +11638,14 @@ describe('Hosted MCP OAuth and tools', () => {
             ok(await stamped(id, 'GET', `/v1/support/events?workspaceId=${kappa}&emailId=${news}`))].map(read => JSON.stringify(read));
           assert.deepEqual(reads.map(read => read.includes(unsubscribe)), [role !== 'member', role !== 'member', role !== 'member'], `${role}: the API’s rule for an unsubscribe link`);
           if (role === 'member') assert.ok(reads.every(read => read.includes('[redacted]')), 'Redacted, as the API redacts it.');
+          // Redacted whole, then cut: a member never gets part of a token; a manager gets the subject cut, as before.
+          const summaries = [ok(await stamped(id, 'GET', `/v1/support/screen?workspaceId=${kappa}`)).rejections.find((r: Json) => r.emailId === rejected).subject,
+            ok(await stamped(id, 'GET', `/v1/support/campaigns?workspaceId=${kappa}`)).data.find((r: Json) => r.id === cutCampaign).subject,
+            ok(await stamped(id, 'GET', `/v1/support/campaigns/${cutCampaign}?workspaceId=${kappa}`)).subject];
+          assert.deepEqual(summaries.map(subject => [subject.length <= 120, subject.includes('u_c3c3')]), Array(3).fill([true, role !== 'member']), `${role}: ${summaries.join(' | ')}`);
+          if (role === 'member') assert.ok(summaries.every(subject => subject.endsWith('[redacted]')), summaries.join(' | '));
+          const whole = ok(await stamped(id, 'GET', `/v1/support/campaigns/${wholeCampaign}?workspaceId=${kappa}`)).subject;
+          assert.equal(whole, role === 'member' ? 'News [redacted]' : `News ${unsubscribe}`);
           ok(reply(await platform.closeConversation(id)));
         }
       });

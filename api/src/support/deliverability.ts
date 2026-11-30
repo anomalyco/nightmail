@@ -26,8 +26,12 @@ function oneWorkspace(c: Ctx) {
   if (list.length !== 1) throw new ApiError(422, 'WORKSPACE_REQUIRED', `This conversation covers ${list.length} workspaces; aggregates read one. Pass workspaceId (see GET /v1/support/workspaces).`, 'workspaceId');
   return { workspaceId: list[0]!.id };
 }
-/** A campaign's subject as the customer's role reads it (campaigns/views.ts listedSubject): redacted capabilities without manage, after the cache every role shares. */
-const visibleSubject = <T extends { subject: string | null }>(c: Ctx, workspaceId: string, row: T): T => manages(c.get('support')!.workspaces, workspaceId) || !row.subject ? row : { ...row, subject: redactCapabilityText(row.subject) };
+/**
+ * A subject as the customer's role reads it (core/errors.ts redactCapabilityText, as campaigns/views.ts listedSubject), after
+ * the cache every role shares: redacted whole, then cut to 120 characters, so a cut never leaves part of a capability.
+ */
+const shownSubject = <S extends string | null>(c: Ctx, workspaceId: string, subject: S): S =>
+  (subject === null ? null : (manages(c.get('support')!.workspaces, workspaceId) ? subject : redactCapabilityText(subject)).slice(0, d.LIMITS.subject)) as S;
 /** The conversation's workspaces this read covers: all of them in scope (supportGate filtered them by the route's roles), or the workspaceId filter's one. */
 export const narrowed = (c: Ctx) => { const scope = c.get('support')!, filter = c.req.query('workspaceId'); return scope.workspaces.filter(w => !filter || w.id === filter).map(w => w.id); };
 const ids = (list: string[]) => sql`${sql.param(list)}::text[]`;
@@ -179,8 +183,7 @@ export function registerSupportDeliverability(app: App, meta: SupportMeta, Works
     path: '/v1/support/screen', request: { query: WorkspaceFilter.extend({ since: z.iso.datetime().optional().describe('Default and limit: 7 days ago.') }) }, responses: { 200: response(Screen), ...errors } }), async c => {
     const q = c.req.valid('query'), { workspaceId } = oneWorkspace(c), w = windowOf({ since: q.since }, 'day', 7 * DAY, 7 * DAY);
     const screen = await cached(c, 'screen', workspaceId, w.since, async () => ({ workspaceId, since: w.since, ...await d.supportRead(c.env.db, tx => d.screenActivity(tx, workspaceId, w.since)) }));
-    // Subjects as the customer's role reads them (core/errors.ts redactCapabilityText), after the cache every role shares.
-    return c.json(manages(c.get('support')!.workspaces, workspaceId) ? screen : { ...screen, rejections: screen.rejections.map(r => ({ ...r, subject: redactCapabilityText(r.subject) })) }, 200);
+    return c.json({ ...screen, rejections: screen.rejections.map(r => ({ ...r, subject: shownSubject(c, workspaceId, r.subject) })) }, 200);
   });
 
   // ---------- 5. campaigns ----------
@@ -209,7 +212,7 @@ export function registerSupportDeliverability(app: App, meta: SupportMeta, Works
     id: row.id, name: row.draft.name, state: row.state, createdAt: new Date(row.created_at).toISOString(), launchedAt: row.launched_at ? new Date(row.launched_at).toISOString() : null,
     scheduledAt: row.scheduled_at ? new Date(row.scheduled_at).toISOString() : null, stream: 'marketing' as const,
     audience: { listId: row.draft.audience?.listId ?? null, listName: row.list_name, segmentId: row.draft.audience?.segmentId ?? null, segmentName: row.segment_name, size: row.review_id ? row.total : row.list_size },
-    tracking: !!row.draft.tracking, from: row.draft.from || null, fromName: row.draft.fromName ?? null, replyTo: row.draft.replyTo ?? [], subject: row.draft.subject ? row.draft.subject.slice(0, d.LIMITS.subject) : null,
+    tracking: !!row.draft.tracking, from: row.draft.from || null, fromName: row.draft.fromName ?? null, replyTo: row.draft.replyTo ?? [], subject: row.draft.subject || null,
     previewTextLength: [...(row.draft.previewText ?? '')].length, pauseReason: row.pause_reason ? { code: row.pause_reason.code, message: row.pause_reason.message.slice(0, 300) } : null,
     waiting: row.waiting_reason && row.waiting_until ? { reason: row.waiting_reason, until: new Date(row.waiting_until).toISOString() } : null, quarantines: row.quarantines,
     stats: { counts: stats?.counts, totals: stats?.totals, rates: stats?.rates } as z.infer<typeof Stats>,
@@ -228,7 +231,7 @@ export function registerSupportDeliverability(app: App, meta: SupportMeta, Works
       const stats = await statsOf(tx, workspaceId, rows);
       return { workspaceId, data: rows.map(row => summary(row, stats.get(row.id))) };
     }));
-    return c.json({ ...listed, data: listed.data.map(row => visibleSubject(c, workspaceId, row)) }, 200);
+    return c.json({ ...listed, data: listed.data.map(row => ({ ...row, subject: shownSubject(c, workspaceId, row.subject) })) }, 200);
   });
   const campaignById = async (c: Ctx, tx: DbExecutor, id: string) => {
     const list = narrowed(c);
@@ -247,7 +250,7 @@ export function registerSupportDeliverability(app: App, meta: SupportMeta, Works
       return { workspaceId: row.workspace_id, ...summary(row, stats.get(row.id)), pacing,
         content: shared ? { html: row.draft.html ?? null, previewText: row.draft.previewText ?? null, sourceTemplateId: row.source_template_id } : null };
     }));
-    return c.json(visibleSubject(c, shown.workspaceId, shown), 200);
+    return c.json({ ...shown, subject: shownSubject(c, shown.workspaceId, shown.subject) }, 200);
   });
 
   // ---------- 6. lint ----------
