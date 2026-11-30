@@ -1,6 +1,7 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql, type SQL } from 'drizzle-orm';
-import { ApiError, errors, notFound } from '../core/errors.js';
+import { ApiError, errors, notFound, redactCapabilityText } from '../core/errors.js';
+import { manages } from './conversations.js';
 import { response } from '../core/http.js';
 import type { App, Ctx, DbExecutor } from '../core/types.js';
 import { cachedDashboardRead } from '../auth/dashboard-cache.js';
@@ -25,6 +26,8 @@ function oneWorkspace(c: Ctx) {
   if (list.length !== 1) throw new ApiError(422, 'WORKSPACE_REQUIRED', `This conversation covers ${list.length} workspaces; aggregates read one. Pass workspaceId (see GET /v1/support/workspaces).`, 'workspaceId');
   return { workspaceId: list[0]!.id };
 }
+/** A campaign's subject as the customer's role reads it (campaigns/views.ts listedSubject): redacted capabilities without manage, after the cache every role shares. */
+const visibleSubject = <T extends { subject: string | null }>(c: Ctx, workspaceId: string, row: T): T => manages(c.get('support')!.workspaces, workspaceId) || !row.subject ? row : { ...row, subject: redactCapabilityText(row.subject) };
 /** The conversation's workspaces this read covers: all of them in scope (supportGate filtered them by the route's roles), or the workspaceId filter's one. */
 export const narrowed = (c: Ctx) => { const scope = c.get('support')!, filter = c.req.query('workspaceId'); return scope.workspaces.filter(w => !filter || w.id === filter).map(w => w.id); };
 const ids = (list: string[]) => sql`${sql.param(list)}::text[]`;
@@ -175,7 +178,9 @@ export function registerSupportDeliverability(app: App, meta: SupportMeta, Works
   app.openapi(createRoute({ ...meta('getSupportScreen', 'The Hosted content screen over at most 7 days: hourly screened and rejected counts, and the last 50 rejections with subject, error code and the verdict in words. Never bodies, and never the screen’s score, model or threshold.'),
     path: '/v1/support/screen', request: { query: WorkspaceFilter.extend({ since: z.iso.datetime().optional().describe('Default and limit: 7 days ago.') }) }, responses: { 200: response(Screen), ...errors } }), async c => {
     const q = c.req.valid('query'), { workspaceId } = oneWorkspace(c), w = windowOf({ since: q.since }, 'day', 7 * DAY, 7 * DAY);
-    return c.json(await cached(c, 'screen', workspaceId, w.since, async () => ({ workspaceId, since: w.since, ...await d.supportRead(c.env.db, tx => d.screenActivity(tx, workspaceId, w.since)) })), 200);
+    const screen = await cached(c, 'screen', workspaceId, w.since, async () => ({ workspaceId, since: w.since, ...await d.supportRead(c.env.db, tx => d.screenActivity(tx, workspaceId, w.since)) }));
+    // Subjects as the customer's role reads them (core/errors.ts redactCapabilityText), after the cache every role shares.
+    return c.json(manages(c.get('support')!.workspaces, workspaceId) ? screen : { ...screen, rejections: screen.rejections.map(r => ({ ...r, subject: redactCapabilityText(r.subject) })) }, 200);
   });
 
   // ---------- 5. campaigns ----------
@@ -218,11 +223,12 @@ export function registerSupportDeliverability(app: App, meta: SupportMeta, Works
     path: '/v1/support/campaigns', request: { query: WorkspaceFilter.extend({ since: z.iso.datetime().optional().describe('Created at or after (default: 30 days ago).'), state: z.string().max(40).optional(),
       limit: z.coerce.number().int().min(1).max(d.LIMITS.rows).default(20) }) }, responses: { 200: response(z.object({ workspaceId: z.string(), computedAt: z.string(), data: z.array(CampaignSummary) })), ...errors } }), async c => {
     const q = c.req.valid('query'), { workspaceId } = oneWorkspace(c), since = q.since ?? new Date(Math.ceil(Date.now() / 60_000) * 60_000 - 30 * DAY).toISOString();
-    return c.json(await cached(c, 'campaigns', workspaceId, [since, q.state, q.limit], () => d.supportRead(c.env.db, async tx => {
+    const listed = await cached(c, 'campaigns', workspaceId, [since, q.state, q.limit], () => d.supportRead(c.env.db, async tx => {
       const { rows } = await campaignRows(tx, sql`p.workspace_id = ${workspaceId} AND p.created_at >= ${since}::timestamptz ${q.state ? sql`AND p.state = ${q.state}` : sql``}`, q.limit);
       const stats = await statsOf(tx, workspaceId, rows);
       return { workspaceId, data: rows.map(row => summary(row, stats.get(row.id))) };
-    })), 200);
+    }));
+    return c.json({ ...listed, data: listed.data.map(row => visibleSubject(c, workspaceId, row)) }, 200);
   });
   const campaignById = async (c: Ctx, tx: DbExecutor, id: string) => {
     const list = narrowed(c);
@@ -233,14 +239,15 @@ export function registerSupportDeliverability(app: App, meta: SupportMeta, Works
   app.openapi(createRoute({ ...meta('getSupportCampaign', 'One campaign: what the list shows, plus hourly send pacing and, only when the customer shared message content in its workspace, the draft content.'),
     path: '/v1/support/campaigns/{id}', request: { query: WorkspaceFilter, params: z.object({ id: z.string().max(120) }) }, responses: { 200: response(CampaignDetail), ...errors } }), async c => {
     const id = c.req.valid('param').id, scope = c.get('support')!;
-    return c.json(await cached(c, 'campaign', narrowed(c), [id, scope.contentWorkspaceId], () => d.supportRead(c.env.db, async tx => {
+    const shown = await cached(c, 'campaign', narrowed(c), [id, scope.contentWorkspaceId], () => d.supportRead(c.env.db, async tx => {
       const row = await campaignById(c, tx, id);
       const stats = await statsOf(tx, row.workspace_id, [row]), shared = scope.contentWorkspaceId === row.workspace_id;
       const { rows: pacing } = await tx.execute<{ at: string; emails: number }>(sql`SELECT to_char(date_trunc('hour', created_at, 'UTC') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24":00:00.000Z"') AS at, count(*)::int AS emails
         FROM sending_emails WHERE workspace_id = ${row.workspace_id} AND campaign_id = ${row.id} AND created_at >= now() - interval '72 hours' GROUP BY 1 ORDER BY 1`);
       return { workspaceId: row.workspace_id, ...summary(row, stats.get(row.id)), pacing,
         content: shared ? { html: row.draft.html ?? null, previewText: row.draft.previewText ?? null, sourceTemplateId: row.source_template_id } : null };
-    })), 200);
+    }));
+    return c.json(visibleSubject(c, shown.workspaceId, shown), 200);
   });
 
   // ---------- 6. lint ----------

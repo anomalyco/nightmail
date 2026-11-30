@@ -11605,7 +11605,27 @@ describe('Hosted MCP OAuth and tools', () => {
         error(await send('POST', path, session(owner, acme)), 404);
       });
 
-      await t.test('10 notes: written only through the stamp, for its person and the conversation’s workspace; read back only for that person while they belong to it; 50 kept', async () => {
+      await t.test('8b shared content follows the public API’s visibility: a sealed notice’s capability reaches no role; an app unsubscribe link is redacted for a member and shown to a manager', async () => {
+        const confirm = `fwd_${'0f'.repeat(32)}`, unsubscribe = `u_${'e2'.repeat(32)}`, sealed = unique('email'), news = unique('email');
+        const sent = (emailId: string, subject: string, snapshot: Json) => db.query(`INSERT INTO sending_emails(id, workspace_id, region, actor_key_id, from_address, to_addresses, cc_addresses, bcc_addresses, subject, status, snapshot, simulated)
+          VALUES ($1, $2, $3, 'fixture', 'sender@example.com', '["someone@example.org"]', '[]', '[]', $4, 'delivered', $5, true)`,
+          [emailId, acme, REGION, subject, JSON.stringify({ from: 'sender@example.com', to: ['someone@example.org'], cc: [], bcc: [], replyTo: [], region: REGION, kind: 'transactional', subject, attachments: [], tracking: false, ...snapshot })]);
+        await sent(sealed, 'Allow forwarding?', { sealed: true, text: `Open https://nightmail.dev/v1/forwarding/confirm/${confirm} and choose Allow.`, html: `<a href="https://nightmail.dev/v1/forwarding/confirm/${confirm}">Allow</a>` });
+        await sent(news, `News ${unsubscribe}`, { text: `Unsubscribe: https://nightmail.dev/u/${unsubscribe}`, html: `<a href="https://nightmail.dev/u/${unsubscribe}">Unsubscribe</a>` });
+        await db.query(`INSERT INTO sending_email_events(id, workspace_id, email_id, type, simulated, data) VALUES ($1, $2, $3, 'click', true, $4)`, [unique('evt'), acme, news, JSON.stringify({ link: `https://nightmail.dev/u/${unsubscribe}` })]);
+        for (const [role, person] of [['owner', owner], ['admin', admin], ['member', member]] as const) {
+          const id = await chat(person, acme, { shareContent: true });
+          const notice = ok(await stamped(id, 'GET', `/v1/support/emails/${sealed}`));
+          assert.ok(notice.content.text.includes('/v1/forwarding/confirm/') && !JSON.stringify(notice).includes(confirm), `${role}: a sealed notice’s capability is withheld`);
+          const reads = [ok(await stamped(id, 'GET', `/v1/support/emails/${news}`)), ok(await stamped(id, 'GET', `/v1/support/emails?workspaceId=${acme}`)).data.find((e: Json) => e.id === news),
+            ok(await stamped(id, 'GET', `/v1/support/events?workspaceId=${acme}&emailId=${news}`))].map(read => JSON.stringify(read));
+          assert.deepEqual(reads.map(read => read.includes(unsubscribe)), [role !== 'member', role !== 'member', role !== 'member'], `${role}: the API’s rule for an unsubscribe link`);
+          if (role === 'member') assert.ok(reads.every(read => read.includes('[redacted]')), 'Redacted, as the API redacts it.');
+          ok(reply(await platform.closeConversation(id)));
+        }
+      });
+
+      await t.test('10 notes: written only through the stamp, for its person and the conversation’s workspace; read back only for that person, in a conversation about that workspace, while they belong to it; 50 kept', async () => {
         // The writer owns Gamma and is a member of Delta; a colleague administers Gamma.
         const writer = await sessionFixture(t), colleague = await sessionFixture(t), gamma = unique('gamma-ws'), delta = unique('delta-ws');
         await db.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1),($2,$2,$2)', [gamma, delta]);
