@@ -489,9 +489,17 @@ async function parkHeld(runtime:Runtime,s3:S3,receipt:IngestInput,sourceKey:stri
     WHERE workspace_id=${workspaceId} AND ses_message_id=${sesMessageId} AND ${claimedBy(receipt.recipients)}`);
   log('info',{code:'BILLING_RECEIVE_HELD',workspaceId});
 }
-/** After a released receipt is stored, its parked copy goes (best effort; the row keeps no reference to it). */
-async function dropHeld(s3:S3,receipt:IngestInput,workspaceId:string,key:string){
+/** After a released receipt is stored, its row points back at its usual key and its parked copy goes (best effort). One
+ *  message to several workspaces parks one copy for all of them (held/<id> in the pool bucket), so the same statement
+ *  decides: while another workspace's receipt for the message is still held on it or still pending (about to be parked or
+ *  read), the copy stays, and the last receipt stored removes it. */
+async function dropHeld(runtime:Runtime,s3:S3,receipt:IngestInput,workspaceId:string,sesMessageId:string,key:string){
   try {
+    const {rows:[mine]}=await runtime.db.execute<{last:boolean}>(sql`WITH mine AS (UPDATE mail_receipts SET object_key='workspaces/'||workspace_id||'/raw/'||ses_message_id||'.eml'
+      WHERE workspace_id=${workspaceId} AND ses_message_id=${sesMessageId} AND bucket=${receipt.bucket} AND object_key=${key} AND status='processed' RETURNING 1)
+      SELECT EXISTS(SELECT FROM mine) AND NOT EXISTS(SELECT FROM mail_receipts WHERE bucket=${receipt.bucket} AND ses_message_id=${sesMessageId} AND workspace_id<>${workspaceId}
+        AND (status='pending' OR (status='held' AND object_key=${key}))) AS last`);
+    if(!mine?.last)return;
     const {DeleteObjectCommand}=await loadIngestS3(); await s3.send(new DeleteObjectCommand({Bucket:receipt.bucket,Key:key}));
   } catch (error) { if (error instanceof ModuleLoadError) throw error; log('warn',{code:'BILLING_HELD_OBJECT_LEFT',workspaceId}); }
 }
@@ -827,7 +835,7 @@ async function ingestBatch(runtime: Runtime, items: JobBatchItem[]): Promise<Job
         logIngested(st.p!, st.prepared!, st.headMs! + st.prepared!.rawMs, row, batch);
         settle(st);
         stored.push(st);
-        if (st.p!.sourceKey.startsWith(HELD_PREFIX)) await dropHeld(st.p!.s3, st.p!.receipt, workspaceId, st.p!.sourceKey);
+        if (st.p!.sourceKey.startsWith(HELD_PREFIX)) await dropHeld(runtime, st.p!.s3, st.p!.receipt, workspaceId, st.p!.sesMessageId, st.p!.sourceKey);
       };
       let rows: { queued_count: number; wait_ms: number; hold_ms: number }[] | undefined;
       if (ready.length > 1) try {
