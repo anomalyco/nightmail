@@ -5376,6 +5376,13 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             const made=await deferred(second.payload); assert.ok(identities.has(`${platform}:${name}`));
             assert.ok(!('deniedSince' in made.payload),'A create that went through ends the window.'); assert.equal(made.payload.poll,4);
             assert.deepEqual(denials(logs).map(l=>[l.operation,l.region,l.workspaceId,l.hostedPool]),Array(4).fill(['CreateEmailIdentity',region,b.org.id,true]),'One line per denial.');
+            // A check that finds the identity ends a window an earlier run left in the payload, whoever made the identity.
+            const stale=await deferred({...made.payload,deniedSince:Date.now()-3600_000,deniedRestart:Date.now()-3600_000});
+            assert.ok(!('deniedSince' in stale.payload) && !('deniedRestart' in stale.payload),JSON.stringify(stale.payload));
+            identities.delete(`${platform}:${name}`); await deferred(stale.payload); // The check that sees it gone; the next one creates.
+            denyCreate=1;
+            assert.ok(Math.abs(Date.now()-((await deferred(stale.payload)).payload.deniedSince as number))<10_000,'A much later denial opens its own window.');
+            await deferred(stale.payload); assert.ok(identities.has(`${platform}:${name}`));
             logs.length=0; denyRead=true; await assert.rejects(run(made.payload),denied);
             assert.deepEqual(denials(logs).map(l=>[l.operation,l.region,l.workspaceId,l.hostedPool]),[['GetEmailIdentity',region,b.org.id,true]]);
           } finally {denyCreate=0;denyRead=false;}
@@ -33335,7 +33342,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     const topics=new Map<string,Json>(),sets=new Map<string,Json>(),trace:{region:string;op:string}[]=[], policies:string[]=[], sessionNames:string[]=[], mailFromWrites:Json[]=[];
     const denied=()=>Object.assign(new Error('fixture denial'),{name:'AccessDenied'}), missing=()=>Object.assign(new Error('fixture missing'),{name:'NotFoundException'});
     const granted=new Set([va,west]),reviews=new Map<string,Json>(),accountRequests:Json[]=[];let denyAccountRequests=false;
-    let external='',failOnce=true,revoked:boolean|string=false,loseSubscribe=true,throttlePoll=false,failDelete=true,createdIdentity:Json|undefined,denyCleanup=false,loseSetDelete=false,denyProvision=false;
+    let external='',failOnce=true,revoked:boolean|string=false,loseSubscribe=true,throttlePoll=false,failDelete=true,denyMailFrom=false,createdIdentity:Json|undefined,denyCleanup=false,loseSetDelete=false,denyProvision=false;
     t.mock.method(globalThis,'fetch',async(input:RequestInfo|URL)=>{const u=new URL(String(input));assert.match(u.hostname,/^sns\.us-east-[12]\.amazonaws\.com$/);if(u.pathname.endsWith('.pem'))return new Response(pem);const topic=topics.get(u.searchParams.get('TopicArn')!)!;topic.confirmed=true;return new Response(null);});
     t.mock.method(STSClient.prototype,'send',async function(this:InstanceType<typeof STSClient>,cmd:any){
       if(cmd.constructor.name==='GetCallerIdentityCommand')return {Account:account,Arn:`arn:aws:sts::${account}:assumed-role/Nightmail-${v5.id.slice(-20)}/nightmail-cleanup`};
@@ -33370,7 +33377,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         case 'GetEmailIdentityCommand':{assert.ok(!i.EmailIdentity.includes('@'));if(i.EmailIdentity==='new.example'){if(!createdIdentity)throw missing();return createdIdentity;}const invalid=revoked===true || revoked===i.EmailIdentity;return {VerificationStatus:invalid?'FAILED':'SUCCESS',VerifiedForSendingStatus:!invalid,DkimAttributes:{Status:'SUCCESS',SigningEnabled:true},ConfigurationSetName:'existing'};}
         case 'PutEmailIdentityFeedbackAttributesCommand':assert.deepEqual(i,{EmailIdentity:'new.example',EmailForwardingEnabled:false});throw denied(); // The shipped 6.0 role does not grant the optional write.
         case 'CreateEmailIdentityCommand':assert.equal(i.EmailIdentity,'new.example');assert.match(i.Tags.find((t:Json)=>t.Key==='bane:domain-claim').Value,/^[a-f0-9-]{36}$/);assert.deepEqual(i.Tags.slice(1),[{Key:'bane:owner',Value:'bane'},{Key:'bane:installation-id',Value:v5.id},{Key:'bane:purpose',Value:'domain-identity'}]);createdIdentity={Tags:i.Tags,FeedbackForwardingStatus:true,DkimAttributes:{Status:'PENDING',Tokens:['a','b','c']}};return createdIdentity;
-        case 'PutEmailIdentityMailFromAttributesCommand':{assert.equal(i.EmailIdentity,'new.example');assert.ok(createdIdentity);const [s]=JSON.parse((await this.config.credentials()).sessionToken!).Statement;
+        case 'PutEmailIdentityMailFromAttributesCommand':{if(denyMailFrom){denyMailFrom=false;throw denied();}assert.equal(i.EmailIdentity,'new.example');assert.ok(createdIdentity);const [s]=JSON.parse((await this.config.credentials()).sessionToken!).Statement;
           assert.deepEqual(s.Action,['ses:GetEmailIdentity','ses:PutEmailIdentityMailFromAttributes']);assert.equal(s.Resource,`arn:aws:ses:${region}:${account}:identity/new.example`);mailFromWrites.push(i);
           if(i.MailFromDomain)createdIdentity.MailFromAttributes={MailFromDomain:i.MailFromDomain,MailFromDomainStatus:'PENDING',BehaviorOnMxFailure:i.BehaviorOnMxFailure};else delete createdIdentity.MailFromAttributes;return {};}
         case 'DeleteEmailIdentityCommand':assert.equal(i.EmailIdentity,'new.example');assert.ok(createdIdentity);if(failDelete){failDelete=false;throw Object.assign(Error('synthetic delete denied'),{name:'AccessDenied'});}createdIdentity=undefined;return {};
@@ -33580,6 +33587,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     });
     await t.test('a managed identity sets and removes its custom MAIL FROM with the mailfrom-scoped session only',async()=>{
       const path='/v1/domains/'+verify.payload.domainId+'/mail-from',sessions=sessionNames.length;
+      denyMailFrom=true;assert.equal(error(await api('POST',path,{mailFromDomain:'bounce.new.example'}),403,'SES_ACCESS_DENIED').message,'AWS denied the SES operation. Check deployment credentials and IAM permissions.');
       assert.equal(ok(await api('POST',path,{mailFromDomain:'bounce.new.example'})).mailFromDomain,'bounce.new.example');
       const removed=ok(await api('DELETE',path));
       assert.deepEqual(mailFromWrites.map(w=>w.MailFromDomain),['bounce.new.example',undefined]);assert.equal(createdIdentity!.MailFromAttributes,undefined);
@@ -33592,7 +33600,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const owned=(await journal()).find(e=>e.kind==='identity' && e.resource.endsWith('/new.example'))!;assert.equal(owned.claim,verify.payload.token);
       await db.query('UPDATE provider_connection_regions SET ownership_journal=ownership_journal||$1::jsonb WHERE connection_id=$2 AND region=$3',[JSON.stringify([{...owned,claim:randomUUID()}]),v5.id,oh]);
       const before=await journal(),path='/v1/domains/'+verify.payload.domainId;
-      error(await api('DELETE',path),403,'SES_ACCESS_DENIED');assert.deepEqual(await journal(),before);assert.ok(createdIdentity);
+      assert.equal(error(await api('DELETE',path),403,'SES_ACCESS_DENIED').message,'AWS denied the SES operation. Check deployment credentials and IAM permissions.');assert.deepEqual(await journal(),before);assert.ok(createdIdentity);
       ok(await api('DELETE',path));assert.equal(createdIdentity,undefined);assert.deepEqual(await journal(),before.filter(e=>e.claim!==owned.claim));
       assert.equal((await db.query('SELECT FROM domain_sending_bindings WHERE domain_id=$1',[verify.payload.domainId])).rowCount,0);
     });
@@ -35037,6 +35045,41 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         assert.equal((await enable(g)).status, 'provisioning');
         await runCheck(g);
         assert.equal((await row()).status, 'pending', 'Enabling again opens a new window.');
+
+        const setJob = (status: string, extra: Json, error: string | null = null) => db.query("UPDATE jobs SET status=$2,last_error=$3,lease_until=NULL,available_at=now(),payload=(payload-'deniedSince'-'deniedRestart')||$4::jsonb,created_at=clock_timestamp()-interval '1 minute' WHERE id=$1", [job(g), status, error, JSON.stringify(extra)]);
+        const marks = async () => { const { status, payload } = await row(); return { status, deniedSince: payload.deniedSince, deniedRestart: payload.deniedRestart }; };
+        const near = (at: number) => assert.ok(Math.abs(Date.now() - at) < 10_000, String(at));
+        const checkNow = async () => ok(await api('POST', `/v1/domains/${g.id}/verify`));
+        const visit = async () => { await db.query("UPDATE jobs SET created_at=clock_timestamp()-interval '1 minute' WHERE id=$1", [job(g)]); ok(await api('GET', `/v1/domains/${g.id}`)); return marks(); };
+        const fresh = { status: 'pending', deniedSince: undefined, deniedRestart: undefined }, since = Date.now() - 300_000, restarted = Date.now() - 400_000;
+        await st.test('a manual recheck keeps the window of a pending check and starts a failed one afresh', async () => {
+          await setJob('pending', { deniedSince: since, deniedRestart: restarted }); await checkNow();
+          assert.deepEqual(await marks(), { status: 'pending', deniedSince: since, deniedRestart: restarted });
+          await setJob('failed', { deniedSince: since, deniedRestart: restarted }, 'SES_ACCESS_DENIED'); await checkNow();
+          assert.deepEqual(await marks(), fresh);
+        });
+        await st.test('a dashboard read after a failure opens one new window, kept through it', async () => {
+          await setJob('failed', { deniedSince: Date.now() - 700_000 }, 'SES_ACCESS_DENIED');
+          const revived = await visit();
+          assert.deepEqual([revived.status, revived.deniedSince], ['pending', undefined]); near(revived.deniedRestart);
+          await db.query('UPDATE jobs SET available_at=now() WHERE id=$1', [job(g)]); await runCheck(g);
+          const again = await marks();
+          assert.deepEqual([again.status, again.deniedRestart], ['pending', revived.deniedRestart]); near(again.deniedSince);
+          await setJob('pending', { deniedSince: Date.now() - 600_000, deniedRestart: revived.deniedRestart }); await runCheck(g);
+          assert.equal((await marks()).status, 'failed');
+        });
+        await st.test('a page left open restarts a failed check at most once an hour', async () => {
+          await setJob('failed', { deniedSince: since, deniedRestart: Date.now() - 3_500_000 }, 'SES_ACCESS_DENIED');
+          for (let read = 0; read < 3; read++) assert.equal((await visit()).status, 'failed');
+          await setJob('failed', { deniedSince: since, deniedRestart: Date.now() - 3_700_000 }, 'SES_ACCESS_DENIED');
+          const later = await visit();
+          assert.deepEqual([later.status, later.deniedSince], ['pending', undefined]); near(later.deniedRestart);
+        });
+        await st.test('a failure that was no denied create is revived as ever, and a finished check leaves no window behind', async () => {
+          await setJob('failed', {}, 'SES_UNAVAILABLE'); assert.deepEqual(await visit(), fresh);
+          await setJob('completed', { deniedSince: since, deniedRestart: restarted }); assert.deepEqual(await visit(), fresh);
+        });
+        await setJob('pending', {});
         denyCreate = false; await db.query('UPDATE jobs SET available_at=now() WHERE id=$1', [job(g)]); await runCheck(g);
         assert.ok(!missing.has(lost), 'The create went through.');
         assert.equal((await row()).payload?.deniedSince, undefined);
@@ -58838,7 +58881,7 @@ test('Self-hosted: AWS denying a domain create or MAIL FROM change keeps the ope
     assert.deepEqual([changed.body.error.message, changed.body.error.retryable], ['AWS denied the SES operation. Check deployment credentials and IAM permissions.', false]);
     const from = logs.flatMap(l => { try { return [JSON.parse(l)]; } catch { return []; } }).find(l => l.operation === 'PutEmailIdentityMailFromAttributes');
     assert.deepEqual([from?.region, from?.hostedPool], [REGION, false]);
-    assert.ok(!logs.some(l => l.includes(name)), 'No log line names the domain.');
+    assert.ok(!logs.some(l => l.includes(name) || l.includes(existingName)), 'No log line names the domain.');
   });
 });
 

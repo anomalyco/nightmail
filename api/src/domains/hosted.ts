@@ -519,16 +519,25 @@ export const FOLLOW_MX = [30_000, 60_000, 120_000, 300_000, 600_000, 900_000, 90
 export const followMxJob = (wid: string, source: SQL) => sql`INSERT INTO jobs(id,type,workspace_id,payload) SELECT 'domain.mx:'||r.token,'domain.mx',${wid},
   jsonb_build_object('domainId',r.id,'token',r.token,'follow',0) FROM (${source}) r
   ON CONFLICT(id) DO UPDATE SET status='pending',available_at=now(),attempts=0,payload=excluded.payload,lease_until=NULL,last_error=NULL,created_at=now() WHERE jobs.status<>'running' RETURNING id`;
+// A Hosted create AWS keeps denying (domainVerify below). deniedSince: when its first denial was, kept through manual
+// rechecks of a pending job so they can't extend the window; a manual recheck of a failed one starts afresh. deniedRestart:
+// when a dashboard read last started a failed one again, which it does at most once an hour (a page left open reads every
+// few seconds). Both end with the first check that has an identity.
+const DENIED_CREATE_MS=10*60_000, DENIED_CREATE_RETRY_MS=30_000, DENIED_RESTART_MS=3600_000;
+const deniedFailure=sql`(jobs.status='failed' AND jobs.payload ? 'deniedSince')`, nowMs=sql`(extract(epoch FROM clock_timestamp())*1000)::bigint`;
 export function recheckJob(wid: string, source: SQL, mode:'manual'|'dashboard'|'supersede'='manual') {
   // A recovered creation or MAIL FROM change supersedes even a running poll based on an older SES read.
   // Dashboard reads only advance the due time. Preserve the background poll count and use the job's
   // existing enqueue timestamp as an atomic per-claim cooldown, shared by every tab and isolate.
   return sql`INSERT INTO jobs(id,type,workspace_id,payload) SELECT 'domain.verify:'||r.token,'domain.verify',${wid},
     jsonb_build_object('domainId',r.id,'token',r.token${mode==='dashboard' ? sql`,'dashboard',true` : sql``}) FROM (${source}) r ON CONFLICT(id) DO UPDATE SET status='pending',available_at=now(),lease_until=NULL,last_error=NULL,
-    payload=${mode==='dashboard' ? sql`CASE WHEN jobs.status='pending' AND jobs.available_at<=now() THEN jobs.payload ELSE jobs.payload||'{"dashboard":true}'::jsonb END` : sql`excluded.payload`},created_at=clock_timestamp() ${mode==='supersede' ? sql`` : sql`WHERE jobs.status<>'running'`}
-    ${mode==='dashboard' ? sql`AND jobs.created_at<=clock_timestamp()-interval '20 seconds'` : sql``} RETURNING id`;
+    payload=${mode==='dashboard' ? sql`CASE WHEN jobs.status='pending' AND jobs.available_at<=now() THEN jobs.payload WHEN jobs.status='pending' THEN jobs.payload||'{"dashboard":true}'::jsonb
+      ELSE (jobs.payload-'deniedSince'-'deniedRestart')||'{"dashboard":true}'::jsonb||CASE WHEN ${deniedFailure} THEN jsonb_build_object('deniedRestart',${nowMs}) ELSE '{}'::jsonb END END`
+      : mode==='manual' ? sql`excluded.payload||CASE WHEN jobs.status='pending' THEN jsonb_strip_nulls(jsonb_build_object('deniedSince',jobs.payload->'deniedSince','deniedRestart',jobs.payload->'deniedRestart')) ELSE '{}'::jsonb END`
+      : sql`excluded.payload`},created_at=clock_timestamp() ${mode==='supersede' ? sql`` : sql`WHERE jobs.status<>'running'`}
+    ${mode==='dashboard' ? sql`AND jobs.created_at<=clock_timestamp()-interval '20 seconds'
+      AND NOT (${deniedFailure} AND coalesce((jobs.payload->>'deniedRestart')::bigint,0)>${nowMs}-${DENIED_RESTART_MS}::bigint)` : sql``} RETURNING id`;
 }
-const DENIED_CREATE_MS=10*60_000, DENIED_CREATE_RETRY_MS=30_000;
 export const domainVerify: JobHandler = async (runtime,payload,job) => {
   if (!runtime.config.multiTenant || typeof payload.domainId!=='string') return;
   // A cutover job can arrive at the old consumer. Keep it pending, without consuming a retry or touching SES.
@@ -539,8 +548,8 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
   assertSharedAccount(runtime,row.connection);
   // Only previously proven claims keep polling beyond 72 hours (including recovery after lost proof).
   const poll=Number(payload.poll ?? 0);
-  // deniedSince: when AWS first denied this job's create (below), until one is not denied.
-  const {dashboard,deniedSince:deniedAt,...background}=payload; let deniedSince=typeof deniedAt==='number' ? deniedAt : undefined;
+  const {dashboard,deniedSince,deniedRestart,...background}=payload;
+  let denial:{deniedSince?:number;deniedRestart?:number}={...(typeof deniedSince==='number' ? {deniedSince} : {}),...(typeof deniedRestart==='number' ? {deniedRestart} : {})};
   const nextPoll=dashboard===true && !row.ever_proven ? poll : poll+1;
   const backoff=(n:number)=>n<5 ? [15000,30000,120000,600000,1800000][n]! : n<72 ? 3600_000 : n<84 ? 6*3600_000 : 24*3600_000;
   const defer=(ms:number,next?:number) => {
@@ -551,7 +560,7 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
       if (remaining>60_000 && ms>=remaining) ms=remaining-30_000;
     }
     // Lane contention isn't an observation. Consume the dashboard nudge only after an actual check.
-    throw new JobDeferred(new Date(now+ms).toISOString(),next===undefined ? payload : {...background,...(deniedSince!==undefined ? {deniedSince} : {}),poll:next});
+    throw new JobDeferred(new Date(now+ms).toISOString(),next===undefined ? payload : {...background,...denial,poll:next});
   };
   const scoped={...runtime,config:{...runtime.config,workspaceId:job.workspaceId,regions:[row.region]}};
   try {
@@ -598,11 +607,11 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
         // AWS can refuse a name for about a minute after its identity was deleted: try again for DENIED_CREATE_MS from the
         // first denial. One that lasts is a broken permission, and fails the job as any denial does.
         if (!context.hostedPool || !(e instanceof ApiError) || e.code!=='SES_ACCESS_DENIED') throw e;
-        deniedSince??=Date.now();
-        if (Date.now()-deniedSince>=DENIED_CREATE_MS) throw e;
+        const since=typeof deniedSince==='number' ? deniedSince : Date.now();
+        if (Date.now()-since>=DENIED_CREATE_MS) throw e;
+        denial={...denial,deniedSince:since};
         defer(DENIED_CREATE_RETRY_MS,poll);
       }
-      deniedSince=undefined;
       if (!recovered) return;
       identity??={...recovered,VerificationStatus:'PENDING',$metadata:{}};
     }
@@ -632,6 +641,7 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
       return;
     }
     else if (!(row.connection.kind==='byo' && row.identity?.imported) && !ownsIdentity(identity,row.token)) throw unavailableDomain();
+    denial={}; // This check has its identity, whoever created it: a denial from before says nothing about a later one.
     const shared=row.connection.kind==='shared';
     const identityVerified=identity.VerificationStatus==='SUCCESS';
     const scopedImport=row.claim_scope==='account';
