@@ -58813,13 +58813,17 @@ const hostedWorkspace = (name: string) => 'ws_' + createHash('md5').update('host
 const HOSTED_DEADLINE_MS = 490;
 const hostedScreenMs = (r: HostedReply) => Number(/screen;dur=([\d.]+)/.exec(r.headers.get('server-timing') ?? '')?.[1] ?? 0);
 const hostedOutran = (r: HostedReply) => r.status === 202 && !r.raw.includes('"screen"') && hostedScreenMs(r) >= HOSTED_DEADLINE_MS;
-async function hostedHarness(fixtureUrl: string, rustFront: string | null) {
+/** What the Rust server does in front of the Hosted TypeScript server: passes every request through, or answers the sends it owns. */
+type HostedRustMode = 'pass' | 'answer';
+/** The largest body the Rust server reads (gateway/api/src/send.rs MAX_BODY): a larger one passes through. */
+const HOSTED_RUST_BODY = 64 * 1024;
+async function hostedHarness(fixtureUrl: string, rustFront: { bin: string; mode: HostedRustMode } | null) {
   // It creates and drops a database, with the admin login where the fixture role may not: only ever on a loopback server.
   assert.ok(['localhost', '127.0.0.1', '[::1]'].includes(new URL(fixtureUrl).hostname), 'The hosted harness runs only against a loopback database.');
   const started = Date.now(), timings: Record<string, number> = {};
   const lap = (name: string, since: number) => { timings[name] = Date.now() - since; return Date.now(); };
-  const [{ spawn, execFileSync }, { readFileSync, mkdtempSync, rmSync }, { tmpdir }, { join }, { fileURLToPath }, https] = await Promise.all([
-    import('node:child_process'), import('node:fs'), import('node:os'), import('node:path'), import('node:url'), import('node:https')]);
+  const [{ spawn, execFileSync }, { readFileSync, writeFileSync, mkdtempSync, rmSync }, { tmpdir }, { join }, { fileURLToPath }, https, http] = await Promise.all([
+    import('node:child_process'), import('node:fs'), import('node:os'), import('node:path'), import('node:url'), import('node:https'), import('node:http')]);
   const apiDir = fileURLToPath(new URL('./', import.meta.url)), work = mkdtempSync(join(tmpdir(), 'hosted-http-'));
   const cleanups: (() => Promise<unknown> | unknown)[] = [() => rmSync(work, { recursive: true, force: true })];
   const stop = async () => { for (const c of cleanups.splice(0).reverse()) await Promise.resolve().then(c).catch(() => {}); };
@@ -58852,15 +58856,19 @@ async function hostedHarness(fixtureUrl: string, rustFront: string | null) {
     t = lap('migrate', t);
     await run(dbUrl.href, readFileSync(new URL('seed.sql', HOSTED_FIXTURES), 'utf8'));
     t = lap('seed', t);
-    // (b) The classifier stub: https on 127.0.0.1. Its certificate: the shard's own (acceptance.sh makes one for 127.0.0.1 and
-    // every process of the shard trusts it through NODE_EXTRA_CA_CERTS), else a throwaway one made with openssl, as acceptance.sh does.
-    let keyFile = process.env.BANE_TEST_SIGNING_KEY, certFile = process.env.NODE_EXTRA_CA_CERTS;
-    if (!keyFile || !certFile) {
-      keyFile = join(work, 'stub.key'); certFile = join(work, 'stub.crt');
-      execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', keyFile, '-out', certFile], { stdio: 'ignore' });
-    }
+    // (b) The classifier stub: https on 127.0.0.1. Its certificate: one for 127.0.0.1 that a root of this run's own signed. Two
+    // certificates, because a CA is no server's certificate (the Rust server's TLS refuses one). Both servers trust the root: the
+    // TypeScript one through NODE_EXTRA_CA_CERTS, the Rust one through NIGHTMAIL_LAB_CLASSIFIER_CA. The extensions come from a file
+    // of its own, so no openssl version or default configuration adds its own to them.
+    const tls = (file: string) => join(work, file), openssl = (...args: string[]) => execFileSync('openssl', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    writeFileSync(tls('tls.cnf'), ['[req]', 'prompt=no', 'distinguished_name=dn', '[dn]', 'CN=hosted-http test', '[root]', 'basicConstraints=critical,CA:TRUE', 'keyUsage=critical,keyCertSign',
+      '[leaf]', 'basicConstraints=critical,CA:FALSE', 'keyUsage=critical,digitalSignature', 'extendedKeyUsage=serverAuth', 'subjectAltName=IP:127.0.0.1', ''].join('\n'));
+    const newKey = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-config', tls('tls.cnf')];
+    openssl('req', '-x509', ...newKey, '-extensions', 'root', '-subj', '/CN=hosted-http test root', '-days', '1', '-keyout', tls('root.key'), '-out', tls('root.crt'));
+    openssl('req', '-new', ...newKey, '-subj', '/CN=127.0.0.1', '-keyout', tls('stub.key'), '-out', tls('stub.csr'));
+    openssl('x509', '-req', '-in', tls('stub.csr'), '-CA', tls('root.crt'), '-CAkey', tls('root.key'), '-set_serial', '1', '-days', '1', '-extfile', tls('tls.cnf'), '-extensions', 'leaf', '-out', tls('stub.crt'));
     const calls: HostedCall[] = [], answers: HostedAnswer[] = [], sockets = new Set<import('node:net').Socket>(), waiting: ((call: HostedCall) => void)[] = [];
-    const stub = https.createServer({ key: readFileSync(keyFile), cert: readFileSync(certFile) }, (req, res) => {
+    const stub = https.createServer({ key: readFileSync(tls('stub.key')), cert: readFileSync(tls('stub.crt')) }, (req, res) => {
       const chunks: Buffer[] = [];
       req.on('data', (c: Buffer) => chunks.push(c));
       req.on('end', async () => {
@@ -58909,18 +58917,38 @@ async function hostedHarness(fixtureUrl: string, rustFront: string | null) {
     // refusal's) and /health; nothing on this path compares it with the request's Host.
     const publicUrl = 'http://127.0.0.1';
     const nodeEnv = { ...base, HOST: '127.0.0.1', PORT: '0', PUBLIC_URL: publicUrl, BANE_ROOT_SECRET: Buffer.from(randomBytes(36)).toString('hex'),
-      JEV_ENDPOINT: 'https://127.0.0.1:' + stubPort + '/v1/systemone', NODE_EXTRA_CA_CERTS: certFile,
+      JEV_ENDPOINT: 'https://127.0.0.1:' + stubPort + '/v1/systemone', NODE_EXTRA_CA_CERTS: tls('root.crt'),
       ...(process.env.ACCOUNT_ISSUER ? { ACCOUNT_ISSUER: process.env.ACCOUNT_ISSUER } : {}) };
     const nodeBase = await ready('node', start('node', process.execPath, ['--import', 'tsx', '--import', fileURLToPath(new URL('loopback-only.mjs', HOSTED_FIXTURES)), 'src/server.ts'], nodeEnv));
     if (!logs.node!.includes('HOSTED_TEST_NETWORK_GUARD on')) throw new Error('The hosted server started without loopback-only.mjs.');
     t = lap('node', t);
     let origin = nodeBase;
+    // What the Rust server passed through, in answer mode: the body's length of every send that reached TypeScript. A relay
+    // between the two counts them, so a send TypeScript answered can't count as one Rust did, whatever either logs.
+    const passed: number[] = [];
+    let stopRelay = async () => {};
     if (rustFront) {
-      // As .github/scripts/acceptance.sh starts it before a shard's Node server, with its send mode off (NIGHTMAIL_RS_SENDS
-      // unset: it refuses its send mode with MULTI_TENANT on), so every request passes through to the Hosted server.
-      origin = await ready('rust', start('rust', rustFront, [], { PATH: base.PATH!, HOME: work, HOST: '127.0.0.1', PORT: '0', NIGHTMAIL_DB_POOL: '4',
-        NIGHTMAIL_TS_UPSTREAM: nodeBase, DATABASE_URL: dbUrl.href, MULTI_TENANT: 'true', ENABLE_LIVE_SES: 'true', API_RATE_LIMIT_PER_MINUTE: hostedEnv.API_RATE_LIMIT_PER_MINUTE!,
-        ACCOUNT_ISSUER: nodeEnv.ACCOUNT_ISSUER!, AUTH_ALLOWED_SUBJECTS: hostedEnv.AUTH_ALLOWED_SUBJECTS! }));
+      const common = { PATH: base.PATH!, HOME: work, HOST: '127.0.0.1', PORT: '0', NIGHTMAIL_DB_POOL: '4' };
+      let env: Record<string, string>;
+      if (rustFront.mode === 'pass') {
+        // As .github/scripts/acceptance.sh starts it before a shard's Node server, with its send mode off (NIGHTMAIL_RS_SENDS
+        // unset: it refuses its send mode with MULTI_TENANT on), so every request passes through to the Hosted server.
+        env = { ...common, NIGHTMAIL_TS_UPSTREAM: nodeBase, DATABASE_URL: dbUrl.href, MULTI_TENANT: 'true', ENABLE_LIVE_SES: 'true', API_RATE_LIMIT_PER_MINUTE: hostedEnv.API_RATE_LIMIT_PER_MINUTE!,
+          ACCOUNT_ISSUER: nodeEnv.ACCOUNT_ISSUER!, AUTH_ALLOWED_SUBJECTS: hostedEnv.AUTH_ALLOWED_SUBJECTS! };
+      } else {
+        // It answers the sends it owns: the Hosted server's own environment (its policy and its classifier), and its send mode.
+        const relay = http.createServer((req, res) => {
+          if (req.method === 'POST' && req.url === '/v1/emails/send') passed.push(Number(req.headers['content-length']));
+          const upstream = http.request(nodeBase + req.url, { method: req.method, headers: req.headers }, answer => { res.writeHead(answer.statusCode!, answer.rawHeaders); answer.pipe(res); });
+          upstream.on('error', () => res.destroy()); req.pipe(upstream);
+        });
+        await new Promise<void>(resolve => relay.listen(0, '127.0.0.1', resolve));
+        stopRelay = () => new Promise(resolve => { relay.close(() => resolve()); relay.closeAllConnections(); });
+        cleanups.push(stopRelay);
+        env = { ...common, ...hostedEnv, NIGHTMAIL_TS_UPSTREAM: 'http://127.0.0.1:' + (relay.address() as { port: number }).port, DATABASE_URL: dbUrl.href, PUBLIC_URL: publicUrl,
+          JEV_ENDPOINT: nodeEnv.JEV_ENDPOINT, ACCOUNT_ISSUER: nodeEnv.ACCOUNT_ISSUER!, NIGHTMAIL_RS_SENDS: 'hosted-screened', NIGHTMAIL_LAB_CLASSIFIER_CA: tls('root.crt') };
+      }
+      origin = await ready('rust', start('rust', rustFront.bin, [], env));
       t = lap('rust', t);
     }
     const pool = new pg.Pool({ connectionString: dbUrl.href, max: 4, connectionTimeoutMillis: 5_000 });
@@ -58937,12 +58965,16 @@ async function hostedHarness(fixtureUrl: string, rustFront: string | null) {
         [id, hostedWorkspace(workspace), createHash('sha256').update(token).digest('hex'), token.slice(0, 11)]);
       return { id, token, workspaceId: hostedWorkspace(workspace) };
     };
+    const sent: { status: number; requestId: string | null; bytes: number; screenMs: number; asked: boolean }[] = [];
     const send = async (token: string, body: unknown, headers: Record<string, string> = {}): Promise<HostedReply> => {
+      const text = typeof body === 'string' ? body : JSON.stringify(body), before = calls.length;
       const response = await fetch(origin + '/v1/emails/send', { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(30_000),
-        headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
+        headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', ...headers }, body: text });
       const raw = await response.text();
       let parsed: unknown = raw; try { parsed = JSON.parse(raw); } catch { /* compared as text */ }
-      return { status: response.status, raw, body: parsed, headers: response.headers };
+      const reply = { status: response.status, raw, body: parsed, headers: response.headers };
+      sent.push({ status: response.status, requestId: response.headers.get('x-request-id'), bytes: Buffer.byteLength(text), screenMs: raw.includes('"screen"') ? hostedScreenMs(reply) : 0, asked: calls.length > before });
+      return reply;
     };
     // The server's first screened send imports the sending, screening and SES modules: pay for it here, not in a test.
     // Its classifier request opens the first TLS connection under the 500 ms deadline: on a slow machine it may be held, and is made again.
@@ -58962,27 +58994,34 @@ async function hostedHarness(fixtureUrl: string, rustFront: string | null) {
     timings.total = Date.now() - started;
     const nextCall = () => new Promise<HostedCall>(resolve => waiting.push(resolve));
     const refused = () => (logs.node ?? '').split('\n').filter(l => l.includes('HOSTED_TEST_NETWORK_REFUSED'));
-    return { origin, db: pool, calls, answers, wakes, nextCall, send, logs, refused, timings, stop, database: name, jevEndpoint: nodeEnv.JEV_ENDPOINT, publicUrl, createdBy,
-      key, stopNode: async () => { children.node!.child.kill('SIGTERM'); await children.node!.gone; } };
+    return { origin, db: pool, calls, answers, wakes, nextCall, send, sent, passed, logs, refused, timings, stop, database: name, jevEndpoint: nodeEnv.JEV_ENDPOINT, publicUrl, createdBy,
+      key, stopNode: async () => { await stopRelay(); children.node!.child.kill('SIGTERM'); await children.node!.gone; } };
   } catch (error) { await stop(); throw error; }
 }
 type HostedHarness = Awaited<ReturnType<typeof hostedHarness>>;
 
 // The hosted, screened send over HTTP (POST /v1/emails/send with a bearer key on a shared connection, screened at accept), against
-// TypeScript now. With API_TARGET=rust and ACCEPTANCE_HOSTED_RUST=1 the harness also starts the Rust server (NIGHTMAIL_API_BIN)
-// in front, with its send mode off, and every assertion holds unchanged: today Rust passes these through; the day it owns one,
-// the same tests judge it. Not covered here: the Worker's own behaviour (Hyperdrive, the Durable Object wake, waitUntil order).
-const HOSTED_RUST = process.env.API_TARGET === 'rust' && process.env.ACCEPTANCE_HOSTED_RUST === '1';
+// TypeScript. With API_TARGET=rust the harness also starts the Rust server (NIGHTMAIL_API_BIN) in front: with
+// ACCEPTANCE_HOSTED_RUST=1 its send mode is off and every send passes through it; with ACCEPTANCE_HOSTED_RUST=answer it answers
+// these sends itself (a lab build: it takes the stub on loopback). Every assertion holds unchanged in each mode; the last test of
+// each Rust mode says who answered. Not covered here: the Worker's own behaviour (Hyperdrive, the Durable Object wake, waitUntil order).
+const HOSTED_RUST: HostedRustMode | null = process.env.API_TARGET !== 'rust' ? null : ({ 1: 'pass', answer: 'answer' } as Record<string, HostedRustMode>)[process.env.ACCEPTANCE_HOSTED_RUST ?? ''] ?? null;
 describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database (API_FIXTURE_DATABASE_URL, or DATABASE_URL with a local API)' }, () => {
   let h: HostedHarness;
   type HostedKey = Awaited<ReturnType<HostedHarness['key']>>;
   before(async () => {
-    if (HOSTED_RUST && !process.env.NIGHTMAIL_API_BIN) throw new Error('ACCEPTANCE_HOSTED_RUST=1 needs NIGHTMAIL_API_BIN, the Rust server to put in front.');
-    h = await hostedHarness(FIXTURE_DATABASE_URL!, HOSTED_RUST ? process.env.NIGHTMAIL_API_BIN! : null);
-    console.log('hosted screened send over HTTP: harness started in ' + h.timings.total + ' ms ' + JSON.stringify(h.timings) + ', database ' + h.database + ' created by ' + h.createdBy + (HOSTED_RUST ? ', through the Rust front' : ''));
+    if (HOSTED_RUST && !process.env.NIGHTMAIL_API_BIN) throw new Error('ACCEPTANCE_HOSTED_RUST needs NIGHTMAIL_API_BIN, the Rust server to put in front.');
+    if (process.env.ACCEPTANCE_HOSTED_RUST && !HOSTED_RUST) throw new Error('ACCEPTANCE_HOSTED_RUST is 1 or answer, with API_TARGET=rust.');
+    h = await hostedHarness(FIXTURE_DATABASE_URL!, HOSTED_RUST && { bin: process.env.NIGHTMAIL_API_BIN!, mode: HOSTED_RUST });
+    console.log('hosted screened send over HTTP: harness started in ' + h.timings.total + ' ms ' + JSON.stringify(h.timings) + ', database ' + h.database + ' created by ' + h.createdBy
+      + (HOSTED_RUST ? HOSTED_RUST === 'answer' ? ', answered by the Rust server' : ', through the Rust front' : ''));
   });
   // Checked again after the servers stopped: a connection refused by the guard during shutdown is still a failure.
-  after(async () => { const harness = h; await harness?.stop(); if (harness) assert.deepEqual(harness.refused(), []); });
+  after(async () => {
+    const harness = h; await harness?.stop(); if (!harness) return;
+    console.log('hosted screened send over HTTP: the screen step of the passed sends that asked the classifier, ms: ' + harness.sent.filter(x => x.asked && x.screenMs).map(x => x.screenMs).join(' '));
+    assert.deepEqual(harness.refused(), []);
+  });
   const MAIN = 'main', main = () => hostedWorkspace(MAIN);
   const mail = (subject: string, more: Record<string, unknown> = {}) => ({ from: 'sender@example.com', to: 'reader@example.net', subject, text: 'Text of ' + subject, ...more });
   const q = async (text: string, params: unknown[] = []) => (await h.db.query(text, params)).rows;
@@ -59281,11 +59320,42 @@ describe('hosted screened send over HTTP', { skip: !FIXTURE_DATABASE_URL && 'nee
   });
 
   // Last: it stops the TypeScript server.
-  test('hosted screened send over HTTP: through the Rust front: the harness\'s origin is the front, before TypeScript', { skip: !HOSTED_RUST && 'only with API_TARGET=rust and ACCEPTANCE_HOSTED_RUST=1' }, async () => {
+  test('hosted screened send over HTTP: through the Rust front: the harness\'s origin is the front, before TypeScript', { skip: HOSTED_RUST !== 'pass' && 'only with API_TARGET=rust and ACCEPTANCE_HOSTED_RUST=1' }, async () => {
     // Every send above went to this origin and was answered by TypeScript (its rows, verdicts and claims). With TypeScript
     // stopped, the origin answers the front's own 503 (gateway/api/src/proxy.rs unavailable): the sends passed through it.
     await h.stopNode();
     const r = await h.send(hostedToken(MAIN), mail('Upstream gone'));
     assert.equal(r.status, 503, r.raw); assert.equal(r.body.error.code, 'UPSTREAM_UNAVAILABLE'); assert.equal(r.headers.get('retry-after'), '1');
   });
+
+  // Last: it stops the TypeScript server.
+  test('hosted screened send over HTTP: answered by Rust: every send it owns, none of them passed through, and still without TypeScript', { skip: HOSTED_RUST !== 'answer' && 'only with API_TARGET=rust and ACCEPTANCE_HOSTED_RUST=answer' }, async () => patiently(async n => {
+    if (n === 1) {
+      // The only sends that may have reached TypeScript are the ones over the size Rust reads (the relay saw each one's length).
+      const owned = h.sent.filter(x => x.bytes <= HOSTED_RUST_BODY), others = h.sent.filter(x => x.bytes > HOSTED_RUST_BODY);
+      assert.deepEqual(h.passed, others.map(x => x.bytes), 'what passed through to TypeScript');
+      assert.ok(owned.length >= 20, 'sends owned: ' + owned.length); assert.equal(others.length, 1);
+      // Its log names every refusal's request and every mail the classifier was asked about (a quick 202 writes no line, or one in a sample).
+      const refusals = owned.filter(x => x.status >= 400), asked = (await q('SELECT DISTINCT email_id AS id FROM content_screen_calls')).map(r => r.id as string);
+      assert.ok(refusals.length >= 8, 'refusals: ' + refusals.length); assert.ok(asked.length >= 10, 'mails asked about: ' + asked.length);
+      const lines = (label: string) => (h.logs[label] ?? '').split('\n').flatMap(l => { try { return [JSON.parse(l) as Record<string, unknown>]; } catch { return []; } });
+      const named = (label: string) => { const all = lines(label); return { requests: new Map(all.filter(l => l.event === 'request' && l.route === '/v1/emails/send').map(l => [l.requestId, l.status])), calls: new Set(all.filter(l => l.code === 'CONTENT_SCREEN_CALL').map(l => l.emailId)) }; };
+      // Its output is read as it comes.
+      const all = () => { const { requests, calls } = named('rust'); return refusals.every(x => requests.get(x.requestId) === x.status) && asked.every(id => calls.has(id)); };
+      for (const until = Date.now() + 10_000; !all() && Date.now() < until;) await new Promise(r => setTimeout(r, 20));
+      const rust = named('rust'), node = named('node');
+      assert.deepEqual(refusals.filter(x => rust.requests.get(x.requestId) !== x.status), [], 'refusals without a line of the Rust server\'s');
+      assert.deepEqual(asked.filter(id => !rust.calls.has(id)), [], 'classifier requests the Rust server did not log');
+      assert.deepEqual([...node.calls], [], 'classifier requests TypeScript made');
+      assert.deepEqual(owned.filter(x => node.requests.has(x.requestId)), [], 'owned sends TypeScript logged');
+      console.log('hosted screened send over HTTP: Rust answered ' + owned.length + ' of ' + h.sent.length + ' sends itself (' + refusals.length + ' refusals by its request lines, ' + asked.length + ' mails by its classifier lines); ' + h.passed.length + ' passed through');
+      await h.stopNode();
+    }
+    const key = await h.key(MAIN), wakes = h.wakes.length, id = accepted(judged(await send(key, mail('Without TypeScript ' + n))), true), row = await emailRow(id);
+    assert.deepEqual({ ...row, verdict: row.verdict.status }, { status: 'queued', screened: true, region: 'us-east-2', simulated: false, verdict: 'passed' });
+    assert.deepEqual(await wakesFor(wakes, 1), ['111122223333:us-east-2']);
+    // A send Rust does not own passes through, to nothing.
+    const other = await h.send(key.token, mail('Not owned ' + n, { html: '<p>Html</p>' }));
+    assert.equal(other.status, 503, other.raw); assert.equal(other.body.error.code, 'UPSTREAM_UNAVAILABLE'); assert.equal(other.headers.get('retry-after'), '1');
+  }));
 });
