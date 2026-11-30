@@ -1360,6 +1360,19 @@ async function fixtureDatabase(t: TestContext): Promise<pg.Client> {
   cleanup(t, async () => { await db.end(); });
   return db;
 }
+/**
+ * The integration shard's runner dispatches whatever mail a test leaves queued. Deleting it meanwhile locks its rows in
+ * one order while the claim locks them in another, a deadlock the suite's guard fails on, so a cleanup waits here first:
+ * until the runner has nothing of the workspace's left to claim or send, or says what it still has.
+ */
+async function mailSettled(db: Pick<pg.Client, 'query'>, workspaceId: string) {
+  for (const until = performance.now() + 20_000; ;) {
+    const { rows } = await db.query("SELECT status,count(*)::int AS n FROM sending_emails WHERE workspace_id=$1 AND (status='attempting' OR status='queued' AND (scheduled_at IS NULL OR scheduled_at<now()+interval '1 hour')) GROUP BY status ORDER BY status", [workspaceId]);
+    if (!rows.length) return;
+    if (performance.now() >= until) throw new Error(`The runner did not settle the mail of ${workspaceId} within 20 s: ${rows.map(r => `${r.n} ${r.status}`).join(', ')}.`);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
 type SessionFixture = { userId: string; sessionId: string; token: string; cookie: string; email: string };
 let authDb: pg.Client | undefined;
 let manager: SessionFixture | undefined;
@@ -20138,6 +20151,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
       await whileInFlight(hosted, post('in-flight-isolate'), elsewhere(post('in-flight-isolate')));
     } finally {
       await instance.close();
+      await mailSettled(db, hosted);
       for (const table of ['sending_email_events', 'operation_events', 'sending_emails', 'sending_idempotency', 'api_request_budgets', 'job_schedule', 'sending_stream_depth', 'domain_claims', 'provider_connections', 'api_keys', 'ses_installation_settings']) await db.query(`DELETE FROM ${table} WHERE workspace_id=$1`, [hosted]);
       await db.query('DELETE FROM provider_pool_regions WHERE aws_account_id=$1', [acct]); await db.query('DELETE FROM workspaces WHERE id=$1', [hosted]);
     }
@@ -21889,6 +21903,7 @@ describe('Billing: metering, gate and settlement', () => {
     let insertedPoolRegion = false;
     cleanup(t, async () => {
       try {
+        await mailSettled(pool, wid);
         await pool.query('DELETE FROM provider_connection_regions WHERE connection_id = $1', [wid]);
         for (const table of ['sending_emails', 'sending_idempotency', 'sending_stream_depth', 'hosted_usage_hourly',
           'billing_open', 'billing_usage_hourly', 'billing_months', 'billing_accounts', 'billing_mode_changes',
@@ -21947,8 +21962,9 @@ describe('Billing: metering, gate and settlement', () => {
       await lockSendScope(tx, wid);
       const gate = (await tx.execute<{ g: { ok: boolean } }>(sql`SELECT billing_gate(${wid}, 5, false) AS g`)).rows[0]!.g;
       if (!gate.ok) return false;
-      await tx.execute(sql`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated)
-        SELECT ${unique('sc-' + n) + '-'} || i, ${wid}, ${REGION}, ${keyId}, ${from}, '["scope@example.net"]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'Scope', '{}'::jsonb, false
+      // Charged as any queued mail, but due tomorrow: the runner could never send these (an empty snapshot), so it isn't to try.
+      await tx.execute(sql`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,scheduled_at)
+        SELECT ${unique('sc-' + n) + '-'} || i, ${wid}, ${REGION}, ${keyId}, ${from}, '["scope@example.net"]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'Scope', '{}'::jsonb, false, now()+interval '1 day'
         FROM generate_series(1, 5) i`);
       return true;
     })));
@@ -54023,8 +54039,15 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const resetSummary=()=>db.query("UPDATE health_state SET generated_at='2001-01-01'; DELETE FROM health_alerts WHERE key='dead-letters:feedback-dlq'");
       const assertStopped=async()=>{
         assert.equal(pool.totalCount,0,'overdue connection removed');
-        await db.query('SELECT pg_stat_clear_snapshot()');
-        assert.equal((await db.query("SELECT FROM pg_stat_activity WHERE application_name=$1 AND xact_start IS NOT NULL",[name])).rowCount,0);
+        // Postgres ends the closed session on its own time, so ask until it has. The bound is far past that, and well under
+        // the sixty seconds the SQL probe below would run by itself.
+        let running:Json[]=[];
+        for (const until=performance.now()+15_000;;) {
+          await db.query('SELECT pg_stat_clear_snapshot()');
+          running=(await db.query("SELECT state,wait_event,left(query,80) AS query FROM pg_stat_activity WHERE application_name=$1 AND xact_start IS NOT NULL",[name])).rows;
+          if (!running.length || performance.now()>=until) break;
+        }
+        assert.deepEqual(running,[],'still running 15 s after the deadline');
       };
       try {
         for (const delay of [30,60,300,300]) {
@@ -54075,7 +54098,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         // A query still executing on the server must stop too, not just lose its Promise.race.
         const client=await pool.connect();
         await client.query(`CREATE TEMP VIEW provider_pool_regions AS SELECT 'us-east-2'::text AS region,
-          '111122223333'::text AS aws_account_id,'ready'::text AS sending_state FROM pg_sleep(10)`);
+          '111122223333'::text AS aws_account_id,'ready'::text AS sending_state FROM pg_sleep(60)`);
         client.release();
         await resetSummary();
         await db.query("DELETE FROM health_alerts WHERE key='ses-unread:section'");
@@ -54083,7 +54106,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await assertSummary(); await assertStopped();
         const last=warn.mock.calls.map(c=>JSON.parse(String(c.arguments[0]))).filter(l=>l.code==='SES_HEALTH_UNREADABLE').at(-1);
         assert.equal(last?.cause,'Deadline'); assert.ok(done.ms<1800);
-        t.diagnostic(`SES capacity: ten-second SQL probe stopped, full tick ${done.ms} ms`);
+        t.diagnostic(`SES capacity: sixty-second SQL probe stopped, full tick ${done.ms} ms`);
       } finally { await pool.end(); }
     });
   });
