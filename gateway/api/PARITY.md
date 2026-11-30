@@ -25,6 +25,13 @@ Every request, owned or not, meets these limits before it is routed:
   as it takes.
 - A write the client leaves waiting for 60 s ends the connection; Node waits for as long as the client does.
 
+Every statement this server sends waits at most 5 seconds for a row or notification lock (55P03, answered 503
+DATABASE_UNAVAILABLE), where TypeScript waits for as long as the lock is held, and its answer at most 15 seconds: then
+the request is answered 503 DATABASE_UNAVAILABLE, never retried or passed through, while the statement is left to finish
+on its connection, which is closed after it. A send so answered may still have been admitted, as when the connection is
+lost mid-statement. Nothing bounds the statement on the database's side: a wait for a table lock (behind a migration)
+comes before the statement's own lock limit applies.
+
 sendEmailBatch, where this server owns it, is sendEmail's flow for many mails: one statement and one Idempotency-Key
 claim for the whole batch, admitted all or nothing (a refusal of one mail, or one ineligible recipient, admits none).
 A batch body over 65,536 bytes passes through.
