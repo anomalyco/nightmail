@@ -913,10 +913,15 @@ async function flows(fx, dana, people) {
   // A hostile draft: a loop, a step nothing reaches, a step that isn't one, no trigger. It must draw, never throw.
   const oddDraft = (await dana.api('POST', '/v1/flows', { definition: { schemaVersion: 1, name: 'Odd draft', trigger: 5, start: 'a',
     steps: { a: { type: 'send', next: 'b' }, b: { type: 'wait', duration: 'P1D', next: 'a' }, lost: { type: 'exit' }, weird: 'x' } } }, 201)).id;
+  // A draft whose fields are nothing a flow's can be: a sender that isn't text, steps named as the drawing's own items might
+  // be (the trigger, the title, a condition) and as what every object has, and a template id that is a path's dots.
+  const hostileDraft = (await dana.api('POST', '/v1/flows', { definition: { schemaVersion: 1, name: 'Hostile draft', from: 42, trigger: { type: 'event', name: 'user.signed_up' }, start: ':trigger', steps: {
+    ':trigger': { type: 'wait', duration: 'P1D', next: 'upgrade' }, upgrade: { ...base.steps.upgrade, template: { id: '..', revision: 1 }, next: '?upgrade' }, '?upgrade': { type: 'wait', duration: 'P2D', next: 'constructor' },
+    constructor: { ...base.steps.tip, next: 'done' }, done: base.steps.done, ':loose': { type: 'exit', reason: 'completed' } } } }, 201)).id;
   // A member of Northwind, who reads flows but neither pauses nor confirms one.
   await fx.signIn('flo', 'flo@northwind.example', 'Flo Ito', { id: 'ws_northwind', name: 'Northwind', role: 'member' });
   return { flow: flow.id, flowPerson, flowLeft, flowReview, expiredFlow: trial.id, expiredReview, pausedFlow: paused.id, steadyFlow: steady.id, consumedReview: steadyAsk.reviewId,
-    resumeFlow: resumed.id, resumeReview, staleFlow: changed.id, staleReview, buildTrigger, buildPartial, buildComplete, oddDraft, twinDraft, eightDraft, wordyFlow: wordyFlow.id };
+    resumeFlow: resumed.id, resumeReview, staleFlow: changed.id, staleReview, buildTrigger, buildPartial, buildComplete, oddDraft, hostileDraft, twinDraft, eightDraft, wordyFlow: wordyFlow.id };
 }
 
 export async function seed(fx) {

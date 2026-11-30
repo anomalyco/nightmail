@@ -14,9 +14,9 @@ import { AdminOnlyPage } from '../settings/admin-only'
 import { FlowsRouteSkeleton, StepsSkeleton, SummarySkeleton, flowColumns, flowFactLabels } from './skeletons'
 import { FlowPeople, peopleText, sendCounts, waitCounts } from './people'
 import { FlowGraph, WrittenSubject, type GraphNodeView } from './FlowGraph'
-import { TRIGGER, readGraph, type FlowGraph as Graph, type GraphStep } from './graph'
+import { draftTemplates, readGraph, type FlowGraph as Graph, type GraphStep } from './graph'
 import { placeIssues } from './issues'
-import { waitText } from './words'
+import { own, waitText } from './words'
 import './flows.css'
 
 // Flows are made and changed over the API or by an agent; here they are read, paused and confirmed. Every page is an
@@ -72,26 +72,26 @@ function FlowsList() {
 /** An email node's quiet lines: its own sender name (when the emails' differ), and the topic someone set on it. */
 const emailLines = (email: FlowEmailFacts, shared: string | null | undefined) =>
   [...shared === undefined && email.fromName ? [[email.fromName]] : [], ...email.topic ? [reachParts(email.topic)] : []]
-type GraphInputs = { emails?: Map<string, FlowEmailFacts>; shared?: string | null; counts?: Map<string, FlowStepCounts>; issues?: Map<string, string[]>; drafts?: Map<string, string | null>; open?: (node: string) => void }
+type GraphInputs = { emails?: Map<string, FlowEmailFacts>; shared?: string | null; counts?: Map<string, FlowStepCounts>; issues?: Map<string, string[]>; triggerIssues?: string[]; drafts?: Map<string, string | null>; open?: (node: string) => void }
 /** A graph's nodes as the flowchart draws them: the trigger, then each step with what a person approving it needs. An
  *  email says its subject once, as written; with an approved or reviewed copy it opens (as recipients get it), a draft's
  *  (its template's subject now) doesn't: it has no copy yet. */
 function graphNodes(graph: Graph, inputs: GraphInputs) {
   const view = (step: GraphStep): GraphNodeView => {
-    const issues = inputs.issues?.get(step.node), key = step.node
+    const issues = inputs.issues?.get(step.node), name = step.node
     if (step.kind === 'send') {
       const email = inputs.emails?.get(step.node)
-      if (email) return { key, kind: 'send', title: <WrittenSubject text={email.subject} />, label: email.subject, lines: emailLines(email, inputs.shared), counts: sendCounts(inputs.counts?.get(step.node)), skip: step.skipTag, issues, onOpen: inputs.open && (() => inputs.open!(step.node)) }
+      if (email) return { name, kind: 'send', title: <WrittenSubject text={email.subject} />, label: email.subject, lines: emailLines(email, inputs.shared), counts: sendCounts(inputs.counts?.get(step.node)), skip: step.skipTag, issues, onOpen: inputs.open && (() => inputs.open!(step.node)) }
       const written = !step.templateId ? undefined : inputs.drafts?.get(step.templateId) ?? undefined
-      return { key, kind: 'send', title: written === undefined ? <span className="muted">Email</span> : <WrittenSubject text={written} />, label: written ?? 'no subject yet', skip: step.skipTag, issues }
+      return { name, kind: 'send', title: written === undefined ? <span className="muted">Email</span> : <WrittenSubject text={written} />, label: written ?? 'no subject yet', skip: step.skipTag, issues }
     }
     // A wait is one short line: its length, and who waits there now.
-    if (step.kind === 'wait') { const line = [waitText(step.duration), waitCounts(inputs.counts?.get(step.node))].filter(Boolean).join(' · '); return { key, kind: 'wait', title: line, label: line, issues, signature: JSON.stringify(['wait', step.duration ?? '', issues ?? []]) } }
-    if (step.kind === 'exit') return { key, kind: 'exit', title: 'End', label: 'End', issues }
-    return { key, kind: 'unknown', title: 'Unknown step', label: `Unknown step ${step.node}`, issues }
+    if (step.kind === 'wait') { const line = [waitText(step.duration), waitCounts(inputs.counts?.get(step.node))].filter(Boolean).join(' · '); return { name, kind: 'wait', title: line, label: line, issues, signature: JSON.stringify(['wait', step.duration ?? '', issues ?? []]) } }
+    if (step.kind === 'exit') return { name, kind: 'exit', title: 'End', label: 'End', issues }
+    return { name, kind: 'unknown', title: 'Unknown step', label: `Unknown step ${step.node}`, issues }
   }
   // The start says what starts it: "When" and the event, in mono.
-  const trigger: GraphNodeView = { key: TRIGGER, kind: 'trigger', title: graph.trigger ? <>When <span className="flow-gnode__code"><EventName name={graph.trigger} /></span></> : <span className="muted">No event yet</span>, label: graph.trigger ? `When ${graph.trigger}` : 'No event yet', issues: inputs.issues?.get(TRIGGER) }
+  const trigger: GraphNodeView = { name: '', kind: 'trigger', title: graph.trigger ? <>When <span className="flow-gnode__code"><EventName name={graph.trigger} /></span></> : <span className="muted">No event yet</span>, label: graph.trigger ? `When ${graph.trigger}` : 'No event yet', issues: inputs.triggerIssues }
   return { nodes: [trigger, ...graph.path.map(view)], detached: graph.detached.map(view) }
 }
 /** A draft's template subjects as written, by template (null: not published), once each has loaded or failed. */
@@ -120,7 +120,9 @@ const reviewKind = (kind: 'activate' | 'resume', live: boolean) => kind === 'res
 
 export function FlowPage() {
   if (!useFlowsOn()) return notFound
-  return <FlowDetail id={useParams().id ?? ''} />
+  const id = useParams().id ?? ''
+  // Keyed by flow: how lately one changed says nothing about another.
+  return <FlowDetail key={id} id={id} />
 }
 // Live: the page reads the flow again while it is shown (the app's polite poll: it stops while the tab is hidden and
 // backs off on errors), every 1.5 s for two minutes after its draft last changed, then every 4 s; a live or paused flow
@@ -154,26 +156,30 @@ function FlowBody({ flow }: { flow: Flow }) {
   // its node). A draft is drawn a revision at a time, with that revision's issues and template subjects, so a node never
   // fills in after it appears.
   const draftGraph = live ? null : readGraph(flow.definition)
-  const validation = useApiQuery(['flow', flow.id, 'validate', flow.revision], (_api, signal) => flowsApi.validate(flow.definition, signal), { enabled: !live })
-  const templateIds = [...new Set([...draftGraph?.path ?? [], ...draftGraph?.detached ?? []].flatMap(step => step.kind === 'send' && step.templateId ? [step.templateId] : []))]
-  const drafts = useDraftSubjects(templateIds)
-  const drawn = useRef<{ revision: number; definition: unknown; graph: Graph; issues: FlowIssue[]; subjects: Map<string, string | null> } | null>(null)
+  // A failed read is tried again at the page's own pace (the polite poll, as the flow's above).
+  const validation = useApiQuery(['flow', flow.id, 'validate', flow.revision], (_api, signal) => flowsApi.validate(flow.definition, signal), { enabled: !live, interval: (data, failed) => failed && !data ? 4_000 : false })
+  const drafts = useDraftSubjects(draftGraph ? draftTemplates(draftGraph) : [])
+  const drawn = useRef<{ revision: number; definition: unknown; graph: Graph; issues: FlowIssue[]; checked: boolean; subjects: Map<string, string | null> } | null>(null)
   // Only forward: the validation read is keyed by revision, so an answer for an older revision lands under that revision's
-  // key and is never this one's; and a drawing is replaced only by a newer revision's.
-  if (draftGraph && (validation.data || validation.isError) && drafts.ready && (!drawn.current || flow.revision > drawn.current.revision)) drawn.current = { revision: flow.revision, definition: flow.definition, graph: draftGraph, issues: validation.data?.issues ?? [], subjects: drafts.subjects }
+  // key and is never this one's; and a drawing is replaced only by a newer revision's, or by its own once it is checked
+  // (drawn without its issues after the read failed, and said so).
+  const replaces = !drawn.current || flow.revision > drawn.current.revision || (flow.revision === drawn.current.revision && !drawn.current.checked && Boolean(validation.data))
+  if (draftGraph && (validation.data || validation.isError) && drafts.ready && replaces) drawn.current = { revision: flow.revision, definition: flow.definition, graph: draftGraph, issues: validation.data?.issues ?? [], checked: Boolean(validation.data), subjects: drafts.subjects }
   const def = live ? version.data?.definition : flow.definition, emails = new Map((version.data?.emails ?? []).map(email => [email.node, email])), shared = sharedName([...emails.values()])
   // A draft without steps already says "No steps yet" under its trigger: its missing start isn't said twice.
   const drawing = live ? null : drawn.current
-  const placed = drawing ? placeIssues(drawing.issues.filter(issue => !(drawing.graph.end.kind === 'empty' && issue.pointer === '/start')), drawing.graph, drawing.definition) : { byNode: undefined, general: [] }
+  const placed = drawing ? placeIssues(drawing.issues.filter(issue => !(drawing.graph.end.kind === 'empty' && issue.pointer === '/start')), drawing.graph, drawing.definition) : { byNode: undefined, trigger: [], general: [] }
   function openEmail(node: string) {
     const email = emails.get(node)
     if (email && version.data) setViewing({ email, from: version.data.from, version: version.data.version })
   }
   const graph = live ? (version.data ? readGraph(version.data.definition) : null) : drawn.current?.graph ?? null
-  const views = graph && graphNodes(graph, live ? { emails, shared, counts: counted, open: openEmail } : { issues: placed.byNode, drafts: drawn.current?.subjects })
+  const views = graph && graphNodes(graph, live ? { emails, shared, counts: counted, open: openEmail } : { issues: placed.byNode, triggerIssues: placed.trigger, drafts: drawn.current?.subjects })
   // The sender (the event is the graph's start), then what is quiet: a live flow's version and when it was approved, or
   // when a draft last changed; what resuming a paused flow takes; who is in it.
-  const facts: Fact[] = [{ label: flowFactLabels[0], value: def?.from ? <PrivateAddress value={def.from} /> : '—' }]
+  // A draft's sender may be anything that was sent.
+  const from: unknown = def?.from
+  const facts: Fact[] = [{ label: flowFactLabels[0], value: typeof from === 'string' && from ? <PrivateAddress value={from} /> : '—' }]
   const phone = usePhone()
   // When it was approved (a live flow) or last edited (a draft). A phone says it beside the status under the title, in
   // the short date; wider, it is in the summary.
@@ -195,7 +201,7 @@ function FlowBody({ flow }: { flow: Flow }) {
     <FlowSummary facts={facts} lines={[!phone && when, resuming, inIt]} ready={!live || Boolean((version.data || version.isError) && (stats.data || stats.isError))} />
     {live && (version.isError || stats.isError) ? <ErrorState error={version.error ?? stats.error} onRetry={() => { void version.refetch(); void stats.refetch() }} />
       : !views || (live && !stats.data) ? <StepsSkeleton />
-      : <><GraphProblems problems={placed.general} /><FlowGraph label="Steps" nodes={views.nodes} detached={views.detached} end={graph!.end} /></>}
+      : <><GraphProblems problems={drawing && !drawing.checked ? ['This draft couldn’t be checked.'] : placed.general} /><FlowGraph label="Steps" nodes={views.nodes} detached={views.detached} end={graph!.end} /></>}
     {live && version.data && stats.data && Object.values(stats.data.enrollments).some(Boolean) && <FlowPeople flow={flow} stats={stats.data} />}
     {viewing && <EmailDialog email={viewing.email} from={viewing.from} changed={changed} onClose={() => setViewing(null)}
       queryKey={['flow-version-email', flow.id, viewing.version, viewing.email.node]} read={signal => flowsApi.versionEmail(flow.id, viewing.version, viewing.email.node, signal)} />}
@@ -253,7 +259,8 @@ function Review({ id, reviewId }: { id: string; reviewId: string }) {
   const failed = review.error ?? flow.error
   if (failed) return <div className="stack"><PageHeader title="Review" backTo={flowPath(id)} /><ErrorState error={failed} onRetry={() => { void review.refetch(); void flow.refetch() }} /></div>
   if (!review.data || !flow.data) return <FlowsRouteSkeleton kind="review" />
-  return <ReviewBody review={review.data} live={Boolean(flow.data.live)} />
+  // Keyed by review: a confirm or an email opened on one never stays open over another.
+  return <ReviewBody key={review.data.id} review={review.data} live={Boolean(flow.data.live)} />
 }
 function ReviewBody({ review, live }: { review: FlowReview; live: boolean }) {
   const navigate = useNavigate(), toast = useToast(), back = flowPath(review.flowId)
@@ -277,7 +284,7 @@ function ReviewBody({ review, live }: { review: FlowReview; live: boolean }) {
   // the tab bar, in the page's flow, so it covers nothing).
   const actions = <div className="cluster form-actions"><Button variant="secondary" onClick={() => navigate(back)}>Not now</Button><Button ref={opener} variant="primary" onClick={() => setConfirming(true)}>{verb}</Button></div>
   // Nothing left to decide: no buttons, only why.
-  if (!open) return <div className="stack flow-page"><PageHeader className="flow-header" eyebrow={eyebrow} title={review.flowName} backTo={back} /><Alert tone="neutral">{closedText[review.state as Exclude<FlowReview['state'], 'open'>]}</Alert></div>
+  if (!open) return <div className="stack flow-page"><PageHeader className="flow-header" eyebrow={eyebrow} title={review.flowName} backTo={back} /><Alert tone="neutral">{own(closedText, review.state) ?? closedText.consumed}</Alert></div>
   const facts: Fact[] = [
     { label: 'From', value: review.from ? <PrivateAddress value={shared ? `${shared} <${review.from}>` : review.from} /> : '—' },
     { label: 'Postal address', value: review.postalAddress?.split('\n').join(', ') ?? '—' },

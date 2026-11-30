@@ -1,15 +1,16 @@
 import type { ReactNode } from 'react'
 import { useSearchParams } from 'react-router'
-import { CircleCheck, Hourglass, Mail } from 'lucide-react'
+import { CircleCheck, CircleHelp, Hourglass, Mail } from 'lucide-react'
 import { useApiDef, useApiQuery } from '../../data/context'
 import { flowQueries, type Flow, type FlowEnrollmentState, type FlowEnrollmentSummary, type FlowStats, type FlowStepCounts, type FlowTraceStep } from '../../data/flows'
+import { ApiError } from '../../data/types'
 import { DataTable, Dialog, EmptyState, ErrorState, Icon, Pagination, SectionHeader, SkeletonText, StatusBadge } from '../../components/ui'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { date, label as words, shortDateTime } from '../../lib/format'
 import { useCursorPagination } from '../../lib/pagination'
 import { WrittenSubject } from './FlowGraph'
 import { peopleColumns } from './skeletons'
-import { waitText } from './words'
+import { own, waitText } from './words'
 
 // What a flow did, read-only (getFlowStats, listFlowEnrollments, getFlowEnrollment): counts on each step, the people in
 // it, and one person's steps. A send step sends nothing yet: whoever reaches one waits at it (api/src/flows/runner.ts).
@@ -21,7 +22,7 @@ const stopWords: Record<string, string> = {
 }
 function reasonWords(reason: string | null | undefined) {
   if (!reason) return 'left the flow'
-  return reason.startsWith('tag:') ? `tagged ${reason.slice(4)}` : stopWords[reason] ?? words(reason).toLowerCase()
+  return reason.startsWith('tag:') ? `tagged ${reason.slice(4)}` : own(stopWords, reason) ?? words(reason).toLowerCase()
 }
 
 /** One email step's counts in a few words ("2 waiting here", "1 skipped: tagged upgraded"); nothing until someone reached it. */
@@ -37,6 +38,7 @@ export const waitCounts = (counts: FlowStepCounts | undefined) => counts?.waitin
 export const peopleText = (inFlow: number, used: number, cap: number) => `${inFlow} in this flow · ${used} of ${cap} pilot places used`
 
 const stateWords: Record<FlowEnrollmentState, string> = { active: 'Active', completed: 'Completed', exited: 'Stopped', failed: 'Stopped' }
+const stateText = (state: FlowEnrollmentState) => own(stateWords, state) ?? words(state)
 const stateTone = (state: FlowEnrollmentState) => state === 'active' || state === 'completed' ? 'success' : 'neutral'
 const day = (at: string) => date(at, { month: 'short', day: 'numeric', timeZone: 'UTC' })
 /** When a person entered (their next decision's time says nothing a reader can act on), or when or why they left. */
@@ -45,10 +47,10 @@ function whereText(row: FlowEnrollmentSummary) {
   if (row.state === 'completed') return `Done ${day(row.endedAt ?? row.startedAt)}`
   return reasonWords(row.reason).replace(/^./, c => c.toUpperCase())
 }
-/** A contact by its address (masked in privacy mode), read as the contact pages read it. */
+/** A contact by its address (masked in privacy mode), read as the contact pages read it. Only a 404 says it was deleted. */
 function Person({ id }: { id: string }) {
   const contact = useApiQuery(['contacts', id], (api, signal) => api.contacts.get(id, signal))
-  return contact.data ? <PrivateAddress value={contact.data.email} /> : contact.isError ? <span className="muted">Deleted contact</span> : <SkeletonText width={140} lineHeight={18} />
+  return contact.data ? <PrivateAddress value={contact.data.email} /> : contact.isError ? <span className="muted">{contact.error instanceof ApiError && contact.error.status === 404 ? 'Deleted contact' : '—'}</span> : <SkeletonText width={140} lineHeight={18} />
 }
 
 /** The people a flow enrolled, oldest first; a row opens their steps (?person=<enrollment>). */
@@ -63,7 +65,7 @@ export function FlowPeople({ flow, stats }: { flow: Flow; stats: FlowStats }) {
       <DataTable loading={query.isPending} skeletonRows={Math.min(Math.max(total, 1), 50)} rows={rows} rowKey={row => row.id} onRowClick={row => show(row.id)} rowLabel={() => 'Open this person’s steps'}
         empty={<EmptyState title="Nobody yet" />} columns={[
           { ...peopleColumns[0]!, render: row => <Person id={row.contactId} /> },
-          { ...peopleColumns[1]!, render: row => <StatusBadge status={stateWords[row.state]} tone={stateTone(row.state)} /> },
+          { ...peopleColumns[1]!, render: row => <StatusBadge status={stateText(row.state)} tone={stateTone(row.state)} /> },
           { ...peopleColumns[2]!, render: row => whereText(row) },
         ]} />
       {(pagination.page > 1 || next) && <Pagination page={pagination.page} pageSize={50} nextCursor={next} onPageChange={page => pagination.onPageChange(page, next)} />}
@@ -90,20 +92,20 @@ function PersonDialog({ flow, enrollmentId, onClose }: { flow: Flow; enrollmentI
   const version = useApiQuery(flowQueries.version(flow.id, data?.version ?? 0).key, flowQueries.version(flow.id, data?.version ?? 0).read, { enabled: Boolean(data) })
   const nameOf = (step: FlowTraceStep) => {
     if (step.type === 'exit') return 'End'
-    if (step.type === 'wait') { const defined = version.data?.definition.steps?.[step.node]; return `Wait ${waitText(defined?.type === 'wait' ? defined.duration : undefined).replace(/^Wait$/, '')}`.trim() }
+    if (step.type === 'wait') { const defined = own(version.data?.definition.steps ?? {}, step.node); return `Wait ${waitText(defined?.type === 'wait' ? defined.duration : undefined).replace(/^Wait$/, '')}`.trim() }
     return <WrittenSubject text={version.data?.emails.find(email => email.node === step.node)?.subject ?? 'Email'} />
   }
   const title: ReactNode = data ? <Person id={data.contactId} /> : <SkeletonText width={160} lineHeight={20} />
   return <Dialog open onOpenChange={open => { if (!open) onClose() }} title={title} size="lg">
     {run.isError ? <ErrorState error={run.error} onRetry={() => void run.refetch()} /> : !data || version.isPending ? <SkeletonText width="60%" /> : <div className="flow-person">
-      <p className="flow-page__line">{stateWords[data.state]} · version {data.version} · started {day(data.startedAt)}</p>
+      <p className="flow-page__line">{stateText(data.state)} · version {data.version} · started {day(data.startedAt)}</p>
       <ol className="flow-steps">{data.trace.map(step => <TraceRow key={step.node} step={step} name={nameOf(step)} />)}</ol>
     </div>}
   </Dialog>
 }
 function TraceRow({ step, name }: { step: FlowTraceStep; name: ReactNode }) {
   return <li className="flow-step">
-    <span className="flow-step__icon"><Icon icon={stepIcon[step.type]} size="sm" tone="muted" /></span>
+    <span className="flow-step__icon"><Icon icon={own(stepIcon, step.type) ?? CircleHelp} size="sm" tone="muted" /></span>
     <span className="flow-step__main"><span className="flow-step__subject">{name}</span><span className="flow-step__note">{outcome(step)}</span></span>
   </li>
 }

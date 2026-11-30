@@ -1,6 +1,6 @@
 import type { FlowIssue } from '../../data/flows'
 import { FLOW_LIMITS } from '../../../../api/src/flows/limits'
-import { issueTarget, TRIGGER, type FlowGraph, type GraphStep } from './graph'
+import { issueTarget, type FlowGraph, type GraphStep } from './graph'
 
 // validateFlow's issues (api/src/flows/definition.ts and validate.ts) as short sentences for the person looking at the
 // graph. The API's own messages are for whoever edits the definition (an agent), so the page never shows them: a code
@@ -60,17 +60,17 @@ function sentence(issue: FlowIssue, kind: Kind | undefined, totals: { sends: num
     default: return undefined
   }
 }
-/** The issues as sentences: by the node each belongs to, and those about the whole flow; each sentence once. */
+/** The issues as sentences: by the step each belongs to, the trigger's, and those about the whole flow; each sentence once. */
 export function placeIssues(issues: FlowIssue[], graph: FlowGraph, definition: unknown) {
   const steps = [...graph.path, ...graph.detached], kinds = new Map(steps.map(step => [step.node, step.kind]))
   const written = (definition as { steps?: unknown } | null)?.steps, all = typeof written === 'object' && written !== null ? Object.values(written) : []
   const totals = { steps: all.length, sends: all.filter(step => (step as { type?: unknown } | null)?.type === 'send').length }
-  const byNode = new Map<string, string[]>(), general: string[] = []
+  const byNode = new Map<string, string[]>(), trigger: string[] = [], general: string[] = []
   for (const issue of issues) {
-    const at = issueTarget(issue), node = at !== undefined && (at === TRIGGER || kinds.has(at)) ? at : undefined
-    const text = sentence(issue, at === undefined ? undefined : kinds.get(at), totals) ?? (node === undefined ? 'Something in this flow needs fixing.' : 'Something in this step needs fixing.')
-    const list = node === undefined ? general : byNode.get(node) ?? byNode.set(node, []).get(node)!
+    const at = issueTarget(issue), node = typeof at === 'object' && kinds.has(at.step) ? at.step : undefined
+    const list = at === 'trigger' ? trigger : node === undefined ? general : byNode.get(node) ?? byNode.set(node, []).get(node)!
+    const text = sentence(issue, node === undefined ? undefined : kinds.get(node), totals) ?? (list === general ? 'Something in this flow needs fixing.' : 'Something in this step needs fixing.')
     if (!list.includes(text)) list.push(text)
   }
-  return { byNode, general }
+  return { byNode, trigger, general }
 }

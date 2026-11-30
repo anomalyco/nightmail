@@ -1,6 +1,7 @@
 import { useSession } from './context'
 import { request } from './live'
 import type { QueryDef } from './queries'
+import { ApiError } from './types'
 
 // Flows: automated emails an app's events start (api/src/flows). The dashboard only reads them, pauses one and confirms
 // an activation; they are made and changed over the API or by an agent. Present only where GET /v1/me says flows: true.
@@ -53,7 +54,14 @@ export interface FlowEnrollmentSummary { id: string; contactId: string; version:
 export interface FlowTraceStep { node: string; type: 'send' | 'wait' | 'exit'; state: 'pending' | 'skipped' | 'done' | 'cancelled'; dueAt: string; at: string | null; decision: { reason?: string } }
 export interface FlowEnrollment extends FlowEnrollmentSummary { flowId: string; trace: FlowTraceStep[] }
 
-const path = (...parts: (string | number)[]) => '/v1/flows' + parts.map(part => '/' + encodeURIComponent(String(part))).join('')
+// A dot segment is never sent: a browser resolves it, so the read would answer as another address (a flow in place of one
+// person's run). It is not an id the API makes, so it is not found, in the API's own words and without a request.
+function segment(value: string | number, entity: () => string) {
+  if (value === '.' || value === '..') throw new ApiError(`${entity()} was not found.`, 'NOT_FOUND', {}, undefined, 404)
+  return '/' + encodeURIComponent(String(value))
+}
+const entities = new Map<string | number | undefined, string>([['versions', 'Flow version'], ['emails', 'Email'], ['approvals', 'Review'], ['enrollments', 'Enrollment']])
+const path = (...parts: (string | number)[]) => '/v1/flows' + parts.map((part, i) => segment(part, () => entities.get(parts[i - 1]) ?? 'Flow')).join('')
 export const flowsApi = {
   list: (cursor: string | undefined, signal?: AbortSignal) => request<{ data: FlowSummary[]; nextCursor: string | null }>(`/v1/flows?limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { signal }),
   get: (id: string, signal?: AbortSignal) => request<Flow>(path(id), { signal }),
@@ -68,7 +76,7 @@ export const flowsApi = {
   enrollments: (id: string, cursor: string | undefined, signal?: AbortSignal) => request<{ data: FlowEnrollmentSummary[]; nextCursor: string | null }>(`${path(id, 'enrollments')}?limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { signal }),
   enrollment: (id: string, enrollmentId: string, signal?: AbortSignal) => request<FlowEnrollment>(path(id, 'enrollments', enrollmentId), { signal }),
   /** A draft's email subject, as its template is published now (a draft has no pinned copy yet). */
-  template: (id: string, signal?: AbortSignal) => request<{ id: string; published: { subject: string } | null }>(`/v1/templates/${encodeURIComponent(id)}`, { signal }),
+  template: (id: string, signal?: AbortSignal) => request<{ id: string; published: { subject: string } | null }>(`/v1/templates${segment(id, () => 'Template')}`, { signal }),
 }
 const def = <T,>(key: readonly unknown[], read: (signal: AbortSignal) => Promise<T>): QueryDef<T> => ({ key, read: (_api, signal) => read(signal) })
 export const flowQueries = {

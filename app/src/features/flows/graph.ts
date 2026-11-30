@@ -2,6 +2,7 @@
 // agent builds it, so this reads any JSON without throwing: a missing or odd field is a gap in the graph, not an error.
 // This release's flows are one path from start, each step naming the next; an email may be skipped by a tag (a bypass
 // edge around it). The walk is bounded, so a loop or a huge draft can't hang the page.
+import { FLOW_LIMITS } from '../../../../api/src/flows/limits'
 
 export type GraphStep =
   | { node: string; kind: 'send'; templateId?: string; skipTag?: string; topicId?: string }
@@ -14,8 +15,6 @@ export type GraphEnd = { kind: 'done' } | { kind: 'open'; missing?: string } | {
 export type FlowGraph = { trigger?: string; path: GraphStep[]; end: GraphEnd; detached: GraphStep[] }
 
 const MAX_PATH = 200, MAX_STEPS = 500
-/** The trigger node's key: no step name starts with a colon. */
-export const TRIGGER = ':trigger'
 const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 const text = (value: unknown) => typeof value === 'string' && value.length > 0 ? value : undefined
 
@@ -55,15 +54,36 @@ export function readGraph(definition: unknown): FlowGraph {
   return { ...trigger ? { trigger } : {}, path, end, detached }
 }
 
-/** A validation issue's step: its node, else the step its pointer names (/steps/<node>/…), else the trigger
- *  (/trigger…, as TRIGGER); undefined for one about the whole flow (/from, /start, the root). */
-export function issueTarget(issue: { pointer?: unknown; node?: unknown }): string | undefined {
-  if (typeof issue.node === 'string') return issue.node
+/** The templates whose subjects a draft's emails show: one step may name any text, and a draft any number of steps, so at
+ *  most as many as a flow has steps, and only ids a template could have. The rest draw as an email without a subject. */
+export function draftTemplates(graph: FlowGraph): string[] {
+  const ids = [...graph.path, ...graph.detached].flatMap(step => step.kind === 'send' && step.templateId !== undefined ? [step.templateId] : [])
+  return [...new Set(ids.filter(id => id.length >= 1 && id.length <= 128 && id !== '.' && id !== '..'))].slice(0, FLOW_LIMITS.steps)
+}
+
+/** What a validation issue is about: its node's step, else the step its pointer names (/steps/<node>/…), else the trigger
+ *  (/trigger…); undefined for one about the whole flow (/from, /start, the root). A step may be named anything, so the
+ *  trigger is not told by a name. */
+export function issueTarget(issue: { pointer?: unknown; node?: unknown }): { step: string } | 'trigger' | undefined {
+  if (typeof issue.node === 'string') return { step: issue.node }
   const pointer = typeof issue.pointer === 'string' ? issue.pointer : ''
   const step = /^\/steps\/([^/]+)/.exec(pointer)
-  if (step) return step[1]!.replaceAll('~1', '/').replaceAll('~0', '~')
-  if (pointer.startsWith('/trigger')) return TRIGGER
+  if (step) return { step: step[1]!.replaceAll('~1', '/').replaceAll('~0', '~') }
+  if (pointer.startsWith('/trigger')) return 'trigger'
   return undefined
+}
+
+// ---------------------------------------------------------------- what is drawn
+/** A node as the drawing keys it: a step by its name, the trigger (which has none) by its kind. */
+export type Keyed = { name: string; kind: string; skip?: string }
+export type GraphItem<N> = { key: string; kind: 'node'; node: N; inPath: boolean } | { key: string; kind: 'condition'; tag: string } | { key: string; kind: 'title'; text: string }
+/** The items of a drawing in reading order: the path (a condition before each email a tag skips), then the steps nothing
+ *  reaches under their title. A step keeps its key across revisions by its name; each kind of item has its own prefix, so
+ *  a step named as another item is keyed (a draft's may be named anything) is never taken for it. */
+export function graphItems<N extends Keyed>(nodes: N[], detached: N[]): GraphItem<N>[] {
+  const keyed = (node: N, inPath: boolean): GraphItem<N> => ({ key: node.kind === 'trigger' ? 'trigger' : `step:${node.name}`, kind: 'node', node, inPath })
+  return [...nodes.flatMap((node, i): GraphItem<N>[] => [...node.skip && i > 0 ? [{ key: `condition:${node.name}`, kind: 'condition' as const, tag: node.skip }] : [], keyed(node, true)]),
+    ...detached.length ? [{ key: 'title', kind: 'title' as const, text: 'Not connected' }, ...detached.map(node => keyed(node, false))] : []]
 }
 
 // ---------------------------------------------------------------- layout

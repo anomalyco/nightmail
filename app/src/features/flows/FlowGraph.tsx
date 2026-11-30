@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type 
 import { ChevronRight, CircleCheck, CircleHelp, Hourglass, Mail, TriangleAlert, Zap } from 'lucide-react'
 import { Icon } from '../../components/ui'
 import { useMediaQuery } from '../../lib/media'
-import { layoutGraph, type GraphEnd, type Layout, type Placed, type Size } from './graph'
+import { graphItems, layoutGraph, type GraphEnd, type GraphItem, type Layout, type Placed, type Size } from './graph'
 
 // A flow drawn as a flowchart on one vertical axis: the trigger (a rounded start), each email (a box of one width), each
 // wait (a small box), a condition before an email a tag skips (a diamond asking "Tagged upgraded?": yes goes round the
@@ -17,7 +17,8 @@ import { layoutGraph, type GraphEnd, type Layout, type Placed, type Size } from 
 
 export type GraphKind = 'trigger' | 'send' | 'wait' | 'exit' | 'unknown'
 export type GraphNodeView = {
-  key: string; kind: GraphKind
+  /** The step's name (none for the trigger). */
+  name: string; kind: GraphKind
   /** The node's main line, and the same in words for its accessible name. */
   title: ReactNode; label: string
   /** Quiet lines under the title (a topic's reach) and what the step did, each in its parts; and what needs fixing. */
@@ -28,7 +29,7 @@ export type GraphNodeView = {
   /** What marks the node as changed when it differs from the last drawing: its definition, never its counts. */
   signature?: string
 }
-type Item = { key: string; kind: 'node'; node: GraphNodeView; inPath: boolean } | { key: string; kind: 'condition'; tag: string } | { key: string; kind: 'title'; text: string }
+type Item = GraphItem<GraphNodeView>
 const kindWords: Record<GraphKind, string> = { trigger: 'Starts', send: 'Email', wait: 'Wait', exit: 'End', unknown: 'Step' }
 const kindIcon = { trigger: Zap, send: Mail, wait: Hourglass, exit: CircleCheck, unknown: CircleHelp } as const
 // First drawing: nothing is marked. Same revision again (a poll that found nothing new): same signatures, nothing marked.
@@ -41,12 +42,9 @@ function Dotted({ parts }: { parts: string[] }) {
 
 // ---------------------------------------------------------------- the graph
 export function FlowGraph({ nodes, end, detached = [], label }: { nodes: GraphNodeView[]; end: GraphEnd; detached?: GraphNodeView[]; label: string }) {
-  const items: Item[] = []
-  nodes.forEach((node, i) => {
-    if (node.skip && i > 0) items.push({ key: `?${node.key}`, kind: 'condition', tag: node.skip })
-    items.push({ key: node.key, kind: 'node', node, inPath: true })
-  })
-  if (detached.length) { items.push({ key: ':loose', kind: 'title', text: 'Not connected' }); for (const node of detached) items.push({ key: node.key, kind: 'node', node, inPath: false }) }
+  const items: Item[] = graphItems(nodes, detached)
+  // Said at an open end: in the drawing beside its mark, and to a screen reader where the path ends.
+  const ending = end.kind === 'empty' ? 'No steps yet' : end.kind === 'loop' ? backWords(end.to, nodes) : undefined
 
   const root = useRef<HTMLDivElement>(null), still = useMediaQuery('(prefers-reduced-motion: reduce)'), narrow = useMediaQuery('(max-width: 640px)')
   const [layout, setLayout] = useState<Layout | null>(null)
@@ -90,9 +88,9 @@ export function FlowGraph({ nodes, end, detached = [], label }: { nodes: GraphNo
 
   // What changed since the last drawing: a new node fades in where it will sit, a changed one is marked for a moment.
   const seen = useRef<Map<string, string> | null>(null), [flash, setFlash] = useState<{ added: Set<string>; changed: Set<string> }>({ added: new Set(), changed: new Set() })
-  const all = [...nodes, ...detached], shape = all.map(node => node.key + signature(node)).join('|') + items.map(item => item.key).join(',')
+  const drawn = items.map(item => [item.key, item.kind === 'node' ? signature(item.node) : item.kind] as const), shape = JSON.stringify(drawn)
   useLayoutEffect(() => {
-    const before = seen.current, now = new Map([...all.map(node => [node.key, signature(node)] as const), ...items.filter(item => item.kind !== 'node').map(item => [item.key, item.kind] as const)])
+    const before = seen.current, now = new Map<string, string>(drawn)
     seen.current = now
     if (!before) return
     const added = new Set([...now.keys()].filter(key => !before.has(key))), changed = new Set([...now].filter(([key, sig]) => before.has(key) && before.get(key) !== sig).map(([key]) => key))
@@ -137,16 +135,21 @@ export function FlowGraph({ nodes, end, detached = [], label }: { nodes: GraphNo
       </span>
       {node.onOpen && <span className="flow-gnode__icon flow-gnode__chevron"><Icon icon={ChevronRight} size="sm" tone="faint" /></span>}
     </>
-    const box = ['flow-gnode__box', flash.changed.has(node.key) && 'flow-gnode__box--changed'].filter(Boolean).join(' ')
+    const box = ['flow-gnode__box', flash.changed.has(item.key) && 'flow-gnode__box--changed'].filter(Boolean).join(' ')
     return <li key={item.key} data-graph-item={item.key} className={className} style={style}>
-      {node.onOpen ? <button type="button" className={box} data-graph-box={node.key} aria-label={spoken(node)} onClick={node.onOpen}>{body}</button>
-        : <div className={box} data-graph-box={node.key} tabIndex={0}>{body}</div>}
+      {node.onOpen ? <button type="button" className={box} data-graph-box={item.key} aria-label={spoken(node)} onClick={node.onOpen}>{body}</button>
+        : <div className={box} data-graph-box={item.key} tabIndex={0}>{body}</div>}
     </li>
   }
 
+  const loose = items.findIndex(item => item.kind === 'title'), reached = loose < 0 ? items : items.slice(0, loose)
   return <div ref={root} className="flow-graph" style={{ height: layout?.height ?? 0 }}>
-    {shown && <Edges layout={shown} items={items} end={end} fresh={fresh} back={end.kind === 'loop' ? backWords(end.to, nodes) : undefined} />}
-    <ol className="flow-graph__items" aria-label={label} onKeyDown={onKeyDown}>{items.map(render)}</ol>
+    {shown && <Edges layout={shown} items={items} end={end} fresh={fresh} words={ending} />}
+    <ol className="flow-graph__items" aria-label={label} onKeyDown={onKeyDown}>
+      {reached.map(render)}
+      {ending && <li key="end" className="sr-only">{ending}</li>}
+      {items.slice(reached.length).map(render)}
+    </ol>
   </div>
 }
 /** Nodes glide first, then what is new fades in, so nothing passes over a node appearing. */
@@ -154,8 +157,8 @@ const GLIDE_MS = 180, FADE_AT_MS = 120, MOTION_MS = 300
 /** Where a loop leads, by kind and place: "Back to the first email". */
 const ORDINALS = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth']
 function backWords(to: string, nodes: GraphNodeView[]) {
-  const target = nodes.find(node => node.key === to), kind = target?.kind === 'send' ? 'email' : target?.kind === 'wait' ? 'wait' : undefined
-  const place = ORDINALS[nodes.filter(node => node.kind === target?.kind).findIndex(node => node.key === to)]
+  const target = nodes.find(node => node.kind !== 'trigger' && node.name === to), kind = target?.kind === 'send' ? 'email' : target?.kind === 'wait' ? 'wait' : undefined
+  const place = ORDINALS[nodes.filter(node => node.kind === target?.kind).findIndex(node => node === target)]
   return kind && place ? `Back to the ${place} ${kind}` : 'Back to an earlier step'
 }
 const ease = (t: number) => 1 - (1 - t) ** 3
@@ -172,7 +175,7 @@ const R = 8
  *  condition, "no" straight down into the email and "yes" right and down the lane (its head midway), back into the axis
  *  below the email from the side with no head there; an open end is a short edge to a hollow mark.
  *  Decorative: the list says it all. Edges to a node that has just appeared fade in with it. */
-function Edges({ layout, items, end, fresh, back }: { layout: Layout; items: Item[]; end: GraphEnd; fresh: { keys: Set<string>; opacity: number } | null; back?: string }) {
+function Edges({ layout, items, end, fresh, words }: { layout: Layout; items: Item[]; end: GraphEnd; fresh: { keys: Set<string>; opacity: number } | null; words?: string }) {
   const { axis, lane, at } = layout, path = items.filter(item => item.kind === 'condition' || (item.kind === 'node' && item.inPath)).filter(item => at[item.key])
   const solid: string[] = [], faded: string[] = [], labels: { x: number; y: number; text: string; fresh: boolean }[] = [], diamonds: { cy: number; fresh: boolean }[] = []
   const isFresh = (...keys: string[]) => Boolean(fresh && keys.some(key => fresh.keys.has(key)))
@@ -209,7 +212,6 @@ function Edges({ layout, items, end, fresh, back }: { layout: Layout; items: Ite
     into.push(`M ${lane - 4} ${mid - 3} L ${lane} ${mid + 3} L ${lane + 4} ${mid - 3}`)
     labels.push({ x: axis + R + 6, y: cy - 6, text: 'yes', fresh: into === faded })
   })
-  const words = end.kind === 'empty' ? 'No steps yet' : end.kind === 'loop' ? back : undefined
   const stroke = { fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const }
   const diamond = (cy: number) => `M ${axis} ${cy - R} L ${axis + R} ${cy} L ${axis} ${cy + R} L ${axis - R} ${cy} Z`
   return <svg className="flow-graph__edges" width={layout.width} height={layout.height} aria-hidden="true" focusable="false">
