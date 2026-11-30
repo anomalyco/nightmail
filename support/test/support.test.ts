@@ -142,6 +142,8 @@ function priorBuild(ctx, env, now) {
   sql.exec('INSERT INTO _support_meta VALUES (1, ?)', JSON.stringify({ conversationId: 'conv_prior_a', channel: 'email', status: 'open', userId: 'usr_ada', email: 'ada@acme.test', name: 'Ada Lovelace', role: 'owner',
     workspace: { id: 'ws_acme', name: 'Acme Prod' }, workspaces: [{ id: 'ws_acme', name: 'Acme Prod', role: 'owner' }], verified: 'dmarc', contentAccess: false, page: null, handoffMessage: null, requestIds: [],
     threadId: 'thr_prior', greeted: false, turns: 1, inputTokens: 0, outputTokens: 0, costUsd: 0, ticketId: null, lastActivity: now, closedAt: null, registered: true, mode: 'member' }));
+  sql.exec('CREATE TABLE _support_theirs (value TEXT NOT NULL, access TEXT NOT NULL, PRIMARY KEY (value, access))');
+  sql.exec("INSERT INTO _support_theirs VALUES ('someone@gmail.com', '[]')");
   sql.exec(WORK_TABLE);
   sql.exec("INSERT INTO _support_work (id, kind, state, due_at, payload, result, created_at, updated_at) VALUES ('msg:msg_prior_1', 'message', 'done', ?1, ?2, '{}', ?1, ?1)", now, JSON.stringify({ messageId: 'msg_prior_1', threadId: 'thr_prior', deliveryId: 'wh_prior' }));
   sql.exec("INSERT INTO _support_work (id, kind, state, due_at, payload, result, parent, created_at, updated_at) VALUES ('answer:msg_prior_1', 'answer', 'pending', ?1, ?2, ?3, 'msg:msg_prior_1', ?1, ?1)", now,
@@ -202,7 +204,7 @@ export class SupportConversation extends Conversation {
     if (tick) await super.alarm();
     return { before, alarm: await this.ctx.storage.getAlarm(), meta: has('_support_meta') ? this.meta() : null,
       rows: has('_support_work') ? sql.exec('SELECT id,kind,state,attempts,due_at,last_error FROM _support_work ORDER BY created_at,rowid').toArray() : [],
-      legacy: has('_support_inbox') ? sql.exec('SELECT message_id,state FROM _support_inbox ORDER BY message_id').toArray() : [], grant: has('_support_grant'),
+      legacy: has('_support_inbox') ? sql.exec('SELECT message_id,state FROM _support_inbox ORDER BY message_id').toArray() : [], grant: has('_support_grant'), theirs: has('_support_theirs'),
       actions: has('_support_actions') ? sql.exec('SELECT id,state,attempts,next_check_at FROM _support_actions ORDER BY created_at').toArray() : [] };
   }
 }
@@ -3429,6 +3431,7 @@ describe('support Worker', () => {
       await (await db()).prepare("INSERT INTO conversations (id, channel, thread_id, created_at, updated_at) VALUES ('conv_prior_a', 'email', 'thr_prior', ?, ?)").bind(now, now).run();
       let run = await drive('conv_prior_a', { expire: 'answer:msg_prior_1', tick: true });
       assert.equal(states(run)['answer:msg_prior_1'], 'held');
+      assert.equal(run.theirs, false, 'What its reads returned, kept by that build, is gone.');
       run = await drive('conv_prior_a', { expire: 'answer:msg_prior_1', tick: true });
       assert.equal(states(run)['answer:msg_prior_1'], 'held', 'A retry changes nothing.');
       assert.equal((await sends('reply-msg_prior_1')).length, 0, 'Never sent under its key.');

@@ -110,7 +110,8 @@ export class ConversationStore {
       if (existing.has(`support_${table}`) && !existing.has(`_support_${table}`)) this.sql.exec(`ALTER TABLE support_${table} RENAME TO _support_${table}`);
     }
     // A grant from before the stamp (support_grant): Nightmail no longer has grants, so there is nothing to keep or revoke.
-    this.sql.exec(`DROP TABLE IF EXISTS _support_grant; DROP TABLE IF EXISTS support_grant;
+    // What an earlier build's output check let answers repeat (_support_theirs: addresses and IDs reads returned): no check reads it now.
+    this.sql.exec(`DROP TABLE IF EXISTS _support_grant; DROP TABLE IF EXISTS support_grant; DROP TABLE IF EXISTS _support_theirs;
       CREATE TABLE IF NOT EXISTS _support_meta (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS _support_transcript (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, role TEXT NOT NULL, kind TEXT, text TEXT NOT NULL, at TEXT NOT NULL, tools TEXT NOT NULL DEFAULT '[]');
       CREATE TABLE IF NOT EXISTS _support_client_ids (id TEXT PRIMARY KEY);
