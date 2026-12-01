@@ -14,7 +14,7 @@ import { auditContext, auditInsert, recordAudit } from '../auth/audit.js';
 import { domains } from '../db/operations.js';
 import { claimSends, connectionReady, HOST_STATUSES, hostEnabled, hostRemoved, hostRemovedSql, hostTakesAddresses, primaryHostOrder, receivingSetup, selfHostedFrom, setupError, type ReceivingSetup } from '../core/states.js';
 import { mailboxAddresses, mailboxDomains, mailboxes, mailboxKeys, mailboxThreads, mailMessages, type MailboxPermission } from '../db/mailbox.js';
-import { expectedMx, checkMx, mxBlocksEnable } from './dns.js';
+import { expectedMx, checkMx, countOwnMxCheck, mxBlocksEnable } from './dns.js';
 import { eventView, inboundEventTypes, latestCursor, readEvents, recordEvents } from './events.js';
 import { queueReconcile,saveMailboxMx } from './setup.js';
 import { CLAIM_UNROUTED_INLINE, claimUnroutedBatch, checkRuleCapacity, checkTemporaryMailboxRouting, createMailbox, htmlToPlain, lockMailboxLane, queueClaimUnrouted, validateRule, ADDRESS, type Scope } from './store.js';
@@ -295,6 +295,8 @@ function registerReceivingDomains(app: App) {
         id: h.id, name: h.name, status: h.status,
         mx: h.status === 'removed' ? h.mx : h.name === view!.name ? mx : await checkMx(h.name, view!.region, mxHost),
       })));
+      for (const h of hosts) if (h.status !== 'removed' && h.mx) countOwnMxCheck(h.mx, mxHost);
+      if (!hosts.some(h => h.name === view!.name)) countOwnMxCheck(mx, mxHost);
       return c.json({ ...view!, mx, hosts }, 200);
     }
     const mx = await checkMx(row.name, row.region, null);

@@ -12182,6 +12182,9 @@ describe('Hosted MCP OAuth and tools', () => {
         await db.query("INSERT INTO mailbox_domains(id, workspace_id, domain_id, name, region, status, checked_at) VALUES ($1, $2, $1, $3, $4, 'active', now()), ($5, $6, $5, $7, $4, 'active', now())", [harborDom, harbor, harborDomain, REGION, pierDom, pier, pierDomain]);
         await db.query("INSERT INTO mailbox_domains(id, workspace_id, domain_id, parent_id, name, receiving_host, region, status, mx, checked_at, lost_since) VALUES ($1, $2, $3, $3, $4, $4, $5, 'active', $6, $7, now() - interval '1 hour')",
           [lostHost, harbor, harborDom, `in.${harborDomain}`, REGION, JSON.stringify(missing), checkedAt]);
+        // Harbor's domain was added while our own MX hostname was being handed out: its hosts show that record.
+        await db.query('INSERT INTO operation_domains(id, workspace_id, name, region) VALUES ($1, $2, $3, $4)', [harborDom, harbor, harborDomain, REGION]);
+        await db.query("INSERT INTO domain_claims(name, workspace_id, receiving_state, receiving_host, mx_host) VALUES ($1, $2, 'active', $1, 'inbound.mx-fixture.example')", [harborDomain, harbor]);
         // Harbor's help address, and an inbox deleted ten minutes ago whose mail isn't erased yet: its address is still held, as
         // is one retired for 20 more days (a lapsed one is free). Pier has a retired address of its own.
         const desk = `mbx_${hex().slice(0, 32)}`, gone = `mbx_${hex().slice(0, 32)}`, pierBox = `mbx_${hex().slice(0, 32)}`;
@@ -12209,6 +12212,7 @@ describe('Hosted MCP OAuth and tools', () => {
         assert.deepEqual(hosts.map(h => [h.workspaceId, h.domain, h.host, h.status]), [[harbor, harborDomain, harborDomain, 'active'], [harbor, harborDomain, `in.${harborDomain}`, 'lost']]);
         const lost = hosts[1]!;
         assert.deepEqual([lost.domainId, lost.lastCheckedAt, lost.mx.state, lost.mx.checkedAt, lost.expectedMx.name, Date.now() - Date.parse(lost.lostSince) > 3_000_000], [harborDom, checkedAt, 'missing', checkedAt, `in.${harborDomain}`, true]);
+        assert.deepEqual(hosts.map(h => h.expectedMx.value), ['inbound.mx-fixture.example', 'inbound.mx-fixture.example']);
         // Routes, and each destination's results: the webhook's last 7 days and its latest failure, never its URL; Pier's
         // endpoint, though Harbor's route names it, is never read.
         const routes = await get(own, '/v1/support/receiving/routes'), by = Object.fromEntries((routes.destinations as Json[]).map(d => [d.id, d]));
@@ -49291,14 +49295,33 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const drawn = randomBytes(32);
     assert.equal(pattern(drawn), pattern(drawn));
     assert.notEqual(pattern(), pattern());
-  test('own MX: the receiving MX switch takes effect only with its hostname and our own mail server, in a Hosted installation', async () => {
-    const { loadConfig } = await import('./src/config.js'), key = randomUUID();
-    const on = { MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', PUBLIC_URL: PUBLIC_ORIGIN, BANE_ROOT_SECRET: AUTH_SECRET, MX_INBOUND_TOKEN: key,
-      NIGHTMAIL_MX_INBOUND_REGION: 'us-east-2', NIGHTMAIL_RECEIVING_MX: 'on', NIGHTMAIL_RECEIVING_MX_HOST: 'Inbound.MX.example' };
-    assert.equal(loadConfig(on).receivingMx, 'inbound.mx.example');
-    for (const [label, input] of [['off', { ...on, NIGHTMAIL_RECEIVING_MX: 'off' }], ['unset', { ...on, NIGHTMAIL_RECEIVING_MX: undefined }], ['no hostname', { ...on, NIGHTMAIL_RECEIVING_MX_HOST: undefined }],
-      ['not a hostname', { ...on, NIGHTMAIL_RECEIVING_MX_HOST: 'inbound mx' }], ['our own mail server off', { ...on, MX_INBOUND_TOKEN: undefined }], ['self-hosted', { ...on, MULTI_TENANT: 'false' }]] as const)
-      assert.equal(loadConfig(input).receivingMx, undefined, label);
+  });
+  test('own MX: this build ignores the receiving MX switch: on behaves exactly as off, is logged once as RECEIVING_MX_IGNORED and shown on the Health page, and a stage config asking for it fails the pre-merge check', async t => {
+    // A fresh copy of the module: its once-per-process log and Health list start empty.
+    const { loadConfig, disabledSettings, receivingMxStageProblems, RECEIVING_MX_SUPPORTED } = await import(`./src/config.js?receiving-mx=${randomUUID()}`) as typeof import('./src/config.js');
+    const ts = (await import('typescript')).default, lines: Json[] = [];
+    t.mock.method(console, 'error', (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
+    assert.equal(RECEIVING_MX_SUPPORTED, false);
+    const base = { MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', PUBLIC_URL: PUBLIC_ORIGIN, BANE_ROOT_SECRET: AUTH_SECRET, MX_INBOUND_TOKEN: randomUUID(),
+      NIGHTMAIL_MX_INBOUND_REGION: 'us-east-2', NIGHTMAIL_RECEIVING_MX_HOST: 'Inbound.MX.example' };
+    // Off, with its hostname set, as every stage has it: nothing to report.
+    const off = loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX: 'off' });
+    assert.equal(off.receivingMx, undefined);
+    assert.deepEqual([disabledSettings(), lines], [[], []]);
+    // On, under any of its names, with or without the rest: exactly as off, one line for the process, and Health says why.
+    for (const input of [{ NIGHTMAIL_RECEIVING_MX: 'on' }, { BANE_RECEIVING_MX: 'on' }, { MX_RECEIVING_MX: 'on' }, { NIGHTMAIL_RECEIVING_MX: 'on', NIGHTMAIL_MX_INBOUND_REGION: undefined }])
+      assert.deepEqual(loadConfig({ ...base, ...input }), loadConfig({ ...base, ...Object.fromEntries(Object.entries(input).map(([key, value]) => [key, value === 'on' ? 'off' : value])) }), JSON.stringify(input));
+    assert.deepEqual(lines.map(l => [l.code, l.reason]), [['RECEIVING_MX_IGNORED', 'unsupported']]);
+    assert.doesNotMatch(JSON.stringify(lines), /example/i);
+    assert.deepEqual(disabledSettings(), [{ feature: 'receivingMx', settings: ['NIGHTMAIL_RECEIVING_MX', 'NIGHTMAIL_RECEIVING_MX_HOST'], reason: 'unsupported' }]);
+    // Values that aren't on or off are not valid, and off.
+    for (const value of ['true', '']) assert.equal(loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX: value }).receivingMx, undefined, JSON.stringify(value));
+    // The pre-merge check: every deployed stage keeps it off; asking for it, under any name or in a named environment, fails.
+    for (const name of ['wrangler.dev.jsonc', 'wrangler.prod.jsonc'])
+      assert.deepEqual(receivingMxStageProblems(ts.parseConfigFileTextToJson(name, await readFile(new URL(`./${name}`, import.meta.url), 'utf8')).config), [], name);
+    for (const name of ['NIGHTMAIL_RECEIVING_MX', 'BANE_RECEIVING_MX', 'MX_RECEIVING_MX']) assert.deepEqual(receivingMxStageProblems({ vars: { [name]: 'on' } }), ['vars'], name);
+    assert.deepEqual(receivingMxStageProblems({ vars: { NIGHTMAIL_RECEIVING_MX: 'off' }, env: { staging: { vars: { NIGHTMAIL_RECEIVING_MX: 'on' } }, quiet: {} } }), ['env.staging.vars']);
+    assert.deepEqual(receivingMxStageProblems({ vars: { NIGHTMAIL_RECEIVING_MX: 'off', BANE_RECEIVING_MX: 'on' } }), [], 'The current name wins, as the runtime reads it.');
   });
   test('own MX: a domain added while the receiving MX switch is on is shown and checked against our hostname for good; one added before, or while it is off, keeps Amazon SES', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
@@ -49333,6 +49356,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(address.receiving.dns, [{ type: 'MX', name: added.name, value: own, priority: 10 }]);
       assert.deepEqual(ok(await local('GET', `/v1/inbound/domains/${added.id}/hosts`)).data.map((h: Json) => h.dns[0].value), [own]);
       assert.equal(ok(await local('GET', `/v1/inbound/domains/${added.id}`)).dns[0].value, own);
+      const sub = ok(await local('POST', `/v1/inbound/domains/${added.id}/subdomains`, { name: 'help' }), 201);
+      assert.deepEqual([sub.dns[0].value, ok(await local('GET', `/v1/inbound/domains/${added.id}/subdomains`)).data.map((s: Json) => s.dns[0].value)], [own, [own]]);
+      assert.match(error(await local('POST', `/v1/domains/${added.id}/mail-from`, { mailFromDomain: `help.${added.name}` }), 409, 'MAIL_FROM_RECEIVING_CONFLICT').message, /so its MX points to inbound\.mx-fixture\.example\. /);
       runtime.mailR2 = { write: true, name: 'mx-fixture', bucket: {} } as unknown as typeof runtime.mailR2; // An inbox needs a store; this one is refused first.
       await db.query("UPDATE domain_claims SET receiving_state='pending' WHERE workspace_id=$1 AND name=$2", [wid, added.name]); // As its first check leaves it.
       assert.match(error(await local('POST', '/v1/inboxes', { domain: added.name }), 409, 'RECEIVING_NOT_ACTIVE').message, new RegExp(`Publish ${added.name.replace(/\./g, '\\.')} MX 10 inbound\\.mx-fixture\\.example,`));
@@ -49340,8 +49366,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(receiving(ok(await local('GET', `/v1/domains/${before.id}`))).value, ses);
       assert.deepEqual([await target(before.name), await target(added.name)], [null, own]);
 
-      // The check: a domain on our hostname receives only through it; Amazon SES's host is another provider's, in any region.
-      const checked = lines.length;
+      // The check: a domain on our hostname receives only through it; Amazon SES's host is another provider's, in any region;
+      // and its setup is complete with the one record it asks for.
       const check = async (records: string[], mxHost: string | null) => {
         const host = `${unique('mx-check')}.example`; mx.set(host, records);
         const report = await checkMx(host, REGION, mxHost);
@@ -49351,15 +49377,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(await check([`10 ${ses}.`], own), ['conflict', own, ['Amazon SES']]);
       assert.deepEqual(await check(['10 inbound-smtp.eu-west-1.amazonaws.com.'], own), ['conflict', own, ['Amazon SES']]);
       assert.deepEqual(await check([`10 ${own}.`, '20 mx.other.example.'], own), ['mixed', own, [productName, 'mx.other.example']]);
+      assert.deepEqual(await check([`10 ${own}.`, `20 ${own}.`], own), ['mixed', own, [productName]]);
       assert.deepEqual(await check([], own), ['missing', own, []]);
       // Every other domain is checked as before.
       assert.deepEqual(await check([`10 ${ses}.`], null), ['active', ses, ['Amazon SES']]);
       assert.deepEqual(await check([`10 ${own}.`], null), ['conflict', ses, [own]]);
       assert.deepEqual(await check(['10 inbound-smtp.eu-west-1.amazonaws.com.'], null), ['wrong_region', ses, ['Amazon SES']]);
-      // What kept a domain on our hostname from receiving there is counted, with no name; other domains' checks are not.
-      const found = lines.slice(checked).filter(l => l.code === 'RECEIVING_MX_CHECK');
-      assert.deepEqual(found.map(l => l.reason), ['mx_wrong_target', 'mx_wrong_target', 'mx_extra', 'mx_missing']);
-      assert.doesNotMatch(JSON.stringify(found), /example|amazonaws/);
 
       // Off again: the domain added while it was on keeps our record; one added now gets Amazon SES's.
       runtime.config.receivingMx = undefined;
@@ -49384,6 +49407,82 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       };
       runtime.config.receivingMx = undefined;
       assert.deepEqual([await commit(f.host), await commit(other)], [[{ recorded: 1, queued: 1 }, 1], [{ recorded: 1, queued: 1 }, 1]]);
+    });
+  });
+  test('own MX: the check of a domain on our hostname counts only the hosts it settles on, with no name, and names Amazon SES when that is where it points; a domain on Amazon SES counts nothing', async t => {
+    await simulatedSesFixture(t, async ({ runtime }) => {
+      const { observeReceiving } = await import('./src/domains/receiving/host.js'), own = 'inbound.mx-fixture.example', ses = `inbound-smtp.${REGION}.amazonaws.com`, lines: Json[] = [];
+      const domain = `${unique('mx-seen')}.example`, reply = `reply.${domain}`, help = `help.${domain}`;
+      const records: Record<string, string[]> = { [reply]: [`10 ${ses}.`], [help]: [`10 ${own}.`, `20 ${own}.`] }, networkGuard = globalThis.fetch;
+      t.after(() => { globalThis.fetch = networkGuard; });
+      globalThis.fetch = async (input: RequestInfo | URL) => {
+        const url = new URL(String(input)), name = url.searchParams.get('name')!, found = url.searchParams.get('type') === 'MX' ? records[name] : undefined;
+        return Response.json(found ? { Status: 0, Answer: found.map(data => ({ name, type: 15, data })) } : { Status: 3 });
+      };
+      t.mock.method(console, 'info', (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
+      const host = (name: string, own: boolean) => ({ id: unique('mdom'), host: name, own, status: 'active' as const, lost_since: null, mx: null, issue: null });
+      const observe = (mxHost: string | null) => observeReceiving(runtime.db, { name: domain, region: REGION, receiving_host: reply, mx_host: mxHost, identity: null, hosts: [host(reply, true), host(help, false)] }, runtime.config.workspaceId, () => new Error('DNS'));
+      const seen = await observe(own);
+      assert.deepEqual([seen.own?.mx.state, seen.own?.issue?.code, seen.own?.issue?.provider, seen.hosts.get(help)?.mx.state], ['conflict', 'foreign_mx', 'Amazon SES', 'mixed']);
+      assert.match(seen.own!.issue!.message, /^Amazon SES receives mail for reply\./);
+      // The root, the wildcard and the candidates it looked at on the way are not counted: one line per host it settled on.
+      const counted = lines.filter(l => l.code === 'RECEIVING_MX_CHECK');
+      assert.deepEqual(counted.map(l => l.reason), ['mx_wrong_target', 'mx_extra']);
+      assert.doesNotMatch(JSON.stringify(counted), /example|amazonaws/);
+      const before = lines.length;
+      await observe(null);
+      assert.deepEqual(lines.slice(before).filter(l => l.code === 'RECEIVING_MX_CHECK'), []);
+    });
+  });
+  test('own MX: a claim keeps the MX target it was made with when it is reconnected, switch on or off, and drops ours on a BYO connection; only a new claim is counted, and a reused host row starts with no MX check', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      const { wid } = await noticeFixture(runtime, db), own = 'inbound.mx-fixture.example', ses = `inbound-smtp.${REGION}.amazonaws.com`, lines: Json[] = [];
+      const { SESv2Client } = await import('@aws-sdk/client-sesv2');
+      Object.assign(runtime.config, { liveEnabled: true, aws: { accessKeyId: 'fixture', secretAccessKey: 'fixture' } });
+      t.mock.method(SESv2Client.prototype, 'send', async () => ({ DkimAttributes: { Tokens: ['tokena', 'tokenb', 'tokenc'], SigningHostedZone: 'dkim.amazonses.com', Status: 'PENDING' } }));
+      const networkGuard = globalThis.fetch;
+      t.after(() => { globalThis.fetch = networkGuard; });
+      globalThis.fetch = async () => Response.json({ Status: 3 });
+      t.mock.method(console, 'info', (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
+      const add = async (name: string) => ok(await local('POST', '/v1/domains', { name }), 201);
+      const shown = (d: Json) => d.dns.find((r: Json) => r.purpose === 'receiving').value;
+      const target = async (name: string) => (await db.query('SELECT mx_host FROM domain_claims WHERE workspace_id=$1 AND name=$2', [wid, name])).rows[0].mx_host;
+      // As a disconnect leaves a claim: kept, with no connection and no domain row.
+      const detach = async (name: string) => {
+        await db.query('DELETE FROM operation_domains WHERE workspace_id=$1 AND name=$2', [wid, name]);
+        await db.query("UPDATE domain_claims SET connection_id=NULL,sending_state='pending',receiving_state='off',receiving_host=NULL,lost_since=NULL,receiving_lost_since=NULL,identity=NULL WHERE workspace_id=$1 AND name=$2", [wid, name]);
+      };
+      const chosen = () => lines.filter(l => l.code === 'RECEIVING_MX_CHOSEN').map(l => l.reason);
+      const [wasSes, wasOwn, toByo] = ['mx-was-ses', 'mx-was-own', 'mx-to-byo'].map(label => `${unique(label)}.example`);
+      runtime.config.receivingMx = undefined; await add(wasSes!);
+      runtime.config.receivingMx = own; await add(wasOwn!); await add(toByo!);
+      assert.deepEqual(chosen(), ['enrollment_paused', 'own_mx', 'own_mx']);
+      // Reconnected with the switch on, a claim made on Amazon SES stays there; reconnected with it off, ours stays ours.
+      await detach(wasSes!);
+      assert.equal(shown(await add(wasSes!)), ses);
+      runtime.config.receivingMx = undefined;
+      await detach(wasOwn!);
+      assert.equal(shown(await add(wasOwn!)), own);
+      assert.deepEqual([await target(wasSes!), await target(wasOwn!)], [null, own]);
+      assert.deepEqual(chosen(), ['enrollment_paused', 'own_mx', 'own_mx'], 'A reconnected claim is not a new one.');
+      // Reattached to the workspace's own SES account (BYO), it receives there: ours is dropped.
+      await detach(toByo!);
+      const { rows: [shared] } = await db.query('SELECT aws_account_id FROM provider_connections WHERE id=$1', [wid]);
+      await db.query("UPDATE provider_connections SET kind='byo',external_id=gen_random_uuid(),template_version='v4',role_arn='fixture-role',platform_principal_arn='fixture-platform',aws_account_id=$2 WHERE id=$1",
+        [wid, String(100_000_000_000 + Math.floor(Math.random() * 800_000_000_000))]);
+      try {
+        const { rows: [reserved] } = await db.query(runtime.config.regionalSending ? 'SELECT * FROM reserve_regional_claim($1,$2,NULL,$3)' : 'SELECT * FROM reserve_domain_claim($1,$2,$4,$3)', [wid, toByo, unique('dom'), REGION].slice(0, runtime.config.regionalSending ? 3 : 4));
+        assert.ok(reserved.token && reserved.fresh, JSON.stringify(reserved));
+      } finally {
+        await db.query("UPDATE provider_connections SET kind='shared',external_id=NULL,template_version=NULL,role_arn=NULL,platform_principal_arn=NULL,aws_account_id=$2 WHERE id=$1", [wid, shared.aws_account_id]);
+      }
+      assert.equal(await target(toByo!), null);
+      // A domain whose receiving takes back an old row by name starts it with no MX check: the old one was another claim's.
+      const reused = await add(`${unique('mx-reused')}.example`), old = unique('mdom');
+      await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,mx,checked_at) VALUES($1,$2,$1,$3,$4,'disabled',$5,now())",
+        [old, wid, reused.name, REGION, JSON.stringify({ state: 'active', expected: { type: 'MX', name: reused.name, value: ses, priority: 10 }, records: [], providers: [], message: 'old', checkedAt: new Date().toISOString() })]);
+      ok(await local('POST', `/v1/inbound/domains/${reused.id}/enable`, {}), 202);
+      assert.deepEqual((await db.query('SELECT domain_id,mx,checked_at FROM mailbox_domains WHERE id=$1', [old])).rows[0], { domain_id: reused.id, mx: null, checked_at: null });
     });
   });
   test('own MX: a host is claimed when a workspace receives or may receive on it, routing or not, and for a built-in name while those are on', async t => {

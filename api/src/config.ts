@@ -317,9 +317,27 @@ const featureSettings = {
   uiNotes: ['UI_NOTES_SUBJECTS'], notices: ['NIGHTMAIL_NOTIFY_FROM'], diskCapacity: ['DATABASE_DISK_GB'], placementDns: ['NIGHTMAIL_PLACEMENT_DBL_ZONE'],
 } satisfies Record<string, (keyof typeof values.shape)[]>;
 type Feature = keyof typeof featureSettings;
-const reported = new Set<Feature>();
-/** The optional features this installation turned off because a setting was set but not valid (or not set in full): for the operator Health page, by name only, never a value. */
-export const disabledSettings = () => [...reported].map(feature => ({ feature, settings: [...featureSettings[feature]] as string[] }));
+const reported = new Set<Feature>(), ignored = new Set<Feature>();
+/**
+ * The optional features this installation turned off: a setting set but not valid (or not set in full), or valid but not
+ * supported by this build yet. For the operator Health page, by name only, never a value.
+ */
+export const disabledSettings = () => [...[...reported].map(feature => ({ feature, settings: [...featureSettings[feature]] as string[], reason: 'invalid' as const })),
+  ...[...ignored].filter(feature => !reported.has(feature)).map(feature => ({ feature, settings: [...featureSettings[feature]] as string[], reason: 'unsupported' as const }))];
+/**
+ * Whether this build receives on our own MX hostname without SES (src/mailbox/dns.ts, group G2). Until it does, a
+ * requested NIGHTMAIL_RECEIVING_MX=on is ignored: treated as off, logged once as RECEIVING_MX_IGNORED and shown on the
+ * Health page, so no domain is ever shown a hostname nothing receives on and no configuration line stops a runtime.
+ */
+export const RECEIVING_MX_SUPPORTED = false;
+/** Whether settings (a runtime's environment, or a stage's wrangler vars) ask for NIGHTMAIL_RECEIVING_MX=on, under any of its names, as loadConfig reads them. */
+export const receivingMxRequested = (vars: Record<string, unknown>) => settingNames('RECEIVING_MX').map(name => vars[name]).find(value => value !== undefined && value !== null) === 'on';
+/** For check-premerge: where a deployed API stage config (top-level vars and each named environment's) asks for the switch this build would ignore. */
+export function receivingMxStageProblems(config: { vars?: Record<string, unknown>; env?: Record<string, { vars?: Record<string, unknown> }> }) {
+  if (RECEIVING_MX_SUPPORTED) return [];
+  return [['vars', config.vars], ...Object.entries(config.env ?? {}).map(([name, env]) => [`env.${name}.vars`, env?.vars] as const)]
+    .filter(([, vars]) => vars && receivingMxRequested(vars as Record<string, unknown>)).map(([where]) => where as string);
+}
 function disabled(feature: Feature) {
   if (!reported.has(feature)) {
     reported.add(feature);
@@ -329,6 +347,12 @@ function disabled(feature: Feature) {
 }
 export function loadConfig(input: Record<string, unknown>): Config {
   const raw: Record<string, unknown> = {...input, ...Object.fromEntries(settingKeys.map(key => [key, namesOf(key).map(name => input[name]).find(value => value !== undefined && value !== null)]))};
+  // Read before an invalid hostname's cleanup below can erase it.
+  const receivingMxOn = receivingMxRequested(input);
+  if (receivingMxOn && !RECEIVING_MX_SUPPORTED && !ignored.has('receivingMx')) {
+    ignored.add('receivingMx');
+    log('error', { code: 'RECEIVING_MX_IGNORED', reason: 'unsupported', settings: featureSettings.receivingMx });
+  }
   let parsed = values.safeParse(raw);
   if (!parsed.success) {
     const invalid = new Set(parsed.error.issues.map(issue => issue.path[0]));
@@ -353,7 +377,7 @@ export function loadConfig(input: Record<string, unknown>): Config {
   if (v.NIGHTMAIL_MX_INBOUND_REGION && !v.MX_INBOUND_TOKEN) disabled('mxInbound');
   // Customers are told to point their MX at our own name only while our own server receives there.
   const mxInbound = v.MULTI_TENANT === 'true' && v.MX_INBOUND_TOKEN && v.NIGHTMAIL_MX_INBOUND_REGION ? { token: v.MX_INBOUND_TOKEN, region: v.NIGHTMAIL_MX_INBOUND_REGION } : undefined;
-  if (v.NIGHTMAIL_RECEIVING_MX === 'on' && !(mxInbound && v.NIGHTMAIL_RECEIVING_MX_HOST)) disabled('receivingMx');
+  if (RECEIVING_MX_SUPPORTED && receivingMxOn && !(mxInbound && v.NIGHTMAIL_RECEIVING_MX_HOST)) disabled('receivingMx');
   const logSettings = [v.CF_OBSERVABILITY_TOKEN, v.CF_OBSERVABILITY_ACCOUNT_ID, v.CF_OBSERVABILITY_SCRIPT];
   if (logSettings.some(Boolean) && !logSettings.every(Boolean)) disabled('supportLogs');
   if (Boolean(v.ACCOUNT_CLIENT_ID) !== Boolean(v.ACCOUNT_CLIENT_PRIVATE_KEY)) throw new ApiError(503,'CONFIG_INVALID','Set both ACCOUNT_CLIENT_ID and ACCOUNT_CLIENT_PRIVATE_KEY.');
@@ -444,7 +468,7 @@ export function loadConfig(input: Record<string, unknown>): Config {
   return {
     // Retained internal storage namespace, not an installation setting or browser-provided tenant ID.
     workspaceId: 'default', multiTenant: v.MULTI_TENANT === 'true', authSecret: v.NIGHTMAIL_ROOT_SECRET, previousAuthSecret: v.PREVIOUS_NIGHTMAIL_ROOT_SECRET,mailGatewayToken:v.MAILGW_API_TOKEN,
-    mxInbound, receivingMx: mxInbound && v.NIGHTMAIL_RECEIVING_MX === 'on' ? v.NIGHTMAIL_RECEIVING_MX_HOST : undefined,
+    mxInbound, receivingMx: RECEIVING_MX_SUPPORTED && receivingMxOn && mxInbound ? v.NIGHTMAIL_RECEIVING_MX_HOST : undefined,
     mailServers: v.MAILGW_API_TOKEN ? mailServerHosts(v.MAILGW_PUBLIC_DOMAIN ?? url.hostname) : undefined,
     platformAccount: v.NIGHTMAIL_PLATFORM_AWS_ACCOUNT, platformDomainWorkspace: v.MULTI_TENANT==='true' ? v.NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE : undefined, notifyFrom: v.MULTI_TENANT==='true' ? v.NIGHTMAIL_NOTIFY_FROM : undefined,
     builtinDomain: v.MULTI_TENANT==='true' ? builtinParent(v.NIGHTMAIL_BUILTIN_DOMAIN, [url.origin, ...previousOrigins]) : undefined, builtinScope: v.NIGHTMAIL_BUILTIN_SEND_SCOPE,

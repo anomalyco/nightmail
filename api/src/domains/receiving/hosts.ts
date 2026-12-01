@@ -189,7 +189,7 @@ export async function enableHosted(c: Ctx, domain: Domain) {
       // A domain added again takes back its old row (and that row's addresses) by name, as the first check would.
       await db.execute(sql`INSERT INTO mailbox_domains AS m(id,workspace_id,domain_id,name,region,receiving_host,status) VALUES (${id('mdom')},${wid},${current.id},${current.name},${current.region},${host},'waiting_for_mx')
         ON CONFLICT ON CONSTRAINT mailbox_domains_name DO UPDATE SET domain_id=excluded.domain_id,parent_id=NULL,region=excluded.region,receiving_host=excluded.receiving_host,status=excluded.status,
-          lost_since=NULL,last_error=NULL,enabled_at=NULL,issue=NULL,updated_at=now()`);
+          lost_since=NULL,last_error=NULL,enabled_at=NULL,issue=NULL,mx=NULL,checked_at=NULL,updated_at=now()`);
     }
     await db.execute(sql`UPDATE domain_claims SET identity=identity||jsonb_build_object('receivingRequested',now()) WHERE workspace_id=${wid} AND name=${current.name} AND token=${current.token}`);
     await db.execute(recheckJob(wid, sql`SELECT ${current.id}::text AS id,${current.token}::uuid AS token`));

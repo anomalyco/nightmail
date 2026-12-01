@@ -75,14 +75,17 @@ export async function reserveClaim(runtime: Runtime, workspace: string, name: st
   assertSesConfigured(runtime);
   // The statement's snapshot predates the function's own insert, so a brand-new claim joins to nothing: that is
   // exactly its start state. A retried or reconnected claim existed before and joins to its current states.
-  const reserve = regionalSending(runtime) ? sql`${sql.identifier(runtime.config.trustedPool?'reserve_placed_claim':'reserve_regional_claim')}(${workspace},${name},${region ?? null},${id('dom')})` : sql`reserve_domain_claim(${workspace},${name},coalesce(${region ?? null}::text,(SELECT region FROM provider_connections pc WHERE workspace_id=${workspace} AND ${connectionReady()})),${id('dom')})`;
+  // A claim made now on the shared pool records our own MX hostname while NIGHTMAIL_RECEIVING_MX is on (migration 606).
+  const mx = runtime.config.receivingMx ?? null;
+  const reserve = regionalSending(runtime) ? sql`${sql.identifier(runtime.config.trustedPool?'reserve_placed_claim':'reserve_regional_claim')}(${workspace},${name},${region ?? null},${id('dom')},claim_mx_host => ${mx}::text)` : sql`reserve_domain_claim(${workspace},${name},coalesce(${region ?? null}::text,(SELECT region FROM provider_connections pc WHERE workspace_id=${workspace} AND ${connectionReady()})),${id('dom')},claim_mx_host => ${mx}::text)`;
   // One reservation, one statement. The profiler never gates or runs inside the create route.
   const shadow = runtime.config.multiTenant && runtime.config.placementShadow, materialized = shadow || !!audit;
-  const row = (await runtime.db.execute<{connection: (ReadyConnection & { region: string; tenant_state: TenantState }) | null; token: string | null; id: string; claim: (ClaimState & { identity: IdentityFacts | null; proof_label: ProofLabel; created_at?: string; ever_proven?: boolean; mx_host: string | null }) | null; fresh: boolean; recovering: boolean; error_code: string | null; reserved_at: string}>(
+  const row = (await runtime.db.execute<{connection: (ReadyConnection & { region: string; tenant_state: TenantState }) | null; token: string | null; id: string; claim: (ClaimState & { identity: IdentityFacts | null; proof_label: ProofLabel; created_at?: string; ever_proven?: boolean; mx_host: string | null }) | null; fresh: boolean; recovering: boolean; error_code: string | null; reserved_at: string; created: boolean; stored_mx_host: string | null}>(
     sql`${materialized ? sql`WITH reserved AS MATERIALIZED (SELECT * FROM ${reserve})` : sql``}${shadow ? sql`, queued AS (
       INSERT INTO jobs(id,type,workspace_id,payload) SELECT 'domain.placement:'||id,'domain.placement',${workspace},jsonb_build_object('domainId',id)
       FROM reserved WHERE fresh AND id IS NOT NULL AND error_code IS NULL AND connection->>'kind'='shared' ON CONFLICT DO NOTHING)` : sql``}${audit ? sql`, audited AS (${audit(sql`reserved`)})` : sql``}
-      SELECT r.connection,r.token,r.id,r.fresh,r.error_code,NOT r.fresh OR dc.token IS NOT NULL AS recovering,CASE WHEN dc.connection_id=r.connection->>'id' THEN to_jsonb(dc) END AS claim,now() AS reserved_at
+      SELECT r.connection,r.token,r.id,r.fresh,r.error_code,NOT r.fresh OR dc.token IS NOT NULL AS recovering,CASE WHEN dc.connection_id=r.connection->>'id' THEN to_jsonb(dc) END AS claim,now() AS reserved_at,
+        r.fresh AND dc.token IS NULL AS created,dc.mx_host AS stored_mx_host
       FROM ${materialized ? sql`reserved` : reserve} r
       LEFT JOIN domain_claims dc ON dc.token=r.token`)).rows[0]!;
   if (!row.connection) throw new ApiError(409,'CONNECTION_REQUIRED','Set up a sending connection for this workspace and region.');
@@ -92,12 +95,12 @@ export async function reserveClaim(runtime: Runtime, workspace: string, name: st
   if (row.error_code==='DOMAIN_LIMIT_REACHED') throw await domainLimitReached(runtime.db,workspace);
   if (row.error_code==='DOMAIN_CLAIM_EXPIRED') throw new ApiError(409,row.error_code,'The 72-hour ownership window expired before its ownership record was published. Remove the domain (DELETE /v1/domains/{id}), add it again with POST /v1/domains, and publish the new ownership record within 72 hours.');
   if (!row.token || !row.id) throw domainClaimed();
-  // A domain added to the shared pool while NIGHTMAIL_RECEIVING_MX is on receives on our own MX hostname (mailbox/dns.ts),
-  // for good: recorded once, on the new claim only, so a domain added before never changes.
-  const mxHost = row.fresh && !row.claim && row.connection.kind === 'shared' && runtime.config.receivingMx ? runtime.config.receivingMx : null;
-  if (mxHost) await runtime.db.execute(sql`UPDATE domain_claims SET mx_host=${mxHost} WHERE workspace_id=${workspace} AND token=${row.token}::uuid AND mx_host IS NULL`);
+  // What the claim holds now, as the reservation left it: a new one (no row before this statement) the hostname it was
+  // made with on the shared pool; a reattached one what it kept (none on a BYO connection); a replayed one its own.
+  const shared = row.connection.kind === 'shared';
+  const mxHost = row.claim ? row.claim.mx_host ?? null : !shared ? null : row.created ? mx : row.stored_mx_host;
   // Counted per domain added (no domain name logged): where its receiving MX record points, and why.
-  if (row.fresh && !row.claim && runtime.config.multiTenant) log('info', { code: 'RECEIVING_MX_CHOSEN', reason: mxHost ? 'own_mx' : !runtime.config.receivingMx ? 'enrollment_paused' : 'own_connection' });
+  if (row.created && runtime.config.multiTenant) log('info', { code: 'RECEIVING_MX_CHOSEN', reason: mxHost ? 'own_mx' : !shared ? 'own_connection' : 'enrollment_paused' });
   return { ...row, connection: row.connection, token: row.token, claim: row.claim ?? { sending_state: 'pending', receiving_state: 'off', receiving_host: null, lost_since: null, receiving_lost_since: null, identity: null, proof_label: PROOF_LABELS[0], created_at: row.reserved_at, ever_proven: false, mx_host: mxHost } }; // A new claim's created_at is this transaction's now(), its proof_label the column default.
 }
 

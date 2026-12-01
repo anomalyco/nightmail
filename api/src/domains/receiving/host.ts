@@ -1,7 +1,7 @@
 import { sql } from 'drizzle-orm';
 import type { DbExecutor } from '../../core/types.js';
 import type { MxReport } from '../../db/mailbox.js';
-import { checkMx, delegatedZone } from '../../mailbox/dns.js';
+import { checkMx, countOwnMxCheck, delegatedZone, expectedProvider } from '../../mailbox/dns.js';
 import { hostRemoved, hostRoutes, hostRoutesSql, isProofRecord, type HostStatus, type IdentityFacts } from '../../core/states.js';
 import { productName } from '../../brand.js';
 
@@ -40,7 +40,8 @@ export function defaultReceivingHost(domain: string, ses: Ses) {
   return receivingCandidates(domain).find(host => !baneRecordUse(host, domain, ses)) ?? `reply.${domain}`;
 }
 
-const providerOf = (mx: MxReport) => mx.providers.filter(name => name !== 'Amazon SES' && name !== productName).join(', ') || null;
+/** The providers a report names besides the one its expected record is (Amazon SES, or the product for our own MX hostname). */
+const providerOf = (mx: MxReport) => mx.providers.filter(name => name !== expectedProvider(mx)).join(', ') || null;
 /** What an observed MX state means for receiving at `host`. Null when nothing needs attention. */
 export function issueFor(host: string, mx: MxReport, suggestion: string | null, established: boolean): ReceivingIssue | null {
   const instead = suggestion && suggestion !== host ? ` Use ${suggestion} for receiving instead.` : '';
@@ -154,6 +155,7 @@ export async function observeReceiving(db: Pick<DbExecutor, 'execute'>, row: Hos
     const others = (row.hosts ?? []).filter(h => !h.own && !hostRemoved(h.status));
     const removed = row.hosts?.find(h => h.own)?.status === 'disabled';
     const [own, hosts] = await Promise.all([removed ? null : observeOwn(db, row, wid, unavailable, dns, new Set(others.map(h => h.host))), inspectHosts(db, row, wid, others, dns)]);
+    for (const seen of [...(own ? [own] : []), ...hosts.values()]) countOwnMxCheck(seen.mx, row.mx_host);
     return { own, hosts };
   } finally { dns.close(); }
 }
