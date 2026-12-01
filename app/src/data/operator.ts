@@ -51,7 +51,7 @@ export interface OperatorHealth {
   campaigns: HealthCampaign[] | null; feedbackLagSeconds: number | null
   routes: { route: string; count: number; errors: number; p50Ms: number; p95Ms: number; slowestMs: number; behind: boolean }[] | null
   errors: { kind: 'code' | 'sqlstate' | 'error'; code: string; count: number }[] | null; requests: { count: number; errors: number } | null
-  settings?: { feature: string; settings: string[] }[]
+  settings?: { feature: string; settings: string[]; reason?: 'invalid' | 'unsupported' }[]
   /** Dev only: the lab suffix any workspace may claim names under (NIGHTMAIL_DEV_CLAIM_SUFFIX); absent when off. */
   devClaimSuffix?: string
   database: { connections: number; maxConnections: number; longTransactions: number; oldestTransactionSeconds: number; slowQueries: number; lockWaits: number; sizeBytes: number; diskBytes: number | null } | null

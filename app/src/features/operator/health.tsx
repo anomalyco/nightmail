@@ -45,8 +45,9 @@ function rows(health: OperatorHealth): Row[] {
     ] : []),
     // Dev only: names under the lab suffix are claimable by any workspace (NIGHTMAIL_DEV_CLAIM_SUFFIX).
     ...(health.devClaimSuffix ? [{ id: 'setting:devClaims', area: 'Setting', what: 'NIGHTMAIL_DEV_CLAIM_SUFFIX', now: 'On (dev only)', detail: `Any workspace may claim names under ${health.devClaimSuffix}`, state: 'ok' as const }] : []),
-    // A setting that was set but not valid: the Worker turned that feature off (OPTIONAL_FEATURE_DISABLED). Names only.
-    ...(health.settings ?? []).map(item => ({ id: `setting:${item.feature}`, area: 'Setting', what: item.settings.join(', '), now: 'Turned off: not a valid value', detail: label(item.feature), state: 'warning' as const })),
+    // A setting that was set but not valid (OPTIONAL_FEATURE_DISABLED), or valid but not supported by this build yet
+    // (RECEIVING_MX_IGNORED): the Worker treats that feature as off. Names only.
+    ...(health.settings ?? []).map(item => ({ id: `setting:${item.feature}:${item.reason}`, area: 'Setting', what: item.settings.join(', '), now: item.reason === 'unsupported' ? 'Ignored: valid, but not supported by this build yet' : 'Turned off: not a valid value', detail: label(item.feature), state: 'warning' as const })),
   ]
   const order = { critical: 0, warning: 1, ok: 2 }
   return [
