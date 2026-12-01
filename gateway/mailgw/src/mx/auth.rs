@@ -280,42 +280,43 @@ impl<C: DnsCache> Auth<C> {
         took.start = Some(start);
         // What the reading waits for, or has done: running out of time on a share is waiting for that share.
         let waiting = AtomicU8::new(0);
-        // Each half notes what it took as it ends, so a verification cut off while the other still runs keeps it.
-        let noted = std::sync::Mutex::new(&mut *took);
-        let note = |write: &mut dyn FnMut(&mut Took)| {
-            write(&mut noted.lock().unwrap_or_else(|e| e.into_inner()))
+        let (spf, message) = {
+            // Each half notes what it took as it ends, so a verification cut off while the other still runs keeps it.
+            let noted = std::sync::Mutex::new(&mut *took);
+            let note = |write: &mut dyn FnMut(&mut Took)| {
+                write(&mut noted.lock().unwrap_or_else(|e| e.into_inner()))
+            };
+            tokio::join!(
+                async {
+                    let (spf, late) = self.spf(envelope, start + SPF).await;
+                    note(&mut |took| {
+                        took.spf = Some(ms(start));
+                        match (late, spf.result()) {
+                            (true, _) => took.cause(Reason::SpfDeadline),
+                            (false, SpfResult::TempError) => took.cause(Reason::DnsError),
+                            _ => {}
+                        }
+                    });
+                    spf
+                },
+                async {
+                    let read = self.read(stored, received, envelope.peer, &waiting);
+                    let read = timeout_at(start + READ, read).await.unwrap_or(Err(Unread));
+                    note(&mut |took| {
+                        took.read = Some(ms(start));
+                        if read.is_err() {
+                            took.cause(match waiting.load(Relaxed) {
+                                0 => Reason::AuthBytesIp,
+                                1 => Reason::AuthBytesNet,
+                                2 => Reason::AuthBytesGlobal,
+                                _ => Reason::AuthRead,
+                            });
+                        }
+                    });
+                    read
+                },
+            )
         };
-        let (spf, message) = tokio::join!(
-            async {
-                let (spf, late) = self.spf(envelope, start + SPF).await;
-                note(&mut |took| {
-                    took.spf = Some(ms(start));
-                    match (late, spf.result()) {
-                        (true, _) => took.cause(Reason::SpfDeadline),
-                        (false, SpfResult::TempError) => took.cause(Reason::DnsError),
-                        _ => {}
-                    }
-                });
-                spf
-            },
-            async {
-                let read = self.read(stored, received, envelope.peer, &waiting);
-                let read = timeout_at(start + READ, read).await.unwrap_or(Err(Unread));
-                note(&mut |took| {
-                    took.read = Some(ms(start));
-                    if read.is_err() {
-                        took.cause(match waiting.load(Relaxed) {
-                            0 => Reason::AuthBytesIp,
-                            1 => Reason::AuthBytesNet,
-                            2 => Reason::AuthBytesGlobal,
-                            _ => Reason::AuthRead,
-                        });
-                    }
-                });
-                read
-            },
-        );
-        drop(noted);
         let (dkim, dmarc) = match message {
             Ok(Some(message)) => self.message(Arc::new(message), &spf, start, took).await,
             Ok(None) => (Verdict::Fail, Verdict::Fail),
