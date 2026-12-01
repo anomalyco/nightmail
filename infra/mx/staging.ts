@@ -6,22 +6,28 @@ export function stagingEnv(bucket: string) {
   return { MAILGW_MX_BUCKET: bucket, MAILGW_MX_REGION: "us-east-2" };
 }
 
-type ExpiryRule = { status: string; prefix?: string; filter?: { prefix?: string; and?: {prefix?: string} };
-  expiration?: { days?: number; date?: string; expiredObjectDeleteMarker?: boolean } };
-export function verifyRetention(rules: ExpiryRule[] | undefined) {
-  if (!Array.isArray(rules)) throw new Error("Cannot verify production staging retention");
+// Cloud Control's AWS::S3::Bucket read translates both Filter.Tag and Filter.And.Tags to TagFilters.
+type BucketRule = { Status: string; Prefix?: string; TagFilters?: { Key: string; Value: string }[];
+  ExpirationInDays?: number; ExpirationDate?: string };
+export function verifyRetention(bucket: string, rules: BucketRule[] | undefined) {
+  if (!Array.isArray(rules)) throw new Error(`Cannot verify six-day staging retention on ${bucket}`);
   for (const rule of rules) {
-    const prefix = rule.filter?.and?.prefix || rule.filter?.prefix || rule.prefix || "";
-    const expiry = rule.expiration;
-    if (rule.status === "Disabled" || !expiry || !("staging/mx-".startsWith(prefix) || prefix.startsWith("staging/mx-"))) continue;
-    if (!expiry.date && (expiry.expiredObjectDeleteMarker || (expiry.days ?? 0) >= 6)) continue;
-    throw new Error("Production staging must retain every MX object for at least six days");
+    // The gateway's conditional PutObject sets checksum and metadata, never object tags.
+    if (rule.Status === "Disabled" || rule.TagFilters?.length) continue;
+    const prefix = rule.Prefix ?? "";
+    if (!("staging/mx-".startsWith(prefix) || prefix.startsWith("staging/mx-"))) continue;
+    if (rule.ExpirationDate || (rule.ExpirationInDays !== undefined && rule.ExpirationInDays < 6)) {
+      const expiry = rule.ExpirationDate ?? `${rule.ExpirationInDays} days`;
+      throw new Error(`${bucket}: MX staging expiry ${expiry}; at least six days required`);
+    }
   }
 }
 
-export function productionRetention(buckets: string[]) {
-  return p.all([...new Set(buckets)].map(bucket =>
-    aws.s3.BucketLifecycleConfiguration.get("retention-"+bucket, bucket).rules.apply(verifyRetention)));
+export async function productionRetention(buckets: string[]) {
+  for (const bucket of new Set(buckets)) {
+    const existing = await aws.cloudcontrol.getResource({typeName:"AWS::S3::Bucket", identifier:bucket, region:"us-east-2"});
+    verifyRetention(bucket, JSON.parse(existing.properties).LifecycleConfiguration?.Rules);
+  }
 }
 
 export function staging(vpc: aws.ec2.Vpc, hosts: aws.ec2.SecurityGroup, routes: aws.ec2.RouteTable[]) {

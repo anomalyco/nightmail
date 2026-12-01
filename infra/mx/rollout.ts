@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 export type Slot = { revision: string; ami: string; instanceType: string; apiOrigin: string; tokenParameter: string;
   bucket: string; logApiId?: string };
 type Resource = { type: string; urn: string; id?: string; delete?: boolean; protect?: boolean; outputs?: { tags?: Record<string,string> } };
-export type Snapshot = { version: number; deployment: { resources: Resource[]; pending_operations?: unknown[] } };
+export type Snapshot = { version: number; deployment: { resources?: Resource[]; pending_operations?: unknown[] } };
 export type MergePins = { recording: string | null; records: string | null };
 // Set each to its reviewed merge commit on dev. A branch name or a configurable bypass is not a release floor.
 export const merged: MergePins = { recording: null, records: null };
@@ -23,14 +23,28 @@ export function releaseFloor(slots: Slot[], pins: MergePins, ancestor: (base: st
 }
 
 export function inspectSnapshot(snapshot: Snapshot) {
-  if (snapshot.version !== 3 || !Array.isArray(snapshot.deployment?.resources) || snapshot.deployment.pending_operations?.length)
+  const deployment = snapshot?.deployment;
+  if (snapshot?.version !== 3 || !deployment || typeof deployment !== "object" || Array.isArray(deployment) ||
+      (deployment.resources !== undefined && !Array.isArray(deployment.resources)) ||
+      (deployment.pending_operations !== undefined && (!Array.isArray(deployment.pending_operations) || deployment.pending_operations.length !== 0)))
     throw new Error("MX requires a complete Pulumi v3 checkpoint with no pending operations");
-  const resources = snapshot.deployment.resources.filter(r => r.type.startsWith("aws:"));
+  const entries = deployment.resources ?? [];
+  if (entries.some(r => !r || typeof r.type !== "string" || typeof r.urn !== "string"))
+    throw new Error("Invalid MX checkpoint resource");
+  const resources = entries.filter(r => r.type.startsWith("aws:"));
   if (resources.some(r => r.delete)) throw new Error("Finish reconciling the pending replacement before a rollout");
   function resource(type: string, name: string) {
     return resources.find(r => r.type === type && r.urn.endsWith("::"+name));
   }
-  return { exists: resources.length > 0, group: resource("aws:lb/targetGroup:TargetGroup","smtp")?.id,
+  const tags = resource("aws:ssm/document:Document","slot-delivery")?.outputs?.tags;
+  let lastRecovery;
+  if (tags && ("MxRecoverySlot" in tags || "MxRecoveryTime" in tags || "MxRecoveryPending" in tags)) {
+    const recovery = tags.MxRecoverySlot;
+    if ((recovery !== "a" && recovery !== "b") || !Number.isFinite(Date.parse(tags.MxRecoveryTime)) ||
+        !["true","false"].includes(tags.MxRecoveryPending)) throw new Error("Invalid MX recovery checkpoint");
+    lastRecovery = {slot:recovery, time:tags.MxRecoveryTime, pending:tags.MxRecoveryPending === "true"};
+  }
+  return { lastRecovery, exists: resources.length > 0, group: resource("aws:lb/targetGroup:TargetGroup","smtp")?.id,
     attachments: ["a","b"].map(z => resource("aws:lb/targetGroupAttachment:TargetGroupAttachment","mx-"+z)),
     hosts: ["a","b"].map(z => resource("aws:ec2/instance:Instance","mx-"+z)) };
 }
@@ -75,19 +89,20 @@ export function drill(stage: string, recipient: string, entry: string) {
 type Receipt = { Status?: string; ResponseCode?: number; InstanceId?: string; DocumentName?: string;
   ExecutionEndDateTime?: string; StandardOutputContent?: string };
 export function verifyPeer(id: string, doc: string, target: {Target?: {Id?: string}; TargetHealth?: {State?: string}} | undefined,
-  receipt: Receipt, now: number) {
-  const age = now - Date.parse(receipt.ExecutionEndDateTime ?? "");
+  receipt: Receipt, now: number, after = 0) {
+  const ended = Date.parse(receipt.ExecutionEndDateTime ?? "");
+  const age = now - ended;
   if (target?.Target?.Id !== id || target.TargetHealth?.State !== "healthy") throw new Error("Surviving target is not healthy");
   if (receipt.InstanceId !== id || receipt.DocumentName !== doc || receipt.Status !== "Success" || receipt.ResponseCode !== 0 ||
-      receipt.StandardOutputContent?.trim() !== "slot delivery accepted" || !(age >= 0 && age <= 15*60000))
+      receipt.StandardOutputContent?.trim() !== "slot delivery accepted" || !(age >= 0 && age <= 15*60000 && ended >= after))
     throw new Error("A successful, direct delivery on the current surviving instance within 15 minutes is required");
 }
 
 export const operator = {
-  checkpoint(stack: string): Snapshot {
+  checkpoint(stack: string, read = (args: string[]) => execFileSync("pulumi", args,
+    { encoding: "utf8", maxBuffer: 32*1024*1024 })): Snapshot {
     // No refresh, decryption or state writes. An unreadable checkpoint is never mistaken for an empty one.
-    return JSON.parse(execFileSync("pulumi", ["stack","export","--stack",stack,"--non-interactive"],
-      { encoding: "utf8", maxBuffer: 32*1024*1024 }));
+    return JSON.parse(read(["stack","export","--stack",stack,"--non-interactive"]));
   },
   releases(slots: Slot[]) {
     releaseFloor(slots, merged, (base, tip) => {
@@ -95,7 +110,7 @@ export const operator = {
     });
   },
   bootstrap(rev: string) { return git("show",rev+":infra/mx/host/cloud-init.sh"); },
-  peer(account: string, id: string, group: string, document: string) {
+  peer(account: string, id: string, group: string, document: string, after?: number) {
     const aws = (...args: string[]) => JSON.parse(execFileSync("aws", [...args,"--region","us-east-2","--output","json","--no-cli-pager"],
       { encoding: "utf8" }));
     if (aws("sts","get-caller-identity").Account !== account) throw new Error("Expected credentials for the MX stage account");
@@ -103,6 +118,6 @@ export const operator = {
     if (!command || !/^[0-9a-f-]{36}$/i.test(command)) throw new Error("Supply the surviving slot's MX_DELIVERY_COMMAND receipt");
     const receipt = aws("ssm","get-command-invocation","--command-id",command,"--instance-id",id);
     const health = aws("elbv2","describe-target-health","--target-group-arn",group,"--targets","Id="+id+",Port=25");
-    verifyPeer(id, document, health.TargetHealthDescriptions?.[0], receipt, Date.now());
+    verifyPeer(id, document, health.TargetHealthDescriptions?.[0], receipt, Date.now(), after);
   },
 };

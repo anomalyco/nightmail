@@ -56,7 +56,7 @@ def illegal(stage, code, reason):
     return type(code) is int and 500 <= code <= 599 and not one(reason, PERMANENT.get((stage, code), "").split())
 
 def counts(d):
-    safe, bad = {}, False
+    safe, bad = {}, 0
     for k, v in d.items():
         if not integer(v) or not v:
             continue
@@ -64,7 +64,8 @@ def counts(d):
         if not match:
             continue
         stage, code, reason, written = match.groups()
-        bad |= illegal(stage, int(code), reason)
+        if illegal(stage, int(code), reason):
+            bad += v
         if stage in STAGES and reason in REASONS and written in WRITE:
             safe[k] = v
     return safe, bad
@@ -91,11 +92,9 @@ def project(event):
         if type(event.get(k)) is bool: result[k] = event[k]
     for k, allowed in (("check_causes",REASONS), ("incomplete_stages",TIMINGS), ("reasons",REASONS | PROBES)):
         if isinstance(event.get(k), list): result[k] = [v for v in event[k] if one(v, allowed)][:len(allowed)]
-    bad = illegal(result.get("stage"), event.get("reply_code"), result.get("reason"))
     if isinstance(event.get("reply_counts"), dict):
-        result["reply_counts"], nested = counts(event["reply_counts"])
-        bad |= nested
-    if bad: result["illegal_5xx"] = True
+        # A sampled session's tuple counts are diagnostic only. The pager reads MX_HOST minutes.
+        result["reply_counts"], _ = counts(event["reply_counts"])
     verdicts = event.get("verdicts")
     if isinstance(verdicts, dict):
         result["verdicts"] = {k:v for k,v in verdicts.items() if k in ("spf","dkim","dmarc","spam","virus")
@@ -140,7 +139,7 @@ def project(event):
                 minute["at"] = item["at"]
             if type(item.get("closed")) is bool: minute["closed"] = item["closed"]
             if isinstance(item.get("replies"),dict):
-                minute["replies"], nested = counts(item["replies"])
-                if nested: result["illegal_5xx"] = True
+                minute["replies"], bad = counts(item["replies"])
+                result["illegal_5xx"] = max(result.get("illegal_5xx",0), bad)
             result["minutes"].append(minute)
     return result

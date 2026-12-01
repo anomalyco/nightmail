@@ -59,4 +59,5 @@ systemctl enable --now mx-log-ship.service mx-network.service mx-resolver.servic
 REV=$(git rev-parse HEAD)
 DOCKER_BUILDKIT=0 docker build --label "org.opencontainers.image.revision=$REV" -t "nightmail-mailgw:$REV" gateway
 systemctl enable --now mx-scanner@clamd.service mx-scanner@rspamd.service
-systemctl enable --now mx-gateway.service
+# The owner installs TLS after provisioning. Let the supervised gateway retry independently of bootstrap.
+systemctl enable --now --no-block mx-gateway.service

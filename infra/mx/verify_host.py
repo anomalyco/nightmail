@@ -68,10 +68,10 @@ illegal = "rcpt/550:db_unavailable:written"
 base = {"code":"MX_SESSION","stage":"command","reply_code":221,"reason":"quit","slot":"B","close_reason":"quit",
         "write_state":"written","seq":2,"session_ms":30}
 result = project({**base,"reply_counts":{legal:6,illegal:1,"raw address":10}})
-assert base.items() <= result.items() and result["reply_counts"] == {legal:6,illegal:1} and result["illegal_5xx"]
-assert project({**base,"reply_counts":{"rcpt/550:new_5xx:written":1}})["illegal_5xx"]
+assert base.items() <= result.items() and result["reply_counts"] == {legal:6,illegal:1} and "illegal_5xx" not in result
+assert "illegal_5xx" not in project({**base,"reply_counts":{"rcpt/550:new_5xx:written":1}})
 assert "illegal_5xx" not in project({**base,"reply_counts":{legal:1}})
-assert project({"code":"MX_MESSAGE","stage":"mail","reply_code":550,"reason":"unclaimed"})["illegal_5xx"]
+assert "illegal_5xx" not in project({"code":"MX_MESSAGE","stage":"mail","reply_code":550,"reason":"unclaimed"})
 assert "illegal_5xx" not in project({"code":"MX_MESSAGE","stage":"body","reply_code":552,"reason":"size_body"})
 
 boot = "ba"*16
@@ -81,7 +81,12 @@ probes = {"code":"MX_HOST","boot_id":boot,"slot":"A","seq":12,"ready":False,"clo
           "budgets":{"rss_bytes":{"used":1000,"limit":None}},"in_flight":{"commits":1},
           "minutes":[minute],"cert_days":-1}
 result = project(probes)
-assert probes.items() <= result.items() and result["illegal_5xx"] is True
+assert probes.items() <= result.items() and result["illegal_5xx"] == 1
+# Per-slot minute snapshots can overlap and repeat. Report the largest observed minute count, not a sum of samples.
+two_minutes = [{"closed":True,"replies":{illegal:9,legal:50}},{"closed":False,"replies":{illegal:8,"mail/550:new_5xx:written":4}}]
+assert project({**probes,"minutes":two_minutes})["illegal_5xx"] == 12
+assert project({**probes,"minutes":[{"replies":{legal:30,"body/552:size_body:written":10}}]})["illegal_5xx"] == 0
+assert "illegal_5xx" not in project({**base,"minutes":two_minutes,"illegal_5xx":12})
 assert "boot_id" not in project({**probes,"boot_id":"unlimited text"})
 def heartbeat(cid, prior, planned, age):
     fact = dict(probes)
@@ -213,6 +218,30 @@ setup = (host/"install.sh").read_text()
 assert setup.index("docker build") < setup.index("systemctl enable --now mx-scanner@clamd")
 assert "server 169.254.169.123 prefer iburst" in setup and "systemctl restart chronyd" in setup
 assert "    prefetch: yes" in (host/"unbound.conf").read_text().splitlines()
+
+# Run the real build/start tail and bootstrap marker action twice with systemd and Docker replaced.
+# The gateway cannot start synchronously because the certificate has not arrived on either boot.
+cloud_init = (host/"cloud-init.sh").read_text()
+install_tail = setup[setup.index("DOCKER_BUILDKIT="):]
+bootstrap_tail = cloud_init.split("bash infra/mx/host/install.sh\n",1)[1].split("\nINSTALL",1)[0]
+condition = next(line.split("=!",1)[1] for line in cloud_init.splitlines() if line.startswith("ConditionPathExists=!"))
+with tempfile.TemporaryDirectory() as d:
+    marker = Path(d)/"installed"
+    env = {**os.environ, "REV":"synthetic", "TRACE":str(Path(d)/"calls")}
+    commands = """
+docker() { echo "$1" >> "$TRACE"; }
+systemctl() {
+  case "$*" in
+    *mx-gateway.service*) echo "gateway" >> "$TRACE"; [[ " $* " == *" --no-block "* ]];;
+    *) return 0;;
+  esac
+}
+"""
+    for _ in range(2):
+        if not marker.exists():  # systemd evaluates the actual ConditionPathExists from the bootstrap unit.
+            run = subprocess.run(["/bin/bash","-ec",commands+install_tail+bootstrap_tail.replace(condition,str(marker))],env=env)
+            assert run.returncode == 0, "missing TLS must not retry the bootstrap build"
+    assert marker.is_file() and (Path(d)/"calls").read_text().splitlines() == ["build","gateway"]
 
 with tempfile.TemporaryDirectory() as d:
     marker = Path(d)/"marker"

@@ -13,8 +13,8 @@ if (!Object.hasOwn(accounts, stage)) throw new Error("Select dev or production")
 const entryName = stage === "production" ? "inbound.mx.nightmail.dev" : "inbound.mx-lab.dev.nightmail.dev";
 const enabled = cfg.getBoolean("enabled") === true;
 
-export function build(io: typeof operator) {
-  const state = inspectSnapshot(io.checkpoint([p.getOrganization(),p.getProject(),stage].join("/")));
+export async function build(io: typeof operator, recovery = process.env.MX_RECOVERY_SLOT) {
+  const state = inspectSnapshot(io.checkpoint(stage));
   if (!enabled) {
     if (state.exists) throw new Error("Refusing to disable a provisioned MX stack; drain before a separate decommission");
     return p.output<string[]>([]);
@@ -53,15 +53,40 @@ export function build(io: typeof operator) {
     return { logId, render };
   });
   const changed = changedSlot(state, releases.map(r => r.logId ? fingerprint(r.render(r.logId)) : undefined));
-  const armed = maintenance(state, cfg.get("maintenanceSlot"), changed);
-  if (armed !== undefined) io.peer(accounts[stage], state.hosts[1-armed]!.id!, state.group!, proof.name);
-  const deploy = () => p.all(create(slots, proof, subscriber, email, releases, armed));
-  return stage === "production" ? productionRetention(slots.map(s => s.bucket)).apply(deploy) : deploy();
+  const selected = cfg.get("maintenanceSlot");
+  if (recovery !== undefined && selected !== undefined && recovery !== selected)
+    throw new Error("Name only one slot for MX recovery");
+  const armed = maintenance(state, recovery ?? selected, changed);
+  let audit = state.lastRecovery;
+  if (recovery !== undefined) {
+    if (audit?.pending && audit.slot !== recovery) throw new Error("Prove the recovered slot before switching recovery slots");
+    audit = {slot:recovery,time:new Date().toISOString(),pending:true};
+  } else {
+    // An ordinary unlock always verifies its surviving peer. A receipt on a relock can also close recovery.
+    const peer = armed !== undefined ? 1-armed :
+      audit?.pending && process.env.MX_DELIVERY_COMMAND ? (audit.slot === "a" ? 0 : 1) : undefined;
+    if (peer !== undefined) {
+      const id = state.hosts[peer]?.id;
+      if (!id || !state.group) throw new Error("Cannot identify the slot to verify");
+      if (audit?.pending && audit.slot === (peer === 0 ? "a" : "b")) {
+        io.peer(accounts[stage], id, state.group, proof.name, Date.parse(audit.time));
+        audit = {...audit,pending:false};
+      } else {
+        io.peer(accounts[stage], id, state.group, proof.name);
+      }
+    }
+  }
+  if (stage === "production") await productionRetention(slots.map(s => s.bucket));
+  if (recovery !== undefined) await p.log.warn(`MX recovery: slot ${recovery} unlocked without a delivery receipt`);
+  return p.all(create(slots, proof, subscriber, email, releases, armed, audit));
 }
 
 function create(slots: Slot[], proof: ReturnType<typeof drill>, subscriber: URL, email: string,
-  releases: {logId?: string; render: (api: string) => {ami: string; instanceType: string; userData: string}}[], armed?: number) {
-  new aws.ssm.Document("slot-delivery", { name: proof.name, documentType: "Command", content: proof.content });
+  releases: {logId?: string; render: (api: string) => {ami: string; instanceType: string; userData: string}}[], armed?: number,
+  audit?: ReturnType<typeof inspectSnapshot>["lastRecovery"]) {
+  const delivery = new aws.ssm.Document("slot-delivery", { name: proof.name, documentType: "Command", content: proof.content,
+    tags: audit ? {MxRecoverySlot:audit.slot,MxRecoveryTime:audit.time,MxRecoveryPending:String(audit.pending)} : undefined });
+
   const vpc = new aws.ec2.Vpc("mx", { cidrBlock: "10.84.0.0/24", enableDnsSupport: true, enableDnsHostnames: true });
   const internet = new aws.ec2.InternetGateway("internet", { vpcId: vpc.id });
   const publicRoutes = new aws.ec2.RouteTable("public", { vpcId: vpc.id,
@@ -128,8 +153,8 @@ function create(slots: Slot[], proof: ReturnType<typeof drill>, subscriber: URL,
       userData: desired.apply(d => d.userData),
       tags: { Name: `nightmail-mx-${stage}-${z.zone}`, MxRelease: desired.apply(fingerprint), MxLogApi: logId },
     }, { deleteBeforeReplace: true, replaceOnChanges: ["tags.MxRelease"],
-      protect: armed !== i, dependsOn: [z.privateRoute, ...egress, keyAccess, ...storage, logs.ready] });
-    new aws.lb.TargetGroupAttachment("mx-"+z.zone, { targetGroupArn: tg.arn, targetId: host.id, port: 25 }, { dependsOn: [listener], protect: armed !== i });
+      protect: armed !== i, dependsOn: [delivery, z.privateRoute, ...egress, keyAccess, ...storage, logs.ready] });
+    new aws.lb.TargetGroupAttachment("mx-"+z.zone, { targetGroupArn: tg.arn, targetId: host.id, port: 25 }, { dependsOn: [delivery, listener], protect: armed !== i });
     return host;
   });
   const { sampler } = sampleTargets(stage, subscriber, hosts, tg);
