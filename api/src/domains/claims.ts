@@ -23,7 +23,7 @@ export const claimName = z.preprocess(value=>{
 },domainName);
 /** The installation's own domain: PUBLIC_URL's host (bane.mx in production). */
 export const platformHost = (publicUrl:string) => new URL(publicUrl).hostname.toLowerCase().replace(/\.$/,'');
-type PlatformOrigins = { publicUrl:string; previousOrigins?:readonly string[]; builtinDomain?:string };
+type PlatformOrigins = { publicUrl:string; previousOrigins?:readonly string[]; builtinDomain?:string; devClaimSuffix?:string };
 /** Every domain the installation owns: PUBLIC_URL's host, then the hosts it served before (PREVIOUS_PUBLIC_URLS). After
  * a domain switch the earlier domain stays the platform's: its adopted claim keeps receiving (support@) and its names
  * stay unclaimable. Sender policy (platformPolicy) follows PUBLIC_URL's host only. */
@@ -53,11 +53,13 @@ export const platformDomainOwner = (config:Omit<PlatformConfig,'publicUrl'>,work
  * changing or removing NIGHTMAIL_PLATFORM_DOMAIN_WORKSPACE takes effect on the next send and the next dispatch. */
 export const platformPolicy = (config:PlatformConfig) => config.multiTenant ? JSON.stringify({host:platformHost(config.publicUrl),
   owner:config.regionalSending===true ? config.platformDomainWorkspace ?? null : null,reserved:platformLabel.source,fixtures:fixtureLabel.source}) : null;
+/** Dev only: a name strictly under NIGHTMAIL_DEV_CLAIM_SUFFIX, which config.ts devClaimSuffix sets only on the dev installation. */
+const devClaimable = (name:string,{devClaimSuffix:suffix}:PlatformOrigins) => !!suffix && name.endsWith('.'+suffix);
 export async function claimNameAllowed(name:string,config:PlatformOrigins,platformOwner=false) {
   const hosts=platformHosts(config), platform=!!platformRoot(name,hosts);
   // The built-in domains' parent and every name under it are claimed only as built-in domains (builtin-domain.ts).
   const builtin=config.builtinDomain, underBuiltin=!!builtin && (name===builtin || name.endsWith('.'+builtin) || builtin.endsWith('.'+name));
-  return name.includes('.') && !underBuiltin && (platform ? platformOwner && !reservedPlatformName(name,config) : !hosts.some(host=>host.endsWith('.'+name)))
+  return name.includes('.') && !underBuiltin && (platform ? (platformOwner || devClaimable(name,config)) && !reservedPlatformName(name,config) : !hosts.some(host=>host.endsWith('.'+name)))
     && !reservedRoots.some(root=>name===root || name.endsWith('.'+root)) && (await placementRoot(name)).root!==null;
 }
 const within = (name: SQL, parent: SQL) => sql`right('.' || ${name}, length(${parent}) + 1) = '.' || ${parent}`;
