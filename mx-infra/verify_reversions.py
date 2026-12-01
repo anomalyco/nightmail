@@ -169,7 +169,7 @@ CASES = [
     Undo(72, 'classified scanner diagnostics', 'host/facts.py',
          'and event.get("id"):', ':', 'host'),
     Undo(73, 'terminal spam verdict', 'host/facts.py',
-         '== "PROCESSING_FAILED":', '== "FAIL":', 'host', "KeyError: 'spamNotScanned'"),
+         '== "PROCESSING_FAILED" or', '== "FAIL" or', 'host', "KeyError: 'spamNotScanned'"),
     Undo(74, 'terminal commit failure', 'host/facts.py',
          'result["commitFailed"] = True', 'pass', 'host', "KeyError: 'commitFailed'"),
     Undo(75, 'permanent tuple', 'host/facts.py',
@@ -410,7 +410,7 @@ CASES = [
          'requestValidatorId:validator.id,', ''),
     Undo(193, 'Route requests are bound to the projected model', 'logs.ts',
          '"application/json":model.name,"$default":model.name', '"application/json":"Empty"'),
-    Undo(194, 'Projected facts reject unknown or malformed fields', 'intake.py',
+    Undo(194, 'Projected facts reject unknown or malformed fields', 'host/record_model.py',
          '"additionalProperties":False', '"additionalProperties":True'),
     Undo(195, 'Native schema caps the number of events', 'intake.py',
          'array(event,256)', 'array(event,1000)'),
@@ -438,6 +438,48 @@ CASES = [
          '--user 65532:65532', '--user 65533:65533', 'host'),
     Undo(209, 'Unlocked slot cannot propose its unchanged old release', 'stack.ts',
          'if (!fullyProtected && fingerprints[slotIndex!] !== audit.release)', 'if (changed !== undefined && fingerprints[slotIndex!] !== audit.release)', 'a', 'AssertionError: Missing expected rejection: recovery must reject the unchanged old release after unlock'),
+    Undo(210, 'Producer-only field fails the deployed intake comparison', '../gateway/mailgw/src/mx/records.schema.json',
+         '"MX_SESSION": [', '"MX_SESSION": ["producer_only",', "records", 'AssertionError: gateway/intake record shape differs: MX_SESSION'),
+    Undo(211, 'Intake-only field fails the producer comparison', 'host/record_model.py',
+         '"weight commands mail_n', '"intake_only weight commands mail_n', "records", 'AssertionError: gateway/intake record shape differs: MX_SESSION'),
+    Undo(212, 'Missing timestamp is detected on all records', 'host/record_model.py',
+         '"timestamp":{"type":"string"', '"dropped_timestamp":{"type":"string"', "records", 'AssertionError: gateway/intake record shape differs: MX_SESSION'),
+    Undo(213, 'Session boot identity reaches the intake', 'host/facts.py',
+         'result["message"] = code', 'if code == "MX_SESSION": result.pop("boot_id")\n        result["message"] = code', "records", 'AssertionError: wire projection differs: MX_SESSION'),
+    Undo(214, 'Every message timing survives projection', 'host/facts.py',
+         'result["message"] = code', 'if code == "MX_MESSAGE": result.pop("reply_ms")\n        result["message"] = code', "records", 'AssertionError: wire projection differs: MX_MESSAGE'),
+    Undo(215, 'All eight pending minutes and the current bucket survive', 'host/record_model.py',
+         'array(MINUTE,9)', 'array(MINUTE,2)', "records", 'AssertionError: projector dropped MX_HOST'),
+    Undo(216, 'Reject a tenth minute', 'host/record_model.py',
+         'array(MINUTE,9)', 'array(MINUTE,10)', "records", 'AssertionError: malformed versioned records must not poison a batch'),
+    Undo(217, 'Minute gaps reach the intake', 'host/record_model.py',
+         '"gap_minutes sessions_started', '"sessions_started', "records", 'AssertionError: gateway/intake record shape differs: MX_HOST.minutes[]'),
+    Undo(218, 'Both loss counters are wired', 'host/record_model.py',
+         '"minutes_lost":UINT, "clock_steps_back":UINT,', '', "records", 'AssertionError: gateway/intake record shape differs: MX_HOST'),
+    Undo(219, 'Sampling policy is wired', 'host/record_model.py',
+         '"sampling":record({"first":UINT,"every":UINT}),', '', "records", 'AssertionError: gateway/intake record shape differs: MX_HOST'),
+    Undo(220, 'Log overflow fields are wired', 'host/record_model.py',
+         'queued dropped_lines dropped_heartbeats write_errors', 'queued dropped_lines write_errors', "records", 'AssertionError: gateway/intake record shape differs: MX_HOST.log'),
+    Undo(221, 'Budget limits are preserved for every budget', 'host/record_model.py',
+         '{"used":COUNT,"limit":COUNT}', '{"used":COUNT}', "records", 'AssertionError: gateway/intake record shape differs: MX_HOST.budgets.*'),
+    Undo(222, 'In-flight counters are closed', 'host/record_model.py',
+         '"sessions data checks commits"', '"sessions data checks commits other"', "records", 'AssertionError: gateway/intake record shape differs: MX_HOST.in_flight'),
+    Undo(223, 'Refused-session and sampled-out maps admit only registered reasons', 'host/record_model.py',
+         'BY_REASON = histogram(names(REASONS))', 'BY_REASON = histogram("[a-z0-9_]+")', "records", 'AssertionError: projector exported an unregistered refusal reason'),
+    Undo(224, 'Direct intake rejects foreign tuple keys', 'host/record_model.py',
+         '+ names(REASONS) + ":" + names(WRITES)', '+ "[a-z0-9_]+" + ":" + names(WRITES)', "records", 'AssertionError: projector exported an unregistered reply tuple'),
+    Undo(225, 'Illegal-5xx uses every bucket and never sums snapshots', 'host/facts.py',
+         'max(counts(bucket["replies"], WIRE_REASONS)[1]', 'sum(counts(bucket["replies"], WIRE_REASONS)[1]', "records", 'AssertionError: maximum of exact counters across all nine buckets'),
+    Undo(226, 'Official-virus skips survive absent verdicts', 'host/facts.py',
+         ' or not RSPAMD_NOT_SCANNED.isdisjoint(result.get("check_causes", ()))', '', "records", 'AssertionError: count bounded rspamd cause or verdict once per message'),
+    Undo(227, 'Unrelated scan causes cannot raise a spam skip', 'host/facts.py',
+         'not RSPAMD_NOT_SCANNED.isdisjoint(result.get("check_causes", ()))', 'result.get("check_causes", ())', "records", 'AssertionError: only a terminal bounded rspamd cause counts'),
+    Undo(228, 'Preserve the host clock wire value', 'host/ship.py',
+         'if not (fact.get("v") == 1 and fact["code"] == "MX_HOST"):', 'if True:', "records", 'AssertionError: wire projection differs: MX_HOST'),
+    Undo(229, 'Producer reason-registry drift is detected', '../gateway/core/src/reason.rs',
+         '    Ok = "ok",', '    Another = "new_reason",\n    Ok = "ok",', "records", 'AssertionError: gateway/intake reason registry differs'),
+    Undo(230, 'Missing required wire fields are rejected', 'host/record_model.py',
+         'return obj(properties, *properties)', 'return obj(properties, *list(properties)[:-1])', "records", 'AssertionError: MX_SESSION has optional wire fields'),
 ]
 
 
@@ -455,7 +497,9 @@ def verify(case, source):
         if case.before not in text:
             return False, "undo no longer matches the source"
         file.write_text(text.replace(case.before, case.after, 1))
-        if case.mode == "host":
+        if case.mode == "records":
+            command = ["bun", "--no-install", "verify_records.ts"]
+        elif case.mode == "host":
             command = [sys.executable, "-B", "verify_host.py"]
         else:
             command = ["bun", "--no-install", "verify.ts"]
@@ -485,7 +529,8 @@ def main():
     files = subprocess.check_output(["git", "ls-files", "-z", "--", "mx-infra/", "api/src/mail-controls.ts"], cwd=repo)
     with tempfile.TemporaryDirectory(prefix="mx-reversion-inputs-") as directory:
         source = Path(directory)
-        for path in files.decode().split("\0"):
+        # These are working-tree inputs, including when testing before the producer branch merges.
+        for path in [*files.decode().split("\0"), "gateway/mailgw/src/mx/records.schema.json", "gateway/core/src/reason.rs"]:
             if path and (repo / path).is_file():
                 dest = source / path
                 dest.parent.mkdir(parents=True, exist_ok=True)

@@ -5,25 +5,10 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "host"))
 import facts as f
+import record_model as wire
 
 
-def obj(properties, *required):
-    result = {"type":"object", "properties":properties, "additionalProperties":False}
-    if required:
-        result["required"] = list(required)
-    return result
-
-
-def choices(values):
-    return {"enum":sorted(values)}
-
-
-def nullable(schema):
-    return {"anyOf":[schema, {"type":"null"}]}
-
-
-def array(items, limit):
-    return {"type":"array", "items":items, "maxItems":limit}
+from record_model import array, choices, nullable, obj
 
 
 integer = {"type":"integer", "minimum":0}
@@ -31,10 +16,10 @@ number = {"type":"number"}
 boolean = {"type":"boolean"}
 count = nullable(integer)
 tuple_counts = {"type":"object", "patternProperties":{
-    r"^[a-z]+/[2-5][0-9]{2}:[a-z0-9_]+:(written|failed|none)$":integer}, "additionalProperties":False}
+    ("^" + wire.names(f.STAGES) + "/[2-5][0-9]{2}:" + wire.names(f.REASONS) + ":" + wire.names(f.WRITE) + "$"):integer}, "additionalProperties":False}
 minute = obj({**dict.fromkeys(f.MINUTE,count), "replies":tuple_counts, "closed":boolean,
               "at":{"type":"string","pattern":r"^\d{4}-\d\d-\d\dT\d\d:\d\d:00Z$"}})
-common = {**dict.fromkeys(f.NUMBERS,count), **dict.fromkeys(
+common = {**dict.fromkeys(f.NUMBERS - {"v"},count), **dict.fromkeys(
     ("reason","last_rpc_reason","spool_reason","close_reason"),nullable(choices(f.REASONS))),
     "slot":nullable(choices(["A","B"])), "stage":nullable(choices(f.STAGES)), "write_state":nullable(choices(f.WRITE)),
     "reply_counts":tuple_counts, "working":boolean, "ready":boolean,
@@ -71,6 +56,13 @@ fact = obj(fields,"code","message")
 fact["oneOf"] = [obj({key:({"enum":[code]} if key in ("code","message") else {})
                       for key in ({"code","message"} | (set(os_sample) if code == "MX_HOST_OS" else set(common) | set(extra.get(code,{}))))},
                      "code","message",*(sorted(os_sample) if code == "MX_HOST_OS" else ())) for code in sorted(codes)]
-event = obj({"timestamp":integer, "fact":fact},"timestamp","fact")
+# The legacy branch has no version field. Versioned records cannot fall through it to bypass their contract.
+enrichment = {"MX_SESSION":{}, "MX_MESSAGE":extra["MX_MESSAGE"],
+              "MX_HOST":{"illegal_5xx":integer,"unplanned_restart":boolean,"ack_clock_known":boolean}}
+versioned = []
+for code, model in wire.RECORDS.items():
+    fields = {**model["properties"], **enrichment[code], "message":{"enum":[code]}}
+    versioned.append(obj(fields, *model["required"], "message"))
+event = obj({"timestamp":integer, "fact":{"oneOf":[fact, *versioned]}},"timestamp","fact")
 schema = obj({"logEvents":{**array(event,256),"minItems":1}},"logEvents")
 print(json.dumps(schema, sort_keys=True, separators=(",",":")))

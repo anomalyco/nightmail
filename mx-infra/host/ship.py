@@ -31,12 +31,11 @@ def envelope(timestamp, fact):
 
 def clock_quality(fact, os_sample, ts):
     # Only enrich a contemporaneous heartbeat. Do not attach a current clock to old ACKs on journal replay.
-    if os_sample and abs(ts-os_sample["at"]) <= 45000:
-        fact["clock_error_ms"] = os_sample["clock_error_ms"]
-        fact["ack_clock_known"] = os_sample["ack_clock_known"]
-    else:
-        fact["clock_error_ms"] = None
-        fact["ack_clock_known"] = False
+    fresh = os_sample and abs(ts-os_sample["at"]) <= 45000
+    # An F1 heartbeat owns its clock field (including null); the measured OS gauge is sent separately.
+    if not (fact.get("v") == 1 and fact["code"] == "MX_HOST"):
+        fact["clock_error_ms"] = os_sample["clock_error_ms"] if fresh else None
+    fact["ack_clock_known"] = os_sample["ack_clock_known"] if fresh else False
 
 def heartbeat(fact, cid, prior, planned, os_sample, ts):
     boot = fact.get("boot_id")

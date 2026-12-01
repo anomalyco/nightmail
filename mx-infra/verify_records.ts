@@ -1,0 +1,139 @@
+// Compare the producer's working-tree contract with the model actually installed by logs.ts.
+// No git refs, network, cloud credentials, or separately maintained list of expected wire paths.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { Validator, type Schema } from "jsonschema";
+
+const here = new URL("./", import.meta.url);
+const gateway = new URL("../gateway/", here);
+const contract: Record<string,string[]> = JSON.parse(readFileSync(new URL("mailgw/src/mx/records.schema.json",gateway),"utf8"));
+delete contract._; // producer's format description
+const schema = JSON.parse(execFileSync("python3",["-IB","intake.py"],{cwd:here, encoding:"utf8"}));
+const alternatives: Schema[] = schema.properties.logEvents.items.properties.fact.oneOf;
+const paths: Record<string,string[]> = {};
+// Only the shipper supplies these fields. Everything else in each versioned model belongs to F1.
+const added: Record<string,string[]> = {
+  MX_SESSION:["message"],
+  MX_MESSAGE:["message","ack_clock_known","clock_error_ms","scanAttempted","spamNotScanned","commitFailed"],
+  MX_HOST:["message","ack_clock_known","unplanned_restart","illegal_5xx"],
+};
+function walk(path: string, model: Schema, extra: string[] = []) {
+  if (model.anyOf) {
+    const nonNull = model.anyOf.filter(s => s.type !== "null");
+    assert.equal(nonNull.length,1,path);
+    return walk(path,nonNull[0],extra);
+  }
+  if (model.items) {
+    assert.ok(!Array.isArray(model.items),path);
+    return walk(path+"[]",model.items);
+  }
+  if (model.type !== "object") return;
+  assert.equal(model.additionalProperties,false,path+" must be closed");
+  if (model.patternProperties) return; // histogram keys are values from the reason registry
+  assert.ok(model.properties && Array.isArray(model.required),path+" must declare its fields");
+  const keys = Object.keys(model.properties).filter(k => !extra.includes(k)).sort();
+  assert.deepEqual(model.required.filter(k => !extra.includes(k)).sort(),keys,path+" has optional wire fields");
+  if (paths[path]) assert.deepEqual(keys,paths[path],path+" differs between budgets");
+  paths[path] = keys;
+  for (const k of keys) walk(path+"."+(path === "MX_HOST.budgets" ? "*" : k),model.properties[k]);
+}
+for (const model of alternatives) {
+  if (model.oneOf) { // unversioned legacy diagnostics
+    assert.equal(model.additionalProperties,false);
+    assert.ok(!Object.hasOwn(model.properties!,"v"),"versioned records must not match the legacy branch");
+    continue;
+  }
+  const code = model.properties?.code.enum?.[0];
+  assert.ok(added[code] && !paths[code],"unknown or duplicate versioned record: "+code);
+  walk(code,model,added[code]);
+}
+for (const path of new Set([...Object.keys(contract),...Object.keys(paths)])) {
+  assert.deepEqual(paths[path],contract[path]?.slice().sort(),"gateway/intake record shape differs: "+path);
+}
+
+const registry = readFileSync(new URL("core/src/reason.rs",gateway),"utf8").split("reasons! {")[1].split("\n}")[0];
+const reasons = [...registry.matchAll(/^\s*\w+\s*=\s*"([a-z0-9_]+)",/gm)].map(m => m[1]).sort();
+const sessionModel = alternatives.find(m => m.properties?.code.enum?.[0] === "MX_SESSION")!;
+assert.deepEqual(sessionModel.properties!.reason.anyOf![0].enum,reasons,"gateway/intake reason registry differs");
+
+// Independent wire examples. Use different values in every minute and timing so projection cannot swap fields.
+const common = {timestamp:"2026-11-30T12:34:56.123456Z",level:"INFO",v:1,slot:"A",boot_id:"ba".repeat(16),seq:350};
+const answer = {session:30,stage:"eod",reply_code:550,reply_class:5,reason:"official_virus",write_state:"written",close_reason:null};
+const illegal = "rcpt/550:lookup_timeout:written";
+const session = {...common,...answer,code:"MX_SESSION",weight:1000,commands:2,mail_n:1,rcpt_n:1,data_n:1,accepted_n:0,
+  reply_counts:{[illegal]:99},session_ms:10,incomplete_stages:["tls_wait"],connect_ms:1,greeting_ms:2,tls_wait_ms:3,tls_ms:null};
+const message = {...common,...answer,code:"MX_MESSAGE",body_bytes:42,rcpt_n:2,rcpt_kept:null,store_tries:0,commit_tries:0,
+  store_state:null,commit_state:null,last_rpc_reason:null,spool_reason:null,verdicts:null,
+  check_causes:["rspamd_skipped"],incomplete_stages:[],
+  ...Object.fromEntries(contract.MX_MESSAGE.filter(key => key.endsWith("_ms")).map((key,i) => [key,10+i]))};
+const minutes = Array.from({length:9}, (_,i) => ({at:`2026-11-30T12:0${i}:00Z`,closed:i<8,gap_minutes:i,
+  sessions_started:10+i,sessions_ended:9+i,messages_started:8+i,messages_ended:7+i,accept_errors:i,lookup_hits:13+i,
+  lookup_misses:3+i,replies:{[illegal]:i+1},refused_sessions:{conn_ip:4+i},sampled_out:{conn_ip:3+i}}));
+const host = {...common,code:"MX_HOST",ready:false,reasons:["commit"],final:true,probe_state:null,probe_age_s:null,probe_ms:null,
+  budgets:Object.fromEntries(contract["MX_HOST.budgets"].map((key,i) => [key,{used:i+1,limit:null}])),
+  in_flight:{sessions:7,data:4,checks:2,commits:1},minutes,minutes_lost:5,clock_steps_back:3,sampling:{first:60,every:1000},
+  log:{queued:7,dropped_lines:6,dropped_heartbeats:5,write_errors:4},uptime_s:73,clock_error_ms:null,
+  config_version:null,config_age_s:null,cert_days:-2};
+const verdicts = {spf:"PASS",dkim:"GRAY",dmarc:"FAIL",spam:"PROCESSING_FAILED",virus:"PASS"};
+const allReasons = Object.fromEntries(reasons.map((reason,i) => [reason,i+1]));
+const allReplies = Object.fromEntries(reasons.map((reason,i) => [`rcpt/451:${reason}:failed`,i+1]));
+const wire = [session,message,host,{...message,verdicts},{...host,log:null,slot:null,
+  minutes:[{...minutes[8],refused_sessions:allReasons,sampled_out:allReasons,replies:allReplies}]}];
+const invalidHost = {...host,minutes:[...minutes,minutes[8]]};
+const unsafe = {...host,minutes:[{...minutes[0],replies:{"rcpt/550:private_text:written":12},
+  refused_sessions:{private_text:3,conn_ip:2},sampled_out:{private_text:1}}]};
+const skipCauses = ["rspamd_skipped","rspamd_error","rspamd_oversize","rspamd_unreadable","rspamd_soft_reject","rspamd_action"];
+const scannerEvents = [
+  ...skipCauses.map(reason => ({...message,check_causes:[reason,reason]})),
+  {...message,check_causes:["clamd_limit"]},
+  {message:"MX_SPAM_NOT_SCANNED",reason:"rspamd_skipped"}, // unlabelled F1 diagnostic; might be a probe
+  {...message,id:"probe"},
+];
+const project = `import json, sys
+from ship import project, clock_quality
+facts = [project(event) for event in json.load(sys.stdin)]
+for fact in facts:
+    if fact and fact["code"] in ("MX_HOST","MX_MESSAGE"):
+        clock_quality(fact, {"at":1,"clock_error_ms":75,"ack_clock_known":True}, 1)
+print(json.dumps(facts))`;
+const projected = JSON.parse(execFileSync("python3",["-B","-c",project],{cwd:new URL("host/",here),
+  input:JSON.stringify([...wire,unsafe,invalidHost,{...message,boot_id:"no"}, {...message,v:2}, ...scannerEvents]),encoding:"utf8"}));
+const validator = new Validator();
+const valid = (fact: unknown) => validator.validate({logEvents:[{timestamp:1,fact}]},schema).valid;
+for (const [i,record] of wire.entries()) {
+  const fact = projected[i];
+  assert.ok(fact,"projector dropped "+record.code);
+  assert.deepEqual(Object.fromEntries(Object.keys(record).map(key => [key,fact[key]])),record,"wire projection differs: "+record.code);
+  assert.ok(valid(fact),"intake rejected projected "+record.code);
+}
+assert.equal(projected[0].illegal_5xx,undefined,"sampled session must not contribute to alarm");
+assert.equal(projected[2].illegal_5xx,9,"maximum of exact counters across all nine buckets");
+for (const i of [1,3]) {
+  assert.equal(projected[i].spamNotScanned,true,"count bounded rspamd cause or verdict once per message");
+  assert.equal(projected[i].scanAttempted,true,"skipped message belongs in denominator");
+}
+const filtered = projected[wire.length];
+assert.deepEqual(filtered.minutes[0].replies,{},"projector exported an unregistered reply tuple");
+assert.deepEqual(filtered.minutes[0].refused_sessions,{conn_ip:2},"projector exported an unregistered refusal reason");
+assert.deepEqual(filtered.minutes[0].sampled_out,{});
+assert.equal(filtered.illegal_5xx,12);
+assert.ok(valid(filtered));
+assert.deepEqual(projected.slice(wire.length+1,wire.length+4),[null,null,null],"malformed versioned records must not poison a batch");
+const skips = projected.slice(wire.length+4);
+assert.deepEqual(skips.map((f: {spamNotScanned?:boolean} | null) => f?.spamNotScanned),
+  [...skipCauses.map(() => true),undefined,undefined,undefined],"only a terminal bounded rspamd cause counts");
+assert.equal(skips.at(-2).mailScan,undefined,"unlabelled scanner diagnostics must not double count a skip");
+assert.equal(skips.at(-1),null,"probe is never a mail scan");
+for (const [field,badKey] of [["replies","rcpt/550:private_text:written"],["replies","private/550:ok:written"],
+  ["refused_sessions","private_text"],["sampled_out","private_text"]]) {
+  const bad = {...host,message:host.code,minutes:[{...minutes[0],[field]:{[badKey]:1}}]};
+  assert.ok(!valid(bad),"unknown histogram key accepted: "+field);
+}
+for (const bad of [invalidHost,unsafe,{...session,weight:-1},{...session,weight:1e30},{...session,weight:undefined},{...session,private:true},
+  {...message,boot_id:"raw"}, {...host,minutes:[{...minutes[0],gap_minutes:-1}]},
+  {...host,sampling:{first:60}}, {...host,in_flight:{...host.in_flight,other:1}},
+  {...message,verdicts:{...verdicts,spf:"arbitrary"}}, {...message,weight:1}]) {
+  assert.ok(!valid(JSON.parse(JSON.stringify({...bad,message:bad.code}))),"intake accepted malformed "+bad.code);
+}
+console.log(`MX record shapes: ${Object.keys(paths).length} wire paths agree; ${reasons.length} registered reasons; all nine minute buckets round-trip.`);
