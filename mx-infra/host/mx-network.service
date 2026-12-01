@@ -7,7 +7,7 @@ PartOf=docker.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/opt/nightmail/infra/mx/host/network.sh
+ExecStart=/opt/nightmail/mx-infra/host/network.sh
 
 [Install]
 WantedBy=multi-user.target

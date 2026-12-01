@@ -215,7 +215,7 @@ def directive(unit, key):
     return [shlex.split(s.split("=",1)[1].lstrip("-")) for s in (host/unit).read_text().splitlines() if s.startswith(key+"=")]
 for unit, container in [("mx-gateway.service","mx-gateway"),("mx-scanner@.service","mx-%i")]:
     assert ["/usr/bin/docker","rm","-f",container] in directive(unit,"ExecStartPre")
-assert directive("mx-gateway.service","ExecStartPost")[0][-2:] == ["/opt/nightmail/infra/mx/host/sensors.py","check-nofile"]
+assert directive("mx-gateway.service","ExecStartPost")[0][-2:] == ["/opt/nightmail/mx-infra/host/sensors.py","check-nofile"]
 assert directive("mx-gateway.service","ExecStop")[0][0].endswith("/stop.sh")
 gateway = (host/"gateway.sh").read_text()
 assert shlex.split(gateway[gateway.index("exec docker run"):])[4:6] == ["--ulimit","nofile=32768:32768"]
@@ -299,7 +299,7 @@ assert "    prefetch: yes" in (host/"unbound.conf").read_text().splitlines()
 # The gateway cannot start synchronously because the certificate has not arrived on either boot.
 cloud_init = (host/"cloud-init.sh").read_text()
 install_tail = setup[setup.index("DOCKER_BUILDKIT="):]
-bootstrap_tail = cloud_init.split("bash infra/mx/host/install.sh\n",1)[1].split("\nINSTALL",1)[0]
+bootstrap_tail = cloud_init.split("bash mx-infra/host/install.sh\n",1)[1].split("\nINSTALL",1)[0]
 condition = next(line.split("=!",1)[1] for line in cloud_init.splitlines() if line.startswith("ConditionPathExists=!"))
 with tempfile.TemporaryDirectory() as d:
     marker = Path(d)/"installed"

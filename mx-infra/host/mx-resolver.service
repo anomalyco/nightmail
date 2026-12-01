@@ -5,8 +5,8 @@ After=mx-network.service
 PartOf=mx-network.service
 
 [Service]
-ExecStartPre=/usr/sbin/unbound-checkconf /opt/nightmail/infra/mx/host/unbound.conf
-ExecStart=/usr/sbin/unbound -d -p -c /opt/nightmail/infra/mx/host/unbound.conf
+ExecStartPre=/usr/sbin/unbound-checkconf /opt/nightmail/mx-infra/host/unbound.conf
+ExecStart=/usr/sbin/unbound -d -p -c /opt/nightmail/mx-infra/host/unbound.conf
 Restart=on-failure
 RestartSec=3
 

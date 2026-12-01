@@ -111,7 +111,7 @@ export const operator = {
       try { git("merge-base","--is-ancestor",base,tip); return true; } catch { return false; }
     });
   },
-  bootstrap(rev: string) { return git("show",rev+":infra/mx/host/cloud-init.sh"); },
+  bootstrap(rev: string) { return git("show",rev+":mx-infra/host/cloud-init.sh"); },
   peer(account: string, id: string, group: string, document: string, after?: number) {
     const aws = (...args: string[]) => JSON.parse(execFileSync("aws", [...args,"--region","us-east-2","--output","json","--no-cli-pager"],
       { encoding: "utf8" }));

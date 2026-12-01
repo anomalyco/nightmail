@@ -2,7 +2,7 @@
 # Cloud-init invokes this file from the verified source checkout on AL2023 ARM64.
 set -euo pipefail
 cd /opt/nightmail
-H=/opt/nightmail/infra/mx/host
+H=/opt/nightmail/mx-infra/host
 C=/etc/nightmail-mx
 dnf -y install docker unbound unbound-anchor bind-utils iptables chrony
 # The monitored reference is the link-local Amazon Time Sync Service.

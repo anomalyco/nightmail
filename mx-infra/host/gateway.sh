@@ -6,7 +6,7 @@ for scanner in mx-clamd mx-rspamd; do
   pid=$(docker inspect -f '{{.State.Pid}}' "$scanner")
   test "$pid" -gt 1
   test "$(readlink /proc/self/ns/net)" != "$(readlink "/proc/$pid/ns/net")"
-  nsenter -t "$pid" -n /usr/bin/python3 -I /opt/nightmail/infra/mx/host/probe.py
+  nsenter -t "$pid" -n /usr/bin/python3 -I /opt/nightmail/mx-infra/host/probe.py
 done
 test -s "$C/tls/cert.pem"
 test -s "$C/tls/key.pem"

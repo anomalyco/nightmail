@@ -6,7 +6,7 @@ PartOf=mx-network.service
 
 [Service]
 ExecStartPre=-/usr/bin/docker rm -f mx-%i
-ExecStart=/opt/nightmail/infra/mx/host/scanner.sh %i
+ExecStart=/opt/nightmail/mx-infra/host/scanner.sh %i
 ExecStop=/usr/bin/docker stop mx-%i
 TimeoutStartSec=0
 Restart=always

@@ -14,7 +14,7 @@ install -d -m 0750 /etc/nightmail-mx
 printf %s @ENV64@ | base64 -d > /etc/nightmail-mx/gateway.env
 printf '%s\n' '@PARAMETER@' > /etc/nightmail-mx/parameter
 printf '%s\n' '@LOG_URL@' > /etc/nightmail-mx/log-url
-bash infra/mx/host/install.sh
+bash mx-infra/host/install.sh
 touch /var/lib/nightmail-mx/installed
 INSTALL
 chmod 0755 /usr/local/sbin/install-nightmail-mx

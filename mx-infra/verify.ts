@@ -5,7 +5,7 @@ import { render as velocity } from "velocityjs";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { drill, fingerprint, inspectSnapshot, maintenance, operator, releaseFloor, verifyPeer, type Slot, type Snapshot } from "./rollout";
-import { lifecycleRules, copiedMailExpiryRules } from "../../api/src/mail-controls";
+import { lifecycleRules, copiedMailExpiryRules } from "../api/src/mail-controls";
 import { verifyRetention } from "./staging";
 import * as p from "@pulumi/pulumi";
 import type { MockResourceArgs } from "@pulumi/pulumi/runtime/mocks";
