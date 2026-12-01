@@ -31,8 +31,8 @@ export type Refusal = 'docker_lane' | 'docker_overflow';
 export function minuteCounter({ size = 1024, slots = 256, limit = 6000, salt = randomBytes(32), now = Date.now }: { size?: number, slots?: number, limit?: number, salt?: Buffer, now?: () => number } = {}) {
   const own = new Map<string, number>(), shared = new Array<number>(slots).fill(0);
   let minute = Math.floor(now() / 60000);
-  return (key: string): Refusal | null => {
-    const current = Math.floor(now() / 60000);
+  return (key: string, at = now()): Refusal | null => {
+    const current = Math.floor(at / 60000);
     if (current !== minute) { own.clear(); shared.fill(0); minute = current; }
     if (own.size < size || own.has(key)) { const count = (own.get(key) ?? 0) + 1; own.set(key, count); return count <= limit ? null : 'docker_lane'; }
     const slot = slots > 1 ? parseInt(createHmac('sha256', salt).update(key).digest('hex').slice(0, 8), 16) % slots : 0;
@@ -43,17 +43,18 @@ export function minuteCounter({ size = 1024, slots = 256, limit = 6000, salt = r
 /** The signed lanes' admission on Node/Docker: our own MX's lanes (one per recipient host) count in counters of their own,
  * apart from the mail gateway's, so many lanes of one kind leave the other kind's as they were. A refusal names its counters
  * (`map`) and `limiter`. Only the first refusal of each in a minute is `logged` by its request; the rest are counted, and the
- * minute's count is one ADMISSION_REFUSALS line once the next minute's first signed request arrives. */
+ * minute's count is one ADMISSION_REFUSALS line once the next minute's first signed request arrives. Each request is read at
+ * one instant, so its minute is the same here and in its counters. */
 export function laneAdmission({ now = Date.now, ...options }: Parameters<typeof minuteCounter>[0] = {}) {
   const counters = { mx: minuteCounter({ ...options, now }), gateway: minuteCounter({ ...options, now }) }, refused = new Map<string, number>();
   let minute = Math.floor(now() / 60000);
   return (lane: string): { map: keyof typeof counters, limiter: Refusal, logged: boolean } | null => {
-    const current = Math.floor(now() / 60000);
+    const at = now(), current = Math.floor(at / 60000);
     if (current !== minute) {
       for (const [key, count] of refused) { const [map, limiter] = key.split(' '); log('warn', { code: 'ADMISSION_REFUSALS', operation: 'admission', map, limiter, refused: count, minute: new Date(minute * 60000).toISOString() }); }
       refused.clear(); minute = current;
     }
-    const map = lane.startsWith('bane:mx:') ? 'mx' : 'gateway', limiter = counters[map](lane);
+    const map = lane.startsWith('bane:mx:') ? 'mx' : 'gateway', limiter = counters[map](lane, at);
     if (!limiter) return null;
     const key = `${map} ${limiter}`, count = (refused.get(key) ?? 0) + 1;
     refused.set(key, count);

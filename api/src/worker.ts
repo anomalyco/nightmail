@@ -306,7 +306,7 @@ export class SupportPlatform extends WorkerEntrypoint<Env> implements SupportPla
     const config = () => configFor(this.env, CONFIG_KEYS, loadConfig);
     // The conversation of a request() call rides on the runtime, like the caller: no HTTP request can set either.
     return supportPlatform(async (request, conversation) => {
-      if (!(await this.env.ADMISSION.limit({ key: 'bane:support-platform' })).success) return core.admissionDenied();
+      if (!(await this.env.ADMISSION.limit({ key: 'bane:support-platform' })).success) return core.admissionDenied({ limiter: 'worker' });
       return withRuntime(this.env, async runtime => app.fetch(request, { ...runtime, ...platformRuntime(conversation) }), SUPPORT_POOL, this.ctx);
     }, config);
   }

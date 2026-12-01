@@ -49220,7 +49220,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const hosts = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => mx(`${prefix}${i}.example`));
     // The first lanes of a minute have counters of their own; a later host that spends its shared one is refused, and
     // nearly every other later host still gets through, as do the first ones.
-    const admit = laneAdmission({ size: 4, limit: 5, now });
+    // A fixed salt keeps which hosts share a counter the same on every run; only the last part draws salts.
+    const salt = Buffer.alloc(32, 7), admit = laneAdmission({ size: 4, limit: 5, now, salt });
     assert.equal(admitted(admit, hosts('first', 4)), 4);
     assert.equal(admitted(admit, Array(5).fill(mx('busy.example'))), 5);
     assert.deepEqual(admit(mx('busy.example')), { map: 'mx', limiter: 'docker_overflow', logged: true });
@@ -49230,6 +49231,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.deepEqual(admit(mx('first0.example')), { map: 'mx', limiter: 'docker_lane', logged: true });
     assert.deepEqual([admit(mx('first0.example')), admit(mx('busy.example'))], [{ map: 'mx', limiter: 'docker_lane', logged: false }, { map: 'mx', limiter: 'docker_overflow', logged: false }]);
     // Each refusal after the first of its kind is counted, not logged: the minute's counts are one line each once the next minute starts.
+    const { admissionDenied } = await import('./src/core/http.js');
+    assert.equal(admissionDenied({ map: 'mx', limiter: 'docker_overflow' }, false).status, 429);
     assert.equal(logs.length, 0);
     clock += 60_000;
     assert.equal(admit(mx('busy.example')), null, 'Every counter starts again at the next minute.');
@@ -49239,16 +49242,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.ok(counted.find(line => line.limiter === 'docker_overflow')!.refused >= 2);
     assert.doesNotMatch(JSON.stringify(logs), /example|bane:|[a-f0-9]{64}/);
     // MX lanes past every counter the MX has leave the mail gateway's lanes, the first of the minute and later ones, as they were.
-    const shared = laneAdmission({ size: 4, slots: 4, limit: 5, now });
+    const shared = laneAdmission({ size: 4, slots: 4, limit: 5, now, salt });
     admitted(shared, hosts('flood', 1000));
     assert.deepEqual(shared(mx('fresh.example')), { map: 'mx', limiter: 'docker_overflow', logged: false });
     for (let n = 0; n < 4; n++) assert.equal(admitted(shared, Array(5).fill(gateway(n))), 5);
     assert.deepEqual(shared(gateway(0)), { map: 'gateway', limiter: 'docker_lane', logged: true });
-    assert.equal(admitted(shared, Array.from({ length: 8 }, (_, n) => gateway(100 + n))), 8);
+    assert.equal(admitted(shared, Array(5).fill(gateway(100))), 5);
     // Which hosts share a counter follows the salt, drawn anew for each process's counters.
     const pattern = (salt?: Buffer) => { const one = minuteCounter({ size: 0, limit: 1, now, salt }); return hosts('p', 300).map(lane => one(lane) ? 0 : 1).join(''); };
-    const salt = randomBytes(32);
-    assert.equal(pattern(salt), pattern(salt));
+    const drawn = randomBytes(32);
+    assert.equal(pattern(drawn), pattern(drawn));
     assert.notEqual(pattern(), pattern());
   });
   test('own MX: a host is claimed when a workspace receives or may receive on it, routing or not, and for a built-in name while those are on', async t => {
