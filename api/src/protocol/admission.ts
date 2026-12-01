@@ -26,8 +26,9 @@ export type Refusal = 'docker_lane' | 'docker_overflow';
 
 /** A per-process request counter for each wall-clock minute (src/server.ts on Node/Docker; the Worker limits every key on its
  * own). The first `size` keys of a minute have a counter of their own; every later key shares one of `slots` counters, picked
- * by a keyed hash with a salt drawn when the counter is made, at the process's start, so which keys share one can't be known
- * or chosen from outside. A key is refused once its counter passes `limit` in the minute: the answer says why, null admits. */
+ * by a keyed hash with a salt drawn when the counter is made, at the process's start, so which keys share one can't be worked
+ * out in advance. It can be learned by trying: once a shared counter is spent, its refusals show which later keys share it,
+ * and that holds until the process restarts. A key is refused once its counter passes `limit` in the minute: the answer says why, null admits. */
 export function minuteCounter({ size = 1024, slots = 256, limit = 6000, salt = randomBytes(32), now = Date.now }: { size?: number, slots?: number, limit?: number, salt?: Buffer, now?: () => number } = {}) {
   const own = new Map<string, number>(), shared = new Array<number>(slots).fill(0);
   let minute = Math.floor(now() / 60000);
