@@ -3,3 +3,5 @@ config:
   aws:allowedAccountIds: ['905840579680']
   nightmail-mx:enabled: false
   nightmail-mx:entryName: inbound.mx-lab.dev.nightmail.dev
+  # api1 private address. Do not allowlist its auto-assigned public IPv4.
+  nightmail-mx:entrySmtpSourceCidrs: ["172.31.13.80/32"]
