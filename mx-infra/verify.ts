@@ -472,8 +472,8 @@ if (incident) {
     assert.deepEqual(patterns(metric),['{ $.code = "MX_HOST" && $.cert_days >= -2147483648 }']);
     for (const days of [30,7]) {
       const a = alarms.find(a => a.name.endsWith("certificate-"+z+"-below-"+days));
-      assert.deepEqual([a.metricName,a.statistic,a.threshold,a.comparisonOperator,a.treatMissingData],
-        [metric,"Minimum",days,"LessThanThreshold","breaching"]);
+      assert.deepEqual([a.metricName,a.statistic,a.threshold,a.period,a.evaluationPeriods,a.comparisonOperator,a.treatMissingData],
+        [metric,"Minimum",days,300,2,"LessThanThreshold","breaching"]);
     }
   }
   const skipped = alarms.find(a => a.name.endsWith("SpamNotScanned"));

@@ -56,7 +56,7 @@ export function monitor(stage: string, email: string, hosts: aws.ec2.Instance[],
       filter("Certificate", '{ $.code = "MX_HOST" && $.cert_days >= -2147483648 }', metric, "$.cert_days");
       for (const days of [30,7]) {
         alarm("certificate-"+z+"-below-"+days, "Renew STARTTLS for the entry and verify the chain on both slots.", ns,
-          metric, "Minimum", days, 60, 1, {}, true, "breaching", days === 30 ? [topic.arn] : actions);
+          metric, "Minimum", days, 300, 2, {}, true, "breaching", days === 30 ? [topic.arn] : actions);
       }
     }
     filter("Heartbeat", '{ $.code = "MX_HOST" }', "Heartbeat-"+z, "1", "0");
