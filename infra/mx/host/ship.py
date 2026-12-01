@@ -18,7 +18,7 @@ PLANNED = STATE.with_name("planned-stop")
 MAX_BATCH = 1000 * 1024
 
 def publish(url, records):
-    req = urllib.request.Request(url, data=json.dumps({"logEvents": records}).encode(),
+    req = urllib.request.Request(url, data=json.dumps({"logEvents": records}, separators=(",",":")).encode(),
                                  headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=10) as response:
         status = json.load(response)
@@ -27,7 +27,7 @@ def publish(url, records):
             print("CloudWatch omitted out-of-window log events", file=sys.stderr)
 
 def envelope(timestamp, fact):
-    return {"timestamp": timestamp, "message": json.dumps(fact, separators=(",", ":"))}
+    return {"timestamp": timestamp, "fact": fact}
 
 def clock_quality(fact, os_sample, ts):
     # Only enrich a contemporaneous heartbeat. Do not attach a current clock to old ACKs on journal replay.
@@ -83,7 +83,7 @@ def batch(url, os_sample=None):
                     elif fact["code"] == "MX_MESSAGE":
                         clock_quality(fact, os_sample, ts)
                     record = envelope(ts, fact)
-                    cost = len(record["message"].encode())+26
+                    cost = len(json.dumps(record, separators=(",",":")).encode())+26
                     if size and size+cost > MAX_BATCH: break
                     if cost <= MAX_BATCH:
                         records.append(record)

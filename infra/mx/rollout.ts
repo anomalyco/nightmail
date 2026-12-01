@@ -38,11 +38,13 @@ export function inspectSnapshot(snapshot: Snapshot) {
   }
   const tags = resource("aws:ssm/document:Document","slot-delivery")?.outputs?.tags;
   let lastRecovery;
-  if (tags && ("MxRecoverySlot" in tags || "MxRecoveryTime" in tags || "MxRecoveryPending" in tags)) {
+  if (tags && ("MxRecoverySlot" in tags || "MxRecoveryTime" in tags || "MxRecoveryRelease" in tags || "MxRecoveryPending" in tags)) {
     const recovery = tags.MxRecoverySlot;
     if ((recovery !== "a" && recovery !== "b") || !Number.isFinite(Date.parse(tags.MxRecoveryTime)) ||
         !["true","false"].includes(tags.MxRecoveryPending)) throw new Error("Invalid MX recovery checkpoint");
-    lastRecovery = {slot:recovery, time:tags.MxRecoveryTime, pending:tags.MxRecoveryPending === "true"};
+    const release = tags.MxRecoveryRelease;
+    if (release !== undefined && !/^[a-f0-9]{64}$/.test(release)) throw new Error("Invalid MX recovery release in checkpoint");
+    lastRecovery = {slot:recovery, release, time:tags.MxRecoveryTime, pending:tags.MxRecoveryPending === "true"};
   }
   return { lastRecovery, exists: resources.length > 0, group: resource("aws:lb/targetGroup:TargetGroup","smtp")?.id,
     attachments: ["a","b"].map(z => resource("aws:lb/targetGroupAttachment:TargetGroupAttachment","mx-"+z)),

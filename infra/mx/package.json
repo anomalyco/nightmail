@@ -10,6 +10,8 @@
   },
   "devDependencies": {
     "@types/node": "24.10.0",
-    "typescript": "5.9.3"
+    "jsonschema": "1.5.0",
+    "typescript": "5.9.3",
+    "velocityjs": "2.1.6"
   }
 }

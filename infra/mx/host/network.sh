@@ -5,6 +5,10 @@ bridge=mx-scan
 ensure() { local tool=$1 table=$2 chain=$3; shift 3
   "$tool" -w -t "$table" -C "$chain" "$@" 2>/dev/null || "$tool" -w -t "$table" -I "$chain" 1 "$@"
 }
+# Fixed IPv4 ENIs for the private intake in both AZs. Root's journal shipper still reaches them.
+for endpoint in 10.84.0.43 10.84.0.107; do
+  ensure iptables filter OUTPUT -d "$endpoint/32" -m owner --uid-owner 65532 -j DROP
+done
 ensure iptables raw PREROUTING -i "$bridge" -d 169.254.0.0/16 -j DROP
 ensure ip6tables raw PREROUTING -i "$bridge" -d fd00:ec2::254/128 -j DROP
 # Scanners reach the bridge's validating DNS and public HTTPS updates only. They cannot reach private hosts or log intake.

@@ -27,7 +27,7 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
   const slots = cfg.getObject<Slot[]>("slots") ?? [];
   io.releases(slots);
   if (slots.length !== 2) throw new Error("Exactly two slot releases are required");
-  for (const s of slots) {
+  function validateSlot(s: Slot) {
     if (!/^[a-f0-9]{40}$/.test(s.revision) || !/^ami-[0-9a-f]{17}$/.test(s.ami) ||
         !["m7g.large","m7g.xlarge"].includes(s.instanceType) || !/^\/[a-zA-Z0-9_./-]+$/.test(s.tokenParameter) ||
         typeof s.bucket !== "string" || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(s.bucket) ||
@@ -36,12 +36,13 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
     const api = new URL(s.apiOrigin);
     if (api.protocol !== "https:" || api.origin !== s.apiOrigin) throw new Error("Each slot needs an HTTPS API origin");
   }
+  slots.forEach(validateSlot);
   const subscriber = new URL(cfg.require("healthSubscriber"));
   if (!slots.some(s => s.apiOrigin === subscriber.origin) || subscriber.search || subscriber.hash || subscriber.username || subscriber.password)
     throw new Error("healthSubscriber must be a pool API's signed SNS receiver");
   const proof = drill(stage, cfg.require("drillRecipient"), entryName);
   const email = cfg.require("alarmEmail");
-  const releases = slots.map((s,i) => {
+  function release(s: Slot, i: number) {
     const zone = i ? "b" : "a", template = io.bootstrap(s.revision);
     const env = { MAILGW_MX_HOSTNAME: entryName, MAILGW_MX_SLOT: zone.toUpperCase(), MAILGW_MX_API_URL: s.apiOrigin,
       ...stagingEnv(s.bucket) };
@@ -51,16 +52,41 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
       .replaceAll("@REVISION@",s.revision).replaceAll("@ENV64@",env64).replaceAll("@PARAMETER@",s.tokenParameter)
       .replaceAll("@LOG_URL@",`https://${api}.execute-api.us-east-2.amazonaws.com/live/${zone}`) });
     return { logId, render };
-  });
-  const changed = changedSlot(state, releases.map(r => r.logId ? fingerprint(r.render(r.logId)) : undefined));
+  }
+  const releases = slots.map(release);
+  const fingerprints = releases.map(r => r.logId ? fingerprint(r.render(r.logId)) : undefined);
+  const changed = changedSlot(state, fingerprints);
   const selected = cfg.get("maintenanceSlot");
   if (recovery !== undefined && selected !== undefined && recovery !== selected)
     throw new Error("Name only one slot for MX recovery");
-  const armed = maintenance(state, recovery ?? selected, changed);
+  const auditOnly = process.env.MX_RECOVERY_AUDIT === "1";
+  if (auditOnly && (!recovery || selected !== undefined || changed !== undefined ||
+      !state.hosts.every(h => h?.id && h.protect) || !state.attachments.every(a => a?.id && a.protect)))
+    throw new Error("Audit-only recovery requires two unchanged, protected slots and no maintenance selection");
+  const slotIndex = maintenance(state, recovery ?? selected, changed);
+  const armed = auditOnly ? undefined : slotIndex;
+  const amis = new Set(slots.map(s => s.ami));
   let audit = state.lastRecovery;
   if (recovery !== undefined) {
+    const intended = cfg.requireObject<Slot>("recoveryRelease");
+    validateSlot(intended);
+    amis.add(intended.ami);
+    io.releases([intended]);
+    const target = release(intended, slotIndex!);
+    if (!target.logId) throw new Error("No checkpoint log API for the intended recovery release");
+    const bound = fingerprint(target.render(target.logId));
     if (audit?.pending && audit.slot !== recovery) throw new Error("Prove the recovered slot before switching recovery slots");
-    audit = {slot:recovery,time:new Date().toISOString(),pending:true};
+    if (auditOnly) {
+      if (audit?.pending) throw new Error("A pending recovery record already exists; prove it before recording another");
+      const time = process.env.MX_RECOVERY_TIME;
+      if (!time || !Number.isFinite(Date.parse(time))) throw new Error("Start the audit-only apply with apply.py");
+      audit = {slot:recovery,release:bound,time,pending:true};
+    } else {
+      if (!audit?.pending || audit.release !== bound ||
+          (changed !== undefined && fingerprints[slotIndex!] !== bound))
+        throw new Error("Recovery requires a previous pending record for this slot and intended release");
+      audit = {...audit,time:new Date().toISOString()};
+    }
   } else {
     // An ordinary unlock always verifies its surviving peer. A receipt on a relock can also close recovery.
     const peer = armed !== undefined ? 1-armed :
@@ -76,16 +102,33 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
       }
     }
   }
+  for (const id of amis) await verifyAmi(id);
   if (stage === "production") await productionRetention(slots.map(s => s.bucket));
-  if (recovery !== undefined) await p.log.warn(`MX recovery: slot ${recovery} unlocked without a delivery receipt`);
+  if (recovery !== undefined && !auditOnly) await p.log.warn(`MX recovery: slot ${recovery} unlocked without a delivery receipt`);
   return p.all(create(slots, proof, subscriber, email, releases, armed, audit));
+}
+
+async function verifyAmi(id: string) {
+  // imageOwnerAlias is assigned by EC2, never by the publisher. Look up the exact ID, not the latest by name.
+  let ami;
+  try {
+    ami = await aws.ec2.getAmi({region:"us-east-2", filters:[{name:"image-id",values:[id]}]});
+  } catch (cause) {
+    throw new Error("Cannot resolve MX AMI "+id, {cause});
+  }
+  if (ami.id !== id) throw new Error(id+": EC2 returned another AMI");
+  if (ami.imageOwnerAlias !== "amazon") throw new Error(id+": owner must be amazon");
+  if (ami.architecture !== "arm64") throw new Error(id+": architecture must be arm64");
+  if (!/^al2023-ami-(?:minimal-)?2023\.\d+\.\d+(?:\.\d+)?-kernel-[a-z0-9.]+-arm64$/.test(ami.name))
+    throw new Error(id+": expected an Amazon Linux 2023 AMI");
+  if (ami.state !== "available") throw new Error(id+": image must be available");
 }
 
 function create(slots: Slot[], proof: ReturnType<typeof drill>, subscriber: URL, email: string,
   releases: {logId?: string; render: (api: string) => {ami: string; instanceType: string; userData: string}}[], armed?: number,
   audit?: ReturnType<typeof inspectSnapshot>["lastRecovery"]) {
   const delivery = new aws.ssm.Document("slot-delivery", { name: proof.name, documentType: "Command", content: proof.content,
-    tags: audit ? {MxRecoverySlot:audit.slot,MxRecoveryTime:audit.time,MxRecoveryPending:String(audit.pending)} : undefined });
+    tags: audit ? {MxRecoverySlot:audit.slot,MxRecoveryRelease:audit.release,MxRecoveryTime:audit.time,MxRecoveryPending:String(audit.pending)} : undefined });
 
   const vpc = new aws.ec2.Vpc("mx", { cidrBlock: "10.84.0.0/24", enableDnsSupport: true, enableDnsHostnames: true });
   const internet = new aws.ec2.InternetGateway("internet", { vpcId: vpc.id });

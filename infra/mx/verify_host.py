@@ -14,6 +14,11 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 host = Path(__file__).parent / "host"
+# Independent Python processes must generate identical deployment inputs (including a saved audit plan).
+def intake_schema(seed):
+    return subprocess.check_output([sys.executable,"-B",str(host.parent/"intake.py")],
+                                   env={**os.environ,"PYTHONHASHSEED":str(seed)})
+assert intake_schema(1) == intake_schema(2), "log deployment hash must be stable across preview and update"
 ship = runpy.run_path(str(host / "ship.py"))
 event = {"message": "MX_DEPENDENCY", "working": False, "dependency": "Store", "id": "ignored", "error": "ignored"}
 assert ship["project"](event) == {"code": "MX_DEPENDENCY", "message": "MX_DEPENDENCY", "working": False, "dependency": "Store"}
@@ -116,8 +121,8 @@ with tempfile.TemporaryDirectory() as d:
         saved = json.loads(state.read_text())
         assert saved["cursor"] == "ack" and saved["gateway"]["boot"] == boot
         payload = json.loads(send.call_args.args[0].data)["logEvents"]
-        assert json.loads(payload[1]["message"])["minutes"] == [minute]
-        message = json.loads(payload[0]["message"])
+        assert payload[1]["fact"]["minutes"] == [minute]
+        message = payload[0]["fact"]
         assert message["verdicts"] is None and message["ack_clock_known"] is False
         proc.stdout = io.BytesIO(json.dumps({**row,"__CURSOR":"retry"}).encode())
         send.side_effect = OSError("transient")
@@ -152,7 +157,7 @@ with patch.object(Path,"read_text",return_value="https://example.invalid/"), pat
         ship["run"]()
     except StopIteration:
         pass
-    values = [json.loads(call.args[1][0]["message"]) for call in ship["run"].__globals__["publish"].call_args_list]
+    values = [call.args[1][0]["fact"] for call in ship["run"].__globals__["publish"].call_args_list]
     assert [v["clock_warning"] for v in values] == [0,1,0]
 
 import sensors
@@ -214,6 +219,77 @@ assert directive("mx-gateway.service","ExecStartPost")[0][-2:] == ["/opt/nightma
 assert directive("mx-gateway.service","ExecStop")[0][0].endswith("/stop.sh")
 gateway = (host/"gateway.sh").read_text()
 assert shlex.split(gateway[gateway.index("exec docker run"):])[4:6] == ["--ulimit","nofile=32768:32768"]
+# Exercise the launcher's real Docker argv and token payload without Docker, AWS or host file permissions.
+with tempfile.TemporaryDirectory() as d:
+    tmp = Path(d)
+    (tmp/"docker").write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$ARGS"\n')
+    (tmp/"docker").chmod(0o755)
+    (tmp/"parameter").write_text("/fixture")
+    secret = "synthetic-test-only-token-0123456789"
+    env = {**os.environ, "PATH":d+":"+os.environ["PATH"], "ARGS":d+"/args", "C":d,"FIXTURE":secret}
+    stubs = """
+aws() { printf '%s' "$FIXTURE"; }
+ip() { echo 'dev eth0 src 10.84.0.42'; }
+git() { echo synthetic; }
+chown() { printf '%s' "$1" > "$C/ownership"; }
+"""
+    subprocess.run(["/bin/bash","-euc",stubs+gateway[gateway.index("umask 077"):].replace("/run/mx-gateway",d)],
+                   env=env,check=True)
+    args = (tmp/"args").read_text().splitlines()
+    assert [args[i+1] for i,v in enumerate(args) if v=="--env-file"] == [d+"/gateway.env"]
+    assert args[args.index("--user")+1] == "65532:65532"
+    assert "type=bind,src="+d+"/token,dst=/run/mx-token,readonly" in args
+    assert "MAILGW_MX_API_TOKEN_FILE=/run/mx-token" in args
+    assert secret not in "\n".join(args) and not any(a.startswith("MAILGW_MX_API_TOKEN=") for a in args)
+    assert (tmp/"token").read_text() == secret and (tmp/"token").stat().st_mode & 0o777 == 0o440
+    assert (tmp/"ownership").read_text() == "0:65532"
+
+# Run the firewall installer against command recorders; inspect the effective OUTPUT rules.
+net = (host/"network.sh").read_text()
+stubs = """
+iptables() { if [[ " $* " == *" -C "* ]]; then return 1; fi; echo "$*"; }
+ip6tables() { return 0; }
+iptables-restore() { cat >/dev/null; }
+docker() { echo 'mx-scan false 172.29.84.1'; }
+"""
+installed = subprocess.check_output(["/bin/bash","-ec",stubs+net],text=True).splitlines()
+output = [shlex.split(line) for line in installed if " -I OUTPUT " in line]
+assert output == [["-w","-t","filter","-I","OUTPUT","1","-d",ip+"/32","-m","owner","--uid-owner","65532","-j","DROP"]
+                  for ip in ("10.84.0.43","10.84.0.107")], "only gateway UID is blocked on both log ENIs"
+assert "mx-network.service" in directive("mx-gateway.service","Requires")[0]
+assert directive("mx-log-ship.service","User") in ([],[["root"]])
+
+# Run the supported apply entry point with both subprocess operations replaced, including for every rejected flag.
+apply = runpy.run_path(str(host.parent/"apply.py"))
+with patch("subprocess.run") as up, patch("subprocess.check_output") as preview:
+    for flag in ("--target","--target=urn","-t","--exclude","--exclude=urn","--target-dependents",
+                 "--exclude-dependents","--replace","--target-replace","--plan","--skip-preview","--"):
+        try: apply["main"](["dev",flag])
+        except SystemExit: pass
+        else: raise AssertionError("apply accepted "+flag)
+    up.assert_not_called()
+    preview.assert_not_called()
+    with patch.dict(os.environ,{"MX_RECOVERY_AUDIT":"0","PULUMI_OPTION_TARGET":"fixture"}):
+        apply["main"](["dev"])
+        assert up.call_args.args[0] == ["pulumi","up","--stack","dev"]
+        assert "PULUMI_OPTION_TARGET" not in up.call_args.kwargs["env"]
+    with patch.dict(os.environ,{"MX_RECOVERY_AUDIT":"1"}):
+        audit = {"op":"update","urn":"urn:pulumi:dev::nightmail-mx::aws:ssm/document:Document::slot-delivery",
+                 "oldState":{"inputs":{"content":"same"}},"newState":{"inputs":{"content":"same","tags":{"MxRecoverySlot":"a","MxRecoveryRelease":"a"*64,
+                 "MxRecoveryTime":"2026-01-02T00:00:00Z","MxRecoveryPending":"true"}}}}
+        for step in [{**audit,"op":"replace"},{**audit,"urn":"::mx-a"},{**audit,"newState":{"inputs":{**audit["newState"]["inputs"],"content":"changed"}}},
+                     {**audit,"newState":{"inputs":{"tags":{"MxRecoverySlot":"a"}}}}, {"op":"same"}]:
+            preview.return_value = json.dumps({"steps":[step]}).encode()
+            try: apply["main"](["dev"])
+            except ValueError: pass
+            else: raise AssertionError("audit accepted an unrelated change")
+        assert up.call_count == 1
+        preview.return_value = json.dumps({"steps":[audit]}).encode()
+        apply["main"](["dev"])
+        plan = preview.call_args.args[0][-1]
+        assert preview.call_args.args[0] == ["pulumi","preview","--stack","dev","--json","--save-plan",plan]
+        assert up.call_args.args[0] == ["pulumi","up","--stack","dev","--plan",plan]
+        assert up.call_args.kwargs["env"]["MX_RECOVERY_TIME"] == preview.call_args.kwargs["env"]["MX_RECOVERY_TIME"]
 setup = (host/"install.sh").read_text()
 assert setup.index("docker build") < setup.index("systemctl enable --now mx-scanner@clamd")
 assert "server 169.254.169.123 prefer iburst" in setup and "systemctl restart chronyd" in setup

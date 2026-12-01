@@ -1,5 +1,7 @@
 // Execute the real Pulumi program against in-process mocks. No provider plugins or account calls.
 import assert from "node:assert/strict";
+import { Validator } from "jsonschema";
+import { render as velocity } from "velocityjs";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { drill, fingerprint, inspectSnapshot, maintenance, operator, releaseFloor, verifyPeer, type Slot, type Snapshot } from "./rollout";
@@ -13,9 +15,13 @@ const stage = process.argv.includes("--production") ? "production" : "dev";
 const account = stage === "dev" ? "905840579680" : "009882681002";
 // All operator inputs below belong to this mock run, never to the invoking shell.
 delete process.env.MX_RECOVERY_SLOT;
+delete process.env.MX_RECOVERY_AUDIT;
+delete process.env.MX_RECOVERY_TIME;
 delete process.env.MX_DELIVERY_COMMAND;
 const incident = process.argv.find(s => s.startsWith("--incident="))?.slice("--incident=".length);
 let shortRetention = false;
+let amiOverride: Record<string,string> = {};
+const amiReads: string[] = [];
 const reads: string[] = [];
 function bucketRules(stagingDays: number) {
   const current = lifecycleRules(true).map(r => ({
@@ -35,6 +41,13 @@ await p.runtime.setMocks({
       publicIp: "192.0.2.1", prefixListId: "pl-s3", ...r.inputs } };
   },
   call(r) {
+    if (r.token === "aws:ec2/getAmi:getAmi") {
+      const id = r.inputs.filters[0].values[0];
+      assert.deepEqual(r.inputs,{region:"us-east-2",filters:[{name:"image-id",values:[id]}]});
+      amiReads.push(id);
+      return {id,imageOwnerAlias:"amazon",name:"al2023-ami-2023.8.20250908.0-kernel-6.1-arm64",
+        architecture:"arm64",state:"available",...(id === slots[1].ami ? amiOverride : {})};
+    }
     assert.equal(r.token,"aws:cloudcontrol/getResource:getResource");
     assert.deepEqual(r.inputs,{identifier:r.inputs.identifier,region:"us-east-2",typeName:"AWS::S3::Bucket"});
     reads.push(r.inputs.identifier);
@@ -91,6 +104,34 @@ await p.runtime.runInPulumiStack(async () => {
     const saved = inspectSnapshot(previous);
     for (const [i,host] of saved.hosts.entries()) host!.outputs!.tags!.MxRelease = fingerprint({...slots[i],userData:slots[i].revision});
     const fixedIO = {...io, checkpoint:() => previous, bootstrap:(rev: string) => rev};
+    const i = incident === "b" ? 1 : 0;
+    const intended = incident === "audit" ? {...slots[i],ami:"ami-"+"3".repeat(17)} : slots[i];
+    const release = fingerprint({...intended,userData:intended.revision});
+    const record = {MxRecoverySlot:incident === "b" ? "b" : "a",MxRecoveryTime:auditTime,MxRecoveryPending:"true",MxRecoveryRelease:release};
+    function addRecord() {
+      previous.deployment.resources!.push({urn:"::slot-delivery",type:"aws:ssm/document:Document",outputs:{tags:record}});
+    }
+    function setIntent() {
+      p.runtime.setConfig("nightmail-mx:recoveryRelease",JSON.stringify(intended));
+    }
+    setIntent();
+    if (incident === "audit") {
+      process.env.MX_RECOVERY_AUDIT = "1";
+      process.env.MX_RECOVERY_TIME = auditTime;
+      for (const r of [...saved.hosts,...saved.attachments]) {
+        r!.protect = false;
+        await assert.rejects(() => build(fixedIO,"a"),/two unchanged, protected/);
+        r!.protect = true;
+      }
+      const host = saved.hosts[0]!.outputs!.tags!;
+      host.MxRelease = "old";
+      await assert.rejects(() => build(fixedIO,"a"),/two unchanged, protected/);
+      host.MxRelease = fingerprint({...slots[i],userData:slots[i].revision});
+      addRecord();
+      await assert.rejects(() => build(fixedIO,"a"),/pending recovery record already exists/);
+      previous.deployment.resources!.pop();
+      return outputs(await build(fixedIO,"a"));
+    }
     if (incident === "a" || incident === "b") {
       await assert.rejects(() => build(fixedIO,"a,b"),/Invalid maintenance slot/);
       p.runtime.setConfig("nightmail-mx:maintenanceSlot","b");
@@ -114,11 +155,28 @@ await p.runtime.runInPulumiStack(async () => {
       }
       configure(); // Only the per-apply recovery input is supplied.
       if (incident === "a") saved.hosts[i]!.protect = saved.attachments[i]!.protect = true;
+      setIntent();
+      await assert.rejects(() => build(fixedIO,incident),/previous pending record/);
+      addRecord();
+      record.MxRecoveryPending = "false";
+      await assert.rejects(() => build(fixedIO,incident),/previous pending record/);
+      record.MxRecoveryPending = "true";
+      record.MxRecoveryRelease = "0".repeat(64);
+      await assert.rejects(() => build(fixedIO,incident),/previous pending record/);
+      if (incident === "b") {
+        // The intent and saved record agree, but the proposed replacement is different.
+        const other = {...intended,instanceType:"m7g.xlarge"};
+        p.runtime.setConfig("nightmail-mx:recoveryRelease",JSON.stringify(other));
+        record.MxRecoveryRelease = fingerprint({...other,userData:other.revision});
+        await assert.rejects(() => build(fixedIO,incident),/previous pending record/);
+      }
+      assert.deepEqual(registrations,[]);
+      setIntent();
+      record.MxRecoveryRelease = release;
       process.env.MX_RECOVERY_SLOT = incident;
       return outputs(await build(fixedIO));
     }
-    previous.deployment.resources!.push({urn:"::slot-delivery",type:"aws:ssm/document:Document",
-      outputs:{tags:{MxRecoverySlot:"a",MxRecoveryTime:auditTime,MxRecoveryPending:"true"}}});
+    addRecord();
     await assert.rejects(() => build(fixedIO,"b"),/Prove the recovered slot/);
     if (incident === "proven") {
       process.env.MX_DELIVERY_COMMAND = "synthetic";
@@ -160,6 +218,16 @@ await p.runtime.runInPulumiStack(async () => {
   } else {
     await assert.rejects(() => build({...io,checkpoint:() => live}), /disable a provisioned/);
   }
+  if (enabled && stage === "dev") {
+    for (const [field,value,reason] of [["imageOwnerAlias","other","owner"],["name","amzn2-ami-arm64","Linux 2023"],
+      ["architecture","x86_64","arm64"],["state","pending","available"],["id",slots[0].ami,"another AMI"]]) {
+      amiOverride = {[field]:value};
+      await assert.rejects(() => build(io),new RegExp(slots[1].ami+".*"+reason));
+      assert.deepEqual(registrations,[],"AMI refusal must precede registration");
+    }
+    amiOverride = {};
+  }
+  amiReads.length = 0;
   if (enabled && stage === "production") {
     shortRetention = true;
     await assert.rejects(() => build(io),/example-mx-b: MX staging expiry 3 days; at least six days/);
@@ -167,6 +235,7 @@ await p.runtime.runInPulumiStack(async () => {
     assert.deepEqual(reads,["example-mx-a","example-mx-b"]);
     reads.length = 0;
     shortRetention = false;
+    amiReads.length = 0;
   }
   return outputs(await build(io));
 });
@@ -182,10 +251,14 @@ if (incident) {
     assert.equal(tags.MxRecoverySlot,incident);
     assert.ok(Math.abs(Date.now()-Date.parse(tags.MxRecoveryTime)) < 60000,"recovery must record its UTC time");
     assert.equal(tags.MxRecoveryPending,"true");
-  } else assert.deepEqual(tags,{MxRecoverySlot:"a",MxRecoveryTime:auditTime,MxRecoveryPending:String(incident !== "proven")});
+  } else assert.deepEqual(tags,{MxRecoverySlot:"a",MxRecoveryTime:auditTime,MxRecoveryPending:String(incident !== "proven"),
+    MxRecoveryRelease:fingerprint({...slots[0],ami:incident === "audit" ? "ami-"+"3".repeat(17) : slots[0].ami,userData:slots[0].revision})});
+  if (incident === "audit") assert.ok(amiReads.includes("ami-"+"3".repeat(17)));
 } else if (!enabled) {
+  assert.deepEqual(amiReads,[]);
   assert.equal(resources.filter(r => r.type.startsWith("aws:")).length, 0);
 } else {
+  assert.deepEqual(amiReads,slots.map(s => s.ami));
   const [lb] = all("aws:lb/loadBalancer:LoadBalancer"), [tg] = all("aws:lb/targetGroup:TargetGroup");
   assert.equal(lb.subnetMappings.length, 2);
   assert.equal(new Set(lb.subnetMappings.map((s: any) => s.allocationId)).size, 2);
@@ -216,6 +289,7 @@ if (incident) {
     assert.equal(host.instanceType, slots[i].instanceType);
     assert.ok(host.userData.includes(slots[i].revision) && host.userData.includes(slots[i].tokenParameter));
     const env = Buffer.from(host.userData.match(/printf %s (\S+) \| base64/)[1], "base64").toString();
+    assert.ok(!env.includes("MAILGW_MX_API_TOKEN="));
     for (const value of [slots[i].apiOrigin, slots[i].bucket, "MAILGW_MX_SLOT="+z.toUpperCase()]) assert.ok(env.includes(value));
     assert.ok(host.userData.includes("private-logs-id.execute-api.us-east-2.amazonaws.com/live/"+z));
     assert.equal(host.tags.MxRelease, fingerprint({ami:host.ami, instanceType:host.instanceType, userData:host.userData}));
@@ -235,13 +309,53 @@ if (incident) {
   assert.deepEqual(new Set(all("aws:ec2/subnet:Subnet").map(s => s.availabilityZone)), new Set(["us-east-2a","us-east-2b"]));
   const [logs] = all("aws:apigateway/restApi:RestApi");
   assert.equal(logs.endpointConfiguration.types, "PRIVATE");
-  assert.equal(logs.putRestApiMode, "merge");
-  assert.ok(JSON.parse(logs.body)["x-amazon-apigateway-endpoint-configuration"].vpcEndpointIds.includes("log-endpoint-id"));
-  const logPolicy = JSON.parse(logs.body)["x-amazon-apigateway-policy"].Statement;
+  assert.ok(logs.endpointConfiguration.vpcEndpointIds.includes("log-endpoint-id"));
+  const logPolicy = JSON.parse(logs.policy).Statement;
+  const [model] = all("aws:apigateway/model:Model");
+  const [validator] = all("aws:apigateway/requestValidator:RequestValidator");
+  assert.equal(validator.validateRequestBody,true);
+  const methods = all("aws:apigateway/method:Method");
+  assert.equal(methods.length,2);
+  for (const m of methods) {
+    assert.equal(m.requestValidatorId,"projected-batch-id");
+    assert.deepEqual(m.requestModels,{"application/json":model.name,"$default":model.name});
+  }
+  const schema = JSON.parse(model.schema), checker = new Validator();
+  const sample = {timestamp:123,fact:{message:"MX_HOST",code:"MX_HOST",minutes:[{closed:true,replies:{"rcpt/550:unclaimed:written":2}}]}};
+  const os = {timestamp:124,fact:{message:"MX_HOST_OS",code:"MX_HOST_OS",fd_free:32760,clock_error_ms:null,ack_clock_known:false,
+    at:124,clock_warning:1,memoryPct:35,diskPct:12,dnssec_good:1,dnssec_bogus:1,conntrack_free:5000,signature_age_s:60}};
+  const valid = (logEvents: unknown[]) => checker.validate({logEvents},schema).valid;
+  assert.ok(valid([sample,os]));
+  for (const bad of [[],Array(257).fill(sample),[{message:"raw",timestamp:1}],[{...sample,timestamp:"123"}],[{timestamp:1,fact:{code:"MX_HOST_OS",message:"MX_HOST_OS"}}],
+    [{...sample,fact:{...sample.fact,raw:"private"}}],[{...os,fact:{...os.fact,message:"MX_HOST"}}],
+    [{...sample,fact:{...sample.fact,minutes:[{replies:{"raw address":3}}]}}]]) assert.equal(valid(bad),false);
+  const integrations = all("aws:apigateway/integration:Integration");
+  assert.equal(integrations.length,2);
+  for (const int of integrations) {
+    assert.equal(int.passthroughBehavior,"NEVER");
+    const template = int.requestTemplates["application/json"];
+    function mapped(events: (typeof sample | typeof os)[], bytes?: number) {
+      const body = JSON.stringify({logEvents:events}).padEnd(bytes ?? 0," ");
+      return JSON.parse(velocity(template,{
+        input:{body,path:() => events,json:(path: string) => {
+          const index = path.match(/^\$\.logEvents\[(\d+)\]\.fact$/);
+          assert.ok(index,path); return JSON.stringify(events[Number(index[1])].fact);
+        }},
+        util:{base64Encode:(s: string) => Buffer.from(s).toString("base64"),
+          escapeJavaScript:(s: string) => JSON.stringify(s).slice(1,-1)}
+      },{},{escape:false,customMethodHandlers:[{uid:"length",
+        match:({property}) => property === "length" || property === "size",resolve:({context}) => context.length}]}));
+    }
+    const mappedBatch = mapped([sample,os]);
+    assert.deepEqual(mappedBatch.logEvents,[sample,os].map(e => ({timestamp:e.timestamp,message:JSON.stringify(e.fact)})));
+    assert.equal(mapped([sample],1048575).logEvents.length,1);
+    assert.deepEqual(mapped([sample],1048576),{});
+    assert.deepEqual(mapped(Array(257).fill(sample)),{});
+  }
   assert.deepEqual(logPolicy.map((s: any) => s.Condition.IpAddress["aws:VpcSourceIp"]).sort(),
     hosts.map(h => h.privateIp+"/32").sort());
   const [intake] = all("aws:ec2/vpcEndpoint:VpcEndpoint").filter(e => e.vpcEndpointType === "Interface");
-  assert.equal(intake.subnetConfigurations.length, 2);
+  assert.deepEqual(intake.subnetConfigurations.map((s: any) => s.ipv4).sort(),["10.84.0.107","10.84.0.43"]);
   assert.ok(intake.subnetConfigurations.every((s: any) => !hosts.some(h => h.privateIp === s.ipv4)));
   const rules = all("aws:ec2/securityGroupRule:SecurityGroupRule");
   assert.deepEqual(rules.filter(r => r.securityGroupId === "hosts-id" && r.type === "ingress").map(r => r.fromPort).sort(),
@@ -340,7 +454,7 @@ verifyRetention("fixture",bucketRules(6));
 assert.throws(() => verifyRetention("fixture",bucketRules(3)),/fixture: MX staging expiry 3 days/);
 assert.throws(() => verifyRetention("fixture",undefined));
 if (enabled && stage === "dev" && !incident) {
-  for (const mode of ["a","b","relock","proven"]) {
+  for (const mode of ["audit","a","b","relock","proven"]) {
     const test = spawnSync(process.execPath,[import.meta.filename,"--on","--incident="+mode],{encoding:"utf8"});
     assert.equal(test.status,0,test.stdout+test.stderr);
     if (mode === "a" || mode === "b") assert.match(test.stderr+test.stdout,new RegExp("MX recovery: slot "+mode+" unlocked"));
