@@ -542,11 +542,11 @@ def main():
         parser.error("unknown non-Rust case")
     # Snapshot only versioned inputs, taking their current working contents (including local fixes).
     repo = PROJECT.parent
-    files = subprocess.check_output(["git", "ls-files", "-z", "--", "mx-infra/", "api/src/mail-controls.ts"], cwd=repo)
+    inputs = ["mx-infra/", "api/src/mail-controls.ts", "gateway/mailgw/src/mx/records.schema.json", "gateway/core/src/reason.rs"]
+    files = subprocess.check_output(["git", "ls-files", "-z", "--", *inputs], cwd=repo)
     with tempfile.TemporaryDirectory(prefix="mx-reversion-inputs-") as directory:
         source = Path(directory)
-        # These are working-tree inputs, including when testing before the producer branch merges.
-        for path in [*files.decode().split("\0"), "gateway/mailgw/src/mx/records.schema.json", "gateway/core/src/reason.rs"]:
+        for path in files.decode().split("\0"):
             if path and (repo / path).is_file():
                 dest = source / path
                 dest.parent.mkdir(parents=True, exist_ok=True)
