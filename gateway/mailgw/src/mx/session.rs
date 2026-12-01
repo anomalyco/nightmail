@@ -16,7 +16,6 @@ use mailgw_core::{
 };
 use std::{
     collections::{BTreeSet, HashMap},
-    mem::take,
     net::IpAddr,
     ops::RangeInclusive,
     sync::{Arc, Mutex, Weak},
@@ -190,6 +189,24 @@ struct Peer {
     tls: bool,
 }
 
+/// Both allocations and their reservations travel together, including while a spool write runs off-thread.
+struct Arriving {
+    head: Vec<u8>,
+    body: Vec<u8>,
+    _memory: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+}
+impl AsRef<[u8]> for Arriving {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
+}
+struct Receiving {
+    spool: Spool,
+    disk: OwnedSemaphorePermit,
+    network_disk: OwnedSemaphorePermit,
+    buffers: Arriving,
+}
+
 /// A message being received.
 struct Message {
     id: String,
@@ -198,12 +215,8 @@ struct Message {
     /// The length of the `Received:` line its file starts with.
     line: usize,
     /// Its file and its share of the disk budget and of its network's. Gone once a write failed.
-    kept: Option<(Spool, OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+    kept: Option<Receiving>,
     network: Arc<Semaphore>,
-    /// Its share of the memory budget for arriving mail and of its network's, given back with its head once it has
-    /// arrived.
-    memory: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
-    head: Vec<u8>,
     received: u64,
     started: Instant,
     last: Instant,
@@ -308,7 +321,6 @@ async fn session(
     let mut first = true;
     let mut envelope = Envelope::default();
     let mut buffer = vec![0; BUFFER];
-    let mut body = vec![];
     let mut messages = 0;
     // Whether a recipient's host of this transaction is one the API wants to be asked about.
     let mut ask = false;
@@ -361,7 +373,11 @@ async fn session(
             let mut ending: Option<MessageLog> = None;
             // The places of a handshake about to begin, held until it has ended.
             let mut placed = None;
-            let step = mx.next(&mut src, &mut body);
+            let step = match message.as_mut().and_then(|m| m.kept.as_mut()) {
+                Some(open) => mx.next(&mut src, &mut open.buffers.body),
+                // Commands and discarded bodies produce no body bytes.
+                None => mx.next(&mut src, &mut Vec::new()),
+            };
             // What arrived of a message counts, also while the rest of one that is refused is only read.
             if let Some(open) = message.as_mut() {
                 open.log.body_bytes = mx.body_size();
@@ -396,7 +412,7 @@ async fn session(
                     let Some(open) = message.as_mut() else {
                         return Reason::CoreState;
                     };
-                    if let Err(reason) = open.keep(&mut body, &server.spool).await {
+                    if let Err(reason) = open.keep(&server.spool).await {
                         mx.fail_body(reason);
                     }
                     open.log.body_bytes = mx.body_size();
@@ -566,10 +582,17 @@ impl Server {
             id,
             ask,
             line,
-            kept: Some((spool, all, ours)),
+            kept: Some(Receiving {
+                spool,
+                disk: all,
+                network_disk: ours,
+                buffers: Arriving {
+                    head: vec![],
+                    body: vec![],
+                    _memory: memory,
+                },
+            }),
             network,
-            memory: Some(memory),
-            head: vec![],
             received: 0,
             started: Instant::now(),
             last: Instant::now(),
@@ -582,11 +605,14 @@ impl Server {
     /// when this returns, and not before, so one address can't take every slot. Its record comes back, for its reply.
     async fn finish(&self, mut message: Message, mx: &Mx, peer: &Peer) -> (Outcome, MessageLog) {
         message.arriving = None;
-        // It has arrived: what its commit needs of its head is read now, and the head and its memory go.
-        let headers = headers(&take(&mut message.head));
-        message.memory = None;
         message.log.dot();
-        let Some((spool, _all, _ours)) = message.kept.take() else {
+        let Some(Receiving {
+            spool,
+            disk: _all,
+            network_disk: _ours,
+            buffers,
+        }) = message.kept.take()
+        else {
             let reason = message.log.spool_reason.unwrap_or(Reason::SpoolWrite);
             return (Outcome::Temporary(reason), message.log);
         };
@@ -601,14 +627,14 @@ impl Server {
                 return (Outcome::Temporary(Reason::SpoolFinish), message.log);
             }
         };
-        let outcome = self.record(&mut message, &stored, headers, mx, peer).await;
+        let outcome = self.record(&mut message, &stored, buffers, mx, peer).await;
         (outcome, message.log)
     }
     async fn record(
         &self,
         message: &mut Message,
         stored: &Stored,
-        headers: Headers,
+        buffers: Arriving,
         mx: &Mx,
         peer: &Peer,
     ) -> Outcome {
@@ -640,6 +666,9 @@ impl Server {
         message.log.done();
         // Not when DATA began: the API takes a receive time of the last five minutes, and a slow message takes longer.
         let received_at = Utc::now();
+        // The queue holds the raw bytes and their charge. Only an admitted check parses the head.
+        let headers = headers(&buffers.head);
+        drop(buffers);
         let mail = Mail {
             id: &message.id,
             stored,
@@ -867,27 +896,28 @@ impl Message {
             Reason::TimeoutDataIdle
         }
     }
-    /// Takes the bytes out of `body`; why the message can't be kept once it can't.
-    async fn keep(&mut self, body: &mut Vec<u8>, budget: &Arc<Semaphore>) -> Result<(), Reason> {
-        let data = take(body);
-        let Some((mut spool, mut all, mut ours)) = self.kept.take() else {
+    /// Spool this read's body bytes, retaining the charged buffer for the next read.
+    async fn keep(&mut self, budget: &Arc<Semaphore>) -> Result<(), Reason> {
+        let Some(mut open) = self.kept.take() else {
             return Err(self.log.spool_reason.unwrap_or(Reason::SpoolWrite));
         };
-        let (more, more_ours) = match share(budget, &self.network, data.len(), SPOOL_FULL) {
-            Ok(shares) => shares,
-            Err(reason) => {
-                tracing::warn!(reason = reason.as_str(), "MX_SPOOL_FULL");
-                self.log.spool_reason = Some(reason);
-                return Err(reason);
-            }
-        };
-        all.merge(more);
-        ours.merge(more_ours);
-        keep_head(&mut self.head, &data);
-        match spool.write(data).await {
-            Ok(empty) => {
-                *body = empty;
-                self.kept = Some((spool, all, ours));
+        let (more, more_ours) =
+            match share(budget, &self.network, open.buffers.body.len(), SPOOL_FULL) {
+                Ok(shares) => shares,
+                Err(reason) => {
+                    tracing::warn!(reason = reason.as_str(), "MX_SPOOL_FULL");
+                    self.log.spool_reason = Some(reason);
+                    return Err(reason);
+                }
+            };
+        open.disk.merge(more);
+        open.network_disk.merge(more_ours);
+        keep_head(&mut open.buffers.head, &open.buffers.body);
+        match open.spool.append(open.buffers).await {
+            Ok(mut buffers) => {
+                buffers.body.clear();
+                open.buffers = buffers;
+                self.kept = Some(open);
                 Ok(())
             }
             Err(error) => {
@@ -2052,8 +2082,18 @@ pub mod tests {
         let mut a = lab.open().await;
         a.envelope(&[TO]).await.unwrap();
         a.begin().await;
+        let slot = lab.server.scans.try_acquire_many(32).unwrap();
+        let (address, _) = lab.server.slots.of("127.0.0.1".parse().unwrap());
+        let free = address.available_permits();
         a.send(&stuffed(BODY)).await;
-        // It has arrived and its checks have begun: its memory is free while it is still being checked.
+        until(|| address.available_permits() < free).await;
+        assert_eq!(
+            lab.server.arriving.available_permits(),
+            0,
+            "the queued header is still held"
+        );
+        drop(slot);
+        // With a checking slot its raw buffers are freed, even while checks are still running.
         until(|| lab.server.scans.available_permits() < 32).await;
         let mut b = lab.open().await;
         b.envelope(&[TO]).await.unwrap();
@@ -2063,6 +2103,49 @@ pub mod tests {
         lab.arrived(&fast(a.reply()).await, BODY);
         until(|| lab.nothing_arriving()).await;
         lab.holds(&[]);
+    }
+    #[tokio::test]
+    async fn a_cancelled_spool_write_keeps_its_charge_until_its_buffer_is_dropped() {
+        // Pause one ordinary file write after the blocking thread has taken its input.
+        struct Writing {
+            buffers: Arriving,
+            entered: Arc<tokio::sync::Notify>,
+            resume: std::sync::mpsc::Receiver<()>,
+        }
+        impl AsRef<[u8]> for Writing {
+            fn as_ref(&self) -> &[u8] {
+                self.entered.notify_one();
+                self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                self.buffers.as_ref()
+            }
+        }
+        let all = Arc::new(Semaphore::new(ARRIVING));
+        let network = Arc::new(Semaphore::new(ARRIVING));
+        let buffers = Arriving {
+            body: b"Subject: delivered\r\n".to_vec(),
+            head: vec![],
+            _memory: share(&all, &network, ARRIVING, ARRIVING_FULL).unwrap(),
+        };
+        let mut spool = Spool::new("Received: fixture\r\n".to_owned())
+            .await
+            .unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (resume, pause) = std::sync::mpsc::channel();
+        let mut write = Box::pin(spool.append(Writing {
+            buffers,
+            entered: entered.clone(),
+            resume: pause,
+        }));
+        tokio::select! {
+            () = entered.notified() => {},
+            _ = &mut write => panic!("write finished before it was resumed"),
+        }
+        drop(write);
+        assert_eq!(all.available_permits(), 0);
+        assert_eq!(network.available_permits(), 0);
+        resume.send(()).unwrap();
+        until(|| all.available_permits() == ARRIVING && network.available_permits() == ARRIVING)
+            .await;
     }
     #[tokio::test]
     async fn one_network_holds_at_most_its_share_of_the_memory_for_arriving_mail() {
