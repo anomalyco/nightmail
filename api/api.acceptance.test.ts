@@ -49275,6 +49275,43 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       for (const answer of [await f.rpc(probe, '@mx-probe'), await f.rpc(refusedHere)])
         assert.deepEqual([answer.status, answer.body.error?.code], [503, 'MX_DEADLINE'], 'the database did not arm the recording timer');
     } finally { atQuery = undefined; }
+    // Inspect both real timer settings that PostgreSQL returned for this signed try. A fresh
+    // seven-second database window would exceed the signed three seconds left to write.
+    const settings: string[] = [];
+    atQuery = async (_text, run) => {
+      const result = await run(), row = (result as { rows?: Json[] }).rows?.[0];
+      if (typeof row?.applied === 'string') settings.push(row.applied);
+      return result;
+    };
+    try {
+      const start = Date.now(), body = JSON.stringify(probe);
+      assert.deepEqual(await f.post(body, mxHeaders(body, '@mx-probe', f.key, start, mxPath, start + 4_500)), { status: 200, body: { probed: true } });
+      assert.equal(settings.length, 2, 'one transaction timer per probe phase');
+      for (const setting of settings) {
+        const amount = /^(\d+)(ms|s)$/.exec(setting);
+        assert.ok(amount, setting);
+        const ms = Number(amount[1]) * (amount[2] === 's' ? 1000 : 1);
+        assert.ok(ms > 0 && ms <= 3_000, 'database timer exceeds the signed write window: ' + setting);
+      }
+    } finally { atQuery = undefined; }
+    // The lookup succeeds. A failure reported by the write transaction after the object check
+    // must keep its prerequisite error code at the RPC boundary.
+    for (const code of ['MX_DB_UNSUPPORTED', 'MX_DEADLINE']) {
+      let writingProbe = false;
+      f.s3.onCheck = () => { writingProbe = true; };
+      atQuery = async (_text, run) => {
+        const result = await run(), row = (result as { rows?: Json[] }).rows?.[0];
+        if (writingProbe && row && 'applied' in row) {
+          if (code === 'MX_DB_UNSUPPORTED') row.supported = false;
+          else row.applied = null;
+        }
+        return result;
+      };
+      try {
+        const r = await f.rpc(probe, '@mx-probe');
+        assert.deepEqual([r.status, r.body.error?.code], [503, code], 'write-stage recording prerequisite');
+      } finally { f.s3.onCheck = undefined; atQuery = undefined; }
+    }
     assert.deepEqual(await f.rpc(probe, '@mx-probe'), { status: 200, body: { probed: true } });
     assert.deepEqual((await f.rpc(refusedHere)).body, { recorded: 1, queued: 1 });
   });
@@ -50068,16 +50105,45 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(probeLane, `bane:mx:${mxHash('@mx-probe')}`);
       for (const host of ['mx-probe', key]) assert.notEqual(mxLane('POST', mxPath, new Headers(mxHeaders(hostBody, host, f.key)), f.key), probeLane);
       await nothing('probed');
-      // A staged object is ready, but a real commit could not start in these signed time windows.
-      for (const [label, deadline, length, status, code] of [
-        ['clock ahead', Date.now() + 10_000, 5_000, 503, 'MX_DEADLINE'],
-        ['no write time left', Date.now() + 1_200, 7_000, 503, 'MX_DEADLINE'],
-        ['no signed deadline', null, 7_000, 422, 'INVALID_REQUEST'],
-      ] as const) await refused(label, f.post(body, mxHeaders(body, '@mx-probe', f.key, Date.now(), mxPath, deadline, length)), status, code);
+      // No new probe budget may be started at the exact end of the signed write window.
+      const now = Date.now(), clock = t.mock.method(Date, 'now', () => now);
+      const timers = t.mock.method(AbortSignal, 'timeout');
+      try {
+        const zero = await f.post(body, mxHeaders(body, '@mx-probe', f.key, now, mxPath, now + 1_500));
+        assert.equal(timers.mock.calls.some(call => call.arguments[0] === 0), false, 'no new work timer at the signed write cutoff');
+        assert.deepEqual([zero.status, zero.body.error?.code], [503, 'MX_DEADLINE']);
+      } finally { timers.mock.restore(); clock.mock.restore(); }
+      // An out-of-range signed try is invalid even when its deadline would otherwise allow a write.
+      const invalid = mxHeaders(body, '@mx-probe', f.key, Date.now(), mxPath, Date.now() + 5_000, 8_000);
+      const rejected = await fetch(new Request(PUBLIC_ORIGIN + mxPath, { method: 'POST', body, headers: invalid }));
+      assert.deepEqual([rejected.status, (await rejected.json() as Json).error?.code], [422, 'INVALID_REQUEST'], 'out-of-range signed probe try');
+      assert.equal(probes().at(-1)?.code, 'INVALID_REQUEST', 'invalid probe window is counted as a probe');
+      assert.equal(rejected.headers.get('x-bane-probe'), '1', 'invalid probe window is marked for the worker');
+      await refused('clock ahead', f.post(body, mxHeaders(body, '@mx-probe', f.key, Date.now(), mxPath, Date.now() + 10_000, 5_000)), 503, 'MX_DEADLINE');
+      await refused('no signed deadline', f.post(body, mxHeaders(body, '@mx-probe', f.key, Date.now(), mxPath, null)), 422, 'INVALID_REQUEST');
       // It checked the object as a commit does: in the pool's bucket, with its checksum.
       const heads = f.sent.filter(s => s.name === 'HeadObjectCommand' && s.input.Key === 'staging/' + key);
       assert.equal(heads.length, 5);
       assert.ok(heads.every(h => h.input.Bucket === f.bucket && h.input.ChecksumMode === 'ENABLED'));
+      // Deliver the timeouts explicitly while the object check is in progress. With the clock held
+      // fixed, a 3.8 s signed try has 2.3 s left for writing and 2.8 s for answering.
+      for (const [label, delay] of [['signed write budget', 2_300], ['whole RPC answer budget', 2_800]] as const) {
+        const start = Date.now(), elapsed = new AbortController(), hostClock = t.mock.method(Date, 'now', () => start);
+        const timeout = AbortSignal.timeout.bind(AbortSignal);
+        const active = t.mock.method(AbortSignal, 'timeout', (ms: number) => ms === delay ? elapsed.signal : timeout(ms));
+        let observed: boolean | undefined;
+        f.s3.onCheck = signal => { elapsed.abort(); observed = signal.aborted; };
+        try {
+          const r = await f.post(body, mxHeaders(body, '@mx-probe', f.key, start, mxPath, start + 3_800));
+          assert.equal(observed, true, label + ' cancels the object check');
+          assert.deepEqual([r.status, r.body.error?.code], [503, 'MX_OBJECT_UNAVAILABLE'], label);
+        } finally { active.mock.restore(); hostClock.mock.restore(); f.s3.onCheck = undefined; }
+      }
+      // On PostgreSQL's clock this try has expired; the host clock still gives it 5.5 s.
+      // This fixture owns its outer transaction, so the savepoint cannot rely on the owned timer check.
+      const behind = Date.now() - 12_000, hostClock = t.mock.method(Date, 'now', () => behind);
+      try { await refused('the PostgreSQL write window is closed', probe(), 503, 'MX_DEADLINE'); }
+      finally { hostClock.mock.restore(); }
       // An object that isn't the one its request describes.
       stage(Buffer.from(raw.toString('latin1').replace('probe', 'PROBE'), 'latin1'));
       await refused('another object of its size', probe(), 409, 'MX_OBJECT_MISMATCH');
