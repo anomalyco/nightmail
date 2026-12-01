@@ -48,7 +48,7 @@ async function policy(runtime: Runtime) {
   const cfg = runtime.config, sim = isSimulatedSes(runtime), platform = platformPolicy(cfg);
   return { limits: SEND_LIMITS, simulated: sim, multiTenant: cfg.multiTenant, regional: regionalSending(runtime), trustedPool: !!cfg.trustedPool,
     requireDmarc: cfg.multiTenant && !!cfg.requireDmarcForBulk, platform: platform ? JSON.parse(platform) : null, platformWorkspace: cfg.platformDomainWorkspace ?? null,
-    caps: cfg.hostedSendCaps, headroom: cfg.dispatch.dailyHeadroomPercent, emailUc: RATES.emailUc.toString(), builtin: builtinPolicy(cfg), ...(cfg.senders ? { senders: true } : {}),
+    caps: cfg.hostedSendCaps, headroom: cfg.dispatch.dailyHeadroomPercent, emailUc: RATES.emailUc.toString(), builtin: builtinPolicy(cfg),
     readiness: !cfg.multiTenant && !sim ? { fingerprint: await credentialFingerprint(cfg), target: discoveryTarget(cfg) } : null };
 }
 /** A campaign's pause codes that quarantine it: the automatic pause, the list probe and the ramp's check of a step. */
@@ -96,7 +96,10 @@ export async function admission(runtime: Runtime, workspaceId: SQL | string, act
   const req = sql`${JSON.stringify({ ...await policy(runtime), ...request, locks: typeof request.locks === 'string' ? request.locks : 'held' })}::jsonb${extra ? sql` || ${extra}` : sql``}`;
   return sql`send_admission(${workspaceId}, ${actor}, ${req}, ${assets})`;
 }
-// `sender`: the child sender the send goes through (senders/gate.ts sendThrough); none for the root.
+// `sender`: the child sender the send goes through (senders/gate.ts sendThrough); none for the root. It is the only thing a
+// send adds for senders: whether a workspace's domains are assigned is its data's (migration 621), so a send that names no
+// sender is the same statement, with the same parameters, whatever NIGHTMAIL_SENDERS says (the Rust front mirrors them:
+// scripts/rust-send-fixtures.ts, rust-hosted-fixtures.ts).
 export const actorJson = (a: { keyId: string; domains: string[]; senderId?: string }) => sql`${JSON.stringify({ id: a.keyId, domains: a.domains, ...(a.senderId ? { sender: a.senderId } : {}) })}::jsonb`;
 
 const count = (value: number) => value.toLocaleString('en-US');

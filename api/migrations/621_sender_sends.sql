@@ -3,12 +3,13 @@
 -- 1. sending_emails.sender_id: the child a send went through; NULL for the root and for every email before this.
 -- 2. Webhook events about an email carry senderId once its workspace has a child sender: the child's ID, or null for
 --    the root. A workspace without children (every workspace while NIGHTMAIL_SENDERS is off) gets its events unchanged.
--- 3. send_admission (501), only while NIGHTMAIL_SENDERS is on (req->'senders'), at a send and a campaign's launch: a mail
---    goes through the sender its From domain is assigned to, the sender must be active, and a child's recipients in the
---    rolling 24 hours stay within its daily limit (SENDER_DOMAIN_NOT_ASSIGNED, SENDER_PAUSED, SENDER_LIMIT_REACHED). Its
---    limit is read after the send locks, as the built-in domain's is, so two sends through one child can't both take its
---    last recipients; the workspace's own limit counts the same mail as before. Unchanged otherwise, and without
---    req->'senders' (any caller before this) exactly as before.
+-- 3. send_admission (501), for a send through a child (actor->'sender') or in a workspace that has one, at a send and a
+--    campaign's launch: a mail goes through the sender its From domain is assigned to, the sender must be active, and a
+--    child's recipients in the rolling 24 hours stay within its daily limit (SENDER_DOMAIN_NOT_ASSIGNED, SENDER_PAUSED,
+--    SENDER_LIMIT_REACHED). Its limit is read after the send locks, as the built-in domain's is, so two sends through one
+--    child can't both take its last recipients; the workspace's own limit counts the same mail as before. A workspace
+--    without children (every workspace while NIGHTMAIL_SENDERS is off: none can be made) is decided exactly as before, by
+--    the same statements with the same parameters.
 --
 -- Locks: the column is metadata only (nullable, no default), added under the same lock_timeout retry as 501, so it never
 -- queues ACCESS EXCLUSIVE behind a sending transaction for long. The trigger takes a short SHARE ROW EXCLUSIVE on
@@ -37,7 +38,7 @@ BEGIN
 END $$;
 CREATE TRIGGER operation_events_sender BEFORE INSERT ON operation_events FOR EACH ROW WHEN (NEW.data ? 'emailId') EXECUTE FUNCTION operation_events_sender();
 
--- Unchanged from 501 except the senders' checks (req->'senders'): after the built-in domain's, the sender and its domains;
+-- Unchanged from 501 except the senders' checks, in a workspace with a child: after the built-in domain's, the sender and its domains;
 -- after the ramp, a child's daily limit.
 CREATE OR REPLACE FUNCTION send_admission(wid text, actor jsonb, req jsonb, assets jsonb DEFAULT '[]') RETURNS jsonb LANGUAGE plpgsql VOLATILE AS $$
 DECLARE
@@ -52,8 +53,9 @@ DECLARE
   obs jsonb; ses jsonb; needs_dmarc boolean; used bigint; incoming int; reserved boolean; hour_cap int; files jsonb;
   outstanding jsonb; capped boolean; scheduled boolean := stage='send' AND req ? 'scheduledAt'; at timestamptz;
   bpol jsonb := req->'builtin'; bd builtin_domains%ROWTYPE; bi int; bown text; bn int; bused record;
-  -- The child sender a send goes through (actor->'sender': its key's or the senderId it names), or NULL for the root.
-  sid text := actor->>'sender'; senders_on boolean := coalesce((req->>'senders')::boolean,false); srow record; sowner text; sused bigint; sfrom timestamptz;
+  -- The child sender a send goes through (actor->'sender': its key's or the senderId it names), or NULL for the root; and
+  -- whether the senders' checks apply at all: a workspace without children is decided as before.
+  sid text := actor->>'sender'; senders_on boolean := sid IS NOT NULL OR EXISTS (SELECT FROM senders WHERE workspace_id=wid AND parent_id IS NOT NULL); srow record; sowner text; sused bigint; sfrom timestamptz;
 BEGIN
   IF jsonb_typeof(req->'claim')='object' THEN
     previous := idempotency_claim(wid, actor->>'id', req->'claim'->>'path', req->'claim'->>'key', req->'claim'->>'hash', req->'claim'->'receipt');
@@ -169,9 +171,9 @@ BEGIN
       END IF;
       i := -1;
     END IF;
-    -- Senders (src/senders/), while NIGHTMAIL_SENDERS is on (req->'senders'): each mail's From domain decides its sender, the
-    -- most specific of the workspace's domains it is at, assigned to a child (domain_claims.sender_id) or to the root (NULL).
-    -- A send or a campaign goes through that sender or is refused, and a paused child sends nothing.
+    -- Senders (src/senders/), in a workspace with a child: each mail's From domain decides its sender, the most specific of
+    -- the workspace's domains it is at, assigned to a child (domain_claims.sender_id) or to the root (NULL). A send or a
+    -- campaign goes through that sender or is refused, and a paused child sends nothing.
     IF senders_on AND stage IN ('send','launch') THEN
       IF sid IS NOT NULL THEN
         SELECT status,daily_limit INTO srow FROM senders WHERE workspace_id=wid AND id=sid AND parent_id IS NOT NULL;

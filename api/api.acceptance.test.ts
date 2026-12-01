@@ -4761,7 +4761,8 @@ describe('Public contract and authentication', () => {
     // Registered (SDK, permissions, MCP) but not yet published: the operations, and the schemas and tag only they use.
     assert.deepEqual(unreleased, new Set(unreleasedOperations));
     const theirs = ['IdentifyContactInput', 'IdentifyContactResult', 'ContactTag', 'ContactExternalId', 'TrackAppEventInput', 'AppEventName', 'AppEventReceipt',
-      'Flow', 'FlowSummary', 'FlowDraftInput', 'FlowIssue', 'FlowValidation', 'FlowSchema', 'SimulateFlowInput', 'FlowSimulation', 'FlowActivationInput', 'FlowActivationRequest', 'FlowPaused', 'FlowVersion', 'FlowTestEmailInput', 'FlowTestEmailQueued', 'FlowStats', 'FlowEnrollmentSummary', 'FlowEnrollment'];
+      'Flow', 'FlowSummary', 'FlowDraftInput', 'FlowIssue', 'FlowValidation', 'FlowSchema', 'SimulateFlowInput', 'FlowSimulation', 'FlowActivationInput', 'FlowActivationRequest', 'FlowPaused', 'FlowVersion', 'FlowTestEmailInput', 'FlowTestEmailQueued', 'FlowStats', 'FlowEnrollmentSummary', 'FlowEnrollment',
+      'Sender', 'CreateSender', 'UpdateSender'];
     for (const schema of theirs) {
       assert.ok(registeredDocument.components.schemas[schema], schema); assert.equal(published.components.schemas[schema], undefined, schema);
     }
@@ -20753,8 +20754,8 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
         'createWorkspace', 'createWorkspaceInvitation', 'inviteWorkspaceMember', 'sendFeedback', 'createBillingTopUp', 'createBillingTopUpLink',
         // Keep their receipts in flow_input_receipts for 30 days (src/flows/inputs.ts), never here.
         'identifyContact', 'trackAppEvent',
-        // A create the middleware keys (core/idempotency.ts AUTHENTICATED_CREATES).
-        'createFlow',
+        // Creates the middleware keys (core/idempotency.ts AUTHENTICATED_CREATES).
+        'createFlow', 'createSender',
         // A request for a review: its key replays the same review (flows/activation.ts).
         'requestFlowActivation',
         // A flow's test email keeps its key: SEND_PATH's partial indexes (migration 390) name only the routes they did.
