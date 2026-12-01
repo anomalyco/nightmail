@@ -82,9 +82,12 @@ export async function build(io: typeof operator, recovery = process.env.MX_RECOV
       if (!time || !Number.isFinite(Date.parse(time))) throw new Error("Start the audit-only apply with apply.py");
       audit = {slot:recovery,release:bound,time,pending:true};
     } else {
-      if (!audit?.pending || audit.release !== bound ||
-          (changed !== undefined && fingerprints[slotIndex!] !== bound))
+      if (!audit?.pending || audit.release !== bound)
         throw new Error("Recovery requires a previous pending record for this slot and intended release");
+      // Pulumi can replace an unprotected resource even when its inputs have not changed.
+      const fullyProtected = state.hosts[slotIndex!]?.protect && state.attachments[slotIndex!]?.protect;
+      if (!fullyProtected && fingerprints[slotIndex!] !== audit.release)
+        throw new Error(`Recovery slot ${recovery} is unlocked; propose the release in its previous pending record`);
       audit = {...audit,time:new Date().toISOString()};
     }
   } else {

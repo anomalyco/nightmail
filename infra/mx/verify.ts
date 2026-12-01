@@ -105,7 +105,7 @@ await p.runtime.runInPulumiStack(async () => {
     for (const [i,host] of saved.hosts.entries()) host!.outputs!.tags!.MxRelease = fingerprint({...slots[i],userData:slots[i].revision});
     const fixedIO = {...io, checkpoint:() => previous, bootstrap:(rev: string) => rev};
     const i = incident === "b" ? 1 : 0;
-    const intended = incident === "audit" ? {...slots[i],ami:"ami-"+"3".repeat(17)} : slots[i];
+    const intended = incident === "audit" || incident === "a" ? {...slots[i],ami:"ami-"+"3".repeat(17)} : slots[i];
     const release = fingerprint({...intended,userData:intended.revision});
     const record = {MxRecoverySlot:incident === "b" ? "b" : "a",MxRecoveryTime:auditTime,MxRecoveryPending:"true",MxRecoveryRelease:release};
     function addRecord() {
@@ -174,6 +174,18 @@ await p.runtime.runInPulumiStack(async () => {
       setIntent();
       record.MxRecoveryRelease = release;
       process.env.MX_RECOVERY_SLOT = incident;
+      if (incident === "a") {
+        // An engine-requested replacement presents the program with the unchanged old release.
+        // Only the first unlock (both resources still protected in the checkpoint) may propose it.
+        for (const [hostProtected, attachmentProtected] of [[false,false],[false,true],[true,false]]) {
+          saved.hosts[i]!.protect = hostProtected;
+          saved.attachments[i]!.protect = attachmentProtected;
+          await assert.rejects(() => build(fixedIO), /Recovery slot a is unlocked/,
+            "recovery must reject the unchanged old release after unlock");
+        }
+        assert.deepEqual(registrations,[]);
+        saved.hosts[i]!.protect = saved.attachments[i]!.protect = true;
+      }
       return outputs(await build(fixedIO));
     }
     addRecord();
