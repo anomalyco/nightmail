@@ -11,7 +11,7 @@ import { hostedAllowance, type HostedAllowance } from '../sending/hosted-sending
  * level for now. A child sends from the domains assigned to it, through the workspace's own sending (its SES tenant, its
  * standing, its bounce and complaint lines), within a daily limit carved from the workspace's: the children's limits
  * together never exceed the workspace's own daily limit, and each child's recipients count against both (send_admission,
- * migration 621). Pausing a child stops its sends alone. Billing, members and sign-in stay the workspace's.
+ * migration 624). Pausing a child stops its sends alone. Billing, members and sign-in stay the workspace's.
  */
 const DomainName = z.string().trim().toLowerCase().regex(/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/);
 const Name = z.string().trim().min(1).max(100);

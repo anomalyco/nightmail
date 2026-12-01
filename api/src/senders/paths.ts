@@ -1,5 +1,5 @@
 /**
- * Senders' paths and operations (routes.ts, migrations 620-622): sub-tenants inside a Hosted workspace. While
+ * Senders' paths and operations (routes.ts, migrations 620-625): sub-tenants inside a Hosted workspace. While
  * NIGHTMAIL_SENDERS is off (config.senders) each of their paths answers exactly what a path no route answers (app.ts), MCP
  * lists none of their operations (mcp/server.ts), the published reference leaves them out (flows/gate.ts
  * unreleasedOperations) and no send is judged by them (gate.ts sendThrough, send_admission), as flows are. No imports: the

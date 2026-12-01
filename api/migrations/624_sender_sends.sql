@@ -1,9 +1,8 @@
--- Senders' sends (src/senders/; the senders themselves are migration 620).
+-- Senders' sends (src/senders/; the senders themselves are migration 620, their columns 621-623).
 --
--- 1. sending_emails.sender_id: the child a send went through; NULL for the root and for every email before this.
--- 2. Webhook events about an email carry senderId once its workspace has a child sender: the child's ID, or null for
+-- 1. Webhook events about an email carry senderId once its workspace has a child sender: the child's ID, or null for
 --    the root. A workspace without children (every workspace while NIGHTMAIL_SENDERS is off) gets its events unchanged.
--- 3. send_admission (501), for a send through a child (actor->'sender') or in a workspace that has one, at a send and a
+-- 2. send_admission (501), for a send through a child (actor->'sender') or in a workspace that has one, at a send and a
 --    campaign's launch: a mail goes through the sender its From domain is assigned to, the sender must be active, and a
 --    child's recipients in the rolling 24 hours stay within its daily limit (SENDER_DOMAIN_NOT_ASSIGNED, SENDER_PAUSED,
 --    SENDER_LIMIT_REACHED). Its limit is read after the send locks, as the built-in domain's is, so two sends through one
@@ -11,22 +10,8 @@
 --    without children (every workspace while NIGHTMAIL_SENDERS is off: none can be made) is decided exactly as before, by
 --    the same statements with the same parameters.
 --
--- Locks: the column is metadata only (nullable, no default), added under the same lock_timeout retry as 501, so it never
--- queues ACCESS EXCLUSIVE behind a sending transaction for long. The trigger takes a short SHARE ROW EXCLUSIVE on
--- operation_events. CREATE OR REPLACE FUNCTION takes no lock a send waits on. The index a child's count reads is 622.
-DO $$
-BEGIN
-  FOR attempt IN 1..60 LOOP
-    BEGIN
-      SET LOCAL lock_timeout = '2s';
-      ALTER TABLE sending_emails ADD COLUMN IF NOT EXISTS sender_id text;
-      RETURN;
-    EXCEPTION WHEN lock_not_available THEN
-      PERFORM pg_sleep(1);
-    END;
-  END LOOP;
-  RAISE EXCEPTION 'sending_emails was busy for 3 minutes. Nothing was changed: run the migration again.' USING ERRCODE = 'lock_not_available';
-END $$;
+-- Locks: the trigger takes a short SHARE ROW EXCLUSIVE on operation_events, and nothing else is held while it waits;
+-- CREATE OR REPLACE FUNCTION takes no lock a send waits on. The index a child's count reads is 625.
 
 -- Before the insert, so every statement that publishes (its RETURNING and the deliveries built from it) sees the same data.
 CREATE FUNCTION operation_events_sender() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -38,8 +23,8 @@ BEGIN
 END $$;
 CREATE TRIGGER operation_events_sender BEFORE INSERT ON operation_events FOR EACH ROW WHEN (NEW.data ? 'emailId') EXECUTE FUNCTION operation_events_sender();
 
--- Unchanged from 501 except the senders' checks, in a workspace with a child: after the built-in domain's, the sender and its domains;
--- after the ramp, a child's daily limit.
+-- Unchanged from 501 except the senders' checks, in a workspace with a child: after the built-in domain's, the sender
+-- and its domains; after the ramp, a child's daily limit.
 CREATE OR REPLACE FUNCTION send_admission(wid text, actor jsonb, req jsonb, assets jsonb DEFAULT '[]') RETURNS jsonb LANGUAGE plpgsql VOLATILE AS $$
 DECLARE
   stage text := req->>'stage'; lim jsonb := req->'limits'; mails jsonb := coalesce(req->'mails','[]');

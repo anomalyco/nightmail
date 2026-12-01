@@ -14,7 +14,7 @@ export const apiKeys = pgTable('api_keys', {
   agentSetupId: text('agent_setup_id'),
   // What that agent said it is, its claim (migration 510): listApiKeys agent.client.
   agentClient: text('agent_client'),
-  // The child sender it sends as (migration 620, src/senders/): it then only sends, as that sender. Null for every other key.
+  // The child sender it sends as (migration 621, src/senders/): it then only sends, as that sender. Null for every other key.
   senderId: text('sender_id'),
 });
 export const agentTokens = pgTable('agent_tokens', {

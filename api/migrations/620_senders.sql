@@ -4,13 +4,13 @@
 -- workspace's own: their limits together never exceed it, and a child's sends count against both. A child is the
 -- workspace's mail in every other way (its score, bounces, complaints and ladder) and shares its SES tenant.
 --
--- api_keys.sender_id binds a key to a child, which then sends only as that child; domain_claims.sender_id assigns a
--- domain to one, whose mail then goes only through it. NULL is the root: every key and domain before this. Nothing reads
--- any of it while NIGHTMAIL_SENDERS is off.
+-- Then, one hot table to a migration so none holds a lock while it waits for another: api_keys.sender_id (621) binds a
+-- key to a child, which then sends only as that child; domain_claims.sender_id (622) assigns a domain to one, whose mail
+-- then goes only through it; sending_emails.sender_id (623) records the child a send went through. NULL is the root:
+-- every key, domain and email before this. Sends are judged by them in 624, and 625 indexes a child's sends.
 --
 -- Locks: a new table; a trigger on workspaces (a short SHARE ROW EXCLUSIVE); the backfill writes only the new table, one
--- row per workspace. The two columns are nullable without a default, so adding them is metadata only, each lock wait
--- bounded by the runner's lock timeout and retried.
+-- row per workspace.
 CREATE TABLE senders (
   id text PRIMARY KEY,
   workspace_id text NOT NULL,
@@ -37,5 +37,3 @@ END $$;
 CREATE TRIGGER workspaces_root_sender AFTER INSERT ON workspaces FOR EACH ROW EXECUTE FUNCTION senders_root_for_workspace();
 INSERT INTO senders(id, workspace_id, name) SELECT row_id('snd'), id, name FROM workspaces ON CONFLICT DO NOTHING;
 
-ALTER TABLE api_keys ADD COLUMN sender_id text;
-ALTER TABLE domain_claims ADD COLUMN sender_id text;

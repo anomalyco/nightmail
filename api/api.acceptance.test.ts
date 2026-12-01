@@ -64501,6 +64501,11 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       error(await send(bKey.secret, a), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
       error(await send(bKey.secret, unassigned), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
       error(await request('POST', '/v1/emails/batch', bKey.secret, { emails: [mail({ from: `hello@${b}` }), mail({ from: `hello@${unassigned}` })] }), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      // The workspace's attachments are not B's: its key can't name one (a key without sender domains would see them all).
+      const file = 'attachment_' + randomUUID().replaceAll('-', '');
+      await db.query("INSERT INTO sending_attachments(id,workspace_id,filename,content_type,size,disposition,storage_key,checksum,uploaded_by) VALUES ($1,$2,'private.pdf','application/pdf',4,'attachment',$1,'fixture',NULL)", [file, wid]);
+      assert.equal(error(await send(bKey.secret, b, { attachments: [file] }), 403, 'SENDER_KEY_RESTRICTED').field, 'attachments');
+      assert.equal(error(await request('POST', '/v1/emails/batch', bKey.secret, { emails: [mail({ from: `hello@${b}` }), mail({ from: `hello@${b}`, attachments: [file] })] }), 403, 'SENDER_KEY_RESTRICTED').field, 'attachments');
       for (const [method, path, body] of [['GET', '/v1/emails', undefined], ['GET', `/v1/emails/${fromB}`, undefined], ['GET', '/v1/senders', undefined], ['POST', '/v1/senders', { name: 'Mine', dailyLimit: 1 }],
         ['POST', '/v1/attachments', { filename: 'a.txt', contentType: 'text/plain', content: 'YQ==' }], ['GET', '/v1/me', undefined], ['POST', '/v1/api-keys', { name: 'Escalate', permissions: ['manage'] }]] as const)
         error(await request(method, path, bKey.secret, body), 403, 'SENDER_KEY_RESTRICTED');

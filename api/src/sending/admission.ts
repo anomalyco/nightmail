@@ -40,7 +40,7 @@ export type Refused = { allowed: false; code: string; item?: number; reason?: st
   step?: number; steps?: number; used?: number; fits?: number; retryAfter?: number; scheduled?: boolean; backlog?: number | null; budget?: number | null;
   /** RAMP_PAUSED: the quarantined campaign and its pause code. */
   campaignId?: string; pauseCode?: string;
-  /** The senders' refusals (migration 621): the child the send went through, and the sender the From domain is assigned to (null: the root). */
+  /** The senders' refusals (migration 624): the child the send went through, and the sender the From domain is assigned to (null: the root). */
   sender?: string | null; owner?: string | null };
 
 /** The installation's side of every decision: limits, sending mode and policy. */
@@ -97,7 +97,7 @@ export async function admission(runtime: Runtime, workspaceId: SQL | string, act
   return sql`send_admission(${workspaceId}, ${actor}, ${req}, ${assets})`;
 }
 // `sender`: the child sender the send goes through (senders/gate.ts sendThrough); none for the root. It is the only thing a
-// send adds for senders: whether a workspace's domains are assigned is its data's (migration 621), so a send that names no
+// send adds for senders: whether a workspace's domains are assigned is its data's (migration 624), so a send that names no
 // sender is the same statement, with the same parameters, whatever NIGHTMAIL_SENDERS says (the Rust front mirrors them:
 // scripts/rust-send-fixtures.ts, rust-hosted-fixtures.ts).
 export const actorJson = (a: { keyId: string; domains: string[]; senderId?: string }) => sql`${JSON.stringify({ id: a.keyId, domains: a.domains, ...(a.senderId ? { sender: a.senderId } : {}) })}::jsonb`;
@@ -145,7 +145,7 @@ export function refusal(runtime: Runtime, d: Refused, local: { batch?: boolean; 
       error.details = [{ campaignId: d.campaignId, pauseCode: d.pauseCode }];
       return error;
     }
-    // Senders (src/senders/, migration 621).
+    // Senders (src/senders/, migration 624).
     case 'SENDER_NOT_FOUND': return new ApiError(404, 'NOT_FOUND', 'Sender was not found.', 'senderId');
     case 'SENDER_PAUSED': return new ApiError(403, d.code, `Sender ${d.sender} is paused: its mail is refused until it is resumed (updateSender status active). Other senders are unaffected.`);
     case 'SENDER_DOMAIN_NOT_ASSIGNED': return item(new ApiError(403, d.code, d.owner

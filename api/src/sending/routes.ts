@@ -56,7 +56,7 @@ export function registerSending(app: App) {
     const input = normalizeSender(c.req.valid('json'));
     if (!c.env.config.senders && input.senderId !== undefined) throw unknownSenderField();
     const a = actor(c, 'send'), replyAddressId = input.replyAddressId ?? input.replyMailboxId;
-    await sendThrough(c, a, input.senderId, { scheduled: !!input.scheduledAt, tracked: !!replyAddressId });
+    await sendThrough(c, a, input.senderId, { scheduled: !!input.scheduledAt, tracked: !!replyAddressId }, input.attachments.length > 0);
     if (replyAddressId) {
       if (a.domains.length || !a.permissions.includes('manage')) throw denied('MAILBOX_ACCESS_REQUIRED', 'Use manage permission on all domains, or start the thread with a key limited to that address.', { permission: 'sendEmail', level: 'on', scope: `address:${replyAddressId}` });
       if (input.html) await validateHtmlUrls(input.html);
@@ -73,7 +73,7 @@ export function registerSending(app: App) {
     const input = c.req.valid('json');
     if (!c.env.config.senders && input.senderId !== undefined) throw unknownSenderField();
     const a = actor(c, 'send');
-    await sendThrough(c, a, input.senderId, { scheduled: false, tracked: false });
+    await sendThrough(c, a, input.senderId, { scheduled: false, tracked: false }, input.emails.some(m => m.attachments.length > 0));
     if (batchContent(input.emails) > SEND_LIMITS.batchContentChars) throw new ApiError(413, 'BATCH_CONTENT_TOO_LARGE', `Combined batch body content may not exceed ${SEND_LIMITS.batchContentChars / 1024 / 1024} MiB.`);
     const result = await batchMemory(input.emails, () => admitEmails(sendCall(c), a, input), { workspaceId: a.workspaceId, signal: c.req.raw.signal });
     const receipts = (result as { data: SendReceipt[] }).data;

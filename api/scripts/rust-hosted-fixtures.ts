@@ -1390,7 +1390,7 @@ function decisions(builtinHost: string, caps: Record<'members' | 'anyone', { per
   add('INVALID_SCHEDULE', 'only'); add('SCHEDULED_EMAIL_LIMIT_EXCEEDED', 'only', { cap: 100000 }); add('PENDING_EMAIL_LIMIT_EXCEEDED', 'the floor', { cap: 10000 }); add('PENDING_EMAIL_LIMIT_EXCEEDED', 'the ceiling', { cap: 200000 }); add('REGION_SETTINGS_NOT_INITIALIZED', 'only');
   for (const c of ['SENDER_DOMAIN_FORBIDDEN', 'PLATFORM_SENDER_REFUSED', 'SENDER_DOMAIN_NOT_VERIFIED', 'TRUSTED_POOL_DISABLED', 'REGION_NOT_CONFIGURED', 'SES_SETUP_REQUIRED', 'DUPLICATE_ATTACHMENT', 'ATTACHMENT_NOT_FOUND', 'ATTACHMENT_LIMIT_EXCEEDED', 'DUPLICATE_CONTENT_ID', 'ATTACHMENT_METADATA_INVALID', 'ENCODED_MESSAGE_TOO_LARGE']) add(c, 'only', item);
   add('SENDER_REGION_MISMATCH', 'only', item, { body: { region: 'us-west-2' } }); add('CONNECTION_REQUIRED', 'regional', { ...item, regional: true }); add('CONNECTION_REQUIRED', 'not regional', { ...item, regional: false });
-  // Senders (migration 621): a workspace with a child, its sender the From domain's.
+  // Senders (migration 624): a workspace with a child, its sender the From domain's.
   const child = 'snd_' + 'a1'.repeat(16), sibling = 'snd_' + 'b2'.repeat(16);
   add('SENDER_DOMAIN_NOT_ASSIGNED', 'assigned to a child, sent as the root', { ...item, sender: null, owner: child }); add('SENDER_DOMAIN_NOT_ASSIGNED', 'not assigned to the child sending', { ...item, sender: sibling, owner: null });
   add('SENDER_DOMAIN_NOT_ASSIGNED', "another child's", { ...item, sender: sibling, owner: child }); add('SENDER_PAUSED', 'only', { sender: child }); add('SENDER_NOT_FOUND', 'only');

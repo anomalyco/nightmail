@@ -177,7 +177,7 @@ export const outwardEvent = <T extends { data: Record<string, unknown> }>(event:
 export async function publishEvent(runtime: Runtime, event: PublishedEvent, wake = true): Promise<void> {
   if (!eventTypes.includes(event.type)) throw new ApiError(422, 'INVALID_EVENT_TYPE', 'Unknown webhook event type.');
   const readyJobs = await runtime.db.transaction(async tx => {
-    // The stored data, which an email's sender adds to (migration 621 operation_events_sender), is what its webhooks get.
+    // The stored data, which an email's sender adds to (migration 624 operation_events_sender), is what its webhooks get.
     const inserted = await tx.insert(events).values(event).onConflictDoNothing().returning({ id: events.id, data: events.data });
     if (!inserted.length) return 0;
     const stored = { ...event, data: inserted[0]!.data };
