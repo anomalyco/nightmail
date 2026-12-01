@@ -7,14 +7,10 @@ SET LOCAL lock_timeout='1s';
 -- The CHECK is added NOT VALID here and validated in 607, so this transaction's ACCESS EXCLUSIVE lock covers no scan.
 ALTER TABLE domain_claims ADD COLUMN mx_host text;
 ALTER TABLE domain_claims ADD CONSTRAINT domain_claims_mx_host CHECK (mx_host ~ '^[a-z0-9][a-z0-9.-]{2,238}[a-z]$') NOT VALID;
--- The three reservations as 081, 355 and 495 left them, with claim_mx_host, and answering claim_target: the hostname the
--- claim holds, read from the locked row, so a request that waited on another's reservation answers what that one wrote.
--- A new parameter is a new signature, so each is dropped and made again; every existing call (fewer arguments) resolves
--- to the new one through its defaults.
-DROP FUNCTION reserve_placed_claim(text,text,text,text);
-DROP FUNCTION reserve_regional_claim(text,text,text,text,text,boolean);
-DROP FUNCTION reserve_domain_claim(text,text,text,text,text);
-CREATE FUNCTION reserve_regional_claim(wid text,host text,requested_region text,new_id text,importing text DEFAULT NULL,placed boolean DEFAULT false,claim_mx_host text DEFAULT NULL)
+-- The target-aware reservations keep the same locking and placement rules as 081, 355 and 495.
+-- Give them distinct names: deployed callers can keep executing prepared calls to their original
+-- functions (and reading their original result columns) throughout the upgrade.
+CREATE FUNCTION reserve_regional_claim_with_mx(wid text,host text,requested_region text,new_id text,importing text DEFAULT NULL,placed boolean DEFAULT false,claim_mx_host text DEFAULT NULL)
 RETURNS TABLE(connection jsonb,token uuid,id text,readiness jsonb,fresh boolean,error_code text,claim_target text)
 LANGUAGE plpgsql VOLATILE AS $$
 DECLARE pc provider_connections%ROWTYPE; r provider_connection_regions%ROWTYPE; claim domain_claims%ROWTYPE;
@@ -66,7 +62,7 @@ BEGIN
   END IF;
   RETURN NEXT;
 END $$;
-CREATE FUNCTION reserve_domain_claim(wid text, host text, requested_region text, new_id text, importing text DEFAULT NULL, claim_mx_host text DEFAULT NULL) RETURNS TABLE
+CREATE FUNCTION reserve_domain_claim_with_mx(wid text, host text, requested_region text, new_id text, importing text DEFAULT NULL, claim_mx_host text DEFAULT NULL) RETURNS TABLE
   (connection jsonb, token uuid, id text, readiness jsonb, fresh boolean, error_code text, claim_target text)
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
 DECLARE pc provider_connections%ROWTYPE; claim domain_claims%ROWTYPE;
@@ -110,14 +106,14 @@ BEGIN
   END IF;
   RETURN NEXT;
 END $$;
-CREATE FUNCTION reserve_placed_claim(wid text,host text,requested text,new_id text,claim_mx_host text DEFAULT NULL)
+CREATE FUNCTION reserve_placed_claim_with_mx(wid text,host text,requested text,new_id text,claim_mx_host text DEFAULT NULL)
 RETURNS TABLE(connection jsonb,token uuid,id text,readiness jsonb,fresh boolean,error_code text,claim_target text)
 LANGUAGE plpgsql VOLATILE AS $$
 DECLARE pc provider_connections%ROWTYPE; selected text;
 BEGIN
   SELECT c.* INTO pc FROM ses_installation_settings s JOIN provider_connections c USING(workspace_id)
     WHERE s.workspace_id=wid AND c.kind='shared' FOR NO KEY UPDATE OF s FOR SHARE OF c;
-  IF NOT FOUND THEN RETURN QUERY SELECT * FROM reserve_regional_claim(wid,host,requested,new_id,NULL,false,claim_mx_host); RETURN; END IF;
+  IF NOT FOUND THEN RETURN QUERY SELECT * FROM reserve_regional_claim_with_mx(wid,host,requested,new_id,NULL,false,claim_mx_host); RETURN; END IF;
   SELECT coalesce((SELECT b.region FROM domain_sending_bindings b WHERE b.workspace_id=wid AND b.name=host),
     (SELECT CASE t.tier WHEN 'trusted' THEN 'us-east-1' ELSE 'us-east-2' END FROM hosted_domain_tiers t WHERE t.connection_id=pc.id AND t.name=host),pc.region) INTO selected;
   IF requested IS NOT NULL AND requested<>selected THEN connection:=to_jsonb(pc);error_code:='POOL_PLACEMENT_MANAGED';RETURN NEXT;RETURN;END IF;
@@ -126,5 +122,5 @@ BEGIN
     WHERE b.workspace_id=wid AND b.connection_id=pc.id AND b.region=selected AND b.name=host AND dc.identity->'adopted'->>'arn'=a.arn) THEN
     connection:=to_jsonb(pc);error_code:='OPERATOR_ADOPTION_REQUIRED';RETURN NEXT;RETURN;
   END IF;
-  RETURN QUERY SELECT * FROM reserve_regional_claim(wid,host,selected,new_id,NULL,true,claim_mx_host);
+  RETURN QUERY SELECT * FROM reserve_regional_claim_with_mx(wid,host,selected,new_id,NULL,true,claim_mx_host);
 END $$;

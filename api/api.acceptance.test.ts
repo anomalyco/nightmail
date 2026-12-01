@@ -49459,13 +49459,26 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     await g.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [w]);
     await g.query("INSERT INTO ses_installation_settings(workspace_id,installation_id,default_region,enabled_regions) VALUES($1,'install_'||md5($1),$2,jsonb_build_array($2::text))", [w, REGION]);
     await g.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES($1,$1,$2,'ready','shared','111122223333','ready')", [w, REGION]);
-    // The first request's reservation is made and not yet committed; the second starts and waits on its lock.
+    // Older workers and operator scripts keep their original four-argument call and result columns.
+    for (const reserve of ['reserve_domain_claim', 'reserve_regional_claim', 'reserve_placed_claim']) {
+      const legacy = await g.query(`SELECT * FROM ${reserve}($1,$2,$3,$4)`, [unique('absent'), name, REGION, unique('dom')]);
+      assert.deepEqual(legacy.fields.map(field => field.name), ['connection', 'token', 'id', 'readiness', 'fresh', 'error_code']);
+      assert.equal(legacy.rows[0].token, null);
+    }
+    // The first reservation stays open until the second one is waiting for its lock.
     await first.query('BEGIN');
-    await first.query('SELECT * FROM reserve_domain_claim($1,$2,$3,$4,NULL,$5)', [w, name, REGION, unique('dom'), own]);
+    await first.query('SELECT * FROM reserve_domain_claim_with_mx($1,$2,$3,$4,NULL,$5)', [w, name, REGION, unique('dom'), own]);
     const second = reserveClaim(runtime, w, name);
-    for (let i = 0; i < 400 && !(await g.query("SELECT 1 FROM pg_stat_activity WHERE wait_event='advisory' AND query LIKE '%reserve_domain_claim%'")).rowCount; i++) await new Promise(resolve => setTimeout(resolve, 25));
-    await first.query('COMMIT');
+    const { rows: [{ pid }] } = await first.query('SELECT pg_backend_pid() AS pid');
+    let blocked = false;
+    try {
+      for (let i = 0; i < 400 && !blocked; i++) {
+        blocked = (await g.query("SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%reserve_domain_claim_with_mx%'", [pid])).rowCount === 1;
+        if (!blocked) await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    } finally { await first.query('COMMIT'); }
     const answered = await second;
+    assert.ok(blocked, 'The second reservation waited for the first.');
     assert.deepEqual([answered.fresh, answered.claim.mx_host], [false, own], 'The waiting request answers what the claim holds.');
     assert.equal((await g.query('SELECT mx_host FROM domain_claims WHERE workspace_id=$1 AND name=$2', [w, name])).rows[0].mx_host, own);
   });
@@ -49506,7 +49519,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query("UPDATE provider_connections SET kind='byo',external_id=gen_random_uuid(),template_version='v4',role_arn='fixture-role',platform_principal_arn='fixture-platform',aws_account_id=$2 WHERE id=$1",
         [wid, String(100_000_000_000 + Math.floor(Math.random() * 800_000_000_000))]);
       try {
-        const { rows: [reserved] } = await db.query(runtime.config.regionalSending ? 'SELECT * FROM reserve_regional_claim($1,$2,NULL,$3)' : 'SELECT * FROM reserve_domain_claim($1,$2,$4,$3)', [wid, toByo, unique('dom'), REGION].slice(0, runtime.config.regionalSending ? 3 : 4));
+        const { rows: [reserved] } = await db.query(runtime.config.regionalSending ? 'SELECT * FROM reserve_regional_claim_with_mx($1,$2,NULL,$3)' : 'SELECT * FROM reserve_domain_claim_with_mx($1,$2,$4,$3)', [wid, toByo, unique('dom'), REGION].slice(0, runtime.config.regionalSending ? 3 : 4));
         assert.ok(reserved.token && reserved.fresh, JSON.stringify(reserved));
         // A domain added new on that connection, with the switch on: counted as receiving on the workspace's own account.
         runtime.config.receivingMx = own;

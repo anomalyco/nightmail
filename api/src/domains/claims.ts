@@ -77,7 +77,7 @@ export async function reserveClaim(runtime: Runtime, workspace: string, name: st
   // exactly its start state. A retried or reconnected claim existed before and joins to its current states.
   // A claim made now on the shared pool records our own MX hostname while NIGHTMAIL_RECEIVING_MX is on (migration 606).
   const mx = runtime.config.receivingMx ?? null;
-  const reserve = regionalSending(runtime) ? sql`${sql.identifier(runtime.config.trustedPool?'reserve_placed_claim':'reserve_regional_claim')}(${workspace},${name},${region ?? null},${id('dom')},claim_mx_host => ${mx}::text)` : sql`reserve_domain_claim(${workspace},${name},coalesce(${region ?? null}::text,(SELECT region FROM provider_connections pc WHERE workspace_id=${workspace} AND ${connectionReady()})),${id('dom')},claim_mx_host => ${mx}::text)`;
+  const reserve = regionalSending(runtime) ? sql`${sql.identifier(runtime.config.trustedPool?'reserve_placed_claim_with_mx':'reserve_regional_claim_with_mx')}(${workspace},${name},${region ?? null},${id('dom')},claim_mx_host => ${mx}::text)` : sql`reserve_domain_claim_with_mx(${workspace},${name},coalesce(${region ?? null}::text,(SELECT region FROM provider_connections pc WHERE workspace_id=${workspace} AND ${connectionReady()})),${id('dom')},claim_mx_host => ${mx}::text)`;
   // One reservation, one statement. The profiler never gates or runs inside the create route.
   const shadow = runtime.config.multiTenant && runtime.config.placementShadow, materialized = shadow || !!audit;
   const row = (await runtime.db.execute<{connection: (ReadyConnection & { region: string; tenant_state: TenantState }) | null; token: string | null; id: string; claim: (ClaimState & { identity: IdentityFacts | null; proof_label: ProofLabel; created_at?: string; ever_proven?: boolean; mx_host: string | null }) | null; fresh: boolean; recovering: boolean; error_code: string | null; reserved_at: string; created: boolean; claim_target: string | null}>(
@@ -138,7 +138,7 @@ export async function importByoClaims(db: DbExecutor, connection: { id: string; 
   // Two statements in the caller's transaction: the update can see the function's new claims.
   // These reservations are account-scoped and never displace or block another workspace's domain.
   await db.execute(sql`SELECT r.token FROM jsonb_to_recordset(${JSON.stringify(domains.map(d => ({ name: d.name, id: id('dom') })).sort((a,b) => a.name.localeCompare(b.name)))}::jsonb) d(name text,id text)
-    CROSS JOIN LATERAL reserve_domain_claim(${connection.workspace_id},d.name,${connection.region},d.id,${connection.id}) r`);
+    CROSS JOIN LATERAL reserve_domain_claim_with_mx(${connection.workspace_id},d.name,${connection.region},d.id,${connection.id}) r`);
   await db.execute(verifyImportedClaims(connection.id, domains));
 }
 
