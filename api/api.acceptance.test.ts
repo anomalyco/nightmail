@@ -31622,14 +31622,14 @@ test('Hosted account re-home: drained legacy Ohio installation',async t=>{
   }
   await db.query(`INSERT INTO jobs(id,type,workspace_id,status,attempts,payload) VALUES($1,'domain.verify',$2,'completed',3,$3)`,['domain.verify:'+tokens[0],w[0],{domainId:dom[0],token:tokens[0],poll:7}]);
   await db.query(`INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,receiving_host,region,status,catch_all,mx,enabled_at) VALUES('mdom',$1,$2,$3,'reply.'||$3,$4,'active','store','{}',now())`,[w[0],dom[0],names[0],r]);
-  const {drizzle}=await import('drizzle-orm/node-postgres'),{sql}=await import('drizzle-orm');
+  const {drizzle}=await import('drizzle-orm/node-postgres');
   const retired='retired.example',retiredToken=randomUUID(),retiredHost='reply.'+retired;
   await db.query(`INSERT INTO domain_claims(workspace_id,name,token,connection_id) VALUES($1,$2,$3,'conn_'||$1)`,[w[0],retired,retiredToken]);
   await db.query(`INSERT INTO operation_domains(id,workspace_id,name,region) VALUES('released',$1,$2,$3)`,[w[0],retired,r]);
-  const {applyClaim}=await import('./src/core/states.js'),{releasedClaimCleanup}=await import('./src/domains/claims.js');
+  const {applyClaim}=await import('./src/core/states.js'),{releaseClaim}=await import('./src/domains/hosted.js');
   await applyClaim(drizzle(db),{workspaceId:w[0]!,name:retired,token:retiredToken,connectionId:'conn_'+w[0],domainId:'released',region:r},
     {sending_state:'verified',receiving_state:'active',receiving_host:retiredHost,lost_since:null,receiving_lost_since:null},{ses:{VerificationStatus:'SUCCESS'},proven:true,mx:null,note:null},[{id:null,host:retiredHost,status:'active',lost_since:null}]);
-  await drizzle(db).execute(sql`WITH released AS (DELETE FROM domain_claims WHERE token=${retiredToken} RETURNING name,token), ${releasedClaimCleanup(w[0]!)} DELETE FROM operation_domains WHERE id='released'`);
+  await releaseClaim(drizzle(db),w[0]!,{token:retiredToken});
   const mailboxAddress='fixture@reply.'+names[0];
   await db.query(`INSERT INTO mailboxes(id,workspace_id,domain_id,address) VALUES('box',$1,'mdom',$2)`,[w[0],mailboxAddress]);
   await db.query(`INSERT INTO mailbox_addresses(workspace_id,address,mailbox_id,kind) VALUES($1,$2,'box','primary')`,[w[0],mailboxAddress]);
@@ -49598,6 +49598,30 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       for (const host of [f.host, only]) assert.deepEqual(await claimed(host), { claimed: true }, host);
       for (const host of ['unclaimed.invalid', `sub.${builtin}`, `other.${parent}`, sends]) assert.deepEqual(await claimed(host), { claimed: false }, host);
       for (const host of ['', 'a b.example', 'é.example', 'a'.repeat(256)]) assert.equal((await f.rpc({ op: 'host', host })).status, 422, JSON.stringify(host));
+    });
+  });
+  test('own MX: retiring a reconnected claim before DNS records the new operation once', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
+      const f = await mxFixture(t, runtime, db, fetch);
+      const { releaseConnectionClaims } = await import('./src/domains/claims.js');
+      const { releaseClaim } = await import('./src/domains/hosted.js');
+      const { sql } = await import('drizzle-orm');
+      const disconnect = () => runtime.db.execute(sql`WITH ${releaseConnectionClaims(f.wid, sql`SELECT ${f.wid}::text AS id`)} SELECT 1`);
+      const events = async () => (await db.query('SELECT domain_id,removed_at::text FROM mx_removed_hosts WHERE workspace_id=$1 AND host=$2 ORDER BY domain_id',[f.wid,f.host])).rows;
+      const original = (await db.query('SELECT domain_id FROM mailbox_domains WHERE workspace_id=$1 AND name=$2',[f.wid,f.host])).rows[0].domain_id;
+      await disconnect();
+      const first = await events();
+      assert.deepEqual(first.map(event => event.domain_id), [original]);
+      const id = unique('dom');
+      const reservation = (await db.query('SELECT id,token,fresh FROM reserve_domain_claim($1,$2,$3,$4)',[f.wid,f.host,f.region,id])).rows[0];
+      assert.equal(reservation.id,id);
+      assert.equal(reservation.fresh,true);
+      await releaseClaim(runtime.db,f.wid,reservation);
+      const retired = await events();
+      assert.deepEqual(retired.filter(event => event.domain_id === original),first,'a stale mailbox must not refresh its old removal');
+      assert.equal(retired.filter(event => event.domain_id === id).length,1,'the operation retired before DNS has its own event');
+      await releaseClaim(runtime.db,f.wid,reservation);
+      assert.deepEqual(await events(),retired,'a repeated release must not refresh either event');
     });
   });
   test('own MX: a message is dropped exactly when a commit of it would be, for every recipient', async t => {

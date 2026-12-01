@@ -138,8 +138,10 @@ export async function revokePlatformDomain(db: Client, client: SESv2Client, wid:
   await db.query('BEGIN');
   try {
     await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,84912))', [name.split('.').slice(-2).join('.')]);
-    const released = (await drizzle(db).execute<{ token: string }>(sql`WITH released AS (DELETE FROM domain_claims WHERE workspace_id=${wid} AND name=${name} AND identity ? 'adopted' RETURNING name,token),
-      ${releasedClaimCleanup(wid)}, dropped AS (DELETE FROM operation_domains WHERE workspace_id=${wid} AND name IN (SELECT name FROM released)) SELECT token::text FROM released`)).rows[0];
+    const released = (await drizzle(db).execute<{ token: string }>(sql`WITH released AS (DELETE FROM domain_claims WHERE workspace_id=${wid} AND name=${name} AND identity ? 'adopted'
+      RETURNING name,token,claim_scope,connection_id,receiving_host),
+      dropped AS (DELETE FROM operation_domains d USING released r WHERE d.workspace_id=${wid} AND d.name=r.name RETURNING d.name,d.id),
+      ${releasedClaimCleanup(wid)} SELECT token::text FROM released`)).rows[0];
     await db.query(`INSERT INTO hosted_operator_audit(workspace_id,action,details) VALUES($1,'platform-domain-revoked',$2)`, [wid, { operator, reason, via: 'script', domain: name, identity: arn, token: released?.token ?? null, domainId: claim?.domain_id ?? null, tenant: disassociate ? tenant : null }]);
     await db.query('COMMIT');
   } catch (e) { await db.query('ROLLBACK'); throw e; }

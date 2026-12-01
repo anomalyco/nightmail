@@ -7,7 +7,7 @@ import { mailboxDomains, mailboxes } from '../../db/mailbox.js';
 import type { domains } from '../../db/operations.js';
 import { checkMx, expectedMx } from '../../mailbox/dns.js';
 import { queueReconcile } from '../../mailbox/setup.js';
-import { reservedPlatformName } from '../claims.js';
+import { rememberHostRemoval, reservedPlatformName } from '../claims.js';
 import { derivedReadiness, dnsUnavailable, followMxJob, hostedDomain, recheckJob, type HostedDomain } from '../hosted.js';
 import { establishedHost, inspectReceivingHost, type ReceivingIssue } from './host.js';
 import { claimProjection, hostEnabled, hostGraceStart, hostRemoved as removed, hostRoutes } from '../../core/states.js';
@@ -293,6 +293,7 @@ export async function removeHost(c: Ctx, domain: Domain, hostId: string) {
     const own = row.parentId === null, now = new Date().toISOString();
     const status = !c.env.config.multiTenant && own && row.status !== 'failed' ? 'disabling' as const : 'disabled' as const;
     const [saved] = await db.update(mailboxDomains).set({ status, lostSince: null, issue: null, enabledAt: null, updatedAt: now }).where(eq(mailboxDomains.id, row.id)).returning() as [Row];
+    await rememberHostRemoval(db, wid, row, !c.env.config.multiTenant && own && hostEnabled(row.status));
     if (claim) {
       await saveProjection(db, claim, wid, rows.map(r => r.id === saved.id ? saved : r));
       if (claim.connection.kind === 'byo' && hostRoutes(row.status)) await queueReconcile(db, wid, row.region);

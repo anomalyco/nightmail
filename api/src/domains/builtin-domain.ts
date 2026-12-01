@@ -534,8 +534,9 @@ export async function ensureBuiltinApex(runtime: Pick<Runtime, 'db' | 'config'>,
  * its label from ever being given out again, and queues the removal of the parent from its tenant. Audited. */
 export async function revokeBuiltinDomain(db: DbExecutor, wid: string, reason: string, operator: string) {
   const { rows: [row] } = await db.execute<{ name: string }>(sql`WITH b AS (UPDATE builtin_domains SET revoked_at=now(),revoked_reason=${reason} WHERE workspace_id=${wid} AND revoked_at IS NULL RETURNING name),
-    released AS (DELETE FROM domain_claims dc USING b WHERE dc.workspace_id=${wid} AND dc.name=b.name RETURNING dc.name,dc.token),
-    ${releasedClaimCleanup(wid)}, dropped AS (DELETE FROM operation_domains d USING b WHERE d.workspace_id=${wid} AND d.name=b.name),
+    released AS (DELETE FROM domain_claims dc USING b WHERE dc.workspace_id=${wid} AND dc.name=b.name RETURNING dc.name,dc.token,dc.claim_scope,dc.connection_id,dc.receiving_host),
+    dropped AS (DELETE FROM operation_domains d USING b WHERE d.workspace_id=${wid} AND d.name=b.name RETURNING d.name,d.id),
+    ${releasedClaimCleanup(wid)},
     audited AS (INSERT INTO hosted_operator_audit(workspace_id,action,details) SELECT ${wid},'builtin-domain-revoked',jsonb_build_object('operator',${operator}::text,'reason',${reason}::text,'domain',b.name) FROM b),
     queued AS (${queueBuiltinJob(wid)})
     SELECT name FROM b`);

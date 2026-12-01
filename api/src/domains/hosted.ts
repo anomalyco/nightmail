@@ -451,8 +451,9 @@ export async function deleteConnectionIdentities(runtime:Runtime,wid:string,conn
   for (const claim of claims) { await held?.(); await deleteClaimIdentity(runtime,wid,{...claim,connection:{...connection,managed_tenant:claim.managed_tenant,pool_tenant_name:claim.pool_tenant_name}},held); }
 }
 export async function releaseClaim(db:DbExecutor,wid:string,row:{token:string}) {
-  await db.execute(sql`WITH released AS (DELETE FROM domain_claims WHERE workspace_id=${wid} AND token=${row.token} RETURNING name,token), ${releasedClaimCleanup(wid)}
-    DELETE FROM operation_domains WHERE workspace_id=${wid} AND name IN (SELECT name FROM released)`);
+  await db.execute(sql`WITH released AS (DELETE FROM domain_claims WHERE workspace_id=${wid} AND token=${row.token} RETURNING name,token,claim_scope,connection_id,receiving_host),
+    dropped AS (DELETE FROM operation_domains d USING released r WHERE d.workspace_id=${wid} AND d.name=r.name RETURNING d.name,d.id),
+    ${releasedClaimCleanup(wid)} SELECT 1`);
 }
 /** Each release holds one lock through the tag check, SES deletion and database cleanup. On SES
  * failure retain the claim for the next sweep, without letting it block other expired names. */
