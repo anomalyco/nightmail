@@ -106,6 +106,7 @@ const wire = [session,message,host,{...message,verdicts},{...host,log:null,slot:
   minutes:[{...minutes[8],sessions_without_body:allReasons,sampled_out:allReasons,replies:allReplies}]},
   {...session,stage:"command",reply_code:221,reply_class:2,reason:"quit",refusals:[],commands:1,mail_n:0,rcpt_n:0,data_n:0,reply_counts:{"command/221:quit:written":1}},
   {...message,body_bytes:0,commit_tries:1,commit_state:"refused"},
+  {...message,commit_tries:1,commit_state:null,reason:"commit_timeout"},
   ...stages.map((stage,i) => ({...session,stage,write_state:writes[i % writes.length]}))];
 // Put Docker part 1 at physical row 256, then resume from the in-memory read position.
 // The on-disk cursor still points at a complete row, including when replay starts after a crash.
@@ -142,6 +143,8 @@ for (const [i,record] of wire.entries()) {
 }
 assert.equal(projected[2].unplanned_restart,true,"versioned boot change must mark unplanned restart");
 assert.equal(projected[6].commitFailed,true,"versioned refused commit must signal failure");
+assert.equal(projected[7].commitFailed,true,"versioned commit attempt with null state must signal failure");
+assert.equal(projected[1].commitFailed,undefined,"null state without an attempt must stay quiet");
 // What the previous shipper sent: v survived; wire timestamp, level and producer-only fields did not.
 const oldFacts = [
   {code:"MX_HOST",v:1,slot:"B",seq:12,boot_id:host.boot_id,minutes:[{replies:{"rcpt/550:unclaimed:written":1}}],ack_clock_known:false},

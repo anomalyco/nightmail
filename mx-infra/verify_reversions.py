@@ -535,7 +535,11 @@ CASES = [
     Undo(258, 'Both attempt counters have the producer u32 ceiling', 'host/record_model.py',
          'U32 = {"type":"integer", "minimum":0, "maximum":2**32-1}', 'U32 = UINT', 'records', 'AssertionError: versioned intake must reject attempts above u32'),
     Undo(259, 'A refused commit signals failure regardless of the attempt count', 'host/facts.py',
-         'if result.get("commit_state") in ("refused","zero","unknown","failed","not_recorded")', 'if (result.get("commit_tries") or 0) > 0 and result.get("commit_state") in ("refused","zero","unknown","failed","not_recorded")', 'records', 'AssertionError: refused state must signal commit failure independently of attempts'),
+         'if state in ("refused"', 'if attempted and state in ("refused"', 'records', 'AssertionError: refused state must signal commit failure independently of attempts'),
+    Undo(260, 'Versioned attempt with null commit state raises the alarm', 'host/facts.py',
+         ' or unconfirmed_attempt', '', 'records', 'AssertionError: versioned commit attempt with null state must signal failure'),
+    Undo(261, 'Legacy attempt with no commit state raises the alarm', 'host/facts.py',
+         ' or unconfirmed_attempt', '', 'host', 'AssertionError: legacy commit attempt without a state must signal failure'),
 ]
 
 

@@ -84,7 +84,11 @@ def message_signals(result):
         result["scanAttempted"] = True
     if skipped:
         result["spamNotScanned"] = True
-    if result.get("commit_state") in ("refused","zero","unknown","failed","not_recorded") or result.get("reason") == "commit_encode":
+    state = result.get("commit_state")
+    # Both projections bound non-null tries to u32. The wire uses "recorded"; the legacy model also accepts "accepted" and "partial".
+    attempted = (result.get("commit_tries") or 0) > 0
+    unconfirmed_attempt = attempted and state not in ("recorded","accepted","partial")
+    if state in ("refused","zero","unknown","failed","not_recorded") or unconfirmed_attempt or result.get("reason") == "commit_encode":
         result["commitFailed"] = True
 
 def count_loss(loss, code, amount=1):

@@ -105,7 +105,12 @@ for code in ("MX_SPAM_NOT_SCANNED","MX_SPAM_SCAN_UNFINISHED"):
 assert project({"code":"MX_MESSAGE","verdicts":{"spam":"PROCESSING_FAILED"}})["spamNotScanned"] is True
 assert "spamNotScanned" not in project({"code":"MX_MESSAGE","verdicts":{"spam":"GRAY"}})
 assert project({"code":"MX_MESSAGE","commit_state":"refused","commit_tries":1})["commitFailed"] is True
-assert "commitFailed" not in project({"code":"MX_MESSAGE","commit_state":"recorded","commit_tries":1})
+legacy_attempt = {"message":"MX_MESSAGE","commit_tries":1,"reason":"commit_timeout"}
+assert project(legacy_attempt).get("commitFailed") is True, "legacy commit attempt without a state must signal failure"
+for success in ("accepted","recorded","partial"):
+    assert "commitFailed" not in project({**legacy_attempt,"commit_state":success})
+for tries in (None,0,-1,True,2**32):
+    assert "commitFailed" not in project({**legacy_attempt,"commit_tries":tries})
 
 legal = "rcpt/550:unclaimed:written"
 illegal = "rcpt/550:db_unavailable:written"
