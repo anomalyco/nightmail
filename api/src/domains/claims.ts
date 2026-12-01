@@ -6,7 +6,7 @@ import { id } from '../core/http.js';
 import type { Runtime, DbExecutor } from '../core/types.js';
 import type { ReadyConnection } from '../ses/byo/credentials.js';
 import { placementRoot } from './registry.js';
-import { connectionReady, detachedClaim, hostEnabledSql, PROOF_LABELS, verifyImportedClaims, type ClaimState, type IdentityFacts, type ProofLabel, type TenantState } from '../core/states.js';
+import { connectionReady, detachedClaim, hostEnabledSql, removedHosts, PROOF_LABELS, verifyImportedClaims, type ClaimState, type IdentityFacts, type ProofLabel, type TenantState } from '../core/states.js';
 import { addresses, productName } from '../brand.js';
 import { log } from '../log.js';
 import type { ClaimsOnly, SendScope } from '../sending/scope.js';
@@ -142,12 +142,6 @@ export async function importByoClaims(db: DbExecutor, connection: { id: string; 
   await db.execute(verifyImportedClaims(connection.id, domains));
 }
 
-// The callers already hold the receiving rows. Deduplicate before reading the clock and lock competing history
-// keys in the same order during a bulk release. Repeated removal requests do not reach this write.
-const removedHosts = (wid: string, hosts: SQL) => sql`INSERT INTO mx_removed_hosts(host,workspace_id,domain_id,removed_at)
-  SELECT host,${wid},domain_id,clock_timestamp() FROM (SELECT DISTINCT host,domain_id FROM (${hosts}) candidates) h
-  ORDER BY host,domain_id ON CONFLICT (host,workspace_id,domain_id) DO UPDATE SET removed_at=greatest(mx_removed_hosts.removed_at,excluded.removed_at)`;
-
 // Turning off a self-hosted domain's receipt rule also turns off every enabled child covered by that rule.
 // A hosted domain's hosts are independent. Ignore the synthetic disabled rows used for sandbox inboxes.
 export function rememberHostRemoval(db: DbExecutor, wid: string, row: {id:string; domainId:string; name:string; receivingHost:string|null; parentId:string|null; region:string}, children: boolean) {
@@ -171,7 +165,7 @@ export const releasedClaimCleanup = (wid: string) => sql`retired AS (
           AND ${hostEnabledSql(sql`parent`)}))
     UNION ALL SELECT names.host,d.id FROM dropped d JOIN released r ON r.name=d.name
     CROSS JOIN LATERAL (VALUES (r.name),(r.receiving_host)) names(host)
-    WHERE r.claim_scope<>'account' AND r.connection_id IS NOT NULL AND names.host IS NOT NULL
+    WHERE r.claim_scope<>'account' AND names.host IS NOT NULL
       AND NOT EXISTS (SELECT FROM mx_removed_hosts h WHERE h.host=names.host AND h.workspace_id=${wid} AND h.domain_id=d.id)`)}),
   canceled AS (DELETE FROM jobs USING released r WHERE jobs.workspace_id=${wid} AND jobs.id IN ('domain.verify:'||r.token,'domain.mx:'||r.token,'domain.setupCheck:'||r.token,'domain.linkCheck:'||r.token) AND jobs.type IN ('domain.verify','domain.mx','domain.setupCheck','domain.linkCheck') AND jobs.status IN ('pending','running'))`;
 // Keep independently owned exclusive claims. Capture the names while holding the claim locks,

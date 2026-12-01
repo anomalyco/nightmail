@@ -35224,6 +35224,29 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const receiving = (d: Json) => d.dns.find((r: Json) => r.purpose === 'receiving');
       const choose = (d: Claim, host: string | null, confirm = false) => local('POST', `/v1/domains/${d.id}/receiving-host`, { host, confirm });
 
+      for (const writer of ['explicit', 'observed'] as const) await t.test(`${writer} replacement retires the previous receiving name once`, async () => {
+        const d = await claim(`${unique('rx-replace')}.example`), old = `reply.${d.name}`, next = `inbound.${d.name}`;
+        await recheck(d);
+        const projection = async () => (await db.query('SELECT receiving_host FROM mailbox_domains WHERE workspace_id=$1 AND domain_id=$2', [wid,d.id])).rows[0]?.receiving_host;
+        const history = async () => (await db.query('SELECT host,domain_id,removed_at::text FROM mx_removed_hosts WHERE workspace_id=$1 AND domain_id=$2', [wid,d.id])).rows;
+        assert.equal(await projection(),old);
+        zone.set(old,{ cname:'other.vendor.example' });
+        const replace = () => writer === 'observed' ? recheck(d) : local('POST',`/v1/inbound/domains/${d.id}/hosts`,{name:next}).then(r => ok(r,201));
+        await db.query('SAVEPOINT replace_host');
+        await replace();
+        assert.equal(await projection(),next);
+        assert.deepEqual((await history()).map(e => [e.host,e.domain_id]),[[old,d.id]], writer);
+        await db.query('ROLLBACK TO SAVEPOINT replace_host');
+        assert.equal(await projection(),old);
+        assert.deepEqual(await history(),[]);
+        await replace();
+        const recorded = await history();
+        if (writer === 'observed') await recheck(d);
+        else ok(await local('POST',`/v1/inbound/domains/${d.id}/hosts`,{name:next}),200);
+        assert.equal(recorded.length,1);
+        assert.deepEqual(await history(),recorded,'unchanged observation or request must not change the clock');
+      });
+
       await t.test('CNAME and foreign MX: the suggestion moves to the first free subdomain, and choosing them is refused or confirmed', async () => {
         const d = await claim(`${unique('rx-suggest')}.example`);
         zone.set(d.name, { mx: ['1 smtp.google.com.'] });
@@ -49625,6 +49648,58 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(retired.filter(event => event.domain_id === id).length,1,'the operation retired before DNS has its own event');
       await releaseClaim(runtime.db,f.wid,reservation);
       assert.deepEqual(await events(),retired,'a repeated release must not refresh either event');
+    });
+  });
+  test('own MX: an observed replacement keeps the original operation and excludes ineligible projections', async t => {
+    await simulatedSesFixture(t, async ({runtime,db,fetch}) => {
+      const f = await mxFixture(t,runtime,db,fetch), {applyClaim} = await import('./src/core/states.js');
+      for (const kind of ['rebound','disabled','sandbox','account'] as const) {
+        const name = `${unique('replace')}.example`, old = `reply.${name}`, previous = unique('dom');
+        await f.domain(name,false);
+        const {rows:[op]} = await db.query('SELECT d.id,dc.token FROM operation_domains d JOIN domain_claims dc USING(workspace_id,name) WHERE d.workspace_id=$1 AND d.name=$2',[f.wid,name]);
+        // The old row is reused by name. Even when the string stays the same, a new operation is not a retry.
+        await db.query('UPDATE mailbox_domains SET domain_id=$3,receiving_host=$4,status=$5,region=$6 WHERE workspace_id=$1 AND name=$2',
+          [f.wid,name,previous,old,kind === 'disabled' ? 'disabled' : 'waiting_for_mx',kind === 'sandbox' ? 'sandbox' : f.region]);
+        if (kind === 'account') await db.query("UPDATE domain_claims SET claim_scope='account',receiving_state='off' WHERE workspace_id=$1 AND name=$2",[f.wid,name]);
+        const apply = () => applyClaim(runtime.db,{workspaceId:f.wid,domainId:op.id,connectionId:f.wid,name,region:f.region,token:op.token},
+          {sending_state:'verified',receiving_state:kind === 'account' ? 'off' : 'pending',receiving_host:null,receiving_lost_since:null,lost_since:null},
+          {ses:{},proven:true,note:null,mx:null},[{id:null,host:old,status:'waiting_for_mx',lost_since:null}]);
+        const events = async () => (await db.query('SELECT domain_id,removed_at::text FROM mx_removed_hosts WHERE workspace_id=$1 AND host=$2',[f.wid,old])).rows;
+        await apply();
+        const first = await events();
+        assert.deepEqual(first.map(e => e.domain_id),kind === 'rebound' ? [previous] : [],kind);
+        await apply();
+        assert.deepEqual(await events(),first,kind);
+      }
+    });
+  });
+  test('own MX: deleting a detached claim retires only its surviving operation', async t => {
+    await simulatedSesFixture(t, async ({runtime,db,fetch,local}) => {
+      const f = await mxFixture(t,runtime,db,fetch);
+      const {releaseClaim} = await import('./src/domains/hosted.js');
+      // Legacy disconnect left B detached with its operation, but no mailbox. A previously used the same name.
+      const name = `${unique('detached')}.example`, a = unique('dom'), b = unique('dom');
+      await db.query("INSERT INTO mx_removed_hosts VALUES($1,$2,$3,'-infinity')", [name,f.wid,a]);
+      const {rows:[claim]} = await db.query('INSERT INTO domain_claims(workspace_id,name) VALUES($1,$2) RETURNING token',[f.wid,name]);
+      await db.query('INSERT INTO operation_domains(id,workspace_id,name,region) VALUES($1,$2,$3,$4)',[b,f.wid,name,f.region]);
+      const events = async () => (await db.query('SELECT domain_id,removed_at::text FROM mx_removed_hosts WHERE workspace_id=$1 AND host=$2 ORDER BY domain_id',[f.wid,name])).rows;
+      const original = await events();
+      await db.query('SAVEPOINT detached_release');
+      ok(await local('DELETE',`/v1/domains/${b}`),200);
+      const retired = await events();
+      assert.deepEqual(retired.filter(e => e.domain_id === a),original);
+      assert.equal(retired.filter(e => e.domain_id === b && e.removed_at !== '-infinity').length,1,'detached operation B was actually deleted');
+      await db.query('ROLLBACK TO SAVEPOINT detached_release');
+      assert.deepEqual(await events(),original);
+      // If B already removed this same host, dropping its surviving operation cannot renew that removal.
+      await db.query("INSERT INTO mx_removed_hosts VALUES($1,$2,$3,'2001-01-01T00:00:00Z')",[name,f.wid,b]);
+      const prior = await events();
+      ok(await local('DELETE',`/v1/domains/${b}`),200);
+      assert.deepEqual(await events(),prior);
+      await releaseClaim(runtime.db,f.wid,claim);
+      const {rows:[orphan]} = await db.query('INSERT INTO domain_claims(workspace_id,name) VALUES($1,$2) RETURNING token',[f.wid,name]);
+      await releaseClaim(runtime.db,f.wid,orphan);
+      assert.deepEqual(await events(),prior,'no operation to retire: preserve both clocks');
     });
   });
   test('own MX: a message is dropped exactly when a commit of it would be, for every recipient', async t => {
