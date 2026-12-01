@@ -456,8 +456,10 @@ async function admitSends(call: SendCall, body: unknown, out: Outgoing[], identi
   const rows = out.map((m, ord) => ({ ord, id: data[ord]!.id, snapshot: m.snapshot, hash: m.token?.hash, email: m.token?.email, screened: !m.heldForScreen, count_screened: !!m.countScreened, marketing: m.snapshot.kind === 'marketing', destinations: [...m.snapshot.to, ...m.snapshot.cc, ...m.snapshot.bcc].map(e => e.toLowerCase()), reply_authors: m.snapshot.replyAuthors ?? [] }));
   const skipSuppression = 'actor' in identity && isSystemNoticeKey(identity.actor.keyId);
   const ids = [...new Set(out.flatMap(m => m.snapshot.attachments))];
-  const principal = 'credential' in identity ? sql`SELECT k.*,b.used FROM credential k LEFT JOIN budget b ON true` : sql`SELECT ${identity.actor.keyId}::text AS id,${identity.actor.workspaceId}::text AS workspace_id,
-    ${JSON.stringify(identity.actor.permissions)}::jsonb AS permissions,${JSON.stringify(identity.actor.domains)}::jsonb AS domains,0 AS used,0 AS max_requests`;
+  // sender_id: the child sender the send goes through (senders/gate.ts sendThrough), recorded on each email; a key read in
+  // the statement is never a child's (they never take this path: auth/keys.ts bearerActor, protocol/relay.ts).
+  const principal = 'credential' in identity ? sql`SELECT k.*,NULL::text AS sender_id,b.used FROM credential k LEFT JOIN budget b ON true` : sql`SELECT ${identity.actor.keyId}::text AS id,${identity.actor.workspaceId}::text AS workspace_id,
+    ${JSON.stringify(identity.actor.permissions)}::jsonb AS permissions,${JSON.stringify(identity.actor.domains)}::jsonb AS domains,${identity.actor.senderId ?? null}::text AS sender_id,0 AS used,0 AS max_requests`;
   const assets = visibleAssets(ids, 'credential' in identity
     ? { workspace: sql`k.workspace_id`, uploader: sql`k.id`, domains: sql`k.domains`, mailboxAccess: sql`k.permissions ? 'manage'` }
     : { workspace: sql`k.workspace_id`, uploader: sql`${identity.actor.tokenId ?? identity.actor.keyId}::text`, domains: sql`k.domains`, mailboxAccess: sql`${actorMailAccess(identity.actor) !== null}::boolean` });
@@ -467,7 +469,7 @@ async function admitSends(call: SendCall, body: unknown, out: Outgoing[], identi
   // snapshot for the whole statement). It asks for the claim only when no recipient is ineligible; otherwise the key is
   // only read, as idempotency_claim reads it: a committed claim replays, a key another request holds is busy.
   const claim = key !== undefined ? { path: call.path, key, hash: hash! } : undefined;
-  const decision = await admission(runtime, sql`k.workspace_id`, sql`jsonb_build_object('id',k.id,'domains',k.domains)`, { stage: 'send', locks: 'take', mails: admissionMails(runtime, out),
+  const decision = await admission(runtime, sql`k.workspace_id`, sql`jsonb_build_object('id',k.id,'domains',k.domains,'sender',k.sender_id)`, { stage: 'send', locks: 'take', mails: admissionMails(runtime, out),
     ...(at ? scheduledCharges(runtime, out, at) : charges(runtime, out)), ...(options.campaign ? { campaign: options.campaign } : {}) },
     claim && sql`CASE WHEN EXISTS (SELECT FROM candidate_ineligible) THEN '{}'::jsonb ELSE ${JSON.stringify({ claim: { ...claim, receipt } })}::jsonb END`, assets);
   const keyRead = claim ? sql`CASE WHEN EXISTS (SELECT FROM candidate_ineligible) THEN coalesce(
@@ -488,7 +490,7 @@ async function admitSends(call: SendCall, body: unknown, out: Outgoing[], identi
     ORDER BY r.ord, d.n`}
   ), state AS MATERIALIZED (
     SELECT k.*, CASE WHEN k.used IS NULL THEN jsonb_build_object('previous',NULL,'busy',true) WHEN k.used<=k.max_requests AND k.permissions ?| ARRAY['manage','send'] THEN coalesce(${keyRead}, ${decision}) END s FROM principal k
-  ), raw_submitted AS MATERIALIZED (SELECT k.workspace_id,k.id AS actor_id,m.ord,m.id,m.hash,m.email,m.screened,m.count_screened,m.marketing,m.destinations,m.reply_authors,
+  ), raw_submitted AS MATERIALIZED (SELECT k.workspace_id,k.id AS actor_id,k.sender_id,m.ord,m.id,m.hash,m.email,m.screened,m.count_screened,m.marketing,m.destinations,m.reply_authors,
       m.snapshot||jsonb_build_object('region',x->>'region')||CASE WHEN jsonb_typeof(x->'binding')='object' THEN jsonb_build_object('binding',x->'binding') ELSE '{}' END AS snapshot
     FROM state k,submitted_rows m CROSS JOIN LATERAL (SELECT k.s->'mails'->m.ord AS x) r
     WHERE k.s->>'allowed'='true'
@@ -496,8 +498,8 @@ async function admitSends(call: SendCall, body: unknown, out: Outgoing[], identi
   -- Reported only for a send the decision allowed: a refusal (or a replay) answers first, as before.
   ineligible AS MATERIALIZED (SELECT i.* FROM candidate_ineligible i WHERE EXISTS (SELECT FROM state k WHERE k.s->>'allowed'='true')),
   submitted AS MATERIALIZED (SELECT * FROM raw_submitted WHERE NOT EXISTS (SELECT 1 FROM ineligible)),
-  inserted AS (INSERT INTO sending_emails(id,workspace_id,actor_key_id,region,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,screened,status,scheduled_at)
-    SELECT id,workspace_id,actor_id,snapshot->>'region',snapshot->>'from',snapshot->'to',snapshot->'cc',snapshot->'bcc',snapshot->>'subject',snapshot,${sim},screened,${at ? 'scheduled' : 'queued'},${at ?? null}::timestamptz FROM submitted),
+  inserted AS (INSERT INTO sending_emails(id,workspace_id,actor_key_id,region,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,screened,status,scheduled_at,sender_id)
+    SELECT id,workspace_id,actor_id,snapshot->>'region',snapshot->>'from',snapshot->'to',snapshot->'cc',snapshot->'bcc',snapshot->>'subject',snapshot,${sim},screened,${at ? 'scheduled' : 'queued'},${at ?? null}::timestamptz,sender_id FROM submitted),
   ${out.some(m => m.countScreened) ? sql`screen_counted AS (${countScreened(sql`SELECT workspace_id, 0 AS rejected FROM submitted WHERE count_screened AND hosted_real_cost(destinations) > 0`)}),` : sql``}
   ${at ? sql`scheduled AS (${scheduledEvent(sql`SELECT workspace_id,id FROM submitted`, 'scheduled', at, sim)}), release AS (${queueRelease(sql`SELECT workspace_id,id FROM submitted`, at)}),` : sql``}
   links AS (INSERT INTO sending_attachment_links(workspace_id,attachment_id,owner_type,owner_id) SELECT workspace_id,a,'email',id FROM submitted,jsonb_array_elements_text(snapshot->'attachments') a),
@@ -661,7 +663,8 @@ export async function tryAtomicKeyAdmission(c:Ctx,credentialCtes:(charge?:SQL)=>
   const input=parsed.data,mails='emails' in input?input.emails:[input];
   // Fall through to the authenticated handler whenever front-door content screening may run (keeps Jev/JevF outside DB locks).
   if (mayScreenAtAccept(c.env, mails)) return;
-  if(('replyAddressId' in input && input.replyAddressId)||('replyMailboxId' in input && input.replyMailboxId)||('scheduledAt' in input && input.scheduledAt)||mails.some(m=>m.template || m.kind==='marketing' || isBuiltinHost(c.env.config,m.from.split('@')[1]!) || m.attachments.some(a=>a.includes('\0')) || m.headers?.some(h=>h.name.toLowerCase()==='in-reply-to')))return;
+  // A send that names a sender is resolved by its handler (senders/gate.ts sendThrough).
+  if(input.senderId!==undefined||('replyAddressId' in input && input.replyAddressId)||('replyMailboxId' in input && input.replyMailboxId)||('scheduledAt' in input && input.scheduledAt)||mails.some(m=>m.template || m.kind==='marketing' || isBuiltinHost(c.env.config,m.from.split('@')[1]!) || m.attachments.some(a=>a.includes('\0')) || m.headers?.some(h=>h.name.toLowerCase()==='in-reply-to')))return;
   const key=c.req.header('Idempotency-Key');if(key!==undefined && !validIdempotencyKey(key))return;
   if(batch && batchContent(mails)>SEND_LIMITS.batchContentChars)return;
   // The statement authenticates the key and answers 401, 429 and 403 before any admission answer. A duplicate of a
