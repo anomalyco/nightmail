@@ -1502,7 +1502,9 @@ pub mod tests {
     /// The status of a health endpoint's answer.
     pub async fn health(addr: SocketAddr) -> String {
         let mut tcp = TcpStream::connect(addr).await.unwrap();
-        tcp.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
+        tcp.write_all(b"GET /health HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
         let mut answer = String::new();
         tcp.read_to_string(&mut answer).await.unwrap();
         answer[9..12].to_owned()
@@ -2110,36 +2112,40 @@ pub mod tests {
     }
     #[tokio::test]
     async fn a_large_message_holds_all_its_slots_but_its_network_share() {
-        // Four check slots in all, and one of them its network may hold.
-        let lab = Lab::with(Settings {
-            scans: 4,
-            ..Settings::default()
-        })
-        .await;
         let large = [&vec![b'x'; 21 << 20][..], b"\r\n"].concat();
-        lab.checks.set_slow_scans(SlowScans::Quarantine);
-        lab.checks.script([Scan::Delay(Duration::from_secs(5))]);
-        let (address, network) = lab.server.slots.of("127.0.0.1".parse().unwrap());
-        let clock = still();
-        let mut client = lab.open().await;
-        client.envelope(&[TO]).await.unwrap();
-        client.begin().await;
-        client.send(&stuffed(&large)).await;
-        // Three of all four, the one its network may hold, and three of the address's four.
-        until(|| lab.server.scans.available_permits() == 1).await;
-        really(Duration::from_millis(100)).await;
-        assert_eq!(lab.server.scans.available_permits(), 1);
-        assert_eq!(network.available_permits(), 0);
-        assert_eq!(address.available_permits(), 1);
-        drop(clock);
-        let reply = fast(client.reply()).await;
-        lab.arrived(&reply, &large);
-        until(|| lab.server.scans.available_permits() == 4).await;
-        assert_eq!(
-            (address.available_permits(), network.available_permits()),
-            (4, 1)
-        );
-        lab.holds(&[]);
+        // A three-slot message takes three host slots. Each smaller share limits only its own tier.
+        // A four-slot host defaults to three per address and network; also exercise a narrower network.
+        for (shares, free, restored) in [(None, (0, 0), (3, 3)), (Some((4, 1)), (1, 0), (4, 1))] {
+            let lab = Lab::with(Settings {
+                scans: 4,
+                slot_shares: shares,
+                ..Settings::default()
+            })
+            .await;
+            lab.checks.set_slow_scans(SlowScans::Quarantine);
+            lab.checks.script([Scan::Delay(Duration::from_secs(5))]);
+            let (address, network) = lab.server.slots.of("127.0.0.1".parse().unwrap());
+            let clock = still();
+            let mut client = lab.open().await;
+            client.envelope(&[TO]).await.unwrap();
+            client.begin().await;
+            client.send(&stuffed(&large)).await;
+            until(|| lab.server.scans.available_permits() == 1).await;
+            really(Duration::from_millis(100)).await;
+            assert_eq!(lab.server.scans.available_permits(), 1);
+            let remaining = (address.available_permits(), network.available_permits());
+            assert_eq!(remaining, free, "while checking with {shares:?}");
+            drop(clock);
+            let reply = fast(client.reply()).await;
+            lab.arrived(&reply, &large);
+            until(|| lab.server.scans.available_permits() == 4).await;
+            assert_eq!(
+                (address.available_permits(), network.available_permits()),
+                restored,
+                "after checking with {shares:?}"
+            );
+            lab.holds(&[]);
+        }
     }
     #[test]
     fn a_message_weighing_all_the_slots_leaves_one_of_them_free() {
@@ -3770,6 +3776,7 @@ pub mod tests {
                 handshakes: 0,
                 arriving_bytes: 0,
                 auth_bytes: None,
+                probe: None,
             },
             false,
         );
