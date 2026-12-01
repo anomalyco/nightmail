@@ -19,7 +19,7 @@ tuple_counts = {"type":"object", "patternProperties":{
     ("^" + wire.names(f.STAGES) + "/[2-5][0-9]{2}:" + wire.names(f.REASONS) + ":" + wire.names(f.WRITE) + "$"):integer}, "additionalProperties":False}
 minute = obj({**dict.fromkeys(f.MINUTE,count), "replies":tuple_counts, "closed":boolean,
               "at":{"type":"string","pattern":r"^\d{4}-\d\d-\d\dT\d\d:\d\d:00Z$"}})
-common = {**dict.fromkeys(f.NUMBERS - {"v"},count), **dict.fromkeys(
+common = {"v":{"enum":[1]}, **dict.fromkeys(f.NUMBERS,count), **dict.fromkeys(
     ("reason","last_rpc_reason","spool_reason","close_reason"),nullable(choices(f.REASONS))),
     "slot":nullable(choices(["A","B"])), "stage":nullable(choices(f.STAGES)), "write_state":nullable(choices(f.WRITE)),
     "reply_counts":tuple_counts, "working":boolean, "ready":boolean,
@@ -45,18 +45,21 @@ host = {**clock, "minutes":array(minute,2), "boot_id":{"type":"string","pattern"
                                                  "object_mismatch","object_check_failed","db_write_failed","commit_refused"})]})}
 os_sample = {**clock,"memoryPct":number,"diskPct":number,"at":integer,"clock_warning":integer,
              **dict.fromkeys(("fd_free","conntrack_free","dnssec_good","dnssec_bogus","signature_age_s"),count)}
+# Older OS ticks have no projection-loss fields. Both counters are optional during the rollout.
+loss = {"projection_loss":obj(dict.fromkeys(f.CODES | {"other"}, wire.UINT)), "projection_loss_total":wire.UINT}
 extra = {"MX_HOST":host, "MX_MESSAGE":{**clock,"spamNotScanned":boolean,"scanAttempted":boolean,"commitFailed":boolean},
          "MX_SPAM_NOT_SCANNED":{"mailScan":boolean},"MX_SPAM_SCAN_UNFINISHED":{"mailScan":boolean}}
 
 # Reference common fields once. Validate the discriminator pair separately so a heartbeat cannot masquerade as an OS tick.
 codes = f.CODES | {"MX_HOST_OS"}
-fields = {**common, **host, **os_sample, **extra["MX_MESSAGE"], "mailScan":boolean,
+fields = {**common, **host, **os_sample, **loss, **extra["MX_MESSAGE"], "mailScan":boolean,
           "code":choices(codes), "message":choices(codes)}
 fact = obj(fields,"code","message")
 fact["oneOf"] = [obj({key:({"enum":[code]} if key in ("code","message") else {})
-                      for key in ({"code","message"} | (set(os_sample) if code == "MX_HOST_OS" else set(common) | set(extra.get(code,{}))))},
+                      for key in ({"code","message"} | ((set(os_sample) | set(loss)) if code == "MX_HOST_OS" else set(common) | set(extra.get(code,{}))))},
                      "code","message",*(sorted(os_sample) if code == "MX_HOST_OS" else ())) for code in sorted(codes)]
-# The legacy branch has no version field. Versioned records cannot fall through it to bypass their contract.
+# The old shipper retained v=1 but never emitted the wire timestamp or level. Its closed model
+# stays disjoint from the complete records; retire it only after both old queues have drained.
 enrichment = {"MX_SESSION":{}, "MX_MESSAGE":extra["MX_MESSAGE"],
               "MX_HOST":{"illegal_5xx":integer,"unplanned_restart":boolean,"ack_clock_known":boolean}}
 versioned = []

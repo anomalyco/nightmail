@@ -1,6 +1,6 @@
 """Check that undoing each MX guard breaks its offline verifier. Run after the restored suite passes.
 
-The optional case number replays one undo; 207 and 208 are Rust checks run separately on the Studio.
+The optional case number replays one undo; 207, 208 and 253 are Rust checks run separately on the Studio.
 Cases use independent copies of the current checkout and share only the installed dependencies.
 """
 import argparse
@@ -197,7 +197,7 @@ CASES = [
     Undo(86, 'partial log acknowledgement', 'host/ship.py',
          'print("CloudWatch omitted out-of-window log events", file=sys.stderr)', 'raise RuntimeError("rejected events")', 'host', 'RuntimeError: rejected events'),
     Undo(87, 'batch byte boundary', 'host/ship.py',
-         'if size and size+cost > MAX_BATCH: break', 'if False: break', 'host'),
+         'size + cost > MAX_BATCH or ', '', 'host'),
     Undo(88, 'large journal records', 'host/ship.py',
          '"--all", ', '', 'host'),
     Undo(89, 'two clock ticks', 'host/ship.py',
@@ -466,7 +466,7 @@ CASES = [
          '"sessions data checks commits"', '"sessions data checks commits other"', "records", 'AssertionError: gateway/intake record shape differs: MX_HOST.in_flight'),
     Undo(223, 'Bodyless-session and sampled-out maps admit only registered reasons', 'host/record_model.py',
          'BY_REASON = histogram(names(REASONS))', 'BY_REASON = histogram("[a-z0-9_]+")', "records", 'AssertionError: projector exported an unregistered refusal reason'),
-    Undo(224, 'Direct intake rejects foreign tuple keys', 'host/record_model.py',
+    Undo(224, 'Shared reply-tuple guard strips unregistered reasons in projection', 'host/record_model.py',
          '+ names(REASONS) + ":" + names(WRITES)', '+ "[a-z0-9_]+" + ":" + names(WRITES)', "records", 'AssertionError: projector exported an unregistered reply tuple'),
     Undo(225, 'Illegal-5xx uses every bucket and never sums snapshots', 'host/facts.py',
          'max(counts(bucket["replies"], WIRE_REASONS)[1]', 'sum(counts(bucket["replies"], WIRE_REASONS)[1]', "records", 'AssertionError: maximum of exact counters across all nine buckets'),
@@ -496,6 +496,34 @@ CASES = [
          'len(REFUSAL_REASONS)), "uniqueItems"', '999), "uniqueItems"', "records", 'AssertionError: refusal set must be bounded by the registry'),
     Undo(238, 'Preserve the producer order of refusal reasons', 'host/record_model.py',
          'return items  # Keep', 'return sorted(items) if model.get("uniqueItems") else items  # Keep', "records", 'AssertionError: wire projection differs: MX_SESSION'),
+    Undo(239, 'Reassemble the final Docker fragment', 'host/ship.py',
+         'return data\n', 'return value\n', 'records', 'AssertionError: split heartbeat never delivered'),
+    Undo(240, 'Never checkpoint a half-read record', 'host/ship.py',
+         'if reader.fragments:\n            flush()', 'if False:\n            flush()', 'records', 'AssertionError: checkpoint inside a fragment'),
+    Undo(241, 'Bound partial record bytes', 'host/ship.py',
+         'or len(data) + len(chunk) > MAX_BATCH', '', 'host', 'AssertionError: partial reassembly exceeded byte limit'),
+    Undo(242, 'Accept the previous versioned projection', 'intake.py',
+         '"v":{"enum":[1]}, **dict.fromkeys(f.NUMBERS,count)', '**dict.fromkeys(f.NUMBERS,count)', 'records', 'AssertionError: previous shipper projection rejected'),
+    Undo(243, 'Isolate a validator-rejected row without losing neighbours', 'host/ship.py',
+         'deliver(url, records[middle:], loss)', 'pass', 'host', 'AssertionError: validator must isolate one bad row'),
+    Undo(244, 'Persist rejected projections by bounded record type', 'host/facts.py',
+         'count_loss(losses, code)', 'pass', 'host', 'AssertionError: persist losses with cursor'),
+    Undo(245, 'OS tick carries the loss since the last acknowledged tick', 'host/ship.py',
+         'projection_loss_total=min(sum(loss.values()), 2**53-1)', 'projection_loss_total=0', 'host', 'AssertionError: OS tick must report per-type losses'),
+    Undo(246, 'An increase in projection loss pages', 'alarms.ts',
+         'ns, "ProjectionLoss", "Sum", 1', 'ns, "ProjectionLoss", "Sum", 2', 'on', 'AssertionError: projection loss must page on increase'),
+    Undo(247, 'Intake admits the versioned restart enrichment', 'intake.py',
+         '"illegal_5xx":integer,"unplanned_restart":boolean,"ack_clock_known":boolean', '"illegal_5xx":integer,"ack_clock_known":boolean', 'records', 'AssertionError: missing enrichment: MX_HOST.unplanned_restart'),
+    Undo(248, 'Intake admits the versioned failed commit enrichment', 'intake.py',
+         '"commitFailed":boolean', '"oldCommitFlag":boolean', 'records', 'AssertionError: missing enrichment: MX_MESSAGE.commitFailed'),
+    Undo(249, 'Versioned refused commit is actually enriched', 'host/facts.py',
+         'result["commitFailed"] = True', 'result["commitFailed"] = result.get("v") != 1', 'records', 'AssertionError: versioned refused commit must signal failure'),
+    Undo(250, 'Premerge catches stale generated intake shape', 'intake-shape.json',
+         '"MX_HOST.budgets.*": [', '"MX_HOST.budgets.*": ["unexpected",', 'records', 'AssertionError: stale intake-shape.json: MX_HOST.budgets.*'),
+    Undo(251, 'Stage matches the producer vocabulary', '../gateway/core/src/reason.rs',
+         'Self::Body => "body"', 'Self::Body => "changed"', 'records', 'AssertionError: gateway/intake Stage vocabulary differs'),
+    Undo(252, 'Written matches the producer vocabulary', '../gateway/mailgw/src/mx/records.rs',
+         'Self::No => "none"', 'Self::No => "changed"', 'records', 'AssertionError: gateway/intake Written vocabulary differs'),
 ]
 
 
@@ -542,7 +570,7 @@ def main():
         parser.error("unknown non-Rust case")
     # Snapshot only versioned inputs, taking their current working contents (including local fixes).
     repo = PROJECT.parent
-    inputs = ["mx-infra/", "api/src/mail-controls.ts", "gateway/mailgw/src/mx/records.schema.json", "gateway/core/src/reason.rs"]
+    inputs = ["mx-infra/", "api/src/mail-controls.ts", "gateway/mailgw/src/mx/records.schema.json", "gateway/mailgw/src/mx/records.rs", "gateway/core/src/reason.rs"]
     files = subprocess.check_output(["git", "ls-files", "-z", "--", *inputs], cwd=repo)
     with tempfile.TemporaryDirectory(prefix="mx-reversion-inputs-") as directory:
         source = Path(directory)

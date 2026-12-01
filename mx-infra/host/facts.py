@@ -88,15 +88,21 @@ def message_signals(result):
             or result.get("reason") == "commit_encode"):
         result["commitFailed"] = True
 
-def project(event):
+def count_loss(loss, code, amount=1):
+    key = code if isinstance(code, str) and code in CODES else "other"
+    loss[key] = min(2**53-1, loss.get(key, 0) + amount)
+
+def project(event, losses=None):
     code = event.get("code", event.get("message"))
     if not one(code, CODES) or event.get("id") == "probe" or event.get("probe") is True:
         return None
-    if code in RECORDS and "v" in event:
+    if code in RECORDS and ("v" in event or {"timestamp","level","boot_id","seq"} <= event.keys()):
         try:
             result = project_value(event, RECORDS[code])
         except (KeyError, ValueError):
-            # One malformed journal row must not poison the whole batch or fall back to the legacy format.
+            if losses is not None:
+                count_loss(losses, code)
+            # Never fall back to the partial legacy projection on a malformed wire record.
             return None
         result["message"] = code
         if code == "MX_MESSAGE":

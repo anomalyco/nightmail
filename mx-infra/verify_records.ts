@@ -2,7 +2,7 @@
 // No git refs, network, cloud credentials, or separately maintained list of expected wire paths.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { Validator, type Schema } from "jsonschema";
 
 const here = new URL("./", import.meta.url);
@@ -41,21 +41,43 @@ function walk(path: string, model: Schema, extra: string[] = []) {
 for (const model of alternatives) {
   if (model.oneOf) { // unversioned legacy diagnostics
     assert.equal(model.additionalProperties,false);
-    assert.ok(!Object.hasOwn(model.properties!,"v"),"versioned records must not match the legacy branch");
+    assert.ok(!Object.hasOwn(model.properties!,"timestamp"),"complete wire rows must not match the old projection");
     continue;
   }
   const code = model.properties?.code.enum?.[0];
   assert.ok(added[code] && !paths[code],"unknown or duplicate versioned record: "+code);
+  for (const key of added[code]) assert.ok(Object.hasOwn(model.properties!,key),"missing enrichment: "+code+"."+key);
   walk(code,model,added[code]);
 }
 for (const path of new Set([...Object.keys(contract),...Object.keys(paths)])) {
   assert.deepEqual(paths[path],contract[path]?.slice().sort(),"gateway/intake record shape differs: "+path);
 }
 
-const registry = readFileSync(new URL("core/src/reason.rs",gateway),"utf8").split("reasons! {")[1].split("\n}")[0];
+// Regenerate from the actual intake model, never from the producer's file.
+const snapshot = new URL("intake-shape.json",here);
+const sortedPaths = Object.fromEntries(Object.keys(paths).sort().map(path => [path,paths[path]]));
+if (process.argv.includes("--write-shape")) writeFileSync(snapshot,JSON.stringify(sortedPaths,null,2)+"\n");
+const accepted = JSON.parse(readFileSync(snapshot,"utf8"));
+for (const path of new Set([...Object.keys(paths),...Object.keys(accepted)])) {
+  assert.deepEqual(accepted[path],paths[path],"stale intake-shape.json: "+path);
+}
+
+const reasonSource = readFileSync(new URL("core/src/reason.rs",gateway),"utf8");
+const recordSource = readFileSync(new URL("mailgw/src/mx/records.rs",gateway),"utf8");
+function vocabulary(source: string, name: string) {
+  const impl = source.split("impl "+name+" {")[1].split("\n}")[0];
+  return [...impl.matchAll(/Self::\w+ => "([a-z_]+)"/g)].map(m => m[1]).sort();
+}
+const stages = vocabulary(reasonSource,"Stage"), writes = vocabulary(recordSource,"Written");
+const registry = reasonSource.split("reasons! {")[1].split("\n}")[0];
 const reasons = [...registry.matchAll(/^\s*\w+\s*=\s*"([a-z0-9_]+)",/gm)].map(m => m[1]).sort();
 const sessionModel = alternatives.find(m => m.properties?.code.enum?.[0] === "MX_SESSION")!;
 assert.deepEqual(sessionModel.properties!.reason.anyOf![0].enum,reasons,"gateway/intake reason registry differs");
+
+for (const model of alternatives.filter(m => ["MX_SESSION","MX_MESSAGE"].includes(m.properties?.code.enum?.[0]))) {
+  assert.deepEqual(model.properties!.stage.enum,stages,"gateway/intake Stage vocabulary differs");
+  assert.deepEqual(model.properties!.write_state.enum,writes,"gateway/intake Written vocabulary differs");
+}
 
 // Independent wire examples. Use different values in every minute and timing so projection cannot swap fields.
 const common = {timestamp:"2026-11-30T12:34:56.123456Z",level:"INFO",v:1,slot:"A",boot_id:"ba".repeat(16),seq:350};
@@ -83,7 +105,11 @@ const allReplies = Object.fromEntries(reasons.map((reason,i) => [`rcpt/451:${rea
 const wire = [session,message,host,{...message,verdicts},{...host,log:null,slot:null,
   minutes:[{...minutes[8],sessions_without_body:allReasons,sampled_out:allReasons,replies:allReplies}]},
   {...session,stage:"command",reply_code:221,reply_class:2,reason:"quit",refusals:[],commands:1,mail_n:0,rcpt_n:0,data_n:0,reply_counts:{"command/221:quit:written":1}},
-  {...message,body_bytes:0}];
+  {...message,body_bytes:0,commit_tries:1,commit_state:"refused"},
+  ...stages.map((stage,i) => ({...session,stage,write_state:writes[i % writes.length]}))];
+// Put Docker part 1 at physical row 256, then resume from the in-memory read position.
+// The on-disk cursor still points at a complete row, including when replay starts after a crash.
+const largeHost = {...host,minutes:minutes.map(m => ({...m,replies:allReplies}))};
 const invalidHost = {...host,minutes:[...minutes,minutes[8]]};
 const unsafe = {...host,minutes:[{...minutes[0],replies:{"rcpt/550:private_text:written":12},
   sessions_without_body:{private_text:3,conn_ip:2},sampled_out:{private_text:1}}]};
@@ -96,10 +122,12 @@ const scannerEvents = [
   {...message,id:"probe"},
 ];
 const project = `import json, sys
-from ship import project, clock_quality
+from ship import project, clock_quality, heartbeat
 facts = [project(event) for event in json.load(sys.stdin)]
 for fact in facts:
-    if fact and fact["code"] in ("MX_HOST","MX_MESSAGE"):
+    if fact and fact["code"] == "MX_HOST":
+        heartbeat(fact, "new", {"boot":"old","container":"previous"}, None, {"at":1,"clock_error_ms":75,"ack_clock_known":True}, 1)
+    elif fact and fact["code"] == "MX_MESSAGE":
         clock_quality(fact, {"at":1,"clock_error_ms":75,"ack_clock_known":True}, 1)
 print(json.dumps(facts))`;
 const projected = JSON.parse(execFileSync("python3",["-B","-c",project],{cwd:new URL("host/",here),
@@ -111,6 +139,18 @@ for (const [i,record] of wire.entries()) {
   assert.ok(fact,"projector dropped "+record.code);
   assert.deepEqual(Object.fromEntries(Object.keys(record).map(key => [key,fact[key]])),record,"wire projection differs: "+record.code);
   assert.ok(valid(fact),"intake rejected projected "+record.code);
+}
+assert.equal(projected[2].unplanned_restart,true,"versioned boot change must mark unplanned restart");
+assert.equal(projected[6].commitFailed,true,"versioned refused commit must signal failure");
+// What the previous shipper sent: v survived; wire timestamp, level and producer-only fields did not.
+const oldFacts = [
+  {code:"MX_HOST",v:1,slot:"B",seq:12,boot_id:host.boot_id,minutes:[{replies:{"rcpt/550:unclaimed:written":1}}],ack_clock_known:false},
+  {code:"MX_SESSION",v:1,seq:13,stage:"data",reason:"upload_ip",reply_counts:{"data/452:upload_ip:written":1}},
+  {code:"MX_MESSAGE",v:1,seq:14,commit_tries:1,commit_state:"refused",commitFailed:true,clock_error_ms:null,ack_clock_known:false},
+];
+for (const old of oldFacts) {
+  assert.ok(valid({...old,message:old.code}),"previous shipper projection rejected: "+old.code);
+  assert.ok(!valid({...old,message:old.code,v:2}),"unknown projection version accepted");
 }
 assert.deepEqual([projected[0].code,projected[0].illegal_5xx,projected[0].scanAttempted],
   ["MX_SESSION",undefined,undefined],"pre-body DATA refusal must remain a sampled session, not a message alarm");
@@ -151,4 +191,18 @@ for (const bad of [invalidHost,unsafe,{...session,weight:-1},{...session,weight:
   {...message,verdicts:{...verdicts,spf:"arbitrary"}}, {...message,weight:1}]) {
   assert.ok(!valid(JSON.parse(JSON.stringify({...bad,message:bad.code}))),"intake accepted malformed "+bad.code);
 }
+const lossCheck = `import json,sys
+from facts import project
+loss = {}
+for event in json.load(sys.stdin):
+    assert project(event, loss) is None
+print(json.dumps(loss))`;
+const {v: omitted, ...missingVersion} = session;
+assert.deepEqual(JSON.parse(execFileSync("python3",["-B","-c",lossCheck],{cwd:new URL("host/",here),
+  input:JSON.stringify([missingVersion,{...session,stage:"new_stage"},{...message,v:2},{...host,log:{}}]),encoding:"utf8"})),
+  {MX_SESSION:2,MX_MESSAGE:1,MX_HOST:1},"malformed wire records must count only their bounded type");
+const assembled = JSON.parse(execFileSync("python3",["-B","verify_host.py","--split-heartbeat"],{cwd:here,
+  input:JSON.stringify(largeHost),encoding:"utf8"}));
+assert.deepEqual(assembled.minutes,largeHost.minutes,"split heartbeat lost a minute or reply count");
+assert.ok(valid(assembled),"intake rejected reassembled heartbeat");
 console.log(`MX record shapes: ${Object.keys(paths).length} wire paths agree; ${reasons.length} registered reasons; session refusal sets and all nine minute buckets round-trip.`);
