@@ -1,14 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
+import { Link } from 'react-router'
 import { useQueryClient } from '@tanstack/react-query'
-import { ArrowUpRight, Send } from 'lucide-react'
+import { ArrowUpRight, Check, Send } from 'lucide-react'
 import { Button, ButtonLink, CopyButton, ErrorText, Kbd, SecretCode, Tabs } from '../../components/ui'
-import { useApiMutation, usePublicOrigin, useSession, useWorkspaceAccess } from '../../data/context'
+import { PrivateAddress } from '../../components/PrivateAddress'
+import { useApiDef, useApiMutation, usePublicOrigin, useRegion, useSession, useWorkspaceAccess } from '../../data/context'
+import { queries } from '../../data/queries'
 import { invalidate, resourceOf } from '../../data/invalidation'
 import { usePrefetchRoute } from '../../data/prefetch'
-import type { ApiKeyInput, Domain } from '../../data/types'
+import { pendingEmailStatuses, type ApiKeyInput, type Domain } from '../../data/types'
+import { label } from '../../lib/format'
 import { analytics } from '../../lib/analytics'
 import { AgentPromptPanel, MaskedText, agentPrompt, useAgentSetup } from '../docs/agent-setup'
-import { TestSentLine, TestSentSizer, sendLanguages, sendSnippets } from '../docs/first-send'
+import { sendLanguages, sendSnippets, useSettlingEmail } from '../docs/first-send'
 import { useTestSend } from '../docs/test-send'
 import { useDomain } from '../settings/domain-records'
 import { BUILTIN_CAPS, BUILTIN_UNSUPPORTED, builtinLimitsText } from '../../../../api/src/domains/builtin-limits'
@@ -35,11 +39,13 @@ function useWarmOverview() {
 
 /**
  * Get started: the whole screen at once, as if the account were already set up (a new workspace's sending is ready about
- * 5 s after sign-up, and nothing here needs to wait for it). The default is setting up with your coding agent: the prompt,
- * whose copy gives the agent its own key, and its live status; By hand is an API key and a send example that runs as it is.
- * Under both, an optional test email to yourself (pressed early, it goes out by itself once sending is ready), and Skip to
- * the dashboard. `domainId` is the domain the first sends go from: Hosted's built-in domain (null for the moment its
- * Hosted mail is still being written) or a domain of your own just verified. `onFinish` ends onboarding: the dashboard
+ * 5 s after sign-up, and nothing here needs to wait for it). It leads with the first email, one press that sends it to
+ * your own address (pressed early, it goes out by itself once sending is ready), whose line then says it was delivered,
+ * asks for a reply and says when the reply comes in. Then setting up with your coding agent: the prompt, whose copy gives
+ * the agent its own key, and its live status; By hand is an API key and a send example that runs as it is. Until the first
+ * email is sent it holds the screen's one filled button; then the agent's Copy (or By hand's Create API key) takes it.
+ * Skip to the dashboard closes the column. `domainId` is the domain the first sends go from: Hosted's built-in domain
+ * (null for the moment its Hosted mail is still being written) or a domain of your own just verified. `onFinish` ends onboarding: the dashboard
  * opens, or the page a link goes to.
  */
 export function GetStarted({ domainId, onFinish }: { domainId: string | null; onFinish: () => void }) {
@@ -55,6 +61,10 @@ export function GetStarted({ domainId, onFinish }: { domainId: string | null; on
   const [enter, setEnter] = useState<'left' | 'right' | null>(null)
   // Once something here is done (a prompt copied, a key made, a test sent), Skip reads as going on to the dashboard.
   const [acted, setActed] = useState(false)
+  // The first email leads until it has gone (or failed): then the setup below it takes the filled button. Without an
+  // address of your own to send it to there is no first email, and the setup leads from the start.
+  const [sentFirst, setSentFirst] = useState(false)
+  const firstDone = sentFirst || !identity?.email
   const shown = useRef(false)
   useEffect(() => { if (!shown.current) { shown.current = true; analytics().track('onboarding', 'start/shown') } }, [])
   useStepKeys({ enter: onFinish })
@@ -96,19 +106,19 @@ export function GetStarted({ domainId, onFinish }: { domainId: string | null; on
     <div className="onboarding-intro">
       <h1 className="onboarding-title">Get started</h1>
     </div>
+    <FirstEmail domain={testDomain} sends={sends} recheck={() => void domain.refetch()} onLeave={onFinish} onSent={() => { setActed(true); rewarm() }} onSettled={rewarm} onDone={() => setSentFirst(true)} />
     <div className="onb-start">
       <Tabs label="How to start" value={tab} onValueChange={pick} items={tabs} />
-      {/* Both panels share one cell: the taller sets its height, so switching moves nothing below them. */}
+      {/* One panel at a time, each as tall as it is: Skip keeps to the foot of the page, so switching moves nothing else. */}
       <div className="onb-panels">
         <section className="onb-panel onb-panel--agent" {...panel('agent')}>
-          <AgentPromptPanel value={copyPrompt} preview={preview} setup={setup} idle="Paste it into your coding agent." line="Paste it into your coding agent." />
+          <AgentPromptPanel value={copyPrompt} preview={preview} setup={setup} idle="Paste it into your coding agent." line="Paste it into your coding agent." variant={firstDone ? 'primary' : 'secondary'} collapsed />
         </section>
         <section className="onb-panel" {...panel('hand')}>
-          <ByHand from={name} onCreated={() => setActed(true)} />
+          <ByHand from={name} lead={firstDone} onCreated={() => setActed(true)} />
         </section>
       </div>
     </div>
-    <TestEmail domain={testDomain} sends={sends} recheck={() => void domain.refetch()} onLeave={onFinish} onSent={() => { setActed(true); rewarm() }} onSettled={rewarm} />
     <div className="onboarding-actions">
       <Button onClick={onFinish} data-analytics={acted ? 'onboarding/finish' : 'onboarding/skip'}>
         <span className="onboarding-slot onb-finish-label"><span data-active={!acted || undefined} aria-hidden={acted || undefined}>Skip to dashboard</span><span data-active={acted || undefined} aria-hidden={!acted || undefined}>Go to dashboard</span></span><Kbd aria-hidden="true">↵</Kbd>
@@ -117,23 +127,30 @@ export function GetStarted({ domainId, onFinish }: { domainId: string | null; on
   </div>
 }
 
-type TestPhase = { phase: 'idle' | 'waiting' | 'sending' } | { phase: 'sent'; id: string; ms: number; simulated?: boolean } | { phase: 'failed'; error: unknown }
-/** How long a test email pressed before the domain sends waits for it here; past that it is sent anyway, and the API holds
+/** One state of a slot (an .onboarding-slot cell): shown, or laid out but hidden from sight and from screen readers. */
+const slot = (on: boolean) => ({ 'data-active': on || undefined, 'aria-hidden': on ? undefined : true })
+
+type TestPhase = { phase: 'idle' | 'waiting' | 'sending' } | { phase: 'sent'; id: string; at: number } | { phase: 'failed'; error: unknown }
+/** How long a first email pressed before the domain sends waits for it here; past that it is sent anyway, and the API holds
  *  it until the domain is ready or says plainly why not. */
 const TEST_WAIT_MS = 25_000
+/** How long, after the first email is delivered, its line watches for the reply (one small read of received mail every 3 s). */
+const REPLY_WATCH_MS = 10 * 60_000
 
 /**
- * The optional test email to your own address. Pressed before the domain sends, it is accepted at once (the button shows
- * it sending) and goes out by itself when the domain's setup ends, so its "Sent through the API in N ms" is the send alone.
- * A failure says why, with Try again. Every line it shows sits in one cell, so nothing below moves as it changes.
+ * The first email, to your own address, from the domain that sends: one press. Pressed before the domain sends, it is
+ * accepted at once (the button shows it sending) and goes out by itself when the domain's setup ends. Its line names the
+ * address, then how it went: queued, delivered (and to reply to it), the reply once it comes in (any mail received after
+ * the send, read every 3 s for ten minutes), or why it failed, with Try again. Every line sits in one cell, so nothing
+ * below moves as it changes.
  */
-function TestEmail({ domain, sends, recheck, onLeave, onSent, onSettled }: { domain: { id: string; name: string } | null; sends: boolean; recheck: () => void; onLeave: () => void; onSent: () => void; onSettled: () => void }) {
+function FirstEmail({ domain, sends, recheck, onLeave, onSent, onSettled, onDone }: { domain: { id: string; name: string } | null; sends: boolean; recheck: () => void; onLeave: () => void; onSent: () => void; onSettled: () => void; onDone: () => void }) {
   const to = useSession()?.identity?.email ?? null
   const [state, setState] = useState<TestPhase>({ phase: 'idle' })
   const test = useTestSend(domain)
   const fire = () => {
     setState({ phase: 'sending' })
-    test.mutate(undefined, { onSuccess: data => { setState({ phase: 'sent', id: data.id, ms: data.ms, simulated: data.simulated }); onSent() }, onError: error => setState({ phase: 'failed', error }) })
+    test.mutate(undefined, { onSuccess: data => { setState({ phase: 'sent', id: data.id, at: Date.now() }); onSent(); onDone() }, onError: error => { setState({ phase: 'failed', error }); onDone() } })
   }
   // Waiting: the domain is read again each second, and the email goes the moment it sends (or after TEST_WAIT_MS, to the
   // API's own hold).
@@ -144,28 +161,41 @@ function TestEmail({ domain, sends, recheck, onLeave, onSent, onSettled }: { dom
     const poll = setInterval(recheck, 1000), giveUp = domain ? setTimeout(fire, TEST_WAIT_MS) : undefined
     return () => { clearInterval(poll); clearTimeout(giveUp) }
   }, [waiting, sends, domain?.id]) // eslint-disable-line react-hooks/exhaustive-deps
+  const sent = state.phase === 'sent' ? state : null
+  const status = useSettlingEmail(sent?.id, onSettled)
+  const delivered = status === 'delivered'
+  // The reply: the newest received mail, read while the line waits for it.
+  const { regionId } = useRegion()
+  const watching = delivered && !!sent && Date.now() - sent.at < REPLY_WATCH_MS
+  const received = useApiDef(queries.logs({ regionId, direction: 'received', page: 1, pageSize: 1 }), { enabled: watching, interval: () => sent && Date.now() - sent.at < REPLY_WATCH_MS ? 3000 : false })
+  const newest = received.data?.items[0]
+  const reply = sent && newest && newest.direction === 'received' && Date.parse(newest.at) >= sent.at - 5000 ? newest : null
   if (!to) return null
-  const busy = waiting || state.phase === 'sending', sent = state.phase === 'sent'
+  const busy = waiting || state.phase === 'sending'
   const press = () => { if (!busy && !sent) setState({ phase: 'waiting' }) }
-  const line = state.phase === 'sent' || state.phase === 'failed' ? state.phase : busy ? 'busy' : 'idle'
-  return <section className="onb-start-test" aria-label="Test email">
-    <div className="first-send-test">
-      <Button loading={busy} disabled={sent} onClick={press} data-analytics="onboarding/start/test"><Send size={14} aria-hidden />Send a test email</Button>
-      <span className="muted onboarding-slot onb-test-line" role="status">
-        <span data-active={line === 'busy' || undefined} aria-hidden={line !== 'busy' || undefined}>Sending…</span>
-        <span data-active={line === 'sent' || undefined} aria-hidden={line !== 'sent' || undefined}>{state.phase === 'sent' && <TestSentLine id={state.id} to={to} simulated={state.simulated} onLeave={onLeave} onSettled={onSettled} />}</span>
-        <span aria-hidden><TestSentSizer to={to} /></span>
-        <span data-active={line === 'failed' || undefined} aria-hidden={line !== 'failed' || undefined}>{state.phase === 'failed' && <>
-          <span className="onboarding-error"><ErrorText error={state.error} /></span> <button type="button" className="onb-retry" onClick={() => setState({ phase: 'waiting' })}>Try again</button>
-        </>}</span>
+  const line = state.phase === 'failed' ? 'failed' : busy ? 'busy' : !sent ? 'idle' : reply ? 'replied' : delivered ? 'delivered' : status && !pendingEmailStatuses.includes(status) ? 'other' : 'queued'
+  const at = (key: string) => slot(line === key)
+  return <section className="onb-first" aria-label="Your first email">
+    <Button variant={sent ? undefined : 'primary'} loading={busy} disabled={!!sent} data-done={sent ? true : undefined} onClick={press} data-analytics="onboarding/start/test">
+      <span className="onboarding-slot onb-first__label">
+        <span {...slot(!sent)}><Send size={14} aria-hidden />Send your first email</span>
+        <span {...slot(!!sent)}><Check size={14} aria-hidden />Sent</span>
       </span>
-    </div>
-    <p className="muted onb-start-time" data-shown={sent || undefined} aria-hidden={!sent || undefined}>Sent through the API in <strong className="onb-num">{`${Math.max(0, Math.round(state.phase === 'sent' ? state.ms : 0)).toLocaleString('en-US')} ms`}</strong></p>
+    </Button>
+    <span className="muted onboarding-slot onb-first__line" role="status">
+      <span {...at('idle')}>To <PrivateAddress value={to} /></span>
+      <span {...at('busy')}>Sending…</span>
+      <span {...at('queued')}>On its way to your inbox.</span>
+      <span {...at('delivered')}>Delivered. Reply to it from your inbox.</span>
+      <span {...at('replied')} className="onb-first__done"><Check size={14} aria-hidden />Your reply came in. {reply && <Link to={`/logs/${encodeURIComponent(reply.id)}`} onClick={onLeave}>Open it</Link>}</span>
+      <span {...at('other')}>{status ? label(status) : ''}. {sent && <Link to={`/logs/${encodeURIComponent(sent.id)}`} onClick={onLeave}>View in Logs</Link>}</span>
+      <span {...at('failed')}>{state.phase === 'failed' && <><span className="onboarding-error"><ErrorText error={state.error} /></span> <button type="button" className="onb-retry" onClick={() => setState({ phase: 'waiting' })}>Try again</button></>}</span>
+    </span>
   </section>
 }
 
 // By hand: a key that sends (shown once, here), then the first send with it from the domain, and the docs.
-function ByHand({ from, onCreated }: { from: string | null; onCreated: () => void }) {
+function ByHand({ from, lead, onCreated }: { from: string | null; lead: boolean; onCreated: () => void }) {
   const identity = useSession()?.identity, origin = usePublicOrigin()
   const create = useApiMutation((api, input: ApiKeyInput) => api.keys.create(input), undefined, false, invalidate.apiKeys)
   const [language, setLanguage] = useState('curl')
@@ -177,13 +207,14 @@ function ByHand({ from, onCreated }: { from: string | null; onCreated: () => voi
     <div className="onb-key">
       <div className="onboarding-slot onb-key__slot">
         <span data-active={!secret || undefined} aria-hidden={secret ? true : undefined}>
-          <Button variant="primary" loading={create.isPending} tabIndex={secret ? -1 : undefined} data-analytics="onboarding/start/key" onClick={() => create.mutate({ name: 'First API key', permissions: ['send'], domains: [] }, { onSuccess: onCreated })}>Create API key</Button>
+          <Button variant={lead ? 'primary' : undefined} loading={create.isPending} tabIndex={secret ? -1 : undefined} data-analytics="onboarding/start/key" onClick={() => create.mutate({ name: 'First API key', permissions: ['send'], domains: [] }, { onSuccess: onCreated })}>Create API key</Button>
         </span>
         <span className="ui-secret onb-key__secret" data-active={secret ? true : undefined} aria-hidden={secret ? undefined : true}>
           <SecretCode>{secret ?? ''}</SecretCode>{secret && <CopyButton value={secret} label="Copy API key" />}
         </span>
       </div>
-      {(create.error || secret) && <p className="muted onb-panel__line">{create.error ? <span className="onboarding-error"><ErrorText error={create.error} /></span> : 'Shown once: copy it now.'}</p>}
+      {/* Laid out from the start, so the key arriving moves nothing under it. */}
+      <p className="muted onb-panel__line" data-hidden={create.error || secret ? undefined : true} aria-hidden={create.error || secret ? undefined : true}>{create.error ? <span className="onboarding-error"><ErrorText error={create.error} /></span> : 'Shown once: copy it now.'}</p>
     </div>
     <div className="onb-send">
       <div className="developer-client-bar">
