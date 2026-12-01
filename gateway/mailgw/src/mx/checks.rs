@@ -129,33 +129,44 @@ async fn both(
     scan: impl Future<Output = Result<Scan, Unavailable>>,
 ) -> (Checked, Report) {
     let mut report = Report::default();
+    // What a scan found besides its verdicts goes into the report, also for a scan that decides the message.
+    let found = |scan: Scan| Report {
+        causes: scan.causes,
+        rspamd_ms: scan.rspamd_ms,
+        clamd_ms: scan.clamd_ms,
+    };
     let auth = async { Ok(timeout(BUDGET, auth).await) };
     let scan = async {
         match timeout(BUDGET, scan).await {
             Ok(Ok(scan)) => {
                 let verdict = match scan.virus {
-                    Virus::Found { official: true } => return Err(Checked::Virus),
+                    Virus::Found { official: true } => return Err((Checked::Virus, found(scan))),
                     Virus::Found { official: false } => Verdict::Fail,
-                    Virus::Unfinished => Verdict::ProcessingFailed,
+                    Virus::Unfinished(_) => Verdict::ProcessingFailed,
                     Virus::Clean => Verdict::Pass,
                 };
                 Ok(Some((scan.spam, verdict, scan)))
             }
-            Ok(Err(Unavailable(reason))) => Err(Checked::Unavailable(reason)),
+            Ok(Err(Unavailable(reason))) => Err((Checked::Unavailable(reason), Report::default())),
             Err(_) => Ok(None),
         }
     };
     let (auth, scan) = match tokio::try_join!(auth, scan) {
         Ok(checked) => checked,
-        Err(decided) => return (decided, report),
+        Err(decided) => return decided,
     };
     if auth.is_err() {
         report.causes.push(Reason::ChecksDeadline);
     }
     let scan = match scan {
         Some((spam, virus, scan)) => {
-            report.causes.extend(scan.causes);
-            (report.rspamd_ms, report.clamd_ms) = (scan.rspamd_ms, scan.clamd_ms);
+            let Report {
+                causes,
+                rspamd_ms,
+                clamd_ms,
+            } = found(scan);
+            report.causes.extend(causes);
+            (report.rspamd_ms, report.clamd_ms) = (rspamd_ms, clamd_ms);
             Some((spam, virus))
         }
         None => {
@@ -200,12 +211,14 @@ pub mod tests {
             tests::{Act, Fakes, action, clamd_says, rspamd_says},
         },
         session::tests::{
-            BODY, LATER, Lab, REFUSED, Random, Settings, TO, accepted, pass, soak_on, soak_settings,
+            BODY, LATER, Lab, Log, REFUSED, Random, Settings, TO, accepted, pass, soak_on,
+            soak_settings,
         },
         spool::Spool,
     };
     use super::*;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde_json::json;
     use std::{
         collections::{BTreeMap, HashMap, VecDeque},
         net::UdpSocket,
@@ -284,7 +297,7 @@ pub mod tests {
                 Scan::Found(spam, virus) => {
                     let virus = match virus {
                         Verdict::Pass => Virus::Clean,
-                        Verdict::ProcessingFailed => Virus::Unfinished,
+                        Verdict::ProcessingFailed => Virus::Unfinished(Reason::ClamdIncomplete),
                         Verdict::Fail | Verdict::Gray => Virus::Found { official: false },
                     };
                     (spam, virus)
@@ -486,6 +499,85 @@ pub mod tests {
         }
         assert_eq!(checking.lab.api.commits().len(), 4);
         checking.lab.holds(&[refusal]);
+    }
+    /// The scanners' lines say why, never a signature's name, rspamd's action, an error's words or anything of the
+    /// message; and the record of a message refused for a virus keeps the scan's times and causes.
+    #[tokio::test]
+    async fn scanner_lines_hold_no_names_and_a_virus_keeps_its_report() {
+        let (log, _guard) = Log::capture();
+        let checking = Checking::start(&[SPF]).await;
+        let virus = "550 5.7.1 Message refused: it contains a virus";
+        checking.scanners.rspamd.script([action("quarantine")]);
+        let official = clamd_says("stream: Eicar-Signature FOUND");
+        checking.scanners.clamd.script([official]);
+        assert_eq!(checking.lab.deliver(BODY).await, virus);
+        for (clamd, rspamd) in [
+            (
+                "stream: Sanesecurity.Phishing.1.UNOFFICIAL FOUND",
+                action("no action"),
+            ),
+            ("INSTREAM size limit exceeded. ERROR", action("soft reject")),
+            (
+                "stream: Heuristics.Limits.Exceeded.MaxFiles FOUND",
+                rspamd_says("200 OK", "?"),
+            ),
+        ] {
+            checking.scanners.clamd.script([clamd_says(clamd)]);
+            checking.scanners.rspamd.script([rspamd]);
+            let reply = checking.lab.deliver(BODY).await;
+            checking.lab.arrived(&reply, BODY);
+        }
+        let failing = clamd_says("stream: Can't allocate memory ERROR");
+        checking.scanners.clamd.script([failing]);
+        assert_eq!(checking.lab.deliver(BODY).await, LATER);
+        let messages = checking.lab.recorded("MX_MESSAGE", 5).await;
+        let causes: Vec<_> = messages
+            .iter()
+            .map(|m| (m["reason"].clone(), m["check_causes"].clone()))
+            .collect();
+        assert_eq!(
+            causes,
+            [
+                (json!("official_virus"), json!(["rspamd_action"])),
+                (json!("accepted"), json!(["clamd_unofficial"])),
+                (
+                    json!("accepted"),
+                    json!(["rspamd_soft_reject", "clamd_limit"])
+                ),
+                (
+                    json!("accepted"),
+                    json!(["rspamd_unreadable", "clamd_incomplete"])
+                ),
+                (json!("clamd_protocol"), json!([])),
+            ]
+        );
+        assert!(messages[0]["rspamd_ms"].is_u64() && messages[0]["clamd_ms"].is_u64());
+        let text = log.text();
+        let ours: Vec<_> = text.lines().filter(|line| line.contains("\"MX_")).collect();
+        for line in [
+            "MX_VIRUS_FOUND",
+            "MX_VIRUS_SCAN_UNFINISHED",
+            "MX_SPAM_SCAN_UNFINISHED",
+            "MX_SPAM_NOT_SCANNED",
+            "MX_SCAN_FAILED",
+        ] {
+            assert!(ours.iter().any(|l| l.contains(line)), "{line}");
+        }
+        for private in [
+            "Eicar",
+            "Sanesecurity",
+            "Heuristics",
+            "quarantine",
+            "soft reject",
+            "allocate",
+            "mx-",
+            "@",
+            "example",
+        ] {
+            let found = ours.iter().find(|line| line.contains(private));
+            assert!(found.is_none(), "{private} in {found:?}");
+        }
+        checking.lab.holds(&[virus]);
     }
     #[tokio::test]
     async fn every_action_reaches_the_commit() {

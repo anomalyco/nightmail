@@ -191,6 +191,9 @@ reasons! {
     StoreTransport = "store_transport",
     StoreTimeout = "store_timeout",
     StoreUnknown = "store_unknown",
+    /// The API couldn't check the stored object, or its region doesn't receive mail.
+    ObjectUnavailable = "object_unavailable",
+    RegionUnavailable = "region_unavailable",
     CommitEncode = "commit_encode",
     CommitZero = "commit_zero",
     LookupTimeout = "lookup_timeout",

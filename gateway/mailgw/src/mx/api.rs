@@ -47,8 +47,9 @@ const LAST_START: Duration = COMMIT.saturating_sub(LAST_TRY);
 /// Between tries, doubling up to the second.
 const BACKOFF: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(1);
-/// The most of an answer that is read.
+/// The most of an answer that is read, and of a refusal's.
 const ANSWER: usize = 64 << 10;
+const ERROR: usize = 4 << 10;
 /// The most the API takes.
 const BODY: usize = 128 << 10;
 
@@ -81,6 +82,29 @@ impl Committed {
             Ok(_) => "recorded",
             Err(Reason::CommitDenied | Reason::CommitBadRequest) => "refused",
             Err(_) => "unknown",
+        }
+    }
+}
+
+impl Answer {
+    /// The reason of a refusal whose error code is one the server knows: only these, never the API's words.
+    fn code(&self) -> Option<Reason> {
+        #[derive(Deserialize)]
+        struct Envelope {
+            error: Code,
+        }
+        #[derive(Deserialize)]
+        struct Code {
+            code: String,
+        }
+        let Answer::Http(400.., body) = self else {
+            return None;
+        };
+        let Envelope { error } = serde_json::from_slice(body).ok()?;
+        match error.code.as_str() {
+            "MX_OBJECT_UNAVAILABLE" => Some(Reason::ObjectUnavailable),
+            "MX_REGION_UNAVAILABLE" => Some(Reason::RegionUnavailable),
+            _ => None,
         }
     }
 }
@@ -139,6 +163,9 @@ impl Op {
                 CommitServerError,
             ],
         };
+        if let Some(reason) = answer.code() {
+            return reason;
+        }
         match answer {
             Answer::Nothing(Silence::Timeout) => timeout,
             Answer::Nothing(Silence::Transport) => transport,
@@ -220,6 +247,8 @@ impl Commit {
         .ok()
         .filter(|body| body.len() <= BODY);
         let body = body?;
+        // The gateway's record of this message is (boot_id, seq) in MX_MESSAGE. Sending that beside the ID, so that support
+        // can find the record from the API's side, is the API contract's next change (F2), not this one's.
         Some(Request {
             scope: scope.to_ascii_lowercase(),
             sha256: Sha256::digest(&body).into(),
@@ -368,7 +397,13 @@ impl Api {
     /// Records a stored message: the number of receipts and holds that now exist for it, which is zero when the API
     /// answered that it recorded nothing. The API repeats its answer for a repeated ID, so a try whose answer was lost is
     /// sent again as it was.
+    #[cfg(test)]
     pub async fn commit(&self, request: &Request) -> Committed {
+        let mut tries = 0;
+        self.commit_counting(request, &mut tries).await
+    }
+    /// The same, counting each try in `tries` as it is sent, so that a caller cut off meanwhile knows one may be durable.
+    pub async fn commit_counting(&self, request: &Request, tries: &mut u32) -> Committed {
         #[derive(Deserialize)]
         struct Counted {
             recorded: u64,
@@ -377,15 +412,15 @@ impl Api {
         }
         let start = Instant::now();
         let mut backoff = BACKOFF;
-        let mut tries = 0;
         loop {
             // Waiting the usual time would leave none for another try.
             let last = start.elapsed() + TRY + backoff >= LAST_START;
             let within = if last { LAST_TRY } else { TRY };
-            tries += 1;
+            *tries += 1;
             let answer = self.call(&request.scope, &request.body, within).await;
             // The last try's cause is the one that counts.
             let cause = Op::Commit.cause(&answer);
+            let tries = *tries;
             let done = |result| Committed { tries, result };
             match &answer {
                 Answer::Http(200, body) => {
@@ -487,13 +522,19 @@ impl Api {
             let mut answer = request.send().await.ok()?;
             let status = answer.status().as_u16();
             let mut body = vec![];
-            while status == 200
-                && let Some(chunk) = answer.chunk().await.ok()?
-            {
-                if body.len() + chunk.len() > ANSWER {
-                    return Some(Answer::Http(status, vec![]));
+            // A refusal's body is read only for its error code, and only so far: one that breaks off or is longer is
+            // the status alone.
+            let most = if status == 200 { ANSWER } else { ERROR };
+            loop {
+                match answer.chunk().await {
+                    Ok(Some(chunk)) if body.len() + chunk.len() <= most => {
+                        body.extend_from_slice(&chunk)
+                    }
+                    Ok(Some(_)) => return Some(Answer::Http(status, vec![])),
+                    Ok(None) => break,
+                    Err(_) if status == 200 => return None,
+                    Err(_) => return Some(Answer::Http(status, vec![])),
                 }
-                body.extend_from_slice(&chunk);
             }
             Some(Answer::Http(status, body))
         });
@@ -851,6 +892,33 @@ mod tests {
         assert_eq!(waited.await, Host::Unknown(LookupSlotIp));
         for task in held {
             task.abort();
+        }
+    }
+    /// A refusal the API names by one of the codes the server knows has a reason of its own; any other is its status's,
+    /// and so is one whose body is past the limit.
+    #[tokio::test]
+    async fn a_named_refusal_of_a_commit_has_its_own_reason() {
+        use Reason::*;
+        let named = |code: &str| {
+            format!(r#"{{"error":{{"code":"{code}","message":"x","retryable":true}}}}"#)
+        };
+        let long = format!(
+            r#"{{"error":{{"code":"MX_REGION_UNAVAILABLE","message":"{}"}}}}"#,
+            "x".repeat(5_000)
+        );
+        for (body, reason) in [
+            (named("MX_REGION_UNAVAILABLE"), RegionUnavailable),
+            (named("MX_OBJECT_UNAVAILABLE"), ObjectUnavailable),
+            (named("SOMETHING_ELSE"), CommitServerError),
+            ("not json".into(), CommitServerError),
+            (long, CommitServerError),
+        ] {
+            let fake = claimed().await;
+            let api = client(&fake, &Arc::default());
+            fake.commit.always(Fault::Answer(503, body.into_bytes()));
+            let committed = fast(api.commit(&request())).await;
+            assert_eq!(committed.result, Err(reason));
+            assert!(committed.tries > 1);
         }
     }
     #[tokio::test]

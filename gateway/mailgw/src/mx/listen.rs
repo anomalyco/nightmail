@@ -4,7 +4,7 @@ use super::{
     checks::Checks,
     config::Config,
     ready::{Dependency, Ready},
-    records::{self, Budgets, Count, HOST_EVERY, Records, Written},
+    records::{self, Budgets, Count, HOST_EVERY, Records, SessionLog, Sink, Written},
     session::{self, HANDSHAKES, Networks, SLOTS_PER_ADDRESS, Server, Shares, UPLOADS, Uploads},
     store::Store,
 };
@@ -96,7 +96,13 @@ async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
         check_slots: config.scan_slots,
         handshakes: HANDSHAKES,
     };
-    let records = Arc::new(Records::new(config.slot, budgets, config.cert_expires));
+    let sink = Some(Sink::global());
+    let records = Arc::new(Records::new(
+        config.slot,
+        budgets,
+        config.cert_expires,
+        sink,
+    ));
     let listener = TcpListener::bind((config.bind, config.port)).await?;
     let health = TcpListener::bind((config.health_bind, config.health_port)).await?;
     let server = Server {
@@ -160,7 +166,7 @@ pub async fn serve(
                 let due =
                     reported.is_none_or(|(was, at)| was != ready || at.elapsed() >= HOST_EVERY);
                 if due {
-                    host(&server, ready, stopping);
+                    host(&server, ready, stopping, false);
                     reported = Some((ready, Instant::now()));
                 }
             }
@@ -197,21 +203,22 @@ pub async fn serve(
             Some(ended) = refusals.join_next() => report(ended),
             accepted = listener.accept() => match accepted {
                 Ok((tcp, peer)) => {
-                    let accepted = Instant::now();
+                    // Its record from the start: a task cancelled before it first runs still writes it.
+                    let log = server.records.session(Instant::now());
                     match admit(&server, peer) {
                         Ok(slot) => {
                             let (server, stop) = (server.clone(), stop.clone());
                             connections.spawn(async move {
                                 let (ip, tls) = (peer.ip(), &slot.tls);
-                                session::serve(&server, tcp, ip, accepted, tls, stop).await
+                                session::serve(&server, tcp, ip, log, tls, stop).await
                             });
                         }
                         Err(reason) if refusals.len() < REFUSALS => {
-                            refusals.spawn(refuse(server.records.clone(), tcp, accepted, reason));
+                            refusals.spawn(refuse(log, tcp, reason));
                         }
                         // Closed at once, without a reply.
                         Err(reason) => {
-                            let mut log = server.records.session(accepted);
+                            let mut log = log;
                             log.answered(Answer::of(Stage::Connect, reason, UNAVAILABLE), Written::No);
                             log.end(Reason::RefusalQueueFull);
                         }
@@ -226,18 +233,25 @@ pub async fn serve(
         }
     }
     drop(listener);
+    // The sessions in progress and the refusals being written, both, until they end or the drain's time is up.
     let drained = timeout(DRAIN, async {
         while let Some(ended) = connections.join_next().await {
             report(ended);
         }
+        while let Some(ended) = refusals.join_next().await {
+            report(ended);
+        }
     });
     if drained.await.is_err() {
-        tracing::warn!(open = connections.len(), "MX_DRAIN_CUT_OFF");
+        let open = connections.len() + refusals.len();
+        tracing::warn!(open, "MX_DRAIN_CUT_OFF");
     }
     // What is left is closed without a reply: not acknowledged, and its records say it was cut off.
     server.records.cut_off();
     connections.shutdown().await;
-    host(&server, false, true);
+    refusals.shutdown().await;
+    // Every session's record is written by now, so this one's counts are final.
+    host(&server, false, true, true);
     Ok(())
 }
 /// A place for a connection, or why there is none.
@@ -246,34 +260,29 @@ fn admit(server: &Server, peer: SocketAddr) -> Result<Slot, Reason> {
         return Err(Reason::OutOfService);
     }
     let connections = server.connections.clone();
-    Slot::take(connections, peer.ip(), Instant::now()).ok_or_else(|| {
-        let limits = server.connections.lock().unwrap_or_else(|e| e.into_inner());
-        match limits.full(peer.ip()) {
-            Some(Full::Total) => Reason::ConnGlobal,
-            Some(Full::Network) => Reason::ConnNet,
-            Some(Full::Address) => Reason::ConnIp,
-            None => Reason::AdmissionFault,
-        }
+    // Decided under the one lock, so that a connection ending meanwhile can't make it look like a fault.
+    Slot::try_take(connections, peer.ip(), Instant::now()).map_err(|full| match full {
+        Full::Total => Reason::ConnGlobal,
+        Full::Network => Reason::ConnNet,
+        Full::Address => Reason::ConnIp,
+        Full::Fault => Reason::AdmissionFault,
     })
 }
-/// A connection refused before its greeting: told so, and recorded.
-async fn refuse(records: Arc<Records>, tcp: TcpStream, accepted: Instant, reason: Reason) {
-    let mut log = records.session(accepted);
+/// A connection refused before its greeting: told so, and recorded once the reply is written, before the close.
+async fn refuse(mut log: SessionLog, tcp: TcpStream, reason: Reason) {
     let mut stream: crate::Stream = Box::new(tcp);
-    let written = crate::refused(&mut stream, UNAVAILABLE).await;
-    let answer = Answer::of(Stage::Connect, reason, UNAVAILABLE);
+    let written = session::send(&mut stream, UNAVAILABLE).await;
     log.answered(
-        answer,
-        if written {
-            Written::Yes
-        } else {
-            Written::Failed
-        },
+        Answer::of(Stage::Connect, reason, UNAVAILABLE),
+        Written::of(&written),
     );
-    log.end(if written { reason } else { Reason::SocketWrite });
+    if written.is_ok() {
+        crate::close_gently(&mut stream).await;
+    }
+    log.end(written.err().unwrap_or(reason));
 }
 /// MX_HOST, from what the server holds now.
-fn host(server: &Server, ready: bool, stopping: bool) {
+fn host(server: &Server, ready: bool, stopping: bool, last: bool) {
     let mut reasons = server.ready.down();
     if stopping {
         reasons.push("draining");
@@ -281,15 +290,18 @@ fn host(server: &Server, ready: bool, stopping: bool) {
     let budgets = server.records.budgets;
     let used = |limit: usize, free: usize| limit.saturating_sub(free) as u64;
     let open = server.connections.lock().map_or(0, |limits| limits.open());
-    server.records.host(records::Host {
-        ready,
-        reasons,
-        connections: u64::from(open),
-        spool_bytes: used(budgets.spool_bytes, server.spool.available_permits()),
-        check_slots: used(budgets.check_slots, server.scans.available_permits()),
-        handshakes: used(budgets.handshakes, server.handshakes.available_permits()),
-        auth_bytes: server.checks.auth_bytes(),
-    });
+    server.records.host(
+        records::Host {
+            ready,
+            reasons,
+            connections: u64::from(open),
+            spool_bytes: used(budgets.spool_bytes, server.spool.available_permits()),
+            check_slots: used(budgets.check_slots, server.scans.available_permits()),
+            handshakes: used(budgets.handshakes, server.handshakes.available_permits()),
+            auth_bytes: server.checks.auth_bytes(),
+        },
+        last,
+    );
 }
 fn report(ended: Result<(), tokio::task::JoinError>) {
     if ended.is_err() {
@@ -300,7 +312,7 @@ fn report(ended: Result<(), tokio::task::JoinError>) {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        fake::{BUCKET, FakeApi, FakeStore, Fault, KEY, fast},
+        fake::{BUCKET, FakeApi, FakeStore, Fault, KEY, fast, until},
         ready,
         scan::tests::Fakes,
         session::tests::{
@@ -541,6 +553,71 @@ mod tests {
         assert_eq!(lab.connect().await.reply().await, REFUSED);
         let session = &lab.recorded("MX_SESSION", 1).await[0];
         assert_eq!(session["reason"], "out_of_service");
+    }
+    /// A refusal is decided under one lock: a connection ending meanwhile never turns a full cap into a fault.
+    #[tokio::test]
+    async fn a_refusal_names_its_cap_while_connections_come_and_go() {
+        let lab = capped(9, 9, 1).await;
+        let peer: SocketAddr = "192.0.2.7:25".parse().unwrap();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let churn = std::thread::spawn({
+            let (server, done) = (lab.server.clone(), done.clone());
+            move || {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    drop(admit(&server, peer));
+                }
+            }
+        });
+        let mut reasons = HashMap::new();
+        for _ in 0..200_000 {
+            if let Err(reason) = admit(&lab.server, peer) {
+                *reasons.entry(reason).or_insert(0) += 1;
+            }
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        churn.join().unwrap();
+        assert!(reasons.contains_key(&Reason::ConnIp), "{reasons:?}");
+        assert_eq!(reasons.get(&Reason::AdmissionFault), None, "{reasons:?}");
+    }
+    /// The last MX_HOST comes after every session has ended, refusals still being written included, so its counts are
+    /// final.
+    #[tokio::test]
+    async fn the_last_host_record_counts_every_session_that_ended() {
+        let lab = capped(1, 9, 9).await;
+        let mut first = lab.open().await;
+        // Refused, and its close waits for the client, which stays.
+        let mut second = lab.connect().await;
+        assert_eq!(second.reply().await, REFUSED);
+        lab.stop.send_replace(true);
+        assert_eq!(first.reply().await, REFUSED);
+        // The session ends at once; the refusal is still being written when the drain has nothing else left.
+        drop(first);
+        let last = |lab: &Lab| {
+            lab.records("MX_HOST")
+                .into_iter()
+                .find(|h| h["final"] == true)
+        };
+        fast(until(|| last(&lab).is_some())).await;
+        // Each minute as the last record that had it says.
+        let mut minutes = HashMap::new();
+        for host in lab.records("MX_HOST") {
+            for minute in host["minutes"].as_array().unwrap() {
+                minutes.insert(minute["at"].as_str().unwrap().to_owned(), minute.clone());
+            }
+        }
+        let sum = |field: &str| {
+            minutes
+                .values()
+                .map(|m| m[field].as_u64().unwrap())
+                .sum::<u64>()
+        };
+        assert_eq!((sum("sessions_started"), sum("sessions_ended")), (2, 2));
+        let refused: u64 = minutes
+            .values()
+            .map(|m| m["refused_sessions"]["conn_global"].as_u64().unwrap_or(0))
+            .sum();
+        assert_eq!(refused, 1);
+        drop(second);
     }
     /// MX_HOST at once, on every change of readiness and every half minute, with the minute's replies counted as they
     /// are written.

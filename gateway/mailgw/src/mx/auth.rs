@@ -1145,6 +1145,38 @@ pub mod tests {
         let records = [("s._domainkey.other.example", "servfail"), REJECT];
         assert_eq!(check(&records, &other).await[1..], ["GRAY", "FAIL"]);
     }
+    /// A message that can't be read back is no verdict, and its line says why without the error's words.
+    #[tokio::test]
+    async fn a_message_that_cannot_be_read_back_is_a_line_without_its_words() {
+        let (log, _guard) = crate::mx::session::tests::Log::capture();
+        let (_socket, auth) = auth(Zone::new(&[]), SMALL);
+        let mut stored = stored(MESSAGE.as_bytes()).await;
+        // Longer than its file: reading it fails at the end.
+        stored.size += 64;
+        let verdicts = auth
+            .verify(&stored, RECEIVED.len(), &envelope("ann@example.org", "x"))
+            .await;
+        assert_eq!(
+            names(&verdicts)[1..],
+            ["PROCESSING_FAILED", "PROCESSING_FAILED"]
+        );
+        let lines = log.lines("MX_AUTH_UNREAD");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            (&lines[0]["reason"], &lines[0]["kind"]),
+            (
+                &serde_json::json!("auth_read"),
+                &serde_json::json!("UnexpectedEof")
+            )
+        );
+        let mut keys: Vec<_> = lines[0].as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        // The test's log has the target too; the gateway's doesn't.
+        assert_eq!(
+            keys,
+            ["kind", "level", "message", "reason", "target", "timestamp"]
+        );
+    }
     #[tokio::test]
     async fn the_gateways_own_received_line_is_not_part_of_the_message() {
         // One of the sender's own hops is signed; ours would be taken for it.

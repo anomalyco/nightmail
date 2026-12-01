@@ -6,6 +6,7 @@ use super::{
 use aws_config::{BehaviorVersion, Region, SdkConfig, retry::RetryConfig};
 use aws_sdk_s3::{
     Client,
+    error::ProvideErrorMetadata,
     primitives::{ByteStream, SdkBody},
 };
 use aws_smithy_http_client::{
@@ -90,13 +91,26 @@ impl Store {
     }
     /// Writes the message to `staging/<id>` once, with the SHA-256 of the one commit that may record it. The API reads the
     /// object again after the commit, so a write never replaces an object (`If-None-Match: *`).
+    #[cfg(test)]
     pub async fn put(&self, id: &str, message: &Stored, commit: [u8; 32]) -> Put {
+        let mut tries = 0;
+        self.put_counting(id, message, commit, &mut tries).await
+    }
+    /// The same, counting each write in `tries` as it starts, so that a caller cut off meanwhile knows it was sent.
+    pub async fn put_counting(
+        &self,
+        id: &str,
+        message: &Stored,
+        commit: [u8; 32],
+        tries: &mut u32,
+    ) -> Put {
         let start = Instant::now();
         let stored = |tries| Put {
             tries,
             state: "stored",
             result: Ok(()),
         };
+        *tries += 1;
         let (first, cause) = self.put_once(id, message, commit, start + FIRST).await;
         match first {
             Written::Stored => return stored(1),
@@ -105,6 +119,7 @@ impl Store {
             Written::Refused | Written::Unknown => (),
         }
         sleep(PAUSE).await;
+        *tries += 1;
         let (second, last) = self.put_once(id, message, commit, start + BUDGET).await;
         // The last write's cause is the one given, the first's when the last has none.
         let cause = last.or(cause).unwrap_or(Reason::StoreUnknown);
@@ -187,14 +202,16 @@ impl Store {
             Ok(Ok(_)) => (Written::Stored, None),
             Ok(Err(error)) => {
                 let status = error.raw_response().map(|answer| answer.status().as_u16());
+                // S3's own code, which tells a request to slow down from a service that is unavailable.
+                let slow_down = error.code() == Some("SlowDown");
                 match status {
                     Some(412) => (Written::Exists, Some(Reason::StoreExists)),
                     // A success whose answer broke off: the object may well be there.
                     Some(200..=299) => (Written::Unknown, Some(Reason::StoreUnknown)),
                     None => (Written::Unknown, Some(Reason::StoreTransport)),
                     Some(401 | 403) => (Written::Refused, Some(Reason::StoreDenied)),
-                    // S3's SlowDown.
-                    Some(429 | 503) => (Written::Refused, Some(Reason::StoreThrottled)),
+                    Some(503) if slow_down => (Written::Refused, Some(Reason::StoreThrottled)),
+                    Some(429) => (Written::Refused, Some(Reason::StoreThrottled)),
                     Some(500..) => (Written::Refused, Some(Reason::StoreServerError)),
                     Some(_) => (Written::Refused, Some(Reason::StoreRefused)),
                 }
@@ -242,6 +259,8 @@ pub mod tests {
 
     const ID: &str = "mx-01JDK4Z0000000000000000000";
     const NAMED: [u8; 32] = [0xab; 32];
+    /// What S3 answers a client that writes too fast.
+    const SLOW_DOWN: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>";
 
     /// A store client on the fake, with credentials made up here rather than this machine's.
     /// It writes only new objects, so the fake refuses any write that could replace one.
@@ -424,7 +443,12 @@ pub mod tests {
     #[tokio::test]
     async fn two_failed_writes_are_a_temporary_failure() {
         for (fault, reason, state) in [
-            (Fault::Status(503), Reason::StoreThrottled, "refused"),
+            (Fault::Status(503), Reason::StoreServerError, "refused"),
+            (
+                Fault::Answer(503, SLOW_DOWN.to_vec()),
+                Reason::StoreThrottled,
+                "refused",
+            ),
             (Fault::Status(500), Reason::StoreServerError, "refused"),
             (Fault::Status(403), Reason::StoreDenied, "refused"),
             (Fault::Status(400), Reason::StoreRefused, "refused"),

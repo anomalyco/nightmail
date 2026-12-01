@@ -71,15 +71,16 @@ impl Scan {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Virus {
     Clean,
     /// Only a match on an official signature that isn't a heuristic may be refused during SMTP.
     Found {
         official: bool,
     },
-    /// ClamAV didn't scan all of it: the message is over its stream size limit, or a part is past one of its scan limits.
-    Unfinished,
+    /// ClamAV didn't scan all of it: the message is over its stream size limit (clamd_limit), or a part is past one of
+    /// its scan limits (clamd_incomplete).
+    Unfinished(Reason),
 }
 
 /// A scanner can't be reached, broke off, hangs or isn't doing its job, for this reason; the sender keeps the message and
@@ -157,7 +158,7 @@ impl Scanner {
         match scan {
             Ok((((spam, cause), rspamd_ms), (virus, clamd_ms))) => {
                 let virus_cause = match virus {
-                    Virus::Unfinished => Some(Reason::ClamdIncomplete),
+                    Virus::Unfinished(reason) => Some(reason),
                     Virus::Found { official: false } => Some(Reason::ClamdUnofficial),
                     Virus::Clean | Virus::Found { official: true } => None,
                 };
@@ -398,9 +399,9 @@ async fn exchange(
         whole = &mut send => (whole?, timeout(STALL, answer).await.context(Fail::Stall)??),
     };
     if answer.ends_with(" ERROR") && answer.contains("size limit exceeded") {
-        let reason = Reason::ClamdLimit.as_str();
-        tracing::warn!(reason, "MX_VIRUS_SCAN_UNFINISHED");
-        return Ok(Virus::Unfinished);
+        let reason = Reason::ClamdLimit;
+        tracing::warn!(reason = reason.as_str(), "MX_VIRUS_SCAN_UNFINISHED");
+        return Ok(Virus::Unfinished(reason));
     }
     let shown = printable(answer.as_bytes());
     ensure!(whole, "an answer before the end of the message: {shown:?}");
@@ -412,9 +413,9 @@ async fn exchange(
     };
     // A limit, not a match: there was content clamd didn't scan.
     if name.starts_with(LIMITS) {
-        let reason = Reason::ClamdIncomplete.as_str();
-        tracing::warn!(reason, "MX_VIRUS_SCAN_UNFINISHED");
-        return Ok(Virus::Unfinished);
+        let reason = Reason::ClamdIncomplete;
+        tracing::warn!(reason = reason.as_str(), "MX_VIRUS_SCAN_UNFINISHED");
+        return Ok(Virus::Unfinished(reason));
     }
     // Never the signature's name: whether it is official is all that is decided by it.
     let official = official(name);
@@ -914,7 +915,11 @@ pub mod tests {
                 .clamd
                 .script([clamd_says(&format!("stream: {limit} FOUND"))]);
             let scan = scan(&scanner, &stored).await.unwrap();
-            assert_eq!(scan.virus, Virus::Unfinished, "{limit}");
+            assert_eq!(
+                scan.virus,
+                Virus::Unfinished(Reason::ClamdIncomplete),
+                "{limit}"
+            );
             assert!(ready.ready());
         }
         // Another heuristic is a match, if not an official one.
@@ -930,7 +935,8 @@ pub mod tests {
         let answer = clamd_says("INSTREAM size limit exceeded. ERROR");
         fakes.clamd.script([answer]);
         let scan = scan(&fakes.scanner(), &stored).await.unwrap();
-        assert_eq!(scan.virus, Virus::Unfinished);
+        assert_eq!(scan.virus, Virus::Unfinished(Reason::ClamdLimit));
+        assert_eq!(scan.causes, [Reason::ClamdLimit]);
         assert_eq!(name(scan.spam), "Pass");
     }
     #[tokio::test]
@@ -945,7 +951,9 @@ pub mod tests {
             let answer = format!("{answer}\0").into_bytes();
             fakes.clamd.script([Early(300_000, answer)]);
             match scan(&fakes.scanner(), &stored).await {
-                Ok(scan) => assert!(unfinished && scan.virus == Virus::Unfinished),
+                Ok(scan) => {
+                    assert!(unfinished && scan.virus == Virus::Unfinished(Reason::ClamdLimit))
+                }
                 Err(Unavailable(_)) => assert!(!unfinished),
             }
             let clamd = &fakes.clamd.calls()[0];
@@ -960,7 +968,8 @@ pub mod tests {
         fakes.clamd.script([Stall(300_000, answer)]);
         let scanner = fakes.scanner();
         let scan = timeout(Duration::from_secs(30), scan(&scanner, &stored));
-        assert_eq!(scan.await.unwrap().unwrap().virus, Virus::Unfinished);
+        let virus = scan.await.unwrap().unwrap().virus;
+        assert_eq!(virus, Virus::Unfinished(Reason::ClamdLimit));
     }
     #[tokio::test]
     async fn a_clamd_that_is_gone_or_breaks_off_is_unavailable() {
@@ -1015,7 +1024,10 @@ pub mod tests {
             let (pulled, chunks) = counted();
             let mut sent = vec![];
             let scan = exchange(answer, &mut sent, chunks).await;
-            assert_eq!(scan.ok(), unfinished.then_some(Virus::Unfinished));
+            assert_eq!(
+                scan.ok(),
+                unfinished.then_some(Virus::Unfinished(Reason::ClamdLimit))
+            );
             assert_eq!((sent.len(), pulled.load(SeqCst)), (0, 0));
         }
     }

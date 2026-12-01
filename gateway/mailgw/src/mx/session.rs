@@ -8,7 +8,7 @@ use super::{
     spool::{self, Spool, Stored},
     store::Store,
 };
-use crate::{Stream, admission, refused, write};
+use crate::{Stream, admission, close_gently, write};
 use chrono::Utc;
 use mailgw_core::{
     mx::{DataDecision, Limits, Mx, Outcome, RcptDecision, Step},
@@ -202,18 +202,16 @@ pub async fn stopped(stop: &mut watch::Receiver<bool>) {
     stop.wait_for(|stop| *stop).await.ok();
 }
 
-/// One connection, until it ends. Its record is written when it does, whatever ended it.
+/// One connection, until it ends. Its record, made when it was accepted, is written when it does, whatever ended it.
 pub async fn serve(
     server: &Server,
     tcp: TcpStream,
     ip: IpAddr,
-    // When the listener took it.
-    accepted: Instant,
+    mut log: SessionLog,
     // The handshakes of this address.
     handshakes: &Semaphore,
     mut stop: watch::Receiver<bool>,
 ) {
-    let mut log = server.records.session(accepted);
     let mut message = None;
     let close = session(
         server,
@@ -234,32 +232,28 @@ pub async fn serve(
 }
 
 /// Writes a reply, and says why the connection must end when it couldn't.
-async fn send(stream: &mut Stream, reply: &[u8]) -> Result<(), Reason> {
+pub async fn send(stream: &mut Stream, reply: &[u8]) -> Result<(), Reason> {
     match write(stream, reply).await {
         Ok(()) => Ok(()),
         Err(error) if error.is::<tokio::time::error::Elapsed>() => Err(Reason::SocketWriteTimeout),
         Err(_) => Err(Reason::SocketWrite),
     }
 }
-/// Writes a reply and closes; the reason the connection ended.
+/// Writes a reply nobody asked for and closes; the reason the connection ended. The reply is recorded as soon as it is
+/// flushed, before the close waits for the peer.
 async fn close(stream: &mut Stream, log: &mut SessionLog, answer: Answer, reply: &[u8]) -> Reason {
-    let written = refused(stream, reply).await;
-    log.answered(
-        answer,
-        if written {
-            Written::Yes
-        } else {
-            Written::Failed
-        },
-    );
-    if written {
-        answer.reason
-    } else {
-        Reason::SocketWrite
+    let written = send(stream, reply).await;
+    log.closed(answer, Written::of(&written));
+    match written {
+        Ok(()) => {
+            close_gently(stream).await;
+            answer.reason
+        }
+        Err(failed) => failed,
     }
 }
 
-/// The connection's steps; the reason it ended. A message it leaves in \`message\` ended without a reply.
+/// The connection's steps; the reason it ended. A message it leaves in `message` ended without a reply.
 async fn session(
     server: &Server,
     tcp: TcpStream,
@@ -280,9 +274,9 @@ async fn session(
     };
     let mut mx = Mx::new(&server.hostname, server.limits, false, server.tls.is_some());
     let greeting = mx.greeting();
-    let start = Instant::now();
+    log.begin(Took::Greeting);
     let written = send(&mut stream, &greeting).await;
-    log.took(Took::Greeting, start);
+    log.done();
     log.answered(
         Answer::of(Stage::Connect, Reason::Ok, &greeting),
         Written::of(&written),
@@ -346,7 +340,12 @@ async fn session(
             let started = Instant::now();
             // The record of the message this step's reply ends, written once the reply is.
             let mut ending: Option<MessageLog> = None;
-            let step = match mx.next(&mut src, &mut body) {
+            let step = mx.next(&mut src, &mut body);
+            // What arrived of a message counts, also while the rest of one that is refused is only read.
+            if let Some(open) = message.as_mut() {
+                open.log.body_bytes = mx.body_size();
+            }
+            let step = match step {
                 Step::Rcpt(address) => {
                     let host = server.recipient(&address, peer.ip).await;
                     // The first accepted recipient is a new transaction's.
@@ -390,6 +389,7 @@ async fn session(
                         return Reason::CoreState;
                     };
                     whole.log.body_bytes = size;
+                    log.at(Stage::Eod);
                     let (outcome, record) = server.finish(whole, &mx, &peer).await;
                     ending = Some(record);
                     mx.finish(outcome)
@@ -397,7 +397,6 @@ async fn session(
                 // The session ended the message itself: too large, or it couldn't be kept.
                 step @ (Step::Reply(_) | Step::Close(_)) => {
                     if let Some(mut refused) = message.take() {
-                        refused.log.body_bytes = mx.body_size();
                         refused.log.dot();
                         ending = Some(refused.log);
                     }
@@ -412,6 +411,9 @@ async fn session(
                 },
                 _ => Answer::of(Stage::Command, Reason::CoreState, b""),
             };
+            if let Some(record) = ending.as_mut() {
+                record.begin(Took::Reply);
+            }
             match step {
                 Step::More => break,
                 Step::Reply(reply) => {
@@ -419,28 +421,34 @@ async fn session(
                     let written = send(&mut stream, &reply).await;
                     log.answered(answer, Written::of(&written));
                     envelope.answered(answer, started);
-                    if let Some(record) = ending.take() {
-                        record.end(answer, Written::of(&written), replying);
+                    // A 354 that couldn't be written ends its message at DATA.
+                    if answer.stage == Stage::Data && written.is_err() {
+                        ending = message.take().map(|open| open.log);
                     }
-                    // A message's time starts with its 354.
-                    if let Some(open) = message.as_mut().filter(|_| answer.stage == Stage::Data) {
-                        open.log.going();
+                    if let Some(record) = ending.take() {
+                        record.end(answer, written.err(), replying);
                     }
                     if let Err(close) = written {
                         return close;
                     }
+                    // A message's time starts with its 354, and the session is in its body.
+                    if let Some(open) = message.as_mut().filter(|_| answer.stage == Stage::Data) {
+                        open.log.going();
+                        log.at(Stage::Body);
+                    }
                 }
                 Step::Close(reply) => {
                     let replying = Instant::now();
-                    let closed = close(&mut stream, log, answer, &reply).await;
-                    let written = match closed {
-                        Reason::SocketWrite => Written::Failed,
-                        _ => Written::Yes,
-                    };
+                    let written = send(&mut stream, &reply).await;
+                    log.answered(answer, Written::of(&written));
                     if let Some(record) = ending.take() {
-                        record.end(answer, written, replying);
+                        record.end(answer, written.err(), replying);
                     }
-                    return closed;
+                    if let Err(failed) = written {
+                        return failed;
+                    }
+                    close_gently(&mut stream).await;
+                    return answer.reason;
                 }
                 Step::StartTls(reply) => {
                     let Some(tls) = &server.tls else {
@@ -454,20 +462,20 @@ async fn session(
                     // What was sent before the handshake is never looked at.
                     src = &[];
                     // One deadline for the wait for a place and the handshake.
-                    let (start, until) = (Instant::now(), Instant::now() + HANDSHAKE);
-                    log.at(Stage::Tls);
+                    let until = Instant::now() + HANDSHAKE;
+                    log.begin(Took::TlsWait);
                     let Ok(Ok(_address)) = timeout_at(until, handshakes.acquire()).await else {
-                        log.took(Took::TlsWait, start);
+                        log.done();
                         return Reason::TlsWaitIp;
                     };
                     let Ok(Ok(_all)) = timeout_at(until, server.handshakes.acquire()).await else {
-                        log.took(Took::TlsWait, start);
+                        log.done();
                         return Reason::TlsWaitGlobal;
                     };
-                    log.took(Took::TlsWait, start);
-                    let shaking = Instant::now();
+                    log.done();
+                    log.begin(Took::Tls);
                     let shaken = timeout_at(until, tls.accept(stream)).await;
-                    log.took(Took::Tls, shaking);
+                    log.done();
                     stream = match shaken {
                         Ok(Ok(tls)) => Box::new(tls),
                         Ok(Err(_)) => return Reason::TlsHandshakeError,
@@ -475,6 +483,7 @@ async fn session(
                     };
                     peer.tls = true;
                     mx.tls_established();
+                    log.tls();
                 }
                 _ => return Reason::CoreState,
             }
@@ -645,20 +654,29 @@ impl Server {
         let Some(request) = commit.request() else {
             return Outcome::Temporary(Reason::CommitEncode);
         };
+        // Unknown from the moment a write is sent, and each try counted as it starts: a write cut off with its task may
+        // still have landed.
         message.log.begin(Took::Store);
-        let put = self.store.put(&commit.id, stored, request.sha256).await;
+        message.log.store_state = Some("unknown");
+        let tries = &mut message.log.store_tries;
+        let put = self
+            .store
+            .put_counting(&commit.id, stored, request.sha256, tries)
+            .await;
         message.log.done();
-        (message.log.store_tries, message.log.store_state) = (put.tries, Some(put.state));
+        message.log.store_state = Some(put.state);
         if let Err(reason) = put.result {
             message.log.last_rpc_reason = Some(reason);
             return Outcome::Temporary(reason);
         }
+        // The same for the commit: one cut off after it was sent may be durable.
         message.log.begin(Took::Commit);
+        message.log.commit_state = Some("unknown");
         let committing = self.records.flight.commits.hold();
-        let committed = self.api.commit(&request).await;
+        let tries = &mut message.log.commit_tries;
+        let committed = self.api.commit_counting(&request, tries).await;
         drop(committing);
         message.log.done();
-        message.log.commit_tries = committed.tries;
         message.log.commit_state = Some(committed.state());
         match committed.result {
             Ok((1.., covered)) => {
@@ -881,12 +899,15 @@ fn clean(value: &str, most: usize) -> String {
 
 #[cfg(test)]
 pub mod tests {
-    use super::super::records::Budgets;
     use super::super::{
         api::Verdict,
         checks::tests::{Scan, Scripted},
         fake::{FakeApi, FakeStore, Fault, KEY, fast, really, still, until, within},
         listen, store,
+    };
+    use super::super::{
+        ready::Dependency,
+        records::{Budgets, Lines, Sink},
     };
     use super::*;
     use crate::admission::Caps;
@@ -933,6 +954,8 @@ pub mod tests {
         pub limits: Limits,
         pub caps: Caps,
         pub tls: bool,
+        /// The log writer MX_HOST reports on.
+        pub sink: Option<&'static Sink>,
     }
     impl Default for Settings {
         fn default() -> Self {
@@ -951,6 +974,7 @@ pub mod tests {
                     paced: false,
                 },
                 tls: false,
+                sink: None,
             }
         }
     }
@@ -1006,6 +1030,7 @@ pub mod tests {
                     handshakes: settings.handshakes,
                 },
                 None,
+                settings.sink,
             ));
             let server = Arc::new(Server {
                 hostname: "mx.example.net".into(),
@@ -1055,8 +1080,8 @@ pub mod tests {
             let (server, stop) = (self.server.clone(), self.stop.subscribe());
             let (accepted, ip) = (listener.accept().await.unwrap().0, ip.parse().unwrap());
             let handshakes = Semaphore::new(4);
-            let at = Instant::now();
-            tokio::spawn(async move { serve(&server, accepted, ip, at, &handshakes, stop).await });
+            let log = server.records.session(Instant::now());
+            tokio::spawn(async move { serve(&server, accepted, ip, log, &handshakes, stop).await });
             let stream: Stream = Box::new(tcp.unwrap());
             Client {
                 stream: BufReader::new(stream),
@@ -2401,6 +2426,15 @@ pub mod tests {
     impl Log {
         /// What this thread logs from now on, while the guard lives.
         pub fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+            // A process-wide subscriber that wants every line and keeps none: a line first reached on a thread without one
+            // of these captures is then never turned off for all of them.
+            static EVERY: std::sync::Once = std::sync::Once::new();
+            EVERY.call_once(|| {
+                let none = tracing_subscriber::fmt()
+                    .with_writer(std::io::sink)
+                    .finish();
+                tracing::subscriber::set_global_default(none).ok();
+            });
             let log = Self::default();
             let writer = log.clone();
             let subscriber = tracing_subscriber::fmt()
@@ -2432,7 +2466,7 @@ pub mod tests {
             log.0.lock().unwrap().clear();
             (log, guard, lab)
         }
-        fn text(&self) -> String {
+        pub fn text(&self) -> String {
             String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
         }
     }
@@ -2534,6 +2568,9 @@ pub mod tests {
         for (n, message) in messages.iter().enumerate() {
             assert_eq!(told(message), "eod 250 accepted written -");
             assert_eq!(message["session"], session["session"]);
+            // (boot_id, seq) names this record and no other, across restarts.
+            assert_eq!(message["boot_id"], session["boot_id"]);
+            assert_eq!(message["boot_id"].as_str().unwrap().len(), 32);
             assert_eq!(message["body_bytes"], BODY.len());
             assert_eq!(message["rcpt_n"], 1);
             assert_eq!(
@@ -2760,6 +2797,8 @@ pub mod tests {
             let session = &lab.recorded("MX_SESSION", 1).await[0];
             assert_eq!(session["close_reason"], close, "{how}");
             assert_eq!(session["reason"], "ok");
+            // The session was in the message's body.
+            assert_eq!(session["stage"], "body", "{how}");
             assert_eq!(lab.server.records.flight.data.now(), 0);
             lab.holds(&[]);
         }
@@ -2776,6 +2815,8 @@ pub mod tests {
             told(session),
             "command 421 timeout_first written timeout_first"
         );
+        // A close nobody asked for is no command.
+        assert_eq!(session["commands"], 0);
         drop(lab.open().await);
         let sessions = lab.recorded("MX_SESSION", 2).await;
         assert_eq!(told(&sessions[1]), "command 250 ok written peer_eof");
@@ -2798,6 +2839,7 @@ pub mod tests {
         assert_eq!(idle.reply().await, REFUSED);
         let sessions = lab.recorded("MX_SESSION", 4).await;
         assert_eq!(told(&sessions[3]), "command 421 draining written draining");
+        assert_eq!(sessions[3]["commands"], 1);
         lab.holds(&["500 5.5.2 Syntax error"]);
     }
     /// No record or other line of the gateway's holds an address, a host name, an IP address, an ID, a hash, a subject or
@@ -2817,7 +2859,12 @@ pub mod tests {
         assert_eq!(fast(lab.deliver(BODY)).await, LATER);
         lab.api.commit.script([Fault::Status(422)]);
         assert_eq!(lab.deliver(BODY).await, LATER);
+        // A question about dropping that fails is no refusal: the message is kept, and the failure is a line.
         lab.api.drops.script([Fault::Status(500)]);
+        let mut asked = lab.open().await;
+        asked.envelope(&["b@t2.example.net"]).await.unwrap();
+        assert!(accepted(&asked.data(BODY).await).is_some());
+        drop(asked);
         lab.checks.script([Scan::Virus]);
         assert!(lab.deliver(BODY).await.starts_with("550"));
         lab.api.host.script([Fault::Close]);
@@ -2831,12 +2878,17 @@ pub mod tests {
         assert_eq!(other.say("RCPT TO:<x@t3.example.net>").await, LOOKUP_LATER);
         assert_eq!(other.say("QUIT").await, "221 2.0.0 Bye");
         assert_eq!(client.say("QUIT").await, "221 2.0.0 Bye");
-        lab.recorded("MX_SESSION", 6).await;
+        lab.recorded("MX_SESSION", 7).await;
         let text = log.text();
-        assert!(
-            text.contains("MX_MESSAGE") && text.contains("MX_SESSION"),
-            "{text}"
-        );
+        for line in [
+            "MX_MESSAGE",
+            "MX_SESSION",
+            "MX_STORE_FAILED",
+            "MX_API_REFUSED",
+        ] {
+            assert!(text.contains(line), "{line} in {text}");
+        }
+        assert_eq!(lab.api.drops.calls(), 2);
         let sha = hex::encode(Sha256::digest(BODY));
         for private in [
             "@",
@@ -2854,6 +2906,168 @@ pub mod tests {
             assert!(line.is_none(), "{private} in {line:?}");
         }
         lab.holds(&["550 5.7.1 Message refused: it contains a virus"]);
+    }
+    /// A log whose writer never takes a line holds up no reply and no change of health; what didn't fit is counted.
+    #[tokio::test]
+    async fn a_log_that_never_drains_holds_up_no_reply_and_no_health_change() {
+        struct Stuck(std::sync::mpsc::Receiver<()>);
+        impl std::io::Write for Stuck {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                self.0.recv().ok();
+                Ok(0)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (never, stuck) = std::sync::mpsc::channel();
+        let sink = Sink::start(4, 2, Stuck(stuck));
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .flatten_event(true)
+            .map_event_format(Lines)
+            .with_writer(sink)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let lab = Lab::with(Settings {
+            sink: Some(sink),
+            ..Settings::default()
+        })
+        .await;
+        for _ in 0..10 {
+            let reply = within(lab.deliver(BODY)).await;
+            lab.arrived(&reply, BODY);
+        }
+        lab.store.put.always(Fault::Status(500));
+        lab.server.ready.fail(Dependency::Store);
+        within(lab.healthy("503")).await;
+        let host = lab.records("MX_HOST");
+        let last = host.iter().rev().find(|h| h["ready"] == false).unwrap();
+        assert!(last["log"]["dropped_lines"].as_u64().unwrap() > 0, "{last}");
+        drop(never);
+        lab.holds(&[]);
+    }
+    /// A commit cut off after it was sent may be durable: its record says it was tried and its state is unknown.
+    #[tokio::test]
+    async fn a_commit_cut_off_after_it_was_sent_is_recorded_as_tried() {
+        let lab = Lab::start().await;
+        lab.api.commit.always(Fault::Hang);
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        client.begin().await;
+        client.send(&stuffed(BODY)).await;
+        until(|| lab.api.commit.calls() == 1).await;
+        lab.task.abort();
+        let message = &lab.recorded("MX_MESSAGE", 1).await[0];
+        assert_eq!(told(message), "eod - - none task_cancelled");
+        assert_eq!(
+            (&message["commit_tries"], &message["commit_state"]),
+            (&json!(1), &json!("unknown"))
+        );
+        assert_eq!(
+            (&message["store_tries"], &message["store_state"]),
+            (&json!(1), &json!("stored"))
+        );
+        assert_eq!(message["incomplete_stages"], json!(["commit"]));
+        let session = &lab.recorded("MX_SESSION", 1).await[0];
+        assert_eq!(
+            (&session["stage"], &session["close_reason"]),
+            (&json!("eod"), &json!("task_cancelled"))
+        );
+    }
+    /// The connection's first transaction is the one connect_to_250 is for, also after a DATA that was turned away.
+    #[tokio::test]
+    async fn the_first_transaction_keeps_its_connect_time_after_a_busy_data() {
+        let lab = Lab::with(Settings {
+            uploads: 1,
+            ..Settings::default()
+        })
+        .await;
+        let mut holding = lab.open().await;
+        holding.envelope(&[TO]).await.unwrap();
+        holding.begin().await;
+        let mut client = lab.open().await;
+        assert_eq!(client.say("DATA").await, "503 5.5.1 Send RCPT first");
+        client.envelope(&[TO]).await.unwrap();
+        assert_eq!(client.say("DATA").await, "452 4.3.1 Busy, try again later");
+        holding.send(&stuffed(BODY)).await;
+        lab.arrived(&holding.reply().await, BODY);
+        let reply = client.data(BODY).await;
+        lab.arrived(&reply, BODY);
+        client.envelope(&[TO]).await.unwrap();
+        lab.arrived(&client.data(BODY).await, BODY);
+        let messages = lab.recorded("MX_MESSAGE", 4).await;
+        let mut sessions = BTreeMap::<u64, Vec<&Value>>::new();
+        for message in &messages {
+            sessions
+                .entry(message["session"].as_u64().unwrap())
+                .or_default()
+                .push(message);
+        }
+        let ours = sessions.values().find(|m| m.len() == 3).unwrap();
+        let first: Vec<_> = ours
+            .iter()
+            .map(|m| (m["reply_code"].clone(), m["connect_to_250_ms"].is_u64()))
+            .collect();
+        assert_eq!(
+            first,
+            [(json!(452), false), (json!(250), true), (json!(250), false)]
+        );
+        lab.holds(&["503 5.5.1 Send RCPT first"]);
+    }
+    /// The reply that closes a connection is recorded when it is flushed, not after the peer has gone.
+    #[tokio::test]
+    async fn a_closing_reply_is_timed_to_its_flush() {
+        let lab = Lab::with(Settings {
+            limits: Limits {
+                max_size: 64 << 10,
+                ..listen::LIMITS
+            },
+            ..Settings::default()
+        })
+        .await;
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        client.begin().await;
+        client.send(&vec![b'x'; 9 << 20]).await;
+        assert_eq!(client.reply().await, "552 5.3.4 Message too large");
+        // The client stays and sends nothing: the close waits for it for a while.
+        let message = &lab.recorded("MX_MESSAGE", 1).await[0];
+        assert_eq!(told(message), "body 552 size_excess_close written -");
+        assert!(message["reply_ms"].as_u64().unwrap() < 1000, "{message}");
+        assert!(message["body_bytes"].as_u64().unwrap() > 64 << 10);
+        drop(client);
+        lab.holds(&["552 5.3.4 Message too large"]);
+    }
+    /// A message refused while it is still arriving counts what arrived, also when its connection ends before its end.
+    #[tokio::test]
+    async fn the_bytes_of_a_refused_message_count_until_the_connection_ends() {
+        let lab = Lab::with(Settings {
+            limits: Limits {
+                max_size: 64 << 10,
+                ..listen::LIMITS
+            },
+            ..Settings::default()
+        })
+        .await;
+        let mut client = lab.open().await;
+        client.envelope(&[TO]).await.unwrap();
+        client.begin().await;
+        let sent = 1 << 20;
+        client.send(&vec![b'x'; sent]).await;
+        // What fits is kept; the rest is only read.
+        until(|| lab.server.spool.available_permits() < (1 << 30) - (60 << 10)).await;
+        really(Duration::from_millis(300)).await;
+        drop(client);
+        let message = &lab.recorded("MX_MESSAGE", 1).await[0];
+        assert_eq!(told(message), "body - - none peer_eof");
+        let counted = message["body_bytes"].as_u64().unwrap();
+        assert!(
+            counted > (sent - 8) as u64 && counted <= sent as u64,
+            "{counted}"
+        );
+        lab.holds(&[]);
     }
     #[tokio::test]
     async fn a_message_the_api_drops_is_refused_for_good_and_not_stored() {
