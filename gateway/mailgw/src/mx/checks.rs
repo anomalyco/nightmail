@@ -887,6 +887,38 @@ pub mod tests {
         checking.lab.holds(&[]);
     }
     #[tokio::test]
+    async fn a_scanner_refusal_reports_the_unfinished_signature_and_prior_dns_error() {
+        // SPF immediately gets SERVFAIL; the signer's key lookup is still pending when clamd decides.
+        let records = [("example.org", "servfail"), (KEY, "silent")];
+        let checking = Checking::late(&records, Duration::ZERO, Duration::from_secs(1)).await;
+        checking
+            .scanners
+            .clamd
+            .script([clamd_says("stream: Eicar-Signature FOUND")]);
+        checking.scanners.rspamd.script([action("quarantine")]);
+        let body = Key::new().sign("example.org", &["From"], str::from_utf8(BODY).unwrap());
+        assert_eq!(
+            fast(checking.lab.deliver(body.as_bytes())).await,
+            "550 5.7.1 Message refused: it contains a virus"
+        );
+        checking.nothing_kept();
+        let messages = checking.lab.recorded("MX_MESSAGE", 1).await;
+        let message = &messages[0];
+        assert!(
+            message["dkim_ms"].as_u64().is_some_and(|ms| ms > 0),
+            "unfinished signature must retain its elapsed time: {message}"
+        );
+        assert!(
+            message["dmarc_ms"].is_null(),
+            "DMARC was not reached: {message}"
+        );
+        assert_eq!(
+            message["check_causes"],
+            json!(["dns_error", "rspamd_action"]),
+            "authentication cause precedes scanner cause"
+        );
+    }
+    #[tokio::test]
     async fn a_real_scan_still_making_progress_is_cut_off_and_reports_nothing() {
         let checking = Checking::start(&[SPF]).await;
         let down = || checking.scanners.clamd.script([Act::Say(vec![])]);
