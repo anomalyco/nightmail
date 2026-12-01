@@ -6,8 +6,8 @@ use super::{
     ready::{Dependency, Ready},
     records::{self, Budgets, Count, HOST_EVERY, Records, SessionLog, Sink, Written},
     session::{
-        self, ARRIVING, HANDSHAKES, HANDSHAKES_PER_NETWORK, Networks, SLOTS_PER_ADDRESS, Server,
-        Shares, UPLOADS, Uploads,
+        self, ARRIVING, HANDSHAKES, HANDSHAKES_PER_NETWORK, Networks, Server, Shares, UPLOADS,
+        Uploads,
     },
     store::Store,
 };
@@ -134,7 +134,7 @@ async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
         checks,
         ready,
         scans: Arc::new(Semaphore::new(config.scan_slots)),
-        slots: Shares::new(SLOTS_PER_ADDRESS, (config.scan_slots / 4).max(1)),
+        slots: Shares::of_slots(config.scan_slots),
         uploads: Arc::new(Uploads::new(UPLOADS)),
         handshakes: Semaphore::new(HANDSHAKES),
         handshake_networks: Networks::new(HANDSHAKES_PER_NETWORK),
