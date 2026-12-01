@@ -8,6 +8,7 @@ import type { ReadyConnection } from '../ses/byo/credentials.js';
 import { placementRoot } from './registry.js';
 import { connectionReady, detachedClaim, PROOF_LABELS, verifyImportedClaims, type ClaimState, type IdentityFacts, type ProofLabel, type TenantState } from '../core/states.js';
 import { addresses, productName } from '../brand.js';
+import { log } from '../log.js';
 import type { ClaimsOnly, SendScope } from '../sending/scope.js';
 
 export const domainName = z.string().trim().toLowerCase().max(253).regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/);
@@ -77,7 +78,7 @@ export async function reserveClaim(runtime: Runtime, workspace: string, name: st
   const reserve = regionalSending(runtime) ? sql`${sql.identifier(runtime.config.trustedPool?'reserve_placed_claim':'reserve_regional_claim')}(${workspace},${name},${region ?? null},${id('dom')})` : sql`reserve_domain_claim(${workspace},${name},coalesce(${region ?? null}::text,(SELECT region FROM provider_connections pc WHERE workspace_id=${workspace} AND ${connectionReady()})),${id('dom')})`;
   // One reservation, one statement. The profiler never gates or runs inside the create route.
   const shadow = runtime.config.multiTenant && runtime.config.placementShadow, materialized = shadow || !!audit;
-  const row = (await runtime.db.execute<{connection: (ReadyConnection & { region: string; tenant_state: TenantState }) | null; token: string | null; id: string; claim: (ClaimState & { identity: IdentityFacts | null; proof_label: ProofLabel; created_at?: string; ever_proven?: boolean }) | null; fresh: boolean; recovering: boolean; error_code: string | null; reserved_at: string}>(
+  const row = (await runtime.db.execute<{connection: (ReadyConnection & { region: string; tenant_state: TenantState }) | null; token: string | null; id: string; claim: (ClaimState & { identity: IdentityFacts | null; proof_label: ProofLabel; created_at?: string; ever_proven?: boolean; mx_host: string | null }) | null; fresh: boolean; recovering: boolean; error_code: string | null; reserved_at: string}>(
     sql`${materialized ? sql`WITH reserved AS MATERIALIZED (SELECT * FROM ${reserve})` : sql``}${shadow ? sql`, queued AS (
       INSERT INTO jobs(id,type,workspace_id,payload) SELECT 'domain.placement:'||id,'domain.placement',${workspace},jsonb_build_object('domainId',id)
       FROM reserved WHERE fresh AND id IS NOT NULL AND error_code IS NULL AND connection->>'kind'='shared' ON CONFLICT DO NOTHING)` : sql``}${audit ? sql`, audited AS (${audit(sql`reserved`)})` : sql``}
@@ -91,7 +92,13 @@ export async function reserveClaim(runtime: Runtime, workspace: string, name: st
   if (row.error_code==='DOMAIN_LIMIT_REACHED') throw await domainLimitReached(runtime.db,workspace);
   if (row.error_code==='DOMAIN_CLAIM_EXPIRED') throw new ApiError(409,row.error_code,'The 72-hour ownership window expired before its ownership record was published. Remove the domain (DELETE /v1/domains/{id}), add it again with POST /v1/domains, and publish the new ownership record within 72 hours.');
   if (!row.token || !row.id) throw domainClaimed();
-  return { ...row, connection: row.connection, token: row.token, claim: row.claim ?? { sending_state: 'pending', receiving_state: 'off', receiving_host: null, lost_since: null, receiving_lost_since: null, identity: null, proof_label: PROOF_LABELS[0], created_at: row.reserved_at, ever_proven: false } }; // A new claim's created_at is this transaction's now(), its proof_label the column default.
+  // A domain added to the shared pool while NIGHTMAIL_RECEIVING_MX is on receives on our own MX hostname (mailbox/dns.ts),
+  // for good: recorded once, on the new claim only, so a domain added before never changes.
+  const mxHost = row.fresh && !row.claim && row.connection.kind === 'shared' && runtime.config.receivingMx ? runtime.config.receivingMx : null;
+  if (mxHost) await runtime.db.execute(sql`UPDATE domain_claims SET mx_host=${mxHost} WHERE workspace_id=${workspace} AND token=${row.token}::uuid AND mx_host IS NULL`);
+  // Counted per domain added (no domain name logged): where its receiving MX record points, and why.
+  if (row.fresh && !row.claim && runtime.config.multiTenant) log('info', { code: 'RECEIVING_MX_CHOSEN', reason: mxHost ? 'own_mx' : !runtime.config.receivingMx ? 'enrollment_paused' : 'own_connection' });
+  return { ...row, connection: row.connection, token: row.token, claim: row.claim ?? { sending_state: 'pending', receiving_state: 'off', receiving_host: null, lost_since: null, receiving_lost_since: null, identity: null, proof_label: PROOF_LABELS[0], created_at: row.reserved_at, ever_proven: false, mx_host: mxHost } }; // A new claim's created_at is this transaction's now(), its proof_label the column default.
 }
 
 /**

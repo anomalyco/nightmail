@@ -40,7 +40,7 @@ export function defaultReceivingHost(domain: string, ses: Ses) {
   return receivingCandidates(domain).find(host => !baneRecordUse(host, domain, ses)) ?? `reply.${domain}`;
 }
 
-const providerOf = (mx: MxReport) => mx.providers.filter(name => name !== 'Amazon SES').join(', ') || null;
+const providerOf = (mx: MxReport) => mx.providers.filter(name => name !== 'Amazon SES' && name !== productName).join(', ') || null;
 /** What an observed MX state means for receiving at `host`. Null when nothing needs attention. */
 export function issueFor(host: string, mx: MxReport, suggestion: string | null, established: boolean): ReceivingIssue | null {
   const instead = suggestion && suggestion !== host ? ` Use ${suggestion} for receiving instead.` : '';
@@ -108,12 +108,12 @@ function refusal(host: string, domain: string, ses: Ses, region: string, owners:
  */
 const DNS_BUDGET_MS = 5000;
 type Probe = { mx: MxReport; delegated: boolean };
-function dnsBudget(domain: string, region: string, unavailable: () => Error) {
+function dnsBudget(domain: string, region: string, mxHost: string | null, unavailable: () => Error) {
   const controller = new AbortController(), timer = setTimeout(() => controller.abort(), DNS_BUDGET_MS), seen = new Map<string, Promise<Probe>>();
   const probe = (host: string) => {
     let pending = seen.get(host);
     if (!pending) {
-      pending = Promise.all([checkMx(host, region, controller.signal), host === domain || host.startsWith('*.') ? false : delegatedZone(host, controller.signal)]).then(([mx, delegated]) => {
+      pending = Promise.all([checkMx(host, region, mxHost, controller.signal), host === domain || host.startsWith('*.') ? false : delegatedZone(host, controller.signal)]).then(([mx, delegated]) => {
         if (mx.state === 'error' || delegated === null) throw unavailable();
         return { mx, delegated };
       });
@@ -132,7 +132,7 @@ const caughtByWildcard = (mx: MxReport, wildcard: MxReport | null) => !!wildcard
 
 /** A domain's receiving host as the checks read it: `own` is the domain's own row (its host floats with the suggestion until it routes). */
 export type ReceivingHostRow = { id: string; host: string; own: boolean; status: HostStatus; lost_since: string | null; mx: MxReport | null; issue: ReceivingIssue | null };
-type HostedRow = { name: string; region: string; receiving_host: string | null; identity: (IdentityFacts & { receivingChoice?: string | null }) | null; hosts?: ReceivingHostRow[] };
+type HostedRow = { name: string; region: string; receiving_host: string | null; mx_host: string | null; identity: (IdentityFacts & { receivingChoice?: string | null }) | null; hosts?: ReceivingHostRow[] };
 /** The host the domain's own row routes or waits on a BYO rule for: watched where it is, never moved. */
 export const establishedHost = (row: HostedRow) => {
   const own = row.hosts?.find(h => h.own);
@@ -149,7 +149,7 @@ export type HostObservation = { mx: MxReport; issue: ReceivingIssue | null };
  */
 export type DomainObservation = { own: ReceivingObservation | null; hosts: Map<string, HostObservation> };
 export async function observeReceiving(db: Pick<DbExecutor, 'execute'>, row: HostedRow, wid: string, unavailable: () => Error): Promise<DomainObservation> {
-  const dns = dnsBudget(row.name, row.region, unavailable);
+  const dns = dnsBudget(row.name, row.region, row.mx_host, unavailable);
   try {
     const others = (row.hosts ?? []).filter(h => !h.own && !hostRemoved(h.status));
     const removed = row.hosts?.find(h => h.own)?.status === 'disabled';
@@ -260,7 +260,7 @@ export async function freeReceivingHost(db: Pick<DbExecutor, 'execute'>, row: Ho
  * not the host's own record, so it only flags. All lookups share one DNS budget.
  */
 export async function inspectReceivingHost(db: Pick<DbExecutor, 'execute'>, row: HostedRow, wid: string, host: string, unavailable: () => Error, shared?: Dns): Promise<{ mx: MxReport; issue: ReceivingIssue | null }> {
-  const domain = row.name, ses = row.identity?.ses, dns = shared ?? dnsBudget(domain, row.region, unavailable);
+  const domain = row.name, ses = row.identity?.ses, dns = shared ?? dnsBudget(domain, row.region, row.mx_host, unavailable);
   try {
     const wildcard = host !== domain ? dns.probe(`*.${domain}`) : undefined;
     const [{ mx, delegated }, owners] = await Promise.all([dns.probe(host), hostOwners(db, [host], wid, domain)]);
