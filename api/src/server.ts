@@ -114,7 +114,10 @@ try {
     const address = admissionPeer(client ?? 'unknown');
     const lane = gatewayLane(request.method,getPath(request),request.headers,runtime.config.mailGatewayToken)
       ?? mxLane(request.method,getPath(request),request.headers,runtime.config.mxInbound?.token);
-    if (!(snsIngress(getPath(request)) && request.method==='POST') && !(lane ? lanes(lane) : peers(address))) return admissionDenied();
+    if (!(snsIngress(getPath(request)) && request.method==='POST')) {
+      const refused = lane ? lanes(lane) : peers(address);
+      if (refused) return typeof refused === 'string' ? admissionDenied({ map: 'peer', reason: refused }) : admissionDenied({ map: refused.map, reason: refused.reason }, refused.logged);
+    }
     const headers = new Headers(request.headers);
     for (const name of legacyClientIpHeaders) headers.delete(name);
     headers.set(clientIpHeader, address);

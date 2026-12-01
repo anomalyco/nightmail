@@ -49209,30 +49209,42 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const response = await fetch(BASE + mxPath, { method: 'POST', body: '{}', headers: mxHeaders('{}', 'a.example', key), redirect: 'error' });
     assert.deepEqual([response.status, (await response.json() as Json).error.code], [403, 'PROTOCOL_DENIED']);
   });
-  test('own MX: on Node, a host past the minute\'s first lanes waits only on its own share of 256, each process shares them differently, and the mail gateway\'s lanes are counted apart', async () => {
+  test('own MX: on Node, a host past the minute\'s first lanes waits only on its own share of 256, each process shares them differently, the mail gateway\'s lanes are counted apart, and refusals are counted by reason', async t => {
     const { laneAdmission, minuteCounter } = await import('./src/protocol/admission.js');
+    const logs: Json[] = []; t.mock.method(console, 'warn', (line: string) => { try { logs.push(JSON.parse(line)); } catch {} });
     let clock = Date.UTC(2026, 0, 1, 0, 0, 30);
     const now = () => clock, mx = (host: string) => `bane:mx:${mxHash(host)}`, gateway = (n: number) => `bane:protocol:${createHash('sha256').update(String(n)).digest('hex')}`;
-    const count = (admit: (lane: string) => boolean, lanes: string[]) => lanes.filter(lane => admit(lane)).length;
+    const admitted = (admit: (lane: string) => unknown, lanes: string[]) => lanes.filter(lane => !admit(lane)).length;
     const hosts = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => mx(`${prefix}${i}.example`));
     // The first lanes of a minute have counters of their own; a later host that spends its shared one is refused, and
     // nearly every other later host still gets through, as do the first ones.
     const admit = laneAdmission({ size: 4, limit: 5, now });
-    assert.equal(count(admit, hosts('first', 4)), 4);
-    assert.equal(count(admit, Array(6).fill(mx('busy.example'))), 5);
-    assert.ok(count(admit, hosts('later', 200)) >= 190, 'Later hosts share 256 counters, not one.');
-    assert.equal(count(admit, hosts('first', 4)), 4);
-    assert.equal(admit(mx('busy.example')), false);
+    assert.equal(admitted(admit, hosts('first', 4)), 4);
+    assert.equal(admitted(admit, Array(5).fill(mx('busy.example'))), 5);
+    assert.deepEqual(admit(mx('busy.example')), { map: 'mx', reason: 'overflow_limited', logged: true });
+    assert.ok(admitted(admit, hosts('later', 200)) >= 190, 'Later hosts share 256 counters, not one.');
+    assert.equal(admitted(admit, hosts('first', 4)), 4);
+    assert.equal(admitted(admit, Array(3).fill(mx('first0.example'))), 3);
+    assert.deepEqual(admit(mx('first0.example')), { map: 'mx', reason: 'lane_limited', logged: true });
+    assert.deepEqual([admit(mx('first0.example')), admit(mx('busy.example'))], [{ map: 'mx', reason: 'lane_limited', logged: false }, { map: 'mx', reason: 'overflow_limited', logged: false }]);
+    // Each refusal after the first of its kind is counted, not logged: the minute's counts are one line each once the next minute starts.
+    assert.equal(logs.length, 0);
     clock += 60_000;
-    assert.equal(admit(mx('busy.example')), true, 'Every counter starts again at the next minute.');
+    assert.equal(admit(mx('busy.example')), null, 'Every counter starts again at the next minute.');
+    const counted = logs.filter(line => line.code === 'ADMISSION_REFUSALS');
+    assert.deepEqual(counted.map(line => [line.map, line.reason]).sort(), [['mx', 'lane_limited'], ['mx', 'overflow_limited']]);
+    assert.equal(counted.find(line => line.reason === 'lane_limited')!.refused, 2);
+    assert.ok(counted.find(line => line.reason === 'overflow_limited')!.refused >= 2);
+    assert.doesNotMatch(JSON.stringify(logs), /example|bane:|[a-f0-9]{64}/);
     // MX lanes past every counter the MX has leave the mail gateway's lanes, the first of the minute and later ones, as they were.
     const shared = laneAdmission({ size: 4, slots: 4, limit: 5, now });
-    count(shared, hosts('flood', 1000));
-    assert.equal(shared(mx('fresh.example')), false);
-    for (let n = 0; n < 4; n++) assert.equal(count(shared, Array(6).fill(gateway(n))), 5);
-    assert.equal(count(shared, Array.from({ length: 8 }, (_, n) => gateway(100 + n))), 8);
+    admitted(shared, hosts('flood', 1000));
+    assert.deepEqual(shared(mx('fresh.example')), { map: 'mx', reason: 'overflow_limited', logged: false });
+    for (let n = 0; n < 4; n++) assert.equal(admitted(shared, Array(5).fill(gateway(n))), 5);
+    assert.deepEqual(shared(gateway(0)), { map: 'gateway', reason: 'lane_limited', logged: true });
+    assert.equal(admitted(shared, Array.from({ length: 8 }, (_, n) => gateway(100 + n))), 8);
     // Which hosts share a counter follows the salt, drawn anew for each process's counters.
-    const pattern = (salt?: Buffer) => { const one = minuteCounter({ size: 0, limit: 1, now, salt }); return hosts('p', 300).map(lane => one(lane) ? 1 : 0).join(''); };
+    const pattern = (salt?: Buffer) => { const one = minuteCounter({ size: 0, limit: 1, now, salt }); return hosts('p', 300).map(lane => one(lane) ? 0 : 1).join(''); };
     const salt = randomBytes(32);
     assert.equal(pattern(salt), pattern(salt));
     assert.notEqual(pattern(), pattern());
