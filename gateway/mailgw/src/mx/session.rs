@@ -213,16 +213,22 @@ pub async fn serve(
     mut stop: watch::Receiver<bool>,
 ) {
     let mut message = None;
-    let close = session(
-        server,
-        tcp,
-        ip,
-        handshakes,
-        &mut stop,
-        &mut log,
-        &mut message,
-    )
-    .await;
+    let close = match tcp.set_nodelay(true) {
+        Ok(()) => {
+            let stream = Box::new(tcp);
+            session(
+                server,
+                stream,
+                ip,
+                handshakes,
+                &mut stop,
+                &mut log,
+                &mut message,
+            )
+            .await
+        }
+        Err(_) => Reason::SocketSetup,
+    };
     // A message still open ended with its connection, without a reply.
     if let Some(message) = message.take() {
         log.at(Stage::Body);
@@ -256,7 +262,7 @@ async fn close(stream: &mut Stream, log: &mut SessionLog, answer: Answer, reply:
 /// The connection's steps; the reason it ended. A message it leaves in `message` ended without a reply.
 async fn session(
     server: &Server,
-    tcp: TcpStream,
+    mut stream: Stream,
     ip: IpAddr,
     handshakes: &Semaphore,
     stop: &mut watch::Receiver<bool>,
@@ -264,10 +270,6 @@ async fn session(
     message: &mut Option<Message>,
 ) -> Reason {
     let end = Instant::now() + CONNECTION;
-    if tcp.set_nodelay(true).is_err() {
-        return Reason::SocketSetup;
-    }
-    let mut stream: Stream = Box::new(tcp);
     let mut peer = Peer {
         ip: ip.to_canonical(),
         tls: false,
@@ -411,8 +413,12 @@ async fn session(
                 },
                 _ => Answer::of(Stage::Command, Reason::CoreState, b""),
             };
+            // The reply's own time is in progress while it is written, for a 354 too.
             if let Some(record) = ending.as_mut() {
                 record.begin(Took::Reply);
+            }
+            if let Some(open) = message.as_mut().filter(|_| answer.code == 354) {
+                open.log.begin(Took::Reply);
             }
             match step {
                 Step::More => break,
@@ -421,8 +427,8 @@ async fn session(
                     let written = send(&mut stream, &reply).await;
                     log.answered(answer, Written::of(&written));
                     envelope.answered(answer, started);
-                    // A 354 that couldn't be written ends its message at DATA.
-                    if answer.stage == Stage::Data && written.is_err() {
+                    // A 354 that couldn't be written ends its message at DATA. (A 452's record is the one ending already.)
+                    if answer.code == 354 && written.is_err() {
                         ending = message.take().map(|open| open.log);
                     }
                     if let Some(record) = ending.take() {
@@ -1577,6 +1583,11 @@ pub mod tests {
             } else {
                 assert_eq!(waited, LATER);
                 assert!(took >= SLOT && took < SLOT + Duration::from_secs(1));
+                // Its record has the whole wait, and the reply's own time apart from it.
+                let messages = lab.recorded("MX_MESSAGE", 2).await;
+                let late = messages.iter().find(|m| m["reply_code"] == 451).unwrap();
+                assert!(late["slot_ms"].as_u64().unwrap() >= 10_000, "{late}");
+                assert!(late["reply_ms"].as_u64().unwrap() < 1_000, "{late}");
                 assert_eq!((lab.store.put.calls(), lab.api.commit.calls()), (1, 1));
                 lab.delivers().await;
             }
@@ -2947,6 +2958,108 @@ pub mod tests {
         assert!(last["log"]["dropped_lines"].as_u64().unwrap() > 0, "{last}");
         drop(never);
         lab.holds(&[]);
+    }
+    /// A stream whose writes fail, or never end, from the nth one on.
+    struct Breaking {
+        inner: tokio::io::DuplexStream,
+        writes: usize,
+        from: usize,
+        hang: bool,
+    }
+    impl tokio::io::AsyncRead for Breaking {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+    impl tokio::io::AsyncWrite for Breaking {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.writes >= self.from {
+                if self.hang {
+                    return std::task::Poll::Pending;
+                }
+                return std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            }
+            let written = std::pin::Pin::new(&mut self.inner).poll_write(cx, bytes);
+            if matches!(written, std::task::Poll::Ready(Ok(_))) {
+                self.writes += 1;
+            }
+            written
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+    /// The reply to DATA failing to be written, or never finishing: the message's record is at DATA, with that reply,
+    /// whichever it is.
+    #[tokio::test]
+    async fn a_reply_to_data_that_fails_is_recorded_at_data() {
+        for (uploads, hang, want) in [
+            (0, false, "data 452 upload_ip failed socket_write"),
+            (UPLOADS, false, "data 354 ok failed socket_write"),
+            (UPLOADS, true, "data - - none task_cancelled"),
+        ] {
+            let lab = Lab::with(Settings {
+                uploads,
+                ..Settings::default()
+            })
+            .await;
+            let (ours, mut theirs) = tokio::io::duplex(64 << 10);
+            // The greeting, EHLO, MAIL and RCPT are written; the reply to DATA isn't.
+            let stream: Stream = Box::new(Breaking {
+                inner: ours,
+                writes: 0,
+                from: 4,
+                hang,
+            });
+            theirs
+                .write_all(
+                    format!("EHLO c\r\nMAIL FROM:<>\r\nRCPT TO:<{TO}>\r\nDATA\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut log = lab.server.records.session(Instant::now());
+            let (mut stop, mut message) = (lab.stop.subscribe(), None);
+            let ip = "192.0.2.1".parse().unwrap();
+            let handshakes = Semaphore::new(4);
+            let session = session(
+                &lab.server,
+                stream,
+                ip,
+                &handshakes,
+                &mut stop,
+                &mut log,
+                &mut message,
+            );
+            match tokio::time::timeout(Duration::from_secs(2), session).await {
+                Ok(close) => log.end(close),
+                // Cut off while the reply was being written.
+                Err(_) => drop((log, message)),
+            }
+            let record = &lab.recorded("MX_MESSAGE", 1).await[0];
+            assert_eq!(told(record), want, "{want}");
+            assert!(record["data_ms"].is_null());
+            assert_eq!(
+                record["incomplete_stages"],
+                if hang { json!(["reply"]) } else { json!([]) }
+            );
+        }
     }
     /// A commit cut off after it was sent may be durable: its record says it was tried and its state is unknown.
     #[tokio::test]

@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::{
     sync::Semaphore,
-    time::{Instant, sleep_until, timeout, timeout_at},
+    time::{Instant, sleep_until, timeout_at},
 };
 use zeroize::Zeroizing;
 
@@ -123,6 +123,11 @@ enum Op {
     Commit,
 }
 impl Op {
+    /// Whether a refusal of this call with this status may name a code the server knows (`Answer::code`): the API's
+    /// object and region checks are a commit's, and both are 503.
+    fn names(self, status: u16) -> bool {
+        matches!((self, status), (Op::Commit, 503))
+    }
     /// The cause of an answer that is no clear one, or of none.
     fn cause(self, answer: &Answer) -> Reason {
         use Reason::*;
@@ -366,7 +371,7 @@ impl Api {
         let body = json!({"op":"drops","recipients":recipients,"spam":spam,"virus":virus});
         let (host, body) = (host.to_ascii_lowercase(), body.to_string());
         // Reported as nothing: the server takes mail without this answer.
-        let answer = self.call(&host, body.as_bytes(), LOOKUP).await;
+        let answer = self.call(Op::Drops, &host, body.as_bytes(), LOOKUP).await;
         match &answer {
             Answer::Http(200, body) => match serde_json::from_slice(body) {
                 Ok(Drops { dropped: false, .. }) => Ok(None),
@@ -417,7 +422,7 @@ impl Api {
             let last = start.elapsed() + TRY + backoff >= LAST_START;
             let within = if last { LAST_TRY } else { TRY };
             *tries += 1;
-            let answer = self.call(&request.scope, &request.body, within).await;
+            let answer = (self.call(Op::Commit, &request.scope, &request.body, within)).await;
             // The last try's cause is the one that counts.
             let cause = Op::Commit.cause(&answer);
             let tries = *tries;
@@ -461,7 +466,7 @@ impl Api {
             ask: bool,
         }
         let body = json!({"op":"host","host":name}).to_string();
-        let answer = self.call(name, body.as_bytes(), LOOKUP).await;
+        let answer = self.call(Op::Lookup, name, body.as_bytes(), LOOKUP).await;
         let host = match &answer {
             Answer::Http(200, body) => serde_json::from_slice(body)
                 .map(|claim: Claim| match claim {
@@ -501,7 +506,7 @@ impl Api {
         }
     }
     /// One signed call. The signature is as `remote.rs` makes it, for this path.
-    async fn call(&self, scope: &str, body: &[u8], within: Duration) -> Answer {
+    async fn call(&self, op: Op, scope: &str, body: &[u8], within: Duration) -> Answer {
         let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(self.key.as_bytes()) else {
             return Answer::Nothing(Silence::Transport);
         };
@@ -518,32 +523,39 @@ impl Api {
             .header("x-bane-timestamp", at)
             .header("x-bane-signature", hex::encode(mac.finalize().into_bytes()))
             .body(body.to_vec());
-        let answered = timeout(within, async {
-            let mut answer = request.send().await.ok()?;
-            let status = answer.status().as_u16();
-            let mut body = vec![];
-            // A refusal's body is read only for its error code, and only so far: one that breaks off or is longer is
-            // the status alone.
-            let most = if status == 200 { ANSWER } else { ERROR };
-            loop {
-                match answer.chunk().await {
-                    Ok(Some(chunk)) if body.len() + chunk.len() <= most => {
-                        body.extend_from_slice(&chunk)
-                    }
-                    Ok(Some(_)) => return Some(Answer::Http(status, vec![])),
-                    Ok(None) => break,
-                    Err(_) if status == 200 => return None,
-                    Err(_) => return Some(Answer::Http(status, vec![])),
-                }
+        let until = Instant::now() + within;
+        let mut answer = match timeout_at(until, request.send()).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => return Answer::Nothing(Silence::Transport),
+            Err(_) => return Answer::Nothing(Silence::Timeout),
+        };
+        let status = answer.status().as_u16();
+        // A refusal is its status once its headers are here. Its body is read only where a code the server knows can be
+        // in it, bounded in size and time: one that is slow, breaks off or is longer leaves the status alone.
+        if status != 200 {
+            if !op.names(status) {
+                return Answer::Http(status, vec![]);
             }
-            Some(Answer::Http(status, body))
-        });
-        match answered.await {
-            Ok(Some(answer)) => answer,
+            let body = timeout_at(until, read(&mut answer, ERROR)).await;
+            return Answer::Http(status, body.ok().flatten().unwrap_or_default());
+        }
+        match timeout_at(until, read(&mut answer, ANSWER)).await {
+            Ok(Some(body)) => Answer::Http(status, body),
             Ok(None) => Answer::Nothing(Silence::Transport),
             Err(_) => Answer::Nothing(Silence::Timeout),
         }
     }
+}
+/// The body of an answer up to `most` bytes: empty when it is longer, so that it can't parse; nothing when it breaks off.
+async fn read(answer: &mut reqwest::Response, most: usize) -> Option<Vec<u8>> {
+    let mut body = vec![];
+    while let Some(chunk) = answer.chunk().await.ok()? {
+        if body.len() + chunk.len() > most {
+            return Some(vec![]);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
 }
 /// Why the API drops a message: the reason it gave when it is one of a dropped message's, or else what the verdicts say
 /// (an API that doesn't give one yet drops for content, or for the recipients themselves when the content is clean).
@@ -596,6 +608,7 @@ mod tests {
     };
     use super::*;
     use futures_util::future::join_all;
+    use tokio::time::timeout;
 
     const CLAIMED_HOST: Host = Host::Claimed { ask: false };
 
@@ -893,6 +906,36 @@ mod tests {
         for task in held {
             task.abort();
         }
+    }
+    /// A refusal whose body is slow is its status: a known refusal stays one and isn't tried again, and a commit's 503
+    /// keeps its status when its body never comes.
+    #[tokio::test]
+    async fn a_refusal_whose_body_stalls_is_its_status() {
+        use Reason::*;
+        for (status, reason, once) in [
+            (403, CommitDenied, true),
+            (422, CommitBadRequest, true),
+            (503, CommitServerError, false),
+        ] {
+            let fake = claimed().await;
+            let api = client(&fake, &Arc::default());
+            fake.commit.always(Fault::StallBody(status));
+            let start = Instant::now();
+            let committed = fast(api.commit(&request())).await;
+            assert_eq!(committed.result, Err(reason), "{status}");
+            assert_eq!(committed.tries == 1, once, "{status}");
+            if once {
+                assert!(start.elapsed() < TRY, "{status}");
+            }
+        }
+        // A lookup's refusal too.
+        let fake = claimed().await;
+        let api = client(&fake, &Arc::default());
+        fake.host.always(Fault::StallBody(403));
+        assert_eq!(
+            fast(api.host("t1.example.net", ip(1))).await,
+            Host::Unknown(LookupDenied)
+        );
     }
     /// A refusal the API names by one of the codes the server knows has a reason of its own; any other is its status's,
     /// and so is one whose body is past the limit.

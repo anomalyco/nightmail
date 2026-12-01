@@ -349,6 +349,8 @@ pub struct Records {
     pub cert_expires: Option<DateTime<Utc>>,
     /// The writer the log goes to, for what it dropped.
     sink: Option<&'static Sink>,
+    /// The minute of the wall clock now.
+    clock: fn() -> i64,
     #[cfg(test)]
     pub kept: Mutex<Vec<Value>>,
 }
@@ -381,8 +383,16 @@ impl Records {
             budgets,
             cert_expires,
             sink,
+            clock: minute_now,
             #[cfg(test)]
             kept: Mutex::default(),
+        }
+    }
+    /// Waits, for at most `within`, for the records handed to the writer so far to be written.
+    pub async fn flush(&self, within: Duration) -> bool {
+        match self.sink {
+            Some(sink) => sink.flush(within).await,
+            None => true,
         }
     }
     /// From now on, a record that is dropped unfinished was cut off by the end of the drain.
@@ -399,11 +409,11 @@ impl Records {
             Reason::TaskCancelled
         }
     }
-    /// A change of this minute's counters; the clock is read before the lock.
+    /// A change of this minute's counters. The clock is read under the lock, so that two threads crossing a minute can't
+    /// roll it out of order.
     fn minute<T>(&self, change: impl FnOnce(&mut Minute) -> T) -> T {
-        let now = minute_now();
         let mut minutes = self.minutes.lock().unwrap_or_else(|e| e.into_inner());
-        minutes.roll(now);
+        minutes.roll((self.clock)());
         change(&mut minutes.current)
     }
     pub fn count(&self, what: Count) {
@@ -433,8 +443,8 @@ impl Records {
             None
         })
     }
-    /// Writes one record. The fields every record has are added here.
-    pub fn emit(&self, code: &'static str, mut fields: Map<String, Value>) {
+    /// Writes one record; whether it was handed to the writer. The fields every record has are added here.
+    pub fn emit(&self, code: &'static str, mut fields: Map<String, Value>) -> bool {
         let mut line = Map::new();
         line.insert(
             "timestamp".into(),
@@ -449,19 +459,25 @@ impl Records {
         line.append(&mut fields);
         let line = Value::Object(line);
         let text = line.to_string();
-        match self.sink {
-            // Straight to the writer's queue: a record needs no other formatting.
-            Some(sink) => sink.send(code == "MX_HOST", format!("{text}\n").into_bytes()),
-            None if code == "MX_HOST" => {
-                tracing::info!(target: HOST_TARGET, record = text.as_str(), "MX_RECORD")
-            }
-            None => tracing::info!(record = text.as_str(), "MX_RECORD"),
-        }
+        #[cfg(test)]
+        tests::shape(&line);
         #[cfg(test)]
         self.kept
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(line);
+        match self.sink {
+            // Straight to the writer's queue: a record needs no other formatting.
+            Some(sink) => sink.send(code == "MX_HOST", format!("{text}\n").into_bytes()),
+            None if code == "MX_HOST" => {
+                tracing::info!(target: HOST_TARGET, record = text.as_str(), "MX_RECORD");
+                true
+            }
+            None => {
+                tracing::info!(record = text.as_str(), "MX_RECORD");
+                true
+            }
+        }
     }
     fn next_seq(&self) -> u64 {
         self.seq.fetch_add(1, Relaxed) + 1
@@ -482,6 +498,7 @@ impl Records {
             stage: Stage::Connect,
             last: None,
             refusal: None,
+            decided: false,
             commands: 0,
             mail_n: 0,
             rcpt_n: 0,
@@ -498,11 +515,11 @@ impl Records {
     /// `MX_HOST`: what the server has, uses and is doing. `last` for the one after the drain, with every
     /// session ended.
     pub fn host(&self, now: Host, last: bool) {
-        let minute = minute_now();
+        // The closed minutes stay where they are until their record has been handed to the writer.
         let (closed, current, lost, steps_back) = {
             let mut minutes = self.minutes.lock().unwrap_or_else(|e| e.into_inner());
-            minutes.roll(minute);
-            let closed: Vec<_> = minutes.closed.drain(..).collect();
+            minutes.roll((self.clock)());
+            let closed: Vec<_> = minutes.closed.iter().cloned().collect();
             (
                 closed,
                 minutes.current.clone(),
@@ -519,6 +536,7 @@ impl Records {
                 "queued": sink.queued.load(Relaxed),
                 "dropped_lines": sink.dropped_lines.load(Relaxed),
                 "dropped_heartbeats": sink.dropped_beats.load(Relaxed),
+                "write_errors": sink.write_errors.load(Relaxed),
             })
         });
         let fields = json!({
@@ -560,7 +578,12 @@ impl Records {
         let Value::Object(fields) = fields else {
             return;
         };
-        self.emit("MX_HOST", fields);
+        if self.emit("MX_HOST", fields) {
+            // Handed over: those minutes are told. Only they go; any that closed meanwhile wait for the next record.
+            let mut minutes = self.minutes.lock().unwrap_or_else(|e| e.into_inner());
+            let told = closed.len().min(minutes.closed.len());
+            minutes.closed.drain(..told);
+        }
     }
 }
 
@@ -597,8 +620,10 @@ pub struct SessionLog {
     doing: Option<(Took, Instant)>,
     stage: Stage,
     last: Option<(Answer, Written)>,
-    /// The last refusal, while there has been no DATA.
+    /// The last refusal.
     refusal: Option<Reason>,
+    /// A DATA command was decided on (354 or 452), so the session has a message record: it is never sampled.
+    decided: bool,
     commands: u64,
     mail_n: u64,
     rcpt_n: u64,
@@ -670,8 +695,9 @@ impl SessionLog {
     pub fn at(&mut self, stage: Stage) {
         self.stage = stage;
     }
-    /// A message's record, for the DATA command about to be answered.
-    pub fn message(&self, envelope: &Envelope, recipients: usize) -> MessageLog {
+    /// A message's record, for the DATA command about to be answered: a DATA decision.
+    pub fn message(&mut self, envelope: &Envelope, recipients: usize) -> MessageLog {
+        self.decided = true;
         self.records.minute(|minute| minute.messages_started += 1);
         let mut times = Times::default();
         for took in SESSION_TIMES {
@@ -686,6 +712,7 @@ impl SessionLog {
             accepted: self.accepted,
             mail: envelope.mail_at,
             go: Instant::now(),
+            going: false,
             dot: None,
             doing: None,
             times,
@@ -718,7 +745,7 @@ impl SessionLog {
         }
         self.records.minute(|minute| minute.sessions_ended += 1);
         // Refused before any DATA: counted exactly, and its line sampled.
-        let weight = match self.refusal.filter(|_| self.data_n == 0) {
+        let weight = match self.refusal.filter(|_| !self.decided) {
             Some(reason) => match self.records.refused(reason) {
                 Some(weight) => weight,
                 None => return,
@@ -801,6 +828,8 @@ pub struct MessageLog {
     accepted: Instant,
     mail: Option<Instant>,
     go: Instant,
+    /// Its 354 was written: it has a body.
+    going: bool,
     dot: Option<Instant>,
     /// The stage in progress and its start.
     doing: Option<(Took, Instant)>,
@@ -823,7 +852,10 @@ pub struct MessageLog {
 impl MessageLog {
     /// The 354 is out: the message's time starts.
     pub fn going(&mut self) {
+        // The 354's write is no stage of the message's own.
+        self.doing = None;
         self.go = Instant::now();
+        self.going = true;
     }
     /// Its end arrived.
     pub fn dot(&mut self) {
@@ -832,7 +864,9 @@ impl MessageLog {
             self.dot = Some(Instant::now());
         }
     }
+    /// A stage starts; one still in progress (such as a wait for a slot that ran out) is done now.
     pub fn begin(&mut self, took: Took) {
+        self.done();
         self.doing = Some((took, Instant::now()));
     }
     /// The stage begun last is done.
@@ -881,7 +915,8 @@ impl MessageLog {
         if let Some((took, since)) = doing {
             self.times.set(took, ms(since));
         }
-        if self.dot.is_none() {
+        // A body's time only for a message that had its 354.
+        if self.going && self.dot.is_none() {
             self.times.set(Took::Data, ms(self.go));
         }
         let incomplete = doing.map(|(took, _)| stage_name(took));
@@ -904,8 +939,9 @@ impl MessageLog {
         fields.insert("session".into(), json!(self.session));
         let stage = match (answer, self.dot) {
             (Some(answer), _) => answer.stage,
-            (None, None) => Stage::Body,
             (None, Some(_)) => Stage::Eod,
+            (None, None) if self.going => Stage::Body,
+            (None, None) => Stage::Data,
         };
         fields.insert("stage".into(), json!(stage.as_str()));
         answer_fields(&mut fields, answer, written);
@@ -948,12 +984,18 @@ impl Drop for MessageLog {
 /// The log's one writer: a thread that writes what it is handed, through a queue that never makes anyone wait. A line that
 /// doesn't fit is dropped and counted; `MX_HOST` lines have room of their own beyond the others'.
 pub struct Sink {
-    queue: SyncSender<Vec<u8>>,
+    /// Each line and whether it is MX_HOST's.
+    queue: SyncSender<(bool, Vec<u8>)>,
     /// Lines other than MX_HOST's in the queue now.
     queued: AtomicUsize,
     lines: usize,
+    /// Lines handed to the writer, and those it has done with, written or not.
+    handed: AtomicU64,
+    done: AtomicU64,
     dropped_lines: AtomicU64,
     dropped_beats: AtomicU64,
+    /// Lines the output refused, or didn't take whole.
+    write_errors: AtomicU64,
 }
 impl Sink {
     /// The process's, writing to standard error.
@@ -968,8 +1010,11 @@ impl Sink {
             queue,
             queued: AtomicUsize::new(0),
             lines,
+            handed: AtomicU64::new(0),
+            done: AtomicU64::new(0),
             dropped_lines: AtomicU64::new(0),
             dropped_beats: AtomicU64::new(0),
+            write_errors: AtomicU64::new(0),
         }));
         let spawned = std::thread::Builder::new()
             .name("log".into())
@@ -980,35 +1025,50 @@ impl Sink {
         }
         sink
     }
-    fn write(&self, taken: Receiver<Vec<u8>>, mut out: impl Write) {
-        // The first byte tells a line (0) from an MX_HOST line (1).
-        while let Ok(mut line) = taken.recv() {
-            if line.first() == Some(&0) {
+    fn write(&self, taken: Receiver<(bool, Vec<u8>)>, mut out: impl Write) {
+        while let Ok((beat, line)) = taken.recv() {
+            if !beat {
                 self.queued.fetch_sub(1, Relaxed);
             }
-            line.remove(0);
-            out.write_all(&line).ok();
-            out.flush().ok();
+            if out.write_all(&line).and_then(|()| out.flush()).is_err() {
+                self.write_errors.fetch_add(1, Relaxed);
+            }
+            self.done.fetch_add(1, Relaxed);
         }
     }
-    /// Hands a line over, or drops and counts it: never waits.
-    fn send(&self, beat: bool, mut line: Vec<u8>) {
+    /// Hands a line over, or drops and counts it: never waits. Whether it was handed over.
+    fn send(&self, beat: bool, line: Vec<u8>) -> bool {
         if !beat && self.queued.fetch_add(1, Relaxed) >= self.lines {
             self.queued.fetch_sub(1, Relaxed);
             self.dropped_lines.fetch_add(1, Relaxed);
-            return;
+            return false;
         }
-        line.insert(0, u8::from(beat));
+        self.handed.fetch_add(1, Relaxed);
         if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
-            self.queue.try_send(line)
+            self.queue.try_send((beat, line))
         {
+            self.handed.fetch_sub(1, Relaxed);
             if beat {
                 self.dropped_beats.fetch_add(1, Relaxed);
             } else {
                 self.queued.fetch_sub(1, Relaxed);
                 self.dropped_lines.fetch_add(1, Relaxed);
             }
+            return false;
         }
+        true
+    }
+    /// Waits for every line handed over so far to be written, for at most `within`, so that the last records reach
+    /// the log before the process exits and a stuck output can't hold it. Whether they all were.
+    pub async fn flush(&self, within: Duration) -> bool {
+        let (handed, until) = (self.handed.load(Relaxed), Instant::now() + within);
+        while self.done.load(Relaxed) < handed {
+            if Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        true
     }
 }
 /// One event's line, handed to the sink when the formatter is done with it.
@@ -1088,6 +1148,275 @@ impl Visit for Record {
 mod tests {
     use super::*;
 
+    /// The record shape, in the one file infra's checks read too.
+    const SCHEMA: &str = include_str!("records.schema.json");
+    fn fields(path: &str) -> Vec<String> {
+        let schema: Value = serde_json::from_str(SCHEMA).unwrap();
+        let fields = schema[path]
+            .as_array()
+            .unwrap_or_else(|| panic!("{path} is not in the schema"));
+        let mut fields: Vec<_> = fields
+            .iter()
+            .map(|f| f.as_str().unwrap().to_owned())
+            .collect();
+        fields.sort();
+        fields
+    }
+    fn keys(object: &Value, path: &str) -> Vec<String> {
+        let object = object
+            .as_object()
+            .unwrap_or_else(|| panic!("{path} is not an object: {object}"));
+        let mut keys: Vec<_> = object.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+    /// Every record the tests see has exactly the schema's fields, nested objects too: called for each one written.
+    pub fn shape(record: &Value) {
+        let code = record["code"].as_str().unwrap();
+        assert_eq!(keys(record, code), fields(code), "{code}");
+        let nested = |name: &str| (format!("{code}.{name}"), &record[name]);
+        match code {
+            "MX_MESSAGE" => {
+                let (path, verdicts) = nested("verdicts");
+                if !verdicts.is_null() {
+                    assert_eq!(keys(verdicts, &path), fields(&path));
+                }
+            }
+            "MX_HOST" => {
+                for name in ["budgets", "in_flight", "sampling"] {
+                    let (path, object) = nested(name);
+                    assert_eq!(keys(object, &path), fields(&path));
+                }
+                for budget in record["budgets"].as_object().unwrap().values() {
+                    assert_eq!(keys(budget, "budget"), fields("MX_HOST.budgets.*"));
+                }
+                for minute in record["minutes"].as_array().unwrap() {
+                    assert_eq!(keys(minute, "minute"), fields("MX_HOST.minutes[]"));
+                }
+                let (path, log) = nested("log");
+                if !log.is_null() {
+                    assert_eq!(keys(log, &path), fields(&path));
+                }
+            }
+            _ => (),
+        }
+    }
+    #[test]
+    fn the_schema_names_each_record_and_object_once() {
+        let schema: Value = serde_json::from_str(SCHEMA).unwrap();
+        for (path, fields) in schema
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| *path != "_")
+        {
+            let fields = fields.as_array().unwrap();
+            let unique: std::collections::HashSet<_> = fields.iter().collect();
+            assert_eq!(unique.len(), fields.len(), "{path}");
+        }
+        // A record of each kind, as written, has exactly its shape.
+        let records = Arc::new(Records::new(
+            None,
+            Budgets::default(),
+            None,
+            Some(Sink::start(64, 8, std::io::sink())),
+        ));
+        let mut log = records.session(Instant::now());
+        let mut message = log.message(&Envelope::default(), 1);
+        message.verdicts = Some(["PASS"; 5]);
+        message.end(
+            Answer::of(Stage::Eod, Reason::Accepted, b"250 x"),
+            None,
+            Instant::now(),
+        );
+        log.end(Reason::Quit);
+        records.host(host(), true);
+        let kept = records.kept.lock().unwrap();
+        let codes: Vec<_> = kept.iter().map(|r| r["code"].as_str().unwrap()).collect();
+        assert_eq!(codes, ["MX_MESSAGE", "MX_SESSION", "MX_HOST"]);
+    }
+    fn host() -> Host {
+        Host {
+            ready: true,
+            reasons: vec![],
+            connections: 0,
+            spool_bytes: 0,
+            check_slots: 0,
+            handshakes: 0,
+            auth_bytes: None,
+        }
+    }
+
+    /// Two threads crossing a minute can't count a step back: the clock is read under the lock, so the one that read the
+    /// earlier minute has rolled before the other reads the later one.
+    #[test]
+    fn a_minute_is_read_under_the_lock() {
+        use std::sync::atomic::AtomicBool;
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LATER_DONE: AtomicBool = AtomicBool::new(false);
+        // The first reader waits a while for another to have counted in the next minute first.
+        fn clock() -> i64 {
+            if CALLS.fetch_add(1, Relaxed) == 0 {
+                let start = std::time::Instant::now();
+                while !LATER_DONE.load(Relaxed) && start.elapsed() < Duration::from_millis(300) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                return 100;
+            }
+            101
+        }
+        let records = Records {
+            clock,
+            ..Records::default()
+        };
+        let records = Arc::new(records);
+        let early = std::thread::spawn({
+            let records = records.clone();
+            move || records.count(Count::AcceptError)
+        });
+        while CALLS.load(Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        records.count(Count::LookupHit);
+        LATER_DONE.store(true, Relaxed);
+        early.join().unwrap();
+        let minutes = records.minutes.lock().unwrap();
+        assert_eq!(minutes.steps_back, 0);
+        assert_eq!((minutes.current.at, minutes.current.lookup_hits), (101, 1));
+    }
+    /// A DATA refused before any recipient is no DATA decision: the session is refused before DATA, counted and sampled.
+    #[test]
+    fn data_before_rcpt_is_a_refusal_before_data() {
+        let records = Arc::new(Records::default());
+        let early = Answer::of(Stage::Data, Reason::NeedRcpt, b"503 x");
+        for _ in 0..SAMPLE_FIRST + 5 {
+            let mut log = records.session(Instant::now());
+            log.answered(early, Written::Yes);
+            log.end(Reason::PeerEof);
+        }
+        let minutes = records.minutes.lock().unwrap();
+        assert_eq!(
+            minutes.current.refused.get(&Reason::NeedRcpt),
+            Some(&(SAMPLE_FIRST + 5))
+        );
+        assert_eq!(minutes.current.sampled_out.get(&Reason::NeedRcpt), Some(&5));
+    }
+    /// The last lines are written before the process goes on, for a while: a writer that is slow is waited for, one that
+    /// is stuck isn't for long; and what the output refuses is counted.
+    #[tokio::test]
+    async fn a_flush_waits_for_the_lines_handed_over_but_not_forever() {
+        #[derive(Clone, Default)]
+        struct Slow(Arc<Mutex<Vec<u8>>>);
+        impl Write for Slow {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(10));
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let out = Slow::default();
+        let sink = Sink::start(64, 8, out.clone());
+        for _ in 0..20 {
+            assert!(sink.send(false, b"line\n".to_vec()));
+        }
+        assert!(sink.flush(Duration::from_secs(10)).await);
+        assert_eq!(out.0.lock().unwrap().len(), 20 * 5);
+        struct Refusing;
+        impl Write for Refusing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::start(64, 8, Refusing);
+        sink.send(false, b"line\n".to_vec());
+        sink.send(true, b"beat\n".to_vec());
+        assert!(sink.flush(Duration::from_secs(10)).await);
+        assert_eq!(sink.write_errors.load(Relaxed), 2);
+        let (_never, stuck) = std::sync::mpsc::channel();
+        let sink = Sink::start(64, 8, Stuck(stuck));
+        sink.send(false, b"line\n".to_vec());
+        let start = std::time::Instant::now();
+        assert!(!sink.flush(Duration::from_millis(200)).await);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+    /// A writer that never takes a line, until the sender is dropped.
+    struct Stuck(std::sync::mpsc::Receiver<()>);
+    impl Write for Stuck {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            self.0.recv().ok();
+            Ok(0)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    /// A closed minute stays until an MX_HOST that has it is handed to the writer: one that doesn't fit loses nothing.
+    #[tokio::test]
+    async fn closed_minutes_wait_for_a_host_record_that_is_handed_over() {
+        let (never, stuck) = std::sync::mpsc::channel();
+        let sink = Sink::start(1, 0, Stuck(stuck));
+        let records = Records::new(None, Budgets::default(), None, Some(sink));
+        records.minutes.lock().unwrap().closed.push_back(Minute {
+            at: 7,
+            sessions_started: 3,
+            ..Minute::default()
+        });
+        // The writer holds one line and the queue another: no room for MX_HOST.
+        sink.send(false, b"first\n".to_vec());
+        while sink.queued.load(Relaxed) != 0 {
+            std::thread::yield_now();
+        }
+        sink.send(false, b"second\n".to_vec());
+        records.host(host(), false);
+        assert_eq!(sink.dropped_beats.load(Relaxed), 1);
+        assert_eq!(records.minutes.lock().unwrap().closed.len(), 1);
+        // The writer goes on: the next MX_HOST has the minute, and only then is it gone.
+        drop(never);
+        assert!(sink.flush(Duration::from_secs(10)).await);
+        records.host(host(), false);
+        assert!(records.minutes.lock().unwrap().closed.is_empty());
+        let kept = records.kept.lock().unwrap();
+        let told = kept.last().unwrap()["minutes"][0].clone();
+        assert_eq!(
+            (&told["closed"], &told["sessions_started"]),
+            (&json!(true), &json!(3))
+        );
+    }
+    /// A message cut off before its 354 was written is cut off at DATA, with no body time; one cut off while its reply
+    /// was being written says so.
+    #[tokio::test]
+    async fn a_message_cut_off_before_its_354_is_at_data() {
+        let records = Arc::new(Records::default());
+        let mut log = records.session(Instant::now());
+        drop(log.message(&Envelope::default(), 1));
+        let mut writing = log.message(&Envelope::default(), 1);
+        writing.begin(Took::Reply);
+        drop(writing);
+        let kept = records.kept.lock().unwrap();
+        let told: Vec<_> = kept
+            .iter()
+            .map(|r| {
+                (
+                    r["stage"].clone(),
+                    r["data_ms"].clone(),
+                    r["incomplete_stages"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (json!("data"), Value::Null, json!(["data"])),
+                (json!("data"), Value::Null, json!(["reply"])),
+            ]
+        );
+    }
     #[test]
     fn a_minute_rolls_only_forward_and_a_gap_shows() {
         let mut minutes = Minutes::default();
@@ -1215,10 +1544,10 @@ mod tests {
         for _ in 0..SAMPLE_FIRST + 10 {
             let mut log = records.session(Instant::now());
             log.answered(refused_rcpt, Written::Yes);
-            log.answered(
-                Answer::of(Stage::Data, Reason::UploadIp, b"452 x"),
-                Written::Yes,
-            );
+            let busy = log.message(&Envelope::default(), 1);
+            let answer = Answer::of(Stage::Data, Reason::UploadIp, b"452 x");
+            log.answered(answer, Written::Yes);
+            busy.end(answer, None, Instant::now());
             log.end(Reason::Quit);
         }
         let kept = records.kept.lock().unwrap();
@@ -1267,16 +1596,6 @@ mod tests {
     /// room of its own.
     #[test]
     fn a_writer_that_never_drains_drops_and_counts() {
-        struct Stuck(std::sync::mpsc::Receiver<()>);
-        impl Write for Stuck {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                self.0.recv().ok();
-                Ok(0)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let (_never, stuck) = std::sync::mpsc::channel();
         let sink = Sink::start(4, 2, Stuck(stuck));
         let start = std::time::Instant::now();

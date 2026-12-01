@@ -36,6 +36,8 @@ const PER_SUBNET: u32 = 128;
 const DRAIN: Duration = Duration::from_secs(100);
 /// How often the health endpoint's answer is brought up to date.
 const HEALTH: Duration = Duration::from_millis(250);
+/// How long the last records may take to be written when the server stops.
+const FLUSH: Duration = Duration::from_secs(2);
 /// Refused connections being told so at once; one more is only closed.
 const REFUSALS: usize = 256;
 pub const UNAVAILABLE: &[u8] = b"421 4.3.2 Service not available\r\n";
@@ -54,15 +56,22 @@ pub async fn run() -> Result<()> {
     let config = Config::read(|name| env::var(name))?;
     let mut term = signal(SignalKind::terminate())?;
     let (server, listener, health) = open(config).await?;
-    println!("MX {}", listener.local_addr()?.port());
+    listening(listener.local_addr()?.port());
     first_probes(&server).await;
     let (stop, stopping) = watch::channel(false);
     tokio::spawn(async move {
         tokio::select! { _ = tokio::signal::ctrl_c() => (), _ = term.recv() => () }
         stop.send_replace(true);
     });
-    println!("READY");
+    started();
     serve(Arc::new(server), listener, health, stopping).await
+}
+/// The startup lines, through the log's writer like everything else: nothing reads them from standard output.
+fn listening(port: u16) {
+    tracing::info!(port, "MX_LISTENING");
+}
+fn started() {
+    tracing::info!("MX_STARTED");
 }
 
 /// Asks each dependency once before the server takes mail. One that doesn't answer (clamd still loading its
@@ -250,8 +259,10 @@ pub async fn serve(
     server.records.cut_off();
     connections.shutdown().await;
     refusals.shutdown().await;
-    // Every session's record is written by now, so this one's counts are final.
+    // Every session's record is written by now, so this one's counts are final; and they reach the log before the
+    // process exits, unless its output is stuck.
     host(&server, false, true, true);
+    server.records.flush(FLUSH).await;
     Ok(())
 }
 /// A place for a connection, or why there is none.
@@ -438,6 +449,15 @@ mod tests {
         })
     }
 
+    /// The startup lines go through the log, not standard output.
+    #[test]
+    fn the_startup_lines_are_log_lines() {
+        let (log, _guard) = super::super::session::tests::Log::capture();
+        listening(2525);
+        started();
+        assert_eq!(log.lines("MX_LISTENING")[0]["port"], 2525);
+        assert_eq!(log.lines("MX_STARTED").len(), 1);
+    }
     #[tokio::test]
     async fn the_health_endpoint_may_listen_on_its_own_address() {
         let (objects, scanners) = (FakeStore::start().await, Fakes::start().await);
