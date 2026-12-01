@@ -25,7 +25,7 @@ import { Endpoint, endpointRowOf, endpointView, Ok, registerInboundWebhooks } fr
 import { AttachmentContentId, AttachmentContentType, AttachmentDisposition, AttachmentFilename, MAX_ATTACHMENT_BASE64 } from '../sending/outbound-content.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 import { CustomHeaders, splitThreadingHeaders } from '../sending/custom-headers.js';
-import { assertRegisteredSender, assertReplyable, DEFAULT_SEND_LIMITS, safeForwardHtml, replyParentId, replyRecipients, replyReferences, replySubject, resolveAttachments, sendLimitsFor } from './send.js';
+import { pinnedMailboxPlacement, assertRegisteredSender, assertReplyable, DEFAULT_SEND_LIMITS, safeForwardHtml, replyParentId, replyRecipients, replyReferences, replySubject, resolveAttachments, sendLimitsFor } from './send.js';
 import { withRegionSettings } from '../ses/region-state.js';
 import { mailboxCreates, rolledBack } from '../core/idempotency.js';
 import { registerLogs } from '../logs/routes.js';
@@ -551,7 +551,11 @@ function registerAddresses(app: App) {
       if (publicAddress && c.env.config.multiTenant) {
         const host=publicAddress.split('@')[1]!;
         if (!(await tx.execute(sql`SELECT 1 FROM domain_claims dc JOIN provider_connections pc ON pc.id=dc.connection_id AND pc.workspace_id=dc.workspace_id
-          WHERE dc.workspace_id=${scope.workspaceId} AND dc.name=${host} AND ${claimSends()} AND pc.region=${domain.region} AND ${connectionReady()} FOR SHARE OF dc,pc`)).rowCount) throw new ApiError(409,'PUBLIC_DOMAIN_NOT_VERIFIED','The public sender domain must be verified and ready in this workspace and region.','publicAddress');
+          LEFT JOIN LATERAL (${pinnedMailboxPlacement(c.env,scope.workspaceId,domain.domainId,domain.region)}) pin ON true
+          WHERE dc.workspace_id=${scope.workspaceId} AND dc.name=${host} AND ${claimSends()} AND ${connectionReady()} AND
+            CASE WHEN pin.name IS NULL THEN pc.region=${domain.region} ELSE pin.inbound_bucket IS NOT NULL AND EXISTS (
+              SELECT FROM domain_sending_bindings b WHERE b.workspace_id=dc.workspace_id AND b.name=dc.name AND b.connection_id=dc.connection_id
+                AND b.connection_id=pin.connection_id AND b.region=pin.region FOR SHARE OF b) END FOR SHARE OF dc,pc`)).rowCount) throw new ApiError(409,'PUBLIC_DOMAIN_NOT_VERIFIED','The public sender domain must be verified and ready in this workspace and region.','publicAddress');
       }
       const created = await createMailbox(tx, scope, { domainId: domain.id, domainName: host,key:input.key, address: input.address, displayName: input.displayName ?? null, aliases: input.aliases, rules: input.rules, metadata: input.metadata, origin: 'api', sendLimits: input.sendLimits, requireDmarc: input.requireDmarc, ttlSeconds: input.ttlSeconds });
       if (publicAddress) {

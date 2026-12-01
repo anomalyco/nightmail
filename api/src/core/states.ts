@@ -299,8 +299,8 @@ export async function applyClaim(db: DbExecutor, claim: ClaimRef, next: ClaimSta
   // postmaster@ …) receive. Later changes are kept. A domain added again finds its old row by name and takes it back.
   await db.execute(sql`WITH claim AS (UPDATE domain_claims SET sending_state=${next.sending_state},receiving_state=${next.receiving_state},receiving_host=${next.receiving_host},
       lost_since=${next.lost_since}::timestamptz,receiving_lost_since=${next.receiving_lost_since}::timestamptz,identity=${JSON.stringify(facts)}::jsonb
-      WHERE name=${claim.name} AND token=${claim.token} AND connection_id=${claim.connectionId} RETURNING workspace_id,claim_scope,mx_host),
-    own AS (UPDATE mailbox_domains m SET region=CASE WHEN claim.mx_host IS NOT NULL THEN ${claim.region} ELSE m.region END,receiving_host=${own.host},status=${own.status},lost_since=${own.lost_since}::timestamptz,issue=${json(own.issue)}::jsonb,last_error=NULL,
+      WHERE name=${claim.name} AND token=${claim.token} AND connection_id=${claim.connectionId} RETURNING workspace_id,claim_scope),
+    own AS (UPDATE mailbox_domains m SET receiving_host=${own.host},status=${own.status},lost_since=${own.lost_since}::timestamptz,issue=${json(own.issue)}::jsonb,last_error=NULL,
         enabled_at=CASE WHEN NOT ${hostRoutes(own.status)} THEN NULL WHEN ${hostRoutesSql()} THEN coalesce(m.enabled_at,now()) ELSE now() END,
         mx=coalesce(${json(own.mx)}::jsonb,m.mx),checked_at=coalesce(${own.mx?.checkedAt ?? null}::timestamptz,m.checked_at),updated_at=now()
       FROM claim WHERE claim.claim_scope<>'account' AND m.workspace_id=claim.workspace_id AND m.domain_id=${claim.domainId} AND m.parent_id IS NULL RETURNING m.id),
@@ -309,7 +309,7 @@ export async function applyClaim(db: DbExecutor, claim: ClaimRef, next: ClaimSta
         FROM claim WHERE claim_scope<>'account' AND NOT EXISTS (SELECT FROM own)
       ON CONFLICT ON CONSTRAINT mailbox_domains_name DO UPDATE SET domain_id=excluded.domain_id,parent_id=NULL,region=excluded.region,receiving_host=excluded.receiving_host,status=excluded.status,last_error=NULL,
         enabled_at=excluded.enabled_at,mx=coalesce(excluded.mx,m.mx),checked_at=coalesce(excluded.checked_at,m.checked_at),lost_since=excluded.lost_since,issue=excluded.issue,updated_at=now() RETURNING m.id)
-    UPDATE mailbox_domains m SET region=CASE WHEN claim.mx_host IS NOT NULL THEN ${claim.region} ELSE m.region END,status=h.status,lost_since=h.lost_since,issue=h.issue,last_error=NULL,mx=coalesce(h.mx,m.mx),checked_at=coalesce((h.mx->>'checkedAt')::timestamptz,m.checked_at),
+    UPDATE mailbox_domains m SET status=h.status,lost_since=h.lost_since,issue=h.issue,last_error=NULL,mx=coalesce(h.mx,m.mx),checked_at=coalesce((h.mx->>'checkedAt')::timestamptz,m.checked_at),
       enabled_at=CASE WHEN NOT ${hostRoutesSql(sql`h`)} THEN NULL WHEN ${hostRoutesSql()} THEN coalesce(m.enabled_at,now()) ELSE now() END,updated_at=now()
     FROM claim,jsonb_to_recordset(${JSON.stringify(others.map(h => ({ id: h.id, status: h.status, lost_since: h.lost_since, mx: h.mx ?? null, issue: h.issue ?? null })))}::jsonb) h(id text,status text,lost_since timestamptz,mx jsonb,issue jsonb)
     WHERE claim.claim_scope<>'account' AND m.workspace_id=claim.workspace_id AND m.id=h.id AND m.domain_id=${claim.domainId} AND m.parent_id IS NOT NULL`);

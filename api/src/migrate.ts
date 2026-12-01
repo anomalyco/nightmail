@@ -13,8 +13,18 @@ const rotation = envNames('ROOT_SECRET').some(name => process.env[`PREVIOUS_${na
 const config = rotation ?? migrationSettings(process.env);
 
 const client = new Client(postgresConnection(process.env.DATABASE_URL));
+// A pre-G2 Worker cannot attest the origin of a hold. Both readers can coexist only
+// before enrollment: no pin may need TXT-only routing, in either direction.
+async function checkMxCutover() {
+  const { rows: [state] } = await client.query(`SELECT EXISTS(SELECT FROM domain_claims WHERE mx_host IS NOT NULL) AS pins,
+    EXISTS(SELECT FROM mail_receipt_holds WHERE status='held' AND binding_workspace IS NULL) AS shared_holds`);
+  if (state.pins || state.shared_holds) throw new Error('MX_CUTOVER_BLOCKED: pinned claims or outstanding shared holds require the current reader and ingress. Do not move receiving hosts or rewrite held mail.');
+}
 await client.connect();
-try {
+if (process.argv.includes('--check-own-mx-cutover')) {
+  // Read-only gate to run with the outgoing release before rolling back the Worker.
+  try { await checkMxCutover(); } finally { await client.end(); }
+} else try {
   await client.query("SET lock_timeout='10s'");
   await client.query('SELECT pg_advisory_lock(78291344)');
   await client.query('RESET lock_timeout');
@@ -66,6 +76,9 @@ try {
   // database round trip for every already-applied file; still hash and compare each file in order.
   const ledger = await client.query<{ name: string; checksum: string }>('SELECT name, checksum FROM nightmail_migrations');
   const applied = new Map(ledger.rows.map(({ name, checksum }) => [name, checksum]));
+  // This hard-off rollout also gates a redeploy from the already-migrated G2 reader.
+  // Older schemas reach the same gate below, just before 615. No new migration number.
+  if (applied.has('615_own_mx_receiving.sql')) await checkMxCutover();
   const directory = new URL('../migrations/', import.meta.url);
   for (const name of (await readdir(directory)).filter(n => /^\d+_[a-z_]+\.sql$/.test(n)).sort()) {
     const source = await readFile(new URL(name, directory), 'utf8');
@@ -74,6 +87,9 @@ try {
       if (applied.get(name) !== hash) throw new Error(`MIGRATION_CHANGED: ${name} differs from the applied migration. Add a new migration instead.`);
       continue;
     }
+    // Both versions can serve during a rolling deploy. Do not cross that boundary with
+    // live pins: an older writer cannot attest receipt origin, including on an identical retry.
+    if (name==='615_own_mx_receiving.sql') await checkMxCutover();
     // Marked files contain one restartable concurrent index build per line. Separate query
     // messages matter: sending all the DDL together creates an implicit transaction in pg.
     if (source.startsWith('-- bane:batched\n')) {

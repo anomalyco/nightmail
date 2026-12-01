@@ -129,7 +129,8 @@ async function writeHost(db: DbExecutor, c: Ctx, wid: string, row: HostedDomain,
     const same = rows.find(r => (r.receivingHost ?? r.name) === host);
     if (same && !removed(same.status)) return { row: same, created: false };
     if (rows.filter(r => !removed(r.status)).length >= MAX_HOSTS) throw new ApiError(409, 'RECEIVING_HOST_LIMIT', `A domain receives on at most ${MAX_HOSTS} hosts. Remove one first.`, 'name');
-    const facts = { ...(current.mx_host ? { region: receivingRegion(current, c.env.config) } : {}), mx, checkedAt: mx.checkedAt, issue, lostSince: null, lastError: null, updatedAt: new Date().toISOString() };
+    const region = await receivingRegion(db, wid, current, c.env.config);
+    const facts = { mx, checkedAt: mx.checkedAt, issue, lostSince: null, lastError: null, updatedAt: new Date().toISOString() };
     const keep = (values: Partial<Row>) => ({ ...values, ...(input.catchAll ? { catchAll: input.catchAll } : {}), ...(input.metadata ? { metadata: input.metadata } : {}) });
     let saved: Row;
     if (same) {
@@ -145,7 +146,7 @@ async function writeHost(db: DbExecutor, c: Ctx, wid: string, row: HostedDomain,
       else {
         // A domain added again takes back its old row (and that row's addresses) by name, as the first check would.
         const [created] = await db.execute<Row>(sql`INSERT INTO mailbox_domains AS m(id,workspace_id,domain_id,name,region,receiving_host,status,mx,checked_at,issue,catch_all,metadata)
-          VALUES (${id('mdom')},${wid},${row.id},${current.name},${receivingRegion(current, c.env.config)},${host},'waiting_for_mx',${JSON.stringify(mx)}::jsonb,${mx.checkedAt}::timestamptz,${issue ? JSON.stringify(issue) : null}::jsonb,
+          VALUES (${id('mdom')},${wid},${row.id},${current.name},${region},${host},'waiting_for_mx',${JSON.stringify(mx)}::jsonb,${mx.checkedAt}::timestamptz,${issue ? JSON.stringify(issue) : null}::jsonb,
             ${input.catchAll === 'create_address' ? 'create_mailbox' : 'store'},${JSON.stringify(input.metadata ?? {})}::jsonb)
           ON CONFLICT ON CONSTRAINT mailbox_domains_name DO UPDATE SET domain_id=excluded.domain_id,parent_id=NULL,region=excluded.region,receiving_host=excluded.receiving_host,status=excluded.status,
             mx=excluded.mx,checked_at=excluded.checked_at,issue=excluded.issue,lost_since=NULL,last_error=NULL,enabled_at=NULL,updated_at=now() RETURNING m.id`).then(r => r.rows);
@@ -190,7 +191,7 @@ export async function enableHosted(c: Ctx, domain: Domain) {
     if (!current.hosts.some(h => h.own)) {
       const host = derivedReadiness(current).dns.find(r => r.purpose === 'receiving')?.name ?? current.name;
       // A domain added again takes back its old row (and that row's addresses) by name, as the first check would.
-      await db.execute(sql`INSERT INTO mailbox_domains AS m(id,workspace_id,domain_id,name,region,receiving_host,status) VALUES (${id('mdom')},${wid},${current.id},${current.name},${receivingRegion(current, c.env.config)},${host},'waiting_for_mx')
+      await db.execute(sql`INSERT INTO mailbox_domains AS m(id,workspace_id,domain_id,name,region,receiving_host,status) VALUES (${id('mdom')},${wid},${current.id},${current.name},${await receivingRegion(db, wid, current, c.env.config)},${host},'waiting_for_mx')
         ON CONFLICT ON CONSTRAINT mailbox_domains_name DO UPDATE SET domain_id=excluded.domain_id,parent_id=NULL,region=excluded.region,receiving_host=excluded.receiving_host,status=excluded.status,
           lost_since=NULL,last_error=NULL,enabled_at=NULL,issue=NULL,mx=NULL,checked_at=NULL,updated_at=now()`);
     }

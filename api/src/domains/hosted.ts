@@ -209,11 +209,15 @@ export async function verifyHostedDomain(runtime: Runtime, a: Actor, domainId: s
   if ((await runtime.db.execute(followMxJob(a.workspaceId,sql`SELECT ${row.id}::text AS id,${row.token}::uuid AS token`))).rowCount || row.queued) a.wakeJobs=1;
   return derivedReadiness(row, runtime.config);
 }
-/** The region a domain's receiving hosts are in: our own mail server's for a domain on our MX hostname, else the domain's. */
-export function receivingRegion(row: { region: string; mx_host: string | null }, config: Pick<Config,'mxInbound'>) {
+/** Called under the claim lock. A DNS or enable job may place new hosts, never move a retained
+ * host (including a primary row a re-add would take back) away from its staged receipts. */
+export async function receivingRegion(db: DbExecutor, wid: string, row: HostedDomain, config: Pick<Config,'mxInbound'>) {
   if (!row.mx_host) return row.region;
   if (!config.mxInbound) throw new ApiError(503,'MX_REGION_UNAVAILABLE','The own MX receiving region is not configured.',undefined,true);
-  return config.mxInbound.region;
+  const region=config.mxInbound.region;
+  const elsewhere=await db.execute(sql`SELECT FROM mailbox_domains WHERE workspace_id=${wid} AND (domain_id=${row.id} OR name=${row.name}) AND region<>${region} LIMIT 1`);
+  if (elsewhere.rowCount) throw new ApiError(503,'MX_REGION_TRANSITION','Retained receiving hosts must stay in their original ingress region.',undefined,true);
+  return region;
 }
 /** A check of a domain on our own MX hostname found its ownership TXT proof missing: counted, with no name. */
 const txtUnproved=()=>log('info',{code:'RECEIVING_MX_CHECK',reason:'txt_unproved'});
@@ -337,7 +341,7 @@ async function saveObservation(db:DbExecutor,row:HostedDomain,wid:string,config:
     return transitionClaim(row,{...evidence,regionReceives:eligible,byo,ownMx},input);
   };
   let next=transition();
-  const ref={name:row.name,token:row.token,connectionId:row.connection.id,workspaceId:wid,domainId:row.id,region:sendingOnly ? row.region : receivingRegion(row,config)};
+  const ref={name:row.name,token:row.token,connectionId:row.connection.id,workspaceId:wid,domainId:row.id,region:sendingOnly ? row.region : await receivingRegion(db,wid,row,config)};
   const apply=async()=>{
     if (sendingOnly) {
       // Preserve even a pending enable request while the independent DNS job runs.
@@ -581,6 +585,7 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
   if (payload.platformAccount && payload.platformAccount!==runtime.config.platformAccount) throw new JobDeferred(new Date(Date.now()+60_000).toISOString(),payload);
   const row=await hostedDomain(runtime.db,job.workspaceId,payload.domainId);
   if (!row || row.token!==payload.token || row.expired) return; // Deleted, reclaimed, disconnected or awaiting expiry cleanup.
+  if (payload.senderRecheck && (!row.mx_host || !sends(row))) return; // The scheduled sender may no longer be eligible.
   if (row.identity?.builtin) return; // Proven by its parent identity (builtin-domain.ts), never by DNS of its own.
   assertSharedAccount(runtime,row.connection);
   // Receiving has its own DNS job: even a refused or throttled sending-identity check cannot hold it up.
@@ -636,7 +641,7 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
     catch (e) {
       const ses=row.identity?.ses,reset=row.connection.kind==='shared' && !row.identity?.adopted && !row.identity?.imported && !ses?.VerifiedForSendingStatus &&
         (!ses?.VerificationStatus || ['PENDING','NOT_STARTED'].includes(ses.VerificationStatus)) && (!ses?.DkimAttributes?.Status || ses.DkimAttributes.Status==='NOT_STARTED');
-      if (!(e instanceof ApiError) || e.code!=='SES_IDENTITY_NOT_FOUND' || row.identity && !reset) throw e;
+      if (!(e instanceof ApiError) || e.code!=='SES_IDENTITY_NOT_FOUND' || payload.senderRecheck || row.identity && !reset) throw e;
     }
     // Recover an interrupted create, including a lost create acknowledgement before feedback forwarding was disabled.
     if (!identity || (!row.identity && identity.FeedbackForwardingStatus === true && ownsIdentity(identity,row.token))) {
@@ -783,6 +788,10 @@ export const domainMx:JobHandler=async(runtime,payload,job)=>{
     if (!current || current.expired || current.connection.id!==row.connection.id || (!current.identity && !current.mx_host) || current.token!==row.token || current.receiving_host!==row.receiving_host) return;
     assertSharedAccount(runtime,current.connection);
     if(proof!==undefined) await db.execute(sql`UPDATE domain_claims SET ${observeProof(proof)} WHERE workspace_id=${job.workspaceId} AND token=${row.token} AND connection_id=${row.connection.id}`);
+    // Either an active receiving state or identity.proven elects this claim in the database. For
+    // DNS-first reservations only the verifier may run that election and its tag-checked cleanup.
+    // Keep the TXT observation; the already-queued verifier and the next MX check finish setup.
+    if (current.mx_host && current.dns_first && !current.ever_proven) return;
     if(retainedIdentity!==undefined)await db.execute(sql`UPDATE domain_claims SET receiving_identity_at=CASE WHEN ${retainedIdentity} THEN now() END WHERE workspace_id=${job.workspaceId} AND token=${row.token} AND connection_id=${row.connection.id}`);
     // Never grant receiving rights (notably to a Virginia sending binding) from a DMARC check.
     if(!observation) { await db.execute(sql`UPDATE domain_claims SET identity=jsonb_set(identity,'{dmarc}',${JSON.stringify(dmarc)}::jsonb) WHERE workspace_id=${job.workspaceId} AND name=${current.name} AND token=${current.token}`); return; }

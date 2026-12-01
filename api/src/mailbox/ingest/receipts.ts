@@ -52,7 +52,10 @@ async function route(runtime:Runtime,source:SQL,replay:boolean) {
   ), env AS (SELECT b.*,addr,split_part(addr,'@',2) AS host FROM bound b CROSS JOIN jsonb_array_elements_text(b.recipients) e(addr)
     ${hosted ? sql`WHERE ${takenIn(runtime.config,sql`addr`,sql`b.notification#>>'{receipt,spamVerdict,status}'`,sql`b.notification#>>'{receipt,virusVerdict,status}'`)}` : sql``}), matched AS MATERIALIZED (
     SELECT e.bucket,e.mid,m.workspace_id,e.addr FROM env e CROSS JOIN LATERAL (SELECT * FROM mailbox_domains m WHERE ${hosted?sql`m.receiving_host`:sql`m.name`}=e.host AND m.region=e.region AND (e.wid=m.workspace_id OR e.kind='shared') OFFSET 0) m
-    WHERE ${replay?sql`e.expires_at>now() AND (e.owners->e.addr) ? m.workspace_id` : sql`NOT EXISTS (SELECT FROM mail_receipt_holds h WHERE h.bucket=e.bucket AND h.ses_message_id=e.mid AND h.binding_workspace IS NOT DISTINCT FROM e.wid AND h.topic_arn=e.topic_arn AND h.recipients ? e.addr AND (h.expires_at<=now() OR NOT (h.owners->e.addr) ? m.workspace_id))`} AND ${hosted ? sql`
+    WHERE ${replay?sql`e.expires_at>now() AND (e.owners->e.addr) ? m.workspace_id` : sql`NOT EXISTS (SELECT FROM mail_receipt_holds h WHERE h.bucket=e.bucket AND h.ses_message_id=e.mid AND h.owners ? e.addr AND (
+      h.binding_workspace IS DISTINCT FROM e.wid OR h.topic_arn<>e.topic_arn OR h.region<>e.region
+      OR (h.notification @> '{"ownMx":true}')<>(e.notification @> '{"ownMx":true}') OR NOT (h.owners->e.addr) ? m.workspace_id
+      OR (h.recipients ? e.addr AND h.expires_at<=now())))`} AND ${hosted ? sql`
       -- The recipient's host routes (each host of a domain on its own row, unique while it routes: mailbox_domains_routing_host),
       -- within its own two-hour grace if its MX went missing, and its domain's claim may receive.
       m.status='active' AND EXISTS (
@@ -98,7 +101,8 @@ async function route(runtime:Runtime,source:SQL,replay:boolean) {
     SELECT b.bucket,b.mid,b.region,b.topic_arn,b.wid,b.at,b.expires_at,b.notification,u.recipients,u.owners FROM bound b JOIN unmatched u USING(bucket,mid)
     ON CONFLICT(bucket,ses_message_id) DO UPDATE SET recipients=(SELECT jsonb_agg(DISTINCT a ORDER BY a) FROM jsonb_array_elements_text(h.recipients||excluded.recipients) v(a)),
       notification=CASE WHEN excluded.notification ? 'stagingEtag' THEN h.notification ELSE excluded.notification END,owners=excluded.owners||h.owners,status='held'
-    WHERE h.binding_workspace IS NOT DISTINCT FROM excluded.binding_workspace AND h.topic_arn=excluded.topic_arn AND h.expires_at>now() AND NOT h.recipients @> excluded.recipients RETURNING 1`})
+    WHERE h.binding_workspace IS NOT DISTINCT FROM excluded.binding_workspace AND h.topic_arn=excluded.topic_arn AND h.region=excluded.region
+      AND (h.notification @> '{"ownMx":true}')=(excluded.notification @> '{"ownMx":true}') AND h.expires_at>now() AND NOT h.recipients @> excluded.recipients RETURNING 1`})
   ${replay?sql``:sql`, ignored AS (INSERT INTO mail_ignored_staging(bucket,ses_message_id) SELECT b.bucket,b.mid FROM bound b WHERE NOT EXISTS(SELECT FROM groups) AND NOT EXISTS(SELECT FROM unmatched) ON CONFLICT DO NOTHING)`}
   SELECT EXISTS(SELECT FROM bound) AS trusted,(SELECT count(*)::int FROM queued) AS n,(SELECT count(*)::int FROM held) AS held,(SELECT count(*)::int FROM source) AS seen`);
   return result.rows[0]!;
