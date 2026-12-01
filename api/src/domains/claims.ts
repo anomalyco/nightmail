@@ -176,17 +176,21 @@ export const releasedClaimCleanup = (wid: string) => sql`retired AS (
   canceled AS (DELETE FROM jobs USING released r WHERE jobs.workspace_id=${wid} AND jobs.id IN ('domain.verify:'||r.token,'domain.mx:'||r.token,'domain.setupCheck:'||r.token,'domain.linkCheck:'||r.token) AND jobs.type IN ('domain.verify','domain.mx','domain.setupCheck','domain.linkCheck') AND jobs.status IN ('pending','running'))`;
 // Keep independently owned exclusive claims. Capture the names while holding the claim locks,
 // before detaching clears their connection and receiving host. Forget account-only imports.
-export const releaseConnectionClaims = (wid: string, target: SQL) => sql`target AS (${target}),
-  retiring_claims AS MATERIALIZED (SELECT dc.name,dc.token,dc.connection_id,dc.claim_scope,dc.receiving_host,
+export async function releaseConnectionClaims(tx: DbExecutor, wid: string, connectionId: string) {
+  // The disconnect transaction already fenced the connection against reservations. Wait out host
+  // edits in claim order, then read their committed projections and history in a new statement.
+  await tx.execute(sql`SELECT FROM domain_claims WHERE workspace_id=${wid} AND connection_id=${connectionId} ORDER BY name FOR UPDATE`);
+  await tx.execute(sql`WITH retiring_claims AS MATERIALIZED (SELECT dc.name,dc.token,dc.connection_id,dc.claim_scope,dc.receiving_host,
       dc.claim_scope='account' OR coalesce(dc.identity ?| array['adopted','builtin'],false) AS forget
-    FROM domain_claims dc JOIN target t ON t.id=dc.connection_id WHERE dc.workspace_id=${wid} ORDER BY dc.name FOR UPDATE OF dc),
+    FROM domain_claims dc WHERE dc.workspace_id=${wid} AND dc.connection_id=${connectionId}),
   detached AS (UPDATE domain_claims dc SET ${detachedClaim} FROM retiring_claims r
     WHERE dc.workspace_id=${wid} AND dc.token=r.token AND NOT r.forget RETURNING dc.token),
   forgotten AS (DELETE FROM domain_claims dc USING retiring_claims r
     WHERE dc.workspace_id=${wid} AND dc.token=r.token AND r.forget RETURNING dc.token),
   released AS (SELECT r.* FROM retiring_claims r JOIN (SELECT token FROM detached UNION ALL SELECT token FROM forgotten) changed USING(token)),
   dropped AS (DELETE FROM operation_domains d USING released r WHERE d.workspace_id=${wid} AND d.name=r.name RETURNING d.name,d.id),
-  ${releasedClaimCleanup(wid)}`;
+  ${releasedClaimCleanup(wid)} SELECT 1`);
+}
 // Used in the existing admission/dispatch statements. The connection join also fences
 // disconnects and verifies the region. Hosted sender proof is required even when SES is simulated.
 export const regionalSending = (runtime: Pick<Runtime,'config'>) => runtime.config.multiTenant && runtime.config.regionalSending === true;

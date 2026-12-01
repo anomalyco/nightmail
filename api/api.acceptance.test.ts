@@ -49605,8 +49605,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const f = await mxFixture(t, runtime, db, fetch);
       const { releaseConnectionClaims } = await import('./src/domains/claims.js');
       const { releaseClaim } = await import('./src/domains/hosted.js');
-      const { sql } = await import('drizzle-orm');
-      const disconnect = () => runtime.db.execute(sql`WITH ${releaseConnectionClaims(f.wid, sql`SELECT ${f.wid}::text AS id`)} SELECT 1`);
+      const disconnect = () => runtime.db.transaction(tx => releaseConnectionClaims(tx, f.wid, f.wid));
       const events = async () => (await db.query('SELECT domain_id,removed_at::text FROM mx_removed_hosts WHERE workspace_id=$1 AND host=$2 ORDER BY domain_id',[f.wid,f.host])).rows;
       const original = (await db.query('SELECT domain_id FROM mailbox_domains WHERE workspace_id=$1 AND name=$2',[f.wid,f.host])).rows[0].domain_id;
       await disconnect();
@@ -49616,6 +49615,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const reservation = (await db.query('SELECT id,token,fresh FROM reserve_domain_claim($1,$2,$3,$4)',[f.wid,f.host,f.region,id])).rows[0];
       assert.equal(reservation.id,id);
       assert.equal(reservation.fresh,true);
+      // A late setup error still names the first operation but has the retained token of both.
+      await releaseClaim(runtime.db,f.wid,{id:original,token:reservation.token});
+      assert.deepEqual(await events(),first);
+      assert.equal((await db.query('SELECT id FROM operation_domains WHERE id=$1',[id])).rowCount,1);
       await releaseClaim(runtime.db,f.wid,reservation);
       const retired = await events();
       assert.deepEqual(retired.filter(event => event.domain_id === original),first,'a stale mailbox must not refresh its old removal');

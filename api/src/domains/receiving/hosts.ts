@@ -213,7 +213,8 @@ async function addSelfHosted(c: Ctx, wid: string, domain: Domain, input: AddInpu
   const mx = await checkMx(host, own.region, null);
   const result = await c.env.db.transaction(async tx => {
     // One lock per domain row keeps accept_subdomains consistent with its active hosts.
-    const [fresh] = await tx.select({ acceptSubdomains: mailboxDomains.acceptSubdomains }).from(mailboxDomains).where(eq(mailboxDomains.id, own.id)).for('no key update');
+    const [fresh] = await tx.select({ status: mailboxDomains.status, acceptSubdomains: mailboxDomains.acceptSubdomains }).from(mailboxDomains).where(and(eq(mailboxDomains.id, own.id), eq(mailboxDomains.domainId, domain.id))).for('no key update');
+    if (!fresh || !hostEnabled(fresh.status)) throw new ApiError(409, 'MAILBOX_DOMAIN_NOT_ENABLED', `Enable receiving for ${domain.name} before adding hosts.`);
     const [existing] = await tx.select().from(mailboxDomains).where(and(eq(mailboxDomains.workspaceId, wid), eq(mailboxDomains.name, host)));
     if (existing && existing.parentId === own.id && existing.status === 'active') return { row: existing, created: false };
     if (existing && (existing.parentId !== own.id || existing.status === 'active')) throw new ApiError(409, 'SUBDOMAIN_EXISTS', `${host} already receives mail.`, 'name');
@@ -221,7 +222,7 @@ async function addSelfHosted(c: Ctx, wid: string, domain: Domain, input: AddInpu
     const [saved] = existing
       ? await tx.update(mailboxDomains).set({ ...values, catchAll: input.catchAll ?? existing.catchAll, metadata: input.metadata ?? existing.metadata }).where(eq(mailboxDomains.id, existing.id)).returning()
       : await tx.insert(mailboxDomains).values({ id: id('mdom'), workspaceId: wid, domainId: own.domainId, parentId: own.id, name: host, region: own.region, ...values, createdAt: addedAt }).returning();
-    if (!fresh?.acceptSubdomains) {
+    if (!fresh.acceptSubdomains) {
       await tx.update(mailboxDomains).set({ acceptSubdomains: true, updatedAt: now }).where(eq(mailboxDomains.id, own.id));
       await queueReconcile(tx, wid, own.region);
     }
@@ -286,7 +287,10 @@ export const addChosenHost = (c: Ctx, wid: string, row: HostedDomain, host: stri
 export async function removeHost(c: Ctx, domain: Domain, hostId: string) {
   const wid = domain.workspaceId;
   const result = await c.env.db.transaction(async db => {
-    const claim = c.env.config.multiTenant ? await hostedDomain(db, wid, domain.id, true) : undefined;
+    // A disconnecting connection no longer appears in hostedDomain, but its claim is still
+    // the lock shared with retirement. Read the projection after this lock, including on rollback.
+    if (c.env.config.multiTenant) await db.execute(sql`SELECT FROM domain_claims WHERE workspace_id=${wid} AND name=${domain.name} FOR UPDATE`);
+    const claim = c.env.config.multiTenant ? await hostedDomain(db, wid, domain.id) : undefined;
     const rows = await hostRows(db, wid, domain.id, true), row = rows.find(r => r.id === hostId);
     if (!row) throw new ApiError(404, 'NOT_FOUND', 'Receiving host was not found.');
     if (removed(row.status)) return row;
