@@ -54496,7 +54496,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const renamed=(json:string)=>json.replaceAll('bane-','nightmail-').replaceAll('bane:','nightmail:').replaceAll('"bane"','"nightmail"').replaceAll('/Bane-','/Nightmail-');
     for(const [prefix,json,bounds] of [['bane',JSON.stringify(documents),[boundary]],['nightmail',renamed(JSON.stringify(documents)),[]]] as [string,string,IamStatement[][]][]) {
       const granted=(JSON.parse(json) as {Statement:IamStatement[]}[]).flatMap(d=>d.Statement);
-      const keys=['owner','installation-id','purpose','domain-claim'],claim=randomUUID(),earlier=randomUUID();
+      // The second group also starts with 4; only the first digit of the third group is the UUID version.
+      const keys=['owner','installation-id','purpose','domain-claim'],claim='b511618d-449c-4da7-b789-2b3c4355bf54',earlier=randomUUID();
       const own=(token:string)=>({owner:prefix,'installation-id':`${prefix}:pool`,purpose:'domain-identity','domain-claim':token}) as Record<string,string>;
       const without=(tags:Record<string,string>,key:string)=>Object.fromEntries(Object.entries(tags).filter(([k])=>k!==key));
       // Refusals are the user's own policies', without counting on its permissions boundary; what is allowed must pass both.
@@ -54511,7 +54512,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.ok(create(own(claim),own(claim),{region,by:[granted,...bounds]}),`${prefix} ${region}: a new name`);
         assert.ok(create(own(claim),own(earlier),{region,by:[granted,...bounds]}),`${prefix} ${region}: a name removed moments ago, still seen with its earlier claim`);
       }
-      const wrong:Record<string,string>[]=[{owner:'other-system'},{'installation-id':`${prefix}:other`},{purpose:'workspace-tenant'},{purpose:'builtin-domains'}],malformed=['','claim',claim+'0',claim.replace(/-4/,'-1'),claim.replaceAll('-','')];
+      const wrong:Record<string,string>[]=[{owner:'other-system'},{'installation-id':`${prefix}:other`},{purpose:'workspace-tenant'},{purpose:'builtin-domains'}],malformed=['','claim',claim+'0',claim.slice(0,14)+'1'+claim.slice(15),claim.replaceAll('-','')];
       const refused:[string,Record<string,string>,Record<string,string>][]=[
         // What a request may write.
         ...wrong.map(tag=>[`request ${JSON.stringify(tag)}`,{...own(claim),...tag},own(earlier)] as [string,Record<string,string>,Record<string,string>]),
@@ -55180,10 +55181,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         ok(await local('POST', path, { filename: `${contentId}.png`, contentType, disposition: 'inline', contentId, content: body(bytes) }), 201).id as string;
       const refs = (ids: string[], times = 1) => Array.from({ length: times }, () => ids.map(id => `<img src="cid:${id}">`).join('')).join('');
       const occurrences = (text: string, part: string) => text.split(part).length - 1;
-      // 40,000 references in under 512 KiB of block HTML (images, and text the old replaceAll expanded too):
-      // about 320 GB if each became the 6 MiB image's data URI.
-      const hostile = refs(['hero'], 10_000) + `<p>${'cid:hero '.repeat(30_000)}</p>`;
-      assert.ok(hostile.length < 512 * 1024);
+      // Count repeated references in text as well as image sources. Keep the block tree small so saving
+      // the draft doesn't race the HTML parser's time budget. Even full expansion is under 5 MiB.
+      const many = refs(['dot']) + `<p>${'cid:dot '.repeat(39_999)}</p>`;
       const measure = async (path: string) => {
         reads = 0; rendered.length = 0;
         const heap = process.memoryUsage().heapUsed, started = performance.now();
@@ -55213,9 +55213,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const stale = await upload('/v1/attachments', 'stale', 16, marked);
       ok((await measure(await draft(refs(['stale']), [stale]))).reply, 303);
       assert.ok(rendered[0]!.includes(`data:image/png;base64,${body(16)}`) && !rendered[0]!.includes('iframe'), 'Only the bare type reaches the page');
-      // A 6 MiB image would hold about 30 MiB even once; 60 references, about 1.5 GB; the hostile draft, far more.
+      // A 6 MiB image alone exceeds the budget. Thousands of references to a 64-byte image do too.
       const hero = await upload('/v1/attachments', 'hero', 6 * MiB);
-      for (const html of [refs(['hero']), refs(['hero'], 60), hostile]) await refused(await draft(html, [hero]));
+      await refused(await draft(refs(['hero']), [hero]));
+      const dot = await upload('/v1/attachments', 'dot', 64);
+      await refused(await draft(many, [dot]));
 
       // Many parts: each embedded once (about 6.3 MiB held), refused when each is referenced twice (about 12.3 MiB).
       const names = Array.from({ length: 6 }, (_, i) => `part${i}`), parts: string[] = [], part = `data:image/png;base64,${body(MiB / 4)}`;
@@ -55232,8 +55234,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
       // Template previews embed inline assets the same way.
       const template = ok(await local('POST', '/v1/templates', { name: 'Preview bound' }), 201);
-      const asset = await upload('/v1/template-assets', 'hero', 6 * MiB);
-      ok(await local('PATCH', `/v1/templates/${template.id}`, { revision: template.revision, draft: { ...template.draft, html: hostile, attachments: [asset] } }));
+      const asset = await upload('/v1/template-assets', 'dot', 64);
+      ok(await local('PATCH', `/v1/templates/${template.id}`, { revision: template.revision, draft: { ...template.draft, html: many, attachments: [asset] } }));
       await refused(`/v1/templates/${template.id}/preview-image`);
     });
   });
