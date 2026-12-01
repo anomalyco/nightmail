@@ -39,7 +39,7 @@ size_excess_close rcpt_unrecordable unclaimed official_virus builtin_spam builti
 builtin_mixed rcpt_limit tls_not_offered tls_already_active lookup_slot_ip lookup_slot_net
 lookup_slot_global upload_ip id_generation spool_open spool_write spool_finish spool_bytes_global
 spool_bytes_net check_slot_ip check_slot_net check_slot_global rspamd_connect rspamd_stall rspamd_http
-rspamd_protocol clamd_connect clamd_stall clamd_protocol checks_deadline scan_deadline auth_read
+rspamd_protocol clamd_connect clamd_stall clamd_protocol no_transaction checks_deadline scan_deadline auth_read
 rspamd_skipped rspamd_error rspamd_oversize rspamd_unreadable rspamd_soft_reject rspamd_action
 clamd_incomplete clamd_limit clamd_unofficial store_exists store_denied store_throttled store_refused
 store_server_error store_transport store_timeout store_unknown object_unavailable region_unavailable
@@ -70,12 +70,14 @@ def histogram(pattern):
     return {"type":"object", "patternProperties":{"^"+pattern+"$":UINT}, "additionalProperties":False}
 
 
+# A bodyless session with no refusal is counted under no_transaction, but its refusal list is empty.
+REFUSAL_REASONS = REASONS - {"no_transaction"}
 BY_REASON = histogram(names(REASONS))
 REPLIES = histogram(names(STAGES) + "/[2-5][0-9]{2}:" + names(REASONS) + ":" + names(WRITES))
 MINUTE = record({
     **dict.fromkeys("gap_minutes sessions_started sessions_ended messages_started messages_ended accept_errors lookup_hits lookup_misses".split(), UINT),
     "at":nullable({"type":"string", "pattern":r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:00Z$"}),
-    "closed":BOOL, "replies":REPLIES, "refused_sessions":BY_REASON, "sampled_out":BY_REASON,
+    "closed":BOOL, "replies":REPLIES, "sessions_without_body":BY_REASON, "sampled_out":BY_REASON,
 })
 COMMON = {
     "v":{"enum":[1]}, "level":{"enum":["INFO"]}, "seq":UINT, "slot":nullable(choices(["A","B"])),
@@ -90,6 +92,7 @@ VERDICTS = record(dict.fromkeys("spf dkim dmarc spam virus".split(), choices(["P
 WIRE = {
     "MX_SESSION": {
         **ANSWER, **dict.fromkeys("weight commands mail_n rcpt_n data_n accepted_n session_ms".split(), UINT),
+        "refusals":{**array(choices(REFUSAL_REASONS),len(REFUSAL_REASONS)), "uniqueItems":True},
         "reply_counts":REPLIES, "incomplete_stages":array(choices(SESSION_TIMES),len(SESSION_TIMES)),
         **{name+"_ms":COUNT for name in SESSION_TIMES},
     },
@@ -132,7 +135,9 @@ def project_value(value, model):
         return {k:project_value(v, child) for k,v in value.items() if re.fullmatch(pattern, k)}
     elif model["type"] == "array" and isinstance(value, list):
         if model.get("minItems",0) <= len(value) <= model["maxItems"]:
-            return [project_value(v,model["items"]) for v in value]
+            items = [project_value(v,model["items"]) for v in value]
+            if not model.get("uniqueItems") or len(set(items)) == len(items):
+                return items  # Keep the gateway's reason order.
     elif model["type"] == "integer" and type(value) is int and model["minimum"] <= value <= model["maximum"]:
         return value
     elif model["type"] == "boolean" and type(value) is bool:

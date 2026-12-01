@@ -61,15 +61,17 @@ assert.deepEqual(sessionModel.properties!.reason.anyOf![0].enum,reasons,"gateway
 const common = {timestamp:"2026-11-30T12:34:56.123456Z",level:"INFO",v:1,slot:"A",boot_id:"ba".repeat(16),seq:350};
 const answer = {session:30,stage:"eod",reply_code:550,reply_class:5,reason:"official_virus",write_state:"written",close_reason:null};
 const illegal = "rcpt/550:lookup_timeout:written";
-const session = {...common,...answer,code:"MX_SESSION",weight:1000,commands:2,mail_n:1,rcpt_n:1,data_n:1,accepted_n:0,
-  reply_counts:{[illegal]:99},session_ms:10,incomplete_stages:["tls_wait"],connect_ms:1,greeting_ms:2,tls_wait_ms:3,tls_ms:null};
+// A 452 at DATA never started a body. It contributes a sampled session, not a message or a scan attempt.
+const session = {...common,...answer,code:"MX_SESSION",stage:"data",reply_class:4,reply_code:452,reason:"upload_ip",
+  weight:1000,refusals:["unclaimed","rcpt_limit","upload_ip"],commands:6,mail_n:1,rcpt_n:3,data_n:1,accepted_n:0,
+  reply_counts:{"rcpt/550:unclaimed:written":1,"rcpt/452:rcpt_limit:written":1,"data/452:upload_ip:written":1},session_ms:10,incomplete_stages:["tls_wait"],connect_ms:1,greeting_ms:2,tls_wait_ms:3,tls_ms:null};
 const message = {...common,...answer,code:"MX_MESSAGE",body_bytes:42,rcpt_n:2,rcpt_kept:null,store_tries:0,commit_tries:0,
   store_state:null,commit_state:null,last_rpc_reason:null,spool_reason:null,verdicts:null,
   check_causes:["rspamd_skipped"],incomplete_stages:[],
   ...Object.fromEntries(contract.MX_MESSAGE.filter(key => key.endsWith("_ms")).map((key,i) => [key,10+i]))};
 const minutes = Array.from({length:9}, (_,i) => ({at:`2026-11-30T12:0${i}:00Z`,closed:i<8,gap_minutes:i,
   sessions_started:10+i,sessions_ended:9+i,messages_started:8+i,messages_ended:7+i,accept_errors:i,lookup_hits:13+i,
-  lookup_misses:3+i,replies:{[illegal]:i+1},refused_sessions:{conn_ip:4+i},sampled_out:{conn_ip:3+i}}));
+  lookup_misses:3+i,replies:{[illegal]:i+1},sessions_without_body:{unclaimed:6+i,upload_ip:6+i,no_transaction:4+i},sampled_out:{upload_ip:3+i,no_transaction:i}}));
 const host = {...common,code:"MX_HOST",ready:false,reasons:["commit"],final:true,probe_state:null,probe_age_s:null,probe_ms:null,
   budgets:Object.fromEntries(contract["MX_HOST.budgets"].map((key,i) => [key,{used:i+1,limit:null}])),
   in_flight:{sessions:7,data:4,checks:2,commits:1},minutes,minutes_lost:5,clock_steps_back:3,sampling:{first:60,every:1000},
@@ -79,10 +81,13 @@ const verdicts = {spf:"PASS",dkim:"GRAY",dmarc:"FAIL",spam:"PROCESSING_FAILED",v
 const allReasons = Object.fromEntries(reasons.map((reason,i) => [reason,i+1]));
 const allReplies = Object.fromEntries(reasons.map((reason,i) => [`rcpt/451:${reason}:failed`,i+1]));
 const wire = [session,message,host,{...message,verdicts},{...host,log:null,slot:null,
-  minutes:[{...minutes[8],refused_sessions:allReasons,sampled_out:allReasons,replies:allReplies}]}];
+  minutes:[{...minutes[8],sessions_without_body:allReasons,sampled_out:allReasons,replies:allReplies}]},
+  {...session,stage:"command",reply_code:221,reply_class:2,reason:"quit",refusals:[],commands:1,mail_n:0,rcpt_n:0,data_n:0,reply_counts:{"command/221:quit:written":1}},
+  {...message,body_bytes:0}];
 const invalidHost = {...host,minutes:[...minutes,minutes[8]]};
 const unsafe = {...host,minutes:[{...minutes[0],replies:{"rcpt/550:private_text:written":12},
-  refused_sessions:{private_text:3,conn_ip:2},sampled_out:{private_text:1}}]};
+  sessions_without_body:{private_text:3,conn_ip:2},sampled_out:{private_text:1}}]};
+const invalidSessions = [["private_text"],["no_transaction"],["upload_ip","upload_ip"]].map(refusals => ({...session,refusals}));
 const skipCauses = ["rspamd_skipped","rspamd_error","rspamd_oversize","rspamd_unreadable","rspamd_soft_reject","rspamd_action"];
 const scannerEvents = [
   ...skipCauses.map(reason => ({...message,check_causes:[reason,reason]})),
@@ -98,7 +103,7 @@ for fact in facts:
         clock_quality(fact, {"at":1,"clock_error_ms":75,"ack_clock_known":True}, 1)
 print(json.dumps(facts))`;
 const projected = JSON.parse(execFileSync("python3",["-B","-c",project],{cwd:new URL("host/",here),
-  input:JSON.stringify([...wire,unsafe,invalidHost,{...message,boot_id:"no"}, {...message,v:2}, ...scannerEvents]),encoding:"utf8"}));
+  input:JSON.stringify([...wire,unsafe,invalidHost,{...message,boot_id:"no"}, {...message,v:2}, ...scannerEvents,...invalidSessions]),encoding:"utf8"}));
 const validator = new Validator();
 const valid = (fact: unknown) => validator.validate({logEvents:[{timestamp:1,fact}]},schema).valid;
 for (const [i,record] of wire.entries()) {
@@ -107,7 +112,8 @@ for (const [i,record] of wire.entries()) {
   assert.deepEqual(Object.fromEntries(Object.keys(record).map(key => [key,fact[key]])),record,"wire projection differs: "+record.code);
   assert.ok(valid(fact),"intake rejected projected "+record.code);
 }
-assert.equal(projected[0].illegal_5xx,undefined,"sampled session must not contribute to alarm");
+assert.deepEqual([projected[0].code,projected[0].illegal_5xx,projected[0].scanAttempted],
+  ["MX_SESSION",undefined,undefined],"pre-body DATA refusal must remain a sampled session, not a message alarm");
 assert.equal(projected[2].illegal_5xx,9,"maximum of exact counters across all nine buckets");
 for (const i of [1,3]) {
   assert.equal(projected[i].spamNotScanned,true,"count bounded rspamd cause or verdict once per message");
@@ -115,18 +121,27 @@ for (const i of [1,3]) {
 }
 const filtered = projected[wire.length];
 assert.deepEqual(filtered.minutes[0].replies,{},"projector exported an unregistered reply tuple");
-assert.deepEqual(filtered.minutes[0].refused_sessions,{conn_ip:2},"projector exported an unregistered refusal reason");
+assert.deepEqual(filtered.minutes[0].sessions_without_body,{conn_ip:2},"projector exported an unregistered refusal reason");
 assert.deepEqual(filtered.minutes[0].sampled_out,{});
 assert.equal(filtered.illegal_5xx,12);
 assert.ok(valid(filtered));
 assert.deepEqual(projected.slice(wire.length+1,wire.length+4),[null,null,null],"malformed versioned records must not poison a batch");
-const skips = projected.slice(wire.length+4);
+const skips = projected.slice(wire.length+4,wire.length+4+scannerEvents.length);
+for (const event of invalidSessions) {
+  assert.ok(!valid({...event,message:event.code}),"intake accepted an invalid refusal set");
+}
+assert.ok(projected.slice(-invalidSessions.length).every((fact: unknown) => fact === null),
+  "projector accepted an invalid refusal set");
+const refusalModel = sessionModel.properties!.refusals;
+assert.equal(refusalModel.maxItems,reasons.length-1,"refusal set must be bounded by the registry");
+assert.deepEqual((refusalModel.items as Schema).enum,reasons.filter(r => r !== "no_transaction"),
+  "refusal set must use registered reasons, excluding the no-transaction counter");
 assert.deepEqual(skips.map((f: {spamNotScanned?:boolean} | null) => f?.spamNotScanned),
   [...skipCauses.map(() => true),undefined,undefined,undefined],"only a terminal bounded rspamd cause counts");
 assert.equal(skips.at(-2).mailScan,undefined,"unlabelled scanner diagnostics must not double count a skip");
 assert.equal(skips.at(-1),null,"probe is never a mail scan");
 for (const [field,badKey] of [["replies","rcpt/550:private_text:written"],["replies","private/550:ok:written"],
-  ["refused_sessions","private_text"],["sampled_out","private_text"]]) {
+  ["sessions_without_body","private_text"],["sampled_out","private_text"]]) {
   const bad = {...host,message:host.code,minutes:[{...minutes[0],[field]:{[badKey]:1}}]};
   assert.ok(!valid(bad),"unknown histogram key accepted: "+field);
 }
@@ -136,4 +151,4 @@ for (const bad of [invalidHost,unsafe,{...session,weight:-1},{...session,weight:
   {...message,verdicts:{...verdicts,spf:"arbitrary"}}, {...message,weight:1}]) {
   assert.ok(!valid(JSON.parse(JSON.stringify({...bad,message:bad.code}))),"intake accepted malformed "+bad.code);
 }
-console.log(`MX record shapes: ${Object.keys(paths).length} wire paths agree; ${reasons.length} registered reasons; all nine minute buckets round-trip.`);
+console.log(`MX record shapes: ${Object.keys(paths).length} wire paths agree; ${reasons.length} registered reasons; session refusal sets and all nine minute buckets round-trip.`);
