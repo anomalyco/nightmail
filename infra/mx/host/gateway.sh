@@ -22,7 +22,7 @@ unset token
 ip=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<NF;i++) if($i=="src") print $(i+1)}')
 test -n "$ip"
 rev=$(git -C /opt/nightmail rev-parse HEAD)
-exec docker run --rm --name mx-gateway --network host --log-driver journald --cap-drop ALL \
+exec docker run --rm --ulimit nofile=32768:32768 --name mx-gateway --network host --log-driver journald --cap-drop ALL \
   --security-opt no-new-privileges --env-file "$C/gateway.env" --env-file /run/mx-gateway/token.env \
   -e MAILGW_MODE=mx -e MAILGW_BIND="$ip" -e MAILGW_MX_PORT=25 -e MAILGW_HEALTH_BIND="$ip" -e MAILGW_HEALTH_PORT=8080 \
   -e MAILGW_MX_SCAN_SLOTS=4 -e MAILGW_MX_CLAMD_ADDR=127.0.0.1:3310 -e MAILGW_MX_RSPAMD_URL=http://127.0.0.1:11333 \

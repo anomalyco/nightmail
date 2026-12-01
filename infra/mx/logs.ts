@@ -22,6 +22,7 @@ export function hostLogs(stage: string, vpc: aws.ec2.Vpc, hosts: aws.ec2.Securit
 
   const body = p.all([role.arn, endpoint.id]).apply(([arn, vpce]) => JSON.stringify({
     swagger: "2.0", info: { title: "MX host logs", version: "1" }, schemes: ["https"],
+    "x-amazon-apigateway-endpoint-configuration": { vpcEndpointIds: [vpce] },
     "x-amazon-apigateway-policy": { Version: "2012-10-17", Statement: slots.map(s => ({
       Effect: "Allow", Principal: "*", Action: "execute-api:Invoke", Resource: `execute-api:/live/POST/${s.zone}`,
       Condition: { StringEquals: { "aws:SourceVpce": vpce }, IpAddress: { "aws:VpcSourceIp": s.ip+"/32" } },
@@ -37,11 +38,11 @@ export function hostLogs(stage: string, vpc: aws.ec2.Vpc, hosts: aws.ec2.Securit
       },
     } }])),
   }));
-  const api = new aws.apigateway.RestApi("private-logs", { body,
+  const api = new aws.apigateway.RestApi("private-logs", { body, putRestApiMode: "merge",
     endpointConfiguration: { types: "PRIVATE", vpcEndpointIds: [endpoint.id] } });
   const snapshot = new aws.apigateway.Deployment("private-logs", { restApi: api.id,
     triggers: { definition: body.apply(b => createHash("sha256").update(b).digest("hex")) } });
   const live = new aws.apigateway.Stage("private-logs", { restApi: api.id, deployment: snapshot.id, stageName: "live" },
     { dependsOn: [access] });
-  return { groups, urls: slots.map(s => p.interpolate`https://${api.id}.execute-api.us-east-2.amazonaws.com/${live.stageName}/${s.zone}`) };
+  return { groups, apiId: api.id, ready: live };
 }

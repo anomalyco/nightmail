@@ -2,6 +2,12 @@
 import errno
 import io
 import json
+import os
+import subprocess
+import shlex
+import smtplib
+import sys
+import time
 import tempfile
 import runpy
 from pathlib import Path
@@ -15,6 +21,10 @@ assert ship["project"]({"message": "not an exported event"}) is None
 assert ship["project"]({"message": "MX_MESSAGE", "outcome": "not_recorded"})["outcome"] == "not_recorded"
 fact = ship["project"]({"code": "MX_MESSAGE", "body_bytes": 11, "verdicts": {"spam": "GRAY", "dkim": "free text"}})
 assert fact["verdicts"] == {"spam": "GRAY"} and fact["body_bytes"] == 11
+
+assert ship["project"]({"message":"MX_MESSAGE","outcome":"too large"})["outcome"] == "too large"
+assert ship["project"]({"message":"MX_SPAM_SCAN_UNFINISHED"})["code"] == "MX_SPAM_SCAN_UNFINISHED"
+assert ship["project"]({"message":"MX_SPAM_NOT_SCANNED","id":"probe"}) is None
 
 for results, blocked in [([errno.ETIMEDOUT, errno.ENETUNREACH], True), ([0], False),
                           ([errno.ETIMEDOUT, 0], False), ([errno.EACCES], False)]:
@@ -43,4 +53,191 @@ with tempfile.TemporaryDirectory() as d:
         else:
             raise AssertionError("a failed journal read must retry")
     assert json.loads(state.read_text()) == {"micros": 2000000}
-print("Host event projection and dual-stack startup gate passed")
+
+project = ship["project"]
+for code in ("MX_SPAM_NOT_SCANNED","MX_SPAM_SCAN_UNFINISHED"):
+    assert "mailScan" not in project({"message":code})
+    assert project({"message":code,"id":"synthetic"})["mailScan"] is True
+assert project({"code":"MX_MESSAGE","verdicts":{"spam":"PROCESSING_FAILED"}})["spamNotScanned"] is True
+assert "spamNotScanned" not in project({"code":"MX_MESSAGE","verdicts":{"spam":"GRAY"}})
+assert project({"code":"MX_MESSAGE","commit_state":"refused","commit_tries":1})["commitFailed"] is True
+assert "commitFailed" not in project({"code":"MX_MESSAGE","commit_state":"recorded","commit_tries":1})
+
+legal = "rcpt/550:unclaimed:written"
+illegal = "rcpt/550:db_unavailable:written"
+base = {"code":"MX_SESSION","stage":"command","reply_code":221,"reason":"quit","slot":"B","close_reason":"quit",
+        "write_state":"written","seq":2,"session_ms":30}
+result = project({**base,"reply_counts":{legal:6,illegal:1,"raw address":10}})
+assert base.items() <= result.items() and result["reply_counts"] == {legal:6,illegal:1} and result["illegal_5xx"]
+assert project({**base,"reply_counts":{"rcpt/550:new_5xx:written":1}})["illegal_5xx"]
+assert "illegal_5xx" not in project({**base,"reply_counts":{legal:1}})
+assert project({"code":"MX_MESSAGE","stage":"mail","reply_code":550,"reason":"unclaimed"})["illegal_5xx"]
+assert "illegal_5xx" not in project({"code":"MX_MESSAGE","stage":"body","reply_code":552,"reason":"size_body"})
+
+boot = "ba"*16
+minute = {"at":"2026-11-30T12:43:00Z","closed":True,"messages_ended":2,"replies":{illegal:1}}
+probes = {"code":"MX_HOST","boot_id":boot,"slot":"A","seq":12,"ready":False,"clock_error_ms":None,
+          "reasons":["commit"],"probe_state":"db_write_failed","probe_age_s":2,"probe_ms":300,
+          "budgets":{"rss_bytes":{"used":1000,"limit":None}},"in_flight":{"commits":1},
+          "minutes":[minute],"cert_days":-1}
+result = project(probes)
+assert probes.items() <= result.items() and result["illegal_5xx"] is True
+assert "boot_id" not in project({**probes,"boot_id":"unlimited text"})
+def heartbeat(cid, prior, planned, age):
+    fact = dict(probes)
+    state = ship["heartbeat"](fact,cid,prior,planned,{"at":100,"clock_error_ms":230,"ack_clock_known":True},100+age)
+    return fact,state
+
+first, prior = heartbeat("container",{},None,0)
+assert "unplanned_restart" not in first and first["clock_error_ms"] == 230 and first["ack_clock_known"]
+prior["boot"] = "old"
+assert heartbeat("new",prior,None,50000)[0]["unplanned_restart"] is True
+assert heartbeat("new",prior,"container",0)[0]["unplanned_restart"] is False
+assert heartbeat("new",prior,"another",50000)[0]["ack_clock_known"] is False
+
+# Actual journald -> projector -> HTTP response -> acknowledged cursor.
+with tempfile.TemporaryDirectory() as d:
+    state = Path(d)/"cursor"
+    row = {"__CURSOR":"ack","__REALTIME_TIMESTAMP":str(time.time_ns()//1000),"MESSAGE":json.dumps(probes),
+           "CONTAINER_ID_FULL":"container"}
+    with patch.dict(ship["batch"].__globals__, {"STATE":state,"PLANNED":Path(d)/"marker"}), \
+         patch("subprocess.Popen") as spawn, patch("urllib.request.urlopen") as send:
+        proc = spawn.return_value.__enter__.return_value
+        proc.wait.return_value = 0
+        msg = {**row,"MESSAGE":json.dumps({"code":"MX_MESSAGE","verdicts":None})}
+        proc.stdout = io.BytesIO((json.dumps(msg)+"\n"+json.dumps(row)).encode())
+        send.return_value.__enter__.return_value = io.BytesIO(b'{"rejectedLogEventsInfo":{"tooOldLogEventEndIndex":0}}')
+        assert ship["batch"]("https://example.invalid/") == 2
+        saved = json.loads(state.read_text())
+        assert saved["cursor"] == "ack" and saved["gateway"]["boot"] == boot
+        payload = json.loads(send.call_args.args[0].data)["logEvents"]
+        assert json.loads(payload[1]["message"])["minutes"] == [minute]
+        message = json.loads(payload[0]["message"])
+        assert message["verdicts"] is None and message["ack_clock_known"] is False
+        proc.stdout = io.BytesIO(json.dumps({**row,"__CURSOR":"retry"}).encode())
+        send.side_effect = OSError("transient")
+        try:
+            ship["batch"]("https://example.invalid/")
+        except OSError:
+            pass
+        else:
+            raise AssertionError("retry a transport failure")
+        assert json.loads(state.read_text()) == saved
+
+# A byte-limited batch leaves the first unsent cursor for the following read.
+with tempfile.TemporaryDirectory() as d, patch("subprocess.Popen") as spawn:
+    state = Path(d)/"cursor"
+    with patch.dict(ship["batch"].__globals__, {"STATE":state,"PLANNED":Path(d)/"marker","publish":MagicMock(),"MAX_BATCH":135}):
+        proc = spawn.return_value.__enter__.return_value
+        proc.wait.return_value = 0
+        rows = [json.dumps({"__CURSOR":str(i),"__REALTIME_TIMESTAMP":str(time.time_ns()//1000),
+                            "MESSAGE":json.dumps({"message":"MX_DEPENDENCY","working":False})}) for i in range(2)]
+        proc.stdout = io.BytesIO("\n".join(rows).encode())
+        assert ship["batch"]("unused") == 1 and json.loads(state.read_text())["cursor"] == "0"
+        proc.stdout = io.BytesIO(rows[1].encode())
+        assert ship["batch"]("unused") == 1 and json.loads(state.read_text())["cursor"] == "1"
+        assert "--all" in spawn.call_args.args[0]
+
+# Two OS ticks trigger one warning; a good tick clears it without an SMTP request.
+with patch.object(Path,"read_text",return_value="https://example.invalid/"), patch("time.monotonic",side_effect=range(0,500,31)), \
+     patch("time.sleep"), patch.dict(ship["run"].__globals__, {
+         "sample":MagicMock(side_effect=[{"clock_error_ms":201},{"clock_error_ms":240},{"clock_error_ms":2}]),
+         "publish":MagicMock(), "batch":MagicMock(side_effect=[0,0,StopIteration])}):
+    try:
+        ship["run"]()
+    except StopIteration:
+        pass
+    values = [json.loads(call.args[1][0]["message"]) for call in ship["run"].__globals__["publish"].call_args_list]
+    assert [v["clock_warning"] for v in values] == [0,1,0]
+
+import sensors
+updates = [ship["clock_ticks"](200,1),ship["clock_ticks"](201,0),ship["clock_ticks"](201,1),ship["clock_ticks"](None,1)]
+assert updates == [0,1,2,2]
+tracking = """Reference ID : A9FEA97B (169.254.169.123)
+System time : 0.10 seconds fast of NTP time
+Root delay : 0.02 seconds
+Root dispersion : 0.03 seconds
+Leap status : Normal"""
+assert sensors.clock(tracking) == 140
+assert sensors.clock(tracking.replace("Normal","Not synchronised")) is None
+assert sensors.clock(tracking.replace("A9FEA97B","12345678")) is None
+with tempfile.TemporaryDirectory() as d, patch.object(sensors,"process",return_value=Path(d)):
+    (Path(d)/"fd").mkdir()
+    (Path(d)/"fd/0").touch()
+    limits = Path(d)/"limits"
+    limits.write_text("Max open files  32768  32768 files\n")
+    sensors.startup()
+    assert sensors.fd_free() == 32767
+    limits.write_text("Max open files  1024  32768 files\n")
+    try:
+        sensors.startup()
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("effective soft and hard limits required")
+with patch.object(Path,"read_text",lambda p: "10" if p.name.endswith("_max") else "3"):
+    assert sensors.conntrack_free() == 7
+good = "status: NOERROR,\n;; flags: qr rd ra ad; QUERY: 1, ANSWER: 1,"
+bogus = "status: SERVFAIL,\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0,"
+with patch.object(sensors,"run",side_effect=[good,good.replace(" ad;",";"),bogus,good,bogus,bogus]) as dig:
+    assert sensors.dns_good() == 1 and sensors.dns_good() == 0
+    assert sensors.dns_bogus() == 1 and sensors.dns_bogus() == 0
+    assert dig.call_args_list[0].args[2:4] == (".","DNSKEY")
+    assert dig.call_args_list[2].args[2] == "dnssec-failed.org."
+    assert dig.call_args_list[3].args[-1] == "+cdflag"
+with patch("socket.create_connection") as connect, patch("time.time",return_value=1735689660):
+    sock = connect.return_value.__enter__.return_value
+    sock.makefile.return_value = io.BytesIO(b"ClamAV 1.4/111/Wed Jan  1 00:00:00 2025\0")
+    assert sensors.signatures() == 60
+    sock.sendall.assert_called_once_with(b"zVERSION\0")
+with patch.object(Path,"read_text",return_value="MemAvailable: 40 kB\nMemTotal: 100 kB"), \
+     patch.object(sensors,"run",return_value=tracking), patch.object(sensors,"clock",side_effect=[250,251,None]), \
+     patch.object(sensors,"fd_free",return_value=12), patch.object(sensors,"conntrack_free",return_value=13), \
+     patch.object(sensors,"dns_good",return_value=1), patch.object(sensors,"dns_bogus",return_value=0), \
+     patch.object(sensors,"signatures",return_value=800):
+    good_os = sensors.sample()
+    assert good_os["ack_clock_known"] and good_os["clock_error_ms"] == 250
+    assert not sensors.sample()["ack_clock_known"] and not sensors.sample()["ack_clock_known"]
+    assert [good_os[k] for k in ("fd_free","conntrack_free","dnssec_good","dnssec_bogus","signature_age_s")] == [12,13,1,0,800]
+
+# Read the service definitions exactly as systemd will execute them.
+def directive(unit, key):
+    return [shlex.split(s.split("=",1)[1].lstrip("-")) for s in (host/unit).read_text().splitlines() if s.startswith(key+"=")]
+for unit, container in [("mx-gateway.service","mx-gateway"),("mx-scanner@.service","mx-%i")]:
+    assert ["/usr/bin/docker","rm","-f",container] in directive(unit,"ExecStartPre")
+assert directive("mx-gateway.service","ExecStartPost")[0][-2:] == ["/opt/nightmail/infra/mx/host/sensors.py","check-nofile"]
+assert directive("mx-gateway.service","ExecStop")[0][0].endswith("/stop.sh")
+gateway = (host/"gateway.sh").read_text()
+assert shlex.split(gateway[gateway.index("exec docker run"):])[4:6] == ["--ulimit","nofile=32768:32768"]
+setup = (host/"install.sh").read_text()
+assert setup.index("docker build") < setup.index("systemctl enable --now mx-scanner@clamd")
+assert "server 169.254.169.123 prefer iburst" in setup and "systemctl restart chronyd" in setup
+assert "    prefetch: yes" in (host/"unbound.conf").read_text().splitlines()
+
+with tempfile.TemporaryDirectory() as d:
+    marker = Path(d)/"marker"
+    script = (host/"stop.sh").read_text().replace("/var/lib/nightmail-mx/planned-stop",str(marker))
+    docker = Path(d)/"docker"
+    docker.write_text('#!/bin/sh\ncase "$1" in inspect) echo "$CONTAINER";; stop) test "$*" = "stop --time 110 mx-gateway";; *) exit 1;; esac\n')
+    docker.chmod(0o755)
+    for cid in ("","ac"*32):
+        subprocess.run(["/bin/bash","-c",script],env={**os.environ,"PATH":d,"CONTAINER":cid},check=True)
+        assert (marker.read_text().strip() if marker.exists() else "") == cid
+
+# Exercise the deployed delivery command with SMTP and route discovery replaced, including the final reply.
+with patch.object(sys,"argv",["delivery.py","mx.example.org","drill@example.org"]), \
+     patch("subprocess.check_output",return_value="1.1.1.1 via 10.0.0.1 src 10.0.0.42"), patch.object(smtplib,"SMTP") as client:
+    smtp = client.return_value.__enter__.return_value
+    smtp.connect.return_value, smtp.mail.return_value, smtp.rcpt.return_value = (220,b""),(250,b""),(250,b"")
+    smtp.data.side_effect = [(250,b""),(451,b"")]
+    runpy.run_path(str(host/"delivery.py"))
+    smtp.connect.assert_called_once_with("10.0.0.42",25)
+    assert smtp._host == "mx.example.org" and smtp.starttls.call_args.kwargs["context"].check_hostname
+    assert b"\r\n\r\n" in smtp.data.call_args.args[0]
+    try:
+        runpy.run_path(str(host/"delivery.py"))
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("a delivery receipt requires final 250")
+print("Host startup, slot delivery, heartbeat projection, cursor recovery and OS sensors passed")

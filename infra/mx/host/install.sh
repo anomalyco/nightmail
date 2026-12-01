@@ -4,7 +4,16 @@ set -euo pipefail
 cd /opt/nightmail
 H=/opt/nightmail/infra/mx/host
 C=/etc/nightmail-mx
-dnf -y install docker unbound unbound-anchor bind-utils iptables
+dnf -y install docker unbound unbound-anchor bind-utils iptables chrony
+# The monitored reference is the link-local Amazon Time Sync Service.
+cat >/etc/chrony.conf <<'CHRONY'
+server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4
+driftfile /var/lib/chrony/drift
+makestep 1.0 3
+rtcsync
+CHRONY
+systemctl enable chronyd
+systemctl restart chronyd
 systemctl enable --now docker amazon-ssm-agent
 install -d -m 0750 -g 65532 "$C/tls"
 install -d -m 0755 "$C/rspamd"
@@ -47,7 +56,7 @@ touch "$C/no-bayes.conf"
 install -m 0644 "$H"/*.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now mx-log-ship.service mx-network.service mx-resolver.service
-systemctl enable --now mx-scanner@clamd.service mx-scanner@rspamd.service
 REV=$(git rev-parse HEAD)
 DOCKER_BUILDKIT=0 docker build --label "org.opencontainers.image.revision=$REV" -t "nightmail-mailgw:$REV" gateway
+systemctl enable --now mx-scanner@clamd.service mx-scanner@rspamd.service
 systemctl enable --now mx-gateway.service

@@ -3,49 +3,19 @@ import itertools
 import json
 import os
 from pathlib import Path
-import shutil
+import sys
 import subprocess
 import time
 import urllib.request
 
-STATE = Path("/var/lib/nightmail-mx/journal-cursor")
-CODES = {"MX_SESSION", "MX_MESSAGE", "MX_HOST", "MX_DEPENDENCY", "MX_SPAM_NOT_SCANNED",
-         "MX_SCAN_FAILED", "MX_STORE_FAILED", "MX_COMMIT_TOO_LARGE", "MX_DRAIN_CUT_OFF"}
-OUTCOMES = {"accepted", "not_recorded", "commit failed", "commit too large", "checks unavailable",
-            "spool failed", "not stored", "refused", "virus", "no free slot"}
-NUMBERS = {"size", "body_bytes", "commands", "mail_n", "rcpt_n", "data_n", "accepted_n", "rcpt_kept",
-           "store_tries", "commit_tries", "reply_class", "reply_code", "v", "open", "cert_days"} | {
-    part + "_ms" for part in ("connect", "greeting", "tls_wait", "tls", "mail", "rcpt", "data", "eod", "slot",
-                              "checks", "spf", "dkim", "dmarc", "rspamd", "clamd", "ask", "store", "commit",
-                              "reply", "connect_to_250", "dot_to_250", "session")}
+# -I deliberately excludes the working directory. Import only the helpers in the root-owned pinned checkout.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from facts import project
+from sensors import sample
 
-def project(event):
-    code = event.get("code", event.get("message"))
-    if not isinstance(code, str) or code not in CODES:
-        return None
-    result = {"code": code, "message": code}
-    for key in NUMBERS:
-        value = event.get(key)
-        if type(value) is int and 0 <= value < 2**53:
-            result[key] = value
-    for key, choices in (("outcome", OUTCOMES), ("dependency", {"Lookup", "Commit", "Store", "Scanner"}),
-                         ("write_state", {"written", "failed", "none"})):
-        value = event.get(key)
-        if isinstance(value, str) and value in choices:
-            result[key] = value
-    for key in ("working", "ready"):
-        if type(event.get(key)) is bool:
-            result[key] = event[key]
-    # Today's terminal outcomes after Checks.run; don't count DATA attempts refused before the slot.
-    if code == "MX_MESSAGE" and (result.get("outcome") in {
-            "accepted", "not_recorded", "commit failed", "commit too large", "checks unavailable", "not stored", "refused", "virus"
-    } or isinstance(event.get("verdicts"), dict) and event["verdicts"].get("spam") is not None):
-        result["scanAttempted"] = True
-    verdicts = event.get("verdicts")
-    if isinstance(verdicts, dict):
-        result["verdicts"] = {k: v for k, v in verdicts.items() if k in ("spf", "dkim", "dmarc", "spam", "virus")
-                              and isinstance(v, str) and v in ("PASS", "FAIL", "GRAY", "PROCESSING_FAILED")}
-    return result
+STATE = Path("/var/lib/nightmail-mx/journal-cursor")
+PLANNED = STATE.with_name("planned-stop")
+MAX_BATCH = 1000 * 1024
 
 def publish(url, records):
     req = urllib.request.Request(url, data=json.dumps({"logEvents": records}).encode(),
@@ -53,24 +23,35 @@ def publish(url, records):
     with urllib.request.urlopen(req, timeout=10) as response:
         status = json.load(response)
         if "rejectedLogEventsInfo" in status:
-            raise RuntimeError("log batch rejected")
+            # PutLogEvents accepted the remaining events. Replaying them duplicates counts forever.
+            print("CloudWatch omitted out-of-window log events", file=sys.stderr)
 
 def envelope(timestamp, fact):
     return {"timestamp": timestamp, "message": json.dumps(fact, separators=(",", ":"))}
 
-def sample():
-    mem = {k.rstrip(":"): int(n) for k, n, *_ in (line.split() for line in Path("/proc/meminfo").read_text().splitlines())}
-    disk = shutil.disk_usage("/")
-    return {"message": "MX_HOST_OS", "code": "MX_HOST_OS",
-            "memoryPct": round(100*(1-mem["MemAvailable"]/mem["MemTotal"]), 2),
-            "diskPct": round(100*disk.used/disk.total, 2)}
+def clock_quality(fact, os_sample, ts):
+    # Only enrich a contemporaneous heartbeat. Do not attach a current clock to old ACKs on journal replay.
+    if os_sample and abs(ts-os_sample["at"]) <= 45000:
+        fact["clock_error_ms"] = os_sample["clock_error_ms"]
+        fact["ack_clock_known"] = os_sample["ack_clock_known"]
+    else:
+        fact["clock_error_ms"] = None
+        fact["ack_clock_known"] = False
+
+def heartbeat(fact, cid, prior, planned, os_sample, ts):
+    boot = fact.get("boot_id")
+    if not boot: return prior
+    if prior.get("boot") and prior["boot"] != boot:
+        fact["unplanned_restart"] = not (prior.get("container") and prior["container"] == planned)
+    clock_quality(fact, os_sample, ts)
+    return {"boot":boot, "container":cid}
 
 def checkpoint(value):
     temp = STATE.with_suffix(".new")
     temp.write_text(json.dumps(value))
     os.replace(temp, STATE)
 
-def batch(url):
+def batch(url, os_sample=None):
     now = int(time.time()*1000)
     # Output is ordered oldest first. Stop at the batch boundary; resume only after AWS acknowledges delivery.
     previous = json.loads(STATE.read_text()) if STATE.exists() else {}
@@ -78,7 +59,10 @@ def batch(url):
         start = ["--after-cursor", previous["cursor"]]
     else:
         start = ["--since", "@"+str(previous["micros"]//1000000)] if previous else ["--since", "14 days ago"]
-    cmd = ["journalctl", "--no-pager", "-o", "json", *start, "CONTAINER_NAME=mx-gateway"]
+    prior = previous.get("gateway", {})
+    planned = PLANNED.read_text().strip() if PLANNED.exists() else None
+    size = 0
+    cmd = ["journalctl", "--all", "--no-pager", "-o", "json", *start, "CONTAINER_NAME=mx-gateway"]
     records, cursor, count = [], None, 0
     with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
         try:
@@ -87,19 +71,32 @@ def batch(url):
                 ts = int(row["__REALTIME_TIMESTAMP"])//1000
                 if records and ts - records[0]["timestamp"] >= 86400000:
                     break
-                cursor, count = {"cursor": row["__CURSOR"], "micros": int(row["__REALTIME_TIMESTAMP"])}, count+1
                 try:
                     event = json.loads(row["MESSAGE"])
                 except (KeyError, TypeError, ValueError, UnicodeError):
-                    continue
+                    event = None
                 fact = project(event) if isinstance(event, dict) else None
+                next_boot = prior
                 if fact and now-13*86400000 <= ts <= now+3600000:
-                    records.append(envelope(ts, fact))
+                    if fact["code"] == "MX_HOST":
+                        next_boot = heartbeat(fact, row.get("CONTAINER_ID_FULL"), prior, planned, os_sample, ts)
+                    elif fact["code"] == "MX_MESSAGE":
+                        clock_quality(fact, os_sample, ts)
+                    record = envelope(ts, fact)
+                    cost = len(record["message"].encode())+26
+                    if size and size+cost > MAX_BATCH: break
+                    if cost <= MAX_BATCH:
+                        records.append(record)
+                        size += cost
+                    else:
+                        print("Oversized host record omitted", file=sys.stderr)
+                prior = next_boot
+                cursor, count = {"cursor":row["__CURSOR"], "micros":int(row["__REALTIME_TIMESTAMP"]), "gateway":prior}, count+1
             else:
                 if count < 256 and proc.wait() != 0:
                     if "cursor" in previous:
                         # Vacuum can remove a saved cursor. Replay from that second; bounded duplicates beat a gap.
-                        checkpoint({"micros": previous["micros"]})
+                        checkpoint({k:v for k,v in previous.items() if k != "cursor"})
                     raise RuntimeError("journal read failed")
         finally:
             proc.terminate()
@@ -109,14 +106,20 @@ def batch(url):
         checkpoint(cursor)
     return count
 
+def clock_ticks(error, previous):
+    return previous+1 if error is None or error > 200 else 0
+
 def run():
     url = Path("/etc/nightmail-mx/log-url").read_text().strip()
-    next_sample = 0
+    next_sample, bad_ticks, last_sample = 0, 0, None
     while True:
         if time.monotonic() >= next_sample:
-            publish(url, [envelope(int(time.time()*1000), sample())])
             next_sample = time.monotonic()+30
-        if batch(url) < 256:
+            last_sample = sample()
+            bad_ticks = clock_ticks(last_sample["clock_error_ms"], bad_ticks)
+            last_sample.update(at=int(time.time()*1000), clock_warning=int(bad_ticks >= 2))
+            publish(url, [envelope(last_sample["at"], last_sample)])
+        if batch(url, last_sample) < 256:
             time.sleep(2)
 
 if __name__ == "__main__":
