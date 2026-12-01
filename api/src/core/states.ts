@@ -118,7 +118,7 @@ export type IdentityFacts = {
 export type ReceivingSetup = { status: 'provisioning' } | { status: 'failed'; error: string | null };
 export const receivingSetup = (dc: SQL = sql`dc`) => sql`(SELECT CASE WHEN j.status IN ('pending','running') THEN jsonb_build_object('status','provisioning')
   WHEN j.status='failed' THEN jsonb_build_object('status','failed','error',j.last_error) END
-  FROM jobs j WHERE ${dc}.identity->>'receivingRequested' IS NOT NULL AND j.id='domain.verify:'||${dc}.token::text)`;
+  FROM jobs j WHERE ${dc}.identity->>'receivingRequested' IS NOT NULL AND j.id=(CASE WHEN ${dc}.mx_host IS NULL THEN 'domain.verify:' ELSE 'domain.mx:' END)||${dc}.token::text)`;
 export const setupError = (setup: Extract<ReceivingSetup, { status: 'failed' }>) => `Receiving setup failed${setup.error ? ` (${setup.error})` : ''}. Enable receiving again to retry.`;
 /** Labels of the ownership TXT record (`_<label>.<domain>`), current first. A claim shows the one it was made with
  * (domain_claims.proof_label: claims from before the rename keep `_bane`), and any of them proves any claim. */
@@ -143,6 +143,9 @@ export type ClaimEvidence = {
   /** The region can receive at all: the pool's catch-all is ready, or the connection is BYO. */
   regionReceives: boolean;
   byo: boolean;
+  /** The claim receives on our own MX hostname (domain_claims.mx_host): its receiving rests on the ownership proof alone,
+   *  never on the SES identity. Every other claim receives as before. */
+  ownMx?: boolean;
 };
 // Receiving hosts.
 /**
@@ -190,7 +193,9 @@ export const connectionReady = (pc: SQL = sql`pc`) => sql`${pc}.state='ready'`;
  *  workspace `w`, on a ready connection in the host's region, or the shared pool's once the host receives there. */
 export const hostTakesAddresses = (w: string, md: SQL = sql`md`) => sql`EXISTS (SELECT 1 FROM domain_claims dc JOIN provider_connections pc ON pc.id=dc.connection_id AND pc.workspace_id=dc.workspace_id AND ${connectionReady()}
   JOIN operation_domains d ON d.workspace_id=dc.workspace_id AND d.name=dc.name WHERE d.id=${md}.domain_id AND dc.workspace_id=${w} AND NOT domain_claim_expired(dc)
-  AND (d.region=pc.region OR (pc.kind='shared' AND ${md}.region='us-east-2' AND ${md}.status='active' AND ${claimReceives()})))`;
+  AND (d.region=pc.region OR (pc.kind='shared' AND ${md}.region='us-east-2' AND ${md}.status='active' AND ${claimReceives()})
+    -- A domain on our own MX hostname receives in our mail server's region, whatever region it sends from.
+    OR (dc.mx_host IS NOT NULL AND pc.kind='shared' AND dc.claim_scope<>'account' AND EXISTS (SELECT FROM domain_sending_bindings b WHERE b.domain_id=d.id AND b.connection_id=pc.id AND b.region=d.region))))`;
 /** Hosted sends (and anything that queues one) stop here until the SES tenant exists; BYO connections are always ready. */
 export const poolSends = (p: SQL = sql`p`) => sql`${p}.sending_state='ready'`;
 export const poolReceives = (p: SQL = sql`p`) => sql`${p}.receiving_state='ready'`;
@@ -213,13 +218,13 @@ export function transitionClaim(current: ClaimState, e: ClaimEvidence, hosts: Ho
   else if (current.sending_state === 'verified') sending = 'lost';
   else sending = expired(current.lost_since) ? 'pending' : 'lost';
   // Ownership counts while it is observed or while sending still holds it through its grace.
-  const owned = e.proven || sending === 'lost';
+  const owned = e.proven || (!e.ownMx && sending === 'lost');
   const routing = current.receiving_state === 'active' || current.receiving_state === 'lost';
   const receivingHeld = routing && !expired(current.receiving_lost_since);
   // A receive-only claim (identity verified, DKIM pending) gets the same grace when its TXT proof goes missing; a claim
   // whose sending grace just expired has already had it. During that grace every host keeps the state it had.
-  const mode = sending === 'failed' || e.definitive || !e.identityVerified || !e.regionReceives ? 'off'
-    : owned ? 'observe' : receivingHeld && !(current.sending_state === 'lost' && sending === 'pending') ? 'grace' : 'off';
+  const mode = e.unavailable || !e.regionReceives || (!e.ownMx && (sending === 'failed' || e.definitive || !e.identityVerified)) ? 'off'
+    : owned ? 'observe' : receivingHeld && (e.ownMx || !(current.sending_state === 'lost' && sending === 'pending')) ? 'grace' : 'off';
   const stamp = new Date(now).toISOString();
   const next = hosts.map((h): HostState => {
     if (h.status === 'disabled') return { status: 'disabled', lost_since: null };
@@ -294,8 +299,8 @@ export async function applyClaim(db: DbExecutor, claim: ClaimRef, next: ClaimSta
   // postmaster@ …) receive. Later changes are kept. A domain added again finds its old row by name and takes it back.
   await db.execute(sql`WITH claim AS (UPDATE domain_claims SET sending_state=${next.sending_state},receiving_state=${next.receiving_state},receiving_host=${next.receiving_host},
       lost_since=${next.lost_since}::timestamptz,receiving_lost_since=${next.receiving_lost_since}::timestamptz,identity=${JSON.stringify(facts)}::jsonb
-      WHERE name=${claim.name} AND token=${claim.token} AND connection_id=${claim.connectionId} RETURNING workspace_id,claim_scope),
-    own AS (UPDATE mailbox_domains m SET receiving_host=${own.host},status=${own.status},lost_since=${own.lost_since}::timestamptz,issue=${json(own.issue)}::jsonb,last_error=NULL,
+      WHERE name=${claim.name} AND token=${claim.token} AND connection_id=${claim.connectionId} RETURNING workspace_id,claim_scope,mx_host),
+    own AS (UPDATE mailbox_domains m SET region=CASE WHEN claim.mx_host IS NOT NULL THEN ${claim.region} ELSE m.region END,receiving_host=${own.host},status=${own.status},lost_since=${own.lost_since}::timestamptz,issue=${json(own.issue)}::jsonb,last_error=NULL,
         enabled_at=CASE WHEN NOT ${hostRoutes(own.status)} THEN NULL WHEN ${hostRoutesSql()} THEN coalesce(m.enabled_at,now()) ELSE now() END,
         mx=coalesce(${json(own.mx)}::jsonb,m.mx),checked_at=coalesce(${own.mx?.checkedAt ?? null}::timestamptz,m.checked_at),updated_at=now()
       FROM claim WHERE claim.claim_scope<>'account' AND m.workspace_id=claim.workspace_id AND m.domain_id=${claim.domainId} AND m.parent_id IS NULL RETURNING m.id),
@@ -304,7 +309,7 @@ export async function applyClaim(db: DbExecutor, claim: ClaimRef, next: ClaimSta
         FROM claim WHERE claim_scope<>'account' AND NOT EXISTS (SELECT FROM own)
       ON CONFLICT ON CONSTRAINT mailbox_domains_name DO UPDATE SET domain_id=excluded.domain_id,parent_id=NULL,region=excluded.region,receiving_host=excluded.receiving_host,status=excluded.status,last_error=NULL,
         enabled_at=excluded.enabled_at,mx=coalesce(excluded.mx,m.mx),checked_at=coalesce(excluded.checked_at,m.checked_at),lost_since=excluded.lost_since,issue=excluded.issue,updated_at=now() RETURNING m.id)
-    UPDATE mailbox_domains m SET status=h.status,lost_since=h.lost_since,issue=h.issue,last_error=NULL,mx=coalesce(h.mx,m.mx),checked_at=coalesce((h.mx->>'checkedAt')::timestamptz,m.checked_at),
+    UPDATE mailbox_domains m SET region=CASE WHEN claim.mx_host IS NOT NULL THEN ${claim.region} ELSE m.region END,status=h.status,lost_since=h.lost_since,issue=h.issue,last_error=NULL,mx=coalesce(h.mx,m.mx),checked_at=coalesce((h.mx->>'checkedAt')::timestamptz,m.checked_at),
       enabled_at=CASE WHEN NOT ${hostRoutesSql(sql`h`)} THEN NULL WHEN ${hostRoutesSql()} THEN coalesce(m.enabled_at,now()) ELSE now() END,updated_at=now()
     FROM claim,jsonb_to_recordset(${JSON.stringify(others.map(h => ({ id: h.id, status: h.status, lost_since: h.lost_since, mx: h.mx ?? null, issue: h.issue ?? null })))}::jsonb) h(id text,status text,lost_since timestamptz,mx jsonb,issue jsonb)
     WHERE claim.claim_scope<>'account' AND m.workspace_id=claim.workspace_id AND m.id=h.id AND m.domain_id=${claim.domainId} AND m.parent_id IS NOT NULL`);

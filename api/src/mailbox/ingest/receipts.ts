@@ -41,6 +41,8 @@ export const takenIn=(config:Runtime['config'],addr:SQL,spam:SQL,virus:SQL)=>{co
 // never waits on any of them (156).
 async function route(runtime:Runtime,source:SQL,replay:boolean) {
   const hosted=runtime.config.multiTenant, apex=builtinApex(runtime.config);
+  // This marker is written by the authenticated MX commit, never read from an SNS payload.
+  const pinnedMx=sql`dc.mx_host IS NOT NULL AND e.notification @> '{"ownMx":true}'::jsonb`;
   const result=await runtime.db.execute<{trusted:boolean;n:number;held:number;seen:number}>(sql`WITH source AS MATERIALIZED (${source}), bound AS MATERIALIZED (
     SELECT s.*,b.wid,b.kind FROM source s CROSS JOIN LATERAL (${hosted ? sql`SELECT NULL::text AS wid,'shared' AS kind FROM provider_pool_regions p
       WHERE p.aws_account_id=split_part(s.topic_arn,':',5) AND p.region=s.region AND p.inbound_topic_arn=s.topic_arn AND p.inbound_bucket=s.bucket AND ${poolReceives()}
@@ -55,8 +57,12 @@ async function route(runtime:Runtime,source:SQL,replay:boolean) {
       -- within its own two-hour grace if its MX went missing, and its domain's claim may receive.
       m.status='active' AND EXISTS (
       SELECT 1 FROM operation_domains d JOIN domain_claims dc ON dc.name=d.name AND dc.workspace_id=d.workspace_id AND ${claimReceives()}
-      JOIN provider_connections c ON c.id=dc.connection_id AND c.workspace_id=dc.workspace_id AND c.kind=e.kind AND c.region=m.region AND ${connectionReady(sql`c`)} AND c.aws_account_id=split_part(e.topic_arn,':',5)
-      AND dc.receiving_proved_at>now()-interval '72 hours' AND dc.receiving_identity_at>now()-interval '96 hours'
+      JOIN provider_connections c ON c.id=dc.connection_id AND c.workspace_id=dc.workspace_id AND c.kind=e.kind AND ${connectionReady(sql`c`)} AND c.aws_account_id=split_part(e.topic_arn,':',5)
+      -- A domain on our own MX hostname (domain_claims.mx_host) receives on its ownership TXT proof alone, in our mail
+      -- server's region; every other domain also needs its SES identity verified within 96 hours, in its own region.
+      AND dc.receiving_proved_at>now()-interval '72 hours' AND CASE WHEN ${pinnedMx} THEN
+        c.kind='shared' AND dc.claim_scope<>'account' AND m.region=${runtime.config.mxInbound?.region??null}::text
+      ELSE c.region=m.region AND dc.receiving_identity_at>now()-interval '96 hours' END
       AND (dc.receiving_proof_missed_at IS NULL OR dc.receiving_proof_missed_at>now()-interval '48 hours') AND (dc.receiving_lost_since IS NULL OR dc.receiving_lost_since>now()-interval '2 hours')
       WHERE d.id=m.domain_id AND d.workspace_id=m.workspace_id AND d.created_at<=e.at AND dc.created_at<=e.at
         -- A host routes only for the domain it is part of: the domain itself or one of its subdomains. The primary host's MX
@@ -65,11 +71,11 @@ async function route(runtime:Runtime,source:SQL,replay:boolean) {
           -- The parent's role addresses, through the platform workspace's own built-in domain (builtin-domain.ts builtinApex).
           OR (lower(e.host)=${apex.parent}::text AND lower(split_part(e.addr,'@',1))=ANY(${sql.param(apex.locals)}::text[]) AND d.workspace_id=${apex.workspace}::text AND dc.identity ? 'builtin'))
         AND (m.receiving_host=dc.receiving_host OR m.lost_since IS NULL OR m.lost_since>now()-interval '2 hours') AND (d.region=m.region OR
-        (c.kind='shared' AND m.region='us-east-2' AND m.status='active' AND EXISTS
+        (c.kind='shared' AND (m.region='us-east-2' OR (${pinnedMx})) AND m.status='active' AND EXISTS
           (SELECT FROM domain_sending_bindings sb WHERE sb.domain_id=d.id AND sb.connection_id=c.id AND sb.region=d.region))))` : sql`${hostEnabledSql()} AND (m.parent_id IS NULL OR EXISTS (SELECT 1 FROM mailbox_domains parent WHERE parent.id=m.parent_id AND parent.workspace_id=m.workspace_id AND ${hostEnabledSql(sql`parent`)}))`}
   ), groups AS (SELECT bucket,mid,workspace_id,jsonb_agg(DISTINCT addr ORDER BY addr) AS recipients FROM matched GROUP BY 1,2,3),
   receipts AS (INSERT INTO mail_receipts AS r(workspace_id,ses_message_id,region,bucket,object_key,recipients,notification)
-    SELECT g.workspace_id,s.mid,s.region,s.bucket,'workspaces/'||g.workspace_id||'/raw/'||s.mid||'.eml',g.recipients,s.notification FROM groups g JOIN source s USING(bucket,mid) ORDER BY g.workspace_id,s.mid
+    SELECT g.workspace_id,s.mid,s.region,s.bucket,'workspaces/'||g.workspace_id||'/raw/'||s.mid||'.eml',g.recipients,s.notification-'ownMx' FROM groups g JOIN source s USING(bucket,mid) ORDER BY g.workspace_id,s.mid
     ON CONFLICT(workspace_id,ses_message_id) DO UPDATE SET recipients=(SELECT jsonb_agg(DISTINCT a ORDER BY a) FROM jsonb_array_elements_text(r.recipients||excluded.recipients) v(a)),status=CASE WHEN r.status='held' THEN 'held' ELSE 'pending' END,processed_at=NULL,
       -- A processed receipt reads the message from where this delivery names it; a held or pending one keeps its key (a
       -- parked copy). Every delivery that can reopen one comes while the staged object is kept.
@@ -99,7 +105,7 @@ async function route(runtime:Runtime,source:SQL,replay:boolean) {
 }
 
 /** Caller verified SNS or proved the SES trace on an immutable staging object. Never persist full SNS envelopes. */
-export async function acceptInboundNotification(runtime:Runtime,input:{topicArn:string;region:string;message:unknown},orphan?:{etag:string;bindingWorkspace:string|null}) {
+export async function acceptInboundNotification(runtime:Runtime,input:{topicArn:string;region:string;message:unknown;ownMx?:true},orphan?:{etag:string;bindingWorkspace:string|null}) {
   const message=input.message as ReceivedNotification;
   if(message?.notificationType!=='Received') { log('info',{code:'MAILBOX_NOTIFICATION_IGNORED',type:String(message?.notificationType??'unknown')}); return 0; }
   const action=message.receipt?.action,mid=message.mail?.messageId;
@@ -107,7 +113,7 @@ export async function acceptInboundNotification(runtime:Runtime,input:{topicArn:
   if (!action?.bucketName || action.type!=='S3' || action.topicArn!==input.topicArn || (!legacy && action.objectKey!==STAGING_PREFIX+mid) || typeof mid!=='string' || !sesIdPattern.test(mid)) throw new ApiError(403,'MAILBOX_NOTIFICATION_UNTRUSTED','The inbound notification does not match this installation’s receiving resources.');
   const recipients=[...new Set((message.receipt?.recipients??[]).filter((s):s is string=>typeof s==='string' && /^[^@\s]+@[^@\s]+$/.test(s)).map(s=>s.toLowerCase()))];
   const {timestamp,spamVerdict,virusVerdict,spfVerdict,dkimVerdict,dmarcVerdict}=message.receipt!,common=message.mail?.commonHeaders;
-  const metadata={mail:{source:message.mail?.source,timestamp:message.mail?.timestamp,commonHeaders:{from:common?.from,subject:common?.subject,messageId:common?.messageId}},receipt:{timestamp,spamVerdict,virusVerdict,spfVerdict,dkimVerdict,dmarcVerdict},legacy,stagingEtag:orphan?.etag};
+  const metadata={ownMx:input.ownMx,mail:{source:message.mail?.source,timestamp:message.mail?.timestamp,commonHeaders:{from:common?.from,subject:common?.subject,messageId:common?.messageId}},receipt:{timestamp,spamVerdict,virusVerdict,spfVerdict,dkimVerdict,dmarcVerdict},legacy,stagingEtag:orphan?.etag};
   const receivedAt=timestamp??message.mail?.timestamp;
   if(runtime.config.multiTenant && (!receivedAt || !Number.isFinite(Date.parse(receivedAt)))) throw new ApiError(400,'SES_INVALID_EVENT','The receiving timestamp is missing or invalid.');
   const at=receivedAt && Number.isFinite(Date.parse(receivedAt))?new Date(receivedAt).toISOString():new Date().toISOString();

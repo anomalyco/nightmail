@@ -174,7 +174,7 @@ async function domainViews(c: Ctx, rows: (typeof domains.$inferSelect)[]) {
     const setup = !primary || (primary.parentId === null && primary.status === 'waiting_for_mx') ? claim?.setup : null;
     const state = primary && setup ? { ...primary, status: setup.status, lastError: setup.status === 'failed' ? setupError(setup) : null } : primary;
     const host=state?.receivingHost ?? state?.name ?? row.name;
-    const region=state?.region ?? (shared?'us-east-2':row.region);
+    const region=state?.region ?? (mxHost && c.env.config.mxInbound ? c.env.config.mxInbound.region : shared?'us-east-2':row.region);
     // The domain's other hosts: subdomains self-hosted, any host hosted.
     const others = all.filter(item => item.domainId === row.id && item.id !== state?.id && (c.env.config.multiTenant || item.parentId === own?.id) && !hostRemoved(item.status)).length;
     return { id: row.id, name: host, region, status: state?.status ?? setup?.status ?? 'off' as const, dns: [expectedMx(host, region, mxHost)], mx: state?.mx ?? null, lastError: state?.lastError ?? (setup?.status === 'failed' ? setupError(setup) : null),
@@ -184,7 +184,8 @@ async function domainViews(c: Ctx, rows: (typeof domains.$inferSelect)[]) {
 }
 /** Hosted: whether a domain's claim is verified (it may receive once its MX is live), for createInboundAddress's answer. */
 async function domainVerified(c: Ctx, domainId: string) {
-  return !!(await c.env.db.execute(sql`SELECT 1 FROM operation_domains d JOIN domain_claims dc ON dc.workspace_id=d.workspace_id AND dc.name=d.name WHERE d.id=${domainId} AND d.workspace_id=${access(c).workspaceId} AND ${claimSends()}`)).rowCount;
+  return !!(await c.env.db.execute(sql`SELECT 1 FROM operation_domains d JOIN domain_claims dc ON dc.workspace_id=d.workspace_id AND dc.name=d.name WHERE d.id=${domainId} AND d.workspace_id=${access(c).workspaceId} AND CASE WHEN dc.mx_host IS NULL THEN ${claimSends()} ELSE
+    dc.receiving_proved_at>now()-interval '72 hours' AND (dc.receiving_proof_missed_at IS NULL OR dc.receiving_proof_missed_at>now()-interval '48 hours') END`)).rowCount;
 }
 async function operationDomain(c: Ctx, domainId: string) {
   const [row] = await c.env.db.select().from(domains).where(and(eq(domains.workspaceId, access(c).workspaceId), eq(domains.id, domainId)));

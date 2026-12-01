@@ -49373,6 +49373,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const before = await add('mx-before');
       assert.deepEqual(receiving(before), { name: `reply.${before.name}`, type: 'MX', value: ses, priority: 10, purpose: 'receiving', status: 'pending' });
       // On: a domain added now publishes our hostname, in every answer that shows its record.
+      runtime.config.mxInbound = { token: randomUUID(), region: REGION };
       runtime.config.receivingMx = own;
       const added = await add('mx-after');
       assert.deepEqual(receiving(added), { name: `reply.${added.name}`, type: 'MX', value: own, priority: 10, purpose: 'receiving', status: 'pending' });
@@ -49560,6 +49561,198 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         [old, wid, reused.name, REGION, JSON.stringify({ state: 'active', expected: { type: 'MX', name: reused.name, value: ses, priority: 10 }, records: [], providers: [], message: 'old', checkedAt: new Date().toISOString() })]);
       ok(await local('POST', `/v1/inbound/domains/${reused.id}/enable`, {}), 202);
       assert.deepEqual((await db.query('SELECT domain_id,mx,checked_at FROM mailbox_domains WHERE id=$1', [old])).rows[0], { domain_id: reused.id, mx: null, checked_at: null });
+    });
+  });
+  test('own MX: a claim on our own MX hostname receives on its ownership proof alone; any other claim still needs its SES identity, exactly as before', async () => {
+    const { transitionClaim } = await import('./src/core/states.js'), now = Date.now();
+    const claim = { sending_state: 'pending', receiving_state: 'off', receiving_host: null, lost_since: null, receiving_lost_since: null } as const;
+    const seen = [{ host: 'reply.claim.example', status: 'waiting_for_mx' as const, lost_since: null, live: true }];
+    const evidence = { sending: undefined, identityVerified: false, proven: true, regionReceives: true, byo: false };
+    const state = (e: Json) => { const next = transitionClaim(claim, { ...evidence, ...e }, seen, now); return [next.claim.receiving_state, next.hosts[0]!.status]; };
+    const off = ['off', 'waiting_for_mx'], on = ['active', 'active'];
+    // Any other claim: its SES identity decides, as it always has.
+    for (const ownMx of [undefined, false]) {
+      assert.deepEqual(state({ ownMx }), off, 'identity not verified');
+      assert.deepEqual(state({ ownMx, identityVerified: true }), on);
+      assert.deepEqual(state({ ownMx, identityVerified: true, definitive: true }), off, 'identity gone');
+    }
+    // Ours: the identity decides nothing; the proof, the region and a claim that is still its own do.
+    assert.deepEqual(state({ ownMx: true }), on, 'fresh ownership proof activates pinned receiving');
+    assert.deepEqual(state({ ownMx: true, definitive: true }), on);
+    assert.deepEqual(state({ ownMx: true, proven: false }), off);
+    assert.deepEqual(state({ ownMx: true, regionReceives: false }), off);
+    assert.deepEqual(state({ ownMx: true, unavailable: true }), off);
+  });
+  test('own MX: mail for a domain on our own MX hostname routes on its ownership proof alone, from any sending region; a domain without one still needs a recent SES identity check and its own region, exactly as before', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const f = await mxFixture(t, runtime, db, fetch, 'us-east-2'), elsewhere = 'us-east-1';
+      const [own, ses, far] = ['own', 'ses', 'far'].map(label => `${unique('mx-' + label)}.example`);
+      for (const name of [own!, ses!, far!]) await f.domain(name);
+      for (const name of [f.host, own!, ses!, far!]) ok(await local('POST', '/v1/inbound/addresses', { address: `inbox@${name}` }), 201);
+      await db.query('UPDATE domain_claims SET mx_host=$3 WHERE workspace_id=$1 AND name=$2', [f.wid, own, 'inbound.mx-fixture.example']);
+      // Neither own nor ses has had its SES identity checked; own and far send from another region.
+      await db.query('UPDATE domain_claims SET receiving_identity_at=NULL WHERE workspace_id=$1 AND name=ANY($2)', [f.wid, [own, ses]]);
+      await db.query('DELETE FROM domain_sending_bindings WHERE workspace_id=$1 AND name=ANY($2)', [f.wid, [own, far]]);
+      await db.query('UPDATE operation_domains SET region=$3 WHERE workspace_id=$1 AND name=ANY($2)', [f.wid, [own, far], elsewhere]);
+      // A real managed sending binding in Virginia; the receiving host and staged object are in Ohio.
+      await db.query("INSERT INTO provider_connection_regions(connection_id,region,sending_state,tenant_state) VALUES($1,$2,'ready','ready')", [f.wid, elsewhere]);
+      await db.query("INSERT INTO domain_sending_bindings(workspace_id,name,domain_id,connection_id,region) SELECT workspace_id,name,id,$1,region FROM operation_domains WHERE workspace_id=$1 AND name=$2", [f.wid, own]);
+      // What one commit answers, and whether its mail became a receipt (else it is held, as for any host that doesn't route).
+      const commit = async (host: string) => {
+        const p = f.stage(mxMessage(`inbox@${host}`), [`inbox@${host}`]), { body } = await f.rpc(p);
+        return [body, (await f.receipts(p.id)).length];
+      };
+      const routed = [{ recorded: 1, queued: 1 }, 1], held = [{ recorded: 1, queued: 0 }, 0];
+      assert.deepEqual([await commit(own!), await commit(ses!), await commit(far!), await commit(f.host)], [routed, held, held, routed]);
+      // The pinned exception belongs to our authenticated commit. Ordinary SES notifications still need SES proof.
+      const { acceptInboundNotification, recoverHeldReceipts } = await import('./src/mailbox/ingest/receipts.js');
+      // Equal sending and ingress regions isolate the SES identity gate from all placement checks.
+      await db.query("UPDATE domain_claims SET mx_host=$2,receiving_identity_at=NULL WHERE workspace_id=$1 AND name=$3", [f.wid,'inbound.mx-fixture.example',ses]);
+      const sesId=unique('ses'), at=new Date().toISOString();
+      assert.equal(await acceptInboundNotification(runtime,{topicArn:f.topic,region:f.region,message:{
+        notificationType:'Received',mail:{messageId:sesId,timestamp:at},receipt:{recipients:[`inbox@${ses}`],timestamp:at,
+          action:{type:'S3',bucketName:f.bucket,topicArn:f.topic,objectKey:'staging/'+sesId}}
+      }}),0,'SES delivery without an SES identity is held');
+      await db.query("UPDATE domain_claims SET receiving_proved_at=now()-interval '73 hours' WHERE workspace_id=$1 AND name=$2", [f.wid, own]);
+      assert.deepEqual(await commit(own!), held, 'expired TXT cannot route');
+      await db.query("UPDATE domain_claims SET receiving_proved_at=now(),receiving_proof_missed_at=now()-interval '49 hours' WHERE workspace_id=$1 AND name=$2", [f.wid, own]);
+      assert.deepEqual(await commit(own!), held, 'expired missing-proof grace cannot route');
+      await db.query("UPDATE domain_claims SET receiving_proof_missed_at=NULL WHERE workspace_id=$1 AND name=$2", [f.wid, own]);
+      await db.query("UPDATE mail_receipt_holds SET next_check=now() WHERE bucket=$1", [f.bucket]);
+      await recoverHeldReceipts(runtime);
+      assert.equal((await f.receipts(sesId)).length,0,'held SES mail still needs SES on replay');
+      assert.equal((await db.query("SELECT count(*)::int AS n FROM mail_receipts WHERE bucket=$1 AND recipients ? $2",[f.bucket,`inbox@${own}`])).rows[0].n,3,'both own MX holds replay after TXT is restored');
+      // The workspace's connection moves to another region: ours still routes, any other domain is held as before.
+      await db.query('UPDATE provider_connections SET region=$2 WHERE id=$1', [f.wid, elsewhere]);
+      assert.deepEqual([await commit(own!), await commit(f.host)], [routed, held]);
+    });
+  });
+  test('own MX: a domain on our own MX hostname turns receiving on, gets a host in our server’s region and is checked by its MX check alone, with no SES identity; a domain without one still needs its identity, exactly as before', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const mxRegion = 'us-west-2', own = 'inbound.mx-fixture.example', lines: Json[] = [];
+      const f = await mxFixture(t, runtime, db, fetch, mxRegion), { wid } = f;
+      const [{ SESv2Client }, { domainMx, domainVerify }, { mailboxSetupJobs }] = await Promise.all([import('@aws-sdk/client-sesv2'), import('./src/domains/hosted.js'), import('./src/mailbox/setup.js')]);
+      runtime.config.liveEnabled = true;
+      const ses = t.mock.method(SESv2Client.prototype, 'send', async (): Promise<any> => ({ DkimAttributes: { Tokens: ['tokena', 'tokenb', 'tokenc'], SigningHostedZone: 'dkim.amazonses.com', Status: 'PENDING' } }));
+      // Public DNS: MX and TXT records only where this test sets them.
+      const mx = new Map<string, string[]>(), txt = new Map<string, string>(), networkGuard = globalThis.fetch;
+      t.after(() => { globalThis.fetch = networkGuard; });
+      globalThis.fetch = async (input: RequestInfo | URL) => {
+        const url = new URL(String(input)); assert.ok(['cloudflare-dns.com', 'dns.google'].includes(url.hostname));
+        const name = url.searchParams.get('name')!, type = url.searchParams.get('type'), records = type === 'MX' ? mx.get(name) : undefined, proof = type === 'TXT' ? txt.get(name) : undefined;
+        return Response.json(records ? { Status: 0, Answer: records.map(data => ({ name, type: 15, data })) } : proof ? { Status: 0, Answer: [{ name: name + '.', type: 16, data: `"${proof}"` }] } : { Status: 3 });
+      };
+      t.mock.method(console, 'info', (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
+      const add = async (label: string) => ok(await local('POST', '/v1/domains', { name: `${unique(label)}.example` }), 201);
+      const claim = async (name: string) => (await db.query('SELECT token,sending_state,receiving_state FROM domain_claims WHERE workspace_id=$1 AND name=$2', [wid, name])).rows[0];
+      const hosts = async (id: string) => (await db.query('SELECT receiving_host AS host,region,status FROM mailbox_domains WHERE workspace_id=$1 AND domain_id=$2 ORDER BY created_at', [wid, id])).rows;
+      const check = async (d: Json) => {
+        await domainMx(runtime, { domainId: d.id, token: (await claim(d.name)).token }, { id: unique('job'), workspaceId: wid, attempts: 1 } as any);
+        return [(await claim(d.name)).receiving_state, (await hosts(d.id)).map((h: Json) => h.status)];
+      };
+      const mine = await add('mx-own');
+      // G1's enrollment guard remains off. This fixture is an already pinned claim, not a new enrollment.
+      await db.query('UPDATE domain_claims SET mx_host=$3 WHERE workspace_id=$1 AND name=$2', [wid, mine.name, own]);
+      const theirs = await add('mx-ses'), bare = await add('mx-bare'), manual = await add('mx-manual');
+      await db.query('UPDATE domain_claims SET mx_host=$3,identity=NULL WHERE workspace_id=$1 AND name=$2', [wid, manual.name, own]);
+      // Ours and bare have no SES identity at all; theirs has one that isn't verified.
+      await db.query('UPDATE domain_claims SET identity=NULL WHERE workspace_id=$1 AND name=ANY($2)', [wid, [mine.name, bare.name]]);
+      const sendingRegion='eu-west-1';
+      await db.query("INSERT INTO provider_connection_regions(connection_id,region,sending_state,tenant_state) VALUES($1,$2,'ready','ready')", [wid, sendingRegion]);
+      await db.query("DELETE FROM domain_sending_bindings WHERE domain_id=$1",[mine.id]);
+      await db.query("UPDATE operation_domains SET region=$2 WHERE id=$1",[mine.id,sendingRegion]);
+      await db.query("INSERT INTO domain_sending_bindings(workspace_id,name,domain_id,connection_id,region) VALUES($1,$2,$3,$1,$4)",[wid,mine.name,mine.id,sendingRegion]);
+      assert.notEqual(sendingRegion, mxRegion);
+      const inbound = async () => ok(await local('GET', `/v1/inbound/domains/${mine.id}`));
+      assert.equal((await inbound()).region, mxRegion, 'inbound region before a host row exists');
+      // Receiving may not call SES, including from the explicitly requested enable job.
+      const { SESClient } = await import('@aws-sdk/client-ses');
+      const receiptRules = t.mock.method(SESClient.prototype,'send',async () => { throw new Error('Unexpected SES receipt-rule operation'); });
+      ses.mock.resetCalls();
+      ses.mock.mockImplementation(async () => { throw new Error('Unexpected SES read for pinned receiving'); });
+      await db.query("DELETE FROM jobs WHERE workspace_id=$1 AND type IN ('domain.verify','domain.mx')",[wid]);
+      for (const d of [mine, theirs, bare]) ok(await local('POST', `/v1/inbound/domains/${d.id}/enable`, {}), 202);
+      assert.deepEqual(await hosts(mine.id), [{ host: `reply.${mine.name}`, region: mxRegion, status: 'waiting_for_mx' }], 'pinned host created at configured ingress');
+      assert.deepEqual(await hosts(theirs.id), [{ host: `reply.${theirs.name}`, region: theirs.region, status: 'waiting_for_mx' }]);
+      assert.deepEqual(await hosts(bare.id), [], 'No SES identity, not on our hostname: nothing turns on, as before.');
+
+      const token=(await claim(mine.name)).token;
+      assert.deepEqual((await db.query("SELECT type FROM jobs WHERE id=ANY($1) ORDER BY type", [['domain.verify:'+token,'domain.mx:'+token]])).rows.map(r=>r.type), ['domain.mx']);
+      mx.set(`reply.${mine.name}`, [`10 ${own}.`]); txt.set(`_nightmail.${mine.name}`,'wrong-token');
+      assert.deepEqual(await check(mine), ['off',['waiting_for_mx']], 'MX without matching TXT grants nothing');
+      // Both publish their MX and ownership records; the MX check routes ours, and theirs waits for its identity as before.
+      for (const [d, host] of [[mine, own], [theirs, `inbound-smtp.${theirs.region}.amazonaws.com`]] as const) {
+        mx.set(`reply.${d.name}`, [`10 ${host}.`]);
+        txt.set(`_nightmail.${d.name}`, (await claim(d.name)).token);
+      }
+      // A pre-G2 host can still be in the sending region. DNS confirmation must place it at ingress.
+      await db.query('UPDATE mailbox_domains SET region=$2 WHERE domain_id=$1', [mine.id, sendingRegion]);
+      assert.deepEqual(await check(mine), ['active', ['active']]);
+      assert.equal((await hosts(mine.id))[0].region, mxRegion, 'existing receiving host moved to ingress');
+      assert.deepEqual(await check(theirs), ['off', ['waiting_for_mx']]);
+      assert.deepEqual(await check(bare), ['off', []]);
+      // Check now is also a normal entry point when the TXT and MX predate the first host.
+      const manualToken=(await claim(manual.name)).token;
+      txt.set(`_nightmail.${manual.name}`,manualToken);
+      mx.set(`reply.${manual.name}`,[`10 ${own}.`]);
+      ok(await local('POST',`/v1/domains/${manual.id}/verify`));
+      const manualCheck=(await db.query("SELECT payload FROM jobs WHERE id=$1",['domain.mx:'+manualToken])).rows[0];
+      await domainMx(runtime,manualCheck.payload,{id:unique('job'),workspaceId:wid,attempts:1} as any);
+      assert.deepEqual(await hosts(manual.id),[{host:`reply.${manual.name}`,region:mxRegion,status:'active'}], 'Check now verifies a hostless pinned claim');
+      // It reads as receiving, with no SES identity to recheck, and takes addresses although it sends from another region.
+      const read = ok(await local('GET', `/v1/domains/${mine.id}`));
+      assert.deepEqual([read.receiving, read.receivingIssue], ['verified', null]);
+      ok(await local('POST', '/v1/inbound/addresses', { address: `hello@reply.${mine.name}` }), 201);
+
+      const inbox = ok(await local('POST', '/v1/inboxes', { domain: `reply.${mine.name}` }), 201);
+      const p = f.stage(mxMessage(inbox.address), [inbox.address]);
+      assert.deepEqual(await f.rpc(p),{status:200,body:{recorded:1,queued:1}});
+      await f.ingest(p.id);
+      assert.deepEqual(await f.inboxes(p.id),[inbox.id]);
+      assert.equal((await f.messages(p.id))[0].region,mxRegion);
+      // A send-side poll with its SES identity gone still schedules DNS, and never revokes receiving.
+      await db.query("DELETE FROM jobs WHERE id=$1", ['domain.mx:'+token]);
+      await db.query("UPDATE domain_claims SET identity=jsonb_set(identity,'{ses}','{\"VerificationStatus\":\"SUCCESS\"}'::jsonb) WHERE token=$1",[token]);
+      assert.equal(ses.mock.callCount(),0);
+      ses.mock.mockImplementation(async()=>{throw Object.assign(new Error('identity gone'),{name:'NotFoundException',$metadata:{httpStatusCode:404}});});
+      await assert.rejects(domainVerify(runtime,{domainId:mine.id,token},{id:unique('job'),workspaceId:wid,attempts:1} as any),e=>e instanceof Error && e.constructor.name==='JobDeferred');
+      assert.ok(ses.mock.callCount()>0,'sending actually tried SES');
+      // An SES identity held elsewhere is a sending failure, independent of the TXT-proved ingress.
+      await db.query("DELETE FROM job_schedule WHERE workspace_id='domain.verify:platform'");
+      ses.mock.mockImplementation(async()=>({VerificationStatus:'SUCCESS',Tags:[]}) as any);
+      await domainVerify(runtime,{domainId:mine.id,token},{id:unique('job'),workspaceId:wid,attempts:1} as any);
+      const afterConflict = await claim(mine.name);
+      assert.deepEqual([afterConflict.sending_state, afterConflict.receiving_state], ['failed', 'active']);
+      const afterSending=ses.mock.callCount();
+      assert.equal((await claim(mine.name)).receiving_state,'active');
+      assert.equal((await db.query("SELECT status FROM jobs WHERE id=$1",['domain.mx:'+token])).rows[0].status,'pending');
+      assert.deepEqual(await check(mine), ['active', ['active']]);
+
+      // Its ownership record goes missing: counted, with no name, and it keeps routing within its proof's 72 hours, as any
+      // receiving domain does.
+      lines.length=0;
+      txt.delete(`_nightmail.${mine.name}`);
+      assert.deepEqual(await check(mine), ['active', ['active']]);
+      const unproved = lines.filter(l => l.code === 'RECEIVING_MX_CHECK' && l.reason === 'txt_unproved');
+      assert.equal(unproved.length, 1);
+      assert.doesNotMatch(JSON.stringify(unproved), /example/);
+
+      await db.query("UPDATE domain_claims SET receiving_proof_missed_at=now()-interval '49 hours' WHERE token=$1",[token]);
+      const stale=ok(await local('GET',`/v1/domains/${mine.id}`));
+      assert.deepEqual([stale.receiving,stale.receivingIssue?.code,stale.receivingIssue?.blocking],['pending','proof_stale',true]);
+      assert.deepEqual(await check(mine),['off',['waiting_for_mx']]);
+      // The hourly sweep checks ours with no SES identity and never re-reads an identity for it; bare stays unchecked, as before.
+      await db.query("UPDATE domain_claims SET created_at='2000-01-01',ever_proven=true WHERE workspace_id=$1 AND name=ANY($2)", [wid, [mine.name, bare.name]]);
+      // Bare's receiving was asked for: only its missing SES identity keeps the sweep from it, as before.
+      await db.query("UPDATE domain_claims SET receiving_state='pending' WHERE workspace_id=$1 AND name=$2", [wid, bare.name]);
+      const tokens = { [mine.id]: (await claim(mine.name)).token, [bare.id]: (await claim(bare.name)).token };
+      await db.query("DELETE FROM jobs WHERE id=ANY($1)", [Object.values(tokens).flatMap(token => ['domain.mx:' + token, 'domain.verify:' + token])]);
+      for (const d of [mine, bare]) await mailboxSetupJobs['maintenance.domainDns']!(runtime, { after: d.id.slice(0, -1) }, { id: unique('job'), workspaceId: wid, attempts: 1 } as any);
+      assert.equal(receiptRules.mock.callCount(),0);
+      assert.equal(ses.mock.callCount(),afterSending,'The receiving check made no SES API calls.');
+      assert.equal((await db.query("SELECT count(*)::int AS n FROM jobs WHERE workspace_id=$1 AND type='mailbox.reconcile'", [wid])).rows[0].n,0);
+      const queued = async (kind: string, d: Json) => (await db.query('SELECT 1 FROM jobs WHERE id=$1', [kind + tokens[d.id]])).rowCount;
+      assert.deepEqual([await queued('domain.mx:', mine), await queued('domain.verify:', mine), await queued('domain.mx:', bare)], [1, 0, 0]);
     });
   });
   test('own MX: a host is claimed when a workspace receives or may receive on it, routing or not, and for a built-in name while those are on', async t => {

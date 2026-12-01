@@ -107,7 +107,7 @@ async function record(runtime: Runtime, { region }: NonNullable<Config['mxInboun
   };
   const queued = await runtime.db.transaction(async tx => {
     await tx.execute(sql`SELECT set_config('lock_timeout',${String(WRITE_MS)},true),set_config('statement_timeout',${String(WRITE_MS)},true)`);
-    return acceptInboundNotification({ ...runtime, db: tx }, { topicArn: pool.topic, region, message });
+    return acceptInboundNotification({ ...runtime, db: tx }, { topicArn: pool.topic, region, message, ownMx: true });
   });
   try { await wakeReceivedMail(runtime, queued); } catch { log('warn', { code: 'QUEUE_WAKE_FAILED', message: 'Mailbox ingestion remains durable.' }); }
   // What exists for the ID now, not what this call inserted: a repeated commit answers the same.
