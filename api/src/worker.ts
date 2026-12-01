@@ -418,7 +418,7 @@ export default {
       const feedbackIngress = core.snsIngress(pathname) && request.method === 'POST';
       const lane = gatewayLane(request.method,pathname,request.headers,'MAILGW_API_TOKEN' in env ? env.MAILGW_API_TOKEN : undefined)
         ?? mxLane(request.method,pathname,request.headers,mxInboundKey(env));
-      if (!feedbackIngress && !(await env.ADMISSION.limit({ key: lane ?? `bane:default:${peer}` })).success) return core.admissionDenied();
+      if (!feedbackIngress && !(await env.ADMISSION.limit({ key: lane ?? `bane:default:${peer}` })).success) return core.admissionDenied({ limiter: 'worker' });
       const admissionMs = performance.now() - admissionStarted;
       const headers = new Headers(request.headers);
       for (const name of legacyClientIpHeaders) headers.delete(name);

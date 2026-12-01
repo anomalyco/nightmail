@@ -116,7 +116,7 @@ try {
       ?? mxLane(request.method,getPath(request),request.headers,runtime.config.mxInbound?.token);
     if (!(snsIngress(getPath(request)) && request.method==='POST')) {
       const refused = lane ? lanes(lane) : peers(address);
-      if (refused) return typeof refused === 'string' ? admissionDenied({ map: 'peer', reason: refused }) : admissionDenied({ map: refused.map, reason: refused.reason }, refused.logged);
+      if (refused) return typeof refused === 'string' ? admissionDenied({ map: 'peer', limiter: refused }) : admissionDenied({ map: refused.map, limiter: refused.limiter }, refused.logged);
     }
     const headers = new Headers(request.headers);
     for (const name of legacyClientIpHeaders) headers.delete(name);

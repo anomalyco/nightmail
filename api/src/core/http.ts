@@ -206,9 +206,9 @@ export function randomSecret(prefix: string) {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   return prefix + Array.from(bytes, n => n.toString(16).padStart(2, '0')).join('');
 }
-/** The admission guard's 429. `detail` (which counters, and why) goes on its log line; a caller that counts its refusals
+/** The admission guard's 429. `detail` (which limiter, and on Node which counters) goes on its log line; a caller that counts its refusals
  * instead passes `logged` false (src/protocol/admission.ts laneAdmission). */
-export function admissionDenied(detail: { map: string, reason: string } | null = null, logged = true): Response {
+export function admissionDenied(detail: { limiter: string, map?: string } | null = null, logged = true): Response {
   const requestId = id('req');
   if (logged) log('warn', { requestId, code: 'ADMISSION_RATE_LIMITED', operation: 'admission', ...detail });
   return secureResponse(Response.json({ error: { code: 'ADMISSION_RATE_LIMITED', message: 'Too many requests from this connection. Retry after one minute.', requestId, retryable: true } }, { status: 429, headers: { 'x-request-id': requestId, 'retry-after': '60', 'cache-control': 'no-store' } }));

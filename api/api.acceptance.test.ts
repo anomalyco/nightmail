@@ -49180,7 +49180,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await f.receipts(longest.id))[0].recipients.length, 100);
     });
   });
-  test('own MX: its key and lane are its own, and both its settings turn it on', async () => {
+  test('own MX: its key and lane are its own, and both its settings turn it on', async t => {
     const { gatewayLane, mxLane } = await import('./src/protocol/admission.js'), { loadConfig } = await import('./src/config.js');
     const key = randomUUID(), headers = new Headers(mxHeaders('{}', 'a.example', key));
     assert.equal(mxLane('POST', mxPath, headers, key), `bane:mx:${mxHash('a.example')}`);
@@ -49203,13 +49203,15 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await worker.fetch(request, { PUBLIC_URL: 'https://mx.example', ADMISSION: { limit: async (input: { key: string }) => { limited = input.key; return { success: false }; } }, ...env })).status, 429);
       return limited;
     };
+    const refusals: Json[] = []; t.mock.method(console, 'warn', (line: string) => { try { refusals.push(JSON.parse(line)); } catch {} });
     assert.equal(await keyFor({ MULTI_TENANT: 'true', ...set }), `bane:mx:${mxHash('a.example')}`);
+    assert.deepEqual(refusals.filter(line => line.code === 'ADMISSION_RATE_LIMITED').map(line => line.limiter), ['worker'], 'The edge names its limiter on the refusal.');
     for (const env of [{ ...set }, { MULTI_TENANT: 'true', MX_INBOUND_TOKEN: key }, { MULTI_TENANT: 'true', NIGHTMAIL_MX_INBOUND_REGION: 'us-east-2' }, { MULTI_TENANT: 'false', ...set }]) assert.match(await keyFor(env), /^bane:default:/);
     // The running server has neither setting.
     const response = await fetch(BASE + mxPath, { method: 'POST', body: '{}', headers: mxHeaders('{}', 'a.example', key), redirect: 'error' });
     assert.deepEqual([response.status, (await response.json() as Json).error.code], [403, 'PROTOCOL_DENIED']);
   });
-  test('own MX: on Node, a host past the minute\'s first lanes waits only on its own share of 256, each process shares them differently, the mail gateway\'s lanes are counted apart, and refusals are counted by reason', async t => {
+  test('own MX: on Node, a host past the minute\'s first lanes waits only on its own share of 256, each process shares them differently, the mail gateway\'s lanes are counted apart, and refusals are counted by limiter', async t => {
     const { laneAdmission, minuteCounter } = await import('./src/protocol/admission.js');
     const logs: Json[] = []; t.mock.method(console, 'warn', (line: string) => { try { logs.push(JSON.parse(line)); } catch {} });
     let clock = Date.UTC(2026, 0, 1, 0, 0, 30);
@@ -49221,27 +49223,27 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const admit = laneAdmission({ size: 4, limit: 5, now });
     assert.equal(admitted(admit, hosts('first', 4)), 4);
     assert.equal(admitted(admit, Array(5).fill(mx('busy.example'))), 5);
-    assert.deepEqual(admit(mx('busy.example')), { map: 'mx', reason: 'overflow_limited', logged: true });
+    assert.deepEqual(admit(mx('busy.example')), { map: 'mx', limiter: 'docker_overflow', logged: true });
     assert.ok(admitted(admit, hosts('later', 200)) >= 190, 'Later hosts share 256 counters, not one.');
     assert.equal(admitted(admit, hosts('first', 4)), 4);
     assert.equal(admitted(admit, Array(3).fill(mx('first0.example'))), 3);
-    assert.deepEqual(admit(mx('first0.example')), { map: 'mx', reason: 'lane_limited', logged: true });
-    assert.deepEqual([admit(mx('first0.example')), admit(mx('busy.example'))], [{ map: 'mx', reason: 'lane_limited', logged: false }, { map: 'mx', reason: 'overflow_limited', logged: false }]);
+    assert.deepEqual(admit(mx('first0.example')), { map: 'mx', limiter: 'docker_lane', logged: true });
+    assert.deepEqual([admit(mx('first0.example')), admit(mx('busy.example'))], [{ map: 'mx', limiter: 'docker_lane', logged: false }, { map: 'mx', limiter: 'docker_overflow', logged: false }]);
     // Each refusal after the first of its kind is counted, not logged: the minute's counts are one line each once the next minute starts.
     assert.equal(logs.length, 0);
     clock += 60_000;
     assert.equal(admit(mx('busy.example')), null, 'Every counter starts again at the next minute.');
     const counted = logs.filter(line => line.code === 'ADMISSION_REFUSALS');
-    assert.deepEqual(counted.map(line => [line.map, line.reason]).sort(), [['mx', 'lane_limited'], ['mx', 'overflow_limited']]);
-    assert.equal(counted.find(line => line.reason === 'lane_limited')!.refused, 2);
-    assert.ok(counted.find(line => line.reason === 'overflow_limited')!.refused >= 2);
+    assert.deepEqual(counted.map(line => [line.map, line.limiter]).sort(), [['mx', 'docker_lane'], ['mx', 'docker_overflow']]);
+    assert.equal(counted.find(line => line.limiter === 'docker_lane')!.refused, 2);
+    assert.ok(counted.find(line => line.limiter === 'docker_overflow')!.refused >= 2);
     assert.doesNotMatch(JSON.stringify(logs), /example|bane:|[a-f0-9]{64}/);
     // MX lanes past every counter the MX has leave the mail gateway's lanes, the first of the minute and later ones, as they were.
     const shared = laneAdmission({ size: 4, slots: 4, limit: 5, now });
     admitted(shared, hosts('flood', 1000));
-    assert.deepEqual(shared(mx('fresh.example')), { map: 'mx', reason: 'overflow_limited', logged: false });
+    assert.deepEqual(shared(mx('fresh.example')), { map: 'mx', limiter: 'docker_overflow', logged: false });
     for (let n = 0; n < 4; n++) assert.equal(admitted(shared, Array(5).fill(gateway(n))), 5);
-    assert.deepEqual(shared(gateway(0)), { map: 'gateway', reason: 'lane_limited', logged: true });
+    assert.deepEqual(shared(gateway(0)), { map: 'gateway', limiter: 'docker_lane', logged: true });
     assert.equal(admitted(shared, Array.from({ length: 8 }, (_, n) => gateway(100 + n))), 8);
     // Which hosts share a counter follows the salt, drawn anew for each process's counters.
     const pattern = (salt?: Buffer) => { const one = minuteCounter({ size: 0, limit: 1, now, salt }); return hosts('p', 300).map(lane => one(lane) ? 0 : 1).join(''); };
