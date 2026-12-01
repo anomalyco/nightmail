@@ -214,7 +214,7 @@ class JobHintConnection {
     client.connection.stream.destroy();
     void client.end().catch(() => {});
   }
-  private lost(client: Client) {
+  private lost(client: Client | undefined) {
     if (this.client !== client) return;
     this.retryAt = Date.now() + HINT_RETRY_MS;
     this.close();
@@ -225,7 +225,13 @@ class JobHintConnection {
   async run(query: (client: Client) => Promise<unknown>, ready?: () => void) {
     if (!this.available) return;
     const fresh = !this.client;
-    const client = this.client ??= new Client(this.config);
+    let client: Client;
+    try { client = this.client ??= new Client(this.config); }
+    catch {
+      // The driver can reject its configuration before a client exists. Treat it as the same hint outage.
+      this.lost(undefined);
+      return;
+    }
     if (fresh) {
       client.on('error', () => this.lost(client));
       client.once('end', () => this.lost(client));

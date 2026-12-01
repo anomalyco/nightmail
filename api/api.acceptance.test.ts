@@ -48654,6 +48654,38 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     lanes.ingest.wake(); lanes.webhook.wake(); await running;
     assert.deepEqual(claims,['webhooks'],'an ingest wake must recheck shutdown before claiming');
   });
+  for (const role of ['listen','notify'] as const) {
+    test(`Node receipt hints: ${role} constructor failure backs off without exposing driver configuration`,async t=>{
+      const f=await jobHintFixture(t);
+      const {nodeJobWake,postgresConnection}=await import('./src/adapters/node.js');
+      const config=postgresConnection('postgres://fixture@127.0.0.1:1/unused');
+      const marker='fixture-constructor-detail', warnings:string[]=[];
+      t.mock.method(console,'warn',(line:string)=>{warnings.push(line);});
+      let unavailable=true, failures=0;
+      // The real pg.Client constructor reads this property synchronously. No files or sockets are opened.
+      const wake=nodeJobWake({...config,get connectionString(){
+        if(unavailable){failures++;throw new Error(marker);}
+        return config.connectionString;
+      }});
+      const attempt=async()=>{if(role==='listen')wake.listen();else await wake.wake(1,'ingest');await f.turn();};
+      try {
+        await attempt(); await attempt();
+        assert.equal(failures,1,'cooldown bounds repeated construction');
+        t.mock.timers.tick(15_000); await attempt();
+        assert.equal(failures,2); assert.equal(f.clients.length,0,'no connection to close or query');
+        assert.deepEqual(warnings.map(line=>JSON.parse(line).reason),[role+'_failed']);
+        assert.ok(warnings.every(line=>!line.includes(marker) && !line.includes(config.connectionString)));
+        unavailable=false; t.mock.timers.tick(15_000); await attempt();
+        assert.deepEqual(f.logs,[role+'_restored']);
+        assert.equal(f.clients.length,1); assert.equal(f.queries.length,1);
+        f.clients[0]!.emit('end'); unavailable=true; t.mock.timers.tick(15_000); await attempt();
+        assert.equal(failures,3);
+        assert.deepEqual(warnings.map(line=>JSON.parse(line).reason),[role+'_failed',role+'_failed']);
+      } finally { await wake.close(); await f.node.close(); }
+      t.mock.timers.tick(15_000); await attempt();
+      assert.ok(f.clients[0]!.connection.stream.destroyed); assert.equal(f.queries.length,1); assert.equal(failures,3);
+    });
+  }
   // End of Node job hint driver controls.
   type WakeFixture = { runtime: import('./src/core/types.js').Runtime; db: pg.Client; local: (method: string, path: string, body?: Json) => Promise<Reply>; fetch: (request: Request) => Promise<Response> };
   async function commitWakeReceipt(f: Awaited<ReturnType<typeof mxFixture>>, runtime: WakeFixture['runtime'], via: 'ses'|'mx') {
