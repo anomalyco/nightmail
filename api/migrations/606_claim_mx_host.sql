@@ -7,13 +7,15 @@ SET LOCAL lock_timeout='1s';
 -- The CHECK is added NOT VALID here and validated in 607, so this transaction's ACCESS EXCLUSIVE lock covers no scan.
 ALTER TABLE domain_claims ADD COLUMN mx_host text;
 ALTER TABLE domain_claims ADD CONSTRAINT domain_claims_mx_host CHECK (mx_host ~ '^[a-z0-9][a-z0-9.-]{2,238}[a-z]$') NOT VALID;
--- The three reservations as 081, 355 and 495 left them, with claim_mx_host. A new parameter is a new signature, so each
--- is dropped and made again; every existing call (fewer arguments) resolves to the new one through its defaults.
+-- The three reservations as 081, 355 and 495 left them, with claim_mx_host, and answering claim_target: the hostname the
+-- claim holds, read from the locked row, so a request that waited on another's reservation answers what that one wrote.
+-- A new parameter is a new signature, so each is dropped and made again; every existing call (fewer arguments) resolves
+-- to the new one through its defaults.
 DROP FUNCTION reserve_placed_claim(text,text,text,text);
 DROP FUNCTION reserve_regional_claim(text,text,text,text,text,boolean);
 DROP FUNCTION reserve_domain_claim(text,text,text,text,text);
 CREATE FUNCTION reserve_regional_claim(wid text,host text,requested_region text,new_id text,importing text DEFAULT NULL,placed boolean DEFAULT false,claim_mx_host text DEFAULT NULL)
-RETURNS TABLE(connection jsonb,token uuid,id text,readiness jsonb,fresh boolean,error_code text)
+RETURNS TABLE(connection jsonb,token uuid,id text,readiness jsonb,fresh boolean,error_code text,claim_target text)
 LANGUAGE plpgsql VOLATILE AS $$
 DECLARE pc provider_connections%ROWTYPE; r provider_connection_regions%ROWTYPE; claim domain_claims%ROWTYPE;
 BEGIN
@@ -52,10 +54,10 @@ BEGIN
   ELSIF claim.connection_id=pc.id THEN
     SELECT b.domain_id INTO id FROM domain_sending_bindings b WHERE b.workspace_id=wid AND b.name=host AND b.connection_id=pc.id AND b.region=r.region;
     IF NOT FOUND THEN error_code:='DOMAIN_REGION_CONFLICT'; END IF;
-    token:=claim.token; RETURN NEXT; RETURN;
+    token:=claim.token; claim_target:=claim.mx_host; RETURN NEXT; RETURN;
   ELSE RETURN NEXT; RETURN;
   END IF;
-  token:=claim.token;
+  token:=claim.token; claim_target:=claim.mx_host;
   INSERT INTO operation_domains AS d(id,name,workspace_id,region) VALUES(new_id,host,wid,r.region) RETURNING d.id INTO id;
   IF importing IS NULL THEN
     INSERT INTO jobs(id,workspace_id,type,payload,available_at) VALUES('domain.verify:'||claim.token,wid,'domain.verify',
@@ -65,7 +67,7 @@ BEGIN
   RETURN NEXT;
 END $$;
 CREATE FUNCTION reserve_domain_claim(wid text, host text, requested_region text, new_id text, importing text DEFAULT NULL, claim_mx_host text DEFAULT NULL) RETURNS TABLE
-  (connection jsonb, token uuid, id text, readiness jsonb, fresh boolean, error_code text)
+  (connection jsonb, token uuid, id text, readiness jsonb, fresh boolean, error_code text, claim_target text)
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
 DECLARE pc provider_connections%ROWTYPE; claim domain_claims%ROWTYPE;
 BEGIN
@@ -95,10 +97,10 @@ BEGIN
       WHERE dc.workspace_id=wid AND dc.name=host RETURNING * INTO claim;
   ELSIF claim.workspace_id=wid AND claim.connection_id=pc.id THEN
     SELECT d.id INTO id FROM operation_domains d WHERE d.workspace_id=wid AND d.name=host AND d.region=requested_region;
-    token := claim.token; RETURN NEXT; RETURN;
+    token := claim.token; claim_target := claim.mx_host; RETURN NEXT; RETURN;
   ELSE RETURN NEXT; RETURN;
   END IF;
-  token := claim.token;
+  token := claim.token; claim_target := claim.mx_host;
   INSERT INTO operation_domains AS d(id,name,workspace_id,region) VALUES(new_id,host,wid,requested_region)
     ON CONFLICT ON CONSTRAINT operation_domain_scope DO UPDATE SET updated_at=now() RETURNING d.id INTO id;
   IF importing IS NULL THEN
@@ -109,7 +111,7 @@ BEGIN
   RETURN NEXT;
 END $$;
 CREATE FUNCTION reserve_placed_claim(wid text,host text,requested text,new_id text,claim_mx_host text DEFAULT NULL)
-RETURNS TABLE(connection jsonb,token uuid,id text,readiness jsonb,fresh boolean,error_code text)
+RETURNS TABLE(connection jsonb,token uuid,id text,readiness jsonb,fresh boolean,error_code text,claim_target text)
 LANGUAGE plpgsql VOLATILE AS $$
 DECLARE pc provider_connections%ROWTYPE; selected text;
 BEGIN

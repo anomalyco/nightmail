@@ -243,6 +243,12 @@ export function derivedReadiness(row: ClaimRow, config?: Pick<Config, 'builtinSc
   const template=report.dns.find(r=>r.purpose==='receiving');
   report.dns=report.dns.flatMap(r=>r.purpose!=='receiving' ? [r] : own?.status==='disabled' ? [] : [{...r,name:receivingName(r.name),status:state(established!==null)}]);
   if (template) report.dns.push(...others.map(h=>({name:h.host,type:'MX' as const,value:template.value,priority:template.priority,purpose:'receiving' as const,status:state(h.status==='active' || h.status==='provisioning')})));
+  // On our own MX hostname a host may route (mail reaching us is taken) before its DNS is set up: a record is verified only
+  // once its host's last check found exactly that one record, and the domain reads as receiving only when all are.
+  if (row.mx_host) {
+    report.dns=report.dns.map(r=>r.purpose!=='receiving' || r.status!=='verified' || hosts.find(h=>h.host===r.name)?.mx?.state==='active' ? r : {...r,status:'pending' as const});
+    if (report.receiving==='verified' && report.dns.some(r=>r.purpose==='receiving' && r.status!=='verified')) report.receiving='pending';
+  }
   const shown=own?.status==='disabled' ? null : report.dns.find(r=>r.purpose==='receiving')?.name;
   report.receivingIssue=(established ? baneRecordIssue(established,row.name,ses,row.region,null) : null) ?? (shown && facts?.issue && facts.issue.host===shown ? facts.issue : null) ?? others.find(h=>h.issue)?.issue ?? null;
   if(row.receiving_host && report.receiving==='verified'){

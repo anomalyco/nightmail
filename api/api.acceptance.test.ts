@@ -49314,6 +49314,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.deepEqual(lines.map(l => [l.code, l.reason]), [['RECEIVING_MX_IGNORED', 'unsupported']]);
     assert.doesNotMatch(JSON.stringify(lines), /example/i);
     assert.deepEqual(disabledSettings(), [{ feature: 'receivingMx', settings: ['NIGHTMAIL_RECEIVING_MX', 'NIGHTMAIL_RECEIVING_MX_HOST'], reason: 'unsupported' }]);
+    // On with a hostname that isn't one: Health says both.
+    assert.equal(loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX: 'on', NIGHTMAIL_RECEIVING_MX_HOST: 'inbound mx' }).receivingMx, undefined);
+    assert.deepEqual(disabledSettings().map(s => [s.feature, s.reason]), [['receivingMx', 'invalid'], ['receivingMx', 'unsupported']]);
     // Values that aren't on or off are not valid, and off.
     for (const value of ['true', '']) assert.equal(loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX: value }).receivingMx, undefined, JSON.stringify(value));
     // The pre-merge check: every deployed stage keeps it off; asking for it, under any name or in a named environment, fails.
@@ -49362,6 +49365,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       runtime.mailR2 = { write: true, name: 'mx-fixture', bucket: {} } as unknown as typeof runtime.mailR2; // An inbox needs a store; this one is refused first.
       await db.query("UPDATE domain_claims SET receiving_state='pending' WHERE workspace_id=$1 AND name=$2", [wid, added.name]); // As its first check leaves it.
       assert.match(error(await local('POST', '/v1/inboxes', { domain: added.name }), 409, 'RECEIVING_NOT_ACTIVE').message, new RegExp(`Publish ${added.name.replace(/\./g, '\\.')} MX 10 inbound\\.mx-fixture\\.example,`));
+      // Its hosts route (mail reaching us is taken) but read as set up only once each check found exactly its one record.
+      await db.query("UPDATE domain_claims SET receiving_state='active',receiving_host=$2,receiving_proved_at=now(),receiving_identity_at=now() WHERE workspace_id=$1 AND name=$2", [wid, added.name]);
+      const setup = async (state: string) => {
+        await db.query("UPDATE mailbox_domains SET status='active',mx=$3::jsonb WHERE workspace_id=$1 AND domain_id=$2", [wid, added.id,
+          JSON.stringify({ state, expected: { type: 'MX', name: added.name, value: own, priority: 10 }, records: [], providers: [], message: '', checkedAt: new Date().toISOString() })]);
+        const read = ok(await local('GET', `/v1/domains/${added.id}`));
+        return [read.receiving, read.dns.filter((r: Json) => r.purpose === 'receiving').map((r: Json) => r.status)];
+      };
+      assert.deepEqual(await setup('mixed'), ['pending', ['pending', 'pending']]);
+      assert.deepEqual(await setup('active'), ['verified', ['verified', 'verified']]);
       // The domain added before keeps Amazon SES's record.
       assert.equal(receiving(ok(await local('GET', `/v1/domains/${before.id}`))).value, ses);
       assert.deepEqual([await target(before.name), await target(added.name)], [null, own]);
@@ -49434,6 +49447,28 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(lines.slice(before).filter(l => l.code === 'RECEIVING_MX_CHECK'), []);
     });
   });
+  test('own MX: a domain added twice at once answers the MX target its claim holds, also to the request that waited on the other', async t => {
+    const [{ nodeRuntime }, { reserveClaim }] = await Promise.all([import('./src/adapters/node.js'), import('./src/domains/claims.js')]);
+    const { runtime, close } = nodeRuntime({ ...process.env, DATABASE_URL: FIXTURE_DATABASE_URL }); cleanup(t, close);
+    const first = await fixtureDatabase(t), g = await fixtureDatabase(t), w = unique('mxrace'), name = `${unique('mx-race')}.example`, own = 'inbound.mx-fixture.example';
+    Object.assign(runtime.config, { workspaceId: w, multiTenant: true, regionalSending: false, liveEnabled: true, aws: { accessKeyId: 'fixture', secretAccessKey: 'fixture' }, receivingMx: own });
+    cleanup(t, async () => {
+      for (const table of ['jobs', 'operation_domains', 'domain_claims', 'provider_connections', 'ses_installation_settings']) await g.query(`DELETE FROM ${table} WHERE workspace_id=$1`, [w]);
+      await g.query('DELETE FROM workspaces WHERE id=$1', [w]);
+    });
+    await g.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [w]);
+    await g.query("INSERT INTO ses_installation_settings(workspace_id,installation_id,default_region,enabled_regions) VALUES($1,'install_'||md5($1),$2,jsonb_build_array($2::text))", [w, REGION]);
+    await g.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES($1,$1,$2,'ready','shared','111122223333','ready')", [w, REGION]);
+    // The first request's reservation is made and not yet committed; the second starts and waits on its lock.
+    await first.query('BEGIN');
+    await first.query('SELECT * FROM reserve_domain_claim($1,$2,$3,$4,NULL,$5)', [w, name, REGION, unique('dom'), own]);
+    const second = reserveClaim(runtime, w, name);
+    for (let i = 0; i < 400 && !(await g.query("SELECT 1 FROM pg_stat_activity WHERE wait_event='advisory' AND query LIKE '%reserve_domain_claim%'")).rowCount; i++) await new Promise(resolve => setTimeout(resolve, 25));
+    await first.query('COMMIT');
+    const answered = await second;
+    assert.deepEqual([answered.fresh, answered.claim.mx_host], [false, own], 'The waiting request answers what the claim holds.');
+    assert.equal((await g.query('SELECT mx_host FROM domain_claims WHERE workspace_id=$1 AND name=$2', [w, name])).rows[0].mx_host, own);
+  });
   test('own MX: a claim keeps the MX target it was made with when it is reconnected, switch on or off, and drops ours on a BYO connection; only a new claim is counted, and a reused host row starts with no MX check', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
       const { wid } = await noticeFixture(runtime, db), own = 'inbound.mx-fixture.example', ses = `inbound-smtp.${REGION}.amazonaws.com`, lines: Json[] = [];
@@ -49473,6 +49508,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       try {
         const { rows: [reserved] } = await db.query(runtime.config.regionalSending ? 'SELECT * FROM reserve_regional_claim($1,$2,NULL,$3)' : 'SELECT * FROM reserve_domain_claim($1,$2,$4,$3)', [wid, toByo, unique('dom'), REGION].slice(0, runtime.config.regionalSending ? 3 : 4));
         assert.ok(reserved.token && reserved.fresh, JSON.stringify(reserved));
+        // A domain added new on that connection, with the switch on: counted as receiving on the workspace's own account.
+        runtime.config.receivingMx = own;
+        const { reserveClaim } = await import('./src/domains/claims.js');
+        assert.equal((await reserveClaim(runtime, wid, `${unique('mx-byo-new')}.example`)).claim.mx_host, null);
+        runtime.config.receivingMx = undefined;
+        assert.equal(chosen().at(-1), 'own_connection');
       } finally {
         await db.query("UPDATE provider_connections SET kind='shared',external_id=NULL,template_version=NULL,role_arn=NULL,platform_principal_arn=NULL,aws_account_id=$2 WHERE id=$1", [wid, shared.aws_account_id]);
       }

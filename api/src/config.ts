@@ -323,7 +323,7 @@ const reported = new Set<Feature>(), ignored = new Set<Feature>();
  * supported by this build yet. For the operator Health page, by name only, never a value.
  */
 export const disabledSettings = () => [...[...reported].map(feature => ({ feature, settings: [...featureSettings[feature]] as string[], reason: 'invalid' as const })),
-  ...[...ignored].filter(feature => !reported.has(feature)).map(feature => ({ feature, settings: [...featureSettings[feature]] as string[], reason: 'unsupported' as const }))];
+  ...[...ignored].map(feature => ({ feature, settings: [...featureSettings[feature]] as string[], reason: 'unsupported' as const }))];
 /**
  * Whether this build receives on our own MX hostname without SES (src/mailbox/dns.ts, group G2). Until it does, a
  * requested NIGHTMAIL_RECEIVING_MX=on is ignored: treated as off, logged once as RECEIVING_MX_IGNORED and shown on the
