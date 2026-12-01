@@ -21,6 +21,7 @@ minute = obj({**dict.fromkeys(f.MINUTE,count), "replies":tuple_counts, "closed":
               "at":{"type":"string","pattern":r"^\d{4}-\d\d-\d\dT\d\d:\d\d:00Z$"}})
 common = {"v":{"enum":[1]}, **dict.fromkeys(f.NUMBERS,count), **dict.fromkeys(
     ("reason","last_rpc_reason","spool_reason","close_reason"),nullable(choices(f.REASONS))),
+    **dict.fromkeys(wire.ATTEMPT_FIELDS,nullable(wire.U32)),
     "slot":nullable(choices(["A","B"])), "stage":nullable(choices(f.STAGES)), "write_state":nullable(choices(f.WRITE)),
     "reply_counts":tuple_counts, "working":boolean, "ready":boolean,
     "outcome":nullable(choices(f.SCANNED | {"spool failed","no free slot","too large"})),

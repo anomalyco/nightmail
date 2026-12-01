@@ -1,7 +1,7 @@
 """Bounded projection of the gateway's v1 wire registry. Unknown strings never leave the host."""
 import re
 
-from record_model import RECORDS, REASONS as WIRE_REASONS, project_value
+from record_model import ATTEMPT_FIELDS, U32, RECORDS, REASONS as WIRE_REASONS, project_value
 
 PERMANENT = {
     ("command",500): "line_long line_discard_limit line_ending syntax_control syntax_verb syntax_helo syntax_args",
@@ -39,7 +39,7 @@ CODES = set("""MX_SESSION MX_MESSAGE MX_HOST MX_DEPENDENCY MX_SPAM_NOT_SCANNED M
 MX_SCAN_FAILED MX_STORE_FAILED MX_COMMIT_TOO_LARGE MX_DRAIN_CUT_OFF""".split())
 SCANNED = {"accepted", "not_recorded", "commit failed", "commit too large", "checks unavailable", "not stored", "refused", "virus"}
 TIMINGS = set("connect greeting tls_wait tls mail rcpt data eod slot checks spf dkim dmarc rspamd clamd ask store commit reply mail_to_250 dot_to_250 connect_to_250 session".split())
-NUMBERS = set("""seq open size commands mail_n rcpt_n data_n accepted_n rcpt_kept body_bytes store_tries commit_tries
+NUMBERS = set("""seq open size commands mail_n rcpt_n data_n accepted_n rcpt_kept body_bytes
 session reply_class reply_code uptime_s config_version config_age_s""".split()) | {t+"_ms" for t in TIMINGS}
 BUDGETS = set("connections spool_bytes check_slots auth_bytes handshakes rss_bytes filesystem_bytes filesystem_inodes arriving_bytes".split())
 PROBES = set("lookup commit recording store scanner clamd rspamd resolver dns draining".split())
@@ -84,8 +84,7 @@ def message_signals(result):
         result["scanAttempted"] = True
     if skipped:
         result["spamNotScanned"] = True
-    if (integer(result.get("commit_tries")) and result["commit_tries"] > 0 and result.get("commit_state") not in ("accepted","recorded","partial")
-            or result.get("reason") == "commit_encode"):
+    if result.get("commit_state") in ("refused","zero","unknown","failed","not_recorded") or result.get("reason") == "commit_encode":
         result["commitFailed"] = True
 
 def count_loss(loss, code, amount=1):
@@ -113,6 +112,11 @@ def project(event, losses=None):
         return result
 
     result = {"code": code, "message": code, **fields(event, NUMBERS)}
+    for key in ATTEMPT_FIELDS:
+        if key in event:
+            value = event[key]
+            if value is None or type(value) is int and 0 <= value <= U32["maximum"]:
+                result[key] = value
     # Older scanner diagnostics identify the message; newer unlabelled diagnostics can be probes.
     if code in {"MX_SPAM_NOT_SCANNED","MX_SPAM_SCAN_UNFINISHED"} and event.get("id"):
         result["mailScan"] = True

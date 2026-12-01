@@ -201,6 +201,22 @@ const {v: omitted, ...missingVersion} = session;
 assert.deepEqual(JSON.parse(execFileSync("python3",["-B","-c",lossCheck],{cwd:new URL("host/",here),
   input:JSON.stringify([missingVersion,{...session,stage:"new_stage"},{...message,v:2},{...host,log:{}}]),encoding:"utf8"})),
   {MX_SESSION:2,MX_MESSAGE:1,MX_HOST:1},"malformed wire records must count only their bounded type");
+// Both try counters are u32 on the producer. Check the projection and direct intake
+// separately; the overlap model keeps nullable counters, but has the same upper bound.
+const atLimit = {...message,store_tries:2**32-1,commit_tries:2**32-1,commit_state:"recorded"};
+const refused = {...message,commit_state:"refused",commit_tries:0};
+const overflow = ["store_tries","commit_tries"].flatMap(field => [2**32,2**53].map(n => ({...refused,[field]:n})));
+for (const record of overflow) {
+  assert.ok(!valid({...record,message:record.code}),"versioned intake must reject attempts above u32");
+  assert.ok(!valid({code:record.code,message:record.code,v:1,commit_state:"refused",
+    store_tries:record.store_tries,commit_tries:record.commit_tries}),"old projection must also bound attempts");
+}
+const attemptFacts = JSON.parse(execFileSync("python3",["-B","-c",project],{cwd:new URL("host/",here),
+  input:JSON.stringify([atLimit,refused,...overflow,{code:"MX_MESSAGE",commit_state:"refused",commit_tries:2**32}]),encoding:"utf8"}));
+assert.ok(valid(attemptFacts[0]) && attemptFacts[0].store_tries === 2**32-1 && attemptFacts[0].commit_tries === 2**32-1 && !attemptFacts[0].commitFailed,"preserve maximum u32 attempts");
+assert.ok(valid(attemptFacts[1]) && attemptFacts[1].commitFailed,"refused state must signal commit failure independently of attempts");
+assert.ok(attemptFacts.slice(2,-1).every((f:unknown) => f === null),"wire projection must reject attempts above u32");
+assert.ok(!Object.hasOwn(attemptFacts.at(-1),"commit_tries") && attemptFacts.at(-1).commitFailed,"legacy projection must omit out-of-range attempts and signal the refusal");
 const assembled = JSON.parse(execFileSync("python3",["-B","verify_host.py","--split-heartbeat"],{cwd:here,
   input:JSON.stringify(largeHost),encoding:"utf8"}));
 assert.deepEqual(assembled.minutes,largeHost.minutes,"split heartbeat lost a minute or reply count");

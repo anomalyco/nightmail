@@ -239,6 +239,48 @@ with tempfile.TemporaryDirectory() as d, patch("subprocess.Popen") as spawn:
         assert delivered[-2]["projection_loss"] == saved["projection_loss"] and delivered[-2]["projection_loss_total"] == 3, "OS tick must report per-type losses"
         assert delivered[-1]["projection_loss_total"] == 0 and json.loads(state.read_text())["cursor"] == "5"
 
+# Keep one slot's Docker line open while unrelated records arrive on the other stream.
+# The OS tick drains losses before a final fragment exists, including after a replay.
+with tempfile.TemporaryDirectory() as d, patch("subprocess.Popen") as spawn:
+    state = Path(d)/"cursor"
+    proc = spawn.return_value.__enter__.return_value
+    proc.wait.return_value = 0
+    stamp = str(time.time_ns()//1000)
+    def page(reader, rows):
+        entries = [{**row,"__CURSOR":str(cursor),"__REALTIME_TIMESTAMP":stamp} for cursor,row in rows]
+        proc.stdout = io.BytesIO(b"\n".join(json.dumps(e).encode() for e in entries))
+        assert ship["batch"]("unused", reader=reader) == len(entries)
+    def tick():
+        sample = {"code":"MX_HOST_OS","at":1}
+        ship["publish_sample"]("unused", sample)
+        return sample["projection_loss"]
+    with patch.dict(ship["batch"].__globals__, {"STATE":state, "PLANNED":Path(d)/"marker",
+                                               "publish":MagicMock(), "MAX_FRAGMENT_ROWS":3, "MAX_BATCH":8}):
+        reader = ship["JournalReader"]()
+        opening = [(1,{**part,"MESSAGE":"1234"}), (2,{"PRIORITY":"3","MESSAGE":'{"code":"MX_MESSAGE","v":2}'})]
+        page(reader, opening)
+        assert tick() == {"MX_MESSAGE":1}, "unfinished fragment must not hold back projection loss"
+        assert "cursor" not in json.loads(state.read_text()), "partial-only progress cannot create a delivery cursor"
+
+        # Restart after the tick: the counted prefix is replayed, but not reported twice.
+        reader = ship["JournalReader"]()
+        page(reader, opening)
+        assert tick() == {}, "replayed partial span must not repeat reported losses"
+        page(reader, [(3,{"PRIORITY":"3","MESSAGE":"{}"}),(4,{"PRIORITY":"3","MESSAGE":"{}"})])
+        assert tick() == {"other":1}, "expire a partial even when only the other stream advances"
+        final = {**part,"CONTAINER_PARTIAL_LAST":"true","CONTAINER_PARTIAL_ORDINAL":"2","MESSAGE":"{}"}
+        page(reader, [(5,final)])
+        assert tick() == {}, "a discarded fragment must not be counted again at LAST"
+        assert json.loads(state.read_text()) == {"cursor":"5","micros":int(stamp),"gateway":{}}
+
+        page(reader, [(6,{**part,"MESSAGE":"12345678"}),(7,{**part,"CONTAINER_PARTIAL_ORDINAL":"2","MESSAGE":"9"})])
+        assert tick() == {"other":1}, "count an oversized fragment immediately, before LAST"
+        assert json.loads(state.read_text())["cursor"] == "5"
+        page(reader, [(8,{**part,"CONTAINER_PARTIAL_ORDINAL":"3","MESSAGE":"x"}),(9,{"PRIORITY":"3","MESSAGE":"{}"})])
+        page(reader, [(10,{**final,"CONTAINER_PARTIAL_ORDINAL":"4"})])
+        assert tick() == {}, "a discarded fragment must not be counted again at expiry or LAST"
+        assert json.loads(state.read_text())["cursor"] == "10"
+
 # Two OS ticks trigger one warning; a good tick clears it without an SMTP request.
 with patch.object(Path,"read_text",return_value="https://example.invalid/"), patch("time.monotonic",side_effect=range(0,500,31)), \
      patch("time.sleep"), patch.dict(ship["run"].__globals__, {

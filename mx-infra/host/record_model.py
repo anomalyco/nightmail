@@ -56,6 +56,8 @@ SESSION_TIMES = MESSAGE_TIMES[:4]
 BUDGETS = """connections spool_bytes check_slots auth_bytes handshakes rss_bytes filesystem_bytes
 filesystem_inodes arriving_bytes""".split()
 UINT = {"type":"integer", "minimum":0, "maximum":2**64-1}
+ATTEMPT_FIELDS = ("store_tries", "commit_tries")
+U32 = {"type":"integer", "minimum":0, "maximum":2**32-1}
 BOOL = {"type":"boolean"}
 COUNT = nullable(UINT)
 REASON = choices(REASONS)
@@ -97,7 +99,7 @@ WIRE = {
         **{name+"_ms":COUNT for name in SESSION_TIMES},
     },
     "MX_MESSAGE": {
-        **ANSWER, **dict.fromkeys("body_bytes rcpt_n store_tries commit_tries".split(), UINT), "rcpt_kept":COUNT,
+        **ANSWER, **dict.fromkeys(("body_bytes","rcpt_n"), UINT), **dict.fromkeys(ATTEMPT_FIELDS, U32), "rcpt_kept":COUNT,
         "store_state":nullable(choices("stored exists refused unknown".split())),
         "commit_state":nullable(choices("recorded zero refused unknown".split())),
         "last_rpc_reason":nullable(REASON), "spool_reason":nullable(REASON), "verdicts":nullable(VERDICTS),

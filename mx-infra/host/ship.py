@@ -17,6 +17,7 @@ from sensors import sample
 STATE = Path("/var/lib/nightmail-mx/journal-cursor")
 PLANNED = STATE.with_name("planned-stop")
 MAX_BATCH = 1000 * 1024
+MAX_FRAGMENT_ROWS = 512  # Across both streams; deterministic on journal replay.
 
 def publish(url, records):
     req = urllib.request.Request(url, data=json.dumps({"logEvents": records}, separators=(",",":")).encode(),
@@ -52,61 +53,77 @@ def deliver(url, records, loss):
             deliver(url, records[:middle], loss)
             deliver(url, records[middle:], loss)
 
+class PartialLine:
+    def __init__(self, ident, expires):
+        self.ident = ident
+        self.expires = expires
+        self.ordinal = 1
+        self.data = bytearray()
+
+    def discard(self, loss):
+        if self.data is not None:
+            count_loss(loss, "other")
+            self.data = None  # Keep the ID, so subsequent chunks cannot start a new line.
+
+    def append(self, row, loss):
+        if self.data is None:
+            return
+        value = row.get("MESSAGE")
+        # journalctl encodes non-UTF8 MESSAGE fields as arrays of bytes.
+        try:
+            if isinstance(value, str):
+                chunk = value.encode()
+            elif isinstance(value, list):
+                chunk = bytes(value)
+            else:
+                chunk = None
+        except (ValueError, TypeError):
+            chunk = None
+        if (row.get("CONTAINER_PARTIAL_ORDINAL") != str(self.ordinal)
+                or chunk is None or len(self.data) + len(chunk) > MAX_BATCH):
+            self.discard(loss)
+        else:
+            self.data.extend(chunk)
+            self.ordinal += 1
+
 class JournalReader:
-    """Only complete record boundaries are durable. In-flight fragments live in RAM across reads."""
+    """The durable delivery cursor never points inside a partial line."""
     def __init__(self):
         self.position = None
         self.loss = {}
         self.fragments = {}  # Docker journals stdout at INFO and stderr at ERR.
         self.container = None
+        self.rows = 0
 
     def message(self, row):
+        self.rows += 1
         container = row.get("CONTAINER_ID_FULL")
+        for part in self.fragments.values():
+            if self.container != container or self.rows >= part.expires:
+                part.discard(self.loss)
         if self.container != container:
-            if self.fragments:
-                count_loss(self.loss, "other", len(self.fragments))
             self.fragments.clear()
             self.container = container
         stream = row.get("PRIORITY", "6")
         if stream not in ("3", "6"):
             return None
-        part = self.fragments.pop(stream, None)
+        part = self.fragments.get(stream)
         ident = row.get("CONTAINER_PARTIAL_ID")
-        value = row.get("MESSAGE")
+        if part and part.ident != ident:
+            part.discard(self.loss)
+            del self.fragments[stream]
+            part = None
         if not ident:
-            if part:
-                count_loss(self.loss, "other")
             if row.get("CONTAINER_PARTIAL_MESSAGE") == "true":
                 count_loss(self.loss, "other")
                 return None
-            return value
-        ordinal = row.get("CONTAINER_PARTIAL_ORDINAL")
-        if part and part[0] != ident:
-            count_loss(self.loss, "other")
-            part = None
-        _, expected, data = part or (ident, 1, bytearray())
-        if ordinal != str(expected):
-            data = None
-        if data is not None:
-            # journalctl encodes non-UTF8 MESSAGE fields as arrays of bytes.
-            try:
-                if isinstance(value, str):
-                    chunk = value.encode()
-                elif isinstance(value, list):
-                    chunk = bytes(value)
-                else:
-                    chunk = None
-            except (ValueError, TypeError):
-                chunk = None
-            if chunk is None or len(data) + len(chunk) > MAX_BATCH:
-                data = None
-            else:
-                data.extend(chunk)
+            return row.get("MESSAGE")
+        if part is None:
+            part = self.fragments[stream] = PartialLine(ident, self.rows + MAX_FRAGMENT_ROWS)
+        part.append(row, self.loss)
         if row.get("CONTAINER_PARTIAL_LAST") == "true":
-            if data is None:
-                count_loss(self.loss, "other")
-            return data
-        self.fragments[stream] = (ident, expected + 1, data)
+            del self.fragments[stream]
+            return part.data
         return None
 
 def envelope(timestamp, fact):
@@ -145,7 +162,7 @@ def batch(url, os_sample=None, reader=None):
     if "cursor" in previous:
         start = ["--after-cursor", previous["cursor"]]
     else:
-        start = ["--since", "@"+str(previous["micros"]//1000000)] if previous else ["--since", "14 days ago"]
+        start = ["--since", "@"+str(previous["micros"]//1000000)] if "micros" in previous else ["--since", "14 days ago"]
     prior = previous.get("gateway", {})
     planned = PLANNED.read_text().strip() if PLANNED.exists() else None
     size = 0
@@ -159,17 +176,26 @@ def batch(url, os_sample=None, reader=None):
             records.clear()
             size = 0
 
-    def acknowledge():
-        flush()
-        loss = saved.get("projection_loss", {})
-        for code, amount in reader.loss.items():
-            count_loss(loss, code, amount)
-        if loss:
-            cursor["projection_loss"] = loss
-            saved["projection_loss"] = loss
-        checkpoint(cursor)
-        saved.update(cursor)
-        reader.loss.clear()
+    def persist(safe_cursor=None):
+        # During a partial, restarts replay from the last complete line. Keep per-type
+        # totals already accounted in that span even after the OS tick drains its delta.
+        seen = saved.get("partial_loss_seen", {})
+        pending = saved.get("projection_loss", {})
+        for code, total in reader.loss.items():
+            delta = total - seen.get(code, 0)
+            if delta > 0:
+                count_loss(pending, code, delta)
+                seen[code] = total
+        if pending:
+            saved["projection_loss"] = pending
+        if safe_cursor is not None:
+            saved.update(safe_cursor)
+            saved.pop("partial_loss_seen", None)
+        elif seen:
+            saved["partial_loss_seen"] = seen
+        checkpoint(saved)
+        if safe_cursor is not None:
+            reader.loss.clear()
 
     with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
         try:
@@ -177,7 +203,8 @@ def batch(url, os_sample=None, reader=None):
                 row = json.loads(line)
                 ts = int(row["__REALTIME_TIMESTAMP"])//1000
                 if cursor and not reader.fragments and row.get("CONTAINER_PARTIAL_ID"):
-                    acknowledge()
+                    flush()
+                    persist(cursor)
                 message = reader.message(row)
                 try:
                     event = json.loads(message)
@@ -207,16 +234,19 @@ def batch(url, os_sample=None, reader=None):
                 if count < 256 and proc.wait() != 0:
                     if "cursor" in saved:
                         # Vacuum can remove a saved cursor. Replay from that second; bounded duplicates beat a gap.
-                        checkpoint({k:v for k,v in saved.items() if k != "cursor"})
+                        checkpoint({k:v for k,v in saved.items() if k not in ("cursor","partial_loss_seen")})
                     raise RuntimeError("journal read failed")
         finally:
             proc.terminate()
     if cursor:
         if reader.fragments:
             flush()
+            if reader.loss != saved.get("partial_loss_seen", {}):
+                persist()
             reader.position = cursor
         else:
-            acknowledge()
+            flush()
+            persist(cursor)
             reader.position = None
     return count
 
