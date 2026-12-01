@@ -49209,6 +49209,34 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const response = await fetch(BASE + mxPath, { method: 'POST', body: '{}', headers: mxHeaders('{}', 'a.example', key), redirect: 'error' });
     assert.deepEqual([response.status, (await response.json() as Json).error.code], [403, 'PROTOCOL_DENIED']);
   });
+  test('own MX: on Node, a host past the minute\'s first lanes waits only on its own share of 256, each process shares them differently, and the mail gateway\'s lanes are counted apart', async () => {
+    const { laneAdmission, minuteCounter } = await import('./src/protocol/admission.js');
+    let clock = Date.UTC(2026, 0, 1, 0, 0, 30);
+    const now = () => clock, mx = (host: string) => `bane:mx:${mxHash(host)}`, gateway = (n: number) => `bane:protocol:${createHash('sha256').update(String(n)).digest('hex')}`;
+    const count = (admit: (lane: string) => boolean, lanes: string[]) => lanes.filter(lane => admit(lane)).length;
+    const hosts = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => mx(`${prefix}${i}.example`));
+    // The first lanes of a minute have counters of their own; a later host that spends its shared one is refused, and
+    // nearly every other later host still gets through, as do the first ones.
+    const admit = laneAdmission({ size: 4, limit: 5, now });
+    assert.equal(count(admit, hosts('first', 4)), 4);
+    assert.equal(count(admit, Array(6).fill(mx('busy.example'))), 5);
+    assert.ok(count(admit, hosts('later', 200)) >= 190, 'Later hosts share 256 counters, not one.');
+    assert.equal(count(admit, hosts('first', 4)), 4);
+    assert.equal(admit(mx('busy.example')), false);
+    clock += 60_000;
+    assert.equal(admit(mx('busy.example')), true, 'Every counter starts again at the next minute.');
+    // MX lanes past every counter the MX has leave the mail gateway's lanes, the first of the minute and later ones, as they were.
+    const shared = laneAdmission({ size: 4, slots: 4, limit: 5, now });
+    count(shared, hosts('flood', 1000));
+    assert.equal(shared(mx('fresh.example')), false);
+    for (let n = 0; n < 4; n++) assert.equal(count(shared, Array(6).fill(gateway(n))), 5);
+    assert.equal(count(shared, Array.from({ length: 8 }, (_, n) => gateway(100 + n))), 8);
+    // Which hosts share a counter follows the salt, drawn anew for each process's counters.
+    const pattern = (salt?: Buffer) => { const one = minuteCounter({ size: 0, limit: 1, now, salt }); return hosts('p', 300).map(lane => one(lane) ? 1 : 0).join(''); };
+    const salt = randomBytes(32);
+    assert.equal(pattern(salt), pattern(salt));
+    assert.notEqual(pattern(), pattern());
+  });
   test('own MX: a host is claimed when a workspace receives or may receive on it, routing or not, and for a built-in name while those are on', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
       const f = await mxFixture(t, runtime, db, fetch), other = unique('ws-mx'), parent = `${unique('builtin')}.email`, label = 'acme-' + mxHash(other).slice(0, 8), builtin = `${label}.${parent}`;
