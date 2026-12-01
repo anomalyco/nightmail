@@ -38,6 +38,7 @@ use mail_auth::{
     spf::verify::SpfParameters,
     stream::{MessageStream, StreamedMessage},
 };
+use mailgw_core::reason::Reason;
 use std::{
     borrow::Borrow, cmp::Reverse, hash::Hash, net::IpAddr, ops::Range, pin::pin, slice, sync::Arc,
     time::Duration,
@@ -120,6 +121,12 @@ impl<C: DnsCache> Auth<C> {
             cache,
         })
     }
+    /// Bytes of messages being verified now, and the most there may be.
+    pub fn bytes(&self) -> (u64, u64) {
+        let free = self.budget.available_permits() as u64;
+        let size = u64::from(self.size);
+        (size.saturating_sub(free), size)
+    }
 
     /// `received` is the length of the gateway's own `Received:` field, which the object starts with and the sender
     /// never signed.
@@ -166,7 +173,9 @@ impl<C: DnsCache> Auth<C> {
         };
         let mut chunks = pin!(stored.chunks());
         while let Some(chunk) = chunks.try_next().await.map_err(|error| {
-            tracing::warn!(%error, "a message couldn't be read back to verify it");
+            // Never the error's words: a kind is bounded.
+            let kind = format!("{:?}", error.kind());
+            tracing::warn!(reason = Reason::AuthRead.as_str(), kind, "MX_AUTH_UNREAD");
             Unread
         })? {
             let read = spawn_blocking(move || reading.write(&chunk)).await;

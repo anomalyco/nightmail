@@ -1,16 +1,19 @@
 //! One inbound connection: carries out the steps of [`mailgw_core::mx`].
 use super::{
-    api::{Api, Commit, Headers, Host, NotRecorded, place},
+    api::{Api, Commit, Headers, Host, Verdict, Verdicts, place},
     checks::{Checked, Checks, Mail},
     listen::UNAVAILABLE,
     ready::Ready,
+    records::{Envelope, Held, MessageLog, Records, SessionLog, Took, Written, ms},
     spool::{self, Spool, Stored},
     store::Store,
 };
-use crate::{Stream, admission, refuse, write};
-use anyhow::{Result, bail};
+use crate::{Stream, admission, refused, write};
 use chrono::Utc;
-use mailgw_core::mx::{DataDecision, Limits, Mx, Outcome, RcptDecision, Step};
+use mailgw_core::{
+    mx::{DataDecision, Limits, Mx, Outcome, RcptDecision, Step},
+    reason::{Answer, Reason, Stage},
+};
 use std::{
     collections::{BTreeSet, HashMap},
     mem::take,
@@ -22,8 +25,8 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     net::TcpStream,
-    sync::{AcquireError, OwnedSemaphorePermit, Semaphore, watch},
-    time::{Instant, sleep_until, timeout},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    time::{Instant, sleep_until, timeout_at},
 };
 use tokio_rustls::TlsAcceptor;
 
@@ -77,6 +80,7 @@ pub struct Server {
     pub spool: Arc<Semaphore>,
     pub networks: Networks,
     pub connections: Arc<Mutex<admission::Limits>>,
+    pub records: Arc<Records>,
 }
 
 /// The messages in progress, by the address they come from.
@@ -175,8 +179,6 @@ struct Peer {
 /// A message being received.
 struct Message {
     id: String,
-    /// The recipients' hosts, for the log.
-    hosts: String,
     /// The API wants to be asked before it is stored.
     ask: bool,
     /// The length of the `Received:` line its file starts with.
@@ -188,17 +190,11 @@ struct Message {
     received: u64,
     started: Instant,
     last: Instant,
+    /// Its record, written when its reply is.
+    log: MessageLog,
+    /// Counted among the messages arriving until its end.
+    arriving: Option<Held>,
     _upload: Upload,
-}
-/// How long each stage of a message took, in milliseconds.
-#[derive(Default)]
-struct Took {
-    data: u64,
-    slot: u64,
-    checks: u64,
-    ask: u64,
-    store: u64,
-    commit: u64,
 }
 
 /// Returns once the server is stopping.
@@ -206,27 +202,100 @@ pub async fn stopped(stop: &mut watch::Receiver<bool>) {
     stop.wait_for(|stop| *stop).await.ok();
 }
 
+/// One connection, until it ends. Its record is written when it does, whatever ended it.
 pub async fn serve(
     server: &Server,
     tcp: TcpStream,
     ip: IpAddr,
+    // When the listener took it.
+    accepted: Instant,
     // The handshakes of this address.
     handshakes: &Semaphore,
     mut stop: watch::Receiver<bool>,
-) -> Result<()> {
+) {
+    let mut log = server.records.session(accepted);
+    let mut message = None;
+    let close = session(
+        server,
+        tcp,
+        ip,
+        handshakes,
+        &mut stop,
+        &mut log,
+        &mut message,
+    )
+    .await;
+    // A message still open ended with its connection, without a reply.
+    if let Some(message) = message.take() {
+        log.at(Stage::Body);
+        message.log.interrupt(close);
+    }
+    log.end(close);
+}
+
+/// Writes a reply, and says why the connection must end when it couldn't.
+async fn send(stream: &mut Stream, reply: &[u8]) -> Result<(), Reason> {
+    match write(stream, reply).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.is::<tokio::time::error::Elapsed>() => Err(Reason::SocketWriteTimeout),
+        Err(_) => Err(Reason::SocketWrite),
+    }
+}
+/// Writes a reply and closes; the reason the connection ended.
+async fn close(stream: &mut Stream, log: &mut SessionLog, answer: Answer, reply: &[u8]) -> Reason {
+    let written = refused(stream, reply).await;
+    log.answered(
+        answer,
+        if written {
+            Written::Yes
+        } else {
+            Written::Failed
+        },
+    );
+    if written {
+        answer.reason
+    } else {
+        Reason::SocketWrite
+    }
+}
+
+/// The connection's steps; the reason it ended. A message it leaves in \`message\` ended without a reply.
+async fn session(
+    server: &Server,
+    tcp: TcpStream,
+    ip: IpAddr,
+    handshakes: &Semaphore,
+    stop: &mut watch::Receiver<bool>,
+    log: &mut SessionLog,
+    message: &mut Option<Message>,
+) -> Reason {
     let end = Instant::now() + CONNECTION;
-    tcp.set_nodelay(true)?;
+    if tcp.set_nodelay(true).is_err() {
+        return Reason::SocketSetup;
+    }
     let mut stream: Stream = Box::new(tcp);
     let mut peer = Peer {
         ip: ip.to_canonical(),
         tls: false,
     };
     let mut mx = Mx::new(&server.hostname, server.limits, false, server.tls.is_some());
-    write(&mut stream, &mx.greeting()).await?;
+    let greeting = mx.greeting();
+    let start = Instant::now();
+    let written = send(&mut stream, &greeting).await;
+    log.took(Took::Greeting, start);
+    log.answered(
+        Answer::of(Stage::Connect, Reason::Ok, &greeting),
+        Written::of(&written),
+    );
+    if let Err(close) = written {
+        return close;
+    }
     let mut deadline = Instant::now() + FIRST;
+    // Until the first command is answered.
+    let mut first = true;
+    let mut envelope = Envelope::default();
     let mut buffer = vec![0; BUFFER];
     let mut body = vec![];
-    let mut message: Option<Message> = None;
     let mut messages = 0;
     // Whether a recipient's host of this transaction is one the API wants to be asked about.
     let mut ask = false;
@@ -235,147 +304,226 @@ pub async fn serve(
         let read = tokio::select! {
             biased;
             () = sleep_until(until.min(end)) => {
-                if message.is_none() {
-                    refuse(&mut stream, TIMED_OUT).await;
+                let reason = match message.as_ref() {
+                    _ if until >= end => Reason::TimeoutSession,
+                    Some(open) => open.timed_out(),
+                    None if first => Reason::TimeoutFirst,
+                    None => Reason::TimeoutCommand,
+                };
+                // A message still arriving is closed without a reply, so that its sender doesn't take one as an answer.
+                if message.is_some() {
+                    return reason;
                 }
-                bail!("timed out")
+                let answer = Answer::of(Stage::Command, reason, TIMED_OUT);
+                return close(&mut stream, log, answer, TIMED_OUT).await;
             }
-            () = stopped(&mut stop), if message.is_none() => {
-                refuse(&mut stream, UNAVAILABLE).await;
-                return Ok(());
+            () = stopped(stop), if message.is_none() => {
+                let answer = Answer::of(Stage::Command, Reason::Draining, UNAVAILABLE);
+                return close(&mut stream, log, answer, UNAVAILABLE).await;
             }
-            read = stream.read(&mut buffer) => read?,
+            read = stream.read(&mut buffer) => match read {
+                Ok(read) => read,
+                Err(_) => return Reason::SocketRead,
+            },
         };
         if read == 0 {
-            return Ok(());
+            return Reason::PeerEof;
         }
-        if let Some(message) = &mut message {
+        if let Some(message) = message.as_mut() {
             message.received += read as u64;
             message.last = Instant::now();
         }
         let mut src = &buffer[..read];
         loop {
             if message.is_none() && (messages == MESSAGES || *stop.borrow()) {
-                refuse(&mut stream, UNAVAILABLE).await;
-                return Ok(());
+                let reason = match *stop.borrow() {
+                    true => Reason::Draining,
+                    false => Reason::MessageLimit,
+                };
+                let answer = Answer::of(Stage::Command, reason, UNAVAILABLE);
+                return close(&mut stream, log, answer, UNAVAILABLE).await;
             }
+            let started = Instant::now();
+            // The record of the message this step's reply ends, written once the reply is.
+            let mut ending: Option<MessageLog> = None;
             let step = match mx.next(&mut src, &mut body) {
                 Step::Rcpt(address) => {
                     let host = server.recipient(&address, peer.ip).await;
                     // The first accepted recipient is a new transaction's.
                     ask &= !mx.recipients().is_empty();
-                    ask |= host == Host::Claimed { ask: true };
+                    ask |= host == Ok(Host::Claimed { ask: true });
                     mx.rcpt(match host {
-                        Host::Claimed { .. } => RcptDecision::Accept,
-                        Host::Unclaimed => RcptDecision::Unclaimed,
-                        Host::Unknown => RcptDecision::Temporary,
+                        Ok(Host::Claimed { .. }) => RcptDecision::Accept,
+                        Ok(Host::Unclaimed) => RcptDecision::Unclaimed(Reason::Unclaimed),
+                        Ok(Host::Unknown(reason)) => RcptDecision::Temporary(reason),
+                        Err(reason) => RcptDecision::Unclaimed(reason),
                     })
                 }
                 Step::Data => {
-                    message = server.begin(&mx, &peer, ask).await;
-                    mx.data(match message {
-                        Some(_) => {
+                    let recipients = mx.recipients().iter().collect::<BTreeSet<_>>().len();
+                    let record = log.message(&envelope, recipients);
+                    match server.begin(&mx, &peer, ask, record).await {
+                        Ok(begun) => {
+                            *message = Some(begun);
                             messages += 1;
-                            DataDecision::Go
+                            mx.data(DataDecision::Go)
                         }
-                        None => DataDecision::Busy,
-                    })
+                        Err(busy) => {
+                            let (reason, record) = *busy;
+                            ending = Some(record);
+                            mx.data(DataDecision::Busy(reason))
+                        }
+                    }
                 }
                 Step::Body => {
-                    let Some(message) = &mut message else {
-                        bail!("a body outside a message")
+                    let Some(open) = message.as_mut() else {
+                        return Reason::CoreState;
                     };
-                    if !message.keep(&mut body, &server.spool).await {
-                        mx.fail_body();
+                    if let Err(reason) = open.keep(&mut body, &server.spool).await {
+                        mx.fail_body(reason);
                     }
+                    open.log.body_bytes = mx.body_size();
                     continue;
                 }
-                Step::EndOfData { .. } => {
-                    let Some(message) = message.take() else {
-                        bail!("the end of no message")
+                Step::EndOfData { size } => {
+                    let Some(mut whole) = message.take() else {
+                        return Reason::CoreState;
                     };
-                    mx.finish(server.finish(message, &mx, &peer).await)
+                    whole.log.body_bytes = size;
+                    let (outcome, record) = server.finish(whole, &mx, &peer).await;
+                    ending = Some(record);
+                    mx.finish(outcome)
                 }
                 // The session ended the message itself: too large, or it couldn't be kept.
                 step @ (Step::Reply(_) | Step::Close(_)) => {
-                    if let Some(message) = message.take() {
-                        let outcome = match message.kept {
-                            Some(_) => "too large",
-                            None => "spool failed",
-                        };
-                        let took = Took {
-                            data: ms(message.started),
-                            ..Took::default()
-                        };
-                        message.log(message.received, outcome, &took);
+                    if let Some(mut refused) = message.take() {
+                        refused.log.body_bytes = mx.body_size();
+                        refused.log.dot();
+                        ending = Some(refused.log);
                     }
                     step
                 }
                 step => step,
             };
+            let answer = match &step {
+                Step::Reply(_) | Step::Close(_) | Step::StartTls(_) => match mx.answer() {
+                    Some(answer) => answer,
+                    None => return Reason::CoreState,
+                },
+                _ => Answer::of(Stage::Command, Reason::CoreState, b""),
+            };
             match step {
                 Step::More => break,
-                Step::Reply(reply) => write(&mut stream, &reply).await?,
+                Step::Reply(reply) => {
+                    let replying = Instant::now();
+                    let written = send(&mut stream, &reply).await;
+                    log.answered(answer, Written::of(&written));
+                    envelope.answered(answer, started);
+                    if let Some(record) = ending.take() {
+                        record.end(answer, Written::of(&written), replying);
+                    }
+                    // A message's time starts with its 354.
+                    if let Some(open) = message.as_mut().filter(|_| answer.stage == Stage::Data) {
+                        open.log.going();
+                    }
+                    if let Err(close) = written {
+                        return close;
+                    }
+                }
                 Step::Close(reply) => {
-                    refuse(&mut stream, &reply).await;
-                    return Ok(());
+                    let replying = Instant::now();
+                    let closed = close(&mut stream, log, answer, &reply).await;
+                    let written = match closed {
+                        Reason::SocketWrite => Written::Failed,
+                        _ => Written::Yes,
+                    };
+                    if let Some(record) = ending.take() {
+                        record.end(answer, written, replying);
+                    }
+                    return closed;
                 }
                 Step::StartTls(reply) => {
                     let Some(tls) = &server.tls else {
-                        bail!("STARTTLS without a certificate")
+                        return Reason::CoreState;
                     };
-                    write(&mut stream, &reply).await?;
+                    let written = send(&mut stream, &reply).await;
+                    log.answered(answer, Written::of(&written));
+                    if let Err(close) = written {
+                        return close;
+                    }
                     // What was sent before the handshake is never looked at.
                     src = &[];
-                    let handshake = async {
-                        let _address = handshakes.acquire().await?;
-                        let _all = server.handshakes.acquire().await?;
-                        anyhow::Ok(tls.accept(stream).await?)
+                    // One deadline for the wait for a place and the handshake.
+                    let (start, until) = (Instant::now(), Instant::now() + HANDSHAKE);
+                    log.at(Stage::Tls);
+                    let Ok(Ok(_address)) = timeout_at(until, handshakes.acquire()).await else {
+                        log.took(Took::TlsWait, start);
+                        return Reason::TlsWaitIp;
                     };
-                    stream = Box::new(timeout(HANDSHAKE, handshake).await??);
+                    let Ok(Ok(_all)) = timeout_at(until, server.handshakes.acquire()).await else {
+                        log.took(Took::TlsWait, start);
+                        return Reason::TlsWaitGlobal;
+                    };
+                    log.took(Took::TlsWait, start);
+                    let shaking = Instant::now();
+                    let shaken = timeout_at(until, tls.accept(stream)).await;
+                    log.took(Took::Tls, shaking);
+                    stream = match shaken {
+                        Ok(Ok(tls)) => Box::new(tls),
+                        Ok(Err(_)) => return Reason::TlsHandshakeError,
+                        Err(_) => return Reason::TlsHandshakeTimeout,
+                    };
                     peer.tls = true;
                     mx.tls_established();
                 }
-                _ => bail!("a step out of turn"),
+                _ => return Reason::CoreState,
             }
             deadline = Instant::now() + COMMAND;
+            first = false;
         }
     }
 }
 
 impl Server {
-    async fn recipient(&self, address: &str, from: IpAddr) -> Host {
+    /// Whether a recipient's host is claimed; for good no when the API can't record the address at all.
+    async fn recipient(&self, address: &str, from: IpAddr) -> Result<Host, Reason> {
         let host = address.rsplit_once('@').map_or("", |(_, host)| host);
         if !recordable(address) {
-            return Host::Unclaimed;
+            return Err(Reason::RcptUnrecordable);
         }
-        self.api.host(host, from).await
+        Ok(self.api.host(host, from).await)
     }
-    /// A place for one more message, when there is one.
-    async fn begin(&self, mx: &Mx, peer: &Peer, ask: bool) -> Option<Message> {
-        let upload = self.uploads.begin(peer.ip)?;
+    /// A place for one more message, or why there is none; the record goes with either.
+    async fn begin(
+        &self,
+        mx: &Mx,
+        peer: &Peer,
+        ask: bool,
+        log: MessageLog,
+    ) -> Result<Message, Box<(Reason, MessageLog)>> {
+        let Some(upload) = self.uploads.begin(peer.ip) else {
+            return Err(Box::new((Reason::UploadIp, log)));
+        };
         let now = Utc::now();
-        let id = spool::new_id(now).ok()?;
+        let Ok(id) = spool::new_id(now) else {
+            return Err(Box::new((Reason::IdGeneration, log)));
+        };
         let received = spool::received(mx.helo(), peer.ip, &self.hostname, peer.tls, &id, now);
         let network = self.networks.of(peer.ip);
         let line = received.len();
-        let (all, ours) = share(&self.spool, &network, line)?;
+        let (all, ours) = match share(&self.spool, &network, line) {
+            Ok(shares) => shares,
+            Err(reason) => return Err(Box::new((reason, log))),
+        };
         let spool = match Spool::new(received).await {
             Ok(spool) => spool,
             Err(error) => {
-                tracing::warn!(id, %error, "MX_SPOOL_FAILED");
-                return None;
+                spool_failed(Reason::SpoolOpen, &error);
+                return Err(Box::new((Reason::SpoolOpen, log)));
             }
         };
-        let hosts: BTreeSet<_> = mx
-            .recipients()
-            .iter()
-            .filter_map(|address| address.rsplit_once('@'))
-            .map(|(_, host)| host)
-            .collect();
-        Some(Message {
+        Ok(Message {
             id,
-            hosts: hosts.into_iter().collect::<Vec<_>>().join(","),
             ask,
             line,
             kept: Some((spool, all, ours)),
@@ -384,57 +532,58 @@ impl Server {
             received: 0,
             started: Instant::now(),
             last: Instant::now(),
+            log,
+            arriving: Some(self.records.flight.data.hold()),
             _upload: upload,
         })
     }
     /// Checks, stores and records a whole message. Its file, slot and place among its address's uploads are free again
-    /// when this returns, and not before, so one address can't take every slot.
-    async fn finish(&self, mut message: Message, mx: &Mx, peer: &Peer) -> Outcome {
-        let mut took = Took {
-            data: ms(message.started),
-            ..Took::default()
-        };
+    /// when this returns, and not before, so one address can't take every slot. Its record comes back, for its reply.
+    async fn finish(&self, mut message: Message, mx: &Mx, peer: &Peer) -> (Outcome, MessageLog) {
+        message.arriving = None;
+        message.log.dot();
         let Some((spool, _all, _ours)) = message.kept.take() else {
-            message.log(message.received, "spool failed", &took);
-            return Outcome::Temporary;
+            let reason = message.log.spool_reason.unwrap_or(Reason::SpoolWrite);
+            return (Outcome::Temporary(reason), message.log);
         };
-        let stored = match spool.finish() {
+        let start = Instant::now();
+        let stored = spool.finish();
+        message.log.took(Took::Eod, ms(start));
+        let stored = match stored {
             Ok(stored) => stored,
             Err(error) => {
-                tracing::warn!(id = message.id, %error, "MX_SPOOL_FAILED");
-                message.log(message.received, "spool failed", &took);
-                return Outcome::Temporary;
+                spool_failed(Reason::SpoolFinish, &error);
+                message.log.spool_reason = Some(Reason::SpoolFinish);
+                return (Outcome::Temporary(Reason::SpoolFinish), message.log);
             }
         };
-        let (name, outcome) = self.record(&message, &stored, mx, peer, &mut took).await;
-        message.log(stored.size, name, &took);
-        outcome
+        let outcome = self.record(&mut message, &stored, mx, peer).await;
+        (outcome, message.log)
     }
     async fn record(
         &self,
-        message: &Message,
+        message: &mut Message,
         stored: &Stored,
         mx: &Mx,
         peer: &Peer,
-        took: &mut Took,
-    ) -> (&'static str, Outcome) {
-        let start = Instant::now();
+    ) -> Outcome {
         // The address's share, its network's and then one of all: first come, first served, all in the one wait.
-        let slot = timeout(SLOT, async {
-            let (address, network) = self.slots.of(peer.ip);
-            let address = address.acquire_owned().await?;
-            let network = network.acquire_owned().await?;
-            Ok::<_, AcquireError>((address, network, self.scans.acquire().await?))
-        })
-        .await;
-        took.slot = ms(start);
-        let Ok(Ok(_slot)) = slot else {
-            return ("no free slot", Outcome::Temporary);
+        message.log.begin(Took::Slot);
+        let until = Instant::now() + SLOT;
+        let (address, network) = self.slots.of(peer.ip);
+        let Ok(Ok(_address)) = timeout_at(until, address.acquire_owned()).await else {
+            return Outcome::Temporary(Reason::CheckSlotIp);
         };
+        let Ok(Ok(_network)) = timeout_at(until, network.acquire_owned()).await else {
+            return Outcome::Temporary(Reason::CheckSlotNet);
+        };
+        let Ok(Ok(_slot)) = timeout_at(until, self.scans.acquire()).await else {
+            return Outcome::Temporary(Reason::CheckSlotGlobal);
+        };
+        message.log.done();
         // Not when DATA began: the API takes a receive time of the last five minutes, and a slow message takes longer.
         let received_at = Utc::now();
         let headers = headers(&message.head);
-        let start = Instant::now();
         let mail = Mail {
             id: &message.id,
             stored,
@@ -446,21 +595,35 @@ impl Server {
             recipients: mx.recipients(),
             hostname: &self.hostname,
         };
-        let checked = self.checks.run(&mail).await;
-        took.checks = ms(start);
+        message.log.begin(Took::Checks);
+        let checking = self.records.flight.checks.hold();
+        let (checked, report) = self.checks.run(&mail).await;
+        drop(checking);
+        message.log.done();
+        message.log.check_causes = report.causes;
+        if let Some(took) = report.rspamd_ms {
+            message.log.took(Took::Rspamd, took);
+        }
+        if let Some(took) = report.clamd_ms {
+            message.log.took(Took::Clamd, took);
+        }
         // The scanner client reports whether the scanners work, and a run that was cut off says nothing about it.
         let verdicts = match checked {
             Checked::Verdicts(verdicts) | Checked::CutOff(verdicts) => verdicts,
-            Checked::Virus => return ("virus", Outcome::Virus),
-            Checked::Unavailable => return ("checks unavailable", Outcome::Temporary),
+            Checked::Virus => return Outcome::Virus,
+            Checked::Unavailable(reason) => return Outcome::Temporary(reason),
         };
+        message.log.verdicts = Some(names(&verdicts));
         // Before it is stored, so that nothing of a refused message is left.
         if message.ask {
-            let start = Instant::now();
+            message.log.begin(Took::Ask);
             let dropped = self.api.drops(mx.recipients(), &verdicts).await;
-            took.ask = ms(start);
-            if dropped {
-                return ("refused", Outcome::Refused);
+            message.log.done();
+            match dropped {
+                Ok(Some(reason)) => return Outcome::Refused(reason),
+                Ok(None) => (),
+                // The message is kept without the answer.
+                Err(reason) => message.log.last_rpc_reason = Some(reason),
             }
         }
 
@@ -480,23 +643,60 @@ impl Server {
         };
         // Before the message is stored, so that the object names the one commit that may record it.
         let Some(request) = commit.request() else {
-            return ("commit too large", Outcome::Temporary);
+            return Outcome::Temporary(Reason::CommitEncode);
         };
-        let start = Instant::now();
+        message.log.begin(Took::Store);
         let put = self.store.put(&commit.id, stored, request.sha256).await;
-        took.store = ms(start);
-        if put.is_err() {
-            return ("not stored", Outcome::Temporary);
+        message.log.done();
+        (message.log.store_tries, message.log.store_state) = (put.tries, Some(put.state));
+        if let Err(reason) = put.result {
+            message.log.last_rpc_reason = Some(reason);
+            return Outcome::Temporary(reason);
         }
-        let start = Instant::now();
-        let recorded = self.api.commit(&request).await;
-        took.commit = ms(start);
-        match recorded {
-            Ok(1..) => ("accepted", Outcome::Accepted(commit.id)),
-            Ok(0) => ("not_recorded", Outcome::Temporary),
-            Err(NotRecorded) => ("commit failed", Outcome::Temporary),
+        message.log.begin(Took::Commit);
+        let committing = self.records.flight.commits.hold();
+        let committed = self.api.commit(&request).await;
+        drop(committing);
+        message.log.done();
+        message.log.commit_tries = committed.tries;
+        message.log.commit_state = Some(committed.state());
+        match committed.result {
+            Ok((1.., covered)) => {
+                message.log.rcpt_kept = covered;
+                Outcome::Accepted(commit.id)
+            }
+            Ok((0, covered)) => {
+                message.log.rcpt_kept = covered;
+                Outcome::Temporary(Reason::CommitZero)
+            }
+            Err(reason) => {
+                message.log.last_rpc_reason = Some(reason);
+                Outcome::Temporary(reason)
+            }
         }
     }
+}
+/// The verdicts as the commit names them.
+fn names(verdicts: &Verdicts) -> [&'static str; 5] {
+    let name = |verdict| match verdict {
+        Verdict::Pass => "PASS",
+        Verdict::Fail => "FAIL",
+        Verdict::Gray => "GRAY",
+        Verdict::ProcessingFailed => "PROCESSING_FAILED",
+    };
+    let Verdicts {
+        spf,
+        dkim,
+        dmarc,
+        spam,
+        virus,
+    } = verdicts;
+    [*spf, *dkim, *dmarc, *spam, *virus].map(name)
+}
+/// The spool's failure, without the message's ID or the error's words: its kind is bounded.
+fn spool_failed(reason: Reason, error: &std::io::Error) {
+    let kind = format!("{:?}", error.kind());
+    tracing::warn!(reason = reason.as_str(), kind, "MX_SPOOL_FAILED");
 }
 /// The bytes the API's commit takes in a recipient, on both sides of its one `@`: printable ASCII but the space and the
 /// `@` (`api/src/protocol/mx.ts`, the `recipients` pattern `^[!-?A-~]+@[!-?A-~]+$`).
@@ -514,34 +714,48 @@ fn recordable(address: &str) -> bool {
     address.len() <= RECIPIENT_LENGTH
         && parts.is_some_and(|(local, host)| part(local) && part(host))
 }
-/// Bytes of the disk budget and of a network's share of it, when there are that many.
+/// Bytes of the disk budget and of a network's share of it, or which of them hasn't that many.
 fn share(
     budget: &Arc<Semaphore>,
     network: &Arc<Semaphore>,
     bytes: usize,
-) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
-    let bytes = bytes.try_into().ok()?;
-    let all = budget.clone().try_acquire_many_owned(bytes).ok()?;
-    Some((all, network.clone().try_acquire_many_owned(bytes).ok()?))
-}
-fn ms(since: Instant) -> u64 {
-    since.elapsed().as_millis() as u64
+) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), Reason> {
+    let bytes = bytes.try_into().map_err(|_| Reason::SpoolBytesGlobal)?;
+    let all = budget.clone().try_acquire_many_owned(bytes);
+    let all = all.map_err(|_| Reason::SpoolBytesGlobal)?;
+    let ours = network.clone().try_acquire_many_owned(bytes);
+    Ok((all, ours.map_err(|_| Reason::SpoolBytesNet)?))
 }
 
 impl Message {
     fn deadline(&self) -> Instant {
-        let whole = DATA + Duration::from_secs(self.received / DATA_RATE);
-        crate::transfer_deadline(self.started + whole, DATA_IDLE, self.last)
+        crate::transfer_deadline(self.whole(), DATA_IDLE, self.last)
     }
-    /// Takes the bytes out of `body`. False once the message can't be kept.
-    async fn keep(&mut self, body: &mut Vec<u8>, budget: &Arc<Semaphore>) -> bool {
+    /// When the whole message is due.
+    fn whole(&self) -> Instant {
+        self.started + DATA + Duration::from_secs(self.received / DATA_RATE)
+    }
+    /// Which of its limits ran out.
+    fn timed_out(&self) -> Reason {
+        if self.whole() <= self.last + DATA_IDLE {
+            Reason::TimeoutDataTotal
+        } else {
+            Reason::TimeoutDataIdle
+        }
+    }
+    /// Takes the bytes out of `body`; why the message can't be kept once it can't.
+    async fn keep(&mut self, body: &mut Vec<u8>, budget: &Arc<Semaphore>) -> Result<(), Reason> {
         let data = take(body);
         let Some((mut spool, mut all, mut ours)) = self.kept.take() else {
-            return false;
+            return Err(self.log.spool_reason.unwrap_or(Reason::SpoolWrite));
         };
-        let Some((more, more_ours)) = share(budget, &self.network, data.len()) else {
-            tracing::warn!(id = self.id, "MX_SPOOL_FULL");
-            return false;
+        let (more, more_ours) = match share(budget, &self.network, data.len()) {
+            Ok(shares) => shares,
+            Err(reason) => {
+                tracing::warn!(reason = reason.as_str(), "MX_SPOOL_FULL");
+                self.log.spool_reason = Some(reason);
+                return Err(reason);
+            }
         };
         all.merge(more);
         ours.merge(more_ours);
@@ -551,29 +765,14 @@ impl Message {
             Ok(empty) => {
                 *body = empty;
                 self.kept = Some((spool, all, ours));
-                true
+                Ok(())
             }
             Err(error) => {
-                tracing::warn!(id = self.id, %error, "MX_SPOOL_FAILED");
-                false
+                spool_failed(Reason::SpoolWrite, &error);
+                self.log.spool_reason = Some(Reason::SpoolWrite);
+                Err(Reason::SpoolWrite)
             }
         }
-    }
-    /// The one line about a finished message. Never addresses or content.
-    fn log(&self, size: u64, outcome: &str, took: &Took) {
-        tracing::info!(
-            id = self.id,
-            size,
-            outcome,
-            data_ms = took.data,
-            slot_ms = took.slot,
-            checks_ms = took.checks,
-            ask_ms = took.ask,
-            store_ms = took.store,
-            commit_ms = took.commit,
-            hosts = self.hosts,
-            "MX_MESSAGE"
-        );
     }
 }
 
@@ -682,6 +881,7 @@ fn clean(value: &str, most: usize) -> String {
 
 #[cfg(test)]
 pub mod tests {
+    use super::super::records::Budgets;
     use super::super::{
         api::Verdict,
         checks::tests::{Scan, Scripted},
@@ -690,6 +890,7 @@ pub mod tests {
     };
     use super::*;
     use crate::admission::Caps;
+    use anyhow::Result;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use futures_util::future::join_all;
     use serde_json::{Value, json};
@@ -796,11 +997,21 @@ pub mod tests {
             let store = FakeStore::start().await;
             let api = FakeApi::start(Some(&store)).await;
             api.claim(HOST);
+            let records = Arc::new(Records::new(
+                None,
+                Budgets {
+                    connections: settings.caps.total,
+                    spool_bytes: settings.spool,
+                    check_slots: settings.scans,
+                    handshakes: settings.handshakes,
+                },
+                None,
+            ));
             let server = Arc::new(Server {
                 hostname: "mx.example.net".into(),
                 limits: settings.limits,
                 tls: settings.tls.then(|| TlsAcceptor::from(Arc::new(tls))),
-                api: Api::new(&api.url, KEY.into(), ready.clone()).unwrap(),
+                api: Api::new(&api.url, KEY.into(), ready.clone(), records.clone()).unwrap(),
                 store: store::tests::client(&store, &ready).await,
                 checks,
                 ready,
@@ -816,6 +1027,7 @@ pub mod tests {
                 spool: Arc::new(Semaphore::new(settings.spool)),
                 networks: Networks::new(settings.network.unwrap_or(settings.spool / 4)),
                 connections: Arc::new(Mutex::new(admission::Limits::new(settings.caps))),
+                records,
             });
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let health = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -843,7 +1055,8 @@ pub mod tests {
             let (server, stop) = (self.server.clone(), self.stop.subscribe());
             let (accepted, ip) = (listener.accept().await.unwrap().0, ip.parse().unwrap());
             let handshakes = Semaphore::new(4);
-            tokio::spawn(async move { serve(&server, accepted, ip, &handshakes, stop).await });
+            let at = Instant::now();
+            tokio::spawn(async move { serve(&server, accepted, ip, at, &handshakes, stop).await });
             let stream: Stream = Box::new(tcp.unwrap());
             Client {
                 stream: BufReader::new(stream),
@@ -904,6 +1117,40 @@ pub mod tests {
             }
             assert_eq!(self.store.refused(), Vec::<String>::new());
             assert_eq!(self.api.refused(), Vec::<String>::new());
+            // Every reply recorded so far has its reason, and a permanent refusal is one of the allowlist.
+            for record in self.server.records.kept.lock().unwrap().iter() {
+                let counts = record["reply_counts"].as_object().into_iter().flatten();
+                for key in counts.map(|(key, _)| key.as_str()) {
+                    let (answer, _) = key.rsplit_once(':').unwrap();
+                    let ((stage, code), reason) = answer
+                        .split_once(':')
+                        .map(|(a, r)| (a.split_once('/').unwrap(), r))
+                        .unwrap();
+                    assert!(
+                        answer_of(stage, code.parse().unwrap(), reason).allowed(),
+                        "{key}"
+                    );
+                }
+                if let Some(code) = record["reply_code"].as_u64() {
+                    let (stage, reason) = (&record["stage"], &record["reason"]);
+                    let answer = answer_of(
+                        stage.as_str().unwrap(),
+                        code as u16,
+                        reason.as_str().unwrap(),
+                    );
+                    assert!(answer.allowed(), "{record}");
+                }
+            }
+        }
+        /// The records with this code, so far.
+        pub fn records(&self, code: &str) -> Vec<Value> {
+            let kept = self.server.records.kept.lock().unwrap();
+            kept.iter().filter(|r| r["code"] == code).cloned().collect()
+        }
+        /// Waits for this many records with this code.
+        pub async fn recorded(&self, code: &str, n: usize) -> Vec<Value> {
+            until(|| self.records(code).len() >= n).await;
+            self.records(code)
         }
         pub fn no_network_holds_anything(&self) -> bool {
             let shares = self.server.networks.shares.lock().unwrap();
@@ -1018,6 +1265,14 @@ pub mod tests {
     pub async fn healthy(addr: SocketAddr, status: &str) {
         while health(addr).await != status {
             sleep(Duration::from_millis(50)).await;
+        }
+    }
+    /// The answer a record names.
+    pub fn answer_of(stage: &str, code: u16, reason: &str) -> Answer {
+        Answer {
+            stage: *Stage::ALL.iter().find(|s| s.as_str() == stage).unwrap(),
+            code,
+            reason: *Reason::ALL.iter().find(|r| r.as_str() == reason).unwrap(),
         }
     }
     pub fn accepted(reply: &str) -> Option<&str> {
@@ -1667,6 +1922,14 @@ pub mod tests {
         assert_eq!(client.reply().await, "");
         assert_eq!((lab.store.put.calls(), lab.api.commit.calls()), (0, 0));
         lab.holds(&[]);
+        // Both records say the drain's end cut them off.
+        let message = &lab.recorded("MX_MESSAGE", 1).await[0];
+        let session = &lab.recorded("MX_SESSION", 1).await[0];
+        assert_eq!(
+            (&message["close_reason"], &message["write_state"]),
+            (&json!("drain_cutoff"), &json!("none"))
+        );
+        assert_eq!(session["close_reason"], "drain_cutoff");
         lab.task.await.unwrap().unwrap();
         Lab::start().await.delivers().await;
     }
@@ -2143,6 +2406,7 @@ pub mod tests {
             let subscriber = tracing_subscriber::fmt()
                 .json()
                 .flatten_event(true)
+                .map_event_format(super::super::records::Lines)
                 .with_writer(move || writer.clone())
                 .finish();
             let guard = tracing::subscriber::set_default(subscriber);
@@ -2150,12 +2414,12 @@ pub mod tests {
             tracing::callsite::rebuild_interest_cache();
             (log, guard)
         }
-        /// The lines with this message.
+        /// The lines with this message, or records with this code.
         pub fn lines(&self, message: &str) -> Vec<Value> {
             let text = self.text();
             let lines = text.lines().map(|line| serde_json::from_str(line).unwrap());
             lines
-                .filter(|line: &Value| line["message"] == message)
+                .filter(|line: &Value| line["message"] == message || line["code"] == message)
                 .collect()
         }
         /// A server whose log lines are kept, from after its first message.
@@ -2171,14 +2435,26 @@ pub mod tests {
         fn text(&self) -> String {
             String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
         }
-        /// The lines about finished messages.
-        fn messages(&self) -> Vec<Value> {
-            self.lines("MX_MESSAGE")
-        }
+    }
+    /// The fields of a record that tell what happened, as one string.
+    fn told(record: &Value) -> String {
+        let field = |name: &str| match &record[name] {
+            Value::String(text) => text.clone(),
+            Value::Null => "-".into(),
+            other => other.to_string(),
+        };
+        let fields = [
+            "stage",
+            "reply_code",
+            "reason",
+            "write_state",
+            "close_reason",
+        ];
+        fields.map(field).join(" ")
     }
     #[tokio::test]
-    async fn the_log_line_tells_a_message_recorded_nowhere_from_a_failed_commit() {
-        let (log, _guard, lab) = Log::lab().await;
+    async fn a_message_recorded_nowhere_is_told_from_a_failed_commit() {
+        let lab = Lab::start().await;
         // The API answers that it recorded nothing.
         let mut client = lab.open().await;
         client.envelope(&[TO]).await.unwrap();
@@ -2188,13 +2464,396 @@ pub mod tests {
         lab.api.claim(HOST);
         lab.api.commit.always(Fault::Status(500));
         assert_eq!(fast(lab.deliver(BODY)).await, LATER);
-        let outcomes: Vec<_> = log
-            .messages()
-            .iter()
-            .map(|l| l["outcome"].clone())
-            .collect();
-        assert_eq!(outcomes, ["not_recorded", "commit failed"]);
+        let messages = lab.recorded("MX_MESSAGE", 2).await;
+        let ended: Vec<_> = messages.iter().map(told).collect();
+        assert_eq!(
+            ended,
+            [
+                "eod 451 commit_zero written -",
+                "eod 451 commit_server_error written -"
+            ]
+        );
+        assert_eq!(messages[0]["commit_state"], "zero");
+        assert_eq!(messages[1]["commit_state"], "unknown");
+        assert_eq!(messages[1]["last_rpc_reason"], "commit_server_error");
+        assert!(messages[1]["commit_tries"].as_u64().unwrap() > 1);
         lab.holds(&[]);
+    }
+    /// One record per connection and one per message, with counts that add up over several transactions.
+    #[tokio::test]
+    async fn a_session_and_its_messages_are_recorded_once_each() {
+        let lab = Lab::start().await;
+        let mut client = lab.open().await;
+        for _ in 0..2 {
+            client.envelope(&[TO]).await.unwrap();
+            let reply = client.data(BODY).await;
+            lab.arrived(&reply, BODY);
+        }
+        assert_eq!(client.say("RSET").await, "250 2.0.0 Ok");
+        assert_eq!(client.say("QUIT").await, "221 2.0.0 Bye");
+        let sessions = lab.recorded("MX_SESSION", 1).await;
+        let messages = lab.records("MX_MESSAGE");
+        assert_eq!((sessions.len(), messages.len()), (1, 2));
+        let session = &sessions[0];
+        assert_eq!(told(session), "command 221 quit written quit");
+        assert_eq!(session["reply_class"], 2);
+        let counts = [
+            ("commands", 9),
+            ("mail_n", 2),
+            ("rcpt_n", 2),
+            ("data_n", 2),
+            ("accepted_n", 2),
+        ];
+        for (field, count) in counts {
+            assert_eq!(session[field], count, "{field}");
+        }
+        assert_eq!(
+            session["reply_counts"],
+            json!({
+                "connect/220:ok:written": 1,
+                "command/250:ok:written": 1,
+                "mail/250:ok:written": 2,
+                "rcpt/250:ok:written": 2,
+                "data/354:ok:written": 2,
+                "eod/250:accepted:written": 2,
+                "command/250:reset:written": 1,
+                "command/221:quit:written": 1,
+            })
+        );
+        let replies: u64 = session["reply_counts"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|n| n.as_u64().unwrap())
+            .sum();
+        assert_eq!(replies, 12);
+        for field in ["connect_ms", "greeting_ms", "session_ms"] {
+            assert!(session[field].is_u64(), "{field}");
+        }
+        assert!(session["tls_ms"].is_null() && session["tls_wait_ms"].is_null());
+        for (n, message) in messages.iter().enumerate() {
+            assert_eq!(told(message), "eod 250 accepted written -");
+            assert_eq!(message["session"], session["session"]);
+            assert_eq!(message["body_bytes"], BODY.len());
+            assert_eq!(message["rcpt_n"], 1);
+            assert_eq!(
+                (&message["store_tries"], &message["commit_tries"]),
+                (&json!(1), &json!(1))
+            );
+            assert_eq!(
+                (&message["store_state"], &message["commit_state"]),
+                (&json!("stored"), &json!("recorded"))
+            );
+            assert_eq!(
+                message["verdicts"],
+                json!({"spf":"PROCESSING_FAILED","dkim":"PROCESSING_FAILED","dmarc":"PROCESSING_FAILED","spam":"PASS","virus":"PASS"})
+            );
+            let reached = [
+                "greeting_ms",
+                "mail_ms",
+                "rcpt_ms",
+                "data_ms",
+                "eod_ms",
+                "slot_ms",
+                "checks_ms",
+                "store_ms",
+                "commit_ms",
+                "reply_ms",
+                "mail_to_250_ms",
+                "dot_to_250_ms",
+            ];
+            for field in reached {
+                assert!(message[field].is_u64(), "{field}");
+            }
+            // Not asked, not measured apart yet, and connect to 250 only for the first.
+            for field in ["ask_ms", "spf_ms", "dkim_ms", "dmarc_ms", "tls_ms"] {
+                assert!(message[field].is_null(), "{field}");
+            }
+            assert_eq!(message["connect_to_250_ms"].is_u64(), n == 0);
+            assert_eq!(message["incomplete_stages"], json!([]));
+        }
+        // A record's seq is its own, counted in this boot.
+        let seqs: HashSet<_> = lab
+            .server
+            .records
+            .kept
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs.len(), lab.server.records.kept.lock().unwrap().len());
+        lab.holds(&[]);
+    }
+    /// Each refusal and deferral says why, where it was decided, in the record of its message or its session.
+    #[tokio::test]
+    async fn every_refusal_and_deferral_is_recorded_with_its_reason() {
+        let lab = Lab::with(Settings {
+            limits: Limits {
+                max_size: 64 << 10,
+                ..listen::LIMITS
+            },
+            ..Settings::default()
+        })
+        .await;
+        lab.api.claim("t2.example.net");
+        lab.api.ask("t2.example.net");
+        lab.api.drop("b@t2.example.net");
+        let mut client = lab.open().await;
+        assert!(
+            client
+                .say("MAIL FROM:<s@example.org>")
+                .await
+                .starts_with("250")
+        );
+        assert!(
+            client
+                .say("RCPT TO:<x@elsewhere.example.com>")
+                .await
+                .starts_with("550")
+        );
+        assert!(
+            client
+                .say(&format!("RCPT TO:<\"a b\"@{HOST}>"))
+                .await
+                .starts_with("550")
+        );
+        lab.api.host.script([Fault::Status(500)]);
+        assert_eq!(client.say("RCPT TO:<x@t3.example.net>").await, LOOKUP_LATER);
+        assert!(client.say("RSET").await.starts_with("250"));
+        // Each message ends otherwise.
+        async fn deliver(lab: &Lab, to: &str, body: &[u8]) -> String {
+            let mut client = lab.open().await;
+            client.envelope(&[to]).await.unwrap();
+            fast(client.data(body)).await
+        }
+        let mut ended = vec![];
+        lab.checks.script([Scan::Virus]);
+        ended.push(deliver(&lab, TO, BODY).await);
+        lab.checks
+            .script([Scan::Found(Verdict::Fail, Verdict::Pass)]);
+        ended.push(deliver(&lab, "b@t2.example.net", BODY).await);
+        lab.checks.script([Scan::Unavailable]);
+        ended.push(deliver(&lab, TO, BODY).await);
+        lab.store
+            .put
+            .script([Fault::Status(500), Fault::Status(500)]);
+        ended.push(deliver(&lab, TO, BODY).await);
+        let big = [&vec![b'x'; 64 << 10][..], b"\r\n"].concat();
+        ended.push(deliver(&lab, TO, &big).await);
+        assert_eq!(
+            ended,
+            [
+                "550 5.7.1 Message refused: it contains a virus",
+                NOT_KEPT,
+                LATER,
+                LATER,
+                "552 5.3.4 Message too large"
+            ]
+        );
+        let messages = lab.recorded("MX_MESSAGE", 5).await;
+        let told: Vec<_> = messages.iter().map(told).collect();
+        assert_eq!(
+            told,
+            [
+                "eod 550 official_virus written -",
+                "eod 550 builtin_spam written -",
+                "eod 451 clamd_connect written -",
+                "eod 451 store_server_error written -",
+                "body 552 size_body written -",
+            ]
+        );
+        assert_eq!(messages[0]["store_tries"], 0);
+        assert_eq!(messages[1]["verdicts"]["spam"], "FAIL");
+        assert!(messages[1]["ask_ms"].is_u64());
+        assert_eq!(
+            (&messages[3]["store_tries"], &messages[3]["store_state"]),
+            (&json!(2), &json!("refused"))
+        );
+        assert_eq!(messages[3]["last_rpc_reason"], "store_server_error");
+        assert_eq!(messages[4]["body_bytes"], big.len());
+        assert!(messages[4]["eod_ms"].is_null() && messages[4]["data_ms"].is_u64());
+        // The connection's refusals at RCPT are counted in its record, even after more commands.
+        assert_eq!(client.say("QUIT").await, "221 2.0.0 Bye");
+        let sessions = lab.recorded("MX_SESSION", 6).await;
+        let first = sessions.iter().find(|s| s["rcpt_n"] == 3).unwrap();
+        let counts = &first["reply_counts"];
+        assert_eq!(counts["rcpt/550:unclaimed:written"], 1);
+        assert_eq!(counts["rcpt/550:rcpt_unrecordable:written"], 1);
+        assert_eq!(counts["rcpt/451:lookup_server_error:written"], 1);
+        lab.holds(&[
+            "550 5.7.1 No mail is received here for that domain",
+            "550 5.7.1 Message refused: it contains a virus",
+            NOT_KEPT,
+            "552 5.3.4 Message too large",
+        ]);
+    }
+    /// A DATA that is not begun has a record of its own, at DATA.
+    #[tokio::test]
+    async fn a_busy_data_is_recorded_before_its_354() {
+        for (settings, reason) in [
+            (
+                Settings {
+                    uploads: 0,
+                    ..Settings::default()
+                },
+                "upload_ip",
+            ),
+            (
+                Settings {
+                    network: Some(50),
+                    ..Settings::default()
+                },
+                "spool_bytes_net",
+            ),
+            (
+                Settings {
+                    spool: 50,
+                    network: Some(1 << 20),
+                    ..Settings::default()
+                },
+                "spool_bytes_global",
+            ),
+        ] {
+            let lab = Lab::with(settings).await;
+            assert_eq!(lab.deliver(BODY).await, "452 4.3.1 Busy, try again later");
+            let message = &lab.recorded("MX_MESSAGE", 1).await[0];
+            assert_eq!(told(message), format!("data 452 {reason} written -"));
+            assert!(message["data_ms"].is_null() && message["mail_ms"].is_u64());
+            assert_eq!(message["body_bytes"], 0);
+            lab.holds(&[]);
+        }
+    }
+    /// A message whose client goes away, or that is cut off by the drain, or whose task ends, is recorded without a reply,
+    /// with the stage it was in; and so is its connection.
+    #[tokio::test]
+    async fn a_message_that_ends_without_a_reply_is_recorded_with_why() {
+        for how in ["gone", "silent", "aborted"] {
+            let lab = Lab::start().await;
+            let mut client = lab.open().await;
+            client.envelope(&[TO]).await.unwrap();
+            client.begin().await;
+            // The Received line is on disk at the 354; then the first bytes of the message.
+            let begun = lab.server.spool.available_permits();
+            client.send(b"Subject: x\r\n").await;
+            until(|| lab.server.spool.available_permits() < begun).await;
+            let close = match how {
+                "gone" => {
+                    drop(client);
+                    "peer_eof"
+                }
+                "silent" => {
+                    pass(DATA_IDLE + Duration::from_secs(1)).await;
+                    assert_eq!(client.reply().await, "");
+                    "timeout_data_idle"
+                }
+                _ => {
+                    lab.task.abort();
+                    "task_cancelled"
+                }
+            };
+            let message = &lab.recorded("MX_MESSAGE", 1).await[0];
+            assert_eq!(told(message), format!("body - - none {close}"), "{how}");
+            assert_eq!(message["incomplete_stages"], json!(["data"]));
+            assert!(message["data_ms"].is_u64() && message["store_ms"].is_null());
+            assert!(message["body_bytes"].as_u64().unwrap() > 0, "{message}");
+            let session = &lab.recorded("MX_SESSION", 1).await[0];
+            assert_eq!(session["close_reason"], close, "{how}");
+            assert_eq!(session["reason"], "ok");
+            assert_eq!(lab.server.records.flight.data.now(), 0);
+            lab.holds(&[]);
+        }
+    }
+    #[tokio::test]
+    async fn a_silent_or_departed_client_and_a_stopping_server_end_the_session_with_their_reason() {
+        let lab = Lab::start().await;
+        let mut silent = lab.connect().await;
+        assert_eq!(silent.reply().await, GREETING);
+        pass(FIRST + Duration::from_secs(1)).await;
+        assert_eq!(silent.reply().await, "421 4.4.2 Timeout");
+        let session = &lab.recorded("MX_SESSION", 1).await[0];
+        assert_eq!(
+            told(session),
+            "command 421 timeout_first written timeout_first"
+        );
+        drop(lab.open().await);
+        let sessions = lab.recorded("MX_SESSION", 2).await;
+        assert_eq!(told(&sessions[1]), "command 250 ok written peer_eof");
+        let mut errors = lab.open().await;
+        for _ in 0..9 {
+            assert!(errors.say("HELLO").await.starts_with("500"));
+        }
+        assert_eq!(errors.say("HELLO").await, "421 4.7.0 Too many errors");
+        let sessions = lab.recorded("MX_SESSION", 3).await;
+        assert_eq!(
+            told(&sessions[2]),
+            "command 421 error_limit written error_limit"
+        );
+        assert_eq!(
+            sessions[2]["reply_counts"]["command/500:syntax_verb:written"],
+            9
+        );
+        let mut idle = lab.open().await;
+        lab.stop.send_replace(true);
+        assert_eq!(idle.reply().await, REFUSED);
+        let sessions = lab.recorded("MX_SESSION", 4).await;
+        assert_eq!(told(&sessions[3]), "command 421 draining written draining");
+        lab.holds(&["500 5.5.2 Syntax error"]);
+    }
+    /// No record or other line of the gateway's holds an address, a host name, an IP address, an ID, a hash, a subject or
+    /// a scanner's or an error's words.
+    #[tokio::test]
+    async fn no_log_line_holds_an_address_a_host_an_id_or_an_error() {
+        let (log, _guard, lab) = Log::lab().await;
+        lab.api.claim("t2.example.net");
+        lab.api.ask("t2.example.net");
+        let mut client = lab.open().await;
+        let to = ["secret@t1.example.net", "b@t2.example.net"];
+        client.envelope(&to).await.unwrap();
+        let reply = client.data(BODY).await;
+        let id = accepted(&reply).unwrap().to_owned();
+        // Failures of every kind write their own lines.
+        lab.store.put.script([Fault::Status(500), Fault::Close]);
+        assert_eq!(fast(lab.deliver(BODY)).await, LATER);
+        lab.api.commit.script([Fault::Status(422)]);
+        assert_eq!(lab.deliver(BODY).await, LATER);
+        lab.api.drops.script([Fault::Status(500)]);
+        lab.checks.script([Scan::Virus]);
+        assert!(lab.deliver(BODY).await.starts_with("550"));
+        lab.api.host.script([Fault::Close]);
+        let mut other = lab.open().await;
+        assert!(
+            other
+                .say("MAIL FROM:<s@example.org>")
+                .await
+                .starts_with("250")
+        );
+        assert_eq!(other.say("RCPT TO:<x@t3.example.net>").await, LOOKUP_LATER);
+        assert_eq!(other.say("QUIT").await, "221 2.0.0 Bye");
+        assert_eq!(client.say("QUIT").await, "221 2.0.0 Bye");
+        lab.recorded("MX_SESSION", 6).await;
+        let text = log.text();
+        assert!(
+            text.contains("MX_MESSAGE") && text.contains("MX_SESSION"),
+            "{text}"
+        );
+        let sha = hex::encode(Sha256::digest(BODY));
+        for private in [
+            "@",
+            "secret",
+            "example.net",
+            "example.org",
+            "127.0.0.1",
+            &id,
+            "mx-",
+            &sha,
+            "Hello",
+            "c.example.org",
+        ] {
+            let line = text.lines().find(|line| line.contains(private));
+            assert!(line.is_none(), "{private} in {line:?}");
+        }
+        lab.holds(&["550 5.7.1 Message refused: it contains a virus"]);
     }
     #[tokio::test]
     async fn a_message_the_api_drops_is_refused_for_good_and_not_stored() {
@@ -2335,40 +2994,6 @@ pub mod tests {
             let reply = client.data(BODY).await;
             assert!(accepted(&reply).is_some(), "{reply}");
             assert_eq!(lab.api.drops.calls(), calls, "{to:?}");
-        }
-        lab.holds(&[]);
-    }
-    #[tokio::test]
-    async fn the_log_line_has_hosts_but_no_addresses_and_no_content() {
-        let (log, _guard, lab) = Log::lab().await;
-        lab.api.claim("t2.example.net");
-        let mut client = lab.open().await;
-        let to = [
-            "secret@t1.example.net",
-            "b@t2.example.net",
-            "c@t1.example.net",
-        ];
-        client.envelope(&to).await.unwrap();
-        let reply = client.data(BODY).await;
-        let id = accepted(&reply).unwrap();
-        let (text, lines) = (log.text(), log.messages());
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0]["id"], id);
-        assert_eq!(lines[0]["outcome"], "accepted");
-        assert_eq!(lines[0]["hosts"], "t1.example.net,t2.example.net");
-        assert_eq!(lines[0]["size"], lab.store.object(id).unwrap().bytes.len());
-        for stage in [
-            "data_ms",
-            "slot_ms",
-            "checks_ms",
-            "ask_ms",
-            "store_ms",
-            "commit_ms",
-        ] {
-            assert!(lines[0][stage].is_u64());
-        }
-        for private in ["secret", "Hello", "s@example.org"] {
-            assert!(!text.contains(private));
         }
         lab.holds(&[]);
     }

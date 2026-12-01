@@ -8,6 +8,7 @@ use super::{
     spool::Stored,
 };
 use anyhow::Result;
+use mailgw_core::reason::Reason;
 use std::{net::IpAddr, sync::Arc, time::Duration};
 use tokio::time::timeout;
 
@@ -21,8 +22,17 @@ pub enum Checked {
     CutOff(Verdicts),
     /// An official signature matched: the one refusal for good that the server makes of content by itself.
     Virus,
-    /// The scanners aren't working, which is not the same as slow: the sender keeps the message.
-    Unavailable,
+    /// The scanners aren't working, for this reason, which is not the same as slow: the sender keeps the message.
+    Unavailable(Reason),
+}
+
+/// What a run found besides its verdicts, for the message's record.
+#[derive(Debug, Default)]
+pub struct Report {
+    /// Why a verdict is no plain one: a half that was cut off, a scan that was skipped or didn't finish.
+    pub causes: Vec<Reason>,
+    pub rspamd_ms: Option<u64>,
+    pub clamd_ms: Option<u64>,
 }
 
 /// A whole message and how it came.
@@ -75,7 +85,7 @@ impl Checks {
             Scanner::new(&config.clamd_addr, &config.rspamd_url, ready)?,
         ))
     }
-    pub async fn run(&self, mail: &Mail<'_>) -> Checked {
+    pub async fn run(&self, mail: &Mail<'_>) -> (Checked, Report) {
         match self {
             Self::Real(auth, scanner) => {
                 let envelope = mail.envelope();
@@ -87,6 +97,16 @@ impl Checks {
             Self::Faked(faked) => both(mail, faked.verify(mail), faked.scan(mail)).await,
             #[cfg(test)]
             Self::Scripted(scripted) => both(mail, scripted.verify(), scripted.scan(mail)).await,
+        }
+    }
+    /// Bytes of messages being verified now, and the most there may be.
+    pub fn auth_bytes(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Real(auth, _) => Some(auth.bytes()),
+            #[cfg(test)]
+            Self::Faked(faked) => Some(faked.auth_bytes()),
+            #[cfg(test)]
+            Self::Scripted(_) => None,
         }
     }
     /// Whether the scanners scan again.
@@ -107,23 +127,41 @@ async fn both(
     mail: &Mail<'_>,
     auth: impl Future<Output = auth::Verdicts>,
     scan: impl Future<Output = Result<Scan, Unavailable>>,
-) -> Checked {
+) -> (Checked, Report) {
+    let mut report = Report::default();
     let auth = async { Ok(timeout(BUDGET, auth).await) };
     let scan = async {
         match timeout(BUDGET, scan).await {
-            Ok(Ok(scan)) => match scan.virus {
-                Virus::Found { official: true } => Err(Checked::Virus),
-                Virus::Found { official: false } => Ok(Some((scan.spam, Verdict::Fail))),
-                Virus::Unfinished => Ok(Some((scan.spam, Verdict::ProcessingFailed))),
-                Virus::Clean => Ok(Some((scan.spam, Verdict::Pass))),
-            },
-            Ok(Err(Unavailable)) => Err(Checked::Unavailable),
+            Ok(Ok(scan)) => {
+                let verdict = match scan.virus {
+                    Virus::Found { official: true } => return Err(Checked::Virus),
+                    Virus::Found { official: false } => Verdict::Fail,
+                    Virus::Unfinished => Verdict::ProcessingFailed,
+                    Virus::Clean => Verdict::Pass,
+                };
+                Ok(Some((scan.spam, verdict, scan)))
+            }
+            Ok(Err(Unavailable(reason))) => Err(Checked::Unavailable(reason)),
             Err(_) => Ok(None),
         }
     };
     let (auth, scan) = match tokio::try_join!(auth, scan) {
         Ok(checked) => checked,
-        Err(decided) => return decided,
+        Err(decided) => return (decided, report),
+    };
+    if auth.is_err() {
+        report.causes.push(Reason::ChecksDeadline);
+    }
+    let scan = match scan {
+        Some((spam, virus, scan)) => {
+            report.causes.extend(scan.causes);
+            (report.rspamd_ms, report.clamd_ms) = (scan.rspamd_ms, scan.clamd_ms);
+            Some((spam, virus))
+        }
+        None => {
+            report.causes.push(Reason::ScanDeadline);
+            None
+        }
     };
     let mut auth = auth.unwrap_or(auth::Verdicts {
         spf: Verdict::ProcessingFailed,
@@ -144,10 +182,11 @@ async fn both(
     };
     // A scan that was cut off says nothing about whether the scanners work; an authentication that was doesn't either,
     // but the scanners' answer does.
-    match scan {
+    let checked = match scan {
         Some(_) => Checked::Verdicts(verdicts),
         None => Checked::CutOff(verdicts),
-    }
+    };
+    (checked, report)
 }
 
 #[cfg(test)]
@@ -239,7 +278,7 @@ pub mod tests {
             let works = !matches!(scan, Scan::Unavailable);
             self.ready.report(Dependency::Scanner, works);
             let (spam, virus) = match scan {
-                Scan::Unavailable => return Err(Unavailable),
+                Scan::Unavailable => return Err(Unavailable(Reason::ClamdConnect)),
                 Scan::Pass | Scan::Delay(_) => (Verdict::Pass, Virus::Clean),
                 Scan::Virus => (Verdict::Pass, Virus::Found { official: true }),
                 Scan::Found(spam, virus) => {
@@ -251,7 +290,7 @@ pub mod tests {
                     (spam, virus)
                 }
             };
-            Ok(scan::Scan { spam, virus })
+            Ok(scan::Scan::new(spam, virus))
         }
         pub fn probe(&self) -> bool {
             !matches!(self.runs.lock().unwrap().then, Scan::Unavailable)
@@ -266,6 +305,9 @@ pub mod tests {
         slow: Duration,
     }
     impl Faked {
+        pub fn auth_bytes(&self) -> (u64, u64) {
+            self.auth.bytes()
+        }
         pub async fn verify(&self, mail: &Mail<'_>) -> auth::Verdicts {
             sleep(self.late).await;
             let envelope = mail.envelope();
@@ -771,7 +813,7 @@ pub mod tests {
         for (delay, passed) in [(14, true), (16, false)] {
             scripted.script([Scan::Delay(Duration::from_secs(delay))]);
             let start = Instant::now();
-            let verdicts = match fast(checks.run(&mail)).await {
+            let verdicts = match fast(checks.run(&mail)).await.0 {
                 Checked::Verdicts(verdicts) if passed => verdicts,
                 Checked::CutOff(verdicts) if !passed => verdicts,
                 checked => panic!("{checked:?}"),

@@ -2,10 +2,12 @@
 use super::{
     api::Verdict,
     ready::{Dependency, Ready},
+    records::ms,
     spool::Stored,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
+use mailgw_core::reason::Reason;
 use reqwest::{
     Body, Client, ClientBuilder, Response, StatusCode, Url, header::CONTENT_LENGTH,
     redirect::Policy,
@@ -16,7 +18,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
     sync::watch,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 
 const CONNECT: Duration = Duration::from_secs(2);
@@ -50,6 +52,23 @@ pub struct Meta<'a> {
 pub struct Scan {
     pub spam: Verdict,
     pub virus: Virus,
+    /// Why a verdict is what it is, when it isn't a plain one: a scan that was skipped or didn't finish, a match that
+    /// isn't official.
+    pub causes: Vec<Reason>,
+    /// How long each scanner took.
+    pub rspamd_ms: Option<u64>,
+    pub clamd_ms: Option<u64>,
+}
+impl Scan {
+    pub fn new(spam: Verdict, virus: Virus) -> Self {
+        Self {
+            spam,
+            virus,
+            causes: vec![],
+            rspamd_ms: None,
+            clamd_ms: None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -63,9 +82,48 @@ pub enum Virus {
     Unfinished,
 }
 
-/// A scanner can't be reached, broke off, hangs or isn't doing its job; the sender keeps the message and tries again.
+/// A scanner can't be reached, broke off, hangs or isn't doing its job, for this reason; the sender keeps the message and
+/// tries again.
 #[derive(Debug, PartialEq)]
-pub struct Unavailable;
+pub struct Unavailable(pub Reason);
+
+/// How a scanner failed, said where it failed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fail {
+    Connect,
+    Stall,
+    Http,
+}
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Connect => "no connection",
+            Self::Stall => "stalled",
+            Self::Http => "HTTP failed",
+        })
+    }
+}
+/// The scanner's reason for a failure: connect, stall, HTTP, or else that it didn't answer as the protocol says.
+fn failed(error: &anyhow::Error, [connect, stall, http, protocol]: [Reason; 4]) -> Reason {
+    match error.downcast_ref::<Fail>() {
+        Some(Fail::Connect) => connect,
+        Some(Fail::Stall) => stall,
+        Some(Fail::Http) => http,
+        None => protocol,
+    }
+}
+const CLAMD: [Reason; 4] = [
+    Reason::ClamdConnect,
+    Reason::ClamdStall,
+    Reason::ClamdProtocol,
+    Reason::ClamdProtocol,
+];
+const RSPAMD: [Reason; 4] = [
+    Reason::RspamdConnect,
+    Reason::RspamdStall,
+    Reason::RspamdHttp,
+    Reason::RspamdProtocol,
+];
 
 pub struct Scanner {
     clamd: String,
@@ -91,14 +149,28 @@ impl Scanner {
     /// Runs both scanners; the caller limits the time, and a scan it gives up on is not reported as a failure. A scan is
     /// one report: one working scanner must not hide that the other is down.
     pub async fn scan(&self, stored: &Stored, meta: &Meta<'_>) -> Result<Scan, Unavailable> {
-        let scan = tokio::try_join!(self.spam(stored, meta), self.virus(stored, meta.id));
+        let start = Instant::now();
+        let spam = async { Ok::<_, Reason>((self.spam(stored, meta).await?, ms(start))) };
+        let virus = async { Ok((self.virus(stored).await?, ms(start))) };
+        let scan = tokio::try_join!(spam, virus);
         self.ready.report(Dependency::Scanner, scan.is_ok());
         match scan {
-            Ok((spam, virus)) => Ok(Scan { spam, virus }),
-            Err(error) => {
-                let error = format!("{error:#}");
-                tracing::warn!(id = meta.id, error, "MX_SCAN_FAILED");
-                Err(Unavailable)
+            Ok((((spam, cause), rspamd_ms), (virus, clamd_ms))) => {
+                let virus_cause = match virus {
+                    Virus::Unfinished => Some(Reason::ClamdIncomplete),
+                    Virus::Found { official: false } => Some(Reason::ClamdUnofficial),
+                    Virus::Clean | Virus::Found { official: true } => None,
+                };
+                Ok(Scan {
+                    causes: cause.into_iter().chain(virus_cause).collect(),
+                    rspamd_ms: Some(rspamd_ms),
+                    clamd_ms: Some(clamd_ms),
+                    ..Scan::new(spam, virus)
+                })
+            }
+            Err(reason) => {
+                tracing::warn!(reason = reason.as_str(), "MX_SCAN_FAILED");
+                Err(Unavailable(reason))
             }
         }
     }
@@ -114,13 +186,13 @@ impl Scanner {
             id: "probe",
         };
         let clamd = async {
-            let virus = self.instream(chunks(), meta.id).await?;
+            let virus = self.instream(chunks()).await?;
             ensure!(virus == Virus::Clean, "{virus:?}");
             Ok(())
         };
         let rspamd = async {
             let action = self.checkv2(chunks(), SMALL.len() as u64, &meta).await?;
-            ensure!(action.is_some(), "not scanned");
+            ensure!(action.is_ok(), "not scanned");
             Ok(())
         };
         let both = timeout(PROBE, async { tokio::try_join!(clamd, rspamd) });
@@ -129,17 +201,17 @@ impl Scanner {
 
     async fn connect(&self) -> Result<TcpStream> {
         let clamd = connected(TcpStream::connect(&self.clamd)).await?;
-        clamd.set_nodelay(true)?;
+        clamd.set_nodelay(true).context(Fail::Connect)?;
         Ok(clamd)
     }
-    async fn virus(&self, stored: &Stored, id: &str) -> Result<Virus> {
-        let scan = self.instream(stored.chunks(), id).await;
-        scan.context("clamd")
+    async fn virus(&self, stored: &Stored) -> Result<Virus, Reason> {
+        let scan = self.instream(stored.chunks()).await;
+        scan.map_err(|error| failed(&error, CLAMD))
     }
-    async fn instream(&self, chunks: impl Chunks, id: &str) -> Result<Virus> {
+    async fn instream(&self, chunks: impl Chunks) -> Result<Virus> {
         let mut clamd = self.connect().await?;
         let (read, write) = clamd.split();
-        exchange(read, write, chunks, id).await
+        exchange(read, write, chunks).await
     }
 
     /// rspamd's action, in SES's meanings. It doesn't refuse a message during SMTP by itself, but the API drops mail for
@@ -158,28 +230,37 @@ impl Scanner {
     /// least 40 MiB, the largest object there is, and clamd's `AlertExceedsMax yes`. Without that clamd answers `OK` for a
     /// message with parts past its other limits (files in an archive, nesting, a file's size), which it never scanned;
     /// with it, it names `Heuristics.Limits.Exceeded` instead, which is an unfinished scan.
-    async fn spam(&self, stored: &Stored, meta: &Meta<'_>) -> Result<Verdict> {
+    /// The verdict, and why it is no plain one when it isn't.
+    async fn spam(
+        &self,
+        stored: &Stored,
+        meta: &Meta<'_>,
+    ) -> Result<(Verdict, Option<Reason>), Reason> {
         let scan = self.checkv2(stored.chunks(), stored.size, meta).await;
-        let action = scan.context("rspamd")?;
+        let action = scan.map_err(|error| failed(&error, RSPAMD))?;
         Ok(match action.as_deref() {
-            Some("no action") => Verdict::Pass,
-            Some("greylist") => Verdict::Gray,
-            Some("add header" | "rewrite subject" | "reject") => Verdict::Fail,
-            Some(action) => {
-                tracing::warn!(id = meta.id, action, "MX_SPAM_SCAN_UNFINISHED");
-                Verdict::ProcessingFailed
+            Ok("no action") => (Verdict::Pass, None),
+            Ok("greylist") => (Verdict::Gray, None),
+            Ok("add header" | "rewrite subject" | "reject") => (Verdict::Fail, None),
+            Ok(action) => {
+                let reason = match action {
+                    "soft reject" => Reason::RspamdSoftReject,
+                    _ => Reason::RspamdAction,
+                };
+                tracing::warn!(reason = reason.as_str(), "MX_SPAM_SCAN_UNFINISHED");
+                (Verdict::ProcessingFailed, Some(reason))
             }
             // checkv2 has said why.
-            None => Verdict::ProcessingFailed,
+            Err(reason) => (Verdict::ProcessingFailed, Some(*reason)),
         })
     }
-    /// The action for a message that rspamd scanned.
+    /// The action for a message that rspamd scanned, or why it didn't.
     async fn checkv2(
         &self,
         chunks: impl Chunks + 'static,
         size: u64,
         meta: &Meta<'_>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Result<String, Reason>> {
         #[derive(Deserialize)]
         struct Answer {
             action: String,
@@ -209,34 +290,49 @@ impl Scanner {
             progress.send_replace(());
         });
         let response = tokio::select! {
-            response = request.body(Body::wrap_stream(body)).send() => response?,
-            () = stalled(taken) => bail!("stalled"),
+            response = request.body(Body::wrap_stream(body)).send() => response.map_err(|error| {
+                anyhow!(if error.is_connect() { Fail::Connect } else { Fail::Http })
+            })?,
+            () = stalled(taken) => bail!(Fail::Stall),
         };
         let status = response.status();
         let answer = match status {
-            StatusCode::OK => serde_json::from_slice(&rspamd_answer(response).await?).ok(),
+            StatusCode::OK => serde_json::from_slice(&rspamd_answer(response).await?)
+                .map_err(|_| Reason::RspamdUnreadable),
             // Over rspamd's limit.
-            StatusCode::PAYLOAD_TOO_LARGE => None,
-            _ => bail!("{status}"),
+            StatusCode::PAYLOAD_TOO_LARGE => Err(Reason::RspamdOversize),
+            _ => bail!(Fail::Http),
         };
-        let (id, status) = (meta.id, status.as_u16());
+        let status = status.as_u16();
         Ok(match answer {
             // Skipped with an action: a rule decided before the others ran (GTUBE is one). Skipped with none: nobody did.
-            Some(Answer {
+            Ok(Answer {
                 action,
                 is_skipped,
                 error: None,
-            }) if !is_skipped || action != "no action" => Some(action),
-            Some(Answer {
+            }) if !is_skipped || action != "no action" => Ok(action),
+            Ok(Answer {
                 is_skipped, error, ..
             }) => {
                 let failed = error.is_some();
-                tracing::warn!(id, status, is_skipped, failed, "MX_SPAM_NOT_SCANNED");
-                None
+                let reason = if failed {
+                    Reason::RspamdError
+                } else {
+                    Reason::RspamdSkipped
+                };
+                let code = reason.as_str();
+                tracing::warn!(
+                    reason = code,
+                    status,
+                    is_skipped,
+                    failed,
+                    "MX_SPAM_NOT_SCANNED"
+                );
+                Err(reason)
             }
-            None => {
-                tracing::warn!(id, status, "MX_SPAM_NOT_SCANNED");
-                None
+            Err(reason) => {
+                tracing::warn!(reason = reason.as_str(), status, "MX_SPAM_NOT_SCANNED");
+                Err(reason)
             }
         })
     }
@@ -256,7 +352,8 @@ fn client() -> ClientBuilder {
 }
 
 async fn connected<T>(connect: impl Future<Output = io::Result<T>>) -> Result<T> {
-    Ok(timeout(CONNECT, connect).await.context("no connection")??)
+    let connected = timeout(CONNECT, connect).await.context(Fail::Connect)?;
+    connected.context(Fail::Connect)
 }
 
 /// Ends once rspamd has taken nothing more of the body, or not answered its end, for [`STALL`].
@@ -276,7 +373,6 @@ async fn exchange(
     read: impl AsyncRead + Unpin,
     mut write: impl AsyncWrite + Unpin,
     chunks: impl Chunks,
-    id: &str,
 ) -> Result<Virus> {
     let mut send = pin!(async {
         let mut chunks = pin!(chunks);
@@ -299,10 +395,11 @@ async fn exchange(
     let (whole, answer) = tokio::select! {
         biased;
         early = &mut answer => (false, early?),
-        whole = &mut send => (whole?, timeout(STALL, answer).await.context("no answer")??),
+        whole = &mut send => (whole?, timeout(STALL, answer).await.context(Fail::Stall)??),
     };
     if answer.ends_with(" ERROR") && answer.contains("size limit exceeded") {
-        tracing::warn!(id, answer, "MX_VIRUS_SCAN_UNFINISHED");
+        let reason = Reason::ClamdLimit.as_str();
+        tracing::warn!(reason, "MX_VIRUS_SCAN_UNFINISHED");
         return Ok(Virus::Unfinished);
     }
     let shown = printable(answer.as_bytes());
@@ -315,18 +412,23 @@ async fn exchange(
     };
     // A limit, not a match: there was content clamd didn't scan.
     if name.starts_with(LIMITS) {
-        tracing::warn!(id, name, "MX_VIRUS_SCAN_UNFINISHED");
+        let reason = Reason::ClamdIncomplete.as_str();
+        tracing::warn!(reason, "MX_VIRUS_SCAN_UNFINISHED");
         return Ok(Virus::Unfinished);
     }
+    // Never the signature's name: whether it is official is all that is decided by it.
     let official = official(name);
-    tracing::info!(id, official, name, "MX_VIRUS_FOUND");
+    tracing::info!(official, "MX_VIRUS_FOUND");
     Ok(Virus::Found { official })
 }
 
 /// Writes it all, and answers whether the connection took it: when it is broken, clamd's answer may still say why.
 async fn take(write: &mut (impl AsyncWrite + Unpin), mut data: &[u8]) -> Result<bool> {
     while !data.is_empty() {
-        match timeout(STALL, write.write(data)).await.context("stalled")? {
+        match timeout(STALL, write.write(data))
+            .await
+            .context(Fail::Stall)?
+        {
             Ok(written @ 1..) => data = &data[written..],
             _ => return Ok(false),
         }
@@ -382,7 +484,8 @@ async fn rspamd_answer(mut response: Response) -> Result<Vec<u8>> {
     let mut body = vec![];
     while let Some(chunk) = timeout(STALL, response.chunk())
         .await
-        .context("stalled")??
+        .context(Fail::Stall)?
+        .context(Fail::Http)?
     {
         if body.len() + chunk.len() > RSPAMD_ANSWER {
             return Ok(vec![]);
@@ -843,7 +946,7 @@ pub mod tests {
             fakes.clamd.script([Early(300_000, answer)]);
             match scan(&fakes.scanner(), &stored).await {
                 Ok(scan) => assert!(unfinished && scan.virus == Virus::Unfinished),
-                Err(Unavailable) => assert!(!unfinished),
+                Err(Unavailable(_)) => assert!(!unfinished),
             }
             let clamd = &fakes.clamd.calls()[0];
             assert!(!clamd.end && clamd.body.len() < bytes.len());
@@ -894,14 +997,14 @@ pub mod tests {
             let fakes = Fakes::start().await;
             fakes.clamd.script([act]);
             let result = scan(&fakes.scanner(), &stored).await;
-            assert_eq!(result.unwrap_err(), Unavailable);
+            assert!(matches!(result, Err(Unavailable(_))), "{result:?}");
             assert_eq!(fakes.clamd.calls().len(), 1);
         }
         let mut fakes = Fakes::start().await;
         let (refused, _held) = refusing().await;
         fakes.clamd_addr = refused;
         let result = scan(&fakes.scanner(), &stored).await;
-        assert_eq!(result.unwrap_err(), Unavailable);
+        assert!(matches!(result, Err(Unavailable(_))), "{result:?}");
     }
     #[tokio::test]
     async fn an_answer_that_is_already_there_is_heard_before_anything_is_sent() {
@@ -911,7 +1014,7 @@ pub mod tests {
         ] {
             let (pulled, chunks) = counted();
             let mut sent = vec![];
-            let scan = exchange(answer, &mut sent, chunks, ID).await;
+            let scan = exchange(answer, &mut sent, chunks).await;
             assert_eq!(scan.ok(), unfinished.then_some(Virus::Unfinished));
             assert_eq!((sent.len(), pulled.load(SeqCst)), (0, 0));
         }
@@ -936,12 +1039,12 @@ pub mod tests {
             let (pulled, chunks) = counted();
             let call = async {
                 if clamd {
-                    let virus = scanner.instream(chunks, ID).await;
+                    let virus = scanner.instream(chunks).await;
                     assert_eq!(virus.unwrap(), Virus::Clean);
                 } else {
                     let size = (CHUNKS * CHUNK) as u64;
                     let spam = scanner.checkv2(chunks, size, &meta(&recipients)).await;
-                    assert_eq!(spam.unwrap().as_deref(), Some("no action"));
+                    assert_eq!(spam.unwrap().as_deref(), Ok("no action"));
                 }
             };
             let release = async {
@@ -969,7 +1072,7 @@ pub mod tests {
                 pending::<()>().await;
             };
             let scan = tokio::select! {
-                scan = timeout(4 * STALL, exchange(answers, write, chunks, ID)) => scan.unwrap(),
+                scan = timeout(4 * STALL, exchange(answers, write, chunks)) => scan.unwrap(),
                 () = clamd => unreachable!(),
             };
             assert_eq!(scan.unwrap_err().to_string(), "stalled");
@@ -1048,7 +1151,7 @@ pub mod tests {
                 .await
                 .expect("no answer within the caller's budget");
             let took = start.elapsed();
-            assert_eq!(result.unwrap_err(), Unavailable);
+            assert!(matches!(result, Err(Unavailable(_))), "{result:?}");
             assert!(took >= STALL && took < Duration::from_secs(15), "{took:?}");
             // One failure leaves the server ready; another half a minute later doesn't.
             assert!(ready.ready());
@@ -1071,7 +1174,7 @@ pub mod tests {
             }
             answer.write_all(b"stream: OK\0").await.unwrap();
         };
-        let (scan, ()) = tokio::join!(exchange(answers, write, chunks, ID), clamd);
+        let (scan, ()) = tokio::join!(exchange(answers, write, chunks), clamd);
         assert_eq!(scan.unwrap(), Virus::Clean);
         assert!(start.elapsed() > 2 * STALL);
     }
@@ -1231,14 +1334,14 @@ pub mod tests {
             let fakes = Fakes::start().await;
             fakes.rspamd.script([act]);
             let result = scan(&fakes.scanner(), &stored).await;
-            assert_eq!(result.unwrap_err(), Unavailable);
+            assert!(matches!(result, Err(Unavailable(_))), "{result:?}");
             assert_eq!(fakes.rspamd.calls().len(), 1);
         }
         let mut fakes = Fakes::start().await;
         let (refused, _held) = refusing().await;
         fakes.rspamd_url = format!("http://{refused}");
         let result = scan(&fakes.scanner(), &stored).await;
-        assert_eq!(result.unwrap_err(), Unavailable);
+        assert!(matches!(result, Err(Unavailable(_))), "{result:?}");
     }
     #[tokio::test]
     async fn rspamd_is_told_about_the_connection_and_the_envelope() {

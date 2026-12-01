@@ -125,12 +125,38 @@ struct Failures {
 }
 const WINDOW: Duration = Duration::from_secs(600);
 const LOCKOUT: Duration = Duration::from_secs(900);
+/// The cap a connection would exceed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Full {
+    Total,
+    Network,
+    Address,
+}
 impl Limits {
     pub fn new(caps: Caps) -> Self {
         Self {
             caps,
             ..Self::default()
         }
+    }
+    /// Connections open now.
+    pub fn open(&self) -> u32 {
+        self.anonymous
+    }
+    /// Which cap a connection from this address would exceed now, as `Slot::take` sees them; none when it fits.
+    pub fn full(&self, ip: IpAddr) -> Option<Full> {
+        let ip = ip.to_canonical();
+        let caps = &self.caps;
+        let pacing_full =
+            caps.paced && !self.accepts.contains_key(&ip) && self.accepts.len() >= 8192;
+        if pacing_full || self.anonymous >= caps.total {
+            return Some(Full::Total);
+        }
+        if self.blocks.get(&network_block(ip)).copied().unwrap_or(0) >= caps.per_subnet {
+            return Some(Full::Network);
+        }
+        let address = self.ips.get(&ip).map_or(0, |(count, _)| *count);
+        (address >= caps.per_ip).then_some(Full::Address)
     }
     /// The sign-in RPCs one login name runs at once: two, the rest wait their turn. Only the sign-in RPC holds a
     /// permit. Keep at most one live pool per login name.

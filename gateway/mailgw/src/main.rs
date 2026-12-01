@@ -626,7 +626,12 @@ fn snapshot_bye(e: mailgw_core::store::Error) -> Reply {
 /// A last reply before the server closes. Unread input at close would reset the connection and could
 /// lose the reply, so the write side closes first and what the client still sends is read and dropped.
 async fn refuse(stream: &mut Stream, reply: &[u8]) {
-    if write(stream, reply).await.is_ok()
+    refused(stream, reply).await;
+}
+/// Writes the reply and closes. Whether the reply was written.
+async fn refused(stream: &mut Stream, reply: &[u8]) -> bool {
+    let written = write(stream, reply).await.is_ok();
+    if written
         && timeout(Duration::from_secs(1), stream.shutdown())
             .await
             .is_ok()
@@ -635,6 +640,7 @@ async fn refuse(stream: &mut Stream, reply: &[u8]) {
         let drain = async { while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {} };
         timeout(Duration::from_secs(2), drain).await.ok();
     }
+    written
 }
 /// A reply, in pieces that each have IO to go out: a long response ends on 30 s without progress, not on its total.
 async fn write(stream: &mut Stream, data: &[u8]) -> Result<()> {
@@ -685,6 +691,8 @@ async fn main() -> Result<()> {
         .with_current_span(false)
         .with_span_list(false)
         .with_target(false)
+        // The MX's records are written as they are (mx/records.rs).
+        .map_event_format(mx::records::Lines)
         .with_writer(std::io::stderr)
         .init();
     match env::var("MAILGW_MODE").as_deref() {

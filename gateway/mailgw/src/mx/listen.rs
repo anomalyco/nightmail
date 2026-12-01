@@ -4,12 +4,16 @@ use super::{
     checks::Checks,
     config::Config,
     ready::{Dependency, Ready},
+    records::{self, Budgets, Count, HOST_EVERY, Records, Written},
     session::{self, HANDSHAKES, Networks, SLOTS_PER_ADDRESS, Server, Shares, UPLOADS, Uploads},
     store::Store,
 };
-use crate::admission::{Caps, Slot};
+use crate::admission::{Caps, Full, Slot};
 use anyhow::Result;
-use mailgw_core::mx::Limits;
+use mailgw_core::{
+    mx::Limits,
+    reason::{Answer, Reason, Stage},
+};
 use std::{
     env,
     net::SocketAddr,
@@ -86,13 +90,25 @@ async fn first_probes(server: &Server) {
 async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
     let ready = Arc::new(Ready::default());
     let checks = Checks::new(&config, ready.clone())?;
+    let budgets = Budgets {
+        connections: config.connections,
+        spool_bytes: config.spool_bytes,
+        check_slots: config.scan_slots,
+        handshakes: HANDSHAKES,
+    };
+    let records = Arc::new(Records::new(config.slot, budgets, config.cert_expires));
     let listener = TcpListener::bind((config.bind, config.port)).await?;
     let health = TcpListener::bind((config.health_bind, config.health_port)).await?;
     let server = Server {
         hostname: config.hostname,
         limits: LIMITS,
         tls: config.tls.map(|tls| TlsAcceptor::from(Arc::new(tls))),
-        api: Api::new(&config.api_url, config.api_token, ready.clone())?,
+        api: Api::new(
+            &config.api_url,
+            config.api_token,
+            ready.clone(),
+            records.clone(),
+        )?,
         store: Store::new(config.store, ready.clone()).await,
         checks,
         ready,
@@ -108,6 +124,7 @@ async fn open(config: Config) -> Result<(Server, TcpListener, TcpListener)> {
             per_ip: PER_IP,
             paced: false,
         }))),
+        records,
     };
     Ok((server, listener, health))
 }
@@ -124,17 +141,28 @@ pub async fn serve(
     // The endpoint keeps answering (unhealthy) while the server drains, so it has a stop signal of its own.
     let (_answering, never) = watch::channel(false);
     background.spawn(async move {
-        if let Err(error) = crate::health_listener(health, answer, never).await {
-            tracing::warn!(%error, "health listener failed");
+        // Never the error's words in the log.
+        if crate::health_listener(health, answer, never).await.is_err() {
+            tracing::warn!("health listener failed");
         }
     });
     background.spawn({
         let (server, stop) = (server.clone(), stop.clone());
         async move {
             let mut tick = interval(HEALTH);
+            // MX_HOST at once, every half minute, and whenever readiness changes.
+            let mut reported: Option<(bool, Instant)> = None;
             loop {
                 tick.tick().await;
-                healthy.send_replace(server.ready.ready() && !*stop.borrow());
+                let stopping = *stop.borrow();
+                let ready = server.ready.ready() && !stopping;
+                healthy.send_replace(ready);
+                let due =
+                    reported.is_none_or(|(was, at)| was != ready || at.elapsed() >= HOST_EVERY);
+                if due {
+                    host(&server, ready, stopping);
+                    reported = Some((ready, Instant::now()));
+                }
             }
         }
     });
@@ -168,22 +196,29 @@ pub async fn serve(
             Some(ended) = connections.join_next() => report(ended),
             Some(ended) = refusals.join_next() => report(ended),
             accepted = listener.accept() => match accepted {
-                Ok((tcp, peer)) => match admit(&server, peer) {
-                    Some(slot) => {
-                        let (server, stop) = (server.clone(), stop.clone());
-                        connections.spawn(async move {
-                            let ended = session::serve(&server, tcp, peer.ip(), &slot.tls, stop);
-                            if let Err(error) = ended.await {
-                                tracing::debug!(%error, "connection ended before QUIT");
-                            }
-                        });
+                Ok((tcp, peer)) => {
+                    let accepted = Instant::now();
+                    match admit(&server, peer) {
+                        Ok(slot) => {
+                            let (server, stop) = (server.clone(), stop.clone());
+                            connections.spawn(async move {
+                                let (ip, tls) = (peer.ip(), &slot.tls);
+                                session::serve(&server, tcp, ip, accepted, tls, stop).await
+                            });
+                        }
+                        Err(reason) if refusals.len() < REFUSALS => {
+                            refusals.spawn(refuse(server.records.clone(), tcp, accepted, reason));
+                        }
+                        // Closed at once, without a reply.
+                        Err(reason) => {
+                            let mut log = server.records.session(accepted);
+                            log.answered(Answer::of(Stage::Connect, reason, UNAVAILABLE), Written::No);
+                            log.end(Reason::RefusalQueueFull);
+                        }
                     }
-                    None if refusals.len() < REFUSALS => {
-                        refusals.spawn(refuse(tcp));
-                    }
-                    None => (),
-                },
+                }
                 Err(error) => {
+                    server.records.count(Count::AcceptError);
                     tracing::warn!(kind = ?error.kind(), "accept deferred");
                     sleep(Duration::from_millis(100)).await;
                 }
@@ -199,19 +234,62 @@ pub async fn serve(
     if drained.await.is_err() {
         tracing::warn!(open = connections.len(), "MX_DRAIN_CUT_OFF");
     }
-    // What is left is closed without a reply: not acknowledged.
+    // What is left is closed without a reply: not acknowledged, and its records say it was cut off.
+    server.records.cut_off();
     connections.shutdown().await;
+    host(&server, false, true);
     Ok(())
 }
-fn admit(server: &Server, peer: SocketAddr) -> Option<Slot> {
+/// A place for a connection, or why there is none.
+fn admit(server: &Server, peer: SocketAddr) -> Result<Slot, Reason> {
     if !server.ready.ready() {
-        return None;
+        return Err(Reason::OutOfService);
     }
-    Slot::take(server.connections.clone(), peer.ip(), Instant::now())
+    let connections = server.connections.clone();
+    Slot::take(connections, peer.ip(), Instant::now()).ok_or_else(|| {
+        let limits = server.connections.lock().unwrap_or_else(|e| e.into_inner());
+        match limits.full(peer.ip()) {
+            Some(Full::Total) => Reason::ConnGlobal,
+            Some(Full::Network) => Reason::ConnNet,
+            Some(Full::Address) => Reason::ConnIp,
+            None => Reason::AdmissionFault,
+        }
+    })
 }
-async fn refuse(tcp: TcpStream) {
+/// A connection refused before its greeting: told so, and recorded.
+async fn refuse(records: Arc<Records>, tcp: TcpStream, accepted: Instant, reason: Reason) {
+    let mut log = records.session(accepted);
     let mut stream: crate::Stream = Box::new(tcp);
-    crate::refuse(&mut stream, UNAVAILABLE).await
+    let written = crate::refused(&mut stream, UNAVAILABLE).await;
+    let answer = Answer::of(Stage::Connect, reason, UNAVAILABLE);
+    log.answered(
+        answer,
+        if written {
+            Written::Yes
+        } else {
+            Written::Failed
+        },
+    );
+    log.end(if written { reason } else { Reason::SocketWrite });
+}
+/// MX_HOST, from what the server holds now.
+fn host(server: &Server, ready: bool, stopping: bool) {
+    let mut reasons = server.ready.down();
+    if stopping {
+        reasons.push("draining");
+    }
+    let budgets = server.records.budgets;
+    let used = |limit: usize, free: usize| limit.saturating_sub(free) as u64;
+    let open = server.connections.lock().map_or(0, |limits| limits.open());
+    server.records.host(records::Host {
+        ready,
+        reasons,
+        connections: u64::from(open),
+        spool_bytes: used(budgets.spool_bytes, server.spool.available_permits()),
+        check_slots: used(budgets.check_slots, server.scans.available_permits()),
+        handshakes: used(budgets.handshakes, server.handshakes.available_permits()),
+        auth_bytes: server.checks.auth_bytes(),
+    });
 }
 fn report(ended: Result<(), tokio::task::JoinError>) {
     if ended.is_err() {
@@ -432,6 +510,96 @@ mod tests {
             }
             lab.holds(&[]);
         }
+    }
+    /// A connection refused before its greeting has its record, with the limit that refused it.
+    #[tokio::test]
+    async fn a_connection_refused_before_its_greeting_is_recorded_with_why() {
+        for (total, per_subnet, per_ip, reason) in [
+            (1, 9, 9, "conn_global"),
+            (9, 1, 9, "conn_net"),
+            (9, 9, 1, "conn_ip"),
+        ] {
+            let lab = capped(total, per_subnet, per_ip).await;
+            let _first = lab.open().await;
+            let mut second = lab.connect().await;
+            assert_eq!(second.reply().await, REFUSED);
+            let session = &lab.recorded("MX_SESSION", 1).await[0];
+            let told = [
+                &session["stage"],
+                &session["reply_code"],
+                &session["reason"],
+                &session["write_state"],
+                &session["close_reason"],
+            ];
+            let want = serde_json::json!(["connect", 421, reason, "written", reason]);
+            assert_eq!(serde_json::json!(told), want);
+            assert_eq!(session["commands"], 0);
+            lab.holds(&[]);
+        }
+        let lab = Lab::start().await;
+        lab.server.ready.fail(Dependency::Store);
+        assert_eq!(lab.connect().await.reply().await, REFUSED);
+        let session = &lab.recorded("MX_SESSION", 1).await[0];
+        assert_eq!(session["reason"], "out_of_service");
+    }
+    /// MX_HOST at once, on every change of readiness and every half minute, with the minute's replies counted as they
+    /// are written.
+    #[tokio::test]
+    async fn the_host_is_recorded_every_half_minute_and_when_it_changes() {
+        let lab = Lab::start().await;
+        let first = &lab.recorded("MX_HOST", 1).await[0];
+        assert_eq!(
+            (&first["ready"], &first["reasons"]),
+            (&serde_json::json!(true), &serde_json::json!([]))
+        );
+        for unknown in [
+            "probe_state",
+            "probe_age_s",
+            "probe_ms",
+            "clock_error_ms",
+            "config_version",
+            "cert_days",
+        ] {
+            assert!(first[unknown].is_null(), "{unknown}");
+        }
+        assert_eq!(
+            first["budgets"]["spool_bytes"],
+            serde_json::json!({"used": 0, "limit": 1 << 30})
+        );
+        assert_eq!(first["budgets"]["check_slots"]["limit"], 32);
+        assert!(first["boot_id"].as_str().unwrap().len() == 32 && first["uptime_s"].is_u64());
+        // Readiness changes: written within a tick, and again when the probe sees the scanners back.
+        lab.checks
+            .always(super::super::checks::tests::Scan::Unavailable);
+        lab.server.ready.fail(Dependency::Scanner);
+        let changed = &lab.recorded("MX_HOST", 2).await[1];
+        assert_eq!(
+            (&changed["ready"], &changed["reasons"]),
+            (&serde_json::json!(false), &serde_json::json!(["scanner"]))
+        );
+        lab.checks.always(super::super::checks::tests::Scan::Pass);
+        let back = &fast(lab.recorded("MX_HOST", 3)).await[2];
+        assert_eq!(back["ready"], true);
+        // A message, and then half a minute: its replies are in the minute's counts.
+        lab.delivers().await;
+        lab.recorded("MX_SESSION", 1).await;
+        let before = lab.records("MX_HOST").len();
+        assert_eq!(before, 3);
+        pass(records::HOST_EVERY).await;
+        let host = lab.recorded("MX_HOST", 4).await.pop().unwrap();
+        let mut accepted = 0;
+        for minute in host["minutes"].as_array().unwrap() {
+            accepted += minute["replies"]["eod/250:accepted:written"]
+                .as_u64()
+                .unwrap_or(0);
+            assert!(minute["at"].as_str().unwrap().ends_with(":00Z"));
+        }
+        assert_eq!(accepted, 1);
+        assert_eq!(
+            host["in_flight"],
+            serde_json::json!({"sessions": 0, "data": 0, "checks": 0, "commits": 0})
+        );
+        lab.holds(&[]);
     }
     #[tokio::test]
     async fn one_address_has_thirty_two_connections_and_no_pace() {
