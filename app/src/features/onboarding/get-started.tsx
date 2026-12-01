@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { Link } from 'react-router'
 import { useQueryClient } from '@tanstack/react-query'
 import { ArrowUpRight, Check, Send } from 'lucide-react'
 import { Button, ButtonLink, CopyButton, ErrorText, Kbd, SecretCode, Tabs } from '../../components/ui'
 import { PrivateAddress } from '../../components/PrivateAddress'
-import { useApiDef, useApiMutation, usePublicOrigin, useRegion, useSession, useWorkspaceAccess } from '../../data/context'
+import { useApiDef, useApiMutation, useApiQuery, usePublicOrigin, useSession, useWorkspaceAccess } from '../../data/context'
+import { request } from '../../data/live'
 import { queries } from '../../data/queries'
 import { invalidate, resourceOf } from '../../data/invalidation'
 import { usePrefetchRoute } from '../../data/prefetch'
@@ -44,7 +45,7 @@ function useWarmOverview() {
  * asks for a reply and says when the reply comes in. Then setting up with your coding agent: the prompt, whose copy gives
  * the agent its own key, and its live status; By hand is an API key and a send example that runs as it is. Until the first
  * email is sent it holds the screen's one filled button; then the agent's Copy (or By hand's Create API key) takes it.
- * Skip to the dashboard closes the column. `domainId` is the domain the first sends go from: Hosted's built-in domain
+ * Skip to the dashboard follows right under them. `domainId` is the domain the first sends go from: Hosted's built-in domain
  * (null for the moment its Hosted mail is still being written) or a domain of your own just verified. `onFinish` ends onboarding: the dashboard
  * opens, or the page a link goes to.
  */
@@ -67,6 +68,9 @@ export function GetStarted({ domainId, onFinish }: { domainId: string | null; on
   const firstDone = sentFirst || !identity?.email
   const shown = useRef(false)
   useEffect(() => { if (!shown.current) { shown.current = true; analytics().track('onboarding', 'start/shown') } }, [])
+  // Skip sits right under the setup and glides when the setup's height changes (a tab, Show prompt).
+  const start = useRef<HTMLDivElement>(null), actions = useRef<HTMLDivElement>(null)
+  useGlideAfter(start, actions)
   useStepKeys({ enter: onFinish })
 
   // Hosted sends from its built-in domain, which /v1/me describes before the domain itself is read.
@@ -107,9 +111,9 @@ export function GetStarted({ domainId, onFinish }: { domainId: string | null; on
       <h1 className="onboarding-title">Get started</h1>
     </div>
     <FirstEmail domain={testDomain} sends={sends} recheck={() => void domain.refetch()} onLeave={onFinish} onSent={() => { setActed(true); rewarm() }} onSettled={rewarm} onDone={() => setSentFirst(true)} />
-    <div className="onb-start">
+    <div ref={start} className="onb-start">
       <Tabs label="How to start" value={tab} onValueChange={pick} items={tabs} />
-      {/* One panel at a time, each as tall as it is: Skip keeps to the foot of the page, so switching moves nothing else. */}
+      {/* One panel at a time, each as tall as it is; Skip, right under them, glides to its new place (useGlideAfter). */}
       <div className="onb-panels">
         <section className="onb-panel onb-panel--agent" {...panel('agent')}>
           <AgentPromptPanel value={copyPrompt} preview={preview} setup={setup} idle="Paste it into your coding agent." line="Paste it into your coding agent." variant={firstDone ? 'primary' : 'secondary'} collapsed />
@@ -119,12 +123,71 @@ export function GetStarted({ domainId, onFinish }: { domainId: string | null; on
         </section>
       </div>
     </div>
-    <div className="onboarding-actions">
+    <div ref={actions} className="onboarding-actions">
       <Button onClick={onFinish} data-analytics={acted ? 'onboarding/finish' : 'onboarding/skip'}>
         <span className="onboarding-slot onb-finish-label"><span data-active={!acted || undefined} aria-hidden={acted || undefined}>Skip to dashboard</span><span data-active={acted || undefined} aria-hidden={!acted || undefined}>Go to dashboard</span></span><Kbd aria-hidden="true">↵</Kbd>
       </Button>
     </div>
   </div>
+}
+
+/**
+ * `follower` (Skip) sits right under `watched` (the setup). When the setup's height changes, Skip is moved there by layout
+ * and, in the same frame, drawn back where it was and glided to its new place, so a tab switch or Show prompt never makes
+ * it jump. Stuck to the foot of a phone's screen (sticky), it didn't move and stays put; with reduced motion it just moves.
+ */
+function useGlideAfter(watched: RefObject<HTMLElement | null>, follower: RefObject<HTMLElement | null>) {
+  useLayoutEffect(() => {
+    const node = watched.current, bar = follower.current
+    if (!node || !bar || typeof ResizeObserver === 'undefined') return
+    let last = node.getBoundingClientRect().height
+    const observer = new ResizeObserver(() => {
+      const height = node.getBoundingClientRect().height, delta = height - last
+      last = height
+      if (Math.abs(delta) < 1 || matchMedia('(prefers-reduced-motion: reduce)').matches) return
+      const scroller = bar.closest('.page-surface')
+      if (scroller && Math.abs(bar.getBoundingClientRect().bottom - scroller.getBoundingClientRect().bottom) < 2) return
+      bar.animate([{ transform: `translateY(${-delta}px)` }, { transform: 'none' }], { duration: 300, easing: 'cubic-bezier(0.23, 1, 0.32, 1)' })
+    })
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+}
+
+/** A received message as GET /v1/inbound/messages lists it, and as GET /v1/inbound/messages/{id} reads it whole (only the
+ *  whole read carries its threading headers). */
+type Listed = { id: string; from: { address: string }; receivedAt: string }
+type Received = Listed & { inReplyTo: string | null; references: string[] }
+/**
+ * Whether a received message answers the first email: it comes from the address the email went to, and its In-Reply-To
+ * or References names the email's Message-ID. That Message-ID is the one the provider gave the email, `<providerId>@…`
+ * (the rule the API itself threads replies by), so the check compares the part before the @ with the email's providerId.
+ * A newsletter, another person's email or a new message from the same address is never taken for the reply; a reply
+ * the check can't match (another address of yours) only leaves the line at Delivered.
+ */
+const answers = (message: Received, to: string, providerId: string) => message.from.address.toLowerCase() === to.toLowerCase()
+  && [message.inReplyTo, ...(message.references ?? [])].some(ref => !!ref && ref.trim().replace(/^<|>$/g, '').split('@')[0] === providerId)
+
+/**
+ * The reply to the first email, once it comes in: from delivery, for REPLY_WATCH_MS, the newest received mail is listed
+ * every 3 s; a message from the address the email went to, received after it was sent, is read whole once, and taken when
+ * it `answers` the email. Anything else is never read twice and never shown as the reply. Null until then.
+ */
+function useReply(sent: { id: string; at: number } | null, delivered: boolean, to: string | null) {
+  const email = useApiDef(queries.email(sent?.id ?? ''), { enabled: !!sent }), providerId = email.data?.providerId ?? null
+  const checked = useRef(new Set<string>())
+  const watching = delivered && !!sent && !!to && !!providerId && Date.now() - sent.at < REPLY_WATCH_MS
+  const found = useApiQuery(['first-email-reply', sent?.id ?? ''], async (_api, signal) => {
+    const list = await request<{ data: Listed[] }>('/v1/inbound/messages?direction=inbound&limit=10', { signal })
+    for (const item of list.data) {
+      if (checked.current.has(item.id) || item.from.address.toLowerCase() !== to!.toLowerCase() || Date.parse(item.receivedAt) < sent!.at - 60_000) continue
+      const message = await request<Received>(`/v1/inbound/messages/${encodeURIComponent(item.id)}`, { signal })
+      if (answers(message, to!, providerId!)) return message
+      checked.current.add(item.id)
+    }
+    return null
+  }, { enabled: watching, interval: data => data || !sent || Date.now() - sent.at >= REPLY_WATCH_MS ? false : 3000 })
+  return found.data ?? null
 }
 
 /** One state of a slot (an .onboarding-slot cell): shown, or laid out but hidden from sight and from screen readers. */
@@ -134,15 +197,15 @@ type TestPhase = { phase: 'idle' | 'waiting' | 'sending' } | { phase: 'sent'; id
 /** How long a first email pressed before the domain sends waits for it here; past that it is sent anyway, and the API holds
  *  it until the domain is ready or says plainly why not. */
 const TEST_WAIT_MS = 25_000
-/** How long, after the first email is delivered, its line watches for the reply (one small read of received mail every 3 s). */
+/** How long, after the first email is delivered, its line watches for the reply (the newest received mail, read every 3 s). */
 const REPLY_WATCH_MS = 10 * 60_000
 
 /**
  * The first email, to your own address, from the domain that sends: one press. Pressed before the domain sends, it is
  * accepted at once (the button shows it sending) and goes out by itself when the domain's setup ends. Its line names the
- * address, then how it went: queued, delivered (and to reply to it), the reply once it comes in (any mail received after
- * the send, read every 3 s for ten minutes), or why it failed, with Try again. Every line sits in one cell, so nothing
- * below moves as it changes.
+ * address, then how it went: queued, delivered (and to reply to it), the reply once it comes in (useReply), or why it
+ * failed, with Try again. Every line sits in one
+ * cell, laid out whole from the start, so nothing below moves as it changes.
  */
 function FirstEmail({ domain, sends, recheck, onLeave, onSent, onSettled, onDone }: { domain: { id: string; name: string } | null; sends: boolean; recheck: () => void; onLeave: () => void; onSent: () => void; onSettled: () => void; onDone: () => void }) {
   const to = useSession()?.identity?.email ?? null
@@ -164,12 +227,7 @@ function FirstEmail({ domain, sends, recheck, onLeave, onSent, onSettled, onDone
   const sent = state.phase === 'sent' ? state : null
   const status = useSettlingEmail(sent?.id, onSettled)
   const delivered = status === 'delivered'
-  // The reply: the newest received mail, read while the line waits for it.
-  const { regionId } = useRegion()
-  const watching = delivered && !!sent && Date.now() - sent.at < REPLY_WATCH_MS
-  const received = useApiDef(queries.logs({ regionId, direction: 'received', page: 1, pageSize: 1 }), { enabled: watching, interval: () => sent && Date.now() - sent.at < REPLY_WATCH_MS ? 3000 : false })
-  const newest = received.data?.items[0]
-  const reply = sent && newest && newest.direction === 'received' && Date.parse(newest.at) >= sent.at - 5000 ? newest : null
+  const reply = useReply(sent, delivered, to)
   if (!to) return null
   const busy = waiting || state.phase === 'sending'
   const press = () => { if (!busy && !sent) setState({ phase: 'waiting' }) }
@@ -187,8 +245,8 @@ function FirstEmail({ domain, sends, recheck, onLeave, onSent, onSettled, onDone
       <span {...at('busy')}>Sending…</span>
       <span {...at('queued')}>On its way to your inbox.</span>
       <span {...at('delivered')}>Delivered. Reply to it from your inbox.</span>
-      <span {...at('replied')} className="onb-first__done"><Check size={14} aria-hidden />Your reply came in. {reply && <Link to={`/logs/${encodeURIComponent(reply.id)}`} onClick={onLeave}>Open it</Link>}</span>
-      <span {...at('other')}>{status ? label(status) : ''}. {sent && <Link to={`/logs/${encodeURIComponent(sent.id)}`} onClick={onLeave}>View in Logs</Link>}</span>
+      <span {...at('replied')} className="onb-first__done"><Check size={14} aria-hidden />Your reply came in. {reply ? <Link to={`/logs/${encodeURIComponent(reply.id)}`} onClick={onLeave}>Open it</Link> : <span>Open it</span>}</span>
+      <span {...at('other')}>{label(status && line === 'other' ? status : 'rendering_failed')}. {sent ? <Link to={`/logs/${encodeURIComponent(sent.id)}`} onClick={onLeave}>View in Logs</Link> : <span>View in Logs</span>}</span>
       <span {...at('failed')}>{state.phase === 'failed' && <><span className="onboarding-error"><ErrorText error={state.error} /></span> <button type="button" className="onb-retry" onClick={() => setState({ phase: 'waiting' })}>Try again</button></>}</span>
     </span>
   </section>

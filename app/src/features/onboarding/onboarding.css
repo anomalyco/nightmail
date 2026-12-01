@@ -165,12 +165,10 @@
 
 
 /* Get started (get-started.tsx): the first email's row, then two tabs, each panel as tall as its own content, then Skip
-   (Go to dashboard) at the foot of the page. The column starts at the top, a little down the page, and Skip keeps to the
-   foot whatever the panels hold, so a tab, the prompt, a key or a line arriving moves nothing else. The shown panel comes
-   in from the side of its tab. */
-.onboarding-step:has(> .onb-get-started) { flex: 1 0 auto; }
-.onb-get-started { flex: 1 0 auto; padding-top: clamp(0px, 6vh, 64px); }
-.onb-get-started > .onboarding-actions { margin-top: auto; }
+   (Go to dashboard) right under them. The column starts at the top, a little down the page, so nothing below can move
+   what is above it; the first email's lines and the key's are laid out from the start, so they move nothing at all; a
+   tab or Show prompt moves Skip, which glides there (useGlideAfter). The shown panel comes in from the side of its tab. */
+.onb-get-started { padding-top: clamp(0px, 6vh, var(--space-40)); }
 /* The first email: its button, and under it one line that says where it goes and then how it went. Every line shares one
    cell; a new one fades in. */
 .onb-first { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-8); min-width: 0; }
