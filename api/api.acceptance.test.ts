@@ -51962,11 +51962,19 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.equal(loadConfig({ ...hosted, NIGHTMAIL_MX_HEALTH_TOPIC: arn }).mxHealthTopic, arn);
     for (const value of ['', undefined]) assert.equal(loadConfig({ ...hosted, NIGHTMAIL_MX_HEALTH_TOPIC: value }).mxHealthTopic, undefined);
     assert.ok(!disabledSettings().some(item => item.feature === 'mxHealth'), 'Empty is off, not a mistake.');
+    const lines: Json[] = [];
+    t.mock.method(console, 'error', (line: string) => { lines.push(JSON.parse(line)); });
+    const warnings = () => lines.filter(line => line.code === 'OPTIONAL_FEATURE_DISABLED' && line.feature === 'mxHealth').map(line => line.settings);
     for (const value of ['arn:aws:sns:us-east-2:111122223333:nightmail mx', 'nightmail-mx-dev-target-health', 'https://sns.us-east-2.amazonaws.com/', arn + '\n']) {
       const config = loadConfig({ ...hosted, NIGHTMAIL_MX_HEALTH_TOPIC: value });
       assert.deepEqual([config.mxHealthTopic, config.multiTenant], [undefined, true], value);
     }
-    assert.equal(loadConfig({ ...hosted, MULTI_TENANT: 'false', NIGHTMAIL_MX_HEALTH_TOPIC: arn }).mxHealthTopic, undefined);
+    assert.deepEqual(warnings(), [['NIGHTMAIL_MX_HEALTH_TOPIC']], 'Malformed Hosted settings log once.');
+    const selfHosted = await import(`./src/config.js?mx-health-self-hosted=${randomUUID()}`) as typeof import('./src/config.js');
+    lines.length = 0;
+    assert.equal(selfHosted.loadConfig({ ...hosted, MULTI_TENANT: 'false', NIGHTMAIL_MX_HEALTH_TOPIC: arn }).mxHealthTopic, undefined);
+    assert.deepEqual(warnings(), [['NIGHTMAIL_MX_HEALTH_TOPIC']], 'An otherwise valid topic on self-hosted logs once.');
+    assert.deepEqual(selfHosted.disabledSettings(), [{ feature: 'mxHealth', settings: ['NIGHTMAIL_MX_HEALTH_TOPIC'], reason: 'invalid' }]);
     // Host diagnostics can be enabled without enrolling a domain, even if enrollment was explicitly requested.
     const both = loadConfig({ ...hosted, NIGHTMAIL_MX_HEALTH_TOPIC: arn, NIGHTMAIL_RECEIVING_MX: 'on',
       NIGHTMAIL_RECEIVING_MX_HOST: 'inbound.mx.example', MX_INBOUND_TOKEN: randomUUID(), NIGHTMAIL_MX_INBOUND_REGION: 'us-east-2' });
