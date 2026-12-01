@@ -56,9 +56,8 @@ const SLOT: Duration = Duration::from_secs(10);
 const BUFFER: usize = 8 << 10;
 /// How much of a message is kept in memory, for the header fields the commit has.
 const HEAD: usize = 64 << 10;
-/// What one message is charged in the memory budget for arriving mail, from its DATA, before any of it arrives, to its
-/// end, whatever its SIZE says: the first HEAD bytes it keeps for its commit, and one read's bytes on their way to its
-/// file, in a buffer that may have grown to twice that.
+/// Bytes held for a message from DATA until its raw buffers are dropped: the first HEAD bytes and one body read
+/// in a buffer that may have grown to twice BUFFER. The charge follows a queued header or a pending file write.
 pub const ARRIVING: usize = HEAD + 2 * BUFFER;
 /// The most From fields in a commit, and the bytes a header value and the HELO name are cut at.
 const FROMS: usize = 8;
@@ -517,13 +516,14 @@ async fn session(
                     src = &[];
                     // Its own time starts once its places are held and its 220 is written.
                     log.begin(Took::Tls);
-                    let shaken = timeout_at(Instant::now() + HANDSHAKE, tls.accept(stream)).await;
+                    let shaken =
+                        before_tls_deadline(Instant::now() + HANDSHAKE, tls.accept(stream)).await;
                     log.done();
                     drop(placed.take());
                     stream = match shaken {
-                        Ok(Ok(tls)) => Box::new(tls),
-                        Ok(Err(_)) => return Reason::TlsHandshakeError,
-                        Err(_) => return Reason::TlsHandshakeTimeout,
+                        Some(Ok(tls)) => Box::new(tls),
+                        Some(Err(_)) => return Reason::TlsHandshakeError,
+                        None => return Reason::TlsHandshakeTimeout,
                     };
                     peer.tls = true;
                     mx.tls_established();
@@ -844,6 +844,15 @@ fn share(
     let ours = network.clone().try_acquire_many_owned(bytes);
     Ok((all, ours.map_err(|_| full[1])?))
 }
+/// Only use a TLS permit or completed handshake if its result is observed within that phase's window.
+async fn before_tls_deadline<T>(until: Instant, work: impl Future<Output = T>) -> Option<T> {
+    if Instant::now() >= until {
+        return None;
+    }
+    let value = timeout_at(until, work).await.ok()?;
+    (Instant::now() < until).then_some(value)
+}
+
 /// A handshake's places: its address's, its network's and one of all, first come first served and all by `until`; or
 /// which of them it had none of in time. Nothing is held unless all three are.
 async fn places<'a>(
@@ -859,13 +868,13 @@ async fn places<'a>(
     ),
     Reason,
 > {
-    let Ok(Ok(address)) = timeout_at(until, address.acquire()).await else {
+    let Some(Ok(address)) = before_tls_deadline(until, address.acquire()).await else {
         return Err(Reason::TlsWaitIp);
     };
-    let Ok(Ok(network)) = timeout_at(until, network.acquire_owned()).await else {
+    let Some(Ok(network)) = before_tls_deadline(until, network.acquire_owned()).await else {
         return Err(Reason::TlsWaitNet);
     };
-    let Ok(Ok(all)) = timeout_at(until, all.acquire()).await else {
+    let Some(Ok(all)) = before_tls_deadline(until, all.acquire()).await else {
         return Err(Reason::TlsWaitGlobal);
     };
     Ok((address, network, all))
@@ -2758,6 +2767,18 @@ pub mod tests {
             drop(held);
             assert_eq!(free(), [1, 1, 1]);
         }
+        // A phase only takes results observed strictly before its own deadline.
+        let at = Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            before_tls_deadline(at, std::future::ready(17)).await,
+            Some(17)
+        );
+        assert_eq!(before_tls_deadline(at, sleep_until(at)).await, None);
+        assert_eq!(
+            places(&address, network.clone(), &all, at).await.err(),
+            Some(Reason::TlsWaitIp)
+        );
+        assert_eq!(free(), [1, 1, 1]);
         // Given back a moment before the deadline, it is taken in time.
         let until = Instant::now() + Duration::from_secs(1);
         let held = all.clone().try_acquire_owned().unwrap();
