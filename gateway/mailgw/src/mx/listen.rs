@@ -634,7 +634,11 @@ mod tests {
         assert_eq!((sum("sessions_started"), sum("sessions_ended")), (2, 2));
         let refused: u64 = minutes
             .values()
-            .map(|m| m["refused_sessions"]["conn_global"].as_u64().unwrap_or(0))
+            .map(|m| {
+                m["sessions_without_body"]["conn_global"]
+                    .as_u64()
+                    .unwrap_or(0)
+            })
             .sum();
         assert_eq!(refused, 1);
         drop(second);

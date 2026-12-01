@@ -369,11 +369,8 @@ async fn session(
                             messages += 1;
                             mx.data(DataDecision::Go)
                         }
-                        Err(busy) => {
-                            let (reason, record) = *busy;
-                            ending = Some(record);
-                            mx.data(DataDecision::Busy(reason))
-                        }
+                        // No message: the 452 is counted with the session, whose line is sampled.
+                        Err(reason) => mx.data(DataDecision::Busy(reason)),
                     }
                 }
                 Step::Body => {
@@ -440,7 +437,7 @@ async fn session(
                     // A message's time starts with its 354, and the session is in its body.
                     if let Some(open) = message.as_mut().filter(|_| answer.stage == Stage::Data) {
                         open.log.going();
-                        log.at(Stage::Body);
+                        log.body();
                     }
                 }
                 Step::Close(reply) => {
@@ -508,33 +505,33 @@ impl Server {
         }
         Ok(self.api.host(host, from).await)
     }
-    /// A place for one more message, or why there is none; the record goes with either.
+    /// A place for one more message and its record, or why there is none (and no record: a message without a body has none).
     async fn begin(
         &self,
         mx: &Mx,
         peer: &Peer,
         ask: bool,
         log: MessageLog,
-    ) -> Result<Message, Box<(Reason, MessageLog)>> {
+    ) -> Result<Message, Reason> {
         let Some(upload) = self.uploads.begin(peer.ip) else {
-            return Err(Box::new((Reason::UploadIp, log)));
+            return Err(Reason::UploadIp);
         };
         let now = Utc::now();
         let Ok(id) = spool::new_id(now) else {
-            return Err(Box::new((Reason::IdGeneration, log)));
+            return Err(Reason::IdGeneration);
         };
         let received = spool::received(mx.helo(), peer.ip, &self.hostname, peer.tls, &id, now);
         let network = self.networks.of(peer.ip);
         let line = received.len();
         let (all, ours) = match share(&self.spool, &network, line) {
             Ok(shares) => shares,
-            Err(reason) => return Err(Box::new((reason, log))),
+            Err(reason) => return Err(reason),
         };
         let spool = match Spool::new(received).await {
             Ok(spool) => spool,
             Err(error) => {
                 spool_failed(Reason::SpoolOpen, &error);
-                return Err(Box::new((Reason::SpoolOpen, log)));
+                return Err(Reason::SpoolOpen);
             }
         };
         Ok(Message {
@@ -913,7 +910,7 @@ pub mod tests {
     };
     use super::super::{
         ready::Dependency,
-        records::{Budgets, Lines, Sink},
+        records::{Budgets, Lines, SAMPLE_FIRST, Sink},
     };
     use super::*;
     use crate::admission::Caps;
@@ -2736,9 +2733,103 @@ pub mod tests {
             "552 5.3.4 Message too large",
         ]);
     }
-    /// A DATA that is not begun has a record of its own, at DATA.
+    /// Each minute the MX_HOST records have had, as the last of them says, after one more is written now.
+    fn minutes(lab: &Lab) -> HashMap<String, Value> {
+        lab.server.records.host(
+            super::super::records::Host {
+                ready: true,
+                reasons: vec![],
+                connections: 0,
+                spool_bytes: 0,
+                check_slots: 0,
+                handshakes: 0,
+                auth_bytes: None,
+            },
+            false,
+        );
+        let mut minutes = HashMap::new();
+        for host in lab.records("MX_HOST") {
+            for minute in host["minutes"].as_array().unwrap() {
+                minutes.insert(minute["at"].as_str().unwrap().to_owned(), minute.clone());
+            }
+        }
+        minutes
+    }
+    /// A counter of a minute's map, over all of them.
+    fn sum(minutes: &HashMap<String, Value>, map: &str, key: &str) -> u64 {
+        minutes
+            .values()
+            .map(|m| m[map][key].as_u64().unwrap_or(0))
+            .sum()
+    }
+    fn ended(minutes: &HashMap<String, Value>) -> u64 {
+        minutes
+            .values()
+            .map(|m| m["sessions_ended"].as_u64().unwrap())
+            .sum()
+    }
+    /// Connections that read the greeting and go, many in a minute: each is counted, as no transaction, and their lines
+    /// are sampled.
     #[tokio::test]
-    async fn a_busy_data_is_recorded_before_its_354() {
+    async fn connections_that_only_read_the_greeting_are_counted_and_sampled() {
+        let lab = Lab::start().await;
+        let many: u64 = 200;
+        for _ in 0..many {
+            let mut client = lab.connect().await;
+            assert_eq!(client.reply().await, GREETING);
+        }
+        until(|| ended(&minutes(&lab)) == many).await;
+        let minutes = minutes(&lab);
+        let lines = lab.records("MX_SESSION").len() as u64;
+        assert_eq!(
+            sum(&minutes, "sessions_without_body", "no_transaction"),
+            many
+        );
+        assert_eq!(lines + sum(&minutes, "sampled_out", "no_transaction"), many);
+        // The first of each minute whole: one minute, or two when one ends meanwhile.
+        assert!(
+            (SAMPLE_FIRST..=2 * SAMPLE_FIRST).contains(&lines),
+            "{lines}"
+        );
+        lab.holds(&[]);
+    }
+    /// DATA answered 452 again and again, on many connections: each 452 is counted, and there is no message line for any,
+    /// only the sessions' sampled lines.
+    #[tokio::test]
+    async fn repeated_busy_datas_are_counted_and_sampled() {
+        let lab = Lab::with(Settings {
+            uploads: 0,
+            ..Settings::default()
+        })
+        .await;
+        let many: u64 = 200;
+        for _ in 0..many {
+            let mut client = lab.open().await;
+            client.envelope(&[TO]).await.unwrap();
+            client.send(b"DATA\r\nDATA\r\n").await;
+            for _ in 0..2 {
+                assert_eq!(client.reply().await, "452 4.3.1 Busy, try again later");
+            }
+        }
+        until(|| ended(&minutes(&lab)) == many).await;
+        let minutes = minutes(&lab);
+        assert_eq!(
+            sum(&minutes, "replies", "data/452:upload_ip:written"),
+            2 * many
+        );
+        assert_eq!(sum(&minutes, "sessions_without_body", "upload_ip"), many);
+        assert!(lab.records("MX_MESSAGE").is_empty());
+        let lines = lab.records("MX_SESSION").len() as u64;
+        assert_eq!(lines + sum(&minutes, "sampled_out", "upload_ip"), many);
+        assert!(
+            (SAMPLE_FIRST..=2 * SAMPLE_FIRST).contains(&lines),
+            "{lines}"
+        );
+        lab.holds(&[]);
+    }
+    /// A DATA that is not begun has no line of its own: it is counted in the minute and with its session, whose line has it.
+    #[tokio::test]
+    async fn a_busy_data_is_counted_with_its_session() {
         for (settings, reason) in [
             (
                 Settings {
@@ -2765,10 +2856,19 @@ pub mod tests {
         ] {
             let lab = Lab::with(settings).await;
             assert_eq!(lab.deliver(BODY).await, "452 4.3.1 Busy, try again later");
-            let message = &lab.recorded("MX_MESSAGE", 1).await[0];
-            assert_eq!(told(message), format!("data 452 {reason} written -"));
-            assert!(message["data_ms"].is_null() && message["mail_ms"].is_u64());
-            assert_eq!(message["body_bytes"], 0);
+            let session = &lab.recorded("MX_SESSION", 1).await[0];
+            assert_eq!(session["refusals"], json!([reason]));
+            assert_eq!(
+                session["reply_counts"][format!("data/452:{reason}:written")],
+                1
+            );
+            assert!(lab.records("MX_MESSAGE").is_empty());
+            let minutes = minutes(&lab);
+            assert_eq!(sum(&minutes, "sessions_without_body", reason), 1);
+            assert_eq!(
+                sum(&minutes, "replies", &format!("data/452:{reason}:written")),
+                1
+            );
             lab.holds(&[]);
         }
     }
@@ -3006,14 +3106,24 @@ pub mod tests {
             std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
         }
     }
-    /// The reply to DATA failing to be written, or never finishing: the message's record is at DATA, with that reply,
-    /// whichever it is.
+    /// A reply to DATA that fails to be written, or never finishes, starts no body: there is no message line, and the
+    /// session's line, sampled with the others that had none, tells what happened.
     #[tokio::test]
-    async fn a_reply_to_data_that_fails_is_recorded_at_data() {
-        for (uploads, hang, want) in [
-            (0, false, "data 452 upload_ip failed socket_write"),
-            (UPLOADS, false, "data 354 ok failed socket_write"),
-            (UPLOADS, true, "data - - none task_cancelled"),
+    async fn a_reply_to_data_that_fails_starts_no_message() {
+        for (uploads, hang, want, refusals) in [
+            (
+                0,
+                false,
+                "data 452 upload_ip failed socket_write",
+                json!(["upload_ip"]),
+            ),
+            (UPLOADS, false, "data 354 ok failed socket_write", json!([])),
+            (
+                UPLOADS,
+                true,
+                "rcpt 250 ok written task_cancelled",
+                json!([]),
+            ),
         ] {
             let lab = Lab::with(Settings {
                 uploads,
@@ -3052,13 +3162,10 @@ pub mod tests {
                 // Cut off while the reply was being written.
                 Err(_) => drop((log, message)),
             }
-            let record = &lab.recorded("MX_MESSAGE", 1).await[0];
-            assert_eq!(told(record), want, "{want}");
-            assert!(record["data_ms"].is_null());
-            assert_eq!(
-                record["incomplete_stages"],
-                if hang { json!(["reply"]) } else { json!([]) }
-            );
+            let session = &lab.recorded("MX_SESSION", 1).await[0];
+            assert_eq!(told(session), want, "{want}");
+            assert_eq!(session["refusals"], refusals, "{want}");
+            assert!(lab.records("MX_MESSAGE").is_empty(), "{want}");
         }
     }
     /// A commit cut off after it was sent may be durable: its record says it was tried and its state is unknown.
@@ -3110,7 +3217,7 @@ pub mod tests {
         lab.arrived(&reply, BODY);
         client.envelope(&[TO]).await.unwrap();
         lab.arrived(&client.data(BODY).await, BODY);
-        let messages = lab.recorded("MX_MESSAGE", 4).await;
+        let messages = lab.recorded("MX_MESSAGE", 3).await;
         let mut sessions = BTreeMap::<u64, Vec<&Value>>::new();
         for message in &messages {
             sessions
@@ -3118,15 +3225,12 @@ pub mod tests {
                 .or_default()
                 .push(message);
         }
-        let ours = sessions.values().find(|m| m.len() == 3).unwrap();
+        let ours = sessions.values().find(|m| m.len() == 2).unwrap();
         let first: Vec<_> = ours
             .iter()
             .map(|m| (m["reply_code"].clone(), m["connect_to_250_ms"].is_u64()))
             .collect();
-        assert_eq!(
-            first,
-            [(json!(452), false), (json!(250), true), (json!(250), false)]
-        );
+        assert_eq!(first, [(json!(250), true), (json!(250), false)]);
         lab.holds(&["503 5.5.1 Send RCPT first"]);
     }
     /// The reply that closes a connection is recorded when it is flushed, not after the peer has gone.

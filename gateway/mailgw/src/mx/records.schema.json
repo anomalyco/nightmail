@@ -1,5 +1,5 @@
 {
-  "_": "The MX's record shape, version 1 (records.rs). Every record the gateway writes has exactly these fields; the gateway's tests check each one they see against this file. A path names a record (its code) or an object inside one; [] is each element of a list. Null is a value, not a missing field.",
+  "_": "The MX's record shape, version 1 (records.rs). Every record the gateway writes has exactly these fields; the gateway's tests check each one they see against this file. A path names a record (its code) or an object inside one; [] is each element of a list. Null is a value, not a missing field. MX_MESSAGE is written for every message whose body started (its 354 was written), never sampled. MX_SESSION of a session with no message body is sampled; MX_SESSION.refusals is the sorted set of reasons it was refused for, and MX_HOST minutes' sessions_without_body counts such a session once under each of them, or under no_transaction when it has none, so the counts can add up to more than the sessions.",
   "MX_SESSION": [
     "timestamp",
     "level",
@@ -10,6 +10,7 @@
     "seq",
     "session",
     "weight",
+    "refusals",
     "stage",
     "reply_code",
     "reply_class",
@@ -146,7 +147,7 @@
     "lookup_hits",
     "lookup_misses",
     "replies",
-    "refused_sessions",
+    "sessions_without_body",
     "sampled_out"
   ],
   "MX_HOST.sampling": [

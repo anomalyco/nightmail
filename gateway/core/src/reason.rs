@@ -166,6 +166,9 @@ reasons! {
     ClamdStall = "clamd_stall",
     ClamdProtocol = "clamd_protocol",
 
+    // How a session without a message body is counted when it wasn't refused at all.
+    NoTransaction = "no_transaction",
+
     // Causes of a check's result; not refusals by themselves.
     /// The authentication half of the checks was cut off.
     ChecksDeadline = "checks_deadline",

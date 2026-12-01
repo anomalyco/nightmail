@@ -10,9 +10,12 @@
 //! is killed writes nothing: a missing record is uncertainty, not a known reply.
 //!
 //! Every reply is counted at once in the minute counters `MX_HOST` carries, exactly, whatever becomes of its
-//! session or its line. Alarms read those. A session refused before any DATA (an unknown host, a limit, a 421, a refusal
-//! before the greeting) is counted there too, by reason, and only its line is sampled: the first `SAMPLE_FIRST` of a reason
-//! in a minute, then one in `SAMPLE_EVERY`, each line saying how many sessions it stands for. Every message keeps its line.
+//! session or its line. Alarms read those. Only a message whose body started (its 354 was written) has a line of its own,
+//! always. Everything before a body is counted and sampled: a session with no message body is counted under every reason it
+//! was refused for (an unknown host, a limit, a 421, a refusal before the greeting, a 452 at DATA), or under
+//! `no_transaction` when it wasn't refused at all, and its line is written when one of those reasons is within its first
+//! `SAMPLE_FIRST` of the minute or comes to its one in `SAMPLE_EVERY`, with its refusals and how many sessions it stands
+//! for. A 452 at DATA has no line of its own: each is counted in the minute's replies and its session's line.
 //!
 //! In the MX mode nothing waits for the log: lines go to one writer thread through a bounded queue ([`Sink`]), with
 //! room kept for `MX_HOST`, and what doesn't fit is dropped and counted in `MX_HOST`.
@@ -20,7 +23,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use mailgw_core::reason::{Answer, Reason, Stage};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::Write,
     sync::{
         Arc, Mutex, OnceLock,
@@ -255,7 +258,8 @@ struct Minute {
     lookup_hits: u64,
     lookup_misses: u64,
     replies: BTreeMap<Key, u64>,
-    /// Sessions refused before DATA, by the reason they are sampled by, and the lines of them not written.
+    /// Sessions without a message body, once under each reason they are sampled by (so the counts can add up to more than
+    /// the sessions), and the lines of them not written.
     refused: BTreeMap<Reason, u64>,
     sampled_out: BTreeMap<Reason, u64>,
 }
@@ -273,7 +277,7 @@ impl Minute {
             "lookup_hits": self.lookup_hits,
             "lookup_misses": self.lookup_misses,
             "replies": counts(&self.replies),
-            "refused_sessions": by_reason(&self.refused),
+            "sessions_without_body": by_reason(&self.refused),
             "sampled_out": by_reason(&self.sampled_out),
         })
     }
@@ -427,20 +431,36 @@ impl Records {
     fn reply(&self, key: Key) {
         self.minute(|minute| *minute.replies.entry(key).or_default() += 1);
     }
-    /// A session refused before DATA, counted; and whether its line is written, standing for how many sessions.
-    fn refused(&self, reason: Reason) -> Option<u64> {
+    /// A session without a message body, for each of these reasons, counted once under every one of them (so the counts of
+    /// several reasons can add up to more than the sessions); and whether its line is written, standing for how many
+    /// sessions. It is written when any of its reasons is within that reason's first lines of the minute (weight 1) or
+    /// comes to its one in many (weight SAMPLE_EVERY); a line left out is counted as sampled out under every reason, so
+    /// for each reason its written lines and its sampled-out count add up to its refused sessions.
+    fn refused(&self, reasons: &BTreeSet<Reason>) -> Option<u64> {
         self.minute(|minute| {
-            let seen = minute.refused.entry(reason).or_default();
-            *seen += 1;
-            let seen = *seen;
-            if seen <= SAMPLE_FIRST {
-                return Some(1);
+            let mut weight: Option<u64> = None;
+            for reason in reasons {
+                let seen = minute.refused.entry(*reason).or_default();
+                *seen += 1;
+                let seen = *seen;
+                let this = if seen <= SAMPLE_FIRST {
+                    Some(1)
+                } else if (seen - SAMPLE_FIRST).is_multiple_of(SAMPLE_EVERY) {
+                    Some(SAMPLE_EVERY)
+                } else {
+                    None
+                };
+                weight = match (weight, this) {
+                    (Some(was), Some(this)) => Some(was.min(this)),
+                    (was, this) => was.or(this),
+                };
             }
-            if (seen - SAMPLE_FIRST).is_multiple_of(SAMPLE_EVERY) {
-                return Some(SAMPLE_EVERY);
+            if weight.is_none() {
+                for reason in reasons {
+                    *minute.sampled_out.entry(*reason).or_default() += 1;
+                }
             }
-            *minute.sampled_out.entry(reason).or_default() += 1;
-            None
+            weight
         })
     }
     /// Writes one record; whether it was handed to the writer. The fields every record has are added here.
@@ -497,8 +517,8 @@ impl Records {
             doing: None,
             stage: Stage::Connect,
             last: None,
-            refusal: None,
-            decided: false,
+            refusals: BTreeSet::new(),
+            bodied: false,
             commands: 0,
             mail_n: 0,
             rcpt_n: 0,
@@ -620,10 +640,10 @@ pub struct SessionLog {
     doing: Option<(Took, Instant)>,
     stage: Stage,
     last: Option<(Answer, Written)>,
-    /// The last refusal.
-    refusal: Option<Reason>,
-    /// A DATA command was decided on (354 or 452), so the session has a message record: it is never sampled.
-    decided: bool,
+    /// Every reason it was refused for, a bounded set: one more refusal can neither hide nor replace another.
+    refusals: BTreeSet<Reason>,
+    /// A message's body started (its 354 was written): the session's line is never sampled.
+    bodied: bool,
     commands: u64,
     mail_n: u64,
     rcpt_n: u64,
@@ -679,7 +699,7 @@ impl SessionLog {
         self.stage = answer.stage;
         self.last = Some((answer, written));
         if answer.code >= 400 {
-            self.refusal = Some(answer.reason);
+            self.refusals.insert(answer.reason);
         }
     }
     /// The handshake made the session start over.
@@ -695,10 +715,13 @@ impl SessionLog {
     pub fn at(&mut self, stage: Stage) {
         self.stage = stage;
     }
+    /// A message's 354 was written: its body has started, and the session's line is kept whole.
+    pub fn body(&mut self) {
+        self.bodied = true;
+        self.stage = Stage::Body;
+    }
     /// A message's record, for the DATA command about to be answered: a DATA decision.
     pub fn message(&mut self, envelope: &Envelope, recipients: usize) -> MessageLog {
-        self.decided = true;
-        self.records.minute(|minute| minute.messages_started += 1);
         let mut times = Times::default();
         for took in SESSION_TIMES {
             times.0[took as usize] = self.times.0[took as usize];
@@ -745,12 +768,18 @@ impl SessionLog {
         }
         self.records.minute(|minute| minute.sessions_ended += 1);
         // Refused before any DATA: counted exactly, and its line sampled.
-        let weight = match self.refusal.filter(|_| !self.decided) {
-            Some(reason) => match self.records.refused(reason) {
+        // No message body: counted under its refusals, or as no transaction at all, and its line sampled.
+        let weight = if self.bodied {
+            1
+        } else {
+            let mut reasons = self.refusals.clone();
+            if reasons.is_empty() {
+                reasons.insert(Reason::NoTransaction);
+            }
+            match self.records.refused(&reasons) {
                 Some(weight) => weight,
                 None => return,
-            },
-            None => 1,
+            }
         };
         let (answer, written) = match self.last {
             Some((answer, written)) => (Some(answer), written),
@@ -759,6 +788,8 @@ impl SessionLog {
         let mut fields = Map::new();
         fields.insert("session".into(), json!(self.id));
         fields.insert("weight".into(), json!(weight));
+        let refusals: Vec<_> = self.refusals.iter().map(|r| r.as_str()).collect();
+        fields.insert("refusals".into(), json!(refusals));
         fields.insert("stage".into(), json!(self.stage.as_str()));
         answer_fields(&mut fields, answer, written);
         fields.insert("close_reason".into(), json!(close.as_str()));
@@ -852,6 +883,7 @@ pub struct MessageLog {
 impl MessageLog {
     /// The 354 is out: the message's time starts.
     pub fn going(&mut self) {
+        self.records.minute(|minute| minute.messages_started += 1);
         // The 354's write is no stage of the message's own.
         self.doing = None;
         self.go = Instant::now();
@@ -934,6 +966,10 @@ impl MessageLog {
             return;
         }
         self.ended = true;
+        // Only a message whose body started has a line; a DATA answered otherwise is counted with its session.
+        if !self.going {
+            return;
+        }
         self.records.minute(|minute| minute.messages_ended += 1);
         let mut fields = Map::new();
         fields.insert("session".into(), json!(self.session));
@@ -1223,6 +1259,8 @@ mod tests {
         ));
         let mut log = records.session(Instant::now());
         let mut message = log.message(&Envelope::default(), 1);
+        message.going();
+        log.body();
         message.verdicts = Some(["PASS"; 5]);
         message.end(
             Answer::of(Stage::Eod, Reason::Accepted, b"250 x"),
@@ -1300,6 +1338,45 @@ mod tests {
             Some(&(SAMPLE_FIRST + 5))
         );
         assert_eq!(minutes.current.sampled_out.get(&Reason::NeedRcpt), Some(&5));
+    }
+    /// A session is counted and kept under every reason it was refused for: a cheap refusal after (or before) a real one
+    /// can't hide the real one among the cheap one's sampled-out lines.
+    #[test]
+    fn a_session_is_counted_under_every_refusal_and_cannot_hide_one() {
+        let records = Arc::new(Records::default());
+        let cheap = Answer::of(Stage::Data, Reason::NeedRcpt, b"503 x");
+        // need_rcpt's allowance of whole lines is used up.
+        for _ in 0..SAMPLE_FIRST + 5 {
+            let mut log = records.session(Instant::now());
+            log.answered(cheap, Written::Yes);
+            log.end(Reason::PeerEof);
+        }
+        // A real refusal, then the cheap one, either way round.
+        let real = Answer::of(Stage::Rcpt, Reason::Unclaimed, b"550 x");
+        for answers in [[real, cheap], [cheap, real]] {
+            let mut log = records.session(Instant::now());
+            for answer in answers {
+                log.answered(answer, Written::Yes);
+            }
+            log.end(Reason::Quit);
+        }
+        let kept = records.kept.lock().unwrap();
+        let both: Vec<_> = kept
+            .iter()
+            .filter(|r| r["refusals"] == json!(["need_rcpt", "unclaimed"]))
+            .collect();
+        assert_eq!(both.len(), 2);
+        assert!(both.iter().all(|r| r["weight"] == 1));
+        drop(kept);
+        let minutes = records.minutes.lock().unwrap();
+        let count = |reason| minutes.current.refused.get(&reason).copied();
+        assert_eq!(
+            (count(Reason::Unclaimed), count(Reason::NeedRcpt)),
+            (Some(2), Some(SAMPLE_FIRST + 7))
+        );
+        // Each reason's lines and its sampled-out count add up to its refused sessions.
+        assert_eq!(minutes.current.sampled_out.get(&Reason::NeedRcpt), Some(&5));
+        assert_eq!(minutes.current.sampled_out.get(&Reason::Unclaimed), None);
     }
     /// The last lines are written before the process goes on, for a while: a writer that is slow is waited for, one that
     /// is stuck isn't for long; and what the output refuses is counted.
@@ -1388,33 +1465,41 @@ mod tests {
             (&json!(true), &json!(3))
         );
     }
-    /// A message cut off before its 354 was written is cut off at DATA, with no body time; one cut off while its reply
-    /// was being written says so.
+    /// A message whose 354 wasn't written has no line: cut off before it, while it was being written, or answered otherwise.
+    /// Its session's line stands for it.
     #[tokio::test]
-    async fn a_message_cut_off_before_its_354_is_at_data() {
+    async fn a_message_without_a_body_has_no_line() {
         let records = Arc::new(Records::default());
         let mut log = records.session(Instant::now());
         drop(log.message(&Envelope::default(), 1));
         let mut writing = log.message(&Envelope::default(), 1);
         writing.begin(Took::Reply);
         drop(writing);
+        let go = Answer::of(Stage::Data, Reason::Ok, b"354 x");
+        log.message(&Envelope::default(), 1)
+            .end(go, Some(Reason::SocketWrite), Instant::now());
+        let busy = Answer::of(Stage::Data, Reason::UploadIp, b"452 x");
+        log.message(&Envelope::default(), 1)
+            .end(busy, None, Instant::now());
+        assert!(records.kept.lock().unwrap().is_empty());
+        // One that had its 354 keeps its line, also cut off.
+        let mut going = log.message(&Envelope::default(), 1);
+        going.going();
+        drop(going);
         let kept = records.kept.lock().unwrap();
         let told: Vec<_> = kept
             .iter()
             .map(|r| {
                 (
+                    r["code"].clone(),
                     r["stage"].clone(),
-                    r["data_ms"].clone(),
                     r["incomplete_stages"].clone(),
                 )
             })
             .collect();
         assert_eq!(
             told,
-            [
-                (json!("data"), Value::Null, json!(["data"])),
-                (json!("data"), Value::Null, json!(["reply"])),
-            ]
+            [(json!("MX_MESSAGE"), json!("body"), json!(["data"]))]
         );
     }
     #[test]
@@ -1458,7 +1543,8 @@ mod tests {
         records.cut_off();
         let mut log = records.session(Instant::now());
         log.begin(Took::TlsWait);
-        let message = log.message(&Envelope::default(), 1);
+        let mut message = log.message(&Envelope::default(), 1);
+        message.going();
         drop(message);
         drop(log);
         let kept = records.kept.lock().unwrap();
@@ -1478,8 +1564,7 @@ mod tests {
         assert_eq!(kept[2]["incomplete_stages"], json!(["tls_wait"]));
         assert!(kept[2]["tls_wait_ms"].is_u64());
     }
-    /// A 250 that couldn't be written has no latency to it, and the record says why it failed; a 354 that couldn't be
-    /// written ends its message at DATA.
+    /// A 250 that couldn't be written has no latency to it, and the record says why it failed.
     #[tokio::test]
     async fn a_reply_that_failed_is_recorded_as_failed_with_its_cause() {
         let records = Arc::new(Records::default());
@@ -1497,6 +1582,7 @@ mod tests {
             ),
         ] {
             let mut message = log.message(&envelope, 1);
+            message.going();
             message.dot();
             message.end(accepted, failed, Instant::now());
             let kept = records.kept.lock().unwrap();
@@ -1510,22 +1596,6 @@ mod tests {
                 );
             }
         }
-        let go = Answer::of(Stage::Data, Reason::Ok, b"354 x");
-        log.message(&envelope, 1)
-            .end(go, Some(Reason::SocketWrite), Instant::now());
-        let kept = records.kept.lock().unwrap();
-        let record = kept.last().unwrap();
-        let told =
-            ["stage", "reply_code", "write_state", "close_reason"].map(|f| record[f].clone());
-        assert_eq!(
-            told,
-            [
-                json!("data"),
-                json!(354),
-                json!("failed"),
-                json!("socket_write")
-            ]
-        );
     }
     /// Refusals before DATA are counted exactly and their lines sampled: the first of a minute whole, then one in many,
     /// each standing for as many sessions. Other sessions are never sampled.
@@ -1539,15 +1609,21 @@ mod tests {
             log.answered(refused, Written::Yes);
             log.end(Reason::ConnIp);
         }
-        // A session with a message is never sampled, whatever it was refused.
+        // A session with a message body is never sampled, whatever it was refused.
         let refused_rcpt = Answer::of(Stage::Rcpt, Reason::Unclaimed, b"550 x");
         for _ in 0..SAMPLE_FIRST + 10 {
             let mut log = records.session(Instant::now());
             log.answered(refused_rcpt, Written::Yes);
-            let busy = log.message(&Envelope::default(), 1);
-            let answer = Answer::of(Stage::Data, Reason::UploadIp, b"452 x");
-            log.answered(answer, Written::Yes);
-            busy.end(answer, None, Instant::now());
+            let mut message = log.message(&Envelope::default(), 1);
+            let go = Answer::of(Stage::Data, Reason::Ok, b"354 x");
+            log.answered(go, Written::Yes);
+            message.going();
+            log.body();
+            message.end(
+                Answer::of(Stage::Eod, Reason::Accepted, b"250 x"),
+                None,
+                Instant::now(),
+            );
             log.end(Reason::Quit);
         }
         let kept = records.kept.lock().unwrap();
@@ -1584,9 +1660,11 @@ mod tests {
         let host = kept.last().unwrap();
         let (mut refused, mut out) = (0, 0);
         for minute in host["minutes"].as_array().unwrap() {
-            refused += minute["refused_sessions"]["conn_ip"].as_u64().unwrap_or(0);
+            refused += minute["sessions_without_body"]["conn_ip"]
+                .as_u64()
+                .unwrap_or(0);
             out += minute["sampled_out"]["conn_ip"].as_u64().unwrap_or(0);
-            assert!(minute["refused_sessions"]["unclaimed"].is_null());
+            assert!(minute["sessions_without_body"]["unclaimed"].is_null());
         }
         // Exact, and what was left out plus what was written is all of it.
         assert_eq!(refused, total);
