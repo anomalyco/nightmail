@@ -111,7 +111,7 @@ const FIELDS: usize = 10_000;
 const SIGNATURES: usize = 10;
 const COVERED: usize = 128;
 
-/// Accept only results observed before the phase deadline, including immediately ready results.
+/// Accept a DKIM key or signature result only when observed before its deadline.
 async fn before<T>(by: Instant, work: impl Future<Output = T>) -> Result<T, ()> {
     if Instant::now() >= by {
         return Err(());
@@ -300,7 +300,7 @@ impl<C: DnsCache> Auth<C> {
             },
             async {
                 let read = self.read(stored, received, envelope.peer, &waiting);
-                let read = before(start + READ, read).await.unwrap_or(Err(Unread));
+                let read = timeout_at(start + READ, read).await.unwrap_or(Err(Unread));
                 note(&mut |took| {
                     took.read = Some(ms(start));
                     if read.is_err() {
@@ -408,7 +408,7 @@ impl<C: DnsCache> Auth<C> {
         let check = self
             .dns
             .check_host(Parameters::new(parameters).with_cache(&self.cache));
-        match before(by, check).await {
+        match timeout_at(by, check).await {
             Ok(spf) => (spf, false),
             Err(_) => (unchecked.with_result(SpfResult::TempError), true),
         }
@@ -476,7 +476,7 @@ impl<C: DnsCache> Auth<C> {
         let head = &message.head;
         let memo = Memo::new(&self.cache);
         let check = self.dmarc(&head.from, results, spf, &memo);
-        let Ok(mut output) = before(deadline, check).await else {
+        let Ok(mut output) = timeout_at(deadline, check).await else {
             took.cause(Reason::DmarcDeadline);
             return Verdict::ProcessingFailed;
         };
@@ -487,7 +487,7 @@ impl<C: DnsCache> Auth<C> {
             .is_some_and(|record| record.adkim == Alignment::Relaxed);
         if relaxed && output.result() != DmarcResult::Pass && !others.is_empty() {
             let organisation = self.organisation(&head.from, &memo);
-            let organisation = match before(deadline, organisation).await {
+            let organisation = match timeout_at(deadline, organisation).await {
                 Ok(Ok(organisation)) => organisation.unwrap_or(&head.from),
                 Ok(Err(Open)) => {
                     took.cause(Reason::DnsError);
@@ -514,7 +514,7 @@ impl<C: DnsCache> Auth<C> {
                     Outcome::Cut => break,
                     Outcome::Pass => {
                         let check = self.dmarc(&head.from, results, spf, &memo);
-                        let Ok(again) = before(deadline, check).await else {
+                        let Ok(again) = timeout_at(deadline, check).await else {
                             took.cause(Reason::DmarcDeadline);
                             return Verdict::ProcessingFailed;
                         };
@@ -528,7 +528,7 @@ impl<C: DnsCache> Auth<C> {
             }
             if !evaluated {
                 let check = self.dmarc(&head.from, results, spf, &memo);
-                output = match before(deadline, check).await {
+                output = match timeout_at(deadline, check).await {
                     Ok(output) => output,
                     Err(_) => {
                         took.cause(Reason::DmarcDeadline);
