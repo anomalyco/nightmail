@@ -73,8 +73,9 @@ const warn = (check: string, message: string, file?: string) => console.log(`::w
   const file = 'api/scripts/rollback-worker.mjs';
   const dir = mkdtempSync(join(tmpdir(), 'nightmail-mx-rollback-'));
   try {
-    const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: 'file' };
-    const run = (cmd: string, args: string[]) => execFileSync(cmd, args, { cwd: dir, env, encoding: 'utf8', stdio: 'pipe' }).trim();
+    // The generated Worker types add required bindings to ProcessEnv; this child gets only the listed variables.
+    const env: NodeJS.Dict<string> = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: 'file' };
+    const run = (cmd: string, args: string[]) => execFileSync(cmd, args, { cwd: dir, env: env as NodeJS.ProcessEnv, encoding: 'utf8', stdio: 'pipe' }).trim();
     mkdirSync(join(dir, 'api/scripts'), { recursive: true });
     mkdirSync(join(dir, 'api/node_modules/.bin'), { recursive: true });
     copyFileSync(new URL(file, root), join(dir, file));
