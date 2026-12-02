@@ -38,6 +38,7 @@ def initialize():
         db.execute("""CREATE TABLE IF NOT EXISTS hooks (
           event TEXT PRIMARY KEY, nonce TEXT, message TEXT, valid INTEGER, arrived REAL)""")
         db.execute("CREATE INDEX IF NOT EXISTS hook_nonce ON hooks(nonce)")
+        db.execute("CREATE TABLE IF NOT EXISTS reported_duplicates(event TEXT PRIMARY KEY)")
         db.execute("CREATE TABLE IF NOT EXISTS rounds(period INTEGER PRIMARY KEY, ok INTEGER)")
 
 def https(url, headers=None):
@@ -194,22 +195,24 @@ def round_once():
                 continue
         if pending: time.sleep(2)
     with store() as db:
-        # Late distinct hook events for the same send invalidate its round; retries with the same webhook ID do not.
-        duplicates=db.execute("""SELECT count(*) FROM (SELECT nonce FROM hooks WHERE nonce IN
-          (SELECT nonce FROM hooks WHERE arrived>=?) GROUP BY nonce HAVING count(*)>1)""",((period-1)*300,)).fetchone()[0]
+        # Charge each extra webhook event to one round, even if it arrives long after its message.
+        duplicates=db.execute("""INSERT OR IGNORE INTO reported_duplicates(event)
+          SELECT h.event FROM hooks h WHERE EXISTS (
+            SELECT 1 FROM hooks first WHERE first.nonce=h.nonce AND first.rowid<h.rowid)""").rowcount
         evidence=db.execute("""SELECT address, data_ms, processing_ms, round((inbox-started)*1000),
           round(((SELECT min(arrived) FROM hooks WHERE hooks.nonce=probes.nonce)-started)*1000)
           FROM probes WHERE period=? ORDER BY address""",(period,)).fetchall()
         ok=bool(ok and not pending and not duplicates and len(evidence)==2)
         db.execute("UPDATE rounds SET ok=? WHERE period=?",(int(ok),period))
-        prior=db.execute("SELECT ok FROM rounds WHERE period=?",(period-1,)).fetchone()
+        prior=db.execute("SELECT period,ok FROM rounds WHERE period<? ORDER BY period DESC LIMIT 1",(period,)).fetchone()
         db.execute("DELETE FROM hooks WHERE arrived<?",((period-2016)*300,))
+        db.execute("DELETE FROM reported_duplicates WHERE event NOT IN (SELECT event FROM hooks)")
         db.execute("DELETE FROM probes WHERE period<?",(period-2016,))
         db.execute("DELETE FROM rounds WHERE period<?",(period-2016,))
     print(json.dumps({"round":period,"ok":ok,"eips":[dict(zip(("address","data_ms","processing_ms","outside_inbox_ms","outside_hook_ms"),row)) for row in evidence],"unreconciled":len(pending),"duplicates":duplicates}),flush=True)
     # Healthchecks-compatible checks: immediate /fail or recovery ping. Independent heartbeat covers process/host loss.
     alerts = [env["CANARY_WARN_URL"]+("" if ok else "/fail"),
-              env["CANARY_PAGE_URL"]+("/fail" if not ok and prior is not None and prior!=(1,) else ""),
+              env["CANARY_PAGE_URL"]+("/fail" if not ok and prior is not None and prior!=(period-1,1) else ""),
               env["CANARY_HEARTBEAT_URL"]]
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as threads:
         list(threads.map(https, alerts))

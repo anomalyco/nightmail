@@ -599,7 +599,8 @@ with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{
         smtp=client.return_value.__enter__.return_value
         for cmd,code in [("connect",220),("ehlo",250),("mail",250),("rcpt",250),("docmd",354),("getreply",250)]:
             getattr(smtp,cmd).return_value=(code,b"")
-        nonce=probe["deliver"](1,"192.0.2.1")
+        first_period=int(time.time()//300)
+        nonce=probe["deliver"](first_period-1,"192.0.2.1")
         smtp.connect.assert_called_once_with("192.0.2.1",25)
         assert smtp._host=="mx.example" and smtp.starttls.call_args.kwargs["context"].check_hostname
         raw=smtp.send.call_args.args[0]
@@ -637,9 +638,24 @@ with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{
     def fail_send(period,address):
         raise OSError("fixture")
     with patch.dict(probe["round_once"].__globals__,{"https":urls.append,"deliver":fail_send}):
-        for period,page in [(100,False),(101,True)]:
-            with patch.object(time,"time",return_value=period*300):
+        for offset,page in [(0,False),(1,True),(3,True)]:
+            with patch.object(time,"time",return_value=(first_period+offset)*300):
                 assert not probe["round_once"]()
             assert sorted(urls)==sorted(["https://warn.example/fail","https://page.example"+("/fail" if page else ""),"https://heartbeat.example"])
+            urls.clear()
+    # A new, late duplicate causes one failed round; the next two-address success clears it.
+    def accept(period,address):
+        token=f"{period}:{address}"
+        with probe["store"]() as db:
+            db.execute("INSERT INTO probes(period,address,nonce,hash,started,accepted) VALUES(?,?,?,?,?,?)",
+                       (period,address,token,"fixture",time.time(),time.time()))
+        return token
+    with patch.dict(probe["round_once"].__globals__,{"https":urls.append,"deliver":accept,"reconcile":lambda token:True}):
+        for offset,ok in [(4,True),(5,False),(6,True)]:
+            with patch.object(time,"time",return_value=(first_period+offset)*300):
+                if offset==5:
+                    assert receive("late-duplicate")==204
+                assert probe["round_once"]() is ok
+            assert sorted(urls)==sorted(["https://warn.example"+("" if ok else "/fail"),"https://page.example","https://heartbeat.example"])
             urls.clear()
 print("Host startup, slot delivery, heartbeat projection, cursor recovery and OS sensors passed")
