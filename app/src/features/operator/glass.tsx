@@ -9,7 +9,7 @@ import { useSession } from '../../data/context'
 import { ApiError } from '../../data/types'
 import { usd } from '../../data/billing'
 import { conversationPath, type Channel } from '../../data/support-inbox'
-import { operatorApi, type Glass, type GlassCount, type GlassEvent, type GlassGrade, type GlassRegion, type OperatorHealth } from '../../data/operator'
+import { operatorApi, type Glass, type GlassCount, type GlassEvent, type GlassGrade, type GlassRegion, type AlertWords } from '../../data/operator'
 import { ago, date, number, percent, time } from '../../lib/format'
 import { DeliverabilityView, useDeliverability } from './deliverability'
 import { funnelStep, visitorsToday } from './funnel'
@@ -244,24 +244,21 @@ function Feed({ events, fresh, open }: { events: GlassEvent[]; fresh: Set<string
   })}</ol>
 }
 
-// An alert's details, opened from the Health tile (every open alert), a System row or an Activity row (that one): its words
-// in full, how long it has been open, the workspace it is about where its key says, and its section of the runbook
-// (docs/operations.md). The alerts are Health's (GET /v1/operator/health: all of them, with their runbook); until it answers,
-// and for an Activity alert that has closed since, what Glass already holds is shown. A phone gets the dialog as a sheet.
+// An alert's details, opened from the Health tile (every open alert), a System row or an Activity row (that one): what its
+// kind means, the alert in words where the API can say it (a campaign by name, a job, a log code), its raw words small
+// beneath, its runbook section (docs/operations.md), its workspace and how long it has been open. The alerts are Health's
+// (GET /v1/operator/health: all of them); until it answers Glass's first three show, and an Activity alert that has closed
+// since shows what the feed held. A phone gets the dialog as a sheet.
 type AlertsOpened = { key?: string; event?: GlassEvent; opener: HTMLElement }
 type OpenAlerts = (opened: AlertsOpened) => void
-type ShownAlert = { key: string; label: string; severity: 'critical' | 'warning'; words: string; since: string; runbook?: string }
+type ShownAlert = { key: string; label: string; severity: 'critical' | 'warning'; words: string; since: string; runbook?: string } & Partial<AlertWords>
 const REPOSITORY = 'https://github.com/anomalyco/nightmail/blob/dev/'
 // As runbookOf in api/src/operator/health/routes.ts: the SES alerts share the "SES capacity" section; every other kind has its own.
 const runbookOf = (key: string) => { const kind = key.split(':')[0] ?? ''; return `docs/operations.md#${kind.startsWith('ses-') ? 'ses-capacity' : kind}` }
 /** An Activity alert's ID is alert:<key>:<when it opened> (api/src/operator/glass.ts). */
 const alertKey = (e: GlassEvent) => e.id.slice('alert:'.length, e.id.lastIndexOf(':'))
-/** The workspace an alert is about, where its key names one: a running campaign's (Health lists its workspace) or a workspace's requests. */
-function workspaceOf(key: string, health?: OperatorHealth) {
-  const [kind = '', ...rest] = key.split(':'), subject = rest.join(':')
-  if (kind.startsWith('campaign-')) return health?.campaigns?.find(c => c.id === subject)?.workspaceId ?? null
-  return kind === 'request-storm' && subject.startsWith('workspace:') ? subject.slice('workspace:'.length) : null
-}
+/** Codes and IDs may wrap after their underscores, dots, colons and slashes, never inside a word. */
+const breakable = (text: string) => text.split(/(?<=[_.:/])/).flatMap((part, i) => i ? [<wbr key={i} />, part] : [part])
 const severityOrder = { critical: 0, warning: 1 }
 const toneOf = (a: ShownAlert): Tone => a.severity === 'critical' ? 'danger' : 'warning'
 function AlertsDialog({ opened, glass, onClose }: { opened: AlertsOpened | null; glass?: Glass; onClose: () => void }) {
@@ -280,15 +277,17 @@ function AlertsDialog({ opened, glass, onClose }: { opened: AlertsOpened | null;
   return <Dialog open={opened !== null} onOpenChange={next => { if (!next) onClose() }} returnFocus={opener} analytics="glass/alerts"
     title={key ? alerts[0]?.label ?? 'Alert' : plural(count, 'open alert')} status={key && alerts[0] ? <span className={`ui-dialog__dot ui-tone--${toneOf(alerts[0])}`} aria-hidden="true" /> : undefined}
     footer={<ButtonLink variant="ghost" to="/operator?view=health">Health <ArrowUpRight size={16} aria-hidden="true" /></ButtonLink>}>
-    <ul className="glass-alerts">{alerts.map(a => { const workspace = workspaceOf(a.key, health); return <li key={a.key} className="glass-alert">
+    <ul className="glass-alerts">{alerts.map(a => <li key={a.key} className="glass-alert">
       {!key && <span className="glass-alert__head"><Dot tone={toneOf(a)} />{a.label}</span>}
-      <p className="glass-alert__words">{a.words}</p>
+      {a.about && <p className="glass-alert__text">{a.about}</p>}
+      {a.summary && <p className="glass-alert__text">{a.summary}</p>}
+      <p className="glass-alert__words">{breakable(a.words)}</p>
       <span className="glass-alert__foot">
         <a href={REPOSITORY + (a.runbook ?? runbookOf(a.key))} target="_blank" rel="noreferrer">Runbook<ArrowUpRight size={14} aria-hidden="true" /></a>
-        {workspace && <Link to={`/operator/workspaces/${workspace}`}>Workspace</Link>}
+        {a.workspace && <Link to={`/operator/workspaces/${a.workspace.id}`}>{a.workspace.name}</Link>}
         <span className="glass-alert__since">{closed ? 'Closed' : `Opened ${since(a.since) ?? ''}`}</span>
       </span>
-    </li> })}</ul>
+    </li>)}</ul>
   </Dialog>
 }
 
