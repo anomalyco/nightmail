@@ -4,7 +4,8 @@ import type { Runtime } from '../../core/types.js';
 // An open alert in words, for Health and Glass (operators only): read when they are asked for, never written by the tick,
 // so the stored words (and the Slack cards made from them) stay what they were. Where an alert's key names something
 // Nightmail can say in words, it does: a campaign by its name, why it waits and until when; a job type or a queue named;
-// a log code's meaning; the workspace it is about. Anything else gets no summary and shows its words. Each line is at
+// a log code's meaning; the workspace it is about. SES and own-MX alerts are written as whole sentences already, so their
+// words are their summary. Anything else gets no summary and shows its words. Each line is at
 // most about 15 words. One read of the campaigns and workspaces the keys name, by their primary keys.
 
 /** "45 s", "13 min", "15.5 h". */
@@ -62,7 +63,7 @@ function at(iso: string, now: Date) {
 const firstSentence = (text: string) => (/^[^.!?]*[.!?]/.exec(text)?.[0] ?? text).trim();
 
 /** Each alert's summary and workspace, by key. `value` is the alert's one number, in its kind's unit. */
-export async function alertWords(db: Runtime['db'], alerts: readonly { key: string; kind: string; value: number }[], now = new Date()): Promise<Map<string, AlertWords>> {
+export async function alertWords(db: Runtime['db'], alerts: readonly { key: string; kind: string; value: number; words: string }[], now = new Date()): Promise<Map<string, AlertWords>> {
   const subject = (key: string) => key.slice(key.indexOf(':') + 1);
   const campaignIds = [...new Set(alerts.filter(a => a.kind.startsWith('campaign-')).map(a => subject(a.key)))];
   const workspaceIds = [...new Set(alerts.filter(a => a.kind === 'request-storm' && subject(a.key).startsWith('workspace:')).map(a => subject(a.key).slice('workspace:'.length)))];
@@ -92,6 +93,7 @@ export async function alertWords(db: Runtime['db'], alerts: readonly { key: stri
       const queue = QUEUES[s.replace(/-dlq$/, '')];
       summary = !queue ? null : a.kind === 'queue-behind' ? `${queue}: the oldest waited ${span(a.value)}.` : `${queue}: ${count(a.value)} ran out of retries.`;
     } else if (a.kind === 'errors') summary = CODES[s] ?? null;
+    else if (a.kind.startsWith('ses-') || a.kind.startsWith('mx-')) summary = a.words.replaceAll('`', '');
     else if (a.kind === 'request-storm' && s.startsWith('workspace:')) { const id = s.slice('workspace:'.length), name = workspaces.get(id); if (name) workspace = { id, name }; }
     words.set(a.key, { summary, workspace });
   }

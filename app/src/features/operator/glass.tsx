@@ -281,7 +281,7 @@ function AlertsDialog({ opened, glass, onClose }: { opened: AlertsOpened | null;
       {!key && <span className="glass-alert__head"><Dot tone={toneOf(a)} />{a.label}</span>}
       {a.about && <p className="glass-alert__text">{a.about}</p>}
       {a.summary && <p className="glass-alert__text">{a.summary}</p>}
-      <p className="glass-alert__words">{breakable(a.words)}</p>
+      {a.words !== a.summary && <p className="glass-alert__words">{breakable(a.words)}</p>}
       <span className="glass-alert__foot">
         <a href={REPOSITORY + (a.runbook ?? runbookOf(a.key))} target="_blank" rel="noreferrer">Runbook<ArrowUpRight size={14} aria-hidden="true" /></a>
         {a.workspace && <Link to={`/operator/workspaces/${a.workspace.id}`}>{a.workspace.name}</Link>}
