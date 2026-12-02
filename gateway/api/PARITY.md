@@ -47,6 +47,57 @@ self-hosted simulated mode only:
 - The statement's lock waits end after 5 seconds with 503 DATABASE_UNAVAILABLE, where TypeScript waits for as long as
   the lock is held.
 
+With NIGHTMAIL_RS_SENDS=hosted-screened, sendEmail runs TypeScript's own statements, in its order and transactions, around
+the classifier (gateway/api/fixtures/hosted). Once the key's statement has run the request is answered here, every refusal
+and the daily limit's notice included: the minute budget is charged once. Its stated differences:
+- `warnings` as above: the 60 domains a TypeScript process answers from until it loads the larger list (109,278 domains
+  as bundled, and their subdomains), which its first contact created, import previewed or list statistics read does. After
+  that its answer names more recipients as disposable than this one: those whose domain, or a domain it is under, is in
+  the larger list and not itself one of the 60. The field is added to the response as it is written: never stored, hashed,
+  part of the idempotency receipt or read by a decision.
+- The whole flow ends within a bound of its own, after its body is read: the classifier's worst case (its waits for room in
+  this process included) and 0.5 s, then 12 s for all its statements together, 2 s to free its claim and 1 s
+  for a daily limit's notice: 20 s. TypeScript waits for as long as a statement runs. Statements out of their time before
+  the admission has committed are 503 DATABASE_UNAVAILABLE, and nothing is admitted; inside its transaction, the connection
+  is closed without COMMIT, never reused. A statement sent alone (a send without Idempotency-Key) or a COMMIT already sent
+  may still take effect, as when the connection is lost. A claim that cannot be freed in its 2 s stays pending, as when
+  TypeScript's release fails: 409 IDEMPOTENCY_IN_PROGRESS for 10 minutes from its start, then IDEMPOTENCY_OUTCOME_UNKNOWN.
+  What follows the admission never changes its 202.
+- A mail admitted on no connection, or on one of a kind other than shared or byo, is answered 500 and not admitted.
+  The database's own rules leave no such connection.
+- Its statements are TypeScript's own text, so without the 5-second lock limit above: a lock is waited for within the
+  request's 12 s.
+- The call records of one request are written together, its own and no other request's; records not written within 2.5
+  seconds are dropped with a line, as TypeScript drops them.
+- The dispatcher's wake is sent after the response, where the TypeScript server awaits it before.
+- One classifier is asked, and never a second: where two are configured (JEVF_API_KEY beside TYPESAFE_API_KEY) this server
+  answers no send, with one line at its start (HOSTED_SENDS_PASS_THROUGH), and every one passes through.
+- Stricter: a mail this process could not get judged is not admitted, and answered 503 CONTENT_SCREEN_UNAVAILABLE,
+  retryable, with Retry-After 1. A customer meets it in exactly three ways: their own workspace already has 64 classifier
+  requests in flight in this process (sixteen mails of four windows or more) and no room comes free within one second; the
+  classifier's name is not resolved within that second; or the request's own time runs out while it is screened. (The 256
+  requests this process makes at once are never the reason: 64 sends of four windows each are 256.) The first two write
+  HOSTED_SCREEN_AT_BOUND, the third HOSTED_SCREEN_DEADLINE. TypeScript has none of these bounds and never answers this code
+  here with a classifier configured: it would have asked, so the answer is this server's own. A classifier that was asked
+  and fails, does not answer in its 500 ms or cannot be read holds the mail, as in TypeScript.
+- A request so answered has been charged once against its key's minute, as TypeScript charges before it screens, and its
+  claim is freed. A retry is a new request, charged once itself, as TypeScript's is after a rejection (its claim freed
+  alike, idempotency.ts:131): with the same Idempotency-Key it is screened as any other and admits at most once.
+- After a window of a mail fails this server asks no further windows of it, where TypeScript asks them all: the mail is held
+  in both, and fewer call records are written.
+- The classifier's name is resolved once at a time and the answer used again for 5 s, before the request's 500 ms begin;
+  TypeScript's lookup is inside them. A reused address that takes no connection (TCP and TLS, within the 500 ms) is
+  forgotten and the name resolved once more in what is left of the second, with 500 ms for the new address; if that fails
+  too, or the resolver answers with an error, the mail is held, as in TypeScript. Stricter: while a resolver hangs, every
+  mail whose verdict is not cached is answered the 503 until it returns, where TypeScript would hold them.
+- A screen cut short by the request's own time loses its call records.
+- At most 64 such sends, with their wakes, are worked on at once in this process, whether or not their clients still wait.
+  Past that a send passes through to TypeScript before any statement, as one this server does not own, with a sampled line
+  (HOSTED_SENDS_AT_BOUND). Nothing bounds one customer's share of the 64: one can take them all, and then the others'
+  sends are TypeScript's to answer, as without this server.
+- A request that could not be charged because another holds its Idempotency-Key's lock is answered from its key's claim: 409
+  IDEMPOTENCY_IN_PROGRESS while the key is held.
+
 | Operation | Method | Path | Owner |
 | --- | --- | --- | --- |
 | unsubscribeByLink | GET | /unsubscribe/{token} | typescript |
@@ -122,7 +173,7 @@ self-hosted simulated mode only:
 | sendEmailBatch | POST | /v1/emails/batch | rust: only with NIGHTMAIL_RS_SENDS=self-hosted-simulated: the head sendEmail owns, and a body of exactly {"emails": [1 to 100 items]} whose every item is the single send sendEmail owns; admitted all or nothing by one statement (a body over 65,536 bytes passes through) |
 | checkEmail | POST | /v1/emails/check | typescript |
 | previewEmail | POST | /v1/emails/preview | typescript |
-| sendEmail | POST | /v1/emails/send | rust: only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or "Name <address>" sender; at most 15 headers counting 2 for unsubscribe; strict JSON), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes |
+| sendEmail | POST | /v1/emails/send | rust: only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated mail): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a text-only transactional single send (no html, attachments, template, marketing, schedule, reply IDs, topicId, screen: true, In-Reply-To or "Name <address>" sender; at most 15 headers counting 2 for unsubscribe; strict JSON), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes; or with NIGHTMAIL_RS_SENDS=hosted-screened (a Hosted installation sending live, screened mail): the same requests whose sender, subject and text are ASCII and whose sender is not under the built-in domain |
 | getEmail | GET | /v1/emails/{id} | rust: bearer API key, ID of 1 to 120 letters, digits, _ or -, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | cancelEmail | POST | /v1/emails/{id}/cancel | typescript |
 | getEmailContent | GET | /v1/emails/{id}/content | typescript |

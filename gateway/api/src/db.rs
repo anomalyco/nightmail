@@ -24,6 +24,8 @@ use crate::emails::{Found, MailRow, strings};
 use crate::health;
 use crate::respond::Failure;
 
+pub(crate) mod hosted;
+
 /// node-postgres's connectionTimeoutMillis (api/src/adapters/node.ts): waiting for a connection and making one.
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a request waits for its statement's answer. Past it the request is answered 503 and the statement left to
@@ -462,8 +464,8 @@ impl Database {
         Self { deadline, ..self }
     }
 
-    async fn connection(&self) -> Result<Object, Failure> {
-        match timeout(self.checkout, self.pool.get()).await {
+    async fn connection(&self, wait: Duration) -> Result<Object, Failure> {
+        match timeout(wait, self.pool.get()).await {
             Ok(Ok(connection)) => Ok(connection),
             Ok(Err(deadpool_postgres::PoolError::Backend(error))) => Err(failure(&error)),
             Ok(Err(_)) => Err(Failure::internal()),
@@ -478,7 +480,42 @@ impl Database {
         statement: &Statement,
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, Failure> {
-        let connection = self.connection().await?;
+        let connection = self.connection(self.checkout).await?;
+        self.ask(connection, statement, values, self.deadline).await
+    }
+
+    /// The statement on a connection of its own, waited for at most `wait`.
+    async fn ask(
+        &self,
+        connection: Object,
+        statement: &Statement,
+        values: &[&(dyn ToSql + Sync)],
+        wait: Duration,
+    ) -> Result<Vec<Row>, Failure> {
+        let Some(rows) = self.answered(&connection, statement, values, wait).await else {
+            abandon(connection);
+            return Err(unavailable());
+        };
+        // The server no longer knows a statement this connection's cache holds (a pooler that does not track them):
+        // every later use of the connection would fail the same way. Any other refusal of a statement sent outside a
+        // transaction (57014 cancelled, 55P03 a lock wait cut short, ...) leaves the connection as it was: Postgres ends
+        // the statement's implicit transaction with it and is ready for the next. A lost connection is never taken again.
+        let unknown = rows.as_ref().err().and_then(Error::code);
+        if unknown == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) {
+            drop(Object::take(connection));
+        }
+        rows.map_err(|error| failure(&error))
+    }
+
+    /// The statement's answer on this connection, sent once; none past `wait`, when it is still running and its
+    /// connection is [abandon]'s.
+    async fn answered(
+        &self,
+        connection: &Object,
+        statement: &Statement,
+        values: &[&(dyn ToSql + Sync)],
+        wait: Duration,
+    ) -> Option<Result<Vec<Row>, Error>> {
         let sent = async {
             match self.statements {
                 Statements::Unnamed => {
@@ -500,23 +537,14 @@ impl Database {
                 }
             }
         };
-        let Ok(rows) = timeout(self.deadline, sent).await else {
+        let answered = timeout(wait, sent).await.ok();
+        if answered.is_none() {
             tracing::warn!(
                 code = "DATABASE_STATEMENT_DEADLINE",
                 statement = statement.name
             );
-            abandon(connection);
-            return Err(unavailable());
-        };
-        // The server no longer knows a statement this connection's cache holds (a pooler that does not track them):
-        // every later use of the connection would fail the same way. Any other refusal of a statement sent outside a
-        // transaction (57014 cancelled, 55P03 a lock wait cut short, ...) leaves the connection as it was: Postgres ends
-        // the statement's implicit transaction with it and is ready for the next. A lost connection is never taken again.
-        let unknown = rows.as_ref().err().and_then(Error::code);
-        if unknown == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) {
-            drop(Object::take(connection));
         }
-        rows.map_err(|error| failure(&error))
+        answered
     }
 
     pub async fn key_get_email(
@@ -641,12 +669,30 @@ impl Database {
         self.pool.status().size
     }
 
+    /// Those of them a request (or an abandoned statement) has now.
+    #[cfg(test)]
+    pub fn taken(&self) -> usize {
+        let status = self.pool.status();
+        status.size - status.available
+    }
+
     /// Has Postgres check every statement against its schema; the failing one's name and SQLSTATE.
     pub async fn check(&self) -> Result<(), String> {
+        self.check_each(&statements()).await
+    }
+
+    /// The same for the statements of the Hosted send.
+    pub async fn check_hosted(&self) -> Result<(), String> {
+        self.check_each(&hosted::statements()).await?;
+        self.check_each(&hosted::side_effects()).await?;
+        self.check_each(&hosted::grants()).await
+    }
+
+    async fn check_each(&self, statements: &[&Statement]) -> Result<(), String> {
         let code = |failure: Failure| failure.database_code.unwrap_or_else(|| "-----".into());
-        let connection = self.connection().await;
+        let connection = self.connection(self.checkout).await;
         let connection = connection.map_err(|failed| format!("connect {}", code(failed)))?;
-        for statement in statements() {
+        for statement in statements {
             let prepared = connection.prepare_typed(statement.sql, statement.params);
             prepared
                 .await
@@ -870,6 +916,37 @@ pub(crate) mod tests {
         serve(replies, None).await
     }
 
+    /// One connection of [stand_in_each]: its replies, and the command (its text, the how many-eth) it never answers.
+    pub(crate) struct Connected {
+        pub replies: Vec<Reply>,
+        pub stalls: Option<(&'static str, usize)>,
+    }
+
+    /// The same for several connections at once, each with its own replies, in the order they are made.
+    pub(crate) async fn stand_in_each(
+        connections: Vec<Connected>,
+    ) -> (SocketAddr, mpsc::UnboundedReceiver<Seen>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, seen) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            for connected in connections {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let sender = sender.clone();
+                tokio::spawn(async move {
+                    let mut replies = connected.replies.into_iter();
+                    startup(&mut stream).await?;
+                    session(stream, &mut replies, &sender, connected.stalls).await
+                });
+            }
+            // No more are made.
+            std::future::pending::<()>().await;
+        });
+        (address, seen)
+    }
+
     /// The same behind TLS with this certificate chain. Each connection is seen first as "tls", after its request for it.
     async fn stand_in_tls(
         replies: Vec<Reply>,
@@ -915,7 +992,7 @@ pub(crate) mod tests {
         let requested = startup(&mut stream).await? == TLS_REQUEST;
         let Some(acceptor) = tls else {
             if !requested {
-                return session(stream, replies, sender).await;
+                return session(stream, replies, sender, None).await;
             }
             stream.write_all(b"N").await.ok()?;
             let mut after = Vec::new();
@@ -930,7 +1007,7 @@ pub(crate) mod tests {
         let mut stream = acceptor.accept(stream).await.ok()?;
         seen("tls", Vec::new());
         startup(&mut stream).await?;
-        session(stream, replies, sender).await
+        session(stream, replies, sender, None).await
     }
 
     /// The startup message (or the request for TLS) without its length.
@@ -946,6 +1023,7 @@ pub(crate) mod tests {
         mut stream: impl AsyncRead + AsyncWrite + Unpin,
         replies: &mut std::vec::IntoIter<Reply>,
         sender: &mpsc::UnboundedSender<Seen>,
+        mut stalls: Option<(&'static str, usize)>,
     ) -> Option<()> {
         let mut greeting = message(b'R', &0_u32.to_be_bytes());
         greeting.extend(message(b'Z', b"I"));
@@ -953,6 +1031,15 @@ pub(crate) mod tests {
         while let Some(request) = request(&mut stream).await {
             // START TRANSACTION, COMMIT or ROLLBACK: seen, and always taken.
             if request.tags == "Q" {
+                if let Some((command, count)) = &mut stalls
+                    && request.parse.strip_suffix(b"\0") == Some(command.as_bytes())
+                {
+                    *count -= 1;
+                    if *count == 0 {
+                        sender.send(request).unwrap_or_default();
+                        return std::future::pending().await;
+                    }
+                }
                 sender.send(request).unwrap_or_default();
                 stream.write_all(&message(b'C', b"OK\0")).await.ok()?;
                 stream.write_all(&message(b'Z', b"I")).await.ok()?;
@@ -1350,10 +1437,14 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn database(address: SocketAddr) -> Database {
+        database_of(address, 1)
+    }
+
+    pub(crate) fn database_of(address: SocketAddr, pool: usize) -> Database {
         let url = format!("postgres://api@{address}/test");
         Database::new(&Connection {
             postgres: url.parse().unwrap(),
-            pool: 1,
+            pool,
             statements: Statements::Unnamed,
             idle: Duration::from_secs(30),
             lifetime: Duration::from_secs(1800),

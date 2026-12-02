@@ -4,13 +4,20 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+# Lab only: the classifier client also takes a stub on loopback (classify.rs). NEVER in a release or image build, and
+# never in a default list: without debug assertions it does not compile, and a test reads every build input for its name.
+lab-loopback-classifier = []
+
 [dependencies]
 axum = { version = "0.8", default-features = false }
 deadpool-postgres = "0.14"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server", "service", "tokio"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: the send policy's fractions (admit.rs POLICY, mime factors) go from the fixture to Postgres exactly as
+# JSON.parse reads them (correctly rounded), and the tests read the fixtures' scores so.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
@@ -25,7 +32,7 @@ webpki-roots = "1"
 [dev-dependencies]
 # Certificates made in the database's TLS tests.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
-tokio = { version = "1", features = ["io-util"] }
+tokio = { version = "1", features = ["io-util", "test-util"] }
 
 [lints]
 workspace = true

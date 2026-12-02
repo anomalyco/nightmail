@@ -1,18 +1,35 @@
 //! Nightmail's Rust API server. It answers the requests its route table owns; every other one passes through to the
 //! TypeScript API (api/src/server.ts).
 
+#[cfg(all(feature = "lab-loopback-classifier", not(debug_assertions)))]
+compile_error!(
+    "lab-loopback-classifier accepts a loopback classifier and must never be in a release build: use --profile lab"
+);
+
 mod admit;
 mod auth;
+// Some of both modules' accessors are read only by their tests.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "accessors the fixture tests read")
+)]
+mod classify;
 mod clock;
 mod config;
 mod db;
 mod emails;
 mod guard;
 mod health;
+mod hosted;
 mod log;
 mod proxy;
 mod respond;
 mod routes;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "accessors the fixture tests read")
+)]
+mod screen;
 mod send;
 mod server;
 
@@ -28,6 +45,18 @@ const DRAIN: Duration = Duration::from_secs(10);
 
 fn main() -> ExitCode {
     log::init(env::var("DEPLOY_SHA").ok().as_deref());
+    #[cfg(feature = "lab-loopback-classifier")]
+    {
+        let message = "this binary accepts a loopback classifier and must never run in production";
+        eprintln!("LAB_LOOPBACK_CLASSIFIER_BUILD: {message}");
+        log::write(
+            "error",
+            vec![
+                ("code", "LAB_LOOPBACK_CLASSIFIER_BUILD".into()),
+                ("message", message.into()),
+            ],
+        );
+    }
     // Once for the process: the database's TLS (db.rs) runs on it.
     tokio_rustls::rustls::crypto::ring::default_provider()
         .install_default()
@@ -88,7 +117,11 @@ fn check_statements() -> Result<(), Stopped> {
         .ok_or(config::Invalid("DATABASE_URL"))?;
     block_on(async {
         let database = db::Database::new(&connection).ok_or("STARTUP_FAILED")?;
-        database.check().await.map_err(|failed| {
+        let checked = match database.check().await {
+            Ok(()) => database.check_hosted().await,
+            failed => failed,
+        };
+        checked.map_err(|failed| {
             println!("{failed}");
             "STATEMENT_REFUSED".into()
         })
@@ -109,7 +142,7 @@ async fn run(config: config::Config, limits: server::Limits) -> Result<(), Stopp
     let proxy = proxy::Proxy::new(&config);
     let owned = match config.owned {
         Some(settings) => Some(Arc::new(
-            routes::Owned::new(settings).ok_or("STARTUP_FAILED")?,
+            routes::Owned::new(settings, |name| env::var_os(name)).ok_or("STARTUP_FAILED")?,
         )),
         None => None,
     };
