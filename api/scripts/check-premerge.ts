@@ -25,6 +25,47 @@ function fail(check: string, message: string, file?: string, line?: number) {
 }
 const warn = (check: string, message: string, file?: string) => console.log(`::warning${file ? ` file=${file}` : ''},title=${check}::${message}`);
 
+// Key ownership and rollback floors follow the reviewed stage config, not the machine running this check.
+{
+  const {parseRing} = await import('../src/protocol/mx-keys.js');
+  const floorFile = 'api/mx-key-floor.json';
+  const floor = JSON.parse(readFileSync(new URL('../'+floorFile,api),'utf8'));
+  const previousFloor = JSON.parse(atBase(floorFile) ?? '{"dev":0,"production":0}');
+  const owners = new Map<string,string>();
+  for (const stage of ['dev','production']) {
+    const file = 'api/wrangler.'+(stage === 'dev' ? 'dev' : 'prod')+'.jsonc';
+    const audience = stage === 'dev' ? 'https://dev.nightmail.dev' : 'https://nightmail.dev';
+    function ring(source:string, before:boolean) {
+      const config = ts.parseConfigFileTextToJson(file,source).config;
+      const vars = config.vars;
+      if (vars.PUBLIC_URL !== audience || Object.keys(config.env ?? {}).length ||
+          Object.keys(vars).some(k=>/MX_INBOUND_PUBLIC_KEYS$/.test(k) && k !== 'NIGHTMAIL_MX_INBOUND_PUBLIC_KEYS')) throw Error('Expected a single stage key list and canonical origin');
+      if (before && !('NIGHTMAIL_MX_INBOUND_PUBLIC_KEYS' in vars)) return {keys:[],retired:[],legacySlots:[]};
+      return parseRing(vars.NIGHTMAIL_MX_INBOUND_PUBLIC_KEYS,audience);
+    }
+    try {
+      const next=ring(readFileSync(new URL('../'+file,api),'utf8'),false), before=ring(atBase(file)!,true);
+      let advance=false;
+      for (const k of [...next.keys,...next.retired]) {
+        if (owners.has(k.kid)) throw Error('A fingerprint already belongs to another stage: '+k.kid);
+        owners.set(k.kid,stage+':'+k.slot);
+      }
+      for (const k of before.retired) if (!next.retired.some(n=>n.kid===k.kid && n.slot===k.slot)) throw Error('Keep retired fingerprints with their original slot: '+k.kid);
+      for (const k of before.keys) if (!next.keys.some(n=>n.kid===k.kid && n.slot===k.slot) && !next.retired.some(n=>n.kid===k.kid && n.slot===k.slot))
+        throw Error('Retire a removed fingerprint under its original slot: '+k.kid);
+      for (const group of ['keys','retired'] as const) for (const k of next[group]) if (!before[group].some(n=>n.kid===k.kid)) {
+        console.log(`::notice file=${file},title=MX public key::${stage} slot ${k.slot} ${group==='keys'?'added':'retired'} ${k.kid}`);
+        if (group==='retired') advance=true;
+      }
+      if (before.keys.length || before.retired.length || before.legacySlots.length || previousFloor[stage] > 0) {
+        if (next.legacySlots.some(slot=>!before.legacySlots.some(s=>s===slot))) throw Error('A migrated stage cannot restore legacy slot access');
+        if (next.legacySlots.length<before.legacySlots.length) advance=true;
+      }
+      if (!Number.isSafeInteger(previousFloor[stage]) || floor[stage] !== previousFloor[stage]+Number(advance)) throw Error('Advance this stage’s rollback floor once when retiring a key or removing legacy access');
+    } catch (e) { fail('MX key policy',String(e),file); }
+  }
+}
+
 // 1. Every OpenAPI operation is called or explicitly skipped in the live E2E (dev deploys broke twice on this).
 // The live run enforces it again at the end; this catches it before merge. A string literal ('op'), an object
 // key (op: 'reason') or SKIP.op in scripts/e2e.ts counts; comments do not.
