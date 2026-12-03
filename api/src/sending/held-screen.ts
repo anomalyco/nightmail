@@ -66,9 +66,9 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
 
     // A row that could not be judged now (an outage, a failure of its own) waits 45 s out of oldest-first order so
     // failing rows never starve rows behind them while still coming due on the very next minute cron tick.
-    const releaseHeld = async () => {
+    const releaseHeld = async (reason: 'screen' | 'connection' = 'screen') => {
       deferred++;
-      consecutiveOutages++;
+      if (reason === 'screen') consecutiveOutages++;
       await runtime.db.execute(sql`UPDATE sending_emails SET lease_until = clock_timestamp() + interval '45 seconds'
         WHERE workspace_id = ${wid} AND id = ${id} AND dispatch_version = ${ver} AND status IN ('queued', 'scheduled') AND NOT screened`);
     };
@@ -113,7 +113,7 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
     };
 
     try {
-      if (mx && !conn && !r.simulated && !isSimulatedSes(runtime)) { await releaseHeld(); return; }
+      if (mx && !conn && !r.simulated && !isSimulatedSes(runtime)) { await releaseHeld('connection'); return; }
       if (!policy.screened) { await passHeld(snapshot, false); return; }
       if (!settings) { await releaseHeld(); return; }
       const refusal = sharedFormatRefusal(snapshot, policy);
@@ -234,7 +234,6 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
 
     let next = 0;
     const active = new Set<Promise<void>>();
-    const beforeJudged = passed + rejected;
     try {
       while (next < rows.length || active.size) {
         // Each outstanding screen can still report an outage. Reserve its place in the abort window
@@ -258,7 +257,8 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
       }
       leased += rows.length - unattempted.length;
     }
-    if (rows.length < chunkLimit || next < rows.length || passed + rejected === beforeJudged) break;
+    // A full chunk can all be waiting on their own connections. Their leases now back off; keep looking for other workspaces.
+    if (rows.length < chunkLimit || next < rows.length) break;
   }
 
   if (leased > 0) await flushScreenObservability(runtime).catch(() => {});

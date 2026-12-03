@@ -39612,20 +39612,28 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       logs.length = 0;
       assert.deepEqual(await screenHeldMail(runtime), { leased: 65, passed: 65, rejected: 0, deferred: 0, remaining: 0 });
       assert.equal(logs.filter(l => l.code === 'HELD_SCREEN_SWEEP').length, 1, 'One backlog summary line per sweep.');
-      const heldRow = async (id: string, text: string, ageMinutes: number) => {
+      const heldRow = async (id: string, text: string, ageMinutes: number, workspace = wid) => {
         const snap = JSON.stringify({ kind: 'transactional', from: 'a@outage-hold.invalid', to: [`${id}@example.invalid`], cc: [], bcc: [], replyTo: [], region: REGION, subject: id, text, attachments: [], tracking: false, headers: [] });
         await db.query(`INSERT INTO sending_emails(id,workspace_id,actor_key_id,region,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,screened,status,created_at)
           VALUES($1,$2,$3,$4,'a@outage-hold.invalid',$5::jsonb,'[]','[]',$1,$6::jsonb,false,false,'queued',clock_timestamp() - make_interval(mins => $7))`,
-          [id, wid, key.id, REGION, JSON.stringify([`${id}@example.invalid`]), snap, ageMinutes]);
+          [id, workspace, key.id, REGION, JSON.stringify([`${id}@example.invalid`]), snap, ageMinutes]);
       };
+      const disconnected = unique('no-connection');
+      await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [disconnected]);
+      for (let i = 0; i < 50; i++) await heldRow(`no_connection_${i}`, 'Waiting on our connection', 10, disconnected);
+      await heldRow('ready_workspace', 'Your receipt is attached', 1);
+      const mixedSweep = await screenHeldMail(runtime);
+      assert.deepEqual([mixedSweep.deferred, mixedSweep.passed], [50, 1], 'A disconnected workspace cannot stop recovery of the next workspace.');
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM sending_emails WHERE workspace_id=$1 AND NOT screened AND lease_until > now()', [disconnected])).rows[0].n, 50);
+      assert.equal((await db.query("SELECT screened FROM sending_emails WHERE id='ready_workspace'")).rows[0].screened, true);
       const poison = ['em_poison_0', 'em_poison_1', 'em_poison_2', 'em_poison_3'];
       for (const id of poison) await heldRow(id, 'This poison row is never answered', 10);
       await heldRow('em_behind_poison', 'Your receipt is attached', 1);
       const firstSweep = await screenHeldMail(runtime);
-      assert.deepEqual([firstSweep.passed, firstSweep.deferred, firstSweep.remaining], [0, 4, 5], 'Four failures in a row stop the sweep');
+      assert.deepEqual([firstSweep.passed, firstSweep.deferred, firstSweep.remaining], [0, 4, mixedSweep.remaining + 5], 'Four failures in a row stop the sweep');
       await db.query(`UPDATE sending_emails SET lease_until = clock_timestamp() - interval '1 second' WHERE id = ANY($1)`, [poison]);
       const nextSweep = await screenHeldMail(runtime);
-      assert.deepEqual([nextSweep.passed, nextSweep.rejected, nextSweep.remaining], [1, 0, 4], 'The clean row behind the failing ones is screened');
+      assert.deepEqual([nextSweep.passed, nextSweep.rejected, nextSweep.remaining], [1, 0, mixedSweep.remaining + 4], 'The clean row behind the failing ones is screened');
       assert.equal((await db.query("SELECT screened FROM sending_emails WHERE id='em_behind_poison'")).rows[0].screened, true);
       await dispatch();
       assert.equal(delivered.has('em_behind_poison@example.invalid'), true);
@@ -61984,6 +61992,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     // A fresh module: the once-per-setting reporting is per isolate, and other tests have already used this one.
     const { loadConfig } = await import(`./src/config.js?screen-log=${randomUUID()}`) as typeof import('./src/config.js');
     const base = { BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN, JEVF_API_KEY: 'screen-log-fixture-key' };
+    const placeholders = loadConfig({ ...base, JEVF_API_KEY: '', JEVF_ENDPOINT: '', JEVF_MODEL: undefined });
+    assert.deepEqual([placeholders.screen, placeholders.screenSettingIssues], [undefined, undefined], 'Blank optional settings leave screening off without a Health warning.');
     for (const [setting, value] of [['JEVF_ENDPOINT', 'http://jevf.screen-log.invalid/v1/systemone'], ['JEVF_DEADLINE_MS', '50']] as const) {
       const first = loadConfig({ ...base, [setting]: value }), again = loadConfig({ ...base, [setting]: value });
       assert.deepEqual([first.screen, first.screenSettingIssues], [undefined, [setting]]);

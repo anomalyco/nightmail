@@ -478,7 +478,7 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
   const url = new URL(v.PUBLIC_URL);
   if (!v.JEVF_API_KEY && !screenSettingIssues.includes('JEVF_API_KEY') &&
       ((v.MULTI_TENANT === 'true' && v.ENABLE_LIVE_SES === 'true' && v.NIGHTMAIL_HOSTED_SCREEN === 'true') ||
-        Object.keys(input).some(name => name.startsWith('JEVF_') && classifierSettings.has(name)))) screenSettingIssues.push('JEVF_API_KEY');
+        Object.entries(input).some(([name, value]) => name.startsWith('JEVF_') && classifierSettings.has(name) && value != null && value !== ''))) screenSettingIssues.push('JEVF_API_KEY');
   for (const name of screenSettingIssues) if (!reportedClassifierSettings.has(name)) {
     reportedClassifierSettings.add(name);
     log('error', { code: 'OPTIONAL_FEATURE_DISABLED', feature: 'contentScreen', settings: [name] });
