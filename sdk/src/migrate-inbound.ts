@@ -103,20 +103,20 @@ async function nightmailAll(call: Call, path: string, limit: number): Promise<Js
 const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 63).replace(/-+$/, '') || 'endpoint'
 const hostOf = (address: string) => address.slice(address.lastIndexOf('@') + 1).toLowerCase()
 const isManaged = (domain: string) => domain === MANAGED_ROOT || domain.endsWith(`.${MANAGED_ROOT}`)
-/** inbound.new posts to Slack and Discord through a webhook endpoint whose URL is theirs. */
-function chatKind(url: string): 'slack' | 'discord' | null {
-  try {
-    const { hostname, pathname } = new URL(url)
-    if (hostname === 'hooks.slack.com') return 'slack'
-    if (/^(?:discord|discordapp)\.com$/.test(hostname) && pathname.startsWith('/api/webhooks/')) return 'discord'
-  } catch { /* not a URL */ }
-  return null
+/** inbound.new posts to Slack and Discord through a webhook endpoint whose URL is theirs. Nightmail takes only the
+ *  providers' own URL shapes (api/src/webhooks/endpoints.ts pinnedUrl): a discordapp.com URL becomes discord.com, its
+ *  query and /slack suffix are dropped, and any other URL stays an ordinary webhook. */
+function chatEndpoint(url: string): { kind: 'slack' | 'discord'; url: string } | null {
+  const slack = /^https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/.exec(url.trim())
+  if (slack) return { kind: 'slack', url: slack[0] }
+  const discord = /^https:\/\/(?:discord|discordapp)\.com\/api\/webhooks\/([0-9]+)\/([A-Za-z0-9_-]+)(?:\/slack)?\/?(?:\?.*)?$/.exec(url.trim())
+  return discord ? { kind: 'discord', url: `https://discord.com/api/webhooks/${discord[1]}/${discord[2]}` } : null
 }
 const mask = (secret: string) => secret.length > 12 ? `${secret.slice(0, secret.indexOf('_') + 1)}••••${secret.slice(-4)}` : '••••'
 const shellQuote = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`
 const chatName = (kind: 'slack' | 'discord') => kind === 'slack' ? 'Slack' : 'Discord'
 /** Steps that wait on DNS or on an earlier step: they finish when the command runs again. */
-const WAITING = new Set(['WAITING', 'RECEIVING_NOT_ACTIVE', 'RECEIVING_DOMAIN_REQUIRED', 'FORWARD_SENDER_REQUIRED'])
+const WAITING = new Set(['WAITING', 'RECEIVING_NOT_ACTIVE', 'RECEIVING_DOMAIN_REQUIRED', 'FORWARD_SENDER_REQUIRED', 'UNKNOWN_HOST'])
 
 export async function migrateInbound(argv: string[]): Promise<number> {
   if (argv.includes('--help') || argv.includes('-h')) { console.log(migrateInboundUsage); return 0 }
@@ -178,7 +178,7 @@ export async function migrateInbound(argv: string[]): Promise<number> {
     if (isManaged(name)) { notMigrated.push(`${name}: inbound.new's managed *.${MANAGED_ROOT} addresses don't transfer. Move them to a domain you own.`); continue }
     if (!wanted(name)) continue
     domains.set(String(domain.id), name)
-    if (domain.includeSubdomains) manual.push(`${name} receives on every subdomain in inbound.new: turn on subdomains for it in Nightmail (Domains → ${name}).`)
+    if (domain.includeSubdomains) manual.push(`${name} receives on every subdomain in inbound.new: add each subdomain you need as a receiving host in Nightmail (Domains → ${name}, up to 20), each with its own MX record.`)
     const existing = have.domains.get(name)
     steps.push({ kind: 'domain', name, detail: `receive at ${name}`, state: existing ? 'exists' : 'create', run: async () => {
       const created = existing ?? await nightmail('POST', '/v1/domains', { name })
@@ -205,11 +205,11 @@ export async function migrateInbound(argv: string[]): Promise<number> {
     const config: Json = typeof endpoint.config === 'string' ? JSON.parse(endpoint.config) : endpoint.config ?? {}
     const out: Destination[] = []
     if (endpoint.type === 'webhook') {
-      const url = String(config.url ?? ''), chat = chatKind(url)
+      const url = String(config.url ?? ''), chat = chatEndpoint(url)
       if (chat) {
-        const name = nameFor(slug(String(endpoint.name)), chat)
-        endpointSteps.set(name, step({ kind: chat, name, detail: `${chatName(chat)} incoming webhook`, state: have.endpoints.has(name) ? 'exists' : 'create', run: async () => { await nightmail('POST', '/v1/endpoints', { type: chat, name, url }) } }))
-        out.push({ ref: name, kind: chat })
+        const name = nameFor(slug(String(endpoint.name)), chat.kind)
+        endpointSteps.set(name, step({ kind: chat.kind, name, detail: `${chatName(chat.kind)} incoming webhook`, state: have.endpoints.has(name) ? 'exists' : 'create', run: async () => { await nightmail('POST', '/v1/endpoints', { type: chat.kind, name, url: chat.url }) } }))
+        out.push({ ref: name, kind: chat.kind })
       } else {
         const name = nameFor(slug(String(endpoint.name)), 'webhook')
         const headers = Object.entries((config.headers ?? {}) as Record<string, unknown>).map(([header, value]) => ({ name: header, value: String(value) }))
@@ -271,7 +271,9 @@ export async function migrateInbound(argv: string[]): Promise<number> {
   }
 
   // ── Routes: an address's inbox first, then its webhooks and forwards. Slack and Discord posts are rules. ──
-  const later: Step[] = []
+  const later: Step[] = [], usedRuleKeys = new Set<string>()
+  // Two addresses can slug to the same key (a.b@ and a-b@): the second gets a -2 suffix. One that exists is this rule from an earlier run.
+  const ruleKeyFor = (base: string) => { for (let n = 1; ; n++) { const key = n === 1 ? base : `${base.slice(0, 60)}-${n}`; if (!usedRuleKeys.has(key)) { usedRuleKeys.add(key); return key } } }
   const waitFor = (inbox: Inbox | null, refs: string[] = []) => {
     if (inbox && !inbox.id) throw new ApiError(0, 'WAITING', 'Waiting for its inbox, which needs the domain receiving.')
     const pending = refs.find(ref => !['exists', 'created'].includes(endpointSteps.get(ref.slice(ref.indexOf(':') + 1))?.state ?? 'exists'))
@@ -290,7 +292,7 @@ export async function migrateInbound(argv: string[]): Promise<number> {
     for (const chat of targets.filter(target => target.kind === 'slack' || target.kind === 'discord')) {
       const kind = chat.kind as 'slack' | 'discord'
       if (!inbox) { manual.push(`${match} posts to ${chatName(kind)} on inbound.new. A rule runs on addresses, not a catch-all: attach a “Post to ${chatName(kind)}” rule (endpoint ${chat.ref}) to the addresses that need it.`); continue }
-      const key = slug(`${kind}-${match}`)
+      const key = ruleKeyFor(slug(`${kind}-${match}`))
       later.push({ kind: 'rule', name: key, detail: `post ${match} to ${chatName(kind)} (${chat.ref})`, state: have.rules.has(key) ? 'exists' : 'create', run: async () => {
         waitFor(inbox, [chat.ref])
         await nightmail('POST', '/v1/rules/recipes', { recipe: kind, params: { channel: chat.ref }, addresses: [inbox.id], key })
@@ -330,7 +332,8 @@ export async function migrateInbound(argv: string[]): Promise<number> {
     const inbox = inboxFor(address, mailbox.name ? String(mailbox.name) : address)
     mailboxes.push({ login, address })
     if (!options.appPasswords) continue
-    const protocols = ((mailbox.protocols ?? []) as string[]).filter(protocol => protocol === 'imap' || protocol === 'smtp')
+    // inbound.new lists them as { imap, smtp, api } (a missing one is on).
+    const protocols = (['imap', 'smtp'] as const).filter(protocol => (mailbox.protocols as Json | undefined)?.[protocol] !== false)
     const wantedProtocols = protocols.length ? protocols : ['imap', 'smtp']
     later.push({ kind: 'app-password', name: address, detail: `${wantedProtocols.join(' + ')} password “${MIGRATED_BY}”`, state: 'create', run: async () => {
       waitFor(inbox)

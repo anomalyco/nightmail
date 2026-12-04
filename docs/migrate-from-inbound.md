@@ -129,7 +129,7 @@ Replace `inboundemail` with `@nightmail/sdk` and `INBOUND_API_KEY` with `NIGHTMA
 
 | inbound.new | Nightmail |
 |---|---|
-| `emails.send` | [`sendEmail`](/docs/api/sendEmail): `from` is a bare address, the name goes in `fromName`; attachments are uploaded first |
+| `emails.send` | [`sendEmail`](/docs/api/sendEmail): `from` takes `Name <address>`, or a bare address with `fromName`; attachments are uploaded first |
 | `emails.send` with `scheduled_at`, `emails.delete` (scheduled) | `sendEmail` with `scheduledAt`, [`cancelEmail`](/docs/api/cancelEmail), [`rescheduleEmail`](/docs/api/rescheduleEmail) |
 | `emails.reply` | [`replyToInboundThread`](/docs/api/replyToInboundThread) |
 | `emails.retrieve`, `emails.list` (received) | [`getInboundMessage`](/docs/api/getInboundMessage), [`listInboundMessages`](/docs/api/listInboundMessages) |
