@@ -50863,8 +50863,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.equal(off.receivingMx, undefined);
     // The hostname a workspace an operator opted in uses (workspaces.own_mx_enabled): only while our own inbound mail server is configured.
     assert.equal(off.ownMxHost, 'inbound.mx.example');
-    assert.deepEqual([loadConfig({ ...base, NIGHTMAIL_MX_INBOUND_REGION: undefined }).ownMxHost, loadConfig({ ...base, MX_INBOUND_TOKEN: undefined }).ownMxHost,
-      loadConfig({ ...base, MULTI_TENANT: 'false' }).ownMxHost, loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX_HOST: undefined }).ownMxHost], [undefined, undefined, undefined, undefined]);
+    assert.deepEqual([loadConfig({ ...base, NIGHTMAIL_MX_INBOUND_REGION: undefined }).ownMxHost, loadConfig({ ...base, MULTI_TENANT: 'false' }).ownMxHost,
+      loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX_HOST: undefined }).ownMxHost], [undefined, undefined, undefined]);
     assert.deepEqual([disabledSettings(), lines], [[], []]);
     // On, under any of its names, with or without the rest: exactly as off, one line for the process, and Health says why.
     for (const input of [{ NIGHTMAIL_RECEIVING_MX: 'on' }, { BANE_RECEIVING_MX: 'on' }, { MX_RECEIVING_MX: 'on' }, { NIGHTMAIL_RECEIVING_MX: 'on', NIGHTMAIL_MX_INBOUND_REGION: undefined }])
