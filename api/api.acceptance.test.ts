@@ -42140,8 +42140,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       };
       await person(`Owner.${tag}@Example.net`, c, 'owner');
       await person(`member.${tag}@example.net`, a, 'member');
-      await db.query('INSERT INTO domain_claims(name,workspace_id) VALUES($1,$3),($2,$3)', [`send-${tag}.example`, `mail-${tag}.example`, c]);
-      await db.query("UPDATE domain_claims SET sending_state='verified' WHERE workspace_id=$1 AND name=$2", [c, `send-${tag}.example`]);
+      // A claim is verified only on a connection (domain_claims_detach_state).
+      await db.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id) VALUES($1,$1,$2,'ready','shared','111122223333')", [c, REGION]);
+      await db.query("INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES($1,$3,$3,'verified'),($2,$3,NULL,'pending')", [`send-${tag}.example`, `mail-${tag}.example`, c]);
       const list = async (query: string) => ok(await local('GET', `/v1/operator/signups/workspaces?${query}`)) as { data: { id: string; owner: string | null; domain: string | null }[]; nextCursor: string | null };
       const found = async (q: string) => (await list(`q=${encodeURIComponent(q)}&limit=200`)).data.map(w => w.id).filter(id => [a, b, c].includes(id));
       // Name (any case), ID, slug, any owner's address, any domain the workspace claimed (verified or not).
