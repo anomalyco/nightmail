@@ -51006,7 +51006,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(chosen.map(l => l.reason), ['enrollment_paused', 'own_mx_opt_in', 'enrollment_paused', 'enrollment_paused']);
       assert.doesNotMatch(JSON.stringify(chosen), /example/);
     });
-  });  test('own MX: a domain on our own MX hostname keeps taking in mail after the receiving MX switch is turned off, as one on Amazon SES does', async t => {
+  });
+  test('own MX: a domain on our own MX hostname keeps taking in mail after the receiving MX switch is turned off, as one on Amazon SES does', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
       const f = await mxFixture(t, runtime, db, fetch), other = `${unique('mx-ses')}.example`;
       await f.domain(other);
