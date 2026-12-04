@@ -16,11 +16,9 @@ Paste this into Claude Code, OpenCode, Cursor or Codex, opened in your app's rep
 
 ```text
 Migrate this project from inbound.new to Nightmail. Follow https://nightmail.dev/docs/migrate-from-inbound.md.
-1. With INBOUND_API_KEY and NIGHTMAIL_API_KEY from my environment, run `npx -y @nightmail/sdk@latest migrate-inbound`
-   (a dry run) and show me its plan. Run it with `--apply --secrets-out ./nightmail-secrets.json` only after I say yes.
-2. In this repository, replace the inboundemail SDK with @nightmail/sdk: verify webhooks with verifyWebhook and the
-   new signing secret, keep the inbound.new payload shape (the webhooks use format "inbound"), and map every API call
-   with the table in that guide.
+
+1. With INBOUND_API_KEY and NIGHTMAIL_API_KEY from my environment, run `npx -y @nightmail/sdk@latest migrate-inbound` (a dry run) and show me its plan. Run it with `--apply --secrets-out ./nightmail-secrets.json` only after I say yes.
+2. In this repository, replace the inboundemail SDK with @nightmail/sdk: verify webhooks with verifyWebhook and the new signing secret, keep the inbound.new payload shape (the webhooks use format "inbound"), and map every API call with the table in that guide.
 3. Never print API keys or secrets, never delete anything on inbound.new, and list what you couldn't migrate.
 ```
 
@@ -76,9 +74,14 @@ What the copy does and doesn't do:
 The script reads inbound.new's API and writes only to Nightmail. Keys come from the environment, never the command line:
 
 ```sh
-export INBOUND_API_KEY=…      # inbound.new API key
-export NIGHTMAIL_API_KEY=…    # Nightmail key with full access (manage)
-npx -y @nightmail/sdk@latest migrate-inbound                     # dry run: prints the plan, creates nothing
+# Your inbound.new API key, and a Nightmail key with full access (manage)
+export INBOUND_API_KEY=…
+export NIGHTMAIL_API_KEY=…
+
+# A dry run: prints the plan and creates nothing
+npx -y @nightmail/sdk@latest migrate-inbound
+
+# Create it, keeping new secrets in a file only you can read
 npx -y @nightmail/sdk@latest migrate-inbound --apply --secrets-out ./nightmail-secrets.json
 ```
 
@@ -112,7 +115,10 @@ import { verifyWebhook, type InboundWebhookPayload } from '@nightmail/sdk/webhoo
 
 export async function POST(request: Request) {
   const body = await request.text(); // the raw body, before JSON.parse
-  if (!(await verifyWebhook(body, request.headers, process.env.NIGHTMAIL_WEBHOOK_SECRET!))) return new Response(null, { status: 401 });
+  const secret = process.env.NIGHTMAIL_WEBHOOK_SECRET!;
+  if (!(await verifyWebhook(body, request.headers, secret))) {
+    return new Response(null, { status: 401 });
+  }
   const payload: InboundWebhookPayload = JSON.parse(body);
   // …your existing email.received handling
   return new Response(null, { status: 204 });
