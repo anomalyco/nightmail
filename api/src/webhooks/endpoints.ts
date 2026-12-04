@@ -873,14 +873,16 @@ const route = (from: string, to: string) => `<dl><div><dt>From</dt><dd>${escapeH
 /**
  * Whether a POST came from the page itself: the page's own host (the link host the emailed link named, or this
  * installation's own origin for an earlier link), with Fetch Metadata, where the browser sends it, saying same-origin or
- * a direct navigation. `Origin: null` names no site, so it passes on the Fetch Metadata alone, as a request without an
- * Origin does: WebKit sends it for a no-referrer page's own POST, and so do privacy proxies and some mail apps' web views.
- * The token is the proof either way; this only keeps another site's form (a foreign Origin, or cross-site) from choosing.
+ * a direct navigation. `Origin: null` names no site, so it passes only with Sec-Fetch-Site: same-origin, as analytics
+ * (analytics/routes.ts) takes it: a page's own form under no-referrer sends exactly that in WebKit and Chromium, while a
+ * sandboxed frame, a data: URL or a cross-origin redirect sends null with cross-site or none. The token is the proof
+ * either way; this only keeps another site's form from choosing.
  */
 const sameOrigin = (c: Ctx) => {
   const origin = c.req.header('origin'), site = c.req.header('sec-fetch-site');
   if (site !== undefined && site !== 'same-origin' && site !== 'none') return false;
-  if (origin === undefined || origin === 'null') return true;
+  if (origin === 'null') return site === 'same-origin';
+  if (origin === undefined) return true;
   try { return new URL(origin).host === new URL(c.req.url).host || origin === new URL(c.env.config.publicUrl).origin; } catch { return false; }
 };
 async function stopSignature(runtime: Runtime, endpointId: string) {

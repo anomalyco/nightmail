@@ -53960,8 +53960,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const confirmHead=await page('HEAD',`/v1/forwarding/confirm/${token}`);
         assert.deepEqual([confirmHead.status,confirmHead.headers.get('content-type'),await confirmHead.text()], [200,view.headers.get('content-type'),'']);
         assert.equal((await call('GET',`${dest}/team`)).status,'pending','Probing the confirmation link did not answer it.');
-        // Another site's form can't choose: a foreign Origin, or Fetch Metadata saying it came from another site, Origin: null or not.
-        const foreign:Record<string,string>[]=[{origin:'https://attacker.example'},{origin:'https://attacker.example','sec-fetch-site':'same-origin'},{origin:'null','sec-fetch-site':'cross-site'},{origin:'null','sec-fetch-site':'same-site'},{'sec-fetch-site':'cross-site'},{origin:'not a url'}];
+        // Another site's form can't choose: a foreign Origin, or Fetch Metadata saying it came from another site; and Origin: null
+        // (a sandboxed frame, a data: URL, a cross-origin redirect) counts only with Sec-Fetch-Site: same-origin.
+        const foreign:Record<string,string>[]=[{origin:'https://attacker.example'},{origin:'https://attacker.example','sec-fetch-site':'same-origin'},{origin:'null','sec-fetch-site':'cross-site'},{origin:'null','sec-fetch-site':'same-site'},{origin:'null','sec-fetch-site':'none'},{origin:'null'},{'sec-fetch-site':'cross-site'},{origin:'not a url'}];
         for(const headers of foreign)assert.equal((await page('POST',`/v1/forwarding/confirm/${token}`,'choice=allow',headers)).status,403,JSON.stringify(headers));
         // Safari on an iPhone, and the web views of Apple Mail and Gmail there: the page's own POST with Origin: null and
         // Sec-Fetch-Site: same-origin is the recipient's choice.
@@ -54060,8 +54061,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const request=(await db.query(`SELECT e.snapshot->>'text' AS text FROM mail_messages m JOIN sending_emails e ON e.id=m.sending_email_id
           WHERE m.workspace_id=$1 AND m.direction='outbound' AND m.subject=$2 AND m."to" @> $3::jsonb ORDER BY m.created_at DESC LIMIT 1`,[wid,'Confirm email forwarding from '+box.address,JSON.stringify([{address}])])).rows[0];
         const token=/forwarding\/confirm\/(fwd_[0-9a-f]{64})/.exec(request.text)![1];
-        // Origin: null without Fetch Metadata (an older WebKit, a privacy proxy) is the page's own POST too.
-        assert.equal((await rawFetch(new Request(`${PUBLIC_ORIGIN}/v1/forwarding/confirm/${token}`,{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded',origin:'null'},body:'choice=allow'}))).status,200);
+        assert.equal((await rawFetch(new Request(`${PUBLIC_ORIGIN}/v1/forwarding/confirm/${token}`,{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded',origin:PUBLIC_ORIGIN},body:'choice=allow'}))).status,200);
         return (await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key=$2 AND type='forward' AND verified",[wid,name])).rows[0].id as string;
       };
       const receive=async(mid:string,to:string[],mime:string|Buffer,at?:string)=>{
