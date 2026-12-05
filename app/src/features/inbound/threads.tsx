@@ -153,19 +153,26 @@ function Conversation({ thread, addressId, addresses, focusMessage, onAddress }:
   const api = useApi()
   const own = useMemo(() => ownAddresses(addresses), [addresses])
   // Older pages hang off the first page's oldest message; if a refetch moves that boundary, the cursors are stale.
-  const [older, setOlder] = useState<{ anchor: string | undefined; messages: InboundMessage[]; cursor: string | null } | null>(null)
+  const [older, setOlder] = useState<{ key: string; messages: InboundMessage[]; cursor: string | null } | null>(null)
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [olderError, setOlderError] = useState<unknown>(null)
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [target, setTarget] = useState<string | null>(null)
   const composer = useRef<HTMLTextAreaElement>(null)
-  const anchor = thread.messages[0]?.id
-  const olderPages = older && older.anchor === anchor ? older : null
+  // Older pages belong to this conversation, address and first page's oldest message: a change to any drops them in the
+  // same render, so a cursor read for one address never pages another.
+  const olderKey = `${thread.id}:${addressId ?? ''}:${thread.messages[0]?.id ?? ''}`
+  const olderPages = older && older.key === olderKey ? older : null
   // The older page in flight: another conversation (or leaving) cancels it, so its page never lands in the wrong one.
   const olderRequest = useRef<AbortController | null>(null)
-  useEffect(() => { olderRequest.current?.abort(); olderRequest.current = null; setLoadingOlder(false); setOlder(null); setOlderError(null); setExpanded({}); setTarget(null) }, [thread.id, addressId])
-  useEffect(() => () => olderRequest.current?.abort(), [])
-  useEffect(() => { if (older && older.anchor !== anchor) { setOlder(null); setOlderError(null) } }, [older, anchor])
+  // The linked message last opened, and how many older pages were read looking for it.
+  const focused = useRef<string | null>(null), sought = useRef({ key: '', pages: 0 })
+  useEffect(() => {
+    olderRequest.current?.abort(); olderRequest.current = null; focused.current = null; sought.current = { key: '', pages: 0 }
+    setLoadingOlder(false); setOlder(null); setOlderError(null); setExpanded({}); setTarget(null)
+  }, [thread.id, addressId])
+  useEffect(() => () => { olderRequest.current?.abort(); olderRequest.current = null }, [])
+  useEffect(() => { if (older && older.key !== olderKey) { setOlder(null); setOlderError(null) } }, [older, olderKey])
   const messages = useMemo(() => {
     const seen = new Set<string>()
     return [...(olderPages?.messages ?? []), ...thread.messages].filter(message => !seen.has(message.id) && seen.add(message.id))
@@ -178,7 +185,6 @@ function Conversation({ thread, addressId, addresses, focusMessage, onAddress }:
   const byMessageId = useMemo(() => new Map(messages.filter(m => m.messageId).map(m => [m.messageId!, m])), [messages])
   const lastId = messages.at(-1)?.id
   const showAddresses = !addressId && thread.addressIds.length > 1
-  const focused = useRef<string | null>(null)
   useEffect(() => {
     if (!focusMessage || focused.current === focusMessage || !messages.some(message => message.id === focusMessage)) return
     focused.current = focusMessage
@@ -194,13 +200,12 @@ function Conversation({ thread, addressId, addresses, focusMessage, onAddress }:
     const request = new AbortController()
     olderRequest.current = request
     setLoadingOlder(true); setOlderError(null)
-    try { const page = await api.inbound.thread(thread.id, { addressId, cursor: olderCursor }, request.signal); if (!request.signal.aborted) setOlder({ anchor, messages: [...page.messages, ...(olderPages?.messages ?? [])], cursor: page.nextCursor }) }
+    try { const page = await api.inbound.thread(thread.id, { addressId, cursor: olderCursor }, request.signal); if (!request.signal.aborted) setOlder({ key: olderKey, messages: [...page.messages, ...(olderPages?.messages ?? [])], cursor: page.nextCursor }) }
     catch (error) { if (!request.signal.aborted) setOlderError(error) }
     finally { if (olderRequest.current === request) { olderRequest.current = null; setLoadingOlder(false) } }
   }
   // A link to an older message (Logs → Received) pages back until it is shown, then the effect above opens it. Bounded,
   // so a message that was deleted or moved stops after SEEK_PAGES pages; a failed page waits for its Retry.
-  const sought = useRef({ key: '', pages: 0 })
   useEffect(() => {
     if (!focusMessage || focused.current === focusMessage || messages.some(message => message.id === focusMessage)) return
     const key = `${thread.id}:${addressId ?? ''}:${focusMessage}`
@@ -277,7 +282,7 @@ function Composer({ thread, target, explicit, onClearTarget, addressId, addresse
   const source = original ?? target
   // The exact To/Cc the API will resolve for this sender; it rejects the send if they differ (expectedRecipients).
   const resolved = senderAddress && original ? replyRecipients(original, ownAddressesOf(senderAddress), replyAll) : null
-  const withAll = senderAddress && !replyAll ? replyRecipients(source, ownAddressesOf(senderAddress), true) : resolved
+  const withAll = senderAddress && original && !replyAll ? replyRecipients(original, ownAddressesOf(senderAddress), true) : resolved
   const extra = withAll ? withAll.to.length + withAll.cc.length - (resolved?.to.length ?? 0) - (resolved?.cc.length ?? 0) : 0
   const people = useMemo(() => new Map([source.from, ...source.replyTo, ...source.to, ...source.cc].map(person => [person.address.toLowerCase(), person])), [source])
   const redirected = source.direction !== 'outbound' && source.replyTo.length > 0 && source.replyTo.some(person => person.address.toLowerCase() !== source.from.address.toLowerCase())
