@@ -136,7 +136,7 @@ Apps that send over SMTP authenticate directly against the installation's SMTP g
 | **Password** | A qualifying send-only API key (`nm_…` or `nm_mbx_…`) |
 
 **Qualifying keys:**
-- **Workspace key (`nm_…`):** `permissions` must be **only** `["send"]` (no `read`, no `manage`), **`domains` must be non-empty** (`domains: []` is refused at login), and `senderId` must be `null` (child-sender keys cannot relay).
+- **Workspace key (`nm_…`):** `permissions` must be **only** `["send"]` (no `read`, no `manage`), `domains` may be specific domains or `[]` (every verified domain in the workspace), and `senderId` must be `null` (child-sender keys cannot relay).
 - **Address-scoped key (`nm_mbx_…`):** `inboxId` must be `null` (not a single-inbox key), and `access.mail` must be **only** `["send"]` (no `read`, `modify`, or `create`). Sends only from its assigned receiving addresses and their aliases (never agent inboxes).
 - Any tied MCP approval must be active.
 
