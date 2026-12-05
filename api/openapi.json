@@ -6,25 +6,25 @@
     "description": "Send, receive and reply to email on your own domains. 202 means queued, not delivered.",
     "x-quickstart": [
       {
-        "title": "Add and verify your domain",
-        "text": "In the dashboard, open Domains and add it, or call POST /v1/domains with {\"name\":\"acme.com\"}. Publish the DNS records it returns at your DNS provider. Sending works once GET /v1/domains/{id} reports sending: \"verified\", usually within minutes of the records resolving. A domain whose records are still unproven after 72 hours is released."
+        "title": "Add a domain",
+        "text": "Add it in Domains or call POST /v1/domains with {\"name\":\"acme.com\"}, then publish its DNS records. Ready when GET /v1/domains/{id} reports sending: \"verified\". Unverified domains expire after 72 hours."
       },
       {
         "title": "Create an API key",
-        "text": "In the dashboard, open API keys in the sidebar and choose Create key. A Send only key restricted to your domain is enough to send; it can’t read logs, so add Read permission if your code should look up outcomes. Store it as NIGHTMAIL_API_KEY on your server and never ship it to a browser."
+        "text": "Under API keys, create a Send key scoped to your domain; add Read to inspect delivery status. Store it as NIGHTMAIL_API_KEY on the server only."
       },
       {
         "title": "Send",
-        "text": "202 means queued, not delivered. Follow the outcome in the dashboard’s Logs, or with GET /v1/emails/{id} and a key that has Read permission (a Send only key gets 403). Leave out region: the sender domain decides it. To test without reaching a real inbox, send to success@simulator.amazonses.com (or bounce@, complaint@, ooto@ and suppressionlist@ the same domain). Simulator sends use your daily sending limit like any other send, but never count towards your sender score.",
+        "text": "Omit region—it comes from the From domain. Check status in Logs or GET /v1/emails/{id} (requires Read; Send-only gets 403). Test outcomes with success@, bounce@, complaint@, ooto@, or suppressionlist@simulator.amazonses.com (counts toward daily limit, not sender score).",
         "code": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/emails/send' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --header \"Idempotency-Key: $(uuidgen)\" \\\n  --data '{\"from\":\"hello@acme.com\",\"to\":\"you@acme.com\",\"subject\":\"Hello from Nightmail\",\"text\":\"It works.\"}'"
       },
       {
         "title": "Receive (optional)",
-        "text": "Publish the receiving MX record from the domain page. Hosted Nightmail receives on a free subdomain such as reply.<your domain>, so the domain’s existing mailboxes keep working; it uses the domain itself only when its MX already points to Nightmail, or when you choose it. Create an inbox with POST /v1/inboxes and read mail with GET /v1/inboxes/{id}/messages (or subscribe to message.received with POST /v1/inbound/webhooks)."
+        "text": "Publish the domain’s receiving MX record (Hosted defaults to reply.<domain> so existing mailboxes keep working). Create an inbox via POST /v1/inboxes and read via GET /v1/inboxes/{id}/messages, or subscribe to message.received via POST /v1/inbound/webhooks."
       },
       {
         "title": "Reply",
-        "text": "POST /v1/inbound/threads/{threadId}/reply answers the newest message from its receiving address and sets In-Reply-To and References."
+        "text": "POST /v1/inbound/threads/{threadId}/reply replies from the receiving address with In-Reply-To and References set."
       }
     ]
   },

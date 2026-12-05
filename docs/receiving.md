@@ -6,13 +6,15 @@ Receiving is where mail that arrives at your domains is received, processed and 
 - a **rule** is where it is processed;
 - a **destination** is where it is delivered (the API's **endpoints**: an inbox, Slack, Discord, a webhook or a forward).
 
-The API keeps its names; only the dashboard's words are these. The words below are the words on screen (`app/src/features/inbound/concepts.ts`); change both together.
+The API keeps its names (`routes`, `endpoints`, `catchAll`, `store`); the dashboard uses **Addresses**, **Rules** and **Destinations** under **Mail routing** (URLs remain under `/receiving`).
 
 ![Receiving: the Addresses tab, each address reading left to right from the address to its rules to where its mail goes](images/receiving/routes.png)
 
 - [Concepts](#concepts)
+- [Receiving host and setup](#receiving-host-and-setup)
 - [Kinds of address](#kinds-of-address)
 - [What happens to mail](#what-happens-to-mail)
+- [New address and where its mail goes](#new-address-and-where-its-mail-goes)
 - [The flow panel](#the-flow-panel)
 - [An address's page](#an-addresss-page)
 - [Catch-all](#catch-all)
@@ -30,7 +32,16 @@ The API keeps its names; only the dashboard's words are these. The words below a
 | **Rules** | Short scripts that run on an address's mail: label it, filter it, or send it on. | If the subject mentions a refund, label it and post it to Slack. |
 | **Destinations** (endpoints) | Places mail can be delivered: Slack, Discord, a webhook or a forward. A rule calls one by name; an address can deliver to a webhook or a forward, and a webhook can also subscribe to events. | `endpoints.support({ text: email.subject })` |
 
-Rules and destinations are described in full in [rules.md](rules.md); agent inboxes in [inboxes.md](inboxes.md). A destination is listed by its name, its type and where it points (`crm · Webhook · ••••/crm`), never by the call a rule makes; a webhook subscribed to received mail is used by *All new mail*.
+Rules are described in full in [/docs/rules.md](/docs/rules.md), destinations and routing in [/docs/endpoints.md](/docs/endpoints.md), and agent inboxes in [/docs/inboxes.md](/docs/inboxes.md). A destination is listed by its name, its type and where it points (`crm · Webhook · ••••/crm`), never by the call a rule makes; a webhook subscribed to received mail is used by *All new mail*.
+
+## Receiving host and setup
+
+- **Subdomain (default):** Hosted Nightmail suggests a free subdomain, usually `reply.yourdomain.com`, so existing mailboxes on `yourdomain.com` keep working untouched.
+- **Root domain:** moves all mail for `yourdomain.com` to Nightmail. Only used when its MX already points here or when you explicitly pick it on the domain's page in **Domains**.
+
+To set up receiving: publish the domain's **Receiving** MX record in **Domains**, create an address in **Mail routing → New address**, send a test email, and read it on the address's **Mail** tab.
+
+Replies from the Hosted **built-in domain** reach verified workspace members only — or one reply to an authenticated, non-automated sender when `connection.builtinDomain.repliesToSenders` is `true` (see [/docs/built-in-domain.md](/docs/built-in-domain.md)). Add your own domain to reply to anyone else.
 
 ## Kinds of address
 
@@ -57,11 +68,11 @@ An address that has no rule yet says so in its row (**No rule · add**), so what
 |---|---|---|
 | Inbox | The address keeps the thread. | `inbox` |
 | Webhook, Slack, Discord, Forward | A destination. | `webhook`, `slack`, `discord`, `forward` |
-| Stored, no inbox | Kept and readable over the API by message ID, but in no inbox. | `store` |
+| Stored 30 days, no inbox | Kept for 30 days and readable over the API by message ID, then pruned. | `store` |
 | Dropped | Not stored. | `drop` |
 | New address per recipient | The domain's catch-all creates an address for each new recipient. | `create_address` |
 
-A route can deliver to inboxes, webhooks and forwards (`forward:<name>` or the endpoint's `con_…` ID), a forward still waiting for its recipient included: it forwards mail received from the moment they choose Allow, never mail received before, and a forward from a route sends each message whole, as a rule's call does ([rules.md](rules.md#forward-confirmation)). Slack and Discord posts are sent by a rule, which writes the message they post. A route refuses a forward its recipient hasn't confirmed; one they stop later stays on the route and gets nothing.
+A route can deliver to inboxes, webhooks and forwards (`forward:<name>` or the endpoint's `con_…` ID), a forward still waiting for its recipient included: it forwards mail received from the moment they choose Allow, never mail received before, and a forward from a route sends each message whole, as a rule's call does ([/docs/endpoints.md#forward-confirmation-and-delivery](/docs/endpoints.md#forward-confirmation-and-delivery)). Slack and Discord posts are sent by a rule, which writes the message they post. A route refuses a forward its recipient has declined or stopped (`422 FORWARD_NOT_CONFIRMED`); one stopped later stays on the route and receives nothing.
 
 The list is complete: routing targets and rule targets always show, and webhooks subscribed to an address's received mail show active ones first, then paused ones. An address with more than 50 subscribers shows the first 50 and says how many more there are, with a link to every one (the Destinations tab, filtered to that address).
 
@@ -80,7 +91,7 @@ New Slack, Discord and webhook destinations are made with the flow, in its one w
 
 ## The flow panel
 
-Choosing a row opens its flow, the same diagram everywhere: **Receive** (the address, and what else it catches: aliases, wildcards, or the catch-all) → **Process** (each rule as a sentence: a ready-made rule in its own words, a script as *Custom code rule*) → **Deliver** (each destination with its health: Ready, Awaiting recipient, Paused, Declined). From 1180 px it sits beside the list and shows the first row until another is chosen; below that it opens over the page, a full-height sheet on a phone.
+Choosing a row opens its flow, the same diagram everywhere: **Address** (the address, and what else it catches: aliases, wildcards, or the catch-all) → **Rules** (each rule as a sentence: a ready-made rule in its own words, a script as *Custom code rule*) → **Destinations** (each destination with its health: Ready, Awaiting recipient, Paused, Declined). From 1180 px it sits beside the list and shows the first row until another is chosen; below that it opens over the page, a full-height sheet on a phone.
 
 | Action | What it does |
 |---|---|
@@ -112,7 +123,7 @@ Catch-all: what happens to mail for an address that doesn't exist on this domain
 
 | Option | API (`catchAll`) |
 |---|---|
-| Store it, no inbox | `store` |
+| Stored 30 days, no inbox (pruned after 30 days) | `store` |
 | Create an address | `create_address` |
 
 An explicit `*@host` route takes precedence over the domain's catch-all. Domains show sending and receiving on one page; Receiving doesn't list domains of its own.
@@ -129,31 +140,32 @@ It runs the rule you're writing, unsaved, as if it were attached to the address 
 
 ## Where everything is
 
-Everything is at most two clicks from Receiving.
+Everything is at most two clicks from **Mail routing** (URLs remain under `/receiving`).
 
 | Task | Where |
 |---|---|
-| See every address and where its mail goes | Receiving → Addresses |
-| Create an address | Receiving → New address |
-| Read and answer an address's mail | Receiving → the address → Mail |
+| See every address and where its mail goes | Mail routing → Addresses |
+| Create an address | Mail routing → New address |
+| Read and answer an address's mail | Mail routing → the address → Mail |
 | Read every address's mail | Logs → Received |
-| Add an alias or wildcard, attach a rule, change where its mail is delivered | Receiving → the address → Where mail goes |
-| Add a ready-made rule or write one | Receiving → Rules → New rule |
-| Turn a rule off, edit or delete it | Receiving → Rules → its switch or ⋯ menu |
-| Edit, attach or try a rule | Receiving → Rules → the rule |
-| Create, test, pause or delete a destination | Receiving → Destinations |
-| Subscribe a webhook to inbound events | Receiving → Destinations → the webhook |
-| See every webhook that gets an address's mail | Receiving → the address → Where mail goes → Deliver → more webhooks |
-| Create an agent inbox | Receiving → Addresses → Agent inboxes → New agent inbox |
-| Test what would happen to an email | Receiving → the address (or type one) → Test |
-| See why a message went where it did | Receiving → the address → Mail → the message → Why it went here |
+| Add an alias or wildcard | Mail routing → the address → Settings |
+| Attach a rule or change where mail is delivered | Mail routing → the address → Where mail goes |
+| Add a ready-made rule or write one | Mail routing → Rules → New rule |
+| Turn a rule off, edit or delete it | Mail routing → Rules → its switch or ⋯ menu |
+| Edit, attach or try a rule | Mail routing → Rules → the rule |
+| Create, test, pause or delete a destination | Mail routing → Destinations |
+| Subscribe a webhook to inbound events | Mail routing → Destinations → the webhook |
+| See every webhook that gets an address's mail | Mail routing → the address → Where mail goes → Destinations → more webhooks |
+| Create an agent inbox | Mail routing → Addresses → Agent inboxes → New agent inbox |
+| Test what would happen to an email | Mail routing → the address (or type one) → Test |
+| See why a message went where it did | Mail routing → the address → Mail → the message → Why it went here |
 | Set up receiving or change a catch-all | Domains → the domain |
 
 Older links keep working: `/receiving/routing` and `?tab=routes` open Addresses, `/receiving/endpoints`, `/receiving/webhooks` and `?tab=endpoints` open the Destinations tab, `/receiving/inbox` opens Logs' received mail (or with `?address=` that address's Mail tab), `/receiving/trace` opens Receiving, and every `/receiving/rituals…` link (and `?tab=rituals`) opens the same page under `/receiving/rules`.
 
 ## Privacy when replying from a forwarded address
 
-With reply forwarding on for a forward (`setEndpointReplyForwarding`, in workspaces Nightmail has turned it on for), forwarded mail comes from the business address it was sent to, and your Reply or Reply all goes back through Nightmail, which sends it on from that address (`api/src/mailbox/relay/`). Replies come from your business address; strict hiding of your personal address isn't guaranteed from your own mail app.
+With reply forwarding on for a forward (`setEndpointReplyForwarding`, in workspaces Nightmail has turned it on for), forwarded mail comes from the business address it was sent to, and your Reply or Reply all goes back through Nightmail, which sends it on from that address. Replies come from your business address; strict hiding of your personal address isn't guaranteed from your own mail app.
 
 | Part | What the people on the email get |
 |---|---|
@@ -199,24 +211,25 @@ At rest:
 
 ## API, SDK and MCP
 
-The Receiving screen is one read: `getInboundOverview` (`GET /v1/inbound/overview`) returns a page of routes merged across kinds, each with the rules that run on it and where its mail goes, plus counts per kind, the rules, up to 100 endpoints and 100 inbound webhooks (`endpointsTruncated` says when there are more; read them all with `listInboundEndpoints`, following `nextCursor`) and the domains. Each route's `to` is complete except for webhook subscribers beyond 50; then `toTruncated` is true, `toTotal` counts every target and `toMore` is the `listInboundWebhooks?addressId=…&eventType=message.received` path that lists them all. Filter with `kind` (`address`, `inbox`, `route`, `pattern`, `catch_all`, comma-separated), `origin` (address rows only: `api` or `auto`), `domain` and `q`; page with `cursor`. It costs two database statements whatever the number of routes.
+The Mail routing screen is a single paginated read: `getInboundOverview` (`GET /v1/inbound/overview`) returns a page of routes merged across kinds, each with the rules that run on it and where its mail goes, plus counts per kind, the rules, up to 100 endpoints and 100 inbound webhooks (`endpointsTruncated` says when there are more; read them all with `listInboundEndpoints`, following `nextCursor`) and the domains. Each route's `to` is complete except for webhook subscribers beyond 50; then `toTruncated` is true, `toTotal` counts every target and `toMore` is the `listInboundWebhooks?addressId=…&eventType=message.received` path that lists them all. Filter with `kind` (`address`, `inbox`, `route`, `pattern`, `catch_all`, comma-separated), `origin` (address rows only: `api` or `auto`), `domain` and `q`; page with `cursor`. 
 
 Access matches the other receiving reads: members and scoped keys see only their own addresses; the full view needs a manage credential, and with an MCP sign-in (approval) an owner or admin. Over MCP it is offered exactly to the approvals REST allows. Webhook, Slack and Discord URLs are write-only: only the last four characters are returned.
 
 | Task | Operation (also the MCP tool name) |
 |---|---|
 | Everything on the Addresses tab | `getInboundOverview` |
-| Addresses, aliases and patterns | `listInboundAddresses`, `createInboundAddress`, `updateInboundAddress` (`aliases`, `rules`); deprecated, see below |
+| Addresses, aliases, patterns and flow | `listInboundAddresses`, `createInboundAddress`, `updateInboundAddress` (`aliases`, `rules`), `setInboundAddressFlow`; address operations are deprecated aliases, see below |
+| Threads and replies | `listInboundThreads`, `getInboundThread`, `replyToInboundThread` |
 | An address's mail and folders | `listInboxMessages`, `getInboxMessage`, `listInboxFolders`, `moveInboxMessage` and the other inbox mail operations, with the address ID |
 | Routes | `listRoutes`, `createRoute`, `updateRoute`, `deleteRoute`, `testRouting` |
 | Catch-all | `updateInboundDomain` (`catchAll`) |
 | Rules and Try it | `saveRule`, `attachRules`, `testRules` (trace rows carry a step-by-step `timeline`) |
-| Destinations (endpoints) | `listInboundEndpoints` (every endpoint, named or not, a page at a time; `addressId` keeps the webhooks that get an address's received mail), `listEndpoints`, `createEndpoint`, `updateEndpoint`, `testEndpoint`, `deleteEndpoint` |
+| Destinations (endpoints) | `listInboundEndpoints` (every endpoint, named or not, a page at a time; `addressId` keeps the webhooks that get an address's received mail), `listEndpoints`, `createEndpoint`, `updateEndpoint`, `testEndpoint`, `deleteEndpoint`, `getEndpointReplyForwarding`, `setEndpointReplyForwarding` |
 | Inbound webhooks | `listInboundWebhooks` (`cursor`, `limit`, `addressId`, `eventType`), `getInboundWebhook`, `createInboundWebhook`, `updateInboundWebhook` |
 
-Every address is an inbox. It has folders, UIDs and one writer for its thread and message state, like an agent inbox, so the inbox mail and folder operations (`/v1/inboxes/{id}/messages`, `/v1/inboxes/{id}/folders`) take an address ID too. A temporary address (`ttlSeconds`) is an inbox whose lease is `expiresAt` alone: it stops receiving then and is kept. An address can still start threads and keep its own send limits, which an agent inbox can't. The address operations (`listInboundAddresses`, `createInboundAddress`, `getInboundAddress`, `updateInboundAddress`, `deleteInboundAddress`) are deprecated aliases until the domain cutover, which removes them and lets `/v1/inboxes` list and create addresses too. Until then `/v1/inboxes` and `getInbox` show agent inboxes only, because the `Inbox` response can't describe an address without a breaking change. Deleting an address releases it: its threads and folders go, and its stored mail is kept.
+Every address is an inbox. It has folders, UIDs and one writer for its thread and message state, like an agent inbox, so the inbox mail and folder operations (`/v1/inboxes/{id}/messages`, `/v1/inboxes/{id}/folders`) take an address ID too. A temporary address (`ttlSeconds`) is an inbox whose lease is `expiresAt` alone: it stops receiving then and is kept. An address can still start threads and keep its own send limits, which an agent inbox can't. The address operations (`listInboundAddresses`, `createInboundAddress`, `getInboundAddress`, `updateInboundAddress`, `deleteInboundAddress`) are deprecated aliases; use the inbox mail and folder operations for an address's mail. `/v1/inboxes` and `getInbox` currently list agent inboxes only. Deleting an address releases it: its threads and folders go, and its stored mail is kept.
 
-Endpoints and webhooks are one model. Every endpoint, whatever its type, is one row with one ID (`mwh_…` for a webhook, `con_…` for Slack, Discord and forwards); a webhook's `key` is its endpoint name. `/v1/endpoints` lists and changes named endpoints of every type, and `/v1/inbound/webhooks` lists and changes webhooks, named or not. Both go through the same writer (`api/src/webhooks/endpoints.ts`), so names, caps (32 active webhooks with event subscriptions, 500 active route-only webhooks, 500 Slack, Discord and forward endpoints), the in-use checks and pause and resume are the same through either.
+Endpoints and webhooks are one model. Every endpoint, whatever its type, is one row with one ID (`mwh_…` for a webhook, `con_…` for Slack, Discord and forwards); a webhook's `key` is its endpoint name. `/v1/endpoints` lists and changes named endpoints of every type, and `/v1/inbound/webhooks` lists and changes webhooks, named or not. Both share the same validation, locks, caps (32 active webhooks with event subscriptions and 500 active route-only webhooks — paused webhooks don't count; 500 Slack, Discord and forward endpoints — paused rows do count), in-use checks, and pause/resume behavior. See [/docs/endpoints.md](/docs/endpoints.md).
 
 Attachments follow their message. A webhook payload's attachment link (`downloadUrl` in the inbound format, `url` in a nightmail message's attachments) is `downloadInboundAttachment`: it answers `307` to a download link that works for five minutes. Any credential that can read the message can follow it, by the same rule as `getInboundAttachment`: an inbound key for the address the mail reached, a member's session or an agent token. `rawUrl` is the delivery record (raw MIME names every recipient), so it needs access to every address: an owner or admin session, or an unrestricted manage API key.
 

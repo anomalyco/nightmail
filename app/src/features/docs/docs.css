@@ -126,11 +126,15 @@
 .docs-machine a:focus-visible { background: var(--color-hover); color: var(--color-text); }
 
 .docs-quickstart ol { margin: 0; padding-inline-start: var(--space-24); display: flex; flex-direction: column; gap: var(--space-12); max-width: 45em; }
-.docs-quickstart li { text-wrap: pretty; }
+.docs-quickstart li { text-wrap: pretty; overflow-wrap: break-word; }
 .docs-quickstart-code { display: flex; align-items: flex-start; gap: var(--space-8); margin-top: var(--space-8); min-width: 0; }
 .docs-quickstart-code .docs-code { flex: 1; min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Guides: plain tables, numbered steps and a link to the next guide. */
 .docs-eyebrow { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+.docs-guide-bar { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-4) var(--space-12); }
+.docs-md-link { position: relative; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); text-decoration: none; transition: color var(--motion-duration) var(--ease-standard); }
+.docs-md-link:is(:hover, :focus-visible) { color: var(--color-text); text-decoration: underline; text-underline-offset: 3px; }
+@media (pointer: coarse) { .docs-md-link::before { content: ''; position: absolute; inset: -12px -8px; } }
 .docs-table-scroll { min-width: 0; overflow-x: auto; }
 /* Tables draw no rules and no stripes: the head is a subtle solid bar (rounded ends, as in the dashboard's tables), and a
    row fills only on hover. */
