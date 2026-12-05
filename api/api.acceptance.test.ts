@@ -35289,6 +35289,28 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.deepEqual([ok(await local('GET', `/v1/inbound/domains/${sub2.id}`)).name, ok(await local('GET', `/v1/inbound/domains/${sub2.id}`)).status], [sub2.name, 'waiting_for_mx']);
       assert.match(error(await create(`late@reply.${sub2.name}`), 409, 'MAILBOX_DOMAIN_NOT_ENABLED').message, new RegExp(escape(`Add it back with POST ${hostsPath} and {"name":"reply.${sub2.name}"}`)));
 
+      // Removing a host drops its last MX check, which would otherwise read as it was on a host nobody checks any more.
+      // Enabling a domain whose every host was removed then turns its own host back on, as adding it again does, instead
+      // of answering 202 and changing nothing.
+      const back = await claim('rx-back', true), backPath = `/v1/inbound/domains/${back.id}/hosts`;
+      const added = ok(await local('POST', backPath, { name: '@' }), 201);
+      const stored = async () => (await db.query('SELECT status, mx, checked_at FROM mailbox_domains WHERE id=$1', [added.id])).rows[0];
+      assert.ok(added.mx && (await stored()).checked_at, 'Adding the host checked its MX.');
+      const gone = ok(await local('DELETE', `${backPath}/${added.id}`));
+      assert.deepEqual([gone.status, gone.mx], ['removed', null]);
+      assert.deepEqual(await stored(), { status: 'disabled', mx: null, checked_at: null });
+      // Another provider receives there now: enabling asks first, naming its own confirmation (force).
+      mx.set(back.name, ['10 mx.other.example.']);
+      const asked = error(await local('POST', `/v1/inbound/domains/${back.id}/enable`, {}), 409, 'RECEIVING_HOST_IN_USE');
+      assert.equal(asked.field, 'force');
+      assert.match(asked.message, /Send force: true to choose it anyway\.$/);
+      assert.equal((await stored()).status, 'disabled');
+      const enabledAgain = ok(await local('POST', `/v1/inbound/domains/${back.id}/enable`, { force: true }), 202);
+      assert.equal(enabledAgain.name, back.name);
+      assert.notEqual(enabledAgain.status, 'disabled', 'Enabling turned the domain back on.');
+      assert.deepEqual(ok(await local('GET', backPath)).data.map((h: Json) => [h.id, h.name, h.status]), [[added.id, back.name, 'pending']]);
+      assert.equal((await stored()).status, 'waiting_for_mx');
+
       // Add host takes a name as people type it: an empty one is refused with what to enter, @ is the domain itself, and
       // case and a trailing dot don't matter.
       const typed = await claim('rx-typed', true), typedPath = `/v1/inbound/domains/${typed.id}/hosts`;
