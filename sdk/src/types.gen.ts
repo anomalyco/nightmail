@@ -8471,7 +8471,7 @@ export type GetCurrentIdentityResponses = {
             name: string;
         }> | null;
         /**
-         * The hosts mail apps connect to: IMAP on 993 (TLS) or 143 (STARTTLS), SMTP on 465 (TLS) or 587 (STARTTLS). An app password signs in to both. SMTP also takes the username apikey with an SMTP login as the password: an API key that can only send and is limited to sender domains or addresses; a send-only key for every domain is refused. Null when this installation has no IMAP/SMTP gateway.
+         * The hosts mail apps connect to: IMAP on 993 (TLS) or 143 (STARTTLS), SMTP on 465 (TLS) or 587 (STARTTLS). An app password signs in to both. SMTP also takes the username apikey with an SMTP login as the password: an API key that can only send, for its sender domains, every domain or its addresses. Null when this installation has no IMAP/SMTP gateway.
          */
         mailServers?: {
             imap: string;

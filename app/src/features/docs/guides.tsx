@@ -53,7 +53,7 @@ function MailServers() {
       ['Username', 'The inbox address', <code key="u">apikey</code>],
       ['Password', 'The app password', 'The SMTP login'],
     ]} />
-    <p>An SMTP login is an API key that can only send and is limited to chosen domains or addresses. A send-only key for every domain can’t sign in to SMTP: its login fails. An SMTP login sends like an API key: the same limits, suppressions and events. It can’t read mail. <Link to="/api-keys?create=smtp">Create an SMTP login</Link> · <Link to="/smtp-imap">SMTP &amp; IMAP</Link></p>
+    <p>An SMTP login is an API key that can only send, from chosen domains, every domain or chosen addresses. API keys marks each one SMTP. An SMTP login sends like an API key: the same limits, suppressions and events. It can’t read mail. <Link to="/api-keys?create=smtp">Create an SMTP login</Link> · <Link to="/smtp-imap">SMTP &amp; IMAP</Link></p>
   </Section>
 }
 
