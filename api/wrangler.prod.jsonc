@@ -184,13 +184,11 @@
       { "binding": "LEGACY_FEEDBACK_DLQ", "queue": "nightmail-prod-feedback-dlq" },
       { "binding": "FEEDBACK_QUEUE", "queue": "nightmail-prod-feedback-v2" },
       { "binding": "FEEDBACK_PRIORITY_QUEUE", "queue": "nightmail-prod-feedback-priority" },
-      // The second classifier in the content screen's shadow (src/screening/shadow.ts). Nothing is sent to it without JEVF_API_KEY.
+      // The retired second classifier's queue. Nothing sends to it any more; it stays bound until the queue is retired.
       { "binding": "JEVF_QUEUE", "queue": "nightmail-prod-jevf" }
     ],
     "consumers": [
-      // The only place the second classifier is called: four calls an invocation (and the database's connection, of an
-      // invocation's six) by two invocations, eight calls in all. A batch whose rows could not be written is delivered
-      // again twice, then gone: no dead-letter queue, and a redelivered request is recorded as lost, never asked again.
+      // Drains anything left on the retired second classifier's queue: src/worker.ts queue acknowledges it unread.
       { "queue": "nightmail-prod-jevf", "max_batch_size": 4, "max_batch_timeout": 1, "max_retries": 2, "max_concurrency": 2 },
       // Wake messages are hints, not jobs: drain Postgres once for hints already waiting together.
       { "queue": "nightmail-prod-work", "max_batch_size": 1, "max_batch_timeout": 0, "max_retries": 3, "max_concurrency": 8 },

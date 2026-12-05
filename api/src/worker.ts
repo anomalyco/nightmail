@@ -70,9 +70,9 @@ function initRuntimeDeps() {
     import('pg'), import('drizzle-orm/node-postgres'), import('drizzle-orm/sql'),
     import('./config.js'), import('./adapters/storage.js'),
     import('./core/jobs.js'), import('./core/errors.js'), import('./core/http.js'), import('./log.js'),
-    import('./adapters/browser-rendering.js'), import('./adapters/public-image.js'), import('./adapters/feedback-queue.js'), import('./screening/shadow.js'),
-  ]).then(([{ Pool }, { drizzle }, { sql }, { CONFIG_KEYS, loadConfig }, { r2Storage }, { followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY }, errors, http, logging, { browserImageRenderer }, { publicImageImporter }, { feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs }, { enqueueShadow, consumeShadow, writeComparisons, writtenComparisons }]) => ({
-    Pool, drizzle, sql, CONFIG_KEYS, loadConfig, r2Storage, followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY, core: { ...errors, ...http, ...logging }, browserImageRenderer, publicImageImporter, feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs, enqueueShadow, consumeShadow, writeComparisons, writtenComparisons,
+    import('./adapters/browser-rendering.js'), import('./adapters/public-image.js'), import('./adapters/feedback-queue.js'),
+  ]).then(([{ Pool }, { drizzle }, { sql }, { CONFIG_KEYS, loadConfig }, { r2Storage }, { followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY }, errors, http, logging, { browserImageRenderer }, { publicImageImporter }, { feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs }]) => ({
+    Pool, drizzle, sql, CONFIG_KEYS, loadConfig, r2Storage, followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY, core: { ...errors, ...http, ...logging }, browserImageRenderer, publicImageImporter, feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs,
   }));
 }
 async function toModuleLoadError(error: unknown): Promise<never> {
@@ -177,20 +177,12 @@ const queueName = (env: Env, key: 'FEEDBACK_QUEUE_NAME' | 'FEEDBACK_PRIORITY_QUE
 /** Database connections for a drain of `concurrency` jobs plus the orchestration's own, within the six simultaneous
  *  outbound connections a Worker invocation may open. */
 const poolSize = (concurrency: number) => Math.min(6, concurrency + 2);
-/** `shadowWaitUntil`: the invocation's waitUntil, for the sends to the second classifier's queue alone, from a handler that
- *  gives no `ctx` here (queue, scheduled: their database connection is closed before they return, as before). */
-async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, max = 1, ctx?: ExecutionContext, shadowWaitUntil?: (sent: Promise<unknown>) => void): Promise<T> {
-  const { Pool, drizzle, sql, CONFIG_KEYS, loadConfig, r2Storage, jobConcurrency, WAKE_SCHEDULE_KEY, core, browserImageRenderer, publicImageImporter, feedbackSink, workWake, enqueueShadow } = await loadRuntimeDeps();
+async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, max = 1, ctx?: ExecutionContext): Promise<T> {
+  const { Pool, drizzle, sql, CONFIG_KEYS, loadConfig, r2Storage, jobConcurrency, WAKE_SCHEDULE_KEY, core, browserImageRenderer, publicImageImporter, feedbackSink, workWake } = await loadRuntimeDeps();
   // Optional Worker variable, default two active jobs; six matches the platform's
   // simultaneous outbound-connection ceiling while the shared SES gate limits rate.
   const concurrency = jobConcurrency('JOB_CONCURRENCY' in env ? env.JOB_CONCURRENCY : undefined, 6);
   const config = configFor(env, CONFIG_KEYS, loadConfig);
-  // Shadow comparisons go to the queue consumer when the drain ends. With no queue bound only comparisons are off.
-  // Nothing here waits for those sends: the invocation's waitUntil keeps them alive after it has answered or
-  // acknowledged. Only a caller with no waitUntil at all (none makes a classifier request) would wait for them at its end.
-  const shadowQueue = env.JEVF_QUEUE, handovers: Promise<void>[] = [];
-  const keepShadow = shadowWaitUntil ?? (ctx ? (sent: Promise<unknown>) => ctx.waitUntil(sent) : undefined);
-  if (!shadowQueue) config.shadow = undefined;
   // Defer Hyperdrive/Pool creation until a handler actually touches db: missing-auth,
   // validation and cached responses never allocate a pool or touch Hyperdrive.
   let client: InstanceType<typeof Pool> | undefined;
@@ -214,7 +206,7 @@ async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, 
   const rooms = env.CAMPAIGN_ROOMS;
   try {
     const notify = workWake(env.WAKE_QUEUE, concurrency);
-    return await work({ db, storage: r2Storage(env.ATTACHMENTS), config, shadow: shadowQueue && (items => { const sent = enqueueShadow(shadowQueue, items); if (keepShadow) keepShadow(sent); else handovers.push(sent); }), mailR2: env.MAIL && { bucket:env.MAIL,name:setting(env,'MAIL_BUCKET')!,write:setting(env,'MAIL_STORE')==='r2' }, jwksCacheScope: env.HYPERDRIVE,
+    return await work({ db, storage: r2Storage(env.ATTACHMENTS), config, mailR2: env.MAIL && { bucket:env.MAIL,name:setting(env,'MAIL_BUCKET')!,write:setting(env,'MAIL_STORE')==='r2' }, jwksCacheScope: env.HYPERDRIVE,
       allowSnsCertMiss: async peer => (await env.SNS_CERT_MISSES.limit({key: `bane:sns-miss:${await core.digest(peer)}`})).success,
       allowMalformedSns: async peer => (await env.ADMISSION.limit({key:`bane:sns-malformed:${await core.digest(peer)}`})).success,
       // Weighted so a peer's 20 failed SNS verifications a minute spend the limiter's 6,000 (ses/sns-ingress.ts SnsFailureBudget).
@@ -273,8 +265,6 @@ async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, 
       if (ctx) ctx.waitUntil(client.end().catch(() => {}));
       else await client.end();
     }
-    // Sends to the second classifier's queue from a caller that gave no waitUntil: without this they would be cut off.
-    if (handovers.length) await Promise.all(handovers);
     // Dispatch and immediate webhook nudges open no database connection.
     if (ctx && nudges.length) ctx.waitUntil(withRuntime(env, async runtime => { for (const nudge of nudges) await nudge(runtime); }));
   }
@@ -289,8 +279,6 @@ function afterwards(env: Env, ctx: ExecutionContext | undefined, work: (runtime:
 async function flushDueCounters(env: Env, ctx: ExecutionContext | undefined) {
   try { const { countersDue, flushCounters } = await import('./operator/health/counters.js'); if (countersDue()) afterwards(env, ctx, runtime => flushCounters(runtime.db)); } catch { /* Counted again with the next batch. */ }
 }
-/** A handler's waitUntil as withRuntime's shadowWaitUntil. (A test may call a handler with no context.) */
-const waitUntilOf = (ctx: ExecutionContext | undefined) => typeof ctx?.waitUntil === 'function' ? (sent: Promise<unknown>) => ctx.waitUntil(sent) : undefined;
 /**
  * The support platform's service-binding entrypoint (api/README.md "Support integration"): the bane-support Worker in
  * the same account binds `{ service: "bane-production" | "bane-dev", entrypoint: "SupportPlatform" }` and calls these
@@ -514,23 +502,10 @@ export default {
       await flushDueCounters(env, ctx);
       return;
     }
-    // The second classifier's queue (src/screening/shadow.ts): each message is one request the content screen made. Its
-    // consumer makes the comparisons: wrangler gives it at most
-    // max_batch_size 4 messages an invocation (four calls and the database's connection, of an invocation's six) and
-    // max_concurrency 2 invocations, eight calls in all. A batch whose rows are written is acknowledged; one whose rows
-    // could not be written is delivered again (max_retries, no dead-letter queue), and then only recorded as lost.
-    if (env.JEVF_QUEUE_NAME && batch.queue === env.JEVF_QUEUE_NAME) {
-      const { consumeShadow, writeComparisons, writtenComparisons } = await loadRuntimeDeps();
-      await withRuntime(env, async runtime => {
-        // Drain requests already queued before new comparisons stopped.
-        const settings = runtime.config.screen?.jevf;
-        if (!settings) { batch.ackAll(); return; } // Turned off since they were queued: the messages are dropped.
-        const done = await consumeShadow(settings, { write: rows => writeComparisons(runtime.db, rows), written: ids => writtenComparisons(runtime.db, ids) },
-          batch.messages.map(message => ({ body: message.body, attempts: message.attempts })));
-        if (done) batch.ackAll(); else batch.retryAll();
-      });
-      return;
-    }
+    // The old second classifier's queue (JEVF_QUEUE_NAME): nothing produces its messages since the screen became JevF
+    // alone. The Worker configs still declare it with this consumer, so anything left on it is acknowledged unread: no
+    // request, no row, no database connection.
+    if (env.JEVF_QUEUE_NAME && batch.queue === env.JEVF_QUEUE_NAME) { batch.ackAll(); return; }
     const hooks = batch.queue === env.WEBHOOK_QUEUE_NAME;
     const sample = !hooks && batch.messages.some(m => (m.body as { kind?: string } | null)?.kind === 'abuse-sample');
     const pool = hooks ? 'webhooks' : sample ? 'abuseSample' : 'work';
@@ -546,9 +521,7 @@ export default {
       // Wait in place up to 45 s for a job due soon (paced campaign releases), and schedule at most one follow-up.
       const outcome = await followDueJobs(runtime, () => sample ? drainJobs(runtime,1,1,1000,pool) : drainJobs(runtime,100,concurrency,10000,pool), delaySeconds => (hooks?env.WEBHOOK_QUEUE:env.WAKE_QUEUE).send({ kind: sample ? 'abuse-sample' : 'wake' }, { delaySeconds }), sample ? 0 : 45000,pool);
       core.log('info', { code: 'QUEUE_FOLLOW', outcome });
-      // A campaign's copies are screened in these drains: their repeats go to the second classifier's queue under
-      // waitUntil, so the acknowledgement below never waits for that queue.
-    }, poolSize(concurrency), undefined, waitUntilOf(ctx));
+    }, poolSize(concurrency));
     batch.ackAll();
     await flushDueCounters(env, ctx);
   },
@@ -665,6 +638,6 @@ export default {
       if (runtime.config.multiTenant) try { await (await core.wrapModuleLoad(() => import('./domains/setup.js'))).domainSetupTick(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'DOMAIN_SETUP_TICK_FAILED' }); }
       // Last, as it can take minutes: retention of the sent-side tables (elected every 15 minutes).
       try { await (await core.wrapModuleLoad(() => import('./core/maintenance.js'))).retentionTick(runtime); } catch (error) { core.log('warn', { code: error instanceof core.ApiError ? error.code : 'RETENTION_TICK_FAILED' }); }
-    }, poolSize(concurrency), undefined, waitUntilOf(ctx)); // The minute cron drains jobs too: as in queue(), nothing waits for the second classifier's queue.
+    }, poolSize(concurrency));
   },
 } satisfies ExportedHandler<Env>;
