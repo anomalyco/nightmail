@@ -156,7 +156,7 @@ export const guides: Guide[] = [
         <ul className="docs-steps">
           <li>Your reply as your mail app sent it, headers included, is stored as received mail at the business address (30 days when that address only forwards and has no inbox of its own), and the relayed reply as sent mail of the address that sends for the forward. Your workspace can read both, quoted text included, for as long as each is kept.</li>
           <li>A record of each forwarded copy: you, the business address and who was on the email (From, Reply-To, To, Cc, its Message-ID, References and subject). Replies to it are accepted for two years; the record is deleted 30 days after that, so a late reply is still told it is too old.</li>
-          <li>What was decided about each reply (your address, its Message-ID, the outcome): 90 days. Once a reply from your address passes DKIM, its domain is recorded with no expiry, so it is never accepted without DKIM again.</li>
+          <li>What was decided about each reply (your address, its Message-ID, the outcome): 90 days. Once a reply from your address passes DKIM for its domain, that domain is recorded with no expiry, so it is never accepted without DKIM for that domain again.</li>
         </ul>
       </Section>
       <Section title="Storage and encryption">
