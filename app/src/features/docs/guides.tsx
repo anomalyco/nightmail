@@ -42,7 +42,7 @@ function MailServers() {
       ['Username', 'Address', <code key="u">apikey</code>],
       ['Password', 'App password', 'SMTP login'],
     ]} />
-    <p>SMTP logins require chosen domains or addresses; all-domain keys fail. App passwords keep new mail forever. <Link to="/api-keys?create=smtp">Create SMTP login</Link> · <Link to="/smtp-imap">SMTP &amp; IMAP</Link></p>
+    <p>SMTP logins are API keys that only send, from chosen domains, every domain or chosen addresses; API keys marks them SMTP. App passwords keep new mail forever. <Link to="/api-keys?create=smtp">Create SMTP login</Link> · <Link to="/smtp-imap">SMTP &amp; IMAP</Link></p>
   </Section>
 }
 

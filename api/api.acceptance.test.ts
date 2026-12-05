@@ -39093,6 +39093,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const wid=runtime.config.workspaceId,acct='112223330041',origin='https://screen.synthetic.invalid',gatewayToken=randomUUID()+randomUUID();
       runtime.config.hostedSendCaps.firstWeek=10000;
       const key=ok(await local('POST','/v1/api-keys',{name:'mail app',permissions:['send'],domains:['app.invalid']}),201);secrets.add(key.secret);
+      const every=ok(await local('POST','/v1/api-keys',{name:'every domain',permissions:['send']}),201);secrets.add(every.secret);
       Object.assign(runtime.config,{multiTenant:true,hostedScreen:true,liveEnabled:true,mailGatewayToken:gatewayToken,aws:{accessKeyId:'fixture',secretAccessKey:'fixture'},screen:{ mode: 'reject', jevf: { endpoint: origin, apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } }});
       await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3)`,[REGION,acct,`arn:aws:sns:${REGION}:${acct}:fixture`]);
       await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`,[wid,REGION,acct]);
@@ -39106,14 +39107,14 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       for (const level of ['info','warn','error'] as const) t.mock.method(console,level,(line:string)=>{try{lines.push(JSON.parse(String(line)));}catch{/* not a log line */}});
       // The gateway's signed submission, with a message as mail apps write one: text, or HTML with its pictures beside it.
       const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
-      const submit=async(subject:string,files:string[][],html=false)=>{
+      const submit=async(subject:string,files:string[][],html=false,as={kid:key.id as string,from:'person@app.invalid'})=>{
         const words='Here is the file from this morning, with the numbers from last week and my notes from the call. Tell me if anything is missing.';
         const body=html?['Content-Type: multipart/related; type="text/html"; boundary="rel"','','--rel','Content-Type: text/html; charset=utf-8','',`<p>${words}</p><p>Person<br><img src="cid:logo@app.invalid" width="120" height="40" alt="App"></p>`]
           :['Content-Type: multipart/mixed; boundary="mix"','','--mix','Content-Type: text/plain; charset=utf-8','',words];
         const sep=html?'--rel':'--mix';
-        const raw=['From: Person <person@app.invalid>','To: reader@example.net',`Subject: ${subject}`,'MIME-Version: 1.0',...body,...files.flatMap(([bytes,...headers])=>[sep,...headers!,'Content-Transfer-Encoding: base64','',Buffer.from(bytes!,'latin1').toString('base64').replace(/.{76}/g,'$&\r\n')]),`${sep}--`,''].join('\r\n');
-        const rpc=JSON.stringify({op:'submit',kid:key.id,from:'person@app.invalid',to:['reader@example.net'],content:Buffer.from(raw).toString('base64')});
-        const ts=String(Math.floor(Date.now()/1000)),digest=hash(rpc),scope=hash(key.id.toLowerCase());
+        const raw=[`From: Person <${as.from}>`,'To: reader@example.net',`Subject: ${subject}`,'MIME-Version: 1.0',...body,...files.flatMap(([bytes,...headers])=>[sep,...headers!,'Content-Transfer-Encoding: base64','',Buffer.from(bytes!,'latin1').toString('base64').replace(/.{76}/g,'$&\r\n')]),`${sep}--`,''].join('\r\n');
+        const rpc=JSON.stringify({op:'submit',kid:as.kid,from:as.from,to:['reader@example.net'],content:Buffer.from(raw).toString('base64')});
+        const ts=String(Math.floor(Date.now()/1000)),digest=hash(rpc),scope=hash(as.kid.toLowerCase());
         const res=await fetch(new Request(`${PUBLIC_ORIGIN}/internal/v1/mail`,{method:'POST',body:rpc,headers:{'content-type':'application/json','x-bane-content':digest,'x-bane-timestamp':ts,'x-bane-scope':scope,
           'x-bane-signature':createHmac('sha256',gatewayToken).update(['POST','/internal/v1/mail',ts,digest,scope].join('\n')).digest('hex')}}));
         return {status:res.status,body:await res.json() as Json,requestId:res.headers.get('x-request-id')};
@@ -39155,6 +39156,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual([logged?.principal,logged?.attachment],['gateway',{declaredType:'application/pdf',detectedType:'program',extension:'pdf'}]);
       assert.ok(!lines.some(l=>JSON.stringify(l).includes('invoice.pdf')),'The log names types, never a file.');
       // A program named as one stays refused before it is stored, as SES refuses it, with words that name it too.
+      // A key that only sends, for every domain, sends from the workspace's verified domains, and from no other.
+      const anyDomain=await submit('every domain',[],false,{kid:every.id,from:'person@app.invalid'});
+      assert.equal(anyDomain.status,200,JSON.stringify(anyDomain.body));
+      const unowned=await submit('unowned domain',[],false,{kid:every.id,from:'person@unowned.invalid'});
+      assert.deepEqual([unowned.status,unowned.body.error?.code],[403,'SENDER_DOMAIN_NOT_VERIFIED']);
       const exe=await submit('exe',[[pe,'Content-Type: application/x-msdownload; name="setup.exe"','Content-Disposition: attachment; filename="setup.exe"']]);
       assert.deepEqual([exe.status,exe.body.error?.code],[422,'UNSUPPORTED_ATTACHMENT_TYPE']);
       assert.match(exe.body.error.message,/setup\.exe/);
@@ -39849,6 +39855,62 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await dispatch()).sent, 1);
       assert.equal(delivered.has('reader@example.net'), true);
       assert.equal((await row()).screened, true);
+    }));
+  });
+  test('hosted screen: a mailbox send asks the classifier before its transaction, never under its locks, and takes a verdict only for exactly the content it queues', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => t.test('classifier', async t => {
+      const acct = '112223330048', { wid } = await hostedScreenFixture(t, runtime, db, acct, 'prelock.invalid');
+      await db.query('UPDATE provider_pool_regions SET inbound_bucket=$3 WHERE region=$1 AND aws_account_id=$2', [REGION, acct, 'fixture']);
+      const { createMailbox } = await import('./src/mailbox/store.js'), md = unique('mdom'), od = unique('domain');
+      await db.query("INSERT INTO operation_domains(id,workspace_id,name,region) VALUES($1,$2,'prelock.invalid',$3)", [od, wid, REGION]);
+      await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status) VALUES($1,$2,$3,'prelock.invalid',$4,'active')", [md, wid, od, REGION]);
+      const box = await createMailbox(runtime.db, { workspaceId: wid }, { domainId: md, domainName: 'prelock.invalid', address: 'desk@prelock.invalid', origin: 'api' });
+      // How deep in the request's own transactions each question to the classifier is asked: 0 is before any.
+      const owner = runtime.db as unknown as { transaction: (work: (db: unknown) => Promise<unknown>) => Promise<unknown> }, begin = owner.transaction.bind(owner);
+      let depth = 0, down = false, meanwhile: (() => Promise<unknown>) | null = null;
+      t.mock.method(owner, 'transaction', async (work: (db: unknown) => Promise<unknown>) => { depth++; try { return await begin(work); } finally { depth--; } });
+      const asked: { depth: number; subject: string }[] = [];
+      (globalThis.fetch as unknown as { mock: { mockImplementation(fn: unknown): void } }).mock.mockImplementation(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const { subject, body } = JSON.parse(String(init?.body)).state.email as { subject: string; body: string };
+        asked.push({ depth, subject });
+        const change = meanwhile; meanwhile = null; await change?.();
+        if (down) return new Response(null, { status: 503 });
+        return Response.json({ answers: { harm: { noul: /samplemarker/i.test(`${subject}\n${body}`) ? 0.99 : 0.01 } } });
+      });
+      const thread = (subject: string, text: string) => local('POST', '/v1/inbound/threads', { addressId: box.id, to: ['reader@example.net'], subject, text });
+      const queued = async (messageId: string) => (await db.query(`SELECT e.screened, e.status, e.snapshot->'screenVerdict'->>'status' AS verdict FROM mail_messages m JOIN sending_emails e ON e.workspace_id=m.workspace_id AND e.id=m.sending_email_id WHERE m.id=$1`, [messageId])).rows[0];
+      const emails = async () => (await db.query('SELECT count(*)::int AS n FROM sending_emails WHERE workspace_id=$1', [wid])).rows[0].n;
+
+      // A clean message: asked once, before the transaction, and queued with that verdict.
+      const clean = ok(await thread('Your order', 'It ships on Tuesday.'), 202);
+      assert.deepEqual(asked, [{ depth: 0, subject: 'Your order' }]);
+      assert.deepEqual(await queued(clean.id), { screened: true, status: 'queued', verdict: 'passed' });
+      // Spam is refused at once, as before, and queues nothing; the classifier was asked before the locks.
+      const before = await emails();
+      error(await thread('Win big', 'SampleMarker prize inside.'), 422, 'CONTENT_REJECTED_SPAM');
+      assert.deepEqual(asked.slice(1), [{ depth: 0, subject: 'Win big' }]);
+      assert.equal(await emails(), before);
+      // No answer: accepted and held unscreened, and nothing under the locks asks again.
+      down = true;
+      const outage = ok(await thread('Outage', 'Your code is ready.'), 202);
+      down = false;
+      assert.deepEqual(asked.slice(2), [{ depth: 0, subject: 'Outage' }]);
+      assert.deepEqual(await queued(outage.id), { screened: false, status: 'queued', verdict: null });
+      // The content changed between the question and the locks (the address's name, in its From): that verdict is not
+      // the queued content's, so the message is held for the sweep, and the classifier isn't asked under the locks.
+      meanwhile = () => db.query('UPDATE mailboxes SET display_name=$2 WHERE id=$1', [box.id, 'Renamed desk']);
+      const changed = ok(await thread('Changed', 'Your receipt is attached.'), 202);
+      assert.deepEqual(asked.slice(3), [{ depth: 0, subject: 'Changed' }]);
+      assert.deepEqual(await queued(changed.id), { screened: false, status: 'queued', verdict: null });
+      // Unchanged since, the same address's next message is judged as it is queued.
+      const after = ok(await thread('After', 'Your receipt is attached.'), 202);
+      assert.deepEqual(asked.slice(4), [{ depth: 0, subject: 'After' }]);
+      assert.deepEqual(await queued(after.id), { screened: true, status: 'queued', verdict: 'passed' });
+      // A tracked send (sendEmail with replyAddressId) asks before its transaction too.
+      await db.query("UPDATE domain_claims SET receiving_state='active',receiving_host=name,receiving_proved_at=now(),receiving_identity_at=now() WHERE workspace_id=$1 AND name='prelock.invalid'", [wid]);
+      const tracked = ok(await local('POST', '/v1/emails/send', { from: 'desk@prelock.invalid', to: 'reader@example.net', subject: 'Tracked', text: 'Your invoice is ready.', replyAddressId: box.id }), 202);
+      assert.deepEqual(asked.slice(5), [{ depth: 0, subject: 'Tracked' }]);
+      assert.deepEqual((await db.query(`SELECT screened, snapshot->'screenVerdict'->>'status' AS verdict FROM sending_emails WHERE id=$1`, [tracked.id])).rows[0], { screened: true, verdict: 'passed' });
     }));
   });
   test('retired second classifier queue on Cloudflare: both Worker configs still bind and consume it, and the Worker\'s queue handler acknowledges what is left on it unread, with or without the key', async t => {
@@ -44441,7 +44503,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const box = ok(await local('POST', '/v1/inbound/addresses', { address: 'alerts@relay.example', aliases: ['ops@relay.example'] }), 201);
       const addressKey = await key({ access: { type: 'addresses', addressIds: [box.id], mail: ['send'] } });
 
-      // Sign-in: only SMTP, only as apikey, and only a key that can send and nothing else, limited to domains or addresses.
+      // Sign-in: only SMTP, only as apikey, and only a key that can send and nothing else, for its domains or addresses.
       const signedIn = await login(smtp.secret);
       assert.equal(signedIn.status, 200, JSON.stringify(signedIn.body));
       assert.deepEqual(signedIn.body, { kid: smtp.id, inbox: smtp.id, workspace: wid, account: 'unsponsored', addresses: [], domains: ['relay.example'], anySender: false, folders: [], expiresInMs: null });
@@ -44461,11 +44523,14 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       ok(await local('PATCH', `/v1/api-keys/${smtp.id}`, { expiresAt: null }));
       assert.equal((await login(smtp.secret)).status, 200);
       const refused = [await login(smtp.secret, 'imap'), await login(smtp.secret, 'smtp', 'alerts@relay.example'), await login(addressKey.secret, 'imap')];
-      for (const permissions of [['read', 'send'], ['send', 'manage']]) refused.push(await login((await key({ permissions, domains: ['relay.example'] })).secret));
-      refused.push(await login((await key({ permissions: ['send'] })).secret)); // Not limited to any domain.
+      for (const permissions of [['read', 'send'], ['send', 'manage']]) for (const domains of [['relay.example'], []]) refused.push(await login((await key({ permissions, domains })).secret));
       refused.push(await login((await key({ access: { type: 'addresses', addressIds: [box.id], mail: ['read', 'send'] } })).secret));
       refused.push(await login(`nm_${'0'.repeat(64)}`));
       assert.deepEqual(refused.map(r => [r.status, r.body.error.code]), Array(refused.length).fill([403, 'PROTOCOL_DENIED']));
+      // A key that only sends, for every domain, signs in too: the gateway leaves its senders to submission (anySender),
+      // which sends what sendEmail with that key would.
+      const every = await key({ permissions: ['send'], domains: [] });
+      assert.deepEqual((await login(every.secret)).body, { kid: every.id, inbox: every.id, workspace: wid, account: 'unsponsored', addresses: [], domains: [], anySender: true, folders: [], expiresInMs: null });
       // It has no mailbox: every IMAP operation refuses its ID.
       for (const op of [{ op: 'snapshot', kid: smtp.id, path: 'INBOX' }, { op: 'edit', kid: smtp.id, action: 'create', folder: 'x', path: 'x', sub: null }])
         assert.equal((await gateway(op)).status, 403, op.op);
@@ -44490,6 +44555,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       error(await request('POST', '/v1/emails/send', smtp.secret, { from: 'app@relay.example', to: 'blocked@example.net', subject: 'Blocked', text: 'Synthetic relay message.' }), 422, 'RECIPIENT_INELIGIBLE');
       const fromAddress = await submit(addressKey.id, 'ops@relay.example', ['reader@example.net'], ['From: Alerts <ops@relay.example>', 'To: reader@example.net', 'Subject: Address key']);
       assert.equal(fromAddress.status, 200, JSON.stringify(fromAddress.body));
+      const fromEvery = await submit(every.id, 'app@relay.example', ['reader@example.net'], ['From: app@relay.example', 'To: reader@example.net', 'Subject: Every domain']);
+      assert.equal(fromEvery.status, 200, JSON.stringify(fromEvery.body));
+      assert.deepEqual([(await row(fromEvery.body.id)).actor_key_id, (await row(fromEvery.body.id)).from_address], [every.id, 'app@relay.example']);
+      // Signed mail goes out as written, its Sender included: from a key for every domain, that Sender stays on the From's host.
+      const signed = (from: string) => submit(every.id, 'app@relay.example', ['reader@example.net'], ['From: app@relay.example', `Sender: ${from}`, 'To: reader@example.net', 'Subject: Signed', 'MIME-Version: 1.0',
+        'Content-Type: multipart/signed; protocol="application/pgp-signature"; micalg=pgp-sha256; boundary=s'], ['--s', 'Content-Type: text/plain', '', 'Signed text.', '--s',
+        'Content-Type: application/pgp-signature; name="signature.asc"', '', '-----BEGIN PGP SIGNATURE-----', 'fixture', '-----END PGP SIGNATURE-----', '--s--'].join('\r\n'));
+      for (const other of ['ceo@other.example', 'ceo@child.relay.example']) assert.deepEqual(await refusal(signed(other)), [403, 'SENDER_NOT_OWNED'], other);
+      const signedOwn = await signed('ops@relay.example');
+      assert.equal(signedOwn.status, 200, JSON.stringify(signedOwn.body));
       await run('email.dispatch');
       const outcome = async (id: string) => { const r = await row(id); return { status: r.status, suppression: r.suppression_reason, events: page(await local('GET', `/v1/emails/${id}/events`)).map(e => e.type) }; };
       assert.deepEqual(await outcome(relayed.body.id), await outcome(direct.id));

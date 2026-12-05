@@ -260,9 +260,17 @@ async function checkRecipientsEligible(db: DbExecutor, workspaceId: string, out:
     ORDER BY x.ord, d.n`);
   if (rows.length) throw recipientIneligibleError(rows, batch);
 }
+/**
+ * A mailbox send's classifier verdicts, asked before the transaction that takes its locks (mailbox/send.ts
+ * prescreenMailboxSend), by verdict key (screenKey). `collect`: this pass only asks the classifier and records what it
+ * answered. Without it the pass under the locks takes a verdict only for exactly what it would ask, and never asks the
+ * classifier itself: a message with no verdict here (its content changed meanwhile, or the classifier didn't answer) is
+ * held unscreened for screenHeldMail, as an outage holds it.
+ */
+export type Prescreen = { verdicts: Map<string, ScreenResult>; collect?: boolean };
 /** Runs Hosted content rules (probation/standard HTML + attachment picture checks) and synchronous JevF screening
  *  at accept time before anything enters sending_emails. Parallelizes batch screening with bounded concurrency. */
-async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[], decided: Admitted, probation: boolean, batch: boolean, db: DbExecutor = runtime.db) {
+async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[], decided: Admitted, probation: boolean, batch: boolean, db: DbExecutor = runtime.db, prescreen?: Prescreen) {
   if (isSimulatedSes(runtime)) return;
   const settings = runtime.config.screen;
   const allAttachIds = [...new Set(out.flatMap(m => m.snapshot.attachments))];
@@ -280,7 +288,8 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
       const delivery = await import('../screening/screened-html.js');
       try { copy = delivery.hostedCopy(m.snapshot, rules === 'probation'); }
       catch (error) { throw atItem(error, batch ? i : undefined); }
-      if (m.snapshot.attachments.length) {
+      // Files are judged by the pass that queues the message: they are no part of what the classifier is asked.
+      if (m.snapshot.attachments.length && !prescreen?.collect) {
         if (!loadedAttachments) {
           const rows = await db.select().from(attachments).where(and(scope(attachments, a), inArray(attachments.id, allAttachIds))).orderBy(asc(attachments.id));
           loadedAttachments = new Map(rows.map(r => [r.id, r]));
@@ -298,7 +307,7 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
       }
     }
     if (screened) {
-      m.emailId ??= rowId('email');
+      if (!prescreen?.collect) m.emailId ??= rowId('email');
       const verdict = m.platformTestTo ? platformTestVerdict(m.snapshot, m.platformTestTo, rules) : undefined;
       if (verdict) {
         // The local rules above still ran (the copy a probation sender's mail goes out as); only the classifier is spared.
@@ -338,10 +347,12 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
         }
         const call = { emailId: task.message.emailId, workspaceId: a.workspaceId, region: task.region, kind: task.copy.kind, required: task.required };
         try {
-          const result = await screen.screenSnapshot(scopedRuntime, task.copy, task.required, call);
+          // Under a mailbox send's locks, only a verdict asked before them, for exactly this content: never the classifier.
+          const result = prescreen && !prescreen.collect ? prescreen.verdicts.get(await screen.screenKey(scopedRuntime, task.copy, task.required))
+            : await screen.screenSnapshot(scopedRuntime, task.copy, task.required, call);
           if (!result) {
             failing++;
-            verdicts[pos] = { kind: 'unavailable', task, message: 'Content screening is temporarily unavailable.' };
+            verdicts[pos] = { kind: 'unavailable', task, message: prescreen && !prescreen.collect ? 'No verdict for this content was asked before the send locks.' : 'Content screening is temporarily unavailable.' };
             continue;
           }
           failing = 0;
@@ -362,6 +373,12 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
     throw error;
   }
   const judged = verdicts.filter((v): v is JudgedVerdict => v.kind === 'judged');
+  if (prescreen?.collect) {
+    // Recorded for the pass under the locks to decide, refusals included, exactly as it would on its own.
+    for (const v of judged) if (v.result.digest) prescreen.verdicts.set(v.result.digest, v.result);
+    await flushScreenObservability(runtime).catch(() => {});
+    return;
+  }
   const rejected = judged.filter(v => v.rejected);
   if (rejected.length) {
     // Count every judged real-destination Hosted verdict toward reputation even though nothing enters sending_emails.
@@ -675,8 +692,11 @@ export type MailboxSendRequest = { protocolEnvelope?:boolean; mime?: string; fro
   /** A thread reply: the received message it answers (builtin-domain.ts builtinReplyException). */
   builtinReply?: import('../domains/builtin-domain.js').BuiltinReply };
 /** Queues one transactional email from a mailbox through the send admission and dispatch pipeline, with extra MIME
- * headers. Only sendFromMailbox calls it, under the send locks it holds. */
-export async function queueMailboxEmail(runtime: Runtime, db: DbExecutor, held: SendScope, a: Actor, request: MailboxSendRequest, replyAuthors: string[] | null) {
+ * headers. Only sendFromMailbox calls it, under the send locks it holds, with the verdicts prescreenMailboxSend asked
+ * before them (`prescreen`; without them it asks the classifier itself, under the locks). prescreenMailboxSend calls it
+ * too, outside any transaction and taking no lock (held 'none', a prescreen to collect): it builds the same message, is
+ * decided the same, asks the classifier, and queues nothing. */
+export async function queueMailboxEmail(runtime: Runtime, db: DbExecutor, held: SendScope | 'none', a: Actor, request: MailboxSendRequest, replyAuthors: string[] | null, prescreen?: Prescreen) {
   sesHeaders(request.headers.length);
   // A built-in domain stops sending once the workspace's own verifies, and its Reply-To stays at its own name, here as on POST /v1/emails/send.
   await assertBuiltinStillSends(runtime, db, a.workspaceId, [request.from]);
@@ -701,7 +721,7 @@ export async function queueMailboxEmail(runtime: Runtime, db: DbExecutor, held: 
   const route = decided.mails[0]!;
   snapshot.region = route.region;
   if (route.binding) snapshot.binding = route.binding;
-  if (route.connection) {
+  if (route.connection && !prescreen?.collect) {
     const { rows: [lim] } = await db.execute<{ rate: number | null }>(sql`SELECT max_send_rate AS rate FROM provider_account_limits WHERE aws_account_id=${route.connection.aws_account_id} AND region=${route.region} AND max_send_rate>0`);
     a.dispatchAccount = { aws_account_id: route.connection.aws_account_id, kind: route.connection.kind, ...(typeof lim?.rate === 'number' && lim.rate > 0 ? { maxSendRate: lim.rate } : {}) };
   }
@@ -716,8 +736,9 @@ export async function queueMailboxEmail(runtime: Runtime, db: DbExecutor, held: 
   await checkRecipientsEligible(db, a.workspaceId, [message], false);
   if (mayScreenAtAccept(runtime, [message])) {
     const prob = cfg.multiTenant ? (await db.execute<{ p: ProbationReason | null }>(sql`SELECT ${probationReason(sql`${a.workspaceId}`)} AS p`)).rows[0]?.p !== null : false;
-    await screenOutgoingAtAccept(runtime, a, [message], decided, prob, false, db);
+    await screenOutgoingAtAccept(runtime, a, [message], decided, prob, false, db, prescreen);
   }
+  if (prescreen?.collect) return { emailId: '', snapshot: message.snapshot };
   const receipt = await queueEmail(runtime, db, a, message.snapshot, message.emailId, !!message.countScreened, !message.heldForScreen);
   return { emailId: receipt.id, snapshot: message.snapshot };
 }
