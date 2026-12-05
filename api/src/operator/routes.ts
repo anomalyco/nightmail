@@ -445,15 +445,15 @@ export function registerOperator(app: App) {
     await (await import('./alerts.js')).signupPlacesAlert(c.env);
     return c.json({ ...result, ...opened }, 200);
   });
-  // The content screen beside the second classifier that repeats its requests (src/screening/shadow.ts): how often they
-  // agree at the threshold, how far their scores are apart, how each one's requests ended and how long they took. Read
+  // The content screen beside the second classifier that repeated its requests, from the rows recorded before the screen
+  // became JevF alone (src/screening/comparison.ts): how often they agreed at the threshold, how far their scores are apart, how each one's requests ended and how long they took. Read
   // from screen_comparisons alone; IDs and digests, never content. `since` defaults to the last 24 hours (rows are kept 90 days).
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'get', path: '/v1/operator/screen-comparison', operationId: 'operatorScreenComparison',
     request: { query: z.object({ since: z.string().datetime({ offset: true }).optional().describe('RFC 3339; default 24 hours ago.') }) },
     responses: { 200: response(ScreenComparison), ...errors } }), async c => {
     await operatorActor(c, 'operator:read');
     const { since } = c.req.valid('query'), oldest = Date.now() - 90 * 86400_000;
-    return c.json(await screenComparison(c.env.db, new Date(Math.max(oldest, since ? Date.parse(since) : Date.now() - 86400_000)), !!c.env.config.shadow), 200);
+    return c.json(await screenComparison(c.env.db, new Date(Math.max(oldest, since ? Date.parse(since) : Date.now() - 86400_000))), 200);
   });
   // The database disk alert (src/operator/disk-alert.ts): the URL and Authorization header to give PlanetScale's webhook. The header
   // is a credential derived from the root secret, so only a full operator reads it, and each read is audited.

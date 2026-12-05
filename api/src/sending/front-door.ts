@@ -213,8 +213,7 @@ function recipientIneligibleError(rows: { ord: number; email: string; reason: st
   return err;
 }
 export async function flushScreenObservability(runtime: Runtime) {
-  const [{ flushScreenCalls }, { flushShadow }] = await Promise.all([import('../screening/calls.js'), import('../screening/shadow.js')]);
-  flushShadow(runtime);
+  const { flushScreenCalls } = await import('../screening/calls.js');
   if (runtime.deferNudge) runtime.deferNudge(async rt => { await flushScreenCalls(rt.db, runtime.db); });
   else await flushScreenCalls(runtime.db);
 }

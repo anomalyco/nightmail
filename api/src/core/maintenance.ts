@@ -331,8 +331,8 @@ async function retentionDrains(runtime: Runtime): Promise<Drain[]> {
         table === 'hosted_health_credits' ? {} : unordered)),
     ] : []),
     expired('agent_tokens', 'agent_tokens', at('expires_at'), sql`expires_at < ${cutoff}`),
-    // The classifier's records, in one step: its requests (src/screening/calls.ts), kept 30 days, and the second classifier's
-    // comparisons of them (src/screening/shadow.ts), kept 90. Each table's batch is taken as expired() takes one; the count
+    // The classifier's records, in one step: its requests (src/screening/calls.ts), kept 30 days, and the historical second-classifier
+    // comparisons of them (src/screening/comparison.ts, no longer written), kept 90. Each table's batch is taken as expired() takes one; the count
     // logged under content_screen_calls is both tables' rows.
     expiredTogether('content_screen_calls', [{ table: 'content_screen_calls', by: at('created_at'), where: sql`created_at < ${cutoff}` },
       { table: 'screen_comparisons', by: at('created_at'), where: sql`created_at < now() - interval '90 days'` }]),
