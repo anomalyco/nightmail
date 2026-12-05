@@ -129,6 +129,50 @@ export const guides: Guide[] = [
       <Section title="Over the API">
         <p>Create an address with <Link to="/docs/api/createInboundAddress">createInboundAddress</Link>, list conversations with <Link to="/docs/api/listInboundThreads">listInboundThreads</Link> and reply with <Link to="/docs/api/replyToInboundThread">replyToInboundThread</Link>. From the built-in domain, a reply goes only to members of your workspace for now, except where <code>connection.builtinDomain.repliesToSenders</code> is true: then one reply may go to the sender of the message it answers, if that sender passed authentication and the message isn’t automated (<Link to={`/docs/${builtinDomainGuide.id}`}>what the built-in domain sends</Link>). To answer anyone else, <Link to="/domains">add a domain of your own</Link>. To get each message as it arrives, subscribe a URL to <code>message.received</code> with <Link to="/docs/api/createInboundWebhook">createInboundWebhook</Link>.</p>
       </Section>
+      {/* The same facts as docs/receiving.md's two sections of these names: change both together. */}
+      <Section title="Privacy when replying from a forwarded address">
+        <p>With reply forwarding on for a forward (<Link to="/docs/api/setEndpointReplyForwarding">setEndpointReplyForwarding</Link>, in workspaces {productName} has turned it on for), forwarded mail comes from the business address it was sent to, and your Reply or Reply all goes back through {productName}, which sends it on from that address. Replies come from your business address; strict hiding of your personal address isn’t guaranteed from your own mail app.</p>
+        <Table head={['Part', 'What the people on the email get']} rows={[
+          ['From', <>The business address. Its name is the display name of the business address’s own mailbox, when it has one; otherwise the part before the @ (<code>support</code>).</>],
+          ['Headers', <>Written new: To, Cc, your Subject, Date, <code>In-Reply-To</code> and <code>References</code> naming only the email you answered and its earlier messages (never the forwarded copy’s own IDs), and a <code>Message-ID</code> from Amazon SES. None of your mail app’s headers are copied: not your address, the <code>Received</code> lines with your IP address, <code>X-Mailer</code> or any other.</>],
+          ['Recipients', 'The email’s Reply-To (or its sender) and everyone on its To and Cc, minus you, the business address, addresses at your workspace’s receiving domains and anyone on your reply’s To or Cc (your mail app already sent it to them). When the business address got the email only by Bcc, the reply goes to its Reply-To or sender alone. More than 50 people: it isn’t sent.'],
+          ['Your new text and signature', 'Your words are unchanged, apart from the stop link below. HTML is rebuilt through an allow-list of safe formatting, or sent as plain text alone when it can’t be.'],
+          ['Quoted text', <>Your forwarding address, written as the whole address or in a <code>mailto:</code> link, becomes the business address. Only inside the quoted part: <code>&gt;</code> lines, the lines after an Outlook “Original Message” separator, the “On … wrote:” line, and HTML quote blocks. Names, phone numbers and other addresses stay as they are.</>],
+          ['Forwarding footer', 'The “Forwarded by …” footer and the “Reply or Reply all goes to …” line are taken out of the quoted part, and the “Stop these forwards” link is taken out everywhere.'],
+          ['Attachments', `Sent as attached, with control characters and slashes in their names replaced (on Hosted ${productName}, invisible characters removed too). Their content is not changed: photo EXIF data and document author properties go with them.`],
+        ]} />
+        <p>Not sent on:</p>
+        <ul className="docs-steps">
+          <li>Automatic mail, without a notice: auto-replies (<code>Auto-Submitted</code>, <code>Precedence</code> bulk, list or junk, <code>X-Autoreply</code>), bounces and read receipts, messages an Outlook rule sent, and calendar <code>REPLY</code> and <code>COUNTER</code> answers.</li>
+          <li>With one notice to you saying why (at most one an hour and three a day per forward), for example: a reply from another address or one that fails the sender check, a signed or encrypted reply (S/MIME, PGP/MIME), one with an attachment that can’t be sent, a new email to the business address rather than a reply, and a reply to a copy more than two years old.</li>
+        </ul>
+        <p>Your personal address still reaches people when:</p>
+        <ul className="docs-steps">
+          <li>you add someone to To, Cc or Bcc yourself: your mail app sends to them directly, from your own address;</li>
+          <li>your address is in your new text or your signature;</li>
+          <li>you write to the sender’s own address instead of replying to the forwarded email.</li>
+        </ul>
+        <p>What is kept:</p>
+        <ul className="docs-steps">
+          <li>Your reply as your mail app sent it, headers included, is stored as received mail at the business address (30 days when that address only forwards and has no inbox of its own), and the relayed reply as sent mail of the address that sends for the forward. Your workspace can read both, quoted text included, for as long as each is kept.</li>
+          <li>A record of each forwarded copy: you, the business address and who was on the email (From, Reply-To, To, Cc, its Message-ID, References and subject). Replies to it are accepted for two years; the record is deleted 30 days after that, so a late reply is still told it is too old.</li>
+          <li>What was decided about each reply (your address, its Message-ID, the outcome): 90 days. Once a reply from your address passes DKIM for its domain, that domain is recorded with no expiry, so it is never accepted without DKIM for that domain again.</li>
+        </ul>
+      </Section>
+      <Section title="Storage and encryption">
+        <p>What this says is true of Hosted {productName}.</p>
+        <p>In transit:</p>
+        <ul className="docs-steps">
+          <li>Between mail servers, mail is encrypted with TLS when the other server supports it. Receiving offers STARTTLS and still accepts mail from a server that doesn’t use it; Amazon SES sends with TLS when the receiving server offers it.</li>
+          <li>The API, the dashboard and webhook deliveries use HTTPS, and a webhook URL must be HTTPS. IMAP and SMTP need TLS before sign-in: ports 993 and 465, or STARTTLS on 143 and 587.</li>
+        </ul>
+        <p>At rest:</p>
+        <ul className="docs-steps">
+          <li>Our providers encrypt stored data: Amazon S3 and Cloudflare R2 hold raw mail and attachments (S3, where Amazon SES first writes received mail, with its default server-side encryption, SSE-S3, AES-256), and PlanetScale Postgres holds message text, addresses and settings.</li>
+          <li>On top of that, {productName} encrypts these in its database with AES-256-GCM: webhook signing secrets and custom webhook headers, Slack and Discord URLs, and forward destination addresses. A webhook’s URL is not encrypted (it is shown only as its last four characters). A forward’s address is also in plain text on the sent-mail records of mail sent to it (forwards, its confirmation request, reply forwarding’s test and notices) and, with reply forwarding on, on the records above.</li>
+          <li>Stored mail isn’t end-to-end or zero-knowledge encrypted, and you can’t bring your own key: {productName} reads stored mail to search it, run rules and AI decisions, forward it and screen it.</li>
+        </ul>
+      </Section>
     </>,
   },
   {
