@@ -460,12 +460,16 @@ function classifierState(snapshot: EmailSnapshot, required: boolean, textHtmlOve
 /** Harm verdict for one snapshot, or null when the installation has no classifier configured. A campaign test has
  *  the campaign limit. `call` names the email on each request's line and gets the last request's outcome back.
  *  `until`: screened after accept (screenHeldMail) by then, with the configured deadline rather than the accept path's. */
+/** A snapshot's verdict key (its verdict's digest): everything screenSnapshot sends the classifier for it, and the policy
+ *  and workspace it is judged under. Two snapshots with one key get the same answer. */
+export async function screenKey(runtime: Runtime, snapshot: EmailSnapshot, required = false) {
+  const from = formattedSender(snapshot.from, snapshot.fromName), recipients = snapshot.to.length + snapshot.cc.length + snapshot.bcc.length;
+  return digest(JSON.stringify([runtime.config.workspaceId,policyKey(runtime.config.screen),required,from,snapshot.kind,snapshot.subject,snapshot.text,snapshot.html,snapshot.raw,recipients]));
+}
 export async function screenSnapshot(runtime: Runtime, snapshot: EmailSnapshot, required=false, call?: ScreenCall, until?: number): Promise<ScreenResult | null> {
   const settings = runtime.config.screen;
   if (!settings) return null;
-  const from = formattedSender(snapshot.from, snapshot.fromName);
-  const recipients=snapshot.to.length+snapshot.cc.length+snapshot.bcc.length;
-  const key = await digest(JSON.stringify([runtime.config.workspaceId,policyKey(settings),required,from,snapshot.kind,snapshot.subject,snapshot.text,snapshot.html,snapshot.raw,recipients]));
+  const key = await screenKey(runtime, snapshot, required);
   const now = Date.now();
   const hit = cache.get(key);
   if (hit && hit.expires > now) return hit.result;

@@ -39876,6 +39876,62 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await row()).screened, true);
     }));
   });
+  test('hosted screen: a mailbox send asks the classifier before its transaction, never under its locks, and takes a verdict only for exactly the content it queues', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => t.test('classifier', async t => {
+      const acct = '112223330048', { wid } = await hostedScreenFixture(t, runtime, db, acct, 'prelock.invalid');
+      await db.query('UPDATE provider_pool_regions SET inbound_bucket=$3 WHERE region=$1 AND aws_account_id=$2', [REGION, acct, 'fixture']);
+      const { createMailbox } = await import('./src/mailbox/store.js'), md = unique('mdom'), od = unique('domain');
+      await db.query("INSERT INTO operation_domains(id,workspace_id,name,region) VALUES($1,$2,'prelock.invalid',$3)", [od, wid, REGION]);
+      await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status) VALUES($1,$2,$3,'prelock.invalid',$4,'active')", [md, wid, od, REGION]);
+      const box = await createMailbox(runtime.db, { workspaceId: wid }, { domainId: md, domainName: 'prelock.invalid', address: 'desk@prelock.invalid', origin: 'api' });
+      // How deep in the request's own transactions each question to the classifier is asked: 0 is before any.
+      const owner = runtime.db as unknown as { transaction: (work: (db: unknown) => Promise<unknown>) => Promise<unknown> }, begin = owner.transaction.bind(owner);
+      let depth = 0, down = false, meanwhile: (() => Promise<unknown>) | null = null;
+      t.mock.method(owner, 'transaction', async (work: (db: unknown) => Promise<unknown>) => { depth++; try { return await begin(work); } finally { depth--; } });
+      const asked: { depth: number; subject: string }[] = [];
+      (globalThis.fetch as unknown as { mock: { mockImplementation(fn: unknown): void } }).mock.mockImplementation(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const { subject, body } = JSON.parse(String(init?.body)).state.email as { subject: string; body: string };
+        asked.push({ depth, subject });
+        const change = meanwhile; meanwhile = null; await change?.();
+        if (down) return new Response(null, { status: 503 });
+        return Response.json({ answers: { harm: { noul: /samplemarker/i.test(`${subject}\n${body}`) ? 0.99 : 0.01 } } });
+      });
+      const thread = (subject: string, text: string) => local('POST', '/v1/inbound/threads', { addressId: box.id, to: ['reader@example.net'], subject, text });
+      const queued = async (messageId: string) => (await db.query(`SELECT e.screened, e.status, e.snapshot->'screenVerdict'->>'status' AS verdict FROM mail_messages m JOIN sending_emails e ON e.workspace_id=m.workspace_id AND e.id=m.sending_email_id WHERE m.id=$1`, [messageId])).rows[0];
+      const emails = async () => (await db.query('SELECT count(*)::int AS n FROM sending_emails WHERE workspace_id=$1', [wid])).rows[0].n;
+
+      // A clean message: asked once, before the transaction, and queued with that verdict.
+      const clean = ok(await thread('Your order', 'It ships on Tuesday.'), 202);
+      assert.deepEqual(asked, [{ depth: 0, subject: 'Your order' }]);
+      assert.deepEqual(await queued(clean.id), { screened: true, status: 'queued', verdict: 'passed' });
+      // Spam is refused at once, as before, and queues nothing; the classifier was asked before the locks.
+      const before = await emails();
+      error(await thread('Win big', 'SampleMarker prize inside.'), 422, 'CONTENT_REJECTED_SPAM');
+      assert.deepEqual(asked.slice(1), [{ depth: 0, subject: 'Win big' }]);
+      assert.equal(await emails(), before);
+      // No answer: accepted and held unscreened, and nothing under the locks asks again.
+      down = true;
+      const outage = ok(await thread('Outage', 'Your code is ready.'), 202);
+      down = false;
+      assert.deepEqual(asked.slice(2), [{ depth: 0, subject: 'Outage' }]);
+      assert.deepEqual(await queued(outage.id), { screened: false, status: 'queued', verdict: null });
+      // The content changed between the question and the locks (the address's name, in its From): that verdict is not
+      // the queued content's, so the message is held for the sweep, and the classifier isn't asked under the locks.
+      meanwhile = () => db.query('UPDATE mailboxes SET display_name=$2 WHERE id=$1', [box.id, 'Renamed desk']);
+      const changed = ok(await thread('Changed', 'Your receipt is attached.'), 202);
+      assert.deepEqual(asked.slice(3), [{ depth: 0, subject: 'Changed' }]);
+      assert.deepEqual(await queued(changed.id), { screened: false, status: 'queued', verdict: null });
+      // Unchanged since, the same address's next message is judged as it is queued.
+      const after = ok(await thread('After', 'Your receipt is attached.'), 202);
+      assert.deepEqual(asked.slice(4), [{ depth: 0, subject: 'After' }]);
+      assert.deepEqual(await queued(after.id), { screened: true, status: 'queued', verdict: 'passed' });
+      // A tracked send (sendEmail with replyAddressId) asks before its transaction too.
+      await db.query("UPDATE domain_claims SET receiving_state='active',receiving_host=name,receiving_proved_at=now(),receiving_identity_at=now() WHERE workspace_id=$1 AND name='prelock.invalid'", [wid]);
+      const tracked = ok(await local('POST', '/v1/emails/send', { from: 'desk@prelock.invalid', to: 'reader@example.net', subject: 'Tracked', text: 'Your invoice is ready.', replyAddressId: box.id }), 202);
+      assert.deepEqual(asked.slice(5), [{ depth: 0, subject: 'Tracked' }]);
+      assert.deepEqual((await db.query(`SELECT screened, snapshot->'screenVerdict'->>'status' AS verdict FROM sending_emails WHERE id=$1`, [tracked.id])).rows[0], { screened: true, verdict: 'passed' });
+    }));
+  });
   test('second classifier breaker: failures in a row open it, nothing is asked while it is open, one probe closes it or opens it for twice as long; a 429 pauses for its Retry-After; a refusal of an over-long request is an answer; one line per failure class', async t => {
     const { ShadowRunner } = await import('./src/screening/shadow.js');
     const logs: Json[] = []; for (const level of ['warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch { /* not a log line */ } });
