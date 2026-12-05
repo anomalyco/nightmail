@@ -603,7 +603,8 @@ function registerAddresses(app: App) {
     admin(c); const { mailbox, scope } = await mailboxFor(c, c.req.valid('param').addressId); const input = c.req.valid('json');
     // A persistent inbox takes an address's edits (aliases, rules, name, metadata, DMARC hold). An expiring one keeps the
     // shape it was leased with, and whether any inbox sends was decided when it was created.
-    if(mailbox.kind==='inbox'&&!permanentMailbox(mailbox))throw new ApiError(409,'MANAGED_INBOX','Use the inbox endpoint to edit a managed inbox.');
+    // Only for the workspace itself: an MCP approval or an agent's key manages addresses, and is refused an inbox as before.
+    if(mailbox.kind==='inbox'&&!(permanentMailbox(mailbox)&&mailbox.retentionMode==='forever'&&workspaceOperator(c)))throw new ApiError(409,'MANAGED_INBOX','Use the inbox endpoint to edit a managed inbox.');
     if(mailbox.kind==='inbox'&&input.sendLimits)throw new ApiError(409,'MANAGED_INBOX','An inbox’s sending is set when it is created (send.enabled) and can’t be changed here.','sendLimits');
     // As createInboundAddress refuses one: a * makes a catch-all or wildcard. An alias saved before this rule is kept.
     const starred = (input.aliases ?? []).filter(alias => alias.split('@')[0]!.includes('*'));
@@ -617,7 +618,9 @@ function registerAddresses(app: App) {
       const rules = input.rules ? [...new Set(input.rules.map(rule => validateRule(rule, domain)))] : undefined;
       if(rules || input.aliases)await lockMailboxLane(tx,scope.workspaceId,'address');
       if(rules?.length)await checkRuleCapacity(tx,scope.workspaceId,mailbox.domainId,mailbox.id);
-      const [updated] = await tx.update(mailboxes).set({key:input.key, ...(input.displayName !== undefined ? { displayName: input.displayName } : {}), ...(rules ? { rules } : {}), ...(input.metadata ? { metadata: input.metadata } : {}), ...(input.sendLimits ? { sendLimits: { ...mailbox.sendLimits, ...input.sendLimits } } : {}), ...(input.requireDmarc !== undefined ? { requireDmarc: input.requireDmarc } : {}), updatedAt: new Date().toISOString() }).where(eq(mailboxes.id, mailbox.id)).returning();
+      const [updated] = await tx.update(mailboxes).set({key:input.key, ...(input.displayName !== undefined ? { displayName: input.displayName } : {}), ...(rules ? { rules } : {}), ...(input.metadata ? { metadata: input.metadata } : {}), ...(input.sendLimits ? { sendLimits: { ...mailbox.sendLimits, ...input.sendLimits } } : {}), ...(input.requireDmarc !== undefined ? { requireDmarc: input.requireDmarc } : {}), updatedAt: new Date().toISOString() }).where(and(eq(mailboxes.id, mailbox.id), sql`(${mailboxes.deleteAfter} IS NULL OR ${mailboxes.deleteAfter} > statement_timestamp())`)).returning();
+      // An inbox ended since it was read keeps its row until it is erased: nothing is attached to it.
+      if (!updated) throw new ApiError(404, 'NOT_FOUND', 'Receiving address was not found.');
       let added: string[] = [];
       if (input.aliases) {
         const aliases = [...new Set(input.aliases)].filter(alias => alias !== mailbox.address);

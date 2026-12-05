@@ -400,7 +400,8 @@ export async function queueTrackedMailboxSend(runtime: Runtime, tx: DbExecutor, 
     attachments: files, inReplyTo, references, headers: rest,
   });
   if (runnable) {actor.wakeJobs = Math.max(actor.wakeJobs ?? 0, runnable);actor.wakeJobPool='webhook';}
-  return { id: message.sendingEmailId!, status: 'queued' as const, simulated: isSimulatedSes(runtime), mailboxMessageId: message.id, threadId: message.threadId };
+  // archived: the mailbox keeps its sent mail whole (a persistent inbox, an address a mail app opens), so the caller writes the Sent copy now.
+  return { id: message.sendingEmailId!, status: 'queued' as const, simulated: isSimulatedSes(runtime), mailboxMessageId: message.id, threadId: message.threadId, archived: message.lifecycle !== 'default' };
 }
 
 /** Reply recipients: Reply-To (or From) of an inbound message; the original recipients of an outbound one. */
