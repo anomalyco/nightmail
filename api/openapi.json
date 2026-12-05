@@ -61165,7 +61165,7 @@
         ],
         "operationId": "listInboxMessages",
         "summary": "List or wait for inbox messages",
-        "description": "Oldest first, in commit order. Without after, the page starts at the first message, so mail that arrived before the call is included. With wait, the call holds until a matching message arrives or the time runs out, and answers as soon as the message is stored; pass the returned cursor as after on the next call. Pages are also bounded by response size and may return fewer than limit messages while hasMore is true; to returns at most 20 addresses with the total in toCount. Junk, unverified and held mail never wake a waiter: list them with include=held. Each waited second counts as one request against the key’s per-minute budget. Filtered queries: Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.",
+        "description": "Oldest first, in commit order. Without after, the page starts at the first message, so mail that arrived before the call is included. With wait, the call holds until a matching message arrives or the time runs out, and answers as soon as the message is stored; pass the returned cursor as after on the next call (the query also takes it as cursor; after and cursor with different values is 422 VALIDATION_FAILED). Pages are also bounded by response size and may return fewer than limit messages while hasMore is true; to returns at most 20 addresses with the total in toCount. Junk, unverified and held mail never wake a waiter: list them with include=held. Each waited second counts as one request against the key’s per-minute budget. Filtered queries: Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.",
         "parameters": [
           {
             "schema": {
@@ -61182,10 +61182,10 @@
               "type": "string",
               "pattern": "^\\d{1,18}$",
               "default": "0",
-              "description": "cursor from a previous response. Omit to start at the first message. The same value may be passed as cursor instead; both with different values is 422 VALIDATION_FAILED."
+              "description": "cursor from a previous response. Omit to start at the first message."
             },
             "required": false,
-            "description": "cursor from a previous response. Omit to start at the first message. The same value may be passed as cursor instead; both with different values is 422 VALIDATION_FAILED.",
+            "description": "cursor from a previous response. Omit to start at the first message.",
             "name": "after",
             "in": "query"
           },

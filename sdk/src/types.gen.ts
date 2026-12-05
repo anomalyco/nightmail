@@ -25012,7 +25012,7 @@ export type ListInboxMessagesData = {
     };
     query?: {
         /**
-         * cursor from a previous response. Omit to start at the first message. The same value may be passed as cursor instead; both with different values is 422 VALIDATION_FAILED.
+         * cursor from a previous response. Omit to start at the first message.
          */
         after?: string;
         /**

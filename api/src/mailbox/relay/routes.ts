@@ -2,7 +2,7 @@
 // setEndpointReplyForwarding). Turning it on sends the forward's recipient one test email; the switch goes on when
 // their reply to it arrives and passes the sender check (replies.ts completeTest), which proves, in their own mail
 // app, that a reply reaches Nightmail and can be told to be theirs. Only for a workspace an operator turned reply
-// forwarding on for: everywhere else these answer 404, as if the feature did not exist.
+// forwarding on for: everywhere else these answer 404 REPLY_FORWARDING_UNAVAILABLE, which says so.
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
 import { ApiError, errors, wrapModuleLoad } from '../../core/errors.js';
