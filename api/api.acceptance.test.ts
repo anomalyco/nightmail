@@ -31822,7 +31822,28 @@ test('Brand: internal names are nightmail_* tables, NIGHTMAIL_* settings and nig
   assert.ok(!hasTags([{Key:'nightmail:owner',Value:'nightmail'},{Key:'nightmail:domain-claim',Value:'other'}],want));
   assert.ok(!hasTags([{Key:'opensend:owner',Value:'bane'},{Key:'bane:domain-claim',Value:'token'}],want));
 });
-test('Brand: the hosted support hosts and docs examples come from src/brand.ts',async()=>{
+test('SDK: an Idempotency-Key and every other header are sent whether passed as Headers, [name, value] pairs or an object, beside the generated Content-Type', async () => {
+  const [{ sendEmail, getEmail }, { createClient, createConfig }] = await Promise.all([import('../sdk/src/sdk.gen.js'), import('../sdk/src/client/index.js')]);
+  let sent: Request | undefined;
+  const client = createClient(createConfig({ baseUrl: 'https://api.example.test', auth: 'nm_live_fixture',
+    fetch: (async (request: Request) => { sent = request; return Response.json({ id: 'em_fixture' }, { status: 202 }); }) as typeof fetch }));
+  const body = { from: 'sender@example.com', to: ['recipient@example.net'], subject: 'Headers', text: 'Synthetic message' } as never;
+  const forms: Json[] = [new Headers({ 'Idempotency-Key': 'key-headers', 'X-Custom': 'v' }), [['Idempotency-Key', 'key-pairs'], ['X-Custom', 'v']], { 'Idempotency-Key': 'key-object', 'X-Custom': 'v' }];
+  const wire = () => [sent!.headers.get('idempotency-key'), sent!.headers.get('x-custom'), sent!.headers.get('content-type'), sent!.headers.get('authorization')];
+  for (const [i, headers] of forms.entries()) {
+    const key = ['key-headers', 'key-pairs', 'key-object'][i];
+    assert.equal((await sendEmail({ client, body, headers })).response?.status, 202);
+    assert.deepEqual(wire(), [key, 'v', 'application/json', 'Bearer nm_live_fixture'], `sendEmail, headers as ${['Headers', 'pairs', 'an object'][i]}`);
+    // An operation without a body passes them straight to the client, which reads pairs as pairs too.
+    await getEmail({ client, path: { id: 'em_fixture' }, headers });
+    assert.deepEqual(wire(), [key, 'v', null, 'Bearer nm_live_fixture'], `getEmail, headers as ${['Headers', 'pairs', 'an object'][i]}`);
+  }
+  await sendEmail({ client, body });
+  assert.deepEqual(wire(), [null, null, 'application/json', 'Bearer nm_live_fixture'], 'No headers given.');
+  // The caller's own Content-Type still wins over the generated one, as with an object.
+  await sendEmail({ client, body, headers: new Headers({ 'Content-Type': 'application/json; charset=utf-8' }) });
+  assert.equal(sent!.headers.get('content-type'), 'application/json; charset=utf-8');
+});test('Brand: the hosted support hosts and docs examples come from src/brand.ts',async()=>{
   const brand=await import('./src/brand.js'),{readFile}=await import('node:fs/promises');
   assert.equal(await readFile('../sdk/src/brand.ts','utf8'),await readFile('./src/brand.ts','utf8'),"../sdk/src/brand.ts is bun run sdk's copy of src/brand.ts");
   const csp=(await fetch(BASE+'/health')).headers.get('content-security-policy')??'';
