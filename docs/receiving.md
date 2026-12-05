@@ -18,6 +18,8 @@ The API keeps its names; only the dashboard's words are these. The words below a
 - [Catch-all](#catch-all)
 - [Test and Try it](#test-and-try-it)
 - [Where everything is](#where-everything-is)
+- [Privacy when replying from a forwarded address](#privacy-when-replying-from-a-forwarded-address)
+- [Storage and encryption](#storage-and-encryption)
 - [API, SDK and MCP](#api-sdk-and-mcp)
 
 ## Concepts
@@ -148,6 +150,52 @@ Everything is at most two clicks from Receiving.
 | Set up receiving or change a catch-all | Domains → the domain |
 
 Older links keep working: `/receiving/routing` and `?tab=routes` open Addresses, `/receiving/endpoints`, `/receiving/webhooks` and `?tab=endpoints` open the Destinations tab, `/receiving/inbox` opens Logs' received mail (or with `?address=` that address's Mail tab), `/receiving/trace` opens Receiving, and every `/receiving/rituals…` link (and `?tab=rituals`) opens the same page under `/receiving/rules`.
+
+## Privacy when replying from a forwarded address
+
+With reply forwarding on for a forward (`setEndpointReplyForwarding`, in workspaces Nightmail has turned it on for), forwarded mail comes from the business address it was sent to, and your Reply or Reply all goes back through Nightmail, which sends it on from that address (`api/src/mailbox/relay/`). Replies come from your business address; strict hiding of your personal address isn't guaranteed from your own mail app.
+
+| Part | What the people on the email get |
+|---|---|
+| From | The business address. Its name is the display name of the business address's own mailbox, when it has one; otherwise the part before the @ (`support`). |
+| Headers | Written new: To, Cc, your Subject, Date, `In-Reply-To` and `References` naming only the email you answered and its earlier messages (never the forwarded copy's own IDs), and a `Message-ID` from Amazon SES. None of your mail app's headers are copied: not your address, the `Received` lines with your IP address, `X-Mailer` or any other. |
+| Recipients | The email's Reply-To (or its sender) and everyone on its To and Cc, minus you, the business address, addresses at your workspace's receiving domains and anyone your reply already went to directly. When the business address got the email only by Bcc, the reply goes to its Reply-To or sender alone. More than 50 people: it isn't sent. |
+| Your new text and signature | Unchanged, apart from the stop link below. |
+| Quoted text | Your forwarding address, written as the whole address or in a `mailto:` link, becomes the business address. Only inside the quoted part: `>` lines, the lines after an Outlook "Original Message" separator, the "On … wrote:" line, and HTML quote blocks. Names, phone numbers and other addresses stay as they are. |
+| Forwarding footer | The "Forwarded by …" footer and the "Reply or Reply all goes to …" line are taken out of the quoted part, and the "Stop these forwards" link is taken out everywhere. |
+| Attachments | Sent as attached, with control, invisible and slash characters in their names removed or replaced. Their content is not changed: photo EXIF data and document author properties go with them. |
+
+Not sent on:
+
+- Automatic mail, without a notice: auto-replies (`Auto-Submitted`, `Precedence` bulk, list or junk, `X-Autoreply`), bounces and read receipts, messages an Outlook rule sent, and calendar `REPLY` and `COUNTER` answers.
+- With one notice to you saying why (at most one an hour and three a day per forward), for example: a reply from another address or one that fails the sender check, a signed or encrypted reply (S/MIME, PGP/MIME), one with an attachment that can't be sent, a new email to the business address rather than a reply, and a reply to a copy more than two years old.
+
+Your personal address still reaches people when:
+
+- you add someone to To, Cc or Bcc yourself: your mail app sends to them directly, from your own address;
+- your address is in your new text or your signature;
+- you write to the sender's own address instead of replying to the forwarded email.
+
+What is kept:
+
+- Your reply as your mail app sent it, every header included, is stored as received mail at the business address, and the relayed reply as its sent mail. Your workspace can read both, quoted text included, for as long as that address keeps mail.
+- A record of each forwarded copy: you, the business address and who was on the email (From, Reply-To, To, Cc, its Message-ID, References and subject). It is kept two years and deleted 30 days after that.
+- What was decided about each reply (your address, its Message-ID, the outcome): 90 days.
+
+## Storage and encryption
+
+What this says is true of Hosted Nightmail.
+
+In transit:
+
+- Between mail servers, mail is encrypted with TLS when the other server supports it. Receiving offers STARTTLS and still accepts mail from a server that doesn't use it; Amazon SES sends with TLS when the receiving server offers it.
+- The API, the dashboard and webhook deliveries use HTTPS, and a webhook URL must be HTTPS. IMAP and SMTP need TLS before sign-in: ports 993 and 465, or STARTTLS on 143 and 587.
+
+At rest:
+
+- Our providers encrypt stored data: Amazon S3 and Cloudflare R2 hold raw mail and attachments (S3, where Amazon SES first writes received mail, with its default server-side encryption, SSE-S3, AES-256), and PlanetScale Postgres holds message text, addresses and settings.
+- On top of that, Nightmail encrypts these in its database with AES-256-GCM: webhook signing secrets and custom webhook headers, Slack and Discord URLs, and forward destination addresses. A webhook's URL is not encrypted (it is shown only as its last four characters). A forward's address is also on the sent-mail records of the mail forwarded to it and, with reply forwarding on, on the records above, in plain text.
+- Stored mail isn't end-to-end or zero-knowledge encrypted, and you can't bring your own key: Nightmail reads stored mail to search it, run rules and AI decisions, forward it and screen it.
 
 ## API, SDK and MCP
 

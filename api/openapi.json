@@ -50168,7 +50168,7 @@
         ],
         "operationId": "getEndpointReplyForwarding",
         "summary": "Read a forward’s reply forwarding",
-        "description": "Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE.",
+        "description": "Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE. What a relayed reply carries, hides and keeps: https://nightmail.dev/docs/receiving#privacy-when-replying-from-a-forwarded-address.",
         "parameters": [
           {
             "schema": {
@@ -50341,7 +50341,7 @@
         ],
         "operationId": "setEndpointReplyForwarding",
         "summary": "Turn reply forwarding on or off",
-        "description": "enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 5 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE.",
+        "description": "enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 5 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE. What a relayed reply carries, hides and keeps: https://nightmail.dev/docs/receiving#privacy-when-replying-from-a-forwarded-address.",
         "parameters": [
           {
             "schema": {
