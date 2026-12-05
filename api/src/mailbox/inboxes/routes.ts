@@ -327,7 +327,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
     return c.json(await simulateInbox(c.env, v.workspaceId, id, c.req.valid('json')), 202);
   });
   const query = z.object({
-    after: z.string().regex(/^\d{1,18}$/).default('0').describe('cursor from a previous response. Omit to start at the first message.'),
+    after: z.string().regex(/^\d{1,18}$/).default('0').describe('cursor from a previous response. Omit to start at the first message. The same value may be passed as cursor instead; both with different values is 422 VALIDATION_FAILED.'),
     wait: z.coerce.number().int().min(0).max(30).default(0).describe('Seconds to wait for a message when none is available yet (0–30). The call returns as soon as one arrives.'),
     limit: take,
     folder:Role.optional().describe('Select one folder. In a folder, after and cursor are UIDs, not delivery cursors.'),
@@ -346,7 +346,13 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
     responses: { 200: response(z.object({ data: z.array(Message), cursor: z.string().describe('Pass as after on the next call; unchanged when data is empty.'), hasMore: z.boolean(),
       servedAt: z.string().describe('When this page was read, on the clock storedAt uses: servedAt minus a message’s storedAt is how long it took to reach you after it was stored.') }).openapi('InboxMessagePage')), ...errors },
   }), async c => {
-    const v = access(c, 'read'), q = c.req.valid('query'), { id } = c.req.valid('param');
+    const v = access(c, 'read'), query = c.req.valid('query'), { id } = c.req.valid('param');
+    // cursor is the response's name for the value after takes, so a client may send it back by that name. It is read here,
+    // not declared: MCP already names after as cursor (src/mcp/catalog.ts), and only one of the two may say where the page starts.
+    const after = c.req.query('after'), cursor = c.req.query('cursor');
+    if (cursor !== undefined && !/^\d{1,18}$/.test(cursor)) throw new ApiError(422, 'VALIDATION_FAILED', 'cursor is the cursor from a previous response, as after takes it.', 'cursor');
+    if (cursor !== undefined && after !== undefined && after !== cursor) throw new ApiError(422, 'VALIDATION_FAILED', 'Pass the page cursor as after or as cursor, not two different values.', 'cursor');
+    const q = after === undefined && cursor !== undefined ? { ...query, after: cursor } : query;
     if (q.wait) await reservePolls(c, v.workspaceId, v.keyId, q.wait);
     const addrCap = INBOUND_ADDRESS_PAGE_LIMIT;
     const seqCol = q.folder ? sql`e.uid` : sql`l.inbox_seq`;

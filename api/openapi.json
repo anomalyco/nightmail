@@ -6109,7 +6109,7 @@
           "previewText": {
             "type": "string",
             "maxLength": 200,
-            "description": "Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader."
+            "description": "Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader. {{name}} placeholders are filled in for each recipient, as in the subject (and from data in a test)."
           },
           "replyTo": {
             "type": "array",
@@ -6692,7 +6692,7 @@
           "previewText": {
             "type": "string",
             "maxLength": 200,
-            "description": "Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader."
+            "description": "Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader. {{name}} placeholders are filled in for each recipient, as in the subject (and from data in a test)."
           },
           "replyTo": {
             "type": "array",
@@ -7070,7 +7070,7 @@
           "previewText": {
             "type": "string",
             "maxLength": 200,
-            "description": "Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader."
+            "description": "Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader. {{name}} placeholders are filled in for each recipient, as in the subject (and from data in a test)."
           },
           "audience": {
             "type": "object",
@@ -8161,7 +8161,7 @@
               "previewText": {
                 "type": "string",
                 "maxLength": 200,
-                "description": "Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader."
+                "description": "Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader. {{name}} placeholders are filled in for each recipient, as in the subject (and from data in a test)."
               },
               "replyTo": {
                 "type": "array",
@@ -50167,7 +50167,7 @@
         ],
         "operationId": "getEndpointReplyForwarding",
         "summary": "Read a forward’s reply forwarding",
-        "description": "Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404.",
+        "description": "Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE.",
         "parameters": [
           {
             "schema": {
@@ -50340,7 +50340,7 @@
         ],
         "operationId": "setEndpointReplyForwarding",
         "summary": "Turn reply forwarding on or off",
-        "description": "enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 5 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404.",
+        "description": "enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 5 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE.",
         "parameters": [
           {
             "schema": {
@@ -61182,10 +61182,10 @@
               "type": "string",
               "pattern": "^\\d{1,18}$",
               "default": "0",
-              "description": "cursor from a previous response. Omit to start at the first message."
+              "description": "cursor from a previous response. Omit to start at the first message. The same value may be passed as cursor instead; both with different values is 422 VALIDATION_FAILED."
             },
             "required": false,
-            "description": "cursor from a previous response. Omit to start at the first message.",
+            "description": "cursor from a previous response. Omit to start at the first message. The same value may be passed as cursor instead; both with different values is 422 VALIDATION_FAILED.",
             "name": "after",
             "in": "query"
           },
