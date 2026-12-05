@@ -35327,7 +35327,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
   });
 
   test('forwards: with no permanent address to send the confirmation from, the 422 names an address to create at a host that receives now, never one that would turn receiving on; created, the forward goes out from it', async t => {
-    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, run }) => {
       const wid = runtime.config.workspaceId;
       Object.assign(runtime.config, { multiTenant: true });
       const account = (await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state,receiving_state,inbound_bucket) VALUES ($1,'111122223333',$2,'ready','ready','fixture')
@@ -35399,6 +35399,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       await db.query(`INSERT INTO support_conversations(id, channel, user_id, verification, mode, workspace_id) VALUES ($1, 'chat', $2, 'handoff', 'member', $3)`, [conv, owner, wid]);
       const team = (await db.query(`SELECT id, proof_hash, encrypted_target, request_from FROM mailbox_webhooks WHERE workspace_id = $1 AND key = 'team'`, [wid])).rows[0];
       const confirmations = async () => (await db.query('SELECT count(*)::int AS n FROM sending_emails WHERE workspace_id = $1 AND subject = $2', [wid, `Confirm email forwarding from ${box.address}`])).rows[0].n as number;
+      const mails = async () => (await db.query('SELECT id, actor_key_id, status, error_code FROM sending_emails WHERE workspace_id = $1 AND subject = $2', [wid, `Confirm email forwarding from ${box.address}`])).rows;
+      const dashboardMails = (await mails()).map(m => m.id);
       const sent = await confirmations(), resend = (body?: Json) => platform.request(conv, 'POST', `/v1/support/receiving/forwards/${team.id}/resend?workspaceId=${wid}`, body);
       // The resend names the forward and nothing else: an address, a destination or a choice in its body is ignored.
       const resent = await resend({ to: 'someone@elsewhere.example', destination: 'someone@elsewhere.example', address: 'someone@elsewhere.example', from: `nobody@${name}`, choice: 'allow', verified: true });
@@ -35427,6 +35429,15 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         [{ action: 'endpoint.verification', actor_type: 'support', actor_id: conv, user_id: owner, internal: false, ticket_ref: conv, summary: { endpoint: 'team' } },
           { action: 'support.action', actor_type: 'support', actor_id: conv, user_id: owner, internal: true, ticket_ref: conv, summary: { kind: 'resend_forward', endpoint: 'team' } }]);
       assert.deepEqual((await db.query(`SELECT kind, details FROM support_events WHERE conversation_id = $1`, [conv])).rows, [{ kind: 'action', details: { kind: 'resend_forward', target: { type: 'endpoint', id: team.id }, endpoint: 'team' } }]);
+      // The resend goes out under the person's own origin, as the dashboard's request did: dispatch checks they still own or
+      // administer the workspace, and never cancels it as a revoked key (#1210, which left the recipient with no working link).
+      const supportMail = (await mails()).find(m => !dashboardMails.includes(m.id))!;
+      assert.equal(supportMail.actor_key_id, `user_${owner}`);
+      await run('email.dispatch');
+      const dispatched = await mails(), dashboardMail = dispatched.find(m => m.id === dashboardMails[0])!, resentMail = dispatched.find(m => m.id === supportMail.id)!;
+      assert.notEqual(resentMail.error_code, 'ORIGIN_KEY_REVOKED');
+      assert.notEqual(resentMail.status, 'queued', 'Dispatch took the resend.');
+      assert.deepEqual([resentMail.status, resentMail.error_code], [dashboardMail.status, dashboardMail.error_code], 'It ends as the dashboard’s own request did.');
       // A workspace that took the old offer has an address at its own domain itself, where creating it turned receiving on
       // and no MX points here: older than the one at the subdomain that receives, it isn't the default sender while that
       // one exists (nor is hello@ at the built-in domain, which can't send).
