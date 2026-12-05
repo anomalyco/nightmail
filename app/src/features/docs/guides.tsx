@@ -135,11 +135,11 @@ export const guides: Guide[] = [
         <Table head={['Part', 'What the people on the email get']} rows={[
           ['From', <>The business address. Its name is the display name of the business address’s own mailbox, when it has one; otherwise the part before the @ (<code>support</code>).</>],
           ['Headers', <>Written new: To, Cc, your Subject, Date, <code>In-Reply-To</code> and <code>References</code> naming only the email you answered and its earlier messages (never the forwarded copy’s own IDs), and a <code>Message-ID</code> from Amazon SES. None of your mail app’s headers are copied: not your address, the <code>Received</code> lines with your IP address, <code>X-Mailer</code> or any other.</>],
-          ['Recipients', 'The email’s Reply-To (or its sender) and everyone on its To and Cc, minus you, the business address, addresses at your workspace’s receiving domains and anyone your reply already went to directly. When the business address got the email only by Bcc, the reply goes to its Reply-To or sender alone. More than 50 people: it isn’t sent.'],
-          ['Your new text and signature', 'Unchanged, apart from the stop link below.'],
+          ['Recipients', 'The email’s Reply-To (or its sender) and everyone on its To and Cc, minus you, the business address, addresses at your workspace’s receiving domains and anyone on your reply’s To or Cc (your mail app already sent it to them). When the business address got the email only by Bcc, the reply goes to its Reply-To or sender alone. More than 50 people: it isn’t sent.'],
+          ['Your new text and signature', 'Your words are unchanged, apart from the stop link below. HTML is rebuilt through an allow-list of safe formatting, or sent as plain text alone when it can’t be.'],
           ['Quoted text', <>Your forwarding address, written as the whole address or in a <code>mailto:</code> link, becomes the business address. Only inside the quoted part: <code>&gt;</code> lines, the lines after an Outlook “Original Message” separator, the “On … wrote:” line, and HTML quote blocks. Names, phone numbers and other addresses stay as they are.</>],
           ['Forwarding footer', 'The “Forwarded by …” footer and the “Reply or Reply all goes to …” line are taken out of the quoted part, and the “Stop these forwards” link is taken out everywhere.'],
-          ['Attachments', 'Sent as attached, with control, invisible and slash characters in their names removed or replaced. Their content is not changed: photo EXIF data and document author properties go with them.'],
+          ['Attachments', `Sent as attached, with control characters and slashes in their names replaced (on Hosted ${productName}, invisible characters removed too). Their content is not changed: photo EXIF data and document author properties go with them.`],
         ]} />
         <p>Not sent on:</p>
         <ul className="docs-steps">
@@ -154,9 +154,9 @@ export const guides: Guide[] = [
         </ul>
         <p>What is kept:</p>
         <ul className="docs-steps">
-          <li>Your reply as your mail app sent it, every header included, is stored as received mail at the business address, and the relayed reply as its sent mail. Your workspace can read both, quoted text included, for as long as that address keeps mail.</li>
-          <li>A record of each forwarded copy: you, the business address and who was on the email (From, Reply-To, To, Cc, its Message-ID, References and subject). It is kept two years and deleted 30 days after that.</li>
-          <li>What was decided about each reply (your address, its Message-ID, the outcome): 90 days.</li>
+          <li>Your reply as your mail app sent it, headers included, is stored as received mail at the business address (30 days when that address only forwards and has no inbox of its own), and the relayed reply as sent mail of the address that sends for the forward. Your workspace can read both, quoted text included, for as long as each is kept.</li>
+          <li>A record of each forwarded copy: you, the business address and who was on the email (From, Reply-To, To, Cc, its Message-ID, References and subject). Replies to it are accepted for two years; the record is deleted 30 days after that, so a late reply is still told it is too old.</li>
+          <li>What was decided about each reply (your address, its Message-ID, the outcome): 90 days. Once a reply from your address passes DKIM, its domain is recorded with no expiry, so it is never accepted without DKIM again.</li>
         </ul>
       </Section>
       <Section title="Storage and encryption">
@@ -169,7 +169,7 @@ export const guides: Guide[] = [
         <p>At rest:</p>
         <ul className="docs-steps">
           <li>Our providers encrypt stored data: Amazon S3 and Cloudflare R2 hold raw mail and attachments (S3, where Amazon SES first writes received mail, with its default server-side encryption, SSE-S3, AES-256), and PlanetScale Postgres holds message text, addresses and settings.</li>
-          <li>On top of that, {productName} encrypts these in its database with AES-256-GCM: webhook signing secrets and custom webhook headers, Slack and Discord URLs, and forward destination addresses. A webhook’s URL is not encrypted (it is shown only as its last four characters). A forward’s address is also on the sent-mail records of the mail forwarded to it and, with reply forwarding on, on the records above, in plain text.</li>
+          <li>On top of that, {productName} encrypts these in its database with AES-256-GCM: webhook signing secrets and custom webhook headers, Slack and Discord URLs, and forward destination addresses. A webhook’s URL is not encrypted (it is shown only as its last four characters). A forward’s address is also in plain text on the sent-mail records of mail sent to it (forwards, its confirmation request, reply forwarding’s test and notices) and, with reply forwarding on, on the records above.</li>
           <li>Stored mail isn’t end-to-end or zero-knowledge encrypted, and you can’t bring your own key: {productName} reads stored mail to search it, run rules and AI decisions, forward it and screen it.</li>
         </ul>
       </Section>
