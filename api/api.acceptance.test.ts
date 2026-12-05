@@ -38841,6 +38841,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.equal(said(()=>check(html))?.code,'CONTENT_IMAGE_ONLY',html);
         assert.deepEqual(said(()=>assertKeptImages(`<div hidden><img ${hero} width="${huge}" height="0"></div><p>${some(40)}</p>`)),{code:'CONTENT_IMAGE_ONLY',
           message:'This message has 40 words beside its images, which are too large for any amount of text. Use smaller images.',details:[{words:40,wordsNeeded:null}]});
+        // A negative size declares nothing: a hidden picture, or a background, with a negative side never subtracts from the
+        // pictures beside it, so a full-width hero with no words is still refused.
+        const shown=`<img ${hero} width="600" height="400">`,backdrop='background-image:url(https://x.invalid/bg.png)';
+        for (const hidden of [`<div hidden><img ${hero} width="-1000px" height="1000"></div>`,`<div hidden><img ${hero} style="width:-500px;height:1000px"></div>`,`<div hidden><img ${hero} width="-50%" height="1000"></div>`,
+          `<div hidden><div style="${backdrop};width:-5000px;height:1000px"></div></div>`,`<div style="${backdrop};width:-5000px;height:1000px"></div>`,`<table><tr><td background="https://x.invalid/bg.png" style="height:-1000px;width:5000px"></td></tr></table>`])
+          assert.equal(said(()=>assertKeptImages(hidden+shown))?.code,'CONTENT_IMAGE_ONLY',hidden);
       }
       // Nothing in the delivered copy reorders boxes: no dir or direction on tables, rows, cells or anything else, no
       // override element, no float, position, transform, flex, grid or writing mode.
@@ -55126,6 +55132,19 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal((await db.query('SELECT FROM mail_unrouted WHERE message_id=$1', [m.id])).rowCount, 1);
       });
       await t.test('routing: deleting a referenced destination returns 409 unless detached', async () => {
+        // A webhook as an inbox: kept, with its route, without ?detach=true; taken off the route with it; one no route
+        // delivers to deletes without it.
+        const gate = await call('POST', '/v1/inbound/webhooks', { url: 'https://hooks.example.org/gate', key: 'gate-hook' }, 201);
+        const gated = await route('gate@receive.example', ['webhook:gate-hook'], 'gate');
+        for (const query of ['', '?detach=false']) error(await local('DELETE', `/v1/inbound/webhooks/${gate.id}${query}`), 409, 'REFERENCED');
+        assert.deepEqual([(await call('GET', '/v1/routing/routes/' + gated.id)).to, (await call('GET', `/v1/inbound/webhooks/${gate.id}`)).id], [[gate.id], gate.id]);
+        await call('DELETE', `/v1/inbound/webhooks/${gate.id}?detach=true`);
+        assert.deepEqual((await call('GET', '/v1/routing/routes/' + gated.id)).to, []);
+        error(await local('GET', `/v1/inbound/webhooks/${gate.id}`), 404, 'NOT_FOUND');
+        const loose = await call('POST', '/v1/inbound/webhooks', { url: 'https://hooks.example.org/loose' }, 201);
+        await call('DELETE', `/v1/inbound/webhooks/${loose.id}`);
+        error(await local('GET', `/v1/inbound/webhooks/${loose.id}`), 404, 'NOT_FOUND');
+        await call('DELETE', '/v1/routing/routes/' + gated.id);
         error(await local('DELETE', '/v1/inbound/addresses/' + box.id), 409, 'REFERENCED');
         const { version } = await call('GET', '/v1/routing');
         await call('DELETE', '/v1/inbound/addresses/' + box.id + '?detach=true');

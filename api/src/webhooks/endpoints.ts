@@ -358,7 +358,9 @@ export async function changeEndpointRecord(tx: DbExecutor, c: Ctx, row: Endpoint
   if (resumed) { await tx.execute(sql`INSERT INTO jobs(id,type,workspace_id,payload) VALUES(public.row_id('job'),'mailbox.resumeDeliveries',${w},jsonb_build_object('hook',${row.id}::text))`); c.get('actor').wakeJobs = 1; }
   return { row: updated!, ...disclosed };
 }
-/** Deletes an endpoint the caller locked. `detach` (the webhooks API) first removes it from every route, as one routing version. */
+/** Deletes an endpoint the caller locked. `detach` (the webhooks API) hands route references to detachDestination, which
+ *  removes it from every route as one routing version when the request says ?detach=true and refuses (409 REFERENCED)
+ *  otherwise; without it, a route reference refuses the delete (409 ENDPOINT_IN_USE). */
 async function deleteEndpointRecord(tx: DbExecutor, c: Ctx, row: EndpointRecord, detach: boolean) {
   if (detach) await detachDestination(tx, c, row.workspaceId, row.id);
   await assertEndpointUnused(tx, row.workspaceId, { name: row.key, id: row.id }, 'delete');
