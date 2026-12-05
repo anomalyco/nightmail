@@ -9,7 +9,7 @@ import { ApiError, errors, wrapModuleLoad } from '../../core/errors.js';
 import { receivingAdmin } from '../../core/access.js';
 import { isoTime, json, response, security } from '../../core/http.js';
 import type { App, Ctx, DbExecutor } from '../../core/types.js';
-import { productName } from '../../brand.js';
+import { docsUrl, productName } from '../../brand.js';
 import { decrypt } from '../../webhooks/crypto.js';
 import { forwardSender, targetBinding } from '../../webhooks/endpoints.js';
 import { automatedFromName, sendFromMailbox } from '../send.js';
@@ -97,7 +97,7 @@ async function startTest(c: Ctx, tx: DbExecutor, w: string, row: Row) {
 
 export function registerReplyForwarding(app: App) {
   const meta = { security, tags: ['Endpoints'] }, path = '/v1/endpoints/{name}/reply-forwarding', params = z.object({ name: Name });
-  const gate = `Available to workspaces ${productName} has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE.`;
+  const gate = `Available to workspaces ${productName} has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE. What a relayed reply carries, hides and keeps: ${docsUrl}/receiving#privacy-when-replying-from-a-forwarded-address.`;
   app.openapi(createRoute({ ...meta, method: 'get', path, operationId: 'getEndpointReplyForwarding', summary: 'Read a forward’s reply forwarding',
     description: `Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. ${gate}`,
     request: { params }, responses: { 200: response(ReplyForwarding), ...errors } }), async c => {

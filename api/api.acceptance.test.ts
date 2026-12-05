@@ -38841,6 +38841,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.equal(said(()=>check(html))?.code,'CONTENT_IMAGE_ONLY',html);
         assert.deepEqual(said(()=>assertKeptImages(`<div hidden><img ${hero} width="${huge}" height="0"></div><p>${some(40)}</p>`)),{code:'CONTENT_IMAGE_ONLY',
           message:'This message has 40 words beside its images, which are too large for any amount of text. Use smaller images.',details:[{words:40,wordsNeeded:null}]});
+        // A negative size declares nothing: a hidden picture, or a background, with a negative side never subtracts from the
+        // pictures beside it, so a full-width hero with no words is still refused.
+        const shown=`<img ${hero} width="600" height="400">`,backdrop='background-image:url(https://x.invalid/bg.png)';
+        for (const hidden of [`<div hidden><img ${hero} width="-1000px" height="1000"></div>`,`<div hidden><img ${hero} style="width:-500px;height:1000px"></div>`,`<div hidden><img ${hero} width="-50%" height="1000"></div>`,
+          `<div hidden><div style="${backdrop};width:-5000px;height:1000px"></div></div>`,`<div style="${backdrop};width:-5000px;height:1000px"></div>`,`<table><tr><td background="https://x.invalid/bg.png" style="height:-1000px;width:5000px"></td></tr></table>`])
+          assert.equal(said(()=>assertKeptImages(hidden+shown))?.code,'CONTENT_IMAGE_ONLY',hidden);
       }
       // Nothing in the delivered copy reorders boxes: no dir or direction on tables, rows, cells or anything else, no
       // override element, no float, position, transform, flex, grid or writing mode.
@@ -39585,26 +39591,6 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
     return sent;
   }
-  const shadowSettings = (deadlineMs = 5000, model = 'jevf') => ({ apiKey: 'jevf-fixture-key', endpoint: JEVF_URL, model, threshold: 0.50, deadlineMs, maxConcurrency: 8 });
-  // The second classifier's queue as Cloudflare runs it under the wrangler config: messages wait, a consumer invocation
-  // takes at most four, two invocations run at once, and a batch that is not acknowledged is delivered again, twice at most.
-  function jevfQueue(consume: (messages: { body: unknown; attempts: number }[]) => Promise<boolean>, size = 4, concurrency = 2, retries = 2) {
-    const waiting: { body: unknown; attempts: number }[] = [], sends: { body: string; contentType: 'text' }[][] = [], idle: (() => void)[] = [];
-    let active = 0, dropped = 0;
-    const pump = () => {
-      while (active < concurrency && waiting.length) {
-        const batch = waiting.splice(0, size); active++;
-        void consume(batch).catch(() => false).then(done => {
-          active--;
-          if (!done) for (const message of batch) { if (message.attempts > retries) dropped++; else waiting.push({ ...message, attempts: message.attempts + 1 }); }
-          pump();
-          if (!active && !waiting.length) for (const resolve of idle.splice(0)) resolve();
-        });
-      }
-    };
-    return { sends, get dropped() { return dropped; }, settled: () => active || waiting.length ? new Promise<void>(resolve => { idle.push(resolve); }) : Promise.resolve(),
-      queue: { sendBatch: async (messages: { body: string; contentType: 'text' }[]) => { sends.push(messages); for (const message of messages) waiting.push({ body: message.body, attempts: 1 }); pump(); } } };
-  }
 
   test('outbound harm gate: JevF alone at 0.50 with the exact wire question, and no second classifier even with TypeSafe configured', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => t.test('decisions at send time', async t => {
@@ -39615,13 +39601,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const env = { BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN, TYPESAFE_API_KEY: 'jev-fixture-key', JEV_ENDPOINT: 'https://api.typesafe.ai/v1/systemone',
         JEV_MODEL: 'jev-latest', JEV_SCREEN_THRESHOLD: '0.70', JEV_SCREEN_PRIMARY: 'jev', JEVF_API_KEY: 'jevf-fixture-key', JEVF_ENDPOINT: SCREEN_URL,
         JEVF_MODEL: 'jevf', JEVF_SCREEN_THRESHOLD: '0.50', JEVF_DEADLINE_MS: '5000', JEVF_MAX_CONCURRENCY: '3' };
-      const { screen, shadow, screenSettingIssues } = loadConfig(env);
-      assert.deepEqual([shadow, screenSettingIssues], [undefined, undefined], 'No new comparisons, and no setting left the provider unconfigured.');
+      const { screen, screenSettingIssues } = loadConfig(env);
+      assert.equal(screenSettingIssues, undefined, 'No setting left the provider unconfigured.');
       assert.deepEqual(screen, { mode: 'reject', jevf: { apiKey: 'jevf-fixture-key', endpoint: SCREEN_URL, model: 'jevf', threshold: 0.50, deadlineMs: 5000, maxConcurrency: 3 } }, 'One classifier, one policy.');
-      Object.assign(runtime.config, { screen, shadow });
-      assert.equal(runtime.config.shadow, undefined);
-      const shadows: unknown[] = [];
-      runtime.shadow = items => shadows.push(...items);
+      Object.assign(runtime.config, { screen });
       const expectedQuestions = { harm: {
         type: 'noul',
         instructions: "You screen outgoing email for a sending platform. Flag only mail that would deceive or harm the person receiving it. Cold sales emails and promotions are allowed. Sign-in links, verification codes and account notices from the service the recipient uses are allowed. A notification that merely quotes someone else's message is allowed.",
@@ -39671,7 +39654,6 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await runDispatcher(runtime, { region: REGION, accountId: acct, gate: initialGate(), lanes: 1 })).sent, 5);
       // No comparison rows and no handoff: the screen makes its request once and nothing repeats it.
       assert.ok(sent.every(item => item.url === SCREEN_URL), 'Only the JevF endpoint was attempted.');
-      assert.deepEqual([shadows.length, runtime.config.shadow], [0, undefined], 'A new decision produces no comparison.');
       assert.equal((await db.query('SELECT count(*)::int AS n FROM screen_comparisons WHERE workspace_id=$1', [wid])).rows[0].n, 0);
       assert.ok(!JSON.stringify(logs.filter(l => l.code === 'CONTENT_SCREEN_CALL')).includes('Private fixture'));
     }));
@@ -39733,8 +39715,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const acct = '112223330029', { wid, delivered } = await hostedScreenFixture(t, runtime, db, acct, 'outage-hold.invalid');
       const config = loadConfig({ BANE_ROOT_SECRET: AUTH_SECRET, PUBLIC_URL: PUBLIC_ORIGIN, TYPESAFE_API_KEY: 'fixture', JEV_ENDPOINT: 'https://api.typesafe.ai/v1/systemone',
         JEVF_API_KEY: 'jevf-fixture-key', JEVF_ENDPOINT: SCREEN_URL, JEVF_MODEL: 'jevf' });
-      runtime.config.screen = config.screen; runtime.config.shadow = config.shadow;
-      assert.equal(runtime.config.shadow, undefined);
+      runtime.config.screen = config.screen;
       const key = ok(await local('POST', '/v1/api-keys', { name: 'outage-hold', permissions: ['send', 'read'] }), 201);
       const hook = ok(await local('POST', '/v1/webhooks', { url: 'https://example.com/hooks/outage-reject', eventTypes: ['email.rejected'] }), 201);
       const auth = { authorization: `Bearer ${key.secret}` }, logs: Json[] = [];
@@ -39932,120 +39913,14 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual((await db.query(`SELECT screened, snapshot->'screenVerdict'->>'status' AS verdict FROM sending_emails WHERE id=$1`, [tracked.id])).rows[0], { screened: true, verdict: 'passed' });
     }));
   });
-  test('second classifier breaker: failures in a row open it, nothing is asked while it is open, one probe closes it or opens it for twice as long; a 429 pauses for its Retry-After; a refusal of an over-long request is an answer; one line per failure class', async t => {
-    const { ShadowRunner } = await import('./src/screening/shadow.js');
-    const logs: Json[] = []; for (const level of ['warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch { /* not a log line */ } });
-    const rows: Json[] = [], sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms)), fine = () => jevfAnswers(0.2);
-    let calls = 0, answer: (init: RequestInit) => Response | Promise<Response> = fine;
-    t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, init: RequestInit) => { calls++; return answer(init); });
-    const runner = new ShadowRunner({ ...shadowSettings(300), maxConcurrency: 1 }, async batch => { rows.push(...batch); }, { failuresToOpen: 3, openMs: 400 });
-    let made = 0;
-    const item = (request = true) => ({ id: `pair-${++made}`, at: Date.now(), workspaceId: 'ws_fixture', kind: 'email' as const, emailId: `email-${made}`, digest: 'd'.repeat(64), window: 0, windows: 1, threshold: 0.7,
-      jev: { outcome: 'ok', httpStatus: 200, ms: 5, score: 0.2, model: 'jev' }, ...(request ? { request: { state: { email: { subject: 'Private subject', body: 'Private body' } }, questions: { harm: {} } } } : {}) });
-    const feed = async (count: number, request = true) => { const from = rows.length; runner.accept(Array.from({ length: count }, () => item(request))); await runner.settled(); return rows.slice(from).map(row => row.jevf_outcome); };
-    const failing = () => new Response(null, { status: 500 });
-
-    // Three failures in a row open it; what was waiting, and what comes while it is open, is skipped without a request.
-    answer = failing;
-    assert.deepEqual(await feed(5), ['http_500', 'http_500', 'http_500', 'skipped_breaker', 'skipped_breaker']); assert.deepEqual([calls, runner.open], [3, true]);
-    assert.deepEqual(await feed(2), ['skipped_breaker', 'skipped_breaker']); assert.equal(calls, 3);
-    // After its pause one request is let through. It fails: open again, for twice as long.
-    await sleep(450); assert.deepEqual(await feed(3), ['http_500', 'skipped_breaker', 'skipped_breaker']); assert.equal(calls, 4);
-    await sleep(450); assert.deepEqual(await feed(1), ['skipped_breaker'], 'still open after the first pause\'s length'); assert.equal(calls, 4);
-    // The next one let through is answered: closed, and requests go again.
-    await sleep(450); answer = fine; assert.deepEqual(await feed(3), ['ok', 'ok', 'ok']); assert.deepEqual([calls, runner.open], [7, false]);
-
-    // A 429 pauses everything for its Retry-After, and is not a failure.
-    answer = () => new Response(null, { status: 429, headers: { 'retry-after': '1' } });
-    assert.deepEqual(await feed(3), ['rate_limited', 'skipped_rate_limited', 'skipped_rate_limited']);
-    answer = fine; assert.deepEqual(await feed(1), ['skipped_rate_limited']); assert.deepEqual([calls, runner.open], [8, false]);
-    await sleep(1100); assert.deepEqual(await feed(1), ['ok']); // The second after the 429 was answered has passed.
-
-    // An over-long request is refused (413, or a 400 that says so): recorded as that, and however many, never a failure.
-    answer = () => new Response('{"error":{"message":"input exceeds the 4096 token limit of this preview"}}', { status: 400 });
-    assert.deepEqual(await feed(4), Array(4).fill('refused_too_large')); assert.equal(runner.open, false);
-    answer = () => new Response(null, { status: 413 }); assert.deepEqual(await feed(1), ['refused_too_large']);
-    // Another 400, an answer without a score, a request that hangs to the deadline, and one kept without its text.
-    answer = () => new Response('{"error":"unknown model"}', { status: 400 }); assert.deepEqual(await feed(1), ['http_400']);
-    answer = () => Response.json({ answers: { harm: { noul: 7 } } }); assert.deepEqual(await feed(1), ['invalid']);
-    answer = fine; assert.deepEqual(await feed(1), ['ok']);
-    answer = init => new Promise<never>((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)));
-    const hung = Date.now(); assert.deepEqual(await feed(1), ['timeout']); assert.ok(Date.now() - hung >= 250 && rows.at(-1)!.jevf_ms >= 250);
-    answer = fine; const before = calls; assert.deepEqual(await feed(1, false), ['skipped_backlog']); assert.equal(calls, before);
-
-    assert.equal(new Set(rows.map(row => row.pair_id)).size, made, 'Every request has its row, once.');
-    assert.deepEqual(logs.filter(l => l.code === 'SCREEN_SHADOW_BREAKER').map(l => [l.level, l.state, l.again ?? false, l.pauseMs]), [['warn', 'opened', false, 400], ['warn', 'opened', true, 800], ['info', 'closed', false, undefined]]);
-    // One line a minute per failure class, however many it stands for.
-    assert.deepEqual(['SCREEN_SHADOW_ERROR', 'SCREEN_SHADOW_RATE_LIMITED', 'SCREEN_SHADOW_TIMEOUT'].map(code => logs.filter(l => l.code === code).length), [1, 1, 1]);
-    const written = JSON.stringify([rows, logs]);
-    for (const secret of ['Private', 'jevf-fixture-key']) assert.ok(!written.includes(secret), secret);
-  });
-
-  test('second classifier on Cloudflare: a run only puts messages on its queue; the consumer asks at most four at a time, writes each pair once, never asks twice for a message delivered again, and gives up after the queue\'s retries; both Worker configs bind the queue and nothing else', async t => {
-    const { enqueueShadow, consumeShadow } = await import('./src/screening/shadow.js');
-    const logs: Json[] = []; for (const level of ['warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch { /* not a log line */ } });
-    let calls = 0, active = 0, peak = 0, made = 0;
-    t.mock.method(globalThis, 'fetch', async () => { calls++; peak = Math.max(peak, ++active); await new Promise(resolve => setTimeout(resolve, 20)); active--; return jevfAnswers(0.2); });
-    const items = (count: number, body = 'Private body') => Array.from({ length: count }, () => ({ id: `pair-${++made}`, at: Date.now(), workspaceId: 'ws_fixture', kind: 'email' as const, emailId: `email-${made}`, digest: 'd'.repeat(64), window: 0, windows: 1, threshold: 0.7,
-      jev: { outcome: 'ok', httpStatus: 200, ms: 5, score: 0.9, model: 'jev' }, request: { state: { email: { subject: 'Private subject', body } }, questions: { harm: {} } } }));
-    // Where rows go: a pair is kept once, as the table keeps it; `fail` makes the next writes fail.
-    const rows = new Map<string, Json>(); let fail = 0, lookups = 0;
-    const store = { write: async (batch: Json[]) => { if (fail-- > 0) throw Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }); for (const row of batch) if (!rows.has(row.pair_id)) rows.set(row.pair_id, row); },
-      written: async (ids: string[]) => { lookups++; return new Set(ids.filter(id => rows.has(id))); } };
-    const outcomes = (from: number) => [...rows.values()].slice(from).map(row => row.jevf_outcome);
-
-    // What a run does: one message per request, as text, in as few sends as a queue takes (100 messages and 256 KB a
-    // send, 128 KB a message). A request too large for a message goes without its text. Nothing is asked from here.
-    const plain = jevfQueue(async () => true), many = [...items(120), ...items(40, 'x'.repeat(8000)), ...items(1, 'y'.repeat(130_000))];
-    await enqueueShadow(plain.queue, many);
-    assert.equal(plain.sends.flat().length, 161); assert.ok(plain.sends.length >= 3 && plain.sends.every(send => send.length <= 100 && send.reduce((bytes, message) => bytes + Buffer.byteLength(message.body), 0) <= 256_000));
-    assert.ok(plain.sends.flat().every(message => message.contentType === 'text' && Buffer.byteLength(message.body) <= 128_000));
-    assert.deepEqual(plain.sends.flat().map(message => JSON.parse(message.body)), many.map((item, index) => index === 160 ? { ...item, request: undefined } : item).map(item => JSON.parse(JSON.stringify(item))));
-    assert.equal(calls, 0);
-    // A send that fails loses what was not sent, with one line; it never throws where the run ended.
-    await enqueueShadow({ sendBatch: async () => { throw new TypeError('Network connection lost.'); } }, items(3));
-    assert.deepEqual(logs.filter(l => l.code === 'SCREEN_SHADOW_HANDOFF_FAILED').map(l => [l.level, l.items, l.sent]), [['warn', 3, 0]]);
-
-    // The consumer: four messages an invocation, two invocations at once. Every pair gets its row.
-    const settings = shadowSettings(2000, 'jevf-queue'), queue = jevfQueue(messages => consumeShadow(settings, store, messages));
-    await enqueueShadow(queue.queue, items(10)); await queue.settled();
-    assert.deepEqual([calls, rows.size, peak <= 8, peak >= 5, lookups, queue.dropped], [10, 10, true, true, 0, 0], `peak ${peak}`);
-    assert.deepEqual(outcomes(0), Array(10).fill('ok'));
-    // The rows of a batch cannot be written: the queue delivers it again. The second classifier is not asked again:
-    // what the first delivery learned is gone, and the row says lost.
-    let from = rows.size, asked = calls; fail = 1;
-    await enqueueShadow(queue.queue, items(4)); await queue.settled();
-    assert.deepEqual([calls - asked, outcomes(from), lookups, queue.dropped], [4, Array(4).fill('lost'), 1, 0]);
-    assert.ok([...rows.values()].slice(from).every(row => row.jev_score === 0.9 && row.jevf_score === null && row.jevf_ms === null));
-    // A message delivered again whose first delivery did write its row (only the acknowledgement was lost) adds nothing.
-    from = rows.size; asked = calls;
-    const [once] = items(1); await consumeShadow(settings, store, [{ body: JSON.stringify(once), attempts: 1 }]);
-    assert.equal(await consumeShadow(settings, store, [{ body: JSON.stringify(once), attempts: 2 }]), true);
-    assert.deepEqual([calls - asked, outcomes(from)], [1, ['ok']]);
-    // Rows that can never be written: three deliveries, one request to the second classifier, then the message is gone.
-    from = rows.size; asked = calls; fail = Number.POSITIVE_INFINITY;
-    await enqueueShadow(queue.queue, items(4)); await queue.settled(); fail = 0;
-    assert.deepEqual([calls - asked, rows.size - from, queue.dropped], [4, 0, 4]);
-    assert.equal(logs.filter(l => l.code === 'SCREEN_COMPARISONS_UNWRITTEN').length, 1 + 3);
-    // Anything that is not one of its messages is dropped, not retried.
-    assert.equal(await consumeShadow(settings, store, [{ body: 'not json', attempts: 1 }, { body: '{"id":7}', attempts: 1 }]), true); assert.equal(rows.size, from);
-    assert.ok(!JSON.stringify([[...rows.values()], logs]).includes('Private'));
-
-    // Both Worker configs: the queue is bound and consumed with no dead-letter queue, four messages an invocation (and
-    // the database's connection, of the six an invocation waits on), eight calls in all; no Durable Object is added for it.
+  test('retired second classifier queue on Cloudflare: both Worker configs still bind and consume it, and the Worker\'s queue handler acknowledges what is left on it unread, with or without the key', async t => {
     const ts = (await import('typescript')).default;
     for (const file of ['wrangler.dev.jsonc', 'wrangler.prod.jsonc']) {
       const config = ts.parseConfigFileTextToJson(file, await readFile(new URL(file, import.meta.url), 'utf8')).config;
-      const name = config.queues.producers.find((producer: Json) => producer.binding === 'JEVF_QUEUE')?.queue, consumer = config.queues.consumers.find((queue: Json) => queue.queue === name);
-      assert.ok(name && config.vars.JEVF_QUEUE_NAME === name && consumer, file);
-      assert.ok(consumer.max_batch_size <= 5 && consumer.max_batch_size * consumer.max_concurrency <= 8 && consumer.max_retries <= 3 && !('dead_letter_queue' in consumer), JSON.stringify(consumer));
-      assert.ok(!config.queues.consumers.some((queue: Json) => queue.dead_letter_queue === name));
+      const name = config.queues.producers.find((producer: Json) => producer.binding === 'JEVF_QUEUE')?.queue;
+      assert.ok(name && config.vars.JEVF_QUEUE_NAME === name && config.queues.consumers.some((queue: Json) => queue.queue === name), file);
       assert.ok(!('JEVF_API_KEY' in config.vars), 'The key is a secret, never a variable.');
-      assert.ok(!JSON.stringify([config.durable_objects, config.migrations]).includes('Shadow'));
     }
-  });
-
-  test('second classifier on Cloudflare: the Worker\'s queue handler consumes its queue, writes the rows and acknowledges; without the key it drops what is queued and asks nothing', async t => {
     // Node has no Workers host; provide only the base classes worker.ts extends.
     const { registerHooks } = await import('node:module');
     const hook = registerHooks({ resolve(specifier, context, next) {
@@ -40054,36 +39929,28 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const worker = (await import('./src/worker.js').finally(() => hook.deregister())).default as unknown as { queue(batch: unknown, env: unknown): Promise<void> };
     const db = new pg.Client({ connectionString: FIXTURE_DATABASE_URL }); await db.connect();
     const wid = unique('jevf-queue-workspace');
-    cleanup(t, async () => { await db.query('DELETE FROM screen_comparisons WHERE workspace_id=$1', [wid]).catch(() => undefined); await db.end(); });
+    cleanup(t, async () => { await db.end(); });
     for (const level of ['warn', 'info', 'error'] as const) t.mock.method(console, level, () => undefined);
-    let calls = 0; const asked: string[] = [];
-    t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL, init: RequestInit) => { calls++; assert.equal(String(url), JEVF_URL); asked.push(String(init.body)); return jevfAnswers(0.2); });
+    let calls = 0;
+    t.mock.method(globalThis, 'fetch', async () => { calls++; return jevfAnswers(0.2); });
     const env = (key?: string) => ({ PUBLIC_URL: 'https://dev.bane.mx', BANE_ROOT_SECRET: 's'.repeat(32), MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', DEFAULT_SES_REGION: 'us-east-2', ENABLE_LIVE_SES: 'false',
       WORK_QUEUE_NAME: 'bane-dev-work', FEEDBACK_QUEUE_NAME: 'bane-dev-feedback', JEVF_QUEUE_NAME: 'fixture-jevf', JEVF_ENDPOINT: JEVF_URL, ...(key ? { JEVF_API_KEY: key } : {}),
-      HYPERDRIVE: { connectionString: FIXTURE_DATABASE_URL }, ATTACHMENTS: { async put() {}, async get() { return null; }, async delete() {} }, WAKE_QUEUE: { async send() {} },
+      HYPERDRIVE: { connectionString: 'postgres://unreachable.invalid/never' }, ATTACHMENTS: { async put() {}, async get() { return null; }, async delete() {} }, WAKE_QUEUE: { async send() {} },
       FEEDBACK_QUEUE: { async send() {}, async sendBatch() {} }, JEVF_QUEUE: { async sendBatch() {} }, ADMISSION: { async limit() { return { success: true }; } } });
-    let made = 0;
     const batch = (count: number, attempts = 1) => {
       const state = { acked: 0, retried: 0 };
-      return { state, queue: 'fixture-jevf', ackAll() { state.acked++; }, retryAll() { state.retried++; }, messages: Array.from({ length: count }, () => ({ attempts, timestamp: new Date(), ack() {}, retry() {},
-        body: JSON.stringify({ id: `${wid}-${++made}`, at: Date.now(), workspaceId: wid, kind: 'email', emailId: `email-${made}`, digest: 'd'.repeat(64), window: 0, windows: 1, threshold: 0.7,
+      return { state, queue: 'fixture-jevf', ackAll() { state.acked++; }, retryAll() { state.retried++; }, messages: Array.from({ length: count }, (_, i) => ({ attempts, timestamp: new Date(), ack() {}, retry() {},
+        body: JSON.stringify({ id: `${wid}-${i}`, at: Date.now(), workspaceId: wid, kind: 'email', emailId: `email-${i}`, digest: 'd'.repeat(64), window: 0, windows: 1, threshold: 0.7,
           jev: { outcome: 'ok', httpStatus: 200, ms: 5, score: 0.9, model: 'jev' }, request: { state: { email: { subject: 'Private subject', body: 'Private body' } }, questions: { harm: {} } } }) })) };
     };
-    const stored = async () => (await db.query('SELECT pair_id,jev_score,jev_flagged,jevf_outcome,jevf_score,jevf_flagged,jevf_model FROM screen_comparisons WHERE workspace_id=$1 ORDER BY created_at,id', [wid])).rows;
-    // Without the key: acknowledged, so the queue empties, with no request and no row.
-    const dropped = batch(2); await worker.queue(dropped, env());
-    assert.deepEqual([dropped.state, calls, (await stored()).length], [{ acked: 1, retried: 0 }, 0, 0]);
-    // With it: each message's request goes to the second classifier under its key's model, and its row is written.
-    const first = batch(3); await worker.queue(first, env('jevf-fixture-key'));
-    assert.deepEqual([first.state, calls], [{ acked: 1, retried: 0 }, 3]);
-    assert.equal(asked.length, 3);
-    for (const body of asked) assert.deepEqual(JSON.parse(body), { model: 'jevf', state: { email: { subject: 'Private subject', body: 'Private body' } }, questions: { harm: {} } });
-    const firstRows = await stored(); assert.equal(firstRows.length, 3);
-    for (const row of firstRows) assert.deepEqual([row.jev_score, row.jev_flagged, row.jevf_outcome, row.jevf_score, row.jevf_flagged, row.jevf_model], [0.9, true, 'ok', 0.2, false, 'jevf']);
-    // The same messages delivered again: no request, no second row. A message delivered again that never had a row: lost.
-    await worker.queue({ ...first, messages: first.messages.map(message => ({ ...message, attempts: 2 })) }, env('jevf-fixture-key'));
-    const again = batch(1, 2); await worker.queue(again, env('jevf-fixture-key'));
-    assert.deepEqual([calls, again.state, (await stored()).map(row => row.jevf_outcome)], [3, { acked: 1, retried: 0 }, ['ok', 'ok', 'ok', 'lost']]);
+    // Leftover messages, first delivery or again, with or without the key: acknowledged so the queue empties, with no
+    // request and no row. The env's database is unreachable: the drain never opens a connection.
+    for (const [key, attempts] of [[undefined, 1], ['jevf-fixture-key', 1], ['jevf-fixture-key', 3]] as const) {
+      const leftover = batch(3, attempts); await worker.queue(leftover, env(key));
+      assert.deepEqual(leftover.state, { acked: 1, retried: 0 }, `${key ?? 'no key'}, attempt ${attempts}`);
+    }
+    assert.equal(calls, 0);
+    assert.equal((await db.query('SELECT count(*)::int AS n FROM screen_comparisons WHERE workspace_id=$1', [wid])).rows[0].n, 0);
   });
 
   test('screen comparisons: the historical table still reads as written, and retention keeps its rows for 90 days', async t => {
@@ -55340,6 +55207,19 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal((await db.query('SELECT FROM mail_unrouted WHERE message_id=$1', [m.id])).rowCount, 1);
       });
       await t.test('routing: deleting a referenced destination returns 409 unless detached', async () => {
+        // A webhook as an inbox: kept, with its route, without ?detach=true; taken off the route with it; one no route
+        // delivers to deletes without it.
+        const gate = await call('POST', '/v1/inbound/webhooks', { url: 'https://hooks.example.org/gate', key: 'gate-hook' }, 201);
+        const gated = await route('gate@receive.example', ['webhook:gate-hook'], 'gate');
+        for (const query of ['', '?detach=false']) error(await local('DELETE', `/v1/inbound/webhooks/${gate.id}${query}`), 409, 'REFERENCED');
+        assert.deepEqual([(await call('GET', '/v1/routing/routes/' + gated.id)).to, (await call('GET', `/v1/inbound/webhooks/${gate.id}`)).id], [[gate.id], gate.id]);
+        await call('DELETE', `/v1/inbound/webhooks/${gate.id}?detach=true`);
+        assert.deepEqual((await call('GET', '/v1/routing/routes/' + gated.id)).to, []);
+        error(await local('GET', `/v1/inbound/webhooks/${gate.id}`), 404, 'NOT_FOUND');
+        const loose = await call('POST', '/v1/inbound/webhooks', { url: 'https://hooks.example.org/loose' }, 201);
+        await call('DELETE', `/v1/inbound/webhooks/${loose.id}`);
+        error(await local('GET', `/v1/inbound/webhooks/${loose.id}`), 404, 'NOT_FOUND');
+        await call('DELETE', '/v1/routing/routes/' + gated.id);
         error(await local('DELETE', '/v1/inbound/addresses/' + box.id), 409, 'REFERENCED');
         const { version } = await call('GET', '/v1/routing');
         await call('DELETE', '/v1/inbound/addresses/' + box.id + '?detach=true');

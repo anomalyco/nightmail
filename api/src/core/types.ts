@@ -223,8 +223,6 @@ export interface Config {
   // Outbound harm screening and opted-in inbound Ritual decisions.
   screen?: { mode: 'reject' | 'flag'; jevf: JevFModel };
   screenSettingIssues?: string[];
-  // Historical comparison consumer settings; new configurations do not produce comparisons.
-  shadow?: JevFModel;
   // Screened-text limits (src/screening/classifier.ts): one message, and one campaign screened once for all its recipients.
   screenLimits: { messageBytes: number; campaignBytes: number };
   aws?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string };
@@ -260,10 +258,6 @@ export interface Runtime {
    *  save (saved: the revision it made) in the background, never delaying or failing the request: nothing when nobody
    *  is in the room, and its name (lookup, given a runtime of its own) is looked up only when someone is. */
   campaignRooms?: { connect: (name: string, person: import('../campaigns/room-protocol.js').RoomPerson) => Promise<Response>; visit: (name: string, credential: string, lookup: (runtime: Runtime) => Promise<string | null>, saved?: number) => void };
-  /** Where the screen's requests go to be repeated to the second classifier (src/screening/shadow.ts flushShadow), on a
-   *  platform that must not make those calls in the invocation that sends mail: Cloudflare puts them on a queue whose
-   *  consumer makes them. Returns at once and never throws. Without it they run in this process, in the background. */
-  shadow?: (items: import('../screening/shadow.js').ShadowItem[]) => void;
   // Verified provider feedback (and simulated callbacks) leave the request path through this
   // sink and are ingested in batches, never through the sending jobs table.
   feedback?: { enqueue: (items: FeedbackItem[]) => Promise<void> };
