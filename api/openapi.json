@@ -69672,7 +69672,7 @@
         "tags": [
           "Inbound webhooks"
         ],
-        "description": "An MCP approval deletes a webhook that is a named endpoint only if it created it, and never one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).",
+        "description": "An MCP approval deletes a webhook only if it created it, and never one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).",
         "parameters": [
           {
             "schema": {
@@ -69861,7 +69861,7 @@
           "Inbound webhooks"
         ],
         "summary": "Send a test delivery",
-        "description": "Posts a synthetic message.received for an example message, in the webhook's format or the one given, and returns the response status. overrideUrl sends it elsewhere, signed with a throwaway secret and without the webhook's custom headers.",
+        "description": "Posts a synthetic message.received for an example message, in the webhook's format or the one given, and returns the response status. overrideUrl sends it elsewhere, signed with a throwaway secret and without the webhook's custom headers. An MCP approval tests a webhook only if it created it, and never one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED); a temporary agent token cannot test one.",
         "parameters": [
           {
             "schema": {
@@ -70011,7 +70011,8 @@
           "level": "write",
           "scope": "workspace",
           "person": "admin",
-          "text": "Needs Configuration: write on the whole workspace. A person needs to be an owner or admin."
+          "credential": "lasting",
+          "text": "Needs Configuration: write on the whole workspace. A person needs to be an owner or admin. Not a temporary agent token."
         },
         "x-codeSamples": [
           {
@@ -70227,7 +70228,7 @@
         "tags": [
           "Inbound webhooks"
         ],
-        "description": "Replaces the signing secret and returns the new one once. An MCP approval rotates the secret of a webhook that is a named endpoint only if it created it, and never of one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).",
+        "description": "Replaces the signing secret and returns the new one once. An MCP approval rotates the secret of a webhook only if it created it, and never of one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).",
         "parameters": [
           {
             "schema": {

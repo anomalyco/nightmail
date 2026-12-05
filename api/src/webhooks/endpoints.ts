@@ -238,7 +238,8 @@ async function lockEndpoint(tx: DbExecutor, c: Ctx, w: string, where: { id: stri
  *  rule calls or route delivers to: a new URL there would receive that owner's mail. `webhooks`: through
  *  /v1/inbound/webhooks the rule covers every endpoint /v1/endpoints reaches (a named one) and every one a route
  *  delivers to; a subscription webhook with no name is not an endpoint a rule or /v1/endpoints can reach, and an
- *  approval's change to one is held instead (ownReceiving), as before. */
+ *  approval's change to one is held instead (ownReceiving), as before. Deleting one, rotating its secret or testing it
+ *  (a post signed with its secret) is not a change a hold undoes: those pass webhooks = false, the endpoint rule. */
 async function approvalChanges(tx: DbExecutor, c: Ctx, w: string, endpoint: { id: string; key: string | null }, webhooks = false) {
   const grant = c.get('actor').grantId;
   if (!grant) return;
@@ -714,7 +715,7 @@ export function registerInboundWebhooks(app: App, deps: Access) {
   const readAccess = (c: Ctx) => c.get('actor')?.credential === 'apiKey' ? deps.access(c) : deps.admin(c);
   // A webhook outlives the credential that sets it up (requireReceivingConsent already refused approvals without consent).
   const manageHook = (c: Ctx) => { const value = deps.admin(c); lasting(c, WEBHOOK_CHANGE); return value; };
-  const lockWebhook = async (tx: DbExecutor, c: Ctx, w: string, webhookId: string, hold = true) => { const row = await lockEndpoint(tx, c, w, { id: webhookId }, hold, 'webhooks'); if (!row || row.type !== 'webhook') throw notFound(); return row; };
+  const lockWebhook = async (tx: DbExecutor, c: Ctx, w: string, webhookId: string, hold = true, owned: true | 'webhooks' = 'webhooks') => { const row = await lockEndpoint(tx, c, w, { id: webhookId }, hold, owned); if (!row || row.type !== 'webhook') throw notFound(); return row; };
   const webhookView = async (c: Ctx, row: EndpointRecord, approval?: Tie | null) => ({ key: row.key, name: row.name, format: shownFormat(row.format), junk: row.junk, include: row.include, timeoutSeconds: row.timeoutSeconds, retryAttempts: row.retryAttempts,
     id: row.id, url: webhookUrlHint(row.url!), description: row.description, eventTypes: row.eventTypes as (typeof inboundEventTypes[number])[], addressIds: row.mailboxIds, paused: row.paused,
     headers: await webhookHeaderViews(c.env, row.encryptedHeaders, webhookSecretBinding(row.workspaceId, row.id), deps.access(c).admin), createdAt: isoTime(row.createdAt)!, updatedAt: isoTime(row.updatedAt)!,
@@ -777,20 +778,22 @@ export function registerInboundWebhooks(app: App, deps: Access) {
     return c.json({ ...await webhookView(c, updated), ...secrets }, 200);
   });
   const detach = z.object({ detach: z.enum(['true', 'false']).optional().describe('Also remove it from every route that delivers to it, as one routing version. Without it, a referenced webhook is not deleted.') });
-  app.openapi(createRoute({ method: 'delete', path: `${path}/{id}`, operationId: 'deleteInboundWebhook', security, tags, description: 'An MCP approval deletes a webhook that is a named endpoint only if it created it, and never one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).', request: { params: IdParams, query: detach }, responses: { 200: response(Ok), ...errors } }), async c => {
+  app.openapi(createRoute({ method: 'delete', path: `${path}/{id}`, operationId: 'deleteInboundWebhook', security, tags, description: 'An MCP approval deletes a webhook only if it created it, and never one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).', request: { params: IdParams, query: detach }, responses: { 200: response(Ok), ...errors } }), async c => {
     const w = manageHook(c).workspaceId, webhookId = c.req.valid('param').id;
     await c.env.db.transaction(async tx => {
-      const row = await lockWebhook(tx, c, w, webhookId, false);
+      const row = await lockWebhook(tx, c, w, webhookId, false, true);
       await deleteEndpointRecord(tx, c, row, true);
       await recordAudit(tx, c, { action: 'inbound_webhook.delete', workspaceId: w, target: { type: 'inbound_webhook', id: row.id }, before: { url: webhookUrlHint(row.url!), key: row.key, name: row.name, eventTypes: row.eventTypes } });
     });
     return c.json({ ok: true as const }, 200);
   });
   app.openapi(createRoute({ method: 'post', path: `${path}/{id}/test`, operationId: 'testInboundWebhook', security, tags, summary: 'Send a test delivery',
-    description: 'Posts a synthetic message.received for an example message, in the webhook\'s format or the one given, and returns the response status. overrideUrl sends it elsewhere, signed with a throwaway secret and without the webhook\'s custom headers.',
+    description: 'Posts a synthetic message.received for an example message, in the webhook\'s format or the one given, and returns the response status. overrideUrl sends it elsewhere, signed with a throwaway secret and without the webhook\'s custom headers. An MCP approval tests a webhook only if it created it, and never one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED); a temporary agent token cannot test one.',
     request: { params: IdParams, body: json(z.object({ format: FormatInput.optional(), overrideUrl: z.string().max(2048).optional() }).strict().openapi('TestInboundWebhook')) }, responses: { 200: response(z.object({ statusCode: z.number().int() }).openapi('InboundWebhookTestResult')), ...errors } }), async c => {
-    const w = deps.admin(c).workspaceId;
-    return c.json(await testInboundWebhook(c.env, w, c.req.valid('param').id, c.req.valid('json')), 200);
+    const w = manageHook(c).workspaceId, webhookId = c.req.valid('param').id;
+    // A test is signed with the webhook's own secret (and token): an approval tests only what it may delete.
+    if (c.get('actor').grantId) await approvalChanges(c.env.db, c, w, await getWebhook(c.env.db, w, webhookId));
+    return c.json(await testInboundWebhook(c.env, w, webhookId, c.req.valid('json')), 200);
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/inbound/messages/{messageId}/redeliver', operationId: 'redeliverInboundMessage', security, tags, summary: 'Redeliver an inbound message',
     description: `Queues this message again for every route webhook that already finished with it (delivered or failed), or only destination. Returns how many deliveries were queued; 0 means none are eligible. Previously redelivered successes have a 10-minute cooldown. The workspace gets ${MANUAL_DELIVERY_BUDGET.toLocaleString('en-US')} manual posts per hour. Receivers deduplicate by Webhook-Id.`,
@@ -800,10 +803,10 @@ export function registerInboundWebhooks(app: App, deps: Access) {
     c.get('actor').wakeJobs = queued;
     return c.json({ queued }, 202);
   });
-  app.openapi(createRoute({ method: 'post', path: `${path}/{id}/rotate-secret`, operationId: 'rotateInboundWebhookSecret', security, tags, description: 'Replaces the signing secret and returns the new one once. An MCP approval rotates the secret of a webhook that is a named endpoint only if it created it, and never of one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).', request: { params: IdParams }, responses: { 200: response(z.object({ secret: z.string(), verificationToken: z.string().optional().describe('inbound format: the new X-Webhook-Verification-Token, which changes with the secret.') }).openapi('InboundWebhookRotatedSecret')), ...errors } }), async c => {
+  app.openapi(createRoute({ method: 'post', path: `${path}/{id}/rotate-secret`, operationId: 'rotateInboundWebhookSecret', security, tags, description: 'Replaces the signing secret and returns the new one once. An MCP approval rotates the secret of a webhook only if it created it, and never of one another owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).', request: { params: IdParams }, responses: { 200: response(z.object({ secret: z.string(), verificationToken: z.string().optional().describe('inbound format: the new X-Webhook-Verification-Token, which changes with the secret.') }).openapi('InboundWebhookRotatedSecret')), ...errors } }), async c => {
     const w = manageHook(c).workspaceId, secret = webhookSecret();
     const row = await c.env.db.transaction(async tx => {
-      const row = await lockWebhook(tx, c, w, c.req.valid('param').id);
+      const row = await lockWebhook(tx, c, w, c.req.valid('param').id, true, true);
       await tx.update(endpoints).set({ encryptedSecret: await encrypt(c.env, secret, webhookSecretBinding(w, row.id)), updatedAt: new Date().toISOString() }).where(and(eq(endpoints.workspaceId, w), eq(endpoints.id, row.id)));
       await recordAudit(tx, c, { action: 'inbound_webhook.secret_rotate', workspaceId: w, target: { type: 'inbound_webhook', id: row.id }, details: { url: webhookUrlHint(row.url!) } });
       return row;
@@ -1093,7 +1096,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
     const m = await received(tx), box = await forwardSender(tx, w, recipient, requestFrom);
     const relay = (await tx.execute<{ on: boolean; own: boolean; taken: boolean }>(sql`SELECT ws.relay_replies_enabled AND h.relay_replies_enabled AND h.relay_replies_status='on' AS on,
         ws.relay_replies_enabled AND EXISTS(SELECT FROM mail_relay_replies r WHERE r.workspace_id=h.workspace_id AND r.message_id=${m.id} AND r.recipient=${address}) AS taken,
-        EXISTS(SELECT FROM mailbox_domains d WHERE d.workspace_id=h.workspace_id AND lower(coalesce(d.receiving_host,d.name))=split_part(${recipient},'@',2)) AS own
+        EXISTS(SELECT FROM mailbox_domains d WHERE d.workspace_id=h.workspace_id AND d.status='active' AND lower(coalesce(d.receiving_host,d.name))=split_part(${recipient},'@',2)) AS own
       FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id WHERE h.workspace_id=${w} AND h.id=${endpointId}`)).rows[0];
     const relayModule = relay?.on ? await import('../mailbox/relay/replies.js') : null;
     const replies = relayModule && !await relayModule.relayYields(tx, w, endpointId, plusBase(recipient.toLowerCase())) ? relayModule : null;
@@ -1123,7 +1126,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
     if (replies) {
       const list = (values: { address: string }[]) => values.map(v => v.address.toLowerCase()), to = list(m.to), cc = list(m.cc), wire = (v: string | null) => !!v && /^[\x21-\x3b\x3d\x3f-\x7e]{1,900}$/.test(v);
       const snapshot = { from: (m.fromAddress ?? '').toLowerCase(), replyTo: list(m.replyTo), to, cc, bccOnly: ![...to, ...cc].some(a => a === business || a === plusBase(business)), messageId: wire(m.messageId) ? m.messageId : null, references: m.references.filter(wire), subject: m.subject };
-      const hosts = new Set((await tx.execute<{ host: string }>(sql`SELECT lower(coalesce(receiving_host,name)) AS host FROM mailbox_domains WHERE workspace_id=${w}`)).rows.map(r => r.host));
+      const hosts = new Set((await tx.execute<{ host: string }>(sql`SELECT lower(coalesce(receiving_host,name)) AS host FROM mailbox_domains WHERE workspace_id=${w} AND status='active'`)).rows.map(r => r.host));
       const others = [...new Set([...snapshot.replyTo.length ? snapshot.replyTo : [snapshot.from], ...snapshot.bccOnly ? [] : [...to, ...cc]])].filter(a => a !== address && a !== business && ReplyAddress.safeParse(a).success && !hosts.has(a.split('@')[1]!));
       const lines = replies.copyLines(others, notes, stopUrl, business), copyId = replies.newCopyId(business);
       const ancestors = await replies.inboxAncestors(tx, w, address, [...snapshot.references, ...wire(m.inReplyTo) ? [m.inReplyTo!] : []]);

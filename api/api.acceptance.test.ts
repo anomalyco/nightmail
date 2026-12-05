@@ -8104,6 +8104,8 @@ describe('Hosted MCP OAuth and tools', () => {
           ['POST', '/v1/endpoints/agent-fixture/verification', {}], ['POST', '/v1/endpoints/agent-fixture/test'],
           ['POST', '/v1/inbound/webhooks', { url: 'https://example.com/synthetic-agent' }], ['PATCH', `/v1/inbound/webhooks/${hook.id}`, { paused: false }],
           ['DELETE', `/v1/inbound/webhooks/${hook.id}`], ['POST', `/v1/inbound/webhooks/${hook.id}/rotate-secret`],
+          // A test is signed with the webhook's own secret and token.
+          ['POST', `/v1/inbound/webhooks/${hook.id}/test`, {}],
           ['DELETE', '/v1/inboxes/fixture/app-passwords/fixture'], ['POST', '/v1/inbox-connections', { inboxes: ['fixture'], client: 'generic', auth: 'key' }],
           // Receiving hosts: adding, changing or removing one (and its subdomain aliases), choosing one, turning receiving on or off.
           ['POST', '/v1/inbound/domains/dom_fixture/hosts', { name: 'acme' }], ['PATCH', '/v1/inbound/domains/dom_fixture/hosts/mdom_fixture', { catchAll: 'store' }],
@@ -9306,6 +9308,26 @@ describe('Hosted MCP OAuth and tools', () => {
       assert.deepEqual((await db.query('SELECT url,paused FROM mailbox_webhooks WHERE id=$1', [untouched.id])).rows, [{ url: 'https://example.com/hooks/untouched', paused: false }]);
       assert.equal((await db.query("SELECT FROM mail_grant_objects WHERE kind='endpoint' AND resource=$1", [untouched.id])).rowCount, 0, 'A refused change holds nothing.');
       const hook = ok(await local('POST', '/v1/inbound/webhooks', { url: 'https://example.com/hooks/events' }), 201);
+      // A person's webhook with no name: the approval may change it (and holds it then, below) but not delete it, rotate its
+      // secret or post a test signed with that secret; nor test a person's named one, to another URL either.
+      await refused('deleteInboundWebhook', { webhookId: hook.id });
+      await refused('rotateInboundWebhookSecret', { webhookId: hook.id });
+      await refused('testInboundWebhook', { webhookId: hook.id, body: {} });
+      await refused('testInboundWebhook', { webhookId: untouched.id, body: { overrideUrl: 'https://example.com/hooks/probe' } });
+      assert.equal((await db.query("SELECT FROM mail_grant_objects WHERE kind='endpoint' AND resource=$1", [hook.id])).rowCount, 0, 'A refused delete or rotation holds nothing.');
+      // Its own webhooks, named or not, it tests, and one with no name it re-keys and deletes.
+      const transport = runtime.webhookFetch, posted: string[] = [];
+      runtime.webhookFetch = async url => { posted.push(url); return { status: 204 }; };
+      try {
+        await tool('createInboundWebhook', { body: { url: 'https://example.com/hooks/approval-own' } });
+        const own = (await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND url='https://example.com/hooks/approval-own'", [wid])).rows[0].id as string;
+        const helpdesk = (await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='helpdesk'", [wid])).rows[0].id as string;
+        await tool('testInboundWebhook', { webhookId: own, body: {} });
+        await tool('testInboundWebhook', { webhookId: helpdesk, body: {} });
+        await tool('rotateInboundWebhookSecret', { webhookId: own });
+        await tool('deleteInboundWebhook', { webhookId: own });
+        assert.deepEqual(posted, ['https://example.com/hooks/approval-own', 'https://example.com/hooks/helpdesk']);
+      } finally { runtime.webhookFetch = transport; }
       await tool('updateEndpoint', { name: 'helpdesk', body: { url: 'https://example.net/hooks/helpdesk' } });
       await tool('updateEndpoint', { name: 'alerts', body: { perMinute: 30 } });
       await tool('updateEndpoint', { name: 'escalate', body: { perMinute: 30 } });
@@ -54599,8 +54621,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
             assert.deepEqual(await receiptOf('rtf-spam-other'),{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'});
             await take('rtf-spam-stranger',[biz],reply('rtf-spam-stranger',{from:'mallory@evil.example',irt:copyId}),{scans:spam,...from('mallory@evil.example')});
             assert.deepEqual(await receiptOf('rtf-spam-stranger'),{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'});
+            // The recipient's From and the copy's ID are not enough: only a reply that passes the sender check is let through,
+            // so a leaked copy ID puts no unauthenticated spam in the mailbox. Not signed (SPF alone passes), or nothing passes.
+            for(const [mid,o,scans] of [['rtf-spam-unsigned',{sigs:[]},{dkimVerdict:{status:'GRAY'},dmarcVerdict:{status:'GRAY'}}],
+              ['rtf-spam-forged',{},{dkimVerdict:{status:'FAIL'},spfVerdict:{status:'FAIL'},dmarcVerdict:{status:'FAIL'}}]] as [string,Parameters<typeof reply>[1],Json][]){
+              await take(mid,[biz],reply(mid,{irt:copyId,...o}),{scans:{...spam,...scans}});
+              assert.deepEqual([await receiptOf(mid),await decided(mid)],[{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'},undefined],mid);
+            }
+            // A virus is never let through, and never reaches the reply path: no decision, so no notice.
             await take('rtf-virus',[biz],reply('rtf-virus',{irt:copyId}),{scans:{virusVerdict:{status:'FAIL'}}});
-            assert.deepEqual(await receiptOf('rtf-virus'),{status:'failed',error:'MAILBOX_VIRUS_QUARANTINED'});
+            assert.deepEqual([await receiptOf('rtf-virus'),await decided('rtf-virus')],[{status:'failed',error:'MAILBOX_VIRUS_QUARANTINED'},undefined]);
           }finally{await db.query("UPDATE mail_receive_limits SET spam_policy='store' WHERE workspace_id=$1",[wid]);}
 
           // 11. A business domain whose provider signs only with its own default name: accepted on aligned SPF with that
@@ -54632,7 +54662,29 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           await take('rtf-fb-again',[desk],fromKim('rtf-fb-again',corpCopy.copy_id,[sig('corp.onmicrosoft.com')]),kim);await freshNotices();
           assert.equal((await act('rtf-fb-again')).outcome,'noticed:SPF_FALLBACK_REFUSED');
 
-          // 12. Switched off: a relayed reply still queued is not sent, a late reply gets the notice, and the next forward is as it always was.
+          // 12. A released receiving host stays on record, disabled: it is no longer the workspace's own. Someone on it is
+          // named among those a reply reaches, and makes a reply answering no copy ordinary mail.
+          const gone=unique('mdom');await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,catch_all) VALUES($1,$2,$1,'gone.example',$3,'disabled','store')",[gone,wid,REGION]);
+          try{
+            const {copy:wide}=await forwardOf('rtf-gone',hook,{cc:'zed@gone.example'});
+            assert.match((await sentRow(wide.email_id)).text,/goes to everyone on this email: ana@example\.org, zed@gone\.example\./);
+            await take('rtf-gone-cc',[biz],reply('rtf-gone-cc',{cc:'zed@gone.example',irt:'rtf-one@example.org'}));assert.equal(await decided('rtf-gone-cc'),undefined);
+          }finally{await db.query('DELETE FROM mailbox_domains WHERE id=$1',[gone]);}
+          // Released between receipt and forward: the copy comes from the forward's own address, not the one written to,
+          // and a forward's test from the address it confirmed from, not a route's on that host.
+          const late=await take('rtf-released',[biz],customer('rtf-released'),from('ana@example.org'));
+          await confirmedForward('released','gil@inbox.example');await route('released@receive.example',['forward:released'],'released');
+          await db.query("UPDATE mailbox_domains SET status='disabled' WHERE id=$1",[domain]);
+          try{
+            assert.deepEqual(await forwardDelivery(hook,late.id),{status:'delivered',last_error:null,routed:true});
+            const lateCopy=await copyOf(late.id,hook);
+            assert.deepEqual([lateCopy.business_address,(await sentRow(lateCopy.email_id)).from_address],[box.address,box.address]);
+            assert.equal((await call('PUT',setting('released'),{enabled:true})).address,box.address);
+          }finally{await db.query("UPDATE mailbox_domains SET status='active' WHERE id=$1",[domain]);}
+          assert.equal((await call('PUT',setting('released'),{enabled:false})).status,'off');
+          await call('DELETE','/v1/routing/routes/released');await call('DELETE','/v1/endpoints/released');
+
+          // 13. Switched off: a relayed reply still queued is not sent, a late reply gets the notice, and the next forward is as it always was.
           await take('rtf-queued',[biz],reply('rtf-queued',{irt:copyId}));const queued=await act('rtf-queued');assert.equal(queued.outcome,'relayed');
           assert.equal((await call('PUT',setting('replies'),{enabled:false})).status,'off');
           await dispatchDue(runtime,REGION);
