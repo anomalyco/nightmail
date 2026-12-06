@@ -115,8 +115,10 @@ export const SITE_LINKS = [{ title: 'Pricing', path: '/pricing' }, { title: 'Com
 
 export function PricePageView({ doc, set, start, header }: { doc: PageDoc; set?: ReactNode; start?: Start; header?: ReactNode }) {
   const method = doc.sections.flatMap(section => section.blocks).find(block => block.kind === 'table' && block.method), folded = method !== undefined
-  // At most six, the page's own related pages first; /compare keeps all of its own (the index of the vendor and use pages).
-  const links = [...doc.related, ...SITE_LINKS].filter((link, i, all) => link.path !== doc.path && all.findIndex(other => other.path === link.path) === i).slice(0, doc.path === '/compare' ? undefined : 6)
+  // Short doc pages (/pricing/*, /alternatives/*, use-case pages) keep only their own related links; /compare and
+  // /compare/* pad up to six with SITE_LINKS (/compare keeps all of its own, as the index of vendor and use pages).
+  const pool = doc.path === '/compare' || doc.path.startsWith('/compare/') ? [...doc.related, ...SITE_LINKS] : doc.related
+  const links = pool.filter((link, i, all) => link.path !== doc.path && all.findIndex(other => other.path === link.path) === i).slice(0, doc.path === '/compare' ? undefined : 6)
   return <div className="pp" data-set={set ? '' : undefined}>
     {header}
     <Crumbs doc={doc} />

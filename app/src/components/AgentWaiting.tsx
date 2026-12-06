@@ -24,7 +24,6 @@ export function AgentWaiting() {
   const agent = waiting.data?.data[0]
   if (!admin || !agent || pathname === '/connect' || Date.parse(agent.expiresAt) <= Date.now()) return null
   return <aside className="agent-waiting" aria-label="Agent waiting for approval">
-    <span className="agent-waiting__pulse" aria-hidden="true" />
     <div className="agent-waiting__text" role="status">
       {/* When they copied that prompt: a request long after their last copy, or with no agent started, looks wrong. */}
       <p className="agent-waiting__what">An agent with the prompt you copied {relativeTime(agent.promptCopiedAt)} is waiting for your approval</p>

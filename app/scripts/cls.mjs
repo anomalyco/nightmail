@@ -1413,7 +1413,15 @@ async function measure(browser, job, fx) {
     if (await page.evaluate(() => !!document.querySelector('#price-shell, #page-shell'))) {
       // A legal or reference page painted for visitors says what the app's says once it takes over, word for word: the
       // frame, menus and contents too, not only the document (app/site-pages.ts checks that much as it builds).
-      const words = () => page.evaluate(() => { const el = document.getElementById('page-shell') ?? document.querySelector('#root > *'); return el?.innerText.replace(/\s+/g, ' ').trim() ?? '' });
+      const words = () => page.evaluate(() => {
+        const el = document.getElementById('page-shell') ?? document.querySelector('#root > *');
+        if (!el) return '';
+        // PublicHeader paints "Get started" at build time and swaps to "Join the waitlist" when /v1/public/signups is
+        // full (cls-fixture.mjs fills the limit); normalize only that live header label when data-full is set.
+        const text = el.innerText.replace(/\s+/g, ' ').trim();
+        const header = el.querySelector('header.public-header .public-header__action[data-full]') ? el.querySelector('header.public-header')?.innerText.replace(/\s+/g, ' ').trim() : null;
+        return header && text.startsWith(header) ? header.replace('Join the waitlist', 'Get started') + text.slice(header.length) : text;
+      });
       // A pick in the painted phone picker goes to the page picked, before the app is up.
       if (job.firstTouch === 'pick') {
         const target = await page.evaluate(() => { const picker = document.querySelector('#page-shell select'); return [...picker?.options ?? []].find(option => !option.disabled && option.value !== picker.value && option.value.startsWith('/docs/api/'))?.value ?? null; });

@@ -31,7 +31,12 @@ let done = 0, waited = 0, slowest = 0
 // What a reader has in front of them: the page's words (the frame, menus and contents too) and where it and its contents are scrolled.
 const place = page => page.evaluate(() => {
   const root = document.getElementById('page-shell') ?? document.querySelector('#root > *')
-  return { words: root?.innerText.replace(/\s+/g, ' ').trim() ?? '', page: scrollY, contents: Math.round(root?.querySelector('.ui-subnav__scroll')?.scrollTop ?? -1) }
+  const text = root?.innerText.replace(/\s+/g, ' ').trim() ?? ''
+  // PublicHeader paints "Get started" at build time and swaps to "Join the waitlist" when /v1/public/signups is
+  // full (an unseeded fixture has 0 open places); normalize only that live header label when data-full is set.
+  const header = root?.querySelector('header.public-header .public-header__action[data-full]') ? root.querySelector('header.public-header')?.innerText.replace(/\s+/g, ' ').trim() : null
+  const words = header && text.startsWith(header) ? header.replace('Join the waitlist', 'Get started') + text.slice(header.length) : text
+  return { words, page: scrollY, contents: Math.round(root?.querySelector('.ui-subnav__scroll')?.scrollTop ?? -1) }
 })
 try {
   for (const [n, [width, scheme]] of views.entries()) {
