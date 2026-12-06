@@ -39229,6 +39229,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           const sent=delivered.get(`${name} ${subject}`)!;
           assert.equal(sent.html,screenedHtml(html),`${name} ${subject}: the screened copy`);
           assert.ok(!/@media|<style/.test(sent.html!),`${name} ${subject}: no responsive or dark-mode rules`);
+          assert.ok(!/name="(?:supported-)?color-scheme"/i.test(sent.html!),`${name} ${subject}: no dark-mode meta without its style sheet`);
         }
         assert.ok(!screened.get(`${name} hybridOutlook`)!.includes('Tap the button above'),'The mobile-only block is left out of the copy and so of its screen.');
       }
