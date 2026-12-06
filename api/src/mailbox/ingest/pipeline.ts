@@ -13,7 +13,7 @@ import PostalMime, { addressParser, decodeWords, type Address, type Email } from
 import { and, eq, sql, type SQL } from 'drizzle-orm';
 import { ApiError, lazyModule, ModuleLoadError } from '../../core/errors.js';
 import { digest } from '../../core/http.js';
-import { log } from '../../log.js';
+import { errorTypeOf, log } from '../../log.js';
 import type { JobBatchItem, JobBatchOutcome, JobContext, JobHandler, Runtime } from '../../core/types.js';
 import { JobDeferred, MAX_ATTEMPTS, retryDatabaseFailures, wakeWebhooks } from '../../core/jobs.js';
 import { mailAttachments, mailReceipts, type MailAddress, type MailHeader, type Verdicts } from '../../db/mailbox.js';
@@ -535,6 +535,44 @@ async function settleUnstored(runtime:Runtime,job:JobContext,sesMessageId:string
 const keptRoute=(receipt:IngestInput,plan:RoutingPlan)=>plan ? plan.recipients.some(r=>r.inboxes.some(id=>receipt.routing?.boxes?.[id]?.kept)) : receipt.delivery?.lifecycle==='kept';
 type RoutingPlan=ReturnType<typeof matchRouting>|null|undefined;
 type Planned=NonNullable<Awaited<ReturnType<typeof planIngest>>>;
+/** What the content classifier reads of a received message: its first bytes, parsed. Mail of any size is screened by them. */
+const SCREEN_READ_BYTES = 256 * 1024;
+/** The longest the classifier may hold an ingest: past it the message is stored as SES judged it. */
+const SCREEN_INGEST_MS = 2000;
+/**
+ * Hosted only: whether the content classifier finds a message SES passed as clean (spam and virus) harmful enough to treat
+ * as spam, read from its first SCREEN_READ_BYTES. Before the message is copied or anything is written, so it is
+ * quarantined or routed to Spam exactly as a spam verdict from SES is. A reply through forwards that would be let past a
+ * spam quarantine (relayExempt) is not flagged. Fails open: a read, parse or classifier failure leaves SES's verdict.
+ * Its log lines carry IDs, the score and the threshold only, never the message, its subject or addresses.
+ */
+async function contentScreened(runtime:Runtime,workspaceId:string,receipt:IngestInput,notification:ReceivedNotification,verdicts:Verdicts,sesMessageId:string,sourceKey:string,notAfter:Date|undefined,pool:ReturnType<typeof s3Pool>){
+  const settings=runtime.config.screen;
+  if(!settings || !runtime.config.hostedScreen || verdicts.spam!=='PASS' || verdicts.virus!=='PASS')return false;
+  const ownMx=mxIdPattern.test(sesMessageId);
+  try {
+    const {GetObjectCommand}=await loadIngestS3();
+    const object=await (await pool.get(receipt)).send(new GetObjectCommand({Bucket:receipt.bucket,Key:sourceKey,Range:`bytes=0-${SCREEN_READ_BYTES-1}`,IfMatch:receipt.notification.stagingEtag as string|undefined,...notAfter && {IfUnmodifiedSince:notAfter}}));
+    const raw=await object.Body!.transformToByteArray(), email=await parseInboundMime(raw);
+    if(!email || !(email.text?.trim() || email.html?.trim()))return false;
+    const from=flatten(email.from)[0];
+    const recipients=flatten(email.to).length+flatten(email.cc).length;
+    const {screenInbound}=await import('../../screening/classifier.js');
+    const result=await screenInbound(runtime,{from:from?.address??notification.mail?.source?.toLowerCase()??'',fromName:from?.name,subject:email.subject??'',text:email.text,html:email.html,recipients},{workspaceId,kind:'inbound'},Date.now()+SCREEN_INGEST_MS);
+    if(!result || result.spam<result.threshold)return false;
+    const scored={workspaceId,ownMx,score:result.spam,threshold:result.threshold};
+    // Flag mode screens without acting, as it does for sends that don't require it.
+    if(settings.mode!=='reject'){log('info',{code:'INBOUND_SCREEN_FLAGGED',...scored});return false;}
+    if(receipt.relay && await (await import('../relay/replies.js')).relayExempt(runtime,workspaceId,await headerBlock(raw),{envelopeFrom:notification.mail?.source?.toLowerCase()??null,sesFrom:notification.mail?.commonHeaders?.from,verdicts,amazon:!ownMx})){
+      log('info',{code:'RELAY_REPLY_SCREEN_LIFTED',...scored});return false;
+    }
+    log('warn',{code:'INBOUND_SCREEN_SPAM',...scored});
+    return true;
+  } catch (error) {
+    log('warn',{code:'INBOUND_SCREEN_SKIPPED',workspaceId,ownMx,cause:error instanceof ApiError?error.code:errorTypeOf(error)});
+    return false;
+  }
+}
 /**
  * Loads a claimed receipt and settles what stores nothing: a retired address, a quarantined message, or every recipient
  * dropped by route. Otherwise it plans where the message is stored.
@@ -550,12 +588,15 @@ async function planIngest(runtime:Runtime,job:JobContext,sesMessageId:string,poo
   const sourceKey=(receipt.objectKey.startsWith(HELD_PREFIX)?HELD_PREFIX:!runtime.config.multiTenant && (receipt.notification.legacy || receipt.objectKey.startsWith('raw/'))?'raw/':STAGING_PREFIX)+sesMessageId;
   const messageRowId = `msg_${(await digest(`${workspaceId}:${sesMessageId}`)).slice(0, 32)}`, notAfter = stagedBy(sourceKey, sesMessageId);
   const verdicts: Verdicts = { spf: verdict(notification.receipt?.spfVerdict), dkim: verdict(notification.receipt?.dkimVerdict), dmarc: verdict(notification.receipt?.dmarcVerdict), spam: verdict(notification.receipt?.spamVerdict), virus: verdict(notification.receipt?.virusVerdict) };
+  const screened=await contentScreened(runtime,workspaceId,receipt,notification,verdicts,sesMessageId,sourceKey,notAfter,pool);
+  if(screened)verdicts.spam='FAIL';
   const spam=verdicts.spam!=='PASS';
   let quarantine=verdicts.virus!=='PASS'?'MAILBOX_VIRUS_QUARANTINED':spam && receipt.spamPolicy==='quarantine'?'MAILBOX_SPAM_QUARANTINED':null;
   // Reply through forwards: a reply to one of this workspace's forwarded copies, proven from that copy's recipient, is not
   // quarantined as spam, so it reaches the reply path, which relays it or tells its sender why not. A short reply reads
   // as spam often enough, and a quarantine is silent. Decided from the header block alone; a virus is always quarantined.
-  if(quarantine==='MAILBOX_SPAM_QUARANTINED' && receipt.relay){
+  // A message the content classifier flagged was checked against this rule already (contentScreened).
+  if(quarantine==='MAILBOX_SPAM_QUARANTINED' && receipt.relay && !screened){
     const {GetObjectCommand}=await loadIngestS3();
     const object=await (await pool.get(receipt)).send(new GetObjectCommand({Bucket:receipt.bucket,Key:sourceKey,Range:`bytes=0-${HEADER_LIMIT-1}`,IfMatch:receipt.notification.stagingEtag as string|undefined,...notAfter && {IfUnmodifiedSince:notAfter}})).catch(error=>{throw mapS3ReadError(rewritten(error,notAfter));});
     const head=await headerBlock(await object.Body!.transformToByteArray());

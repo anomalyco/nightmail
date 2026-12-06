@@ -496,6 +496,44 @@ export async function screenSnapshot(runtime: Runtime, snapshot: EmailSnapshot, 
   }finally{pending.delete(flight);}
 }
 
+// ----- Received mail ----------------------------------------------------------------------------------------------------
+// A received message is never refused for its size: the screen reads a bounded prefix of what it shows (INBOUND_HTML_CHARS
+// of its HTML, INBOUND_TEXT_CHARS of its text part, then INBOUND_SCREEN_BYTES of what that reads as, in at most two
+// windows) and as many of its link hosts as one request carries. HTML it cannot read (src/sending/bounded-html.ts or the
+// style budget) is read as its text part, or with its tags removed. Ingest decides what a verdict does
+// (src/mailbox/ingest/pipeline.ts contentScreened) and fails open on any error this throws.
+const INBOUND_HTML_CHARS = 128 * 1024, INBOUND_TEXT_CHARS = 16 * 1024;
+export const INBOUND_SCREEN_BYTES = 9 * 1024;
+/** The harm verdict on a received message's prefix, or null when no classifier is configured. Throws on an outage. */
+export async function screenInbound(runtime: Runtime, mail: { from: string; fromName?: string | null; subject: string; text?: string | null; html?: string | null; recipients: number },
+  call: ScreenCall, until: number): Promise<ScreenResult | null> {
+  if (!runtime.config.screen) return null;
+  const html = mail.html ? mail.html.slice(0, INBOUND_HTML_CHARS) : '', text = (mail.text ?? '').slice(0, INBOUND_TEXT_CHARS);
+  let read: Awaited<ReturnType<typeof readHtml>> | undefined;
+  if (html) try { read = await readHtml(html); } catch { read = undefined; }
+  const shown = read?.text ?? (html && !text ? html.replace(/<[^>]*>/g, ' ') : '');
+  const signals: string[] = [];
+  let signalBytes = 0;
+  for (const signal of read ? [...read.mismatches, ...read.hosts] : []) {
+    const size = Buffer.byteLength(signal) + 1;
+    if (signals.length >= MAX_SIGNALS || signalBytes + size > MAX_SIGNAL_BYTES) break;
+    signals.push(signal); signalBytes += size;
+  }
+  const { content, textHtmlOverlap } = screenTextSignals(shown, text);
+  const bytes = Buffer.from(content);
+  let end = Math.min(bytes.length, INBOUND_SCREEN_BYTES);
+  while (end < bytes.length && end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
+  const bodies = completeBodies(bytes.toString('utf8', 0, end), signals.join('\n'), INBOUND_SCREEN_BYTES);
+  // As written: a From the sending side would refuse to format is still read.
+  const sender = copy(mail.fromName ? `${mail.fromName} <${mail.from}>` : mail.from).slice(0, 100), subject = copy(mail.subject).slice(0, 200);
+  // Every window settles before the verdict, so each request's record is kept before the job drain writes them.
+  const settled = await Promise.allSettled(bodies.map((body, w) => evaluate(runtime, { email: { from: sender, kind: 'inbound', subject, body }, signals: { recipients: mail.recipients, textHtmlOverlap } },
+    call, w, bodies.length, 1, undefined, until)));
+  const failed = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (failed) throw failed.reason;
+  return settled.map(r => (r as PromiseFulfilledResult<ScreenResult>).value).reduce(decisiveVerdict);
+}
+
 // A Hosted campaign is screened copy by copy, exactly as single messages are, but each distinct copy only once
 // (src/campaigns/materialize.ts campaignVerdicts): a copy's verdict is keyed by the copy as it is delivered (copyKey), so recipients
 // whose copies are the same share it.
