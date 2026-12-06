@@ -21,10 +21,10 @@ type RowProps = { title: ReactNode; error?: ReactNode; children: ReactNode }
 const cardLabel = (card: { brand: string; last4: string }) => `${cardBrand(card.brand)}\u00a0••••\u00a0${card.last4}`
 const final = (payment: Payment | undefined) => !!payment && !['created', 'pending', 'requires_action'].includes(payment.status)
 const gigabytes = (bytes: number) => `${(bytes / 1e9).toLocaleString('en-US', { maximumFractionDigits: bytes > 0 && bytes < 1e8 ? 2 : 1 })} GB`
-/** The UTC calendar month usage counts in, as "Nov 1 – Nov 30". */
+/** The UTC calendar month usage counts in, as "Nov 1 – Nov 30 UTC". */
 function period() {
   const now = new Date(), year = now.getUTCFullYear(), month = now.getUTCMonth()
-  return `${monthDay(new Date(Date.UTC(year, month, 1)).toISOString())} – ${monthDay(new Date(Date.UTC(year, month + 1, 0)).toISOString())}`
+  return `${monthDay(new Date(Date.UTC(year, month, 1)).toISOString())} – ${monthDay(new Date(Date.UTC(year, month + 1, 0)).toISOString())} UTC`
 }
 /** Emails beyond a free allowance at the published price, in µ¢ (billing/rates.ts is the price list). */
 const emailsCost = (count: number, free: number) => BigInt(Math.max(0, count - free)) * RATES.emailUc

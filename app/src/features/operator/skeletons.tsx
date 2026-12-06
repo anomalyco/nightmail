@@ -92,11 +92,11 @@ export const signupColumnDefs: SkeletonColumn[] = [
   { key: 'sent', label: 'Sent', width: 104, align: 'right', card: 'inline' },
   { key: 'standing', label: 'Standing', width: 112, card: 'aside' },
 ]
-// Health (?view=health; the whole page on a self-hosted installation): six facts, then one table of what the minute
-// tick measured, alerts first. A phone's card shows what it is and its state, the area, then the figures.
-export const healthFacts = ['Measured', 'Open alerts', 'Feedback lag', 'Jobs due', 'Connections', 'Database'] as const
+// Health (?view=health; the whole page on a self-hosted installation): five facts, then one table of what the minute
+// tick measured, critical and warning rows first. A phone's card shows what it is and its state, the area, then the figures.
+export const healthFacts = ['Measured', 'Open alerts', 'Jobs due', 'Connections', 'Database'] as const
 export function HealthFacts({ values }: { values?: Record<(typeof healthFacts)[number], ReactNode> }) {
-  return <dl className="op-facts">{healthFacts.map(title => <div key={title}><dt>{title}</dt><dd>{values ? values[title] : <Skeleton width={72} height={14} />}</dd></div>)}</dl>
+  return <dl className="op-facts op-facts--five">{healthFacts.map(title => <div key={title}><dt>{title}</dt><dd>{values ? values[title] : <Skeleton width={72} height={14} />}</dd></div>)}</dl>
 }
 export const healthColumnDefs: SkeletonColumn[] = [
   { key: 'area', label: 'Area', width: 112, card: 'inline' },
@@ -112,8 +112,6 @@ export function SelfHostedHealthSkeleton() {
 }
 // The Sign-ups tab's header action, for the operator role: it opens the limit's dialog.
 export const SetLimitTrigger = (props: ButtonProps) => <Button {...props}>Set limit…</Button>
-/** Direct jump to the live Glass board, placed in Operator's header. */
-export const GlassLink = () => <ButtonLink variant="ghost" to="/glass">Glass <ArrowUpRight size={16} aria-hidden="true" /></ButtonLink>
 const signupSubItems = [{ value: 'signups', label: 'Workspaces' }, { value: 'waitlist', label: 'Waitlist' }]
 export function SignupSubTabs({ value, onChange, actions }: { value: 'signups' | 'waitlist'; onChange?: (next: 'signups' | 'waitlist') => void; actions?: ReactNode }) {
   return <div className="data-toolbar"><Tabs value={value} onValueChange={next => onChange?.(next as 'signups' | 'waitlist')} disabled={!onChange} items={signupSubItems} label="Sign-ups views" />{actions}</div>
@@ -142,7 +140,7 @@ export function NotesToolbar({ search = '', status = '', kind = '', onSearch, on
 }
 export function OperatorNotesSkeleton() {
   return <>
-    <PageHeader title="Operator" actions={<div className="cluster"><Button disabled>Agent keys</Button><GlassLink /></div>} />
+    <PageHeader title="Operator" actions={<Button disabled>Agent keys</Button>} />
     <LoadingRegion label="Loading UI notes"><div className="op-page">
       <Tabs value="notes" onValueChange={() => {}} disabled items={notesTabs} label="Operator views" />
       <NotesToolbar disabled />
@@ -298,7 +296,7 @@ export function WaitlistToolbar({ search = '', onSearch, onExport, exporting = f
 export function OperatorQueueSkeleton({ view = 'queue', search = '', canAct = false }: { view?: ReturnType<typeof operatorView>; search?: string; canAct?: boolean }) {
   const tab = operatorTab(view)
   return <>
-    <PageHeader title="Operator" actions={<GlassLink />} />
+    <PageHeader title="Operator" />
     <LoadingRegion label={view === 'waitlist' ? 'Loading the waitlist' : view === 'abuse' ? 'Loading related accounts' : view === 'lists' ? 'Loading lists' : view === 'signups' ? 'Loading sign-ups' : view === 'health' ? 'Loading health' : 'Loading the review queue'}><div className="op-page">
       <Tabs value={tab} onValueChange={() => {}} disabled items={useOperatorTabs()} label="Operator views" />
       {view === 'queue' && <QueueToolbar disabled />}
@@ -340,7 +338,7 @@ export type GlassTileFill = { value: ReactNode; hint?: ReactNode; tone?: Tone; d
 export type GlassRegionFill = { region: ReactNode; place: ReactNode; sending: ReactNode; receiving: ReactNode; rate: ReactNode; quota: ReactNode; share: ReactNode
   meter?: { value: number; max: number; tone?: Tone; label: string }; checked: ReactNode; empty?: boolean }
 export type GlassBoardFill = { tile: (key: string) => GlassTileFill; funnel: (key: string, period: GlassPeriod) => { value: ReactNode; note?: ReactNode; share?: ReactNode; meter: { value: number; max: number } }
-  regions: GlassRegionFill[]; total: GlassRegionFill; row: (group: string, row: string) => GlassFill }
+  regions: GlassRegionFill[]; total?: GlassRegionFill; row: (group: string, row: string) => GlassFill }
 // Eight health-first tiles (2×4 desktop, 4×2 phone): Health leads so an operator on a phone sees platform status at once.
 // span: what the label adds where it fits beside the change on one line (operator.css), and always to the tile's name.
 export const glassTiles: readonly (readonly [key: string, label: string, to?: string, span?: string])[] = [
@@ -381,7 +379,7 @@ function GlassTile({ label, to, span, fill }: { label: string; to?: string; span
       {to ? <ArrowUpRight size={14} className="glass-tile__arrow" aria-hidden="true" />
         : <span className="glass-delta">{fill?.delta && <span className={`ui-tone--${fill.delta.tone ?? 'neutral'}`} title={fill.delta.title}>{fill.delta.text}</span>}</span>}</span>
     <span className={fill?.tone && fill.tone !== 'neutral' ? `glass-tile__figure ui-tone--${fill.tone}` : 'glass-tile__figure'}>{fill ? fill.value : <Skeleton width={96} height={22} />}</span>
-    <span className="glass-tile__hint">{fill ? fill.hint : <Skeleton width={128} height={10} />}</span>
+    <span className="glass-tile__hint" title={typeof fill?.hint === 'string' ? fill.hint : undefined}>{fill ? fill.hint : <Skeleton width={128} height={10} />}</span>
     <span className="glass-tile__foot">{fill?.parts ? <span className="glass-parts" role="img" aria-label={fill.parts.map(p => `${p.label} ${p.value}`).join(', ')}>{fill.parts.map(p => <i key={p.label} className={`ui-tone--${p.tone}`} style={{ flexGrow: p.value }} />)}</span>
       : fill?.meter ? <Meter value={fill.meter.value} max={fill.meter.max} tone={fill.meter.tone} label={fill.meter.label} />
       : fill?.note ? <span className="glass-tile__note">{fill.note}</span>
@@ -395,13 +393,14 @@ function GlassTile({ label, to, span, fill }: { label: string; to?: string; span
 }
 const regionSkeleton: GlassRegionFill = { region: <Skeleton width={72} height={12} />, place: '', sending: <Skeleton width={56} height={12} />, receiving: <Skeleton width={56} height={12} />, rate: <Skeleton width={40} height={12} />,
   quota: <Skeleton width={96} height={12} />, share: '', checked: <Skeleton width={48} height={12} /> }
+const emptyRegion: GlassRegionFill = { region: '', place: '', sending: '', receiving: '', rate: '', quota: '', share: '', checked: '', empty: true }
 function GlassRegionRow({ row, total = false }: { row: GlassRegionFill; total?: boolean }) {
-  return <div className={total ? 'glass-region glass-region--total' : row.empty ? 'glass-region glass-empty' : 'glass-region'} role="row">
+  return <div className={row.empty ? 'glass-region glass-empty' : total ? 'glass-region glass-region--total' : 'glass-region'} role="row" aria-hidden={row.empty || undefined}>
     <span role="cell" className="glass-region__name"><span className="glass-region__code">{row.region}</span><span className="glass-region__place">{row.place}</span></span>
     <span role="cell" className="glass-region__sending">{row.sending}</span><span role="cell" className="glass-region__receiving">{row.receiving}</span>
     <span role="cell" className="glass-region__rate">{row.rate}</span>
     <span role="cell" className="glass-region__quota"><span className="glass-region__sent">{row.quota}</span><span className="glass-region__share">{row.share}</span>
-      <Meter value={row.meter?.value ?? 0} max={row.meter?.max ?? 1} tone={row.meter?.tone} label={row.meter?.label} /></span>
+      {!row.empty && <Meter value={row.meter?.value ?? 0} max={row.meter?.max ?? 1} tone={row.meter?.tone} label={row.meter?.label} />}</span>
     <span role="cell" className="glass-region__checked">{row.checked}</span>
   </div>
 }
@@ -426,7 +425,7 @@ function GlassGroupList({ groups, row: fillRow }: { groups: GlassGroupDef[]; row
 const groupLink = (to?: [string, string]) => to && <ButtonLink variant="ghost" size="sm" to={to[0]}>{to[1]} <ArrowUpRight size={16} aria-hidden="true" /></ButtonLink>
 /** The board, filled by `fill`; without it, every figure is a placeholder of its own size. `feed`: the activity column's rows. */
 export function GlassBoard({ fill, feed, live, period, onPeriod }: { fill?: GlassBoardFill; feed?: ReactNode; live?: ReactNode; period: GlassPeriod; onPeriod?: (period: GlassPeriod) => void }) {
-  const regions = fill ? [...fill.regions, ...Array.from({ length: Math.max(0, GLASS_REGION_SLOTS - fill.regions.length) }, (): GlassRegionFill => ({ region: '', place: '', sending: '', receiving: '', rate: '', quota: '', share: '', checked: '', empty: true }))]
+  const regions = fill ? [...fill.regions, ...Array.from({ length: Math.max(0, GLASS_REGION_SLOTS - fill.regions.length) }, () => emptyRegion)]
     : Array.from({ length: GLASS_REGION_SLOTS }, () => regionSkeleton)
   return <div className="glass-board">
     <div className="glass-main">
@@ -444,7 +443,7 @@ export function GlassBoard({ fill, feed, live, period, onPeriod }: { fill?: Glas
         <div className="glass-regions" role="table" aria-label="SES regions">
           <div className="glass-region glass-region--head" role="row">{['Region', 'Sending', 'Receiving', 'Max rate', 'Sent · 24 h of quota', 'Checked'].map(title => <span key={title} role="columnheader">{title}</span>)}</div>
           {regions.map((row, i) => <GlassRegionRow key={i} row={row} />)}
-          <GlassRegionRow total row={fill?.total ?? { ...regionSkeleton, region: 'Total' }} />
+          <GlassRegionRow total row={fill ? fill.total ?? emptyRegion : { ...regionSkeleton, region: 'Total' }} />
         </div>
       </section>
       <GlassGroupList groups={glassGroups} row={fill?.row} />
@@ -468,7 +467,7 @@ const glassViews = [{ value: 'live', label: 'Live' }, { value: 'deliverability',
 export const GlassTabs = ({ value, onValueChange }: { value: GlassView; onValueChange?: (view: GlassView) => void }) =>
   <div className="glass-views"><Tabs value={value} onValueChange={view => onValueChange?.(view as GlassView)} items={glassViews} label="Glass views" disabled={!onValueChange} /></div>
 export function GlassHeaderActions({ asOf }: { asOf: ReactNode }) {
-  return <div className="cluster">{asOf}<ButtonLink variant="ghost" size="sm" to="/operator">Operator <ArrowUpRight size={16} aria-hidden="true" /></ButtonLink></div>
+  return <div className="cluster">{asOf}</div>
 }
 export function GlassSkeleton() {
   const { search } = useLocation(), view = glassView(search)

@@ -4,7 +4,7 @@ import { invalidate } from '../../data/invalidation'
 import type { Topic } from '../../data/types'
 import { Button, Checkbox, ConfirmDialog, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, Field, Input, Select, Textarea, fieldError, MutationError } from '../../components/ui'
 import { topicColumns } from './skeletons'
-import { date, number } from './shared'
+import { number } from './shared'
 import { AudienceHeader } from './header'
 
 // Who gets a topic's mail without having chosen, fixed when the topic is made (the API's subscribedByDefault).
@@ -32,7 +32,7 @@ export function TopicsPage() {
     {query.isError ? <ErrorState error={query.error} onRetry={() => query.refetch()} /> : <DataTable className="audience-topics" rows={query.data ?? []} loading={query.isPending} skeletonRows={5} minRows={5} rowKey={row => row.id} empty={view === 'archived' ? <EmptyState title="No archived topics" /> : <EmptyState title="No topics yet" action={canAdminister ? <Button onClick={() => setEditing('new')}>Create topic</Button> : undefined} />}
       columns={[{ ...topicColumns[0], render: row => <span className="audience-cell-text" title={row.name}>{row.name}</span> }, { ...topicColumns[1], render: row => row.description ? <span className="audience-cell-text" title={row.description}>{row.description}</span> : '—', cardRender: row => row.description || null },
         { ...topicColumns[2], render: row => <span className="audience-cell-text" title={topicDefault(row)}>{topicDefault(row)}</span>, cardRender: row => topicDefault(row) }, { ...topicColumns[3], render: row => <span className="audience-count" title={counted.data && !choices(row) ? 'Couldn’t count in time' : undefined}>{choices(row) ?? '—'}</span>, cardRender: row => choices(row) ?? '—' },
-        { ...topicColumns[4], render: row => date(row.createdAt) }, { ...topicColumns[5], render: row => menu(row) || null }]} />}
+        { ...topicColumns[4], render: row => menu(row) || null }]} />}
     {editing && <TopicEditor topic={editing === 'new' ? undefined : editing} onClose={() => setEditing(null)} />}
     <ConfirmDialog open={!!archiving} onOpenChange={open => { if (!open) setArchiving(null) }} title={`Archive ${archiving?.name ?? 'topic'}?`} description="New emails can’t use it and it leaves the preference page. Campaigns already sent with it keep skipping the people who opted out." confirmLabel="Archive topic" danger pending={archive.isPending} onConfirm={async () => { await archive.mutateAsync({ id: archiving!.id, archived: true }); setArchiving(null) }} />
   </div>

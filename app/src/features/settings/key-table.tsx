@@ -160,7 +160,7 @@ export function KeyTable({ type, showRevoked, onConnectAgent }: { type: KeyTypeF
     {!listFailed && <DataTable className="keys-table ui-table--two-line" loading={listLoading} skeletonRows={3} rows={rows} rowKey={row => row.id} onRowClick={view} empty={empty}
       columns={[
         { ...nameColumn, render: row => <TwoLines nested={row.kind === 'token'} first={name(row).first} second={name(row).second} />, cardRender: row => <span className={row.kind === 'token' ? 'keys-nested' : undefined}>{name(row).first}</span> },
-        ...(type === 'all' ? [{ ...typeColumn, render: (row: Row) => typeName[row.kind] }] : []),
+        ...(type === 'all' ? [{ ...typeColumn, render: (row: Row) => row.kind === 'token' ? null : typeName[row.kind] }] : []),
         { ...accessColumn, render: row => <TwoLines first={access(row).first} second={access(row).second} />, // Unwrapped, an address is the card segment's own child, so it gets the room left and is cut at its own end.
           cardRender: row => row.kind === 'token' ? <span className="keys-nested">{access(row).first} · {access(row).second}</span> : <>{access(row).first} · {access(row).second}</> },
         { ...prefixColumn, render: row => row.kind === 'key' ? <code>{row.key.prefix}</code> : <span className="muted">—</span> },

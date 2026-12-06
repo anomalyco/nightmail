@@ -25,10 +25,10 @@ function reasonWords(reason: string | null | undefined) {
   return reason.startsWith('tag:') ? `tagged ${reason.slice(4)}` : own(stopWords, reason) ?? words(reason).toLowerCase()
 }
 
-/** One email step's counts in a few words ("2 waiting here", "1 skipped: tagged upgraded"); nothing until someone reached it. */
-export function sendCounts(counts: FlowStepCounts | undefined) {
+/** One email step's counts in a few words ("2 waiting here", "1 skipped"); names the reason only when it differs from the step's skip condition. */
+export function sendCounts(counts: FlowStepCounts | undefined, skipTag?: string) {
   if (!counts) return undefined
-  const parts = [...counts.waiting > 0 ? [`${counts.waiting} waiting here`] : [], ...Object.entries(counts.skipped).map(([reason, n]) => `${n} skipped: ${reasonWords(reason)}`)]
+  const parts = [...counts.waiting > 0 ? [`${counts.waiting} waiting here`] : [], ...Object.entries(counts.skipped).map(([reason, n]) => skipTag && reason === `tag:${skipTag}` ? `${n} skipped` : `${n} skipped: ${reasonWords(reason)}`)]
   return parts.length ? parts : undefined
 }
 /** A wait's count: how many are waiting there now, only when anyone is. */

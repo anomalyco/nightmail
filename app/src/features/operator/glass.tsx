@@ -58,6 +58,7 @@ export function delta(last: number, previous: number, good: 'up' | 'down' | null
 export function points(last: number, previous: number, good: 'up' | 'down', what: string, hadMail: boolean, periods: Periods = DAY): GlassTileFill['delta'] {
   if (!hadMail) return undefined
   const change = (last - previous) * 100, flat = Math.abs(change) < 0.005
+  if (flat && last === 0) return undefined
   return { text: flat ? '±0 pt' : `${change > 0 ? '+' : '−'}${Math.abs(change).toFixed(Math.abs(change) < 1 ? 2 : 1)} pt`, title: `${what}: ${rateText(last)} ${periods[0]}, ${rateText(previous)} ${periods[1]}`,
     tone: flat ? 'neutral' : (change > 0) === (good === 'up') ? 'success' : 'danger' }
 }
@@ -178,9 +179,15 @@ function board(g: Glass, open: OpenAlerts): GlassBoardFill {
         share: step.share === null ? undefined : percent(step.share, 0), meter: { value: key === 'visited' ? Math.min(1, c.n) : step.share ?? 0, max: 1 } }
     },
     regions: ses.regions.map(regionFill),
-    total: { region: 'Total', place: plural(ses.regions.filter(r => r.sending).length, 'sending region'), sending: '', receiving: '', rate: `${number(ses.total.maxSendRate)}/s`,
-      quota: `${compact(ses.total.sentLast24Hours)} of ${compact(ses.total.max24HourSend)}`, share: ses.total.max24HourSend ? percent(used, used && used < 0.01 ? 2 : 0) : '',
-      meter: { value: ses.total.sentLast24Hours, max: Math.max(1, ses.total.max24HourSend), tone: used >= 0.8 ? 'danger' : used >= 0.5 ? 'warning' : 'neutral', label: 'All regions: sent in 24 hours of the quota' }, checked: '' },
+    total: ses.regions.length <= 1 ? undefined : (() => {
+      const sampledRate = ses.regions.some(r => r.maxSendRate !== null)
+      const sampledQuota = ses.regions.some(r => r.max24HourSend !== null)
+      return { region: 'Total', place: plural(ses.regions.filter(r => r.sending).length, 'sending region'), sending: '', receiving: '',
+        rate: sampledRate ? `${number(ses.total.maxSendRate)}/s` : '—',
+        quota: sampledQuota ? `${compact(ses.total.sentLast24Hours)} of ${compact(ses.total.max24HourSend)}` : 'Not sampled yet',
+        share: sampledQuota && ses.total.max24HourSend ? percent(used, used && used < 0.01 ? 2 : 0) : '',
+        meter: { value: sampledQuota ? ses.total.sentLast24Hours : 0, max: sampledQuota ? Math.max(1, ses.total.max24HourSend) : 1, tone: used >= 0.8 ? 'danger' : used >= 0.5 ? 'warning' : 'neutral', label: 'All regions: sent in 24 hours of the quota' }, checked: '' }
+    })(),
     row: (group, row) => rows[group]?.[row] ?? { value: '—' },
   }
 }
