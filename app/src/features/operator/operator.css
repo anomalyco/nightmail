@@ -25,6 +25,7 @@
 .op-facts > div { min-width: 0; height: 56px; padding: var(--space-6) var(--space-12); border-radius: var(--radius-sm); background: var(--color-well, var(--color-layer-1)); }
 .op-facts dt { height: 16px; color: var(--color-muted); font-family: var(--font-body); font-size: var(--text-xs); line-height: var(--leading-xs); }
 /* Sign-ups: four facts in one row; two rows of two on a phone. */
+.op-facts.op-facts--five { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 .op-facts.op-facts--four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 /* The review's who, after its decision: a masked address that shrinks before the decision does. */
 .op-review-by { flex: none; padding-inline: var(--space-6); color: var(--color-muted); }
@@ -149,7 +150,8 @@ button.glass-tile { width: 100%; border: 0; font: inherit; text-align: left; }
 .glass-delta > span[class*='ui-tone--']:not(.ui-tone--neutral) { color: var(--tone-ink); }
 .glass-tile__figure { display: block; height: 32px; margin-top: var(--space-8); overflow: hidden; color: var(--color-text); font-family: var(--font-mono); font-size: var(--text-display); line-height: 32px; letter-spacing: -.02em; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .glass-tile__figure[class*='ui-tone--'] { color: var(--tone-ink); }
-.glass-tile__hint { display: flex; align-items: center; height: 16px; min-width: 0; overflow: hidden; color: var(--color-faint); font-size: var(--text-xs); line-height: 16px; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+.glass-tile__hint { display: block; height: 16px; min-width: 0; overflow: hidden; color: var(--color-faint); font-size: var(--text-xs); line-height: 16px; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+.glass-tile__hint:has(.ui-skeleton-block) { display: flex; align-items: center; }
 .glass-tile__foot { display: flex; align-items: flex-end; height: 22px; margin-top: auto; }
 .glass-tile__foot > .ui-spark { width: 100%; height: 20px; }
 .glass-tile__foot > .ui-meter { width: 100%; margin-bottom: var(--space-4); }
@@ -393,12 +395,12 @@ button.glass-event__link { width: 100%; border: 0; background: none; font: inher
   .op-agents-copy .copy-action__text { display: none; }
 }
 
-@media (max-width: 1200px) { .op-facts { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 1200px) { .op-facts, .op-facts.op-facts--five { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 960px) { .op-grid { grid-template-columns: minmax(0, 1fr); gap: var(--page-gap); } }
 @media (max-width: 640px) {
   .op-key-form { grid-template-columns: minmax(0, 1fr); }
   .op-note-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .op-facts, .op-facts.op-facts--four { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-8); }
+  .op-facts, .op-facts.op-facts--five, .op-facts.op-facts--four { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-8); }
   .op-rows > div { grid-template-columns: 112px minmax(0, 1fr); }
   .data-toolbar.op-waitlist-tools { flex-wrap: nowrap; gap: var(--space-8); }
   .data-toolbar.op-waitlist-tools > .cluster { flex: 1 1 auto; width: auto; }

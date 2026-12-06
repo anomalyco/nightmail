@@ -5,7 +5,7 @@ import { BackLink, Button, IconButton, LoadingRegion, PageHeader, SearchField, S
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { useSession } from '../../data/context'
 import { channelLabels, scopes, type Channel, type InboxCounts, type InboxScope, type InboxView, type SupportConversation } from '../../data/support-inbox'
-import { GlassLink, operatorTabPath, useOperatorTabs } from '../operator/skeletons'
+import { operatorTabPath, useOperatorTabs } from '../operator/skeletons'
 import './support-inbox.css'
 import './conversation.css'
 
@@ -67,7 +67,7 @@ export function InboxToolbar({ scope, search = '', onSearch, channel = '', onCha
 export function FeedbackFrame({ children, disabled = false }: { children: ReactNode; disabled?: boolean }) {
   const navigate = useNavigate()
   return <>
-    <PageHeader title="Operator" actions={<GlassLink />} />
+    <PageHeader title="Operator" />
     <div className="op-page">
       <Tabs value="feedback" label="Operator views" items={useOperatorTabs()} disabled={disabled} onValueChange={value => { if (value !== 'feedback') navigate(operatorTabPath(value)) }} />
       {children}
@@ -75,7 +75,7 @@ export function FeedbackFrame({ children, disabled = false }: { children: ReactN
   </>
 }
 /** The menu's place in the header (Your agents, ../operator/agents), held while the inbox loads. */
-export const SupportMenuSkeleton = () => <IconButton label="Support menu" disabled><MoreHorizontal size={16} /></IconButton>
+export const SupportMenuSkeleton = () => <Button variant="ghost" disabled>Your agents</Button>
 export function SupportInboxSkeleton({ scope, view, channel }: { scope: InboxScope; view: InboxView; channel: Channel | '' }) {
   const body = <LoadingRegion label={scope === 'feedback' ? 'Loading agent feedback' : 'Loading support conversations'}><div className="sinbox-page">
     <InboxTabs view={view} counts={null} disabled />

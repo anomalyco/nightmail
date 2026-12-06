@@ -43,9 +43,6 @@
 .domains-table .domain-name-cell .domain-name { min-width: 0; }
 .domain-badge { flex: none; padding: 0 var(--space-6); border-radius: var(--radius-xs); background: var(--color-chip); color: var(--color-muted); font-size: var(--text-label); line-height: 18px; white-space: nowrap; }
 .domain-builtin-copy { max-width: 64ch; margin: 0; }
-.domain-setup-link { text-decoration-line: underline; text-decoration-thickness: from-font; text-underline-offset: .18em; text-decoration-color: var(--color-border-strong); }
-@media (hover: hover) and (pointer: fine) { .domain-setup-link:hover { color: var(--color-text); text-decoration-color: currentColor; } }
-.domain-setup-link:focus-visible { color: var(--color-text); text-decoration-color: currentColor; }
 .settings-cell, .settings-webhook-events { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .settings-card-end { flex: none; width: 44px; height: 44px; }
 .settings-webhook-name { display: flex; flex-direction: column; min-width: 0; }

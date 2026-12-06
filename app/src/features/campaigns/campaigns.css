@@ -58,7 +58,13 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 @media (min-width: 900px) {
   body:has(.campaign-compose-page) .page-surface > :is(.standing-banner, .page-notice) { display: none; }
   .studio-notices:not(:empty) { display: flex; flex-direction: column; gap: var(--space-8); max-width: 680px; margin: 0 auto var(--space-16); }
-  .studio-notices > .standing-banner { margin: 0; }
+  .studio-notices > .standing-banner { align-items: flex-start; margin: 0; }
+  /* .studio-notices is clamped to the 680 px sheet even on wide viewports, so let banner copy wrap instead of clipping its link past Dismiss. */
+  .studio-notices .standing-banner__text > p { white-space: normal; text-overflow: clip; }
+  .studio-notices .standing-banner__text > .standing-banner__did { height: auto; }
+  .studio-notices .standing-banner__text > .standing-banner__what { display: -webkit-box; height: calc(2 * var(--leading-sm)); -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+  .studio-notices .standing-banner__text > .standing-banner__what:has(.ui-skeleton-block) { display: flex; align-items: flex-start; padding-top: var(--space-4); }
+  .studio-notices :is(.billing-banner, .setup-banner, .policy-banner) .standing-banner__text > .standing-banner__what { display: block; height: auto; -webkit-line-clamp: unset; }
 }
 /* What sits on the sheet (the mail header rows, a phone's toolbar, the attachments, the fallbacks, their loading
    states) takes the light theme's steps and inks in either theme. */
@@ -334,12 +340,9 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
   .campaign-compose-page .composer-skeleton-tools { display: none; }
 }
 @media (min-width: 1150px) {
-  /* Docked: the panel's place is kept from the first frame (the loading studio draws it too), so nothing moves as it
-     mounts; closing it gives the desk back. */
-  .composer-inspector:is([data-docked], .composer-skeleton-panel) { z-index: 5; box-shadow: none; }
-  .campaign-compose-page .composer-inspector.composer-skeleton-panel { display: block; }
-  .campaign-compose-workspace { padding-inline-end: var(--studio-panel); }
-  .campaign-compose-workspace:has(.composer-inspector[data-closed]) { padding-inline-end: 0; }
+  /* Docked only once opened: cold load stays centred without an empty Style column beside the sheet. */
+  .composer-inspector[data-docked] { z-index: 5; box-shadow: none; }
+  .campaign-compose-workspace:has(.composer-inspector[data-docked]:not([data-closed])) { padding-inline-end: var(--studio-panel); }
 }
 /* Review: the same bar, then recipients and the message with room between them. */
 .campaign-review { display: flex; flex-direction: column; min-height: 100%; }

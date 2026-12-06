@@ -33,14 +33,19 @@ function history(h: CampaignReadiness['history']['domain']) {
 export type PlanChoice = 'plan' | 'manual'
 export type Consent = { confirmed: boolean; source: string }
 
-export function ReadinessPanel({ readiness, start, choice, onChoice, consent, onConsent, needsConsent, disabled }: { readiness: CampaignReadiness; start: number; choice: PlanChoice; onChoice: (choice: PlanChoice) => void;
-  consent: Consent; onConsent: (consent: Consent) => void; needsConsent: boolean; disabled: boolean }) {
+const readyRedundant = new Set(['NEW_DOMAIN', 'NEW_HERE', 'NO_HISTORY'])
+
+export function ReadinessPanel({ readiness, start, choice, onChoice, consent, onConsent, needsConsent, disabled, checksToFix = 0 }: { readiness: CampaignReadiness; start: number; choice: PlanChoice; onChoice: (choice: PlanChoice) => void;
+  consent: Consent; onConsent: (consent: Consent) => void; needsConsent: boolean; disabled: boolean; checksToFix?: number }) {
   const { verdict, plan, list, domain } = readiness
   const share = (part: number | null) => part === null || !list.recipients ? null : percent(part / list.recipients, 0)
   const listLine = [`${number(list.recipients)} ${list.recipients === 1 ? 'recipient' : 'recipients'}`, list.risky ? `${number(list.risky)} risky skipped` : null,
     share(list.neverMailed) && `${share(list.neverMailed)} never mailed`, list.lastImport && `last import ${dayLabel(Date.parse(list.lastImport.at))} (${number(list.lastImport.contacts)})`].filter(Boolean).join(' · ')
+  const heading = verdict === 'ready' && checksToFix > 0 ? 'No pacing required' : titles[verdict]
+  const tone = verdict === 'ready' && checksToFix > 0 ? 'neutral' : tones[verdict]
+  const findings = (readiness.findings ?? readiness.reasons).filter(reason => verdict !== 'ready' || !readyRedundant.has(reason.code))
   return <section className="send-readiness" aria-label="Send readiness">
-    <p className="campaign-note" data-tone={tones[verdict]}><strong>{titles[verdict]}</strong></p>
+    <p className="campaign-note" data-tone={tone}><strong>{heading}</strong></p>
     {readiness.summary && <p className="send-readiness__summary">{readiness.summary}</p>}
     {plan && <>
       <Tabs label="How to send" value={choice} disabled={disabled} onValueChange={value => onChoice(value as PlanChoice)} items={[{ value: 'plan', label: 'Recommended plan' }, { value: 'manual', label: 'Your own pace' }]} />
@@ -65,6 +70,6 @@ export function ReadinessPanel({ readiness, start, choice, onChoice, consent, on
       <dt>List</dt><dd>{listLine}</dd>
       {readiness.sizeJump !== null && readiness.sizeJump > 1 && <><dt>Size</dt><dd>{number(Math.round(readiness.sizeJump))}× this domain’s largest campaign</dd></>}
     </dl>
-    {(readiness.findings ?? readiness.reasons).length > 0 && <ul className="campaign-notes" aria-label="What the review found">{(readiness.findings ?? readiness.reasons).map(reason => <li key={reason.code} className="campaign-note"><span>{reason.message}</span></li>)}</ul>}
+    {findings.length > 0 && <ul className="campaign-notes" aria-label="What the review found">{findings.map(reason => <li key={reason.code} className="campaign-note"><span>{reason.message}</span></li>)}</ul>}
   </section>
 }

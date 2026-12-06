@@ -117,8 +117,7 @@ export function CampaignProgress({ campaign }: { campaign: Campaign }) {
 
 /**
  * Review's estimate of how long sending takes with the pacing being chosen: the API's send estimate (the region's rate and
- * where the sender starts on the ramp) through the model the API estimates with. One line, its height held while the
- * audience is still being counted.
+ * where the sender starts on the ramp) through the model the API estimates with. Returns null when empty so review keeps no blank gap.
  */
 export function SendEstimateLine({ campaign, recipients, start, perDay, rateShare }: { campaign: Campaign; recipients: number | null; start: number; perDay: number | null; rateShare: number }) {
   const estimate = campaign.sendEstimate, left = recipients ?? estimate?.recipients ?? null
@@ -129,6 +128,7 @@ export function SendEstimateLine({ campaign, recipients, start, perDay, rateShar
   const takes = !span ? '' : span === 'in under a minute' ? 'Takes under a minute' : `Takes ${span.replace(/^in /, 'about ')}`
   const ramping = ramp ? `ramps up from ${number(ramp.ceilingPerHour)} an hour` : ''
   const text = takes ? `${takes}${ramping ? `: it ${ramping}` : ''}.` : ramping ? `It ${ramping}.` : ''
+  if (!text) return null
   return <p className="review-detail campaign-send-estimate" title={finish === null ? undefined : `Last recipients go out about ${atUtc(new Date(finish).toISOString())}`}>{text}</p>
 }
 

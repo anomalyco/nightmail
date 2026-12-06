@@ -81,7 +81,7 @@ function graphNodes(graph: Graph, inputs: GraphInputs) {
     const issues = inputs.issues?.get(step.node), name = step.node
     if (step.kind === 'send') {
       const email = inputs.emails?.get(step.node)
-      if (email) return { name, kind: 'send', title: <WrittenSubject text={email.subject} />, label: email.subject, lines: emailLines(email, inputs.shared), counts: sendCounts(inputs.counts?.get(step.node)), skip: step.skipTag, issues, onOpen: inputs.open && (() => inputs.open!(step.node)) }
+      if (email) return { name, kind: 'send', title: <WrittenSubject text={email.subject} />, label: email.subject, lines: emailLines(email, inputs.shared), counts: sendCounts(inputs.counts?.get(step.node), step.skipTag), skip: step.skipTag, issues, onOpen: inputs.open && (() => inputs.open!(step.node)) }
       const written = !step.templateId ? undefined : inputs.drafts?.get(step.templateId) ?? undefined
       return { name, kind: 'send', title: written === undefined ? <span className="muted">Email</span> : <WrittenSubject text={written} />, label: written ?? 'no subject yet', skip: step.skipTag, issues }
     }

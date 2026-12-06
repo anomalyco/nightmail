@@ -45,7 +45,7 @@ export const listColumns: SkeletonColumn[] = [
 ]
 // The loaded table's own columns (segments.tsx), so the route skeleton and the list agree.
 export const segmentColumns: SkeletonColumn[] = [
-  { key: 'name', label: 'Name', width: '32%', card: 'title' },
+  { key: 'name', label: 'Name', width: '22%', card: 'title' },
   { key: 'rule', label: 'Conditions', card: 'line' },
   { key: 'updatedAt', label: 'Updated', width: 124, card: 'hide' },
 ]
@@ -56,7 +56,6 @@ export const topicColumns: SkeletonColumn[] = [
   { key: 'default', label: 'Who gets it', width: 280, card: 'line' },
   // How many chose: out of a topic everyone gets, in to an opt-in one. A dash until counted, so the row never moves.
   { key: 'count', label: <span title="How many have opted out of a topic everyone gets, or in to an opt-in one, counted when the page opened">Choices</span>, width: 132, align: 'right', card: 'line' },
-  { key: 'created', label: 'Created', width: 124, card: 'hide' },
   { key: 'actions', label: '', width: 56, align: 'right', skeleton: <span />, card: 'end' },
 ]
 export const activityColumns: SkeletonColumn[] = [
