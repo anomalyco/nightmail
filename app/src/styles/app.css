@@ -64,24 +64,18 @@ button svg:not(:where(.ui-icon)), .ui-button svg:not(:where(.ui-icon)) { width: 
 /* The score card's place keeps its height from the first paint; while its code loads it is the card's neutral tile. */
 .sidebar-score-slot { height: 64px; }
 .sidebar-score-slot:empty { border-radius: var(--radius-sm); background: var(--score-neutral); }
-/* The command bar, on the frame: where you are (workspace / page), the quick jumper in the middle (a solid field), then
-   the search hint and the theme. */
+/* The command bar, on the frame: the quick jumper in the middle (a solid field) and the theme switch at the end. */
 .topbar { position: fixed; top: 0; right: 0; left: var(--sidebar-width); z-index: 15; display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 380px) minmax(0, 1fr); align-items: center; gap: var(--space-16); height: var(--topbar-height); padding: 0 var(--space-12) 0 var(--space-16); background: var(--color-deep); }
-.topbar__crumbs { display: flex; align-items: center; gap: var(--space-8); min-width: 0; font-size: var(--text-md); line-height: 18px; white-space: nowrap; }
-.topbar__workspace { min-width: 0; overflow: hidden; color: var(--color-muted); text-overflow: ellipsis; }
-.topbar__sep { flex: none; color: var(--color-faint); }
-.topbar__section { flex: none; color: var(--color-text); font-weight: var(--font-weight-medium); }
-.command-trigger { display: flex; align-items: center; gap: var(--space-8); width: 100%; height: 28px; padding: 0 var(--space-6) 0 var(--space-8); border: 0; border-radius: var(--radius-sm); background: var(--color-control); color: var(--color-faint); font-size: var(--text-md); line-height: 18px; text-align: left; cursor: pointer; }
+.command-trigger { grid-column: 2; display: flex; align-items: center; gap: var(--space-8); width: 100%; height: 28px; padding: 0 var(--space-6) 0 var(--space-8); border: 0; border-radius: var(--radius-sm); background: var(--color-control); color: var(--color-faint); font-size: var(--text-md); line-height: 18px; text-align: left; cursor: pointer; }
 .command-trigger > span { flex: 1; color: var(--color-muted); white-space: nowrap; }
 /* Its ⌘K cap is set into the field. */
 .command-trigger > .ui-kbd { background: var(--color-kbd-inset); }
 @media (hover: hover) and (pointer: fine) { .command-trigger:hover { background: var(--color-control-hover); color: var(--color-muted); } }
 .command-trigger:focus-visible { background: var(--color-control-focus); color: var(--color-muted); }
 .command-trigger:active { background: var(--color-control-pressed); }
-.topbar__end { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-4); min-width: 0; }
-.topbar__hint { display: inline-flex; align-items: center; gap: var(--space-6); margin-right: var(--space-8); color: var(--color-faint); font-size: var(--text-xs); white-space: nowrap; }
+.topbar__end { grid-column: 3; display: flex; align-items: center; justify-content: flex-end; gap: var(--space-4); min-width: 0; }
 .topbar .theme-toggle { width: 28px; height: 28px; }
-@media (max-width: 1100px) { .topbar { grid-template-columns: minmax(0, 1fr) minmax(200px, 300px) auto; } .topbar__hint { display: none; } }
+@media (max-width: 1100px) { .topbar { grid-template-columns: minmax(0, 1fr) minmax(200px, 300px) minmax(0, 1fr); } }
 /* The command menu (components/CommandMenu.tsx): the field is its header (the dialog's title is for screen readers), then
    the list at a fixed height, so the menu never jumps as you type, and the keys that drive it. It's reached for many
    times a day, so it opens and closes on the next frame with nothing animated. */
@@ -462,8 +456,10 @@ body:has(:is(.ui-sheet, .ui-dialog--sheet, .support-panel--sheet[data-open])) .s
 .support-launcher::before { content: ''; position: absolute; top: var(--space-6); right: var(--space-6); width: 7px; height: 7px; border-radius: 50%; background: var(--color-on-accent); opacity: 0; transform: scale(.4); transition: opacity 160ms ease-out, transform 240ms var(--ease-out-strong); pointer-events: none; }
 .support-launcher[data-unread]::before { opacity: 1; transform: none; }
 @media (prefers-reduced-motion: reduce) { .support-launcher__icons > .ui-icon, .support-launcher::before { transition: none; } }
-/* Every page's last line (pagination, a form's buttons) scrolls clear of the launcher: the page ends with room for it. */
+/* Every page's last line (pagination, a form's buttons, table footers) scrolls clear of the launcher: the page ends with room for it. */
 .app-shell--support .page-surface { padding-bottom: calc(var(--help-size) + var(--space-16) + var(--space-8)); }
+.app-shell--support:not(.app-shell--compact) .page-surface > :is(.settings-page, .hosted-settings, .op-page) { padding-bottom: var(--space-16); }
+.app-shell--support:not(.app-shell--compact) .glass-feed__list { padding-bottom: var(--help-clear); }
 .app-shell--support.app-shell--compact .page-surface { padding-bottom: calc(var(--help-size) + var(--space-12) + var(--space-16)); }
 /* Overview, Logs and an email run full bleed (no page gutter, above). Overview in one column (960px or less, or its side
    column hidden) ends with Latest emails, which runs to the window's bottom under the launcher: it keeps that room below
@@ -471,10 +467,12 @@ body:has(:is(.ui-sheet, .ui-dialog--sheet, .support-panel--sheet[data-open])) .s
    ends well above the launcher. */
 @media (max-width: 960px) { .app-shell--support:not(.app-shell--compact) .ov-latest { margin-bottom: calc(var(--help-size) + var(--space-16) + var(--space-8)); } }
 @media (min-width: 961px) { :root[data-overview-panel='hidden'] .app-shell--support:not(.app-shell--compact) .ov-latest { margin-bottom: calc(var(--help-size) + var(--space-16) + var(--space-8)); } }
-/* What stays in place instead of scrolling keeps its controls left of the launcher: Logs' pagination at the foot of its
-   full-height table, and on a phone the bars that stick above the tab bar (a form's buttons, the inbox's reply box),
-   which then end beside it. */
-.app-shell--support:not(.app-shell--compact) .logs-page .ui-pagination { padding-right: calc(var(--help-width) + var(--space-8)); }
+/* What stays in place instead of scrolling (or sits at the bottom right on load) keeps its controls left of the
+   launcher: table pagination across desktop pages, the support conversation composer bar, and on a phone the bars that
+   stick above the tab bar (a form's buttons, the inbox's reply box). */
+.app-shell--support:not(.app-shell--compact) .page-surface .ui-pagination { padding-right: calc(var(--help-width) + var(--space-12)); }
+.app-shell--support:not(.app-shell--compact) .sinbox-composer__bar { padding-right: max(var(--space-8), calc(var(--help-right) + var(--help-width) + var(--space-12) - var(--space-24))); }
+.app-shell--support.app-shell--compact .sinbox-composer__bar { padding-right: max(var(--space-8), calc(var(--help-right) + var(--help-width) + var(--space-8) - var(--page-pad, var(--space-16)))); }
 .app-shell--support.app-shell--compact .form-actions { padding-right: calc(var(--help-right) + var(--help-width) + var(--space-8)); }
 .app-shell--support.app-shell--compact .mailbox-composer { padding-right: calc(var(--help-right) + var(--help-width) + var(--space-8) - var(--page-pad, var(--space-16))); }
 /* Toasts and an agent's waiting card stack above the launcher, on its right edge (a phone: full width, above it); while the

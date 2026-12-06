@@ -292,8 +292,8 @@
   /* An invalid field: a solid danger-tinted fill, its message in red under it. */
   --color-control-invalid: #FBEBEB;
   --color-control-invalid-focus: #F6DCDC;
-  /* The selected segment of a segmented switch; an unticked checkbox's or radio's fill (with no edge, the fill alone keeps
-     3:1 against every surface it sits on, WCAG 1.4.11); a keycap set into a control. */
+  /* The selected segment of a segmented switch; an unticked checkbox border / radio fill (keeps 3:1+ against every
+     surface it sits on, WCAG 1.4.11); a keycap set into a control. */
   --color-segment: #FFFFFF;
   --color-checkbox: #858585;
   --color-checkbox-focus: #666666;
