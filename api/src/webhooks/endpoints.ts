@@ -505,8 +505,8 @@ async function requestConfirmation(c: Ctx, tx: DbExecutor, w: string, endpointId
   const url = `${forwardBase(origin)}/confirm/${token}`, subject = `Confirm email forwarding from ${box.address}`;
   const asked = `${box.address} would like to forward the email it receives to ${address}.`, held = 'Nothing is forwarded until you allow it. Forwarded emails arrive with their attachments, and each one has a link to stop.';
   const unknown = `If you don’t recognize this request, ignore this email or choose Decline. Declining stops ${box.address} from asking again for 30 days.`;
-  // The HTML's second link is the address itself, for a reader whose client won't follow the button.
-  const { html } = renderNotice({ subject, lines: [asked, held], action: { label: 'Review the request', url }, secondary: { label: url, url }, why: `The link works for 24 hours. ${unknown}` }, c.env.config.publicUrl);
+  // Plain-text part carries the raw confirmation URL; HTML stays focused on the single action button.
+  const { html } = renderNotice({ subject, lines: [asked, held], action: { label: 'Review the request', url }, why: `The link works for 24 hours. ${unknown}` }, c.env.config.publicUrl);
   await sendFromMailbox(c.env, tx, {
     // The workspace's own request, from a sender senderBox chose (store.ts workspaceSender).
     asWorkspace: true,
