@@ -302,8 +302,6 @@ export function AppShell() {
   const commands = useMemo<Command[]>(() => commandLinks.map(([path, title]) => ({ id: commandId(path), path, title, section: 'Pages', icon: glyphOf(path), words: pageWords[path], locked: locked(path),
     shortcut: goKeys[path] ? { keys: ['G', goKeys[path]], label: `G then ${goKeys[path]}` } : undefined, run: () => navigate(path) })), [commandLinks.map(([path, title]) => `${path}:${title}`).join('\n'), access.canAdminister, navigate]) // eslint-disable-line react-hooks/exhaustive-deps
   const grouped = groups.map(([name]) => ({ name, links: links.filter(([path]) => groupOf(path) === name) })).filter(group => group.links.length)
-  const section = links.find(([path]) => on(path) ?? (location.pathname === path || location.pathname.startsWith(`${path}/`)))?.[1] ?? 'Overview'
-  const workspaceName = access.multiTenant ? session?.identity?.workspaces?.find(item => item.id === session?.identity?.workspaceId)?.name ?? 'Workspace' : regionId || productName
   const overlays = <><AgentWaiting />{connectHost}{support.mode && <><SupportLauncher chat={support} /><SupportHost chat={support} /></>}{notesOn && <UiNotesLayer />}<CommandMenu open={commandOpen} onOpenChange={setCommandOpen} pages={commands} help={help} signOut={signOut} /></>
   const main = <main ref={content} id="main-content" className="page-surface" tabIndex={-1}>{session?.notice && <div className="page-notice"><Alert tone="danger" title="Invitation not accepted" onDismiss={session.dismissNotice}>{session.notice}</Alert></div>}
     <Notices />
@@ -344,10 +342,8 @@ export function AppShell() {
       <div className="sidebar-footer"><SidebarActions />{footer}</div>
     </aside>
     <header className="topbar">
-      <nav className="topbar__crumbs" aria-label="Breadcrumb"><span className="topbar__workspace" data-private title={workspaceName}>{workspaceName}</span><span className="topbar__sep" aria-hidden="true">/</span><span className="topbar__section" aria-current="page">{section}</span></nav>
       <button type="button" className="command-trigger" aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K" onClick={() => setCommandOpen(true)}><Icon icon={Search} size="sm" /><span>Search or jump…</span><Kbd>{commandKey}</Kbd></button>
       <div className="topbar__end">
-        <span className="topbar__hint" aria-hidden="true"><Kbd>/</Kbd>Search</span>
         <ThemeToggle />
       </div>
     </header>

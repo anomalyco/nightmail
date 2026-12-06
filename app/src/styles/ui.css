@@ -130,12 +130,14 @@ a.ui-button:focus-visible { text-decoration: none; }
 .ui-check-field { display: inline-flex; align-items: center; gap: var(--space-8); min-height: var(--control-height); }
 .ui-check-field label { cursor: pointer; }
 .ui-check-field:has([disabled]) label { color: var(--color-muted); cursor: not-allowed; }
-/* An unticked box is a solid fill strong enough to read on any surface; ticked, the text colour. Focus is a stronger fill. */
-.ui-checkbox { display: inline-flex; align-items: center; justify-content: center; width: var(--space-16); height: var(--space-16); padding: 0; border: 0; border-radius: var(--radius-xs); background: var(--color-checkbox); flex-shrink: 0; }
-.ui-checkbox[data-state='checked'] { background: var(--color-contrast); color: var(--color-on-contrast); }
+/* An unticked box is hollow with a crisp neutral border (3:1+ against every surface); ticked, the contrast fill. */
+/* stylelint-disable-next-line nightmail/borderless -- an unticked checkbox must read as hollow rather than filled or disabled, while keeping 3:1+ contrast (WCAG 1.4.11) */
+.ui-checkbox { display: inline-flex; align-items: center; justify-content: center; width: var(--space-16); height: var(--space-16); padding: 0; border: 1.5px solid var(--color-checkbox); border-radius: var(--radius-xs); background: transparent; flex-shrink: 0; }
+.ui-checkbox[data-state='checked'] { border: 0; background: var(--color-contrast); color: var(--color-on-contrast); }
 .ui-checkbox > span { display: flex; }
-@media (hover: hover) and (pointer: fine) { .ui-checkbox[data-state='unchecked']:hover:enabled { background: var(--color-checkbox-focus); } }
-.ui-checkbox[data-state]:focus-visible { background: var(--color-checkbox-focus); }
+/* stylelint-disable-next-line nightmail/borderless -- deepen the unticked checkbox border on pointer hover */
+@media (hover: hover) and (pointer: fine) { .ui-checkbox[data-state='unchecked']:hover:enabled { border-color: var(--color-checkbox-focus); background: var(--color-hover); } }
+.ui-checkbox[data-state='unchecked']:focus-visible { background: var(--color-control-focus); }
 .ui-checkbox[data-state='checked']:focus-visible { background: var(--color-contrast-hover); }
 .ui-switch { display: inline-flex; align-items: center; width: 30px; height: 18px; padding: var(--space-2); border: 0; border-radius: var(--radius-xs); background: var(--color-layer-3); flex-shrink: 0; transition: background var(--motion-duration); }
 .ui-switch[data-state='checked'] { background: var(--color-contrast); }
@@ -195,7 +197,7 @@ a.ui-tab { text-decoration: none; }
 .ui-kv__id { display: inline-flex; align-items: center; gap: var(--space-4); max-width: 100%; min-width: 0; margin-block: calc(-1 * var(--space-4)); vertical-align: top; }
 .ui-kv__id code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ui-kv__id .ui-icon-button { width: 24px; height: 24px; }
-.ui-table-scroll { --table-row-height: var(--row-height); width: 100%; overflow-x: auto; }
+.ui-table-scroll { --table-row-height: var(--row-height); --table-head-height: calc(28px + var(--space-2)); width: 100%; overflow-x: auto; }
 /* A table whose cells stack two lines (a name over its caption, a status over its response) takes the roomier row; set on
    the table and its route skeleton alike. */
 .ui-table-scroll.ui-table--two-line { --table-row-height: var(--row-height-two-line); }
@@ -205,9 +207,11 @@ a.ui-tab { text-decoration: none; }
    clear border the fill isn't painted under, background-clip), so the head's bar, a hovered row and a selected row sit
    2 × --row-split apart and their rounded ends never touch. Rows keep their height and nothing moves on hover; set a
    row's fill with background-color, since the background shorthand would paint under the split again. */
-.ui-table th { height: calc(28px + var(--row-split)); padding: var(--space-4) var(--space-12); border-bottom: var(--row-split) solid var(--color-transparent); background-color: var(--color-thead); background-clip: padding-box; color: var(--color-muted); font-family: var(--font-body); font-size: var(--text-xs); line-height: var(--leading-xs); font-weight: var(--font-weight-medium); white-space: nowrap; }
-/* An empty table keeps its header row's height but shows neither its labels nor its bar. */
-.ui-table--empty thead { visibility: hidden; }
+.ui-table th { height: var(--table-head-height); padding: var(--space-4) var(--space-12); border-bottom: var(--row-split) solid var(--color-transparent); background-color: var(--color-thead); background-clip: padding-box; color: var(--color-muted); font-family: var(--font-body); font-size: var(--text-xs); line-height: var(--leading-xs); font-weight: var(--font-weight-medium); white-space: nowrap; }
+/* Collapse the empty header so no dead 30px void sits above the empty state; minRows tables fold --table-head-height into .ui-table-empty to match TableSkeleton for zero CLS. */
+.ui-table--empty thead { display: none; }
+/* Overview's empty Latest emails note shifted up -30px over the old visibility:hidden thead; keep it in bounds now that thead collapses. */
+.ui-table--empty + .ui-table-empty > .ov-latest__empty { top: 0; }
 .ui-table td { height: var(--table-row-height); padding: calc(var(--space-4) - var(--row-split)) var(--space-12); border-block: var(--row-split) solid var(--color-transparent); background-clip: padding-box; vertical-align: middle; overflow-wrap: anywhere; }
 /* The fill's corners stay round: a corner beside the split is that much taller outside it. */
 .ui-table :is(th, td):first-child { border-start-start-radius: var(--radius-sm); border-end-start-radius: var(--radius-sm) var(--cell-radius-y); }
