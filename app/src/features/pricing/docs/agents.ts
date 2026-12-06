@@ -68,7 +68,7 @@ export function emailForAgents(): Doc {
     `${lead}, and ${shown.length} others from ${money(lowest)}.`,
   ], 160, 140)
   return {
-    path, title: 'Email for AI agents', searchTitle, description, h1, answer: [[caption]], caption: [`Per ${AGENT_SIZES[1]} agent inboxes, ${m.receivedPerInbox} in and ${m.sentPerInbox} out each · checked ${when.replaceAll(' ', '\u00a0')}`], sections, questions: [],
+    path, title: 'Email for AI agents', searchTitle, description, h1, answer: [[caption]], caption: [`${AGENT_SIZES[1]} agent inboxes, ${m.receivedPerInbox} in, ${m.sentPerInbox} out each a month · checked ${when.replaceAll(' ', '\u00a0')}`], sections, questions: [],
     cardWords: { lines: [`${productName} ${middle.ours}.`, `${shown.length} others from ${money(lowest)}.`], caption: fitWords([`${AGENT_SIZES[1]} agent inboxes, ${each}, checked ${when}.`, `${AGENT_SIZES[1]} agent inboxes, checked ${when}.`], 70) },
     sources: [], cited, copy: { sections: copySections, questions: [], sources: all, related: [] },
     related: [

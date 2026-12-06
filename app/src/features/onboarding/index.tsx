@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useIsFetching, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useGuardedMutation } from '../../lib/single-flight'
-import { ArrowLeft, ArrowRight, Check, ChevronRight, LogOut, Send, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Check, ChevronRight, Send, X } from 'lucide-react'
 import { Alert, Button, ErrorState, ErrorText, Field, Input, useToast } from '../../components/ui'
 import { LiveStatus } from '../../components/motion'
 import { BootLoader } from '../../components/BootLoader'
@@ -87,7 +87,6 @@ export function OnboardingPage({ stage }: { stage: NonNullable<OnboardingStage> 
       <div className="onboarding-header-actions">
         <div className="onboarding-workspace"><AccountSwitcher help={support.mode ? () => support.setOpen(true) : null} /></div>
         <ThemeToggle />
-        <Button variant="ghost" className="onboarding-signout" title="Sign out" onClick={() => void session?.logout()}><LogOut size={16} aria-hidden /><span className="onboarding-signout-label">Sign out</span></Button>
       </div>
     </header>
     <main id="main-content" className="page-surface onboarding-surface" tabIndex={-1}>
