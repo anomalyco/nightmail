@@ -48769,6 +48769,29 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(await f.inboxes(p.id), []);
       assert.deepEqual(await deliveryRows(), before);
       assert.deepEqual((await f.rpc(p)).body, { recorded: 1, queued: 0 }, 'A receipt in any state counts.');
+      // Hosted, the content classifier reads our own mail server's mail too: clean mail is delivered as received, flagged mail
+      // is spam and never forwarded, and its line names IDs, the score and the threshold only.
+      const prior = { screen: runtime.config.screen, hostedScreen: runtime.config.hostedScreen }, real = globalThis.fetch, warned: Json[] = [];
+      let score = 0.1, asked = 0;
+      Object.assign(runtime.config, { hostedScreen: true, screen: { mode: 'reject', jevf: { endpoint: 'https://screen.fixture.invalid/v1', apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } } });
+      // Swapped by hand: a second mock of the fixture's own fetch mock would put the fixture's back once the test ends.
+      const realWarn = console.warn;
+      globalThis.fetch = (async (url: any, init: any) => String(url).startsWith('https://screen.fixture.invalid/') ? (asked++, Response.json({ answers: { harm: { noul: score } } })) : real(url, init)) as typeof globalThis.fetch;
+      console.warn = (line: string) => { try { warned.push(JSON.parse(line)); } catch {} };
+      try {
+        for (const [answer, spam] of [[0.1, false], [0.95, true]] as const) {
+          score = answer;
+          const screened = f.stage(mxMessage(to, 'Confirm your bank password.\r\n'), [to]);
+          assert.deepEqual((await f.rpc(screened)).body, { recorded: 1, queued: 1 });
+          await f.ingest(screened.id);
+          const [m] = await f.messages(screened.id);
+          assert.deepEqual([m.spam, m.verdicts.spam, spam ? m.verdicts.forwardEligible : false, (await f.inboxes(screened.id)).length], [spam, spam ? 'FAIL' : 'PASS', false, 1], String(answer));
+        }
+        assert.equal(asked, 2);
+        const flagged = warned.filter(l => l.code === 'INBOUND_SCREEN_SPAM');
+        assert.deepEqual(flagged.map(l => [l.workspaceId, l.ownMx, l.score, l.threshold]), [[f.wid, true, 0.95, 0.7]]);
+        assert.doesNotMatch(JSON.stringify(flagged), /@|Hello|bank|Confirm/);
+      } finally { globalThis.fetch = real; console.warn = realWarn; Object.assign(runtime.config, prior); await (await import('./src/screening/calls.js')).flushScreenCalls(runtime.db); }
     });
   });
   // Node job hints: doubles replace driver I/O, including operations whose promises never settle.
@@ -52976,8 +52999,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         switch(cmd.constructor.name){
           case 'ListObjectsV2Command': assert.equal(i.Prefix,'staging/');assert.ok(i.MaxKeys<=1000);page++;return i.StartAfter?{Contents:[listed('spoof')]}:{Contents:[listed('orphan')],IsTruncated:true};
           case 'HeadObjectCommand': if(mid==='denied')throw Object.assign(Error(),{name:'AccessDenied'});if(mid==='unavailable')throw Error('synthetic temporary outage');return {ContentLength:raw.get(mid)!.length,ETag:'"fixture"'};
-          // The reply path's header probe of mail that would be quarantined as spam reads the first 64 KiB (pipeline.ts planIngest).
-          case 'GetObjectCommand': if(i.Range==='bytes=0-65535')return {Body:{transformToByteArray:async()=>raw.get(mid)!}};if(i.Range)assert.equal(i.Range,'bytes=0-16383');assert.equal(i.IfMatch,'"fixture"');await onGet?.(mid);return {Body:{transformToByteArray:async()=>raw.get(mid)!}};
+          // The reply path's header probe of mail that would be quarantined as spam reads the first 64 KiB, and the content
+          // classifier the first 256 KiB (pipeline.ts planIngest).
+          case 'GetObjectCommand': if(i.Range==='bytes=0-65535')return {Body:{transformToByteArray:async()=>raw.get(mid)!}};
+            if(i.Range==='bytes=0-262143'){screenReads.push(mid);return {Body:{transformToByteArray:async()=>new Uint8Array(raw.get(mid)!.subarray(0,262144))}};}if(i.Range)assert.equal(i.Range,'bytes=0-16383');assert.equal(i.IfMatch,'"fixture"');await onGet?.(mid);return {Body:{transformToByteArray:async()=>raw.get(mid)!}};
           case 'CopyObjectCommand': if(i.Key.startsWith('quarantine/')){if(quarantineDenied)throw Object.assign(Error(),{name:'AccessDenied'});if(i.Key.endsWith('spoof'))assert.equal(i.CopySourceIfMatch,'"fixture"');quarantined.push(i.Key);}if(i.CopySource.endsWith('/large')){assert.equal(i.CopySourceIfMatch,'"large"');assert.equal(i.TaggingDirective,'REPLACE');assert.equal(i.Tagging,'bane-kind=raw');largeReads.push('copy');}return {};
           case 'PutObjectTaggingCommand':await onTag?.();parts.push({tagged:i.Key,tags:i.Tagging});return {};
           case 'CreateMultipartUploadCommand':assert.equal(i.Tagging,'bane-kind=raw');return {UploadId:'upload'};
@@ -52989,6 +53014,22 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           default:throw Error(cmd.constructor.name);
         }
       });
+      // The content classifier (Hosted): every request is answered with `answer`, a harm score, an HTTP status or 'hang' (until the deadline).
+      const screenReads:string[]=[],screenAsked:Json[]=[];
+      const screening=async<T,>(answer:number|{status:number}|'hang',work:()=>Promise<T>,mode:'reject'|'flag'='reject')=>{
+        const prior={screen:runtime.config.screen,hostedScreen:runtime.config.hostedScreen},real=globalThis.fetch;
+        Object.assign(runtime.config,{hostedScreen:true,screen:{mode,jevf:{endpoint:'https://screen.fixture.invalid/v1',apiKey:'fixture',model:'fixture',threshold:0.7,deadlineMs:500,maxConcurrency:8}}});
+        // Swapped by hand: a second mock of the fixture's own fetch mock would put the fixture's back once the test ends.
+        globalThis.fetch=(async(url:any,init:any)=>{
+          if(!String(url).startsWith('https://screen.fixture.invalid/'))return real(url,init);
+          screenAsked.push(JSON.parse(init.body));
+          if(answer==='hang')return new Promise((_,reject)=>init.signal.addEventListener('abort',()=>reject(init.signal.reason)));
+          if(typeof answer==='object')return new Response('',{status:answer.status});
+          return Response.json({model:'fixture',answers:{harm:{noul:answer}}});
+        }) as typeof fetch;
+        // Its classifier requests are written now (as a job drain writes them), not by a later test's drain.
+        try{return await work();}finally{globalThis.fetch=real;Object.assign(runtime.config,prior);await (await import('./src/screening/calls.js')).flushScreenCalls(runtime.db);}
+      };
       await t.test('inbound staging sweep resumes, recovers only an object-bound SES trace, and quarantines ambiguity',async()=>{
         const {JobDeferred}=await import('./src/core/jobs.js');
         const trace=(id:string)=>`Received: from mx.invalid\r\n by inbound-smtp.${REGION}.amazonaws.com with SMTP id ${id}  \r\n for blind@receive.example; ${old.toUTCString()}\r\n`;
@@ -53014,6 +53055,59 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal((await db.query("SELECT FROM mail_receipts WHERE workspace_id=$1 AND status='failed' AND processed_at IS NOT NULL AND error IN ('MAILBOX_VIRUS_QUARANTINED','MAILBOX_SPAM_QUARANTINED')",[wid])).rowCount,8);
         await recoverMailReceipts(runtime);await run('mailbox.ingest',{sesMessageId:'unsafe-GRAY'});assert.equal(quarantined.filter(k=>k==='quarantine/unsafe-GRAY').length,1);
         assert.equal((await db.query("SELECT FROM mail_messages WHERE workspace_id=$1 AND ses_message_id LIKE ANY(ARRAY['unsafe-%','spam-%'])",[wid])).rowCount,0);ok(await local('PATCH','/v1/inbound/policy',{spam:'store'},'live'));
+      });
+      await t.test('content classifier: Hosted mail SES passed is screened from its first bytes, flagged mail is spam, and an outage delivers it',async()=>{
+        const mime=(mid:string,body:string,type='text/plain')=>[`From: Pat Sender <pat@example.net>`,'To: a@receive.example','Subject: Account notice',`Message-ID: <${mid}@example.net>`,`Date: ${new Date().toUTCString()}`,
+          'MIME-Version: 1.0',`Content-Type: ${type}; charset=utf-8`,'',body].join('\r\n');
+        const take=async(mid:string,body:string,o:{type?:string;scans?:Json}={})=>{
+          raw.set(mid,Buffer.from(mime(mid,body,o.type)));await submit(mid,['a@receive.example'],'Account notice',{...cleanScans,...o.scans});
+          await run('mailbox.ingest',{sesMessageId:mid});
+          const m=(await db.query('SELECT id,spam,verdicts,size_bytes FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];
+          const receipt=(await db.query('SELECT status,error FROM mail_receipts WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];
+          return {m,receipt};
+        };
+        // Without a Hosted classifier nothing is read or asked.
+        const plain=await take('screen-off','Hello there.');
+        assert.deepEqual([plain.m.spam,plain.m.verdicts.spam,screenReads,screenAsked.length],[false,'PASS',[],0]);
+        // Clean: delivered as SES judged it, and forwardable.
+        const clean=await screening(0.1,()=>take('screen-clean','Your order shipped today.'));
+        assert.deepEqual([clean.m.spam,clean.m.verdicts.spam,clean.m.verdicts.forwardEligible,screenReads,screenAsked.length],[false,'PASS',true,['screen-clean'],1]);
+        assert.deepEqual(screenAsked[0].state.email,{from:'Pat Sender <pat@example.net>',kind:'inbound',subject:'Account notice',body:'Your order shipped today.'});
+        // Flagged, the spam policy stores it: spam (its inboxes' Junk), marked as SES's spam verdict marks it, and never forwarded.
+        const flagged=await screening(0.95,()=>take('screen-flagged','Confirm your bank password at once.'));
+        assert.deepEqual([flagged.m.spam,flagged.m.verdicts.spam,flagged.m.verdicts.forwardEligible,flagged.receipt.status],[true,'FAIL',false,'processed']);
+        // Flag mode screens without acting.
+        const shadow=await screening(0.95,()=>take('screen-shadow','Confirm your bank password at once.'),'flag');
+        assert.deepEqual([shadow.m.spam,shadow.m.verdicts.spam],[false,'PASS']);
+        // Already spam by SES: the classifier isn't asked or read.
+        const asked=screenAsked.length,read=screenReads.length;
+        const known=await screening(0.95,()=>take('screen-known','Confirm your bank password at once.',{scans:{spamVerdict:{status:'FAIL'}}}));
+        assert.deepEqual([known.m.spam,screenAsked.length,screenReads.length],[true,asked,read]);
+        // An outage, an error status, a bad answer or a timeout delivers the message as SES judged it, in one attempt.
+        for(const [mid,answer] of [['screen-500',{status:500}],['screen-invalid',7],['screen-hang','hang']] as const){
+          const out=await screening(answer,()=>take(mid,'Confirm your bank password at once.'));
+          assert.deepEqual([out.m?.spam,out.m?.verdicts.spam,out.receipt.status],[false,'PASS','processed'],mid);
+        }
+        // Long mail is never refused: 1 MiB of HTML after 200 KiB of text is read from its first 256 KiB, in at most two requests.
+        const html='<html><body>'+'<p>Confirm your bank password at https://login.bank.invalid/verify now.</p>\r\n'.repeat(14_000)+'</body></html>';
+        const long=['--b','Content-Type: text/plain; charset=utf-8','',('Confirm your bank password now. '.repeat(64)+'\r\n').repeat(100),'--b','Content-Type: text/html; charset=utf-8','',html,'--b--',''].join('\r\n');
+        const before=screenAsked.length;
+        const big=await screening(0.95,()=>take('screen-long',long,{type:'multipart/alternative; boundary="b"'}));
+        const requests=screenAsked.slice(before);
+        assert.ok(big.m.size_bytes>1024*1024,'the whole message is stored');
+        assert.deepEqual([big.m.spam,big.m.verdicts.spam,big.receipt.status,requests.length>=1&&requests.length<=2],[true,'FAIL','processed',true]);
+        for(const r of requests)assert.ok(Buffer.byteLength(r.state.email.body)<=8000,'a window fits one request');
+        // Quarantine policy: a flagged message goes to quarantine/ and stores nothing.
+        ok(await local('PATCH','/v1/inbound/policy',{spam:'quarantine'},'live'));
+        try{
+          const held=await screening(0.95,()=>take('screen-quarantined','Confirm your bank password at once.'));
+          assert.deepEqual([held.m,held.receipt,quarantined.includes('quarantine/screen-quarantined')],[undefined,{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'},true]);
+          const down=await screening({status:503},()=>take('screen-quarantine-down','Confirm your bank password at once.'));
+          assert.deepEqual([down.m?.spam,down.receipt.status],[false,'processed']);
+        }finally{ok(await local('PATCH','/v1/inbound/policy',{spam:'store'},'live'));}
+        // Each request is kept as a content_screen_calls row: answered, failed and timed out alike.
+        const calls=(await db.query("SELECT outcome,count(*)::int AS n FROM content_screen_calls WHERE workspace_id=$1 AND kind='inbound' GROUP BY 1 ORDER BY 1",[wid])).rows;
+        assert.deepEqual(calls.map((r:Json)=>r.outcome),['http_500','http_503','invalid','ok','timeout']);
       });
       await t.test('noisy workspace budgets do not suppress a neighbor and never fetch over-budget MIME',async()=>{
         assert.deepEqual((await db.query('SELECT * FROM mail_receive_policy($1)',[wid+'-no-row'])).rows,[{messages:50000,bytes:'21474836480',backlog:20000}]);
@@ -54833,6 +54927,14 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
               await take(mid,[biz],reply(mid,{irt:copyId,...o}),{scans:{...spam,...scans}});
               assert.deepEqual([await receiptOf(mid),await decided(mid)],[{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'},undefined],mid);
             }
+            // The content classifier flags them both: the recipient's authenticated reply to a copy is still neither quarantined nor
+            // marked spam, and the same reply to no copy is quarantined.
+            await screening(0.95,async()=>{
+              const lifted=await take('rtf-screened',[biz],reply('rtf-screened',{irt:copyId}));
+              assert.deepEqual([(await receiptOf('rtf-screened')).status,lifted.spam,lifted.verdicts.spam,pick(await decided('rtf-screened'))],['processed',false,'PASS',['relay',null,null]]);
+              await take('rtf-screened-other',[biz],reply('rtf-screened-other',{irt:'nothing@example.org'}));
+              assert.deepEqual(await receiptOf('rtf-screened-other'),{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'});
+            });
             // A virus is never let through, and never reaches the reply path: no decision, so no notice.
             await take('rtf-virus',[biz],reply('rtf-virus',{irt:copyId}),{scans:{virusVerdict:{status:'FAIL'}}});
             assert.deepEqual([await receiptOf('rtf-virus'),await decided('rtf-virus')],[{status:'failed',error:'MAILBOX_VIRUS_QUARANTINED'},undefined]);
