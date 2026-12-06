@@ -68052,6 +68052,168 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       assert.ok(until > Date.now() + 23 * 3_600_000 && until <= Date.now() + 24 * 3_600_000 + 60_000, 'It waits for the sender’s day, not the next hour.');
     });
   });
+
+  test('internal workspace sends (mailbox thread, reply, inbound forward, relay test, flow step) resolve senderId from domain_claims; paused child refuses them; child-sender key cannot escalate', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, request, run }) => {
+      runtime.config.senders = true;
+      const prevFlows = runtime.config.flows, prevFence = runtime.config.claimFence;
+      cleanup(t, async () => { runtime.config.senders = false; runtime.config.flows = prevFlows; runtime.config.claimFence = prevFence; });
+      const wid = runtime.config.workspaceId, [a, b] = [domainName('senders-int-a'), domainName('senders-int-b')];
+      for (const name of [a, b]) await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [name, wid]);
+      const createdKey = ok(await local('POST', '/v1/api-keys', { name: unique('senders-int-key'), permissions: ['read', 'send', 'manage'] }), 201);
+      const key = createdKey.secret as string;
+      const childA = ok(await request('POST', '/v1/senders', key, { name: 'Customer A', dailyLimit: 20, domains: [a] }), 201);
+      const childB = ok(await request('POST', '/v1/senders', key, { name: 'Customer B', dailyLimit: 20, domains: [b] }), 201);
+      const childAKey = ok(await request('POST', '/v1/api-keys', key, { name: unique('senders-int-child-a'), senderId: childA.id }), 201).secret as string;
+
+      // Receiving address on childA's domain.
+      const mdom = unique('mdom'), from = `support@${a}`;
+      await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status) VALUES($1,$2,$1,$3,$4,'active')", [mdom, wid, a, REGION]);
+      await db.query("INSERT INTO mailbox_regions(workspace_id,region,bucket,topic_arn) VALUES($1,$2,'local:','fixture')", [wid, REGION]);
+      const box = ok(await request('POST', '/v1/inbound/addresses', key, { address: from }), 201);
+
+      const senderOfEmail = async (id: string) => (await db.query('SELECT sender_id FROM sending_emails WHERE workspace_id=$1 AND id=$2', [wid, id])).rows[0]?.sender_id as string | null;
+      const emailOfMsg = async (msgId: string) => (await db.query('SELECT sending_email_id FROM mail_messages WHERE workspace_id=$1 AND id=$2', [wid, msgId])).rows[0]?.sending_email_id as string;
+
+      const inMsg = async (subject: string) => {
+        const mid = unique('msg'), tid = unique('thr');
+        await db.query('INSERT INTO mail_threads(id,workspace_id) VALUES($1,$2)', [tid, wid]);
+        await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,message_id,subject,from_address,"to",envelope_to,verdicts,text,received_at)
+          VALUES($1,$2,'inbound',$3,$4,$5,$6,'ana@example.org',$7,'[]','{"forwardEligible":true}','Hello',now())`,
+          [mid, wid, tid, REGION, `${mid}@example.org`, subject, JSON.stringify([{ address: from }])]);
+        await db.query("INSERT INTO mailbox_messages(mailbox_id,message_id,workspace_id,thread_id,direction,received_at) VALUES($1,$2,$3,$4,'inbound',now())", [box.id, mid, wid, tid]);
+        return { mid, tid };
+      };
+
+      // 1. Mailbox new thread + reply to inbound message on childA's domain resolve to childA.
+      const started = ok(await request('POST', '/v1/inbound/threads', key, { addressId: box.id, to: ['outside@example.net'], subject: 'Child thread', text: 'Hello from child sender.' }), 202);
+      const threadEmailId = await emailOfMsg(started.id);
+      assert.equal(await senderOfEmail(threadEmailId), childA.id, 'mailbox thread send attributed to childA');
+      const incoming = await inMsg('Reply to me');
+      const replied = ok(await request('POST', `/v1/inbound/threads/${incoming.tid}/reply`, key, { addressId: box.id, replyToMessageId: incoming.mid, text: 'Follow-up reply.' }), 202);
+      const replyEmailId = await emailOfMsg(replied.id);
+      assert.equal(await senderOfEmail(replyEmailId), childA.id, 'mailbox reply attributed to childA');
+
+      // sendEmail with replyAddressId keeps sendThrough's explicit senderId contract: never silently resolves to childA.
+      const root = (await db.query('SELECT id FROM senders WHERE workspace_id=$1 AND parent_id IS NULL', [wid])).rows[0].id as string;
+      error(await request('POST', '/v1/emails/send', key, mail({ from, replyAddressId: box.id })), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      error(await request('POST', '/v1/emails/send', key, mail({ from, senderId: root, replyAddressId: box.id })), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      error(await request('POST', '/v1/emails/send', key, mail({ from, senderId: childA.id, replyAddressId: box.id })), 422, 'SENDER_SEND_UNSUPPORTED');
+
+      // 2. Inbound forward on childA's domain resolves to childA.
+      const [{ sendToEndpoint }, { encrypt }] = await Promise.all([import('./src/webhooks/endpoints.js'), import('./src/webhooks/crypto.js')]);
+      const hookId = 'con_' + randomUUID().replaceAll('-', ''), hookName = 'fwd-child-a';
+      await db.query(`INSERT INTO mailbox_webhooks(id,workspace_id,type,key,name,event_types,encrypted_target,verified,confirmed_at,request_from)
+        VALUES($1,$2,'forward',$3,$3,'[]',$4,true,now()-interval '1 minute',$5)`,
+        [hookId, wid, hookName, await encrypt(runtime, 'dest@outside.example', `${wid}:endpoint:${hookId}`), from]);
+      const { mid: mid1 } = await inMsg('Forward me');
+      await sendToEndpoint(runtime, wid, { type: 'forward', webhook_id: hookId, payload: { messageId: mid1, type: 'message.received', data: { recipients: [from], junk: false } } } as never);
+      const fwdEmailId = (await db.query('SELECT email_id FROM mail_forward_once WHERE workspace_id=$1 AND message_id=$2 AND endpoint=$3', [wid, mid1, hookId])).rows[0]?.email_id as string;
+      assert.equal(await senderOfEmail(fwdEmailId), childA.id, 'inbound forward attributed to childA');
+
+      // 3. Reply-through-forward setup test on childA's domain resolves to childA.
+      await db.query('UPDATE workspaces SET relay_replies_enabled=true WHERE id=$1', [wid]);
+      const rf = ok(await request('PUT', `/v1/endpoints/${hookName}/reply-forwarding`, key, { enabled: true }), 200);
+      assert.equal(rf.status, 'testing');
+      const testEmailId = (await db.query('SELECT email_id FROM mail_forward_copies WHERE workspace_id=$1 AND endpoint_id=$2 AND is_setup_test ORDER BY created_at DESC LIMIT 1', [wid, hookId])).rows[0]?.email_id as string;
+      assert.equal(await senderOfEmail(testEmailId), childA.id, 'reply-forwarding setup test attributed to childA');
+
+      // 4. Flow step send on childA's domain resolves to childA.
+      runtime.config.flows = true; runtime.config.claimFence = true;
+      const [{ admitStep }, { SendInput }] = await Promise.all([import('./src/flows/runner.js'), import('./src/sending/schemas.js')]);
+      const flowIntent = (node: string) => ({
+        workspaceId: wid, flowId: unique('flw'), enrollmentId: unique('enr'), contactId: unique('con'), node,
+        startedAt: new Date().toISOString(), actorKeyId: createdKey.id as string, postalAddress: '1 Main St',
+        request: SendInput.parse({ from: `hello@${a}`, to: ['reader@example.net'], kind: 'transactional', subject: 'Flow step', text: 'Synthetic flow mail.' }),
+      });
+      const flowAdm = await admitStep(runtime, flowIntent('step1'));
+      assert.ok('emailId' in flowAdm.outcome, JSON.stringify(flowAdm.outcome));
+      const flowEmailId = flowAdm.outcome.emailId;
+      assert.equal(await senderOfEmail(flowEmailId), childA.id, 'flow step email attributed to childA');
+
+      // 5. Pausing childA refuses mailbox, forward, and flow step sends with SENDER_PAUSED.
+      assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'paused' })).status, 'paused');
+      error(await request('POST', '/v1/inbound/threads', key, { addressId: box.id, to: ['outside@example.net'], subject: 'Paused', text: 'Blocked.' }), 403, 'SENDER_PAUSED');
+      const { mid: midPaused } = await inMsg('Paused forward');
+      await assert.rejects(() => sendToEndpoint(runtime, wid, { type: 'forward', webhook_id: hookId, payload: { messageId: midPaused, type: 'message.received', data: { recipients: [from], junk: false } } } as never),
+        (err: unknown) => (err as { code?: string })?.code === 'SENDER_PAUSED');
+      const pausedFlow = await admitStep(runtime, flowIntent('step2'));
+      assert.ok('error' in pausedFlow.outcome && pausedFlow.outcome.error.code === 'SENDER_PAUSED', JSON.stringify(pausedFlow.outcome));
+      assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'active' })).status, 'active');
+
+      // 6. All queued childA emails dispatch cleanly and stay attributed to childA.
+      await run('email.dispatch');
+      for (const eid of [threadEmailId, replyEmailId, fwdEmailId, testEmailId, flowEmailId]) {
+        assert.deepEqual((await db.query('SELECT status, sender_id FROM sending_emails WHERE id=$1', [eid])).rows, [{ status: 'accepted', sender_id: childA.id }], eid);
+      }
+
+      // 7. Security invariant: childA's key cannot escalate to childB's domain or mailbox routes, and resolveDomainSender never overrides actor.senderId.
+      error(await request('POST', '/v1/emails/send', childAKey, mail({ from: `hello@${b}` })), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
+      error(await request('POST', '/v1/inbound/threads', childAKey, { addressId: box.id, to: ['outside@example.net'], subject: 'Nope', text: 'Nope.' }), 403, 'ADMIN_REQUIRED');
+      const { resolveDomainSender } = await import('./src/senders/gate.js');
+      assert.equal(await resolveDomainSender(runtime, runtime.db, { workspaceId: wid, keyId: 'child-key', permissions: ['send'], domains: [], senderId: childA.id }, `hello@${b}`), childA.id);
+      // Longest-suffix match: an unassigned subdomain claim resolves to root (undefined), not its parent childA.
+      await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state,sender_id) VALUES ($1,$2,'verified',NULL)", [`sub.${a}`, wid]);
+      const wsActor = { workspaceId: wid, keyId: createdKey.id as string, permissions: ['send'] as ('send')[], domains: [] };
+      assert.equal(await resolveDomainSender(runtime, runtime.db, wsActor, `hi@sub.${a}`), undefined);
+      assert.equal(await resolveDomainSender(runtime, runtime.db, wsActor, `hi@other.${a}`), childA.id);
+    });
+  });
+
+  test('moving or removing a domain while an email is queued cancels it at dispatch with SENDER_DOMAIN_NOT_ASSIGNED instead of sending or looping', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, request, run }) => {
+      runtime.config.senders = true;
+      cleanup(t, async () => { runtime.config.senders = false; });
+      const wid = runtime.config.workspaceId, [a, b, rootDom] = [domainName('senders-move-a'), domainName('senders-move-b'), domainName('senders-move-r')];
+      for (const name of [a, b, rootDom]) await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [name, wid]);
+      const key = ok(await local('POST', '/v1/api-keys', { name: unique('senders-move-key'), permissions: ['read', 'send', 'manage'] }), 201).secret as string;
+      const childA = ok(await request('POST', '/v1/senders', key, { name: 'Customer A', dailyLimit: 10, domains: [a] }), 201);
+      const childB = ok(await request('POST', '/v1/senders', key, { name: 'Customer B', dailyLimit: 10, domains: [b] }), 201);
+      const send = async (from: string, extra: Json = {}) => ok(await request('POST', '/v1/emails/send', key, mail({ from, ...extra })), 202);
+      const emailA = (await send(`hello@${a}`, { senderId: childA.id })).id as string;
+      const emailSub = (await send(`hi@sub.${a}`, { senderId: childA.id })).id as string;
+      const emailRoot = (await send(`hello@${rootDom}`)).id as string;
+      const emailB = (await send(`hello@${b}`, { senderId: childB.id })).id as string;
+
+      // Move a from childA to childB, and assign rootDom to childB; b stays with childB.
+      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { domains: [] })).domains, []);
+      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childB.id}`, key, { domains: [a, b, rootDom] })).domains.sort(), [a, b, rootDom].sort());
+
+      await run('email.dispatch');
+      await run('email.dispatch');
+      for (const id of [emailA, emailSub, emailRoot]) {
+        const row = (await db.query('SELECT status, error_code, attempt_started_at, lease_until, dispatch_version, hosted_charged(status, provider_id, error_code) AS charged FROM sending_emails WHERE id=$1', [id])).rows[0];
+        assert.deepEqual(row, { status: 'canceled', error_code: 'SENDER_DOMAIN_NOT_ASSIGNED', attempt_started_at: null, lease_until: null, dispatch_version: 0, charged: false }, id);
+      }
+      assert.deepEqual((await db.query('SELECT status, sender_id FROM sending_emails WHERE id=$1', [emailB])).rows, [{ status: 'accepted', sender_id: childB.id }]);
+
+      // Removing a domain back to root cancels queued child mail even if NIGHTMAIL_SENDERS is switched off.
+      const emailB2 = (await send(`hello@${b}`, { senderId: childB.id })).id as string;
+      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childB.id}`, key, { domains: [a, rootDom] })).domains.sort(), [a, rootDom].sort());
+      runtime.config.senders = false;
+      try { await run('email.dispatch'); } finally { runtime.config.senders = true; }
+      assert.deepEqual((await db.query('SELECT status, error_code, dispatch_version FROM sending_emails WHERE id=$1', [emailB2])).rows,
+        [{ status: 'canceled', error_code: 'SENDER_DOMAIN_NOT_ASSIGNED', dispatch_version: 0 }]);
+    });
+  });
+
+  test('migration 633 creates domain_claims_workspace_sender cleanly and is idempotent when re-run, and prod enables NIGHTMAIL_SENDERS', async t => {
+    const source = await readFile(new URL('./migrations/633_domain_claims_sender_indexes.sql', import.meta.url), 'utf8');
+    assert.ok(source.startsWith('-- bane:no-transaction\n'), 'uses online non-transactional migration header');
+    const statements = source.split('\n').map(s => s.trim()).filter(s => s && !s.startsWith('--'));
+    assert.equal(statements.length, 1);
+    const client = new pg.Client({ connectionString: FIXTURE_DATABASE_URL });
+    await client.connect();
+    cleanup(t, () => client.end());
+    const idx = async () => (await client.query(`SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'domain_claims_workspace_sender'`)).rows;
+    assert.deepEqual(await idx(), [{ indisvalid: true }], 'index exists and is valid after migrate');
+    // Re-running CONCURRENTLY IF NOT EXISTS outside a transaction is a safe no-op.
+    await client.query(statements[0]!);
+    assert.deepEqual(await idx(), [{ indisvalid: true }], 'index remains valid after double-run');
+    const ts = (await import('typescript')).default;
+    const prod = ts.parseConfigFileTextToJson('wrangler.prod.jsonc', await readFile(new URL('./wrangler.prod.jsonc', import.meta.url), 'utf8')).config;
+    assert.equal(prod.vars.NIGHTMAIL_SENDERS, 'on');
+  });
 });
 
 describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database (API_FIXTURE_DATABASE_URL, or DATABASE_URL with a local API)' }, () => {

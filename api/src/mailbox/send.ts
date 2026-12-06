@@ -12,6 +12,7 @@ import { attachmentLinks, attachments as sendingAttachments, emails } from '../d
 import { splitThreadingHeaders } from '../sending/custom-headers.js';
 import { domains } from '../db/operations.js';
 import { regionalSending } from '../domains/claims.js';
+import { resolveDomainSender } from '../senders/gate.js';
 import { lockSendScope } from '../sending/scope.js';
 import { actorJson, admission, admitted, type Admitted, type Refused } from '../sending/admission.js';
 import { claimReceives, connectionReady, poolReceives } from '../core/states.js';
@@ -209,6 +210,8 @@ export type OutgoingMessage = {
   sealed?: boolean;
   /** replyToInboundThread only: the received message this answers, for a built-in domain's reply to its sender. */
   answering?: string;
+  /** Set false when the caller already owns sender selection (sendEmail with replyAddressId via sendThrough). */
+  resolveSender?: boolean;
   /** The classifier's verdicts on this message, asked before the caller's transaction (prescreenMailboxSend). With them
    *  nothing under the locks asks the classifier; without them, queueMailboxEmail asks it there. */
   prescreen?: Prescreen;
@@ -336,7 +339,8 @@ export async function prescreenMailboxSend(runtime: Runtime, message: OutgoingMe
     const { requests } = await mailboxRequests(runtime, runtime.db, message, read.box, sentLifecycle(read.box));
     const prescreen: Prescreen = { verdicts: new Map(), collect: true };
     // Its own copy of the actor: a pass that queues nothing records no dispatch account on it.
-    for (const request of requests) await queueMailboxEmail(runtime, runtime.db, 'none', { ...message.actor }, request, read.replyAuthors, prescreen);
+    const senderId = message.resolveSender === false ? message.actor.senderId : await resolveDomainSender(runtime, runtime.db, message.actor, message.from);
+    for (const request of requests) await queueMailboxEmail(runtime, runtime.db, 'none', { ...message.actor, ...(senderId ? { senderId } : {}) }, request, read.replyAuthors, prescreen);
     return { verdicts: prescreen.verdicts };
   } catch {
     return undefined;
@@ -371,13 +375,19 @@ export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message:
   const { queueMailboxEmail } = await wrapModuleLoad(() => import('../sending/front-door.js'));
   const held = await lockSendScope(tx, message.scope.workspaceId);
   const { domain, headers, fromName, requests } = await mailboxRequests(runtime, tx, message, current, lifecycle);
+  const senderId = message.resolveSender === false ? message.actor.senderId : await resolveDomainSender(runtime, tx, message.actor, message.from);
+  const sendActor: Actor = senderId && !message.actor.senderId ? { ...message.actor, senderId } : message.actor;
   const messageRowId = message.protocolArchive?.mid??id('msg');
   // The send admission decision first, under the send locks held here: a refused sender is answered before the
   // mailbox domain's own setup. Nothing it wrote survives a later refusal: the transaction rolls back. SES takes 50
   // recipients a message, so a larger envelope goes as several emails, To and Cc first: up to 50 of them see each other
   // in the headers SES writes. The mailbox message follows the first email's delivery.
   const emailIds:string[]=[];
-  for (const request of requests) emailIds.push((await queueMailboxEmail(runtime, tx, held, message.actor, request, locked.replyAuthors, message.prescreen)).emailId);
+  for (const request of requests) emailIds.push((await queueMailboxEmail(runtime, tx, held, sendActor, request, locked.replyAuthors, message.prescreen)).emailId);
+  if (sendActor !== message.actor) {
+    if (sendActor.dispatchAccount) message.actor.dispatchAccount = sendActor.dispatchAccount;
+    if (sendActor.dispatchTargets) message.actor.dispatchTargets = sendActor.dispatchTargets;
+  }
   const emailId=emailIds[0]!;
   const stored=message.protocolArchive?.stored??true;
   if (!domain?.bucket) throw new ApiError(409, 'MAILBOX_DOMAIN_NOT_READY', 'The mailbox domain has no receiving setup; enable it again.');
@@ -444,6 +454,7 @@ async function trackedMessage(runtime: Runtime, tx: DbExecutor, actor: Actor, ma
   return {
     // sendEmail admits replyAddressId only with manage on all domains (sending/routes.ts): the workspace, unless an approval or an agent holds the key.
     asWorkspace: actor.permissions.includes('manage') && !actor.domains.length && actor.role !== 'member' && !actor.grantId && !actor.agentSetup,
+    resolveSender: false,
     mailbox, actor, scope, from: input.from.toLowerCase(), fromName: input.fromName, to: Array.isArray(input.to) ? input.to : [input.to], cc: input.cc, bcc: input.bcc, replyTo: input.replyTo,
     region: input.region, tracking: input.tracking, screen: input.screen, subject: input.subject, text: input.text, html: input.html,
     attachments: files, inReplyTo, references, headers: rest,
