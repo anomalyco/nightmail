@@ -51137,39 +51137,35 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.equal(pattern(drawn), pattern(drawn));
     assert.notEqual(pattern(), pattern());
   });
-  test('own MX: this build ignores the receiving MX switch: on behaves exactly as off, is logged once as RECEIVING_MX_IGNORED and shown on the Health page, and a stage config asking for it fails the pre-merge check', async t => {
+  test('own MX: receiving MX switch enables enrollment when inbound auth and hostname are valid, and reports invalid otherwise', async t => {
     // A fresh copy of the module: its once-per-process log and Health list start empty.
     const { loadConfig, disabledSettings, receivingMxStageProblems, RECEIVING_MX_SUPPORTED } = await import(`./src/config.js?receiving-mx=${randomUUID()}`) as typeof import('./src/config.js');
     const ts = (await import('typescript')).default, lines: Json[] = [];
     t.mock.method(console, 'error', (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
-    assert.equal(RECEIVING_MX_SUPPORTED, false);
+    assert.equal(RECEIVING_MX_SUPPORTED, true);
     const base = { MULTI_TENANT: 'true', ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', PUBLIC_URL: PUBLIC_ORIGIN, BANE_ROOT_SECRET: AUTH_SECRET, MX_INBOUND_TOKEN: randomUUID(),
       NIGHTMAIL_MX_INBOUND_REGION: 'us-east-2', NIGHTMAIL_RECEIVING_MX_HOST: 'Inbound.MX.example' };
-    // Off, with its hostname set, as every stage has it: nothing to report.
+    // Off, with its hostname set: no global enrollment, per-workspace opt-in still sees ownMxHost.
     const off = loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX: 'off' });
     assert.equal(off.receivingMx, undefined);
-    // The hostname a workspace an operator opted in uses (workspaces.own_mx_enabled): only while our own inbound mail server is configured.
     assert.equal(off.ownMxHost, 'inbound.mx.example');
     assert.deepEqual([loadConfig({ ...base, NIGHTMAIL_MX_INBOUND_REGION: undefined }).ownMxHost, loadConfig({ ...base, MULTI_TENANT: 'false' }).ownMxHost,
       loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX_HOST: undefined }).ownMxHost], [undefined, undefined, undefined]);
     assert.deepEqual([disabledSettings(), lines], [[], []]);
-    // On, under any of its names, with or without the rest: exactly as off, one line for the process, and Health says why.
-    for (const input of [{ NIGHTMAIL_RECEIVING_MX: 'on' }, { BANE_RECEIVING_MX: 'on' }, { MX_RECEIVING_MX: 'on' }, { NIGHTMAIL_RECEIVING_MX: 'on', NIGHTMAIL_MX_INBOUND_REGION: undefined }])
-      assert.deepEqual(loadConfig({ ...base, ...input }), loadConfig({ ...base, ...Object.fromEntries(Object.entries(input).map(([key, value]) => [key, value === 'on' ? 'off' : value])) }), JSON.stringify(input));
-    assert.deepEqual(lines.map(l => [l.code, l.reason]), [['RECEIVING_MX_IGNORED', 'unsupported']]);
-    assert.doesNotMatch(JSON.stringify(lines), /example/i);
-    assert.deepEqual(disabledSettings(), [{ feature: 'receivingMx', settings: ['NIGHTMAIL_RECEIVING_MX', 'NIGHTMAIL_RECEIVING_MX_HOST'], reason: 'unsupported' }]);
-    // On with a hostname that isn't one: Health says both.
+    // On, under any of its names with valid inbound config: lowercased receivingMx enabled, nothing logged.
+    for (const input of [{ NIGHTMAIL_RECEIVING_MX: 'on' }, { BANE_RECEIVING_MX: 'on' }, { MX_RECEIVING_MX: 'on' }])
+      assert.equal(loadConfig({ ...base, ...input }).receivingMx, 'inbound.mx.example', JSON.stringify(input));
+    assert.deepEqual([disabledSettings(), lines], [[], []]);
+    // On without mxInbound or with an invalid hostname: stays off and reports invalid on Health.
+    assert.equal(loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX: 'on', NIGHTMAIL_MX_INBOUND_REGION: undefined }).receivingMx, undefined);
     assert.deepEqual((({ receivingMx, ownMxHost }) => [receivingMx, ownMxHost])(loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX: 'on', NIGHTMAIL_RECEIVING_MX_HOST: 'inbound mx' })), [undefined, undefined]);
-    assert.deepEqual(disabledSettings().map(s => [s.feature, s.reason]), [['receivingMx', 'invalid'], ['receivingMx', 'unsupported']]);
+    assert.deepEqual(disabledSettings(), [{ feature: 'receivingMx', settings: ['NIGHTMAIL_RECEIVING_MX', 'NIGHTMAIL_RECEIVING_MX_HOST'], reason: 'invalid' }]);
+    assert.doesNotMatch(JSON.stringify(lines), /example/i);
     // Values that aren't on or off are not valid, and off.
     for (const value of ['true', '']) assert.equal(loadConfig({ ...base, NIGHTMAIL_RECEIVING_MX: value }).receivingMx, undefined, JSON.stringify(value));
-    // The pre-merge check: every deployed stage keeps it off; asking for it, under any name or in a named environment, fails.
+    // The pre-merge check permits NIGHTMAIL_RECEIVING_MX=on now that this build supports it.
     for (const name of ['wrangler.dev.jsonc', 'wrangler.prod.jsonc'])
       assert.deepEqual(receivingMxStageProblems(ts.parseConfigFileTextToJson(name, await readFile(new URL(`./${name}`, import.meta.url), 'utf8')).config), [], name);
-    for (const name of ['NIGHTMAIL_RECEIVING_MX', 'BANE_RECEIVING_MX', 'MX_RECEIVING_MX']) assert.deepEqual(receivingMxStageProblems({ vars: { [name]: 'on' } }), ['vars'], name);
-    assert.deepEqual(receivingMxStageProblems({ vars: { NIGHTMAIL_RECEIVING_MX: 'off' }, env: { staging: { vars: { NIGHTMAIL_RECEIVING_MX: 'on' } }, quiet: {} } }), ['env.staging.vars']);
-    assert.deepEqual(receivingMxStageProblems({ vars: { NIGHTMAIL_RECEIVING_MX: 'off', BANE_RECEIVING_MX: 'on' } }), [], 'The current name wins, as the runtime reads it.');
   });
   test('own MX: a domain added while the receiving MX switch is on is shown and checked against our hostname for good; one added before, or while it is off, keeps Amazon SES', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
@@ -52702,10 +52698,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.equal(selfHosted.loadConfig({ ...hosted, MULTI_TENANT: 'false', NIGHTMAIL_MX_HEALTH_TOPIC: arn }).mxHealthTopic, undefined);
     assert.deepEqual(warnings(), [['NIGHTMAIL_MX_HEALTH_TOPIC']], 'An otherwise valid topic on self-hosted logs once.');
     assert.deepEqual(selfHosted.disabledSettings(), [{ feature: 'mxHealth', settings: ['NIGHTMAIL_MX_HEALTH_TOPIC'], reason: 'invalid' }]);
-    // Host diagnostics can be enabled without enrolling a domain, even if enrollment was explicitly requested.
+    // Host diagnostics and receiving MX enrollment both activate cleanly when configured together.
     const both = loadConfig({ ...hosted, NIGHTMAIL_MX_HEALTH_TOPIC: arn, NIGHTMAIL_RECEIVING_MX: 'on',
       NIGHTMAIL_RECEIVING_MX_HOST: 'inbound.mx.example', MX_INBOUND_TOKEN: randomUUID(), NIGHTMAIL_MX_INBOUND_REGION: 'us-east-2' });
-    assert.deepEqual([both.mxHealthTopic, both.mxInbound?.region, both.receivingMx], [arn, 'us-east-2', undefined]);
+    assert.deepEqual([both.mxHealthTopic, both.mxInbound?.region, both.receivingMx], [arn, 'us-east-2', 'inbound.mx.example']);
     await simulatedSesFixture(t, async ({ runtime, local }) => {
       runtime.config.mxHealthTopic = both.mxHealthTopic;
       const { healthTick } = await import('./src/operator/health/routes.js');
@@ -52714,7 +52710,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(health.mx.hosts.map((host: Json) => host.slot), ['A', 'B']);
       assert.deepEqual(health.settings.find((s: Json) => s.feature === 'mxHealth'),
         { feature: 'mxHealth', settings: ['NIGHTMAIL_MX_HEALTH_TOPIC'], reason: 'invalid' });
-      assert.ok(health.settings.some((s: Json) => s.feature === 'receivingMx' && s.reason === 'unsupported'));
+      assert.ok(!health.settings.some((s: Json) => s.feature === 'receivingMx'));
     });
     // The dedicated events hostname routes POST through the same signed receiver.
     const { registerHooks } = await import('node:module');

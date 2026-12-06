@@ -348,7 +348,7 @@ export const disabledSettings = () => [...[...reported].map(feature => ({ featur
  * requested NIGHTMAIL_RECEIVING_MX=on is ignored: treated as off, logged once as RECEIVING_MX_IGNORED and shown on the
  * Health page, so no domain is ever shown a hostname nothing receives on and no configuration line stops a runtime.
  */
-export const RECEIVING_MX_SUPPORTED = false;
+export const RECEIVING_MX_SUPPORTED = true;
 /** Whether settings (a runtime's environment, or a stage's wrangler vars) ask for NIGHTMAIL_RECEIVING_MX=on, under any of its names, as loadConfig reads them. */
 export const receivingMxRequested = (vars: Record<string, unknown>) => settingNames('RECEIVING_MX').map(name => vars[name]).find(value => value !== undefined && value !== null) === 'on';
 /** For check-premerge: where a deployed API stage config (top-level vars and each named environment's) asks for the switch this build would ignore. */
