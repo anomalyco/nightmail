@@ -10,6 +10,7 @@ import { isSimulatedSes, getSes } from '../core/ses.js';
 import { log } from '../log.js';
 import { countScreened } from '../core/states.js';
 import { productName } from '../brand.js';
+import { resolveDomainSender } from '../senders/gate.js';
 import type { ScreenResult } from '../screening/classifier.js';
 import type { SendScope } from './scope.js';
 import { type ReadyConnection, forDelivery } from '../ses/byo/credentials.js';
@@ -125,9 +126,9 @@ async function renderTemplate(runtime: Runtime, snapshot: EmailSnapshot, templat
 }
 /** Writes an admitted mailbox send in one statement: its email row, which is the dispatch queue entry, and its attachment links. */
 async function queueEmail(runtime: Runtime, db: DbExecutor, a: Actor, snapshot: EmailSnapshot, emailId = rowId('email'), countHostedScreen = false, screened = true) {
-  const sim = isSimulatedSes(runtime);
-  await db.execute(sql`WITH inserted AS (INSERT INTO sending_emails(id,workspace_id,actor_key_id,region,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,screened)
-      VALUES(${emailId},${a.workspaceId},${a.keyId},${snapshot.region},${snapshot.from},${JSON.stringify(snapshot.to)}::jsonb,${JSON.stringify(snapshot.cc)}::jsonb,${JSON.stringify(snapshot.bcc)}::jsonb,${snapshot.subject},${JSON.stringify(snapshot)}::jsonb,${sim},${screened}) RETURNING id, workspace_id, to_addresses||cc_addresses||bcc_addresses AS recipients)
+  const sim = isSimulatedSes(runtime), sender = a.senderId ?? null;
+  await db.execute(sql`WITH inserted AS (INSERT INTO sending_emails(id,workspace_id,actor_key_id,region,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,screened${sender ? sql`,sender_id` : sql``})
+      VALUES(${emailId},${a.workspaceId},${a.keyId},${snapshot.region},${snapshot.from},${JSON.stringify(snapshot.to)}::jsonb,${JSON.stringify(snapshot.cc)}::jsonb,${JSON.stringify(snapshot.bcc)}::jsonb,${snapshot.subject},${JSON.stringify(snapshot)}::jsonb,${sim},${screened}${sender ? sql`,${sender}::text` : sql``}) RETURNING id, workspace_id, to_addresses||cc_addresses||bcc_addresses AS recipients)
     ${countHostedScreen ? sql`, screen_counted AS (${countScreened(sql`SELECT workspace_id, 0 AS rejected FROM inserted WHERE hosted_real_cost(recipients) > 0`)})` : sql``},
     links AS (INSERT INTO sending_attachment_links(workspace_id,attachment_id,owner_type,owner_id) SELECT ${a.workspaceId},f,'email',id FROM inserted,jsonb_array_elements_text(${JSON.stringify(snapshot.attachments)}::jsonb) f ON CONFLICT DO NOTHING)
     SELECT id FROM inserted`);
@@ -771,5 +772,12 @@ export function platformTestVerdict(s: EmailSnapshot, to: string, rules: Content
 }
 export async function admitTestEmail(c: Ctx, a: Actor, domain: string, to: string, custom?: { subject: string; text: string }) {
   const { fromName, ...mail } = platformTestEmail(domain, custom);
-  return Receipt.parse(await admitEmails(sendCall(c), a, SingleSendInput.parse({ ...mail, ...fromName ? { fromName } : {}, to: [to] }), undefined, false, to));
+  const senderId = await resolveDomainSender(c.env, c.env.db, a, mail.from);
+  const sendActor: Actor = senderId && !a.senderId ? { ...a, senderId } : a;
+  const receipt = Receipt.parse(await admitEmails(sendCall(c), sendActor, SingleSendInput.parse({ ...mail, ...fromName ? { fromName } : {}, to: [to] }), undefined, false, to));
+  if (sendActor !== a) {
+    if (sendActor.dispatchAccount) a.dispatchAccount = sendActor.dispatchAccount;
+    if (sendActor.dispatchTargets) a.dispatchTargets = sendActor.dispatchTargets;
+  }
+  return receipt;
 }

@@ -447,8 +447,22 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
     ), ` : sql``}pinned_routes AS MATERIALIZED (
       ${runtime.config.multiTenant ? sql`SELECT keys.*,r.* FROM (SELECT DISTINCT workspace_id,split_part(sender,'@',2) AS host FROM input WHERE binding IS NOT NULL) keys
         CROSS JOIN LATERAL ${regionalSender(runtime,claimsOnly,sql`keys.workspace_id`,sql`keys.host`)} r` : sql`SELECT 1`}
+    ), claim_hosts AS MATERIALIZED (
+      SELECT DISTINCT x.workspace_id, split_part(x.sender, '@', 2) AS host,
+        ARRAY(SELECT array_to_string(a[i:cardinality(a)], '.') FROM generate_subscripts(a, 1) i) AS names
+      FROM input x, LATERAL string_to_array(split_part(x.sender, '@', 2), '.') a
+    ), claim_rows AS MATERIALIZED (
+      -- Share-locked so a domain reassignment that committed first is seen and one starting after waits for this claim;
+      -- SKIP LOCKED defers rows whose claim is locked for update (for binding IS NOT NULL, pinned_routes already share-locks the closest claim).
+      SELECT dc.workspace_id, dc.name, dc.sender_id FROM domain_claims dc
+      WHERE (dc.workspace_id, dc.name) IN (SELECT ch.workspace_id, u FROM claim_hosts ch, unnest(ch.names) u)
+      ORDER BY dc.workspace_id, dc.name FOR SHARE SKIP LOCKED
+    ), claim_busy AS MATERIALIZED (
+      SELECT DISTINCT ch.workspace_id, ch.host FROM claim_hosts ch, unnest(ch.names) u
+      WHERE NOT EXISTS (SELECT FROM claim_rows cr WHERE cr.workspace_id = ch.workspace_id AND cr.name = u)
+        AND EXISTS (SELECT FROM domain_claims dc WHERE dc.workspace_id = ch.workspace_id AND dc.name = u)
     ), eligibility AS MATERIALIZED (
-      SELECT x.id, x.id IN (SELECT email_id FROM busy) AS busy,
+      SELECT x.id, (x.id IN (SELECT email_id FROM busy) OR (x.workspace_id, ch.host) IN (SELECT workspace_id, host FROM claim_busy)) AS busy,
         CASE WHEN starts_with(x.actor_key_id, 'mcp_') THEN x.mcp_allowed
           WHEN starts_with(x.actor_key_id,'forward:') THEN ${forwardStillAllowed(runtime, sql`x`)}
           -- Reply through forwards (mailbox/relay/). A relayed reply goes out only while the workspace's switch and the
@@ -486,24 +500,27 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
           SELECT 1 FROM pinned_routes r WHERE r.workspace_id=x.workspace_id AND r.host=split_part(x.sender,'@',2) AND r.region=${region} AND r.verified AND r.binding=x.binding
             AND r.connection IS NOT NULL AND r.connection->>'paused_at' IS NULL AND (r.connection->>'kind'='byo' OR ${isSimulatedSes(runtime)} OR r.connection->>'tenant_state'='ready')
             AND r.connection->>'feedback_topic_arn' IS NOT DISTINCT FROM x.feedback_topic) END` : sql`true`} AS binding_ok,
+        -- Domain ownership stays bound to the sender recorded on the queued email, even across NIGHTMAIL_SENDERS toggles.
+        ((SELECT cr.sender_id FROM claim_rows cr WHERE cr.workspace_id = x.workspace_id AND cr.name = ANY(ch.names) ORDER BY length(cr.name) DESC LIMIT 1)
+          IS NOT DISTINCT FROM (SELECT se.sender_id FROM sending_emails se WHERE se.workspace_id = x.workspace_id AND se.id = x.id)) AS sender_domain_ok,
         (x.campaign_id IS NULL OR EXISTS (SELECT 1 FROM campaign_state c WHERE c.workspace_id = x.workspace_id AND c.id = x.campaign_id AND c.state <> 'canceled')) AS campaign_allowed,
          -- A required notice (src/sending/front-door.ts requiredNotice) skips only the marketing consent checks: it still never goes
          -- to a suppressed address or a deleted contact.
          (SELECT cause.reason FROM dest d LEFT JOIN consent c USING (workspace_id,email)
           CROSS JOIN LATERAL (SELECT ${recipientIneligibleReasonSql({ marketing: sql`x.marketing`, replyAuthors: sql`x.reply_authors`, topic: sql`x.topic_id`, notice: sql`x.notice`, risk: false })} AS reason) cause
           WHERE d.email_id=x.id AND cause.reason IS NOT NULL ORDER BY d.n LIMIT 1) AS suppression_reason
-      FROM input x
-    ), budget AS MATERIALIZED (SELECT x.id,${runtime.config.multiTenant && !isSimulatedSes(runtime) ? sql`CASE WHEN x.hosted AND NOT el.busy AND el.origin_ok AND el.binding_ok AND el.campaign_allowed AND el.suppression_reason IS NULL
+      FROM input x JOIN claim_hosts ch ON ch.workspace_id = x.workspace_id AND ch.host = split_part(x.sender, '@', 2)
+    ), budget AS MATERIALIZED (SELECT x.id,${runtime.config.multiTenant && !isSimulatedSes(runtime) ? sql`CASE WHEN x.hosted AND NOT el.busy AND el.origin_ok AND el.binding_ok AND el.sender_domain_ok AND el.campaign_allowed AND el.suppression_reason IS NULL
         -- A paused sender's mail spends no allowance here; the election below still decides, under the sender's lock.
         AND (SELECT ${senderSends(sql`se`)} FROM sending_emails se WHERE se.workspace_id=x.workspace_id AND se.id=x.id)
         THEN hosted_burst_ok(x.workspace_id,split_part(x.sender,'@',2),jsonb_array_length(x.destinations),NOT x.held_stream) ELSE true END` : sql`true`} AS allowed
       FROM input x JOIN eligibility el USING(id) ORDER BY x.workspace_id,x.sender,x.id), claimed AS (
       UPDATE sending_emails e SET simulated = ${isSimulatedSes(runtime)},
-        status = CASE WHEN el.busy OR NOT b.allowed THEN 'queued' WHEN NOT el.origin_ok OR NOT el.binding_ok OR NOT el.campaign_allowed THEN 'canceled' WHEN el.suppression_reason IS NULL THEN 'attempting' ELSE 'suppressed' END,
+        status = CASE WHEN el.busy OR NOT b.allowed THEN 'queued' WHEN NOT el.origin_ok OR NOT el.binding_ok OR NOT el.sender_domain_ok OR NOT el.campaign_allowed THEN 'canceled' WHEN el.suppression_reason IS NULL THEN 'attempting' ELSE 'suppressed' END,
         scheduled_at=CASE WHEN el.busy THEN clock_timestamp()+${CLAIM_BUSY_MS}::int*interval '1 millisecond' WHEN NOT b.allowed THEN date_trunc('minute',statement_timestamp())+interval '1 minute' ELSE e.scheduled_at END,
-        attempt_started_at = CASE WHEN NOT el.busy AND b.allowed AND el.origin_ok AND el.binding_ok AND el.campaign_allowed AND el.suppression_reason IS NULL THEN clock_timestamp() ELSE e.attempt_started_at END,
-        error_code = CASE WHEN el.busy THEN 'RECIPIENT_BUSY' WHEN NOT b.allowed THEN 'HOSTED_BURST_LIMIT' WHEN NOT el.binding_ok AND x.binding IS NOT NULL THEN 'SENDER_BINDING_CHANGED' WHEN NOT el.origin_ok OR NOT el.binding_ok THEN 'ORIGIN_KEY_REVOKED' WHEN NOT el.campaign_allowed THEN 'CAMPAIGN_CANCELED' WHEN el.suppression_reason IS NULL THEN CASE WHEN e.error_code IN ('HOSTED_BURST_LIMIT','RECIPIENT_BUSY') THEN NULL ELSE e.error_code END ELSE 'RECIPIENT_INELIGIBLE' END,
-        suppression_reason = CASE WHEN el.busy THEN e.suppression_reason WHEN el.origin_ok AND el.binding_ok AND el.campaign_allowed THEN el.suppression_reason END,
+        attempt_started_at = CASE WHEN NOT el.busy AND b.allowed AND el.origin_ok AND el.binding_ok AND el.sender_domain_ok AND el.campaign_allowed AND el.suppression_reason IS NULL THEN clock_timestamp() ELSE e.attempt_started_at END,
+        error_code = CASE WHEN el.busy THEN 'RECIPIENT_BUSY' WHEN NOT b.allowed THEN 'HOSTED_BURST_LIMIT' WHEN NOT el.binding_ok AND x.binding IS NOT NULL THEN 'SENDER_BINDING_CHANGED' WHEN NOT el.origin_ok OR NOT el.binding_ok THEN 'ORIGIN_KEY_REVOKED' WHEN NOT el.sender_domain_ok THEN 'SENDER_DOMAIN_NOT_ASSIGNED' WHEN NOT el.campaign_allowed THEN 'CAMPAIGN_CANCELED' WHEN el.suppression_reason IS NULL THEN CASE WHEN e.error_code IN ('HOSTED_BURST_LIMIT','RECIPIENT_BUSY') THEN NULL ELSE e.error_code END ELSE 'RECIPIENT_INELIGIBLE' END,
+        suppression_reason = CASE WHEN el.busy THEN e.suppression_reason WHEN el.origin_ok AND el.binding_ok AND el.sender_domain_ok AND el.campaign_allowed THEN el.suppression_reason END,
         ${runtime.config.multiTenant && !isSimulatedSes(runtime) ? sql`feedback_topic_arn=x.feedback_topic,` : sql``} snapshot = CASE WHEN b.allowed AND NOT el.busy THEN coalesce(x.snapshot, e.snapshot) ELSE e.snapshot END, lease_until = NULL, updated_at = clock_timestamp()
       FROM input x JOIN eligibility el ON el.id = x.id JOIN budget b ON b.id=x.id
       -- e.status is compared with x.status ('queued' in every input row), never a literal, so sending_emails has no condition
@@ -512,7 +529,7 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
       -- nothing was queued it did: every queued row for each batch, the hold check for each pair (20,000 rows, 5 seconds).
       WHERE e.workspace_id = x.workspace_id AND e.id = x.id AND e.status = x.status AND e.dispatch_version = x.dispatch_version
         ${runtime.config.multiTenant ? sql`AND EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id=x.workspace_id AND pc.paused_at IS NULL
-          AND NOT (x.held_stream AND hosted_marketing_held(x.workspace_id)) FOR SHARE)
+          AND NOT (x.held_stream AND hosted_marketing_held(x.workspace_id)) FOR SHARE SKIP LOCKED)
           AND NOT EXISTS (SELECT 1 FROM sponsor_state ss WHERE ss.workspace_id=x.workspace_id AND ss.paused)` : sql``}
         -- A sender paused since this row was leased leaves it queued, as a paused connection does: not updated,
         -- so not returned, and its lease runs out.
