@@ -34659,7 +34659,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     const [{nodeRuntime},{createApp},{regionalByoJobs},{JobDeferred},{ensureRegionSettings},{STSClient},{SESv2Client},{SESClient},{SNSClient}]=await Promise.all([
       import('./src/adapters/node.js'),import('./src/app.js'),import('./src/ses/byo/regional.js'),import('./src/core/jobs.js'),import('./src/ses/region-state.js'),import('@aws-sdk/client-sts'),import('@aws-sdk/client-sesv2'),import('@aws-sdk/client-ses'),import('@aws-sdk/client-sns')]);
     const db=await fixtureDatabase(t), user=await sessionFixture(t), wid='ws_'+randomUUID().replaceAll('-',''), oh='us-east-2',va='us-east-1',ie='eu-west-1',west='us-west-2', account='222288884444',platform='000033334444',endpoint='https://byo-acceptance.bane.dev/v1/events/ses';
-    const instance=nodeRuntime({DATABASE_URL:FIXTURE_DATABASE_URL,BANE_ROOT_SECRET:AUTH_SECRET,ACCOUNT_ISSUER:process.env.ACCOUNT_ISSUER,ACCOUNT_CLIENT_ID:'fixture',ACCOUNT_CLIENT_PRIVATE_KEY:'unused-by-session-fixture',PUBLIC_URL:PUBLIC_ORIGIN,SES_FEEDBACK_URL:endpoint,MULTI_TENANT:'true',ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google',DEFAULT_WORKSPACE_OWNERS:'',BANE_PLATFORM_AWS_ACCOUNT:platform,BANE_REGIONAL_SENDING:'true',BANE_BYO_V2:'true',ENABLE_LIVE_SES:'true',BANE_HOSTED_SCREEN:'false',AWS_ACCESS_KEY_ID:'v5-fixture-platform',AWS_SECRET_ACCESS_KEY:'fixture-only',S3_BUCKET:'fixture',S3_ACCESS_KEY_ID:'fixture',S3_SECRET_ACCESS_KEY:'fixture',BYO_V5_TEMPLATE_URL:'https://synthetic-template.s3.us-east-2.amazonaws.com/byo/v5.yaml'});
+    const instance=nodeRuntime({DATABASE_URL:FIXTURE_DATABASE_URL,BANE_ROOT_SECRET:AUTH_SECRET,ACCOUNT_ISSUER:process.env.ACCOUNT_ISSUER,ACCOUNT_CLIENT_ID:'fixture',ACCOUNT_CLIENT_PRIVATE_KEY:'unused-by-session-fixture',PUBLIC_URL:PUBLIC_ORIGIN,SES_FEEDBACK_URL:endpoint,MULTI_TENANT:'true',ACCOUNT_REQUIRED_ACR:'urn:anomaly:acr:google',DEFAULT_WORKSPACE_OWNERS:'',BANE_PLATFORM_AWS_ACCOUNT:platform,BANE_REGIONAL_SENDING:'true',BANE_BYO_V2:'true',ENABLE_LIVE_SES:'true',BANE_HOSTED_SCREEN:'false',AWS_ACCESS_KEY_ID:'v5-fixture-platform',AWS_SECRET_ACCESS_KEY:'fixture-only',S3_BUCKET:'fixture',S3_ACCESS_KEY_ID:'fixture',S3_SECRET_ACCESS_KEY:'fixture'});
     const runtime=instance.runtime,app=createApp();cleanup(t,instance.close);
     runtime.snsCertificateState = new SnsCertificateState();
     await db.query('INSERT INTO workspaces(id,slug,name) VALUES($1,$1,$1)',[wid]);
@@ -34758,7 +34758,10 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     assert.match(external,/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);assert.equal(params.get('param_PlatformAccount'),platform);assert.equal(params.get('param_EventsHost'),new URL(endpoint).hostname);
     const {v5Link}=await import('./src/ses/byo/regional.js'),stored=(await db.query('SELECT * FROM provider_connections WHERE id=$1',[v5.id])).rows[0];
     assert.equal(stored.stack_name,'Nightmail-'+v5.id.slice(-20));
+    assert.equal(params.get('templateURL'),`https://nightmail-byo-templates-${platform}.s3.us-east-2.amazonaws.com/byo/6.1.yaml`,'v5Link defaults to the newest published platform template.');
     assert.equal(new URLSearchParams(new URL(v5Link(runtime,stored)).hash.split('?')[1]).get('stackName'),stored.stack_name,'The link keeps the stored stack name.');
+    for(const badUrl of ['https://evil.example/byo/6.1.yaml',`https://nightmail-byo-templates-999999999999.s3.us-east-2.amazonaws.com/byo/6.1.yaml`,`https://nightmail-byo-templates-${platform}.s3.us-east-2.amazonaws.com/byo/9.9.yaml`])
+      assert.throws(()=>v5Link({...runtime,config:{...runtime.config,byoV5TemplateUrl:badUrl}},stored),{code:'BYO_NOT_CONFIGURED'});
     assert.equal(params.get('param_WorkspaceId'),wid);assert.equal(params.get('param_ResourcePrefix'),'nightmail-'+createHash('sha256').update(v5.id).digest('hex').slice(0,20));assert.equal(params.has('param_ReceiveMail'),false);assert.equal(v5.awsAccountId,null);
     await run('byo.prove');assert.equal(policies.length,3);
     await assert.rejects(setByoV2(db,[wid,'disable']),/Disconnect/);
@@ -34922,6 +34925,9 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const removed=ok(await api('DELETE',path));
       assert.deepEqual(mailFromWrites.map(w=>w.MailFromDomain),['bounce.new.example',undefined]);assert.equal(createdIdentity!.MailFromAttributes,undefined);
       assert.equal(removed.mailFromDomain,null);assert.ok(!removed.dns.some((r:Json)=>r.purpose==='mail_from'));
+      assert.ok(!removed.dns.some((r:Json)=>r.purpose==='receiving'),'Send-only v5 BYO domain omits receiving MX from readiness.');
+      const listedV5=(ok(await api('GET','/v1/domains?refresh=false&limit=10')).data as Json[]).find(d=>d.id===verify.payload.domainId);
+      assert.ok(listedV5 && !listedV5.dns.some((r:Json)=>r.purpose==='receiving'),'Send-only v5 BYO domain omits receiving MX from listDomains.');
       const used=sessionNames.slice(sessions);assert.ok(used.length>0 && used.every(name=>name==='nightmail-mailfrom'),used.join());
       ok(await api('DELETE',path));assert.equal(mailFromWrites.length,2,'Removing a MAIL FROM that is not set is a no-op.');
     });
@@ -35006,11 +35012,15 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     assert.equal((await db.query("SELECT FROM jobs WHERE workspace_id=$1 AND type='byo.prove'",[wid])).rowCount,0);
     const signedKey=generateKeyPairSync('rsa',{modulusLength:2048}).privateKey,pem=await selfSignedPem(signedKey),topic=`arn:aws:sns:us-east-2:${platform}:nightmail-byo-setup`,host='https://sns.us-east-2.amazonaws.com/';
     const answers:Json[]=[],confirmed:string[]=[];
+    let fetchCalls=0,answerMode:'ok'|'403'|'timeout'='ok';
     t.mock.method(globalThis,'fetch',async(input:RequestInfo|URL,init?:RequestInit)=>{
+      fetchCalls++;
       const u=new URL(input instanceof Request?input.url:String(input));
       if(u.pathname.endsWith('.pem'))return new Response(pem);
       if(u.hostname==='sns.us-east-2.amazonaws.com'){confirmed.push(u.searchParams.get('TopicArn')!);return new Response(null);}
       assert.equal(u.hostname,'cloudformation-custom-resource-response-useast2.s3.us-east-2.amazonaws.com');assert.equal(init?.method,'PUT');assert.equal(new Headers(init?.headers).get('content-type'),null);
+      if(answerMode==='403')return new Response(null,{status:403});
+      if(answerMode==='timeout')throw new DOMException('timed out','TimeoutError');
       answers.push(JSON.parse(new TextDecoder().decode(init!.body as Uint8Array)));return new Response(null);
     });
     // The stack as CloudFormation reports it through the role: its parameters, status and Connection resource.
@@ -35029,6 +35039,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       if(cmd.constructor.name==='CreateChangeSetCommand'){
         // Only Nightmail's newest published template, under its update prefix, and the customer still runs it.
         assert.equal(cmd.input.StackName,stackId);assert.ok(iamAllows(policy.Statement,'cloudformation:CreateChangeSet',stackId,{'aws:RequestedRegion':'us-east-2','cloudformation:TemplateUrl':cmd.input.TemplateURL,'cloudformation:ChangeSetName':cmd.input.ChangeSetName}));
+        assert.ok(iamAllows(policy.Statement,'s3:GetObject',`arn:aws:s3:::nightmail-byo-templates-${platform}/byo/6.1.yaml`,{'aws:RequestedRegion':'us-east-2'}));
+        assert.equal(iamAllows(policy.Statement,'s3:GetObject',`arn:aws:s3:::nightmail-byo-templates-${platform}/byo/6.0.yaml`,{'aws:RequestedRegion':'us-east-2'}),false);
         assert.equal(iamAllows(policy.Statement,'cloudformation:ExecuteChangeSet',stackId,{'aws:RequestedRegion':'us-east-2'}),false);
         changeSets.push(cmd.input);return {Id:`arn:aws:cloudformation:us-east-2:${account}:changeSet/${cmd.input.ChangeSetName}/${randomUUID()}`};
       }
@@ -35060,12 +35072,37 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       catch(e){if(!(e instanceof JobDeferred))throw e;await db.query("UPDATE jobs SET status='pending' WHERE id=$1",[j.id]);return 'deferred';}
     };
     const last=()=>answers.at(-1)!,row=async(c=cid)=>(await db.query('SELECT * FROM provider_connections WHERE id=$1',[c])).rows[0];
-    // Only the platform's setup topic, AWS-signed; its subscription is confirmed.
+    // With byoV2 off, wrong TopicArn is rejected fast; malformed bodies and Create/Update/SubscriptionConfirmation
+    // short-circuit with 202 and zero cert fetch or DB access. Verified Delete callbacks are still processed (below).
+    runtime.config.byoV2=false;
+    const savedDb=runtime.db;
+    runtime.db={execute:async()=>{throw new Error('DB must not be touched when byoV2 is off');}} as unknown as typeof runtime.db;
+    try {
+      const offRes=await app.fetch(new Request(PUBLIC_ORIGIN+'/v1/events/cloudformation',{method:'POST',headers:{'content-type':'text/plain; charset=UTF-8'},body:'not-json'}),runtime);
+      assert.equal(offRes.status,202);assert.deepEqual(await offRes.json(),{accepted:true});
+      error(await publish(request('Delete',{PhysicalResourceId:cid}),'Notification',`arn:aws:sns:us-east-2:${platform}:other`),403,'SNS_TOPIC_NOT_ALLOWED');
+      for(const reply of [
+        await publish('fixture','SubscriptionConfirmation'),
+        await publish(request('Create')),
+        await publish(request('Update',{PhysicalResourceId:cid})),
+      ]) assert.deepEqual([reply.status,reply.body],[202,{accepted:true}]);
+      assert.equal(fetchCalls,0,'No SNS cert fetch or outbound PUT on non-Delete while byoV2 is off.');
+    } finally {runtime.db=savedDb;runtime.config.byoV2=true;}
+    // L1: legacy v4 byoStackTopic skips lookup entirely when byoTemplateUrl is unset.
+    const {byoStackTopic}=await import('./src/ses/byo/connections.js');
+    assert.equal(await byoStackTopic({...runtime,db:{execute:async()=>{throw new Error('DB must not be touched without byoTemplateUrl');}} as unknown as typeof runtime.db,config:{...runtime.config,byoTemplateUrl:undefined}},`arn:aws:sns:us-east-2:${account}:bane-${'a'.repeat(20)}-feedback`),undefined);
+    // Only the platform's setup topic, pinned BEFORE verifySns cert fetch; its subscription is confirmed.
     error(await publish(request('Create'),'Notification',`arn:aws:sns:us-east-2:${platform}:other`),403,'SNS_TOPIC_NOT_ALLOWED');
+    assert.equal(fetchCalls,0,'Wrong TopicArn must be rejected before fetching SNS signing certificates.');
     ok(await publish('fixture','SubscriptionConfirmation'),202);assert.deepEqual(confirmed,[topic]);
-    // A request for no connection is answered at once; a response URL outside CloudFormation's is refused.
+    // A request for no connection is answered at once; 403/timeout on ResponseURL is swallowed (202, no 503 retry amplification).
     ok(await publish(request('Create',{ResourceProperties:{ConnectionId:'conn_'+'0'.repeat(32),TemplateVersion:'6.0'}})),202);assert.equal(last().Status,'FAILED');assert.match(last().Reason,/Connect AWS/);
     ok(await publish(request('Delete',{ResourceProperties:{ConnectionId:'conn_'+'0'.repeat(32),TemplateVersion:'6.0'},PhysicalResourceId:'conn_'+'0'.repeat(32)})),202);assert.equal(last().Status,'SUCCESS');
+    for(const mode of ['403','timeout'] as const){
+      answerMode=mode;
+      try{ok(await publish(request('Create',{ResourceProperties:{ConnectionId:'conn_'+'0'.repeat(32),TemplateVersion:'6.0'}})),202);}
+      finally{answerMode='ok';}
+    }
     error(await publish(JSON.parse(JSON.stringify(request('Create')).replace('cloudformation-custom-resource-response-useast2.s3.us-east-2.amazonaws.com','example.com'))),400,'STACK_REQUEST_INVALID');assert.equal(answers.length,2);
     // Signed but malformed: another logical resource, or an Update or Delete without its physical ID.
     error(await publish(request('Create',{LogicalResourceId:'Other'})),400,'STACK_REQUEST_INVALID');error(await publish(request('Delete')),400,'STACK_REQUEST_INVALID');
@@ -35101,10 +35138,11 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     // Update: a change set of the stack itself, from the newest template with every parameter kept; nothing runs until the customer does.
     await db.query('UPDATE provider_connections SET stack_template_version=NULL WHERE id=$1',[cid]);
     assert.equal(ok(await api(wid,'GET','/v1/connection')).connection.stack.updateAvailable,true);
-    const update=ok(await api(wid,'POST','/v1/connection/stack/update'));assert.equal(update.version,'6.0');assert.match(update.consoleUrl,/^https:\/\/us-east-2\.console\.aws\.amazon\.com\/cloudformation\/home\?region=us-east-2#\/stacks\/changesets\/changes\?stackId=/);
-    assert.equal(changeSets.length,1);assert.equal(changeSets[0].TemplateURL,`https://nightmail-byo-templates-${platform}.s3.us-east-2.amazonaws.com/byo/6.0.yaml`);assert.match(changeSets[0].ChangeSetName,/^nightmail-update-6-0-/);
+    const update=ok(await api(wid,'POST','/v1/connection/stack/update'));assert.equal(update.version,'6.1');assert.match(update.consoleUrl,/^https:\/\/us-east-2\.console\.aws\.amazon\.com\/cloudformation\/home\?region=us-east-2#\/stacks\/changesets\/changes\?stackId=/);
+    assert.equal(changeSets.length,1);assert.equal(changeSets[0].TemplateURL,`https://nightmail-byo-templates-${platform}.s3.us-east-2.amazonaws.com/byo/6.1.yaml`);assert.match(changeSets[0].ChangeSetName,/^nightmail-update-6-1-/);
     assert.deepEqual(changeSets[0].Parameters,['ExternalId','ConnectionId','WorkspaceId','ResourcePrefix'].map(ParameterKey=>({ParameterKey,UsePreviousValue:true})));assert.deepEqual(changeSets[0].Capabilities,['CAPABILITY_NAMED_IAM']);
-    await db.query("UPDATE provider_connections SET stack_template_version='6.0' WHERE id=$1",[cid]);error(await api(wid,'POST','/v1/connection/stack/update'),409,'STACK_UP_TO_DATE');
+    await db.query("UPDATE provider_connections SET stack_template_version='6.0' WHERE id=$1",[cid]);assert.equal(ok(await api(wid,'GET','/v1/connection')).connection.stack.updateAvailable,true);
+    await db.query("UPDATE provider_connections SET stack_template_version='6.1' WHERE id=$1",[cid]);error(await api(wid,'POST','/v1/connection/stack/update'),409,'STACK_UP_TO_DATE');
     // Health: hourly, per connection; a paused or sandboxed region and an unusable role are each reported, and nothing in AWS changes.
     assert.ok(await queueByoHealth(runtime)>=1);assert.equal(await queueByoHealth(runtime),0,'One check per connection per hour');
     const health=async()=>{const j=(await db.query("SELECT id,payload FROM jobs WHERE workspace_id=$1 AND type='byo.health' ORDER BY created_at DESC LIMIT 1",[wid])).rows[0];await regionalByoJobs['byo.health']!(runtime,j.payload,{workspaceId:wid,id:j.id,attempts:1});return ok(await api(wid,'GET','/v1/connection')).connection.health;};
@@ -35156,13 +35194,77 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     // A typed account must match the stack's, and the platform's own account is never connected; nor can a stack move
     // to another connection. Each is answered at once.
     const typed=ok(await api(wid2,'POST','/v1/connection',{kind:'byo',awsAccountId:other}),202),stack2=new URLSearchParams(new URL(typed.quickCreateUrl).hash.split('?')[1]).get('stackName')!;
-    for(const [inAccount,reason] of [[platform,/own AWS account/],[account,new RegExp(`chose AWS account ${other}.*stack is in ${account}`)]] as const){
-      ok(await publish(request('Create',{StackId:`arn:aws:cloudformation:us-east-2:${inAccount}:stack/${stack2}/${randomUUID()}`,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.0'}})),202);
-      assert.equal(last().Status,'FAILED');assert.match(last().Reason,reason);
-    }
+    ok(await publish(request('Create',{StackId:`arn:aws:cloudformation:us-east-2:${platform}:stack/${stack2}/${randomUUID()}`,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.0'}})),202);
+    assert.equal(last().Status,'FAILED');assert.match(last().Reason,/own AWS account/);
+    // L2: forged Create with wrong AWS account must NOT overwrite stack_error or leak requested_account.
+    await db.query("UPDATE provider_connections SET stack_error='keep-prior-error' WHERE id=$1",[typed.id]);
+    ok(await publish(request('Create',{StackId:`arn:aws:cloudformation:us-east-2:${account}:stack/${stack2}/${randomUUID()}`,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.0'}})),202);
+    assert.equal(last().Status,'FAILED');assert.equal(last().Reason,'This stack does not match the requested AWS account.');
+    assert.ok(!String(last().Reason).includes(other) && !String(last().Reason).includes(account),'Reason must not leak account IDs.');
+    assert.equal((await row(typed.id)).stack_error,'keep-prior-error','Forged wrong-account Create must not clobber stack_error.');
+    ok(await publish(request('Create',{StackId:`arn:aws:cloudformation:us-east-2:${account}:stack/Nightmail-ffffffffffffffffffff/${randomUUID()}`,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.1'}})),202);
+    assert.equal((await row(typed.id)).stack_error,'keep-prior-error','Forged wrong-account Create with wrong stack name must not clobber stack_error.');
     ok(await publish(request('Update',{PhysicalResourceId:cid,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.0'},OldResourceProperties:{ConnectionId:cid}})),202);assert.equal(last().Status,'FAILED');assert.match(last().Reason,/can't move/);
     assert.equal((await db.query("SELECT FROM jobs WHERE type='byo.stack' AND workspace_id=$1",[wid2])).rowCount,0);
     assert.equal((await row(typed.id)).aws_account_id,null);
+    // Kill-switch check: with byoV2=false, a verified Delete for an existing stack still processes, fences, and answers
+    // SUCCESS immediately (without stalling in DELETE_FAILED while byo.disconnect is paused).
+    const offStackId=`arn:aws:cloudformation:us-east-2:${account}:stack/${stack2}/${randomUUID()}`;
+    const offRole=`arn:aws:iam::${account}:role/${stack2}`;
+    await db.query("UPDATE provider_connections SET aws_account_id=$2,requested_account=$2,role_arn=$3,stack_id=$4,state='ready' WHERE id=$1",[typed.id,account,offRole,offStackId]);
+    await db.query("INSERT INTO provider_connection_regions(connection_id,region,managed_tenant,tenant_state,scan_revision,scan_state,sending_state,ownership_journal) VALUES($1,'us-east-2',false,'ready',1,'ready_to_import','ready',$2::jsonb) ON CONFLICT(connection_id,region) DO UPDATE SET sending_state='ready',ownership_journal=$2::jsonb",[typed.id,JSON.stringify([{kind:'set',resource:leftover,state:'created'}])]);
+    const typedParams=new URLSearchParams(new URL(typed.quickCreateUrl).hash.split('?')[1]);
+    t.mock.method(STSClient.prototype,'send',async function(this:InstanceType<typeof STSClient>,cmd:any){
+      const i=cmd.input;
+      if(i.RoleArn===`arn:aws:iam::${platform}:role/nightmail-byo-broker`)return {Credentials:{AccessKeyId:'stack-fixture-broker',SecretAccessKey:'fixture-only',SessionToken:'broker',Expiration:new Date(Date.now()+3600000)}};
+      if(i.RoleArn!==offRole || i.ExternalId!==typedParams.get('param_ExternalId'))throw denial();
+      return {AssumedRoleUser:{Arn:`arn:aws:sts::${account}:assumed-role/${stack2}/${i.RoleSessionName}`},Credentials:{AccessKeyId:'stack-fixture-customer',SecretAccessKey:'fixture-only',SessionToken:i.Policy,Expiration:new Date(Date.now()+900000)}};
+    });
+    t.mock.method(CloudFormationClient.prototype,'send',async function(cmd:any){
+      if(cmd.constructor.name==='DescribeStackResourceCommand')return {StackResourceDetail:{StackId:offStackId,LogicalResourceId:'Connection',PhysicalResourceId:typed.id,ResourceType:'Custom::NightmailConnection',ResourceStatus:'DELETE_IN_PROGRESS'}};
+      return {Stacks:[{StackId:offStackId,StackStatus:'DELETE_IN_PROGRESS',Parameters:[],Outputs:[{OutputKey:'TemplateVersion',OutputValue:'6.1'}]}]};
+    });
+    runtime.config.byoV2=false;
+    try {
+      const forgedOff=await app.fetch(new Request(PUBLIC_ORIGIN+'/v1/events/cloudformation',{method:'POST',headers:{'content-type':'text/plain; charset=UTF-8'},body:JSON.stringify({Type:'Notification',MessageId:randomUUID(),TopicArn:topic,Message:request('Delete',{StackId:offStackId,PhysicalResourceId:typed.id,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.1'}}),Timestamp:new Date().toISOString(),SignatureVersion:'2',SigningCertURL:host+snsCertName(),Signature:'invalid'})}),runtime);
+      assert.equal(forgedOff.status,403,'Unsigned Delete while byoV2 is off is still rejected by verifySns.');
+      const beforeOff=answers.length;
+      ok(await publish(request('Delete',{StackId:offStackId,PhysicalResourceId:typed.id,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.1'}})),202);
+      assert.equal(await run(),'done','Verified Delete answers immediately when byoV2 is off.');
+      assert.equal(answers.length,beforeOff+1);assert.equal(last().Status,'SUCCESS');assert.match(last().Reason,/stopped using this account/);
+      assert.equal((await row(typed.id)).state,'disconnecting');assert.ok((await row(typed.id)).stack_deleted_at);
+    } finally {runtime.config.byoV2=true;}
+    // Per-connection, per-account, and isolated unknown-connection SNS rate limits.
+    const {CFN_CONN_RATE_LIMIT,CFN_ACCOUNT_RATE_LIMIT,CFN_UNKNOWN_RATE_LIMIT}=await import('./src/ses/byo/regional.js');
+    const wid3='ws_'+randomUUID().replaceAll('-','');
+    await db.query('INSERT INTO workspaces(id,slug,name,byo_v2_enabled) VALUES($1,$1,$1,true)',[wid3]);
+    cleanup(t,async()=>{await db.query('DELETE FROM jobs WHERE workspace_id=$1',[wid3]);await db.query('DELETE FROM api_request_budgets WHERE workspace_id=$1',[wid3]);await db.query('DELETE FROM ses_installation_settings WHERE workspace_id=$1',[wid3]);await db.query('DELETE FROM workspaces WHERE id=$1',[wid3]);});
+    await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')",[unique('member'),wid3,user.userId]);
+    await ensureRegionSettings(runtime.db,{...runtime.config,workspaceId:wid3});
+    const otherConn=ok(await api(wid3,'POST','/v1/connection',{kind:'byo',awsAccountId:other}),202),stack3=new URLSearchParams(new URL(otherConn.quickCreateUrl).hash.split('?')[1]).get('stackName')!;
+    try {
+      // Exhaust unknown/mismatched bucket: unknown & mismatched-account floods silently drop with 202 (zero S3 PUT),
+      // without starving or 429ing a known connection's matching-account callback.
+      await db.query("INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES('global','sns:cfn:unknown',date_trunc('minute',now()),$1) ON CONFLICT(workspace_id,key_id) DO UPDATE SET used=$1,window_start=date_trunc('minute',now())",[CFN_UNKNOWN_RATE_LIMIT]);
+      const preDrop=answers.length;
+      ok(await publish(request('Create',{ResourceProperties:{ConnectionId:'conn_'+'0'.repeat(32),TemplateVersion:'6.1'}})),202);
+      ok(await publish(request('Create',{StackId:`arn:aws:cloudformation:us-east-2:${account}:stack/${stack3}/${randomUUID()}`,ResourceProperties:{ConnectionId:otherConn.id,TemplateVersion:'6.1'}})),202);
+      assert.equal(answers.length,preDrop,'Exhausted unknown budget drops unknown and mismatched-account notifications without outbound PUTs.');
+      // Matching-account notification on otherConn still goes through (202, not 429)!
+      ok(await publish(request('Delete',{StackId:`arn:aws:cloudformation:us-east-2:${other}:stack/${stack3}/${randomUUID()}`,PhysicalResourceId:otherConn.id,ResourceProperties:{ConnectionId:otherConn.id,TemplateVersion:'6.1'}})),202);
+      assert.equal(answers.length,preDrop+1,'Unknown flood must not starve a known connection.');
+      // Exhaust per-connection bucket on typed.id: typed.id returns 429, while otherConn still succeeds.
+      await db.query("INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES($1,$2,date_trunc('minute',now()),$3) ON CONFLICT(workspace_id,key_id) DO UPDATE SET used=$3,window_start=date_trunc('minute',now())",[wid2,`sns:cfn:conn:${typed.id}`,CFN_CONN_RATE_LIMIT]);
+      const connLimited=await publish(request('Delete',{StackId:offStackId,PhysicalResourceId:typed.id,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.1'}}));
+      error(connLimited,429,'SNS_RATE_LIMITED');assert.equal(connLimited.headers.get('retry-after'),'60');
+      ok(await publish(request('Delete',{StackId:`arn:aws:cloudformation:us-east-2:${other}:stack/${stack3}/${randomUUID()}`,PhysicalResourceId:otherConn.id,ResourceProperties:{ConnectionId:otherConn.id,TemplateVersion:'6.1'}})),202);
+      // Exhaust per-account bucket on other: returns 429 for that account.
+      await db.query("INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES('global',$1,date_trunc('minute',now()),$2) ON CONFLICT(workspace_id,key_id) DO UPDATE SET used=$2,window_start=date_trunc('minute',now())",[`sns:cfn:acct:${other}`,CFN_ACCOUNT_RATE_LIMIT]);
+      const acctLimited=await publish(request('Delete',{StackId:`arn:aws:cloudformation:us-east-2:${other}:stack/${stack3}/${randomUUID()}`,PhysicalResourceId:otherConn.id,ResourceProperties:{ConnectionId:otherConn.id,TemplateVersion:'6.1'}}));
+      error(acctLimited,429,'SNS_RATE_LIMITED');assert.equal(acctLimited.headers.get('retry-after'),'60');
+    } finally {
+      await db.query("DELETE FROM api_request_budgets WHERE (workspace_id='global' AND key_id LIKE 'sns:cfn:%') OR (workspace_id=ANY($1) AND key_id LIKE 'sns:cfn:%')",[[wid,wid2,wid3]]);
+    }
   });
 
   test('the dashboard test email goes only to the signed-in user, whatever the request says', async t => {
@@ -51965,13 +52067,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query('INSERT INTO domain_claims(name,workspace_id,connection_id) VALUES($1,$2,$2)', [only, other]);
       await db.query('INSERT INTO builtin_domains(workspace_id,label,name) VALUES($1,$2,$3)', [other, label, builtin]);
       await db.query('INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,receiving_host) VALUES($1,$2,$3,$4,$5,$6,$4)', [unique('mdom'), other, unique('dom'), builtin, f.region, 'active']);
-      // A name some account only sends with: nobody receives its mail, in any workspace, until one claims it.
-      const sends = `${unique('mx-sends')}.example`, both = `${unique('mx-both')}.example`;
+      // A name some account only sends with (account-scoped or BYO): nobody receives its mail on own MX until a shared workspace claims it.
+      const sends = `${unique('mx-sends')}.example`, both = `${unique('mx-both')}.example`, byoWs = unique('ws-mx-byo'), byoHost = `${unique('mx-byo')}.example`;
+      await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [byoWs]);
+      await db.query("INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state,template_version,external_id,role_arn,platform_principal_arn) VALUES($1,$1,$2,'ready','byo','444455556666','ready','v5',gen_random_uuid(),'fixture-role','fixture-platform')", [byoWs, f.region]);
+      await db.query("INSERT INTO domain_claims(name,workspace_id,connection_id,claim_scope) VALUES($1,$2,$2,'exclusive')", [byoHost, byoWs]);
       for (const name of [sends, both]) await db.query("INSERT INTO domain_claims(name,workspace_id,connection_id,claim_scope) VALUES($1,$2,$2,'account')", [name, f.wid]);
       await db.query('INSERT INTO domain_claims(name,workspace_id,connection_id) VALUES($1,$2,$2)', [both, other]);
       for (const host of [f.host, f.host.toUpperCase(), waiting, only, both]) assert.deepEqual(await claimed(host), { claimed: true }, host);
       // Built-in domains are off: a name of one is like any name nobody has, whatever rows it has.
-      for (const host of ['unclaimed.invalid', `sub.${f.host}`, 'example', parent, builtin, sends]) assert.deepEqual(await claimed(host), { claimed: false }, host);
+      for (const host of ['unclaimed.invalid', `sub.${f.host}`, 'example', parent, builtin, sends, byoHost]) assert.deepEqual(await claimed(host), { claimed: false }, host);
       // On: some of their mail is dropped, so the server asks first.
       runtime.config.builtinDomain = parent;
       assert.deepEqual([await claimed(builtin), await claimed(builtin.toUpperCase()), await claimed(parent)], [{ claimed: true, ask: true }, { claimed: true, ask: true }, { claimed: false }]);
@@ -55628,8 +55733,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const prefix=setupResources(connection,'byo').topicName.slice(0,-9),stack='Nightmail-'+connection.slice(-20);
     assert.match(prefix,/^nightmail-[0-9a-f]{20}$/);
     const params:Record<string,string>={PlatformAccount:platform,'AWS::AccountId':account,ResourcePrefix:prefix,ConnectionId:connection,WorkspaceId:wid,EventsHost:'events.nightmail.dev','AWS::StackName':stack,'AWS::Region':'us-east-2',ExternalId:'external'};
-    const cfn=await byoTemplate('byo-templates/6.0.yaml',params,[region]);
-    // Every parameter is plain, so a quick-create link can fill it in; production access requests are on by default.
+    const allRegions=String((await byoTemplate('byo-templates/6.0.yaml',params,[region])).Parameters.AccountRequestRegions.Default).split(',');
+    assert.equal(allRegions.length,32,'Commercial region list has all 32 regions.');
+    const cfn=await byoTemplate('byo-templates/6.0.yaml',params,allRegions);
+    // Every parameter is plain, so a quick-create link can fill it in; production access requests are on by default in 6.0.
     for(const [name,p] of Object.entries(cfn.Parameters as Json))assert.equal(p.NoEcho,undefined,name);
     assert.equal(cfn.Parameters.EnableAccountRequests.Default,'true');assert.equal(cfn.Outputs.TemplateVersion.Value,'6.0');
     const role=cfn.Resources.Role.Properties;
@@ -55702,10 +55809,55 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       ['ses:UntagResource',sets[0]!,{...mine,'aws:TagKeys':['nightmail:installation-id']}],['sns:UntagResource',topic,{...mine,'aws:TagKeys':['nightmail:owner']}],
       ['ses:CreateEmailTemplate',ses+`template/${prefix}-receipt`,tagging]);
     for(const [action,resource,context] of refused)assert.equal(iamAllows(all,action,resource,{'aws:RequestedRegion':region,...context}),false,`${action} ${resource} ${JSON.stringify(context??{})}`);
+    // 6.1: full 32-region inline policy budget, opt-in AccountRequests, narrow S3 template read, ChangeSetName condition,
+    // RetagOwnDomains UUIDv4 claim rotation, feedback forwarding attributes, nightmail-* templates, and dropped unused grants.
+    const cfn61=await byoTemplate('byo-templates/6.1.yaml',params,allRegions);
+    assert.equal(cfn61.Metadata.TemplateVersion,'6.1');assert.equal(cfn61.Outputs.TemplateVersion.Value,'6.1');
+    assert.equal(cfn61.Parameters.EnableAccountRequests.Default,'false');
+    const role61=cfn61.Resources.Role.Properties;
+    // 6.1 pins trust strictly to role/nightmail-byo-broker (unlike 6.0's nightmail-byo-* wildcard).
+    const trust61=role61.AssumeRolePolicyDocument.Statement.map((s:Json)=>({...s,Resource:'*'}));
+    const enter61=(ctx:Record<string,string>)=>['sts:AssumeRole','sts:SetSourceIdentity'].every(action=>iamAllows(trust61,action,'*',ctx));
+    assert.ok(enter61(broker),'6.1 trusts exact role/nightmail-byo-broker.');
+    assert.ok(enter({...broker,'aws:PrincipalArn':`arn:aws:iam::${platform}:role/nightmail-byo-other`}),'6.0 kept wildcard trust.');
+    assert.equal(enter61({...broker,'aws:PrincipalArn':`arn:aws:iam::${platform}:role/nightmail-byo-other`}),false,'6.1 rejects any other nightmail-byo-* role.');
+    assert.equal(enter61({...broker,'aws:PrincipalArn':`arn:aws:iam::${platform}:role/nightmail-byo-broker-2`}),false,'6.1 rejects prefix extensions of nightmail-byo-broker.');
+    assert.equal(enter61({...broker,'aws:PrincipalArn':'arn:aws:iam::111122223333:role/nightmail-byo-broker'}),false,'6.1 rejects broker in another account.');
+    const sending61=role61.Policies.find((p:Json)=>p.PolicyName==='Sending').PolicyDocument,requests61=role61.Policies.find((p:Json)=>Array.isArray(p)&&p[1]?.PolicyName==='AccountRequests')[1].PolicyDocument;
+    assert.ok(JSON.stringify(sending61).length+JSON.stringify(requests61).length<=10240,'6.1 inline policies must stay under 10,240 chars with all 32 regions.');
+    assert.ok(JSON.stringify(sending61).length+JSON.stringify(requests61).length<JSON.stringify(sending).length+JSON.stringify(requests).length,'6.1 frees inline policy headroom compared to 6.0.');
+    const all61=[...sending61.Statement,...requests61.Statement] as IamStatement[];
+    const stackArn61=`arn:aws:cloudformation:us-east-2:${account}:stack/${stack}/guid`;
+    const nextClaim=randomUUID();
+    const retagNext={...own,'aws:RequestTag/nightmail:owner':'nightmail','aws:RequestTag/nightmail:installation-id':connection,'aws:RequestTag/nightmail:purpose':'domain-identity','aws:RequestTag/nightmail:domain-claim':nextClaim,'aws:TagKeys':tagKeys};
+    for(const [action,resource,ctx] of [
+      ['s3:GetObject',`arn:aws:s3:::nightmail-byo-templates-${platform}/byo/6.1.yaml`,{'aws:RequestedRegion':'us-east-2'}],
+      ['cloudformation:DescribeChangeSet',stackArn61,{'aws:RequestedRegion':'us-east-2','cloudformation:ChangeSetName':'nightmail-update-6-2'}],
+      ['cloudformation:DeleteChangeSet',stackArn61,{'aws:RequestedRegion':'us-east-2','cloudformation:ChangeSetName':'nightmail-update-6-2'}],
+      ['ses:PutEmailIdentityFeedbackAttributes',domain,own],
+      ['ses:TagResource',domain,retagNext],
+      ['ses:GetEmailTemplate',ses+'template/nightmail-pilot',{}],
+      ['ses:GetEmailTemplate',ses+'template/bane-pilot',{}],
+    ] as Call[])assert.ok(iamAllows(all61,action,resource,{'aws:RequestedRegion':region,...ctx}),`6.1 allow ${action} ${resource}`);
+    assert.equal(iamAllows([...all61,{Effect:'Allow',Action:'s3:GetObject',Resource:'*'}],'s3:GetObject','arn:aws:s3:::customer-bucket/secret',{'aws:RequestedRegion':'us-east-2'}),false,'6.1 explicitly denies s3:GetObject outside platform byo/*.yaml even if a bucket policy grants it.');
+    for(const [action,resource,ctx] of [
+      ['servicequotas:RequestServiceQuotaIncrease',`arn:aws:servicequotas:${region}:${account}:ses/L-804C8AE8`,{'servicequotas:service':'ses'}],
+      ['servicequotas:GetServiceQuota',`arn:aws:servicequotas:${region}:${account}:ses/L-804C8AE8`,{'servicequotas:service':'ses'}],
+      ['ses:CreateContactList',ses+`contact-list/${prefix}-subscribers`,tagging],
+      ['s3:GetObject',`arn:aws:s3:::nightmail-byo-templates-${platform}/byo/6.1.yaml`,{'aws:RequestedRegion':'us-east-1'}],
+      ['s3:GetObject',`arn:aws:s3:::nightmail-byo-templates-${platform}/other/6.1.yaml`,{'aws:RequestedRegion':'us-east-2'}],
+      ['s3:GetObject',`arn:aws:s3:::nightmail-byo-templates-${platform}/byo/6.1.txt`,{'aws:RequestedRegion':'us-east-2'}],
+      ['s3:GetObject','arn:aws:s3:::customer-bucket/byo/6.1.yaml',{'aws:RequestedRegion':'us-east-2'}],
+      ['cloudformation:DescribeChangeSet',stackArn61,{'aws:RequestedRegion':'us-east-2','cloudformation:ChangeSetName':'customer-change'}],
+      ['cloudformation:DeleteChangeSet',stackArn61,{'aws:RequestedRegion':'us-east-2','cloudformation:ChangeSetName':'customer-change'}],
+      ['cloudformation:DeleteChangeSet',stackArn61,{'aws:RequestedRegion':'us-east-2'}],
+      ['ses:TagResource',domain,{...retagNext,'aws:RequestTag/nightmail:domain-claim':'not-a-uuid'}],
+      ['ses:GetEmailTemplate',ses+'template/customer-private',{}],
+    ] as Call[])assert.equal(iamAllows(all61,action,resource,{'aws:RequestedRegion':region,...ctx}),false,`6.1 deny ${action} ${resource}`);
   });
 
   test('BYO contract: every session the code asks for is allowed by every supported role template',async()=>{
-    const {byoSessionStatements,BYO_TEMPLATE_VERSIONS,byoTemplateUrl}=await import('./src/ses/byo/permissions.js'),{setupResources}=await import('./src/ses/setup.js'),templateUrl=byoTemplateUrl('009882681002','6.0');
+    const {byoSessionStatements,BYO_TEMPLATE_VERSIONS,BYO_TEMPLATE_SHA256,byoTemplateUrl}=await import('./src/ses/byo/permissions.js'),{setupResources}=await import('./src/ses/setup.js'),templateUrl=byoTemplateUrl('009882681002','6.1');
     const account='123456789012',connection=`conn_${'ab'.repeat(16)}`,region='eu-west-1',claim=randomUUID(),prefix=setupResources(connection,'byo').topicName.slice(0,-9);
     const params:Record<string,string>={PlatformAccount:'009882681002','AWS::AccountId':account,'AWS::Region':'us-east-2',ResourcePrefix:prefix,ConnectionId:connection,WorkspaceId:`ws_${'cd'.repeat(16)}`,EventsHost:'events.nightmail.dev','AWS::StackName':'Nightmail-'+connection.slice(-20),ExternalId:'external'};
     // A pattern in a session policy stands for the resources it names: check one of each.
@@ -55714,24 +55866,40 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const feedback=(kind:'Resource'|'Request')=>({[`aws:${kind}Tag/nightmail:owner`]:'nightmail',[`aws:${kind}Tag/nightmail:installation-id`]:connection,[`aws:${kind}Tag/nightmail:purpose`]:'ses-feedback'});
     const own=Object.fromEntries(Object.entries(tags).map(([k,v])=>['aws:ResourceTag/nightmail:'+k,v])),create={...Object.fromEntries(Object.entries(tags).map(([k,v])=>['aws:RequestTag/nightmail:'+k,v])),'aws:TagKeys':Object.keys(tags).map(k=>'nightmail:'+k)};
     // The request facts AWS adds: tags of the identity and the request for domain calls, and the subscription endpoint.
-    const context=(action:string,resource:string)=>({'aws:RequestedRegion':region,'ses:ApiVersion':'2','ses:OpenTrackingEnabled':'true','ses:ClickTrackingEnabled':'true','cloudformation:TemplateUrl':templateUrl,'cloudformation:ChangeSetName':'nightmail-update-6-0-x',
+    const context=(action:string,resource:string,reqRegion:string)=>({'aws:RequestedRegion':reqRegion,'ses:ApiVersion':'2','ses:OpenTrackingEnabled':'true','ses:ClickTrackingEnabled':'true','cloudformation:TemplateUrl':templateUrl,'cloudformation:ChangeSetName':'nightmail-update-6-1-x',
       ...(action==='sns:Subscribe'?{'sns:Protocol':'https','sns:Endpoint':'https://events.nightmail.dev/v1/events/ses'}:{}),
       ...(resource.includes(':identity/')?{...(action==='ses:CreateEmailIdentity'?{}:own),...(['ses:CreateEmailIdentity','ses:TagResource'].includes(action)?create:{})}
         // Nightmail's own configuration sets and topic carry this connection's tags from creation on.
         :resource!=='*'?{...feedback('Resource'),...(['ses:CreateConfigurationSet','sns:CreateTopic','ses:TagResource','sns:TagResource'].includes(action)?{...feedback('Request'),'aws:TagKeys':['nightmail:owner','nightmail:installation-id','nightmail:purpose']}:{})}:{})});
     const purposes=['scan','provision','cleanup','send','template','quota','verify','read','delete','mailfrom','stack','account','update'] as const,templates=await byoTemplates();
-    // The code knows exactly the published versions.
+    // The code knows exactly the published versions and their SHA-256 digests.
     assert.deepEqual(templates,BYO_TEMPLATE_VERSIONS.map(v=>`byo-templates/${v}.yaml`));
+    for(const v of BYO_TEMPLATE_VERSIONS){
+      const raw=await readFile(new URL(`./byo-templates/${v}.yaml`,import.meta.url));
+      assert.equal(createHash('sha256').update(raw).digest('hex'),BYO_TEMPLATE_SHA256[v],`SHA-256 mismatch for ${v}.yaml`);
+    }
     let checked=0;
     for(const file of templates){
-      const role=byoRoleStatements(await byoTemplate(file,params,[region]));
-      for(const purpose of purposes)for(const s of byoSessionStatements(purpose,{region,account,connectionId:connection,domain:'example.com',template:'bane-pilot',stack:params['AWS::StackName'],templateUrl,changeSet:'nightmail-update-6-0-x'}))
+      const parsed=await byoTemplate(file,params,[region]);
+      const fullRegions=String(parsed.Parameters.AccountRequestRegions.Default).split(',');
+      const full=await byoTemplate(file,params,fullRegions);
+      const role=byoRoleStatements(full);
+      const totalChars=full.Resources.Role.Properties.Policies.map((p:Json)=>Array.isArray(p)?p[1]:p).reduce((n:number,p:Json)=>n+JSON.stringify(p.PolicyDocument).length,0);
+      assert.ok(totalChars<=10240,`${file}: ${totalChars} exceeds 10,240 inline policy quota with all ${fullRegions.length} regions`);
+      for(const purpose of purposes)for(const s of byoSessionStatements(purpose,{region,account,connectionId:connection,domain:'example.com',template:'bane-pilot',stack:params['AWS::StackName'],templateUrl,changeSet:'nightmail-update-6-1-x'}))
         for(const action of s.Action)for(const resource of [s.Resource].flat().map(sample)){
-          // The current customer role does not grant this optional setting. Domain creation fails soft on its refusal.
-          const expected=!(file==='byo-templates/6.0.yaml' && purpose==='verify' && action==='ses:PutEmailIdentityFeedbackAttributes');
-          checked++;assert.equal(iamAllows(role,action,resource,context(action,resource)),expected,`${file}: ${purpose} session's ${action} on ${resource}`);
+          const reqRegion=s.Condition?.StringEquals?.['aws:RequestedRegion']??region;
+          // 6.0 is immutable: it lacks feedback-forwarding writes (fails soft) and S3 read on ChangeSet templates (manual console fallback).
+          const expected=!(file==='byo-templates/6.0.yaml' && ((purpose==='verify' && action==='ses:PutEmailIdentityFeedbackAttributes') || (purpose==='update' && action==='s3:GetObject')));
+          checked++;assert.equal(iamAllows(role,action,resource,context(action,resource,reqRegion)),expected,`${file}: ${purpose} session's ${action} on ${resource}`);
         }
+      // nightmail-* template prefix is supported starting in 6.1.
+      for(const s of byoSessionStatements('template',{region,account,connectionId:connection,template:'nightmail-pilot'}))
+        for(const action of s.Action)for(const resource of [s.Resource].flat())
+          assert.equal(iamAllows(role,action,resource,context(action,resource,region)),file!=='byo-templates/6.0.yaml',`${file}: nightmail-* template ${action}`);
     }
+    assert.throws(()=>byoSessionStatements('template',{region,account,connectionId:connection,template:'other-pilot'}),{code:'TEMPLATE_SCOPE_REQUIRED'});
+    assert.throws(()=>byoSessionStatements('update',{region:'us-east-2',account,connectionId:connection,stack:params['AWS::StackName'],templateUrl:'https://evil.example/byo/6.1.yaml',changeSet:'nightmail-update-6-1-x'}),{code:'BYO_SESSION_SCOPE_REQUIRED'});
     assert.ok(checked>=50*templates.length,'Every purpose contributes its calls.');
   });
 
@@ -59421,9 +59589,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const rollback = Symbol('rollback');
       const wGrowth = unique('dm-growth'), wSender = unique('dm-sender'), wPaused = unique('dm-paused');
       const wBurst = unique('dm-burst'), wMktHeld = unique('dm-mktheld'), wEligible = unique('dm-ok');
-      const rootSender = unique('snd-root'), pausedSender = unique('snd-paused'), activeSender = unique('snd-active');
+      const pausedSender = unique('snd-paused'), activeSender = unique('snd-active');
       await runtime.db.transaction(async tx => {
-        try {
           // Clear any queued direct rows left by earlier tests inside this rollback-only transaction.
           await tx.execute(sql`UPDATE sending_emails SET status='canceled' WHERE status='queued' AND campaign_id IS NULL`);
           for (const wid of [wGrowth, wSender, wPaused, wBurst, wMktHeld, wEligible]) {
@@ -59445,8 +59612,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           await tx.execute(sql`INSERT INTO hosted_growth_minutes(growth_key,minute,used) VALUES(${wGrowth},date_trunc('minute',now())-interval '20 minutes',1000)`);
           await queueEmail(wGrowth, 40);
 
-          // 2. Paused child sender holds an old queued email.
-          await tx.execute(sql`INSERT INTO senders(id,workspace_id,parent_id,name,status,daily_limit) VALUES(${rootSender},${wSender},NULL,'Root','active',NULL),(${pausedSender},${wSender},${rootSender},'Paused','paused',500),(${activeSender},${wSender},${rootSender},'Active','active',500)`);
+          // 2. Paused child sender holds an old queued email (root sender is auto-created by workspaces_root_sender trigger).
+          const rootSender = (await tx.execute<{ id: string }>(sql`SELECT id FROM senders WHERE workspace_id=${wSender} AND parent_id IS NULL`)).rows[0]!.id;
+          await tx.execute(sql`INSERT INTO senders(id,workspace_id,parent_id,name,status,daily_limit) VALUES(${pausedSender},${wSender},${rootSender},'Paused','paused',500),(${activeSender},${wSender},${rootSender},'Active','active',500)`);
           await queueEmail(wSender, 45, { senderId: pausedSender });
 
           // 3. Paused workspace connection holds an old queued email.
@@ -59502,9 +59670,31 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           const recentBurst = (await measure(hostedRt, [], emptyMemory())).directMail!;
           assert.equal(recentBurst.due, 4);
           assert.ok(recentBurst.oldestSeconds < 2500, `recent HOSTED_BURST_LIMIT should be excluded, got ${recentBurst.oldestSeconds}`);
-        } finally {
+
+          // BYO: sponsor holds apply only to shared connections; healthy BYO stuck mail IS counted,
+          // while customer-side AWS pause/quota/throttle/auth errors and blocking health issues are excluded.
+          const wByoOk = unique('dm-byo-ok'), wByoErr = unique('dm-byo-err'), wByoUnreach = unique('dm-byo-role'), wByoRegPause = unique('dm-byo-reg');
+          await tx.execute(sql`UPDATE workspaces SET quota_sponsor=${wPaused} WHERE id=${wPaused}`);
+          for (const wid of [wByoOk, wByoErr, wByoUnreach, wByoRegPause]) {
+            await tx.execute(sql`INSERT INTO workspaces(id,name,slug,quota_sponsor) VALUES(${wid},${wid},${wid},${wPaused})`);
+          }
+          assert.equal((await tx.execute<{ h: string | null }>(sql`SELECT hosted_sponsor_hold(${wByoOk}) AS h`)).rows[0]?.h, 'pause', 'Fixture sponsor actually triggers hosted_sponsor_hold.');
+          await tx.execute(sql`INSERT INTO provider_connections(id,workspace_id,kind,region,state,tenant_state,aws_account_id,template_version,external_id,role_arn,platform_principal_arn,health) VALUES
+            (${wByoOk},${wByoOk},'byo',${REGION},'ready','ready','100000000001','v5',gen_random_uuid(),'fixture-role','fixture-platform',${JSON.stringify({ checkedAt: new Date().toISOString(), issues: [{ code: 'PRODUCTION_ACCESS_LOST', region: REGION, message: 'sandbox' }, { code: 'SENDING_PAUSED', region: 'eu-west-1', message: 'other region' }] })}::jsonb),
+            (${wByoErr},${wByoErr},'byo',${REGION},'ready','ready','100000000002','v5',gen_random_uuid(),'fixture-role','fixture-platform',NULL),
+            (${wByoUnreach},${wByoUnreach},'byo',${REGION},'ready','ready','100000000003','v5',gen_random_uuid(),'fixture-role','fixture-platform',${JSON.stringify({ checkedAt: new Date().toISOString(), issues: [{ code: 'ROLE_UNREACHABLE', message: 'role gone' }] })}::jsonb),
+            (${wByoRegPause},${wByoRegPause},'byo',${REGION},'ready','ready','100000000004','v5',gen_random_uuid(),'fixture-role','fixture-platform',${JSON.stringify({ checkedAt: new Date().toISOString(), issues: [{ code: 'SENDING_PAUSED', region: REGION, message: 'paused' }] })}::jsonb)`);
+          await queueEmail(wByoOk, 30);
+          for (const code of ['SES_ACCOUNT_SENDING_PAUSED', 'SES_DAILY_QUOTA_EXHAUSTED', 'SES_THROTTLED', 'SES_CREDENTIALS_INVALID', 'AWS_ACCESS_DENIED']) {
+            await queueEmail(wByoErr, 60, { errorCode: code });
+          }
+          await queueEmail(wByoUnreach, 60);
+          await queueEmail(wByoRegPause, 60);
+          const withByo = (await measure(hostedRt, [], emptyMemory())).directMail!;
+          assert.equal(withByo.due, 5, 'Healthy BYO row is counted even under a paused sponsor; broken/throttled BYO rows are excluded.');
+          assert.equal(withByo.workspaces, 4);
+          assert.ok(withByo.oldestSeconds < 2500, `Excluded 60m BYO rows must not inflate oldestSeconds, got ${withByo.oldestSeconds}`);
           throw rollback;
-        }
       }).catch((err: unknown) => { if (err !== rollback) throw err; });
     });
   });

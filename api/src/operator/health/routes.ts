@@ -468,6 +468,8 @@ function directMailQuery(config: Pick<Runtime['config'], 'multiTenant' | 'liveEn
       WHERE dm.used IS NOT NULL OR dt.used IS NOT NULL
     ), owners AS MATERIALIZED (
       SELECT q.workspace_id,sp.sponsor,
+        coalesce(pc.kind='byo',false) AS is_byo,
+        CASE WHEN pc.kind='byo' AND jsonb_typeof(pc.health->'issues')='array' THEN pc.health->'issues' ELSE '[]'::jsonb END AS byo_issues,
         coalesce(pc.paused_at IS NOT NULL OR (pc.id IS NOT NULL AND pc.state<>'ready') OR sh.hold='pause',false) AS paused,
         CASE WHEN q.has_held_stream AND pc.paused_at IS NULL AND (pc.id IS NULL OR pc.state='ready')
           THEN coalesce(sh.hold IS NOT NULL OR (pc.kind='shared' AND (pc.marketing_held_at IS NOT NULL OR coalesce(ss.marketing_hold,false) OR ss.step IN ('restrict','pause')) AND hosted_marketing_held(q.workspace_id)),false)
@@ -480,8 +482,8 @@ function directMailQuery(config: Pick<Runtime['config'], 'multiTenant' | 'liveEn
       LEFT JOIN workspaces w ON w.id=q.workspace_id
       LEFT JOIN provider_connections pc ON pc.workspace_id=q.workspace_id
       LEFT JOIN sender_standing ss ON ss.workspace_id=q.workspace_id AND pc.kind='shared'
-      CROSS JOIN LATERAL (SELECT CASE WHEN w.quota_sponsor IS NOT NULL AND NOT coalesce(w.exempt_hosted_quotas,false)
-        AND pc.paused_at IS NULL AND (pc.id IS NULL OR pc.state='ready') THEN hosted_sponsor_hold(q.workspace_id) END AS hold) sh
+      CROSS JOIN LATERAL (SELECT CASE WHEN pc.kind='shared' AND w.quota_sponsor IS NOT NULL AND NOT coalesce(w.exempt_hosted_quotas,false)
+        AND pc.paused_at IS NULL AND pc.state='ready' THEN hosted_sponsor_hold(q.workspace_id) END AS hold) sh
       CROSS JOIN LATERAL (SELECT CASE WHEN pc.kind='shared' AND pc.paused_at IS NULL AND pc.state='ready' AND NOT coalesce(w.exempt_hosted_quotas,false)
         AND (w.send_cap_override IS NULL OR w.send_cap_override_expires_at<=now()) THEN w.quota_sponsor END AS sponsor) sp
       LEFT JOIN hosted_burst_windows bm ON bm.workspace_id=q.workspace_id AND bm.scope='' AND bm.minute>=${burstFloor} AND pc.kind='shared'
@@ -512,6 +514,14 @@ function directMailQuery(config: Pick<Runtime['config'], 'multiTenant' | 'liveEn
         AND NOT o.paused
         AND NOT EXISTS (SELECT 1 FROM paused_regions pr WHERE pr.workspace_id=h.workspace_id AND pr.region=h.region)
         AND NOT (o.marketing_held AND h.held_stream)
+        AND NOT (o.is_byo AND (
+          coalesce(h.error_code IN ('SES_ACCOUNT_SENDING_PAUSED','SES_DAILY_QUOTA_EXHAUSTED','SES_THROTTLED','SES_CREDENTIALS_INVALID','SES_UNAVAILABLE','SES_QUOTA_UNKNOWN','AWS_ACCESS_DENIED'),false)
+          OR EXISTS (
+            SELECT 1 FROM jsonb_array_elements(o.byo_issues) i
+            WHERE i->>'code' IN ('ROLE_UNREACHABLE','STACK_DELETED')
+               OR (i->>'code' IN ('ROLE_CHANGED','SENDING_PAUSED','SES_SHUTDOWN') AND i->>'region'=h.region)
+          )
+        ))
         AND (o.growth_left IS NULL OR (o.growth_left>0 AND h.cost<=o.growth_left))
         AND NOT coalesce(h.error_code='HOSTED_BURST_LIMIT' AND h.deferred_at>=${burstFloor},false)
         AND (b.cap IS NULL OR h.cost=0 OR (

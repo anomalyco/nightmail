@@ -168,7 +168,7 @@ const hostOf = (address: string) => address.split('@')[1]!;
  * dropped (takenIn), so the server asks before it stores a message (dropped). */
 async function claimed(runtime: Runtime, name: string) {
   const { rows: [row] } = await runtime.db.execute<{ claimed: boolean; ask: boolean }>(sql`SELECT b.ask,CASE WHEN b.ask THEN b.open ELSE EXISTS(SELECT FROM mailbox_domains m WHERE m.name=${name} OR m.receiving_host=${name})
-    OR EXISTS(SELECT FROM domain_claims dc WHERE (dc.name=${name} OR dc.receiving_host=${name}) AND dc.claim_scope<>'account') END AS claimed
+    OR EXISTS(SELECT FROM domain_claims dc JOIN provider_connections pc ON pc.id=dc.connection_id AND pc.workspace_id=dc.workspace_id WHERE (dc.name=${name} OR dc.receiving_host=${name}) AND dc.claim_scope<>'account' AND pc.kind='shared') END AS claimed
     FROM (SELECT EXISTS(SELECT FROM builtin_domains b WHERE b.name=${name}) OR coalesce(${builtinApex(runtime.config).parent}::text=${name},false) AS ask,${!!runtime.config.builtinDomain}::boolean AS open) b`);
   return row!.claimed && row!.ask ? { claimed: true, ask: true } : { claimed: row!.claimed };
 }
