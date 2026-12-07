@@ -8,7 +8,7 @@ import { log } from '../../log.js';
 import type { Runtime, DbExecutor, JobHandler } from '../../core/types.js';
 import { productName } from '../../brand.js';
 import { assume, brokerRoleArn, loadStsSdk } from './credentials.js';
-import { BYO_TEMPLATE_VERSIONS, byoSessionPolicy, byoTemplateUrl, versionAtLeast, type ByoPurpose } from './permissions.js';
+import { BYO_TEMPLATE_VERSIONS, byoSessionPolicy, byoTemplateUrl, resolveByoTemplateUrl, versionAtLeast, type ByoPurpose } from './permissions.js';
 import { requirePlatformAccount } from '../../config.js';
 import { awsError, byoFeedbackUrl, loadSetupSdk, provisionJournaledFeedback, readSelectedDomains, removeByoFeedbackResource, scanRegionPage, setupResources, type Inventory, type CandidateIdentity, type JournalEntry, type ScanStage, byoStackName } from '../setup.js';
 import { JobDeferred, MAX_ATTEMPTS, retryDatabaseFailures } from '../../core/jobs.js';
@@ -64,8 +64,9 @@ const job=(db:DbExecutor,c:V5Connection,type:string,jobId:string,extra:Record<st
 
 // The role template (api/byo-templates/) takes every value as a plain parameter: quick-create links ignore NoEcho ones.
 export function v5Link(r:Runtime,c:{id:string;workspace_id:string;external_id:string|null;region:string;stack_name?:string|null}) {
-  if (!r.config.byoV5TemplateUrl) throw new ApiError(503,'BYO_NOT_CONFIGURED','The v5 role template URL is not configured.');
-  const params=new URLSearchParams({templateURL:r.config.byoV5TemplateUrl,stackName:c.stack_name ?? byoStackName('Nightmail',c.id),param_PlatformAccount:requirePlatformAccount(r.config.platformAccount),
+  const platform=requirePlatformAccount(r.config.platformAccount);
+  const templateURL=resolveByoTemplateUrl(platform,r.config.byoV5TemplateUrl);
+  const params=new URLSearchParams({templateURL,stackName:c.stack_name ?? byoStackName('Nightmail',c.id),param_PlatformAccount:platform,
     param_ExternalId:c.external_id!,param_ConnectionId:c.id,param_WorkspaceId:c.workspace_id,param_ResourcePrefix:setupResources(c.id,'byo').topicName.slice(0,-9),param_EventsHost:new URL(byoFeedbackUrl(r.config)).hostname});
   return `https://${c.region}.console.aws.amazon.com/cloudformation/home?region=${c.region}#/stacks/create/review?${params}`;
 }
@@ -615,7 +616,7 @@ const nobody=(req:StackRequest)=>req.RequestType==='Create'?answerStack(req,'FAI
 // to go on. A refused Create is also shown in setup, so the reason isn't only in the AWS console.
 async function refusal(r:Runtime,c:V5Connection,req:StackRequest):Promise<(()=>Promise<void>)|null> {
   const [,account,name]=stackArn.exec(req.StackId)!,ours=c.stack_id===req.StackId;
-  const fail=(reason:string)=>async()=>{if (req.RequestType==='Create') await r.db.execute(sql`UPDATE provider_connections SET stack_error=${reason} WHERE id=${c.id} AND aws_account_id IS NULL`);await answerStack(req,'FAILED',reason);};
+  const fail=(reason:string)=>async()=>{if (req.RequestType==='Create' && (!c.requested_account || c.requested_account===account)) await r.db.execute(sql`UPDATE provider_connections SET stack_error=${reason} WHERE id=${c.id} AND aws_account_id IS NULL`);await answerStack(req,'FAILED',reason);};
   if (req.RequestType!=='Create') {
     // A rollback of an update that tried to move the stack names this connection again, and is answered as usual.
     if (!ours && req.RequestType==='Update' && req.OldResourceProperties?.ConnectionId && req.OldResourceProperties.ConnectionId!==req.ResourceProperties.ConnectionId) return fail(`A stack can't move to another ${productName} connection. Create a new stack from Connect AWS instead.`);
@@ -628,7 +629,7 @@ async function refusal(r:Runtime,c:V5Connection,req:StackRequest):Promise<(()=>P
   if (name!==c.stack_name) return fail(`Name the stack ${c.stack_name}, as the Connect AWS link does.`);
   if (c.state==='disconnecting') return fail(`This connection is being disconnected in ${productName}.`);
   if (c.aws_account_id && (c.aws_account_id!==account || (c.stack_id && !ours))) return fail(`This ${productName} connection already uses another stack. Start again from Connect AWS.`);
-  if (c.requested_account && c.requested_account!==account) return fail(`You chose AWS account ${c.requested_account} in ${productName}, but this stack is in ${account}. Sign in to ${c.requested_account}, or start again from Connect AWS.`);
+  if (c.requested_account && c.requested_account!==account) return ()=>answerStack(req,'FAILED','This stack does not match the requested AWS account.');
   return null;
 }
 /** One verified SNS notification from the setup topic: answers at once what needs no AWS call, else queues byo.stack. */
@@ -636,7 +637,11 @@ export async function stackNotification(r:Runtime,message:string) {
   let req:StackRequest;
   try { req=StackRequest.parse(JSON.parse(message)); stackResponseUrl(req.ResponseURL); } catch { throw new ApiError(400,'STACK_REQUEST_INVALID','Expected a Nightmail stack request.'); }
   const c=(await r.db.execute<V5Connection>(sql`SELECT * FROM provider_connections WHERE id=${req.ResourceProperties.ConnectionId} AND kind='byo' AND template_version='v5'`)).rows[0];
-  if (!c) { await nobody(req);return false; }
+  if (!c) {
+    try { await nobody(req); }
+    catch (e) { log('warn',{code:'BYO_STACK_RESPONSE_FAILED',requestType:req.RequestType,errorCode:e instanceof ApiError ? e.code : undefined}); }
+    return false;
+  }
   const answer=await refusal(r,c,req);
   if (answer) { await answer();return false; }
   // A role can take seconds to be usable everywhere; keep trying well inside the stack's 15-minute wait. The same request

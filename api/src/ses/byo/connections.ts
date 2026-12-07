@@ -88,7 +88,7 @@ const byoRegions = ['us-east-2', 'us-east-1', 'us-west-1', 'us-west-2', 'af-sout
 const stackName = (row: Row) => row.stack_name ?? byoStackName('Bane', row.id);
 function view(runtime: Runtime, row: Row) {
   let quickCreateUrl: string | null = null;
-  if (row.template_version==='v5' && row.state!=='disconnecting' && runtime.config.byoV2 && runtime.config.byoV5TemplateUrl && !row.aws_account_id) quickCreateUrl=v5Link(runtime,row);
+  if (row.template_version==='v5' && row.state!=='disconnecting' && runtime.config.byoV2 && runtime.config.platformAccount && !row.aws_account_id) quickCreateUrl=v5Link(runtime,row);
   if (row.kind === 'byo' && row.template_version!=='v5' && (row.state === 'awaiting_role' || row.state === 'failed')) {
     const params = new URLSearchParams({ templateURL: template(runtime), stackName: stackName(row), param_ExternalId: row.external_id!, param_PlatformPrincipalArn: row.platform_principal_arn!, param_ReceiveMail: 'true',
       param_ConnectionId: row.id, param_ResourcePrefix: setupResources(row.id).topicName.replace(/-feedback$/, ''), param_FeedbackUrl: feedbackUrl({ publicUrl: runtime.config.publicUrl }) });
@@ -208,6 +208,7 @@ async function wakeByoJob(runtime: Runtime, connectionId: string) {
 }
 // This lookup authorizes only signature verification for a SubscriptionConfirmation, never a notification.
 export async function byoStackTopic(runtime: Runtime, arn: string) {
+  if (!runtime.config.byoTemplateUrl) return;
   const match = /^arn:aws:sns:([a-z0-9-]+):(\d{12}):(bane-[0-9a-f]{20})-feedback$/.exec(arn);
   if (!match) return;
   const [, region, account, prefix] = match;

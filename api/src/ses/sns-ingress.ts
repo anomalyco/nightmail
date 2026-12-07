@@ -2,7 +2,7 @@ import { z, createRoute } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
 import { X509Certificate, verify } from 'node:crypto';
 import { ApiError, logError, errors, wrapModuleLoad, ModuleLoadError } from '../core/errors.js';
-import { response } from '../core/http.js';
+import { chargeBudget, response } from '../core/http.js';
 import { log } from '../log.js';
 import type { Runtime, App } from '../core/types.js';
 import { poolSends, poolReceives, connectionReady } from '../core/states.js';
@@ -91,6 +91,7 @@ async function fetchSnsCert(url: URL, certificateTimeout: number, missingCertifi
  * unless it verified in the last 15 minutes. A peer with no failure is always verified: SNS delivers from addresses this
  * isolate may not have seen yet, and its feedback must keep flowing.
  */
+export const CFN_SNS_RATE_LIMIT = 120;
 const SNS_PEER_FAILURES = 20, SNS_ISOLATE_FAILURES = 1200, SNS_PEERS = 4096;
 export class SnsFailureBudget {
   private minute = 0; private total = 0;
@@ -202,6 +203,11 @@ export function registerPublicEvents(app: App) {
     }
     await next();
   };
+  // Off by default: acknowledge before parsing the body, fetching signing certs, or touching the database.
+  app.use('/v1/events/cloudformation', async (c, next) => {
+    if (c.req.method === 'POST' && !c.env.config.byoV2) return c.json({ accepted: true }, 202);
+    await next();
+  });
   app.use('/v1/events/ses', snsText);
   app.use('/v1/events/cloudformation', snsText);
   app.use('/v1/events/mx', snsText);
@@ -232,8 +238,10 @@ export function registerPublicEvents(app: App) {
   app.openapi(createRoute({ method: 'post', path: '/v1/events/cloudformation', operationId: 'receiveCloudFormationSnsEvent', tags: ['Events'], security: [], description: 'CloudFormation requests from connected AWS accounts\' role stacks, delivered by SNS from the platform\'s setup topic. AWS-signed ingress only.', request: { body: { required: true, content: { 'application/json': { schema: snsSchema }, 'text/plain': { schema: z.string().openapi('SnsPlainTextEnvelope') } } } }, responses: { 202: response(SnsAccepted), ...errors } }), async c => {
     let raw: unknown; try { raw = JSON.parse(await c.req.text()); } catch { throw new ApiError(400, 'SNS_INVALID_ENVELOPE', 'Expected an SNS JSON envelope.'); }
     const parsed = snsSchema.safeParse(raw); if (!parsed.success) throw new ApiError(400, 'SNS_INVALID_ENVELOPE', 'Expected a complete signed SNS envelope.');
-    const envelope = parsed.data, trusted = await verifySns(envelope, c.env, c.req.header(clientIpHeader) ?? 'unknown'), account = c.env.config.platformAccount;
+    const envelope = parsed.data, account = c.env.config.platformAccount;
+    // The topic before the signature: another topic, signed or not, is never fetched a certificate for.
     if (!c.env.config.multiTenant || !account || envelope.TopicArn !== `arn:aws:sns:us-east-2:${account}:nightmail-byo-setup`) throw new ApiError(403, 'SNS_TOPIC_NOT_ALLOWED', 'Only the platform\'s stack topic is accepted here.');
+    const trusted = await verifySns(envelope, c.env, c.req.header(clientIpHeader) ?? 'unknown');
     if (envelope.Type === 'SubscriptionConfirmation') {
       const url = trustedSnsUrl(envelope.SubscribeURL!, trusted.host, false);
       if (url.searchParams.get('Action') !== 'ConfirmSubscription' || url.searchParams.get('TopicArn') !== envelope.TopicArn || url.searchParams.get('Token') !== envelope.Token || url.searchParams.size !== 3) throw new ApiError(403, 'SNS_UNTRUSTED_URL', 'SNS confirmation fields differ.');
@@ -242,6 +250,11 @@ export function registerPublicEvents(app: App) {
       return c.json({ accepted: true }, 202);
     }
     if (envelope.Type !== 'Notification') return c.json({ accepted: false }, 202);
+    if (!await chargeBudget(c.env, 'global', 'sns:cloudformation', CFN_SNS_RATE_LIMIT)) {
+      log('warn', { code: 'CFN_SNS_RATE_LIMITED' });
+      c.header('Retry-After', '60');
+      throw new ApiError(429, 'SNS_RATE_LIMITED', 'Too many stack notifications. Retry after one minute.', undefined, true);
+    }
     if (await (await wrapModuleLoad(() => import('./byo/regional.js'))).stackNotification(c.env, envelope.Message)) try { await c.env.wake?.(1); } catch { log('warn', { code: 'QUEUE_WAKE_FAILED' }); }
     return c.json({ accepted: true }, 202);
   });

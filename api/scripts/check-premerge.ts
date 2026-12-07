@@ -3,6 +3,7 @@
 // --base is the commit this change lands on (the PR's base tip, the merge group's base, or the previous dev tip).
 // Locally it defaults to the merge-base with dev. docs/ci.md explains each failure and how to fix it.
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { register } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -330,6 +331,19 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
   const version = (name: string) => { const m = named.exec(name); return m ? Number(m[1]) * 1e6 + Number(m[2]) : -1; };
   const newest = Math.max(-1, ...baseList.map(version));
   for (const name of head.filter(n => !baseList.includes(n))) if (version(name) <= newest) fail('BYO templates', `${name} isn't newer than the newest published version. Use a higher version.`, `${dir}/${name}`);
+  const { BYO_TEMPLATE_VERSIONS, BYO_TEMPLATE_SHA256 } = await import('../src/ses/byo/permissions.js');
+  for (const name of head) {
+    const ver = name.replace(/\.yaml$/, '');
+    if (!(BYO_TEMPLATE_VERSIONS as readonly string[]).includes(ver)) fail('BYO templates', `${name} is missing from BYO_TEMPLATE_VERSIONS in api/src/ses/byo/permissions.ts.`, `${dir}/${name}`);
+  }
+  for (const ver of BYO_TEMPLATE_VERSIONS) {
+    const filePath = new URL(`byo-templates/${ver}.yaml`, api);
+    if (!existsSync(filePath)) fail('BYO templates', `${ver}.yaml is listed in BYO_TEMPLATE_VERSIONS but missing on disk.`, `${dir}/${ver}.yaml`);
+    else {
+      const digest = createHash('sha256').update(readFileSync(filePath)).digest('hex');
+      if (BYO_TEMPLATE_SHA256[ver] !== digest) fail('BYO templates', `${ver}.yaml SHA-256 (${digest}) does not match BYO_TEMPLATE_SHA256 in api/src/ses/byo/permissions.ts.`, `${dir}/${ver}.yaml`);
+    }
+  }
   if (failed === before) console.log(`BYO templates: ${head.length} published, ${head.filter(n => !baseList.includes(n)).length} new.`);
 }
 
