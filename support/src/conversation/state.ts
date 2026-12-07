@@ -15,7 +15,7 @@ import { TOOLS } from '../agent/tools.js';
 export const TURNS_PER_CONVERSATION = 60;
 /** How long a turn's account summary (<account>) is reused, so quick follow-up turns keep the same, cached prompt. */
 export const CONTEXT_MS = 5 * 60_000;
-export const CHAT_IDLE_MS = 30 * 86_400_000, EMAIL_IDLE_MS = 7 * 86_400_000, KEEP_AFTER_CLOSE_MS = 7 * 86_400_000;
+export const CHAT_IDLE_MS = 86_400_000, EMAIL_IDLE_MS = 7 * 86_400_000, KEEP_AFTER_CLOSE_MS = 7 * 86_400_000;
 export const EMAIL_BURST = 5, EMAIL_BURST_MS = 10 * 60_000;
 export const MAX_FRAME = 16_384, MAX_TEXT = 8000;
 export const MAX_PENDING_TURNS = 5, MAX_PENDING_BYTES = 32_768, CHAT_BURST = 10, CHAT_BURST_MS = 60_000, MAX_TRANSCRIPT_MESSAGES = 200;

@@ -6,8 +6,6 @@ import { usePhone } from '../lib/media'
 import { isTyping } from '../lib/hotkeys'
 import { readStorage, removeStorage, writeStorage } from '../lib/storage'
 import { Button, Icon, IconButton } from './ui'
-import { NightmailMark } from './NightmailLogo'
-import { productName } from '../../../api/src/brand'
 
 // The support chat's Help controls and the panel's host, in the dashboard shell (AppShell) and on Get started, which has no
 // shell (onboarding). Help is the launcher in the page's bottom-right corner (SupportLauncher), on every signed-in page of a
@@ -122,8 +120,7 @@ class SupportErrorBoundary extends Component<{ open: boolean; phone: boolean; on
       {phone && <div className="support-overlay" data-open="" aria-hidden="true" onClick={onClose} />}
       <section id="support-panel" className={phone ? 'support-panel support-panel--sheet support-panel--error' : 'support-panel support-panel--error'} role="dialog" aria-modal="false" aria-labelledby="support-title" data-open="">
         <header className="support-panel__header">
-          <NightmailMark className="support-panel__mark" size={18} />
-          <div className="support-panel__heading"><h2 id="support-title">{productName} Support</h2></div>
+          <div className="support-panel__heading"><h2 id="support-title">Support</h2></div>
           <div className="support-panel__actions"><IconButton label="Close" onClick={onClose}><X size={16} /></IconButton></div>
         </header>
         <div className="support-error" role="alert">

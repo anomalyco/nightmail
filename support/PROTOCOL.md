@@ -177,7 +177,7 @@ The agent ends its answer with the proposal and carries on once it is decided: o
 | `BAD_MESSAGE` | A bug in the panel: log it. |
 | `BUDGET_EXHAUSTED` | The conversation holds its maximum of messages: that one went to the team with its ticket, not into the transcript (20 such messages at most; past them, the message is refused and `message` says it wasn't sent). Disable the input. (A conversation past its turn or token limit stays open and passes each message to the team, as above.) |
 
-`closed` means the conversation ended (30 days idle, its access changed, or the person ended it). Disable the input and offer "Start a new conversation".
+`closed` means the conversation ended (24 hours idle, its access changed, or the person ended it). Disable the input and offer "Start a new conversation".
 
 ## 5. Panel → server
 

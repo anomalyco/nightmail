@@ -73,6 +73,7 @@ export class Chat {
     const meta = this.s.meta();
     if (!meta || !userId || meta.channel !== 'chat' || meta.userId !== userId || meta.status === 'closed') return 'gone';
     if (!meta.registered) { await this.s.retireLegacy(); return 'gone'; }
+    if (Date.now() >= meta.lastActivity + this.s.idle(meta)) { await this.s.close('idle'); return 'gone'; }
     const row = await this.s.env.DB.prepare('SELECT user_id, status FROM conversations WHERE id = ?').bind(meta.conversationId).first<{ user_id: string | null; status: string }>();
     if (!row || row.status === 'closed' || row.user_id !== userId) return 'gone';
     let scope: PlatformReply<Scope>;
