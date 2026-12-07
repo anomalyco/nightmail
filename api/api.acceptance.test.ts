@@ -13688,10 +13688,14 @@ describe('Hosted MCP OAuth and tools', () => {
           assert.equal(await claimedToday(), Math.max(before, TRIAGE_LIMITS.perWorkspaceDay));
           assert.equal((await db.query('SELECT count(*)::int AS n FROM support_feedback WHERE conversation_id = ANY($1) AND triage_claimed_at IS NULL', [burst])).rows[0].n, burst.length - Math.max(0, TRIAGE_LIMITS.perWorkspaceDay - before), 'The rest of its day goes without a note.');
 
-          // 15b. Only a report that asks something is answered, by email to the person chosen when it was filed (this session's
-          //      owner), in an email conversation Nightmail opens for them (verification agent); the support agent answers it
-          //      as a verified email, through the binding's due list. The note above (docs_gap) needs no answer.
-          assert.deepEqual((await db.query('SELECT answer, answer_state, answer_to FROM support_feedback WHERE conversation_id = $1', [report.conversation])).rows[0], { answer: 'email', answer_state: 'not_needed', answer_to: owner.userId });
+          // 15b. Triaged question, bug, and docs_gap reports are answered by email to the person chosen when filed
+          //      (verification agent); 'neither' stays not_needed so hostile/spam reports send no email.
+          const docsPlanned = (await db.query('SELECT answer, answer_state, answer_to, answer_conversation_id AS id FROM support_feedback WHERE conversation_id = $1', [report.conversation])).rows[0] as { answer: string; answer_state: string; answer_to: string; id: string };
+          assert.deepEqual([docsPlanned.answer, docsPlanned.answer_state, docsPlanned.answer_to], ['email', 'due', owner.userId]);
+          const noise = await file(acme, { message: 'Never mind, figured it out.', operation: 'getDomain' });
+          assert.ok((ok(reply(await platform.feedbackDue(5))).data as Json[]).some(r => r.conversationId === noise.conversation));
+          ok(reply(await platform.feedbackTriage(noise.conversation, { summary: 'No Nightmail issue reported.', cause: 'Already resolved by the caller.', classification: 'neither', duplicates: [] } as never)), 201);
+          assert.deepEqual((await db.query('SELECT answer, answer_state, answer_to FROM support_feedback WHERE conversation_id = $1', [noise.conversation])).rows[0], { answer: 'email', answer_state: 'not_needed', answer_to: owner.userId });
           const question = await file(acme, { message: 'How do I move a sending domain to another workspace?', operation: 'getDomain' });
           assert.ok((ok(reply(await platform.feedbackDue(5))).data as Json[]).some(r => r.conversationId === question.conversation));
           ok(reply(await platform.feedbackTriage(question.conversation, { summary: 'They ask how to move a sending domain to another workspace.', cause: 'A question about their own workspace; the docs cover domains.', classification: 'question', duplicates: [] } as never)), 201);
@@ -13704,7 +13708,9 @@ describe('Hosted MCP OAuth and tools', () => {
             [[1, 'customer', 'agent_report', 'How do I move a sending domain to another workspace?']]);
           // The due list: the binding's only; each handed out again only after 30 minutes with no answer reaching them.
           error(await send('POST', '/v1/operator/support/agent-answers/due', session(operator), { limit: 1 }), 403, 'SUPPORT_PLATFORM_REQUIRED');
-          const answers = ok(reply(await platform.agentAnswersDue(5))).data as Json[];
+          const allAnswers = ok(reply(await platform.agentAnswersDue(5))).data as Json[];
+          assert.equal(allAnswers.find(x => x.conversationId === docsPlanned.id)?.triage?.classification, 'docs_gap');
+          const answers = allAnswers.filter(x => x.conversationId === planned.id);
           assert.deepEqual(answers.map(x => [x.conversationId, x.reportConversationId, x.text, x.person.userId, x.person.email, x.workspace.id]),
             [[planned.id, question.conversation, 'How do I move a sending domain to another workspace?', owner.userId, ownerEmail, acme]]);
           assert.match(answers[0].messageId, /^msg_[a-z2-7]{16}$/);
