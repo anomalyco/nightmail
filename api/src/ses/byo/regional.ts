@@ -3,7 +3,7 @@ import { z } from '@hono/zod-openapi';
 import { createHash } from 'node:crypto';
 import { ApiError, denied, lazyModule, ModuleLoadError, notFound } from '../../core/errors.js';
 import { idempotencyKey } from '../../core/idempotency.js';
-import { id } from '../../core/http.js';
+import { chargeBudget, id } from '../../core/http.js';
 import { log } from '../../log.js';
 import type { Runtime, DbExecutor, JobHandler } from '../../core/types.js';
 import { productName } from '../../brand.js';
@@ -596,6 +596,9 @@ export const StackRequest=z.object({
 type StackRequest=z.infer<typeof StackRequest>;
 // Per connection: requests in flight, and requests in the last hour.
 const STACK_IN_FLIGHT=3,STACK_PER_HOUR=20;
+// Per-minute CloudFormation SNS ingress budgets (api_request_budgets): unknown and mismatched-account
+// requests share a separate cap that drops silently with 202 so they can never 429 known connections.
+export const CFN_CONN_RATE_LIMIT=40,CFN_ACCOUNT_RATE_LIMIT=60,CFN_UNKNOWN_RATE_LIMIT=30;
 // The presigned S3 URL CloudFormation waits on in us-east-2 (the template asserts that region): nowhere else.
 function stackResponseUrl(value:string) {
   const u=new URL(value);
@@ -636,11 +639,34 @@ async function refusal(r:Runtime,c:V5Connection,req:StackRequest):Promise<(()=>P
 export async function stackNotification(r:Runtime,message:string) {
   let req:StackRequest;
   try { req=StackRequest.parse(JSON.parse(message)); stackResponseUrl(req.ResponseURL); } catch { throw new ApiError(400,'STACK_REQUEST_INVALID','Expected a Nightmail stack request.'); }
+  // Defense-in-depth when BYO is turned off as a kill switch: only stack Delete callbacks are processed.
+  if (!r.config.byoV2 && req.RequestType!=='Delete') return false;
+  const stackAccount=stackArn.exec(req.StackId)![1]!;
   const c=(await r.db.execute<V5Connection>(sql`SELECT * FROM provider_connections WHERE id=${req.ResourceProperties.ConnectionId} AND kind='byo' AND template_version='v5'`)).rows[0];
   if (!c) {
+    if (!await chargeBudget(r,'global','sns:cfn:unknown',CFN_UNKNOWN_RATE_LIMIT)) {
+      log('warn',{code:'CFN_SNS_UNKNOWN_RATE_LIMITED',requestType:req.RequestType});
+      return false;
+    }
     try { await nobody(req); }
     catch (e) { log('warn',{code:'BYO_STACK_RESPONSE_FAILED',requestType:req.RequestType,errorCode:e instanceof ApiError ? e.code : undefined}); }
     return false;
+  }
+  const expectedAccount=c.aws_account_id ?? c.requested_account;
+  if (expectedAccount && stackAccount!==expectedAccount) {
+    if (!await chargeBudget(r,'global','sns:cfn:unknown',CFN_UNKNOWN_RATE_LIMIT)) {
+      log('warn',{code:'CFN_SNS_UNKNOWN_RATE_LIMITED',requestType:req.RequestType,connectionId:c.id});
+      return false;
+    }
+  } else {
+    if (!await chargeBudget(r,c.workspace_id,`sns:cfn:conn:${c.id}`,CFN_CONN_RATE_LIMIT)) {
+      log('warn',{code:'CFN_SNS_RATE_LIMITED',scope:'connection',connectionId:c.id});
+      throw new ApiError(429,'SNS_RATE_LIMITED','Too many stack notifications. Retry after one minute.',undefined,true);
+    }
+    if (!await chargeBudget(r,'global',`sns:cfn:acct:${stackAccount}`,CFN_ACCOUNT_RATE_LIMIT)) {
+      log('warn',{code:'CFN_SNS_RATE_LIMITED',scope:'account',connectionId:c.id});
+      throw new ApiError(429,'SNS_RATE_LIMITED','Too many stack notifications. Retry after one minute.',undefined,true);
+    }
   }
   const answer=await refusal(r,c,req);
   if (answer) { await answer();return false; }
@@ -680,7 +706,7 @@ async function answerDeletion(r:Runtime,req:StackRequest,connectionId:string,dea
   const c=(await r.db.execute<V5Connection>(sql`SELECT * FROM provider_connections WHERE id=${connectionId}`)).rows[0];
   const busy=c?(await r.db.execute<{n:number}>(sql`SELECT count(*)::int AS n FROM provider_connection_regions WHERE connection_id=${connectionId} AND
     (feedback_topic_arn IS NOT NULL OR EXISTS(SELECT FROM jsonb_array_elements(ownership_journal) e WHERE e->>'kind' IS DISTINCT FROM 'identity'))`)).rows[0]!.n:0;
-  if (busy && Date.now()<deadline) throw defer(5000);
+  if (busy && r.config.byoV2 && Date.now()<deadline) throw defer(5000);
   const left=c?.disconnect_summary?.leftBehind??[];
   return answerStack(req,'SUCCESS',busy?`${productName} stopped using this account but didn't finish removing what it created in ${busy} region${busy===1?'':'s'}. Delete the remaining nightmail- configuration sets and SNS topics in the AWS console.`
     :left.length?`${productName} stopped using this account. It couldn't remove: ${left.map(e=>e.resource).join(', ')}`

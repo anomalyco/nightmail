@@ -35072,13 +35072,21 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       catch(e){if(!(e instanceof JobDeferred))throw e;await db.query("UPDATE jobs SET status='pending' WHERE id=$1",[j.id]);return 'deferred';}
     };
     const last=()=>answers.at(-1)!,row=async(c=cid)=>(await db.query('SELECT * FROM provider_connections WHERE id=$1',[c])).rows[0];
-    // With byoV2 off, /v1/events/cloudformation acknowledges 202 before parsing body, fetching certs, or touching the DB.
+    // With byoV2 off, wrong TopicArn is rejected fast; malformed bodies and Create/Update/SubscriptionConfirmation
+    // short-circuit with 202 and zero cert fetch or DB access. Verified Delete callbacks are still processed (below).
     runtime.config.byoV2=false;
     const savedDb=runtime.db;
     runtime.db={execute:async()=>{throw new Error('DB must not be touched when byoV2 is off');}} as unknown as typeof runtime.db;
     try {
       const offRes=await app.fetch(new Request(PUBLIC_ORIGIN+'/v1/events/cloudformation',{method:'POST',headers:{'content-type':'text/plain; charset=UTF-8'},body:'not-json'}),runtime);
-      assert.equal(offRes.status,202);assert.deepEqual(await offRes.json(),{accepted:true});assert.equal(fetchCalls,0);
+      assert.equal(offRes.status,202);assert.deepEqual(await offRes.json(),{accepted:true});
+      error(await publish(request('Delete',{PhysicalResourceId:cid}),'Notification',`arn:aws:sns:us-east-2:${platform}:other`),403,'SNS_TOPIC_NOT_ALLOWED');
+      for(const reply of [
+        await publish('fixture','SubscriptionConfirmation'),
+        await publish(request('Create')),
+        await publish(request('Update',{PhysicalResourceId:cid})),
+      ]) assert.deepEqual([reply.status,reply.body],[202,{accepted:true}]);
+      assert.equal(fetchCalls,0,'No SNS cert fetch or outbound PUT on non-Delete while byoV2 is off.');
     } finally {runtime.db=savedDb;runtime.config.byoV2=true;}
     // L1: legacy v4 byoStackTopic skips lookup entirely when byoTemplateUrl is unset.
     const {byoStackTopic}=await import('./src/ses/byo/connections.js');
@@ -35199,13 +35207,64 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     ok(await publish(request('Update',{PhysicalResourceId:cid,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.0'},OldResourceProperties:{ConnectionId:cid}})),202);assert.equal(last().Status,'FAILED');assert.match(last().Reason,/can't move/);
     assert.equal((await db.query("SELECT FROM jobs WHERE type='byo.stack' AND workspace_id=$1",[wid2])).rowCount,0);
     assert.equal((await row(typed.id)).aws_account_id,null);
-    // Global per-minute CloudFormation SNS rate limit returns 429 once exceeded.
-    const {CFN_SNS_RATE_LIMIT}=await import('./src/ses/sns-ingress.js');
+    // Kill-switch check: with byoV2=false, a verified Delete for an existing stack still processes, fences, and answers
+    // SUCCESS immediately (without stalling in DELETE_FAILED while byo.disconnect is paused).
+    const offStackId=`arn:aws:cloudformation:us-east-2:${account}:stack/${stack2}/${randomUUID()}`;
+    const offRole=`arn:aws:iam::${account}:role/${stack2}`;
+    await db.query("UPDATE provider_connections SET aws_account_id=$2,requested_account=$2,role_arn=$3,stack_id=$4,state='ready' WHERE id=$1",[typed.id,account,offRole,offStackId]);
+    await db.query("INSERT INTO provider_connection_regions(connection_id,region,managed_tenant,tenant_state,scan_revision,scan_state,sending_state,ownership_journal) VALUES($1,'us-east-2',false,'ready',1,'ready_to_import','ready',$2::jsonb) ON CONFLICT(connection_id,region) DO UPDATE SET sending_state='ready',ownership_journal=$2::jsonb",[typed.id,JSON.stringify([{kind:'set',resource:leftover,state:'created'}])]);
+    const typedParams=new URLSearchParams(new URL(typed.quickCreateUrl).hash.split('?')[1]);
+    t.mock.method(STSClient.prototype,'send',async function(this:InstanceType<typeof STSClient>,cmd:any){
+      const i=cmd.input;
+      if(i.RoleArn===`arn:aws:iam::${platform}:role/nightmail-byo-broker`)return {Credentials:{AccessKeyId:'stack-fixture-broker',SecretAccessKey:'fixture-only',SessionToken:'broker',Expiration:new Date(Date.now()+3600000)}};
+      if(i.RoleArn!==offRole || i.ExternalId!==typedParams.get('param_ExternalId'))throw denial();
+      return {AssumedRoleUser:{Arn:`arn:aws:sts::${account}:assumed-role/${stack2}/${i.RoleSessionName}`},Credentials:{AccessKeyId:'stack-fixture-customer',SecretAccessKey:'fixture-only',SessionToken:i.Policy,Expiration:new Date(Date.now()+900000)}};
+    });
+    t.mock.method(CloudFormationClient.prototype,'send',async function(cmd:any){
+      if(cmd.constructor.name==='DescribeStackResourceCommand')return {StackResourceDetail:{StackId:offStackId,LogicalResourceId:'Connection',PhysicalResourceId:typed.id,ResourceType:'Custom::NightmailConnection',ResourceStatus:'DELETE_IN_PROGRESS'}};
+      return {Stacks:[{StackId:offStackId,StackStatus:'DELETE_IN_PROGRESS',Parameters:[],Outputs:[{OutputKey:'TemplateVersion',OutputValue:'6.1'}]}]};
+    });
+    runtime.config.byoV2=false;
     try {
-      await db.query("INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES('global','sns:cloudformation',date_trunc('minute',now()),$1) ON CONFLICT(workspace_id,key_id) DO UPDATE SET used=$1,window_start=date_trunc('minute',now())",[CFN_SNS_RATE_LIMIT]);
-      const limited=await publish(request('Create',{ResourceProperties:{ConnectionId:'conn_'+'0'.repeat(32),TemplateVersion:'6.1'}}));
-      error(limited,429,'SNS_RATE_LIMITED');assert.equal(limited.headers.get('retry-after'),'60');
-    } finally {await db.query("DELETE FROM api_request_budgets WHERE workspace_id='global' AND key_id='sns:cloudformation'");}
+      const forgedOff=await app.fetch(new Request(PUBLIC_ORIGIN+'/v1/events/cloudformation',{method:'POST',headers:{'content-type':'text/plain; charset=UTF-8'},body:JSON.stringify({Type:'Notification',MessageId:randomUUID(),TopicArn:topic,Message:request('Delete',{StackId:offStackId,PhysicalResourceId:typed.id,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.1'}}),Timestamp:new Date().toISOString(),SignatureVersion:'2',SigningCertURL:host+snsCertName(),Signature:'invalid'})}),runtime);
+      assert.equal(forgedOff.status,403,'Unsigned Delete while byoV2 is off is still rejected by verifySns.');
+      const beforeOff=answers.length;
+      ok(await publish(request('Delete',{StackId:offStackId,PhysicalResourceId:typed.id,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.1'}})),202);
+      assert.equal(await run(),'done','Verified Delete answers immediately when byoV2 is off.');
+      assert.equal(answers.length,beforeOff+1);assert.equal(last().Status,'SUCCESS');assert.match(last().Reason,/stopped using this account/);
+      assert.equal((await row(typed.id)).state,'disconnecting');assert.ok((await row(typed.id)).stack_deleted_at);
+    } finally {runtime.config.byoV2=true;}
+    // Per-connection, per-account, and isolated unknown-connection SNS rate limits.
+    const {CFN_CONN_RATE_LIMIT,CFN_ACCOUNT_RATE_LIMIT,CFN_UNKNOWN_RATE_LIMIT}=await import('./src/ses/byo/regional.js');
+    const wid3='ws_'+randomUUID().replaceAll('-','');
+    await db.query('INSERT INTO workspaces(id,slug,name,byo_v2_enabled) VALUES($1,$1,$1,true)',[wid3]);
+    cleanup(t,async()=>{await db.query('DELETE FROM jobs WHERE workspace_id=$1',[wid3]);await db.query('DELETE FROM api_request_budgets WHERE workspace_id=$1',[wid3]);await db.query('DELETE FROM ses_installation_settings WHERE workspace_id=$1',[wid3]);await db.query('DELETE FROM workspaces WHERE id=$1',[wid3]);});
+    await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')",[unique('member'),wid3,user.userId]);
+    await ensureRegionSettings(runtime.db,{...runtime.config,workspaceId:wid3});
+    const otherConn=ok(await api(wid3,'POST','/v1/connection',{kind:'byo',awsAccountId:other}),202),stack3=new URLSearchParams(new URL(otherConn.quickCreateUrl).hash.split('?')[1]).get('stackName')!;
+    try {
+      // Exhaust unknown/mismatched bucket: unknown & mismatched-account floods silently drop with 202 (zero S3 PUT),
+      // without starving or 429ing a known connection's matching-account callback.
+      await db.query("INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES('global','sns:cfn:unknown',date_trunc('minute',now()),$1) ON CONFLICT(workspace_id,key_id) DO UPDATE SET used=$1,window_start=date_trunc('minute',now())",[CFN_UNKNOWN_RATE_LIMIT]);
+      const preDrop=answers.length;
+      ok(await publish(request('Create',{ResourceProperties:{ConnectionId:'conn_'+'0'.repeat(32),TemplateVersion:'6.1'}})),202);
+      ok(await publish(request('Create',{StackId:`arn:aws:cloudformation:us-east-2:${account}:stack/${stack3}/${randomUUID()}`,ResourceProperties:{ConnectionId:otherConn.id,TemplateVersion:'6.1'}})),202);
+      assert.equal(answers.length,preDrop,'Exhausted unknown budget drops unknown and mismatched-account notifications without outbound PUTs.');
+      // Matching-account notification on otherConn still goes through (202, not 429)!
+      ok(await publish(request('Delete',{StackId:`arn:aws:cloudformation:us-east-2:${other}:stack/${stack3}/${randomUUID()}`,PhysicalResourceId:otherConn.id,ResourceProperties:{ConnectionId:otherConn.id,TemplateVersion:'6.1'}})),202);
+      assert.equal(answers.length,preDrop+1,'Unknown flood must not starve a known connection.');
+      // Exhaust per-connection bucket on typed.id: typed.id returns 429, while otherConn still succeeds.
+      await db.query("INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES($1,$2,date_trunc('minute',now()),$3) ON CONFLICT(workspace_id,key_id) DO UPDATE SET used=$3,window_start=date_trunc('minute',now())",[wid2,`sns:cfn:conn:${typed.id}`,CFN_CONN_RATE_LIMIT]);
+      const connLimited=await publish(request('Delete',{StackId:offStackId,PhysicalResourceId:typed.id,ResourceProperties:{ConnectionId:typed.id,TemplateVersion:'6.1'}}));
+      error(connLimited,429,'SNS_RATE_LIMITED');assert.equal(connLimited.headers.get('retry-after'),'60');
+      ok(await publish(request('Delete',{StackId:`arn:aws:cloudformation:us-east-2:${other}:stack/${stack3}/${randomUUID()}`,PhysicalResourceId:otherConn.id,ResourceProperties:{ConnectionId:otherConn.id,TemplateVersion:'6.1'}})),202);
+      // Exhaust per-account bucket on other: returns 429 for that account.
+      await db.query("INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES('global',$1,date_trunc('minute',now()),$2) ON CONFLICT(workspace_id,key_id) DO UPDATE SET used=$2,window_start=date_trunc('minute',now())",[`sns:cfn:acct:${other}`,CFN_ACCOUNT_RATE_LIMIT]);
+      const acctLimited=await publish(request('Delete',{StackId:`arn:aws:cloudformation:us-east-2:${other}:stack/${stack3}/${randomUUID()}`,PhysicalResourceId:otherConn.id,ResourceProperties:{ConnectionId:otherConn.id,TemplateVersion:'6.1'}}));
+      error(acctLimited,429,'SNS_RATE_LIMITED');assert.equal(acctLimited.headers.get('retry-after'),'60');
+    } finally {
+      await db.query("DELETE FROM api_request_budgets WHERE (workspace_id='global' AND key_id LIKE 'sns:cfn:%') OR (workspace_id=ANY($1) AND key_id LIKE 'sns:cfn:%')",[[wid,wid2,wid3]]);
+    }
   });
 
   test('the dashboard test email goes only to the signed-in user, whatever the request says', async t => {
@@ -55756,6 +55815,14 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.equal(cfn61.Metadata.TemplateVersion,'6.1');assert.equal(cfn61.Outputs.TemplateVersion.Value,'6.1');
     assert.equal(cfn61.Parameters.EnableAccountRequests.Default,'false');
     const role61=cfn61.Resources.Role.Properties;
+    // 6.1 pins trust strictly to role/nightmail-byo-broker (unlike 6.0's nightmail-byo-* wildcard).
+    const trust61=role61.AssumeRolePolicyDocument.Statement.map((s:Json)=>({...s,Resource:'*'}));
+    const enter61=(ctx:Record<string,string>)=>['sts:AssumeRole','sts:SetSourceIdentity'].every(action=>iamAllows(trust61,action,'*',ctx));
+    assert.ok(enter61(broker),'6.1 trusts exact role/nightmail-byo-broker.');
+    assert.ok(enter({...broker,'aws:PrincipalArn':`arn:aws:iam::${platform}:role/nightmail-byo-other`}),'6.0 kept wildcard trust.');
+    assert.equal(enter61({...broker,'aws:PrincipalArn':`arn:aws:iam::${platform}:role/nightmail-byo-other`}),false,'6.1 rejects any other nightmail-byo-* role.');
+    assert.equal(enter61({...broker,'aws:PrincipalArn':`arn:aws:iam::${platform}:role/nightmail-byo-broker-2`}),false,'6.1 rejects prefix extensions of nightmail-byo-broker.');
+    assert.equal(enter61({...broker,'aws:PrincipalArn':'arn:aws:iam::111122223333:role/nightmail-byo-broker'}),false,'6.1 rejects broker in another account.');
     const sending61=role61.Policies.find((p:Json)=>p.PolicyName==='Sending').PolicyDocument,requests61=role61.Policies.find((p:Json)=>Array.isArray(p)&&p[1]?.PolicyName==='AccountRequests')[1].PolicyDocument;
     assert.ok(JSON.stringify(sending61).length+JSON.stringify(requests61).length<=10240,'6.1 inline policies must stay under 10,240 chars with all 32 regions.');
     assert.ok(JSON.stringify(sending61).length+JSON.stringify(requests61).length<JSON.stringify(sending).length+JSON.stringify(requests).length,'6.1 frees inline policy headroom compared to 6.0.');

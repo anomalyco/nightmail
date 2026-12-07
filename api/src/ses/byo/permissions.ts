@@ -10,7 +10,7 @@ export type ByoTemplateVersion = (typeof BYO_TEMPLATE_VERSIONS)[number];
 /** Expected SHA-256 digests of the published api/byo-templates/<version>.yaml files. */
 export const BYO_TEMPLATE_SHA256: Record<ByoTemplateVersion, string> = {
   '6.0': 'f38a41c6b8f9fc8e0a5d5e74e5fdf4b21167a5d7efd9d042b3d7359a5250ca1b',
-  '6.1': '187dc3c6889f3609aaf96580957ecd2fa71e8bebde0f35be5d0c0345962c3865',
+  '6.1': 'b846ba4072b7e0ef3eeecaed37dd6ec048e9e28c3d7e87e649937b33b5411321',
 };
 export const BYO_TEMPLATE_BUCKET = (platformAccount: string) => `nightmail-byo-templates-${platformAccount}`;
 export const byoTemplateUrl = (platformAccount: string, version: string = BYO_TEMPLATE_VERSIONS.at(-1)!) => `https://${BYO_TEMPLATE_BUCKET(platformAccount)}.s3.us-east-2.amazonaws.com/byo/${version}.yaml`;

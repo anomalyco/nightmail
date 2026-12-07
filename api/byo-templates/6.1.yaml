@@ -7,7 +7,7 @@ Metadata:
   TemplateVersion: '6.1'
 Parameters:
   PlatformAccount:
-    Description: The Nightmail account allowed to assume the role (only through its nightmail-byo-* roles).
+    Description: The Nightmail account allowed to assume the role (only through its nightmail-byo-broker role).
     Type: String
     Default: '009882681002'
     AllowedValues: ['009882681002', '905840579680']
@@ -69,14 +69,13 @@ Resources:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
-          # The Nightmail account, only through its broker roles, only with this connection's external ID. Every
+          # The Nightmail account, only through its broker role, only with this connection's external ID. Every
           # session is named nightmail-<purpose> and carries the connection ID, so CloudTrail shows what each call was for.
           - Effect: Allow
             Principal: {AWS: !Sub 'arn:aws:iam::${PlatformAccount}:root'}
             Action: ['sts:AssumeRole', 'sts:SetSourceIdentity']
             Condition:
-              StringEquals: {'sts:ExternalId': !Ref ExternalId, 'sts:SourceIdentity': !Ref ConnectionId}
-              ArnLike: {'aws:PrincipalArn': !Sub 'arn:aws:iam::${PlatformAccount}:role/nightmail-byo-*'}
+              StringEquals: {'sts:ExternalId': !Ref ExternalId, 'sts:SourceIdentity': !Ref ConnectionId, 'aws:PrincipalArn': !Sub 'arn:aws:iam::${PlatformAccount}:role/nightmail-byo-broker'}
               StringLike: {'sts:RoleSessionName': 'nightmail-*'}
       Policies:
         - PolicyName: Sending
