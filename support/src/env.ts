@@ -47,7 +47,7 @@ export interface Env {
   INTAKE_ADDRESSES: string;
   /** Where tickets are emailed. */
   TICKET_TO: string;
-  /** OpenAI-compatible Fireworks Chat Completions API base (https://api.fireworks.ai/inference/v1, or a Console custom Fireworks connection https://opencode.ai/inference/custom/<connectionID>/v1). The model is pinned in code (agent/opencode.ts). */
+  /** Console's inference gateway, OpenAI-compatible Chat Completions base (https://opencode.ai/inference/v1). The model is pinned in code (agent/opencode.ts). */
   GATEWAY_URL: string;
 
   // Secrets (wrangler secret put). The Worker fails closed with a clear error when one is missing.

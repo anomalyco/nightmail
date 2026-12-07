@@ -15,7 +15,7 @@ import { log } from '../log.js';
 // retries and eviction recovery; we give it one custom agent, our tools as a plugin, and a fetch it must use for every
 // request. Upgrading means bumping @opencode/sdk and @opencode/plugin together (pinned, see package.json).
 //
-// Pinned model (owner decision): Fireworks DeepSeek V4.1 Flash Ultra-fast at high reasoning effort, nothing else.
+// Pinned model (owner decision): DeepSeek V4.1 Flash Ultra Fast at high reasoning effort via OpenCode Console's gateway, nothing else.
 // The pin is enforced four ways: the config model, the agent model, the session model (without it OpenCode would fall
 // back to any available model) and a provider policy; and the fetch below refuses any request that isn't exactly it.
 // A conversation whose session was made under an earlier pin is switched to this one before its next turn.
@@ -24,7 +24,7 @@ import { log } from '../log.js';
 // customer-facing support agent (SUPPORT, one object per conversation) and the feedback triage agent (agent/triage.ts,
 // one object per report). Neither ever sees the other's prompt, tools or sessions.
 
-export const MODEL = { providerID: 'fireworks-ai', model: 'accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast', variant: 'high' } as const;
+export const MODEL = { providerID: 'opencode', model: 'deepseek-v4.1-flash-ultra-fast', variant: 'high' } as const;
 const PIN = `${MODEL.model}#${MODEL.variant}`;
 const MAX_STEPS = 25;
 /** Set while a turn runs: still set when the next turn starts, it means the last one was cut off (an eviction). */
@@ -57,16 +57,16 @@ export function agentConfig<H>(gatewayURL: string, profile: Profile<H>): OpenCod
       { action: 'websearch.use', resource: '*', effect: 'deny' },
     ],
     // No apiKey: OpenCode sends none, and modelFetch adds the gateway key. The key never enters OpenCode's config,
-    // storage or the model's context. The router entry is declared inline because models.fetch is disabled and
-    // @opencode/sdk 2.2.7's bundled snapshot predates the ultrafast router.
+    // storage or the model's context. Declared inline because models.fetch is disabled and @opencode/sdk 2.2.7's
+    // bundled snapshot predates deepseek-v4.1-flash-ultra-fast (released 2026-12-07).
     providers: {
       [MODEL.providerID]: {
         settings: { baseURL: gatewayURL },
         models: {
           [MODEL.model]: {
-            name: 'DeepSeek V4.1 Flash 1017 Ultra-fast',
+            name: 'DeepSeek V4.1 Flash Ultra Fast',
             family: 'deepseek-flash',
-            package: '@opencode/ai/providers/fireworks',
+            package: '@opencode/ai/providers/openai-compatible',
             compatibility: { reasoningField: 'reasoning_content' },
             capabilities: {
               tools: true,

@@ -63,9 +63,8 @@
     // bane.mx's three stay listed (and in BANE_INTAKE_INBOX_KEY) until the cutover; acknowledgements go out from the
     // address the mail came in on.
     "INTAKE_ADDRESSES": "abuse@nightmail.dev,privacy@nightmail.dev,legal@nightmail.dev,abuse@bane.mx,privacy@bane.mx,legal@bane.mx",
-    // Fireworks OpenAI-compatible Chat Completions base (or Console custom connection https://opencode.ai/inference/custom/<connectionID>/v1).
-    // The key is the CONSOLE_GATEWAY_KEY secret.
-    "GATEWAY_URL": "https://api.fireworks.ai/inference/v1"
+    // Console's inference gateway (OpenAI-compatible Chat Completions API). The key is the CONSOLE_GATEWAY_KEY secret.
+    "GATEWAY_URL": "https://opencode.ai/inference/v1"
   },
   // Secrets, set with `wrangler secret put <NAME> --config wrangler.prod.jsonc` (never through CI):
   // CONSOLE_GATEWAY_KEY, SUPPORT_ROOT_SECRET, BANE_INBOUND_WEBHOOK_SECRET, BANE_SUPPORT_INBOX_KEY,

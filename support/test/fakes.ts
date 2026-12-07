@@ -731,7 +731,7 @@ export const control: { failStatus: number; beforeTool: null | ((tool: string) =
 /** The scripted model's answer to an email once its account tool is refused: general, with no account data. */
 export const GENERAL_ANSWER = 'Hi,\n\nBounces at Gmail usually come from old or mistyped addresses: remove the ones that hard-bounce, and check your domain’s DKIM and DMARC records.\n\nNightmail support (AI)';
 
-export const PINNED_MODEL = 'accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast';
+export const PINNED_MODEL = 'deepseek-v4.1-flash-ultra-fast';
 export const PINNED_EFFORT = 'high';
 const sse = (chunks: object[]) => new Response(`${chunks.map(c => `data: ${JSON.stringify(c)}\n\n`).join('')}data: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
 const toolUses = (calls: (readonly [id: string, name: string, input: object])[]) => sse([

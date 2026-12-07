@@ -242,7 +242,7 @@ export default {
 
 const baseEnv = (overrides: Record<string, unknown> = {}) => ({
   STAGE: text('dev'), PUBLIC_URL: text(SUPPORT), DASHBOARD_ORIGINS: text(`${ORIGIN},http://localhost:5173`), NIGHTMAIL_ORIGIN: text(ORIGIN),
-  SUPPORT_ADDRESS: text('support@dev.bane.mx'), SUPPORT_ADDRESS_ID: text('adr_support'), TICKET_TO: text('ryan@anoma.ly'), GATEWAY_URL: text('https://api.fireworks.ai/inference/v1'),
+  SUPPORT_ADDRESS: text('support@dev.bane.mx'), SUPPORT_ADDRESS_ID: text('adr_support'), TICKET_TO: text('ryan@anoma.ly'), GATEWAY_URL: text('https://opencode.ai/inference/v1'),
   CONSOLE_GATEWAY_KEY: text(GATEWAY_KEY), SUPPORT_ROOT_SECRET: text(ROOT), BANE_INBOUND_WEBHOOK_SECRET: text(WEBHOOK_SECRET), BANE_SUPPORT_INBOX_KEY: text(`bane_mbx_${'7'.repeat(64)}`),
   CONVERSATION: { type: 'durable-object' as const, worker: 'support', exportName: 'SupportConversation' },
   INTAKE: { type: 'durable-object' as const, worker: 'support', exportName: 'SupportIntake' },
@@ -496,7 +496,7 @@ describe('support Worker', () => {
     assert.equal(firstRequest.headers['x-api-key'], undefined);
     assert.equal(firstRequest.body.model, PINNED_MODEL);
     assert.equal(firstRequest.body.reasoning_effort, PINNED_EFFORT);
-    assert.equal(firstRequest.url, 'https://api.fireworks.ai/inference/v1/chat/completions');
+    assert.equal(firstRequest.url, 'https://opencode.ai/inference/v1/chat/completions');
     const tools = offered(firstRequest);
     assert.ok(tools.includes('bounce_reasons') && tools.includes('file_ticket') && !tools.some((n: string) => ['bash', 'read', 'edit', 'write', 'skill', 'task', 'webfetch', 'execute'].includes(n)), tools.join());
     assert.ok(MANAGER.every(n => tools.includes(n)) && !tools.includes('reply'), `An owner's chat: the owner/admin tools, no reply. ${tools.join()}`);
@@ -4415,24 +4415,24 @@ describe('support Worker', () => {
 
   test('model pin, auto-compaction config, and modelFetch egress/effort guard', async () => {
     assert.deepEqual(MODEL, {
-      providerID: 'fireworks-ai',
-      model: 'accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast',
+      providerID: 'opencode',
+      model: 'deepseek-v4.1-flash-ultra-fast',
       variant: 'high',
     });
-    const cfg = agentConfig('https://api.fireworks.ai/inference/v1', SUPPORT_PROFILE) as any;
+    const cfg = agentConfig('https://opencode.ai/inference/v1', SUPPORT_PROFILE) as any;
     assert.equal(cfg.compaction?.auto, true, 'Auto-compaction is enabled.');
     assert.deepEqual(cfg.agents?.compaction?.model, MODEL, 'Compaction uses the exact pinned model.');
 
     const calls: string[] = [];
     const fakeEnv = {
-      GATEWAY_URL: 'https://api.fireworks.ai/inference/v1',
-      CONSOLE_GATEWAY_KEY: 'fw_test_key',
+      GATEWAY_URL: 'https://opencode.ai/inference/v1',
+      CONSOLE_GATEWAY_KEY: 'oc_sk_test_key',
       MODEL_FAKE: { fetch: async (req: Request) => { calls.push(req.url); return new Response('ok', { status: 200 }); } },
     } as any;
     const guarded = modelFetch(fakeEnv);
 
     // Pinned model + high reasoning_effort succeeds
-    const ok = await guarded('https://api.fireworks.ai/inference/v1/chat/completions', {
+    const ok = await guarded('https://opencode.ai/inference/v1/chat/completions', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: PINNED_MODEL, reasoning_effort: 'high', messages: [] }),
@@ -4441,7 +4441,7 @@ describe('support Worker', () => {
     assert.equal(calls.length, 1);
 
     // Wrong model rejected with 400
-    const badModel = await guarded('https://api.fireworks.ai/inference/v1/chat/completions', {
+    const badModel = await guarded('https://opencode.ai/inference/v1/chat/completions', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'claude-opus-5-5', reasoning_effort: 'high', messages: [] }),
@@ -4450,7 +4450,7 @@ describe('support Worker', () => {
 
     // Wrong reasoning_effort (medium / missing) rejected with 400
     for (const effort of ['medium', 'low', undefined]) {
-      const badEffort = await guarded('https://api.fireworks.ai/inference/v1/chat/completions', {
+      const badEffort = await guarded('https://opencode.ai/inference/v1/chat/completions', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ model: PINNED_MODEL, ...(effort ? { reasoning_effort: effort } : {}), messages: [] }),
@@ -4461,9 +4461,9 @@ describe('support Worker', () => {
     // Wrong host, wrong path, query string, and GET denied with 403
     for (const [url, method] of [
       ['https://evil.example/inference/v1/chat/completions', 'POST'],
-      ['https://api.fireworks.ai/inference/v1/models', 'POST'],
-      ['https://api.fireworks.ai/inference/v1/chat/completions?foo=1', 'POST'],
-      ['https://api.fireworks.ai/inference/v1/chat/completions', 'GET'],
+      ['https://opencode.ai/inference/v1/models', 'POST'],
+      ['https://opencode.ai/inference/v1/chat/completions?foo=1', 'POST'],
+      ['https://opencode.ai/inference/v1/chat/completions', 'GET'],
     ] as const) {
       const denied = await guarded(url, { method });
       assert.equal(denied.status, 403, `${method} ${url}`);
