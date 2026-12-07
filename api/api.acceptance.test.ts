@@ -1711,19 +1711,31 @@ test('attachment deletion: the storage delete runs outside any database transact
   used = false; fail = true; await assert.rejects(run(), { code: 'STORAGE_DELETE_FAILED', retryable: true });
 });
 test('health: direct mail due and waiting warns at five minutes and pages at thirty, each held two ticks; a failed probe is unknown, not fine', async () => {
-  const { evaluate, emptyMemory } = await import('./src/operator/health/routes.js');
+  const { evaluate, emptyMemory, openLine, clearLine } = await import('./src/operator/health/routes.js');
   type Sample = import('./src/operator/health/routes.js').Sample;
   let memory = emptyMemory(), now = 1_800_000_000;
   const tick = (directMail: Sample['directMail']) => { const result = evaluate({ queues: [], late: [], failed: [], directMail, campaigns: [], counters: [], database: null }, memory, now); memory = result.rollup.memory; now += 60; return result; };
-  const found = (directMail: Sample['directMail']) => tick(directMail).findings.filter(f => f.kind === 'mail-behind').map(f => `${f.severity} ${f.value}: ${f.words}`);
+  const found = (directMail: Sample['directMail']) => tick(directMail).findings.filter(f => f.kind === 'mail-behind').map(f => {
+    assert.equal(openLine(f), f.words);
+    return `${f.severity} ${f.value}: ${f.words}`;
+  });
   assert.deepEqual(found({ due: 40, oldestSeconds: 30 }), []);
   assert.deepEqual(found({ due: 40, oldestSeconds: 400 }), [], 'One tick is busy, not behind.');
-  assert.deepEqual(found({ due: 40, oldestSeconds: 460 }), ['warning 460: 40 due, oldest 8 min.']);
+  assert.deepEqual(found({ due: 40, oldestSeconds: 460 }), ['warning 460: 40 direct emails queued (oldest 8 min)']);
+  assert.deepEqual(found({ due: 1, oldestSeconds: 460 }), ['warning 460: 1 direct email queued (oldest 8 min)']);
   const blind = tick(null);
-  assert.deepEqual([[...blind.blind].includes('mail'), blind.rollup.directMail, blind.rollup.memory.streaks['mail-behind']], [true, null, 2]);
-  assert.deepEqual(found({ due: 5_000, oldestSeconds: 1_900 }), ['warning 1900: 5,000+ due, oldest 32 min.']);
-  assert.deepEqual(found({ due: 5_000, oldestSeconds: 1_960 }), ['critical 1960: 5,000+ due, oldest 33 min.']);
+  assert.deepEqual([[...blind.blind].includes('mail'), blind.rollup.directMail, blind.rollup.memory.streaks['mail-behind']], [true, null, 3]);
+  assert.deepEqual(found({ due: 5_000, oldestSeconds: 1_900 }), ['warning 1900: 5,000+ direct emails queued (oldest 32 min)']);
+  assert.deepEqual(found({ due: 5_000, oldestSeconds: 1_960 }), ['critical 1960: 5,000+ direct emails queued (oldest 33 min)']);
+  assert.deepEqual(found({ due: 166, oldestSeconds: 1_860, workspaces: 1 }), ['critical 1860: 166 direct emails queued in 1 workspace (oldest 31 min; other workspaces clear)']);
+  assert.deepEqual(found({ due: 1, oldestSeconds: 1_860, workspaces: 1 }), ['critical 1860: 1 direct email queued in 1 workspace (oldest 31 min; other workspaces clear)']);
+  assert.deepEqual(found({ due: 5_000, oldestSeconds: 1_860, workspaces: 1 }), ['critical 1860: 5,000+ direct emails queued in at least 1 workspace (oldest 31 min)']);
+  assert.deepEqual(found({ due: 100, oldestSeconds: 1_860, workspaces: 1, capped: true }), ['critical 1860: 100+ direct emails queued in at least 1 workspace (oldest 31 min)']);
+  assert.deepEqual(found({ due: 420, oldestSeconds: 1_860, workspaces: 3 }), ['critical 1860: 420 direct emails queued across 3 workspaces (oldest 31 min)']);
+  assert.deepEqual(found({ due: 5_000, oldestSeconds: 1_860, workspaces: 3 }), ['critical 1860: 5,000+ direct emails queued across 3+ workspaces (oldest 31 min)']);
+  assert.deepEqual(tick({ due: 2, oldestSeconds: 1_860, workspaces: 1 }).rollup.directMail, { due: 2, oldestSeconds: 1_860, workspaces: 1, behind: true });
   assert.deepEqual(tick({ due: 0, oldestSeconds: 0 }).rollup.directMail, { due: 0, oldestSeconds: 0, behind: false });
+  assert.equal(clearLine('mail-behind', 'mail-behind'), 'Direct mail queue is clear');
 });
 test('verified attachments: the isolate cache is part of the memory budget and gives way to a reservation', async () => {
   const { verifiedAttachment } = await import('./src/sending/mime.js'), { memoryStats, reserveMemory } = await import('./src/core/isolate-memory.js'), { SEND_LIMITS } = await import('./src/sending/limits.js');
@@ -59169,6 +59181,101 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const folded = (await db.query(`SELECT kind,key,n::int,errors::int,slowest,hour=date_trunc('hour',now())-interval '4 hours' AS hour FROM health_hours WHERE key ILIKE '%'||$1||'%' ORDER BY 1,2`, [tag])).rows;
       assert.deepEqual([folded, (await db.query(`SELECT count(*)::int AS n FROM health_minutes WHERE key ILIKE '%'||$1||'%'`, [tag])).rows[0].n, (await histOf('health_hours')).at(-1)],
         [[{ kind: 'error', key: code, n: 6, errors: 0, slowest: 0, hour: true }, { kind: 'route', key: slowRoute, n: 86, errors: 0, slowest: 45_000, hour: true }, { kind: 'route', key: failing, n: 60, errors: 60, slowest: 3, hour: true }], 0, 4]);
+    });
+  });
+
+  test('mail-behind health: directMail probe excludes workspace-paced, paused and paused-sender rows while counting eligible direct mail', async t => {
+    await simulatedSesFixture(t, async ({ runtime }) => {
+      const { measure, emptyMemory } = await import('./src/operator/health/routes.js');
+      const { sql } = await import('drizzle-orm');
+      const rollback = Symbol('rollback');
+      const wGrowth = unique('dm-growth'), wSender = unique('dm-sender'), wPaused = unique('dm-paused');
+      const wBurst = unique('dm-burst'), wMktHeld = unique('dm-mktheld'), wEligible = unique('dm-ok');
+      const rootSender = unique('snd-root'), pausedSender = unique('snd-paused'), activeSender = unique('snd-active');
+      await runtime.db.transaction(async tx => {
+        try {
+          // Clear any queued direct rows left by earlier tests inside this rollback-only transaction.
+          await tx.execute(sql`UPDATE sending_emails SET status='canceled' WHERE status='queued' AND campaign_id IS NULL`);
+          for (const wid of [wGrowth, wSender, wPaused, wBurst, wMktHeld, wEligible]) {
+            await tx.execute(sql`INSERT INTO workspaces(id,name,slug) VALUES(${wid},${wid},${wid})`);
+          }
+          for (const wid of [wGrowth, wSender, wBurst, wMktHeld, wEligible]) {
+            await tx.execute(sql`INSERT INTO provider_connections(id,workspace_id,kind,region,state,tenant_state,aws_account_id) VALUES(${wid},${wid},'shared',${REGION},'ready','ready','000000000000')`);
+          }
+          await tx.execute(sql`INSERT INTO provider_connections(id,workspace_id,kind,region,state,tenant_state,aws_account_id,paused_at,pause_reason)
+            VALUES(${wPaused},${wPaused},'shared',${REGION},'ready','ready','000000000000',now(),'standing pause')`);
+
+          const queueEmail = (wid: string, minutesAgo: number, opts: { kind?: 'transactional' | 'marketing'; senderId?: string | null; errorCode?: string | null; updatedMinutesAgo?: number } = {}) =>
+            tx.execute(sql`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,campaign_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,status,sender_id,error_code,created_at,updated_at)
+              VALUES(${unique('dm-em')},${wid},${REGION},'fixture',NULL,'hi@example.com','["r@example.com"]','[]','[]','Probe',${JSON.stringify({ kind: opts.kind ?? 'transactional' })}::jsonb,false,'queued',${opts.senderId ?? null},${opts.errorCode ?? null},now()-make_interval(mins=>${minutesAgo}),now()-make_interval(mins=>${opts.updatedMinutesAgo ?? minutesAgo}))`);
+
+          // 1. Workspace at its rolling hosted_growth cap (used >= cap), scheduled_at = NULL, error_code = NULL.
+          await tx.execute(sql`INSERT INTO sender_standing(workspace_id,phase,first_recipients,score,target,quality,band_limit,daily_limit,step,computed_at,growth_cap,growth_until)
+            VALUES(${wGrowth},'graded',100,97,92,97,NULL,NULL,'ok',now(),1000,now()+interval '2 days')`);
+          await tx.execute(sql`INSERT INTO hosted_growth_minutes(growth_key,minute,used) VALUES(${wGrowth},date_trunc('minute',now())-interval '20 minutes',1000)`);
+          await queueEmail(wGrowth, 40);
+
+          // 2. Paused child sender holds an old queued email.
+          await tx.execute(sql`INSERT INTO senders(id,workspace_id,parent_id,name,status,daily_limit) VALUES(${rootSender},${wSender},NULL,'Root','active',NULL),(${pausedSender},${wSender},${rootSender},'Paused','paused',500),(${activeSender},${wSender},${rootSender},'Active','active',500)`);
+          await queueEmail(wSender, 45, { senderId: pausedSender });
+
+          // 3. Paused workspace connection holds an old queued email.
+          await queueEmail(wPaused, 50);
+
+          // 4. Marketing-held workspace holds a marketing direct email.
+          await tx.execute(sql`UPDATE provider_connections SET marketing_held_at=now() WHERE workspace_id=${wMktHeld}`);
+          await queueEmail(wMktHeld, 55, { kind: 'marketing' });
+
+          // 5. Pool-paced workspace whose marketing minute bucket is full (split_tx = true).
+          await tx.execute(sql`INSERT INTO sender_standing(workspace_id,phase,first_recipients,score,target,quality,band_limit,daily_limit,step,computed_at)
+            VALUES(${wBurst},'graded',500,98,92,98,NULL,NULL,'ok',now())`);
+          await tx.execute(sql`INSERT INTO hosted_burst_windows(workspace_id,scope,minute,used)
+            VALUES(${wBurst},'',date_trunc('minute',now()),hosted_minute_cap(${wBurst}))`);
+          await queueEmail(wBurst, 42, { kind: 'marketing' });
+
+          const hostedRt = { db: tx as unknown as typeof runtime.db, config: { ...runtime.config, multiTenant: true } };
+          const selfRt = { db: tx as unknown as typeof runtime.db, config: { ...runtime.config, multiTenant: false } };
+
+          const allExcluded = (await measure(hostedRt, [], emptyMemory())).directMail;
+          assert.deepEqual(allExcluded, { due: 0, oldestSeconds: 0, workspaces: 0, capped: false });
+
+          // Self-hosted ignores hosted-only growth/burst/connection exclusions, still skips paused child sender.
+          const selfRes = (await measure(selfRt, [], emptyMemory())).directMail!;
+          assert.equal(selfRes.due, 4);
+          assert.equal(selfRes.workspaces, 4);
+
+          // Unpaced workspace with a 15-min-old email alongside all excluded rows -> only it is counted with its own age.
+          await queueEmail(wEligible, 15);
+          const oneEligible = (await measure(hostedRt, [], emptyMemory())).directMail!;
+          assert.equal(oneEligible.due, 1);
+          assert.equal(oneEligible.workspaces, 1);
+          assert.equal(oneEligible.capped, false);
+          assert.ok(oneEligible.oldestSeconds >= 840 && oneEligible.oldestSeconds <= 960, `expected ~900s, got ${oneEligible.oldestSeconds}`);
+
+          // Transactional email in the marketing-burst-capped split_tx workspace is NOT over-excluded.
+          await queueEmail(wBurst, 20, { kind: 'transactional' });
+          const splitRes = (await measure(hostedRt, [], emptyMemory())).directMail!;
+          assert.equal(splitRes.due, 2);
+          assert.equal(splitRes.workspaces, 2);
+          assert.ok(splitRes.oldestSeconds >= 1140 && splitRes.oldestSeconds <= 1260, `expected ~1200s, got ${splitRes.oldestSeconds}`);
+
+          // Active child sender is counted; stale HOSTED_BURST_LIMIT (40 min old, no active burst window) is counted.
+          await queueEmail(wSender, 25, { senderId: activeSender });
+          await queueEmail(wEligible, 35, { errorCode: 'HOSTED_BURST_LIMIT', updatedMinutesAgo: 35 });
+          const staleBurst = (await measure(hostedRt, [], emptyMemory())).directMail!;
+          assert.equal(staleBurst.due, 4);
+          assert.equal(staleBurst.workspaces, 3);
+          assert.ok(staleBurst.oldestSeconds >= 2040 && staleBurst.oldestSeconds <= 2160, `expected ~2100s, got ${staleBurst.oldestSeconds}`);
+
+          // Recent HOSTED_BURST_LIMIT (deferred this minute) IS excluded.
+          await queueEmail(wEligible, 48, { errorCode: 'HOSTED_BURST_LIMIT', updatedMinutesAgo: 0 });
+          const recentBurst = (await measure(hostedRt, [], emptyMemory())).directMail!;
+          assert.equal(recentBurst.due, 4);
+          assert.ok(recentBurst.oldestSeconds < 2500, `recent HOSTED_BURST_LIMIT should be excluded, got ${recentBurst.oldestSeconds}`);
+        } finally {
+          throw rollback;
+        }
+      }).catch((err: unknown) => { if (err !== rollback) throw err; });
     });
   });
 
