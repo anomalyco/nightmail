@@ -54238,7 +54238,237 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           runtime.config.screen = undefined;
           assert.deepEqual(await judged('no-classifier', rule('score', '0.9')), { labels: ['look'], warnings: ['Decision unavailable.'] });
         } finally { stub.mock.restore(); runtime.config.screen = prior; await call('PUT', path, {}); }
-      });      await t.test('rituals: chat credentials are pinned and write-only; durable posts disable mentions',async()=>{
+      });
+      await t.test('rules: evaluateDecisions runs live AI dry-runs on messageId and mime with per-workspace rate limits', async it => {
+        const { RULE_TEST_AI_PER_MINUTE, RULE_TEST_AI_PER_DAY } = await import('./src/rituals/routes.js');
+        const path = '/v1/rules', prior = runtime.config.screen;
+        const screenCfg = { mode: 'reject' as const, jevf: { apiKey: 'synthetic', endpoint: 'https://jev.invalid/fixture', model: 'synthetic', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } };
+        const aiSource = `export default function route(email, ctx) {
+  const r = decisions(email, {
+    refund: "Is the sender asking for a refund?",
+    urgent: { prompt: "Does this need a reply today?", type: "boolean", threshold: 0.8 },
+  })
+  if (r.refund >= 0.7) label("refund")
+  if (r.urgent) endpoints["support-hook"]({ subject: "urgent" })
+}`;
+        const plainSource = `export default function route(email) { if (email.subject.includes("plain")) label("plain") }`;
+        const mime = `From: buyer@example.net\r\nTo: ${box.address}\r\nSubject: Broken item\r\n\r\nCan I get a refund today?`;
+        let calls = 0, scoreUrgent = 0.15, scoreRefund = 0.12;
+        const stub = it.mock.method(globalThis, 'fetch', async (_input: RequestInfo | URL, init?: RequestInit) => {
+          calls++;
+          const body = JSON.parse(String(init?.body)) as { questions: Record<string, { instructions: string }> };
+          const answers = Object.fromEntries(
+            Object.entries(body.questions).map(([id, q]) => [
+              id,
+              { type: 'noul', noul: q.instructions.includes('refund') ? scoreRefund : scoreUrgent },
+            ]),
+          );
+          return Response.json({ answers });
+        });
+        const otherWid = unique('ws');
+        let otherKeyId: string | null = null;
+        let readKeyId: string | null = null;
+        const clearBudgets = async (w: string) => {
+          await db.query("DELETE FROM api_request_budgets WHERE workspace_id=$1 AND key_id IN ('rule-test-ai:min','rule-test-ai:day')", [w]);
+        };
+        const budgetUsed = async (w: string, key: string) =>
+          Number((await db.query('SELECT used FROM api_request_budgets WHERE workspace_id=$1 AND key_id=$2', [w, key])).rows[0]?.used ?? 0);
+        const msgCount = async () =>
+          Number((await db.query('SELECT count(*)::int AS n FROM mail_messages WHERE workspace_id=$1', [wid])).rows[0].n);
+        const deliveryCount = async () =>
+          Number((await db.query('SELECT count(*)::int AS n FROM mailbox_webhook_deliveries WHERE webhook_id=$1', [hook.id])).rows[0].n);
+        try {
+          runtime.config.screen = screenCfg;
+          await clearBudgets(wid);
+          await call('PUT', path, { rules: [{ key: 'asks', source: aiSource }], attachments: [{ rule: 'asks', target: box.id }], evaluateDomains: ['receive.example'] });
+
+          // Regression guard: omitted / false evaluateDecisions never calls the classifier or charges budget.
+          await call('POST', path + '/test', { mime });
+          await call('POST', path + '/test', { mime, evaluateDecisions: false });
+          assert.equal(calls, 0);
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0);
+
+          // Mutual exclusion: scores + evaluateDecisions: true -> 422 INVALID_TEST.
+          error(await local('POST', path + '/test', { mime, evaluateDecisions: true, scores: { 'Is the sender asking for a refund?': 0.5 } }), 422, 'INVALID_TEST');
+          error(await local('POST', path + '/test', { mime, evaluateDecisions: true, scores: {} }), 422, 'INVALID_TEST');
+          assert.equal(calls, 0);
+
+          // Oversized multi-byte UTF-8 MIME (> 256 KiB bytes) is refused before calling the classifier.
+          const bigUtf8 = `From: a@example.net\r\nTo: ${box.address}\r\nSubject: big\r\n\r\n` + 'é'.repeat(140 * 1024);
+          error(await local('POST', path + '/test', { mime: bigUtf8, evaluateDecisions: true }), 422, 'INVALID_MIME');
+          assert.equal(calls, 0);
+
+          // Pasted MIME with evaluateDecisions: true evaluates live, returns raw decisionScores, and stores nothing.
+          scoreUrgent = 0.91; scoreRefund = 0.88;
+          const msgsBeforeMime = await msgCount(), deliveriesBeforeMime = await deliveryCount();
+          const liveMime = await call('POST', path + '/test', { mime, evaluateDecisions: true });
+          assert.equal(calls, 1);
+          assert.deepEqual(liveMime.trace[0].scores, { refund: 0.88, urgent: true });
+          assert.deepEqual(liveMime.decisionScores, { 'Does this need a reply today?': 0.91, 'Is the sender asking for a refund?': 0.88 });
+          assert.ok(liveMime.recipients[0].labels.includes('refund'));
+          assert.equal(await msgCount(), msgsBeforeMime);
+          assert.equal(await deliveryCount(), deliveriesBeforeMime);
+
+          // Stored messageId: ingest with low scores (0.15 / 0.12), then update stub to high scores (0.94 / 0.86).
+          scoreUrgent = 0.15; scoreRefund = 0.12;
+          const stored = await ingest('live-dry-stored', [box.address]);
+          const callsAfterIngest = calls;
+          const replayDefault = await call('POST', path + '/test', { messageId: stored.id });
+          assert.equal(calls, callsAfterIngest);
+          assert.deepEqual(replayDefault.trace[0].scores, { refund: 0.12, urgent: false });
+          assert.equal(replayDefault.decisionScores, undefined);
+
+          scoreUrgent = 0.94; scoreRefund = 0.86;
+          const msgsBeforeStored = await msgCount(), deliveriesBeforeStored = await deliveryCount();
+          const liveStored = await call('POST', path + '/test', { messageId: stored.id, evaluateDecisions: true });
+          assert.equal(calls, callsAfterIngest + 1);
+          assert.deepEqual(liveStored.trace[0].scores, { refund: 0.86, urgent: true });
+          assert.deepEqual(liveStored.decisionScores, { 'Does this need a reply today?': 0.94, 'Is the sender asking for a refund?': 0.86 });
+          assert.ok(liveStored.recipients[0].labels.includes('refund'));
+          assert.equal(await msgCount(), msgsBeforeStored);
+          assert.equal(await deliveryCount(), deliveriesBeforeStored);
+          // Stored verdicts.ritualScores remains untouched.
+          const persisted = (await db.query('SELECT verdicts FROM mail_messages WHERE id=$1', [stored.id])).rows[0].verdicts;
+          assert.deepEqual(persisted.ritualScores, { 'Does this need a reply today?': 0.15, 'Is the sender asking for a refund?': 0.12 });
+
+          // Domain not opted in: does NOT call classifier, does NOT charge budget, warns clearly.
+          await call('PUT', path, { rules: [{ key: 'asks', source: aiSource }], attachments: [{ rule: 'asks', target: box.id }], evaluateDomains: [] });
+          await clearBudgets(wid);
+          const callsBeforeUnopted = calls;
+          const unopted = await call('POST', path + '/test', { mime, evaluateDecisions: true });
+          assert.equal(calls, callsBeforeUnopted);
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0);
+          assert.ok(unopted.recipients[0].warnings.some((w: string) => w.includes('not opted in')));
+
+          // Stored messageId on a non-opted-in domain is skipped without calling classifier or charging budget.
+          const unoptedStored = await call('POST', path + '/test', { messageId: stored.id, evaluateDecisions: true });
+          assert.equal(calls, callsBeforeUnopted);
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0);
+          assert.ok(unoptedStored.recipients[0].warnings.some((w: string) => w.includes('not opted in')));
+
+          // A read-only API key cannot evaluate live AI on a stored messageId (even with draft evaluateDomains).
+          const readKey = await call('POST', '/v1/api-keys', { name: 'dry-run-read', permissions: ['read'] }, 201);
+          readKeyId = readKey.id;
+          const bypass = await request('POST', path + '/test', readKey.secret, {
+            messageId: stored.id,
+            evaluateDecisions: true,
+            config: { rules: [{ key: 'asks', source: aiSource }], attachments: [{ rule: 'asks', target: box.id }], evaluateDomains: ['receive.example'] },
+          });
+          error(bypass, 403, 'PERMISSION_DENIED');
+          error(await request('POST', path + '/test', readKey.secret, { mime, evaluateDecisions: true }), 403, 'PERMISSION_DENIED');
+          assert.equal(calls, callsBeforeUnopted);
+
+          // Unconfigured classifier -> 503 AI_DECISIONS_UNAVAILABLE without burning budget.
+          await call('PUT', path, { rules: [{ key: 'asks', source: aiSource }], attachments: [{ rule: 'asks', target: box.id }], evaluateDomains: ['receive.example'] });
+          await clearBudgets(wid);
+          runtime.config.screen = undefined;
+          error(await local('POST', path + '/test', { mime, evaluateDecisions: true }), 503, 'AI_DECISIONS_UNAVAILABLE');
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0);
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:day'), 0);
+
+          // Non-AI rule (prompts.length === 0) returns 200 without classifier or budget charge (even when screen is unset).
+          await call('PUT', path, { rules: [{ key: 'plain', source: plainSource }], attachments: [{ rule: 'plain', target: box.id }], evaluateDomains: ['receive.example'] });
+          const plainRes = await call('POST', path + '/test', { mime: `From: a@example.net\r\nTo: ${box.address}\r\nSubject: plain\r\n\r\nhi`, evaluateDecisions: true });
+          assert.ok(plainRes.recipients[0].labels.includes('plain'));
+          assert.equal(plainRes.decisionScores, undefined);
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0);
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:day'), 0);
+
+          // >10 distinct prompts in a stored plan: warns, skips classifier, does not charge budget.
+          runtime.config.screen = screenCfg;
+          const q = (start: number, count: number) => Array.from({ length: count }, (_, i) => `q${start + i}:"question ${start + i}?"`).join(',');
+          await call('PUT', path, {
+            rules: [
+              { key: 'p1', source: `export default function route(email){decisions(email,{${q(0, 6)}})}` },
+              { key: 'p2', source: `export default function route(email){decisions(email,{${q(6, 5)}})}` },
+            ],
+            attachments: [{ rule: 'p1', target: box.id, continue: true }, { rule: 'p2', target: box.id }],
+            evaluateDomains: [],
+          });
+          await db.query(`UPDATE mail_ritual_configs SET programs = jsonb_set(programs, '{evaluateDomains}', '["receive.example"]'::jsonb) WHERE workspace_id=$1`, [wid]);
+          const callsBeforeTooMany = calls;
+          const tooMany = await call('POST', path + '/test', { mime, evaluateDecisions: true });
+          assert.equal(calls, callsBeforeTooMany);
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0);
+          assert.ok(tooMany.recipients[0].warnings.some((w: string) => w.includes('at most 10 distinct decision questions')));
+
+          // Prepare a second isolated workspace to prove rate limits are strictly per-workspace.
+          await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [otherWid]);
+          const otherDom = unique('mdom');
+          await db.query('INSERT INTO mailbox_regions(workspace_id,region,bucket,topic_arn) VALUES($1,$2,$3,$4)', [otherWid, REGION, bucket, topic]);
+          await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,catch_all) VALUES($1,$2,$1,'other-ai.example',$3,'active','store')", [otherDom, otherWid, REGION]);
+          const otherKey = await call('POST', '/v1/api-keys', { name: 'other-ws-ai-test', permissions: ['read', 'send', 'manage'] }, 201);
+          otherKeyId = otherKey.id;
+          await db.query('UPDATE api_keys SET workspace_id=$1 WHERE id=$2', [otherWid, otherKeyId]);
+          const otherBox = ok(await request('POST', '/v1/inbound/addresses', otherKey.secret, { address: 'hi@other-ai.example', key: 'hi' }), 201);
+          const otherAiSource = `export default function route(email){const r=decisions(email,{refund:"Is the sender asking for a refund?"});if(r.refund>=0.7)label("refund")}`;
+          ok(await request('PUT', path, otherKey.secret, { rules: [{ key: 'asks', source: otherAiSource }], attachments: [{ rule: 'asks', target: otherBox.id }], evaluateDomains: ['other-ai.example'] }));
+          const otherMime = `From: buyer@example.net\r\nTo: ${otherBox.address}\r\nSubject: Refund\r\n\r\nRefund please`;
+
+          // Per-workspace minute cap (20/min): 20 succeed, 21st returns 429 RULE_TEST_AI_RATE_LIMITED with Retry-After and rolls back day charge.
+          await call('PUT', path, { rules: [{ key: 'asks', source: aiSource }], attachments: [{ rule: 'asks', target: box.id }], evaluateDomains: ['receive.example'] });
+          await clearBudgets(wid);
+          calls = 0;
+          for (let i = 0; i < RULE_TEST_AI_PER_MINUTE; i++) {
+            await call('POST', path + '/test', { mime, evaluateDecisions: true });
+          }
+          // Guard against at most one wall-clock minute rollover mid-loop (bounded so a broken budget fails immediately).
+          assert.ok(await budgetUsed(wid, 'rule-test-ai:min') >= 1, 'live evaluation must increment minute budget');
+          for (let extra = 0; extra < RULE_TEST_AI_PER_MINUTE && await budgetUsed(wid, 'rule-test-ai:min') < RULE_TEST_AI_PER_MINUTE; extra++) {
+            await call('POST', path + '/test', { mime, evaluateDecisions: true });
+          }
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), RULE_TEST_AI_PER_MINUTE);
+          const callsAtMinCap = calls;
+          const dayAtMinCap = await budgetUsed(wid, 'rule-test-ai:day');
+          const minLimited = await local('POST', path + '/test', { mime, evaluateDecisions: true });
+          error(minLimited, 429, 'RULE_TEST_AI_RATE_LIMITED');
+          assert.equal(minLimited.body.error.retryable, true);
+          assert.match(minLimited.body.error.message, /20\/min/);
+          const minRetry = Number(minLimited.headers.get('retry-after'));
+          assert.ok(Number.isInteger(minRetry) && minRetry >= 1 && minRetry <= 60, `retry-after=${minRetry}`);
+          assert.equal(calls, callsAtMinCap, 'capped request must not call classifier');
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:day'), dayAtMinCap, 'minute refusal must not consume day quota');
+
+          // Other workspace is unaffected by wid's minute cap.
+          const otherRes1 = ok(await request('POST', path + '/test', otherKey.secret, { mime: otherMime, evaluateDecisions: true }));
+          assert.equal(otherRes1.decisionScores['Is the sender asking for a refund?'], 0.86);
+
+          // Per-workspace UTC day cap (500/day): returns 429 RULE_TEST_AI_RATE_LIMITED with Retry-After and does not touch minute counter.
+          await clearBudgets(wid);
+          await db.query(
+            "INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES($1,'rule-test-ai:day',date_trunc('day',now(),'UTC'),$2)",
+            [wid, RULE_TEST_AI_PER_DAY],
+          );
+          const callsAtDayCap = calls;
+          const dayLimited = await local('POST', path + '/test', { mime, evaluateDecisions: true });
+          error(dayLimited, 429, 'RULE_TEST_AI_RATE_LIMITED');
+          assert.equal(dayLimited.body.error.retryable, true);
+          assert.match(dayLimited.body.error.message, /500\/day/);
+          const dayRetry = Number(dayLimited.headers.get('retry-after'));
+          assert.ok(Number.isInteger(dayRetry) && dayRetry >= 1 && dayRetry <= 86400, `retry-after=${dayRetry}`);
+          assert.equal(calls, callsAtDayCap, 'day-capped request must not call classifier');
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0, 'day refusal must not consume minute quota');
+
+          // Non-AI rule still succeeds even while AI budget is exhausted.
+          await call('POST', path + '/test', {
+            mime,
+            evaluateDecisions: true,
+            config: { rules: [{ key: 'plain', source: plainSource }], attachments: [{ rule: 'plain', target: box.id }], evaluateDomains: ['receive.example'] },
+          });
+          // Other workspace is unaffected by wid's day cap.
+          ok(await request('POST', path + '/test', otherKey.secret, { mime: otherMime, evaluateDecisions: true }));
+        } finally {
+          stub.mock.restore();
+          runtime.config.screen = prior;
+          await clearBudgets(wid);
+          if (readKeyId) await db.query('DELETE FROM api_keys WHERE id=$1', [readKeyId]);
+          if (otherKeyId) await db.query('DELETE FROM api_keys WHERE id=$1', [otherKeyId]);
+          await db.query('DELETE FROM api_request_budgets WHERE workspace_id=$1', [otherWid]);
+          await db.query('DELETE FROM workspaces WHERE id=$1', [otherWid]).catch(() => undefined);
+          await call('PUT', path, {});
+        }
+      });
+      await t.test('rituals: chat credentials are pinned and write-only; durable posts disable mentions',async()=>{
         const {renderChat}=await import('./src/webhooks/endpoints.js');assert.deepEqual(renderChat('discord',{content:'# Notice\n- [site](https://example.invalid)'}),{content:'\\# Notice\n\\- \\[site\\]\\(https://example.invalid\\)',allowed_mentions:{parse:[]},flags:4});
         const path='/v1/rules',dest='/v1/endpoints';error(await local('POST',dest,{type:'slack',name:'bad',url:'https://other.example.org/services/T/B/fake'}),422,'INVALID_CONNECTOR');const value='https://discord.com/api/webhooks/123/synthetic';const d=await call('POST',dest,{type:'discord',name:'triage',url:value},201);assert.equal(d.status,'ready');assert.equal(d.call,'endpoints.triage');assert.ok(!JSON.stringify(d).includes('/api/webhooks/'));error(await local('POST',dest,{type:'slack',name:'triage',url:'https://hooks.slack.com/services/T/B/x'}),409,'ENDPOINT_NAME_TAKEN');error(await local('POST',dest,{type:'webhook',name:'support-hook',url:'https://example.com/x'}),409,'ENDPOINT_NAME_TAKEN');const row=(await db.query("SELECT id AS hook_id,encrypted_target AS encrypted_value FROM mailbox_webhooks WHERE workspace_id=$1 AND key=$2 AND type='discord'",[wid,'triage'])).rows[0];
           const bad=error(await local('PUT',path,{rituals:[{key:'notify',source:'export default function route(email,ctx){endpoints.triage({text:"x"});endpoints.triag({content:"x"})}'}]}),422,'UNKNOWN_ENDPOINT');assert.equal(bad.details.length,2);assert.match(bad.details[0].message,/discord endpoint: call it as endpoints\.triage\(\{ content \}\)/);assert.match(bad.details[1].hint,/Did you mean endpoints\.triage\?/);
