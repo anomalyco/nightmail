@@ -12,7 +12,7 @@ import { createHarness } from '../agent/opencode.js';
 import { type TicketInput } from '../agent/tools.js';
 import { productName } from '../../../api/src/brand.js';
 import { log, logError } from '../log.js';
-import { TURNS_PER_CONVERSATION, TOKEN_BUDGET, CHAT_IDLE_MS, EMAIL_IDLE_MS, KEEP_AFTER_CLOSE_MS, MODEL_LABEL, MIRROR_DELAYS, Meta, Transcript, HeldReason, Decision, snapshotOf, briefOf, ticketNote, Outgoing, Snapshot, Route, AnswerRow, Notify, Alert, FollowUp, ActiveTurn, StopReason, platformError, fileName, ticketPerson, spentUsd } from './state.js';
+import { TURNS_PER_CONVERSATION, CHAT_IDLE_MS, EMAIL_IDLE_MS, KEEP_AFTER_CLOSE_MS, MODEL_LABEL, MIRROR_DELAYS, Meta, Transcript, HeldReason, Decision, snapshotOf, briefOf, ticketNote, Outgoing, Snapshot, Route, AnswerRow, Notify, Alert, FollowUp, ActiveTurn, StopReason, platformError, fileName, ticketPerson, spentUsd } from './state.js';
 
 export class ConversationStore {
   constructor(readonly ctx: DurableObjectState, private readonly envOf: () => Env) {
@@ -265,11 +265,10 @@ export class ConversationStore {
     if (!this.env.CONSOLE_GATEWAY_KEY || this.meta()?.modelRetired) return;
     this.ctx.waitUntil(this.agent().then(() => undefined, error => logError(error, { event: 'chat', code: 'AGENT_BOOT_FAILED' }, 'warn')));
   }
-  /** Guards every turn: the conversation's limits, the spend budget, and the model key. */
-  admit(meta: Meta): 'closed' | 'turns' | 'budget' | null {
+  /** Guards every turn: whether the conversation is open and under its turn limit (tokens compact automatically). */
+  admit(meta: Meta): 'closed' | 'turns' | null {
     if (meta.status === 'closed') return 'closed';
     if (meta.turns >= TURNS_PER_CONVERSATION) return 'turns';
-    if (meta.inputTokens + meta.outputTokens + (meta.cacheReadTokens ?? 0) / 10 >= TOKEN_BUDGET) return 'budget';
     return null;
   }
   /**

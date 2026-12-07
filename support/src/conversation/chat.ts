@@ -429,7 +429,6 @@ export class Chat {
       workspace: ['Workspace’s daily answer limit reached', `Their workspace reached today’s limit of ${cap.turnsPerWorkspace} support answers, so the agent didn’t answer.`],
       global: ['Support’s daily answer total reached', `Support reached today’s total of ${cap.turnsPerDay} answers for everyone, so the agent didn’t answer.`],
       turns: ['Conversation limit reached', `The conversation reached its ${TURNS_PER_CONVERSATION}-turn limit, so the agent answers nothing more in it.`],
-      budget: ['Conversation limit reached', 'The conversation reached its token budget, so the agent answers nothing more in it.'],
       messages: ['Conversation is full', `The conversation holds its maximum of ${MAX_TRANSCRIPT_MESSAGES} messages; this one (its first 600 characters) is kept only with this ticket. The chat takes ${MAX_OVERFLOW_MESSAGES} such messages in all, then no more.`],
       failed: ['The AI failed to answer', 'The agent’s turn failed (the model or its platform), so the customer got no answer.'],
       setup: ['The AI isn’t set up', 'The support agent has no model key here (CONSOLE_GATEWAY_KEY), so no chat is answered.'],
