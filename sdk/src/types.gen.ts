@@ -8435,7 +8435,7 @@ export type GetCurrentIdentityResponses = {
          */
         uiNotes?: boolean;
         /**
-         * Dashboard sessions: whether createWorkspace lets this session create another workspace. Hosted, only staff can for now; everyone else has one workspace and gets 403 WORKSPACE_LIMIT. False for keys, MCP and agent tokens.
+         * Dashboard sessions: whether createWorkspace currently lets this session create another workspace. Hosted: true for staff, or when the account owns fewer than 3 workspaces, at least one owned workspace has finished its sending evaluation, and no owned or sponsored workspace is paused or restricted. False for keys, MCP and agent tokens.
          */
         canCreateWorkspace?: boolean;
         /**
