@@ -43,13 +43,17 @@ const linkHoldLine = (until: string, daily: CampaignLinkDaily | undefined, remai
 /** Plain pre-launch sentence when the shared link domain's daily allowance spreads this campaign past today. */
 export function linkAllowanceLine(link: CampaignLinkAllowance, recipients?: number | null) {
   const days = `about ${number(link.days)} ${link.days === 1 ? 'day' : 'days'}`
-  const warming = link.next > link.today ? ' at first' : ''
+  const warming = link.next > link.today
+  const lead = warming
+    ? 'Campaign links share a domain that is still warming up'
+    : 'Campaign links share a daily allowance'
+  const atFirst = warming ? ' at first' : ''
   if (link.left <= 0) {
-    if (recipients != null && recipients <= link.next) return 'Today’s shared link allowance is used up; this goes out at 00:00 UTC.'
-    return `Today’s shared link allowance is used up; about ${number(link.next)} a day from 00:00 UTC, so this takes ${days}.`
+    if (recipients != null && recipients <= link.next) return `${lead}: today’s allowance is used up, so this goes out at 00:00 UTC.`
+    return `${lead}: today’s allowance is used up, then about ${number(link.next)} a day from 00:00 UTC, so this takes ${days}.`
   }
-  if (link.left < link.today) return `About ${number(link.today)} a day${warming} (${number(link.left)} left today), so this takes ${days}.`
-  return `About ${number(link.today)} a day${warming}, so this takes ${days}.`
+  if (link.left < link.today) return `${lead}: about ${number(link.today)} a day${atFirst} (${number(link.left)} left today), so this takes ${days}.`
+  return `${lead}: about ${number(link.today)} a day${atFirst}, so this takes ${days}.`
 }
 /** What people see as the state: a launch still checking messages for a future send is already "scheduled" to them. */
 export const campaignDisplayStatus = (campaign: Pick<Campaign, 'status' | 'scheduledAt' | 'archivedAt'>) => campaign.archivedAt ? 'archived' : campaign.status === 'preparing' && campaign.scheduledAt && Date.parse(campaign.scheduledAt) > Date.now() ? 'scheduled' : campaign.status
