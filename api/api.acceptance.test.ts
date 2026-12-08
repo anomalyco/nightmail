@@ -54651,7 +54651,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const allowed=await page('POST',`/v1/forwarding/confirm/${token}`,'choice=allow',{origin:'null','sec-fetch-site':'same-origin'});assert.equal(allowed.status,200);assert.match(await allowed.text(),/Forwarding allowed/);assert.equal((await page('POST',`/v1/forwarding/confirm/${token}`,'choice=decline')).status,410);assert.equal((await call('GET',`${dest}/team`)).status,'ready');
         const hookId=(await db.query("SELECT id AS hook_id FROM mailbox_webhooks WHERE workspace_id=$1 AND key=$2 AND type='forward' AND verified",[wid,'team'])).rows[0].hook_id;await call('PUT',root,config);
         const send=async(mid:string)=>{const row=(await db.query("SELECT id FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2",[hookId,mid])).rows[0];await mailboxEventJobs['mailbox.webhook'](runtime,{deliveryId:row.id},{id:row.id,workspaceId:wid,attempts:1});return row.id};
-        const m=await ingest('forward-handler',[box.address]);await send(m.id);await send(m.id);const rows=(await db.query("SELECT from_address,from_name,text FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Fwd: Test forward-handler'",[wid])).rows;assert.equal(rows.length,1);assert.equal(rows[0].from_address,box.address);assert.match(rows[0].from_name,/ via /);
+        const m=await ingest('forward-handler',[box.address]);await send(m.id);await send(m.id);const rows=(await db.query("SELECT from_address,from_name,text FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Test forward-handler'",[wid])).rows;assert.equal(rows.length,1);assert.equal(rows[0].from_address,box.address);assert.equal(rows[0].from_name,'a at example.org');
         await (await import('./src/sending/dispatcher.js')).dispatchDue(runtime,REGION);
         assert.equal((await db.query('SELECT e.status FROM sending_emails e JOIN mail_forward_once f ON f.email_id=e.id WHERE f.message_id=$1 AND f.endpoint=$2',[m.id,hookId])).rows[0].status,'accepted');
         // No daily forwarding budget: a forward is a send and its admission applies the workspace's limits. 1,000 forwards
@@ -54733,7 +54733,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
             assert.deepEqual((await db.query('SELECT status,last_error FROM mailbox_webhook_deliveries WHERE id=$1',[d.id])).rows[0],{status,last_error:error},mid);
           }
           assert.equal('forwardEligible' in (await verdicts())['fwd-old']!,false,'A refused forward stores no verdict.');
-          const forwarded=(await db.query("SELECT headers FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Fwd: Test fwd-hops-24'",[wid])).rows[0];
+          const forwarded=(await db.query("SELECT headers FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Test fwd-hops-24'",[wid])).rows[0];
           assert.ok(forwarded?.headers.some((h:Json)=>h.name==='X-Nightmail-Loop' && h.value.startsWith('v1.1.')),'A forward carries X-Nightmail-Loop.');
         }finally{await call('PUT','/v1/rules',{});}
       });
@@ -54789,11 +54789,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.deepEqual(await forwardDelivery(hookId,m.id),{status:'delivered',last_error:null,routed:true});
         const [sent,...more]=await dispatchedForward(it,m.id,hookId);assert.ok(sent,'The forward reached SES.');assert.equal(more.length,0);
         // DMARC: From is the workspace's own receiving address, which its domain signs; the sender is named, and replies reach them.
-        assert.equal(sent.FromEmailAddress,'"ana at example.org via support" <support@receive.example>');
+        assert.equal(sent.FromEmailAddress,'"ana at example.org" <support@receive.example>');
         assert.deepEqual(sent.ReplyToAddresses,['ana.replies@example.org']);
         const bytes=Buffer.from(sent.Content.Raw.Data);forwarded.mime=bytes.toString('latin1');
         const wire=(await parseInboundMime(bytes))!,header=(name:string)=>wire.headers.filter(h=>h.key===name).map(h=>h.value);
-        assert.deepEqual([wire.from?.address,wire.replyTo?.map(a=>a.address),wire.subject],['support@receive.example',['ana.replies@example.org'],'Fwd: Quarterly report']);
+        assert.deepEqual([wire.from?.address,wire.replyTo?.map(a=>a.address),wire.subject],['support@receive.example',['ana.replies@example.org'],'Quarterly report']);
         assert.deepEqual(header('auto-submitted'),['auto-generated']);assert.match(header('x-nightmail-loop')[0]!,/^v1\.1\./);
         for(const name of ['sender','resent-from','resent-sender'])assert.deepEqual(header(name),[],name);
         // HTML through the allow-list every received HTML passes: formatting, links and the inline image stay, scripts don't.
@@ -54803,7 +54803,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const files=Object.fromEntries(wire.attachments.map(a=>[a.filename,a]));
         assert.deepEqual([Buffer.from(files['report.pdf']!.content as ArrayBuffer),files['report.pdf']!.mimeType],[pdf,'application/pdf']);
         assert.deepEqual([Buffer.from(files['logo.png']!.content as ArrayBuffer),files['logo.png']!.contentId,files['logo.png']!.mimeType],[png,'<logo@example.org>','image/png']);
-        assert.equal((await db.query("SELECT attachment_count FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Fwd: Quarterly report'",[wid])).rows[0].attachment_count,2);
+        assert.equal((await db.query("SELECT attachment_count FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Quarterly report'",[wid])).rows[0].attachment_count,2);
       });
       await t.test('forwards: mail flows once the recipient allows it: a route names a pending forward, nothing reaches them before Allow or from before it, the link is single-use and its own, and a decline or the stop link ends it at once',async it=>{
         const {mailboxEventJobs}=await import('./src/mailbox/events.js'),{forwardStopUrl}=await import('./src/webhooks/endpoints.js');
@@ -54836,7 +54836,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           return {sending,release:()=>release()};
         };
         const deliveries=async(hookId:string,messageId:string)=>(await db.query("SELECT status,last_error FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2",[hookId,messageId])).rows;
-        const forwardedTo=async(address:string)=>(await db.query(`SELECT subject FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject LIKE 'Fwd:%' AND "to" @> $2::jsonb ORDER BY created_at`,[wid,JSON.stringify([{address}])])).rows.map((r:Json)=>r.subject);
+        const forwardedTo=async(address:string)=>(await db.query(`SELECT m.subject FROM mail_messages m JOIN mail_forward_once f ON f.workspace_id=m.workspace_id AND f.email_id=m.sending_email_id WHERE m.workspace_id=$1 AND m.direction='outbound' AND m."to" @> $2::jsonb ORDER BY m.created_at`,[wid,JSON.stringify([{address}])])).rows.map((r:Json)=>r.subject);
         const status=async(name:string)=>(await call('GET',`/v1/endpoints/${name}`)).status;
 
         // 1. Before Allow: a route names the forward while it waits. Mail to the address is received and kept as any other
@@ -54868,7 +54868,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const slow=await mail('fwd-slow-ingest','later@receive.example');
         await db.query("UPDATE mail_messages SET received_at=(SELECT confirmed_at FROM mailbox_webhooks WHERE id=$2)-interval '1 second' WHERE id=$1",[slow.id,hookId]);
         assert.equal((await forwardDelivery(hookId,slow.id)).last_error,'FORWARD_BEFORE_ALLOW');
-        assert.deepEqual(await forwardedTo('later@example.net'),['Fwd: fwd-after-allow']);
+        assert.deepEqual(await forwardedTo('later@example.net'),['fwd-after-allow']);
 
         // 3. The link works once, for its own forward only, and not after it lapsed or once its forward is gone.
         assert.equal((await choose(token,'allow')).status,410,'Used once.');
@@ -54939,7 +54939,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.deepEqual(await forwardDelivery(hookId,queued.id),{status:'failed',last_error:'CONNECTOR_UNAVAILABLE',routed:true});
         const afterStop=await mail('fwd-after-stop','later@receive.example');
         assert.deepEqual(await forwardDelivery(hookId,afterStop.id),{status:'failed',last_error:'CONNECTOR_UNAVAILABLE',routed:true});
-        assert.deepEqual(await forwardedTo('later@example.net'),['Fwd: fwd-after-allow']);
+        assert.deepEqual(await forwardedTo('later@example.net'),['fwd-after-allow']);
         assert.deepEqual([...await forwardedTo('nope@example.net'),...await forwardedTo('gone@example.net'),...await forwardedTo('lapsed@example.net')],[]);
         // Rules may name a waiting forward too, never a declined one.
         await call('POST','/v1/endpoints',{type:'forward',name:'ruled',address:'ruled@example.net',from:box.id},201);
@@ -55042,7 +55042,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const m=await receive('fwd-screened',['screened@receive.example'],mime);assert.equal(m.attachment_count,3);
         const prior=runtime.config.hostedScreen;runtime.config.hostedScreen=true;
         try{assert.deepEqual(await forwardDelivery(hookId,m.id),{status:'delivered',last_error:null,routed:true});}finally{runtime.config.hostedScreen=prior;}
-        const sent=(await db.query("SELECT id,text FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Fwd: Screened files'",[wid])).rows[0];
+        const sent=(await db.query("SELECT id,text FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Screened files'",[wid])).rows[0];
         assert.deepEqual((await db.query('SELECT filename,content_type FROM mail_attachments WHERE message_id=$1',[sent.id])).rows,[{filename:'photo.png',content_type:'image/png'}]);
         assert.deepEqual(/Not attached: (.+) \(over the 100-file/.exec(sent.text)![1]!.split(', ').sort(),['fake.pdf','page.html']);
       });
@@ -55095,7 +55095,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           const before=await take('rtf-off',[biz],customer('rtf-off'),from('ana@example.org'));
           assert.deepEqual(await forwardDelivery(hook,before.id),{status:'delivered',last_error:null,routed:true});
           const plain=await sentRow((await db.query('SELECT email_id FROM mail_forward_once WHERE message_id=$1',[before.id])).rows[0].email_id);
-          assert.deepEqual([plain.from_address,plain.subject,addresses(plain.reply_to),header(plain,'X-Auto-Response-Suppress')],['support@receive.example','Fwd: Quote',['ana@example.org'],[]]);
+          assert.deepEqual([plain.from_address,plain.from_name,plain.subject,addresses(plain.reply_to),header(plain,'X-Auto-Response-Suppress')],['support@receive.example','Ana Buyer','Quote',['ana@example.org'],[]]);
           await take('rtf-off-reply',[biz],reply('rtf-off-reply',{irt:'rtf-off@example.org'}));
           assert.deepEqual([(await db.query('SELECT count(*)::int AS n FROM mail_forward_copies WHERE workspace_id=$1',[wid])).rows[0].n,await decided('rtf-off-reply')],[0,undefined]);
           await db.query("UPDATE mailbox_webhooks SET relay_replies_enabled=false,relay_replies_status='off' WHERE id=$1",[hook]);
@@ -55140,11 +55140,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           // original subject, no Reply-To, the copy's own ID first in References, and who a reply reaches.
           const {m:first,copy}=await forwardOf('rtf-one',hook,{cc:'Ben <ben@example.org>',extra:['Disposition-Notification-To: ana@example.org','Return-Receipt-To: ana@example.org']});
           const sent=await sentRow(copy.email_id);
-          assert.deepEqual([sent.from_address,sent.from_name,sent.subject,sent.reply_to,addresses(sent.to),sent.sender_mailbox_id],[biz,'Ana Buyer via marketing','Quote',[],[owner],box.id]);
+          assert.deepEqual([sent.from_address,sent.from_name,sent.subject,sent.reply_to,addresses(sent.to),sent.sender_mailbox_id],[biz,'Ana Buyer','Quote',[],[owner],box.id]);
           assert.match(copy.copy_id,/^copy-[0-9a-f]{32}@receive\.example$/);assert.ok(header(sent,'References')[0]!.startsWith(`<${copy.copy_id}>`));
           assert.deepEqual([header(sent,'Auto-Submitted'),header(sent,'X-Auto-Response-Suppress'),header(sent,'Disposition-Notification-To'),header(sent,'Return-Receipt-To')],[['auto-generated'],['All'],[],[]]);
           assert.match(header(sent,'X-Nightmail-Loop')[0]!,/^v1\.1\./);
-          assert.match(sent.text,/^Reply or Reply all goes to everyone on this email: ana@example\.org, ben@example\.org\.\n\nPlease send a quote\.\s+--\nForwarded by marketing@receive\.example\. Reply or Reply all goes to everyone on this email: ana@example\.org, ben@example\.org\.\nStop these forwards: \S+\/v1\/forwarding\/stop\/\S+$/);
+          assert.match(sent.text,/^Please send a quote\.\s+--\nForwarded by marketing@receive\.example\. Reply or Reply all goes to everyone on this email: ana@example\.org, ben@example\.org\.\nStop these forwards: \S+\/v1\/forwarding\/stop\/\S+$/);
           assert.deepEqual([copy.recipient,copy.business_address,copy.snapshot.from,copy.snapshot.cc,copy.snapshot.bccOnly,copy.snapshot.messageId,copy.is_setup_test,copy.thread_id],[owner,biz,'ana@example.org',['ben@example.org'],false,'rtf-one@example.org',false,first.thread_id]);
           await dispatchDue(runtime,REGION);
           const copyId=wire((await db.query('SELECT ses_message_id FROM mail_forward_copies WHERE copy_id=$1',[copy.copy_id])).rows[0].ses_message_id);
@@ -55153,7 +55153,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           // only IDs the other side has seen. The footer and stop link are gone from the quote, the recipient's address is the
           // business one inside the quote only, and their own text is as written.
           const stop=/Stop these forwards: (\S+)/.exec(sent.text)![1]!;
-          const body=['Sure, 40 each. Write to me at rae@inbox.example if urgent.','','On Thu, 3 Dec 2026, Ana Buyer via marketing <marketing@receive.example> wrote:','> Please send a quote. Copy rae@inbox.example.','>','> --',
+          const body=['Sure, 40 each. Write to me at rae@inbox.example if urgent.','','On Thu, 3 Dec 2026, Ana Buyer <marketing@receive.example> wrote:','> Please send a quote. Copy rae@inbox.example.','>','> --',
             '> Forwarded by marketing@receive.example. Reply or Reply all goes to everyone on this email: ana@example.org, ben@example.org.',`> Stop these forwards: ${stop}`].join('\r\n');
           const answer=await take('rtf-answer',[biz],reply('rtf-answer',{irt:copyId,refs:[copy.copy_id,copyId],body}));
           assert.deepEqual(pick(await decided('rtf-answer')),['relay',null,null]);
@@ -55353,7 +55353,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.equal((await act('rtf-late')).outcome,'noticed:FORWARD_OFF');
           const after=await take('rtf-after',[biz],customer('rtf-after',{from:'hal@example.org'}),from('hal@example.org'));
           assert.deepEqual(await forwardDelivery(hook,after.id),{status:'delivered',last_error:null,routed:true});
-          assert.equal((await sentRow((await db.query('SELECT email_id FROM mail_forward_once WHERE message_id=$1',[after.id])).rows[0].email_id)).subject,'Fwd: Quote');
+          const plainAfter=await sentRow((await db.query('SELECT email_id FROM mail_forward_once WHERE message_id=$1',[after.id])).rows[0].email_id);assert.deepEqual([plainAfter.from_address,plainAfter.subject,addresses(plainAfter.reply_to)],['support@receive.example','Quote',['hal@example.org']]);
         }finally{await flag(false);}
       });
       await t.test('delivery: an endpoint paused between the claim and the fence parks the delivery and posts nothing until resumed',async()=>{

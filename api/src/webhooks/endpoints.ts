@@ -1140,16 +1140,16 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
       const others = [...new Set([...snapshot.replyTo.length ? snapshot.replyTo : [snapshot.from], ...snapshot.bccOnly ? [] : [...to, ...cc]])].filter(a => a !== address && a !== business && ReplyAddress.safeParse(a).success && !hosts.has(a.split('@')[1]!));
       const lines = replies.copyLines(others, notes, stopUrl, business), copyId = replies.newCopyId(business);
       const ancestors = await replies.inboxAncestors(tx, w, address, [...snapshot.references, ...wire(m.inReplyTo) ? [m.inReplyTo!] : []]);
-      const quiet = 'color:#666;font-size:12px', label = box.address === business ? box.displayName || business.split('@')[0]! : business.split('@')[0]!;
+      const quiet = 'color:#666;font-size:12px';
       const sent = await sendFromMailbox(runtime, tx, {
         asWorkspace: true,
         actor: { workspaceId: w, keyId: 'forward:' + endpointId, permissions: ['send'], domains: [] },
         scope: { workspaceId: w }, mailbox: box, from: business,
-        fromName: `${sender} via ${label.replace(/[\x00-\x1f@<>\x7f]/g, ' ').slice(0, 80)}`,
+        fromName: sender,
         to: [address], cc: [], bcc: [], replyTo: [],
         subject: m.subject.slice(0, 998) || '(no subject)',
-        text: `${lines.top ? lines.top + '\n\n' : ''}${text || '(No plain text)'}\n\n--\n${lines.footer}\n${lines.stop}`,
-        ...(rich && rich.length <= FORWARD_BODY ? { html: `${lines.top ? `<div style="margin-bottom:16px;padding-bottom:8px;border-bottom:1px solid #ddd;${quiet}">${escapeHtml(lines.top)}</div>` : ''}${rich}<div style="margin-top:24px;padding-top:8px;border-top:1px solid #ddd;${quiet}">${escapeHtml(lines.footer)} <a href="${escapeHtml(stopUrl)}">Stop these forwards</a></div>` } : {}),
+        text: `${text || '(No plain text)'}\n\n--\n${lines.footer}\n${lines.stop}`,
+        ...(rich && rich.length <= FORWARD_BODY ? { html: `${rich}<div style="margin-top:24px;padding-top:8px;border-top:1px solid #ddd;${quiet}">${escapeHtml(lines.footer)} <a href="${escapeHtml(stopUrl)}">Stop these forwards</a></div>` } : {}),
         screen: true, inReplyTo: ancestors.at(-1) ?? (wire(m.inReplyTo) ? m.inReplyTo : null), references: [copyId, ...snapshot.references, ...ancestors], autoSubmitted: 'auto-generated',
         headers: [{ name: loopHeader, value: 'v1.1.' + token }, { name: 'X-Auto-Response-Suppress', value: 'All' }],
         attachments: files,
@@ -1161,9 +1161,9 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
       asWorkspace: true,
       actor: { workspaceId: w, keyId: 'forward:' + endpointId, permissions: ['send'], domains: [] },
       scope: { workspaceId: w }, mailbox: box, from: box.address,
-      fromName: `${sender} via ${(box.displayName || box.address.split('@')[0]!).replace(/[\x00-\x1f@<>\x7f]/g, ' ').slice(0, 80)}`,
+      fromName: sender,
       to: [address], cc: [], bcc: [], replyTo,
-      subject: 'Fwd: ' + m.subject.slice(0, 200),
+      subject: m.subject.slice(0, 998) || '(no subject)',
       text: `${text || '(No plain text)'}\n\n--\nForwarded by ${box.address}.${notes ? ' ' + notes : ''} Stop these forwards: ${stopUrl}`,
       ...(rich && rich.length <= FORWARD_BODY ? { html: rich + footer } : {}),
       screen: true, inReplyTo: null, references: [], autoSubmitted: 'auto-generated',

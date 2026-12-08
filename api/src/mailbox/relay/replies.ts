@@ -391,10 +391,10 @@ async function watchOutcome(runtime: Runtime, w: string, reply: Reply) {
   });
 }
 
-/** The lines a reply-through copy adds: who a reply reaches (also at the top when more than one other person is on the email), and the stop link. */
+/** The footer lines a reply-through copy adds: who a reply reaches and the stop link. */
 export function copyLines(others: string[], notes: string, stopUrl: string, forwardedBy: string) {
   const reach = others.length ? `${COPY_REPLY_LINE}${others.slice(0, 20).join(', ')}${others.length > 20 ? ` and ${others.length - 20} more` : ''}.` : '';
-  return { top: others.length > 1 ? reach : '', reach, footer: `${COPY_FORWARDED_BY}${forwardedBy}.${reach ? ' ' + reach : ''}${notes ? ' ' + notes : ''}`, stop: `${COPY_STOP_LABEL}: ${stopUrl}` };
+  return { reach, footer: `${COPY_FORWARDED_BY}${forwardedBy}.${reach ? ' ' + reach : ''}${notes ? ' ' + notes : ''}`, stop: `${COPY_STOP_LABEL}: ${stopUrl}` };
 }
 /**
  * The IDs, in this recipient's own inbox, of the earlier messages of the conversation a copy belongs to: the copies of
