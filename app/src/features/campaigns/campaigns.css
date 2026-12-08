@@ -213,7 +213,7 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 .campaign-pacing-fields { display: flex; flex-direction: column; gap: var(--space-12); }
 .campaign-pacing-options .ui-field .ui-input { max-width: 240px; }
 /* Review's send estimate: one line's height before the audience is counted, so the stage doesn't move when it arrives. */
-.campaign-send-estimate { min-height: 20px; }
+.campaign-send-estimate { flex: none; min-height: 20px; }
 /* Review's send readiness: the verdict, the plan's days as metric rows (date, then a mono figure), the facts. */
 .send-readiness { display: flex; flex-direction: column; gap: var(--space-12); }
 .send-readiness__summary { margin: 0; font-size: var(--text-sm); line-height: var(--leading-sm); text-wrap: pretty; }
