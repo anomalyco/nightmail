@@ -2405,6 +2405,7 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   // Hosted workspace creation eligibility (non-staff), unchanged staff creation, and operatorCreateWorkspaceForUser.
   const extraWorkspaces: string[] = [], extraUsers: string[] = [];
   cleanup(t, async () => {
+    await db.query('DELETE FROM operator_idempotency WHERE operator_id=$1', [staffUser]);
     if (extraWorkspaces.length) await db.query('DELETE FROM workspaces WHERE id=ANY($1)', [extraWorkspaces]);
     if (extraUsers.length) await db.query('DELETE FROM nightmail_users WHERE id=ANY($1)', [extraUsers]);
   });
@@ -2432,8 +2433,21 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   await db.query("INSERT INTO sender_standing(workspace_id,phase,calibrated_at) VALUES($1,'calibrating',now())", [custWs1]);
   assert.equal(await canCreate(custSession), false);
   await expectLimit(custSession, 'Second', 403, evalMsg);
-  // Once graded, non-staff may create a second workspace.
+  // Once graded, non-staff may create a second workspace — only if they both own AND sponsor it.
   await db.query("UPDATE sender_standing SET phase='graded',score=92 WHERE workspace_id=$1", [custWs1]);
+  // Invited co-owner of someone else's graded workspace does not qualify (seatId owns custWs1, sponsored by custId).
+  await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), custWs1, seatId]);
+  assert.equal(await canCreate(seatSession), false);
+  await expectLimit(seatSession, 'Co-owner bypass', 403, evalMsg);
+  await db.query('DELETE FROM workspace_members WHERE workspace_id=$1 AND user_id=$2', [custWs1, seatId]);
+  // A workspace the user sponsors (even without owning it) that is paused blocks creation while under the cap of 3.
+  const sponsoredWs = `ws_${randomUUID().replace(/-/g,'').slice(0,24)}`;
+  extraWorkspaces.push(sponsoredWs);
+  await db.query("INSERT INTO workspaces(id,name,slug,quota_sponsor) VALUES($1,'Sponsored',$1,$2)", [sponsoredWs, custId]);
+  await db.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,paused_at,pause_reason) VALUES($1,$1,'shared',$2,'ready',now(),'review')", [sponsoredWs, REGION]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked sponsored pause', 403, holdMsg);
+  await db.query('DELETE FROM workspaces WHERE id=$1', [sponsoredWs]);
   assert.equal(await canCreate(custSession), true);
   const ws2Res = await request('/v1/workspaces', 'POST', custSession, { name: 'Second' });
   assert.equal(ws2Res.status, 201);
@@ -2450,19 +2464,17 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   await db.query("UPDATE sender_standing SET step='ok',pause_kind='bounce' WHERE workspace_id=$1", [custWs1]);
   assert.equal(await canCreate(custSession), false);
   await expectLimit(custSession, 'Blocked pause kind', 403, holdMsg);
-  await db.query("UPDATE sender_standing SET pause_kind=NULL WHERE workspace_id=$1", [custWs1]);
+  await db.query("UPDATE sender_standing SET pause_kind=NULL,marketing_hold=true WHERE workspace_id=$1", [custWs1]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked marketing_hold', 403, holdMsg);
+  await db.query("UPDATE sender_standing SET marketing_hold=false WHERE workspace_id=$1", [custWs1]);
   await db.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,paused_at,pause_reason) VALUES($1,$1,'shared',$2,'ready',now(),'review')", [custWs2.id, REGION]);
   assert.equal(await canCreate(custSession), false);
   await expectLimit(custSession, 'Blocked paused conn', 403, holdMsg);
-  await db.query("UPDATE provider_connections SET paused_at=NULL,pause_reason=NULL WHERE workspace_id=$1", [custWs2.id]);
-  // A workspace the user sponsors (even without owning it) that is paused also blocks creation.
-  const sponsoredWs = `ws_${randomUUID().replace(/-/g,'').slice(0,24)}`;
-  extraWorkspaces.push(sponsoredWs);
-  await db.query("INSERT INTO workspaces(id,name,slug,quota_sponsor) VALUES($1,'Sponsored',$1,$2)", [sponsoredWs, custId]);
-  await db.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,paused_at,pause_reason) VALUES($1,$1,'shared',$2,'ready',now(),'review')", [sponsoredWs, REGION]);
+  await db.query("UPDATE provider_connections SET paused_at=NULL,pause_reason=NULL,marketing_held_at=now(),marketing_hold_reason='review' WHERE workspace_id=$1", [custWs2.id]);
   assert.equal(await canCreate(custSession), false);
-  await expectLimit(custSession, 'Blocked sponsored pause', 403, holdMsg);
-  await db.query('DELETE FROM workspaces WHERE id=$1', [sponsoredWs]);
+  await expectLimit(custSession, 'Blocked marketing_held_at', 403, holdMsg);
+  await db.query("UPDATE provider_connections SET marketing_held_at=NULL,marketing_hold_reason=NULL WHERE workspace_id=$1", [custWs2.id]);
   // A sponsor hold inherited through an owned workspace sponsored by another paused account also blocks creation.
   const otherSponsor = randomUUID(), otherWs = `ws_${randomUUID().replace(/-/g,'').slice(0,24)}`;
   extraUsers.push(otherSponsor); extraWorkspaces.push(otherWs);
@@ -2478,9 +2490,17 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   assert.equal(await canCreate(custSession), true);
   const ws3Res = await request('/v1/workspaces', 'POST', custSession, { name: 'Third' });
   assert.equal(ws3Res.status, 201);
-  extraWorkspaces.push((await ws3Res.json() as { id: string }).id);
+  const custWs3 = (await ws3Res.json() as { id: string }).id;
+  extraWorkspaces.push(custWs3);
   assert.equal(await canCreate(custSession), false);
   await expectLimit(custSession, 'Fourth', 403, capMsg);
+  // Transferring ownership of a sponsored workspace and demoting self still counts toward the cap of 3.
+  await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), custWs3, otherSponsor]);
+  await db.query("UPDATE workspace_members SET role='member' WHERE workspace_id=$1 AND user_id=$2", [custWs3, custId]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Transfer bypass', 403, capMsg);
+  await db.query("UPDATE workspace_members SET role='owner' WHERE workspace_id=$1 AND user_id=$2", [custWs3, custId]);
+  await db.query('DELETE FROM workspace_members WHERE workspace_id=$1 AND user_id=$2', [custWs3, otherSponsor]);
   // Staff can still create a workspace without waiting for evaluation.
   assert.equal(await canCreate(staffSession), true);
   const staffWs2 = await request('/v1/workspaces', 'POST', staffSession, { name: 'Staff second' });
@@ -2492,18 +2512,24 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   await db.query("UPDATE platform_operators SET role='operator' WHERE user_id=$1", [staffUser]);
   assert.deepEqual(await errorOf(await request(`/v1/operator/users/${custId}/workspaces`, 'POST', githubSession, { name: 'Not google' })), [403, 'OPERATOR_REQUIRED']);
   assert.deepEqual(await errorOf(await request('/v1/operator/users/usr_missing/workspaces', 'POST', staffSession, { name: 'Ghost' })), [404, 'NOT_FOUND']);
-  const opCreatedRes = await request(`/v1/operator/users/${custId}/workspaces`, 'POST', staffSession, { name: 'Operator granted' });
+  const idemKey = `op-ws-${randomUUID()}`;
+  const opPost = (body: object) => app.fetch(new Request(`${origin}/v1/operator/users/${custId}/workspaces`, { method: 'POST', headers: { origin, cookie: staffSession, 'content-type': 'application/json', 'idempotency-key': idemKey, 'x-nightmail-client-ip': `192.0.2.${peer}` }, body: JSON.stringify(body) }), runtime);
+  const opCreatedRes = await opPost({ name: 'Operator granted' });
   assert.equal(opCreatedRes.status, 201);
   const opCreated = await opCreatedRes.json() as { id: string; name: string; slug: string };
   extraWorkspaces.push(opCreated.id);
   assert.deepEqual(Object.keys(opCreated).sort(), ['id', 'name', 'slug']);
   assert.equal(opCreated.name, 'Operator granted');
+  // Replaying the same Idempotency-Key returns the original workspace without creating a duplicate; a different body conflicts.
+  const opReplayRes = await opPost({ name: 'Operator granted' });
+  assert.equal(opReplayRes.status, 201);
+  assert.deepEqual(await opReplayRes.json(), opCreated);
+  assert.deepEqual(await errorOf(await opPost({ name: 'Different name' })), [409, 'IDEMPOTENCY_CONFLICT']);
   assert.deepEqual((await db.query('SELECT quota_sponsor FROM workspaces WHERE id=$1', [opCreated.id])).rows[0], { quota_sponsor: custId });
   assert.deepEqual((await db.query('SELECT role FROM workspace_members WHERE workspace_id=$1 AND user_id=$2', [opCreated.id, custId])).rows[0], { role: 'owner' });
-  assert.deepEqual((await db.query("SELECT actor_type,actor_id,user_id,via,internal FROM audit_events WHERE workspace_id=$1 AND action='workspace.create'", [opCreated.id])).rows[0],
-    { actor_type: 'operator', actor_id: staffUser, user_id: custId, via: 'console', internal: true });
-  assert.deepEqual((await db.query("SELECT operator_id,via FROM hosted_operator_audit WHERE workspace_id=$1 AND action='operator-create-workspace'", [opCreated.id])).rows[0],
-    { operator_id: staffUser, via: 'console' });
+  const opAudits = (await db.query('SELECT action,actor_type,actor_id,user_id,via,internal FROM audit_events WHERE workspace_id=$1', [opCreated.id])).rows;
+  assert.deepEqual(opAudits, [{ action: 'workspace.create', actor_type: 'operator', actor_id: staffUser, user_id: custId, via: 'console', internal: true }]);
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM hosted_operator_audit WHERE workspace_id=$1', [opCreated.id])).rows[0].n, 0);
   // Operator can also create a workspace for a user who owns none yet (seatId is only an admin).
   const seatGranted = await request(`/v1/operator/users/${seatId}/workspaces`, 'POST', staffSession, { name: 'Seat workspace' });
   assert.equal(seatGranted.status, 201);

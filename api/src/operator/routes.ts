@@ -243,21 +243,24 @@ export function registerOperator(app: App) {
   registerMxLevers(app);
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'post', path: '/v1/operator/users/{userId}/workspaces', operationId: 'operatorCreateWorkspaceForUser',
     description: `Create a workspace owned and sponsored by a user, bypassing non-staff Hosted eligibility (the hard cap of ${maxOwnedWorkspaces} owned workspaces still applies).`,
-    request: { params: z.object({ userId: z.string().min(1).max(100) }), body: json(z.object({ name: z.string().trim().min(1).max(120) }).strict()) },
+    request: { params: z.object({ userId: z.string().min(1).max(100) }), headers: z.object({ 'Idempotency-Key': Mutation['Idempotency-Key'] }), body: json(z.object({ name: z.string().trim().min(1).max(120) }).strict()) },
     responses: { 201: response(z.object({ id: z.string(), name: z.string(), slug: z.string() })), ...errors } }), async c => {
     const operator = await operatorActor(c, 'operator');
-    const { userId } = c.req.valid('param'), { name } = c.req.valid('json');
+    const { userId } = c.req.valid('param'), body = c.req.valid('json');
     const operatorAudit: AuditContext = { ...auditContext(c), actor: { type: 'operator', id: operator.userId, userId: operator.userId, via: 'console' } };
-    const created = await c.env.db.transaction(async db => {
-      const [user] = await db.select({ id: baneUsers.id }).from(baneUsers).where(eq(baneUsers.id, userId)).for('update');
+    let fresh = false;
+    // insertOwnedWorkspace writes the single workspace.create row to audit_events (naming both subject userId and operator);
+    // skipping hosted_operator_audit avoids audit_mirror_operator inserting a second row for the same creation.
+    const created = await mutate(c, operator, 'platform', body, async tx => {
+      const [user] = await tx.select({ id: baneUsers.id }).from(baneUsers).where(eq(baneUsers.id, userId)).for('update');
       if (!user) notFound('User');
-      const row = await insertOwnedWorkspace(db, userId, name, c.env.config.regions[0]!, { ownedBelow: maxOwnedWorkspaces }, operatorAudit, c.env.config,
+      const row = await insertOwnedWorkspace(tx, userId, body.name, c.env.config.regions[0]!, { ownedBelow: maxOwnedWorkspaces }, operatorAudit, c.env.config,
         { userId, details: { ownerUserId: userId, operatorUserId: operator.userId } });
       if (!row) throw new ApiError(409, 'WORKSPACE_LIMIT', `This user already owns ${maxOwnedWorkspaces} workspaces, the most one account can have.`);
-      await writeOperatorAudit(db, c, operator, row.id, { action: 'operator-create-workspace', after: { id: row.id, name: row.name, slug: row.slug, userId } });
-      return row;
-    });
-    if (c.env.config.multiTenant && c.env.config.builtinDomain)
+      fresh = true;
+      return { result: row, audit: { action: 'operator-create-workspace', after: { id: row.id, name: row.name, slug: row.slug, userId } } };
+    }, async () => {});
+    if (fresh && c.env.config.multiTenant && c.env.config.builtinDomain)
       void (await wrapModuleLoad(() => import('../ses/byo/connections.js'))).startHostedMailAfter(c.env, created.id, operatorAudit);
     return c.json(created, 201);
   });

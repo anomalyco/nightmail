@@ -92,12 +92,19 @@ export function ownerName(name: string, email: string | null) {
 type BuiltinConfig = Pick<Config, 'multiTenant' | 'builtinDomain'>;
 // The built-in domain's label is given in the same transaction (builtin-domain.ts); the domain itself follows the workspace's
 // Hosted connection (provider-connections.ts).
-export async function insertOwnedWorkspace(db: DbExecutor, userId: string, name: string, region: string, limit?: { ownedBelow: number; memberOf?: string }, audit?: AuditContext, config?: BuiltinConfig, auditEvent?: { userId?: string | null; details?: Record<string, unknown> }) {
+const hostedCountedWorkspaces = (userId: string) => sql`SELECT m.workspace_id AS id FROM workspace_members m WHERE m.user_id = ${userId} AND m.role = 'owner'
+  UNION
+  SELECT w.id FROM workspaces w WHERE w.quota_sponsor = ${userId}`;
+
+export async function insertOwnedWorkspace(db: DbExecutor, userId: string, name: string, region: string, limit?: { ownedBelow: number; includeSponsored?: boolean; memberOf?: string }, audit?: AuditContext, config?: BuiltinConfig, auditEvent?: { userId?: string | null; details?: Record<string, unknown> }) {
   const workspaceId = id('ws');
   const slug = `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0,30).replace(/^-|-$/g, '') || 'workspace'}-${workspaceId.slice(3)}`;
+  const countSql = limit?.includeSponsored
+    ? sql`(SELECT count(*) FROM (${hostedCountedWorkspaces(userId)}) u)`
+    : sql`(SELECT count(*) FROM workspace_members WHERE user_id = ${userId} AND role = 'owner')`;
   const result = await db.execute<{ id: string; name: string; slug: string }>(sql`WITH created AS (
     INSERT INTO workspaces(id, name, slug, quota_sponsor) SELECT ${workspaceId}, ${name}, ${slug}, ${userId}
-    ${limit === undefined ? sql`` : sql`WHERE (SELECT count(*) FROM workspace_members WHERE user_id = ${userId} AND role = 'owner') < ${limit.ownedBelow}
+    ${limit === undefined ? sql`` : sql`WHERE ${countSql} < ${limit.ownedBelow}
       ${limit.memberOf === undefined ? sql`` : sql`AND EXISTS(SELECT 1 FROM workspace_members WHERE user_id = ${userId} AND workspace_id = ${limit.memberOf})`}`}
     RETURNING id, name, slug
   ), region_settings AS (
@@ -115,20 +122,17 @@ export const maxOwnedWorkspaces = 10;
 export const maxHostedOwnedWorkspaces = 3;
 
 export type HostedCreateEligibility = { owned: number; evaluated: boolean; held: boolean };
-/** Hosted non-staff workspace creation rule: owned count, whether an owned workspace finished evaluation (phase = 'graded'),
- *  and whether any owned or sponsored workspace is paused, restricted, or under a sponsor hold. Uses indexed lookups only. */
+/** Hosted non-staff workspace creation rule: distinct owned-or-sponsored count, whether a workspace the user both owns
+ *  and sponsors finished evaluation (phase = 'graded'), and whether any owned or sponsored workspace is paused,
+ *  restricted, under a marketing hold, or under a sponsor hold. Uses indexed lookups only. */
 export const hostedCreateEligibilityQuery = (userId: string) => sql`SELECT
-  (SELECT count(*)::int FROM workspace_members m WHERE m.user_id = ${userId} AND m.role = 'owner') AS owned,
-  EXISTS (SELECT 1 FROM workspace_members m JOIN sender_standing s ON s.workspace_id = m.workspace_id
-    WHERE m.user_id = ${userId} AND m.role = 'owner' AND s.phase = 'graded') AS evaluated,
-  EXISTS (SELECT 1 FROM (
-      SELECT m.workspace_id AS id FROM workspace_members m WHERE m.user_id = ${userId} AND m.role = 'owner'
-      UNION
-      SELECT w.id FROM workspaces w WHERE w.quota_sponsor = ${userId}
-    ) r
+  (SELECT count(*)::int FROM (${hostedCountedWorkspaces(userId)}) u) AS owned,
+  EXISTS (SELECT 1 FROM workspace_members m JOIN workspaces w ON w.id = m.workspace_id JOIN sender_standing s ON s.workspace_id = m.workspace_id
+    WHERE m.user_id = ${userId} AND m.role = 'owner' AND w.quota_sponsor = ${userId} AND s.phase = 'graded') AS evaluated,
+  EXISTS (SELECT 1 FROM (${hostedCountedWorkspaces(userId)}) r
     LEFT JOIN sender_standing s ON s.workspace_id = r.id
     LEFT JOIN provider_connections pc ON pc.workspace_id = r.id AND pc.kind = 'shared'
-    WHERE s.step IN ('restrict', 'pause') OR s.pause_kind IS NOT NULL OR pc.paused_at IS NOT NULL OR hosted_sponsor_hold(r.id) IS NOT NULL) AS held`;
+    WHERE s.step IN ('restrict', 'pause') OR s.pause_kind IS NOT NULL OR coalesce(s.marketing_hold, false) OR pc.paused_at IS NOT NULL OR pc.marketing_held_at IS NOT NULL OR hosted_sponsor_hold(r.id) IS NOT NULL) AS held`;
 
 function hostedCreateRefusal(state: HostedCreateEligibility | undefined): string | null {
   if (!state || state.owned >= maxHostedOwnedWorkspaces)
@@ -221,7 +225,7 @@ async function invite(c: Ctx, input: z.infer<typeof Invite>) {
 export function registerWorkspaces(app: App) {
   registerWorkspaceDeletion(app);
   app.openapi(createRoute({ method: 'post', path: '/v1/workspaces', operationId: 'createWorkspace', tags, security,
-    description: `Create another workspace you own. Hosted: up to ${maxHostedOwnedWorkspaces} owned workspaces per account once at least one owned workspace has finished its sending evaluation and no owned or sponsored workspace is paused or restricted (staff may own up to ${maxOwnedWorkspaces} without waiting; ineligible accounts get 403 WORKSPACE_LIMIT, and GET /v1/me reports canCreateWorkspace). Select it with X-Nightmail-Workspace.`,
+    description: `Create another workspace you own. Hosted: up to ${maxHostedOwnedWorkspaces} owned or sponsored workspaces per account once at least one workspace the account owns and sponsors has finished its sending evaluation and no owned or sponsored workspace is paused, restricted or under a marketing hold (staff may own up to ${maxOwnedWorkspaces} without waiting; ineligible accounts get 403 WORKSPACE_LIMIT, and GET /v1/me reports canCreateWorkspace). Select it with X-Nightmail-Workspace.`,
     request: { body: json(z.object({ name: z.string().trim().min(1).max(120) }).strict()) }, responses: { 201: response(Workspace), ...errors } }), async c => {
     const a = dashboardSession(c), { name } = c.req.valid('json'), policy = await accountSessionPolicy(c.env, c.req.raw.headers);
     const created = await c.env.db.transaction(async db => {
@@ -239,7 +243,7 @@ export function registerWorkspaces(app: App) {
         if (refusal) throw new ApiError(403, 'WORKSPACE_LIMIT', refusal);
       }
       const cap = hostedNonStaff ? maxHostedOwnedWorkspaces : maxOwnedWorkspaces;
-      const row = await insertOwnedWorkspace(db, a.userId, name, c.env.config.regions[0]!, { ownedBelow: cap, memberOf: a.workspaceId }, auditContext(c), c.env.config);
+      const row = await insertOwnedWorkspace(db, a.userId, name, c.env.config.regions[0]!, { ownedBelow: cap, includeSponsored: hostedNonStaff, memberOf: a.workspaceId }, auditContext(c), c.env.config);
       if (row) return row;
       const [member] = await db.select({ id: workspaceMembers.id }).from(workspaceMembers).where(and(eq(workspaceMembers.userId, a.userId), eq(workspaceMembers.workspaceId, a.workspaceId)));
       if (!member) throw new ApiError(401, 'AUTH_REQUIRED', 'Sign in with your OIDC account.');

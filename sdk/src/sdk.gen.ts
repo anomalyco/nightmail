@@ -6259,7 +6259,7 @@ export const requestWorkspaceDeletion = <ThrowOnError extends boolean = false>(o
 });
 
 /**
- * Create another workspace you own. Hosted: up to 3 owned workspaces per account once at least one owned workspace has finished its sending evaluation and no owned or sponsored workspace is paused or restricted (staff may own up to 10 without waiting; ineligible accounts get 403 WORKSPACE_LIMIT, and GET /v1/me reports canCreateWorkspace). Select it with X-Nightmail-Workspace.
+ * Create another workspace you own. Hosted: up to 3 owned or sponsored workspaces per account once at least one workspace the account owns and sponsors has finished its sending evaluation and no owned or sponsored workspace is paused, restricted or under a marketing hold (staff may own up to 10 without waiting; ineligible accounts get 403 WORKSPACE_LIMIT, and GET /v1/me reports canCreateWorkspace). Select it with X-Nightmail-Workspace.
  */
 export const createWorkspace = <ThrowOnError extends boolean = false>(options: Options<CreateWorkspaceData, ThrowOnError>): RequestResult<CreateWorkspaceResponses, CreateWorkspaceErrors, ThrowOnError> => (options.client ?? client).post<CreateWorkspaceResponses, CreateWorkspaceErrors, ThrowOnError>({
     security: [{

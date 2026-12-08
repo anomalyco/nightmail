@@ -8435,7 +8435,7 @@ export type GetCurrentIdentityResponses = {
          */
         uiNotes?: boolean;
         /**
-         * Dashboard sessions: whether createWorkspace currently lets this session create another workspace. Hosted: true for staff, or when the account owns fewer than 3 workspaces, at least one owned workspace has finished its sending evaluation, and no owned or sponsored workspace is paused or restricted. False for keys, MCP and agent tokens.
+         * Dashboard sessions: whether createWorkspace currently lets this session create another workspace. Hosted: true for staff, or when the account owns or sponsors fewer than 3 workspaces, at least one workspace it owns and sponsors has finished its sending evaluation, and no owned or sponsored workspace is paused, restricted or under a marketing hold. False for keys, MCP and agent tokens.
          */
         canCreateWorkspace?: boolean;
         /**
