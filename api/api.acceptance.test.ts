@@ -2216,12 +2216,11 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   // Its address is a verified user's now, so nothing promises to write to it: the refusal is the plain one.
   assert.equal((await login()).headers.get('location'),origin+'/?auth=error','The same verified address under another subject is refused');
   assert.deepEqual(await waitlisted(email),[]);
-  // Workspace creation follows the sign-in's staff status, not the address. Everyone else is approved, with one workspace
-  // for now: /v1/me says so before they try, and the refusal says why in those words.
+  // Non-staff Hosted accounts need at least one owned workspace that finished its sending evaluation before creating another.
   assert.equal(((await (await request('/v1/me','GET',seatSession)).json()) as {canCreateWorkspace:boolean}).canCreateWorkspace,false);
   const created=await request('/v1/workspaces','POST',seatSession,{name:'Not staff'});
   const refused=((await created.json()) as {error:{code:string;message:string}}).error;
-  assert.deepEqual([created.status,refused.code,refused.message],[403,'WORKSPACE_LIMIT','Your account can have one workspace for now.']);
+  assert.deepEqual([created.status,refused.code,refused.message],[403,'WORKSPACE_LIMIT','You can add another workspace once your first one has finished its sending evaluation.']);
 
   // GitHub and Google, as hosted: sign-in asks for no method, so the account service offers both, and the acr names
   // the one used. Staff is a Google Workspace sign-in only. Hosted, nothing is admitted without a verified address.
@@ -2403,6 +2402,147 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
       assert.deepEqual(await errorOf(await request(`/v1/workspaces/invitations/${ended.id}/accept`,'POST',existing,{})),[404,'NOT_FOUND']);
     }
   }
+  // Hosted workspace creation eligibility (non-staff), unchanged staff creation, and operatorCreateWorkspaceForUser.
+  const extraWorkspaces: string[] = [], extraUsers: string[] = [];
+  cleanup(t, async () => {
+    await db.query('DELETE FROM operator_idempotency WHERE operator_id=$1', [staffUser]);
+    if (extraWorkspaces.length) await db.query('DELETE FROM workspaces WHERE id=ANY($1)', [extraWorkspaces]);
+    if (extraUsers.length) await db.query('DELETE FROM nightmail_users WHERE id=ANY($1)', [extraUsers]);
+  });
+  const custId = randomUUID(), custWs1 = `ws_${randomUUID().replace(/-/g,'').slice(0,24)}`, custSub = randomUUID(), custEmail = `cust-${randomUUID()}@example.net`;
+  extraUsers.push(custId); extraWorkspaces.push(custWs1); subjects.push(custSub);
+  await db.query("INSERT INTO nightmail_users(id,name,email,email_verified) VALUES($1,'Customer',$2,true)", [custId, custEmail]);
+  await db.query('INSERT INTO nightmail_oidc_identities(issuer,subject,user_id) VALUES($1,$2,$3)', [issuer, custSub, custId]);
+  await db.query("INSERT INTO workspaces(id,name,slug,quota_sponsor) VALUES($1,'First',$1,$2)", [custWs1, custId]);
+  await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), custWs1, custId]);
+  use('github'); subject = custSub; email = custEmail; providerEmail = custEmail;
+  const custSession = sessionOf(await login());
+  const canCreate = async (cookie: string) => ((await (await request('/v1/me', 'GET', cookie)).json()) as { canCreateWorkspace: boolean }).canCreateWorkspace;
+  const expectLimit = async (cookie: string, name: string, status: number, message: string) => {
+    const res = await request('/v1/workspaces', 'POST', cookie, { name });
+    const err = ((await res.json()) as { error: { code: string; message: string } }).error;
+    assert.deepEqual([res.status, err.code, err.message], [status, 'WORKSPACE_LIMIT', message]);
+  };
+  const evalMsg = 'You can add another workspace once your first one has finished its sending evaluation.';
+  const holdMsg = 'Resolve the pause or restriction on your workspace before adding another.';
+  const capMsg = 'You already own 3 workspaces, the most one account can have.';
+  // No sender_standing row yet -> refused.
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Second', 403, evalMsg);
+  // Still calibrating even once calibrated_at is recorded (waiting on delivery results) -> refused.
+  await db.query("INSERT INTO sender_standing(workspace_id,phase,calibrated_at) VALUES($1,'calibrating',now())", [custWs1]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Second', 403, evalMsg);
+  // Once graded, non-staff may create a second workspace — only if they both own AND sponsor it.
+  await db.query("UPDATE sender_standing SET phase='graded',score=92 WHERE workspace_id=$1", [custWs1]);
+  // Invited co-owner of someone else's graded workspace does not qualify (seatId owns custWs1, sponsored by custId).
+  await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), custWs1, seatId]);
+  assert.equal(await canCreate(seatSession), false);
+  await expectLimit(seatSession, 'Co-owner bypass', 403, evalMsg);
+  await db.query('DELETE FROM workspace_members WHERE workspace_id=$1 AND user_id=$2', [custWs1, seatId]);
+  // A workspace the user sponsors (even without owning it) that is paused blocks creation while under the cap of 3.
+  const sponsoredWs = `ws_${randomUUID().replace(/-/g,'').slice(0,24)}`;
+  extraWorkspaces.push(sponsoredWs);
+  await db.query("INSERT INTO workspaces(id,name,slug,quota_sponsor) VALUES($1,'Sponsored',$1,$2)", [sponsoredWs, custId]);
+  await db.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,paused_at,pause_reason) VALUES($1,$1,'shared',$2,'ready',now(),'review')", [sponsoredWs, REGION]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked sponsored pause', 403, holdMsg);
+  await db.query('DELETE FROM workspaces WHERE id=$1', [sponsoredWs]);
+  assert.equal(await canCreate(custSession), true);
+  const ws2Res = await request('/v1/workspaces', 'POST', custSession, { name: 'Second' });
+  assert.equal(ws2Res.status, 201);
+  const custWs2 = (await ws2Res.json() as { id: string; role: string });
+  extraWorkspaces.push(custWs2.id);
+  assert.equal(custWs2.role, 'owner');
+  // Paused or restricted on any owned or sponsored workspace blocks creation.
+  await db.query("UPDATE sender_standing SET step='restrict' WHERE workspace_id=$1", [custWs1]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked restrict', 403, holdMsg);
+  await db.query("UPDATE sender_standing SET step='pause' WHERE workspace_id=$1", [custWs1]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked pause step', 403, holdMsg);
+  await db.query("UPDATE sender_standing SET step='ok',pause_kind='bounce' WHERE workspace_id=$1", [custWs1]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked pause kind', 403, holdMsg);
+  await db.query("UPDATE sender_standing SET pause_kind=NULL,marketing_hold=true WHERE workspace_id=$1", [custWs1]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked marketing_hold', 403, holdMsg);
+  await db.query("UPDATE sender_standing SET marketing_hold=false WHERE workspace_id=$1", [custWs1]);
+  await db.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,paused_at,pause_reason) VALUES($1,$1,'shared',$2,'ready',now(),'review')", [custWs2.id, REGION]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked paused conn', 403, holdMsg);
+  await db.query("UPDATE provider_connections SET paused_at=NULL,pause_reason=NULL,marketing_held_at=now(),marketing_hold_reason='review' WHERE workspace_id=$1", [custWs2.id]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked marketing_held_at', 403, holdMsg);
+  await db.query("UPDATE provider_connections SET marketing_held_at=NULL,marketing_hold_reason=NULL WHERE workspace_id=$1", [custWs2.id]);
+  // A sponsor hold inherited through an owned workspace sponsored by another paused account also blocks creation.
+  const otherSponsor = randomUUID(), otherWs = `ws_${randomUUID().replace(/-/g,'').slice(0,24)}`;
+  extraUsers.push(otherSponsor); extraWorkspaces.push(otherWs);
+  await db.query("INSERT INTO nightmail_users(id,name,email,email_verified) VALUES($1,'Other',$2,true)", [otherSponsor, `other-${randomUUID()}@example.net`]);
+  await db.query("INSERT INTO workspaces(id,name,slug,quota_sponsor) VALUES($1,'Other paused',$1,$2)", [otherWs, otherSponsor]);
+  await db.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,paused_at,pause_reason) VALUES($1,$1,'shared',$2,'ready',now(),'review')", [otherWs, REGION]);
+  await db.query('UPDATE workspaces SET quota_sponsor=$2 WHERE id=$1', [custWs2.id, otherSponsor]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked sponsor hold', 403, holdMsg);
+  await db.query('UPDATE workspaces SET quota_sponsor=$2 WHERE id=$1', [custWs2.id, custId]);
+  await db.query('DELETE FROM workspaces WHERE id=$1', [otherWs]);
+  // After clearing holds, creating the 3rd workspace succeeds and hitting 3 refuses with 403 WORKSPACE_LIMIT.
+  assert.equal(await canCreate(custSession), true);
+  const ws3Res = await request('/v1/workspaces', 'POST', custSession, { name: 'Third' });
+  assert.equal(ws3Res.status, 201);
+  const custWs3 = (await ws3Res.json() as { id: string }).id;
+  extraWorkspaces.push(custWs3);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Fourth', 403, capMsg);
+  // Transferring ownership of a sponsored workspace and demoting self still counts toward the cap of 3.
+  await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), custWs3, otherSponsor]);
+  await db.query("UPDATE workspace_members SET role='member' WHERE workspace_id=$1 AND user_id=$2", [custWs3, custId]);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Transfer bypass', 403, capMsg);
+  await db.query("UPDATE workspace_members SET role='owner' WHERE workspace_id=$1 AND user_id=$2", [custWs3, custId]);
+  await db.query('DELETE FROM workspace_members WHERE workspace_id=$1 AND user_id=$2', [custWs3, otherSponsor]);
+  // Staff can still create a workspace without waiting for evaluation.
+  assert.equal(await canCreate(staffSession), true);
+  const staffWs2 = await request('/v1/workspaces', 'POST', staffSession, { name: 'Staff second' });
+  assert.equal(staffWs2.status, 201);
+  extraWorkspaces.push((await staffWs2.json() as { id: string }).id);
+  // Hidden operator route: POST /v1/operator/users/{userId}/workspaces.
+  assert.deepEqual(await errorOf(await request(`/v1/operator/users/${custId}/workspaces`, 'POST', custSession, { name: 'Nope' })), [403, 'OPERATOR_REQUIRED']);
+  assert.deepEqual(await errorOf(await request(`/v1/operator/users/${custId}/workspaces`, 'POST', staffSession, { name: 'Readonly' })), [403, 'OPERATOR_REQUIRED']);
+  await db.query("UPDATE platform_operators SET role='operator' WHERE user_id=$1", [staffUser]);
+  assert.deepEqual(await errorOf(await request(`/v1/operator/users/${custId}/workspaces`, 'POST', githubSession, { name: 'Not google' })), [403, 'OPERATOR_REQUIRED']);
+  assert.deepEqual(await errorOf(await request('/v1/operator/users/usr_missing/workspaces', 'POST', staffSession, { name: 'Ghost' })), [404, 'NOT_FOUND']);
+  const idemKey = `op-ws-${randomUUID()}`;
+  const opPost = (body: object) => app.fetch(new Request(`${origin}/v1/operator/users/${custId}/workspaces`, { method: 'POST', headers: { origin, cookie: staffSession, 'content-type': 'application/json', 'idempotency-key': idemKey, 'x-nightmail-client-ip': `192.0.2.${peer}` }, body: JSON.stringify(body) }), runtime);
+  const opCreatedRes = await opPost({ name: 'Operator granted' });
+  assert.equal(opCreatedRes.status, 201);
+  const opCreated = await opCreatedRes.json() as { id: string; name: string; slug: string };
+  extraWorkspaces.push(opCreated.id);
+  assert.deepEqual(Object.keys(opCreated).sort(), ['id', 'name', 'slug']);
+  assert.equal(opCreated.name, 'Operator granted');
+  // Replaying the same Idempotency-Key returns the original workspace without creating a duplicate; a different body conflicts.
+  const opReplayRes = await opPost({ name: 'Operator granted' });
+  assert.equal(opReplayRes.status, 201);
+  assert.deepEqual(await opReplayRes.json(), opCreated);
+  assert.deepEqual(await errorOf(await opPost({ name: 'Different name' })), [409, 'IDEMPOTENCY_CONFLICT']);
+  assert.deepEqual((await db.query('SELECT quota_sponsor FROM workspaces WHERE id=$1', [opCreated.id])).rows[0], { quota_sponsor: custId });
+  assert.deepEqual((await db.query('SELECT role FROM workspace_members WHERE workspace_id=$1 AND user_id=$2', [opCreated.id, custId])).rows[0], { role: 'owner' });
+  const opAudits = (await db.query('SELECT action,actor_type,actor_id,user_id,via,internal FROM audit_events WHERE workspace_id=$1', [opCreated.id])).rows;
+  assert.deepEqual(opAudits, [{ action: 'workspace.create', actor_type: 'operator', actor_id: staffUser, user_id: custId, via: 'console', internal: true }]);
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM hosted_operator_audit WHERE workspace_id=$1', [opCreated.id])).rows[0].n, 0);
+  // Operator can also create a workspace for a user who owns none yet (seatId is only an admin).
+  const seatGranted = await request(`/v1/operator/users/${seatId}/workspaces`, 'POST', staffSession, { name: 'Seat workspace' });
+  assert.equal(seatGranted.status, 201);
+  extraWorkspaces.push((await seatGranted.json() as { id: string }).id);
+  // Operator route still enforces the hard cap of 10 owned workspaces.
+  for (let i = 4; i < 10; i++) {
+    const wid = `ws_${randomUUID().replace(/-/g,'').slice(0,24)}`;
+    extraWorkspaces.push(wid);
+    await db.query('INSERT INTO workspaces(id,name,slug,quota_sponsor) VALUES($1,$2,$1,$3)', [wid, `Extra ${i}`, custId]);
+    await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), wid, custId]);
+  }
+  assert.deepEqual(await errorOf(await request(`/v1/operator/users/${custId}/workspaces`, 'POST', staffSession, { name: 'Eleventh' })), [409, 'WORKSPACE_LIMIT']);
+
   runtime.config.accountRequiredAcr=[googleAcr];
 });
 

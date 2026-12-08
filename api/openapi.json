@@ -21864,7 +21864,7 @@
                     },
                     "canCreateWorkspace": {
                       "type": "boolean",
-                      "description": "Dashboard sessions: whether createWorkspace lets this session create another workspace. Hosted, only staff can for now; everyone else has one workspace and gets 403 WORKSPACE_LIMIT. False for keys, MCP and agent tokens."
+                      "description": "Dashboard sessions: whether createWorkspace currently lets this session create another workspace. Hosted: true for staff, or when the account owns or sponsors fewer than 3 workspaces, at least one workspace it owns and sponsors has finished its sending evaluation, and no owned or sponsored workspace is paused, restricted or under a marketing hold. False for keys, MCP and agent tokens."
                     },
                     "analytics": {
                       "type": "boolean",

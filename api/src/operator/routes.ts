@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createRoute, z } from '@hono/zod-openapi';
-import { sql, type SQL } from 'drizzle-orm';
-import { ApiError, errors, notFound } from '../core/errors.js';
+import { eq, sql, type SQL } from 'drizzle-orm';
+import { ApiError, errors, notFound, wrapModuleLoad } from '../core/errors.js';
 import { dashboardSession } from '../core/access.js';
 import { budgetedRead, json, literalSearch, readLimit, readLimitNote, response, security } from '../core/http.js';
 import type { App, Ctx, DbExecutor, Runtime } from '../core/types.js';
@@ -10,8 +10,11 @@ import { applyChange, type Change } from '../standing/engine.js';
 import { loadDisplayedStanding, scoreView, StandingSchema } from '../standing/sender-score.js';
 import { clearProbe, queueCampaignRun, resumeCampaign, runningState } from '../core/states.js';
 import { productName } from '../brand.js';
+import { auditContext, type AuditContext } from '../auth/audit.js';
 import { placesOpened, readPlaces, setLimit } from '../auth/signups.js';
 import { waitlistNoticeStatus } from '../auth/notices.js';
+import { insertOwnedWorkspace, maxOwnedWorkspaces } from '../auth/workspaces.js';
+import { baneUsers } from '../db/users.js';
 import { ScreenComparison, screenComparison } from '../screening/comparison.js';
 import { diskAlertSetup } from './disk-alert.js';
 import { registerOperatorLists } from './lists.js';
@@ -238,6 +241,29 @@ export const hostedWorkspaceOf = (db: DbExecutor, id: string) => hostedWorkspace
 export function registerOperator(app: App) {
   registerOperatorLists(app);
   registerMxLevers(app);
+  app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'post', path: '/v1/operator/users/{userId}/workspaces', operationId: 'operatorCreateWorkspaceForUser',
+    description: `Create a workspace owned and sponsored by a user, bypassing non-staff Hosted eligibility (the hard cap of ${maxOwnedWorkspaces} owned workspaces still applies).`,
+    request: { params: z.object({ userId: z.string().min(1).max(100) }), headers: z.object({ 'Idempotency-Key': Mutation['Idempotency-Key'] }), body: json(z.object({ name: z.string().trim().min(1).max(120) }).strict()) },
+    responses: { 201: response(z.object({ id: z.string(), name: z.string(), slug: z.string() })), ...errors } }), async c => {
+    const operator = await operatorActor(c, 'operator');
+    const { userId } = c.req.valid('param'), body = c.req.valid('json');
+    const operatorAudit: AuditContext = { ...auditContext(c), actor: { type: 'operator', id: operator.userId, userId: operator.userId, via: 'console' } };
+    let fresh = false;
+    // insertOwnedWorkspace writes the single workspace.create row to audit_events (naming both subject userId and operator);
+    // skipping hosted_operator_audit avoids audit_mirror_operator inserting a second row for the same creation.
+    const created = await mutate(c, operator, 'platform', body, async tx => {
+      const [user] = await tx.select({ id: baneUsers.id }).from(baneUsers).where(eq(baneUsers.id, userId)).for('update');
+      if (!user) notFound('User');
+      const row = await insertOwnedWorkspace(tx, userId, body.name, c.env.config.regions[0]!, { ownedBelow: maxOwnedWorkspaces }, operatorAudit, c.env.config,
+        { userId, details: { ownerUserId: userId, operatorUserId: operator.userId } });
+      if (!row) throw new ApiError(409, 'WORKSPACE_LIMIT', `This user already owns ${maxOwnedWorkspaces} workspaces, the most one account can have.`);
+      fresh = true;
+      return { result: row, audit: { action: 'operator-create-workspace', after: { id: row.id, name: row.name, slug: row.slug, userId } } };
+    }, async () => {});
+    if (fresh && c.env.config.multiTenant && c.env.config.builtinDomain)
+      void (await wrapModuleLoad(() => import('../ses/byo/connections.js'))).startHostedMailAfter(c.env, created.id, operatorAudit);
+    return c.json(created, 201);
+  });
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'get', path: '/v1/operator/workspaces', operationId: 'operatorListWorkspaces',
     request: { query: z.object({ step: z.enum(['notice', 'warn', 'restrict', 'pause']).optional(), q: z.string().trim().max(200).optional(), limit: z.coerce.number().int().min(1).max(200).default(100) }) },
     responses: { 200: response(z.object({ data: z.array(QueueItem) })), ...errors } }), async c => {

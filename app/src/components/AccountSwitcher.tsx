@@ -76,7 +76,7 @@ export function AccountSwitcher({ help = null }: { help?: (() => void) | null } 
       ...account.workspaces.map(item => ({ key: `workspace:${account.id}:${item.id}`, text: item.name, label: <span className="account-menu__workspace-name">{item.name}</span>,
         checked: active && item.id === identity.workspaceId,
         onSelect: () => void run(() => active ? session!.switchWorkspace(item.id, sectionPath()) : session!.switchAccount(account.id, sectionPath(), item.id), 'Couldn’t switch workspace.') })),
-      // Hosted, only staff can create more workspaces for now (GET /v1/me canCreateWorkspace): nobody else is offered it.
+      // Offered when GET /v1/me reports canCreateWorkspace (false while ineligible or at the owned workspace cap).
       ...active && !oneWorkspace ? [{ key: 'new-workspace', text: 'New workspace…', label: 'New workspace…', icon: <Plus />, onSelect: () => { setOpen(false); setCreating(true) } }] : [],
     ]
   })
