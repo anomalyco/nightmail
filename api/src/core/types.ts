@@ -231,9 +231,13 @@ export interface Config {
 export interface RenderedImage { data: Uint8Array; mimeType: 'image/png'; }
 export interface PublicImage { data: Uint8Array; contentType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; }
 export type FeedbackItem = { region: string; topicArn: string; messageId: string; message: Record<string, unknown>; topicKind?:'byo'|'shared'; mac?: string };
+/** Per-request Worker database wall times (integer ms, numbers only) logged on requests >= 3 s. */
+export type DbTiming = { totalMs: number; connectMs: number; firstMs?: number; calls: number };
 export interface Runtime {
   mailR2?: { bucket: R2Bucket; name: string; write: boolean };
   db: Database; storage: Storage; config: Config;
+  /** Per-request Worker pool timing snapshot relative to a `performance.now()` start timestamp. */
+  dbTiming?: (since: number) => DbTiming;
   // Workers' public egress guards connect-time DNS; Node instead pins the checked IP in TLS.
   placementEdge?: { probesPerJob:number };
   wake?: (readyJobs?: number, immediate?: 'webhook'|'ingest') => Promise<void>;
@@ -312,7 +316,7 @@ export type AppEnv = { Bindings: Runtime; Variables: { actor: Actor; boundedBody
   accountRequestMetrics?: AccountRequestMetrics;
   rateLimitedWorkspace?: string; // The verified credential's workspace, when the budget refuses it before the actor is set.
   /** The error code and field a failed request answered with, for its request log line. `unmatched`: no route did. */
-  failure?: { code: string; mcpStale?: import('../mcp/session.js').StaleReason; field?: string; databaseCode?: string; unmatched?: boolean; origin?: { originClass: string; fetchSite?: string }; attachmentTypes?: AttachmentTypes; reason?: string };
+  failure?: { code: string; mcpStale?: import('../mcp/session.js').StaleReason; field?: string; databaseCode?: string; unmatched?: boolean; origin?: { originClass: string; fetchSite?: string }; attachmentTypes?: AttachmentTypes; reason?: string; steps?: Record<string, number | string> };
   /** The inbound mail server's config pull or recording probe, every few seconds from each server: counted apart from requests
    *  (counters.ts countProbe), logged only when it fails, and then without a request ID. */
   probe?: 'config' | 'probe';

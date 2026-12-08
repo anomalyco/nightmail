@@ -88,6 +88,49 @@ const probe = z.object({ op: z.literal('probe'), key: z.string().regex(probeKey)
 const rpc = z.discriminatedUnion('op', [host, drops, commit, probe, configPull]);
 /** The probe failed in the database: its cause kept, so that the failure's SQLSTATE is counted and logged. */
 const writeFailed = (cause?: unknown) => Object.assign(new ApiError(503, 'MX_PROBE_WRITE_FAILED', 'The probe could not write.', undefined, true), { cause });
+type MxStep = 'pool' | 'client' | 'head' | 'write';
+const STEP_LOG_CODES = new Set(['MX_OBJECT_UNAVAILABLE', 'MX_DEADLINE', 'MX_PROBE_WRITE_FAILED']);
+/** Per-step wall times (integer ms) for MX probe and commit object-check failures, with `at` marking the active step. */
+function stepTimer() {
+  const times: Record<string, number> = {};
+  let active: { name: MxStep; started: number } | undefined;
+  let failedAt: MxStep | undefined;
+  const ms = (started: number) => Math.max(0, Math.round(performance.now() - started));
+  const step = async <T>(name: MxStep, work: () => Promise<T>): Promise<T> => {
+    const started = performance.now();
+    const entry = { name, started };
+    active = entry;
+    failedAt = undefined;
+    try {
+      const result = await work();
+      times[`${name}Ms`] = ms(started);
+      if (active === entry) active = undefined;
+      return result;
+    } catch (error) {
+      times[`${name}Ms`] = ms(started);
+      if (active === entry) { active = undefined; failedAt = name; }
+      throw error;
+    }
+  };
+  const snapshot = (): Record<string, number | string> => {
+    const out: Record<string, number | string> = { ...times };
+    if (active) {
+      out[`${active.name}Ms`] = ms(active.started);
+      out.at = active.name;
+    } else if (failedAt) {
+      out.at = failedAt;
+    }
+    return out;
+  };
+  return { step, snapshot };
+}
+function attachSteps<E extends ApiError>(error: E, timer: ReturnType<typeof stepTimer>): E {
+  if (!error.logSteps) {
+    const steps = timer.snapshot();
+    if (Object.keys(steps).length) error.logSteps = steps;
+  }
+  return error;
+}
 /** Ends the probe's transaction once its write is in: rolled back. */
 class Probed<T> extends Error {
   constructor(readonly value: T) { super(); }
@@ -206,39 +249,46 @@ async function record(runtime: Runtime, { region }: NonNullable<Config['mxInboun
     ${storageBinding(wid, sql`p.region`, sql`p.inbound_bucket`)} AS binding
     FROM provider_pool_regions p WHERE region=${region} AND ${poolReceives()} AND inbound_bucket IS NOT NULL AND inbound_topic_arn IS NOT NULL`)).rows[0];
   const objectKey = STAGING_PREFIX + p.id;
+  const timer = stepTimer();
   const { pool, head } = await beforeAbort(signal, async () => {
-    const pool = clients ? await withClient(clients, signal, client => regionRow(drizzle(client))) : await regionRow(runtime.db);
+    const pool = await timer.step('pool', () => clients ? withClient(clients, signal, client => regionRow(drizzle(client))) : regionRow(runtime.db));
     signal.throwIfAborted();
     if (!pool) throw new ApiError(503, 'MX_REGION_UNAVAILABLE', 'The configured region does not receive mail.', undefined, true);
-    const { HeadObjectCommand } = await loadS3();
-    signal.throwIfAborted();
-    const s3 = await mailboxS3(runtime, wid, region, pool.bucket, runtime.db, pool.binding);
+    const { HeadObjectCommand, s3 } = await timer.step('client', async () => {
+      const { HeadObjectCommand } = await loadS3();
+      signal.throwIfAborted();
+      const s3 = await mailboxS3(runtime, wid, region, pool.bucket, runtime.db, pool.binding);
+      return { HeadObjectCommand, s3 };
+    });
     try {
       // A client constructed after cancellation is destroyed without issuing the HEAD.
       signal.throwIfAborted();
-      const head = await beforeAbort(signal, () => s3.send(new HeadObjectCommand({ Bucket: pool.bucket, ExpectedBucketOwner: pool.account, Key: objectKey, ChecksumMode: 'ENABLED' }), { abortSignal: signal }))
+      const head = await timer.step('head', () => beforeAbort(signal, () => s3.send(new HeadObjectCommand({ Bucket: pool.bucket, ExpectedBucketOwner: pool.account, Key: objectKey, ChecksumMode: 'ENABLED' }), { abortSignal: signal }))
         .catch((e: { name?: string; $metadata?: { httpStatusCode?: number } }) => {
           const status = e.$metadata?.httpStatusCode;
           if (e.name === 'NotFound' || e.name === 'NoSuchKey' || status === 404) return null;
           signal.throwIfAborted();
           log('warn', { code: 'MX_OBJECT_UNAVAILABLE', id: p.id, error: e.name, status });
           throw unavailable();
-        });
+        }));
       return { pool, head };
     } finally { s3.destroy(); }
   }).catch(error => {
-    if (!signal.aborted) throw error;
+    if (!signal.aborted) {
+      if (error instanceof ApiError && STEP_LOG_CODES.has(error.code)) attachSteps(error, timer);
+      throw error;
+    }
     headMs = Date.now() - arrived;
-    if (writeBy.aborted || left() <= 0) throw timed('commit_deadline', 'head');
-    throw unavailable();
+    if (writeBy.aborted || left() <= 0) throw attachSteps(timed('commit_deadline', 'head'), timer);
+    throw attachSteps(unavailable(), timer);
   });
   if (head?.ContentLength !== p.size || head.ChecksumSHA256 !== Buffer.from(p.sha256, 'hex').toString('base64')
     || !head.LastModified || head.LastModified.getTime() > made + MX_STORE_MS) throw mismatch();
   // The object names the one request body that may record it, so no other envelope can be given to a stored message.
   if (head.Metadata?.['commit-sha256'] !== content) throw mismatch();
   headMs = Date.now() - arrived;
-  if (left() <= 0) throw timed('commit_deadline', 'head');
-  if (signal.aborted) throw unavailable(); // The caller has gone, or is about to: write nothing.
+  if (left() <= 0) throw attachSteps(timed('commit_deadline', 'head'), timer);
+  if (signal.aborted) throw attachSteps(unavailable(), timer); // The caller has gone, or is about to: write nothing.
   const scan = (status: z.infer<typeof verdict>) => ({ status });
   const message = {
     notificationType: 'Received',
@@ -457,41 +507,52 @@ async function probed(runtime: Runtime, { region }: NonNullable<Config['mxInboun
   if (reason) throw Object.assign(late(), { logReason: reason });
   const ms = Math.min(CHECK_MS, remaining), until = performance.now() + ms;
   const signal = AbortSignal.any([caller, attempt.answerBy, AbortSignal.timeout(ms)]), wid = runtime.config.workspaceId;
-  const { rows: [pool] } = await probeTransaction(runtime.db, signal, until, writeUntil, tx => tx.execute<{ bucket: string; topic: string; account: string; binding: ReadyConnection | null }>(sql`SELECT inbound_bucket AS bucket,inbound_topic_arn AS topic,aws_account_id AS account,
-    ${storageBinding(wid, sql`p.region`, sql`p.inbound_bucket`)} AS binding
-    FROM provider_pool_regions p WHERE region=${region} AND ${poolReceives()} AND inbound_bucket IS NOT NULL AND inbound_topic_arn IS NOT NULL`));
-  if (!pool) throw new ApiError(503, 'MX_REGION_UNAVAILABLE', 'The configured region does not receive mail.', undefined, true);
-  const objectKey = STAGING_PREFIX + p.key;
-  const [{ HeadObjectCommand }, s3] = await Promise.all([loadS3(), mailboxS3(runtime, wid, region, pool.bucket, runtime.db, pool.binding)]);
-  const head = await s3.send(new HeadObjectCommand({ Bucket: pool.bucket, ExpectedBucketOwner: pool.account, Key: objectKey, ChecksumMode: 'ENABLED' }), { abortSignal: signal })
-    .catch((e: { name?: string; $metadata?: { httpStatusCode?: number } }) => {
-      if (e.name === 'NotFound' || e.name === 'NoSuchKey' || e.$metadata?.httpStatusCode === 404) return null;
-      throw unavailable();
-    }).finally(() => s3.destroy());
-  if (head?.ContentLength !== p.size || head.ChecksumSHA256 !== Buffer.from(p.sha256, 'hex').toString('base64')
-    || head.Metadata?.['commit-sha256'] !== content) throw mismatch();
-  if (signal.aborted) throw unavailable();
-  const at = new Date().toISOString(), status = { status: 'PASS' };
-  const message = {
-    notificationType: 'Received',
-    mail: { messageId: p.key, timestamp: at, source: '', commonHeaders: { from: [] } },
-    receipt: { timestamp: at, recipients: [], spamVerdict: status, virusVerdict: status, spfVerdict: status, dkimVerdict: status, dmarcVerdict: status,
-      action: { type: 'S3', bucketName: pool.bucket, topicArn: pool.topic, objectKey } },
-  };
+  const timer = stepTimer();
   try {
-    await probeTransaction(runtime.db, signal, until, writeUntil, async tx => {
-      await acceptInboundNotification({ ...runtime, db: tx }, { topicArn: pool.topic, region, message });
-      signal.throwIfAborted();
-      const { rowCount } = await tx.execute(sql`SELECT FROM mail_ignored_staging WHERE bucket=${pool.bucket} AND ses_message_id=${p.key} AND created_at=now()`);
-      if (rowCount !== 1) throw Object.assign(writeFailed(), { logReason: 'not_written' });
-    });
-    return { probed: true };
-  } catch (ended) {
-    // Its request line says why: the database's error code, or that the row wasn't there.
-    const failed = writeFailed(ended);
-    if (ended instanceof ApiError && [failed.code, 'MX_DB_UNSUPPORTED', 'MX_DEADLINE'].includes(ended.code)) throw ended;
-    failed.logReason = ended instanceof ApiError ? ended.code : databaseCodeOf(ended) ?? 'unknown';
-    throw failed;
+    const { rows: [pool] } = await timer.step('pool', () => probeTransaction(runtime.db, signal, until, writeUntil, tx => tx.execute<{ bucket: string; topic: string; account: string; binding: ReadyConnection | null }>(sql`SELECT inbound_bucket AS bucket,inbound_topic_arn AS topic,aws_account_id AS account,
+      ${storageBinding(wid, sql`p.region`, sql`p.inbound_bucket`)} AS binding
+      FROM provider_pool_regions p WHERE region=${region} AND ${poolReceives()} AND inbound_bucket IS NOT NULL AND inbound_topic_arn IS NOT NULL`)));
+    if (!pool) throw new ApiError(503, 'MX_REGION_UNAVAILABLE', 'The configured region does not receive mail.', undefined, true);
+    const objectKey = STAGING_PREFIX + p.key;
+    const [{ HeadObjectCommand }, s3] = await timer.step('client', () => Promise.all([loadS3(), mailboxS3(runtime, wid, region, pool.bucket, runtime.db, pool.binding)]));
+    const head = await timer.step('head', () => s3.send(new HeadObjectCommand({ Bucket: pool.bucket, ExpectedBucketOwner: pool.account, Key: objectKey, ChecksumMode: 'ENABLED' }), { abortSignal: signal })
+      .catch((e: { name?: string; $metadata?: { httpStatusCode?: number } }) => {
+        if (e.name === 'NotFound' || e.name === 'NoSuchKey' || e.$metadata?.httpStatusCode === 404) return null;
+        throw unavailable();
+      }).finally(() => s3.destroy()));
+    if (head?.ContentLength !== p.size || head.ChecksumSHA256 !== Buffer.from(p.sha256, 'hex').toString('base64')
+      || head.Metadata?.['commit-sha256'] !== content) throw mismatch();
+    if (signal.aborted) throw unavailable();
+    const at = new Date().toISOString(), status = { status: 'PASS' };
+    const message = {
+      notificationType: 'Received',
+      mail: { messageId: p.key, timestamp: at, source: '', commonHeaders: { from: [] } },
+      receipt: { timestamp: at, recipients: [], spamVerdict: status, virusVerdict: status, spfVerdict: status, dkimVerdict: status, dmarcVerdict: status,
+        action: { type: 'S3', bucketName: pool.bucket, topicArn: pool.topic, objectKey } },
+    };
+    try {
+      await timer.step('write', () => probeTransaction(runtime.db, signal, until, writeUntil, async tx => {
+        await acceptInboundNotification({ ...runtime, db: tx }, { topicArn: pool.topic, region, message });
+        signal.throwIfAborted();
+        const { rowCount } = await tx.execute(sql`SELECT FROM mail_ignored_staging WHERE bucket=${pool.bucket} AND ses_message_id=${p.key} AND created_at=now()`);
+        if (rowCount !== 1) throw Object.assign(writeFailed(), { logReason: 'not_written' });
+      }));
+      return { probed: true };
+    } catch (ended) {
+      // Its request line says why: the database's error code, or that the row wasn't there.
+      const failed = writeFailed(ended);
+      if (ended instanceof ApiError && [failed.code, 'MX_DB_UNSUPPORTED', 'MX_DEADLINE'].includes(ended.code)) throw ended;
+      failed.logReason = ended instanceof ApiError ? ended.code : databaseCodeOf(ended) ?? 'unknown';
+      throw failed;
+    }
+  } catch (e) {
+    if (e instanceof ApiError) {
+      if (STEP_LOG_CODES.has(e.code)) attachSteps(e, timer);
+      throw e;
+    }
+    const failed = writeFailed(e);
+    failed.logReason = databaseCodeOf(e) ?? 'unknown';
+    throw attachSteps(failed, timer);
   }
 }
 
