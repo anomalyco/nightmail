@@ -177,6 +177,81 @@ const queueName = (env: Env, key: 'FEEDBACK_QUEUE_NAME' | 'FEEDBACK_PRIORITY_QUE
 /** Database connections for a drain of `concurrency` jobs plus the orchestration's own, within the six simultaneous
  *  outbound connections a Worker invocation may open. */
 const poolSize = (concurrency: number) => Math.min(6, concurrency + 2);
+// Tracks wall time inside one Worker request's pg Pool (numbers only; never inspects SQL or parameters).
+function dbTimer() {
+  const span = () => {
+    let busy = 0, active = 0, started = 0;
+    return {
+      enter: () => { if (active++ === 0) started = performance.now(); },
+      leave: () => { const now = performance.now(); if (active > 0 && --active === 0) busy += now - started; return now; },
+      ms: (now: number) => Math.max(0, Math.round(busy + (active > 0 ? now - started : 0))),
+    };
+  };
+  const total = span(), connect = span();
+  let calls = 0, firstReturnedAt: number | undefined;
+  const attach = (pool: import('pg').Pool) => {
+    const rawConnect = pool.connect.bind(pool);
+    pool.connect = ((cb?: (err: Error | undefined, conn: import('pg').PoolClient | undefined, release: (release?: unknown) => void) => void) => {
+      total.enter(); connect.enter();
+      let settled = false;
+      const done = () => { if (settled) return; settled = true; connect.leave(); total.leave(); };
+      if (typeof cb === 'function') {
+        try { return rawConnect((err, conn, release) => { done(); cb(err, conn, release); }); }
+        catch (err) { done(); throw err; }
+      }
+      let res: Promise<import('pg').PoolClient>;
+      try { res = rawConnect(); }
+      catch (err) { done(); throw err; }
+      res.then(done, done);
+      return res;
+    }) as typeof pool.connect;
+    pool.on('connect', conn => {
+      const pending = new Set<() => void>();
+      conn.once('end', () => { for (const finish of [...pending]) finish(); });
+      const rawQuery = conn.query.bind(conn) as (...args: unknown[]) => unknown;
+      conn.query = ((...args: unknown[]) => {
+        calls++;
+        total.enter();
+        let settled = false;
+        const finish = (returned: boolean) => {
+          if (settled) return;
+          settled = true;
+          pending.delete(onEnd);
+          const now = total.leave();
+          if (returned && firstReturnedAt === undefined) firstReturnedAt = now;
+        };
+        const onEnd = () => finish(false);
+        pending.add(onEnd);
+        const last = args.length > 0 ? args[args.length - 1] : undefined;
+        if (typeof last === 'function') {
+          const cb = last as (...a: unknown[]) => unknown;
+          args[args.length - 1] = (...a: unknown[]) => { finish(true); return cb(...a); };
+          try { return rawQuery(...args); }
+          catch (err) { finish(true); throw err; }
+        }
+        let res: unknown;
+        try { res = rawQuery(...args); }
+        catch (err) { finish(true); throw err; }
+        if (res && typeof (res as Promise<unknown>).then === 'function') {
+          (res as Promise<unknown>).then(() => finish(true), () => finish(true));
+        } else {
+          finish(true);
+        }
+        return res;
+      }) as typeof conn.query;
+    });
+  };
+  const snapshot = (since: number) => {
+    const now = performance.now();
+    return {
+      totalMs: total.ms(now),
+      connectMs: connect.ms(now),
+      ...(firstReturnedAt !== undefined ? { firstMs: Math.max(0, Math.round(firstReturnedAt - since)) } : {}),
+      calls,
+    };
+  };
+  return { attach, snapshot };
+}
 async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, max = 1, ctx?: ExecutionContext): Promise<T> {
   const { Pool, drizzle, sql, CONFIG_KEYS, loadConfig, r2Storage, jobConcurrency, WAKE_SCHEDULE_KEY, core, browserImageRenderer, publicImageImporter, feedbackSink, workWake } = await loadRuntimeDeps();
   // Optional Worker variable, default two active jobs; six matches the platform's
@@ -187,9 +262,11 @@ async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, 
   // validation and cached responses never allocate a pool or touch Hyperdrive.
   let client: InstanceType<typeof Pool> | undefined;
   let instance: Runtime['db'] | undefined;
+  const dbTiming = dbTimer();
   const getDb = () => {
     if (!instance) {
       client = new Pool({ connectionString: env.HYPERDRIVE.connectionString, connectionTimeoutMillis: 10000, max });
+      dbTiming.attach(client);
       client.on('error', () => { /* An idle reset surfaces on the next query; teardown ignores it. */ });
       instance = drizzle(client);
     }
@@ -206,7 +283,7 @@ async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, 
   const rooms = env.CAMPAIGN_ROOMS;
   try {
     const notify = workWake(env.WAKE_QUEUE, concurrency);
-    return await work({ db, storage: r2Storage(env.ATTACHMENTS), config, mailR2: env.MAIL && { bucket:env.MAIL,name:setting(env,'MAIL_BUCKET')!,write:setting(env,'MAIL_STORE')==='r2' }, jwksCacheScope: env.HYPERDRIVE,
+    return await work({ db, dbTiming: dbTiming.snapshot, storage: r2Storage(env.ATTACHMENTS), config, mailR2: env.MAIL && { bucket:env.MAIL,name:setting(env,'MAIL_BUCKET')!,write:setting(env,'MAIL_STORE')==='r2' }, jwksCacheScope: env.HYPERDRIVE,
       allowSnsCertMiss: async peer => (await env.SNS_CERT_MISSES.limit({key: `bane:sns-miss:${await core.digest(peer)}`})).success,
       allowMalformedSns: async peer => (await env.ADMISSION.limit({key:`bane:sns-malformed:${await core.digest(peer)}`})).success,
       // Weighted so a peer's 20 failed SNS verifications a minute spend the limiter's 6,000 (ses/sns-ingress.ts SnsFailureBudget).
