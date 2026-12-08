@@ -54610,6 +54610,13 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           // A delivered post resets the endpoint's breaker: the 429 above and the two timeouts below are not three failures in a row.
           runtime.webhookFetch=async()=>({status:200});await attempt(await deliveryFor('chat-recovered'),1);
           runtime.webhookFetch=timeout;await assert.rejects(attempt(first,2),{code:'ACTION_UNKNOWN',retryable:false});assert.equal(await state(first),'unknown');
+          // A read that fails before the post (here the endpoint's own row) sent nothing: retried as such, never an unknown outcome that fails this non-replaying endpoint for good.
+          {const unsent=await deliveryFor('chat-unsent'),{PgDialect}=await import('drizzle-orm/pg-core'),dialect=new PgDialect(),execute=runtime.db.execute,before=runtime.webhookFetch;let posts=0,failed=0;
+            runtime.db.execute=(async function(this:typeof runtime.db,statement:Parameters<typeof execute>[0]){if(!failed&&/SELECT type,encrypted_target,request_from\b/.test(dialect.sqlToQuery((statement as {getSQL():import('drizzle-orm').SQL}).getSQL()).sql)){failed++;throw Object.assign(new Error('terminating connection'),{code:'57P01'})}return execute.call(this,statement)}) as typeof execute;
+            try{runtime.webhookFetch=async()=>{posts++;return {status:200}};
+              await assert.rejects(attempt(unsent,1),{code:'WEBHOOK_NETWORK_ERROR',retryable:true});assert.deepEqual([failed,posts,await state(unsent)],[1,0,'retry']);
+              await attempt(unsent,2);assert.deepEqual([posts,await state(unsent)],[1,'delivered']);
+            }finally{runtime.db.execute=execute;runtime.webhookFetch=before}}
           assert.deepEqual((await call('PATCH','/v1/endpoints/triage',{retryOnTimeout:true})).policy,{perMinute:30,retryOnTimeout:true,idempotent:false});error(await local('PATCH','/v1/endpoints/triage',{idempotent:true}),422,'UNSUPPORTED_IDEMPOTENCY');
           const second=await deliveryFor('chat-timeout');await assert.rejects(attempt(second,1),(e:unknown)=>e instanceof ActionRetry&&e.code==='ACTION_UNKNOWN');runtime.webhookFetch=async()=>({status:200});await attempt(second,2);assert.equal(await state(second),'delivered');
           const routed=await deliveryFor('route-policy');await db.query("UPDATE mailbox_webhook_deliveries SET routed=true,payload=payload-'ritualAction' WHERE id=$1",[routed]);
