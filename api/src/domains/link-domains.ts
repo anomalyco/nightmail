@@ -77,10 +77,44 @@ export function linksPaused(domain: string) {
 }
 
 const linkDay = sql`(now() AT TIME ZONE 'UTC')::date`;
+export type LinkWarmup = NonNullable<Config['linkWarmup']>;
+export const LINK_ALLOWANCE_MAX_DAYS = 60;
+/** One UTC day's shared link allowance at warm-up `age` (0 = first active day): the domain's total `limit` and one workspace's `share`. */
+export function linkDayAllowance(policy: LinkWarmup, age: number): { limit: number; share: number } {
+  const day = Math.max(0, age);
+  const limit = day >= policy.days - 1 ? policy.full : Math.floor(policy.initial * (policy.full / policy.initial) ** (day / (policy.days - 1)));
+  const share = Math.max(1, Math.floor(limit * policy.workspacePercent / 100));
+  return { limit, share };
+}
+/**
+ * Walk the shared link warm-up curve day by day from today (`age`, with `left` remaining today) to cover `recipients`,
+ * capped at `maxDays` UTC days. `daily` lists each walked day's capacity (`left` for day 0, workspace `share` thereafter).
+ */
+export function linkWarmupWalk(policy: LinkWarmup, age: number, left: number, recipients: number, maxDays = LINK_ALLOWANCE_MAX_DAYS): { days: number; daily: number[] } {
+  const daily: number[] = [];
+  let remaining = Math.max(0, recipients);
+  for (let offset = 0; offset < maxDays; offset++) {
+    const cap = offset === 0 ? Math.max(0, Math.floor(left)) : linkDayAllowance(policy, age + offset).share;
+    daily.push(cap);
+    remaining -= cap;
+    if (remaining <= 0) return { days: offset + 1, daily };
+  }
+  return { days: maxDays, daily };
+}
+export type LinkBudget = { age: number; used: number; limit: number; share: number; nextShare: number; left: number; until: string };
+/** Shared link allowance summary when `recipients` exceeds today's remaining `left`; null when it fits today. */
+export function sharedLinkEstimate(policy: LinkWarmup, budget: LinkBudget, recipients: number) {
+  if (!(recipients > budget.left)) return null;
+  const walk = linkWarmupWalk(policy, budget.age, budget.left, recipients);
+  return {
+    estimate: { today: budget.share, left: budget.left, next: budget.nextShare, days: walk.days },
+    daily: walk.daily,
+  };
+}
 // The first positive day and today's use come from the same ledger that release writes at commit.
 // Without a valid warm-up policy (NIGHTMAIL_LINK_WARMUP unset, or invalid and so disabled with OPTIONAL_FEATURE_DISABLED)
 // there is no allowance to keep: nothing is paced, as before the policy existed.
-export async function linkBudget(db: DbExecutor, config: Config, workspaceId?: string) {
+export async function linkBudget(db: DbExecutor, config: Config, workspaceId?: string): Promise<LinkBudget | null> {
   const host = config.linkHost, p = config.linkWarmup;
   if (!host || !p) return null;
   const [r] = (await db.execute<{ age: number; used: number; mine: number; until: string }>(sql`SELECT
@@ -88,10 +122,10 @@ export async function linkBudget(db: DbExecutor, config: Config, workspaceId?: s
     coalesce(sum(recipients),0)::float8 AS used,coalesce(sum(recipients) FILTER (WHERE workspace_id=${workspaceId ?? null}),0)::float8 AS mine,
     ((${linkDay}+1)::timestamp AT TIME ZONE 'UTC')::text AS until
     FROM link_fallback_days WHERE host=${host} AND day=${linkDay} AND recipients>0`)).rows;
-  const age = Math.max(0, r!.age);
-  const limit = age >= p.days-1 ? p.full : Math.floor(p.initial * (p.full/p.initial)**(age/(p.days-1)));
-  const share = Math.max(1, Math.floor(limit*p.workspacePercent/100));
-  return { used: r!.used, limit, left: Math.max(0,Math.min(limit-r!.used, share-r!.mine)), until: new Date(r!.until).toISOString() };
+  const age = Math.max(0, Number(r!.age));
+  const { limit, share } = linkDayAllowance(p, age);
+  const nextShare = linkDayAllowance(p, age + 1).share;
+  return { age, used: r!.used, limit, share, nextShare, left: Math.max(0, Math.min(limit - r!.used, share - r!.mine)), until: new Date(r!.until).toISOString() };
 }
 
 // The same transaction lock orders releases and confirmed listings, including the first ever check for a domain.

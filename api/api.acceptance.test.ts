@@ -60378,6 +60378,20 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const marketingTo=(to:string,key?:string)=>local('POST','/v1/emails/send',{from,to,subject:'Links',html:'<p>Hello</p>',text:'Hello',kind:'marketing'},'live',key ? {'Idempotency-Key':key} : {});
       // Own link hosts off: no link record to add.
       assert.deepEqual((await withLinkRecords(runtime,wid,[{name:domain,dns:[]}] as any[]))[0].dns,[]);
+      // A draft that fits today's remaining share (3 <= 6) carries no linkAllowance on sendEstimate.
+      const fitsDraft = ok(await local('POST','/v1/campaigns',{name:unique('link-fits'),from,subject:'Links',html:'<p>Fixture.</p>',audience:{listId:list.id}}),201);
+      ok(await local('GET',`/v1/campaigns/${fitsDraft.id}/audience`));
+      assert.equal('linkAllowance' in ok(await local('GET',`/v1/campaigns/${fitsDraft.id}`)).sendEstimate, false);
+      // A draft far above the warm-up curve caps its linkAllowance walk at 60 days; absent when linkWarmup is off.
+      const { linkWarmupWalk } = await import('./src/domains/link-domains.js');
+      assert.equal(linkWarmupWalk(runtime.config.linkWarmup!, 0, 6, 40).days, 3);
+      assert.equal(linkWarmupWalk(runtime.config.linkWarmup!, 0, 6, 5000).days, 60);
+      await db.query('UPDATE sending_campaigns SET audience_estimate=5000 WHERE id=$1',[fitsDraft.id]);
+      assert.deepEqual(ok(await local('GET',`/v1/campaigns/${fitsDraft.id}`)).sendEstimate.linkAllowance, { today: 6, left: 6, next: 12, days: 60 });
+      const savedWarmup = runtime.config.linkWarmup;
+      runtime.config.linkWarmup = undefined;
+      assert.equal('linkAllowance' in ok(await local('GET',`/v1/campaigns/${fitsDraft.id}`)).sendEstimate, false);
+      runtime.config.linkWarmup = savedWarmup;
       // A campaign: its review freezes no link host, its release records its recipients, and every copy links on the link domain.
       const first=await launch();
       assert.equal((await db.query("SELECT draft ? 'linkOrigin' AS frozen FROM sending_campaign_reviews WHERE campaign_id=$1",[first.id])).rows[0].frozen,false);
@@ -60397,11 +60411,22 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await page(new Request(`https://${shared}/unsubscribe/${foreign}`,{headers:{accept:'text/html'}}))).status,404);
       // Glass's activity feed shows the workspace's use of it today.
       assert.ok((await readActivity(runtime)).events.some(e=>e.kind==='link_fallback'&&e.workspace?.id===wid&&e.subject===shared&&e.detail==='4'&&e.tone==='neutral'));
-      // Two slots of this workspace's share remain. Its campaign releases those two, then waits at its cursor.
-      const paced = await launch(), view = async () => ok(await local('GET', `/v1/campaigns/${paced.id}`)).delivery;
+      // Two slots of this workspace's share remain. Pre-launch estimate exposes the link allowance and includes the reset wait.
+      const paced = ok(await local('POST','/v1/campaigns',{name:unique('link-domain'),from,subject:'Links',html:'<p>Fixture.</p>',audience:{listId:list.id}}),201);
+      ok(await local('GET',`/v1/campaigns/${paced.id}/audience`));
+      const preEst = ok(await local('GET',`/v1/campaigns/${paced.id}`)).sendEstimate;
+      assert.deepEqual(preEst.linkAllowance, { today: 6, left: 2, next: 12, days: 2 });
+      assert.ok(preEst.seconds !== null && preEst.seconds >= 86_400, `expected multi-day estimate, got ${preEst.seconds}`);
+      // Launching releases those two, then waits at its cursor with linkDaily populated on campaign and stats views.
+      ok(await local('POST',`/v1/campaigns/${paced.id}/send`,{revision:paced.revision}),202);
+      const view = async () => ok(await local('GET', `/v1/campaigns/${paced.id}`)).delivery;
       await run('campaign.run'); await run('email.dispatch'); await run('campaign.run');
-      const heldBudget = await view();
-      assert.deepEqual([heldBudget.expanded,heldBudget.waiting.reason,heldBudget.waiting.linkHold,await used()], [2,'pacing_window','daily_budget',6]);
+      const heldFull = ok(await local('GET', `/v1/campaigns/${paced.id}`));
+      const heldBudget = heldFull.delivery;
+      assert.deepEqual([heldBudget.expanded,heldBudget.waiting.reason,heldBudget.waiting.linkHold,heldBudget.waiting.linkDaily,await used()], [2,'pacing_window','daily_budget',{ today: 6, next: 12 },6]);
+      assert.deepEqual(ok(await local('GET', `/v1/campaigns/${paced.id}/stats`)).delivery.waiting.linkDaily, { today: 6, next: 12 });
+      assert.deepEqual(heldFull.sendEstimate.linkAllowance, { today: 6, left: 0, next: 12, days: 2 });
+      assert.ok(heldFull.sendEstimate.finishAt && Date.parse(heldFull.sendEstimate.finishAt) >= Date.parse(heldBudget.waiting.until));
       assert.deepEqual(hostsOf(delivered.splice(0)), [shared,shared]);
       error(await marketingTo('link-domain-2@example.net'),429,'LINK_BUDGET_REACHED');
       assert.equal(await used(),6,'A refused admission consumes nothing.');
@@ -60452,11 +60477,13 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(await review(),['not_configured',{hostname:`links.${domain}`,active:false},`https://${shared}`]);
       await db.query("INSERT INTO link_hosts(workspace_id,domain,hostname,status) VALUES ($1,$2,'links.'||$2,'active')",[wid,domain]);
       assert.deepEqual(await review(),['not_configured',{hostname:`links.${domain}`,active:true},`https://links.${domain}`]);
+      // Active own link host bypasses the shared link domain, so linkAllowance is absent even while the shared pool is full.
+      assert.equal('linkAllowance' in ok(await local('GET',`/v1/campaigns/${fitsDraft.id}`)).sendEstimate, false);
       const ownCampaign = await launch(), registered = 'link-domain.example';
       await db.query("INSERT INTO deliverability_checks(kind,subject,status,checked_at,held_at) VALUES ('dbl',$1,'listed',now(),now())",[registered]);
       await run('campaign.run');
       const heldOwn = ok(await local('GET',`/v1/campaigns/${ownCampaign.id}`)).delivery;
-      assert.deepEqual([heldOwn.expanded,heldOwn.waiting.reason,heldOwn.waiting.linkHold], [0,'link_record','blocklist']);
+      assert.deepEqual([heldOwn.expanded,heldOwn.waiting.reason,heldOwn.waiting.linkHold,'linkDaily' in heldOwn.waiting], [0,'link_record','blocklist',false]);
       error(await marketingTo('link-domain-1@example.net'),429,'LINK_DOMAIN_HELD');
       // A scheduled message is judged on release, not on its scheduling day.
       const later = ok(await local('POST','/v1/emails/send',{from,to:'link-domain-2@example.net',subject:'Scheduled',text:'Later',kind:'marketing',scheduledAt:new Date(Date.now()+3600000).toISOString()}),202);

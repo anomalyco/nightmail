@@ -115,6 +115,7 @@ type ReviewDisplayPart<T> = { data: T; error?: never } | { data?: never; status:
 export interface CampaignReviewDisplay {
   audience: ReviewDisplayPart<Omit<AudiencePreview, 'contacts'>>
   check: ReviewDisplayPart<SendabilityReport> | null
+  sendEstimate?: CampaignSendEstimate | null
 }
 export type CampaignPreview = { html: string; text: string }
 // A campaign's last stored count, as the list returns it (null until one exists); listing never counts.
@@ -129,11 +130,13 @@ export interface Campaign { stats?: CampaignListStats | null; counts?: { total: 
 // rateShare is the fraction (0.05–1) of the SES per-second send rate the campaign may use; 1 is the full rate.
 export interface CampaignPacing { perDay: number | null; autoPause: boolean; rateShare?: number; windowStartedAt: ISODate | null; windowExpanded: number; nextWindowAt: ISODate | null; plan?: number[] | null; batch?: number | null
   held?: { since: ISODate; batch: number; why: ('bounces' | 'complaints' | 'blocklist')[]; toGrow: string } | null }
-export interface CampaignDelivery { stoppedDomains?: { domain: string; stoppedAt: ISODate }[]; total: number; prepared: number; expanded: number; canceled: number; error: { code: string; message: string } | null; pacing?: CampaignPacing; pausedAt?: ISODate | null; pauseReason?: { code: string; message: string } | null; waiting?: { reason: 'pacing_window' | 'ses_daily_quota' | 'hosted_daily_quota' | 'list_probe' | 'balance' | 'feedback_lag' | 'ramp' | 'link_record'; linkHold?: 'daily_budget' | 'blocklist'; until: ISODate } | null; feedbackLag?: { oldestMs: number; lane: 'routine' | 'priority' } | null }
+export interface CampaignLinkDaily { today: number; next: number }
+export interface CampaignLinkAllowance { today: number; left: number; next: number; days: number }
+export interface CampaignDelivery { stoppedDomains?: { domain: string; stoppedAt: ISODate }[]; total: number; prepared: number; expanded: number; canceled: number; error: { code: string; message: string } | null; pacing?: CampaignPacing; pausedAt?: ISODate | null; pauseReason?: { code: string; message: string } | null; waiting?: { reason: 'pacing_window' | 'ses_daily_quota' | 'hosted_daily_quota' | 'list_probe' | 'balance' | 'feedback_lag' | 'ramp' | 'link_record'; linkHold?: 'daily_budget' | 'blocklist'; linkDaily?: CampaignLinkDaily; until: ISODate } | null; feedbackLag?: { oldestMs: number; lane: 'routine' | 'priority' } | null }
 // The API's Campaign.sendEstimate: what is left to release, the region's planned rate, where the sender is on the ramp
 // (api/src/standing-model.ts RAMP; step counts from 1) and when the last recipient is expected to go out.
 export interface CampaignRamp { step: number; steps: number; ceilingPerHour: number; startedAt: ISODate | null; released: number }
-export interface CampaignSendEstimate { recipients: number | null; ratePerSecond: number | null; ramp: CampaignRamp | null; seconds: number | null; finishAt: ISODate | null }
+export interface CampaignSendEstimate { recipients: number | null; ratePerSecond: number | null; ramp: CampaignRamp | null; linkAllowance?: CampaignLinkAllowance; seconds: number | null; finishAt: ISODate | null }
 export interface CampaignPacingInput { perDay: number | null; autoPause?: boolean; rateShare?: number }
 type CampaignRate = { value: number | null; numerator: number; denominator: number }
 // Lifetime distinct email outcomes (GET /v1/campaigns/{id}/stats); outcomes overlap and simulated mail is counted separately.

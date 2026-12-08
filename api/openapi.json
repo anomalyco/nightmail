@@ -6506,6 +6506,24 @@
                 ],
                 "description": "When present, the daily pacing window is the shared link allowance, or the link record is held for operator review."
               },
+              "linkDaily": {
+                "type": "object",
+                "properties": {
+                  "today": {
+                    "type": "integer",
+                    "description": "This workspace’s share of the shared link domain’s allowance today."
+                  },
+                  "next": {
+                    "type": "integer",
+                    "description": "This workspace’s share of the shared link domain’s allowance at the next 00:00 UTC reset."
+                  }
+                },
+                "required": [
+                  "today",
+                  "next"
+                ],
+                "description": "Present when linkHold is daily_budget: this workspace’s daily recipient share today and at the next 00:00 UTC reset."
+              },
               "until": {
                 "type": "string"
               }
@@ -6598,12 +6616,40 @@
           "ramp": {
             "$ref": "#/components/schemas/CampaignRamp"
           },
+          "linkAllowance": {
+            "type": "object",
+            "properties": {
+              "today": {
+                "type": "integer",
+                "description": "This workspace’s share of the shared link domain’s allowance today."
+              },
+              "left": {
+                "type": "integer",
+                "description": "Recipients left in this workspace’s shared link allowance today."
+              },
+              "next": {
+                "type": "integer",
+                "description": "This workspace’s share of the shared link domain’s allowance at the next 00:00 UTC reset."
+              },
+              "days": {
+                "type": "integer",
+                "description": "Estimated UTC days to release the remaining recipients under the shared link warm-up allowance, capped at 60."
+              }
+            },
+            "required": [
+              "today",
+              "left",
+              "next",
+              "days"
+            ],
+            "description": "Present when the campaign’s links go on the shared link domain and today’s remaining link allowance is smaller than the recipient count."
+          },
           "seconds": {
             "type": [
               "integer",
               "null"
             ],
-            "description": "How long releasing the recipients left takes from when it starts (the campaign's last change, updatedAt, or scheduledAt): from the ramp, the daily cap (pacing.perDay), the rate share and the region's send rate. A draft is estimated without a daily cap at the full rate. An estimate: it assumes clean, prompt feedback and leaves out the list probe's wait, quota holds and other mail sharing the rate. Null when it cannot be told (no audience count or send rate yet)."
+            "description": "How long releasing the recipients left takes from when it starts (the campaign's last change, updatedAt, or scheduledAt): from the ramp, the daily cap (pacing.perDay), the shared link domain's daily allowance when it applies, the rate share and the region's send rate. A draft is estimated without a daily cap at the full rate. An estimate: it assumes clean, prompt feedback and leaves out the list probe's wait, quota holds and other mail sharing the rate. Null when it cannot be told (no audience count or send rate yet)."
           },
           "finishAt": {
             "type": [

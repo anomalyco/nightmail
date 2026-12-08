@@ -1,6 +1,7 @@
 import { Checkbox, Field, Tabs, Textarea } from '../../components/ui'
 import { date, number, percent } from '../../lib/format'
-import type { CampaignReadiness } from '../../data/types'
+import type { CampaignLinkAllowance, CampaignReadiness } from '../../data/types'
+import { linkAllowanceLine } from './CampaignProgress'
 
 // Review's send readiness (the API's CampaignReadiness, api/src/standing-model.ts RAMP.readiness): the verdict and why,
 // the recommended daily batches with their dates and finish, what it was judged by, and, where a ramp is required and the
@@ -35,8 +36,8 @@ export type Consent = { confirmed: boolean; source: string }
 
 const readyRedundant = new Set(['NEW_DOMAIN', 'NEW_HERE', 'NO_HISTORY'])
 
-export function ReadinessPanel({ readiness, start, choice, onChoice, consent, onConsent, needsConsent, disabled, checksToFix = 0 }: { readiness: CampaignReadiness; start: number; choice: PlanChoice; onChoice: (choice: PlanChoice) => void;
-  consent: Consent; onConsent: (consent: Consent) => void; needsConsent: boolean; disabled: boolean; checksToFix?: number }) {
+export function ReadinessPanel({ readiness, start, choice, onChoice, consent, onConsent, needsConsent, disabled, checksToFix = 0, linkAllowance }: { readiness: CampaignReadiness; start: number; choice: PlanChoice; onChoice: (choice: PlanChoice) => void;
+  consent: Consent; onConsent: (consent: Consent) => void; needsConsent: boolean; disabled: boolean; checksToFix?: number; linkAllowance?: CampaignLinkAllowance }) {
   const { verdict, plan, list, domain } = readiness
   const share = (part: number | null) => part === null || !list.recipients ? null : percent(part / list.recipients, 0)
   const listLine = [`${number(list.recipients)} ${list.recipients === 1 ? 'recipient' : 'recipients'}`, list.risky ? `${number(list.risky)} risky skipped` : null,
@@ -53,7 +54,7 @@ export function ReadinessPanel({ readiness, start, choice, onChoice, consent, on
         <ol className="send-plan" aria-label="Daily batches">
           {plan.batches.map((batch, day) => <li key={day}><span>{day === 0 && start <= Date.now() + 60_000 ? `Today, ${dayLabel(start)}` : dayLabel(start + day * DAY_MS)}</span><span>{number(batch)}</span></li>)}
         </ol>
-        {plan.seconds !== null && <p className="review-detail">Estimated finish {finishLabel(start + plan.seconds * 1000)}. Sending pauses by itself if bounces or complaints climb.</p>}
+        {plan.seconds !== null && <p className="review-detail">Estimated finish {finishLabel(start + plan.seconds * 1000)}.{linkAllowance && (linkAllowance.left < (plan.batches[0] ?? Infinity) || linkAllowance.days > plan.batches.length) ? ` ${linkAllowanceLine(linkAllowance, list.recipients)}` : ''} Sending pauses by itself if bounces or complaints climb.</p>}
       </>}
     </>}
     {needsConsent && <div className="send-consent">

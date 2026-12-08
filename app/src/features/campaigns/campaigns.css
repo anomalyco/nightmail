@@ -166,6 +166,7 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 .campaign-audience-summary > .campaign-progress-bar { margin-block: var(--space-8); }
 /* One reserved status row while preparing, sending, or paused so waiting/lag lines never shift layout (CLS 0). */
 .campaign-status-line { min-height: 20px; height: 20px; line-height: 20px; margin: 0 0 var(--space-4); overflow: clip; text-overflow: ellipsis; white-space: nowrap; }
+.campaign-status-line--wrap { height: auto; overflow: visible; white-space: normal; text-wrap: pretty; }
 /* A summary line is a metric row: the label, then its mono figure on the right; rows part by their 32px rhythm, no rule. */
 .campaign-summary-line { display: flex; align-items: center; justify-content: space-between; gap: var(--space-16); min-height: 32px; }
 .campaign-summary-line > :last-child { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }

@@ -111,7 +111,7 @@ export function registerCampaigns(app: App) {
     const a = actor(c), row = await findCampaign(c.env.db, a, c.req.valid('param').id);
     // Queued before the read, so one that runs out of time is answered from the count next time.
     if (statsDue(row)) await c.env.db.execute(queueCampaignStats(campaignRef(a, row.id)));
-    return c.json(CampaignStats.parse((await budgetedRead(c.env.db, db => campaignStats(db, a, [row]), readLimit(READ_LIMIT.campaignStats))).get(row.id)!), 200);
+    return c.json(CampaignStats.parse((await budgetedRead(c.env.db, db => campaignStats(db, a, [row], c.env.config), readLimit(READ_LIMIT.campaignStats))).get(row.id)!), 200);
   });
   app.openapi(createRoute({ method: 'get', path: '/v1/campaign-content-guide', operationId: 'getCampaignContentGuide', description: 'The complete campaign and template content vocabulary, personalization syntax, restrictions and examples as Markdown. Read it once before writing or editing html.', tags: ['Campaigns'], security, responses: { 200: response(CampaignContentGuide), ...errors } }), async c => {
     actor(c);
@@ -142,7 +142,10 @@ export function registerCampaigns(app: App) {
       reviewPart(c, savedCampaignAudience(c.env, a, saved.row, shared, input.data.readiness === 'true')),
       input.data.check === 'true' ? reviewPart(c, campaignAdvisory(c.env, a, saved, shared)) : null,
     ]);
-    return c.json({ audience, check }, 200);
+    const sendEstimate = audience.data
+      ? (await sendEstimates(c.env, c.env.db, a, [{ ...saved.row, audienceEstimate: audience.data.eligible }])).get(saved.row.id) ?? null
+      : undefined;
+    return c.json({ audience, check, ...(sendEstimate !== undefined ? { sendEstimate } : {}) }, 200);
   });
   app.openapi(createRoute({ method: 'get', path: '/v1/campaigns/{id}/preview-image', operationId: 'renderCampaignPreviewImage', description: 'Renders the saved campaign draft as a full-page, 720 px wide PNG for visual review. Inline CID images are embedded; remote HTTPS images are loaded by the isolated renderer.' + PREVIEW_ROUTE_NOTE, tags: ['Campaigns'], security, request: { params: IdParams }, responses: { ...previewResponses(CampaignPreviewImage), ...errors } }), async c => {
     refuseHead(c);

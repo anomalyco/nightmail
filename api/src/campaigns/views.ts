@@ -12,7 +12,7 @@ import { roomName } from './room-protocol.js';
 import { realDestination, CAMPAIGN_TESTS } from '../sending/hosted-sending.js';
 import { emails, type EmailStatus, campaigns, type CampaignDraft, type ReviewedRecipient } from '../db/sending.js';
 import { postalAddressOf } from '../sending/outbound-content.js';
-import { linkReview, linkChoice, foundLinkOrigin } from '../domains/link-domains.js';
+import { linkBudget, linkReview, linkChoice, foundLinkOrigin, sharedLinkEstimate, type LinkBudget } from '../domains/link-domains.js';
 import { type CheckMail, splitMailbox } from '../sending/sendability/schema.js';
 import { type RampAt, rampStart, RAMP, estimateFinish, judgeReadiness, rampLines, type ReadinessReason, LEGACY_READINESS_REASONS, LEGACY_REASON } from '../standing-model.js';
 import { sentUntrustedContent, Email, type CampaignDraftSummary, scope, type StoppedDomain, emptyCounts, deliveryView, SendEstimate, limitsTable, sharedConnection, DAY_MS, CampaignReadiness, loadCampaignBlocks, campaignWhere, AudienceCounts, unsubscribePlaceholder, CAMPAIGN_RENDERER_VERSION, loadParse5, SendInput, campaignSendRegion } from '../sending/schemas.js';
@@ -67,7 +67,12 @@ export const CAMPAIGN_PROGRESS_NOTE = `For every credential, counts may be up to
 // A list read (read without detail) carries no send estimate; getCampaign and the responses about one campaign do.
 export async function campaignViews<T extends CampaignRow>(runtime: Runtime, a: Actor, rows: T[], read?: { origin: string; detail?: boolean }, db: DbExecutor = runtime.db) {
   if (!rows.length) return [];
-  const estimates = !read || read.detail ? await sendEstimates(runtime, db, a, rows) : null;
+  const needLinkDaily = rows.some(row => row.waitingReason === 'link_budget');
+  const sharedBudget = runtime.config.linkHost && runtime.config.linkWarmup && (needLinkDaily || !read || read.detail)
+    ? await linkBudget(db, runtime.config, a.workspaceId)
+    : null;
+  const linkDaily = needLinkDaily && sharedBudget ? { today: sharedBudget.share, next: sharedBudget.nextShare } : null;
+  const estimates = !read || read.detail ? await sendEstimates(runtime, db, a, rows, sharedBudget) : null;
   let grouped: { campaignId: string | null; status: EmailStatus; count: number }[];
   if (a.domains.length) {
     grouped = [];
@@ -105,7 +110,7 @@ export async function campaignViews<T extends CampaignRow>(runtime: Runtime, a: 
   return rows.map(row => {
     const counts = emptyCounts();
     for (const item of grouped) if (item.campaignId === row.id) { counts.byStatus[item.status] = Number(item.count); counts.total += Number(item.count); }
-    return { ...campaignTimes(row), url: campaignUrl(runtime, row), counts, delivery: deliveryView(row, lag, stopped.get(row.id)), ...estimates ? { sendEstimate: estimates.get(row.id) ?? null } : {} };
+    return { ...campaignTimes(row), url: campaignUrl(runtime, row), counts, delivery: deliveryView(row, lag, stopped.get(row.id), linkDaily), ...estimates ? { sendEstimate: estimates.get(row.id) ?? null } : {} };
   });
 }
 /**
@@ -114,12 +119,28 @@ export async function campaignViews<T extends CampaignRow>(runtime: Runtime, a: 
  * the region's planned rate and whether the ramp applies, and one more for the workspace's history while the campaign
  * has not taken its place on the ramp yet (its first release decides it).
  */
-export async function sendEstimates(runtime: Runtime, db: DbExecutor, a: Actor, rows: CampaignRow[]) {
+export async function sendEstimates(runtime: Runtime, db: DbExecutor, a: Actor, rows: CampaignRow[], preloadedBudget?: LinkBudget | null) {
   const estimates = new Map<string, z.infer<typeof SendEstimate> | null>();
+  const linkPolicy = runtime.config.linkHost && runtime.config.linkWarmup ? runtime.config.linkWarmup : null;
+  let budgetPromise: Promise<LinkBudget | null> | null = preloadedBudget !== undefined ? Promise.resolve(preloadedBudget) : null;
+  const sharedByFrom = new Map<string, Promise<boolean>>();
+  const usesSharedLink = (row: CampaignRow, draft: Pick<CampaignDraft, 'from' | 'requiredNotice'>) => {
+    if (!linkPolicy || draft.requiredNotice) return Promise.resolve(false);
+    if (row.waitingReason === 'link_budget') return Promise.resolve(true);
+    if (!draft.from) return Promise.resolve(false);
+    const key = draft.from.toLowerCase();
+    let check = sharedByFrom.get(key);
+    if (!check) {
+      check = linkChoice(runtime, db, a.workspaceId, draft.from).then(choice => choice.shared?.host === runtime.config.linkHost, () => false);
+      sharedByFrom.set(key, check);
+    }
+    return check;
+  };
   for (const row of rows) {
     const editable = campaignEditable(row), held = !editable && (row.state === 'paused' || row.state === 'failed');
     if (!editable && !held && !(CAMPAIGN_RUNNING as readonly string[]).includes(row.state)) { estimates.set(row.id, null); continue; }
-    const region = (row.draft as Pick<CampaignDraft, 'region'>).region;
+    const draft = row.draft as Pick<CampaignDraft, 'region' | 'from' | 'requiredNotice'>;
+    const region = draft.region;
     const [info] = (await db.execute<{ rate: number; hosted: boolean }>(sql`SELECT coalesce((SELECT max_send_rate FROM ${limitsTable(runtime)} WHERE workspace_id=${a.workspaceId} AND region=${region}),0)::float8 AS rate,
       ${runtime.config.multiTenant ? sharedConnection(a.workspaceId) : sql`false`} AS hosted`)).rows;
     const rate = Number(info?.rate ?? 0);
@@ -131,12 +152,24 @@ export async function sendEstimates(runtime: Runtime, db: DbExecutor, a: Actor, 
       if (step < RAMP.steps.length) ramp = { step, startedAt, released: startedAt === null ? 0 : Math.max(0, row.expanded - row.rampFrom) };
     }
     const recipients = editable ? row.audienceEstimate : Math.max(0, row.total - row.expanded);
+    let linkEst: ReturnType<typeof sharedLinkEstimate> = null;
+    let linkUntilMs: number | null = null;
+    if (linkPolicy && recipients !== null && recipients > 0 && await usesSharedLink(row, draft)) {
+      budgetPromise ??= linkBudget(db, runtime.config, a.workspaceId);
+      const budget = await budgetPromise;
+      if (budget) {
+        linkEst = sharedLinkEstimate(linkPolicy, budget, recipients);
+        linkUntilMs = Date.parse(budget.until);
+      }
+    }
     // As of the campaign's last change (a draft's as a duration), so reading it twice gives the same answer.
     const scheduled = row.scheduledAt && row.expanded === 0 ? Date.parse(row.scheduledAt) : NaN, start = editable ? 0 : Math.max(Date.parse(row.updatedAt), scheduled || 0);
     const finish = recipients === null ? null : estimateFinish({ recipients, start, ratePerSecond: rate,
-      ...editable ? {} : { rateShare: row.rateShare, perDay: row.pacePlan?.length ? row.pacePlan : row.pacePerDay, day: { startedAt: row.windowStartedAt ? Date.parse(row.windowStartedAt) : null, released: row.windowExpanded, index: row.windowIndex } }, ramp });
+      ...editable ? {} : { rateShare: row.rateShare, perDay: row.pacePlan?.length ? row.pacePlan : row.pacePerDay, day: { startedAt: row.windowStartedAt ? Date.parse(row.windowStartedAt) : null, released: row.windowExpanded, index: row.windowIndex } }, ramp,
+      link: linkEst ? { resetAt: editable ? DAY_MS : linkUntilMs!, daily: linkEst.daily } : null });
     estimates.set(row.id, SendEstimate.parse({ recipients, ratePerSecond: rate > 0 ? rate : null, seconds: finish === null ? null : Math.round((finish - start) / 1000),
       finishAt: finish === null || editable || held ? null : new Date(finish).toISOString(),
+      ...(linkEst ? { linkAllowance: linkEst.estimate } : {}),
       ramp: ramp && { step: ramp.step + 1, steps: RAMP.steps.length, ceilingPerHour: RAMP.steps[ramp.step]!.ceilingPerHour, startedAt: ramp.startedAt === null ? null : new Date(ramp.startedAt).toISOString(), released: ramp.released } }));
   }
   return estimates;
@@ -239,7 +272,9 @@ async function reviewSend(runtime: Runtime, db: DbExecutor, a: Actor, row: { id:
     blocklisted: !!f!.blocked_day && !(f!.last_clean_done && f!.last_clean_done.slice(0, 10) > f!.blocked_day), blocklistUncounted: !!f!.uncounted });
   const batches = judged.plan, first = batches[0] ?? 0, fmt = (v: number) => v.toLocaleString('en-US'), share = (v: number, of: number) => `${(100 * v / of).toFixed(of && v / of < 0.1 ? 1 : 0)}%`;
   const rampAt = live ? rampStart(await rampHistory(db, a.workspaceId)) : RAMP.steps.length;
-  const seconds = batches.length > 1 ? estimateFinish({ recipients: n, start: 0, ratePerSecond: Number(f!.rate), perDay: batches, ramp: rampAt < RAMP.steps.length ? { step: rampAt, startedAt: null, released: 0 } : null }) : null;
+  const sharedLink = !row.draft.requiredNotice && !!runtime.config.linkHost && !!runtime.config.linkWarmup && links.origin === `https://${runtime.config.linkHost}`;
+  const linkPlan = sharedLink && batches.length > 1 ? await linkBudget(db, runtime.config, a.workspaceId).then(b => b ? sharedLinkEstimate(runtime.config.linkWarmup!, b, n) : null) : null;
+  const seconds = batches.length > 1 ? estimateFinish({ recipients: n, start: 0, ratePerSecond: Number(f!.rate), perDay: batches, ramp: rampAt < RAMP.steps.length ? { step: rampAt, startedAt: null, released: 0 } : null, link: linkPlan ? { resetAt: DAY_MS, daily: linkPlan.daily } : null }) : null;
   const ago = (days: number | null) => days === null ? 'recently' : days === 0 ? 'today' : days === 1 ? 'yesterday' : `${fmt(days)} days ago`;
   const month = (at: string | null) => at ? new Date(at + 'T00:00:00Z').toLocaleString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }) : 'an unknown date';
   const messages: Record<ReadinessReason, () => string> = {
@@ -272,7 +307,7 @@ async function reviewSend(runtime: Runtime, db: DbExecutor, a: Actor, row: { id:
   return CampaignReadiness.parse({ verdict: judged.verdict, summary, reasons: legacy, findings,
     domain: { name: domain, firstSeenAt: f!.first_seen ? new Date(f!.first_seen).toISOString() : null, ageDays, dmarc,
       mailFrom: f!.mail_from === 'SUCCESS' ? 'verified' : f!.mail_from === 'PENDING' ? 'pending' : f!.mail_from === 'FAILED' || f!.mail_from === 'TEMPORARY_FAILURE' ? 'failed' : 'not_configured',
-      ...(!row.draft.requiredNotice && runtime.config.linkHost && runtime.config.linkWarmup && links.origin === `https://${runtime.config.linkHost}` ? { sharedLinkPacing: true } : {}),
+      ...(sharedLink ? { sharedLinkPacing: true } : {}),
       linkHost: 'not_configured', ownLinkHost: links.own, linkOrigin: links.origin, registeredAt: reg?.at ?? null, registeredDays: reg?.days ?? null, linkDomain: link },
     history: { workspace: { largestSend: f!.ws_largest, firstSentAt: f!.first_sent ? new Date(f!.first_sent).toISOString() : null, usualDay, sent: wsAccepted, bounceRate: rate(Number(f!.ws_bounced ?? 0), wsAccepted), complaintRate: rate(Number(f!.ws_complained ?? 0), wsAccepted) },
       domain: { largestSend: f!.dom_largest, sent: f!.dom_accepted, bounceRate: rate(f!.dom_bounced, f!.dom_accepted), complaintRate: rate(f!.dom_complained, f!.dom_accepted) } },
