@@ -27,7 +27,7 @@ import { plusBase } from '../mailbox/routing-match.js';
 import { dmarcForwardable } from '../mailbox/ingest/receipts.js';
 import { chargeManualDelivery, JobDeferred, MANUAL_DELIVERY_BUDGET } from '../core/jobs.js';
 import { detachDestination, enableRouting, RoutingKey } from '../mailbox/routing.js';
-import { endpointPolicy, DEFAULT_POLICY, type EndpointPolicy } from '../rituals/retry.js';
+import { beforeSending, endpointPolicy, DEFAULT_POLICY, type EndpointPolicy } from '../rituals/retry.js';
 import { endpointCall, endpointPayloads, type EndpointType } from '../ritual-schema.js';
 import { legacyWebhookFormat, loopHeader, productName, webhookFormat } from '../brand.js';
 import { recipientPage } from '../recipient-page.js';
@@ -990,7 +990,7 @@ export async function sendToEndpoint(runtime: Runtime, w: string, h: ClaimedWebh
   if (h.type === undefined || h.type === 'webhook') return (await import('../mailbox/inbound/webhook.js')).deliverInboundWebhook(runtime, w, h);
   const event = h.payload as { messageId: string; type: string; ritualBody?: unknown; grants?: string[]; data: { recipients?: string[]; junk?: boolean } },
     endpointId = h.webhook_id;
-  const d = (await runtime.db.execute<{ type: EndpointType; encrypted_target: string; request_from: string | null }>(sql`SELECT type,encrypted_target,request_from FROM mailbox_webhooks WHERE workspace_id=${w} AND id=${endpointId} AND type<>'webhook' AND verified AND declined_at IS NULL`)).rows[0];
+  const d = await beforeSending(async () => (await runtime.db.execute<{ type: EndpointType; encrypted_target: string; request_from: string | null }>(sql`SELECT type,encrypted_target,request_from FROM mailbox_webhooks WHERE workspace_id=${w} AND id=${endpointId} AND type<>'webhook' AND verified AND declined_at IS NULL`)).rows[0]);
   if (!d || event.type !== 'message.received' || event.data.junk || !event.data.recipients?.length)
     throw new ApiError(422, 'CONNECTOR_UNAVAILABLE', 'Only confirmed endpoints receive routed, non-junk mail.');
   const value = await decrypt(runtime, d.encrypted_target, targetBinding(w, endpointId));

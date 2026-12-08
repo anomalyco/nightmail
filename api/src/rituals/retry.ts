@@ -50,3 +50,14 @@ export function endpointPolicy(type: EndpointType, row?: { per_minute?: number |
 }
 /** Whether an attempt whose outcome is unknown (timeout, dropped connection, lost worker) may be sent again. */
 export const replaySafe = (policy: EndpointPolicy) => policy.idempotent || policy.retryOnTimeout;
+const unsent = new WeakSet<object>();
+/**
+ * Work an endpoint delivery does before its request leaves: reading the endpoint and the message (its raw copy from
+ * storage too) and the endpoint's headers. A failure there (a database or storage error) sent nothing, so the action fence
+ * retries it instead of recording an unknown outcome, which an endpoint that doesn't replay fails for good (ACTION_UNKNOWN).
+ */
+export async function beforeSending<T>(work: () => Promise<T>): Promise<T> {
+  try { return await work(); }
+  catch (e) { if (e !== null && typeof e === 'object') unsent.add(e); throw e; }
+}
+export const failedBeforeSending = (e: unknown) => e !== null && typeof e === 'object' && unsent.has(e);

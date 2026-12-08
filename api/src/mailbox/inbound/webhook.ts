@@ -8,6 +8,7 @@ import { safeForwardHtml } from '../send.js';
 import { readableMailboxKey } from '../setup.js';
 import { withMailObjects } from '../objects.js';
 import { decrypt, hmac, postWebhook, webhookSecret, webhookUrl } from '../../webhooks/crypto.js';
+import { beforeSending } from '../../rituals/retry.js';
 import { legacyWebhookFormat, productName, webhookUserAgent } from '../../brand.js';
 
 const s3commands = lazyModule(() => import('@aws-sdk/client-s3'));
@@ -214,7 +215,7 @@ async function send(runtime: Runtime, w: string, h: ClaimedWebhook, secret: stri
   else if ((format === 'inbound' || include.length) && event.messageId) {
     const { message, parts, raw } = example
       ? { message: { ...EXAMPLE.message, receivedAt: event.createdAt }, parts: [], raw: EXAMPLE.raw }
-      : await loadMessage(runtime, w, event.messageId, format === 'inbound' || include.includes('raw'));
+      : await beforeSending(() => loadMessage(runtime, w, event.messageId!, format === 'inbound' || include.includes('raw')));
     const root = `${runtime.config.publicUrl.replace(/\/$/, '')}/v1/inbound/messages/${encodeURIComponent(message.id)}`;
     if (format === 'inbound') {
       const text = truncateUtf8(message.text ?? '', BODY_INLINE_LIMIT),

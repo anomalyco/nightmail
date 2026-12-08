@@ -2,7 +2,7 @@ import { sql } from 'drizzle-orm';
 import { ApiError } from '../core/errors.js';
 import type { DbExecutor, Runtime, ClaimedWebhook } from '../core/types.js';
 import { JobDeferred } from '../core/jobs.js';
-import { ActionRetry, endpointPolicy, replaySafe, retryAfterMs } from '../rituals/retry.js';
+import { ActionRetry, endpointPolicy, failedBeforeSending, replaySafe, retryAfterMs } from '../rituals/retry.js';
 import type { EndpointType } from '../ritual-schema.js';
 export { ActionRetry } from '../rituals/retry.js';
 
@@ -92,6 +92,8 @@ export async function deliverEndpoint(runtime: Runtime, w: string, h: ClaimedWeb
     // The breaker deferred it: nothing left, so the fence's count of attempts goes back down.
     if (e instanceof JobDeferred) { await runtime.db.execute(sql`UPDATE mail_action_attempts SET state='retry',attempts=greatest(attempts-1,0) WHERE workspace_id=${w} AND delivery_id=${h.delivery_id}`); throw keepAttempts(e); }
     if (e instanceof ApiError) { await mark('retry'); throw e.retryable ? new ActionRetry(e.code) : e; }
+    // Failed while reading what to send (beforeSending): it fails as the same error does for a plain subscription.
+    if (failedBeforeSending(e)) { await mark('retry'); throw e; }
     if (notSent(e)) { await mark('retry'); throw new ActionRetry('DESTINATION_UNREACHABLE'); }
     await mark('unknown');
     if (replaySafe(fence.policy)) throw new ActionRetry('ACTION_UNKNOWN');

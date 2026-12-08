@@ -9,7 +9,7 @@ import { digest, rowId } from '../core/http.js';
 import { log } from '../log.js';
 import { type Actor, type Ctx, type Permission, type DbExecutor, type Runtime, type Config, type Database, withoutVerdict } from '../core/types.js';
 import { JobDeferred, noteEnqueued } from '../core/jobs.js';
-import { retryAfterMs } from '../rituals/retry.js';
+import { beforeSending, retryAfterMs } from '../rituals/retry.js';
 import { webhookSecretBinding as mailboxSecretBinding } from '../mailbox/events.js';
 import { jobs } from '../db/core.js';
 import { endpoints } from '../db/mailbox.js';
@@ -76,7 +76,7 @@ export async function postWebhook(runtime: Runtime, url: string, headers: Record
   // Nothing leaves while the breaker is open: return only this claim's attempt. Resetting the count let every delivery to an
   // endpoint that always times out retry forever (three real tries per window, the rest deferred back to attempt 0).
   if(prior && prior.count>=3 && prior.until>Date.now())throw new JobDeferred(new Date(prior.until).toISOString(),undefined,true);
-  const custom = await readWebhookHeaders(runtime, encryptedHeaders, binding);
+  const custom = await beforeSending(() => readWebhookHeaders(runtime, encryptedHeaders, binding));
   const merged = new Headers();
   for (const { name, value } of custom.headers) if (!reservedHeader.test(name)) merged.set(name, value);
   for (const [name, value] of Object.entries(headers)) merged.set(name, value);
