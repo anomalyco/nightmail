@@ -6621,15 +6621,15 @@
             "properties": {
               "today": {
                 "type": "integer",
-                "description": "This workspace’s share of the shared link domain’s allowance today."
+                "description": "This workspace’s share of the shared link domain’s allowance on the first day it sends."
               },
               "left": {
                 "type": "integer",
-                "description": "Recipients left in this workspace’s shared link allowance today."
+                "description": "Recipients left in this workspace’s own share on the first day it sends (today’s share minus this workspace’s use today, or the full share for a future scheduled day)."
               },
               "next": {
                 "type": "integer",
-                "description": "This workspace’s share of the shared link domain’s allowance at the next 00:00 UTC reset."
+                "description": "This workspace’s share of the shared link domain’s allowance at the next 00:00 UTC reset after the first day it sends."
               },
               "days": {
                 "type": "integer",
@@ -6642,7 +6642,7 @@
               "next",
               "days"
             ],
-            "description": "Present when the campaign’s links go on the shared link domain and today’s remaining link allowance is smaller than the recipient count."
+            "description": "Present when the campaign’s links go on the shared link domain and this workspace’s remaining share on the first day it sends is smaller than the recipient count."
           },
           "seconds": {
             "type": [

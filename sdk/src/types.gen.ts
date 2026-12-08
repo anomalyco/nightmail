@@ -2770,19 +2770,19 @@ export type CampaignSendEstimate = {
     ratePerSecond: number | null;
     ramp: CampaignRamp;
     /**
-     * Present when the campaign’s links go on the shared link domain and today’s remaining link allowance is smaller than the recipient count.
+     * Present when the campaign’s links go on the shared link domain and this workspace’s remaining share on the first day it sends is smaller than the recipient count.
      */
     linkAllowance?: {
         /**
-         * This workspace’s share of the shared link domain’s allowance today.
+         * This workspace’s share of the shared link domain’s allowance on the first day it sends.
          */
         today: number;
         /**
-         * Recipients left in this workspace’s shared link allowance today.
+         * Recipients left in this workspace’s own share on the first day it sends (today’s share minus this workspace’s use today, or the full share for a future scheduled day).
          */
         left: number;
         /**
-         * This workspace’s share of the shared link domain’s allowance at the next 00:00 UTC reset.
+         * This workspace’s share of the shared link domain’s allowance at the next 00:00 UTC reset after the first day it sends.
          */
         next: number;
         /**

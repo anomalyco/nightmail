@@ -23,7 +23,7 @@ import { withBoundedRead } from '../core/read-bounds.js';
 import { rampLines } from '../standing-model.js';
 import { CampaignCreate, Campaign, keyed, draftRegion, draftSender, draftAudience, emptyCounts, campaignReplay, CampaignQuery, CampaignSummary, pageBinding, campaignWhere, READ_LIMIT, findCampaign, LARGE_READ_RESERVE_THRESHOLD, STATS_NOTE, CampaignStats, CampaignContentGuide, loadCampaignBlocks, CampaignPreview, AudienceCounts, CampaignPreviewImage, CampaignState, CampaignUpdate, scope, CampaignArchive, now, Removed, screenBytes, SCREEN, TestCampaign, Receipt, unsubscribePlaceholder, CAMPAIGN_POSTAL_NOTE, CAMPAIGN_SCREEN_NOTE, CAMPAIGN_CAPTURE_NOTE, CampaignSend, CampaignQueued, CampaignSchedule, CampaignCanceled, type CampaignChange, sendingOnly, controlCampaign, pausing, sharedConnection } from '../sending/schemas.js';
 import { statsDue, storedStats, queueCampaignsStats, listedStats, queueCampaignStats, campaignStats } from './stats.js';
-import { assertBlockContent, sendEstimates, campaignUrl, CAMPAIGN_PROGRESS_CACHE_SECONDS, CAMPAIGN_PROGRESS_SCOPE, campaignSummaryColumns, campaignViews, CAMPAIGN_PROGRESS_NOTE, agentVisit, campaignWithFooter, previewParts, savedCampaignAudience, editable, displayAudience, reviewPart, campaignAdvisory, campaignStateColumns, campaignTimes, campaignMessage, admitCampaignTest } from './views.js';
+import { assertBlockContent, linkBudgetLoader, sendEstimates, campaignUrl, CAMPAIGN_PROGRESS_CACHE_SECONDS, CAMPAIGN_PROGRESS_SCOPE, campaignSummaryColumns, campaignViews, CAMPAIGN_PROGRESS_NOTE, agentVisit, campaignWithFooter, previewParts, savedCampaignAudience, editable, displayAudience, reviewPart, campaignAdvisory, campaignStateColumns, campaignTimes, campaignMessage, admitCampaignTest } from './views.js';
 import { linkAttachments, attachmentRows, bytesDigest } from '../sending/mime.js';
 import { draftTopic, requiredNoticesAllowed, claimedSend, sendCall, footerParts, type Outgoing, mayScreenAtAccept, prepareFrontDoor } from '../sending/front-door.js';
 import { campaignThrough, unknownSenderField } from '../senders/gate.js';
@@ -138,12 +138,13 @@ export function registerCampaigns(app: App) {
     editable(saved.row, input.data.revision);
     const spec = AudienceSpec.safeParse(saved.row.draft.audience);
     const shared = spec.success ? displayAudience(c.env, a, saved.row.draft, spec.data) : undefined;
+    const loadLinkBudget = linkBudgetLoader(c.env, c.env.db, a.workspaceId);
     const [audience, check] = await Promise.all([
-      reviewPart(c, savedCampaignAudience(c.env, a, saved.row, shared, input.data.readiness === 'true')),
+      reviewPart(c, savedCampaignAudience(c.env, a, saved.row, shared, input.data.readiness === 'true', loadLinkBudget)),
       input.data.check === 'true' ? reviewPart(c, campaignAdvisory(c.env, a, saved, shared)) : null,
     ]);
     const sendEstimate = audience.data
-      ? (await sendEstimates(c.env, c.env.db, a, [{ ...saved.row, audienceEstimate: audience.data.eligible }])).get(saved.row.id) ?? null
+      ? (await sendEstimates(c.env, c.env.db, a, [{ ...saved.row, audienceEstimate: audience.data.eligible }], loadLinkBudget)).get(saved.row.id) ?? null
       : undefined;
     return c.json({ audience, check, ...(sendEstimate !== undefined ? { sendEstimate } : {}) }, 200);
   });

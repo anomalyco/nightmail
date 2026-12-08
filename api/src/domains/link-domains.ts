@@ -87,33 +87,47 @@ export function linkDayAllowance(policy: LinkWarmup, age: number): { limit: numb
   return { limit, share };
 }
 /**
- * Walk the shared link warm-up curve day by day from today (`age`, with `left` remaining today) to cover `recipients`,
- * capped at `maxDays` UTC days. `daily` lists each walked day's capacity (`left` for day 0, workspace `share` thereafter).
+ * Walk the shared link warm-up curve day by day from `age` (with `left` remaining on day 0) to cover `recipients`,
+ * capped at `maxDays` UTC days.
  */
-export function linkWarmupWalk(policy: LinkWarmup, age: number, left: number, recipients: number, maxDays = LINK_ALLOWANCE_MAX_DAYS): { days: number; daily: number[] } {
-  const daily: number[] = [];
+export function linkWarmupWalk(policy: LinkWarmup, age: number, left: number, recipients: number, maxDays = LINK_ALLOWANCE_MAX_DAYS): { days: number } {
   let remaining = Math.max(0, recipients);
   for (let offset = 0; offset < maxDays; offset++) {
     const cap = offset === 0 ? Math.max(0, Math.floor(left)) : linkDayAllowance(policy, age + offset).share;
-    daily.push(cap);
     remaining -= cap;
-    if (remaining <= 0) return { days: offset + 1, daily };
+    if (remaining <= 0) return { days: offset + 1 };
   }
-  return { days: maxDays, daily };
+  return { days: maxDays };
 }
-export type LinkBudget = { age: number; used: number; limit: number; share: number; nextShare: number; left: number; until: string };
-/** Shared link allowance summary when `recipients` exceeds today's remaining `left`; null when it fits today. */
-export function sharedLinkEstimate(policy: LinkWarmup, budget: LinkBudget, recipients: number) {
-  if (!(recipients > budget.left)) return null;
-  const walk = linkWarmupWalk(policy, budget.age, budget.left, recipients);
+// Display (`ownLeft`) and enforcement (`left`) differ intentionally: enforcement enforces the shared pool headroom
+// (`limit - used`), whereas display estimates expose only this workspace's own remaining share (`share - mine`) so a
+// caller cannot infer other workspaces' live consumption by polling a draft campaign.
+export type LinkBudget = { age: number; used: number; limit: number; share: number; nextShare: number; left: number; ownLeft: number; until: string };
+/**
+ * Shared link allowance estimate starting `dayOffset` UTC days from today (0 = today, >= 1 = future scheduled UTC day).
+ * Returns null when `recipients` fits within the workspace's own remaining share on the start day.
+ * `cap(index)` advances the warm-up curve without clamping at 60 days so duration estimates stay accurate when manual
+ * pacing or the ramp stretches sending past the walked `days`.
+ */
+export function sharedLinkEstimate(policy: LinkWarmup, budget: LinkBudget, recipients: number, dayOffset = 0) {
+  const offset = Math.max(0, Math.floor(dayOffset));
+  const startAge = budget.age + offset;
+  const startShare = offset === 0 ? budget.share : linkDayAllowance(policy, startAge).share;
+  // Today's own usage applies only when releasing today; a future UTC day starts with its full workspace share.
+  const startLeft = offset === 0 ? budget.ownLeft : startShare;
+  if (!(recipients > startLeft)) return null;
+  const nextShare = linkDayAllowance(policy, startAge + 1).share;
+  const { days } = linkWarmupWalk(policy, startAge, startLeft, recipients);
+  const cap = (index: number) => index === 0 ? startLeft : linkDayAllowance(policy, startAge + index).share;
   return {
-    estimate: { today: budget.share, left: budget.left, next: budget.nextShare, days: walk.days },
-    daily: walk.daily,
+    estimate: { today: startShare, left: startLeft, next: nextShare, days },
+    cap,
   };
 }
 // The first positive day and today's use come from the same ledger that release writes at commit.
 // Without a valid warm-up policy (NIGHTMAIL_LINK_WARMUP unset, or invalid and so disabled with OPTIONAL_FEATURE_DISABLED)
 // there is no allowance to keep: nothing is paced, as before the policy existed.
+// Unlocked by design for display reads; enforcement (linkAllowance) acquires lockLinkDomain before reading.
 export async function linkBudget(db: DbExecutor, config: Config, workspaceId?: string): Promise<LinkBudget | null> {
   const host = config.linkHost, p = config.linkWarmup;
   if (!host || !p) return null;
@@ -125,7 +139,8 @@ export async function linkBudget(db: DbExecutor, config: Config, workspaceId?: s
   const age = Math.max(0, Number(r!.age));
   const { limit, share } = linkDayAllowance(p, age);
   const nextShare = linkDayAllowance(p, age + 1).share;
-  return { age, used: r!.used, limit, share, nextShare, left: Math.max(0, Math.min(limit - r!.used, share - r!.mine)), until: new Date(r!.until).toISOString() };
+  const ownLeft = Math.max(0, share - r!.mine);
+  return { age, used: r!.used, limit, share, nextShare, left: Math.max(0, Math.min(limit - r!.used, ownLeft)), ownLeft, until: new Date(r!.until).toISOString() };
 }
 
 // The same transaction lock orders releases and confirmed listings, including the first ever check for a domain.

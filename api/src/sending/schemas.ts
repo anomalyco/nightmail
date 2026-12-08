@@ -258,11 +258,11 @@ export const SendEstimate = z.object({
   ratePerSecond: z.number().nullable().describe('The region\'s send rate the campaign plans at, per second, before its rate share; null until the region\'s quota was read.'),
   ramp: CampaignRamp.nullable(),
   linkAllowance: z.object({
-    today: z.number().int().describe('This workspace’s share of the shared link domain’s allowance today.'),
-    left: z.number().int().describe('Recipients left in this workspace’s shared link allowance today.'),
-    next: z.number().int().describe('This workspace’s share of the shared link domain’s allowance at the next 00:00 UTC reset.'),
+    today: z.number().int().describe('This workspace’s share of the shared link domain’s allowance on the first day it sends.'),
+    left: z.number().int().describe('Recipients left in this workspace’s own share on the first day it sends (today’s share minus this workspace’s use today, or the full share for a future scheduled day).'),
+    next: z.number().int().describe('This workspace’s share of the shared link domain’s allowance at the next 00:00 UTC reset after the first day it sends.'),
     days: z.number().int().describe('Estimated UTC days to release the remaining recipients under the shared link warm-up allowance, capped at 60.'),
-  }).optional().describe('Present when the campaign’s links go on the shared link domain and today’s remaining link allowance is smaller than the recipient count.'),
+  }).optional().describe('Present when the campaign’s links go on the shared link domain and this workspace’s remaining share on the first day it sends is smaller than the recipient count.'),
   seconds: z.number().int().nullable().describe('How long releasing the recipients left takes from when it starts (the campaign\'s last change, updatedAt, or scheduledAt): from the ramp, the daily cap (pacing.perDay), the shared link domain\'s daily allowance when it applies, the rate share and the region\'s send rate. A draft is estimated without a daily cap at the full rate. An estimate: it assumes clean, prompt feedback and leaves out the list probe\'s wait, quota holds and other mail sharing the rate. Null when it cannot be told (no audience count or send rate yet).'),
   finishAt: z.string().nullable().describe('A launched campaign: when its last recipient is expected to be released, as of its last change (updatedAt or scheduledAt, plus seconds). Null for a draft, while paused or failed, or when it cannot be told.'),
 }).describe('How long sending takes, for a draft or a campaign that has recipients left to release. Null for a finished or canceled campaign; lists leave it out.').openapi('CampaignSendEstimate');

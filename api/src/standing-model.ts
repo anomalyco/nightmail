@@ -443,13 +443,13 @@ export type RampAt = { step: number; startedAt: number | null; released: number 
  * RAMP.advance says. An estimate: it assumes clean, immediate feedback and leaves out the list probe's wait, quota holds
  * and other mail sharing the rate.
  */
-export function estimateFinish(o: { recipients: number; start: number; ratePerSecond: number; rateShare?: number | null; perDay?: number | readonly number[] | null; day?: { startedAt: number | null; released: number; index?: number } | null; ramp?: RampAt | null; link?: { resetAt: number; daily: readonly number[] } | null }): number | null {
+export function estimateFinish(o: { recipients: number; start: number; ratePerSecond: number; rateShare?: number | null; perDay?: number | readonly number[] | null; day?: { startedAt: number | null; released: number; index?: number } | null; ramp?: RampAt | null; link?: { resetAt: number; cap: (dayIndex: number) => number } | null }): number | null {
   const perMs = o.ratePerSecond * (o.rateShare ?? 1) / 1000, perDay = o.perDay ?? null, DAY = 86_400_000;
   if (!(perMs > 0) || !Number.isFinite(o.recipients)) return null;
-  const link = o.link && o.link.daily.length ? o.link : null;
-  if (link && !link.daily.some(v => v > 0)) return null;
+  const link = o.link ?? null;
+  if (link && !(link.cap(0) > 0 || link.cap(1) > 0)) return null;
   const cap = (index: number) => perDay === null ? Infinity : typeof perDay === 'number' ? perDay : perDay[Math.min(index, perDay.length - 1)] ?? Infinity;
-  const linkCap = (index: number) => link ? (link.daily[Math.min(index, link.daily.length - 1)] ?? Infinity) : Infinity;
+  const linkCap = (index: number) => link ? link.cap(index) : Infinity;
   let left = Math.max(0, o.recipients), t = o.start;
   let step = o.ramp ? o.ramp.step : RAMP.steps.length, hourStart = o.ramp?.startedAt ?? null, hourUsed = o.ramp?.released ?? 0;
   let dayStart = o.day?.startedAt ?? null, dayUsed = o.day?.released ?? 0, dayIndex = o.day?.index ?? 0;

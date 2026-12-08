@@ -60440,6 +60440,45 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query("INSERT INTO link_fallback_days(workspace_id,host,day,recipients) VALUES ('other_a',$1,(now() AT TIME ZONE 'UTC')::date,12),('other_b',$1,(now() AT TIME ZONE 'UTC')::date,11)",[shared]);
       error(await marketingTo('link-domain-2@example.net'),429,'LINK_BUDGET_REACHED');
       assert.equal(await used(),7);
+      // Display isolation: a workspace that has sent nothing today while others nearly exhausted the pool sees its own share
+      // (`share - mine`), never other workspaces' live consumption (`limit - used`). Enforcement (`budget.left`) keeps the pool term.
+      await db.query("DELETE FROM link_fallback_days WHERE workspace_id=$1 AND host=$2 AND day=(now() AT TIME ZONE 'UTC')::date",[wid,shared]);
+      const isoBudget = (await linkBudget(runtime.db,runtime.config,wid))!;
+      assert.deepEqual([isoBudget.left, isoBudget.ownLeft, isoBudget.share], [1, 12, 12]);
+      const isoDraft = ok(await local('POST','/v1/campaigns',{name:unique('link-iso'),from,subject:'Links',html:'<p>Fixture.</p>',audience:{listId:list.id}}),201);
+      await db.query('UPDATE sending_campaigns SET audience_estimate=10 WHERE id=$1',[isoDraft.id]);
+      assert.equal('linkAllowance' in ok(await local('GET',`/v1/campaigns/${isoDraft.id}`)).sendEstimate, false, 'Fits own share despite global pool having only 1 left.');
+      await db.query('UPDATE sending_campaigns SET audience_estimate=20 WHERE id=$1',[isoDraft.id]);
+      assert.deepEqual(ok(await local('GET',`/v1/campaigns/${isoDraft.id}`)).sendEstimate.linkAllowance, { today: 12, left: 12, next: 24, days: 2 });
+      await db.query("INSERT INTO link_fallback_days(workspace_id,host,day,recipients) VALUES ($1,$2,(now() AT TIME ZONE 'UTC')::date,1)",[wid,shared]);
+      // Scheduled campaign two UTC days ahead walks from that start day's full share (ignoring today's usage), and its
+      // finishAt aligns with the start day's UTC reset.
+      const prevWarmup = runtime.config.linkWarmup!;
+      runtime.config.linkWarmup = { initial: 12, full: 192, days: 5, workspacePercent: 50 };
+      const todayResetMs = Date.parse(isoBudget.until);
+      const twoDaysAhead = new Date(todayResetMs + 86_400_000 + 3_600_000).toISOString();
+      const schedDraft = ok(await local('POST','/v1/campaigns',{name:unique('link-sched'),from,subject:'Links',html:'<p>Fixture.</p>',audience:{listId:list.id}}),201);
+      ok(await local('POST',`/v1/campaigns/${schedDraft.id}/schedule`,{revision:schedDraft.revision,scheduledAt:twoDaysAhead}),202);
+      // age=1 today -> age=3 two UTC days ahead: share=48, next=96. 60 recipients take 2 days (48 on day+2, 12 at day+3 00:00 UTC).
+      await db.query("UPDATE sending_campaigns SET state='scheduled',total=60,expanded=0 WHERE id=$1",[schedDraft.id]);
+      const schedEst = ok(await local('GET',`/v1/campaigns/${schedDraft.id}`)).sendEstimate;
+      assert.deepEqual(schedEst.linkAllowance, { today: 48, left: 48, next: 96, days: 2 });
+      const day3ResetMs = todayResetMs + 2 * 86_400_000;
+      assert.ok(schedEst.finishAt && Date.parse(schedEst.finishAt) >= day3ResetMs && Date.parse(schedEst.finishAt) < day3ResetMs + 60_000, `expected finish right after day+3 reset, got ${schedEst.finishAt}`);
+      // 40 recipients fit on day+2 (40 <= 48) even though 40 > today's share (12): linkAllowance omitted, finishes on day+2.
+      await db.query('UPDATE sending_campaigns SET total=40 WHERE id=$1',[schedDraft.id]);
+      const schedFits = ok(await local('GET',`/v1/campaigns/${schedDraft.id}`)).sendEstimate;
+      assert.equal('linkAllowance' in schedFits, false);
+      assert.ok(schedFits.finishAt && Date.parse(schedFits.finishAt) < day3ResetMs, `expected finish on scheduled day, got ${schedFits.finishAt}`);
+      ok(await local('POST',`/v1/campaigns/${schedDraft.id}/unschedule`));
+      // Warm-up curve cap advances past the walked days when manual pacing stretches sending into later, larger days.
+      const { sharedLinkEstimate } = await import('./src/domains/link-domains.js');
+      const { estimateFinish } = await import('./src/standing-model.js');
+      const stretched = sharedLinkEstimate(runtime.config.linkWarmup, { age: 0, used: 0, limit: 12, share: 6, nextShare: 12, left: 6, ownLeft: 6, until: isoBudget.until }, 40)!;
+      assert.equal(stretched.estimate.days, 3);
+      const stretchedEnd = estimateFinish({ recipients: 40, start: 0, ratePerSecond: 100, perDay: [1, 1, 1, 37], link: { resetAt: 86_400_000, cap: stretched.cap } })!;
+      assert.ok(stretchedEnd < 4 * 86_400_000, `expected day 3 share (48) to carry remaining 37 without clamping to day 2 (24), got ${stretchedEnd}`);
+      runtime.config.linkWarmup = prevWarmup;
       // A pause takes the workspace off at once (a paused connection: an operator's pause or the abuse path; or the standing
       // ladder's pause step), with every use asking again; a warning, or a new workspace with no standing yet, doesn't.
       const paused=/isn’t sent while this workspace’s sending is paused/;
