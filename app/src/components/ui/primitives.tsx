@@ -10,7 +10,6 @@ import { label as formatLabel } from '../../lib/format';
 import { ApiError, errorText, permissionCodes, tooBroadCode, tryAgain } from '../../data/types';
 import { PrivateAddress } from '../PrivateAddress';
 import { TOUCH, matches, usePhone, useTouch } from '../../lib/media';
-import { useTimeZone } from '../../lib/timezone';
 import { Tooltip } from './tooltip';
 import { SkeletonText, PaginationSkeleton, ControlSkeleton } from './skeleton';
 import { Sheet, SheetOpenEffects, useSheetDrag } from './sheet';
@@ -285,7 +284,6 @@ const cardLabel = (label: ReactNode) => typeof label === 'string' && label ? <sp
 // false for a list with keys of its own (the support inbox).
 type DataTableProps<T> = { columns: Column<T>[]; rows: T[]; rowKey: (row: T) => string; onRowClick?: (row: T) => void; onRowIntent?: (row: T) => void; onRowFocus?: (row: T) => void; rowHref?: (row: T) => string | null | undefined; rowLabel?: (row: T) => string; selectedId?: string; empty?: ReactNode; loading?: boolean; skeletonRows?: number; minRows?: number; tableRef?: (node: HTMLDivElement | null) => void; className?: string; card?: boolean; rowKeys?: boolean };
 export function DataTable<T>(props: DataTableProps<T>) {
-  useTimeZone();
   const phone = usePhone();
   return phone && props.card !== false ? <CardList {...props} /> : <Table {...props} />;
 }

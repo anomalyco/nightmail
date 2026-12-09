@@ -3,7 +3,6 @@ import { Button, Dialog, Disclosure, ErrorState, Meter, MetricRow, SkeletonText,
 import type { SenderScore, SenderScoreFactor } from '../../data/types'
 import { closeScoreAbout, useScoreAbout } from '../../lib/score-about'
 import { clockTime, number, sameDay, shortDateTimeZoned, zoneName } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { GOOD_STANDING, GRADE_BANDS } from '../../../../api/src/standing-model'
 import { useSession } from '../../data/context'
 import { sendsFromBuiltin } from '../settings/builtin-domain'
@@ -55,7 +54,6 @@ function GradeScale({ score, grade }: { score: number; grade: SenderScore['grade
 // the score on the grades' scale, then the six parts, one line each: its score as a meter coloured by its health, what
 // was measured and its score out of 100. Then how it is graded, with what each part measures.
 export function ScoreAbout({ report, error, onRetry }: { report: SenderScore | undefined; error: unknown; onRetry: () => void }) {
-  useTimeZone()
   const { open, focus } = useScoreAbout()
   const list = useRef<HTMLUListElement>(null)
   // Opened for one part: that part is in view and marked.

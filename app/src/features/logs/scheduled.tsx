@@ -5,15 +5,12 @@ import { invalidate } from '../../data/invalidation'
 import type { LogEntry } from '../../data/types'
 import { Button, ConfirmDialog, Dialog, DropdownMenu, IconButton, MutationError, useToast, type Column } from '../../components/ui'
 import { parseUtc, scheduledLabel, ScheduleField, scheduleError, utcField } from '../../components/ScheduleField'
-import { useTimeZone } from '../../lib/timezone'
-
 // A sent email scheduled for later (POST /v1/emails/send with scheduledAt) can be canceled or moved until it goes. The
 // Logs page puts both in the row's menu: its last column, which shows the row's chevron otherwise (rows.tsx).
 const SCHEDULE_DAYS = 30
 export const isScheduled = (row: LogEntry) => row.direction === 'sent' && row.status === 'scheduled' && Boolean(row.scheduledAt)
 
 export function useScheduledActions() {
-  useTimeZone()
   const [canceling, setCanceling] = useState<LogEntry | null>(null)
   const [moving, setMoving] = useState<LogEntry | null>(null)
   const cancel = useApiMutation((api, id: string) => api.emails.cancel(id), 'Email canceled', false, invalidate.scheduledEmail)
@@ -46,7 +43,7 @@ function RescheduleEmailDialog({ row, onClose }: { row: LogEntry; onClose: () =>
   }
   return <Dialog open onOpenChange={open => { if (!open && !move.isPending) onClose() }} title="Reschedule email">
     <form className="stack" onSubmit={submit} noValidate>
-      <ScheduleField id="email-reschedule" value={value} onChange={next => { setValue(next); setError('') }} error={error} disabled={move.isPending} />
+      <ScheduleField id="email-reschedule" value={value} onChange={next => { setValue(next); setError('') }} error={error} disabled={move.isPending} showLocal />
       <MutationError error={move.error} />
       <div className="cluster logs-dialog-actions"><Button type="button" disabled={move.isPending} onClick={onClose}>Cancel</Button><Button variant="primary" type="submit" loading={move.isPending}>Reschedule</Button></div>
     </form>

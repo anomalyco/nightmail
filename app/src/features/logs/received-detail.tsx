@@ -9,7 +9,6 @@ import { useEmailDocument } from '../../components/EmailPreview'
 import { EmailViews, type InsightSource } from '../../components/EmailInsight'
 import { AddressList, PrivateAddress, Sender } from '../../components/PrivateAddress'
 import { fileSize, label, shortDateTimeZoned } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { EmailBar, EmailDetailSkeleton, EmailFactsStrip } from './skeletons'
 import { useDetailLayout } from './detail-layout'
 import { ThreadChip, ThreadRows, ThreadTimeline, threaded, threadItems, useThreadPrefetch } from './thread'
@@ -61,7 +60,6 @@ function Mailboxes({ email }: { email: ReceivedEmailDetail }) {
 const isSpam = (email: ReceivedEmailDetail) => Boolean(email.spam) || email.status === 'spam'
 
 function ReceivedEmail({ email, focus }: { email: ReceivedEmailDetail; focus: string }) {
-  useTimeZone()
   const { mode } = useDetailLayout()
   const { multiTenant, canAdminister } = useWorkspaceAccess()
   const [panel, setPanel] = useState(false)

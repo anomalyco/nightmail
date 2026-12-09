@@ -5,7 +5,6 @@ import { Button, Checkbox, Dialog, MutationError, useToast } from '../../compone
 import { useApi, useWorkspaceAccess } from '../../data/context'
 import type { SenderScore, SenderStanding } from '../../data/types'
 import { shortDateTimeZoned } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { releaseLabel, standingDid, standingFallback, standingTitle, standingTone, stepAtLeast, type RaisedStep } from '../../lib/standing'
 import { productName } from '../../../../api/src/brand'
 import { resourceOf } from '../../data/invalidation'

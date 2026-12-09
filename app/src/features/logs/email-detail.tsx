@@ -10,7 +10,6 @@ import { Checks, ChecksChip, ChecksToggle, EmailViews, useSendability, type Insi
 import { AddressList, Sender } from '../../components/PrivateAddress'
 import { AddressText } from '../../components/AddressText'
 import { compactWhen, fullDateTimeZoned, label, sameDay, shortDateTime, shortDateTimeZoned, time, zoneName } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { EmailBar, EmailDetailSkeleton, EmailFactsStrip } from './skeletons'
 import { useDetailLayout } from './detail-layout'
 import { ThreadChip, ThreadRows, ThreadTimeline, threaded, threadItems, useThreadPrefetch } from './thread'
@@ -150,7 +149,6 @@ export function StatusLine({ tone, chip, onOpen, children }: { tone: Tone; chip?
 // A sent email's line: the status as of its last step (a scheduled email: when it goes), with when and (on a tablet) the
 // stream, opening the delivery and the facts; and the checks' chip. The Details sheet names the stream.
 function SentStatusLine({ email, chip, onOpen }: { email: Email; chip: ReactNode; onOpen: (opener: HTMLElement) => void }) {
-  useTimeZone()
   const key = eventKey(email.status), steps = stepsOf(email.events, email), sendsAt = sendTime(email)
   const at = sendsAt ?? [...steps].reverse().find(step => step.key === key)?.at ?? steps[steps.length - 1]?.at ?? email.sentAt
   return <StatusLine tone={toneOf(key)} chip={chip} onOpen={onOpen}>{label(statusOf(email))}{sendsAt && ' for'} <time dateTime={at}>{shortWhen(at)}</time><span className="email-status__stream"> · {label(email.stream)}</span></StatusLine>
@@ -158,7 +156,6 @@ function SentStatusLine({ email, chip, onOpen }: { email: Email; chip: ReactNode
 
 // A phone's facts, in the Details sheet under the delivery: who, from whom, the stream, when and the ID.
 function FactList({ email }: { email: Email }) {
-  useTimeZone()
   const { multiTenant } = useWorkspaceAccess()
   const to = email.to.split(', ').filter(Boolean)
   return <dl className="email-fact-list">
@@ -175,7 +172,6 @@ function FactList({ email }: { email: Email }) {
 // A desktop's facts under the bar, in one 36px row: from whom, to whom (opening its contact when there is one), then over
 // the details column the stream, when and the region (the ID is in the bar); EmailDetailSkeleton draws the same strip.
 function EmailFacts({ email }: { email: Email }) {
-  useTimeZone()
   const { multiTenant } = useWorkspaceAccess()
   const to = email.to.split(', ').filter(Boolean)
   const facts: Record<string, Omit<Fact, 'label'>> = {
@@ -275,7 +271,6 @@ function Why({ reason, said }: { reason: Reason | null; said?: boolean }) {
 /** On one line under the header, or `vertical`: a column of steps, each with its time, in the details column or on a phone.
  *  Under the steps, why it ended this way (`why`: 'said' where the page already says it, for the server's reply alone). */
 function Delivery({ email, vertical, why }: { email: Email; vertical: boolean; why: 'full' | 'said' }) {
-  useTimeZone()
   const api = useApi()
   const [events, setEvents] = useState(email.events)
   const [cursor, setCursor] = useState(email.eventsNextCursor)

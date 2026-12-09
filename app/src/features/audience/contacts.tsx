@@ -13,8 +13,6 @@ import { AudienceHeader } from './header'
 import { useAdaptivePageSize, useCursorPagination, useDebounced, useSearchDraft } from '../../lib/pagination'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { AddressText } from '../../components/AddressText'
-import { useTimeZone } from '../../lib/timezone'
-
 // Search, consent status, list and page live in the URL (q, status, list, page), so Back from a contact, a reload or a
 // shared link shows the same contacts. Each change replaces the entry: Back leaves the page instead of undoing typing.
 export function ContactsPage() {
@@ -86,7 +84,6 @@ export function ContactDetailPage() {
 const consentSources: Record<string, string> = { dashboard: 'Dashboard', api: 'API', mcp: 'MCP', 'agent-token': 'Agent token', import: 'CSV import', audienceql: 'Bulk update', 'footer-confirm': 'Unsubscribe link', 'rfc8058-post': 'One-click unsubscribe', 'ses-subscription': 'SES unsubscribe', preferences: 'Preference page' }
 const consentAction = (status: Contact['status']) => status === 'subscribed' ? 'Unsubscribe' : status === 'unsubscribed' ? 'Resubscribe' : 'Subscribe'
 function ContactDetails({ contact }: { contact: Contact }) {
-  useTimeZone()
   const { regionId } = useRegion()
   const [edit, setEdit] = useState(false)
   const [confirm, setConfirm] = useState(false)

@@ -748,7 +748,6 @@ function useReadCampaign(latest: Campaign, room: Room, refresh: () => void) {
 }
 
 function ScheduledBanner({ campaign }: { campaign: Campaign }) {
-  useTimeZone()
   const api = useApi()
   const navigate = useNavigate()
   const toast = useToast()
@@ -784,7 +783,7 @@ function RescheduleDialog({ campaign, onClose }: { campaign: Campaign; onClose: 
   // Single flight: a second Reschedule before the first answers would send the same change again.
   const reschedule = useSingleFlight('campaigns.reschedule', async (at: string) => {
     setPending(true)
-    try { const next = await api.campaigns.reschedule(campaign.id, at); accept(next); toast(`Rescheduled for ${utcLabel(next.scheduledAt!)}`, 'success'); onClose() }
+    try { const next = await api.campaigns.reschedule(campaign.id, at); accept(next); toast(`Rescheduled for ${scheduledLabel(next.scheduledAt!)}`, 'success'); onClose() }
     catch (cause) { setError(errorText(cause)) }
     finally { setPending(false) }
   }, campaign.id)
@@ -796,7 +795,7 @@ function RescheduleDialog({ campaign, onClose }: { campaign: Campaign; onClose: 
   }
   return <Dialog open onOpenChange={open => { if (!open && !pending) onClose() }} title="Reschedule campaign">
     <form className="stack" onSubmit={submit} noValidate>
-      <ScheduleField id="campaign-reschedule" value={value} onChange={next => { setValue(next); setError('') }} error={error} disabled={pending} />
+      <ScheduleField id="campaign-reschedule" value={value} onChange={next => { setValue(next); setError('') }} error={error} disabled={pending} showLocal />
       <div className="cluster campaign-dialog-actions"><Button type="button" disabled={pending} onClick={onClose}>Cancel</Button><Button variant="primary" type="submit" loading={pending}>Reschedule</Button></div>
     </form>
   </Dialog>

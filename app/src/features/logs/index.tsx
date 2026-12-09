@@ -7,7 +7,6 @@ import { usePrefetchQueries } from '../../data/prefetch'
 import type { LogDirection, LogEntry, TimeRange } from '../../data/types'
 import { Button, DataTable, EmptyState, ErrorState, Icon, Input, PaginationSkeleton, Pagination, Select } from '../../components/ui'
 import { date, label, time, zoneName } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { downloadCsv } from '../../lib/download'
 import { isReceivedId, logsViewColumns, logCsvRows, logHref, logRowLabel, useLogRowIntent } from './rows'
 import { useAdaptivePageSize, useSearchDraft } from '../../lib/pagination'
@@ -37,7 +36,6 @@ const searchTerm = (value: string) => value.trim().length >= 3 ? value.trim() : 
 // Logs: sent and received mail in one list, newest first (GET /v1/logs). Received mail follows the API's rules: owners
 // and admins see every received message, including unrouted mail; members see mail on receiving addresses.
 export function LogsPage() {
-  useTimeZone()
   const { regionId } = useRegion()
   const [params] = useSearchParams()
   const campaignId = params.get('campaign') || undefined

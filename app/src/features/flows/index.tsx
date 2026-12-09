@@ -8,7 +8,6 @@ import { Alert, Button, ButtonLink, ConfirmDialog, DataTable, Dialog, DropdownMe
 import { EmailPreview } from '../../components/EmailPreview'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { date, relativeTime, shortDate } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { useCursorPagination } from '../../lib/pagination'
 import { usePhone } from '../../lib/media'
 import { AdminOnlyPage } from '../settings/admin-only'
@@ -181,7 +180,6 @@ function FlowBody({ flow }: { flow: Flow }) {
   // A draft's sender may be anything that was sent.
   const from: unknown = def?.from
   const facts: Fact[] = [{ label: flowFactLabels[0], value: typeof from === 'string' && from ? <PrivateAddress value={from} /> : '—' }]
-  useTimeZone()
   const phone = usePhone()
   // When it was approved (a live flow) or last edited (a draft). A phone says it beside the status under the title, in
   // the short date; wider, it is in the summary.

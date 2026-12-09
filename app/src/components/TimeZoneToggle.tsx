@@ -1,5 +1,5 @@
 import { useId, type KeyboardEvent } from 'react'
-import { localZoneName, setTimeZoneMode, useTimeZone, zoneName, type TimeZoneMode } from '../lib/timezone'
+import { headerZoneName, localZoneName, setTimeZoneMode, useTimeZone, type TimeZoneMode } from '../lib/timezone'
 
 const choices: readonly { value: TimeZoneMode; label: string }[] = [
   { value: 'local', label: 'Local' },
@@ -31,8 +31,8 @@ export function TimeZoneToggle() {
   </div>
 }
 
-/** Table column header carrying the active time zone label (e.g. "Time · PST" or "Time · UTC"). */
+/** Table column header carrying a DST-neutral zone label (e.g. "Time · PT", "Time · Local", or "Time · UTC"). */
 export function ZoneHeader({ prefix }: { prefix: string }) {
   const mode = useTimeZone()
-  return <span className="zone-header">{prefix} · {zoneName(undefined, mode)}</span>
+  return <span className="zone-header">{prefix} · {headerZoneName(mode)}</span>
 }

@@ -2,7 +2,6 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { StatusBadge } from '../../components/ui'
 import type { SesDiscovery, SesReputation } from '../../data/types'
 import { date } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { accountStatus, ratePercent, rateStatus, reputationThresholds, type ReputationMetric } from '../../lib/reputation'
 
 export function ReputationSection({ report }: { report: SesDiscovery }) {
@@ -32,7 +31,6 @@ function RatePanel({ metric, title, reputation }: { metric: ReputationMetric; ti
 const H = 132, L = 44, T = 8, B = H - 22
 const axisPercent = (value: number) => `${Number((value * 100).toFixed(2))}%`
 function RateChart({ metric, title, series }: { metric: ReputationMetric; title: string; series: SesReputation['series'] }) {
-  useTimeZone()
   const container = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(480)
   useLayoutEffect(() => {

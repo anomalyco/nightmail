@@ -3,7 +3,6 @@ import { keepPreviousData, useInfiniteQuery } from '@tanstack/react-query'
 import { Button, CopyButton, DataTable, Dialog, EmptyState, ErrorState, Select, StatusBadge } from '../../components/ui'
 import { actionLabel, activityApi, activityAreas, type AuditEntry } from '../../data/activity'
 import { ago, shortDateTimeZoned } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { AddressText } from '../../components/AddressText'
 import { usd } from '../../data/billing'
@@ -152,7 +151,6 @@ function Changes({ summary }: { summary: Record<string, unknown> }) {
   return <dl className="activity-changes">{rows.map(row => <div key={row.key}><dt>{fieldLabel(row.key)}</dt><dd>{row.value}</dd></div>)}</dl>
 }
 function ActivityDetails({ entry, onClose }: { entry: AuditEntry | null; onClose: () => void }) {
-  useTimeZone()
   // When it happened leads the facts; where it came from (the channel with its client and network) is From.
   return <Dialog open={entry !== null} onOpenChange={open => { if (!open) onClose() }} title={entry ? actionLabel(entry.action) : ''}>
     {entry && <div className="stack">

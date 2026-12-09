@@ -7,7 +7,6 @@ import { mergeAddresses, useAddressOptions, useResolvedAddresses } from '../../d
 import { useDebounced } from '../../lib/pagination'
 import { inboundEventTypes, type InboundAddress, type InboundWebhook, type InboundWebhookInput, type MailboxEventType, type MailboxWebhookDelivery, type WebhookSecrets } from '../../data/types'
 import { date, time, zoneName } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { ZoneHeader } from '../../components/TimeZoneToggle'
 import { approvalLabel } from '../settings/key-labels'
 import { headerDraftErrors, headerPayload, headersChanged, WebhookHeadersField, type HeaderDraft } from '../settings/webhook-headers'
@@ -87,7 +86,6 @@ export function InboundWebhookDetailPage() {
 // Webhooks are endpoints: their list is Mail routing's Destinations tab.
 const list = '/receiving?tab=destinations'
 function WebhookDetail({ id }: { id: string }) {
-  useTimeZone()
   const navigate = useNavigate()
   const webhook = useApiQuery(['inbound-webhook', id], (api, signal) => api.inbound.webhook(id, signal))
   const deliveries = useApiQuery(['inbound-webhook-deliveries', id], (api, signal) => api.inbound.webhookDeliveries(id, undefined, signal))

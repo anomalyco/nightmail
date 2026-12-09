@@ -8,7 +8,6 @@ import { useApi, useRegion } from '../../data/context'
 import { regionCatalogKey, regionDiscoveryKey, useRegionAccess, useRegionCatalog, useRegionDiscovery } from '../../data/regions'
 import type { AutoValidationMode, RegionCatalog, RegionCatalogEntry, SesDiscovery, Stream } from '../../data/types'
 import { label, number, shortDateTimeZoned } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { RegionDiscoverySkeleton, settingsColumns } from './skeletons'
 import { awaitingConfirmationOnly, SetupChecklist } from './setup-checklist'
 import { ReputationSection } from './reputation'
@@ -133,7 +132,6 @@ function IssueList({ issues }: { issues: { code: string; message: string }[] }) 
 }
 
 function DiscoveryReport({report, entry}: {report: SesDiscovery; entry: RegionCatalogEntry}) {
-  useTimeZone()
   const {account, resources} = report
   const topic = resources.topic
   const blockers = report.blockers.filter(issue => issue.code !== 'SNS_CONFIRMATION_PENDING' || topic.subscription !== 'pending')

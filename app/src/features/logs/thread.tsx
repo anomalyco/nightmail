@@ -7,7 +7,6 @@ import { useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
 import { usePrefetchQueries } from '../../data/prefetch'
 import { compactWhen, dateTimeZoned, label } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { isReceivedId } from './rows'
 
 // An email's conversation, from its detail read (thread in getEmailDetail and getInboundMessage). Beside the preview it
@@ -41,7 +40,6 @@ export function useThreadPrefetch(items: ThreadItem[]) {
 
 const Who = ({ item }: { item: ThreadItem }) => <bdi className="thread__who"><Sender name={item.from.name} address={item.from.address} nameOnly /></bdi>
 function Time({ at }: { at: string }) {
-  useTimeZone()
   return <time className="thread__time" dateTime={at} title={dateTimeZoned(at)}>{compactWhen(at)}</time>
 }
 const Clip = ({ count }: { count: number }) => count > 0 ? <Paperclip className="thread__clip" size={12} aria-label={`${count} attachment${count === 1 ? '' : 's'}`} /> : null

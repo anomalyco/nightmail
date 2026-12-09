@@ -1,6 +1,6 @@
-import { activeTimeZone, getTimeZoneMode, zoneName } from './timezone'
+import { activeTimeZone, getTimeZoneMode, headerZoneName, zoneName } from './timezone'
 
-export { zoneName }
+export { headerZoneName, zoneName }
 
 // One formatter per set of options, kept: building an Intl formatter costs far more than formatting with it, and a
 // table formats every cell on each render. The options come from this module and its callers' literals, so the maps
@@ -130,14 +130,6 @@ export function fullDateTimeZoned(value: string | null | undefined) {
 export function compactWhen(value: string, now = Date.now()) {
   if (!toDate(value)) return '—'
   return sameDay(value, now) ? clockTime(value) : shortDate(value)
-}
-
-/** "Nov 24, 14:32 UTC" explicitly in UTC (for UTC-defined resets and boundaries). */
-export function utcShortDateTime(value: string) {
-  const parsed = toDate(value)
-  if (!parsed) return '—'
-  const sameUtcYear = parsed.getUTCFullYear() === new Date().getUTCFullYear()
-  return `${utcDate(value, { month: 'short', day: 'numeric', ...(sameUtcYear ? {} : { year: 'numeric' }), hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })} UTC`
 }
 
 export const label = (value: string) => value.replaceAll('_', ' ').replace(/^./, c => c.toUpperCase())

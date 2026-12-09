@@ -4,7 +4,6 @@ import { Button, ConfirmDialog, DataTable, Dialog, DropdownMenu, EmptyState, Err
 import { useApiDef, useApiMutation, useWorkspaceAccess } from '../../data/context'
 import { senderQueries, sendersApi, sendersChanged, useSendersOn, type Sender } from '../../data/senders'
 import { date, number } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { useCursorPagination } from '../../lib/pagination'
 import { AdminOnlyPage } from '../settings/admin-only'
 import { SenderDialog } from './sender-form'
@@ -34,7 +33,6 @@ function senderFacts(sender: Sender): [string, ReactNode][] {
 }
 
 export function SendersPage() {
-  useTimeZone()
   const on = useSendersOn(), { canAdminister } = useWorkspaceAccess()
   if (!on) return notFound
   if (!canAdminister) return <AdminOnlyPage title="Senders" button="Create sender" />

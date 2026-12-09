@@ -10,7 +10,7 @@ import { ApiError, errorText, type Identity } from '../../data/types'
 import type { Usage } from '../../data/usage'
 import { billingApi, billingStatus, cardBrand, centsUsd, declineText, fullDay, monthDay, parseDollars, priceUc, total, usd, type AutoRechargeInput, type BillingSummary, type LedgerEntry, type Payment } from '../../data/billing'
 import { useCursorPagination } from '../../lib/pagination'
-import { number, shortDateTime, utcDate } from '../../lib/format'
+import { number, shortDateTime, shortDateTimeZoned, utcDate } from '../../lib/format'
 import { ZoneHeader } from '../../components/TimeZoneToggle'
 import './billing.css'
 import { productName } from '../../../../api/src/brand'
@@ -390,7 +390,7 @@ const KIND: Record<Payment['kind'], string> = { checkout: 'Top-up · Checkout', 
 const paymentNote = (p: Payment) => p.status === 'failed' && p.failure ? declineText(p.failure.code) : p.card ? cardLabel(p.card) : null
 const paymentColumns: Column<Payment>[] = [
   { key: 'kind', label: 'Payment', render: p => <span className="billing-stack"><span>{KIND[p.kind]}</span>{paymentNote(p) && <span className="muted billing-stack__note">{paymentNote(p)}</span>}</span>, cardRender: p => KIND[p.kind], card: 'title' },
-  { key: 'at', label: <ZoneHeader prefix="Date" />, width: 156, render: p => shortDateTime(p.at), card: 'line' },
+  { key: 'at', label: <ZoneHeader prefix="Date" />, width: 156, render: p => shortDateTime(p.at), cardRender: p => shortDateTimeZoned(p.at), card: 'line' },
   { key: 'amount', label: 'Amount', width: 104, align: 'right', render: p => p.kind === 'setup' ? '—' : centsUsd(p.totalCents ?? p.amountCents), card: 'aside' },
   { key: 'status', label: 'Status', width: 248, render: p => <span className="cluster billing-links"><PaymentStatusBadge payment={p} /><PaymentLinks payment={p} /></span>, card: 'line' },
 ]

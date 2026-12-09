@@ -13,7 +13,6 @@ import type { Agent, DisconnectSummary, ProviderConnection, WorkspaceMembership 
 import { AwsDisconnectDialog } from './aws-disconnect'
 import { roleLabel, useMembershipCache, workspaceApi } from '../../data/workspaces'
 import { ago, date, label, number } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { useSenderScore } from '../score'
 import { inEvaluation, limitSummary, useSendingLimit } from '../overview/setup'
 import { openScoreAbout } from '../../lib/score-about'
@@ -69,7 +68,6 @@ function WorkspaceRows() {
 // section never moves when it lands.
 const deletionRequestKey = ['nightmail', 'workspace-deletion-request'] as const
 function DeletionRow({ name }: { name: string }) {
-  useTimeZone()
   const client = useQueryClient()
   const request = useQuery({ queryKey: deletionRequestKey, queryFn: ({ signal }) => workspaceApi.deletionRequest(signal) })
   const cancel = useApiMutation(() => workspaceApi.cancelDeletion(), undefined, false, false)

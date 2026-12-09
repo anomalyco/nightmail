@@ -2,7 +2,6 @@ import { useQuery } from '@tanstack/react-query'
 import { DataTable, EmptyState, ErrorState, StatusBadge, type Column } from '../../components/ui'
 import { operatorApi, type HealthMxHost, type OperatorHealth } from '../../data/operator'
 import { ago, label, number, shortDateTimeZoned } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { HealthFacts, healthColumnDefs } from './skeletons'
 import { columnDef } from '../../lib/columns'
 
@@ -117,7 +116,6 @@ const columns: Column<Row>[] = [
 ]
 
 export function HealthView() {
-  useTimeZone()
   const query = useQuery({ queryKey: ['operator', 'health'], queryFn: ({ signal }) => operatorApi.health(signal), staleTime: 10_000,
     refetchInterval: current => current.state.status === 'error' ? false : 30_000, refetchIntervalInBackground: false })
   const health = query.data, d = health?.database

@@ -6,7 +6,6 @@ import { queries } from '../../data/queries'
 import { useResolvedAddresses } from '../../data/addresses'
 import type { Agent, AgentTokenSummary, ApiKey, AppPassword, ApprovalTie } from '../../data/types'
 import { date, shortDateTimeZoned } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { useCursorPagination } from '../../lib/pagination'
 import { actionLabel } from '../../data/activity'
 import { Who } from './activity'
@@ -55,7 +54,6 @@ const expiry = (token: AgentTokenSummary) => tokenState(token) ?? `Expires ${sho
  *  The SMTP & IMAP page's IMAP section is the app passwords, under its settings; `onConnectAgent` is its empty state's
  *  way to connect one. Typed by the page's tabs, it remounts on each, so a tab starts on its first page. */
 export function KeyTable({ type, showRevoked, onConnectAgent }: { type: KeyTypeFilter; showRevoked: boolean; onConnectAgent?: () => void }) {
-  useTimeZone()
   const toast = useToast()
   // Where the installation has SMTP, a key that signs in to it says so beside what it reaches.
   const smtp = useMailServers()?.smtp ?? null
@@ -227,7 +225,6 @@ function changedFields(summary: Record<string, unknown>) {
   return Object.keys(fieldWords).filter(field => (field in before || field in after) && JSON.stringify(before[field]) !== JSON.stringify(after[field])).map(field => fieldWords[field]).join(', ')
 }
 function KeyChanges({ keyId }: { keyId: string }) {
-  useTimeZone()
   const changes = useApiDef(queries.keyChanges(keyId))
   if (changes.error) return <ErrorState error={changes.error} onRetry={() => void changes.refetch()} />
   if (!changes.data) return <p className="muted" role="status">Loading changes…</p>

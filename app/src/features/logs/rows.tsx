@@ -6,7 +6,6 @@ import { useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
 import { preloadRouteChunk, usePrefetchQueries } from '../../data/prefetch'
 import { compactWhen, date, label, time, zoneName } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { ZoneHeader } from '../../components/TimeZoneToggle'
 import { receivedTo } from '../../lib/private-address'
 
@@ -22,7 +21,6 @@ export const logColumnDefs: SkeletonColumn[] = [
 export const logTimestamp = (value: string) => date(value, { month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
 // A stream's time: the date muted, the time bright, in the viewer's chosen time zone.
 function LogTime({ at }: { at: string }) {
-  useTimeZone()
   return <span className="log-time" title={`${logTimestamp(at)} ${zoneName(at)}`}><span className="log-time__date">{date(at, { month: 'short', day: '2-digit' })}</span> {time(at)}</span>
 }
 // A card's time: the hour today, the date before that, in the viewer's chosen time zone.

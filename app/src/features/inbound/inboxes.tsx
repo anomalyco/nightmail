@@ -10,7 +10,6 @@ import { cancelOwnQueries, forgetResource, inboxForget, invalidate } from '../..
 import { queries } from '../../data/queries'
 import type { ApiKey, CreatedInbox, Inbox, InboxInput, InboxMessage, InboxStatus, MailboxDomain } from '../../data/types'
 import { date, fileSize, number, shortDateTimeZoned } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { useCursorPagination } from '../../lib/pagination'
 import { SecretField, when } from './shared'
 import { expiresIn } from './overview'
@@ -160,7 +159,6 @@ const permissionWords: Record<string, string> = { read: 'Read mail', modify: 'Ma
 /** A key limited to this inbox: an inbox key, or one for these addresses that names only this inbox. */
 const keyFor = (key: ApiKey, inboxId: string) => key.access.inboxId === inboxId || key.access.type !== 'workspace' && key.access.addressIds?.length === 1 && key.access.addressIds[0] === inboxId
 export function AgentInboxPage() {
-  useTimeZone()
   const { id = '' } = useParams()
   return <InboxDetail key={id} id={id} />
 }

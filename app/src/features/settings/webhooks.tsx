@@ -7,7 +7,6 @@ import { queries } from '../../data/queries'
 import type { RegionCatalogEntry, Webhook, WebhookDelivery, WebhookEvent, WebhookInput } from '../../data/types'
 import { useRegionCatalog } from '../../data/regions'
 import { date, label, number, shortDateTimeZoned, time, zoneName } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { useCursorPagination } from '../../lib/pagination'
 import { columnDef } from '../../lib/columns'
 import { AdminOnlyPage } from './admin-only'
@@ -132,7 +131,6 @@ function ExistingWebhook({ id }: { id: string }) {
 }
 
 function WebhookEditor({ webhook: read, regions, refreshError, onRefresh }: { webhook: Webhook; regions: RegionCatalogEntry[]; refreshError: unknown; onRefresh: () => void }) {
-  useTimeZone()
   const navigate = useNavigate()
   const { multiTenant } = useWorkspaceAccess()
   const save = useApiMutation((api, value: { edits: Partial<WebhookFields>; headers?: WebhookInput['headers'] }) => api.webhooks.update(read.id, value.edits, value.headers), 'Webhook saved', false, invalidate.webhooks)

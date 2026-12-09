@@ -5,7 +5,6 @@ import { useApiMutation, useWorkspaceAccess } from '../../data/context'
 import { campaignResumable, errorText, type Campaign, type CampaignLinkAllowance, type CampaignLinkDaily, type CampaignPacingInput } from '../../data/types'
 import { Button, Checkbox, Input } from '../../components/ui'
 import { approxRelativeTime, dateTimeZoned, localTime, number, relativeTime, utcDate } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { isDuplicateSubmission } from '../../lib/single-flight'
 import { estimateFinish } from '../../../../api/src/standing-model'
 
@@ -110,7 +109,6 @@ export function CampaignProgress({ campaign }: { campaign: Campaign }) {
   const ramp = campaign.sendEstimate?.ramp ?? null
   // The API estimates as of the campaign's last change; one already past says nothing more.
   const finishAt = activeStatus && Date.parse(campaign.sendEstimate?.finishAt ?? '') > Date.now() ? campaign.sendEstimate!.finishAt : null
-  useTimeZone()
   const statusTitle = wait ? atZoned(wait.until) : undefined
   const statusText = wait
     ? wait.reason === 'feedback_lag'
@@ -150,7 +148,6 @@ export function CampaignProgress({ campaign }: { campaign: Campaign }) {
  * where the sender starts on the ramp) through the model the API estimates with. Returns null when empty so review keeps no blank gap.
  */
 export function SendEstimateLine({ campaign, recipients, start, perDay, rateShare }: { campaign: Campaign; recipients: number | null; start: number; perDay: number | null; rateShare: number }) {
-  useTimeZone()
   const estimate = campaign.sendEstimate, left = recipients ?? estimate?.recipients ?? null
   // The ramp only says something when it holds this send back: more recipients than its first step's hour.
   const ramp = estimate?.ramp && left !== null && left > estimate.ramp.ceilingPerHour ? estimate.ramp : null
@@ -171,7 +168,6 @@ export function SendEstimateLine({ campaign, recipients, start, perDay, rateShar
 
 // Pause, resume, and daily-limit controls for a send that is still releasing recipients.
 export function CampaignPacing({ campaign }: { campaign: Campaign }) {
-  useTimeZone()
   const cache = useQueryClient()
   // Pausing, resuming and pacing are delivery controls: owners and admins only.
   const { canAdminister, multiTenant } = useWorkspaceAccess()

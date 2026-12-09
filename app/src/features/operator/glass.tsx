@@ -11,7 +11,6 @@ import { usd } from '../../data/billing'
 import { conversationPath, type Channel } from '../../data/support-inbox'
 import { operatorApi, type Glass, type GlassCount, type GlassEvent, type GlassGrade, type GlassRegion, type AlertWords } from '../../data/operator'
 import { ago, number, percent, time, utcDate, utcTime, zoneName } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { DeliverabilityView, useDeliverability } from './deliverability'
 import { funnelStep, visitorsToday } from './funnel'
 import { GLASS_EVENT_HEIGHT, GlassAsOf, GlassBoard, GlassHeaderActions, GlassTabs, glassPeriod, glassView, StaffOnly, type GlassBoardFill, type GlassFill, type GlassRegionFill, type GlassTileFill } from './skeletons'
@@ -239,7 +238,6 @@ function useActivity(enabled: boolean) {
   return { events: state?.events, fresh: state?.fresh ?? new Set<string>(), error: query.error }
 }
 function Feed({ events, fresh, open }: { events: GlassEvent[]; fresh: Set<string>; open: OpenAlerts }) {
-  useTimeZone()
   if (!events.length) return <p className="glass-feed__empty">Nothing has happened yet.</p>
   return <ol className="glass-feed__rows" style={{ height: events.length * GLASS_EVENT_HEIGHT }}>{events.map((e, i) => {
     const Icon = e.kind === 'standing' && e.tone === 'success' ? ShieldCheck : icons[e.kind], [title, detail] = eventText(e), when = ago(e.at)
@@ -315,7 +313,6 @@ function GlassView() {
   const [alerts, setAlerts] = useState<AlertsOpened | null>(null)
   const deliverability = useDeliverability(view === 'deliverability'), dlv = deliverability.data
   const stalled = query.isError || Boolean(activity.error)
-  useTimeZone()
   const asOf = view === 'live' ? <GlassAsOf at={glass && <span title={stalled ? 'The last refresh failed: trying again' : 'Refreshed every 5 seconds'}>{time(glass.generatedAt)} {zoneName(glass.generatedAt)}</span>} state={stalled ? 'stalled' : 'live'} />
     : <GlassAsOf at={dlv && <span title="Refreshed every minute">{time(dlv.generatedAt)} {zoneName(dlv.generatedAt)}</span>} state={deliverability.isError ? 'stalled' : 'live'} />
   return <>

@@ -18,7 +18,6 @@ import { chunk } from '../lib/preloadable'
 import { canonicalOrigin } from '../lib/public-origin'
 import { validEmail } from '../lib/domain'
 import { shortDateTimeZoned } from '../lib/format'
-import { useTimeZone } from '../lib/timezone'
 import { countdown, keepWait, keptWait, useSecondsLeft, waitDeadline, waitLeft, waitSeconds, type Wait } from '../lib/countdown'
 import { queries, type QueryDef } from './queries'
 import { invalidateResources, resourceOf, staleAfterWrite, type InvalidationTarget } from './invalidation'
@@ -169,7 +168,6 @@ function invitationError(error: unknown) {
 // apart two workspaces that share a name. The slug is not shown: it is made from the name the workspace began with. An account whose only way in is this invitation has no workspace yet (M9): cancelling signs it out
 // instead, and its button says so.
 function InvitationReview({ invitation, email, firstWorkspace, joining, error, onJoin, onCancel }: { invitation: WorkspaceInvitationPreview; email: string | null; firstWorkspace: boolean; joining: boolean; error: unknown; onJoin: () => void; onCancel: () => void }) {
-  useTimeZone()
   return <main className="page-surface"><PageHeader title={productName} /><div className="stack">
     <h2>Join this workspace?</h2>
     <dl className="invitation-facts">

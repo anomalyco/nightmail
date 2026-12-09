@@ -48,9 +48,30 @@ export function localZoneName(at?: string | number | Date): string {
   return part || 'Local'
 }
 
-/** The short label for the zone currently shown: "UTC" in UTC mode, or the viewer's short local zone name. */
+/** The short label for the zone currently shown at `at`: "UTC" in UTC mode, or the viewer's short local zone name (e.g. "PST", "PDT"). */
 export const zoneName = (at?: string | number | Date, override?: TimeZoneMode): string =>
   (override ?? mode) === 'utc' ? 'UTC' : localZoneName(at)
+
+const resolvedIanaZone = () => {
+  try { return shortZoneFormat.resolvedOptions().timeZone } catch { return '' }
+}
+const shortGenericFormat = (() => {
+  try { return new Intl.DateTimeFormat('en-US', { timeZoneName: 'shortGeneric' }) } catch { return null }
+})()
+
+/**
+ * DST-neutral zone label for column headers: "UTC" in UTC mode; in Local mode, a compact generic abbreviation via
+ * `shortGeneric` (e.g. "PT", "ET"), "UTC" if the browser zone itself is UTC, or "Local" where `shortGeneric` is
+ * unsupported or yields a GMT-offset / multi-word location string.
+ */
+export function headerZoneName(override?: TimeZoneMode): string {
+  if ((override ?? mode) === 'utc') return 'UTC'
+  const iana = resolvedIanaZone()
+  if (iana === 'UTC' || iana === 'Etc/UTC') return 'UTC'
+  const part = shortGenericFormat?.formatToParts(new Date()).find(item => item.type === 'timeZoneName')?.value ?? ''
+  if (/^[A-Z]{2,5}$/.test(part) && !/^GMT/.test(part)) return part
+  return 'Local'
+}
 
 /** The `timeZone` option for Intl.DateTimeFormat: 'UTC' in UTC mode, undefined (browser's local zone) in Local mode. */
 export const activeTimeZone = (override?: TimeZoneMode): string | undefined =>

@@ -6,7 +6,6 @@ import { Alert, Button, Checkbox, ConfirmDialog, CopyButton, SecretCode, DataTab
 import { useSession } from '../../data/context'
 import { noteKinds, noteSeverities, noteStatuses, statusLabel, uiNotesApi, uiNotesKey, type NoteKind, type NoteSeverity, type NoteStatus, type UiNote } from '../../data/ui-notes'
 import { relativeTime, shortDateTimeZoned } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { setUiNotesMode, useUiNotesMode } from '../../lib/ui-notes-mode'
 import { NotesToolbar, noteColumnDefs, operatorTabPath, StaffOnly, useOperatorTabs } from './skeletons'
 import { InfiniteMore } from './shared'
@@ -25,7 +24,6 @@ type NotesPage = Awaited<ReturnType<typeof uiNotesApi.list>>
 const Thumb = ({ note }: { note: UiNote }) => <span className="op-shot">{note.screenshot && <img src={note.screenshot.url} alt="" loading="lazy" decoding="async" />}</span>
 
 export function OperatorNotesPage() {
-  useTimeZone()
   // Only for the people the API allows (GET /v1/me uiNotes); the API answers 404 to everyone else.
   const identity = useSession()?.identity, role = identity?.uiNotes === true ? identity.operator ?? null : null, canAct = role === 'operator', tabs = useOperatorTabs()
   const navigate = useNavigate(), client = useQueryClient(), toast = useToast(), notesOn = useUiNotesMode(Boolean(role))

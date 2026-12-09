@@ -6,7 +6,6 @@ import { supportApi, type SupportPendingEmail } from '../../data/support'
 import { ApiError } from '../../data/types'
 import { countdown, useSecondsLeft } from '../../lib/countdown'
 import { clockTime, date, zoneName } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
 import { readStorage, removeStorage, writeStorage } from '../../lib/storage'
 import { productName } from '../../../../api/src/brand'
 import './continue.css'
@@ -68,7 +67,6 @@ const received = (at: string) => `${date(at)} at ${clockTime(at)} ${zoneName(at)
 const CLAIM_KEY = 'nightmail.support-continue'
 
 export function SupportContinuePage() {
-  useTimeZone()
   const { id = '', message: messageId = '' } = useParams()
   const session = useSession(), navigate = useNavigate()
   const valid = CONVERSATION.test(id) && MESSAGE.test(messageId)

@@ -10,8 +10,7 @@ import { productName } from '../../../../api/src/brand'
 import { useSession } from '../../data/context'
 import { ApiError } from '../../data/types'
 import { channelLabels, conversationPath, detailQuery, inboxDraft, inboxKeys, listQuery, prefetchConversation, scopeOf, scopes, subscribeInboxDrafts, supportInboxApi, updateInboxDraft, type Channel, type HeldReason, type InboxScope, type SupportBrief, type SupportConversation, type SupportDetail, type SupportEmail, type SupportEvent, type SupportMessage } from '../../data/support-inbox'
-import { ago, clockTime, dayKey, dayLabel, label, number, shortDateTime } from '../../lib/format'
-import { useTimeZone } from '../../lib/timezone'
+import { ago, clockTime, dayKey, dayLabel, label, number, shortDateTime, shortDateTimeZoned } from '../../lib/format'
 import { useTouch } from '../../lib/media'
 import { StaffOnly } from '../operator/skeletons'
 import { Markdown } from '../support/markdown'
@@ -140,14 +139,14 @@ function ApprovalPrompt({ conversationId, canAct }: { conversationId: string; ca
   }
   const waiting = a.state === 'proposed', by = a.decidedBy?.name ?? 'Staff', blocked = waiting ? a.preview?.blocked ?? null : null
   const status = a.state === 'expired' ? 'Expired. Act on it from the conversation if it still needs doing.'
-    : a.state === 'approved' ? `${by} approved it${a.decidedAt ? ` ${shortDateTime(a.decidedAt)}` : ''}.` : a.state === 'declined' ? `${by} declined it.` : a.state === 'failed' ? `${by} approved it, and it failed.` : null
+    : a.state === 'approved' ? `${by} approved it${a.decidedAt ? ` ${shortDateTimeZoned(a.decidedAt)}` : ''}.` : a.state === 'declined' ? `${by} declined it.` : a.state === 'failed' ? `${by} approved it, and it failed.` : null
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }} title={a.label} description={a.effect}
     footer={waiting && canAct ? <><Button variant="ghost" disabled={busy !== null} loading={busy === 'decline'} onClick={() => void decide('decline')}>Decline</Button>
       <Button disabled={busy !== null} onClick={close}>Not now</Button><Button variant="primary" disabled={busy !== null || blocked !== null} loading={busy === 'approve'} onClick={() => void decide('approve')}>Approve</Button></>
       : <Button onClick={close}>Close</Button>}>
     {/* Why: for a held answer, why it was held as stored now ("Held by the output check"), above what would go; the reason it was proposed with once it is gone. */}
     <KeyValues items={[...(a.summary ? [['What', a.summary]] as [string, string][] : []), ...(waiting && a.change ? [['Now', a.change.now], ['After', a.change.after]] as [string, string][] : []), ['Why', waiting && a.preview?.held ? a.preview.held : a.reason], ['Proposed by', a.proposedBy === 'agent' ? 'The support agent' : `${productName}, in the email to staff`],
-      [waiting ? 'Expires' : 'State', status ?? shortDateTime(a.expiresAt)], ...(!canAct && waiting ? [['Who can approve', 'Staff with the operator role']] as [string, string][] : [])]} />
+      [waiting ? 'Expires' : 'State', status ?? shortDateTimeZoned(a.expiresAt)], ...(!canAct && waiting ? [['Who can approve', 'Staff with the operator role']] as [string, string][] : [])]} />
     {waiting && a.preview?.text && <blockquote className="sinbox-approval__preview" aria-label="What would be sent">{a.preview.text}</blockquote>}
     {blocked && <p className="sinbox-approval__blocked" role="status">{blocked}</p>}
   </Dialog>
@@ -166,7 +165,6 @@ type ChatRow = { type: 'day'; key: string; label: string } | { type: 'proposal';
 
 const day = (iso: string) => dayKey(iso)
 function Time({ at }: { at: string }) {
-  useTimeZone()
   return <time className="sinbox-chat__time" dateTime={at} title={when(at)}>{clockTime(at)}</time>
 }
 const initials = (name: string) => name.replace(/@.*/, '').split(/[\s._-]+/).filter(Boolean).slice(0, 2).map(part => part[0]!.toUpperCase()).join('') || '?'
@@ -276,7 +274,6 @@ function useStickToBottom(scroller: RefObject<HTMLElement | null>, content: RefO
 }
 
 function Thread({ detail, canAct, actions, composer, onConfirm }: { detail: SupportDetail; canAct: boolean; actions: Actions; composer: RefObject<ComposerHandle | null>; onConfirm: (confirming: Confirming) => void }) {
-  useTimeZone()
   const c = detail.conversation, user = useSession()?.identity?.id ?? ''
   const scroller = useRef<HTMLDivElement>(null), content = useRef<HTMLDivElement>(null)
   const rows = chatRows(detail), last = rows.at(-1)
