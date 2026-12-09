@@ -14,6 +14,8 @@ import { Banner } from './ui'
 const DISMISSED = 'nightmail.policy-notice'
 const { announced, from } = POLICY_CHANGES.abuseHolds
 
+// Its class says nothing of policy, privacy or banners: content blockers' cosmetic lists hide `.policy-banner` (and its
+// kin) on every site, and a reader with one never saw this notice.
 export function PolicyBanner() {
   const multiTenant = useSession()?.identity?.multiTenant
   const [dismissed, setDismissed] = useState(() => readStorage(DISMISSED) === 'abuseHolds')
@@ -23,6 +25,6 @@ export function PolicyBanner() {
     writeStorage(DISMISSED, 'abuseHolds')
     setDismissed(true)
   }
-  return <Banner className="policy-banner" tone="neutral" icon={Scale} data-policy="abuseHolds" onDismiss={dismiss}
+  return <Banner className="change-notice" tone="neutral" icon={Scale} data-policy="abuseHolds" onDismiss={dismiss}
     title={<>From {policyDay(from)}, a workspace’s sending may be paused automatically until a person reviews it. <Link to="/legal/privacy#changes">See what changes</Link></>} />
 }

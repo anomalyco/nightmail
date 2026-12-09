@@ -375,16 +375,15 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--dock-clear); }
 /* A full-screen editor (the campaign composer, from 900 px) lies over the frame: the bar and the tabs keep their place
    under it (campaigns.css takes the bar out, which would move the panel and everything in it up). */
 @media (min-width: 900px) { body:has(.campaign-compose-page) .app-shell > .topbar { display: flex; } }
-/* Notices (the account's standing, an empty balance, sending not set up, a policy change, a refused invitation) are the
-   shell's: one band under the tabs, on the card's step over a hairline, each notice a line of it. The page scrolls
-   under the band's edge, as it does under the tabs, and no page's own padding ever moves a notice. */
-.app-notices { flex: none; display: flex; flex-direction: column; padding: var(--space-2) var(--space-16); border-bottom: 1px solid var(--color-border-muted); background: var(--color-layer-1); }
-/* The band is drawn only round a notice: whatever else may stand in its place (nothing, or an empty element) takes no
-   room and draws no line, so the page starts straight under the tabs' own line. */
-.app-notices:not(:has(> :is(.standing-banner, .page-notice))) { display: none; }
-.app-notices > :is(.standing-banner, .page-notice) { margin: 0; }
-.app-notices > .standing-banner { padding: var(--space-6) var(--space-8); border: 0; border-radius: 0; background: none; }
-.app-notices > .standing-banner + .standing-banner { border-top: 1px solid var(--color-border-muted); }
+/* Notices (the account's standing, an empty balance, sending not set up, an announced change, a refused invitation) are
+   the shell's: under the tabs, each a line on the card's step over a hairline of its own. The page scrolls under them,
+   as it does under the tabs, and no page's own padding ever moves a notice. The container draws nothing itself (no
+   padding, fill or line): with no notice, or one a reader's browser hides (a content blocker's cosmetic filter), there
+   is no band and no second line under the tabs. */
+.app-notices { flex: none; display: flex; flex-direction: column; }
+.app-notices > :is(.standing-banner, .page-notice) { margin: 0; border: 0; border-bottom: 1px solid var(--color-border-muted); border-radius: 0; background: var(--color-layer-1); }
+.app-notices > .standing-banner { padding: var(--space-8) var(--space-24); }
+.app-notices > .page-notice { padding: var(--space-2) var(--space-16); }
 .app-notices > .page-notice > .ui-alert { border: 0; background: none; padding-inline: var(--space-8); }
 /* The page: it scrolls inside the panel, under the tabs. Every page sits 64px under the tabs (32px on a phone) in one
    column of one width (--page-width, 1128px), centred in the panel and never closer than 32px to its sides (16px on a
