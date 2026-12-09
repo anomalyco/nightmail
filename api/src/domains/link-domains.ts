@@ -100,8 +100,8 @@ export function linkWarmupWalk(policy: LinkWarmup, age: number, left: number, re
   return { days: maxDays };
 }
 // Display (`ownLeft`) and enforcement (`left`) differ intentionally: enforcement enforces the shared pool headroom
-// (`limit - used`), whereas display estimates expose only this workspace's own remaining share (`share - mine`) so a
-// caller cannot infer other workspaces' live consumption by polling a draft campaign.
+// (`limit - used`), whereas display estimates expose only this account's remaining share (`share - mine`, summed across
+// non-exempt workspaces sharing `quota_sponsor`) so a caller cannot infer unrelated workspaces' live consumption.
 export type LinkBudget = { age: number; used: number; limit: number; share: number; nextShare: number; left: number; ownLeft: number; until: string };
 /**
  * Shared link allowance estimate starting `dayOffset` UTC days from today (0 = today, >= 1 = future scheduled UTC day).
@@ -128,14 +128,25 @@ export function sharedLinkEstimate(policy: LinkWarmup, budget: LinkBudget, recip
 // Without a valid warm-up policy (NIGHTMAIL_LINK_WARMUP unset, or invalid and so disabled with OPTIONAL_FEATURE_DISABLED)
 // there is no allowance to keep: nothing is paced, as before the policy existed.
 // Unlocked by design for display reads; enforcement (linkAllowance) acquires lockLinkDomain before reading.
+// Matches hosted sponsor pooling (hosted_sponsor_hold / hosted_allowance_read / sending/claim.ts): non-exempt workspaces
+// sharing quota_sponsor share one daily `share`; exempt (first-party) workspaces neither inherit nor pass on sibling usage.
 export async function linkBudget(db: DbExecutor, config: Config, workspaceId?: string): Promise<LinkBudget | null> {
   const host = config.linkHost, p = config.linkWarmup;
   if (!host || !p) return null;
-  const [r] = (await db.execute<{ age: number; used: number; mine: number; until: string }>(sql`SELECT
+  const siblings = workspaceId ? sql`WITH siblings AS MATERIALIZED (
+    SELECT ${workspaceId}::text AS id
+    UNION ALL
+    SELECT o.id FROM workspaces me
+    JOIN workspaces o ON o.quota_sponsor = me.quota_sponsor AND o.id <> me.id AND NOT o.exempt_hosted_quotas
+    WHERE me.id = ${workspaceId} AND me.quota_sponsor IS NOT NULL AND NOT me.exempt_hosted_quotas
+  ) ` : sql``;
+  const [r] = (await db.execute<{ age: number; used: number; mine: number; until: string }>(sql`${siblings}SELECT
     coalesce(${linkDay}-(SELECT min(day) FROM link_fallback_days WHERE host=${host} AND recipients>0),0) AS age,
-    coalesce(sum(recipients),0)::float8 AS used,coalesce(sum(recipients) FILTER (WHERE workspace_id=${workspaceId ?? null}),0)::float8 AS mine,
+    coalesce(sum(f.recipients),0)::float8 AS used,
+    ${workspaceId ? sql`coalesce(sum(f.recipients) FILTER (WHERE s.id IS NOT NULL),0)::float8` : sql`0::float8`} AS mine,
     ((${linkDay}+1)::timestamp AT TIME ZONE 'UTC')::text AS until
-    FROM link_fallback_days WHERE host=${host} AND day=${linkDay} AND recipients>0`)).rows;
+    FROM link_fallback_days f ${workspaceId ? sql`LEFT JOIN siblings s ON s.id = f.workspace_id` : sql``}
+    WHERE f.host=${host} AND f.day=${linkDay} AND f.recipients>0`)).rows;
   const age = Math.max(0, Number(r!.age));
   const { limit, share } = linkDayAllowance(p, age);
   const nextShare = linkDayAllowance(p, age + 1).share;

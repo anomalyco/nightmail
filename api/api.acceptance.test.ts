@@ -60451,7 +60451,49 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal('linkAllowance' in ok(await local('GET',`/v1/campaigns/${isoDraft.id}`)).sendEstimate, false, 'Fits own share despite global pool having only 1 left.');
       await db.query('UPDATE sending_campaigns SET audience_estimate=20 WHERE id=$1',[isoDraft.id]);
       assert.deepEqual(ok(await local('GET',`/v1/campaigns/${isoDraft.id}`)).sendEstimate.linkAllowance, { today: 12, left: 12, next: 24, days: 2 });
-      await db.query("INSERT INTO link_fallback_days(workspace_id,host,day,recipients) VALUES ($1,$2,(now() AT TIME ZONE 'UTC')::date,1)",[wid,shared]);
+      // Sponsor-wide daily share: non-exempt workspaces with the same quota_sponsor share one share for enforcement and
+      // display; unrelated, sponsorless, and exempt workspaces are isolated (exempt still counts toward platform `used`).
+      const { linkAllowance } = await import('./src/domains/link-domains.js');
+      const sponsor = unique('link-sponsor'), otherSponsor = unique('link-other');
+      const sibling = unique('ws_sib'), exemptSib = unique('ws_exempt'), unrelated = unique('ws_unrel'), sponsorless = unique('ws_solo');
+      const prevSponsor = (await db.query('SELECT quota_sponsor FROM workspaces WHERE id=$1', [wid])).rows[0]?.quota_sponsor ?? null;
+      await db.query('UPDATE workspaces SET quota_sponsor=$1 WHERE id=$2', [sponsor, wid]);
+      await db.query('INSERT INTO workspaces(id,slug,name,quota_sponsor,exempt_hosted_quotas) VALUES ($1,$1,$1,$2,false),($3,$3,$3,$2,true),($4,$4,$4,$5,false),($6,$6,$6,NULL,false)', [sibling, sponsor, exemptSib, unrelated, otherSponsor, sponsorless]);
+      await db.query("DELETE FROM link_fallback_days WHERE host=$1 AND day=(now() AT TIME ZONE 'UTC')::date", [shared]);
+      // age=1 -> limit=24, share=12, nextShare=24.
+      await db.query("INSERT INTO link_fallback_days(workspace_id,host,day,recipients) VALUES ($1,$6,(now() AT TIME ZONE 'UTC')::date,5),($2,$6,(now() AT TIME ZONE 'UTC')::date,4),($3,$6,(now() AT TIME ZONE 'UTC')::date,5),($4,$6,(now() AT TIME ZONE 'UTC')::date,2),($5,$6,(now() AT TIME ZONE 'UTC')::date,1)", [wid, sibling, exemptSib, unrelated, sponsorless, shared]);
+      const bWid = (await linkBudget(runtime.db, runtime.config, wid))!;
+      const bSib = (await linkBudget(runtime.db, runtime.config, sibling))!;
+      const bEx = (await linkBudget(runtime.db, runtime.config, exemptSib))!;
+      const bUnrel = (await linkBudget(runtime.db, runtime.config, unrelated))!;
+      const bSolo = (await linkBudget(runtime.db, runtime.config, sponsorless))!;
+      const bAll = (await linkBudget(runtime.db, runtime.config))!;
+      assert.deepEqual([bAll.used, bAll.limit], [17, 24]);
+      assert.deepEqual([bWid.used, bWid.ownLeft, bWid.left], [17, 3, 3]);
+      assert.deepEqual([bSib.used, bSib.ownLeft, bSib.left], [17, 3, 3]);
+      assert.deepEqual([bEx.used, bEx.ownLeft, bEx.left], [17, 7, 7]);
+      assert.deepEqual([bUnrel.used, bUnrel.ownLeft, bUnrel.left], [17, 10, 7]);
+      assert.deepEqual([bSolo.used, bSolo.ownLeft, bSolo.left], [17, 11, 7]);
+      assert.deepEqual(ok(await local('GET', `/v1/campaigns/${isoDraft.id}`)).sendEstimate.linkAllowance, { today: 12, left: 3, next: 24, days: 2 });
+      // When unrelated usage nearly exhausts the global pool, display `left` still reflects only the sponsor group (3), never others.
+      await db.query("UPDATE link_fallback_days SET recipients=8 WHERE workspace_id=$1 AND host=$2 AND day=(now() AT TIME ZONE 'UTC')::date", [unrelated, shared]);
+      const bTight = (await linkBudget(runtime.db, runtime.config, wid))!;
+      assert.deepEqual([bTight.used, bTight.ownLeft, bTight.left], [23, 3, 1]);
+      assert.deepEqual(ok(await local('GET', `/v1/campaigns/${isoDraft.id}`)).sendEstimate.linkAllowance, { today: 12, left: 3, next: 24, days: 2 });
+      // Once the first workspace consumes the sponsor's full share (12), the sibling is held even with global pool headroom.
+      await db.query("DELETE FROM link_fallback_days WHERE host=$1 AND day=(now() AT TIME ZONE 'UTC')::date", [shared]);
+      await db.query("INSERT INTO link_fallback_days(workspace_id,host,day,recipients) VALUES ($1,$2,(now() AT TIME ZONE 'UTC')::date,12)", [sibling, shared]);
+      assert.equal((await linkAllowance(runtime.db, runtime.config, wid, `https://${shared}`))?.left, 0);
+      error(await marketingTo('link-domain-2@example.net'), 429, 'LINK_BUDGET_REACHED');
+      assert.deepEqual(ok(await local('GET', `/v1/campaigns/${isoDraft.id}`)).sendEstimate.linkAllowance, { today: 12, left: 0, next: 24, days: 2 });
+      assert.equal((await linkBudget(runtime.db, runtime.config, unrelated))!.ownLeft, 12);
+      assert.equal((await linkBudget(runtime.db, runtime.config, sponsorless))!.ownLeft, 12);
+      assert.equal((await linkBudget(runtime.db, runtime.config, exemptSib))!.ownLeft, 12);
+      // Restore clean state before subsequent checks (wid had 1 today, other_a=12, other_b=11).
+      await db.query("DELETE FROM link_fallback_days WHERE host=$1 AND day=(now() AT TIME ZONE 'UTC')::date", [shared]);
+      await db.query('UPDATE workspaces SET quota_sponsor=$1 WHERE id=$2', [prevSponsor, wid]);
+      await db.query('DELETE FROM workspaces WHERE id=ANY($1)', [[sibling, exemptSib, unrelated, sponsorless]]);
+      await db.query("INSERT INTO link_fallback_days(workspace_id,host,day,recipients) VALUES ('other_a',$1,(now() AT TIME ZONE 'UTC')::date,12),('other_b',$1,(now() AT TIME ZONE 'UTC')::date,11),($2,$1,(now() AT TIME ZONE 'UTC')::date,1)", [shared, wid]);
       // Scheduled campaign two UTC days ahead walks from that start day's full share (ignoring today's usage), and its
       // finishAt aligns with the start day's UTC reset.
       const prevWarmup = runtime.config.linkWarmup!;
