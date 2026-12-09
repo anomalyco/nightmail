@@ -284,13 +284,13 @@ function ReviewBody({ review, live }: { review: FlowReview; live: boolean }) {
   // the tab bar, in the page's flow, so it covers nothing).
   const actions = <div className="cluster form-actions"><Button variant="secondary" onClick={() => navigate(back)}>Not now</Button><Button ref={opener} variant="primary" onClick={() => setConfirming(true)}>{verb}</Button></div>
   // Nothing left to decide: no buttons, only why.
-  if (!open) return <div className="stack flow-page"><PageHeader className="flow-header" eyebrow={eyebrow} title={review.flowName} backTo={back} /><Alert tone="neutral">{own(closedText, review.state) ?? closedText.consumed}</Alert></div>
+  if (!open) return <div className="stack flow-page"><PageHeader className="flow-header" title={<><span className="flow-header__eyebrow">{eyebrow}</span> {review.flowName}</>} backTo={back} /><Alert tone="neutral">{own(closedText, review.state) ?? closedText.consumed}</Alert></div>
   const facts: Fact[] = [
     { label: 'From', value: review.from ? <PrivateAddress value={shared ? `${shared} <${review.from}>` : review.from} /> : '—' },
     { label: 'Postal address', value: review.postalAddress?.split('\n').join(', ') ?? '—' },
   ]
   return <div className="stack flow-page">
-    <PageHeader className="flow-header" eyebrow={eyebrow} title={review.flowName} backTo={back} />
+    <PageHeader className="flow-header" title={<><span className="flow-header__eyebrow">{eyebrow}</span> {review.flowName}</>} backTo={back} />
     <FlowSummary facts={facts} />
     <FlowGraph label="Steps" nodes={reviewed.nodes} end={reviewGraph.end} />
     <div className="flow-page__lines">
