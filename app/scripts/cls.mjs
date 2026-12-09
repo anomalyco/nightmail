@@ -14,6 +14,8 @@
 //   CLS_CHROME=<path>  Chrome executable; otherwise the installed Google Chrome
 //   CLS_SHOTS=1        screenshot every page, not only failing ones
 //   CLS_PHONE=0        skip the phone pass
+//   CLS_SCALE=<n>      device pixel ratio of every pass (default 1). At 2 the hairline edges are half a pixel
+//                      (tokens.css, --hairline), as on a phone or a Retina display: the layout must be the same.
 //   CLS_FONTS=late     deliver web fonts 1.8 s late, to measure the fallback-to-web-font swap
 //   CLS_HOME=tv        measure only the homepage's pages (below), on desktop and phone, over a build in app/dist-tv:
 //                      ./node_modules/.bin/vite build --outDir dist-tv
@@ -807,10 +809,11 @@ const phonePages = new Set([
   'Compare · UniOne',
   'Compare · MailChannels',
 ]);
+const SCALE = Number(process.env.CLS_SCALE) || 1;
 const devices = {
-  desktop: { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 },
-  phone: { viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true },
-  wide: { viewport: { width: 3440, height: 1440 }, deviceScaleFactor: 1 },
+  desktop: { viewport: { width: 1440, height: 900 }, deviceScaleFactor: SCALE },
+  phone: { viewport: { width: 390, height: 844 }, deviceScaleFactor: SCALE, isMobile: true, hasTouch: true },
+  wide: { viewport: { width: 3440, height: 1440 }, deviceScaleFactor: SCALE },
 };
 
 // Every API path gets a stable delay of 300–1300 ms in 200 ms steps: slow, and out of request order, the same way
@@ -1715,7 +1718,7 @@ function summarize(results, seconds) {
   const lines = [
     `### Layout shift: ${failed.length ? `❌ ${failed.length} of ${results.length} measurements failed` : `✅ ${results.length} measurements, every page at CLS ≤ ${LIMIT}`}`,
     '',
-    `Cold load and in-app navigation, throttled network, API responses delayed 300–1300 ms out of order, web fonts ${lateFonts ? `after ${FONT_DELAY_MS} ms` : 'before any text'}; desktop 1440 × 900, phone 390 × 844 with touch. Limit: CLS ${LIMIT}. Longest task during in-app navigation is reported, not gated. ${seconds}s.`,
+    `Cold load and in-app navigation, throttled network, API responses delayed 300–1300 ms out of order, web fonts ${lateFonts ? `after ${FONT_DELAY_MS} ms` : 'before any text'}; desktop 1440 × 900, phone 390 × 844 with touch, device pixel ratio ${SCALE}. Limit: CLS ${LIMIT}. Longest task during in-app navigation is reported, not gated. ${seconds}s.`,
     '',
     '| Page | Path | Light load | Light in-app | Dark load | Dark in-app | Phone load | Phone in-app | Longest task |',
     '| --- | --- | --: | --: | --: | --: | --: | --: | --: |',
@@ -1770,7 +1773,7 @@ const paintedPort = (() => {
     return origin ? Number(origin[2]) : null;
   } catch { return null; }
 })();
-const browserPromise = chromium.launch({ ...chrome ? { executablePath: chrome } : { channel: 'chrome' }, args: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] })
+const browserPromise = chromium.launch({ ...chrome ? { executablePath: chrome } : { channel: 'chrome' }, args: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', ...SCALE !== 1 ? [`--force-device-scale-factor=${SCALE}`] : []] })
   .finally(() => { if (launcherDir) rmSync(launcherDir, { recursive: true, force: true }); });
 browserPromise.catch(() => {});
 const fx = await start(repo, { dist: television ? 'app/dist-tv' : 'app/dist', port: paintedPort, servers: Math.min(2, Math.ceil(workers / 8)), delay: apiDelay, fontDelay: lateFonts ? FONT_DELAY_MS : 0, throttle, log: message => console.log(`${elapsed()} ${message}`) }).catch(async error => {
