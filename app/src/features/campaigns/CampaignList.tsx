@@ -8,7 +8,7 @@ import { useNewsletters } from '../newsletters/shared'
 import { composer } from './composer-chunk'
 import { onIdle, warmCampaignEditor } from './composer-content'
 import { campaignEditable, type Campaign } from '../../data/types'
-import { SearchField, Button, DataTable, EmptyState, ErrorState, Pagination, PaginationSkeleton, Select, StatusBadge } from '../../components/ui'
+import { SearchField, Button, DataTable, EmptyState, ErrorState, Pagination, Select, StatusBadge } from '../../components/ui'
 import { date, number, percent, shortDateTime, time } from '../../lib/format'
 import { campaignColumns } from './skeletons'
 import { useSearchDraft } from '../../lib/pagination'
@@ -76,7 +76,7 @@ export function CampaignsPage() {
       { value: 'archived', label: 'Archived' },
     ]} /></div></div>
     {query.isError ? <ErrorState error={query.error} onRetry={() => query.refetch()} /> : <>
-      <DataTable className="campaigns-table ui-table--two-line" loading={query.isPending} skeletonRows={4} minRows={4} rows={query.data?.items ?? []} rowKey={row => row.id} rowHref={campaignPath} onRowIntent={row => { if (campaignPath(row).endsWith('/edit')) void warmCampaignEditor(cache, api, row.id); else void warm([queries.campaign(row.id)]) }} empty={<EmptyState title={filtered ? 'No matching campaigns' : archived ? 'No archived campaigns' : 'No campaigns yet'} action={filtered ? <Button variant="secondary" onClick={() => setParams(archived ? { archived: 'true' } : {})}>Clear filters</Button> : archived ? undefined : <Button variant="primary" onClick={() => navigate('/campaigns/new')}>Create campaign</Button>} />} columns={[
+      <DataTable className="campaigns-table ui-table--two-line" loading={query.isPending} skeletonRows={4} minRows={4} rows={query.data?.items ?? []} rowKey={row => row.id} rowHref={campaignPath} onRowIntent={row => { if (campaignPath(row).endsWith('/edit')) void warmCampaignEditor(cache, api, row.id); else void warm([queries.campaign(row.id)]) }} empty={<EmptyState title={filtered ? 'No matching campaigns' : archived ? 'No archived campaigns' : 'No campaigns yet'} action={filtered ? <Button variant="secondary" onClick={() => setParams(archived ? { archived: 'true' } : {})}>Clear filters</Button> : archived ? undefined : <Button onClick={() => navigate('/campaigns/new')}>Create campaign</Button>} />} columns={[
         { ...campaignColumns[0], render: row => <div className="campaign-row-name"><span title={row.name}>{row.name}</span>{row.subject.trim() && row.subject.trim() !== row.name.trim() && <span className="muted" title={row.subject}>{row.subject}</span>}</div>, cardRender: row => row.name },
         { ...campaignColumns[1], render: row => <StatusBadge status={campaignDisplayStatus(row)} /> },
         { ...campaignColumns[2], render: row => row.subject.trim() || <span className="muted">No subject</span> },
@@ -85,7 +85,7 @@ export function CampaignsPage() {
         { ...campaignColumns[5], render: row => { const at = row.scheduledAt || row.updatedAt; return <span className="muted campaign-activity" title={`${date(at)} · ${time(at)} UTC`}>{shortDateTime(at)}</span> }, cardRender: row => (row.scheduledAt ? 'Sends ' : '') + date(row.scheduledAt || row.updatedAt, { month: 'short', day: 'numeric', timeZone: 'UTC' }) },
         { ...campaignColumns[6], render: row => <CampaignArchiveButton campaign={row} compact onSuccess={() => filter('page', '')} /> },
       ]} />
-      {query.isPending ? <PaginationSkeleton /> : <Pagination page={query.data.page} pageSize={query.data.pageSize} total={query.data.total} nextCursor={query.data.nextCursor} count={query.data.items.length} onPageChange={value => setParams(previous => { const next = new URLSearchParams(previous); next.set('page', String(value)); return next })} />}
+      {!query.isPending && <Pagination page={query.data.page} pageSize={query.data.pageSize} total={query.data.total} nextCursor={query.data.nextCursor} count={query.data.items.length} onPageChange={value => setParams(previous => { const next = new URLSearchParams(previous); next.set('page', String(value)); return next })} />}
     </>}
   </div>
 }

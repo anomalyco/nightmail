@@ -19,7 +19,7 @@ import { ConversationHeader, ThreadSkeleton, triageOf, whoOf } from './skeletons
 import './conversation.css'
 
 // One support conversation (/support/:id), as a chat: one column, the newest message at the bottom and the reply box
-// docked under it, always in view (above the tab bar and the keyboard on a phone). The customer's words are bubbles;
+// docked under it, always in view (above the keyboard on a phone). The customer's words are bubbles;
 // ours (the agent's and staff's) are plain text under a small mark and name; a note or the agent's held answer is a card.
 // Events and the automatic emails the support platform sent are quiet centred lines, days are separated, and a message's
 // time sits beside its name. The customer's details and the agent's summary are behind Details (a panel from the right, a
@@ -571,7 +571,7 @@ function verifiedRow(c: SupportDetail['conversation'], hasUser: boolean): ReactN
   }
   return 'Workspace credential'
 }
-// The customer panel (Signal Log): each section a small caps label with its rule over muted keys and mono values, or a short list.
+// The customer panel (Signal Log): each section a small label over muted keys and their values, or a short list.
 const Label = ({ children }: { children: ReactNode }) => <h3 className="ui-label">{children}</h3>
 function CustomerPanel({ detail }: { detail: SupportDetail }) {
   const { conversation: c, customer } = detail, user = customer.user, evidence = c.evidence

@@ -455,8 +455,8 @@ export function GlassBoard({ fill, feed, live, period, onPeriod }: { fill?: Glas
     </aside>
   </div>
 }
-/** A feed row's height: rows are placed by a transform, so a new one slides the others down without a layout shift. */
-export const GLASS_EVENT_HEIGHT = 52
+/** A feed row's height (the shared row, operator.css .glass-event): rows are placed by a transform, so a new one slides the others down without a layout shift. */
+export const GLASS_EVENT_HEIGHT = 48
 /** Whether the figures are live: a dot and the time they are from, in a box as wide as its placeholder. */
 export const GlassAsOf = ({ at, state = 'live' }: { at?: ReactNode; state?: 'live' | 'stalled' }) => <span className="glass-asof" data-state={at ? state : undefined}>
   <span className="glass-asof__dot" aria-hidden="true" />{at ?? <Skeleton width="12ch" height={14} />}</span>

@@ -1,6 +1,7 @@
 import { Component, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate, useNavigationType, type NavLinkProps } from 'react-router'
-import { BookOpen, Bot, Building2, Ellipsis, Gauge, Globe, Inbox, KeyRound, LayoutGrid, LifeBuoy, Lock, LogOut, MessageCircleQuestionMark, Newspaper, ScrollText, Search, Send, Server, Settings, ShieldCheck, Users, Workflow, type LucideIcon } from 'lucide-react'
+import * as DropdownPrimitive from '@radix-ui/react-dropdown-menu'
+import { BookOpen, Bot, Building2, Ellipsis, Gauge, Globe, Inbox, KeyRound, LayoutGrid, LifeBuoy, Lock, LogOut, MessageCircleQuestionMark, Moon, Newspaper, ChevronsRight, ScrollText, Search, Send, Server, Settings, ShieldCheck, Sun, Users, Workflow, type LucideIcon } from 'lucide-react'
 import { useRegion, useSession, useWorkspaceAccess } from '../data/context'
 import { preloadRouteChunk, sidebarPaths, usePrefetchQueries, usePrefetchRoute, useRouteIntent } from '../data/prefetch'
 import { useRegionCatalog, useRegionDiscovery } from '../data/regions'
@@ -9,13 +10,13 @@ import { chunk, ChunkFallback } from '../lib/preloadable'
 import { queries } from '../data/queries'
 import { openScoreAbout, useScoreAbout } from '../lib/score-about'
 import { openConnectAgent, useConnectAgentOpen } from '../lib/connect-agent'
-import { Alert, Button, EmptyState, ErrorState, Icon, Kbd, Meter, Select, Sheet, Skeleton, SkeletonText, useToast, type IconSize } from './ui'
+import { Alert, Button, DropdownMenu, EmptyState, ErrorState, Icon, IconButton, Kbd, Meter, Select, Sheet, Skeleton, SkeletonText, useToast } from './ui'
 import { CommandMenu, type Command } from './CommandMenu'
 import { useRowKeys } from '../lib/row-keys'
 import { isTyping, useHotkey } from '../lib/hotkeys'
 import { modKey, useCompactShell } from '../lib/media'
 import { RouteSkeleton } from './RouteSkeleton'
-import { ThemeToggle } from './ThemeToggle'
+import { useTheme } from '../lib/theme'
 import { AccountSwitcher } from './AccountSwitcher'
 import { Notices } from './Notices'
 import { AgentWaiting } from './AgentWaiting'
@@ -49,15 +50,13 @@ const navigation: readonly NavItem[] = [['/overview', 'Overview'], ['/logs', 'Lo
 const staffLinks: readonly NavItem[] = [['/support', 'Support'], ['/operator', 'Operator'], ['/glass', 'Glass']]
 // A self-hosted installation has no operator area; the same address is its Health page (features/operator/health.tsx).
 const selfHostedLinks: readonly NavItem[] = [['/operator', 'Health']]
-// Below 900 px the sidebar becomes a top bar (workspace, theme) and a bottom tab bar: the four areas used most, one
-// thumb-tap away and always in view, and More, a sheet with the rest. A drawer would hide every destination behind a
-// button; the tab bar keeps the main ones visible and says where you are.
-const tabs = ['/overview', '/logs', '/receiving', '/campaigns']
+// The shell is the OpenCode Console's: a top bar on the deep frame (the wordmark, the workspace, the sender score, ⌘K and
+// More), then the app in one rounded panel whose first row is every page as a tab. A row too long for its width (a
+// narrow window, a phone) scrolls sideways, its clipped end fading; the page you're on is brought into view. What isn't
+// a page (Connect your agent, the theme, privacy mode, the legal links, SES's quota) is in More, at the bar's end.
 const icons: Record<string, LucideIcon> = { '/overview': LayoutGrid, '/logs': ScrollText, '/receiving': Inbox, '/campaigns': Send, '/audience': Users, '/flows': Workflow, '/domains': Globe, '/api-keys': KeyRound, '/senders': Building2, '/smtp-imap': Server, '/docs': BookOpen, '/settings': Settings, '/support': LifeBuoy, '/operator': ShieldCheck, '/glass': Gauge }
 const glyphOf = (path: string) => icons[path] ?? (path.startsWith('/newsletters') ? Newspaper : null)
-const iconOf = (path: string, size: IconSize = 'md') => { const glyph = glyphOf(path); return glyph ? <Icon icon={glyph} size={size} /> : null }
-const current = (path: string, pathname: string) => pathname === path || pathname.startsWith(`${path}/`)
-// The sidebar's four groups. A newsletter sits with Campaigns; staff and self-hosted pages close Workspace.
+// The tabs' order: four groups (unnamed in the row). A newsletter sits with Campaigns; staff and self-hosted pages close Workspace.
 const groups = [['Mail', ['/overview', '/logs', '/receiving']], ['Marketing', ['/campaigns', '/audience', '/flows']], ['Infra', ['/domains', '/api-keys', '/senders', '/smtp-imap']], ['Workspace', ['/docs', '/settings']]] as const
 const groupOf = (path: string) => path.startsWith('/newsletters') ? 'Marketing' : groups.find(([, paths]) => (paths as readonly string[]).includes(path))?.[0] ?? 'Workspace'
 // Keyboard-first: G then a letter opens a page from anywhere you aren't typing (G O Overview, G L Logs…; G R kept its
@@ -285,7 +284,7 @@ export function AppShell() {
     {access.canAdminister && !access.multiTenant && <Select id="sidebar-view-region" aria-label="Viewing region" value={current?.region ?? ''} onValueChange={changeRegion} options={enabled.map(region => ({ value: region.region, label: region.region }))} disabled={regions.isPending || !enabled.length} placeholder={regions.isPending ? 'Loading regions…' : 'No enabled regions'} />}
     {access.canAdminister && !access.multiTenant && regions.isError && <Button variant="ghost" onClick={() => regions.refetch()}>Retry regions</Button>}
   </>
-  // The links and privacy mode first, so the last item (the sender score card, or SES's quota) ends on the main panel's bottom edge.
+  // More's foot: the legal links, privacy mode and, self-hosted, the region's setup and SES's quota.
   const footer = <>
     <LegalFooterLinks />
     <PrivacyToggle />
@@ -295,16 +294,17 @@ export function AppShell() {
       {quota.max24HourSend > 0 && <Meter className="quota-meter" max={quota.max24HourSend} value={quota.sentLast24Hours} label="SES daily quota used" />}
       <span>{number(quota.sentLast24Hours)} / {number(quota.max24HourSend)} sent</span>
     </> : discovery.isFetching ? <><div className="quota-label"><span>Checking SES…</span><Skeleton width={28} /></div><Skeleton height={3} /><SkeletonText lineHeight={18} /></> : needsProvisioning ? null : <><span>SES · {discovery.isError ? 'Check failed' : label(current?.discoveryStatus ?? 'not_discovered')}</span><Link to="/settings">Set up SES</Link></>}</div>
-    {access.multiTenant && <div className="sidebar-score-slot"><SidebarScore /></div>}
   </>
   // ⌘K lists every page of the navigation in the sidebar's order, each with its G shortcut.
   const commandLinks: readonly NavItem[] = links
   const commands = useMemo<Command[]>(() => commandLinks.map(([path, title]) => ({ id: commandId(path), path, title, section: 'Pages', icon: glyphOf(path), words: pageWords[path], locked: locked(path),
     shortcut: goKeys[path] ? { keys: ['G', goKeys[path]], label: `G then ${goKeys[path]}` } : undefined, run: () => navigate(path) })), [commandLinks.map(([path, title]) => `${path}:${title}`).join('\n'), access.canAdminister, navigate]) // eslint-disable-line react-hooks/exhaustive-deps
-  const grouped = groups.map(([name]) => ({ name, links: links.filter(([path]) => groupOf(path) === name) })).filter(group => group.links.length)
-  const overlays = <><AgentWaiting />{connectHost}{support.mode && <><SupportLauncher chat={support} /><SupportHost chat={support} /></>}{notesOn && <UiNotesLayer />}<CommandMenu open={commandOpen} onOpenChange={setCommandOpen} pages={commands} help={help} signOut={signOut} /></>
-  const main = <main ref={content} id="main-content" className="page-surface" tabIndex={-1}>{session?.notice && <div className="page-notice"><Alert tone="danger" title="Invitation not accepted" onDismiss={session.dismissNotice}>{session.notice}</Alert></div>}
-    <Notices />
+  const ordered = groups.flatMap(([name]) => links.filter(([path]) => groupOf(path) === name))
+  const overlays = <><AgentWaiting />{connectHost}{support.mode && <SupportHost chat={support} />}{notesOn && <UiNotesLayer />}<CommandMenu open={commandOpen} onOpenChange={setCommandOpen} pages={commands} help={help} signOut={signOut} /></>
+  // Notices are the shell's, under the tabs and over the page: in one place on every page, so going from one page to
+  // another never moves them (a page's own padding would: Overview's and Logs' run edge to edge, the rest keep a margin).
+  const notices = <div className="app-notices">{session?.notice && <div className="page-notice"><Alert tone="danger" title="Invitation not accepted" onDismiss={session.dismissNotice}>{session.notice}</Alert></div>}<Notices /></div>
+  const main = <main ref={content} id="main-content" className="page-surface" tabIndex={-1}>
     <ChunkFallback.Provider value={<RouteSkeleton />}><Suspense fallback={<RouteSkeleton />}>
       {needsRegion && regions.isError && !regions.data ? <ErrorState error={regions.error} onRetry={() => regions.refetch()} />
         : needsRegion && (regions.isPending ? !regionId : !current && enabled.length > 0) ? <RouteSkeleton />
@@ -313,52 +313,79 @@ export function AppShell() {
     </Suspense></ChunkFallback.Provider>
   </main>
   // `app-shell--support`: pages keep their last line clear of the corner's launcher (styles/app.css).
-  const shellClass = support.mode ? 'app-shell app-shell--support' : 'app-shell'
-  if (compact) return <div className={`${shellClass} app-shell--compact`}>
-    <a className="skip-link" href="#main-content">Skip to content</a>
-    <header className="mobile-bar">
-      <NavLink className="wordmark" to="/overview" aria-label={`${productName.toLowerCase()} overview`}><NightmailWordmark /></NavLink>
-      <div className="mobile-bar__context">{context}</div>
-      <ThemeToggle />
-    </header>
-    {scoreHost}
-    {main}
-    <TabBar links={links} intent={intent} footer={footer} locked={locked} on={on} actions={{ help, preloadHelp: support.preload, signOut }} />
-    {overlays}
-  </div>
+  // One frame at every width: below 900 px (`app-shell--compact`) the document scrolls, so the browser's bars collapse.
+  const shellClass = ['app-shell', support.mode && 'app-shell--support', compact && 'app-shell--compact'].filter(Boolean).join(' ')
   return <div className={shellClass}>
     <a className="skip-link" href="#main-content">Skip to content</a>
-    <aside className="sidebar">
-      <div className="sidebar-head"><NavLink className="wordmark" to="/overview" aria-label={`${productName.toLowerCase()} overview`}><NightmailWordmark /></NavLink></div>
-      <div className="sidebar-context">{context}</div>
-      {/* Members see every page: owner and admin ones carry a lock and explain who can use them. */}
-      <nav className="main-navigation" aria-label="Main navigation">{grouped.map(group => <div key={group.name} className="nav-group" role="group" aria-labelledby={`nav-group-${group.name}`}>
-        <span id={`nav-group-${group.name}`} className="nav-group__label">{group.name}</span>
-        {group.links.map(([path, title]) => <Nav key={path} to={path} on={on(path)} {...locked(path) ? lockedProps : intent(path)}>
-          {iconOf(path, 'sm')}<span className="main-navigation__title">{title}</span>
-          {locked(path) ? <Icon icon={Lock} size="xs" label="Owners and admins only" /> : goKeys[path] && <span className="ui-shortcut" aria-hidden="true">G {goKeys[path]}</span>}
-        </Nav>)}
-      </div>)}</nav>
-      <div className="sidebar-footer"><SidebarActions />{footer}</div>
-    </aside>
     <header className="topbar">
-      <button type="button" className="command-trigger" aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K" onClick={() => setCommandOpen(true)}><Icon icon={Search} size="sm" /><span>Search or jump…</span><Kbd>{commandKey}</Kbd></button>
+      <NavLink className="wordmark" to="/overview" aria-label={`${productName.toLowerCase()} overview`}><NightmailWordmark /></NavLink>
+      <span className="topbar__divider" aria-hidden="true" />
+      <div className="topbar__context">{context}</div>
       <div className="topbar__end">
-        <ThemeToggle />
+        {/* The sender score keeps one place and size in every state, so nothing beside it moves when it loads. */}
+        {access.multiTenant && !compact && <div className="topbar-score"><SidebarScore /></div>}
+        {/* Help is in the bar, so it never lies over the page; on a phone or tablet it is in More. */}
+        {support.mode && !compact && <SupportLauncher chat={support} />}
+        <button type="button" className="command-trigger" aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K" title="Search or jump" onClick={() => setCommandOpen(true)}><Icon icon={Search} size="md" /><span className="sr-only">Search or jump…</span><Kbd>{commandKey}</Kbd></button>
+        <ShellMenu compact={compact} footer={footer} score={access.multiTenant ? <div className="sidebar-score-slot"><SidebarScore /></div> : null} actions={{ help, preloadHelp: support.preload, signOut }} />
       </div>
     </header>
     {scoreHost}
-    {main}
+    <div className="app-panel">
+      {/* Members see every page: owner and admin ones carry a lock and explain who can use them. */}
+      <div className="app-tabs"><ShellTabs links={ordered} on={on} locked={locked} intent={intent} /></div>
+      {notices}
+      {main}
+    </div>
     {overlays}
   </div>
 }
 
-// Connect your agent, pinned at the foot of the sidebar above the legal links: a row like the navigation's. Help is not
-// here: it is the launcher in the page's bottom-right corner, one way to open the chat on a desktop.
-function SidebarActions() {
-  return <div className="sidebar-actions">
-    <button type="button" className="sidebar-action" aria-haspopup="dialog" onPointerEnter={preloadConnectAgent} onFocus={preloadConnectAgent} onClick={openConnectAgent}><Icon icon={Bot} size="sm" /><span className="sidebar-action__title">Connect your agent</span></button>
-  </div>
+// Every page as a tab, in one row that scrolls sideways when it must (styles/app.css, .app-tabs). The tab of the page
+// shown is scrolled into view before the row is painted, so it never opens on a row that hides where you are. While
+// the row is longer than its place, More stands at its end and lists the pages out of view (a menu; a sheet on a phone).
+function ShellTabs({ links, on, locked, intent }: { links: readonly NavItem[]; on: (path: string) => boolean | undefined; locked: (path: string) => boolean; intent: ReturnType<typeof useRouteIntent> }) {
+  const list = useRef<HTMLElement>(null)
+  const navigate = useNavigate()
+  const { pathname } = useLocation()
+  const order = links.map(([path]) => path).join('\n')
+  // The paths of the tabs not wholly in view, in the row's order; empty while every tab fits.
+  const [hidden, setHidden] = useState('')
+  useLayoutEffect(() => {
+    const row = list.current
+    if (!row) return
+    const reach = () => {
+      const tab = row.querySelector<HTMLElement>('.app-tab.active')
+      if (!tab || row.scrollWidth - row.clientWidth <= 1) return
+      const inset = 48, left = tab.offsetLeft - inset, right = tab.offsetLeft + tab.offsetWidth + inset - row.clientWidth
+      if (row.scrollLeft > left) row.scrollLeft = left; else if (row.scrollLeft < right) row.scrollLeft = right
+    }
+    const measure = () => {
+      // Against the whole row's place (More's too), so More arriving or leaving never changes the answer.
+      const room = row.parentElement!.clientWidth, fits = row.scrollWidth <= room
+      const box = row.getBoundingClientRect()
+      const out = fits ? [] : [...row.querySelectorAll<HTMLElement>('.app-tab')].filter(tab => { const at = tab.getBoundingClientRect(); return at.left < box.left - 1 || at.right > box.right + 1 }).map(tab => tab.dataset.path!)
+      setHidden(out.join('\n'))
+    }
+    measure(); reach(); measure()
+    const observer = new ResizeObserver(() => { measure(); reach(); measure() })
+    observer.observe(row.parentElement!)
+    let frame = 0
+    const scrolled = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(measure) }
+    row.addEventListener('scroll', scrolled, { passive: true })
+    return () => { observer.disconnect(); row.removeEventListener('scroll', scrolled); cancelAnimationFrame(frame) }
+  }, [pathname, order])
+  const more = hidden ? links.filter(([path]) => hidden.split('\n').includes(path)) : []
+  // The row's place for More is kept while the row is longer than its place, whichever tabs are out of view just now.
+  const [long, setLong] = useState(false)
+  useLayoutEffect(() => { const row = list.current; if (row) setLong(row.scrollWidth > row.parentElement!.clientWidth) }, [hidden, order])
+  return <>
+    <nav ref={list} className="app-tabs__list" aria-label="Main navigation">{links.map(([path, title]) => <Nav key={path} className="app-tab" data-path={path} to={path} on={on(path)} {...locked(path) ? lockedProps : intent(path)}>
+      <span className="app-tab__title">{title}</span>{locked(path) && <Icon icon={Lock} size="xs" label="Owners and admins only" />}
+    </Nav>)}</nav>
+    {(long || more.length > 0) && <div className="app-tabs__more"><DropdownMenu label="More pages" title="More pages" trigger={<IconButton size="sm" label="More pages"><Icon icon={ChevronsRight} size="md" /></IconButton>}
+      items={more.map(([path, title]) => ({ label: title, onSelect: () => navigate(path), icon: locked(path) ? <Lock /> : undefined }))} /></div>}
+  </>
 }
 
 // A page that fails to render takes only the page down: the sidebar or tab bar stays, and going anywhere else or Try
@@ -373,35 +400,42 @@ class PageErrorBoundary extends Component<{ resetKey: string; children: ReactNod
   }
 }
 
-// The tab bar and its More sheet. More opens as a history entry of its own, so Back (or a swipe back) closes it
-// instead of leaving the page; a page picked in it replaces that entry, so Back from there returns to the page below.
+// More, at the top bar's end: what the shell offers that isn't a page. A menu from 900 px; below it a sheet, opened as a
+// history entry of its own, so Back (or a swipe back) closes it instead of leaving the page.
 const issued = new Set<string>()
 const lockedProps = { title: 'Owners and admins only', 'data-locked': true }
-// Under the pages, the sidebar's Connect your agent and Help, and Sign out (hosted): each closes More, then acts.
+// On a phone or tablet the sheet also has Help and Sign out (hosted), and the sender score card: each row closes More, then acts.
 type MoreActions = { help: (() => void) | null; preloadHelp: () => void; signOut: (() => void) | null }
-function TabBar({ links, intent, footer, locked, on, actions }: { links: readonly NavItem[]; intent: ReturnType<typeof useRouteIntent>; footer: ReactNode; locked: (path: string) => boolean; on: (path: string) => boolean | undefined; actions: MoreActions }) {
+function ShellMenu({ compact, footer, score, actions }: { compact: boolean; footer: ReactNode; score: ReactNode; actions: MoreActions }) {
   const location = useLocation(), navigate = useNavigate(), moreButton = useRef<HTMLButtonElement>(null)
+  const { theme, toggleTheme } = useTheme()
+  const themeLabel = theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode', themeGlyph = theme === 'dark' ? Sun : Moon
+  const [menuOpen, setMenuOpen] = useState(false)
   // Only an entry opened in this visit counts: a reload on it shows the page, not a stale sheet.
   const token = (location.state as { more?: string } | null)?.more
-  const open = Boolean(token && issued.has(token))
-  const more = links.filter(([path]) => !tabs.includes(path))
-  const inMore = more.some(([path]) => on(path) ?? current(path, location.pathname))
+  const open = compact && Boolean(token && issued.has(token))
   const show = () => { const next = `${Date.now()}:${Math.random()}`; issued.add(next); navigate({ pathname: location.pathname, search: location.search, hash: location.hash }, { state: { more: next } }) }
   const close = () => { if (open) navigate(-1) }
+  if (!compact) return <DropdownPrimitive.Root open={menuOpen} onOpenChange={setMenuOpen}>
+    <DropdownPrimitive.Trigger asChild><IconButton className="topbar__button" label="More"><Icon icon={Ellipsis} size="md" /></IconButton></DropdownPrimitive.Trigger>
+    <DropdownPrimitive.Portal><DropdownPrimitive.Content align="end" sideOffset={6} collisionPadding={8} className="ui-popover ui-menu shell-menu">
+      <DropdownPrimitive.Item className="ui-menu-item" onPointerEnter={preloadConnectAgent} onFocus={preloadConnectAgent} onSelect={openConnectAgent}><span className="ui-menu-icon"><Bot /></span>Connect your agent</DropdownPrimitive.Item>
+      <DropdownPrimitive.Item className="ui-menu-item" onSelect={toggleTheme}><span className="ui-menu-icon"><Icon icon={themeGlyph} /></span>{themeLabel}</DropdownPrimitive.Item>
+      <DropdownPrimitive.Separator className="ui-menu-separator" />
+      {/* A link in the foot leaves the menu behind. */}
+      <div className="shell-menu__footer" onClick={event => { if ((event.target as HTMLElement).closest('a')) setMenuOpen(false) }}>{footer}</div>
+    </DropdownPrimitive.Content></DropdownPrimitive.Portal>
+  </DropdownPrimitive.Root>
   return <>
-    <nav className="tab-bar" aria-label="Main navigation">
-      {links.filter(([path]) => tabs.includes(path)).map(([path, title]) => <Nav key={path} className="tab-bar__item" to={path} on={on(path)} {...intent(path)}><span className="tab-bar__icon" aria-hidden="true">{iconOf(path, 'lg')}</span><span className="tab-bar__label">{title}</span></Nav>)}
-      <button ref={moreButton} type="button" className="tab-bar__item" aria-label="More" aria-haspopup="dialog" aria-expanded={open} aria-current={inMore ? 'page' : undefined} data-active={inMore || open || undefined} onClick={show}><span className="tab-bar__icon" aria-hidden="true"><Icon icon={Ellipsis} size="lg" /></span><span className="tab-bar__label">More</span></button>
-    </nav>
+    <IconButton ref={moreButton} className="topbar__button" label="More" aria-haspopup="dialog" aria-expanded={open} onClick={show}><Icon icon={Ellipsis} size="md" /></IconButton>
     <Sheet open={open} onOpenChange={next => { if (!next) close() }} title="More" hideTitle className="more-sheet" returnFocus={moreButton}>
-      <nav className="more-sheet__links" aria-label="More pages">{more.map(([path, title]) => <Nav key={path} className="more-sheet__link" to={path} replace on={on(path)} {...locked(path) ? lockedProps : intent(path)}><span className="more-sheet__icon" aria-hidden="true">{iconOf(path, 'lg')}</span><span className="more-sheet__title">{title}</span>{locked(path) && <Icon className="more-sheet__lock" icon={Lock} size="sm" label="Owners and admins only" />}</Nav>)}
-</nav>
       <div className="more-sheet__links more-sheet__actions">
         <button type="button" className="more-sheet__link" onPointerDown={preloadConnectAgent} onClick={() => { close(); openConnectAgent() }}><span className="more-sheet__icon" aria-hidden="true"><Icon icon={Bot} size="lg" /></span>Connect your agent</button>
+        <button type="button" className="more-sheet__link" onClick={toggleTheme}><span className="more-sheet__icon" aria-hidden="true"><Icon icon={themeGlyph} size="lg" /></span>{themeLabel}</button>
         {actions.help && <button type="button" className="more-sheet__link" onPointerDown={actions.preloadHelp} onClick={() => { close(); actions.help!() }}><span className="more-sheet__icon" aria-hidden="true"><Icon icon={MessageCircleQuestionMark} size="lg" /></span>Help</button>}
         {actions.signOut && <button type="button" className="more-sheet__link" onClick={() => { close(); actions.signOut!() }}><span className="more-sheet__icon" aria-hidden="true"><Icon icon={LogOut} size="lg" /></span>Sign out</button>}
       </div>
-      <div className="more-sheet__footer">{footer}</div>
+      <div className="more-sheet__footer" onClick={event => { if ((event.target as HTMLElement).closest('a')) close() }}>{footer}{score}</div>
     </Sheet>
   </>
 }

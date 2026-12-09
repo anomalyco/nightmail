@@ -12,6 +12,7 @@ import { clearLandingFocus, noteLandingLocation, rememberLandingFocus } from './
 import { Alert, Button, Field, Icon, Input, PageHeader, ToastScope, useToast } from '../components/ui'
 import { LoaderCircle } from 'lucide-react'
 import { BootLoader } from '../components/BootLoader'
+import { ShellSkeleton } from '../components/ShellSkeleton'
 import { PrivateAddress } from '../components/PrivateAddress'
 import { chunk } from '../lib/preloadable'
 import { canonicalOrigin } from '../lib/public-origin'
@@ -27,7 +28,7 @@ import type { WorkspaceFocus } from '../../../api/src/auth/workspace-focus'
 import { analytics } from '../lib/analytics'
 import { Analytics } from '../components/Analytics'
 import { NightmailWordmark } from '../components/NightmailLogo'
-import { isKnownPath } from '../lib/routes'
+import { routeHandle, isKnownPath } from '../lib/routes'
 import { DESIGN_SHEET_PATH, designSheetEnabled } from '../lib/design-sheet'
 
 // The tab's account and workspace. logout signs out of this tab's account only; another connected account takes its place.
@@ -621,7 +622,8 @@ export function ApiProvider({ children }: { children: ReactNode }) {
   function authGate(): ReactNode {
     if (reviewing) return review.data?.status === 'pending' ? <InvitationReview invitation={review.data} email={identity.data?.email ?? null} firstWorkspace={invitee} joining={join.isPending} error={join.error} onJoin={() => join.mutate(review.data!)} onCancel={invitee ? () => { clearInvitation(); void logout() } : clearInvitation} /> : <BootLoader />
     if (publicRoute || (identity.data && !identity.isError)) return <>{authError && <Alert tone="danger">{String(authError)}</Alert>}{children}</>
-    if (checkIdentity && identity.isPending) return <BootLoader />
+    // A browser that opened the dashboard last time gets its frame while the session is checked, not a spinner.
+    if (checkIdentity && identity.isPending) return pathname !== '/' && dashboardLikelyReady(selectedWorkspace()) && routeHandle(pathname).handle.skeleton !== undefined ? <ShellSkeleton /> : <BootLoader />
     if (authResult === 'waitlist' && window.location.pathname === '/') return <WaitlistPage busy={busy} error={authError} waitUntil={signInWait} onSwitch={() => void startLogin(true)} />
     if (home.isLoading) return <BootLoader />
     if (signedOut && home.data) return <Suspense fallback={null}><HomePage start={{ signedIn: false, onSignIn: login, onSignInIntent: prepareLogin, busy, waitUntil: signInWait }} notice={authNotice} /></Suspense>

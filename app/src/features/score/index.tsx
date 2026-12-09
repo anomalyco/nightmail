@@ -30,15 +30,13 @@ export function SidebarScore() {
   // From Warn up the dot takes the standing's tone and the card goes to Overview's standing card; otherwise the dot and the
   // grade take the score's health and the card opens the explainer.
   const raised = stepAtLeast(report.standing?.step, 'warn') ? report.standing!.step as RaisedStep : null
-  // Before the first grade there is no score to show, never a 0 that reads as a bad grade: a sentence says when it comes,
-  // and the bar fills with the evaluation's emails.
+  // Before the first grade there is no score to show, never a 0 that reads as a bad grade: a sentence says when it comes.
   const pending = graded ? null : untilGraded(report)
   const label = (graded ? `Sender score ${whole(report.score!)}, grade ${report.grade}.` : `Sender score. ${pending}`) + (raised ? ` ${standingTitle[raised]}` : ' About the sender score')
   const note = graded ? scoreMove(report, true) : null
-  // The bar and the figure follow the tweened score as it moves; the tone is the final score's.
+  // The figure follows the tweened score as it moves; the tone is the final score's.
   const tone = graded ? scoreTone(report.score!) : 'neutral'
-  const share = graded ? shown : Math.min(100, report.emails.firstEmails / Math.max(1, report.needed) * 100)
-  const props = { className: 'score-card', 'data-scored': graded || undefined, style: { '--score': share } as CSSProperties, 'aria-label': label }
+  const props = { className: 'score-card', 'data-scored': graded || undefined, 'aria-label': label }
   const inner = <>
     <span className="score-card__head">
       <span className="score-card__label">Sender score</span>
@@ -51,7 +49,6 @@ export function SidebarScore() {
       <span className="score-card__figure"><b>{whole(shown)}</b></span>
       {note && <span className="score-card__note">{note}</span>}
     </span> : <span className="score-card__pending">{pending}</span>}
-    <span className={`score-card__bar ui-tone--${tone}`} aria-hidden="true"><i /></span>
   </>
   return raised ? <Link to="/overview#standing" {...props}>{inner}</Link>
     : <button type="button" onClick={() => openScoreAbout()} {...props}>{inner}</button>

@@ -179,7 +179,7 @@ function EmailFacts({ email }: { email: Email }) {
     From: { value: <Sender name={email.fromName} address={email.from} /> },
     To: { value: email.contact ? <Link className="email-facts__contact" to={`/audience/contacts/${encodeURIComponent(email.contact.id)}`} aria-label="Open contact"><AddressList values={to} /><Icon icon={ArrowUpRight} size="xs" /></Link> : <AddressList values={to} /> },
     Stream: { value: <>{label(email.stream)}{email.simulated && <>{' · '}<Tooltip content="Simulated: never sent to SES."><span className="email-facts__note" tabIndex={0}>Simulated</span></Tooltip></>}</> },
-    Sent: { value: <time dateTime={email.sentAt}>{shortDateTime(email.sentAt)} UTC</time>, mono: true },
+    Sent: { value: <time dateTime={email.sentAt}>{shortDateTime(email.sentAt)} UTC</time> },
     Region: { value: email.regionId, mono: true },
   }
   return <EmailFactsStrip kind="sent" multiTenant={multiTenant} label="Email details" fact={name => facts[name]} />

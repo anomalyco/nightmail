@@ -10,6 +10,7 @@ import { date, label, number, shortDateTime, time } from '../../lib/format'
 import { useCursorPagination } from '../../lib/pagination'
 import { columnDef } from '../../lib/columns'
 import { AdminOnlyPage } from './admin-only'
+import { SettingsSubPage } from './sections'
 import { deliveryColumns, SettingsRouteSkeleton, WebhookBodySkeleton, webhookColumns } from './skeletons'
 import { headerDraftErrors, HeaderNames, headerPayload, headersChanged, WebhookHeadersField, type HeaderDraft } from './webhook-headers'
 import { productName } from '../../../../api/src/brand'
@@ -234,7 +235,9 @@ function WebhookEditor({ webhook: read, regions, refreshError, onRefresh }: { we
 export function WebhookDetailPage() {
   const { id } = useParams()
   if (!useWorkspaceAccess().canAdminister) return <AdminOnlyPage title={!id || id === 'new' ? 'Add webhook' : 'Webhook'} backTo="/settings#webhooks" />
-  return !id || id === 'new' ? <NewWebhook /> : <ExistingWebhook key={id} id={id} />
+  // A new webhook is a short form, so it sits in Settings' list and column; a saved one keeps the width its delivery
+  // history needs (its five columns leave the event no room in 640px).
+  return !id || id === 'new' ? <SettingsSubPage section="webhooks"><NewWebhook /></SettingsSubPage> : <ExistingWebhook key={id} id={id} />
 }
 
 // How to verify a signature with the secret (the Webhook-Signature header), wherever the secret is shown: the docs' guide.

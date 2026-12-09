@@ -23,8 +23,8 @@ type Draft = ComposedDraft
 export type EmailComposerRef = { prepare: () => Promise<Draft> }
 // personalize offers {{placeholder}} insertions. The composer sits in the campaign studio (campaigns.css): from 900 px its
 // tools are a floating rail at the desk's left edge (Text, Image, Components, Variables, then formatting, Undo and Redo,
-// and Style), and from 1150 px the Style panel is docked open at the right edge; below 900 px the tools are a
-// toolbar on the sheet and the panel opens over the page.
+// and Style), and from 900 px the Style panel docks at the right edge; below 900 px the tools are a toolbar on the
+// sheet and the panel opens over the page.
 // knownAttachmentIds: the attachments of this draft's other versions (a merge can leave the form without an image the
 // body still shows); the composer looks there for an image's attachment when attachmentIds lacks it.
 type Props = { attachmentIds?: string[]; knownAttachmentIds?: string[]; attachmentApi?: AttachmentApi; initialHtml: string; disabled?: boolean; personalize?: boolean; onReady: () => void; onDirty: () => void; onAttach?: () => void; onBusy?: (busy: boolean) => void }
@@ -125,10 +125,8 @@ export const EmailComposer = forwardRef<EmailComposerRef, Props>(function EmailC
   busyListener.current = onBusy
   const [error, setError] = useState('')
   const railed = useMediaQuery('(min-width: 900px)')
-  const wide = useMediaQuery('(min-width: 1150px)')
-  // The Style panel starts closed so cold load has no empty inspector stub; opening docks it from 1150 px.
+  // The Style panel starts closed so cold load has no empty inspector stub; opening docks it from 900 px.
   const [panelShown, setPanelChoice] = useState(false)
-  const docked = wide && panelShown
   // Below 900 px the panel is a bottom sheet: closing slides it down before it goes (composer.css's sheet-out).
   const [closing, setClosing] = useState(false)
   // Images placed here, by their data: source: the Style panel names them by their file.
@@ -589,7 +587,7 @@ export const EmailComposer = forwardRef<EmailComposerRef, Props>(function EmailC
       <div className="composer-canvas" onClickCapture={event => { if ((event.target as HTMLElement).closest('a')) event.preventDefault() }}>
         {!ready && <div className="composer-starting composer-static-preview" role="status"><StaticEmailBody html={initialSnapshot.html} attachmentIds={initialSnapshot.hydrate} kind={kind} resolvedSources={resolvedSources} onInteract={() => { clickedBeforeReady.current = true }} /><span className="sr-only">Loading visual composer</span></div>}
         {editorMounted && <EmailEditor ref={editor} content={content as Record<string, unknown>} theme={theme} editable={!locked} placeholder="Write, or type / for blocks…" onUploadImage={upload} className={ready ? 'composer-document' : 'composer-document composer-document--mounting'} onReady={instance => { synchronizeEditor(instance); trackCaret(instance); if (instance.editor && resolvedSourcesRef.current.size) applyHydratedImages(instance.editor, resolvedSourcesRef.current); setReady(true); console.info(`[${productName} timing] campaign editor ready`, { navigationMs: Number(performance.now().toFixed(1)) }); onReady(); if (clickedBeforeReady.current) { clickedBeforeReady.current = false; instance.editor?.commands.focus() } }} onUpdate={() => { if (suppressUpdate.current) return; changed.current = true; onDirty() }}>
-          <Inspector.Root ref={inspector} className="composer-inspector" hidden={!panelShown} data-docked={docked || undefined} data-closed={panelShown ? undefined : ''} data-closing={closing || undefined}>
+          <Inspector.Root ref={inspector} className="composer-inspector" hidden={!panelShown} data-closing={closing || undefined}>
             <div className="composer-inspector-header"><span className="composer-inspector-title">Style</span><IconButton size="sm" label="Close style" onClick={closePanel}><Icon icon={X} /></IconButton></div>
             <Inspector.Breadcrumb>{segments => segments.length > 1 ? <Inspector.Breadcrumb /> : null}</Inspector.Breadcrumb>
             {/* Styles are per block (api/src/block-style.ts): no document-wide controls, and a text selection offers its block's. */}

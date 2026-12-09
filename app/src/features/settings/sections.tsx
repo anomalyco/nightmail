@@ -18,8 +18,9 @@ const groups: { title: string; items: { key: SectionKey; label: string; admin?: 
 ]
 
 /** The section the URL names (General when it names none, or one this workspace doesn't list), whether it is locked for
- *  this member, and the list beside it. */
-export function useSettingsSection() {
+ *  this member, and the list beside it. `section` names the section a page of its own belongs to (a webhook's page, a
+ *  connected agent's), whose URL names none. */
+export function useSettingsSection(section?: SectionKey) {
   const { hash } = useLocation()
   const { canAdminister } = useWorkspaceAccess()
   const identity = useSession()?.identity
@@ -30,7 +31,7 @@ export function useSettingsSection() {
   const items = shown.flatMap(group => group.items)
   // A malformed hash (/settings#%) falls back to General instead of throwing during render.
   const requested = (() => { try { return decodeURIComponent(hash.slice(1)) } catch { return '' } })()
-  const current = items.find(item => item.key === (moved[requested] ?? requested)) ?? items[0]
+  const current = items.find(item => item.key === (moved[requested] ?? requested)) ?? (section ? items.find(item => item.key === section) : undefined) ?? items[0]
   const lockedItem = (item: typeof items[number]) => !canAdminister && Boolean(item.admin)
   const nav: SubNavGroup[] = shown.map(group => ({ title: group.title, items: group.items.map(item => ({ to: `/settings#${item.key}`, label: item.label, current: item === current,
     ...lockedItem(item) && { title: 'Owners and admins only', text: `${item.label} (owners and admins)`, trail: <Lock size={12} aria-label="Owners and admins only" /> } })) }))
@@ -38,18 +39,29 @@ export function useSettingsSection() {
 }
 
 /** The page: Settings' title over the list, and the section beside it. A section's link replaces the history entry: the
- *  sections are one page. Keyed by section, so switching fades the new one in. */
-export function SettingsFrame({ nav, section, children }: { nav: SubNavGroup[]; section: SectionKey; children: ReactNode }) {
-  return <SubNav className="hosted-settings" title="Settings" label="Settings sections" replace groups={nav}>
+ *  sections are one page. Keyed by section, so switching fades the new one in. A page with its own title in the column
+ *  (a webhook, a connected agent) passes `titleAs="div"`, so its header is the page's title. */
+export function SettingsFrame({ nav, section, titleAs = 'h1', children }: { nav: SubNavGroup[]; section: SectionKey; titleAs?: 'h1' | 'div'; children: ReactNode }) {
+  return <SubNav className="hosted-settings" title="Settings" titleAs={titleAs} label="Settings sections" replace groups={nav}>
     <div key={section} className="hosted-settings__content" data-section={section}>{children}</div>
   </SubNav>
+}
+
+/** A page of Settings with its own URL and header (a webhook, a connected agent): the same list and 640px column as the
+ *  sections, with the one it belongs to marked. A self-hosted workspace lists no sections, so its page keeps the full
+ *  width. */
+export function SettingsSubPage({ section, children }: { section: SectionKey; children: ReactNode }) {
+  const { multiTenant } = useWorkspaceAccess()
+  const { nav } = useSettingsSection(section)
+  if (!multiTenant) return <>{children}</>
+  return <SettingsFrame nav={nav} section={section} titleAs="div">{children}</SettingsFrame>
 }
 
 /** What a member sees in place of an owner's or admin's action. */
 export const ownersOnly = <Lock size={12} aria-label="Owners and admins only" />
 
-/** A group of settings on one borderless card: an optional title (with `actions` at its end), then its rows. A danger
- *  card holds only what can't be undone. */
+/** A group of settings on one card: an optional title (with `actions` at its end), then its rows. A danger card holds
+ *  only what can't be undone. */
 export function SettingsCard({ title, actions, danger, children }: { title?: ReactNode; actions?: ReactNode; danger?: boolean; children: ReactNode }) {
   return <section className={danger ? 'settings-card settings-card--danger' : 'settings-card'}>
     {title && <div className="settings-card__head"><h2>{title}</h2>{actions}</div>}

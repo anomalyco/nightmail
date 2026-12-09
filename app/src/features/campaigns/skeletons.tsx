@@ -35,10 +35,11 @@ export const templateColumns: SkeletonColumn[] = [
   { key: 'action', label: '', width: 150, align: 'right', skeleton: <span />, card: 'end' },
 ]
 
-// The composer's tools and panel as the editor opens them (EmailComposer, disabled until it is ready), so the studio's
-// rail (from 900 px) and its docked Style panel (from 1150 px) are in place from the first frame; below 900 px
-// the toolbar row on the sheet. Outside the studio (a preview dialog) only the toolbar row and the canvas show. With a
-// preview (the draft drawn as static HTML, composer-preview.tsx), the canvas shows it instead of placeholder lines.
+// The composer's tools as the editor opens them (EmailComposer, disabled until it is ready), so the studio's rail (from
+// 900 px) is in place from the first frame; below 900 px the toolbar row on the sheet. The Style panel opens from the
+// rail, so it is never part of the first frame. Outside the studio (a preview dialog) only the toolbar row and the
+// canvas show. With a preview (the draft drawn as static HTML, composer-preview.tsx), the canvas shows it instead of
+// placeholder lines.
 const railTools: LucideIcon[][] = [[ImagePlus, Shapes, Braces], [Bold, Italic, AlignLeft, AlignCenter, AlignRight], [Undo2, Redo2], [SlidersHorizontal]]
 export function ComposerSkeleton({ preview }: { preview?: ReactNode } = {}) {
   return <LoadingRegion label="Loading composer" className="composer-loading">
@@ -60,11 +61,11 @@ export function CampaignRouteSkeleton({ kind, isNew = false, summary }: { kind: 
     return <div className="campaigns-page">
       <CampaignsHeader actions={<>{!templates && canAdminister && <Button disabled>New newsletter</Button>}<Button variant="primary" disabled>{templates ? 'Create template' : 'Create campaign'}</Button></>} />
       <div className="data-toolbar"><div className="cluster"><SearchField className="search-box--list" aria-label={templates ? 'Search templates' : 'Search campaigns'} placeholder={templates ? 'Search templates' : 'Search campaigns'} disabled /><Select aria-label={templates ? 'Filter templates' : 'Filter by status'} value="all" onValueChange={() => {}} options={[{ value: 'all', label: templates ? 'Active' : 'All campaigns' }]} disabled /></div></div>
-      <TableSkeleton className="campaigns-table ui-table--two-line" columns={templates ? templateColumns : campaignColumns} rows={4} pagination />
+      <TableSkeleton className="campaigns-table ui-table--two-line" columns={templates ? templateColumns : campaignColumns} rows={4} />
     </div>
   }
   if (kind === 'template') return <div className="campaign-compose-page template-compose-page">
-    <PageHeader title="Edit template" backTo="/campaigns/templates" actions={<>{!phone && <span className="campaign-sync-status"><span className="campaign-sync-dot" /></span>}{phone ? <><Button variant="primary" disabled>Publish</Button><IconButton label="More actions" disabled><Icon icon={MoreHorizontal} /></IconButton></> : <><Button variant="ghost" disabled>Archive</Button><Button variant="primary" disabled>Publish</Button></>}</>} />
+    <PageHeader title="Edit template" backTo="/campaigns/templates" actions={<>{!phone && <span className="campaign-sync-status"><span className="campaign-sync-dot" /></span>}{phone ? <><Button variant="primary" size="sm" disabled>Publish</Button><IconButton label="More actions" disabled><Icon icon={MoreHorizontal} /></IconButton></> : <><Button variant="secondary" size="sm" disabled>Archive</Button><Button variant="primary" size="sm" disabled>Publish</Button></>}</>} />
     <LoadingRegion label="Loading template editor" className="campaign-compose-workspace">
       <div className="campaign-compose-scroll"><div className="studio-notices"><Notices /></div><div className="campaign-compose-sheet">
         <div className="campaign-compose-metadata" aria-hidden="true">
@@ -82,7 +83,7 @@ export function CampaignRouteSkeleton({ kind, isNew = false, summary }: { kind: 
       <CampaignBar back={issueOf ? newsletterPath(issueOf) : undefined} crumb={issueOf ? <SkeletonText width={88} lineHeight={18} /> : 'Campaigns'} title={<><h1 className="sr-only">{issueOf ? 'New issue' : isNew ? 'Create campaign' : 'Edit campaign'}</h1><div className="studio-name studio-name--loading">{summary?.name ? <span className="studio-title">{summary.name}</span> : isNew ? <span className="studio-name__placeholder">{issueOf ? 'Untitled issue' : 'Untitled campaign'}</span> : <SkeletonText width={180} />}</div></>} status={<StatusBadge status={summary?.status ?? 'draft'} tone={summary?.status === 'failed' ? 'danger' : 'neutral'} />} steps={<CampaignSteps step="write" />} actions={<>
         <div className="campaign-presence" data-reserve aria-hidden="true" />
         {!phone && <span className="campaign-sync-status"><span className="campaign-sync-dot" /><span>{isNew ? 'New draft' : summary ? 'Saved' : 'Connecting…'}</span></span>}
-        {phone ? <><Button variant="primary" disabled>Continue</Button><IconButton label="More actions" disabled><Icon icon={MoreHorizontal} /></IconButton></> : <>{isNew && <Button variant="ghost" disabled>Use a template</Button>}<Button variant="secondary" disabled>Send test</Button><Button variant="primary" disabled>Continue<kbd className="ui-kbd" aria-hidden="true">{modKey}↵</kbd></Button></>}
+        {phone ? <><Button variant="primary" size="sm" disabled>Continue</Button><IconButton label="More actions" disabled><Icon icon={MoreHorizontal} /></IconButton></> : <>{isNew && <Button variant="secondary" size="sm" disabled>Use a template</Button>}<Button variant="secondary" size="sm" disabled>Send test</Button><Button variant="primary" size="sm" disabled>Continue<kbd className="ui-kbd" aria-hidden="true">{modKey}↵</kbd></Button></>}
       </>} />
       <LoadingRegion label="Loading campaign editor" className="campaign-compose-workspace">
         <div className="campaign-compose-scroll"><div className="studio-notices"><Notices /></div><div className="campaign-compose-sheet">

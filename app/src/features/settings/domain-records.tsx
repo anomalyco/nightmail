@@ -328,10 +328,11 @@ export function DomainRecords({ domain, actions, guided = false, setup = null, r
   // toggle exposed. A domain that isn't verified or loses verification renders them open at every width.
   const foldRecords = domain.status === 'verified' && !domain.records.some(required)
   const content = <>
-    {(summary || actions || all.length > 0) && <div className="domain-records-actions">
+    <div className="ui-section-header domain-records-head">
+      <h2>DNS records</h2>
       {summary && <p className="domain-check-summary" data-tone={summary.tone} title={summary.text || undefined} role="status">{summary.text}</p>}
-      {actions}{all.length > 0 && <Button onClick={() => void copyAll()}><Copy size={14} aria-hidden />Copy all</Button>}
-    </div>}
+      {(actions || all.length > 0) && <div className="domain-records-actions">{actions}{all.length > 0 && <Button onClick={() => void copyAll()}><Copy size={14} aria-hidden />Copy all</Button>}</div>}
+    </div>
     {connect}
     {domain.dnsStatus === 'unavailable' && <p className="muted">{domain.dnsUnavailableReason || NO_RECORDS}</p>}
     {rows.length > 0 && <div className="domain-records-list">

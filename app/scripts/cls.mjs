@@ -1,7 +1,7 @@
 // CLS gate: cumulative layout shift on every main dashboard page, light and dark, on a cold full load and on in-app
 // navigation, over a throttled network with slow API responses that arrive out of order (web fonts load before any text,
 // the same way every run; CLS_FONTS=late delays them instead); the main pages again on a
-// phone (390 × 844, touch: the tab bar, cards and native selects). Fails when any page's CLS
+// phone (390 × 844, touch: the scrolling row of tabs, cards and native selects). Fails when any page's CLS
 // exceeds 0.001 (or a page errors). The longest task during each in-app navigation is reported, not gated: on CI's
 // shared runner the composer and rules chunks measured 105–179 ms between runs of the same page, too close to a
 // 200 ms budget to fail on without flakes.
@@ -24,9 +24,9 @@
 // (`conflict`: the card offering their version or yours opens over the editor's corner). The pages' long poll on
 // /v1/rules/version is always open by design, so it is left out of the network-idle wait.
 //
-// Support chat: the page loads, then Help (the launcher in the page's bottom-right corner) opens the chat (the scripted demo conversation) and the agent's
-// greeting streams in to its end; in-app, the chat stays open on Overview while the sidebar link goes to Logs (on a
-// phone, where the chat is a sheet over the page, the tab bar's link closes it).
+// Support chat: the page loads, then Help (in the top bar; in More on a phone) opens the chat (the scripted demo conversation) and the agent's
+// greeting streams in to its end; in-app, the chat stays open on Overview while the Logs tab goes to Logs (on a
+// phone, where the chat is a sheet over the page, the tab's link closes it).
 //
 // The homepage's television (features/home/tv), playing, takes every core software WebGL can have (12 on a laptop, in
 // SwiftShader): beside other pages on CI's 4-core runner, their page.goto ran past 60 s (Nov 16). Signed out measures it
@@ -39,7 +39,7 @@
 // ci.yml runs it in one shard after the rest, from when a build chose its homepage with VITE_HOME): signed out, playing
 // `alone`; signed in and its button to Overview, `still`.
 //
-// Dialogs (`dialog`): once the page has settled, the control whose text starts with `dialog` opens its dialog (a bottom
+// Dialogs (`dialog`): once the page has settled, the control whose text starts with `dialog` (or, for an icon alone, whose label is it) opens its dialog (a bottom
 // sheet on a phone), and the measurement covers the load and the open dialog together, once its entrance has ended.
 //
 // Every measurement also checks the masked addresses on its page (lib/private-address.ts): nothing of a seeded address
@@ -161,7 +161,7 @@ const pages = ids => [
   // An address deleted elsewhere (an agent, another tab): its page says so, with the way back.
   ['Mail routing · address · deleted', '/receiving/addresses/mbx_deleted_elsewhere', { from: '/receiving' }],
   ['Mail routing · address · where mail goes', `/receiving/addresses/${ids.address}?tab=flow`, { from: `/receiving/addresses/${ids.address}`, click: 'Where mail goes' }],
-  // Its Settings tab shares its name with the sidebar's Settings, so the in-app pass opens it through the router.
+  // Its Settings tab shares its name with the shell's Settings tab, so the in-app pass opens it through the router.
   ['Mail routing · address · settings', `/receiving/addresses/${ids.address}?tab=settings`, { from: `/receiving/addresses/${ids.address}` }],
   // Rules: the list (Mail routing's tab), New rule's recipes, a recipe's form, and a rule's page, its code: a rule made
   // from a recipe, a script, and a new one.
@@ -377,7 +377,7 @@ const pages = ids => [
   // Get started on the built-in domain, ready (onboarding/get-started.tsx): the Agent tab, and By hand's key and send example.
   ['Onboarding · get started', '/onboarding', { user: 'uma' }],
   ['Onboarding · get started by hand', '/onboarding', { user: 'uma', tab: 'By hand' }],
-  // Get started has no sidebar: Help in the workspace menu opens the support chat. With no support Worker here, the chat
+  // Get started has no tabs: Help in its bar opens the support chat. With no support Worker here, the chat
   // says it isn't available and gives the support address.
   ['Onboarding · support chat', '/onboarding', { user: 'uma', support: 'menu' }],
   // The same while the built-in domain is still being set up: the same screen (a test email pressed now waits for it).
@@ -505,9 +505,9 @@ const pages = ids => [
   // Before the first grade: the card's sentence, the explainer's progress, and the evaluation as the daily limit.
   ['Overview · sender score dialog · not graded', '/overview', { user: 'nia', dialog: 'Sender score' }],
   ['Overview · daily limit dialog · evaluation', '/overview', { user: 'nia', dialog: 'Daily limit' }],
-  // Connect your agent: the sidebar's row on a desktop, More's on a phone. The agents list loads (and polls) inside a
-  // dialog of fixed height. More itself: the rest of the pages, Connect your agent, Help and Sign out, and the footer.
-  ['Overview · connect agent dialog', '/overview', { dialog: 'Connect your agent' }],
+  // Connect your agent: in More, at the top bar's end (a menu on a desktop, a sheet on a phone). The agents list loads (and
+  // polls) inside a dialog of fixed height. More itself, on a phone: Connect your agent, the theme, Help and Sign out, and the footer.
+  ['Overview · connect agent dialog', '/overview', { menu: ['More', 'Connect your agent', 'Connect your agent'] }],
   ['Overview · connect agent sheet', '/overview', { menu: ['More', 'Connect your agent', 'Connect your agent'], phoneOnly: true }],
   ['Overview · More sheet', '/overview', { dialog: 'More', phoneOnly: true }],
   // ⌘K, from the command bar's field: the command menu over Logs, its whole list (pages, then actions) at a fixed height.
@@ -1349,7 +1349,7 @@ async function measure(browser, job, fx) {
     // Privacy mode on (lib/privacy.ts; off by default), so the masking checks and the review screenshots see addresses masked.
     // (Init scripts run in every frame too, and an email preview's sandboxed frame has no storage.)
     await context.addInitScript(() => { try { localStorage.setItem('nightmail.privacy.v2', 'on'); } catch {} });
-    // Data Saver turns off the shell's idle warm-up of every other sidebar section: in-app clicks then load the next
+    // Data Saver turns off the shell's idle warm-up of every other section: in-app clicks then load the next
     // page's code and data cold, and cold loads (apart from Overview, which exercises the warm-up in each pass) measure
     // their own page rather than re-fetching all eight sections 170 times.
     if (job.mode === 'in-app' || job.name !== 'Overview') await context.addInitScript(() => {
@@ -1512,14 +1512,14 @@ async function measure(browser, job, fx) {
       if (job.firstTouch === 'copy') { const copies = await page.evaluate(() => window.__clsCopies); if (copies !== 1) problems.push(`the agent prompt was copied ${copies} times for one press`); }
     }
     if (job.support) {
-      // Open the chat and let the greeting finish: the panel is idle and no caret is left in it: from the corner's Help, the
+      // Open the chat and let the greeting finish: the panel is idle and no caret is left in it: from the bar's Help, the
       // phone's More, or the workspace menu (a dropdown opens on pointer down, the phone's sheet on click).
       const opened = job.support === 'menu'
         ? await page.evaluate(() => { const trigger = document.querySelector('#sidebar-workspace'); trigger?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerType: 'mouse' })); trigger?.click(); return Boolean(trigger); })
           && await page.waitForFunction(() => [...document.querySelectorAll('[role=menuitem], .ui-action-sheet__item')].find(el => el.getClientRects().length && el.textContent.trim() === 'Help'), null, { timeout: 10_000 }).then(item => item.evaluate(el => { el.click(); return true; }), () => false)
         : await page.evaluate(() => { const button = document.getElementById('support-trigger'); button?.click(); return Boolean(button); })
           // A phone or tablet has Help in More.
-          || await page.evaluate(() => { const more = [...document.querySelectorAll('.tab-bar button')].find(el => el.getAttribute('aria-label') === 'More'); more?.click(); return Boolean(more); })
+          || await page.evaluate(() => { const more = [...document.querySelectorAll('.topbar button')].find(el => el.getAttribute('aria-label') === 'More'); more?.click(); return Boolean(more); })
             && await page.waitForFunction(() => [...document.querySelectorAll('.more-sheet__link')].find(el => el.getClientRects().length && el.textContent.trim() === 'Help'), null, { timeout: 10_000 }).then(item => item.evaluate(el => { el.click(); return true; }), () => false);
       if (!opened) problems.push('no Help button');
       else await page.waitForFunction(() => document.querySelector('#support-panel[data-open]:not([data-busy])') && !document.querySelector('#support-panel .support-caret'), null, { timeout: 30_000, polling: 100 });
@@ -1533,7 +1533,8 @@ async function measure(browser, job, fx) {
       } else if (job.device === 'phone') problems.push(`no disclosure “${job.disclose}”`);
     }
     if (job.dialog) {
-      const opened = await page.evaluate(label => { const el = [...document.querySelectorAll('button')].find(el => el.getClientRects().length && el.textContent.trim().startsWith(label)); el?.click(); return Boolean(el); }, job.dialog);
+      // By its words, or (a button that is an icon alone: More, in the top bar) by its label.
+      const opened = await page.evaluate(label => { const buttons = [...document.querySelectorAll('button')].filter(el => el.getClientRects().length); const el = buttons.find(el => el.textContent.trim().startsWith(label)) ?? buttons.find(el => el.getAttribute('aria-label') === label); el?.click(); return Boolean(el); }, job.dialog);
       if (!opened) problems.push(`no control “${job.dialog}”`);
       else {
         const dialog = await page.waitForSelector('[role=dialog][data-state=open]', { timeout: 10_000 }).catch(() => { problems.push(`“${job.dialog}” opened no dialog`); return null; });
@@ -1649,16 +1650,19 @@ async function measure(browser, job, fx) {
     problems.push(...await page.evaluate(flowchartProblems));
     problems.push(...await masking(page, job.mode === 'load' && job.device === 'desktop', job.user !== null));
     // Overview's latest emails reserve as many 32px rows as reach the page's bottom edge (features/overview/latest.ts):
-    // the list must end less than a row above it and never past it. In one column the list keeps room below it for Help's
-    // launcher (its bottom margin, styles/app.css), which latest.ts counts too, so the room is part of what must fit.
+    // the list must end less than a row above it and never past it. The list never keeps fewer than seven rows, so where
+    // the window is too short for seven under what stands over them (the shell's notices, the get-started strip) the
+    // page scrolls instead: there the list must be exactly those seven rows (its head and seven rows, 256px).
     if (job.device === 'desktop' && job.path === '/overview') {
-      const gap = await page.evaluate(() => {
+      const fit = await page.evaluate(() => {
         const list = document.querySelector('.ov-latest'), surface = document.querySelector('.page-surface');
         if (!list || !surface) return null;
         const bottom = surface.getBoundingClientRect().bottom - parseFloat(getComputedStyle(surface).paddingTop);
-        return Math.round(bottom - list.getBoundingClientRect().bottom - parseFloat(getComputedStyle(list).marginBottom) - surface.scrollTop);
+        const table = list.querySelector('.ui-table-scroll');
+        return { gap: Math.round(bottom - list.getBoundingClientRect().bottom - parseFloat(getComputedStyle(list).marginBottom) - surface.scrollTop), scrolls: surface.scrollHeight - surface.clientHeight > 1, table: table ? Math.round(table.getBoundingClientRect().height) : null };
       });
-      if (gap !== null && (gap < 0 || gap >= 32)) problems.push(`Latest emails end ${gap}px above the page's bottom edge (expected 0–31): latest.ts's fixed heights are out of date`);
+      if (fit !== null && fit.scrolls && fit.gap < 0) { if (fit.table !== 8 * 32) problems.push(`Latest emails run ${-fit.gap}px past the page's bottom edge with a ${fit.table}px table (expected its minimum, 256px: a head and seven rows): latest.ts's fixed heights are out of date`); }
+      else if (fit !== null && (fit.gap < 0 || fit.gap >= 32)) problems.push(`Latest emails end ${fit.gap}px above the page's bottom edge (expected 0–31): latest.ts's fixed heights are out of date`);
     }
     if (result.cls > LIMIT || process.env.CLS_SHOTS) {
       await page.evaluate(() => { for (const n of window.__cls.nodes) if (n.isConnected && n.style) n.style.outline = '2px solid #f0f'; });

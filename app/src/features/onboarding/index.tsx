@@ -72,7 +72,7 @@ function useConnectionMutation<T>(write: (input: T) => Promise<ProviderConnectio
   })
 }
 
-// Full-page shell for /onboarding: no dashboard navigation or dashboard data. Help is the launcher in the bottom-right corner,
+// Full-page shell for /onboarding: no dashboard navigation or dashboard data. Help is a button in its bar,
 // beside the product-news line, and in the workspace menu; it opens the support chat docked above it (a sheet on a phone),
 // as in the dashboard.
 export function OnboardingPage({ stage }: { stage: NonNullable<OnboardingStage> }) {
@@ -86,6 +86,7 @@ export function OnboardingPage({ stage }: { stage: NonNullable<OnboardingStage> 
       <span className="wordmark"><NightmailWordmark title={productName.toLowerCase()} /></span>
       <div className="onboarding-header-actions">
         <div className="onboarding-workspace"><AccountSwitcher help={support.mode ? () => support.setOpen(true) : null} /></div>
+        {support.mode && <SupportLauncher chat={support} />}
         <ThemeToggle />
       </div>
     </header>
@@ -95,7 +96,7 @@ export function OnboardingPage({ stage }: { stage: NonNullable<OnboardingStage> 
     </main>
     <p className="onboarding-news">We’ll email you product news and service status. Unsubscribe any time.</p>
     <AgentWaiting />
-    {support.mode && <><SupportLauncher chat={support} /><SupportHost chat={support} /></>}
+    {support.mode && <SupportHost chat={support} />}
   </div>
 }
 

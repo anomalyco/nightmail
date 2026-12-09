@@ -106,9 +106,9 @@ function fill(d: Deliverability, stream: DeliverabilityStream, region: string): 
       grades: { value: null, cells: [...grades.map(g => number(d.standing.grades[g])), number(d.standing.calibrating)] },
       steps: { value: null, cells: [d.standing.steps.ok, d.standing.steps.notice, d.standing.steps.warn, d.standing.steps.restrict, d.standing.steps.pause].map(number) },
     },
-    complaints: Object.fromEntries(Array.from({ length: 10 }, (_, i) => { const w = d.top.complaints[i]; return [`ws:${i}`, w ? { label: <Link className="glass-ws" to={`/operator/workspaces/${w.workspaceId}`}>{w.workspaceId}</Link>,
+    complaints: Object.fromEntries(Array.from({ length: 10 }, (_, i) => { const w = d.top.complaints[i]; return [`ws:${i}`, w ? { label: <Link className="glass-ws glass-ws--id" to={`/operator/workspaces/${w.workspaceId}`}>{w.workspaceId}</Link>,
       hint: `${pct(ratio(w.complained, w.accepted))} of ${number(w.accepted)}`, value: number(w.complained), tone: zone(ratio(w.complained, w.accepted), COMPLAINT) } : empty(i === 0, 'No complaints')] })),
-    bounces: Object.fromEntries(Array.from({ length: 10 }, (_, i) => { const w = d.top.bounces[i]; return [`ws:${i}`, w ? { label: <Link className="glass-ws" to={`/operator/workspaces/${w.workspaceId}`}>{w.workspaceId}</Link>,
+    bounces: Object.fromEntries(Array.from({ length: 10 }, (_, i) => { const w = d.top.bounces[i]; return [`ws:${i}`, w ? { label: <Link className="glass-ws glass-ws--id" to={`/operator/workspaces/${w.workspaceId}`}>{w.workspaceId}</Link>,
       hint: `${pct(ratio(w.bounced, w.accepted))} of ${number(w.accepted)}`, value: number(w.bounced), tone: zone(ratio(w.bounced, w.accepted), HARD) } : empty(i === 0, 'No bounces')] })),
   }
 
