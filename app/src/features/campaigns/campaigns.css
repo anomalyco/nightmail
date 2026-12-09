@@ -78,7 +78,8 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 /* A field that needs fixing keeps the row's own fills: its label takes the danger ink, and the reason is the line under the
    row (.campaign-compose-problem), never a tinted band. */
 :is(.campaign-compose-metadata, .campaign-personalize) .campaign-compose-row:has([aria-invalid='true']) > :first-child { color: var(--color-danger); }
-.campaign-compose-row :is(.ui-input, .ui-control-skeleton) { height: 39px; padding: 0; border: 0; outline: 0; border-radius: 0; background-color: transparent; box-shadow: none; color: var(--color-text); font-size: var(--text-md); }
+.campaign-compose-row :is(.ui-input, .ui-control-skeleton):where(:not(:focus-visible)) { outline: 0; }
+.campaign-compose-row :is(.ui-input, .ui-control-skeleton) { height: 39px; padding: 0; border: 0; border-radius: 0; background-color: transparent; box-shadow: none; color: var(--color-text); font-size: var(--text-md); }
 /* The field itself stays clear in every state (outweighing ui.css's control fills): the row shows the state. */
 .campaign-compose-page .campaign-compose-row .ui-input:is(:focus, :focus-visible, :disabled, [aria-invalid='true']), .campaign-compose-page .campaign-compose-row .ui-input:hover:not(:disabled):not([aria-invalid='true']):not(:focus) { background-color: transparent; }
 .campaign-compose-row .ui-input:disabled { color: var(--color-muted); }
@@ -260,7 +261,8 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 .studio-bar__status { display: inline-flex; flex: none; align-items: center; }
 .studio-title { min-width: 0; margin: 0; overflow: clip; font-size: var(--text-md); line-height: 20px; font-weight: var(--font-weight-semibold); text-overflow: ellipsis; white-space: nowrap; }
 /* The name: the bar's words until pointed at or typed in, when it takes the bar's hover step. */
-.studio-bar .studio-name { flex: 0 1 320px; min-width: 96px; height: 28px; margin-inline-start: calc(-1 * var(--space-6)); padding-inline: var(--space-6); border: 0; outline: 0; border-radius: var(--radius-sm); background: transparent; box-shadow: none; color: var(--color-text); font-size: var(--text-md); font-weight: var(--font-weight-semibold); }
+.studio-bar .studio-name { flex: 0 1 320px; min-width: 96px; height: 28px; margin-inline-start: calc(-1 * var(--space-6)); padding-inline: var(--space-6); border: 0; border-radius: var(--radius-sm); background: transparent; box-shadow: none; color: var(--color-text); font-size: var(--text-md); font-weight: var(--font-weight-semibold); }
+.studio-bar .studio-name:where(:not(:focus-visible)) { outline: 0; }
 .studio-bar .studio-name:is(:focus, :focus-visible) { background: var(--color-control-focus); }
 /* A name longer than its place ends in an ellipsis, as the title on Review does, until it is typed in. */
 .studio-bar .studio-name:not(:focus) { text-overflow: ellipsis; }
