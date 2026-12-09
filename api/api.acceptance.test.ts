@@ -20763,6 +20763,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
         assert.deepEqual(ok(await local('GET', `${base}/audience`)), counts);
         assert.deepEqual(ok(await local('GET', display(draft))), { audience: { data: counts }, check: { data: await advisory(draft) } });
         assert.deepEqual(ok(await local('GET', display(draft, false))), { audience: { data: counts }, check: null });
+        assert.equal(ok(await local('GET', `${display(draft, false)}&readiness=true`)).sendEstimate?.recipients, counts.eligible);
         error(await request('GET', display(draft), read), 403, 'DASHBOARD_AUTH_REQUIRED');
         error(await request('GET', display(draft)), 401, 'AUTH_REQUIRED');
         const newer = ok(await local('PATCH', base, { revision: draft.revision, draft: { ...draft.draft, subject: 'New saved subject' } }));

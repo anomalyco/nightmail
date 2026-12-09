@@ -143,7 +143,7 @@ export function registerCampaigns(app: App) {
       reviewPart(c, savedCampaignAudience(c.env, a, saved.row, shared, input.data.readiness === 'true', loadLinkBudget)),
       input.data.check === 'true' ? reviewPart(c, campaignAdvisory(c.env, a, saved, shared)) : null,
     ]);
-    const sendEstimate = audience.data
+    const sendEstimate = input.data.readiness === 'true' && audience.data
       ? (await sendEstimates(c.env, c.env.db, a, [{ ...saved.row, audienceEstimate: audience.data.eligible }], loadLinkBudget)).get(saved.row.id) ?? null
       : undefined;
     return c.json({ audience, check, ...(sendEstimate !== undefined ? { sendEstimate } : {}) }, 200);
