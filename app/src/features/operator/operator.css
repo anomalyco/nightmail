@@ -178,7 +178,7 @@ button.glass-tile { width: 100%; border: 0; font: inherit; text-align: left; }
   .glass-funnel[data-steps='5'] { grid-template-columns: repeat(6, minmax(0, 1fr)); }
   .glass-funnel[data-steps='5'] > li { grid-column: span 2; }
   .glass-funnel[data-steps='5'] > li:nth-child(n + 4) { grid-column: span 3; }
-  .glass-funnel[data-steps='3'] .glass-funnel__label { min-height: 32px; }
+  .glass-funnel[data-steps='3'] .glass-funnel__label { min-height: 48px; }
   .glass-funnel__note { display: block; }
 }
 .glass-funnel > li { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; min-height: 72px; padding: var(--space-12); border-radius: var(--radius-sm); background: var(--color-well); }

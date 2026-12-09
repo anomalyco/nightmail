@@ -442,7 +442,11 @@ button.ui-card__link { display: block; max-width: 100%; overflow: hidden; text-o
 .ui-dialog--sheet .ui-dialog__body .ui-kv { grid-template-columns: 104px minmax(0, 1fr); }
 .ui-dialog--sheet .ui-dialog__description { touch-action: none; }
 .ui-dialog--sheet .ui-dialog__body { overscroll-behavior: contain; }
-.ui-dialog--sheet .ui-dialog__footer { flex-wrap: nowrap; padding-top: var(--space-12); border-top: 1px solid var(--color-border-muted); }
+.ui-dialog--sheet .ui-dialog__footer { flex-wrap: nowrap; }
+/* A sheet's own footer stays put while its body scrolls under it: a hairline parts the two. The 12px above the buttons
+   comes out of the body's foot, so a sheet is as tall with the line as without it. */
+.ui-dialog--sheet > .ui-dialog__footer { padding-top: var(--space-12); box-shadow: inset 0 1px 0 var(--color-border-muted); }
+.ui-dialog--sheet > .ui-dialog__body:has(+ .ui-dialog__footer) { padding-bottom: var(--space-4); }
 .ui-dialog--sheet .ui-dialog__footer > .ui-button { flex: 1 1 0; min-width: 0; }
 /* An action sheet: full-width rows on one solid group (no rules between them), the destructive one in red, Cancel set
    apart. */
@@ -703,6 +707,8 @@ button.ui-facet:focus-visible { outline-offset: -2px; }
 .standing-banner__what:not(:has(.ui-skeleton-block)) { display: block; }
 .standing-banner__did { color: var(--color-muted); }
 .standing-banner__fix { flex: none; }
+/* An action that isn't offered on the page it leads to keeps its place, so the banner is one size on every page. */
+.standing-banner__fix--kept { visibility: hidden; }
 /* Dismiss sits in the top right corner at every width (a phone's banners otherwise wrap their button under the text). */
 .standing-banner__dismiss { flex: none; align-self: flex-start; }
 /* An announced change to the legal pages (components/PolicyBanner.tsx): one sentence of fixed text with its link in it, not

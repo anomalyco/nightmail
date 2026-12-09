@@ -1650,16 +1650,20 @@ async function measure(browser, job, fx) {
     problems.push(...await page.evaluate(flowchartProblems));
     problems.push(...await masking(page, job.mode === 'load' && job.device === 'desktop', job.user !== null));
     // Overview's latest emails reserve as many 32px rows as reach the page's bottom edge (features/overview/latest.ts):
-    // the list must end less than a row above it and never past it. In one column the list keeps room below it for Help's
+    // the list must end less than a row above it and never past it. The list never keeps fewer than seven rows, so where
+    // the window is too short for seven under what stands over them (the shell's notices, the get-started strip) the
+    // page scrolls instead: there the list must be exactly those seven rows (its head and seven rows, 256px). In one column the list keeps room below it for Help's
     // launcher (its bottom margin, styles/app.css), which latest.ts counts too, so the room is part of what must fit.
     if (job.device === 'desktop' && job.path === '/overview') {
-      const gap = await page.evaluate(() => {
+      const fit = await page.evaluate(() => {
         const list = document.querySelector('.ov-latest'), surface = document.querySelector('.page-surface');
         if (!list || !surface) return null;
         const bottom = surface.getBoundingClientRect().bottom - parseFloat(getComputedStyle(surface).paddingTop);
-        return Math.round(bottom - list.getBoundingClientRect().bottom - parseFloat(getComputedStyle(list).marginBottom) - surface.scrollTop);
+        const table = list.querySelector('.ui-table-scroll');
+        return { gap: Math.round(bottom - list.getBoundingClientRect().bottom - parseFloat(getComputedStyle(list).marginBottom) - surface.scrollTop), scrolls: surface.scrollHeight - surface.clientHeight > 1, table: table ? Math.round(table.getBoundingClientRect().height) : null };
       });
-      if (gap !== null && (gap < 0 || gap >= 32)) problems.push(`Latest emails end ${gap}px above the page's bottom edge (expected 0–31): latest.ts's fixed heights are out of date`);
+      if (fit !== null && fit.scrolls && fit.gap < 0) { if (fit.table !== 8 * 32) problems.push(`Latest emails run ${-fit.gap}px past the page's bottom edge with a ${fit.table}px table (expected its minimum, 256px: a head and seven rows): latest.ts's fixed heights are out of date`); }
+      else if (fit !== null && (fit.gap < 0 || fit.gap >= 32)) problems.push(`Latest emails end ${fit.gap}px above the page's bottom edge (expected 0–31): latest.ts's fixed heights are out of date`);
     }
     if (result.cls > LIMIT || process.env.CLS_SHOTS) {
       await page.evaluate(() => { for (const n of window.__cls.nodes) if (n.isConnected && n.style) n.style.outline = '2px solid #f0f'; });
