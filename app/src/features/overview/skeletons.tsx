@@ -28,7 +28,7 @@ export const factTitles = ['Emails', 'Delivered', 'Bounced', 'Complaints'] as co
 // and the subject the rest.
 const logColumn = (key: string) => logColumns.find(column => column.key === key)!
 export const latestColumnDefs: SkeletonColumn[] = logColumnDefs.map(column => column.key === 'direction' || column.key === 'from' || column.key === 'stream' ? { ...column, table: false as const }
-  : column.key === 'status' ? { ...column, width: 160 } : column.key === 'to' ? { ...column, key: 'contact', label: 'To · from', width: 180 } : column)
+  : column.key === 'to' ? { ...column, key: 'contact', label: 'To · from', width: 180 } : column)
 export const latestColumns: Column<LogEntry>[] = latestColumnDefs.map(column => ({ ...logColumn(column.key === 'contact' ? 'to' : column.key), ...column, render: column.key === 'contact' ? (row: LogEntry) => <LogParty row={row} /> : logColumn(column.key).render }))
 
 // Hides or shows the inspector rail beside the main column (panel.ts). It closes the control strip, here and in the

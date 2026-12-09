@@ -41,16 +41,23 @@ h1, h2, h3 { font-weight: var(--font-weight-medium); }
    clear of the edge and its fade; the page does the same. */
 html, .page-surface { scroll-padding-block: var(--focus-reach); }
 ::selection { background: var(--color-active-bg); color: var(--color-text); }
-.ui-button { --button-pad-x: var(--control-pad-x); display: inline-flex; align-items: center; justify-content: center; gap: var(--space-6); height: var(--control-height); padding: 0 var(--button-pad-x); border: .5px solid var(--color-button-border); border-radius: var(--radius-sm); background: var(--color-button); color: var(--color-text); font: inherit; font-weight: var(--font-weight-medium); line-height: var(--leading-sm); white-space: nowrap; text-decoration: none; user-select: none; flex-shrink: 0; transition: background-color 85ms ease-out, opacity var(--motion-duration) var(--ease-standard); }
+.ui-button { --button-pad-x: var(--control-pad-x); display: inline-flex; align-items: center; justify-content: center; gap: var(--space-6); height: var(--control-height); padding: 0 var(--button-pad-x); border: 1px solid transparent; border-radius: var(--radius-sm); background: var(--color-button); color: var(--color-text); font: inherit; font-weight: var(--font-weight-medium); line-height: var(--leading-sm); white-space: nowrap; text-decoration: none; user-select: none; flex-shrink: 0; transition: background-color 85ms ease-out, opacity var(--motion-duration) var(--ease-standard); }
+.ui-button:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--button-edge, var(--color-button-border)); outline-offset: calc(-1 * var(--hairline)); }
+.ui-button:where(:focus-visible) { border-color: var(--button-edge, var(--color-button-border)); }
+/* An edge is a hairline (tokens.css, --hairline): the box keeps a 1px transparent border at every screen density, so its
+   size never depends on the density, and the line is an outline drawn inside that pixel, one CSS pixel wide by default
+   and half of one on a 2x screen. The line is the outline only while the element doesn't show keyboard focus: then the
+   outline is the focus ring's, as everywhere, and the edge is the border itself (a whole pixel). Every hairline edge in
+   the dashboard is written this way; a variant changes the edge's colour (--button-edge), never the border. */
 .ui-button svg { flex-shrink: 0; }
 /* A button is the Console's, flat: its half-pixel edge without the drop shadow and gloss the Console's has. Neutral (the panel's fill under a hairline), the primary a contrast fill with white text
    (#242424 on light, #5C5C5C on dark), a ghost no fill or line until pointed at, danger a neutral button in the danger ink. */
-.ui-button--primary { border-color: var(--color-primary-border); background: var(--color-primary); color: var(--color-on-primary); }
+.ui-button--primary { --button-edge: var(--color-primary-border); background: var(--color-primary); color: var(--color-on-primary); }
 /* Disabled: half strength; a primary, which is a fill, 40%, as the Console dims its own. */
 .ui-button--primary:is(:disabled, [aria-disabled='true']) { opacity: .4; }
 .ui-button--ghost:not(.ui-icon-button) { color: var(--color-accent-text); }
 .ui-button--danger { color: var(--color-danger); }
-.ui-button--ghost { border-color: var(--color-transparent); background: var(--color-transparent); color: var(--color-muted); }
+.ui-button--ghost { --button-edge: var(--color-transparent); background: var(--color-transparent); color: var(--color-muted); }
 .ui-button--sm { --button-pad-x: var(--control-pad-x-sm); height: var(--control-height-sm); padding-inline: var(--button-pad-x); border-radius: var(--radius-xs); }
 /* Hover fills only where a pointer can hover: on a touch screen a tap would leave them stuck on the control. */
 @media (hover: hover) and (pointer: fine) { .ui-button--secondary:hover:not(:disabled, [aria-disabled='true']), .ui-button--danger:hover:not(:disabled, [aria-disabled='true']) { background: var(--color-button-hover); } }
@@ -62,10 +69,14 @@ a.ui-button:focus-visible { text-decoration: none; }
 .ui-button--primary:active:not(:disabled, [aria-disabled='true']) { background: var(--color-primary-pressed); }
 .ui-icon-button { width: var(--control-height); padding: 0; }
 .ui-icon-button.ui-button--sm { width: var(--control-height-sm); }
-.ui-input { --input-pad-x: var(--field-pad-x); display: block; width: 100%; min-width: 0; height: var(--control-height); border: .5px solid var(--color-field-border); border-radius: var(--radius-sm); padding: 0 var(--input-pad-x); appearance: none; -webkit-appearance: none; background: var(--color-field); color: var(--color-text); font: inherit; line-height: var(--leading-sm); transition: background-color 85ms ease-out, border-color 85ms ease-out; }
+.ui-input { --input-pad-x: var(--field-pad-x); display: block; width: 100%; min-width: 0; height: var(--control-height); border: 1px solid transparent; border-radius: var(--radius-sm); padding: 0 var(--input-pad-x); appearance: none; -webkit-appearance: none; background: var(--color-field); color: var(--color-text); font: inherit; line-height: var(--leading-sm); transition: background-color 85ms ease-out, border-color 85ms ease-out; }
+.ui-input:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-field-border); outline-offset: calc(-1 * var(--hairline)); }
+.ui-input:where(:focus-visible) { border-color: var(--color-field-border); }
 @media (hover: hover) and (pointer: fine) { .ui-input:hover:not(:disabled):not([aria-invalid='true']):not(:focus) { background-color: var(--color-field-hover); } }
-.ui-input:is(:focus, :focus-visible) { border-color: var(--color-focus); }
-button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-border); }
+/* Focus is a whole pixel in the focus blue at every density (the Console's focused field: a 1px line inside its
+   edge), never the hairline: the border takes the colour and the hairline over it steps aside. */
+.ui-input:is(:focus, :focus-visible) { border-color: var(--color-focus); outline-color: var(--color-transparent); }
+button.ui-input:focus:not(:focus-visible) { border-color: var(--color-transparent); outline-color: var(--color-field-border); }
 /* Every field shows focus the same way, a select's button too: its edge in the focus blue, no ring outside it. */
 .ui-input:focus-visible { outline: none; }
 .ui-input::placeholder { color: var(--color-faint); opacity: 1; }
@@ -74,7 +85,7 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 @media (hover: hover) and (pointer: fine) { .search-box .ui-input:hover:not(:disabled):not(:focus) { background-color: var(--color-layer-2); } }
 .ui-input:disabled { opacity: .5; cursor: not-allowed; }
 /* An invalid field: a danger outline, its message in red under it (.ui-field__error). */
-.ui-input[aria-invalid='true'] { border-color: var(--color-danger-marker); }
+.ui-input[aria-invalid='true'] { border-color: var(--color-danger-marker); outline-color: var(--color-transparent); }
 /* A file field: the native picker button restyled as a small button inside the field. */
 .ui-input[type='file'] { display: flex; align-items: center; height: auto; min-height: var(--control-height); padding: 0; color: var(--color-muted); cursor: pointer; }
 .ui-input[type='file']::file-selector-button { height: calc(var(--control-height) - 2 * var(--space-4) - 2px); margin: var(--space-4) var(--space-8) var(--space-4) var(--space-4); padding: 0 var(--space-12); border: 0; border-radius: var(--radius-xs); background: var(--color-layer-2); color: var(--color-text); font: inherit; font-weight: var(--font-weight-medium); cursor: pointer; }
@@ -105,7 +116,9 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 .ui-select-trigger > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ui-select-trigger > span:last-child { display: flex; flex-shrink: 0; color: var(--color-faint); }
 .ui-select-trigger[data-placeholder] { color: var(--color-faint); }
-.ui-popover { z-index: 90; background: var(--color-overlay-surface); border: .5px solid var(--color-field-border); border-radius: var(--radius-md); padding: var(--space-2); box-shadow: var(--shadow-popover); font-family: var(--font-body); font-size: var(--text-md); line-height: var(--leading-md); color: var(--color-text); animation: ui-appear var(--motion-duration) ease-out; }
+.ui-popover { z-index: 90; background: var(--color-overlay-surface); border: 1px solid transparent; border-radius: var(--radius-md); padding: var(--space-2); box-shadow: var(--shadow-popover); font-family: var(--font-body); font-size: var(--text-md); line-height: var(--leading-md); color: var(--color-text); animation: ui-appear var(--motion-duration) ease-out; }
+.ui-popover:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-field-border); outline-offset: calc(-1 * var(--hairline)); }
+.ui-popover:where(:focus-visible) { border-color: var(--color-field-border); }
 /* What floats over the page (a menu, a select's list, a tooltip, a toast) is a card's step under a hairline, on a soft drop. */
 .ui-popover-scroll { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--focus-reach); margin: calc(-1 * var(--focus-reach)); --fade-pad-x: var(--focus-reach); --fade-pad-y: var(--focus-reach); }
 .ui-select-content { min-width: var(--radix-select-trigger-width); max-height: min(320px, var(--radix-select-content-available-height)); overflow: hidden; }
@@ -146,10 +159,11 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 .ui-tab[aria-selected='true'] { color: var(--color-text); }
 /* Before the sliding pill is placed (a prerendered page that has not hydrated yet) the chosen segment draws the pill
    itself, in the same place and size, so the choice shows from the first paint and nothing moves when it takes over. */
-.ui-tabs:not([data-ready]) > .ui-tab[aria-selected='true'] { background: var(--color-segment); box-shadow: inset 0 0 0 .5px var(--color-button-border); }
+.ui-tabs:not([data-ready]) > .ui-tab[aria-selected='true'] { background: var(--color-segment); }
+.ui-tabs:not([data-ready]) > .ui-tab[aria-selected='true']:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-button-border); outline-offset: calc(-1 * var(--hairline)); }
 .ui-tab:disabled { cursor: default; }
 .ui-tab:focus-visible { color: var(--color-text); outline-offset: -2px; text-decoration: none; }
-.ui-tabs__marker { position: absolute; top: 0; left: 0; z-index: 0; width: 0; height: var(--control-height); border-radius: var(--radius-sm); background: var(--color-segment); box-shadow: inset 0 0 0 .5px var(--color-button-border); opacity: 0; transform-origin: 0 0; pointer-events: none; }
+.ui-tabs__marker { position: absolute; top: 0; left: 0; z-index: 0; width: 0; height: var(--control-height); border-radius: var(--radius-sm); border: var(--hairline) solid var(--color-button-border); background: var(--color-segment); opacity: 0; transform-origin: 0 0; pointer-events: none; }
 @media (hover: hover) and (pointer: fine) { .ui-tab:hover:not([aria-selected='true'], :disabled) { color: var(--color-text); } }
 .ui-tab__count { color: var(--color-faint); font-weight: var(--font-weight-regular); font-variant-numeric: tabular-nums; }
 .ui-dialog-overlay { position: fixed; inset: 0; z-index: 80; background: var(--color-overlay); animation: ui-appear 180ms ease-out; }
@@ -247,7 +261,9 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 .ui-page-header--eyebrow > .cluster:last-child:not(:first-child) { min-height: var(--control-height); margin-top: calc(var(--eyebrow-offset) + (var(--leading-title) - var(--control-height)) / 2); }
 .ui-page-header--eyebrow h1 { min-width: 0; overflow-wrap: anywhere; }
 /* The leading mark: a quiet 36px square, flat, a solid fill (neutral by default). */
-.ui-detail-header__icon { display: grid; flex: none; place-items: center; --icon-box: 36px; width: var(--icon-box); height: var(--icon-box); margin-top: calc(var(--eyebrow-offset) + (var(--leading-title) - var(--icon-box)) / 2); border: .5px solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--tone-bg, var(--color-layer-1)); color: var(--tone-ink, var(--color-muted)); }
+.ui-detail-header__icon { display: grid; flex: none; place-items: center; --icon-box: 36px; width: var(--icon-box); height: var(--icon-box); margin-top: calc(var(--eyebrow-offset) + (var(--leading-title) - var(--icon-box)) / 2); border: 1px solid transparent; border-radius: var(--radius-sm); background: var(--tone-bg, var(--color-layer-1)); color: var(--tone-ink, var(--color-muted)); }
+.ui-detail-header__icon:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.ui-detail-header__icon:where(:focus-visible) { border-color: var(--color-border-muted); }
 .ui-detail-header__icon.ui-tone--neutral { background: var(--color-layer-1); color: var(--color-muted); }
 /* Disclosure: a heading row that opens its detail; the chevron turns when open. */
 .ui-disclosure > summary { display: flex; align-items: center; gap: var(--space-8); min-height: 44px; cursor: pointer; list-style: none; }
@@ -291,7 +307,9 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 .ui-status-dot--muted > .ui-status-dot__value { color: var(--color-muted); }
 /* A notice: a card (one step of fill under a faint border), the words in the text colour, and its tone as a solid dot level with
    the first line. No tinted box. */
-.ui-alert { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-12); padding: var(--space-12) var(--space-16); border: .5px solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--tone-bg); color: var(--color-text); font-size: var(--text-md); line-height: var(--leading-md); overflow-wrap: anywhere; }
+.ui-alert { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-12); padding: var(--space-12) var(--space-16); border: 1px solid transparent; border-radius: var(--radius-sm); background: var(--tone-bg); color: var(--color-text); font-size: var(--text-md); line-height: var(--leading-md); overflow-wrap: anywhere; }
+.ui-alert:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.ui-alert:where(:focus-visible) { border-color: var(--color-border-muted); }
 .ui-alert { position: relative; }
 .ui-alert::before { content: ''; flex: none; --dot: 6px; width: var(--dot); height: var(--dot); margin: calc((1lh - var(--dot)) / 2) calc(-1 * var(--space-4)) 0 0; border-radius: 50%; background: var(--tone-marker); }
 .ui-alert > div:first-child { flex: 1; min-width: 0; }
@@ -325,7 +343,7 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 .srt-cta-labels > [data-off], .srt-wait-line[data-off] { visibility: hidden; }
 .srt-cta-retry { font-variant-numeric: tabular-nums; }
 .ui-toasts { position: fixed; bottom: var(--space-24); right: var(--space-24); z-index: 100; display: flex; flex-direction: column; gap: var(--space-8); width: min(420px, calc(100vw - 48px)); pointer-events: none; }
-.ui-toasts .ui-alert { pointer-events: auto; border-color: var(--color-border); border-radius: var(--radius-lg); background: var(--color-overlay-surface); box-shadow: var(--shadow-popover); animation: toast-in 220ms var(--ease-out-strong); }
+.ui-toasts .ui-alert { pointer-events: auto; outline-color: var(--color-border); border-radius: var(--radius-lg); background: var(--color-overlay-surface); box-shadow: var(--shadow-popover); animation: toast-in 220ms var(--ease-out-strong); }
 .ui-toasts .ui-alert > div:first-child { flex: 1; min-width: 0; }
 /* A toast with an action (Undo): the message, then its button at the end of the line, as tall as the text. */
 .ui-toast__body { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); }
@@ -393,7 +411,7 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 .ui-cards { margin-inline: 0; }
 .ui-cards__list { margin: 0; padding: 0; list-style: none; }
 .ui-card { position: relative; isolation: isolate; display: flex; align-items: center; gap: var(--space-12); height: var(--table-row-height); padding: var(--space-12) var(--space-12) calc(var(--space-12) + var(--space-6)); overflow: hidden; animation: row-appear 180ms ease-out; }
-.ui-card::before { content: ''; position: absolute; inset: 0 0 var(--space-6); z-index: -1; border: .5px solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--color-card); pointer-events: none; }
+.ui-card::before { content: ''; position: absolute; inset: 0 0 var(--space-6); z-index: -1; border: var(--hairline) solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--color-card); pointer-events: none; }
 .ui-card[data-clickable]:active::before { background: var(--color-pressed); }
 .ui-card[data-selected='true']::before { background: var(--color-active-bg); }
 .ui-card__main { display: flex; flex: 1; flex-direction: column; gap: var(--space-4); align-self: flex-start; min-width: 0; }
@@ -451,7 +469,9 @@ button.ui-card__link { display: block; max-width: 100%; overflow: hidden; text-o
 .ui-dialog--sheet .ui-dialog__footer > .ui-button { flex: 1 1 0; min-width: 0; }
 /* An action sheet: full-width rows on one solid group (no rules between them), the destructive one in red, Cancel set
    apart. */
-.ui-action-sheet__items { display: flex; flex-direction: column; overflow: hidden; border: .5px solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--color-card); }
+.ui-action-sheet__items { display: flex; flex-direction: column; overflow: hidden; border: 1px solid transparent; border-radius: var(--radius-sm); background: var(--color-card); }
+.ui-action-sheet__items:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.ui-action-sheet__items:where(:focus-visible) { border-color: var(--color-border-muted); }
 .ui-action-sheet__item { display: flex; align-items: center; gap: var(--space-12); width: 100%; min-height: 52px; padding: var(--space-8) var(--space-16); border: 0; background: var(--color-transparent); color: var(--color-text); font-size: var(--text-lg); line-height: var(--leading-sm); text-align: left; }
 .ui-action-sheet__item:active:not(:disabled) { background: var(--color-pressed); }
 .ui-action-sheet__item--danger { color: var(--color-danger); }
@@ -618,10 +638,12 @@ button.ui-facet[aria-pressed='true'] > .ui-facet__count { color: var(--color-mut
 /* A card (Panel): the one surface for a group of things on a page. A faint border, one step of fill, 6px corners, 16px
    inside. A settings card has 20px inside and parts its rows (SettingRow) by hairlines: a title over one muted line on
    the left, the control on the right, under its label on a phone. */
-.ui-panel { min-width: 0; padding: var(--space-16); border: .5px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
+.ui-panel { min-width: 0; padding: var(--space-16); border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); }
+.ui-panel:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.ui-panel:where(:focus-visible) { border-color: var(--color-border-muted); }
 .ui-panel--settings { padding: var(--space-20); }
 .ui-setting-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-24); }
-.ui-panel--settings > .ui-setting-row { padding-block: var(--space-20); border-bottom: .5px solid var(--color-border); }
+.ui-panel--settings > .ui-setting-row { padding-block: var(--space-20) calc(var(--space-20) + var(--hairline-rest)); border-bottom: var(--hairline) solid var(--color-border); }
 .ui-panel--settings > .ui-setting-row:first-child { padding-top: 0; }
 .ui-panel--settings > .ui-setting-row:last-child { padding-bottom: 0; border-bottom: 0; }
 .ui-setting-row__text { min-width: 0; }
@@ -725,7 +747,9 @@ button.ui-facet[aria-pressed='true'] > .ui-facet__count { color: var(--color-mut
    words; no tinted box. What happened has a reserved line (two below 1100 px, three below 640 px), so a reason arriving
    after the page never moves anything; the billing, setup and policy banners' text is fixed, so it needs none. */
 .standing-banner + .standing-banner { margin-top: calc(-1 * var(--page-gap) + var(--space-8)); }
-.standing-banner { flex-shrink: 0; display: flex; align-items: center; gap: var(--space-12); margin-bottom: var(--page-gap); padding: var(--space-8) var(--space-12); border: .5px solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--color-layer-1); color: var(--color-text); font-size: var(--text-md); line-height: var(--leading-sm); }
+.standing-banner { flex-shrink: 0; display: flex; align-items: center; gap: var(--space-12); margin-bottom: var(--page-gap); padding: var(--space-8) var(--space-12); border: 1px solid transparent; border-radius: var(--radius-sm); background: var(--color-layer-1); color: var(--color-text); font-size: var(--text-md); line-height: var(--leading-sm); }
+.standing-banner:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.standing-banner:where(:focus-visible) { border-color: var(--color-border-muted); }
 .standing-banner__icon { flex: none; align-self: flex-start; height: 1lh; color: var(--tone-ink); }
 .standing-banner__text { flex: 1; min-width: 0; }
 .standing-banner__text > p { height: var(--leading-sm); margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

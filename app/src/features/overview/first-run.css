@@ -4,8 +4,10 @@
    what is in its cells, never their size. Its controls take the frame's steps. */
 .ov-start {
   position: relative; display: flex; flex-direction: column; box-sizing: border-box; height: calc(80px + var(--control-height)); padding: var(--space-16) var(--space-40) var(--space-16) var(--space-16);
-  border: .5px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); transform-origin: 50% 0;
+  border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); transform-origin: 50% 0;
 }
+.ov-start:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.ov-start:where(:focus-visible) { border-color: var(--color-border-muted); }
 .ov-start__dismiss { position: absolute; top: var(--space-8); right: var(--space-8); }
 
 .ov-start__steps { display: grid; flex: 1; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-24); min-height: 0; margin: 0; padding: 0; list-style: none; }

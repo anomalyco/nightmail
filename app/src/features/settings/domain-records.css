@@ -32,7 +32,9 @@
   /* Each record a card, 6px from the next. */
   .dns-rows { display: grid; gap: var(--space-6); margin-top: var(--space-12); }
   .dns-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: 'type status' 'name name' 'value value'; gap: var(--space-4) var(--space-12); padding: var(--space-12); }
-  .dns-row { border: .5px solid var(--color-border-muted); background: var(--color-card); }
+  .dns-row { border: 1px solid transparent; background: var(--color-card); }
+  .dns-row:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+  .dns-row:where(:focus-visible) { border-color: var(--color-border-muted); }
   .dns-row > .dns-type { grid-area: type; }
   .dns-row > .dns-status { grid-area: status; padding-top: 0; }
   .dns-row > .dns-cell:nth-child(2) { grid-area: name; }

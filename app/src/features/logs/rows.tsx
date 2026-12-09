@@ -14,7 +14,7 @@ import { receivedTo } from '../../lib/private-address'
 // the other party (LogParty).
 export const logColumnDefs: SkeletonColumn[] = [
   { key: 'time', label: <ZoneHeader prefix="Time" />, width: 156, card: 'aside' }, { key: 'direction', label: <span className="sr-only">Direction</span>, width: 48, card: 'line' },
-  { key: 'status', label: 'Status', width: 124, card: 'inline' }, { key: 'from', label: 'From', width: '14%', card: 'inline' }, { key: 'to', label: 'To', width: '14%', card: 'hide' },
+  { key: 'status', label: 'Status', width: 172, card: 'inline' }, { key: 'from', label: 'From', width: '14%', card: 'inline' }, { key: 'to', label: 'To', width: '14%', card: 'hide' },
   { key: 'subject', label: 'Subject', card: 'title' }, { key: 'stream', label: 'Stream', width: 116, card: 'hide' }, { key: 'open', label: '', width: 28, card: 'hide' },
 ]
 
@@ -72,10 +72,11 @@ export const logColumns: Column<LogEntry>[] = [
   { ...logColumnDefs[7]!, render: () => <ChevronRight size={14} aria-hidden /> },
 ]
 
-// The Logs page gives Status the room its longest label needs ("Acceptance unknown", in mono); Overview keeps the compact column.
+// Status is 172px everywhere these columns are used (Logs, Overview's latest emails, their skeletons): the room its
+// longest mark needs (a dot and "Acceptance unknown" at 13px, 146px, inside the cell's 12px each side).
 // Its last column also holds a scheduled email's menu (features/logs/scheduled.tsx), at the end of its card on a phone.
 // The subject keeps the room: the addresses take less, and the stream shows only on a wide window (logs.css).
-const wide = <T extends { key: string; width?: number | string; card?: SkeletonColumn['card'] }>(columns: T[]): T[] => columns.map(column => column.key === 'status' ? { ...column, width: 164 } : column.key === 'open' ? { ...column, width: 40, card: 'end' } : column.key === 'from' || column.key === 'to' ? { ...column, width: '12%' } : column.key === 'stream' ? { ...column, width: 124 } : column)
+const wide = <T extends { key: string; width?: number | string; card?: SkeletonColumn['card'] }>(columns: T[]): T[] => columns.map(column => column.key === 'open' ? { ...column, width: 40, card: 'end' } : column.key === 'from' || column.key === 'to' ? { ...column, width: '12%' } : column.key === 'stream' ? { ...column, width: 124 } : column)
 const logsPageColumns = wide(logColumns)
 const logsPageColumnDefs = wide(logColumnDefs)
 // Sent and Received are the same list in the same columns, each row's status included (Received or Spam for received

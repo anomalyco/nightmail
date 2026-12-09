@@ -42,7 +42,9 @@
 /* SMTP & IMAP: two cards side by side (one column below 900px), each its icon and purpose, its settings as rows on one
    label column, then the button that makes its password, level across both cards; app passwords a step below. */
 .mail-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-16); }
-.mail-card { display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; padding: var(--space-20); border: .5px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); scroll-margin-top: var(--space-16); }
+.mail-card { display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; padding: var(--space-20); border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); scroll-margin-top: var(--space-16); }
+.mail-card:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.mail-card:where(:focus-visible) { border-color: var(--color-border-muted); }
 .mail-card__head { display: flex; align-items: flex-start; gap: var(--space-8); }
 .mail-card__head > svg { flex: none; margin-block: calc((var(--leading-md) - var(--space-16)) / 2); color: var(--color-muted); }
 .mail-card__text { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }

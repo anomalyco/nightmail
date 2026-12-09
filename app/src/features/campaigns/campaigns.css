@@ -47,7 +47,9 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
    680px, 8px corners, a muted hairline and no shadow. The scroll area keeps room on both sides for the rail, so the sheet stays centred. */
 .campaign-compose-workspace { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; background: var(--studio-desk); color: var(--color-text); }
 .campaign-compose-scroll { flex: 1; min-height: 0; overflow: auto; padding: var(--space-16) calc(var(--studio-rail) + 2 * var(--space-16)) calc(2 * var(--space-32)); overscroll-behavior: contain; }
-.campaign-compose-sheet { display: flex; flex-direction: column; width: 100%; max-width: 680px; min-height: 100%; margin: 0 auto; padding: var(--space-8) 0 var(--space-16); border: .5px solid var(--color-border-muted); border-radius: var(--radius-lg); background: var(--color-email-surface); color: var(--color-email-text); }
+.campaign-compose-sheet { display: flex; flex-direction: column; width: 100%; max-width: 680px; min-height: 100%; margin: 0 auto; padding: var(--space-8) 0 var(--space-16); border: 1px solid transparent; border-radius: var(--radius-lg); background: var(--color-email-surface); color: var(--color-email-text); }
+.campaign-compose-sheet:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.campaign-compose-sheet:where(:focus-visible) { border-color: var(--color-border-muted); }
 /* The workspace's notices (components/Notices.tsx): from 900 px the studio covers the shell's, so it shows its own over
    the sheet, as wide as it; below 900 px the shell's stay in view and these show none. */
 .studio-notices { display: none; }
@@ -76,7 +78,7 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 /* A field that needs fixing keeps the row's own fills: its label takes the danger ink, and the reason is the line under the
    row (.campaign-compose-problem), never a tinted band. */
 :is(.campaign-compose-metadata, .campaign-personalize) .campaign-compose-row:has([aria-invalid='true']) > :first-child { color: var(--color-danger); }
-.campaign-compose-row :is(.ui-input, .ui-control-skeleton) { height: 39px; padding: 0; border: 0; border-radius: 0; background-color: transparent; box-shadow: none; color: var(--color-text); font-size: var(--text-md); }
+.campaign-compose-row :is(.ui-input, .ui-control-skeleton) { height: 39px; padding: 0; border: 0; outline: 0; border-radius: 0; background-color: transparent; box-shadow: none; color: var(--color-text); font-size: var(--text-md); }
 /* The field itself stays clear in every state (outweighing ui.css's control fills): the row shows the state. */
 .campaign-compose-page .campaign-compose-row .ui-input:is(:focus, :focus-visible, :disabled, [aria-invalid='true']), .campaign-compose-page .campaign-compose-row .ui-input:hover:not(:disabled):not([aria-invalid='true']):not(:focus) { background-color: transparent; }
 .campaign-compose-row .ui-input:disabled { color: var(--color-muted); }
@@ -258,7 +260,7 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 .studio-bar__status { display: inline-flex; flex: none; align-items: center; }
 .studio-title { min-width: 0; margin: 0; overflow: clip; font-size: var(--text-md); line-height: 20px; font-weight: var(--font-weight-semibold); text-overflow: ellipsis; white-space: nowrap; }
 /* The name: the bar's words until pointed at or typed in, when it takes the bar's hover step. */
-.studio-bar .studio-name { flex: 0 1 320px; min-width: 96px; height: 28px; margin-inline-start: calc(-1 * var(--space-6)); padding-inline: var(--space-6); border: 0; border-radius: var(--radius-sm); background: transparent; box-shadow: none; color: var(--color-text); font-size: var(--text-md); font-weight: var(--font-weight-semibold); }
+.studio-bar .studio-name { flex: 0 1 320px; min-width: 96px; height: 28px; margin-inline-start: calc(-1 * var(--space-6)); padding-inline: var(--space-6); border: 0; outline: 0; border-radius: var(--radius-sm); background: transparent; box-shadow: none; color: var(--color-text); font-size: var(--text-md); font-weight: var(--font-weight-semibold); }
 .studio-bar .studio-name:is(:focus, :focus-visible) { background: var(--color-control-focus); }
 /* A name longer than its place ends in an ellipsis, as the title on Review does, until it is typed in. */
 .studio-bar .studio-name:not(:focus) { text-overflow: ellipsis; }
@@ -296,7 +298,9 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
    desk's top-left corner, beside the sheet's top, edged by a hairline. 28px tools with static 16px glyphs, in groups set
    apart by space: blocks (Components and Variables open to its right), formatting, history, Style. Its hairline adds 2px
    to --studio-rail, so the tools keep their 28px inside it. */
-.composer-rail { position: fixed; z-index: 6; top: calc(48px + var(--space-16)); left: var(--space-16); display: flex; flex-direction: column; gap: var(--space-12); width: calc(var(--studio-rail) + 2px); max-height: calc(100dvh - 48px - 2 * var(--space-16)); padding: var(--space-8); overflow-y: auto; border: .5px solid var(--color-border-muted); border-radius: var(--radius-lg); background: var(--studio-raised); color: var(--color-muted); --color-hover: var(--studio-raised-hover); --color-pressed: var(--studio-raised-hover); }
+.composer-rail { position: fixed; z-index: 6; top: calc(48px + var(--space-16)); left: var(--space-16); display: flex; flex-direction: column; gap: var(--space-12); width: calc(var(--studio-rail) + 2px); max-height: calc(100dvh - 48px - 2 * var(--space-16)); padding: var(--space-8); overflow-y: auto; border: 1px solid transparent; border-radius: var(--radius-lg); background: var(--studio-raised); color: var(--color-muted); --color-hover: var(--studio-raised-hover); --color-pressed: var(--studio-raised-hover); }
+.composer-rail:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.composer-rail:where(:focus-visible) { border-color: var(--color-border-muted); }
 .composer-rail__group { display: flex; flex-direction: column; gap: var(--space-4); }
 .composer-rail .ui-icon-button { width: 28px; height: 28px; border-radius: var(--radius-sm); color: var(--color-muted); }
 @media (hover: hover) and (pointer: fine) { .composer-rail .ui-icon-button:hover:not(:disabled) { background: var(--studio-raised-hover); color: var(--color-text); } }
@@ -355,7 +359,9 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 .review-stages { display: flex; flex-direction: column; gap: var(--space-12); flex: 1; min-height: 0; padding: var(--space-24) var(--space-32); }
 /* Every stage is one bordered card, open or closed, with the same 20px padding; a closed one brightens under the pointer.
    The open one takes the rest of the page, its body scrolling inside so its content and Next move together. */
-.review-stage { display: flex; flex-direction: column; flex: 0 0 auto; min-height: 0; overflow: hidden; border: .5px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); transition: flex-grow 320ms var(--ease-drawer); }
+.review-stage { display: flex; flex-direction: column; flex: 0 0 auto; min-height: 0; overflow: hidden; border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); transition: flex-grow 320ms var(--ease-drawer); }
+.review-stage:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.review-stage:where(:focus-visible) { border-color: var(--color-border-muted); }
 /* The open stage takes the rest of the page; a closed one is as tall as its head, which grows when its summary wraps
    rather than cutting it short. */
 .review-stage[data-open] { flex: 1 1 0; min-height: 54px; }
@@ -465,7 +471,9 @@ button.review-stage__head { cursor: pointer; }
 .campaign-notes { display: flex; flex-direction: column; gap: var(--space-8); margin: 0; padding: 0; list-style: none; }
 .campaign-notes > li { margin: 0; }
 /* A schedule, a pause or missing counts: one solid notice, as the shell's banners are, with its own hairline. */
-.campaign-scheduled { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-12); padding: var(--space-12) var(--space-16); border: .5px solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--color-well); }
+.campaign-scheduled { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-12); padding: var(--space-12) var(--space-16); border: 1px solid transparent; border-radius: var(--radius-sm); background: var(--color-well); }
+.campaign-scheduled:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.campaign-scheduled:where(:focus-visible) { border-color: var(--color-border-muted); }
 .campaign-scheduled__text { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
 .campaign-scheduled .campaign-pacing-banner { flex: 1; }
 .campaign-scheduled[data-tone='danger'] strong { color: var(--color-danger); }

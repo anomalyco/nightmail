@@ -1,5 +1,7 @@
 /* Flows (features/flows): a person's steps (people.tsx), one card, in the order they met them. */
-.flow-steps { display: flex; flex-direction: column; margin: 0; padding: var(--space-4); list-style: none; border: .5px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
+.flow-steps { display: flex; flex-direction: column; margin: 0; padding: var(--space-4); list-style: none; border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); }
+.flow-steps:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.flow-steps:where(:focus-visible) { border-color: var(--color-border-muted); }
 .flow-step { display: flex; align-items: flex-start; gap: var(--space-12); min-width: 0; padding: var(--space-12); }
 /* An icon sits on its row's first line. */
 .flow-step__icon { display: inline-flex; flex: none; align-items: center; height: var(--leading-md); }
@@ -39,7 +41,9 @@
 .flow-gnode { position: absolute; top: 0; left: 0; display: flex; max-width: var(--flow-node); }
 .flow-gnode--send, .flow-gnode--condition, .flow-gnode--unknown, .flow-gnode--wide { width: var(--flow-node); }
 .flow-gnode--title { color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
-.flow-gnode__box { display: flex; align-items: flex-start; gap: var(--space-12); width: 100%; min-width: 0; padding: var(--space-12); border: .5px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); color: inherit; font: inherit; text-align: left; outline: none; }
+.flow-gnode__box { display: flex; align-items: flex-start; gap: var(--space-12); width: 100%; min-width: 0; padding: var(--space-12); border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); color: inherit; font: inherit; text-align: left; outline: none; }
+.flow-gnode__box:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.flow-gnode__box:where(:focus-visible) { border-color: var(--color-border-muted); }
 button.flow-gnode__box { cursor: pointer; }
 @media (hover: hover) and (pointer: fine) { button.flow-gnode__box:hover { background: var(--color-hover); } }
 .flow-gnode__box:focus-visible { background: var(--color-active-bg); }

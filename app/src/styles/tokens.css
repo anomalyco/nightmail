@@ -233,6 +233,13 @@
   --row-height: 48px;
   --row-height-two-line: 56px;
   --row-height-lg: 48px;
+  /* A hairline: the width of a half-pixel edge (a card, a button, a field, a menu). One CSS pixel by default, half of one
+     only on a screen with two device pixels or more to each (below), where half a pixel is a whole device pixel. An
+     edge drawn with it takes no room of its own: the box keeps a 1px transparent border at every density and the line is
+     an outline inside it (ui.css), so nothing is a different size on a 1x and a 2x screen. --hairline-rest is what a
+     hairline leaves of that pixel. */
+  --hairline: 1px;
+  --hairline-rest: calc(1px - var(--hairline));
   --table-head: 32px;
   /* A table's frame shows 2px round its rows (the Console's), and its head's labels are weight 500. */
   --table-frame: 2px;
@@ -292,12 +299,14 @@
   --shadow-popover: 0 4px 8px rgb(0 0 0 / 8%), 0 8px 16px rgb(0 0 0 / 4%);
   --shadow-dialog: 0 8px 16px rgb(0 0 0 / 8%), 0 16px 32px rgb(0 0 0 / 4%);
   /* The app's panel on the deep ground: the Console's raised edge, a half-pixel ring and the faintest lift. */
-  --shadow-panel: 0 0 0 .5px rgb(0 0 0 / 12%), 0 1px 2px -1px rgb(0 0 0 / 8%), 0 2px 4px 0 rgb(0 0 0 / 4%);
+  --shadow-panel: 0 0 0 var(--hairline) rgb(0 0 0 / 12%), 0 1px 2px -1px rgb(0 0 0 / 8%), 0 2px 4px 0 rgb(0 0 0 / 4%);
   /* The line under the tab of the page shown. */
   --color-line-inverse: #242424;
   /* The sender score card's hover and focus steps (features/score/score.css); its resting fill is the card's. */
   --score-neutral-hover: var(--color-control-hover);
 }
+/* Half a pixel is drawn only where it is a whole device pixel. */
+@media (min-resolution: 2dppx) { :root { --hairline: .5px; } }
 
 :root[data-theme='dark'] {
   color-scheme: dark;
@@ -308,7 +317,7 @@
   --color-overlay: rgb(0 0 0 / 60%);
   --shadow-popover: 0 4px 8px rgb(0 0 0 / 30%), 0 8px 16px rgb(0 0 0 / 30%);
   --shadow-dialog: 0 8px 16px rgb(0 0 0 / 30%), 0 16px 32px rgb(0 0 0 / 30%);
-  --shadow-panel: 0 -.5px 0 0 rgb(255 255 255 / 6%), 0 0 0 .5px rgb(255 255 255 / 16%), 0 1px 2px 0 rgb(0 0 0 / 30%), 0 2px 4px 0 rgb(0 0 0 / 30%);
+  --shadow-panel: 0 calc(-1 * var(--hairline)) 0 0 rgb(255 255 255 / 6%), 0 0 0 var(--hairline) rgb(255 255 255 / 16%), 0 1px 2px 0 rgb(0 0 0 / 30%), 0 2px 4px 0 rgb(0 0 0 / 30%);
   --color-line-inverse: #FAFAFA;
 }
 

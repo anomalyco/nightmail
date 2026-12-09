@@ -21,7 +21,9 @@
 
 /* Facts: each a card with its label and the value. 56px tall in every state. */
 .op-facts { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--space-8); margin: 0; }
-.op-facts > div { min-width: 0; height: 56px; padding: var(--space-6) var(--space-12); border: .5px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
+.op-facts > div { min-width: 0; height: 56px; padding: var(--space-6) var(--space-12); border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); }
+.op-facts > div:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.op-facts > div:where(:focus-visible) { border-color: var(--color-border-muted); }
 .op-facts dt { height: 16px; color: var(--color-muted); font-family: var(--font-body); font-size: var(--text-xs); line-height: var(--leading-xs); }
 /* Sign-ups: four facts in one row; two rows of two on a phone. */
 .op-facts.op-facts--five { grid-template-columns: repeat(5, minmax(0, 1fr)); }
@@ -130,7 +132,9 @@ a.op-cluster-rail__row[aria-current='page']:focus-visible { background: var(--co
    labels), so loading moves nothing. */
 .glass-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-8); }
 @container (max-width: 559px) { .glass-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } .glass-tile__figure { font-size: var(--text-figure); } }
-.glass-tile { display: flex; flex-direction: column; min-width: 0; min-height: 120px; padding: var(--space-12); border: .5px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
+.glass-tile { display: flex; flex-direction: column; min-width: 0; min-height: 120px; padding: var(--space-12); border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); }
+.glass-tile:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.glass-tile:where(:focus-visible) { border-color: var(--color-border-muted); }
 .glass-tile--link { color: inherit; text-decoration: none; }
 /* Health with open alerts: a button that opens them, laid out as the other tiles. */
 button.glass-tile { width: 100%; font: inherit; text-align: left; }
@@ -178,14 +182,16 @@ button.glass-tile { width: 100%; font: inherit; text-align: left; }
   .glass-funnel[data-steps='3'] .glass-funnel__label { min-height: 48px; }
   .glass-funnel__note { display: block; }
 }
-.glass-funnel > li { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; min-height: 72px; padding: var(--space-12); border: .5px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
+.glass-funnel > li { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; min-height: 72px; padding: var(--space-12); border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); }
+.glass-funnel > li:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.glass-funnel > li:where(:focus-visible) { border-color: var(--color-border-muted); }
 @container (max-width: 339px) {
   .glass-funnel[data-steps='3'] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .glass-funnel[data-steps='3'] > li:last-child { grid-column: 1 / -1; }
   .glass-funnel[data-steps='3'] > li:last-child .glass-funnel__label { min-height: 0; }
 }
 /* No step of the path: its figure stands without a well. */
-.glass-funnel > li[data-step='builtinReady'] { border-color: transparent; background: transparent; }
+.glass-funnel > li[data-step='builtinReady'] { border-color: transparent; outline-color: transparent; background: transparent; }
 .glass-funnel__label { flex: 1; color: var(--color-muted); font-size: var(--text-xs); line-height: 16px; overflow-wrap: anywhere; }
 .glass-funnel__figure { display: flex; align-items: baseline; gap: var(--space-8); height: 22px; font-size: var(--text-lg); line-height: var(--leading-lg); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .glass-funnel__share { color: var(--color-faint); font-size: var(--text-xs); }
@@ -262,7 +268,9 @@ button.glass-tile { width: 100%; font: inherit; text-align: left; }
 /* The activity feed: a card as tall as the window (less the header), kept in view while the board scrolls; its rows
    scroll inside it. Each row is the shared row's height, placed by a transform; a new one fades in at the top while the rest
    slide down. */
-.glass-feed { position: sticky; top: 0; display: flex; flex-direction: column; height: calc(100dvh - var(--topbar-height) - 96px); min-height: 480px; min-width: 0; border: .5px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
+.glass-feed { position: sticky; top: 0; display: flex; flex-direction: column; height: calc(100dvh - var(--topbar-height) - 96px); min-height: 480px; min-width: 0; border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); }
+.glass-feed:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.glass-feed:where(:focus-visible) { border-color: var(--color-border-muted); }
 .glass-feed__head { display: flex; flex: none; align-items: center; justify-content: space-between; height: 44px; padding: 0 var(--space-12); }
 .glass-feed__title { margin: 0; color: var(--color-muted); font-size: var(--text-label); font-weight: var(--font-weight-medium); line-height: 14px; }
 .glass-feed__list { position: relative; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }

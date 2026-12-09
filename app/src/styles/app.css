@@ -358,7 +358,8 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--dock-clear); }
    under its words, on the row's own line. A tab is always as wide as its words set medium (its title's ::after), so
    choosing one moves no other. Pointed at, a tab lights behind its button. */
 .app-tabs { position: relative; flex: none; display: flex; align-items: flex-end; gap: var(--space-16); height: var(--tabs-height); padding: 0 var(--space-24) 0 var(--space-8); }
-.app-tabs::after { content: ''; position: absolute; inset: auto 0 .25px; height: .5px; background: var(--color-border-strong); pointer-events: none; }
+/* The row's one line: a hairline, on a 2x screen a quarter pixel up from the row's edge as the Console's is. */
+.app-tabs::after { content: ''; position: absolute; inset: auto 0 calc(var(--hairline-rest) / 2); height: var(--hairline); background: var(--color-border-strong); pointer-events: none; }
 /* A row too long for its width scrolls sideways: the end with more beyond it fades over 48px (a whole short word, so
    it reads as a fade and not a cut), and More, at the row's end, lists the pages out of view. */
 .app-tabs__list[data-more-left] { --fade-left: 48px; }
@@ -387,10 +388,10 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--dock-clear); }
    padding, fill or line): with no notice, or one a reader's browser hides (a content blocker's cosmetic filter), there
    is no band and no second line under the tabs. */
 .app-notices { flex: none; display: flex; flex-direction: column; }
-.app-notices > :is(.standing-banner, .page-notice) { margin: 0; border: 0; border-bottom: 1px solid var(--color-border-muted); border-radius: 0; background: var(--color-layer-1); }
+.app-notices > :is(.standing-banner, .page-notice) { margin: 0; border: 0; outline: 0; border-bottom: 1px solid var(--color-border-muted); border-radius: 0; background: var(--color-layer-1); }
 .app-notices > .standing-banner { padding: var(--space-8) var(--space-24); }
 .app-notices > .page-notice { padding: var(--space-2) var(--space-16); }
-.app-notices > .page-notice > .ui-alert { border: 0; background: none; padding-inline: var(--space-8); }
+.app-notices > .page-notice > .ui-alert { border: 0; outline: 0; background: none; padding-inline: var(--space-8); }
 /* The page: it scrolls inside the panel, under the tabs. Every page sits 64px under the tabs (32px on a phone) in one
    column of one width (--page-width, at most 1376px), centred in the panel and never closer than 64px to its sides (16px on a
    phone): pages with a side selector or a rail keep them inside that width, so every page shares two edges. */
