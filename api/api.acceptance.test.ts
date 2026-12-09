@@ -20763,6 +20763,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
         assert.deepEqual(ok(await local('GET', `${base}/audience`)), counts);
         assert.deepEqual(ok(await local('GET', display(draft))), { audience: { data: counts }, check: { data: await advisory(draft) } });
         assert.deepEqual(ok(await local('GET', display(draft, false))), { audience: { data: counts }, check: null });
+        assert.equal(ok(await local('GET', `${display(draft, false)}&readiness=true`)).sendEstimate?.recipients, counts.eligible);
         error(await request('GET', display(draft), read), 403, 'DASHBOARD_AUTH_REQUIRED');
         error(await request('GET', display(draft)), 401, 'AUTH_REQUIRED');
         const newer = ok(await local('PATCH', base, { revision: draft.revision, draft: { ...draft.draft, subject: 'New saved subject' } }));
@@ -60378,6 +60379,20 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const marketingTo=(to:string,key?:string)=>local('POST','/v1/emails/send',{from,to,subject:'Links',html:'<p>Hello</p>',text:'Hello',kind:'marketing'},'live',key ? {'Idempotency-Key':key} : {});
       // Own link hosts off: no link record to add.
       assert.deepEqual((await withLinkRecords(runtime,wid,[{name:domain,dns:[]}] as any[]))[0].dns,[]);
+      // A draft that fits today's remaining share (3 <= 6) carries no linkAllowance on sendEstimate.
+      const fitsDraft = ok(await local('POST','/v1/campaigns',{name:unique('link-fits'),from,subject:'Links',html:'<p>Fixture.</p>',audience:{listId:list.id}}),201);
+      ok(await local('GET',`/v1/campaigns/${fitsDraft.id}/audience`));
+      assert.equal('linkAllowance' in ok(await local('GET',`/v1/campaigns/${fitsDraft.id}`)).sendEstimate, false);
+      // A draft far above the warm-up curve caps its linkAllowance walk at 60 days; absent when linkWarmup is off.
+      const { linkWarmupWalk } = await import('./src/domains/link-domains.js');
+      assert.equal(linkWarmupWalk(runtime.config.linkWarmup!, 0, 6, 40).days, 3);
+      assert.equal(linkWarmupWalk(runtime.config.linkWarmup!, 0, 6, 5000).days, 60);
+      await db.query('UPDATE sending_campaigns SET audience_estimate=5000 WHERE id=$1',[fitsDraft.id]);
+      assert.deepEqual(ok(await local('GET',`/v1/campaigns/${fitsDraft.id}`)).sendEstimate.linkAllowance, { today: 6, left: 6, next: 12, days: 60 });
+      const savedWarmup = runtime.config.linkWarmup;
+      runtime.config.linkWarmup = undefined;
+      assert.equal('linkAllowance' in ok(await local('GET',`/v1/campaigns/${fitsDraft.id}`)).sendEstimate, false);
+      runtime.config.linkWarmup = savedWarmup;
       // A campaign: its review freezes no link host, its release records its recipients, and every copy links on the link domain.
       const first=await launch();
       assert.equal((await db.query("SELECT draft ? 'linkOrigin' AS frozen FROM sending_campaign_reviews WHERE campaign_id=$1",[first.id])).rows[0].frozen,false);
@@ -60397,11 +60412,22 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await page(new Request(`https://${shared}/unsubscribe/${foreign}`,{headers:{accept:'text/html'}}))).status,404);
       // Glass's activity feed shows the workspace's use of it today.
       assert.ok((await readActivity(runtime)).events.some(e=>e.kind==='link_fallback'&&e.workspace?.id===wid&&e.subject===shared&&e.detail==='4'&&e.tone==='neutral'));
-      // Two slots of this workspace's share remain. Its campaign releases those two, then waits at its cursor.
-      const paced = await launch(), view = async () => ok(await local('GET', `/v1/campaigns/${paced.id}`)).delivery;
+      // Two slots of this workspace's share remain. Pre-launch estimate exposes the link allowance and includes the reset wait.
+      const paced = ok(await local('POST','/v1/campaigns',{name:unique('link-domain'),from,subject:'Links',html:'<p>Fixture.</p>',audience:{listId:list.id}}),201);
+      ok(await local('GET',`/v1/campaigns/${paced.id}/audience`));
+      const preEst = ok(await local('GET',`/v1/campaigns/${paced.id}`)).sendEstimate;
+      assert.deepEqual(preEst.linkAllowance, { today: 6, left: 2, next: 12, days: 2 });
+      assert.ok(preEst.seconds !== null && preEst.seconds >= 86_400, `expected multi-day estimate, got ${preEst.seconds}`);
+      // Launching releases those two, then waits at its cursor with linkDaily populated on campaign and stats views.
+      ok(await local('POST',`/v1/campaigns/${paced.id}/send`,{revision:paced.revision}),202);
+      const view = async () => ok(await local('GET', `/v1/campaigns/${paced.id}`)).delivery;
       await run('campaign.run'); await run('email.dispatch'); await run('campaign.run');
-      const heldBudget = await view();
-      assert.deepEqual([heldBudget.expanded,heldBudget.waiting.reason,heldBudget.waiting.linkHold,await used()], [2,'pacing_window','daily_budget',6]);
+      const heldFull = ok(await local('GET', `/v1/campaigns/${paced.id}`));
+      const heldBudget = heldFull.delivery;
+      assert.deepEqual([heldBudget.expanded,heldBudget.waiting.reason,heldBudget.waiting.linkHold,heldBudget.waiting.linkDaily,await used()], [2,'pacing_window','daily_budget',{ today: 6, next: 12 },6]);
+      assert.deepEqual(ok(await local('GET', `/v1/campaigns/${paced.id}/stats`)).delivery.waiting.linkDaily, { today: 6, next: 12 });
+      assert.deepEqual(heldFull.sendEstimate.linkAllowance, { today: 6, left: 0, next: 12, days: 2 });
+      assert.ok(heldFull.sendEstimate.finishAt && Date.parse(heldFull.sendEstimate.finishAt) >= Date.parse(heldBudget.waiting.until));
       assert.deepEqual(hostsOf(delivered.splice(0)), [shared,shared]);
       error(await marketingTo('link-domain-2@example.net'),429,'LINK_BUDGET_REACHED');
       assert.equal(await used(),6,'A refused admission consumes nothing.');
@@ -60415,6 +60441,87 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query("INSERT INTO link_fallback_days(workspace_id,host,day,recipients) VALUES ('other_a',$1,(now() AT TIME ZONE 'UTC')::date,12),('other_b',$1,(now() AT TIME ZONE 'UTC')::date,11)",[shared]);
       error(await marketingTo('link-domain-2@example.net'),429,'LINK_BUDGET_REACHED');
       assert.equal(await used(),7);
+      // Display isolation: a workspace that has sent nothing today while others nearly exhausted the pool sees its own share
+      // (`share - mine`), never other workspaces' live consumption (`limit - used`). Enforcement (`budget.left`) keeps the pool term.
+      await db.query("DELETE FROM link_fallback_days WHERE workspace_id=$1 AND host=$2 AND day=(now() AT TIME ZONE 'UTC')::date",[wid,shared]);
+      const isoBudget = (await linkBudget(runtime.db,runtime.config,wid))!;
+      assert.deepEqual([isoBudget.left, isoBudget.ownLeft, isoBudget.share], [1, 12, 12]);
+      const isoDraft = ok(await local('POST','/v1/campaigns',{name:unique('link-iso'),from,subject:'Links',html:'<p>Fixture.</p>',audience:{listId:list.id}}),201);
+      await db.query('UPDATE sending_campaigns SET audience_estimate=10 WHERE id=$1',[isoDraft.id]);
+      assert.equal('linkAllowance' in ok(await local('GET',`/v1/campaigns/${isoDraft.id}`)).sendEstimate, false, 'Fits own share despite global pool having only 1 left.');
+      await db.query('UPDATE sending_campaigns SET audience_estimate=20 WHERE id=$1',[isoDraft.id]);
+      assert.deepEqual(ok(await local('GET',`/v1/campaigns/${isoDraft.id}`)).sendEstimate.linkAllowance, { today: 12, left: 12, next: 24, days: 2 });
+      // Sponsor-wide daily share: non-exempt workspaces with the same quota_sponsor share one share for enforcement and
+      // display; unrelated, sponsorless, and exempt workspaces are isolated (exempt still counts toward platform `used`).
+      const { linkAllowance } = await import('./src/domains/link-domains.js');
+      const sponsor = unique('link-sponsor'), otherSponsor = unique('link-other');
+      const sibling = unique('ws_sib'), exemptSib = unique('ws_exempt'), unrelated = unique('ws_unrel'), sponsorless = unique('ws_solo');
+      const prevSponsor = (await db.query('SELECT quota_sponsor FROM workspaces WHERE id=$1', [wid])).rows[0]?.quota_sponsor ?? null;
+      await db.query('UPDATE workspaces SET quota_sponsor=$1 WHERE id=$2', [sponsor, wid]);
+      await db.query('INSERT INTO workspaces(id,slug,name,quota_sponsor,exempt_hosted_quotas) VALUES ($1,$1,$1,$2,false),($3,$3,$3,$2,true),($4,$4,$4,$5,false),($6,$6,$6,NULL,false)', [sibling, sponsor, exemptSib, unrelated, otherSponsor, sponsorless]);
+      await db.query("DELETE FROM link_fallback_days WHERE host=$1 AND day=(now() AT TIME ZONE 'UTC')::date", [shared]);
+      // age=1 -> limit=24, share=12, nextShare=24.
+      await db.query("INSERT INTO link_fallback_days(workspace_id,host,day,recipients) VALUES ($1,$6,(now() AT TIME ZONE 'UTC')::date,5),($2,$6,(now() AT TIME ZONE 'UTC')::date,4),($3,$6,(now() AT TIME ZONE 'UTC')::date,5),($4,$6,(now() AT TIME ZONE 'UTC')::date,2),($5,$6,(now() AT TIME ZONE 'UTC')::date,1)", [wid, sibling, exemptSib, unrelated, sponsorless, shared]);
+      const bWid = (await linkBudget(runtime.db, runtime.config, wid))!;
+      const bSib = (await linkBudget(runtime.db, runtime.config, sibling))!;
+      const bEx = (await linkBudget(runtime.db, runtime.config, exemptSib))!;
+      const bUnrel = (await linkBudget(runtime.db, runtime.config, unrelated))!;
+      const bSolo = (await linkBudget(runtime.db, runtime.config, sponsorless))!;
+      const bAll = (await linkBudget(runtime.db, runtime.config))!;
+      assert.deepEqual([bAll.used, bAll.limit], [17, 24]);
+      assert.deepEqual([bWid.used, bWid.ownLeft, bWid.left], [17, 3, 3]);
+      assert.deepEqual([bSib.used, bSib.ownLeft, bSib.left], [17, 3, 3]);
+      assert.deepEqual([bEx.used, bEx.ownLeft, bEx.left], [17, 7, 7]);
+      assert.deepEqual([bUnrel.used, bUnrel.ownLeft, bUnrel.left], [17, 10, 7]);
+      assert.deepEqual([bSolo.used, bSolo.ownLeft, bSolo.left], [17, 11, 7]);
+      assert.deepEqual(ok(await local('GET', `/v1/campaigns/${isoDraft.id}`)).sendEstimate.linkAllowance, { today: 12, left: 3, next: 24, days: 2 });
+      // When unrelated usage nearly exhausts the global pool, display `left` still reflects only the sponsor group (3), never others.
+      await db.query("UPDATE link_fallback_days SET recipients=8 WHERE workspace_id=$1 AND host=$2 AND day=(now() AT TIME ZONE 'UTC')::date", [unrelated, shared]);
+      const bTight = (await linkBudget(runtime.db, runtime.config, wid))!;
+      assert.deepEqual([bTight.used, bTight.ownLeft, bTight.left], [23, 3, 1]);
+      assert.deepEqual(ok(await local('GET', `/v1/campaigns/${isoDraft.id}`)).sendEstimate.linkAllowance, { today: 12, left: 3, next: 24, days: 2 });
+      // Once the first workspace consumes the sponsor's full share (12), the sibling is held even with global pool headroom.
+      await db.query("DELETE FROM link_fallback_days WHERE host=$1 AND day=(now() AT TIME ZONE 'UTC')::date", [shared]);
+      await db.query("INSERT INTO link_fallback_days(workspace_id,host,day,recipients) VALUES ($1,$2,(now() AT TIME ZONE 'UTC')::date,12)", [sibling, shared]);
+      assert.equal((await linkAllowance(runtime.db, runtime.config, wid, `https://${shared}`))?.left, 0);
+      error(await marketingTo('link-domain-2@example.net'), 429, 'LINK_BUDGET_REACHED');
+      assert.deepEqual(ok(await local('GET', `/v1/campaigns/${isoDraft.id}`)).sendEstimate.linkAllowance, { today: 12, left: 0, next: 24, days: 2 });
+      assert.equal((await linkBudget(runtime.db, runtime.config, unrelated))!.ownLeft, 12);
+      assert.equal((await linkBudget(runtime.db, runtime.config, sponsorless))!.ownLeft, 12);
+      assert.equal((await linkBudget(runtime.db, runtime.config, exemptSib))!.ownLeft, 12);
+      // Restore clean state before subsequent checks (wid had 1 today, other_a=12, other_b=11).
+      await db.query("DELETE FROM link_fallback_days WHERE host=$1 AND day=(now() AT TIME ZONE 'UTC')::date", [shared]);
+      await db.query('UPDATE workspaces SET quota_sponsor=$1 WHERE id=$2', [prevSponsor, wid]);
+      await db.query('DELETE FROM workspaces WHERE id=ANY($1)', [[sibling, exemptSib, unrelated, sponsorless]]);
+      await db.query("INSERT INTO link_fallback_days(workspace_id,host,day,recipients) VALUES ('other_a',$1,(now() AT TIME ZONE 'UTC')::date,12),('other_b',$1,(now() AT TIME ZONE 'UTC')::date,11),($2,$1,(now() AT TIME ZONE 'UTC')::date,1)", [shared, wid]);
+      // Scheduled campaign two UTC days ahead walks from that start day's full share (ignoring today's usage), and its
+      // finishAt aligns with the start day's UTC reset.
+      const prevWarmup = runtime.config.linkWarmup!;
+      runtime.config.linkWarmup = { initial: 12, full: 192, days: 5, workspacePercent: 50 };
+      const todayResetMs = Date.parse(isoBudget.until);
+      const twoDaysAhead = new Date(todayResetMs + 86_400_000 + 3_600_000).toISOString();
+      const schedDraft = ok(await local('POST','/v1/campaigns',{name:unique('link-sched'),from,subject:'Links',html:'<p>Fixture.</p>',audience:{listId:list.id}}),201);
+      ok(await local('POST',`/v1/campaigns/${schedDraft.id}/schedule`,{revision:schedDraft.revision,scheduledAt:twoDaysAhead}),202);
+      // age=1 today -> age=3 two UTC days ahead: share=48, next=96. 60 recipients take 2 days (48 on day+2, 12 at day+3 00:00 UTC).
+      await db.query("UPDATE sending_campaigns SET state='scheduled',total=60,expanded=0 WHERE id=$1",[schedDraft.id]);
+      const schedEst = ok(await local('GET',`/v1/campaigns/${schedDraft.id}`)).sendEstimate;
+      assert.deepEqual(schedEst.linkAllowance, { today: 48, left: 48, next: 96, days: 2 });
+      const day3ResetMs = todayResetMs + 2 * 86_400_000;
+      assert.ok(schedEst.finishAt && Date.parse(schedEst.finishAt) >= day3ResetMs && Date.parse(schedEst.finishAt) < day3ResetMs + 60_000, `expected finish right after day+3 reset, got ${schedEst.finishAt}`);
+      // 40 recipients fit on day+2 (40 <= 48) even though 40 > today's share (12): linkAllowance omitted, finishes on day+2.
+      await db.query('UPDATE sending_campaigns SET total=40 WHERE id=$1',[schedDraft.id]);
+      const schedFits = ok(await local('GET',`/v1/campaigns/${schedDraft.id}`)).sendEstimate;
+      assert.equal('linkAllowance' in schedFits, false);
+      assert.ok(schedFits.finishAt && Date.parse(schedFits.finishAt) < day3ResetMs, `expected finish on scheduled day, got ${schedFits.finishAt}`);
+      ok(await local('POST',`/v1/campaigns/${schedDraft.id}/unschedule`));
+      // Warm-up curve cap advances past the walked days when manual pacing stretches sending into later, larger days.
+      const { sharedLinkEstimate } = await import('./src/domains/link-domains.js');
+      const { estimateFinish } = await import('./src/standing-model.js');
+      const stretched = sharedLinkEstimate(runtime.config.linkWarmup, { age: 0, used: 0, limit: 12, share: 6, nextShare: 12, left: 6, ownLeft: 6, until: isoBudget.until }, 40)!;
+      assert.equal(stretched.estimate.days, 3);
+      const stretchedEnd = estimateFinish({ recipients: 40, start: 0, ratePerSecond: 100, perDay: [1, 1, 1, 37], link: { resetAt: 86_400_000, cap: stretched.cap } })!;
+      assert.ok(stretchedEnd < 4 * 86_400_000, `expected day 3 share (48) to carry remaining 37 without clamping to day 2 (24), got ${stretchedEnd}`);
+      runtime.config.linkWarmup = prevWarmup;
       // A pause takes the workspace off at once (a paused connection: an operator's pause or the abuse path; or the standing
       // ladder's pause step), with every use asking again; a warning, or a new workspace with no standing yet, doesn't.
       const paused=/isn’t sent while this workspace’s sending is paused/;
@@ -60452,11 +60559,13 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(await review(),['not_configured',{hostname:`links.${domain}`,active:false},`https://${shared}`]);
       await db.query("INSERT INTO link_hosts(workspace_id,domain,hostname,status) VALUES ($1,$2,'links.'||$2,'active')",[wid,domain]);
       assert.deepEqual(await review(),['not_configured',{hostname:`links.${domain}`,active:true},`https://links.${domain}`]);
+      // Active own link host bypasses the shared link domain, so linkAllowance is absent even while the shared pool is full.
+      assert.equal('linkAllowance' in ok(await local('GET',`/v1/campaigns/${fitsDraft.id}`)).sendEstimate, false);
       const ownCampaign = await launch(), registered = 'link-domain.example';
       await db.query("INSERT INTO deliverability_checks(kind,subject,status,checked_at,held_at) VALUES ('dbl',$1,'listed',now(),now())",[registered]);
       await run('campaign.run');
       const heldOwn = ok(await local('GET',`/v1/campaigns/${ownCampaign.id}`)).delivery;
-      assert.deepEqual([heldOwn.expanded,heldOwn.waiting.reason,heldOwn.waiting.linkHold], [0,'link_record','blocklist']);
+      assert.deepEqual([heldOwn.expanded,heldOwn.waiting.reason,heldOwn.waiting.linkHold,'linkDaily' in heldOwn.waiting], [0,'link_record','blocklist',false]);
       error(await marketingTo('link-domain-1@example.net'),429,'LINK_DOMAIN_HELD');
       // A scheduled message is judged on release, not on its scheduling day.
       const later = ok(await local('POST','/v1/emails/send',{from,to:'link-domain-2@example.net',subject:'Scheduled',text:'Later',kind:'marketing',scheduledAt:new Date(Date.now()+3600000).toISOString()}),202);

@@ -1000,6 +1000,8 @@ function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, 
   // Keep the previous Checks result while a new revision is read, never the previous audience.
   const count = display.isPlaceholderData ? undefined : display.data?.audience
   const audience = { data: count?.data, isError: Boolean(count?.error || display.isError) }
+  const sendEstimate = !display.isPlaceholderData && display.data?.sendEstimate !== undefined ? display.data.sendEstimate : campaign.sendEstimate
+  const campaignWithEstimate = sendEstimate === campaign.sendEstimate ? campaign : { ...campaign, sendEstimate }
   const refreshedDisplayErrors = useRef(new Set<string>())
   useEffect(() => {
     if (!(display.error instanceof ApiError) || !['STALE_CAMPAIGN_REVISION', 'CAMPAIGN_ARCHIVED', 'CAMPAIGN_LOCKED'].includes(display.error.code)) return
@@ -1172,10 +1174,10 @@ function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, 
               {!multiTenant && <Checkbox label="Pause automatically on high bounces or complaints" checked={pace.autoPause} disabled={sendMutation.isPending} onCheckedChange={autoPause => setPace({ ...pace, autoPause })} />}
             </div>}
           </div>
-          {!planned && <SendEstimateLine campaign={campaign} recipients={audience.data?.eligible ?? null} start={scheduledAt ? Date.parse(scheduledAt) : Date.now()} perDay={pace.limit && !paceError ? perDay : null} rateShare={shareError ? 1 : sharePercent / 100} />}
+          {!planned && <SendEstimateLine campaign={campaignWithEstimate} recipients={audience.data?.eligible ?? null} start={scheduledAt ? Date.parse(scheduledAt) : Date.now()} perDay={pace.limit && !paceError ? perDay : null} rateShare={shareError ? 1 : sharePercent / 100} />}
           {/* Last in the stage, right above Send: it arrives with the audience count and moves nothing when it does. */}
           {readiness && <ReadinessPanel readiness={readiness} start={scheduledAt ? Date.parse(scheduledAt) : Date.now()} choice={choice} onChoice={value => { setPlanChoice(value); setError('') }}
-            consent={consent} onConsent={value => { setConsent(value); setError('') }} needsConsent={needsConsent} disabled={sendMutation.isPending} checksToFix={toFix} />}
+            consent={consent} onConsent={value => { setConsent(value); setError('') }} needsConsent={needsConsent} disabled={sendMutation.isPending} checksToFix={toFix} linkAllowance={sendEstimate?.linkAllowance} />}
         </ReviewStage>
       </div>
       {dialogs}
