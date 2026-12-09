@@ -204,7 +204,7 @@
 .activity-changes dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .activity-none { margin: 0; font-size: var(--text-sm); }
 /* A section or page that is for owners and admins, as a member sees it. */
-.admin-only { display: flex; align-items: center; gap: var(--space-12); padding: var(--space-16); border: 1px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
+.admin-only { display: flex; align-items: center; gap: var(--space-12); padding: var(--space-16); border: .5px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
 .admin-only__icon { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 32px; height: 32px; border-radius: 50%; background: none; color: var(--color-muted); }
 .admin-only h2 { font-size: var(--text-sm); line-height: var(--leading-sm); font-weight: var(--font-weight-bold); text-wrap: pretty; }
 

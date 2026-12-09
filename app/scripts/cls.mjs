@@ -507,7 +507,7 @@ const pages = ids => [
   ['Overview · sender score dialog · not graded', '/overview', { user: 'nia', dialog: 'Sender score' }],
   ['Overview · daily limit dialog · evaluation', '/overview', { user: 'nia', dialog: 'Daily limit' }],
   // Connect your agent: in More, at the top bar's end (a menu on a desktop, a sheet on a phone). The agents list loads (and
-  // polls) inside a dialog of fixed height. More itself, on a phone: Connect your agent, the theme, Help and Sign out, and the footer.
+  // polls) inside a dialog of fixed height. More itself, on a phone: the account's address, Connect your agent, the theme, Help, the footer and the account's actions (Add account, Sign out).
   ['Overview · connect agent dialog', '/overview', { menu: ['More', 'Connect your agent', 'Connect your agent'] }],
   ['Overview · connect agent sheet', '/overview', { menu: ['More', 'Connect your agent', 'Connect your agent'], phoneOnly: true }],
   ['Overview · More sheet', '/overview', { dialog: 'More', phoneOnly: true }],
@@ -1653,7 +1653,7 @@ async function measure(browser, job, fx) {
       }
     }
     if (job.user === 'rae') {
-      const leak = await page.evaluate(async () => [document.querySelector('.uin-pill, .uin-pin, .uin-layer') && 'the notes layer', [...document.querySelectorAll('[role=tab], [role=menuitem], .ui-subnav__row, .ui-subnav__picker option')].some(el => el.textContent.startsWith('UI notes')) && 'a UI notes control',
+      const leak = await page.evaluate(async () => [document.querySelector('.uin-pill, .uin-pin, .uin-layer') && 'the notes layer', [...document.querySelectorAll('[role=tab], [role=menuitem], .more-sheet__link, .ui-subnav__row, .ui-subnav__picker option')].some(el => el.textContent.startsWith('UI notes')) && 'a UI notes control',
         await fetch('/v1/operator/ui-notes').then(r => r.status !== 404 && `GET /v1/operator/ui-notes answered ${r.status}`)].filter(Boolean));
       for (const what of leak) problems.push(`${what} for an operator outside UI_NOTES_SUBJECTS`);
     }

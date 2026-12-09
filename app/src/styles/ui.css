@@ -41,9 +41,9 @@ h1, h2, h3 { font-weight: var(--font-weight-medium); }
    clear of the edge and its fade; the page does the same. */
 html, .page-surface { scroll-padding-block: var(--focus-reach); }
 ::selection { background: var(--color-active-bg); color: var(--color-text); }
-.ui-button { --button-pad-x: var(--control-pad-x); display: inline-flex; align-items: center; justify-content: center; gap: var(--space-6); height: var(--control-height); padding: 0 var(--button-pad-x); border: 1px solid var(--color-button-border); border-radius: var(--radius-sm); background: var(--color-button); color: var(--color-text); font: inherit; font-weight: var(--font-weight-medium); line-height: var(--leading-sm); white-space: nowrap; text-decoration: none; user-select: none; flex-shrink: 0; transition: background-color 85ms ease-out, opacity var(--motion-duration) var(--ease-standard); }
+.ui-button { --button-pad-x: var(--control-pad-x); display: inline-flex; align-items: center; justify-content: center; gap: var(--space-6); height: var(--control-height); padding: 0 var(--button-pad-x); border: .5px solid var(--color-button-border); border-radius: var(--radius-sm); background: var(--color-button); color: var(--color-text); font: inherit; font-weight: var(--font-weight-medium); line-height: var(--leading-sm); white-space: nowrap; text-decoration: none; user-select: none; flex-shrink: 0; transition: background-color 85ms ease-out, opacity var(--motion-duration) var(--ease-standard); }
 .ui-button svg { flex-shrink: 0; }
-/* A button is the Console's: neutral (the panel's fill under a hairline), the primary a contrast fill with white text
+/* A button is the Console's, flat: its half-pixel edge without the drop shadow and gloss the Console's has. Neutral (the panel's fill under a hairline), the primary a contrast fill with white text
    (#242424 on light, #5C5C5C on dark), a ghost no fill or line until pointed at, danger a neutral button in the danger ink. */
 .ui-button--primary { border-color: var(--color-primary-border); background: var(--color-primary); color: var(--color-on-primary); }
 /* Disabled: half strength; a primary, which is a fill, 40%, as the Console dims its own. */
@@ -51,7 +51,7 @@ html, .page-surface { scroll-padding-block: var(--focus-reach); }
 .ui-button--ghost:not(.ui-icon-button) { color: var(--color-accent-text); }
 .ui-button--danger { color: var(--color-danger); }
 .ui-button--ghost { border-color: var(--color-transparent); background: var(--color-transparent); color: var(--color-muted); }
-.ui-button--sm { --button-pad-x: var(--space-8); height: var(--control-height-sm); padding-inline: var(--button-pad-x); border-radius: var(--radius-xs); }
+.ui-button--sm { --button-pad-x: var(--control-pad-x-sm); height: var(--control-height-sm); padding-inline: var(--button-pad-x); border-radius: var(--radius-xs); }
 /* Hover fills only where a pointer can hover: on a touch screen a tap would leave them stuck on the control. */
 @media (hover: hover) and (pointer: fine) { .ui-button--secondary:hover:not(:disabled, [aria-disabled='true']), .ui-button--danger:hover:not(:disabled, [aria-disabled='true']) { background: var(--color-button-hover); } }
 @media (hover: hover) and (pointer: fine) { .ui-button--ghost:hover:not(:disabled, [aria-disabled='true']) { background: var(--color-hover); color: var(--color-text); } .ui-button--ghost:not(.ui-icon-button):hover:not(:disabled, [aria-disabled='true']) { color: var(--color-accent-text); } }
@@ -62,13 +62,16 @@ a.ui-button:focus-visible { text-decoration: none; }
 .ui-button--primary:active:not(:disabled, [aria-disabled='true']) { background: var(--color-primary-pressed); }
 .ui-icon-button { width: var(--control-height); padding: 0; }
 .ui-icon-button.ui-button--sm { width: var(--control-height-sm); }
-.ui-input { --input-pad-x: var(--field-pad-x); display: block; width: 100%; min-width: 0; height: var(--control-height); border: 1px solid var(--color-field-border); border-radius: var(--radius-sm); padding: 0 var(--input-pad-x); appearance: none; -webkit-appearance: none; background: var(--color-field); color: var(--color-text); font: inherit; line-height: var(--leading-sm); transition: background-color 85ms ease-out, border-color 85ms ease-out; }
+.ui-input { --input-pad-x: var(--field-pad-x); display: block; width: 100%; min-width: 0; height: var(--control-height); border: .5px solid var(--color-field-border); border-radius: var(--radius-sm); padding: 0 var(--input-pad-x); appearance: none; -webkit-appearance: none; background: var(--color-field); color: var(--color-text); font: inherit; line-height: var(--leading-sm); transition: background-color 85ms ease-out, border-color 85ms ease-out; }
 @media (hover: hover) and (pointer: fine) { .ui-input:hover:not(:disabled):not([aria-invalid='true']):not(:focus) { background-color: var(--color-field-hover); } }
 .ui-input:is(:focus, :focus-visible) { border-color: var(--color-focus); }
 button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-border); }
 /* Every field shows focus the same way, a select's button too: its edge in the focus blue, no ring outside it. */
 .ui-input:focus-visible { outline: none; }
 .ui-input::placeholder { color: var(--color-faint); opacity: 1; }
+/* A search field stands on the page, not in a card: it takes the card's step, as the Console's does. */
+.search-box .ui-input { background-color: var(--color-card); }
+@media (hover: hover) and (pointer: fine) { .search-box .ui-input:hover:not(:disabled):not(:focus) { background-color: var(--color-layer-2); } }
 .ui-input:disabled { opacity: .5; cursor: not-allowed; }
 /* An invalid field: a danger outline, its message in red under it (.ui-field__error). */
 .ui-input[aria-invalid='true'] { border-color: var(--color-danger-marker); }
@@ -102,7 +105,7 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 .ui-select-trigger > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ui-select-trigger > span:last-child { display: flex; flex-shrink: 0; color: var(--color-faint); }
 .ui-select-trigger[data-placeholder] { color: var(--color-faint); }
-.ui-popover { z-index: 90; background: var(--color-overlay-surface); border: 1px solid var(--color-border); border-radius: var(--radius-md); padding: var(--space-2); box-shadow: var(--shadow-popover); font-family: var(--font-body); font-size: var(--text-md); line-height: var(--leading-md); color: var(--color-text); animation: ui-appear var(--motion-duration) ease-out; }
+.ui-popover { z-index: 90; background: var(--color-overlay-surface); border: .5px solid var(--color-field-border); border-radius: var(--radius-md); padding: var(--space-2); box-shadow: var(--shadow-popover); font-family: var(--font-body); font-size: var(--text-md); line-height: var(--leading-md); color: var(--color-text); animation: ui-appear var(--motion-duration) ease-out; }
 /* What floats over the page (a menu, a select's list, a tooltip, a toast) is a card's step under a hairline, on a soft drop. */
 .ui-popover-scroll { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--focus-reach); margin: calc(-1 * var(--focus-reach)); --fade-pad-x: var(--focus-reach); --fade-pad-y: var(--focus-reach); }
 .ui-select-content { min-width: var(--radix-select-trigger-width); max-height: min(320px, var(--radix-select-content-available-height)); overflow: hidden; }
@@ -132,21 +135,21 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 /* A switch: a 24 × 16 track with 4px corners and a 12px thumb with 2px ones; on, the one blue. */
 .ui-switch { display: inline-flex; align-items: center; width: 24px; height: 16px; padding: var(--space-2); border: 0; border-radius: var(--radius-xs); background: var(--color-layer-4); box-shadow: inset 0 0 0 1px var(--color-border-strong); flex-shrink: 0; transition: background var(--motion-duration); }
 .ui-switch[data-state='checked'] { background: var(--color-toggle); box-shadow: none; }
-.ui-switch__thumb { width: 12px; height: 12px; border-radius: var(--radius-2xs); background: var(--color-on-toggle); transform: translateX(0); transition: transform var(--motion-duration); }
+.ui-switch__thumb { width: 12px; height: 12px; border-radius: var(--radius-2xs); background: var(--color-toggle-thumb, var(--color-on-toggle)); transform: translateX(0); transition: transform var(--motion-duration); }
 .ui-switch__thumb[data-state='checked'] { transform: translateX(8px); }
-/* A segmented control (Tabs): a 28px track a step off its ground, its segments 12px inside, 13px medium and muted; the
+/* A segmented control (Tabs): a 28px track two steps off its ground (the Console's layer-02), its segments 12px inside, 13px medium and muted; the
    chosen one takes the text colour on a pill the track's full height, which slides to the next (the Console's
    SegmentedControl, flat). Never a row of tabs: the shell's row is the only one, and what is nested under it is chosen
    in a page's side selector (.ui-subnav). */
-.ui-tabs { position: relative; isolation: isolate; display: inline-flex; flex: none; align-items: center; align-self: flex-start; max-width: 100%; height: var(--control-height); overflow-x: auto; border-radius: var(--radius-sm); background: var(--color-control); }
+.ui-tabs { position: relative; isolation: isolate; display: inline-flex; flex: none; align-items: center; align-self: flex-start; max-width: 100%; height: var(--control-height); overflow-x: auto; border-radius: var(--radius-sm); background: var(--color-layer-2); }
 .ui-tab { position: relative; z-index: 1; display: inline-flex; flex: 1 0 auto; align-items: center; justify-content: center; gap: var(--space-6); height: var(--control-height); padding: 0 var(--space-12); border: 0; border-radius: var(--radius-sm); background: var(--color-transparent); color: var(--color-muted); font-size: var(--text-md); font-weight: var(--font-weight-medium); white-space: nowrap; cursor: pointer; transition: color var(--motion-duration) ease; }
 .ui-tab[aria-selected='true'] { color: var(--color-text); }
 /* Before the sliding pill is placed (a prerendered page that has not hydrated yet) the chosen segment draws the pill
    itself, in the same place and size, so the choice shows from the first paint and nothing moves when it takes over. */
-.ui-tabs:not([data-ready]) > .ui-tab[aria-selected='true'] { background: var(--color-segment); box-shadow: inset 0 0 0 .5px var(--color-border-strong); }
+.ui-tabs:not([data-ready]) > .ui-tab[aria-selected='true'] { background: var(--color-segment); box-shadow: inset 0 0 0 .5px var(--color-button-border); }
 .ui-tab:disabled { cursor: default; }
 .ui-tab:focus-visible { color: var(--color-text); outline-offset: -2px; text-decoration: none; }
-.ui-tabs__marker { position: absolute; top: 0; left: 0; z-index: 0; width: 0; height: var(--control-height); border-radius: var(--radius-sm); background: var(--color-segment); box-shadow: inset 0 0 0 .5px var(--color-border-strong); opacity: 0; transform-origin: 0 0; pointer-events: none; }
+.ui-tabs__marker { position: absolute; top: 0; left: 0; z-index: 0; width: 0; height: var(--control-height); border-radius: var(--radius-sm); background: var(--color-segment); box-shadow: inset 0 0 0 .5px var(--color-button-border); opacity: 0; transform-origin: 0 0; pointer-events: none; }
 @media (hover: hover) and (pointer: fine) { .ui-tab:hover:not([aria-selected='true'], :disabled) { color: var(--color-text); } }
 .ui-tab__count { color: var(--color-faint); font-weight: var(--font-weight-regular); font-variant-numeric: tabular-nums; }
 .ui-dialog-overlay { position: fixed; inset: 0; z-index: 80; background: var(--color-overlay); animation: ui-appear 180ms ease-out; }
@@ -184,8 +187,9 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 .ui-kv__id { display: inline-flex; align-items: center; gap: var(--space-4); max-width: 100%; min-width: 0; margin-block: calc(-1 * var(--space-4)); vertical-align: top; }
 .ui-kv__id code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ui-kv__id .ui-icon-button { width: 24px; height: 24px; }
-/* A table is one bordered box with 6px corners: a 32px head on the card's step, then 48px rows in the panel's colour
-   parted by hairlines. The cells draw the box, so it ends with its last row: room a list keeps under a short page of
+/* A table is the Console's: a frame on the card's step with 6px corners, its 32px head on the frame (faint labels at
+   weight 500), then 48px rows in the panel's colour, 2px inside the frame, parted by hairlines, the last row's inner
+   corners 4px. The cells draw the frame, so it ends with its last row: room a list keeps under a short page of
    rows (DataTable's minRows, so its pagination never moves) stays empty page, not an empty box. */
 .ui-table-scroll { --table-row-height: var(--row-height); --table-head-height: var(--table-head); width: 100%; overflow-x: auto; }
 /* A table whose cells stack two lines (a name over its caption, a status over its response) takes the roomier row; set on
@@ -193,12 +197,13 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 .ui-table-scroll.ui-table--two-line { --table-row-height: var(--row-height-two-line); }
 .ui-table { --row-split: 0px; --cell-radius-y: var(--radius-xs); width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; text-align: left; font-size: var(--text-md); line-height: var(--leading-md); font-variant-numeric: tabular-nums; }
 /* Rows keep their height and nothing moves on hover; set a row's fill with background-color (the hairline is the cell's border). */
-.ui-table th { height: var(--table-head-height); padding: 0 var(--space-12); border-block: 1px solid var(--color-border-muted); background-color: var(--color-card); color: var(--color-muted); font-family: var(--font-body); font-size: var(--text-md); line-height: var(--leading-xs); font-weight: var(--font-weight-medium); white-space: nowrap; user-select: none; }
+.ui-table th { height: var(--table-head-height); padding: 0 var(--space-12); border: 0; background-color: var(--color-card); color: var(--color-faint); font-family: var(--font-body); font-size: var(--text-md); line-height: var(--leading-xs); font-weight: var(--font-weight-head); white-space: nowrap; user-select: none; }
 /* Collapse the empty header so no dead 30px void sits above the empty state; minRows tables fold --table-head-height into .ui-table-empty to match TableSkeleton for zero CLS. */
 .ui-table--empty thead { display: none; }
 .ui-table td { height: var(--table-row-height); padding: var(--space-4) var(--space-12); border-bottom: 1px solid var(--color-border-muted); background-color: var(--color-surface); vertical-align: middle; overflow-wrap: anywhere; }
-.ui-table :is(th, td):first-child { border-left: 1px solid var(--color-border-muted); }
-.ui-table :is(th, td):last-child { border-right: 1px solid var(--color-border-muted); }
+.ui-table :is(th, td):first-child { border-left: var(--table-frame) solid var(--color-card); }
+.ui-table :is(th, td):last-child { border-right: var(--table-frame) solid var(--color-card); }
+.ui-table tbody tr:is(:last-child, :has(+ .ui-table-spacer)):not(.ui-table-spacer) > td { border-bottom: var(--table-frame) solid var(--color-card); }
 /* The box's corners: the head's above, the last row's below (the last one that is a row, not the room kept under it). */
 .ui-table th:first-child { border-start-start-radius: var(--radius-md); }
 .ui-table th:last-child { border-start-end-radius: var(--radius-md); }
@@ -224,7 +229,7 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 .ui-table tr[data-selected='true'] > td { background-color: var(--color-layer-2); }
 .ui-pagination { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; flex-shrink: 0; gap: var(--space-12); min-height: var(--row-height-lg); margin-top: auto; padding: var(--space-8) var(--space-12); color: var(--color-muted); font-size: var(--text-md); font-weight: var(--font-weight-medium); font-variant-numeric: tabular-nums; }
 .ui-pagination > .cluster { margin-left: auto; }
-.ui-page-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-16); flex-shrink: 0; min-height: var(--control-height); margin-bottom: var(--page-gap); }
+.ui-page-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-16); flex-shrink: 0; min-height: var(--control-height); margin-bottom: var(--page-head-gap); }
 .stack > .ui-page-header, .stack > .ui-section-header { margin-bottom: 0; }
 /* The title's row is a control's height even when the actions wrap under it (a phone), so a title stands at one height on every page. */
 .ui-page-header > .cluster:first-child { min-height: var(--control-height); }
@@ -242,7 +247,7 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 .ui-page-header--eyebrow > .cluster:last-child:not(:first-child) { min-height: var(--control-height); margin-top: calc(var(--eyebrow-offset) + (var(--leading-title) - var(--control-height)) / 2); }
 .ui-page-header--eyebrow h1 { min-width: 0; overflow-wrap: anywhere; }
 /* The leading mark: a quiet 36px square, flat, a solid fill (neutral by default). */
-.ui-detail-header__icon { display: grid; flex: none; place-items: center; --icon-box: 36px; width: var(--icon-box); height: var(--icon-box); margin-top: calc(var(--eyebrow-offset) + (var(--leading-title) - var(--icon-box)) / 2); border: 1px solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--tone-bg, var(--color-layer-1)); color: var(--tone-ink, var(--color-muted)); }
+.ui-detail-header__icon { display: grid; flex: none; place-items: center; --icon-box: 36px; width: var(--icon-box); height: var(--icon-box); margin-top: calc(var(--eyebrow-offset) + (var(--leading-title) - var(--icon-box)) / 2); border: .5px solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--tone-bg, var(--color-layer-1)); color: var(--tone-ink, var(--color-muted)); }
 .ui-detail-header__icon.ui-tone--neutral { background: var(--color-layer-1); color: var(--color-muted); }
 /* Disclosure: a heading row that opens its detail; the chevron turns when open. */
 .ui-disclosure > summary { display: flex; align-items: center; gap: var(--space-8); min-height: 44px; cursor: pointer; list-style: none; }
@@ -265,9 +270,8 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 .ui-tone--warning { --tone-ink: var(--color-warning); --tone-marker: var(--color-warning-marker); --tone-bg: var(--color-layer-1); --tone-border: var(--color-border); --tone-tint: var(--color-warning-tint); --tone-line: var(--color-warning-line); }
 .ui-tone--danger { --tone-ink: var(--color-danger); --tone-marker: var(--color-danger-marker); --tone-bg: var(--color-layer-1); --tone-border: var(--color-border); --tone-tint: var(--color-danger-tint); --tone-line: var(--color-danger-line); }
 .ui-tone--info { --tone-ink: var(--color-info); --tone-marker: var(--color-info-marker); --tone-bg: var(--color-layer-1); --tone-border: var(--color-border); --tone-tint: var(--color-info-tint); --tone-line: var(--color-info-line); }
-/* A status is a tag: 16px tall, 2px corners, its tone's tint under a hairline of it, the word in the tone's ink at 11px. */
-.ui-status { display: inline-flex; align-items: center; gap: var(--space-4); height: 16px; padding: 0 var(--space-4); border: 1px solid var(--tone-line); border-radius: var(--radius-2xs); background: var(--tone-tint); color: var(--tone-ink); font-size: var(--text-label); line-height: 1; font-weight: var(--font-weight-medium); letter-spacing: var(--tracking-label); white-space: nowrap; font-variant-numeric: tabular-nums; }
-.ui-status > .ui-status__dot { display: none; }
+/* A status is the Console's mark: a 6px dot and its word in the tone's ink, 6px apart, in the text's own size. */
+.ui-status { display: inline-flex; align-items: center; gap: var(--space-6); color: var(--tone-ink); font-size: var(--text-md); line-height: var(--leading-md); vertical-align: bottom; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .ui-tone--neutral.ui-status { color: var(--color-muted); }
 .ui-status { max-width: 100%; }
 .ui-status__label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -287,7 +291,7 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 .ui-status-dot--muted > .ui-status-dot__value { color: var(--color-muted); }
 /* A notice: a card (one step of fill under a faint border), the words in the text colour, and its tone as a solid dot level with
    the first line. No tinted box. */
-.ui-alert { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-12); padding: var(--space-12) var(--space-16); border: 1px solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--tone-bg); color: var(--color-text); font-size: var(--text-md); line-height: var(--leading-md); overflow-wrap: anywhere; }
+.ui-alert { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-12); padding: var(--space-12) var(--space-16); border: .5px solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--tone-bg); color: var(--color-text); font-size: var(--text-md); line-height: var(--leading-md); overflow-wrap: anywhere; }
 .ui-alert { position: relative; }
 .ui-alert::before { content: ''; flex: none; --dot: 6px; width: var(--dot); height: var(--dot); margin: calc((1lh - var(--dot)) / 2) calc(-1 * var(--space-4)) 0 0; border-radius: 50%; background: var(--tone-marker); }
 .ui-alert > div:first-child { flex: 1; min-width: 0; }
@@ -389,7 +393,7 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 .ui-cards { margin-inline: 0; }
 .ui-cards__list { margin: 0; padding: 0; list-style: none; }
 .ui-card { position: relative; isolation: isolate; display: flex; align-items: center; gap: var(--space-12); height: var(--table-row-height); padding: var(--space-12) var(--space-12) calc(var(--space-12) + var(--space-6)); overflow: hidden; animation: row-appear 180ms ease-out; }
-.ui-card::before { content: ''; position: absolute; inset: 0 0 var(--space-6); z-index: -1; border: 1px solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--color-card); pointer-events: none; }
+.ui-card::before { content: ''; position: absolute; inset: 0 0 var(--space-6); z-index: -1; border: .5px solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--color-card); pointer-events: none; }
 .ui-card[data-clickable]:active::before { background: var(--color-pressed); }
 .ui-card[data-selected='true']::before { background: var(--color-active-bg); }
 .ui-card__main { display: flex; flex: 1; flex-direction: column; gap: var(--space-4); align-self: flex-start; min-width: 0; }
@@ -447,7 +451,7 @@ button.ui-card__link { display: block; max-width: 100%; overflow: hidden; text-o
 .ui-dialog--sheet .ui-dialog__footer > .ui-button { flex: 1 1 0; min-width: 0; }
 /* An action sheet: full-width rows on one solid group (no rules between them), the destructive one in red, Cancel set
    apart. */
-.ui-action-sheet__items { display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--color-card); }
+.ui-action-sheet__items { display: flex; flex-direction: column; overflow: hidden; border: .5px solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--color-card); }
 .ui-action-sheet__item { display: flex; align-items: center; gap: var(--space-12); width: 100%; min-height: 52px; padding: var(--space-8) var(--space-16); border: 0; background: var(--color-transparent); color: var(--color-text); font-size: var(--text-lg); line-height: var(--leading-sm); text-align: left; }
 .ui-action-sheet__item:active:not(:disabled) { background: var(--color-pressed); }
 .ui-action-sheet__item--danger { color: var(--color-danger); }
@@ -537,7 +541,7 @@ li.ui-facet--slot { height: 28px; }
 button.ui-facet { cursor: pointer; }
 @media (hover: hover) and (pointer: fine) { button.ui-facet:hover { background: var(--color-hover); color: var(--color-text); } }
 button.ui-facet:active { background: var(--color-pressed); }
-button.ui-facet[aria-pressed='true'] { background: var(--color-active-bg); color: var(--color-text); }
+button.ui-facet[aria-pressed='true'] { background: var(--color-layer-3); color: var(--color-text); }
 button.ui-facet:focus-visible { color: var(--color-text); outline-offset: -2px; }
 .ui-facet[data-empty] { color: var(--color-faint); }
 .ui-facet__dot { width: 6px; height: 6px; border-radius: 50%; background: var(--tone-marker); }
@@ -614,10 +618,10 @@ button.ui-facet[aria-pressed='true'] > .ui-facet__count { color: var(--color-mut
 /* A card (Panel): the one surface for a group of things on a page. A faint border, one step of fill, 6px corners, 16px
    inside. A settings card has 20px inside and parts its rows (SettingRow) by hairlines: a title over one muted line on
    the left, the control on the right, under its label on a phone. */
-.ui-panel { min-width: 0; padding: var(--space-16); border: 1px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
+.ui-panel { min-width: 0; padding: var(--space-16); border: .5px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
 .ui-panel--settings { padding: var(--space-20); }
 .ui-setting-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-24); }
-.ui-panel--settings > .ui-setting-row { padding-block: var(--space-20); border-bottom: 1px solid var(--color-border); }
+.ui-panel--settings > .ui-setting-row { padding-block: var(--space-20); border-bottom: .5px solid var(--color-border); }
 .ui-panel--settings > .ui-setting-row:first-child { padding-top: 0; }
 .ui-panel--settings > .ui-setting-row:last-child { padding-bottom: 0; border-bottom: 0; }
 .ui-setting-row__text { min-width: 0; }
@@ -664,7 +668,7 @@ button.ui-facet[aria-pressed='true'] > .ui-facet__count { color: var(--color-mut
 .ui-subnav-frame--head { display: flex; flex: 1 0 auto; flex-direction: column; min-width: 0; }
 .ui-subnav-frame--head > .ui-subnav-layout { flex: 1 0 auto; }
 .ui-subnav-layout { --subnav-width: var(--page-select); --subnav-inset: var(--space-6); --subnav-hang: 0px; --subnav-head: calc(var(--control-height) + var(--space-16)); display: grid; grid-template-columns: var(--subnav-width) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); grid-template-areas: 'title main' 'nav main'; column-gap: var(--page-select-gap); align-items: start; }
-.ui-subnav-layout--head { grid-template-areas: 'head head' 'nav main'; row-gap: var(--page-gap); }
+.ui-subnav-layout--head { grid-template-areas: 'head head' 'nav main'; row-gap: var(--page-head-gap); }
 .ui-subnav__head { grid-area: head; min-width: 0; }
 .ui-subnav__head > .ui-page-header { margin-bottom: 0; }
 .ui-subnav__title { grid-area: title; display: flex; align-items: center; min-height: var(--control-height); margin: 0; font-size: var(--text-title); line-height: var(--leading-title); font-weight: var(--font-weight-semibold); letter-spacing: var(--tracking-title); }
@@ -681,11 +685,12 @@ button.ui-facet[aria-pressed='true'] > .ui-facet__count { color: var(--color-mut
 @media (hover: hover) and (pointer: fine) { .ui-subnav__row:hover:not(:disabled) { color: var(--color-text); background: var(--color-hover); } }
 .ui-subnav__row:active:not(:disabled) { background: var(--color-pressed); }
 .ui-subnav__row:focus-visible { color: var(--color-text); outline-offset: -2px; text-decoration: none; }
-.ui-subnav__row:is([aria-current='page'], [aria-pressed='true']) { color: var(--color-text); background: var(--color-active-bg); }
+.ui-subnav__row:is([aria-current='page'], [aria-pressed='true']) { color: var(--color-text); background: var(--color-layer-3); }
 .ui-subnav__row:disabled { color: var(--color-faint); cursor: default; }
 .ui-subnav__text { flex: 1; min-width: 0; text-wrap: pretty; }
 .ui-subnav__row > svg { flex: none; color: var(--color-faint); transition: color 85ms ease; }
-.ui-subnav__row:is([aria-current='page'], [aria-pressed='true'], :hover:not(:disabled)) > svg { color: var(--color-muted); }
+.ui-subnav__row:is([aria-current='page'], [aria-pressed='true']) > svg { color: var(--color-text); }
+.ui-subnav__row:hover:not(:disabled, [aria-current='page'], [aria-pressed='true']) > svg { color: var(--color-muted); }
 .ui-subnav__count { flex: none; color: var(--color-faint); font-variant-numeric: tabular-nums; }
 .ui-subnav__picker { display: none; grid-area: picker; min-width: 0; }
 .ui-subnav__picker > select { width: 100%; }
@@ -695,6 +700,7 @@ button.ui-facet[aria-pressed='true'] > .ui-facet__count { color: var(--color-mut
   .ui-subnav-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: 'title' 'picker' 'main'; row-gap: var(--space-16); }
   /* The content takes what is left of a page that fills its window: the header and the picker keep their own heights. */
   .ui-subnav-layout--head { grid-template-areas: 'head' 'picker' 'main'; grid-template-rows: auto auto minmax(0, 1fr); row-gap: var(--page-gap); }
+  .ui-subnav-layout--head > .ui-subnav__head { margin-bottom: calc(var(--page-head-gap) - var(--page-gap)); }
   .ui-subnav { display: none; }
   .ui-subnav__picker { display: block; }
 }
@@ -719,7 +725,7 @@ button.ui-facet[aria-pressed='true'] > .ui-facet__count { color: var(--color-mut
    words; no tinted box. What happened has a reserved line (two below 1100 px, three below 640 px), so a reason arriving
    after the page never moves anything; the billing, setup and policy banners' text is fixed, so it needs none. */
 .standing-banner + .standing-banner { margin-top: calc(-1 * var(--page-gap) + var(--space-8)); }
-.standing-banner { flex-shrink: 0; display: flex; align-items: center; gap: var(--space-12); margin-bottom: var(--page-gap); padding: var(--space-8) var(--space-12); border: 1px solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--color-layer-1); color: var(--color-text); font-size: var(--text-md); line-height: var(--leading-sm); }
+.standing-banner { flex-shrink: 0; display: flex; align-items: center; gap: var(--space-12); margin-bottom: var(--page-gap); padding: var(--space-8) var(--space-12); border: .5px solid var(--color-border-muted); border-radius: var(--radius-sm); background: var(--color-layer-1); color: var(--color-text); font-size: var(--text-md); line-height: var(--leading-sm); }
 .standing-banner__icon { flex: none; align-self: flex-start; height: 1lh; color: var(--tone-ink); }
 .standing-banner__text { flex: 1; min-width: 0; }
 .standing-banner__text > p { height: var(--leading-sm); margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

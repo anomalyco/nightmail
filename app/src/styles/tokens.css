@@ -222,6 +222,7 @@
   --control-height-lg: 32px;
   /* A button's side inset (a small one uses --space-8); a field's text sits --field-pad-x in. */
   --control-pad-x: 11px;
+  --control-pad-x-sm: 9px;
   --field-pad-x: 8px;
   /* Keyboard focus is a 2px ring in the focus blue, 2px off a button, switch or link, and a 1px outline on a field.
      --focus-reach is the room a scroll area keeps at its edges so the ring is never cut. */
@@ -233,6 +234,9 @@
   --row-height-two-line: 56px;
   --row-height-lg: 48px;
   --table-head: 32px;
+  /* A table's frame shows 2px round its rows (the Console's), and its head's labels are weight 500. */
+  --table-frame: 2px;
+  --font-weight-head: 500;
   /* Event timelines (delivery waterfall, facts): one line. */
   --row-height-dense: 28px;
   /* A row of a facts list (an email's details): one dense line. */
@@ -248,6 +252,7 @@
   /* A page's own padding inside the panel, the Console's: 64px beside it (16px on a phone), 64px above its first line
      (32px) and 32px under its last. */
   --page-pad-x: var(--space-64);
+  --page-pad-x-end: 56px;
   --page-pad-top: var(--space-64);
   --page-pad-bottom: var(--space-32);
   /* Every page is one width, centred in the panel: at most 1376px, the Console's frame (measured on the live Console:
@@ -255,6 +260,13 @@
      rail are inside that width, so every page starts and ends on the same two edges. Settings alone is the Console's
      settings layout: a 640px column (--page-form) centred in that frame, its list hanging 64px to its left. */
   --page-width: 1376px;
+  /* The Console's frame holds that width 32px in from its left and 24px from its right, so the page's two edges are
+     where the Console's are at every window width. */
+  --page-frame: 1432px;
+  --page-inset-start: max(var(--page-pad-x), calc((100% - var(--page-frame)) / 2 + var(--space-32)));
+  --page-inset-end: max(var(--page-pad-x-end), calc((100% - var(--page-frame)) / 2 + var(--space-24)));
+  /* Under a page's header: the Console's 28px before the page's content. */
+  --page-head-gap: 28px;
   /* The row of tabs sits 5px inside the panel (the Console's), so a tab's 11px of padding puts its label 16px + 8px in. */
   --tabs-inset: 5px;
   --page-rail: 352px;
@@ -427,7 +439,7 @@
   --color-button: rgb(255 255 255 / 6%);
   --color-button-hover: rgb(255 255 255 / 12%);
   --color-button-pressed: rgb(255 255 255 / 16%);
-  --color-button-border: rgb(255 255 255 / 16%);
+  --color-button-border: rgb(255 255 255 / 20%);
   --color-field: #161616;
   --color-field-hover: #1F1F1F;
   --color-field-border: rgb(255 255 255 / 16%);
@@ -438,7 +450,7 @@
   --color-control-pressed: rgb(255 255 255 / 14%);
   --color-control-invalid: #461516;
   --color-control-invalid-focus: #461516;
-  --color-segment: #161616;
+  --color-segment: var(--color-layer-3);
   --color-checkbox: rgb(255 255 255 / 20%);
   --color-checkbox-focus: rgb(255 255 255 / 30%);
   --color-kbd-inset: #3A3A3A;
@@ -461,7 +473,7 @@
   --color-primary: #5C5C5C;
   --color-primary-hover: #6A6A6A;
   --color-primary-pressed: #787878;
-  --color-primary-border: rgb(255 255 255 / 24%);
+  --color-primary-border: rgb(255 255 255 / 40%);
   --color-on-primary: #FFFFFF;
   --color-accent: #FAFAFA;
   --color-accent-hover: #FFFFFF;
@@ -476,6 +488,8 @@
   --color-toggle: #3B5CF6;
   --color-toggle-hover: #4E6CF7;
   --color-on-toggle: #FFFFFF;
+  /* The switch's thumb on the dark panel is the Console's grey-300, not white. */
+  --color-toggle-thumb: #EEEEEE;
   --color-success: #6BD586;
   --color-success-marker: #6BD586;
   --color-success-tint: #14361D;

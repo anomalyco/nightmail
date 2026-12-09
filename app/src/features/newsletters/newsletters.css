@@ -2,7 +2,7 @@
    sender's name and address share a line). */
 /* Readers: the count and the growth bars on a card, its 88px content held in a fixed height so the card is as tall
    loading as loaded. */
-.newsletter-readers { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 440px); gap: var(--space-40); align-items: stretch; height: 112px; padding: var(--space-12) var(--space-16); border: 1px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
+.newsletter-readers { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 440px); gap: var(--space-40); align-items: stretch; height: 112px; padding: var(--space-12) var(--space-16); border: .5px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
 .newsletter-readers__count { display: flex; flex-direction: column; align-items: flex-start; justify-content: space-between; gap: var(--space-8); min-width: 0; }
 .newsletter-readers__count > a:first-child { color: var(--color-text); text-decoration: none; }
 .newsletter-readers__count > a:first-child:is(:hover, :focus-visible) { text-decoration: underline; text-underline-offset: 4px; }

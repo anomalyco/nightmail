@@ -4,7 +4,7 @@
    what is in its cells, never their size. Its controls take the frame's steps. */
 .ov-start {
   position: relative; display: flex; flex-direction: column; box-sizing: border-box; height: calc(80px + var(--control-height)); padding: var(--space-16) var(--space-40) var(--space-16) var(--space-16);
-  border: 1px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); transform-origin: 50% 0;
+  border: .5px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); transform-origin: 50% 0;
 }
 .ov-start__dismiss { position: absolute; top: var(--space-8); right: var(--space-8); }
 
