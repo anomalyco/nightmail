@@ -1,6 +1,6 @@
 import { AtSign, Send, Workflow } from 'lucide-react'
 import { useSearchParams } from 'react-router'
-import { Button, Icon, PageHeader, Skeleton, SkeletonText, SubNav, type SubNavItem } from '../../components/ui'
+import { Button, ControlSkeleton, Icon, PageHeader, Skeleton, SkeletonText, SubNav, type SubNavItem } from '../../components/ui'
 import { useWorkspaceAccess } from '../../data/context'
 import { concepts } from './concepts'
 
@@ -8,7 +8,7 @@ import { concepts } from './concepts'
 // page while its first overview read is in flight. Shared classes only, so nothing shifts when the feature CSS loads.
 export function ReceivingBodySkeleton() {
   return <div className="stack" aria-hidden="true">
-    <Skeleton width="min(320px, 100%)" height={36} />
+    <ControlSkeleton width="min(320px, 100%)" />
     <Skeleton height={440} />
   </div>
 }
@@ -20,10 +20,10 @@ export function ReceivingRouteSkeleton() {
   const asked = params.get('tab') ?? ''
   const tab = asked === 'rules' || asked === 'rituals' ? 'rules' : asked === 'destinations' || asked === 'endpoints' ? 'destinations' : 'addresses'
   const items: SubNavItem[] = [
-    { label: concepts.addresses.title, lead: <Icon icon={AtSign} />, current: tab === 'addresses', onSelect: () => {} },
+    { id: 'addresses', label: concepts.addresses.title, lead: <Icon icon={AtSign} />, current: tab === 'addresses', onSelect: () => {} },
     ...(canAdminister ? [
-      { label: concepts.rules.title, lead: <Icon icon={Workflow} />, current: tab === 'rules', onSelect: () => {} },
-      { label: concepts.destinations.title, lead: <Icon icon={Send} />, current: tab === 'destinations', onSelect: () => {} },
+      { id: 'rules', label: concepts.rules.title, lead: <Icon icon={Workflow} />, current: tab === 'rules', onSelect: () => {} },
+      { id: 'destinations', label: concepts.destinations.title, lead: <Icon icon={Send} />, current: tab === 'destinations', onSelect: () => {} },
     ] : []),
   ]
   return <SubNav label="Mail routing" busy="Loading receiving"

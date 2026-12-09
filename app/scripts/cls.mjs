@@ -1370,6 +1370,10 @@ async function measure(browser, job, fx) {
     // Overview's detail column hidden, as its toggle leaves it (features/overview/panel.ts).
     if (job.panel) await context.addInitScript(panel => { try { localStorage.setItem('nightmail.overview-panel', panel); } catch {} }, job.panel);
     // An announced legal change's notice dismissed in this browser (components/PolicyBanner.tsx).
+    // Logs in a browser that has never opened it (every job's context is new, so nothing is remembered): the route
+    // skeleton must already have the rows the list will have. The skeleton and the list are different nodes, so a
+    // skeleton of the wrong height is not a layout shift to the browser; this counts the rows of each frame instead.
+    if (job.path === '/logs' && job.mode === 'load' && job.device === 'desktop') await context.addInitScript(() => { const seen = []; const look = () => { const n = document.querySelectorAll('.logs-table tbody tr:not(.ui-table-spacer)').length; if (n && seen.at(-1) !== n) seen.push(n); requestAnimationFrame(look); }; requestAnimationFrame(look); window.__logRows = seen; });
     if (job.policyNotice) await context.addInitScript(change => { try { localStorage.setItem('nightmail.policy-notice', change); } catch {} }, job.policyNotice);
     page = await context.newPage();
     net = network(page);
@@ -1667,6 +1671,11 @@ async function measure(browser, job, fx) {
     if (job.device === 'desktop' && job.path === '/overview') {
       const table = await page.evaluate(() => { const box = document.querySelector('.ov-latest .ui-table-scroll'); return box ? { height: Math.round(box.getBoundingClientRect().height), rows: box.querySelectorAll('tbody tr:not(.ui-table-spacer)').length } : null; });
       if (table !== null && table.height !== 32 + 5 * 48) problems.push(`Latest emails are a ${table.height}px table with ${table.rows} rows (expected 272px: a 32px head and five 48px rows; features/overview/latest.ts and --row-height)`);
+    }
+    if (job.path === '/logs' && job.mode === 'load' && job.device === 'desktop') {
+      const rows = await page.evaluate(() => ({ seen: window.__logRows ?? [], fitted: Number(localStorage.getItem('nightmail.page-size.logs')) }));
+      // The fixture's log has more mail than a page holds, so every frame shows a full page: one count, the fitted one.
+      if (!rows.fitted || rows.seen.length !== 1 || rows.seen[0] !== rows.fitted) problems.push(`Logs drew ${rows.seen.join(' then ')} rows in a new browser (the page fits ${rows.fitted}): its route skeleton and the list disagree (features/logs/skeletons.tsx, lib/pagination.ts)`);
     }
     if (result.cls > LIMIT || process.env.CLS_SHOTS) {
       await page.evaluate(() => { for (const n of window.__cls.nodes) if (n.isConnected && n.style) n.style.outline = '2px solid #f0f'; });

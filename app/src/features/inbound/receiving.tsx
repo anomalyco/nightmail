@@ -346,12 +346,12 @@ export function ReceivingPage() {
   // group under them while Addresses is shown. The kinds arrive with the data, below everything else, so no row moves;
   // one filters the list and choosing it again shows every address (the row Addresses always does).
   const section = (key: 'addresses' | 'rules' | 'destinations', icon: typeof AtSign): SubNavItem => ({
-    label: concepts[key].title, lead: <Icon icon={icon} />, count: counts ? number(counts[key]) : undefined, current: tab === key,
+    id: key, label: concepts[key].title, lead: <Icon icon={icon} />, count: counts ? number(counts[key]) : undefined, current: tab === key,
     onSelect: () => update({ tab: key, kind: null, address: null }),
   })
   const sections = [section('addresses', AtSign), ...(manage ? [section('rules', Workflow), section('destinations', Send)] : [])]
   const kindRows: SubNavItem[] = tab === 'addresses' ? shownKinds.map(k => ({
-    label: kinds[k].label, count: number(kindCount(data!.counts, k)), current: filters.kind === k,
+    id: `kind:${k}`, label: kinds[k].label, count: number(kindCount(data!.counts, k)), current: filters.kind === k,
     onSelect: () => update({ tab: 'addresses', kind: filters.kind === k ? null : k, address: null }),
   })) : []
   const groups = [{ items: sections }, ...(kindRows.length ? [{ title: 'Kind', items: kindRows }] : [])]

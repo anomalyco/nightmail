@@ -249,9 +249,9 @@ function AddressDetail({ id }: { id: string }) {
   return <>
     <SubNav className="addr-root" label="Address" header={header} busy={loading ? 'Loading address' : undefined}
       groups={[{ items: [
-        { label: 'Mail', lead: <Icon icon={Mail} />, current: tab === 'mail', onSelect: () => show('mail') },
-        { label: 'Where mail goes', lead: <Icon icon={Workflow} />, current: tab === 'flow', onSelect: () => show('flow') },
-        { label: 'Settings', lead: <Icon icon={SlidersHorizontal} />, current: tab === 'settings', onSelect: () => show('settings') },
+        { id: 'mail', label: 'Mail', lead: <Icon icon={Mail} />, current: tab === 'mail', onSelect: () => show('mail') },
+        { id: 'flow', label: 'Where mail goes', lead: <Icon icon={Workflow} />, current: tab === 'flow', onSelect: () => show('flow') },
+        { id: 'settings', label: 'Settings', lead: <Icon icon={SlidersHorizontal} />, current: tab === 'settings', onSelect: () => show('settings') },
       ] }]}>
       {body}
     </SubNav>

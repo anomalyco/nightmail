@@ -166,6 +166,8 @@ export function Tabs({ value, onValueChange, items, label = 'Sections', disabled
       bar.getAnimations().forEach(running => running.cancel());
       placed.current = at;
       bar.style.opacity = at ? '1' : '0';
+      // Until the pill is placed (a prerendered page before it hydrates) the chosen segment draws its own (ui.css).
+      bar.parentElement!.toggleAttribute('data-ready', Boolean(at));
       if (!at) return;
       Object.assign(bar.style, { left: `${at.left}px`, top: `${at.top}px`, width: `${at.width}px` });
       if (from && at.width > 0 && !matchMedia('(prefers-reduced-motion: reduce)').matches)
@@ -340,8 +342,10 @@ function CardList<T>({ columns, rows, rowKey, onRowClick, onRowIntent, onRowFocu
     {!loading && rows.length === 0 && <div className="ui-table-empty" style={{ minHeight: minRows * height }}>{empty ?? <EmptyState title="No results" />}</div>}
   </div>;
 }
-export function TableSkeleton({ columns, rows = 5, pagination = false, className }: { columns: SkeletonColumn[]; rows?: number; pagination?: boolean; className?: string }) {
-  return <><DataTable className={className} columns={columns.map(column => ({ ...column, render: () => null }))} rows={[]} rowKey={() => ''} loading skeletonRows={rows} />{pagination && <PaginationSkeleton />}</>;
+// `tableRef`: a list that fits its page to the window (lib/pagination.ts, useAdaptivePageSize) measures its skeleton the
+// same way, so the skeleton has the rows the list will have.
+export function TableSkeleton({ columns, rows = 5, pagination = false, className, tableRef }: { columns: SkeletonColumn[]; rows?: number; pagination?: boolean; className?: string; tableRef?: DataTableProps<unknown>['tableRef'] }) {
+  return <><DataTable className={className} tableRef={tableRef} columns={columns.map(column => ({ ...column, render: () => null }))} rows={[]} rowKey={() => ''} loading skeletonRows={rows} />{pagination && <PaginationSkeleton />}</>;
 }
 // Cursor lists don't know their total: they show the page and its arrows.
 export function Pagination({ page, pageSize, total, nextCursor, onPageChange }: { page: number; pageSize: number; total?: number; nextCursor?: string | null; onPageChange: (page: number) => void; count?: number }) {

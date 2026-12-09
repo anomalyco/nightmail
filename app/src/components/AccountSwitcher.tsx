@@ -73,9 +73,14 @@ export function AccountSwitcher({ help = null }: { help?: (() => void) | null } 
   }
   const oneWorkspace = identity.canCreateWorkspace === false
   const multiAccount = accounts.length > 1
-  const currentWorkspace = identity.workspaceId ? `${self.id}:${identity.workspaceId}` : ''
-  const workspaceGroups = accounts.filter(account => account.workspaces.length > 0).map(account => {
+  const currentWorkspace = `${self.id}:${identity.workspaceId ?? ''}`
+  // A signed-in account with no workspace yet still has a row (its own name, under its label), so it can be switched to
+  // as it could when accounts were rows: it lands where such an account always has (onboarding). Alone, with nothing
+  // to switch between, it lists nothing.
+  const workspaceGroups = accounts.filter(account => multiAccount || account.workspaces.length > 0).map(account => {
     const active = account.id === self.id
+    if (!account.workspaces.length) return { account, workspaces: [{ value: `${account.id}:`, name: account.name || account.email || 'Account', checked: active,
+      onSelect: () => { if (active) { setOpen(false); return } void run(() => session!.switchAccount(account.id, sectionPath()), 'Couldn’t switch account.') } } satisfies WorkspaceChoice] }
     return {
       account,
       workspaces: account.workspaces.map<WorkspaceChoice>(item => {

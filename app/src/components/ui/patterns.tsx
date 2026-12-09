@@ -72,8 +72,11 @@ export function Identifier({ value, head = 10, tail = 8, copyLabel = 'Copy ID', 
 /** A row of a page's side selector (SubNav): where it goes (`to`) or what choosing it does (`onSelect`, a filter), what
  *  it says, and whether it is the one shown. `text` is its label in the phone's picker when `label` isn't plain text;
  *  `lead` sits before it (an icon, a status dot) and `trail` after it (a lock); `count` is set at the row's end in
- *  tabular figures; `nested` sets it in under the row above (a kind of what that row lists). */
-export type SubNavItem = { to?: string; onSelect?: () => void; label: ReactNode; text?: string; current?: boolean; lead?: ReactNode; trail?: ReactNode; count?: ReactNode; title?: string; nested?: boolean; disabled?: boolean };
+ *  tabular figures; `nested` sets it in under the row above (a kind of what that row lists). `id` names a row that has
+ *  no `to` (a button): it is the row's key and its value in the phone's picker, so the same row in `groups` and in
+ *  `pickerGroups` is one identity. A link is the page shown (aria-current); a button is a toggle and always says
+ *  whether it is pressed (aria-pressed true or false). */
+export type SubNavItem = { id?: string; to?: string; onSelect?: () => void; label: ReactNode; text?: string; current?: boolean; lead?: ReactNode; trail?: ReactNode; count?: ReactNode; title?: string; nested?: boolean; disabled?: boolean };
 export type SubNavGroup = { title?: string; items: SubNavItem[] };
 /**
  * A page with a side selector (Settings, Campaigns, Audience, Mail routing, Logs' filters, Docs): whatever is nested
@@ -96,14 +99,17 @@ export function SubNav({ header, title, titleAs = 'h1', label, groups, top, afte
   const listed = pickerGroups.flatMap(group => group.items);
   const current = listed.find(item => item.current);
   const text = (item: SubNavItem) => item.text ?? (typeof item.label === 'string' ? item.label : item.to ?? '');
-  const id = (item: SubNavItem) => item.to ?? `#${listed.indexOf(item)}`;
+  const shown = groups.flatMap(group => group.items);
+  // A row's identity: its id, its address, or (a button given neither) its place in its own list.
+  const idIn = (list: SubNavItem[]) => (item: SubNavItem) => item.id ?? item.to ?? `#${list.indexOf(item)}`;
+  const id = idIn(listed), rowId = idIn(shown);
   const choose = (value: string) => { const item = listed.find(each => id(each) === value); if (item?.onSelect) item.onSelect(); else if (item?.to) navigate(item.to, { replace }); };
   const row = (item: SubNavItem) => {
     const inner = <>{item.lead}<span className="ui-subnav__text">{item.label}</span>{item.trail}{item.count != null && <span className="ui-subnav__count">{item.count}</span>}</>;
     const shared = { className: cx('ui-subnav__row', item.nested && 'ui-subnav__row--nested'), title: item.title };
     return item.to != null && !item.disabled
-      ? <Link key={id(item)} {...shared} to={item.to} replace={replace} aria-current={item.current ? 'page' : undefined}>{inner}</Link>
-      : <button key={id(item)} type="button" {...shared} aria-pressed={item.current || undefined} disabled={item.disabled} onClick={item.onSelect}>{inner}</button>;
+      ? <Link key={rowId(item)} {...shared} to={item.to} replace={replace} aria-current={item.current ? 'page' : undefined}>{inner}</Link>
+      : <button key={rowId(item)} type="button" {...shared} aria-pressed={Boolean(item.current)} disabled={item.disabled} onClick={item.onSelect}>{inner}</button>;
   };
   return <div data-component="SubNav" className={cx('ui-subnav-frame', header != null && 'ui-subnav-frame--head', className)}><div className={cx('ui-subnav-layout', header != null && 'ui-subnav-layout--head')}>
     {header != null ? <div className="ui-subnav__head">{header}</div> : <Title className="ui-subnav__title">{title}</Title>}
