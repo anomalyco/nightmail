@@ -1,29 +1,15 @@
-import { Button, LoadingRegion, PageHeader, Skeleton, SkeletonText, Tabs } from '../../components/ui'
+import { Button, LoadingRegion, PageHeader, Skeleton, SkeletonText } from '../../components/ui'
 import { useWorkspaceAccess } from '../../data/context'
-import { useMediaQuery } from '../../lib/media'
-import { concepts } from './concepts'
-
-// The width the list docks an address's flow beside it at (receiving.tsx, DOCKED); under it the list is one column.
-const DOCKED = '(min-width: 1180px)'
 
 // Mail routing's loading block, shared between the route skeleton (before the inbound chunk and its CSS arrive) and the
-// page while its first overview read is in flight: the tabs, the filters, the table and the flow panel it draws.
+// page while its first overview read is in flight.
 export function ReceivingBodySkeleton() {
-  const { canAdminister } = useWorkspaceAccess()
-  const docked = useMediaQuery(DOCKED)
   return <LoadingRegion label="Loading receiving">
-    <div className="rcv-page">
-      <Tabs label="Mail routing" value="addresses" onValueChange={() => {}} disabled items={[{ value: 'addresses', label: concepts.addresses.title, count: null }, ...(canAdminister ? [{ value: 'rules', label: concepts.rules.title, count: null }, { value: 'destinations', label: concepts.destinations.title, count: null }] : [])]} />
-      <div className="stack">
-        <div className="rcv-toolbar" aria-hidden="true">
-          <div className="rcv-kinds">{[52, 44, 64, 80, 56].map(width => <Skeleton key={width} width={width} height={20} />)}</div>
-          <div className="rcv-toolbar__end"><Skeleton width={280} height={28} /></div>
-        </div>
-        <div className="rcv-browse" data-docked={docked || undefined}>
-          <div className="rcv-browse__list" aria-hidden="true"><Skeleton height={440} /><Skeleton width={125} height={20} /></div>
-          {docked && <div className="flow-skeleton" aria-hidden="true"><span /><span /><span /></div>}
-        </div>
-      </div>
+    <div className="stack">
+      <Skeleton height={28} />
+      <Skeleton width="60%" height={28} />
+      <Skeleton width="40%" height={20} />
+      <Skeleton height={440} />
     </div>
   </LoadingRegion>
 }
