@@ -2,18 +2,20 @@ import { useEffect, useState } from 'react'
 import { matches, PHONE, SHELL_COMPACT } from '../../lib/media'
 import { supportLauncherShown } from '../../components/SupportChat'
 
-// How many Latest emails rows fill the main column down to the window's bottom, from the window alone, so the route
-// skeleton and the page agree before anything loads. The fixed parts are overview.css's heights: the command bar (44),
-// the control strip (44), the figures' wells (82), the 16px gap under them, the activity band (172), the list's header
-// (32), the table head (30: its 28px bar and the split under it, ui.css) and the page's 16px bottom gutter. A notice
-// above the strip (standing, billing, notice) takes its own height. The list runs to the window's bottom; in one column
-// (960px or less, or the side column hidden) less the 64px it keeps below it for the support chat's launcher, which
-// would otherwise sit over its last row (styles/app.css). The compact shell (tablets and phones) scrolls the document, so it keeps seven, and a phone five.
-const ROW = 32, FIXED = 44 + 44 + 82 + 16 + 172 + 32 + 30
+// How many Latest emails rows fill the main column down to the page's bottom, from the window alone, so the route
+// skeleton and the page agree before anything loads. The fixed parts are the shell's (styles/app.css: the 44px bar, the
+// 49px row of tabs, the panel's two 1px edges and the 8px of frame under it: 103) and overview.css's heights: the
+// control strip (44), the figures' wells (82), the 16px gap under them, the activity band (172), the list's header (32)
+// and the table's card around its rows (38: a 1px edge and 2px of card above and below, and the 32px head, ui.css). The
+// shell's notices over the page (standing, billing, notice) take their own height. The list runs to the page's bottom;
+// in one column (960px or less, or the side column hidden) less the 64px it keeps below it for the support chat's
+// launcher, which would otherwise sit over its last row (styles/app.css). The compact shell (tablets and phones)
+// scrolls the document, so it keeps seven, and a phone five.
+const ROW = 32, FIXED = 103 + 44 + 82 + 16 + 172 + 32 + 38
 /** `above`: anything else over the figures (the get-started strip), in pixels with its spacing. */
 export function latestRowCount(above = 0) {
   if (typeof window === 'undefined' || matches(SHELL_COMPACT)) return typeof window !== 'undefined' && matches(PHONE) ? 5 : 7
-  const banners = [...document.querySelectorAll<HTMLElement>('.page-surface > :is(.standing-banner, .page-notice)')].reduce((sum, el) => { const style = getComputedStyle(el); return sum + el.offsetHeight + parseFloat(style.marginTop) + parseFloat(style.marginBottom) }, 0)
+  const banners = document.querySelector<HTMLElement>('.app-notices')?.offsetHeight ?? 0
   const help = supportLauncherShown() && (matches('(max-width: 960px)') || document.documentElement.dataset.overviewPanel === 'hidden') ? 64 : 0
   return Math.min(50, Math.max(7, Math.floor((window.innerHeight - FIXED - help - banners - above) / ROW)))
 }

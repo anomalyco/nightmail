@@ -70,21 +70,11 @@ html[data-privacy='on']:not([data-peek]) .private-field:not(:focus)::placeholder
 /* Console pages (Overview, Logs, a sent email) run edge to edge from 900 px: each lays out its own strips and solid
    surfaces on the page's 16px gutter, and a notice above one sits on that gutter too, as a solid strip of its own. */
 .app-shell:not(.app-shell--compact) .page-surface:has(> :is(.ov-page, .logs-page, .email-detail)) { padding: 0; }
-.app-shell:not(.app-shell--compact) .page-surface:has(> :is(.ov-page, .logs-page, .email-detail)) > :is(.standing-banner, .page-notice) { margin: var(--space-8) var(--space-16) 0; padding: var(--space-8) var(--space-12); }
-.app-shell:not(.app-shell--compact) .page-surface:has(> :is(.ov-page, .logs-page, .email-detail)) > .page-notice { padding: 0; }
-/* Pages that drop the page's padding once they mount (a campaign's composer and review, a support conversation) keep a
-   banner above them where a padded page puts it, so it doesn't move as they arrive or leave. */
-.page-surface:has(.campaign-compose-page, .campaign-review, > .sinbox-chat) > .standing-banner { margin-inline: var(--space-16); }
-.page-surface:has(.campaign-compose-page, .campaign-review, > .sinbox-chat) > .standing-banner:first-child { margin-top: var(--space-16); }
-.app-shell--compact .page-surface:has(.campaign-compose-page, .campaign-review, > .sinbox-chat) > .standing-banner { margin-inline: var(--page-pad); }
 .page-surface > :is(.stack, .audience-page, .ui-loading-layout) { flex: 1; }
 .page-surface > .stack { gap: var(--page-gap); }
 .page-surface > .stack > .section { margin-block: 0; }
 /* Route transitions: a new page (or a skeleton giving way to content) crossfades in 120 ms. Opacity only, no movement. */
-.page-surface > :not(.page-notice) { animation: section-enter 120ms ease-out both; }
-.page-notice { flex-shrink: 0; margin-bottom: var(--page-gap); }
-/* A banner across the top of the page (Banner, components/ui/patterns.tsx; styled in ui.css) doesn't crossfade with route changes. */
-.page-surface > .standing-banner { animation: none; }
+.page-surface > * { animation: section-enter 120ms ease-out both; }
 /* An agent waiting for this person's approval (components/AgentWaiting.tsx): over the page, bottom right where toasts
    stack above it (a phone: above the tab bar), so nothing in the page moves when it appears or goes. */
 .agent-waiting { position: fixed; right: var(--space-24); bottom: var(--space-24); z-index: 90; display: flex; align-items: center; gap: var(--space-12); width: min(420px, calc(100vw - 48px)); padding: var(--space-8) var(--space-8) var(--space-8) var(--space-12); border: 1px solid var(--color-border); border-radius: var(--radius-lg); background: var(--color-overlay-surface); box-shadow: var(--shadow-popover); color: var(--color-text); font-size: var(--text-md); line-height: var(--leading-sm); animation: toast-in 220ms var(--ease-out-strong); }
@@ -407,6 +397,14 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--help-clear); }
 .app-tab:is(.active, [aria-current='page'])::after { opacity: 1; }
 .app-tab:focus-visible { color: var(--color-text); text-decoration: none; }
 .app-tab:focus-visible::before { opacity: 1; outline: var(--focus-width) solid var(--color-focus); outline-offset: -2px; }
+/* Notices (the account's standing, an empty balance, sending not set up, a policy change, a refused invitation): the
+   shell's, under the tabs and over the page, 16px from the panel's sides on every page, so no navigation moves them. */
+.app-notices { flex: none; display: flex; flex-direction: column; gap: var(--space-8); padding: var(--space-8) var(--space-16) 0; }
+.app-notices:empty { display: none; }
+.app-notices > :is(.standing-banner, .page-notice) { margin: 0; }
+/* A full-screen editor (the campaign composer, from 900 px) lies over the frame: the bar and the tabs keep their place
+   under it (campaigns.css takes the bar out, which would move the panel and everything in it up). */
+@media (min-width: 900px) { body:has(.campaign-compose-page) .app-shell > .topbar { display: flex; } }
 /* The page: it scrolls inside the panel, under the tabs. A page sits 64px under the tabs and 32px from the panel's
    sides (32px and 16px on a phone), in a column no wider than --page-max: the full frame (1424px) unless its root says
    narrower (.ui-page--narrow 784px, a reading or settings column; .ui-page--wide 1024px, a table that needs room). */
@@ -452,9 +450,12 @@ html:has(.app-shell--compact) { scroll-padding-bottom: calc(env(safe-area-inset-
 .more-sheet__footer .legal-footer-links a { display: flex; align-items: center; min-height: 44px; }
 .more-sheet__footer .privacy-toggle { min-height: 44px; font-size: var(--text-md); }
 .more-sheet__footer .sidebar-score-slot { margin-top: var(--space-8); }
-/* A full-screen editor (the campaign composer, from 900 px) covers the frame: the tabs go with the bar. */
-@media (min-width: 900px) { body:has(.campaign-compose-page) .app-tabs { display: none; } }
 /* The shell before the session answers (ShellSkeleton): the frame, the bar and the tabs' row at their own sizes, so the
    dashboard arrives into the place already kept for it. */
 .shell-skeleton .topbar__end { gap: var(--space-12); padding-right: var(--space-8); }
 .shell-skeleton .app-tabs__list { align-items: center; gap: var(--space-24); padding-inline: var(--space-24); overflow: hidden; }
+/* Switching theme (lib/theme.tsx): every colour changes in the same frame; nothing fades across on a transition of its own. */
+:root[data-theme-switch] *, :root[data-theme-switch] *::before, :root[data-theme-switch] *::after { transition: none !important; }
+/* The focus ring is for someone moving with the keyboard (lib/focus.ts): a key that isn't a move (Escape closing a menu
+   or a dialog, Enter on a button) hands focus on without a ring, as a click does. */
+:root[data-focus-quiet] :focus-visible, :root[data-focus-quiet] :focus-visible::before { outline-color: var(--color-transparent) !important; }

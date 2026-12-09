@@ -301,8 +301,10 @@ export function AppShell() {
     shortcut: goKeys[path] ? { keys: ['G', goKeys[path]], label: `G then ${goKeys[path]}` } : undefined, run: () => navigate(path) })), [commandLinks.map(([path, title]) => `${path}:${title}`).join('\n'), access.canAdminister, navigate]) // eslint-disable-line react-hooks/exhaustive-deps
   const ordered = groups.flatMap(([name]) => links.filter(([path]) => groupOf(path) === name))
   const overlays = <><AgentWaiting />{connectHost}{support.mode && <><SupportLauncher chat={support} /><SupportHost chat={support} /></>}{notesOn && <UiNotesLayer />}<CommandMenu open={commandOpen} onOpenChange={setCommandOpen} pages={commands} help={help} signOut={signOut} /></>
-  const main = <main ref={content} id="main-content" className="page-surface" tabIndex={-1}>{session?.notice && <div className="page-notice"><Alert tone="danger" title="Invitation not accepted" onDismiss={session.dismissNotice}>{session.notice}</Alert></div>}
-    <Notices />
+  // Notices are the shell's, under the tabs and over the page: in one place on every page, so going from one page to
+  // another never moves them (a page's own padding would: Overview's and Logs' run edge to edge, the rest keep a margin).
+  const notices = <div className="app-notices">{session?.notice && <div className="page-notice"><Alert tone="danger" title="Invitation not accepted" onDismiss={session.dismissNotice}>{session.notice}</Alert></div>}<Notices /></div>
+  const main = <main ref={content} id="main-content" className="page-surface" tabIndex={-1}>
     <ChunkFallback.Provider value={<RouteSkeleton />}><Suspense fallback={<RouteSkeleton />}>
       {needsRegion && regions.isError && !regions.data ? <ErrorState error={regions.error} onRetry={() => regions.refetch()} />
         : needsRegion && (regions.isPending ? !regionId : !current && enabled.length > 0) ? <RouteSkeleton />
@@ -330,6 +332,7 @@ export function AppShell() {
     <div className="app-panel">
       {/* Members see every page: owner and admin ones carry a lock and explain who can use them. */}
       <div className="app-tabs"><ShellTabs links={ordered} on={on} locked={locked} intent={intent} /></div>
+      {notices}
       {main}
     </div>
     {overlays}
