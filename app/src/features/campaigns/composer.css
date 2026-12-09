@@ -31,7 +31,7 @@
 .composer-document .tiptap.ProseMirror[data-editor-theme-scope] > .node-container { box-sizing: border-box; padding: var(--space-16) 0 var(--space-40); }
 .composer-document .tiptap * { font-family: var(--font-email); }
 .composer-document .tiptap:focus-visible { outline: none; }
-:is([data-re-link-selector-input], [data-re-link-bm-input], [data-re-btn-bm-input], [data-re-img-bm-input]):focus-visible { box-shadow: none; background-color: var(--color-overlay-hover); }
+:is([data-re-link-selector-input], [data-re-link-bm-input], [data-re-btn-bm-input], [data-re-img-bm-input]):focus-visible { box-shadow: none; background-color: var(--color-hover); }
 body:has(.email-composer[data-inactive]) :is([data-re-bubble-menu], [data-re-slash-command]) { visibility: hidden; pointer-events: none; }
 /* The slash menu is placed in a wrapper on the page's body: lift it over the studio, which covers the page from 900 px. */
 body > div:has(> [data-re-slash-command]) { z-index: 90; }
@@ -86,20 +86,21 @@ body > div:has(> [data-re-slash-command]) { z-index: 90; }
 .composer-inspector :is([data-re-inspector-number], [data-re-inspector-color-control]) { display: flex; align-items: center; width: 100%; height: var(--control-height); padding-inline: var(--space-8); gap: var(--space-6); }
 .composer-inspector select[data-re-inspector-select] { width: 100%; height: var(--control-height); padding-inline: var(--space-8); font: inherit; font-size: var(--text-xs); }
 .composer-inspector :is([data-re-inspector-input], [data-re-inspector-color-hex]) { border: 0; background: transparent; color: var(--color-text); }
-.composer-inspector :is([data-re-inspector-prop-row] [data-re-inspector-input], [data-re-inspector-number] [data-re-inspector-input], [data-re-inspector-color-control] [data-re-inspector-color-hex]) { flex: 1; width: 100%; min-width: 0; max-width: none; height: 100%; padding: 0; font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; }
+.composer-inspector :is([data-re-inspector-prop-row] [data-re-inspector-input], [data-re-inspector-number] [data-re-inspector-input], [data-re-inspector-color-control] [data-re-inspector-color-hex]) { flex: 1; width: 100%; min-width: 0; max-width: none; height: 100%; padding: 0; font-size: var(--text-xs); font-variant-numeric: tabular-nums; text-overflow: ellipsis; }
 /* A zero (no padding, no corner, no border) reads as nothing set, in the placeholder's ink like the effective values. */
 .composer-inspector :is(input, textarea)::placeholder, .composer-inspector [data-re-inspector-number] input[value='0']:not(:focus) { color: var(--color-faint); opacity: 1; }
 .composer-inspector [data-re-inspector-unit] { flex: none; width: auto; margin: 0; color: var(--color-muted); }
 .composer-inspector [data-re-inspector-icon-button] { display: grid; place-items: center; width: var(--control-height); height: var(--control-height); padding: 0; color: var(--color-muted); }
 /* A colour's swatch: a 16 px chip set off by the hairline the dashboard's swatches have, no ring of the input's own;
-   none set, it is the field's own fill with a slash. */
+   none set, it is the field's own fill, left empty as the hex field's placeholder is. */
 /* The swatch sits in a control's fill, a 2px track around it, so a white or panel-coloured choice still reads. */
 .composer-inspector [data-re-inspector-color-trigger] { flex: none; width: 16px; height: 16px; margin: 0; padding: 0; border: 0; border-radius: var(--radius-xs); background: var(--color-control); cursor: pointer; }
 .composer-inspector [data-re-inspector-color-trigger]::-webkit-color-swatch-wrapper { padding: var(--space-2); }
 .composer-inspector [data-re-inspector-color-trigger]::-webkit-color-swatch { border: 0; border-radius: var(--radius-2xs); }
 .composer-inspector [data-re-inspector-color-trigger]::-moz-color-swatch { margin: var(--space-2); border: 0; border-radius: var(--radius-2xs); }
-.composer-inspector [data-re-inspector-color-control]:has([data-re-inspector-color-hex]:placeholder-shown) [data-re-inspector-color-trigger]::-webkit-color-swatch { background: linear-gradient(to top right, transparent calc(50% - 0.5px), var(--color-muted) calc(50% - 0.5px) calc(50% + 0.5px), transparent calc(50% + 0.5px)) !important; }
-.composer-inspector [data-re-inspector-color-control]:has([data-re-inspector-color-hex]:placeholder-shown) [data-re-inspector-color-trigger]::-moz-color-swatch { background: linear-gradient(to top right, transparent calc(50% - 0.5px), var(--color-muted) calc(50% - 0.5px) calc(50% + 0.5px), transparent calc(50% + 0.5px)) !important; }
+/* None set: the native swatch's own black is cleared, so the field's fill shows as an empty chip. */
+.composer-inspector [data-re-inspector-color-control]:has([data-re-inspector-color-hex]:placeholder-shown) [data-re-inspector-color-trigger]::-webkit-color-swatch { background: transparent !important; }
+.composer-inspector [data-re-inspector-color-control]:has([data-re-inspector-color-hex]:placeholder-shown) [data-re-inspector-color-trigger]::-moz-color-swatch { background: transparent !important; }
 /* A value with a uniform or per-side choice: the value, then the choice at the row's end, one height, 4 px apart. */
 .composer-inspector [data-re-inspector-prop-row] > div:has(> [data-re-inspector-toggle-group]) { display: flex; align-items: center; gap: var(--space-4); }
 .composer-inspector [data-re-inspector-prop-row] > div:has(> [data-re-inspector-toggle-group]) > :first-child { flex: 1; }

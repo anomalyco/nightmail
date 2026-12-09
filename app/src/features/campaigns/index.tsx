@@ -471,16 +471,16 @@ function CampaignEditor({ initial, newsletter, fallbackRegion, preserveEditor }:
       <CampaignPresence present={present} room />
       {!phone && <ComposerSyncStatus state={syncState} label={syncLabel} title={syncTitle} onAction={syncActionable ? syncAction : undefined} disabled={pending} />}
       {phone ? <>
-        <Button variant="primary" disabled={blocked} loading={preparing} onClick={review}>Continue</Button>
+        <Button variant="primary" size="sm" disabled={blocked} loading={preparing} onClick={review}>Continue</Button>
         <DropdownMenu label="More actions" trigger={<IconButton label={syncActionable ? `More actions. ${syncLabel}` : 'More actions'} className="campaign-menu-trigger" data-state={syncActionable ? syncState : undefined}><MoreHorizontal size={16} /></IconButton>} items={[
           ...(syncActionable ? [{ label: `${syncLabel} · ${remote ? 'Choose' : error && !autosavePaused ? 'Details' : 'Retry'}`, hint: syncTitle, disabled: pending, onSelect: syncAction }] : []),
           // A new draft offers a template; once it has saved (named), a test send.
           ...(accepted ? [{ label: 'Send test', disabled: saveDisabled || pending || autosavePaused, onSelect: () => void save('test') }] : [{ label: 'Use a template', disabled: pending, onSelect: () => setTemplatesOpen(true) }]),
         ]} />
       </> : <>
-        {!accepted && <Button variant="ghost" disabled={pending} onClick={() => setTemplatesOpen(true)}>Use a template</Button>}
-        <Button variant="secondary" disabled={!accepted || blocked} title={!accepted ? `Name the ${thing} first` : undefined} onClick={() => save('test')}>Send test</Button>
-        <Button variant="primary" disabled={blocked} loading={preparing} onClick={review} aria-keyshortcuts="Meta+Enter Control+Enter" data-analytics="campaigns/review">Continue<kbd className="ui-kbd" aria-hidden="true">{modKey}↵</kbd></Button>
+        {!accepted && <Button variant="secondary" size="sm" disabled={pending} onClick={() => setTemplatesOpen(true)}>Use a template</Button>}
+        <Button variant="secondary" size="sm" disabled={!accepted || blocked} title={!accepted ? `Name the ${thing} first` : undefined} onClick={() => save('test')}>Send test</Button>
+        <Button variant="primary" size="sm" disabled={blocked} loading={preparing} onClick={review} aria-keyshortcuts="Meta+Enter Control+Enter" data-analytics="campaigns/review">Continue<kbd className="ui-kbd" aria-hidden="true">{modKey}↵</kbd></Button>
       </>}
     </>} />
     {options.isError && <ErrorState error={options.error} onRetry={() => options.refetch()} />}
@@ -602,7 +602,7 @@ function CampaignControlFallback({ id, state, error, refreshing, onRetry }: { id
   }
   return <div className="campaign-review">
     <CampaignBar back={state.archivedAt ? '/campaigns?archived=true' : '/campaigns'} crumb={null} title={<h1 className="studio-title">Campaign</h1>} status={<StatusBadge status={campaignDisplayStatus(state)} />}
-      actions={<ButtonLink to={campaignLogs(id)}>View logs</ButtonLink>} />
+      actions={<ButtonLink size="sm" to={campaignLogs(id)}>View logs</ButtonLink>} />
     <div className="campaign-review__body stack">
       <div className="campaign-scheduled" data-tone="warning" role="status">
         <div className="campaign-scheduled__text">
@@ -1100,7 +1100,7 @@ function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, 
     ...(unreadNote ? [['warning', unreadNote] as ['warning', ReactNode]] : []),
     ...(error ? [['danger', error] as ['danger', ReactNode]] : []),
   ]
-  const bar = <CampaignBar back={campaign.archivedAt ? '/campaigns?archived=true' : issueOf ? newsletterPath(issueOf.id) : '/campaigns'} crumb={null} title={<h1 className="studio-title">{campaign.name}</h1>} status={<StatusBadge status={campaignDisplayStatus(campaign)} />} steps={draft && <CampaignSteps step="review" writeTo={campaignRoute(campaign, 'edit')} />} actions={<><CampaignPresence present={present} room={draft} />{stale && <span className="campaign-note" data-tone="warning" title="Showing the last available counts.">Couldn’t refresh</span>}{!campaignEditable(campaign) && !finished && sentSomething && <ButtonLink to={`/logs?campaign=${encodeURIComponent(campaign.id)}`}>View logs</ButtonLink>}{campaign.archivedAt && <CampaignArchiveButton campaign={campaign} />}</>} />
+  const bar = <CampaignBar back={campaign.archivedAt ? '/campaigns?archived=true' : issueOf ? newsletterPath(issueOf.id) : '/campaigns'} crumb={null} title={<h1 className="studio-title">{campaign.name}</h1>} status={<StatusBadge status={campaignDisplayStatus(campaign)} />} steps={draft && <CampaignSteps step="review" writeTo={campaignRoute(campaign, 'edit')} />} actions={<><CampaignPresence present={present} room={draft} />{stale && <span className="campaign-note" data-tone="warning" title="Showing the last available counts.">Couldn’t refresh</span>}{!campaignEditable(campaign) && !finished && sentSomething && <ButtonLink size="sm" to={`/logs?campaign=${encodeURIComponent(campaign.id)}`}>View logs</ButtonLink>}{campaign.archivedAt && <CampaignArchiveButton campaign={campaign} />}</>} />
   const dialogs = <>
     <ConfirmDialog open={confirmation !== null} onOpenChange={open => { if (!open && !sendMutation.isPending) setConfirmation(null) }} title={confirmation?.mode === 'schedule' ? `Schedule this ${thing}?` : `Send this ${thing} now?`} description={confirmation?.mode === 'schedule' ? `Send “${campaign.name}”${origin} to ${recipients}${audienceName} on ${utcLabel(confirmation.scheduledAt!)} (${localLabel(confirmation.scheduledAt!)}).${paceSummary(confirmation)}${cost}${noticeNote}${scoreNote} You can change this until sending starts.` : `Send “${campaign.name}”${origin} to ${recipients}${audienceName} now.${paceSummary(confirmation)}${cost}${noticeNote}${scoreNote} You can’t undo this.`} confirmLabel={confirmation?.mode === 'schedule' ? 'Schedule' : 'Send now'} onConfirm={confirmSend} pending={sendMutation.isPending} />
     {draft && testOpen && <TestEmailDialog campaign={campaign} open={testOpen} onOpenChange={setTestOpen} />}

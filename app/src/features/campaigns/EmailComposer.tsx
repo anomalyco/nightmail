@@ -23,8 +23,8 @@ type Draft = ComposedDraft
 export type EmailComposerRef = { prepare: () => Promise<Draft> }
 // personalize offers {{placeholder}} insertions. The composer sits in the campaign studio (campaigns.css): from 900 px its
 // tools are a floating rail at the desk's left edge (Text, Image, Components, Variables, then formatting, Undo and Redo,
-// and Style), and from 1150 px the Style panel is docked open at the right edge; below 900 px the tools are a
-// toolbar on the sheet and the panel opens over the page.
+// and Style), and from 900 px the Style panel docks at the right edge; below 900 px the tools are a toolbar on the
+// sheet and the panel opens over the page.
 // knownAttachmentIds: the attachments of this draft's other versions (a merge can leave the form without an image the
 // body still shows); the composer looks there for an image's attachment when attachmentIds lacks it.
 type Props = { attachmentIds?: string[]; knownAttachmentIds?: string[]; attachmentApi?: AttachmentApi; initialHtml: string; disabled?: boolean; personalize?: boolean; onReady: () => void; onDirty: () => void; onAttach?: () => void; onBusy?: (busy: boolean) => void }
@@ -126,7 +126,7 @@ export const EmailComposer = forwardRef<EmailComposerRef, Props>(function EmailC
   const [error, setError] = useState('')
   const railed = useMediaQuery('(min-width: 900px)')
   const wide = useMediaQuery('(min-width: 1150px)')
-  // The Style panel starts closed so cold load has no empty inspector stub; opening docks it from 1150 px.
+  // The Style panel starts closed so cold load has no empty inspector stub; opening docks it from 900 px.
   const [panelShown, setPanelChoice] = useState(false)
   const docked = wide && panelShown
   // Below 900 px the panel is a bottom sheet: closing slides it down before it goes (composer.css's sheet-out).

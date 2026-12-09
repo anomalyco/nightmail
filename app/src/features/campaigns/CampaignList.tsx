@@ -8,7 +8,7 @@ import { useNewsletters } from '../newsletters/shared'
 import { composer } from './composer-chunk'
 import { onIdle, warmCampaignEditor } from './composer-content'
 import { campaignEditable, type Campaign } from '../../data/types'
-import { SearchField, Button, DataTable, EmptyState, ErrorState, Pagination, PaginationSkeleton, Select, StatusBadge } from '../../components/ui'
+import { SearchField, Button, DataTable, EmptyState, ErrorState, Pagination, Select, StatusBadge } from '../../components/ui'
 import { date, number, percent, shortDateTime, time } from '../../lib/format'
 import { campaignColumns } from './skeletons'
 import { useSearchDraft } from '../../lib/pagination'
@@ -85,7 +85,7 @@ export function CampaignsPage() {
         { ...campaignColumns[5], render: row => { const at = row.scheduledAt || row.updatedAt; return <span className="muted campaign-activity" title={`${date(at)} · ${time(at)} UTC`}>{shortDateTime(at)}</span> }, cardRender: row => (row.scheduledAt ? 'Sends ' : '') + date(row.scheduledAt || row.updatedAt, { month: 'short', day: 'numeric', timeZone: 'UTC' }) },
         { ...campaignColumns[6], render: row => <CampaignArchiveButton campaign={row} compact onSuccess={() => filter('page', '')} /> },
       ]} />
-      {query.isPending ? <PaginationSkeleton /> : <Pagination page={query.data.page} pageSize={query.data.pageSize} total={query.data.total} nextCursor={query.data.nextCursor} count={query.data.items.length} onPageChange={value => setParams(previous => { const next = new URLSearchParams(previous); next.set('page', String(value)); return next })} />}
+      {!query.isPending && <Pagination page={query.data.page} pageSize={query.data.pageSize} total={query.data.total} nextCursor={query.data.nextCursor} count={query.data.items.length} onPageChange={value => setParams(previous => { const next = new URLSearchParams(previous); next.set('page', String(value)); return next })} />}
     </>}
   </div>
 }
