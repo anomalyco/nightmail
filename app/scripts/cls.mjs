@@ -1,7 +1,7 @@
 // CLS gate: cumulative layout shift on every main dashboard page, light and dark, on a cold full load and on in-app
 // navigation, over a throttled network with slow API responses that arrive out of order (web fonts load before any text,
 // the same way every run; CLS_FONTS=late delays them instead); the main pages again on a
-// phone (390 × 844, touch: the tab bar, cards and native selects). Fails when any page's CLS
+// phone (390 × 844, touch: the scrolling row of tabs, cards and native selects). Fails when any page's CLS
 // exceeds 0.001 (or a page errors). The longest task during each in-app navigation is reported, not gated: on CI's
 // shared runner the composer and rules chunks measured 105–179 ms between runs of the same page, too close to a
 // 200 ms budget to fail on without flakes.
@@ -39,7 +39,7 @@
 // ci.yml runs it in one shard after the rest, from when a build chose its homepage with VITE_HOME): signed out, playing
 // `alone`; signed in and its button to Overview, `still`.
 //
-// Dialogs (`dialog`): once the page has settled, the control whose text starts with `dialog` opens its dialog (a bottom
+// Dialogs (`dialog`): once the page has settled, the control whose text starts with `dialog` (or, for an icon alone, whose label is it) opens its dialog (a bottom
 // sheet on a phone), and the measurement covers the load and the open dialog together, once its entrance has ended.
 //
 // Every measurement also checks the masked addresses on its page (lib/private-address.ts): nothing of a seeded address
@@ -505,9 +505,9 @@ const pages = ids => [
   // Before the first grade: the card's sentence, the explainer's progress, and the evaluation as the daily limit.
   ['Overview · sender score dialog · not graded', '/overview', { user: 'nia', dialog: 'Sender score' }],
   ['Overview · daily limit dialog · evaluation', '/overview', { user: 'nia', dialog: 'Daily limit' }],
-  // Connect your agent: the sidebar's row on a desktop, More's on a phone. The agents list loads (and polls) inside a
-  // dialog of fixed height. More itself: the rest of the pages, Connect your agent, Help and Sign out, and the footer.
-  ['Overview · connect agent dialog', '/overview', { dialog: 'Connect your agent' }],
+  // Connect your agent: in More, at the top bar's end (a menu on a desktop, a sheet on a phone). The agents list loads (and
+  // polls) inside a dialog of fixed height. More itself, on a phone: Connect your agent, the theme, Help and Sign out, and the footer.
+  ['Overview · connect agent dialog', '/overview', { menu: ['More', 'Connect your agent', 'Connect your agent'] }],
   ['Overview · connect agent sheet', '/overview', { menu: ['More', 'Connect your agent', 'Connect your agent'], phoneOnly: true }],
   ['Overview · More sheet', '/overview', { dialog: 'More', phoneOnly: true }],
   // ⌘K, from the command bar's field: the command menu over Logs, its whole list (pages, then actions) at a fixed height.
@@ -1519,7 +1519,7 @@ async function measure(browser, job, fx) {
           && await page.waitForFunction(() => [...document.querySelectorAll('[role=menuitem], .ui-action-sheet__item')].find(el => el.getClientRects().length && el.textContent.trim() === 'Help'), null, { timeout: 10_000 }).then(item => item.evaluate(el => { el.click(); return true; }), () => false)
         : await page.evaluate(() => { const button = document.getElementById('support-trigger'); button?.click(); return Boolean(button); })
           // A phone or tablet has Help in More.
-          || await page.evaluate(() => { const more = [...document.querySelectorAll('.tab-bar button')].find(el => el.getAttribute('aria-label') === 'More'); more?.click(); return Boolean(more); })
+          || await page.evaluate(() => { const more = [...document.querySelectorAll('.topbar button')].find(el => el.getAttribute('aria-label') === 'More'); more?.click(); return Boolean(more); })
             && await page.waitForFunction(() => [...document.querySelectorAll('.more-sheet__link')].find(el => el.getClientRects().length && el.textContent.trim() === 'Help'), null, { timeout: 10_000 }).then(item => item.evaluate(el => { el.click(); return true; }), () => false);
       if (!opened) problems.push('no Help button');
       else await page.waitForFunction(() => document.querySelector('#support-panel[data-open]:not([data-busy])') && !document.querySelector('#support-panel .support-caret'), null, { timeout: 30_000, polling: 100 });
@@ -1533,7 +1533,8 @@ async function measure(browser, job, fx) {
       } else if (job.device === 'phone') problems.push(`no disclosure “${job.disclose}”`);
     }
     if (job.dialog) {
-      const opened = await page.evaluate(label => { const el = [...document.querySelectorAll('button')].find(el => el.getClientRects().length && el.textContent.trim().startsWith(label)); el?.click(); return Boolean(el); }, job.dialog);
+      // By its words, or (a button that is an icon alone: More, in the top bar) by its label.
+      const opened = await page.evaluate(label => { const buttons = [...document.querySelectorAll('button')].filter(el => el.getClientRects().length); const el = buttons.find(el => el.textContent.trim().startsWith(label)) ?? buttons.find(el => el.getAttribute('aria-label') === label); el?.click(); return Boolean(el); }, job.dialog);
       if (!opened) problems.push(`no control “${job.dialog}”`);
       else {
         const dialog = await page.waitForSelector('[role=dialog][data-state=open]', { timeout: 10_000 }).catch(() => { problems.push(`“${job.dialog}” opened no dialog`); return null; });

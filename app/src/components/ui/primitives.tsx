@@ -406,9 +406,9 @@ export function Alert({ tone = 'neutral', title, children, onDismiss, timer, ...
   const body = children !== null && children !== undefined && children !== false && children !== ''
   return <div data-component="Alert" {...rest} className={cx('ui-alert', `ui-tone--${tone}`)} role={tone === 'danger' ? 'alert' : 'status'}><div>{title && <div className="ui-alert__title">{title}</div>}{body && <div>{children}</div>}</div>{onDismiss && <IconButton label="Dismiss notification" onClick={onDismiss}><Icon icon={X} size="md" /></IconButton>}{timer && <span className="ui-alert__timer" aria-hidden="true" style={{ animationDuration: `${timer.duration}ms`, animationPlayState: timer.paused ? 'paused' : 'running' }} />}</div>;
 }
-/** `icon`: an optional static 32px mark over the title, muted. One action at most. */
+/** `icon`: an optional static 16px mark over the title, muted. One action at most. */
 export function EmptyState({ title, description, action, icon, headingAs: Heading = 'h3' }: { title: string; description?: string; action?: ReactNode; icon?: LucideIcon; headingAs?: 'h1' | 'h3' }) {
-  return <div data-component="EmptyState" className="ui-empty-state">{icon && <Icon icon={icon} size="xl" tone="muted" className="ui-empty-state__icon" />}<Heading>{title}</Heading>{description && <p className="muted">{description}</p>}{action && <div className="ui-empty-state__action">{action}</div>}</div>;
+  return <div data-component="EmptyState" className="ui-empty-state">{icon && <Icon icon={icon} size="md" tone="muted" className="ui-empty-state__icon" />}<Heading>{title}</Heading>{description && <p className="muted">{description}</p>}{action && <div className="ui-empty-state__action">{action}</div>}</div>;
 }
 // An API error's message is plain language; its `reference` (code and request ID) follows as secondary detail for support.
 export function ErrorText({ error, fallback = tryAgain }: { error: unknown; fallback?: string }) {

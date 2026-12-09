@@ -13,6 +13,26 @@ export function ListPage({ header, tabs, toolbar, pagination, children, classNam
   return <div data-component="ListPage" className={cx('ui-list-page', className)}>{header}{tabs}{toolbar}{children}{pagination}</div>;
 }
 
+/** A card, the dashboard's one surface for a group of things on a page: a faint border and one step of fill, 16px inside.
+ *  `settings`: a settings card, 20px inside, its SettingRow children parted by hairlines. */
+export function Panel({ as: Tag = 'div', settings = false, className, children, ...rest }: { as?: 'div' | 'section' | 'article' | 'aside'; settings?: boolean; className?: string; children: ReactNode } & Omit<HTMLAttributes<HTMLElement>, 'className' | 'children'>) {
+  return <Tag data-component="Panel" {...rest} className={cx('ui-panel', settings && 'ui-panel--settings', className)}>{children}</Tag>;
+}
+
+/** One setting in a settings Panel: what it is (a title over one muted line) on the left, its control on the right; on
+ *  a phone the control drops under its label. */
+export function SettingRow({ title, description, children, id, className }: { title: ReactNode; description?: ReactNode; children?: ReactNode; id?: string; className?: string }) {
+  return <div data-component="SettingRow" id={id} className={cx('ui-setting-row', className)}>
+    <div className="ui-setting-row__text"><div className="ui-setting-row__title">{title}</div>{description != null && <p className="ui-setting-row__description">{description}</p>}</div>
+    {children != null && <div className="ui-setting-row__control">{children}</div>}
+  </div>;
+}
+
+/** A page's main column with a rail beside it from 1280 px (352px, 56px from the column); under it below that. */
+export function PageColumns({ rail, children, className }: { rail: ReactNode; children: ReactNode; className?: string }) {
+  return <div data-component="PageColumns" className={cx('ui-page-columns', className)}><div className="ui-page-columns__main">{children}</div><aside className="ui-page-columns__rail">{rail}</aside></div>;
+}
+
 /** A list's one row of controls: the search fills the free width, then the filters (selects), then trailing utilities
  *  (`end`: an export or settings icon button). On a phone the search takes its own row. */
 export function ListToolbar({ search, filters, end, className }: { search?: ReactNode; filters?: ReactNode; end?: ReactNode; className?: string }) {

@@ -3,7 +3,7 @@
 // opts in with .ui-scroll-fade. The page's own scroll (.page-surface) has no fade. The fade masks the whole element, its
 // background, border and shadow too, so a surface with a shadow scrolls an inner .ui-popover-scroll instead.
 const FADES = [
-  '.ui-scroll-fade', '.ui-dialog__body', '.ui-sheet__body', '.ui-table-scroll', '.ui-tabs', '.sidebar', '.support-log', 'pre',
+  '.ui-scroll-fade', '.ui-dialog__body', '.ui-sheet__body', '.ui-table-scroll', '.ui-tabs', '.app-tabs__list', '.support-log', 'pre',
   '.limits-table-scroll', '.docs-table-scroll', '.legal-table', '.docs-install > code', '.developer-url > code',
   '.ui-subnav__scroll', '.legal-rail', '.mailbox-threads', '.mailbox-reader',
   '.template-picker', '.settings-key-domain-options', '.ritual-diff', '.ui-popover-scroll',

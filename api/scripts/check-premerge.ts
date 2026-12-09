@@ -493,8 +493,8 @@ if (args[0] === 'versions') console.log(JSON.stringify(${JSON.stringify(version)
   }
 }
 
-// 10. Design rules (app/design-lint.config.ts): borderless, no focus rings, one surface step, tokens for colour, spacing,
-// radius and type, Inter and OpenTUI Mono, Lucide icons, full-width pages, whole labels. app/scripts/design-lint prints
+// 10. Design rules (app/design-lint.config.ts): flat, sentence case, mono only for code, tokens for colour, spacing,
+// radius, type and fonts, Lucide icons, page widths from the page tokens, whole labels. app/scripts/design-lint prints
 // the counts by rule and the first violations, each with why and what to use instead. Rules at level 'report' never
 // fail; one set to 'error' fails here on its first violation.
 {
