@@ -2725,6 +2725,19 @@ export type CampaignDelivery = {
          * When present, the daily pacing window is the shared link allowance, or the link record is held for operator review.
          */
         linkHold?: 'daily_budget' | 'blocklist';
+        /**
+         * Present when linkHold is daily_budget: this workspace’s daily recipient share today and at the next 00:00 UTC reset.
+         */
+        linkDaily?: {
+            /**
+             * This workspace’s share of the shared link domain’s allowance today.
+             */
+            today: number;
+            /**
+             * This workspace’s share of the shared link domain’s allowance at the next 00:00 UTC reset.
+             */
+            next: number;
+        };
         until: string;
     } | null;
     /**
@@ -2757,7 +2770,28 @@ export type CampaignSendEstimate = {
     ratePerSecond: number | null;
     ramp: CampaignRamp;
     /**
-     * How long releasing the recipients left takes from when it starts (the campaign's last change, updatedAt, or scheduledAt): from the ramp, the daily cap (pacing.perDay), the rate share and the region's send rate. A draft is estimated without a daily cap at the full rate. An estimate: it assumes clean, prompt feedback and leaves out the list probe's wait, quota holds and other mail sharing the rate. Null when it cannot be told (no audience count or send rate yet).
+     * Present when the campaign’s links go on the shared link domain and this workspace’s remaining share on the first day it sends is smaller than the recipient count.
+     */
+    linkAllowance?: {
+        /**
+         * This workspace’s share of the shared link domain’s allowance on the first day it sends.
+         */
+        today: number;
+        /**
+         * Recipients left in this workspace’s own share on the first day it sends (today’s share minus this workspace’s use today, or the full share for a future scheduled day).
+         */
+        left: number;
+        /**
+         * This workspace’s share of the shared link domain’s allowance at the next 00:00 UTC reset after the first day it sends.
+         */
+        next: number;
+        /**
+         * Estimated UTC days to release the remaining recipients under the shared link warm-up allowance, capped at 60.
+         */
+        days: number;
+    };
+    /**
+     * How long releasing the recipients left takes from when it starts (the campaign's last change, updatedAt, or scheduledAt): from the ramp, the daily cap (pacing.perDay), the shared link domain's daily allowance when it applies, the rate share and the region's send rate. A draft is estimated without a daily cap at the full rate. An estimate: it assumes clean, prompt feedback and leaves out the list probe's wait, quota holds and other mail sharing the rate. Null when it cannot be told (no audience count or send rate yet).
      */
     seconds: number | null;
     /**
