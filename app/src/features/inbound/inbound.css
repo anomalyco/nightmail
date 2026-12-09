@@ -143,6 +143,8 @@ ul.mailbox-attachments button:focus-visible { background: var(--color-control-fo
 .alias-list__note { color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
 /* The remove button is one box in both lists, on the column's edge where Aliases and Wildcards line up. */
 .alias-list .ui-icon-button, .addr-patterns li .ui-icon-button { flex: none; width: var(--control-height-sm); margin-inline-end: 0; }
+/* An alias without a note still ends in its button's column, on the edge the wildcards' buttons keep. */
+.alias-list li > .ui-icon-button { grid-column: 3; }
 .alias-list + .alias-add { margin-top: var(--space-4); }
 .alias-add { display: flex; gap: var(--space-8); }
 .alias-input { display: flex; align-items: center; flex: 1; font-family: var(--font-code); cursor: text; }

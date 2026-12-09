@@ -53,7 +53,8 @@
   .ov-start__steps { grid-template-columns: minmax(0, 1fr); grid-auto-rows: calc(var(--control-height-sm) + var(--space-12)); gap: 0; }
   .ov-step { grid-template-columns: 20px minmax(0, 1fr) auto; grid-template-rows: auto; align-items: center; align-content: center; column-gap: var(--space-8); }
   /* The title reads whole: the row is laid out so it fits a 375px phone, with no fade at its end. */
-  .ov-step__title { overflow: visible; mask-image: none; }
+  /* A row's title is the page's own size here, so it and its button share a phone's width without meeting. */
+  .ov-step__title { overflow: visible; mask-image: none; font-size: var(--text-md); }
   .ov-step > :not(.ov-step__mark) { grid-column: auto; }
   .ov-step__line { display: none; }
   .ov-step__do { margin: 0; }

@@ -16,6 +16,8 @@
   .onboarding-shell .agent-waiting { bottom: calc(env(safe-area-inset-bottom) + var(--leading-sm) + var(--space-8) + var(--space-12) + var(--space-16)); }
   .onboarding-shell.onboarding-shell--support .agent-waiting { bottom: calc(env(safe-area-inset-bottom) + 2 * var(--frame-pad) + 2 * var(--space-16) + var(--space-16)); }
 }
+/* On a phone the strip takes two lines under the panel: the card rests above both. */
+@media (max-width: 640px) { .onboarding-shell .agent-waiting, .onboarding-shell.onboarding-shell--support .agent-waiting { bottom: calc(env(safe-area-inset-bottom) + 2 * var(--leading-sm) + var(--space-8) + var(--space-8) + var(--space-12)); } }
 .onboarding-header .wordmark, .onboarding-header .theme-toggle { position: relative; inset: auto; }
 .onboarding-signout > svg { display: none; }
 .onboarding-header-actions { display: flex; align-items: center; gap: var(--space-8); min-width: 0; }

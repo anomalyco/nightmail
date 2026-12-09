@@ -371,13 +371,15 @@ button.review-stage__head { cursor: pointer; }
 .review-stage__summary, .review-stage__footer > .ui-button { direction: rtl; unicode-bidi: plaintext; }
 @media (hover: hover) and (pointer: fine) { .review-stage:not([data-open]) .review-stage__head:hover .review-stage__title { text-decoration: underline; text-underline-offset: 3px; } }
 .review-stage__head:focus-visible .review-stage__title { text-decoration: underline; text-underline-offset: 3px; }
-.review-stage__body { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: auto; opacity: 0; transition: opacity 240ms ease-out; }
+.review-stage__body { display: flex; flex-direction: column; flex: 1; min-height: 0; opacity: 0; transition: opacity 240ms ease-out; }
 .review-stage:not([data-open]) .review-stage__body { display: none; }
 @starting-style { .review-stage[data-open] .review-stage__body { opacity: 0; } }
 .review-stage[data-open] .review-stage__body { opacity: 1; }
 /* A stage's content takes the card's own 20px padding, so its fields line up with its head's mark. */
-.review-stage__content { display: flex; flex-direction: column; gap: var(--space-16); padding: var(--space-4) var(--space-20) 0; }
-.review-stage__footer { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-16); flex: none; padding: var(--space-16) var(--space-20) var(--space-20); }
+/* The step's content scrolls; its footer (Next, Send) is the card's foot under a hairline and never scrolls away, so the
+   action is in view however long the step is. */
+.review-stage__content { display: flex; flex-direction: column; gap: var(--space-16); flex: 1; min-height: 0; overflow: auto; padding: var(--space-4) var(--space-20) var(--space-20); }
+.review-stage__footer { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-16); flex: none; padding: var(--space-12) var(--space-20); border-top: 1px solid var(--color-border-muted); }
 .review-stage__footer .campaign-notes { flex: 1; }
 /* A required notice's confirmation sits beside Send; on a phone it has its own line above it. */
 @media (max-width: 640px) { .review-stage__footer:has(.review-confirm) { flex-wrap: wrap; } .review-confirm { flex-basis: 100%; } }
@@ -402,11 +404,13 @@ button.review-stage__head { cursor: pointer; }
   .review-stages { flex: none; padding: var(--space-16); }
   .review-stage, .review-stage[data-open] { flex: none; }
   .review-stage:not([data-open]) .review-stage__body { display: none; }
+  .review-stage__content { overflow: visible; }
   .review-stage .campaign-audience-picker, .review-message { grid-template-columns: minmax(0, 1fr); }
   .review-stage__summary { display: none; }
   /* A draft's review fills the screen as it does on a desktop: the open stage takes the rest and scrolls inside. */
   .campaign-review--draft .review-stages { flex: 1; min-height: 0; }
   .campaign-review--draft .review-stage[data-open] { flex: 1 1 0; }
+  .campaign-review--draft .review-stage__content { overflow: auto; }
 }
 .app-shell--compact .page-surface:has(.campaign-review--draft) { height: calc(100dvh - var(--chrome-height) - var(--frame-pad) - env(safe-area-inset-top) - env(safe-area-inset-bottom)); min-height: 0; overflow: hidden; }
 @media (prefers-reduced-motion: reduce) { .review-stage { transition: none; } }
