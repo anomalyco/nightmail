@@ -2,7 +2,7 @@
    one row, and the preview (.ev): a switcher, then a caption over each column and the columns of frames (.email-frame,
    EmailFrame.tsx). */
 .ei-retry { margin-top: var(--space-8); }
-:is(.ss, .ev) code { font-family: var(--font-mono); font-size: var(--text-sm); }
+:is(.ss, .ev) code { font-family: var(--font-code); font-size: var(--text-sm); }
 .ei-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--tone-marker); }
 .ei-clear { display: flex; align-items: center; gap: var(--space-8); color: var(--color-success); }
 
@@ -60,7 +60,7 @@ a.ss__fix:focus-visible > svg { color: var(--color-text); }
 .ei-evidence { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-4) var(--space-12); margin: 0; font-size: var(--text-xs); }
 .ei-evidence > div { display: contents; }
 .ei-evidence dt { color: var(--color-muted); }
-.ei-evidence dd { margin: 0; font-family: var(--font-mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.ei-evidence dd { margin: 0; font-family: var(--font-code); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .ei-finding__rule { color: var(--color-faint); font-size: var(--text-xs); }
 .ei-notes { display: flex; flex-direction: column; gap: var(--space-8); }
 .ei-notes .ei-finding__title { font-weight: var(--font-weight-regular); }

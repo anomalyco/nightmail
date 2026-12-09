@@ -45,7 +45,9 @@ html, .page-surface { scroll-padding-block: var(--focus-reach); }
 .ui-button svg { flex-shrink: 0; }
 /* A button is the Console's: neutral (the panel's fill under a hairline), the primary a contrast fill with white text
    (#242424 on light, #5C5C5C on dark), a ghost no fill or line until pointed at, danger a neutral button in the danger ink. */
-.ui-button--primary { border-color: var(--color-transparent); background: var(--color-accent); color: var(--color-on-accent); }
+.ui-button--primary { border-color: var(--color-primary-border); background: var(--color-primary); color: var(--color-on-primary); }
+/* Disabled: half strength; a primary, which is a fill, 40%, as the Console dims its own. */
+.ui-button--primary:is(:disabled, [aria-disabled='true']) { opacity: .4; }
 .ui-button--ghost:not(.ui-icon-button) { color: var(--color-accent-text); }
 .ui-button--danger { color: var(--color-danger); }
 .ui-button--ghost { border-color: var(--color-transparent); background: var(--color-transparent); color: var(--color-muted); }
@@ -53,17 +55,19 @@ html, .page-surface { scroll-padding-block: var(--focus-reach); }
 /* Hover fills only where a pointer can hover: on a touch screen a tap would leave them stuck on the control. */
 @media (hover: hover) and (pointer: fine) { .ui-button--secondary:hover:not(:disabled, [aria-disabled='true']), .ui-button--danger:hover:not(:disabled, [aria-disabled='true']) { background: var(--color-button-hover); } }
 @media (hover: hover) and (pointer: fine) { .ui-button--ghost:hover:not(:disabled, [aria-disabled='true']) { background: var(--color-hover); color: var(--color-text); } .ui-button--ghost:not(.ui-icon-button):hover:not(:disabled, [aria-disabled='true']) { color: var(--color-accent-text); } }
-@media (hover: hover) and (pointer: fine) { .ui-button--primary:hover:not(:disabled, [aria-disabled='true']) { background: var(--color-accent-hover); } }
+@media (hover: hover) and (pointer: fine) { .ui-button--primary:hover:not(:disabled, [aria-disabled='true']) { background: var(--color-primary-hover); } }
 a.ui-button:focus-visible { text-decoration: none; }
 .ui-button--ghost:active:not(:disabled, [aria-disabled='true']) { background-color: var(--color-pressed); }
 :is(.ui-button--secondary, .ui-button--danger):active:not(:disabled, [aria-disabled='true']) { background-color: var(--color-button-pressed); }
-.ui-button--primary:active:not(:disabled, [aria-disabled='true']) { background: var(--color-accent-pressed); }
+.ui-button--primary:active:not(:disabled, [aria-disabled='true']) { background: var(--color-primary-pressed); }
 .ui-icon-button { width: var(--control-height); padding: 0; }
 .ui-icon-button.ui-button--sm { width: var(--control-height-sm); }
 .ui-input { --input-pad-x: var(--field-pad-x); display: block; width: 100%; min-width: 0; height: var(--control-height); border: 1px solid var(--color-field-border); border-radius: var(--radius-sm); padding: 0 var(--input-pad-x); appearance: none; -webkit-appearance: none; background: var(--color-field); color: var(--color-text); font: inherit; line-height: var(--leading-sm); transition: background-color 85ms ease-out, border-color 85ms ease-out; }
 @media (hover: hover) and (pointer: fine) { .ui-input:hover:not(:disabled):not([aria-invalid='true']):not(:focus) { background-color: var(--color-field-hover); } }
 .ui-input:is(:focus, :focus-visible) { border-color: var(--color-focus); }
 button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-border); }
+/* Every field shows focus the same way, a select's button too: its edge in the focus blue, no ring outside it. */
+.ui-input:focus-visible { outline: none; }
 .ui-input::placeholder { color: var(--color-faint); opacity: 1; }
 .ui-input:disabled { opacity: .5; cursor: not-allowed; }
 /* An invalid field: a danger outline, its message in red under it (.ui-field__error). */
@@ -112,6 +116,8 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 .ui-menu { min-width: 160px; }
 .ui-menu-icon { display: flex; width: var(--space-16); height: var(--space-16); flex-shrink: 0; align-items: center; justify-content: center; color: var(--color-muted); }
 .ui-menu-icon svg { width: var(--space-16); height: var(--space-16); stroke-width: 1.5; }
+/* An item without a glyph keeps no place for one. */
+.ui-menu-icon:empty { display: none; }
 /* A destructive item comes last and keeps the menu's own ink: red would draw the eye to the item reached for least. */
 /* Groups of a menu sit apart by a hairline across it. */
 .ui-menu-separator { height: 1px; margin: var(--space-2) calc(-1 * var(--space-2)); background: var(--color-border-muted); }
@@ -124,8 +130,8 @@ button.ui-input:focus:not(:focus-visible) { border-color: var(--color-field-bord
 .ui-checkbox > span { display: flex; }
 @media (hover: hover) and (pointer: fine) { .ui-checkbox[data-state='unchecked']:hover:enabled { border-color: var(--color-checkbox-focus); background: var(--color-field-hover); } .ui-checkbox[data-state='checked']:hover:enabled { background: var(--color-toggle-hover); } }
 /* A switch: a 24 × 16 track with 4px corners and a 12px thumb with 2px ones; on, the one blue. */
-.ui-switch { display: inline-flex; align-items: center; width: 24px; height: 16px; padding: var(--space-2); border: 0; border-radius: var(--radius-xs); background: var(--color-layer-4); flex-shrink: 0; transition: background var(--motion-duration); }
-.ui-switch[data-state='checked'] { background: var(--color-toggle); }
+.ui-switch { display: inline-flex; align-items: center; width: 24px; height: 16px; padding: var(--space-2); border: 0; border-radius: var(--radius-xs); background: var(--color-layer-4); box-shadow: inset 0 0 0 1px var(--color-border-strong); flex-shrink: 0; transition: background var(--motion-duration); }
+.ui-switch[data-state='checked'] { background: var(--color-toggle); box-shadow: none; }
 .ui-switch__thumb { width: 12px; height: 12px; border-radius: var(--radius-2xs); background: var(--color-on-toggle); transform: translateX(0); transition: transform var(--motion-duration); }
 .ui-switch__thumb[data-state='checked'] { transform: translateX(8px); }
 /* Tabs: no track under the strip; the selected tab alone carries its marker (or, in a segmented switch, a solid fill). */
@@ -180,38 +186,42 @@ a.ui-tab { text-decoration: none; }
 .ui-kv__id { display: inline-flex; align-items: center; gap: var(--space-4); max-width: 100%; min-width: 0; margin-block: calc(-1 * var(--space-4)); vertical-align: top; }
 .ui-kv__id code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ui-kv__id .ui-icon-button { width: 24px; height: 24px; }
-/* A table is a card (a faint border, one step of fill, 2px of it showing all round) holding its 32px head and, in the
-   panel's own colour, its 48px rows parted by hairlines. A row pointed at takes the card's step. */
-.ui-table-scroll { --table-row-height: var(--row-height); --table-head-height: var(--table-head); width: 100%; overflow-x: auto; padding: var(--space-2); border: 1px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
+/* A table is one bordered box with 6px corners: a 32px head on the card's step, then 48px rows in the panel's colour
+   parted by hairlines. The cells draw the box, so it ends with its last row: room a list keeps under a short page of
+   rows (DataTable's minRows, so its pagination never moves) stays empty page, not an empty box. */
+.ui-table-scroll { --table-row-height: var(--row-height); --table-head-height: var(--table-head); width: 100%; overflow-x: auto; }
 /* A table whose cells stack two lines (a name over its caption, a status over its response) takes the roomier row; set on
    the table and its route skeleton alike. */
 .ui-table-scroll.ui-table--two-line { --table-row-height: var(--row-height-two-line); }
 .ui-table { --row-split: 0px; --cell-radius-y: var(--radius-xs); width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; text-align: left; font-size: var(--text-md); line-height: var(--leading-md); font-variant-numeric: tabular-nums; }
 /* Rows keep their height and nothing moves on hover; set a row's fill with background-color (the hairline is the cell's border). */
-.ui-table th { height: var(--table-head-height); padding: 0 var(--space-12); background-color: var(--color-card); color: var(--color-muted); font-family: var(--font-body); font-size: var(--text-md); line-height: var(--leading-xs); font-weight: var(--font-weight-medium); white-space: nowrap; user-select: none; }
+.ui-table th { height: var(--table-head-height); padding: 0 var(--space-12); border-block: 1px solid var(--color-border-muted); background-color: var(--color-card); color: var(--color-muted); font-family: var(--font-body); font-size: var(--text-md); line-height: var(--leading-xs); font-weight: var(--font-weight-medium); white-space: nowrap; user-select: none; }
 /* Collapse the empty header so no dead 30px void sits above the empty state; minRows tables fold --table-head-height into .ui-table-empty to match TableSkeleton for zero CLS. */
 .ui-table--empty thead { display: none; }
 /* Overview's empty Latest emails note shifted up -30px over the old visibility:hidden thead; keep it in bounds now that thead collapses. */
 .ui-table--empty + .ui-table-empty > .ov-latest__empty { top: 0; }
 .ui-table td { height: var(--table-row-height); padding: var(--space-4) var(--space-12); border-bottom: 1px solid var(--color-border-muted); background-color: var(--color-surface); vertical-align: middle; overflow-wrap: anywhere; }
-.ui-table tbody tr:last-child > td { border-bottom-color: var(--color-transparent); }
-/* The rows' block has 4px corners inside the card's 6px. */
-.ui-table tbody tr:first-child > td:first-child { border-start-start-radius: var(--radius-xs); }
-.ui-table tbody tr:first-child > td:last-child { border-start-end-radius: var(--radius-xs); }
-.ui-table tbody tr:last-child > td:first-child { border-end-start-radius: var(--radius-xs); }
-.ui-table tbody tr:last-child > td:last-child { border-end-end-radius: var(--radius-xs); }
+.ui-table :is(th, td):first-child { border-left: 1px solid var(--color-border-muted); }
+.ui-table :is(th, td):last-child { border-right: 1px solid var(--color-border-muted); }
+/* The box's corners: the head's above, the last row's below (the last one that is a row, not the room kept under it). */
+.ui-table th:first-child { border-start-start-radius: var(--radius-md); }
+.ui-table th:last-child { border-start-end-radius: var(--radius-md); }
+.ui-table tbody tr:is(:last-child, :has(+ .ui-table-spacer)):not(.ui-table-spacer) > td:first-child { border-end-start-radius: var(--radius-md); }
+.ui-table tbody tr:is(:last-child, :has(+ .ui-table-spacer)):not(.ui-table-spacer) > td:last-child { border-end-end-radius: var(--radius-md); }
 .ui-table td[data-skeleton-align='right'] > * { margin-left: auto; }
 .ui-table td[data-skeleton-align='right'] .ui-skeleton-line { justify-content: flex-end; }
-.ui-table-spacer td { padding: 0; }
+.ui-table .ui-table-spacer > td { padding: 0; border: 0; background: none; }
 .ui-table-empty { display: grid; place-items: center; }
 .ui-table__clickable { cursor: pointer; }
-@media (hover: hover) and (pointer: fine) { .ui-table__clickable:hover > td { background-color: var(--color-layer-1); } }
+@media (hover: hover) and (pointer: fine) { .ui-table__clickable:hover > td { background-color: var(--color-row-hover); } }
 /* Linked rows (DataTable rowHref): the first cell is the row's real link; focusing it highlights the whole row. */
 .ui-row-link { color: inherit; text-decoration: none; outline: none; }
 /* Keyboard focus on a row (Tab, or J and K: lib/row-keys.ts) wears the selected-row fill, so it stands apart from the row
    under the pointer. */
 .ui-table__linked:has(.ui-row-link:focus-visible) > td, .ui-table tr:focus-visible > td { background-color: var(--color-layer-2); }
+/* A row reached with the keyboard is marked on the row itself, never boxed: a stronger tint than the pointer's, and its link underlined. */
 .ui-table tr:focus-visible, .ui-row-link:focus-visible { outline: none; }
+.ui-row-link:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
 /* A row the keys move to scrolls clear of a sticky table head (Logs) and, on a phone or tablet, of the tab bar. */
 .ui-table tbody tr { scroll-margin-top: var(--table-head); }
 .app-shell--compact :is(.ui-table tbody tr, .ui-card) { scroll-margin-bottom: calc(var(--tab-bar-height) + env(safe-area-inset-bottom) + var(--space-8)); }
@@ -302,7 +312,7 @@ a.ui-tab { text-decoration: none; }
 .ui-error-state__retry { margin-top: var(--space-12); }
 .ui-skeleton-block { display: block; max-width: 100%; flex-shrink: 0; background: var(--color-skeleton); border-radius: var(--radius-xs); animation: ui-pulse 1.2s ease-in-out infinite alternate; }
 .ui-skeleton-line { display: flex; align-items: center; width: 100%; }
-.ui-control-skeleton { display: flex; align-items: center; height: var(--control-height); min-width: 0; padding-inline: var(--space-8); border: 1px solid var(--color-field-border); border-radius: var(--radius-sm); background: var(--color-field); }
+.ui-control-skeleton { display: flex; align-items: center; height: var(--control-height); min-width: 0; padding-inline: var(--space-8); border: 0; border-radius: var(--radius-sm); background: var(--color-skeleton); }
 .ui-loading-layout { min-width: 0; }
 .ui-spinner { animation: ui-spin .9s linear infinite; }
 /* A visitor's way in on the homepage and the price pages (features/home/get-started.tsx): Get started and Join the
@@ -368,7 +378,6 @@ a.ui-tab { text-decoration: none; }
 }
 @media (max-width: 720px) {
   .form-grid { grid-template-columns: minmax(0, 1fr); }
-  .ui-page-header { align-items: flex-start; }
   .ui-tabs { gap: var(--space-16); }
   .ui-table { min-width: 560px; }
 }
@@ -433,7 +442,7 @@ button.ui-card__link { display: block; max-width: 100%; overflow: hidden; text-o
 .ui-dialog--sheet .ui-dialog__body .ui-kv { grid-template-columns: 104px minmax(0, 1fr); }
 .ui-dialog--sheet .ui-dialog__description { touch-action: none; }
 .ui-dialog--sheet .ui-dialog__body { overscroll-behavior: contain; }
-.ui-dialog--sheet .ui-dialog__footer { flex-wrap: nowrap; }
+.ui-dialog--sheet .ui-dialog__footer { flex-wrap: nowrap; padding-top: var(--space-12); border-top: 1px solid var(--color-border-muted); }
 .ui-dialog--sheet .ui-dialog__footer > .ui-button { flex: 1 1 0; min-width: 0; }
 /* An action sheet: full-width rows on one solid group (no rules between them), the destructive one in red, Cancel set
    apart. */
@@ -756,6 +765,19 @@ button.ui-facet:focus-visible { outline-offset: -2px; }
 .copy-action--compact.ui-button--sm { width: 28px; height: 28px; }
 /* One line of text cut by an ellipsis, for a value whose whole is a click or a hover away (never a label). */
 .ui-clip { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A control still loading is one bone the control's size. */
+.ui-control-skeleton > .ui-skeleton-block { visibility: hidden; }
+/* A plain <details> in the dashboard (More options, a sample, provisioning details): the browser's triangle gives way
+   to a chevron drawn in the text's colour, which turns when it opens. One that brings a glyph of its own keeps it. */
+:where(.app-shell, .onboarding-shell, .ui-dialog, .ui-sheet) details:not(.ui-disclosure) > summary { list-style: none; cursor: pointer; }
+:where(.app-shell, .onboarding-shell, .ui-dialog, .ui-sheet) details:not(.ui-disclosure) > summary::-webkit-details-marker { display: none; }
+:where(.app-shell, .onboarding-shell, .ui-dialog, .ui-sheet) details:not(.ui-disclosure) > summary:not(:has(svg))::before { content: ''; display: inline-block; flex: none; width: 6px; height: 6px; margin-right: var(--space-8); border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; vertical-align: middle; transform: translateY(-1px) rotate(-45deg); transition: transform var(--motion-duration) ease-out; }
+:where(.app-shell, .onboarding-shell, .ui-dialog, .ui-sheet) details[open]:not(.ui-disclosure) > summary:not(:has(svg))::before { transform: translateY(-2px) rotate(45deg); }
+/* A touch screen: whatever is typed into is 16px, so iOS never zooms in on it (a field, the command menu's, the support
+   chat's, a code editor). Sizes set elsewhere lose to this on purpose. */
+@media (pointer: coarse) {
+  :where(.app-shell, .onboarding-shell, .ui-dialog, .ui-sheet, .support-panel) :is(input:not([type='checkbox'], [type='radio'], [type='range'], [type='file']), textarea, select, .cm-content) { font-size: var(--text-touch) !important; }
+}
 /* Outside the dashboard: the docs read signed out (.docs-page) keep the contents column they were drawn with (tokens.css,
    "Outside the dashboard"): 224px, 40px from the page, its groups under small tracked labels. */
 .docs-page .ui-subnav-layout { --subnav-width: 224px; column-gap: var(--space-40); }

@@ -77,7 +77,7 @@
 .sinbox-text :is(ul, ol) { padding-left: var(--space-20); }
 .sinbox-text li + li { margin-top: var(--space-4); }
 .sinbox-text strong { font-weight: var(--font-weight-bold); }
-.sinbox-text code { padding: 0 var(--space-4); border-radius: var(--radius-xs); background: var(--color-chip, var(--color-layer-2)); font-family: var(--font-mono); font-size: var(--text-xs); }
+.sinbox-text code { padding: 0 var(--space-4); border-radius: var(--radius-xs); background: var(--color-chip, var(--color-layer-2)); font-family: var(--font-code); font-size: var(--text-xs); }
 .sinbox-text pre { padding: var(--space-8) var(--space-12); white-space: pre-wrap; border-radius: var(--radius-sm); background: var(--color-well, var(--color-layer-1)); font-size: var(--text-xs); line-height: 18px; }
 .sinbox-text pre code { padding: 0; background: none; }
 .sinbox-delivery { display: inline-flex; align-items: center; gap: var(--space-4); color: var(--color-faint); font-size: var(--text-label); line-height: var(--leading-label); }
@@ -172,7 +172,7 @@
 .sinbox-summary__body dt { color: var(--color-faint); font-family: var(--font-mono); font-size: var(--text-xs); }
 .sinbox-summary__body dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 .sinbox-summary__tried { display: grid; gap: var(--space-4); margin: 0; padding: 0; list-style: none; white-space: normal; }
-.sinbox-summary__tried code { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+.sinbox-summary__tried code { color: var(--color-muted); font-family: var(--font-code); font-size: var(--text-xs); }
 .sinbox-summary__note { margin: var(--space-8) 0 0; color: var(--color-faint); font-size: var(--text-xs); line-height: var(--leading-xs); }
 .sinbox-details__brief .sinbox-summary { margin: 0; }
 .sinbox-panel__body { display: flex; flex-direction: column; gap: var(--space-20); min-width: 0; }

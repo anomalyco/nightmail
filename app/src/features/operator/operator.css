@@ -6,7 +6,7 @@
 .op-page > .data-toolbar { padding-bottom: 0; }
 .op-section { display: flex; flex-direction: column; min-width: 0; }
 .op-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-32); }
-.op-muted-id { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+.op-muted-id { color: var(--color-muted); font-family: var(--font-code); font-size: var(--text-xs); }
 .op-cell { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .op-flags { color: var(--color-muted); font-size: var(--text-xs); }
 /* A workspace: when the cell is tight the ID gives way first (three times as fast as the name); the title has both. */
@@ -72,12 +72,12 @@
 .op-note-shot a { display: block; max-width: 100%; }
 .op-note-shot img { display: block; width: 100%; height: auto; border-radius: var(--radius-xs); }
 .op-note-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-12); }
-.op-note-styles, .op-rows code { font-family: var(--font-mono); font-size: var(--text-xs); overflow-wrap: anywhere; }
+.op-note-styles, .op-rows code { font-family: var(--font-code); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .op-confirm { margin-right: auto; color: var(--color-danger); font-size: var(--text-sm); }
 .ui-button.op-delete { margin-right: auto; }
 .op-key-form { display: grid; grid-template-columns: minmax(0, 1fr) 160px auto; align-items: end; gap: var(--space-12); }
 .op-key-secret { display: flex; align-items: center; gap: var(--space-8); min-width: 0; margin-top: var(--space-4); }
-.op-key-secret code, .op-key-usage { font-family: var(--font-mono); font-size: var(--text-xs); overflow-wrap: anywhere; }
+.op-key-secret code, .op-key-usage { font-family: var(--font-code); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .op-key-usage { display: block; margin-top: var(--space-8); color: var(--color-muted); }
 .op-keys { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); }
 .op-keys li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: var(--space-12); min-height: 40px; }
@@ -115,7 +115,7 @@ a.op-cluster-rail__row[aria-current='page']:focus-visible { background: var(--co
 .op-slack p, .op-slack dl { margin: 0; }
 .op-slack__header { font-weight: var(--font-weight-bold); }
 .op-slack__fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-12); }
-.op-slack code { font-family: var(--font-mono); font-size: var(--text-xs); overflow-wrap: anywhere; }
+.op-slack code { font-family: var(--font-code); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .op-slack__actions { display: flex; flex-wrap: wrap; gap: var(--space-8); }
 .op-slack__actions span { padding: var(--space-4) var(--space-8); border-radius: var(--radius-xs); background: var(--color-chip, var(--color-layer-2)); font-size: var(--text-xs); }
 .op-slack__context { color: var(--color-muted); font-size: var(--text-xs); }
@@ -204,7 +204,7 @@ button.glass-tile { width: 100%; border: 0; font: inherit; text-align: left; }
 .glass-region--head > :nth-child(1) { grid-area: name; } .glass-region--head > :nth-child(2) { grid-area: sending; } .glass-region--head > :nth-child(3) { grid-area: receiving; }
 .glass-region--head > :nth-child(4) { grid-area: rate; } .glass-region--head > :nth-child(5) { grid-area: quota; } .glass-region--head > :nth-child(6) { grid-area: checked; }
 .glass-region__name { grid-area: name; display: flex; align-items: baseline; gap: var(--space-8); }
-.glass-region__code { font-family: var(--font-mono); font-size: var(--text-xs); }
+.glass-region__code { font-family: var(--font-code); font-size: var(--text-xs); }
 .glass-region__place { overflow: hidden; color: var(--color-muted); font-size: var(--text-xs); text-overflow: ellipsis; }
 .glass-region__sending { grid-area: sending; } .glass-region__receiving { grid-area: receiving; }
 .glass-region__rate { grid-area: rate; font-family: var(--font-mono); font-size: var(--text-xs); text-align: right; }

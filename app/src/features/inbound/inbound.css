@@ -142,7 +142,7 @@ ul.mailbox-attachments button:focus-visible { background: var(--color-control-fo
 .alias-list .ui-icon-button { margin-inline-end: calc(-1 * var(--space-6)); }
 .alias-list + .alias-add { margin-top: var(--space-4); }
 .alias-add { display: flex; gap: var(--space-8); }
-.alias-input { display: flex; align-items: center; flex: 1; font-family: var(--font-mono); cursor: text; }
+.alias-input { display: flex; align-items: center; flex: 1; font-family: var(--font-code); cursor: text; }
 .alias-input:focus-within { background-color: var(--color-control-focus); }
 .alias-input[data-invalid] { background-color: var(--color-control-invalid); }
 .alias-input[data-invalid]:focus-within { background-color: var(--color-control-invalid-focus); }
@@ -204,7 +204,7 @@ ul.mailbox-attachments button:focus-visible { background: var(--color-control-fo
 .ritual-editor { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; border-radius: var(--radius-lg); background: var(--color-layer-1); }
 .ritual-editor .cm-editor { background: var(--color-layer-1); }
 .ritual-editor .cm-editor { flex: 1; height: 100%; min-height: 0; font-size: var(--text-md); }
-.ritual-editor .cm-content { padding-block: var(--space-16); font-family: var(--font-mono); line-height: 24px; }
+.ritual-editor .cm-content { padding-block: var(--space-16); font-family: var(--font-code); line-height: 24px; }
 .ritual-editor .cm-line { padding-left: calc(var(--space-6) + 6ch); text-indent: -6ch; }
 .ritual-editor .cm-gutters { border-right: 0; background: var(--color-layer-1); color: var(--color-faint); line-height: 24px; }
 .ritual-editor .cm-foldGutter { display: none !important; }
@@ -260,7 +260,7 @@ ul.mailbox-attachments button:focus-visible { background: var(--color-control-fo
 .rule-runs__order { grid-column: 1 / -1; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); line-height: var(--leading-sm); overflow-wrap: anywhere; }
 .rule-runs__order [data-self] { color: var(--color-text); }
 .rule-runs li > .ui-check-field { grid-column: 1 / -1; }
-.rule-shared .ui-textarea { --textarea-leading: var(--leading-sm); font-family: var(--font-mono); font-size: var(--text-sm); }
+.rule-shared .ui-textarea { --textarea-leading: var(--leading-sm); font-family: var(--font-code); font-size: var(--text-sm); }
 @media (pointer: coarse), (max-width: 899px) { .rule-shared .ui-textarea { --textarea-leading: var(--leading-lg); font-size: var(--text-lg); } }
 @media (max-width: 640px) {
   .stack.rule-page { min-height: auto; }
@@ -306,7 +306,7 @@ ul.mailbox-attachments button:focus-visible { background: var(--color-control-fo
 .ritual-diff > div { width: max-content; min-width: 100%; }
 .ritual-diff > div + div { margin-top: var(--space-8); }
 .ritual-incoming .ritual-diff__title { position: sticky; top: 0; padding: var(--space-4) var(--space-12); background: var(--color-layer-1); color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); }
-.ritual-diff__lines { margin: 0; padding: 0 0 var(--space-4); font-family: var(--font-mono); font-size: var(--text-xs); line-height: var(--leading-xs); }
+.ritual-diff__lines { margin: 0; padding: 0 0 var(--space-4); font-family: var(--font-code); font-size: var(--text-xs); line-height: var(--leading-xs); }
 /* Code keeps its lines: a long one scrolls sideways instead of wrapping under the gutter. */
 .ritual-diff__line, .ritual-diff__gap { display: block; padding: 0 var(--space-12); white-space: pre; text-decoration: none; }
 .ritual-diff__line--add { background: var(--color-hover); }

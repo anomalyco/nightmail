@@ -12,7 +12,7 @@
 .rcv-table td[data-col='unread'] strong { display: inline-flex; align-items: center; gap: var(--space-6); vertical-align: top; color: var(--color-text); font-weight: 400; }
 /* Unread is a fact, not a second accent: a dot in the text's own colour. */
 .rcv-table td[data-col='unread'] strong::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--color-text); }
-.rcv-match { display: inline-flex; min-width: 0; max-width: 100%; font-family: var(--font-mono); font-size: var(--text-sm); letter-spacing: -.01em; }
+.rcv-match { display: inline-flex; min-width: 0; max-width: 100%; font-family: var(--font-code); font-size: var(--text-sm); letter-spacing: -.01em; }
 .rcv-match__local { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rcv-match__host { flex: none; color: var(--color-faint); }
 /* Its own font must not make its line taller than the lines without one. */
@@ -21,7 +21,7 @@
 .rcv-target { display: inline-flex; align-items: center; gap: var(--space-6); white-space: nowrap; }
 .rcv-target[data-muted] { color: var(--color-muted); }
 .rcv-via { margin-left: var(--space-6); color: var(--color-faint); font-size: var(--text-xs); }
-.rcv-cell code, .rcv-step code, .addr-path code { font-family: var(--font-mono); font-size: var(--text-sm); }
+.rcv-cell code, .rcv-step code, .addr-path code { font-family: var(--font-code); font-size: var(--text-sm); }
 /* An empty cell's way to fill it reads as a link: the text's colour, underlined. */
 .rcv-add { color: var(--color-text); text-decoration: underline; text-decoration-color: var(--color-faint); text-underline-offset: 3px; white-space: nowrap; transition: text-decoration-color var(--motion-duration); }
 .rcv-add:is(:hover, :focus-visible) { text-decoration-color: currentColor; }
@@ -66,7 +66,7 @@
 .addr-patterns li { display: flex; align-items: center; gap: var(--space-8); min-height: 40px; }
 .addr-patterns li > .rcv-match { flex: 1; }
 .addr-patterns__add { display: flex; gap: var(--space-8); }
-.addr-patterns__add .ui-input { flex: 1; font-family: var(--font-mono); }
+.addr-patterns__add .ui-input { flex: 1; font-family: var(--font-code); }
 
 @media (max-width: 900px) {
   .rcv-steps, .addr-path { grid-template-columns: minmax(0, 1fr); }

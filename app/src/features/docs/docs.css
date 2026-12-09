@@ -3,7 +3,7 @@
    fixed 44 px column, so the names beside it stand on one edge. Its ink says the method: the brand's for GET, success
    for POST, warning for PATCH and PUT, danger for DELETE. On the open page's row, which is filled, the chip is the
    page's surface. */
-.docs-frame [data-method] { display: inline-grid; flex: none; place-items: center; width: 44px; height: var(--leading-md); border-radius: var(--radius-xs); background: var(--color-layer-1); font-family: var(--font-mono); font-size: var(--text-label); font-weight: var(--font-weight-bold); line-height: 1; letter-spacing: 0; text-transform: uppercase; }
+.docs-frame [data-method] { display: inline-grid; flex: none; place-items: center; width: 44px; height: var(--leading-md); border-radius: var(--radius-xs); background: var(--color-layer-1); font-family: var(--font-code); font-size: var(--text-label); font-weight: var(--font-weight-bold); line-height: 1; letter-spacing: 0; text-transform: uppercase; }
 .ui-subnav [data-method] { align-self: flex-start; }
 .ui-subnav a[aria-current='page'] [data-method] { background: var(--color-surface); }
 [data-method='get'] { color: var(--color-brand-ink); } [data-method='post'] { color: var(--color-success); } [data-method='patch'], [data-method='put'] { color: var(--color-warning); } [data-method='delete'] { color: var(--color-danger); }
@@ -18,7 +18,7 @@
 .docs-example-panels { display: grid; min-width: 0; }
 .docs-example-panels > .docs-code { grid-area: 1 / 1; align-self: start; }
 .docs-example-panels > .docs-code:not([data-active]) { visibility: hidden; }
-.docs-code { max-height: 520px; overflow: auto; margin: 0; padding: var(--space-12) var(--space-16); border-radius: var(--radius-sm); background: var(--color-layer-1); font-family: var(--font-mono); font-size: var(--text-xs); line-height: var(--leading-sm); tab-size: 2; }
+.docs-code { max-height: 520px; overflow: auto; margin: 0; padding: var(--space-12) var(--space-16); border-radius: var(--radius-sm); background: var(--color-layer-1); font-family: var(--font-code); font-size: var(--text-xs); line-height: var(--leading-sm); tab-size: 2; }
 .docs-schema { display: flex; flex-direction: column; gap: var(--space-8); }
 .docs-schema-name { align-self: flex-start; color: var(--color-muted); }
 .docs-schema > p, .docs-schema-inline p { max-width: 47.5em; margin: 0; line-height: 1.5; }
@@ -27,7 +27,7 @@
 .docs-field > div { display: flex; align-items: baseline; gap: var(--space-8); }
 .docs-field p { max-width: 46.5em; margin: var(--space-4) 0 0; color: var(--color-muted); font-size: var(--text-sm); line-height: 1.45; }
 .docs-required { color: var(--color-danger); font-size: var(--text-xs); }
-.docs-type { margin-left: auto; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+.docs-type { margin-left: auto; color: var(--color-muted); font-family: var(--font-code); font-size: var(--text-xs); }
 /* Responses: one row per status on the page's surface, 2px apart; a summary fills only on hover, and a schema opens
    under its row. */
 .docs-responses { --docs-status-width: 36px; display: flex; flex-direction: column; gap: var(--space-2); }
@@ -132,7 +132,7 @@
 /* Guides: plain tables, numbered steps and a link to the next guide. */
 .docs-eyebrow { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
 .docs-guide-bar { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-4) var(--space-12); }
-.docs-md-link { position: relative; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); text-decoration: none; transition: color var(--motion-duration) var(--ease-standard); }
+.docs-md-link { position: relative; color: var(--color-muted); font-family: var(--font-code); font-size: var(--text-xs); text-decoration: none; transition: color var(--motion-duration) var(--ease-standard); }
 .docs-md-link:is(:hover, :focus-visible) { color: var(--color-text); text-decoration: underline; text-underline-offset: 3px; }
 @media (pointer: coarse) { .docs-md-link::before { content: ''; position: absolute; inset: -12px -8px; } }
 .docs-table-scroll { min-width: 0; overflow-x: auto; }

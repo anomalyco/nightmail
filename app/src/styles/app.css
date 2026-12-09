@@ -16,6 +16,7 @@ button svg:not(:where(.ui-icon)), .ui-button svg:not(:where(.ui-icon)) { width: 
    the list at a fixed height, so the menu never jumps as you type, and the keys that drive it. It's reached for many
    times a day, so it opens and closes on the next frame with nothing animated. */
 .ui-dialog.command-menu { --dialog-top: clamp(16px, 14dvh, 120px); width: min(600px, calc(100vw - 32px)); animation: none; }
+.ui-dialog.ui-dialog--sheet.command-menu { width: auto; }
 .ui-dialog.command-menu[data-state='closed'], .ui-dialog-overlay:has(+ .command-menu) { animation: none; }
 .command-menu > .ui-dialog__header { display: none; }
 .command-menu .ui-dialog__body { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
@@ -67,9 +68,6 @@ html[data-privacy='on']:not([data-peek]) .private-field:not(:focus)::placeholder
 .sign-in-consent a:is(:hover, :focus-visible) { color: var(--color-text); }
 .quota-label span:last-child { color: var(--color-text); }
 .quota-meter { display: block; height: 3px; width: 100%; border-radius: var(--radius-2xs); background: var(--color-layer-2); overflow: hidden; }
-/* Console pages (Overview, Logs, a sent email) run edge to edge from 900 px: each lays out its own strips and solid
-   surfaces on the page's 16px gutter, and a notice above one sits on that gutter too, as a solid strip of its own. */
-.app-shell:not(.app-shell--compact) .page-surface:has(> :is(.ov-page, .logs-page, .email-detail)) { padding: 0; }
 .page-surface > :is(.stack, .audience-page, .ui-loading-layout) { flex: 1; }
 .page-surface > .stack { gap: var(--page-gap); }
 .page-surface > .stack > .section { margin-block: 0; }
@@ -167,7 +165,6 @@ html[data-privacy='on']:not([data-peek]) .private-field:not(:focus)::placeholder
    selection (ui.css) outrank the band. */
 .logs-table { --table-row-height: var(--row-height-log); }
 .logs-table .ui-table { font-size: var(--text-md); }
-.logs-table :where(.ui-table tbody tr:not(.ui-table-spacer):nth-child(even)) > td { background-color: var(--color-row-alt); }
 /* The time: a muted date, the bright time. */
 .log-time { color: var(--color-text); white-space: nowrap; }
 .log-time__date { color: var(--color-faint); }
@@ -249,7 +246,8 @@ html[data-privacy='on']:not([data-peek]) .private-field:not(:focus)::placeholder
 .account-avatar--md { width: 28px; height: 28px; border-radius: var(--radius-sm); font-size: var(--text-xs); }
 .account-avatar--sm { width: 18px; height: 18px; font-size: var(--text-label); }
 .account-menu { display: flex; flex-direction: column; width: 288px; max-height: min(480px, var(--radix-dropdown-menu-content-available-height)); }
-.account-menu__group + .account-menu__group { margin-top: var(--space-8); }
+/* Groups of the menu sit apart by a hairline across it, as every menu's do (ui.css, .ui-menu-separator). */
+.account-menu__group + .account-menu__group { margin-top: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--color-border-muted); }
 /* Add account and Sign out stay below the list, in view however many accounts and workspaces it holds. */
 .account-menu__actions { flex: none; margin-top: var(--space-8); }
 .account-menu__account { min-height: 44px; }
@@ -263,7 +261,8 @@ html[data-privacy='on']:not([data-peek]) .private-field:not(:focus)::placeholder
 .account-menu__email[data-revealed] { overflow: visible; white-space: normal; text-overflow: clip; }
 .account-menu__email[data-revealed] > .private-address__value { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
 /* Workspaces sit under their account's name. */
-.account-menu__workspace { padding-left: calc(var(--space-8) * 2 + var(--space-28)); }
+/* A workspace's name starts where the rows with a glyph start their words. */
+.account-menu__workspace { padding-left: calc(var(--space-12) + var(--space-16) + var(--space-8)); }
 .account-menu__workspace-name { flex: 1; min-width: 0; }
 .account-menu__check { flex: none; margin-left: auto; color: var(--color-text); }
 .account-menu__toggle { display: flex; flex: 1; align-items: center; justify-content: space-between; gap: var(--space-8); min-width: 0; }
@@ -274,52 +273,13 @@ html[data-privacy='on']:not([data-peek]) .private-field:not(:focus)::placeholder
 .account-sheet__account { min-height: 60px; }
 .account-sheet__account[aria-current] { cursor: default; }
 .account-sheet__workspace { padding-left: calc(var(--space-16) + var(--space-28) + var(--space-12)); }
-/* Help (components/SupportChat.tsx): the launcher in the page's bottom-right corner, on every signed-in page of a hosted
-   workspace (the dashboard and Get started), with the chat docked right above it, growing out of it. A primary button
-   (the accent fill) with Help's glyph and the word Help, on the popover shadow, so it reads as a control over any page.
-   Its width is fixed (--help-width), so what keeps clear of it knows its size and no state changes it. --help-* place it
-   and what clears it; --launcher-size and --launcher-inset place the other corner controls (UI notes' tray).
-   Stacking: over the page, its sticky bars, the command bar and the sidebar (39), under the docked chat (40), the editor's
-   overlays (60+), dialogs and sheets (80+), menus, toasts and tooltips. In the compact shell it sits above the tab bar at
-   27, under the chat's sheet and its overlay (28-29), the tab bar (30) and the phone composer's full screen (30), and it
-   steps out while a sheet is open (More, a menu's action sheet, the chat's own sheet). */
-:root { --launcher-size: 32px; --launcher-inset: calc(var(--frame-pad) + var(--space-16)); --help-size: 36px; --help-width: 84px; --help-right: var(--launcher-inset); --help-bottom: var(--launcher-inset); --help-clear: calc(var(--help-bottom) + var(--help-size) + var(--space-12)); }
-/* Get started has no tab bar: the launcher stands in the news line at the screen's foot (onboarding.css). */
-:root:has(.onboarding-shell--support) { --help-right: calc(env(safe-area-inset-right) + var(--launcher-inset)); --help-bottom: calc(env(safe-area-inset-bottom) + var(--launcher-inset)); }
-@media (max-width: 640px) { :root:has(.onboarding-shell--support) { --help-right: calc(env(safe-area-inset-right) + var(--space-12)); --help-bottom: calc(env(safe-area-inset-bottom) + var(--space-6)); } }
-:root:has(.app-shell--compact) { --help-size: 44px; --help-width: 92px; --help-right: calc(env(safe-area-inset-right) + var(--space-12)); --help-bottom: calc(env(safe-area-inset-bottom) + var(--space-12)); }
-.ui-button.support-launcher { position: fixed; right: var(--help-right); bottom: var(--help-bottom); z-index: 39; justify-content: center; gap: var(--space-6); width: var(--help-width); height: var(--help-size); padding: 0 var(--space-4) 0 0; border-radius: var(--radius-lg); box-shadow: var(--shadow-popover); font-size: var(--text-md); white-space: nowrap; }
-.app-shell--compact .ui-button.support-launcher { z-index: 27; }
-body:has(:is(.ui-sheet, .ui-dialog--sheet, .support-panel--sheet[data-open])) .support-launcher { visibility: hidden; }
 /* Open, Help's glyph turns into a chevron that folds the chat away. */
 .support-launcher__icons { display: inline-grid; place-items: center; }
 .support-launcher__icons > .ui-icon { grid-area: 1 / 1; transition: opacity 140ms ease-out, transform 240ms var(--ease-out-strong); }
 .support-launcher__icons > .ui-icon:last-child, .support-launcher[aria-expanded='true'] .support-launcher__icons > .ui-icon:first-child { opacity: 0; transform: scale(.6) rotate(-45deg); }
 .support-launcher[aria-expanded='true'] .support-launcher__icons > .ui-icon:last-child { opacity: 1; transform: none; }
-/* A reply that arrived while the chat was closed: a dot in the launcher's top-right corner, inside its fill, so the
-   button's size never changes. */
-.support-launcher::before { content: ''; position: absolute; top: var(--space-6); right: var(--space-6); width: 7px; height: 7px; border-radius: 50%; background: var(--color-on-accent); opacity: 0; transform: scale(.4); transition: opacity 160ms ease-out, transform 240ms var(--ease-out-strong); pointer-events: none; }
 .support-launcher[data-unread]::before { opacity: 1; transform: none; }
 @media (prefers-reduced-motion: reduce) { .support-launcher__icons > .ui-icon, .support-launcher::before { transition: none; } }
-/* Every page's last line (pagination, a form's buttons, table footers) scrolls clear of the launcher: the page ends with room for it. */
-.app-shell--support .page-surface { padding-bottom: calc(var(--help-size) + var(--space-16) + var(--space-8)); }
-.app-shell--support:not(.app-shell--compact) .page-surface > :is(.settings-page, .hosted-settings, .op-page) { padding-bottom: var(--space-16); }
-.app-shell--support:not(.app-shell--compact) .glass-feed__list { padding-bottom: var(--help-clear); }
-.app-shell--support.app-shell--compact .page-surface { padding-bottom: calc(var(--help-size) + var(--space-12) + var(--space-16)); }
-/* Overview, Logs and an email run full bleed (no page gutter, above). Overview in one column (960px or less, or its side
-   column hidden) ends with Latest emails, which runs to the window's bottom under the launcher: it keeps that room below
-   it (64px, the launcher and 8px over it) and latest.ts counts its rows above that. In two columns its short side column
-   ends well above the launcher. */
-@media (max-width: 960px) { .app-shell--support:not(.app-shell--compact) .ov-latest { margin-bottom: calc(var(--help-size) + var(--space-16) + var(--space-8)); } }
-@media (min-width: 961px) { :root[data-overview-panel='hidden'] .app-shell--support:not(.app-shell--compact) .ov-latest { margin-bottom: calc(var(--help-size) + var(--space-16) + var(--space-8)); } }
-/* What stays in place instead of scrolling (or sits at the bottom right on load) keeps its controls left of the
-   launcher: table pagination across desktop pages, the support conversation composer bar, and on a phone the bars that
-   stick above the tab bar (a form's buttons, the inbox's reply box). */
-.app-shell--support:not(.app-shell--compact) .page-surface .ui-pagination { padding-right: calc(var(--help-width) + var(--space-12)); }
-.app-shell--support:not(.app-shell--compact) .sinbox-composer__bar { padding-right: max(var(--space-8), calc(var(--help-right) + var(--help-width) + var(--space-12) - var(--space-24))); }
-.app-shell--support.app-shell--compact .sinbox-composer__bar { padding-right: max(var(--space-8), calc(var(--help-right) + var(--help-width) + var(--space-8) - var(--page-pad, var(--space-16)))); }
-.app-shell--support.app-shell--compact .form-actions { padding-right: calc(var(--help-right) + var(--help-width) + var(--space-8)); }
-.app-shell--support.app-shell--compact .mailbox-composer { padding-right: calc(var(--help-right) + var(--help-width) + var(--space-8) - var(--page-pad, var(--space-16))); }
 /* Toasts and an agent's waiting card stack above the launcher, on its right edge (a phone: full width, above it); while the
    chat is open on a desktop they move beside its card, bottoms level. Below 900px there is no room beside the chat, so the
    waiting card steps out until the chat closes. A sheet open on a phone keeps toasts at the top (ui.css). */
@@ -386,8 +346,14 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--help-clear); }
 .app-panel { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border: 1px solid var(--color-border-muted); border-radius: var(--radius-panel) var(--radius-panel) var(--radius-panel-end) var(--radius-panel-end); background: var(--color-surface); }
 /* The tabs: every page in one row, 13px medium, faint until it is the page shown, which takes the text colour and a 1px
    line under its words. Pointed at, a tab lights a 28px pill behind it. */
-.app-tabs { flex: none; height: var(--tabs-height); border-bottom: 1px solid var(--color-border-muted); }
-.app-tabs__list { display: flex; align-items: stretch; height: 100%; padding: 0 var(--space-12); overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; }
+.app-tabs { flex: none; display: flex; height: var(--tabs-height); border-bottom: 1px solid var(--color-border-muted); }
+/* A row too long for its width scrolls sideways: the end with more beyond it fades over 48px (a whole short word, so
+   it reads as a fade and not a cut), and More, at the row's end, lists the pages out of view. */
+.app-tabs__list[data-more-left] { --fade-left: 48px; }
+.app-tabs__list[data-more-right] { --fade-right: 48px; }
+.app-tabs__more { display: flex; flex: none; align-items: center; padding: 0 var(--space-8) 0 var(--space-4); }
+.app-tabs__more > .ui-button { color: var(--color-faint); font-size: var(--text-md); }
+.app-tabs__list { display: flex; flex: 1; align-items: stretch; min-width: 0; height: 100%; padding: 0 var(--space-12); overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; }
 .app-tab { position: relative; isolation: isolate; display: flex; flex: none; align-items: center; gap: var(--space-6); padding: 0 var(--space-12); color: var(--color-faint); font-weight: var(--font-weight-medium); line-height: var(--leading-sm); text-decoration: none; white-space: nowrap; outline: none; transition: color 85ms ease-out; }
 .app-tab::before { content: ''; position: absolute; inset: 10px 0; z-index: -1; border-radius: var(--radius-sm); background: var(--color-hover); opacity: 0; transition: opacity 85ms ease-out; }
 .app-tab::after { content: ''; position: absolute; inset: auto var(--space-12) 0; height: 1px; background: var(--color-text); opacity: 0; }
@@ -397,20 +363,27 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--help-clear); }
 .app-tab:is(.active, [aria-current='page'])::after { opacity: 1; }
 .app-tab:focus-visible { color: var(--color-text); text-decoration: none; }
 .app-tab:focus-visible::before { opacity: 1; outline: var(--focus-width) solid var(--color-focus); outline-offset: -2px; }
-/* Notices (the account's standing, an empty balance, sending not set up, a policy change, a refused invitation): the
-   shell's, under the tabs and over the page, 16px from the panel's sides on every page, so no navigation moves them. */
-.app-notices { flex: none; display: flex; flex-direction: column; gap: var(--space-8); padding: var(--space-8) var(--space-16) 0; }
-.app-notices:empty { display: none; }
-.app-notices > :is(.standing-banner, .page-notice) { margin: 0; }
 /* A full-screen editor (the campaign composer, from 900 px) lies over the frame: the bar and the tabs keep their place
    under it (campaigns.css takes the bar out, which would move the panel and everything in it up). */
 @media (min-width: 900px) { body:has(.campaign-compose-page) .app-shell > .topbar { display: flex; } }
+/* Notices (the account's standing, an empty balance, sending not set up, a policy change, a refused invitation) are the
+   shell's: one band under the tabs, on the card's step over a hairline, each notice a line of it. The page scrolls
+   under the band's edge, as it does under the tabs, and no page's own padding ever moves a notice. */
+.app-notices { flex: none; display: flex; flex-direction: column; padding: var(--space-2) var(--space-16); border-bottom: 1px solid var(--color-border-muted); background: var(--color-layer-1); }
+.app-notices:empty { display: none; }
+.app-notices > :is(.standing-banner, .page-notice) { margin: 0; }
+.app-notices > .standing-banner { padding: var(--space-6) var(--space-8); border: 0; border-radius: 0; background: none; }
+.app-notices > .standing-banner + .standing-banner { border-top: 1px solid var(--color-border-muted); }
+.app-notices > .page-notice > .ui-alert { border: 0; background: none; padding-inline: var(--space-8); }
 /* The page: it scrolls inside the panel, under the tabs. A page sits 64px under the tabs and 32px from the panel's
    sides (32px and 16px on a phone), in a column no wider than --page-max: the full frame (1424px) unless its root says
    narrower (.ui-page--narrow 784px, a reading or settings column; .ui-page--wide 1024px, a table that needs room). */
 .page-surface { --page-max: var(--page-full); position: relative; display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; padding: var(--page-pad-top) max(var(--page-pad-x), calc((100% - var(--page-max)) / 2 + var(--page-pad-x))) var(--page-pad-bottom); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; background: var(--color-surface); }
 .page-surface:has(> .ui-page--narrow) { --page-max: var(--page-narrow); }
 .page-surface:has(> .ui-page--wide) { --page-max: var(--page-wide); }
+/* Overview, Logs and an email lay out their own 16px gutter and a 44px strip whose title is centred in it: the frame
+   gives them that much less, so their words start on the same edge and their title on the same line as every page's. */
+.app-shell:not(.app-shell--compact) .page-surface:has(> :is(.ov-page, .logs-page, .email-detail)) { padding: calc(var(--page-pad-top) - var(--space-8)) max(calc(var(--page-pad-x) - var(--space-16)), calc((100% - var(--page-max)) / 2 + var(--page-pad-x) - var(--space-16))) calc(var(--page-pad-top) - var(--space-8)); }
 /* Outside the dashboard's panel (an invitation's review) a page is the window's height. */
 :not(.app-panel) > .page-surface:not(.onboarding-surface) { height: 100dvh; }
 /* More (ShellMenu): the shell's actions, then its foot (the legal links, privacy mode, SES's quota). */
@@ -450,12 +423,26 @@ html:has(.app-shell--compact) { scroll-padding-bottom: calc(env(safe-area-inset-
 .more-sheet__footer .legal-footer-links a { display: flex; align-items: center; min-height: 44px; }
 .more-sheet__footer .privacy-toggle { min-height: 44px; font-size: var(--text-md); }
 .more-sheet__footer .sidebar-score-slot { margin-top: var(--space-8); }
+/* Help (components/SupportChat.tsx): a quiet button in the top bar, on every signed-in page of a hosted workspace (on a
+   phone it is in More). It is part of the bar, so it never lies over the page; the chat it opens docks in the panel's
+   bottom-right corner (features/support). Its glyph turns into a chevron that folds the chat away, and a dot marks a
+   reply that arrived while the chat was closed. --help-* say where the chat and what stacks with it (toasts, an
+   agent's waiting card) sit; nothing keeps room for a launcher any more, so its size is 0. */
+:root { --launcher-size: 32px; --launcher-inset: calc(var(--frame-pad) + var(--space-16)); --help-size: 0px; --help-width: 0px; --help-right: var(--launcher-inset); --help-bottom: var(--launcher-inset); --help-clear: var(--launcher-inset); }
+:root:has(.app-shell--compact, .onboarding-shell) { --help-right: calc(env(safe-area-inset-right) + var(--space-12)); --help-bottom: calc(env(safe-area-inset-bottom) + var(--space-12)); --help-clear: calc(env(safe-area-inset-bottom) + var(--space-12)); }
+.ui-button.support-launcher { position: relative; gap: var(--space-6); height: 28px; padding: 0 var(--space-8); color: var(--color-muted); font-size: var(--text-md); }
+.ui-button.support-launcher[aria-expanded='true'] { background: var(--color-pressed); color: var(--color-text); }
+.support-launcher::before { content: ''; position: absolute; top: var(--space-4); right: var(--space-4); width: 6px; height: 6px; border-radius: 50%; background: var(--color-info-marker); opacity: 0; transform: scale(.4); transition: opacity 160ms ease-out, transform 240ms var(--ease-out-strong); pointer-events: none; }
+/* The chat as a phone's sheet reaches the screen's foot (there is no bar under it any more). */
+.app-shell--compact .support-panel--sheet { bottom: var(--keyboard-inset, 0px); }
+/* The sender score before a first grade: its label and a dash, so the item never reads as cut short. */
+.topbar-score > .score-card:not(:has(.score-card__row), [data-loading])::after { content: '–'; order: 2; color: var(--color-faint); font-size: var(--text-md); line-height: 16px; }
+/* The focus ring is for someone moving with the keyboard (lib/focus.ts): until Tab or an arrow is pressed, and again
+   after a click or any other key (Escape closing a menu, Enter on a button), focus is handed on without a ring. */
+:root[data-focus-quiet] :focus-visible, :root[data-focus-quiet] :focus-visible::before { outline-color: var(--color-transparent) !important; }
 /* The shell before the session answers (ShellSkeleton): the frame, the bar and the tabs' row at their own sizes, so the
    dashboard arrives into the place already kept for it. */
 .shell-skeleton .topbar__end { gap: var(--space-12); padding-right: var(--space-8); }
 .shell-skeleton .app-tabs__list { align-items: center; gap: var(--space-24); padding-inline: var(--space-24); overflow: hidden; }
 /* Switching theme (lib/theme.tsx): every colour changes in the same frame; nothing fades across on a transition of its own. */
 :root[data-theme-switch] *, :root[data-theme-switch] *::before, :root[data-theme-switch] *::after { transition: none !important; }
-/* The focus ring is for someone moving with the keyboard (lib/focus.ts): a key that isn't a move (Escape closing a menu
-   or a dialog, Enter on a button) hands focus on without a ring, as a click does. */
-:root[data-focus-quiet] :focus-visible, :root[data-focus-quiet] :focus-visible::before { outline-color: var(--color-transparent) !important; }

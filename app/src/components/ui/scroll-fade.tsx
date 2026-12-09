@@ -22,8 +22,10 @@ function track(el: HTMLElement) {
     const right = el.scrollWidth - el.clientWidth, down = el.scrollHeight - el.clientHeight, left = Math.abs(el.scrollLeft)
     el.toggleAttribute('data-more-above', y && el.scrollTop > 1)
     el.toggleAttribute('data-more-below', y && down - el.scrollTop > 1)
-    el.toggleAttribute('data-more-left', x && left > 1)
-    el.toggleAttribute('data-more-right', x && right - left > 1)
+    // Sideways, a few pixels beyond the edge (a table's hidden column, a rounding) are not content worth a fade, which
+    // would wash out the area's own edge: a fade starts once there is more than 8px to scroll to.
+    el.toggleAttribute('data-more-left', x && left > 8)
+    el.toggleAttribute('data-more-right', x && right - left > 8)
   }
   const sizes = new ResizeObserver(update)
   const refresh = () => { sizes.disconnect(); sizes.observe(el); for (const child of el.children) sizes.observe(child); update() }

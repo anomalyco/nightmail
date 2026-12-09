@@ -16,7 +16,7 @@
 .dns-row { align-items: start; padding: var(--space-8) var(--space-12); border-radius: var(--radius-sm); }
 .dns-cell { min-width: 0; font-size: var(--text-sm); line-height: var(--leading-sm); }
 .dns-cell code { font-size: var(--text-sm); line-height: var(--leading-sm); }
-.dns-type, .dns-type code { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+.dns-type, .dns-type code { color: var(--color-muted); font-family: var(--font-code); font-size: var(--text-xs); }
 .dns-status { display: flex; justify-content: flex-end; }
 /* Text, then a reserved icon slot: the copy affordance never moves anything when it appears. */
 .dns-text { display: flex; align-items: flex-start; gap: var(--space-4); min-width: 0; }
@@ -106,7 +106,7 @@
 /* DNS records are for copying: values wrap instead of ending in an ellipsis, and Copy sits right after its text. */
 .ui-table-scroll.domain-records .settings-copy-cell { justify-content: flex-start; gap: var(--space-4); }
 /* The record type is data: mono, muted (beside the purpose in a card's title too). */
-.ui-table-scroll.domain-records td[data-col='type'], .domain-record-type { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); font-weight: var(--font-weight-regular); }
+.ui-table-scroll.domain-records td[data-col='type'], .domain-record-type { color: var(--color-muted); font-family: var(--font-code); font-size: var(--text-xs); font-weight: var(--font-weight-regular); }
 .domain-record-status { display: flex; min-width: 0; }
 /* Add custom MAIL FROM: one quiet row in place of its two records, under the table's last row. */
 .domain-records-add { display: flex; align-items: center; height: var(--row-height-two-line); padding: var(--space-6) var(--space-12); }

@@ -11,7 +11,7 @@
 /* What decides an opened email reads as prose (an address, a sentence); only a variable's name is code. */
 .ui-kv.flow-email__facts dd { font-family: var(--font-body); }
 .flow-email__waiting { display: block; flex: none; border-radius: var(--radius-sm); }
-.ui-kv.flow-email__facts code { font-family: var(--font-mono); }
+.ui-kv.flow-email__facts code { font-family: var(--font-code); }
 /* An event name is read in full: it wraps rather than being cut. A phone gives each fact (an address too) its own row. */
 /* The facts are followed by the page's own gap, not the row's extra space. */
 .ui-facts-row.flow-facts { padding-bottom: 0; }
@@ -53,7 +53,7 @@ button.flow-gnode__box:active { background: var(--color-pressed); }
 .flow-gnode__title { font-size: var(--text-md); line-height: var(--leading-md); overflow-wrap: anywhere; }
 :is(.flow-gnode--trigger, .flow-gnode--wait, .flow-gnode--exit):not(.flow-gnode--wide) .flow-gnode__title { font-size: inherit; line-height: inherit; }
 /* In a subject as written, a placeholder reads as what it is: quieter, in mono. The event in "When <event>" too. */
-.flow-gnode__code { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-sm); }
+.flow-gnode__code { color: var(--color-muted); font-family: var(--font-code); font-size: var(--text-sm); }
 .flow-gnode__line { color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); overflow-wrap: anywhere; text-wrap: pretty; }
 .flow-gnode__issue { display: flex; align-items: flex-start; gap: var(--space-4); color: var(--color-warning); font-size: var(--text-xs); line-height: var(--leading-xs); overflow-wrap: anywhere; text-wrap: pretty; }
 .flow-gnode__issue > svg { flex: none; margin-top: var(--space-2); }

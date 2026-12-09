@@ -1,23 +1,20 @@
 import { useEffect, useState } from 'react'
 import { matches, PHONE, SHELL_COMPACT } from '../../lib/media'
-import { supportLauncherShown } from '../../components/SupportChat'
 
 // How many Latest emails rows fill the main column down to the page's bottom, from the window alone, so the route
 // skeleton and the page agree before anything loads. The fixed parts are the shell's (styles/app.css: the 44px bar, the
-// 49px row of tabs, the panel's two 1px edges and the 8px of frame under it: 103) and overview.css's heights: the
-// control strip (44), the figures' wells (82), the 16px gap under them, the activity band (172), the list's header (32)
-// and the table's card around its rows (38: a 1px edge and 2px of card above and below, and the 32px head, ui.css). The
-// shell's notices over the page (standing, billing, notice) take their own height. The list runs to the page's bottom;
-// in one column (960px or less, or the side column hidden) less the 64px it keeps below it for the support chat's
-// launcher, which would otherwise sit over its last row (styles/app.css). The compact shell (tablets and phones)
-// scrolls the document, so it keeps seven, and a phone five.
-const ROW = 32, FIXED = 103 + 44 + 82 + 16 + 172 + 32 + 38
+// 49px row of tabs, the panel's two 1px edges and the 8px of frame under it: 103), the page's own margin above and
+// below (56 each: the frame's 64px less the 8px the page's strip brings) and overview.css's heights: the control strip
+// (44), the figures' wells (82), the 16px gap under them, the activity band (172), the list's header (32) and the
+// table's head (32, ui.css). The shell's notices over the page (standing, billing, notice) take their own height. The
+// list runs to the page's bottom margin. The compact shell (tablets and phones) scrolls the document, so it keeps
+// seven, and a phone five.
+const ROW = 32, FIXED = 103 + 2 * 56 + 44 + 82 + 16 + 172 + 32 + 32
 /** `above`: anything else over the figures (the get-started strip), in pixels with its spacing. */
 export function latestRowCount(above = 0) {
   if (typeof window === 'undefined' || matches(SHELL_COMPACT)) return typeof window !== 'undefined' && matches(PHONE) ? 5 : 7
   const banners = document.querySelector<HTMLElement>('.app-notices')?.offsetHeight ?? 0
-  const help = supportLauncherShown() && (matches('(max-width: 960px)') || document.documentElement.dataset.overviewPanel === 'hidden') ? 64 : 0
-  return Math.min(50, Math.max(7, Math.floor((window.innerHeight - FIXED - help - banners - above) / ROW)))
+  return Math.min(50, Math.max(7, Math.floor((window.innerHeight - FIXED - banners - above) / ROW)))
 }
 
 // The count for this visit, read once on mount, again when what sits above the figures changes (the get-started strip

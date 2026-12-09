@@ -39,7 +39,7 @@
    place (Clamped, email-detail.tsx). */
 .delivery { flex-wrap: wrap; row-gap: var(--space-4); }
 .delivery__why { display: flex; flex-basis: 100%; align-items: baseline; gap: var(--space-12); min-width: 0; margin: 0; }
-.delivery__said { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.delivery__said { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--color-muted); font-family: var(--font-code); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .delivery[data-vertical] .delivery__why { display: block; flex: none; text-wrap: pretty; }
 .delivery[data-vertical] .delivery__said { display: -webkit-box; margin-top: var(--space-4); line-height: var(--leading-xs); overflow-wrap: anywhere; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .email-detail-sheet .delivery[data-vertical] .delivery__said { display: block; margin-top: 0; }
@@ -50,7 +50,7 @@
 .delivery__zone { color: var(--color-faint); font-size: var(--text-xs); }
 .delivery > .ui-alert { flex: 1; }
 .delivery-tip { display: flex; flex-direction: column; gap: var(--space-4); }
-.delivery-tip code { font-family: var(--font-mono); }
+.delivery-tip code { font-family: var(--font-code); }
 /* Vertical (the details column, a phone): a step per row with its time at the end, rows apart by their rhythm. */
 .delivery[data-vertical] { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: var(--space-8); margin-bottom: 0; }
 .delivery[data-vertical] .delivery__steps { flex-direction: column; align-items: stretch; overflow: visible; white-space: normal; }

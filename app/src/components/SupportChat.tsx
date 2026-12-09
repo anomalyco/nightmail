@@ -65,14 +65,13 @@ export function supportTriggerProps(chat: SupportChat) {
     onPointerEnter: chat.preload, onFocus: chat.preload, onPointerDown: chat.preload, onClick: () => chat.setOpen(!chat.open) }
 }
 
-// Help in the page's bottom-right corner: a primary button with Help's glyph and the word Help, raised on the popover
-// shadow, the same width in every state. The panel docks above it and grows out of it; while it is open the glyph turns
-// into a chevron that folds it away. Its name stays Help (aria-expanded says whether the chat is open), "Help, new reply"
-// while a reply waits. It comes after the page in the document, so Tab reaches it after the page's own controls, and the
-// open panel right after it.
+// Help in the top bar (and in Get started's header): a quiet button with Help's glyph and the word Help, the same width
+// in every state, so it never lies over the page. The panel docks in the page's bottom-right corner; while it is open the
+// glyph turns into a chevron that folds it away. Its name stays Help (aria-expanded says whether the chat is open), "Help, new reply"
+// while a reply waits. On a phone or tablet Help is in More instead.
 export function SupportLauncher({ chat }: { chat: SupportChat }) {
-  return <Button {...supportTriggerProps(chat)} aria-description={undefined} className="support-trigger support-launcher" variant="primary" aria-label={chat.unread && !chat.open ? 'Help, new reply' : 'Help'}>
-    <span className="support-launcher__icons" aria-hidden="true"><Icon icon={MessageCircleQuestionMark} size="lg" /><Icon icon={ChevronDown} size="lg" /></span>
+  return <Button {...supportTriggerProps(chat)} aria-description={undefined} className="support-trigger support-launcher" variant="ghost" aria-label={chat.unread && !chat.open ? 'Help, new reply' : 'Help'}>
+    <span className="support-launcher__icons" aria-hidden="true"><Icon icon={MessageCircleQuestionMark} size="md" /><Icon icon={ChevronDown} size="md" /></span>
     <span className="support-launcher__label">Help</span>
   </Button>
 }

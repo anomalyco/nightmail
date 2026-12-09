@@ -1,6 +1,8 @@
 /* Hosted settings: a narrower list of sections (SubNav) beside one section at a time, its top level with the list's first
    group. */
-.hosted-settings > .ui-subnav-layout { --subnav-width: 192px; }
+/* The Console's settings layout: the list of sections and a 640px column beside it, the two centred in the page. */
+.hosted-settings > .ui-subnav-layout { --subnav-width: 180px; }
+@container subnav (width >= 880px) { .hosted-settings > .ui-subnav-layout { grid-template-columns: var(--subnav-width) minmax(0, 640px); justify-content: center; } }
 .hosted-settings__content { display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; padding-top: var(--subnav-head); animation: section-enter 120ms ease-out both; }
 @container subnav (width < 880px) { .hosted-settings__content { padding-top: 0; } }
 .hosted-settings__content > .ui-section-header { margin-bottom: calc(-1 * var(--space-8)); }
@@ -68,7 +70,7 @@
    the last row's own space, and a card with no title has that smaller padding at its top too. The rows' selector stays at
    one class's weight (:where), so a row that stacks on a tablet (.settings-mcp, below) still does. A name field keeps to
    a name's width. A danger card holds only what can't be undone, its label in the danger tone. */
-.settings-card { display: flex; flex-direction: column; min-width: 0; padding: var(--space-20) var(--space-20) var(--space-12); border-radius: var(--radius-lg); background: var(--color-layer-1); }
+.settings-card { display: flex; flex-direction: column; min-width: 0; padding: var(--space-20) var(--space-20) var(--space-12); border: 1px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
 .settings-card:not(:has(> .settings-card__head)) { padding-top: var(--space-12); }
 .settings-card__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-16); min-height: var(--control-height); margin-bottom: var(--space-4); }
 .settings-card__head > h2 { margin: 0; font-size: var(--text-md); line-height: var(--leading-md); font-weight: var(--font-weight-semibold); }
@@ -82,8 +84,11 @@
 @media (min-width: 641px) {
   :where(.settings-card .settings-rows) > .settings-row { grid-template-columns: 160px minmax(0, 1fr) auto; gap: var(--space-16); height: 44px; }
   :where(.settings-card .settings-rows) > .settings-row:not(:has(> .settings-row__action)) { grid-template-columns: 160px minmax(0, 1fr); }
+  /* In a card a row is its label on the left and its value or control at the right, a hairline between rows. */
+  :where(.settings-card .settings-rows) > .settings-row > .settings-row__control { justify-content: flex-end; text-align: right; }
+  :where(.settings-card .settings-rows) > .settings-row + .settings-row { border-top: 1px solid var(--color-border-muted); }
   /* The name's text starts on the values' edge, its fill hanging the field's padding outside it. */
-  .settings-card .settings-name { margin-inline-start: calc(-1 * var(--control-pad-x)); }
+  .settings-card .settings-name { margin-inline-start: 0; }
 }
 
 /* Phone: each row puts its label above a full-width control when the control is a field. */
