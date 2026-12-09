@@ -440,6 +440,8 @@ html:has(.app-shell--compact) { scroll-padding-bottom: calc(env(safe-area-inset-
 /* The focus ring is for someone moving with the keyboard (lib/focus.ts): until Tab or an arrow is pressed, and again
    after a click or any other key (Escape closing a menu, Enter on a button), focus is handed on without a ring. */
 :root[data-focus-quiet] :focus-visible, :root[data-focus-quiet] :focus-visible::before { outline-color: var(--color-transparent) !important; }
+/* A sheet a tap opened puts focus on its first row: that row is not marked either until the keyboard moves. */
+:root[data-focus-quiet] :is(.more-sheet__link, .ui-action-sheet__item):focus-visible:not(:active) { background: var(--color-transparent); }
 /* The shell before the session answers (ShellSkeleton): the frame, the bar and the tabs' row at their own sizes, so the
    dashboard arrives into the place already kept for it. */
 .shell-skeleton .topbar__end { gap: var(--space-12); padding-right: var(--space-8); }
