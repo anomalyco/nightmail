@@ -10,6 +10,7 @@ import { label as formatLabel } from '../../lib/format';
 import { ApiError, errorText, permissionCodes, tooBroadCode, tryAgain } from '../../data/types';
 import { PrivateAddress } from '../PrivateAddress';
 import { TOUCH, matches, usePhone, useTouch } from '../../lib/media';
+import { Tooltip } from './tooltip';
 import { SkeletonText, PaginationSkeleton, ControlSkeleton } from './skeleton';
 import { Sheet, SheetOpenEffects, useSheetDrag } from './sheet';
 import { isDuplicateSubmission } from '../../lib/single-flight';
@@ -39,8 +40,12 @@ export function Kbd({ className, ...props }: HTMLAttributes<HTMLElement>) {
   return <kbd {...props} className={cx('ui-kbd', className)} />;
 }
 export const IconButton = forwardRef<HTMLButtonElement, ButtonProps & { label: string }>(function IconButton({ label, className, variant = 'ghost', loading, children, ...props }, ref) {
-  // A caller's title (for example why the action is unavailable) wins over the label.
-  return <Button data-component="IconButton" {...props} ref={ref} variant={variant} loading={loading} aria-label={label} title={props.title ?? label} className={cx('ui-icon-button', className)}>{loading ? null : children}</Button>;
+  // Its label shows as the dashboard's tooltip on hover and keyboard focus. A caller's title (for example why the action
+  // is unavailable) wins over the label and stays the browser's own, as does a disabled button's: a disabled button
+  // gets no pointer events, so only the browser can say what it is.
+  const native = props.title != null || props.disabled;
+  const button = <Button data-component="IconButton" {...props} ref={ref} variant={variant} loading={loading} aria-label={label} title={native ? props.title ?? label : undefined} className={cx('ui-icon-button', className)}>{loading ? null : children}</Button>;
+  return native ? button : <Tooltip content={label} describe={false}>{button}</Tooltip>;
 });
 export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(function Input({ className, ...props }, ref) {
   return <input data-component="Input" {...props} ref={ref} className={cx('ui-input', className)} />;

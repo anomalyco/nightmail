@@ -125,7 +125,7 @@ ul.mailbox-attachments button:focus-visible { background: var(--color-control-fo
 .mailbox-webhook-events .ui-check-field { align-items: flex-start; min-height: 0; }
 /* The box centred on the label's first line (its line box: body leading). */
 .mailbox-webhook-events .ui-checkbox { margin-top: calc((var(--leading-md) - var(--space-16)) / 2); }
-@media (pointer: coarse), (max-width: 899px) { .mailbox-webhook-events .ui-checkbox { margin-top: calc((var(--leading-md) - var(--space-20)) / 2); } }
+@media (pointer: coarse), (max-width: 640px) { .mailbox-webhook-events .ui-checkbox { margin-top: calc((var(--leading-md) - var(--space-20)) / 2); } }
 .mailbox-nowrap { white-space: nowrap; }
 
 /* Pages: copy and toolbars sit on the shared 8/12px rhythm inside the page stack. */
@@ -266,7 +266,7 @@ ul.mailbox-attachments button:focus-visible { background: var(--color-control-fo
 .rule-runs__order [data-self] { color: var(--color-text); }
 .rule-runs li > .ui-check-field { grid-column: 1 / -1; }
 .rule-shared .ui-textarea { --textarea-leading: var(--leading-sm); font-family: var(--font-code); font-size: var(--text-sm); }
-@media (pointer: coarse), (max-width: 899px) { .rule-shared .ui-textarea { --textarea-leading: var(--leading-lg); font-size: var(--text-lg); } }
+@media (pointer: coarse), (max-width: 640px) { .rule-shared .ui-textarea { --textarea-leading: var(--leading-lg); font-size: var(--text-lg); } }
 @media (max-width: 640px) {
   .stack.rule-page { min-height: auto; }
   /* The header stays one row: a long name shortens, and Undo takes its room from the name only while there is something to undo. */

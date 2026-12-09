@@ -88,7 +88,7 @@
 .audience-condition-group { --color-hover: var(--color-well-hover); grid-column: 1 / 4; display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); min-width: 0; min-height: var(--control-height); padding: var(--space-4) var(--space-4) var(--space-4) var(--space-12); border: 1px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
 .audience-condition-group > .ui-button { flex-shrink: 0; }
 .ui-textarea.audience-json { --textarea-leading: var(--leading-xs); font-family: var(--font-code); font-size: var(--text-xs); }
-@media (pointer: coarse), (max-width: 899px) { .ui-textarea.audience-json { --textarea-leading: var(--leading-lg); font-size: var(--text-lg); } }
+@media (pointer: coarse), (max-width: 640px) { .ui-textarea.audience-json { --textarea-leading: var(--leading-lg); font-size: var(--text-lg); } }
 
 @media (max-width: 800px) {
   /* Field and condition share the first line, the value gets the second. Classes, not nth-child: a Select inside a

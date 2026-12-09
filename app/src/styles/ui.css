@@ -198,8 +198,6 @@ a.ui-tab { text-decoration: none; }
 .ui-table th { height: var(--table-head-height); padding: 0 var(--space-12); border-block: 1px solid var(--color-border-muted); background-color: var(--color-card); color: var(--color-muted); font-family: var(--font-body); font-size: var(--text-md); line-height: var(--leading-xs); font-weight: var(--font-weight-medium); white-space: nowrap; user-select: none; }
 /* Collapse the empty header so no dead 30px void sits above the empty state; minRows tables fold --table-head-height into .ui-table-empty to match TableSkeleton for zero CLS. */
 .ui-table--empty thead { display: none; }
-/* Overview's empty Latest emails note shifted up -30px over the old visibility:hidden thead; keep it in bounds now that thead collapses. */
-.ui-table--empty + .ui-table-empty > .ov-latest__empty { top: 0; }
 .ui-table td { height: var(--table-row-height); padding: var(--space-4) var(--space-12); border-bottom: 1px solid var(--color-border-muted); background-color: var(--color-surface); vertical-align: middle; overflow-wrap: anywhere; }
 .ui-table :is(th, td):first-child { border-left: 1px solid var(--color-border-muted); }
 .ui-table :is(th, td):last-child { border-right: 1px solid var(--color-border-muted); }
@@ -224,7 +222,7 @@ a.ui-tab { text-decoration: none; }
 .ui-row-link:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
 /* A row the keys move to scrolls clear of a sticky table head (Logs) and, on a phone or tablet, of the tab bar. */
 .ui-table tbody tr { scroll-margin-top: var(--table-head); }
-.app-shell--compact :is(.ui-table tbody tr, .ui-card) { scroll-margin-bottom: calc(var(--tab-bar-height) + env(safe-area-inset-bottom) + var(--space-8)); }
+.app-shell--compact :is(.ui-table tbody tr, .ui-card) { scroll-margin-bottom: calc(var(--frame-pad) + env(safe-area-inset-bottom) + var(--space-8)); }
 .ui-table tr[data-selected='true'] > td { background-color: var(--color-layer-2); }
 .ui-pagination { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; flex-shrink: 0; gap: var(--space-12); min-height: var(--row-height-lg); margin-top: auto; padding: var(--space-8) var(--space-12); color: var(--color-muted); font-size: var(--text-md); font-weight: var(--font-weight-medium); font-variant-numeric: tabular-nums; }
 .ui-pagination > .cluster { margin-left: auto; }
@@ -465,9 +463,10 @@ button.ui-card__link { display: block; max-width: 100%; overflow: hidden; text-o
 select.ui-native-select { display: block; appearance: none; -webkit-appearance: none; text-align: left; padding-right: var(--space-32); background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' fill='none' stroke='%23808080' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round' viewBox='0 0 24 24'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right var(--field-pad-x) center / 14px, var(--color-field); text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 select.ui-native-select[data-placeholder] { color: var(--color-faint); }
 
-/* Touch (and any layout narrow enough to be held in a hand): 44 px controls, 16 px fields so iOS never zooms in on
-   focus, and small buttons with a 44 px hit area. */
-@media (pointer: coarse), (max-width: 899px) {
+/* Touch, and a phone's width (lib/media.ts, PHONE): 44 px controls, 16 px fields so iOS never zooms in on focus, and
+   small buttons with a 44 px hit area. A narrow window on a desktop (641 to 899 px, the compact shell with a mouse)
+   keeps the desktop's controls, as the rest of the page there does. */
+@media (pointer: coarse), (max-width: 640px) {
   :root { --control-height: 44px; --control-height-sm: 36px; }
   .ui-input { font-size: var(--text-touch); }
   .ui-textarea { --textarea-leading: 22px; }
@@ -742,9 +741,9 @@ button.ui-facet:focus-visible { outline-offset: -2px; }
 /* A shortcut inside the button it triggers (Continue ⌘↵, Skip to dashboard ↵): the button's own ink, quieter, with no cap:
    a cap set inside a button read as a second control in it. One treatment in every button, primary or not. */
 .ui-button > .ui-kbd { min-width: 0; height: auto; padding: 0; background: none; color: inherit; opacity: .55; font-size: var(--text-label); }
-/* A shortcut hint without a cap (the sidebar's G O): faint mono letters. */
+/* A shortcut hint without a cap (the command menu's G O): faint letters. */
 .ui-shortcut { flex: none; color: var(--color-faint); font-size: var(--text-label); font-weight: var(--font-weight-medium); line-height: 1; white-space: nowrap; }
-@media (pointer: coarse), (max-width: 899px) { .ui-kbd, .ui-shortcut { display: none; } }
+@media (pointer: coarse), (max-width: 640px) { .ui-kbd, .ui-shortcut { display: none; } }
 /* Copy (CopyButton's button and compact looks): the icon morphs Copy → Check and only the changed letters roll
    (Cop|y → Cop|ied). */
 .ui-button.copy-action { transition: background var(--motion-duration), color 200ms ease, box-shadow 200ms ease, transform 160ms var(--ease-out-strong); }

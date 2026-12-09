@@ -24,9 +24,9 @@
 // (`conflict`: the card offering their version or yours opens over the editor's corner). The pages' long poll on
 // /v1/rules/version is always open by design, so it is left out of the network-idle wait.
 //
-// Support chat: the page loads, then Help (the launcher in the page's bottom-right corner) opens the chat (the scripted demo conversation) and the agent's
-// greeting streams in to its end; in-app, the chat stays open on Overview while the sidebar link goes to Logs (on a
-// phone, where the chat is a sheet over the page, the tab bar's link closes it).
+// Support chat: the page loads, then Help (in the top bar; in More on a phone) opens the chat (the scripted demo conversation) and the agent's
+// greeting streams in to its end; in-app, the chat stays open on Overview while the Logs tab goes to Logs (on a
+// phone, where the chat is a sheet over the page, the tab's link closes it).
 //
 // The homepage's television (features/home/tv), playing, takes every core software WebGL can have (12 on a laptop, in
 // SwiftShader): beside other pages on CI's 4-core runner, their page.goto ran past 60 s (Nov 16). Signed out measures it
@@ -161,7 +161,7 @@ const pages = ids => [
   // An address deleted elsewhere (an agent, another tab): its page says so, with the way back.
   ['Mail routing · address · deleted', '/receiving/addresses/mbx_deleted_elsewhere', { from: '/receiving' }],
   ['Mail routing · address · where mail goes', `/receiving/addresses/${ids.address}?tab=flow`, { from: `/receiving/addresses/${ids.address}`, click: 'Where mail goes' }],
-  // Its Settings tab shares its name with the sidebar's Settings, so the in-app pass opens it through the router.
+  // Its Settings tab shares its name with the shell's Settings tab, so the in-app pass opens it through the router.
   ['Mail routing · address · settings', `/receiving/addresses/${ids.address}?tab=settings`, { from: `/receiving/addresses/${ids.address}` }],
   // Rules: the list (Mail routing's tab), New rule's recipes, a recipe's form, and a rule's page, its code: a rule made
   // from a recipe, a script, and a new one.
@@ -377,7 +377,7 @@ const pages = ids => [
   // Get started on the built-in domain, ready (onboarding/get-started.tsx): the Agent tab, and By hand's key and send example.
   ['Onboarding · get started', '/onboarding', { user: 'uma' }],
   ['Onboarding · get started by hand', '/onboarding', { user: 'uma', tab: 'By hand' }],
-  // Get started has no sidebar: Help in the workspace menu opens the support chat. With no support Worker here, the chat
+  // Get started has no tabs: Help in its bar opens the support chat. With no support Worker here, the chat
   // says it isn't available and gives the support address.
   ['Onboarding · support chat', '/onboarding', { user: 'uma', support: 'menu' }],
   // The same while the built-in domain is still being set up: the same screen (a test email pressed now waits for it).
@@ -1349,7 +1349,7 @@ async function measure(browser, job, fx) {
     // Privacy mode on (lib/privacy.ts; off by default), so the masking checks and the review screenshots see addresses masked.
     // (Init scripts run in every frame too, and an email preview's sandboxed frame has no storage.)
     await context.addInitScript(() => { try { localStorage.setItem('nightmail.privacy.v2', 'on'); } catch {} });
-    // Data Saver turns off the shell's idle warm-up of every other sidebar section: in-app clicks then load the next
+    // Data Saver turns off the shell's idle warm-up of every other section: in-app clicks then load the next
     // page's code and data cold, and cold loads (apart from Overview, which exercises the warm-up in each pass) measure
     // their own page rather than re-fetching all eight sections 170 times.
     if (job.mode === 'in-app' || job.name !== 'Overview') await context.addInitScript(() => {
@@ -1512,7 +1512,7 @@ async function measure(browser, job, fx) {
       if (job.firstTouch === 'copy') { const copies = await page.evaluate(() => window.__clsCopies); if (copies !== 1) problems.push(`the agent prompt was copied ${copies} times for one press`); }
     }
     if (job.support) {
-      // Open the chat and let the greeting finish: the panel is idle and no caret is left in it: from the corner's Help, the
+      // Open the chat and let the greeting finish: the panel is idle and no caret is left in it: from the bar's Help, the
       // phone's More, or the workspace menu (a dropdown opens on pointer down, the phone's sheet on click).
       const opened = job.support === 'menu'
         ? await page.evaluate(() => { const trigger = document.querySelector('#sidebar-workspace'); trigger?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerType: 'mouse' })); trigger?.click(); return Boolean(trigger); })
@@ -1652,8 +1652,7 @@ async function measure(browser, job, fx) {
     // Overview's latest emails reserve as many 32px rows as reach the page's bottom edge (features/overview/latest.ts):
     // the list must end less than a row above it and never past it. The list never keeps fewer than seven rows, so where
     // the window is too short for seven under what stands over them (the shell's notices, the get-started strip) the
-    // page scrolls instead: there the list must be exactly those seven rows (its head and seven rows, 256px). In one column the list keeps room below it for Help's
-    // launcher (its bottom margin, styles/app.css), which latest.ts counts too, so the room is part of what must fit.
+    // page scrolls instead: there the list must be exactly those seven rows (its head and seven rows, 256px).
     if (job.device === 'desktop' && job.path === '/overview') {
       const fit = await page.evaluate(() => {
         const list = document.querySelector('.ov-latest'), surface = document.querySelector('.page-surface');

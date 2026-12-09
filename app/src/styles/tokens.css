@@ -149,9 +149,6 @@
   --font-body: 'Inter', 'Inter Fallback', sans-serif;
   /* Code alone is monospace: code blocks, IDs, keys, DNS values, an editor. */
   --font-code: 'OpenTUI Mono', 'OpenTUI Mono Fallback', monospace;
-  /* Alias, being retired: figures, counts, timestamps and labels were mono before the Console's system and are Inter
-     now (tabular figures come from body). New CSS never names it: nothing for data, --font-code for code. */
-  --font-mono: var(--font-body);
   --font-email: 'Inter', Arial, sans-serif;
   /* Type: Inter, 13px, at two weights (440 regular, 530 for titles, labels and buttons). One size per role:
      label 11/14 (tags, keycaps, chart axes, tooltips) · xs and sm 13/16 (secondary text: field labels, table heads,
@@ -162,6 +159,8 @@
   --leading-label: 14px;
   --tracking-label: .005em;
   --tracking-email: -0.01em;
+  /* A heading in an email preview: the weight the delivered email writes (api/src/campaigns/blocks.ts), not a dashboard weight. */
+  --email-heading-weight: 600;
   --text-xs: 13px;
   --text-sm: 13px;
   --text-md: 13px;
@@ -238,13 +237,11 @@
   --row-height-log: 32px;
   --facet-width: 188px;
   /* The shell: a 44px top bar on the deep frame, then the panel, whose first row is the 48px row of tabs over a
-     hairline. The frame shows 8px beside and under the panel (4px on a phone, with a 36px bar). There is no sidebar:
-     --sidebar-width stays, at 0, for what was laid out beside one. */
+     hairline. The frame shows 8px beside and under the panel (4px on a phone, with a 36px bar). */
   --topbar-height: 44px;
   --tabs-height: 49px;
   --frame-pad: 8px;
   --chrome-height: calc(var(--topbar-height) + var(--tabs-height));
-  --sidebar-width: 0px;
   --sidebar-inset: var(--space-8);
   /* A page's own padding inside the panel: 32px beside it (16px on a phone), 64px above its first line (32px). */
   --page-pad-x: var(--space-32);
@@ -255,7 +252,6 @@
   --page-wide: 1024px;
   --page-full: 1424px;
   --page-rail: 400px;
-  --page-inset: 0px;
   --page-gap: var(--space-12);
   /* Colour, fill and border changes on controls, links, rows and tabs. */
   --motion-duration: 150ms;
@@ -272,8 +268,8 @@
   --shadow-button: none;
   --shadow-popover: 0 4px 8px rgb(0 0 0 / 8%), 0 8px 16px rgb(0 0 0 / 4%);
   --shadow-dialog: 0 8px 16px rgb(0 0 0 / 8%), 0 16px 32px rgb(0 0 0 / 4%);
-  /* The sender score card's fill (features/score/score.css). */
-  --score-neutral: var(--color-control); --score-neutral-hover: var(--color-control-hover);
+  /* The sender score card's hover and focus steps (features/score/score.css); its resting fill is the card's. */
+  --score-neutral-hover: var(--color-control-hover);
 }
 
 :root[data-theme='dark'] {
@@ -400,26 +396,6 @@
   --color-series-received: #0096B8;
   --color-series-opened: #623BE2;
   --color-series-clicked: #E4429E;
-  /* Aliases, being retired: the frame, a card and an overlay each had steps of their own while every fill was solid.
-     The ink at part strength is right on all of them, so each set is the plain one. */
-  --color-deep-hover: var(--color-hover);
-  --color-deep-active: var(--color-active-bg);
-  --color-deep-control: var(--color-control);
-  --color-deep-control-hover: var(--color-control-hover);
-  --color-deep-control-focus: var(--color-control-focus);
-  --color-deep-control-pressed: var(--color-control-pressed);
-  --color-raised-hover: var(--color-hover);
-  --color-raised-active: var(--color-active-bg);
-  --color-raised-control: var(--color-control);
-  --color-raised-control-hover: var(--color-control-hover);
-  --color-raised-control-focus: var(--color-control-focus);
-  --color-raised-control-pressed: var(--color-control-pressed);
-  --color-overlay-hover: var(--color-hover);
-  --color-overlay-active: var(--color-active-bg);
-  --color-overlay-control: var(--color-control);
-  --color-overlay-control-hover: var(--color-control-hover);
-  --color-overlay-control-focus: var(--color-control-focus);
-  --color-overlay-control-pressed: var(--color-control-pressed);
 }
 
 :root[data-theme='dark'] {

@@ -141,13 +141,13 @@ html[data-privacy='on']:not([data-peek]) .private-field:not(:focus)::placeholder
 /* Flat and calm on the page's ground: no rule, outline or ring. A notice is one solid step off the ground (its tone in
    its ink), a field a solid control fill, and focus shows the hover fill. */
 .signed-out__body > .ui-alert { background: var(--color-surface); }
-.signed-out__body .ui-button--secondary { background: var(--color-deep-control, var(--color-surface)); }
-@media (hover: hover) and (pointer: fine) { .signed-out__body .ui-button--secondary:hover:not(:disabled, [aria-disabled='true']) { background: var(--color-deep-control-hover, var(--color-layer-1)); } }
-.signed-out__body .ui-button--secondary:focus-visible { background: var(--color-deep-control-focus, var(--color-layer-2)); }
-.signed-out__body .ui-button--primary:focus-visible { background: var(--color-accent-hover); }
-.signed-out__link-form .ui-input { background: var(--color-deep-control, var(--color-surface)); }
-@media (hover: hover) and (pointer: fine) { .signed-out__link-form .ui-input:hover:not(:disabled, :focus, [aria-invalid='true']) { background: var(--color-deep-control-hover, var(--color-layer-1)); } }
-.signed-out__link-form .ui-input:is(:focus, :focus-visible) { background: var(--color-deep-control-focus, var(--color-layer-2)); }
+.signed-out__body .ui-button--secondary { background: var(--color-control); }
+@media (hover: hover) and (pointer: fine) { .signed-out__body .ui-button--secondary:hover:not(:disabled, [aria-disabled='true']) { background: var(--color-control-hover); } }
+.signed-out__body .ui-button--secondary:focus-visible { background: var(--color-control-focus); }
+.signed-out__body .ui-button--primary:focus-visible { background: var(--color-primary-hover); }
+.signed-out__link-form .ui-input { background: var(--color-control); }
+@media (hover: hover) and (pointer: fine) { .signed-out__link-form .ui-input:hover:not(:disabled, :focus, [aria-invalid='true']) { background: var(--color-control-hover); } }
+.signed-out__link-form .ui-input:is(:focus, :focus-visible) { background: var(--color-control-focus); }
 .signed-out__link-form .ui-input[aria-invalid='true'] { background: var(--color-control-invalid, var(--color-danger-bg)); }
 .between { justify-content: space-between; }
 .nowrap { white-space: nowrap; }
@@ -280,21 +280,21 @@ html[data-privacy='on']:not([data-peek]) .private-field:not(:focus)::placeholder
 .support-launcher[aria-expanded='true'] .support-launcher__icons > .ui-icon:last-child { opacity: 1; transform: none; }
 .support-launcher[data-unread]::before { opacity: 1; transform: none; }
 @media (prefers-reduced-motion: reduce) { .support-launcher__icons > .ui-icon, .support-launcher::before { transition: none; } }
-/* Toasts and an agent's waiting card stack above the launcher, on its right edge (a phone: full width, above it); while the
+/* Toasts and an agent's waiting card stack in the window's bottom-right corner, where the chat docks (--dock-*; a phone: full width); while the
    chat is open on a desktop they move beside its card, bottoms level. Below 900px there is no room beside the chat, so the
    waiting card steps out until the chat closes. A sheet open on a phone keeps toasts at the top (ui.css). */
-body:has(.support-launcher):not(:has(.ui-sheet, .ui-dialog--sheet)) .ui-toasts { right: var(--help-right); bottom: var(--help-clear); }
-body:has(.support-launcher) .agent-waiting { bottom: var(--help-clear); }
-@media (min-width: 900px) { body:has(.support-launcher) .agent-waiting { right: var(--help-right); } }
+body:has(.support-launcher):not(:has(.ui-sheet, .ui-dialog--sheet)) .ui-toasts { right: var(--dock-right); bottom: var(--dock-clear); }
+body:has(.support-launcher) .agent-waiting { bottom: var(--dock-clear); }
+@media (min-width: 900px) { body:has(.support-launcher) .agent-waiting { right: var(--dock-right); } }
 @media (min-width: 900px) {
-  body:has(#support-panel[data-open]):not(:has(.app-shell--compact)) .ui-toasts { right: calc(var(--help-right) + min(400px, 100vw - var(--sidebar-width) - 2 * var(--launcher-inset)) + var(--space-12)); }
-  body:has(#support-panel[data-open]):not(:has(.app-shell--compact)) .agent-waiting { translate: calc(-1 * (min(400px, 100vw - var(--sidebar-width) - 2 * var(--launcher-inset)) + var(--space-12))) 0; }
+  body:has(#support-panel[data-open]):not(:has(.app-shell--compact)) .ui-toasts { right: calc(var(--dock-right) + min(400px, 100vw - 2 * (var(--frame-pad) + var(--space-16))) + var(--space-12)); }
+  body:has(#support-panel[data-open]):not(:has(.app-shell--compact)) .agent-waiting { translate: calc(-1 * (min(400px, 100vw - 2 * (var(--frame-pad) + var(--space-16))) + var(--space-12))) 0; }
 }
 @media (min-width: 900px) and (prefers-reduced-motion: no-preference) { .agent-waiting { transition: translate 260ms var(--ease-out-strong); } }
 @media (max-width: 899px) { body:has(#support-panel[data-open]) .agent-waiting { visibility: hidden; } }
-.support-panel--error { position: fixed; right: var(--help-right); bottom: var(--help-clear); z-index: 40; display: flex; flex-direction: column; width: min(400px, calc(100vw - var(--sidebar-width) - 2 * var(--launcher-inset))); height: auto; background: var(--color-surface); color: var(--color-text); border-radius: var(--radius-lg); box-shadow: var(--shadow-dialog); overflow: hidden; }
-.support-panel--error.support-panel--sheet { inset: auto 0 calc(var(--tab-bar-height, 0px) + env(safe-area-inset-bottom)); width: auto; border-radius: var(--radius-sheet) var(--radius-sheet) 0 0; }
-.support-panel--error .support-panel__header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); height: 52px; padding: 0 var(--space-8) 0 var(--space-16); }
+.support-panel--error { position: fixed; right: var(--dock-right); bottom: var(--dock-clear); z-index: 40; display: flex; flex-direction: column; width: min(400px, 100vw - 2 * (var(--frame-pad) + var(--space-16))); height: auto; background: var(--color-surface); color: var(--color-text); border-radius: var(--radius-lg); box-shadow: var(--shadow-popover); overflow: hidden; }
+.support-panel--error.support-panel--sheet { inset: auto 0 env(safe-area-inset-bottom); width: auto; border-radius: var(--radius-sheet) var(--radius-sheet) 0 0; }
+.support-panel--error .support-panel__header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); height: var(--row-height); padding: 0 var(--space-8) 0 var(--space-16); }
 .support-panel--error .support-panel__heading { flex: 1; min-width: 0; }
 .support-panel--error .support-panel__heading h2 { margin: 0; font-size: var(--text-lg); line-height: var(--leading-lg); font-weight: var(--font-weight-semibold); letter-spacing: var(--tracking-heading); }
 .support-error { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); padding: var(--space-16); color: var(--color-muted); font-size: var(--text-sm); line-height: var(--leading-sm); }
@@ -342,7 +342,7 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--help-clear); }
 .topbar-score .score-card__row { order: 2; height: auto; }
 .topbar-score .score-card__figure b { font-size: var(--text-md); line-height: 16px; font-weight: var(--font-weight-medium); letter-spacing: 0; }
 .topbar-score .score-card__status { order: 3; }
-.topbar-score :is(.score-card__note, .score-card__bar, .score-card__pending) { display: none; }
+.topbar-score :is(.score-card__note, .score-card__pending) { display: none; }
 .app-panel { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border: 1px solid var(--color-border-muted); border-radius: var(--radius-panel) var(--radius-panel) var(--radius-panel-end) var(--radius-panel-end); background: var(--color-surface); }
 /* The tabs: every page in one row, 13px medium, faint until it is the page shown, which takes the text colour and a 1px
    line under its words. Pointed at, a tab lights a 28px pill behind it. */
@@ -395,13 +395,13 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--help-clear); }
 .shell-menu__footer > :is(.sidebar-setup, .sidebar-quota:not(:empty)) { padding: var(--space-8) var(--space-12); }
 /* The score card's place keeps its height from the first paint; while its code loads it is the card's neutral tile. */
 .sidebar-score-slot { height: 64px; }
-.sidebar-score-slot:empty { border-radius: var(--radius-sm); background: var(--score-neutral); }
+.sidebar-score-slot:empty { border: 1px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
 /* Phones and portrait tablets (below 900 px): the same frame, 4px of the ground round the panel and a 36px bar. The
    document scrolls, not the panel, so the browser's own bars collapse and a tap on the status bar scrolls to the top;
-   the bar and the tabs scroll away with the page, and the row of tabs scrolls sideways. There is no bar at the bottom:
-   --tab-bar-height stands for the ground under the panel, and --mobile-bar-height for everything above the page, so a
-   page that fills the screen (the composer, a support conversation) still measures itself against them. */
-.app-shell--compact { --mobile-bar-height: var(--chrome-height); --tab-bar-height: var(--frame-pad); --bleed: 16px; display: block; height: auto; min-height: 100dvh; padding-bottom: calc(var(--frame-pad) + env(safe-area-inset-bottom)); overflow: visible; }
+   the bar and the tabs scroll away with the page, and the row of tabs scrolls sideways. There is no bar at the bottom: a
+   page that fills the screen (the composer, a support conversation) measures itself against --chrome-height above it
+   and --frame-pad under it. */
+.app-shell--compact { --bleed: 16px; display: block; height: auto; min-height: 100dvh; padding-bottom: calc(var(--frame-pad) + env(safe-area-inset-bottom)); overflow: visible; }
 .app-shell--compact .topbar { padding-inline: max(var(--space-8), env(safe-area-inset-left)) max(var(--space-4), env(safe-area-inset-right)); }
 .app-shell--compact .nightmail-wordmark { --logo-cap: 10px; }
 @media (max-width: 379px) { .app-shell--compact .nightmail-wordmark { --logo-cap: 9px; } }
@@ -426,10 +426,10 @@ html:has(.app-shell--compact) { scroll-padding-bottom: calc(env(safe-area-inset-
 /* Help (components/SupportChat.tsx): a quiet button in the top bar, on every signed-in page of a hosted workspace (on a
    phone it is in More). It is part of the bar, so it never lies over the page; the chat it opens docks in the panel's
    bottom-right corner (features/support). Its glyph turns into a chevron that folds the chat away, and a dot marks a
-   reply that arrived while the chat was closed. --help-* say where the chat and what stacks with it (toasts, an
-   agent's waiting card) sit; nothing keeps room for a launcher any more, so its size is 0. */
-:root { --launcher-size: 32px; --launcher-inset: calc(var(--frame-pad) + var(--space-16)); --help-size: 0px; --help-width: 0px; --help-right: var(--launcher-inset); --help-bottom: var(--launcher-inset); --help-clear: var(--launcher-inset); }
-:root:has(.app-shell--compact, .onboarding-shell) { --help-right: calc(env(safe-area-inset-right) + var(--space-12)); --help-bottom: calc(env(safe-area-inset-bottom) + var(--space-12)); --help-clear: calc(env(safe-area-inset-bottom) + var(--space-12)); }
+   reply that arrived while the chat was closed. --dock-* say where the chat and what stacks with it (toasts, an
+   agent's waiting card) sit: 24px off the window's edges, 12px and the safe area on the compact shell and Get started. */
+:root { --dock-right: calc(var(--frame-pad) + var(--space-16)); --dock-clear: calc(var(--frame-pad) + var(--space-16)); }
+:root:has(.app-shell--compact, .onboarding-shell) { --dock-right: calc(env(safe-area-inset-right) + var(--space-12)); --dock-clear: calc(env(safe-area-inset-bottom) + var(--space-12)); }
 .ui-button.support-launcher { position: relative; gap: var(--space-6); height: 28px; padding: 0 var(--space-8); color: var(--color-muted); font-size: var(--text-md); }
 .ui-button.support-launcher[aria-expanded='true'] { background: var(--color-pressed); color: var(--color-text); }
 .support-launcher::before { content: ''; position: absolute; top: var(--space-4); right: var(--space-4); width: 6px; height: 6px; border-radius: 50%; background: var(--color-info-marker); opacity: 0; transform: scale(.4); transition: opacity 160ms ease-out, transform 240ms var(--ease-out-strong); pointer-events: none; }

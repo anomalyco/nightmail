@@ -92,15 +92,14 @@ body > div:has(> [data-re-slash-command]) { z-index: 90; }
 .composer-inspector [data-re-inspector-unit] { flex: none; width: auto; margin: 0; color: var(--color-muted); }
 .composer-inspector [data-re-inspector-icon-button] { display: grid; place-items: center; width: var(--control-height); height: var(--control-height); padding: 0; color: var(--color-muted); }
 /* A colour's swatch: a 16 px chip set off by the hairline the dashboard's swatches have, no ring of the input's own;
-   none set, it is the field's own fill, left empty as the hex field's placeholder is. */
+   none set, it is the field's own fill with a slash. */
 /* The swatch sits in a control's fill, a 2px track around it, so a white or panel-coloured choice still reads. */
 .composer-inspector [data-re-inspector-color-trigger] { flex: none; width: 16px; height: 16px; margin: 0; padding: 0; border: 0; border-radius: var(--radius-xs); background: var(--color-control); cursor: pointer; }
 .composer-inspector [data-re-inspector-color-trigger]::-webkit-color-swatch-wrapper { padding: var(--space-2); }
 .composer-inspector [data-re-inspector-color-trigger]::-webkit-color-swatch { border: 0; border-radius: var(--radius-2xs); }
 .composer-inspector [data-re-inspector-color-trigger]::-moz-color-swatch { margin: var(--space-2); border: 0; border-radius: var(--radius-2xs); }
-/* None set: the native swatch's own black is cleared, so the field's fill shows as an empty chip. */
-.composer-inspector [data-re-inspector-color-control]:has([data-re-inspector-color-hex]:placeholder-shown) [data-re-inspector-color-trigger]::-webkit-color-swatch { background: transparent !important; }
-.composer-inspector [data-re-inspector-color-control]:has([data-re-inspector-color-hex]:placeholder-shown) [data-re-inspector-color-trigger]::-moz-color-swatch { background: transparent !important; }
+.composer-inspector [data-re-inspector-color-control]:has([data-re-inspector-color-hex]:placeholder-shown) [data-re-inspector-color-trigger]::-webkit-color-swatch { background: linear-gradient(to top right, transparent calc(50% - 0.5px), var(--color-muted) calc(50% - 0.5px) calc(50% + 0.5px), transparent calc(50% + 0.5px)) !important; }
+.composer-inspector [data-re-inspector-color-control]:has([data-re-inspector-color-hex]:placeholder-shown) [data-re-inspector-color-trigger]::-moz-color-swatch { background: linear-gradient(to top right, transparent calc(50% - 0.5px), var(--color-muted) calc(50% - 0.5px) calc(50% + 0.5px), transparent calc(50% + 0.5px)) !important; }
 /* A value with a uniform or per-side choice: the value, then the choice at the row's end, one height, 4 px apart. */
 .composer-inspector [data-re-inspector-prop-row] > div:has(> [data-re-inspector-toggle-group]) { display: flex; align-items: center; gap: var(--space-4); }
 .composer-inspector [data-re-inspector-prop-row] > div:has(> [data-re-inspector-toggle-group]) > :first-child { flex: 1; }
@@ -147,7 +146,7 @@ body > div:has(> [data-re-slash-command]) { z-index: 90; }
   .email-composer > :is(.ui-alert, .composer-error) { margin-inline: var(--space-16); }
 }
 /* The library's floating menus are sized for a mouse: on touch the buttons grow to the shared 36 px (44 px with the slash menu rows) and the bubble menu wraps instead of running off a phone, and fields are 16 px so iOS never zooms in. */
-@media (pointer: coarse), (max-width: 899px) {
+@media (pointer: coarse), (max-width: 640px) {
   [data-re-bubble-menu] { flex-wrap: wrap; max-width: calc(100vw - 16px); }
   [data-re-bubble-menu-group] { border-left: 0; }
   :is([data-re-bubble-menu-item], [data-re-link-selector-trigger], [data-re-link-bm-item], [data-re-btn-bm-item], [data-re-img-bm-item]) { display: inline-grid; place-items: center; min-width: 36px; min-height: 36px; padding: 0; }

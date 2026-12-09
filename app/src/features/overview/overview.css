@@ -63,7 +63,7 @@ a.ov-kpi:focus-visible { background: var(--color-well-hover); text-decoration: n
 .ov-kpi--empty > p { display: flex; align-items: center; height: 28px; margin-top: var(--space-4); color: var(--color-muted); font-size: var(--text-md); line-height: var(--leading-md); }
 /* Where there is no sidebar to carry it (the compact shell), the sender score card is a row under the figures; its
    neutral tile is the cards' fill. */
-.ov-kpis > .score-card { grid-column: 1 / -1; --score-neutral: var(--color-card); --score-neutral-hover: var(--color-layer-2); }
+.ov-kpis > .score-card { grid-column: 1 / -1; --score-neutral-hover: var(--color-layer-2); }
 
 /* The body: the main column beside the inspector rail, 16px under the cards and 24px apart, on the 16px gutter, the
    rail's right edge level with the last card's; hover and controls inside it take the frame's steps. */
@@ -72,7 +72,7 @@ a.ov-kpi:focus-visible { background: var(--color-well-hover); text-decoration: n
 .ov-split__aside { display: flex; flex-direction: column; gap: var(--space-24); min-width: 0; padding: var(--space-6) 0 0; background: none; }
 /* The rail: compact sections 24px apart, no rule between. */
 .ov-split__aside > * { flex: none; }
-.ov-split__aside > .score-card { --score-neutral: var(--color-card); --score-neutral-hover: var(--color-layer-2); }
+.ov-split__aside > .score-card { --score-neutral-hover: var(--color-layer-2); }
 .ov-rail-section { display: flex; flex-direction: column; gap: var(--space-4); }
 .ov-rail-section > .ov-label { display: flex; align-items: center; height: 24px; }
 .ov-split__aside .next-steps { gap: var(--space-4); }

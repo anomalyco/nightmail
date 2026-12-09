@@ -20,6 +20,9 @@ const ignore: Allow[] = [
 
 // The campaign composer's sheet shows the email as it is delivered: mail clients get the email's own literal styles
 // (colours, px, fonts, its divider block), not the dashboard's custom properties.
+// The docs read signed out (.docs-page, features/docs/frame.tsx) are outside the dashboard and keep the type they were
+// drawn with; the same pages in the dashboard take its rules.
+const publicDocs: Allow = { selector: /^\.docs-page\b/, reason: 'the docs read signed out, outside the dashboard: their own mono labels' }
 const email: Allow = { selector: /\.composer-(?:document|static-doc)\b/, reason: 'the email itself, styled as delivered (mail clients get no tokens)' }
 
 
@@ -28,28 +31,31 @@ const config = {
   ignore,
   rules: {
     flat: {
-      level: 'report',
+      level: 'error',
       title: 'Flat: no gradients, no decorative shadows',
       why: 'The dashboard wears the OpenCode Console\'s system flat: an area is a card (a faint border, one step of fill) and a control a hairlined box; nothing carries a gradient, a glow, a gloss or a shadow of its own. Only what floats over the page lifts (tokens.css, --shadow-popover and --shadow-dialog).',
       use: 'Remove the gradient or shadow. A card: border: 1px solid var(--color-border-muted); background: var(--color-card) (or <Panel>). What floats over the page: box-shadow: var(--shadow-popover) (a menu, a toast) or var(--shadow-dialog).',
       allow: [
         email,
         { selector: /mask|fade|skeleton/, reason: 'a mask or a scroll fade is not paint' },
+        { selector: /support-status__text/, reason: 'a working status shimmers, as the Console\'s TextShimmer does: motion that says the agent is working' },
+        { selector: /color-swatch/, reason: 'the slash through an unset colour is a glyph drawn with hard stops, not a gradient fill' },
+        { selector: /privacy|private/, reason: 'privacy mode blurs an address with a text shadow: it hides, it does not decorate' },
       ],
     },
     'sentence-case': {
-      level: 'report',
+      level: 'error',
       title: 'Sentence case, never uppercase labels',
       why: 'Labels are sentence case in Inter (a group\'s name, a table\'s head, a section\'s title); tracked uppercase labels were the old mono system\'s.',
       use: 'Remove text-transform: uppercase and its letter-spacing; a small label is font-size: var(--text-label); font-weight: var(--font-weight-medium); color: var(--color-muted).',
-      allow: [email, { selector: /\[data-method\]|method/, reason: 'an HTTP method is written in capitals (GET, POST)' }],
+      allow: [email, publicDocs, { selector: /\[data-method\]|method/, reason: 'an HTTP method is written in capitals (GET, POST)' }],
     },
     'no-mono-alias': {
-      level: 'report',
+      level: 'error',
       title: 'Mono only for code',
-      why: 'The interface is Inter throughout: figures, counts, timestamps and labels take tabular figures from body, not a monospace face. --font-mono is the old data face\'s name and now resolves to Inter; monospace is --font-code, for code, IDs, keys, DNS values and editors.',
+      why: 'The interface is Inter throughout: figures, counts, timestamps and labels take tabular figures from body, not a monospace face. --font-mono is the old data face\'s name and is defined only outside the dashboard now; monospace is --font-code, for code, IDs, keys, DNS values and editors.',
       use: 'Remove the font-family (the text is Inter already; add font-variant-numeric: tabular-nums if it lost it), or var(--font-code) where the text is code, an ID, a key, a DNS value or an address to copy.',
-      allow: [email],
+      allow: [email, publicDocs],
     },
     'token-color': {
       level: 'error',

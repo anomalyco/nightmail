@@ -4,9 +4,7 @@
    height kept under the top bar. Phone: a sheet resting on the screen's foot, above the keyboard. Motion is micro only:
    the panel's open and close, entrances, the caret, the status line's dot and labels. Under reduced motion each keeps a
    short fade and loses its travel. */
-.support-panel { --dock-right: calc(var(--frame-pad) + var(--space-16)); --dock-clear: var(--dock-right); --rest: max(var(--dock-clear), calc(var(--keyboard-inset, 0px) + var(--space-8))); position: fixed; right: var(--dock-right); bottom: var(--rest); z-index: 40; display: flex; flex-direction: column; width: min(400px, calc(100vw - 2 * (var(--frame-pad) + var(--space-16)))); height: min(640px, calc(100dvh - var(--rest) - 84px)); overflow: hidden; --support-bg: var(--color-overlay-surface, var(--color-layer-1)); background: var(--support-bg); color: var(--color-text); border-radius: var(--radius-lg); box-shadow: var(--shadow-popover); outline: none; transform-origin: 100% calc(100% + var(--space-12)); opacity: 0; transform: translateY(6px) scale(.97); visibility: hidden; transition: opacity 140ms ease-out, transform 160ms ease-out, visibility 0s 160ms; }
-/* The compact shell and Get started put the card 12px off the screen's edges, on the safe area (styles/app.css, --help-*). */
-:root:has(.app-shell--compact, .onboarding-shell) .support-panel { --dock-right: calc(env(safe-area-inset-right) + var(--space-12)); --dock-clear: calc(env(safe-area-inset-bottom) + var(--space-12)); }
+.support-panel { --rest: max(var(--dock-clear), calc(var(--keyboard-inset, 0px) + var(--space-8))); position: fixed; right: var(--dock-right); bottom: var(--rest); z-index: 40; display: flex; flex-direction: column; width: min(400px, calc(100vw - 2 * (var(--frame-pad) + var(--space-16)))); height: min(640px, calc(100dvh - var(--rest) - 84px)); overflow: hidden; --support-bg: var(--color-overlay-surface, var(--color-layer-1)); background: var(--support-bg); color: var(--color-text); border-radius: var(--radius-lg); box-shadow: var(--shadow-popover); outline: none; transform-origin: 100% calc(100% + var(--space-12)); opacity: 0; transform: translateY(6px) scale(.97); visibility: hidden; transition: opacity 140ms ease-out, transform 160ms ease-out, visibility 0s 160ms; }
 .support-panel[data-open] { opacity: 1; transform: none; visibility: visible; transition: opacity 180ms var(--ease-out-strong), transform 260ms var(--ease-out-strong), visibility 0s; }
 @starting-style { .support-panel[data-open] { opacity: 0; transform: translateY(6px) scale(.97); } }
 /* A tablet (the compact shell, wider than a phone): the card keeps clear of the screen's edges and reaches up to the top
@@ -29,7 +27,7 @@ html:has(.support-overlay[data-open]) { overflow: hidden; }
 .support-panel__actions { display: flex; align-items: center; }
 /* Keyboard focus in the panel adds the hover fill to the system's ring. */
 .support-panel .ui-button--ghost:focus-visible { background: var(--color-hover); color: var(--color-text); }
-.support-panel .ui-button--primary:focus-visible { background: var(--color-accent-hover); }
+.support-panel .ui-button--primary:focus-visible { background: var(--color-primary-hover); }
 
 /* The card keeps 84 px free at the top, so on a short window it never covers a page's header actions (44 px tall on touch). */
 /* The conversation grows down from the top; while the reader is at the bottom it follows the newest line. */
@@ -78,12 +76,17 @@ html:has(.support-overlay[data-open]) { overflow: hidden; }
 .support-status__dot, .support-tool__dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--color-text); }
 .support-status__dot { animation: support-breathe 1.4s ease-in-out infinite; }
 .support-status__label { display: grid; flex: 1; min-width: 0; height: 22px; overflow: hidden; }
-.support-status__text { grid-area: 1 / 1; white-space: nowrap; }
-.support-status__text[data-entering] { animation: support-roll-in 280ms var(--ease-out-strong) both; }
+/* While the agent works its status line shimmers, as the Console's working text does (its TextShimmer): the one moving
+   gradient here, clipped to the words. */
+.support-status__text { grid-area: 1 / 1; white-space: nowrap;
+  background: linear-gradient(90deg, var(--color-muted) 35%, var(--color-text) 50%, var(--color-muted) 65%) 0 0 / 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent;
+  animation: support-sheen 2.4s linear infinite; }
+.support-status__text[data-entering] { animation: support-roll-in 280ms var(--ease-out-strong) both, support-sheen 2.4s linear infinite; }
 .support-status__text[data-leaving] { animation: support-roll-out 200ms ease-out both; }
 @keyframes support-breathe { 50% { opacity: .45; transform: scale(.7); } }
 @keyframes support-roll-in { from { opacity: 0; transform: translateY(6px); filter: blur(2px); } }
 @keyframes support-roll-out { to { opacity: 0; transform: translateY(-6px); filter: blur(2px); } }
+@keyframes support-sheen { from { background-position: 100% 0; } to { background-position: 0 0; } }
 
 /* Cards in the conversation: the consent request and the filed ticket, each one solid step off the panel, no edge. */
 .support-card { padding: var(--space-12); border-radius: var(--radius-sm); background: var(--color-well, var(--color-layer-2)); font-size: var(--text-sm); line-height: var(--leading-sm); animation: support-card-in 280ms var(--ease-out-strong) both; }
@@ -189,7 +192,7 @@ html:has(.support-overlay[data-open]) { overflow: hidden; }
 .support-composer__icons > svg:last-child, .support-composer__send[data-stop] .support-composer__icons > svg:first-child { opacity: 0; transform: scale(.5); }
 .support-composer__send[data-stop] .support-composer__icons > svg:last-child { opacity: 1; transform: none; }
 .support-composer--closed { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); min-height: 56px; padding: var(--space-12) var(--space-16); color: var(--color-muted); }
-@media (pointer: coarse), (max-width: 899px) {
+@media (pointer: coarse), (max-width: 640px) {
   .support-composer__input { height: var(--control-height-sm); padding-block: calc((var(--control-height-sm) - var(--leading-lg)) / 2); font-size: var(--text-lg); line-height: var(--leading-lg); }
   .ui-button.support-composer__send, .ui-button.support-composer__attach { width: 36px; height: 36px; }
   .support-thumb__remove::after { inset: -13px; }
@@ -214,7 +217,7 @@ html:has(.support-overlay[data-open]) { overflow: hidden; }
   .support-thumb__bar, .support-thumb__remove { transition: none !important; }
   .support-tray__line .support-tool__dot { animation: none !important; }
   .support-message[data-restored], .support-message--opening, .support-message[data-restored] :is(.support-card, .support-ticket__mark) { animation: none !important; }
-  .support-status__text { animation: none !important; }
+  .support-status__text { animation: none !important; background: none; color: var(--color-muted); }
   .support-status__text[data-leaving] { display: none; }
   .support-caret, .support-status__dot { animation: none !important; }
   .support-card__choice, .support-card__resolved, .support-composer__icons > svg { transform: none !important; filter: none !important; transition: opacity 150ms ease-out, visibility 0s !important; }

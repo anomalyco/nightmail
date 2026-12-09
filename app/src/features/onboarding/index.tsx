@@ -72,7 +72,7 @@ function useConnectionMutation<T>(write: (input: T) => Promise<ProviderConnectio
   })
 }
 
-// Full-page shell for /onboarding: no dashboard navigation or dashboard data. Help is the launcher in the bottom-right corner,
+// Full-page shell for /onboarding: no dashboard navigation or dashboard data. Help is a button in its bar,
 // beside the product-news line, and in the workspace menu; it opens the support chat docked above it (a sheet on a phone),
 // as in the dashboard.
 export function OnboardingPage({ stage }: { stage: NonNullable<OnboardingStage> }) {

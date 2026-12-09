@@ -110,7 +110,7 @@
 .billing-link { position: relative; display: inline-flex; align-items: center; gap: var(--space-4); color: var(--color-muted); text-decoration: none; font-size: var(--text-xs); white-space: nowrap; }
 @media (hover: hover) and (pointer: fine) { .billing-link:hover { color: var(--color-text); } }
 .billing-link:focus-visible { color: var(--color-text); }
-@media (pointer: coarse), (max-width: 899px) { .billing-link::after { content: ''; position: absolute; inset: -14px -8px; } }
+@media (pointer: coarse), (max-width: 640px) { .billing-link::after { content: ''; position: absolute; inset: -14px -8px; } }
 .billing-links { justify-content: flex-start; gap: var(--space-12); flex-wrap: nowrap; }
 .billing-table td[data-col='amount'], .billing-table td[data-col='after'] { font-variant-numeric: tabular-nums; }
 /* A description takes the room the table has and wraps to a second line (a row fits two) before it is cut; the full text is in its title. */
@@ -165,4 +165,4 @@
   .billing-choice { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (prefers-reduced-motion: reduce) { .billing-choice__item, .billing-method, .billing-summary__balance > svg, .usage-limit__title > svg { transition: none; } }
-@media (pointer: coarse), (max-width: 899px) { .billing-summary__balance::after { content: ''; position: absolute; inset: -8px -8px; } }
+@media (pointer: coarse), (max-width: 640px) { .billing-summary__balance::after { content: ''; position: absolute; inset: -8px -8px; } }
