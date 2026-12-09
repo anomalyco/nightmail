@@ -136,7 +136,7 @@ function ReceivedFacts({ email }: { email: ReceivedEmailDetail }) {
   const facts: Record<string, Omit<Fact, 'label'>> = {
     From: { value: <Sender name={email.from.name} address={email.from.address} /> },
     To: { value: <Recipients email={email} /> },
-    Received: { value: <time dateTime={email.receivedAt}>{shortDateTime(email.receivedAt)} UTC</time>, mono: true },
+    Received: { value: <time dateTime={email.receivedAt}>{shortDateTime(email.receivedAt)} UTC</time> },
     Region: { value: email.region ?? '—', mono: true },
   }
   return <EmailFactsStrip kind="received" multiTenant={multiTenant} label="Email details" fact={name => facts[name]!} />
