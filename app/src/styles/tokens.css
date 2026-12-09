@@ -245,18 +245,20 @@
   --frame-pad: 8px;
   --chrome-height: calc(var(--topbar-height) + var(--tabs-height));
   --sidebar-inset: var(--space-8);
-  /* A page's own padding inside the panel: 32px beside it (16px on a phone), 64px above its first line (32px). */
-  --page-pad-x: var(--space-32);
+  /* A page's own padding inside the panel, the Console's: 64px beside it (16px on a phone), 64px above its first line
+     (32px) and 32px under its last. */
+  --page-pad-x: var(--space-64);
   --page-pad-top: var(--space-64);
-  --page-pad-bottom: var(--space-64);
-  /* Every page is one width, centred in the panel: 1128px, the Console's column (720px) with its context panel (352px)
-     56px beside it. A page's side selector (180px, 64px from its content) and its rail are inside that width, so every
-     page starts and ends on the same two edges. */
-  --page-width: 1128px;
+  --page-pad-bottom: var(--space-32);
+  /* Every page is one width, centred in the panel: at most 1376px, the Console's frame (measured on the live Console:
+     a 960px main column and a 352px rail 64px apart). A page's side selector (180px, 64px from its content) and its
+     rail are inside that width, so every page starts and ends on the same two edges. Settings alone is the Console's
+     settings layout: a 640px column (--page-form) centred in that frame, its list hanging 64px to its left. */
+  --page-width: 1376px;
   /* The row of tabs sits 5px inside the panel (the Console's), so a tab's 11px of padding puts its label 16px + 8px in. */
   --tabs-inset: 5px;
   --page-rail: 352px;
-  --page-rail-gap: 56px;
+  --page-rail-gap: var(--space-64);
   --page-select: 180px;
   --page-select-gap: var(--space-64);
   /* A form that reads better short than at its column's width (an address's settings): the Console's settings column. */

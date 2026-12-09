@@ -1,6 +1,6 @@
-/* Overview (index.tsx), inside the page's one width (1128px): the page header with the range and stream, four figure
-   cards 112px tall 12px apart, then, 24px under them, the main column (720px: the 172px activity band over the five
-   latest emails) beside the 352px rail, 56px away (the Console's Activity page). Parts are told apart by card edge and
+/* Overview (index.tsx), inside the page's one width: the page header with the range and stream, four figure cards
+   112px tall 12px apart, then, 24px under them, the main column (up to 960px: the 172px activity band over the five
+   latest emails) beside the 352px rail, 64px away (the Console's Activity page). Parts are told apart by card edge and
    space, never by a rule across the page. Every async block has a fixed height, matched by its skeleton. */
 .ov-page { display: flex; flex: 1; flex-direction: column; width: 100%; min-width: 0; min-height: 0; }
 .ov-page > .ui-loading-layout { display: flex; flex: 1; flex-direction: column; min-height: 0; }

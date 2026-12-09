@@ -1,5 +1,10 @@
-/* Hosted settings: the page's side selector (SubNav) lists the sections beside one section at a time, made of cards.
-   The list and the section share the page's one width, so Settings starts and ends where every page does. */
+/* Hosted settings: the Console's settings layout. One section at a time, made of cards, in a 640px column centred in
+   the page's frame; the list of sections (SubNav) hangs 64px to its left, and the page's title stands over the list.
+   The frame's right padding is the list's width and gap, so the pair centred in what is left puts the column's centre
+   on the frame's; where the frame is too narrow for that it gives the room back, and the pair fills it. */
+@container subnav (width >= 880px) {
+  .hosted-settings > .ui-subnav-layout { --settings-hang: calc(var(--page-select) + var(--page-select-gap)); grid-template-columns: var(--page-select) minmax(0, var(--page-form)); justify-content: center; padding-right: clamp(0px, 100% - var(--page-select) - var(--page-select-gap) - var(--page-form), var(--settings-hang)); }
+}
 .hosted-settings__content { display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; animation: section-enter 120ms ease-out both; }
 /* A page of its own (a webhook, a connected agent) keeps the column's rhythm inside the frame. */
 .hosted-settings__content > .settings-page.stack { gap: var(--space-16); }

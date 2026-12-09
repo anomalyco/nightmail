@@ -360,7 +360,7 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--dock-clear); }
 .app-tabs__more { display: flex; flex: none; align-items: center; height: 48px; margin-inline: calc(-1 * var(--space-12)) calc(-1 * var(--space-16)); }
 .app-tabs__more > .ui-button { color: var(--color-faint); font-size: var(--text-md); }
 .app-tabs__list { position: relative; display: flex; flex: 1; align-items: center; gap: var(--space-2); min-width: 0; height: 48px; padding: 0 var(--tabs-inset); overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; }
-.app-tab { position: relative; display: inline-flex; flex: none; align-items: center; gap: var(--space-6); height: 28px; padding: 0 var(--control-pad-x); border-radius: var(--radius-sm); color: var(--color-faint); font-weight: var(--font-weight-regular); line-height: var(--leading-lg); text-decoration: none; white-space: nowrap; outline: none; transition: background-color 85ms ease-out, color 85ms ease-out; }
+.app-tab { position: relative; display: inline-flex; flex: none; align-items: center; gap: var(--space-6); height: 28px; padding: 0 var(--control-pad-x); border-radius: var(--radius-sm); color: var(--color-faint); font-weight: var(--font-weight-medium); line-height: var(--leading-lg); text-decoration: none; white-space: nowrap; outline: none; transition: background-color 85ms ease-out, color 85ms ease-out; }
 .app-tab__title { display: inline-grid; }
 .app-tab__title::after { content: attr(data-text); height: 0; overflow: hidden; visibility: hidden; font-weight: var(--font-weight-medium); }
 .app-tab > .ui-icon { color: var(--color-faint); }
@@ -386,7 +386,7 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--dock-clear); }
 .app-notices > .page-notice { padding: var(--space-2) var(--space-16); }
 .app-notices > .page-notice > .ui-alert { border: 0; background: none; padding-inline: var(--space-8); }
 /* The page: it scrolls inside the panel, under the tabs. Every page sits 64px under the tabs (32px on a phone) in one
-   column of one width (--page-width, 1128px), centred in the panel and never closer than 32px to its sides (16px on a
+   column of one width (--page-width, at most 1376px), centred in the panel and never closer than 64px to its sides (16px on a
    phone): pages with a side selector or a rail keep them inside that width, so every page shares two edges. */
 .page-surface { position: relative; display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; padding: var(--page-pad-top) max(var(--page-pad-x), calc((100% - var(--page-width)) / 2)) var(--page-pad-bottom); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; background: var(--color-surface); }
 /* Outside the dashboard's panel (an invitation's review) a page is the window's height. */

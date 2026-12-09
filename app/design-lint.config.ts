@@ -119,7 +119,7 @@ const config = {
     'page-full-width': {
       level: 'error',
       title: 'Page widths from the page tokens',
-      why: 'Every page is one width (tokens.css, --page-width: 1128px), centred by the shell (app.css, .page-surface), with a side selector (<SubNav>) or a rail (<PageColumns>) inside it. A cap of its own puts a page off the two edges every other page shares.',
+      why: 'Every page is one width (tokens.css, --page-width: at most 1376px, the Console\'s frame), centred by the shell (app.css, .page-surface), with a side selector (<SubNav>) or a rail (<PageColumns>) inside it. A cap of its own puts a page off the two edges every other page shares.',
       use: 'Remove the max-width; the page takes the shell\'s width. Lay it out with <SubNav> for a side selector or <PageColumns> for a main column and a rail. Keep a reading measure on prose itself (max-width in ch or rem on the <p>).',
       // A cap of at least this many px on a block that is not text, a control or an overlay is a page container's cap.
       // Measures in ch or em are text measures and never count.
