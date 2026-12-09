@@ -10,7 +10,7 @@ import { productName } from '../../../../api/src/brand'
 import { useSession } from '../../data/context'
 import { ApiError } from '../../data/types'
 import { channelLabels, conversationPath, detailQuery, inboxDraft, inboxKeys, listQuery, prefetchConversation, scopeOf, scopes, subscribeInboxDrafts, supportInboxApi, updateInboxDraft, type Channel, type HeldReason, type InboxScope, type SupportBrief, type SupportConversation, type SupportDetail, type SupportEmail, type SupportEvent, type SupportMessage } from '../../data/support-inbox'
-import { ago, label, number, shortDateTime } from '../../lib/format'
+import { ago, clockTime, dayKey, dayLabel, label, number, shortDateTime, shortDateTimeZoned } from '../../lib/format'
 import { useTouch } from '../../lib/media'
 import { StaffOnly } from '../operator/skeletons'
 import { Markdown } from '../support/markdown'
@@ -139,14 +139,14 @@ function ApprovalPrompt({ conversationId, canAct }: { conversationId: string; ca
   }
   const waiting = a.state === 'proposed', by = a.decidedBy?.name ?? 'Staff', blocked = waiting ? a.preview?.blocked ?? null : null
   const status = a.state === 'expired' ? 'Expired. Act on it from the conversation if it still needs doing.'
-    : a.state === 'approved' ? `${by} approved it${a.decidedAt ? ` ${shortDateTime(a.decidedAt)}` : ''}.` : a.state === 'declined' ? `${by} declined it.` : a.state === 'failed' ? `${by} approved it, and it failed.` : null
+    : a.state === 'approved' ? `${by} approved it${a.decidedAt ? ` ${shortDateTimeZoned(a.decidedAt)}` : ''}.` : a.state === 'declined' ? `${by} declined it.` : a.state === 'failed' ? `${by} approved it, and it failed.` : null
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }} title={a.label} description={a.effect}
     footer={waiting && canAct ? <><Button variant="ghost" disabled={busy !== null} loading={busy === 'decline'} onClick={() => void decide('decline')}>Decline</Button>
       <Button disabled={busy !== null} onClick={close}>Not now</Button><Button variant="primary" disabled={busy !== null || blocked !== null} loading={busy === 'approve'} onClick={() => void decide('approve')}>Approve</Button></>
       : <Button onClick={close}>Close</Button>}>
     {/* Why: for a held answer, why it was held as stored now ("Held by the output check"), above what would go; the reason it was proposed with once it is gone. */}
     <KeyValues items={[...(a.summary ? [['What', a.summary]] as [string, string][] : []), ...(waiting && a.change ? [['Now', a.change.now], ['After', a.change.after]] as [string, string][] : []), ['Why', waiting && a.preview?.held ? a.preview.held : a.reason], ['Proposed by', a.proposedBy === 'agent' ? 'The support agent' : `${productName}, in the email to staff`],
-      [waiting ? 'Expires' : 'State', status ?? shortDateTime(a.expiresAt)], ...(!canAct && waiting ? [['Who can approve', 'Staff with the operator role']] as [string, string][] : [])]} />
+      [waiting ? 'Expires' : 'State', status ?? shortDateTimeZoned(a.expiresAt)], ...(!canAct && waiting ? [['Who can approve', 'Staff with the operator role']] as [string, string][] : [])]} />
     {waiting && a.preview?.text && <blockquote className="sinbox-approval__preview" aria-label="What would be sent">{a.preview.text}</blockquote>}
     {blocked && <p className="sinbox-approval__blocked" role="status">{blocked}</p>}
   </Dialog>
@@ -163,17 +163,10 @@ type ChatMessage = { type: 'message'; key: string; m: SupportMessage; role: Role
 /** A proposal waiting for approval, or an automatic email the support platform sent by itself: one quiet line each. */
 type ChatRow = { type: 'day'; key: string; label: string } | { type: 'proposal'; key: string; at: string; text: string } | { type: 'automatic'; key: string; at: string; text: string } | ChatMessage
 
-const day = (iso: string) => new Date(iso).toISOString().slice(0, 10)
-const dayFormat = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' })
-const dayFormatYear = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
-function dayLabel(iso: string, now = Date.now()) {
-  const d = day(iso)
-  if (d === day(new Date(now).toISOString())) return 'Today'
-  if (d === day(new Date(now - 86_400_000).toISOString())) return 'Yesterday'
-  return (new Date(iso).getUTCFullYear() === new Date(now).getUTCFullYear() ? dayFormat : dayFormatYear).format(new Date(iso))
+const day = (iso: string) => dayKey(iso)
+function Time({ at }: { at: string }) {
+  return <time className="sinbox-chat__time" dateTime={at} title={when(at)}>{clockTime(at)}</time>
 }
-const clockFormat = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })
-const Time = ({ at }: { at: string }) => <time className="sinbox-chat__time" dateTime={at} title={when(at)}>{clockFormat.format(new Date(at))}</time>
 const initials = (name: string) => name.replace(/@.*/, '').split(/[\s._-]+/).filter(Boolean).slice(0, 2).map(part => part[0]!.toUpperCase()).join('') || '?'
 /** Our sender's mark: the agent's bot, a person's initials. */
 const Mark = ({ name, agent }: { name: string; agent: boolean }) => <span className="sinbox-mark" data-agent={agent || undefined} aria-hidden="true">{agent ? <Bot size={12} /> : initials(name)}</span>

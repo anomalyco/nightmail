@@ -10,7 +10,7 @@ import { ApiError } from '../../data/types'
 import { usd } from '../../data/billing'
 import { conversationPath, type Channel } from '../../data/support-inbox'
 import { operatorApi, type Glass, type GlassCount, type GlassEvent, type GlassGrade, type GlassRegion, type AlertWords } from '../../data/operator'
-import { ago, date, number, percent, time } from '../../lib/format'
+import { ago, number, percent, time, utcDate, utcTime, zoneName } from '../../lib/format'
 import { DeliverabilityView, useDeliverability } from './deliverability'
 import { funnelStep, visitorsToday } from './funnel'
 import { GLASS_EVENT_HEIGHT, GlassAsOf, GlassBoard, GlassHeaderActions, GlassTabs, glassPeriod, glassView, StaffOnly, type GlassBoardFill, type GlassFill, type GlassRegionFill, type GlassTileFill } from './skeletons'
@@ -163,7 +163,7 @@ function board(g: Glass, open: OpenAlerts): GlassBoardFill {
       usage: { value: usd(money.usageMonth) },
     },
     visitors: {
-      views: { hint: [today && `${number(visitors.views)} views`, visitors.through && `through ${time(visitors.through).slice(0, 5)} UTC`].filter(Boolean).join(' · '), spark: visitors.hourly,
+      views: { hint: [today && `${number(visitors.views)} views`, visitors.through && `through ${utcTime(visitors.through).slice(0, 5)} UTC`].filter(Boolean).join(' · '), spark: visitors.hourly,
         value: !today ? '—' : today.atLeast ? count(today, 'told apart among the first 50,000 visitor codes') : number(today.n) },
       ...Object.fromEntries([0, 1, 2].map(i => { const r = visitors.referrers[i]; return [`referrer:${i}`, r ? { label: r.host, value: number(r.views) } : empty(i === 0, 'No referrers yet')] })),
     },
@@ -175,7 +175,7 @@ function board(g: Glass, open: OpenAlerts): GlassBoardFill {
       if (!step) return { value: '—', meter: { value: 0, max: 1 } }
       const { count: c, since } = step
       return { value: c.atLeast ? count(c, 'told apart among the first 50,000 visitor codes of a day') : <Tick value={c.n} />,
-        note: since && `since ${date(since, { month: 'short', day: 'numeric', timeZone: 'UTC' })}`,
+        note: since && `since ${utcDate(since, { month: 'short', day: 'numeric' })}`,
         share: step.share === null ? undefined : percent(step.share, 0), meter: { value: key === 'visited' ? Math.min(1, c.n) : step.share ?? 0, max: 1 } }
     },
     regions: ses.regions.map(regionFill),
@@ -243,7 +243,7 @@ function Feed({ events, fresh, open }: { events: GlassEvent[]; fresh: Set<string
     const Icon = e.kind === 'standing' && e.tone === 'success' ? ShieldCheck : icons[e.kind], [title, detail] = eventText(e), when = ago(e.at)
     const body = <><span className={`glass-event__icon ui-tone--${e.tone}`}><Icon size={14} aria-hidden="true" /></span>
       <span className="glass-event__text"><span className="glass-event__title">{title}</span><span className="glass-event__detail">{detail}</span></span>
-      <time className="glass-event__time" dateTime={e.at} title={`${time(e.at)} UTC`}>{when === '0m' ? 'now' : when}</time></>
+      <time className="glass-event__time" dateTime={e.at} title={`${time(e.at)} ${zoneName(e.at)}`}>{when === '0m' ? 'now' : when}</time></>
     return <li key={e.id} className="glass-event" data-fresh={fresh.has(e.id) || undefined} style={{ transform: `translateY(${i * GLASS_EVENT_HEIGHT}px)` }}>
       {/* An alert opens its details; anything else about a workspace opens the workspace. */}
       {e.kind === 'alert' ? <button type="button" className="glass-event__link" aria-haspopup="dialog" onClick={event => open({ event: e, opener: event.currentTarget })}>{body}</button>
@@ -313,8 +313,8 @@ function GlassView() {
   const [alerts, setAlerts] = useState<AlertsOpened | null>(null)
   const deliverability = useDeliverability(view === 'deliverability'), dlv = deliverability.data
   const stalled = query.isError || Boolean(activity.error)
-  const asOf = view === 'live' ? <GlassAsOf at={glass && <span title={stalled ? 'The last refresh failed: trying again' : 'Refreshed every 5 seconds'}>{time(glass.generatedAt)} UTC</span>} state={stalled ? 'stalled' : 'live'} />
-    : <GlassAsOf at={dlv && <span title="Refreshed every minute">{time(dlv.generatedAt)} UTC</span>} state={deliverability.isError ? 'stalled' : 'live'} />
+  const asOf = view === 'live' ? <GlassAsOf at={glass && <span title={stalled ? 'The last refresh failed: trying again' : 'Refreshed every 5 seconds'}>{time(glass.generatedAt)} {zoneName(glass.generatedAt)}</span>} state={stalled ? 'stalled' : 'live'} />
+    : <GlassAsOf at={dlv && <span title="Refreshed every minute">{time(dlv.generatedAt)} {zoneName(dlv.generatedAt)}</span>} state={deliverability.isError ? 'stalled' : 'live'} />
   return <>
     <PageHeader title="Glass" actions={<GlassHeaderActions asOf={asOf} />} />
     <GlassTabs value={view} onValueChange={next => navigate(next === 'live' ? '/glass' : '/glass?view=deliverability')} />

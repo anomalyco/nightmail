@@ -11,7 +11,8 @@ import { DataTable, EmptyState, ErrorState, Icon, PageHeader, SectionHeader, Sel
 import { RollingNumber } from '@kitlangton/rolling-number/react'
 import '@kitlangton/rolling-number/styles.css'
 import { Crossfade, useMorph } from '../../components/motion'
-import { date, label, number, percent } from '../../lib/format'
+import { clockTime, date, label, number, percent, zoneName } from '../../lib/format'
+import { getTimeZoneMode } from '../../lib/timezone'
 import { NextSteps, SidebarScore, StandingCard, useNextSteps, useSenderScore } from '../score'
 // `logColumns` here are Overview's compact set of Logs' columns (skeletons.tsx).
 import { AsideSkeleton, ChartSkeleton, factTitles, FactTilesSkeleton, latestColumns as logColumns, PanelToggle, RegionStatus, ScoreTileSkeleton } from './skeletons'
@@ -290,8 +291,8 @@ const axisNumber = (value: number, compact: boolean) => {
 }
 const HOUR = 3_600_000, DAY = 86_400_000
 const bucketOf = (points: ChartPoint[]) => points.length > 1 ? Math.max(60_000, Date.parse(points[1].at) - Date.parse(points[0].at)) : HOUR
-const clock = (at: string | number) => date(typeof at === 'number' ? new Date(at).toISOString() : at, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })
-const day = (at: string | number) => date(typeof at === 'number' ? new Date(at).toISOString() : at, { month: 'short', day: 'numeric', timeZone: 'UTC' })
+const clock = (at: string | number) => clockTime(at)
+const day = (at: string | number) => date(typeof at === 'number' ? new Date(at).toISOString() : at, { month: 'short', day: 'numeric' })
 // The API's buckets (ten minutes over 24h, an hour over 7d, four over 30d) are too fine to read as a line: a quiet day
 // draws as a row of spikes. The chart sums them into at most MAX_SHOWN buckets on round UTC steps (30 minutes, 3 hours,
 // 12 hours), and its curve, readout and labels all read those, so what it draws is what the readout says.
@@ -310,13 +311,17 @@ function displayBuckets(points: ChartPoint[]): { points: ChartPoint[]; step: num
   }
   return { points: out, step }
 }
+const QUARTER_HOUR = 15 * 60_000
 function bucketLabel(points: ChartPoint[], step: number, i: number, domainStart: number, domainEnd: number) {
   const start = Math.max(domainStart, Date.parse(points[i].at)), end = Math.min(domainEnd, Date.parse(points[i].at) + step)
   if (step >= DAY) return day(start)
-  return `${day(start)}, ${clock(start)}–${clock(end)} UTC`
+  const startZone = zoneName(start), endZone = zoneName(end)
+  if (startZone !== endZone) return `${day(start)}, ${clock(start)} ${startZone}–${clock(end)} ${endZone}`
+  return `${day(start)}, ${clock(start)}–${clock(end)} ${startZone}`
 }
-// Time ticks on round UTC boundaries across the exact [domainStart, domainEnd] domain, plus "Now" at the right edge
-// when the final round tick leaves room.
+// Time ticks on round boundaries in the viewer's chosen time zone across the exact [domainStart, domainEnd] domain,
+// plus "Now" at the right edge when the final round tick leaves room. Every tick is a distinct instant (unique key)
+// so spring-forward, fall-back and half-hour zones never fold or duplicate ticks.
 function domainTicks(domainStart: number, domainEnd: number, left: number, right: number, minGap: number) {
   const span = Math.max(1, domainEnd - domainStart), plotWidth = Math.max(1, right - left)
   const steps = span <= 2 * DAY ? [1, 2, 3, 4, 6, 12].map(h => h * HOUR)
@@ -325,12 +330,45 @@ function domainTicks(domainStart: number, domainEnd: number, left: number, right
   const step = steps.find(s => (s / span) * plotWidth >= minGap) ?? steps[steps.length - 1]
   const xOf = (ms: number) => left + ((ms - domainStart) / span) * plotWidth
   const out: { key: string; x: number; text: string; anchor: 'start' | 'middle' | 'end' }[] = []
-  const first = Math.ceil(domainStart / step) * step
-  for (let ms = first; ms <= domainEnd; ms += step) {
+  const seen = new Set<number>()
+  const push = (ms: number, midnight: boolean) => {
+    if (seen.has(ms)) return
+    seen.add(ms)
     const x = xOf(ms)
-    const text = step >= DAY || ms % DAY === 0 ? day(ms) : clock(ms)
+    const text = step >= DAY || midnight ? day(ms) : clock(ms)
     const anchor = x - left < 24 ? 'start' : right - x < 24 ? 'end' : 'middle'
     out.push({ key: String(ms), x, text, anchor })
+  }
+  if (getTimeZoneMode() === 'utc') {
+    const first = Math.ceil(domainStart / step) * step
+    for (let ms = first; ms <= domainEnd; ms += step) push(ms, ms % DAY === 0)
+  } else if (step < DAY) {
+    // Walk distinct 15-minute UTC instants (covers every IANA offset including :30/:45 and 30-min DST transitions)
+    // and emit only instants whose local clock lands on an exact stepHours boundary.
+    const stepHours = Math.round(step / HOUR)
+    let prevDay: number | null = null
+    const first15 = Math.ceil(domainStart / QUARTER_HOUR) * QUARTER_HOUR
+    for (let ms = first15; ms <= domainEnd; ms += QUARTER_HOUR) {
+      const d = new Date(ms)
+      if (d.getMinutes() !== 0) continue
+      const h = d.getHours()
+      if (h % stepHours !== 0) continue
+      const dk = d.getFullYear() * 10000 + d.getMonth() * 100 + d.getDate()
+      const midnight = h === 0 || (prevDay !== null && dk !== prevDay && h <= stepHours)
+      prevDay = dk
+      push(ms, midnight)
+    }
+  } else {
+    const start = new Date(domainStart)
+    const y = start.getFullYear(), m = start.getMonth(), d0 = start.getDate()
+    const stepDays = Math.round(step / DAY)
+    let firstDay = d0
+    if (new Date(y, m, firstDay, 0, 0, 0, 0).getTime() < domainStart) firstDay++
+    for (let dayOffset = 0; ; dayOffset += stepDays) {
+      const ms = new Date(y, m, firstDay + dayOffset, 0, 0, 0, 0).getTime()
+      if (ms > domainEnd) break
+      if (ms >= domainStart) push(ms, true)
+    }
   }
   const firstTick = out[0]
   if (!firstTick || firstTick.x - left >= 52) {

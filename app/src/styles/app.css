@@ -59,6 +59,16 @@ button svg:not(:where(.ui-icon)), .ui-button svg:not(:where(.ui-icon)) { width: 
 /* Privacy mode (components/PrivacyToggle.tsx): the whole row is the button; the switch only shows its state. */
 .privacy-toggle { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); width: 100%; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; color: var(--color-text); font: inherit; font-size: var(--text-xs); line-height: var(--leading-xs); text-align: left; cursor: pointer; }
 .privacy-toggle:focus-visible { background: var(--color-hover); color: var(--color-text); }
+/* Time zone preference (components/TimeZoneToggle.tsx): Local or UTC, flat segmented switch beside its label. */
+.timezone-toggle { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); width: 100%; color: var(--color-text); font-size: var(--text-xs); line-height: var(--leading-xs); }
+.timezone-toggle__label { flex: none; }
+.timezone-toggle__choices { display: inline-flex; align-items: center; padding: var(--space-2); border-radius: var(--radius-sm); background: var(--color-control); }
+.timezone-toggle__option { position: relative; display: inline-flex; align-items: center; justify-content: center; height: calc(var(--control-height-sm) - 2 * var(--space-2)); padding: 0 var(--space-8); border: 0; border-radius: var(--radius-xs); background: var(--color-transparent); color: var(--color-faint); font: inherit; font-size: var(--text-label); font-weight: var(--font-weight-medium); line-height: var(--leading-label); cursor: pointer; transition: background var(--motion-duration) var(--ease-standard), color var(--motion-duration) var(--ease-standard); }
+.timezone-toggle__option[aria-checked='true'] { background: var(--color-segment); color: var(--color-text); }
+@media (hover: hover) and (pointer: fine) { .timezone-toggle__option:not([aria-checked='true']):hover { color: var(--color-text); } }
+.timezone-toggle__option:focus-visible:not([aria-checked='true']) { background: var(--color-control-focus); color: var(--color-text); }
+.timezone-toggle__option[aria-checked='true']:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+.zone-header { white-space: nowrap; }
 /* Fields that hold addresses (sender lists, a dry run's recipient): blurred like every address, revealed by focus or by
    pointing at them with ⇧ held (lib/privacy.ts), and in the clear with privacy mode off (the default). */
 html[data-privacy='on']:not([data-peek]) .private-field:not(:focus), html[data-privacy='on'][data-peek] .private-field:not(:hover, :focus) { color: transparent; text-shadow: 0 0 .31em var(--color-text); }
@@ -391,6 +401,7 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--dock-clear); }
 .shell-menu__footer { display: flex; flex-direction: column; }
 .shell-menu__footer > .legal-footer-links { padding: var(--space-2) var(--space-12); }
 .shell-menu__footer > .privacy-toggle { min-height: var(--control-height); padding: var(--space-4) var(--space-12); border-radius: var(--radius-xs); font-size: var(--text-md); }
+.shell-menu__footer > .timezone-toggle { min-height: var(--control-height); padding: var(--space-4) var(--space-12); font-size: var(--text-md); }
 @media (hover: hover) and (pointer: fine) { .shell-menu__footer > .privacy-toggle:hover { background: var(--color-hover); } }
 .shell-menu__footer > :is(.sidebar-setup, .sidebar-quota:not(:empty)) { padding: var(--space-8) var(--space-12); }
 /* The score card's place keeps its height from the first paint; while its code loads it is the card's neutral tile. */
@@ -422,6 +433,8 @@ html:has(.app-shell--compact) { scroll-padding-bottom: calc(env(safe-area-inset-
 .more-sheet__footer { display: flex; flex-direction: column; gap: 0; margin-top: var(--space-16); padding-top: var(--space-8); border-top: 1px solid var(--color-border-muted); }
 .more-sheet__footer .legal-footer-links a { display: flex; align-items: center; min-height: 44px; }
 .more-sheet__footer .privacy-toggle { min-height: 44px; font-size: var(--text-md); }
+.more-sheet__footer .timezone-toggle { min-height: 44px; font-size: var(--text-md); }
+.more-sheet__footer .timezone-toggle__option { height: calc(var(--control-height-lg) - 2 * var(--space-2)); padding: 0 var(--space-12); font-size: var(--text-xs); line-height: var(--leading-xs); }
 .more-sheet__footer .sidebar-score-slot { margin-top: var(--space-8); }
 /* Help (components/SupportChat.tsx): a quiet button in the top bar, on every signed-in page of a hosted workspace (on a
    phone it is in More). It is part of the bar, so it never lies over the page; the chat it opens docks in the panel's

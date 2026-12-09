@@ -8,7 +8,7 @@ import { errorText, type CampaignTemplate, type CampaignTemplateDraft, type Camp
 import { SearchField, Button, ButtonLink, ConfirmDialog, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, Field, IconButton, Input, PageHeader, Pagination, Select, SkeletonText, StatusBadge, useToast } from '../../components/ui'
 import { EmailPreview } from '../../components/EmailPreview'
 import { Notices } from '../../components/Notices'
-import { date, shortDateTime, time } from '../../lib/format'
+import { dateTimeZoned, shortDateTime } from '../../lib/format'
 import { CampaignAttachments, type CampaignAttachmentsRef } from './CampaignAttachments'
 import type { EmailComposerRef } from './EmailComposer'
 import { draftAttachments, onIdle, warmTemplateEditor } from './composer-content'
@@ -96,7 +96,7 @@ export function TemplatesPage() {
         {...templateColumns[0], render: row => { const about = row.subject || row.description; return <div className="campaign-row-name"><span title={row.name}>{row.name}</span>{about && <span className="muted" title={about}>{about}</span>}</div> }, cardRender: row => row.name},
         {...templateColumns[1], render: row => <StatusBadge status={row.published ? 'Published' : 'Draft'} />},
         {...templateColumns[2], render: row => row.description || row.subject || 'No subject yet'},
-        {...templateColumns[3], render: row => <span className="muted campaign-activity" title={`${date(row.updatedAt)} · ${time(row.updatedAt)} UTC`}>{shortDateTime(row.updatedAt)}</span>},
+        {...templateColumns[3], render: row => <span className="muted campaign-activity" title={dateTimeZoned(row.updatedAt)}>{shortDateTime(row.updatedAt)}</span>},
         {...templateColumns[4], render: row => archived || !row.published ? null : <Button size="sm" variant="secondary" disabled={pending !== null || unavailable} loading={pending === row.id} onClick={event => { event.stopPropagation(); void start(row) }}>Use template</Button>},
       ]} />
       {!query.isPending && <Pagination page={query.data.page} pageSize={query.data.pageSize} total={query.data.total} nextCursor={query.data.nextCursor} count={query.data.items.length} onPageChange={page => setParams(previous => { const next = new URLSearchParams(previous); next.set('page', String(page)); return next })} />}

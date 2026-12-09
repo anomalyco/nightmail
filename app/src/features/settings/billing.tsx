@@ -10,7 +10,8 @@ import { ApiError, errorText, type Identity } from '../../data/types'
 import type { Usage } from '../../data/usage'
 import { billingApi, billingStatus, cardBrand, centsUsd, declineText, fullDay, monthDay, parseDollars, priceUc, total, usd, type AutoRechargeInput, type BillingSummary, type LedgerEntry, type Payment } from '../../data/billing'
 import { useCursorPagination } from '../../lib/pagination'
-import { date, number } from '../../lib/format'
+import { number, shortDateTime, shortDateTimeZoned, utcDate } from '../../lib/format'
+import { ZoneHeader } from '../../components/TimeZoneToggle'
 import './billing.css'
 import { productName } from '../../../../api/src/brand'
 import { GOOD_STANDING } from '../../../../api/src/standing-model'
@@ -180,7 +181,7 @@ function DailyLimit({ usage }: { usage: Usage | undefined }) {
   return <details className="usage-limit">
     <summary className="ui-setting-row">
       <span className="ui-setting-row__text"><span className="ui-setting-row__title"><span className="usage-limit__title">Daily limit<ChevronDown size={14} aria-hidden="true" />{custom && <StatusBadge status="Limited" tone="neutral" />}</span></span></span>
-      <span className="ui-setting-row__control">{daily?.cap != null ? <span className="usage-meter" title={evaluating ? `Evaluation: the first ${number(daily.cap)} recipients, once. Their results take about an hour.` : daily.resetAt ? `Capacity frees up from ${date(daily.resetAt, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })} UTC` : undefined}>
+      <span className="ui-setting-row__control">{daily?.cap != null ? <span className="usage-meter" title={evaluating ? `Evaluation: the first ${number(daily.cap)} recipients, once. Their results take about an hour.` : daily.resetAt ? `Capacity frees up from ${utcDate(daily.resetAt, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })} UTC` : undefined}>
         <span className="usage-meter__track" data-full={share >= 0.9 || undefined} role="meter" aria-label={evaluating ? 'Evaluation recipients sent' : 'Recipients used in the last 24 hours'} aria-valuemin={0} aria-valuemax={daily.cap} aria-valuenow={daily.used}><i style={{ transform: `scaleX(${share})` }} /></span>
         <span className="usage-meter__count">{number(daily.used)} / {number(daily.cap)}</span>
       </span> : <Skeleton width={200} height={20} />}</span>
@@ -389,7 +390,7 @@ const KIND: Record<Payment['kind'], string> = { checkout: 'Top-up · Checkout', 
 const paymentNote = (p: Payment) => p.status === 'failed' && p.failure ? declineText(p.failure.code) : p.card ? cardLabel(p.card) : null
 const paymentColumns: Column<Payment>[] = [
   { key: 'kind', label: 'Payment', render: p => <span className="billing-stack"><span>{KIND[p.kind]}</span>{paymentNote(p) && <span className="muted billing-stack__note">{paymentNote(p)}</span>}</span>, cardRender: p => KIND[p.kind], card: 'title' },
-  { key: 'at', label: 'Date', width: 124, render: p => date(p.at, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' }), card: 'line' },
+  { key: 'at', label: <ZoneHeader prefix="Date" />, width: 156, render: p => shortDateTime(p.at), cardRender: p => shortDateTimeZoned(p.at), card: 'line' },
   { key: 'amount', label: 'Amount', width: 104, align: 'right', render: p => p.kind === 'setup' ? '—' : centsUsd(p.totalCents ?? p.amountCents), card: 'aside' },
   { key: 'status', label: 'Status', width: 248, render: p => <span className="cluster billing-links"><PaymentStatusBadge payment={p} /><PaymentLinks payment={p} /></span>, card: 'line' },
 ]

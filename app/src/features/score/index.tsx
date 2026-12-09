@@ -4,7 +4,7 @@ import { ArrowUpRight } from 'lucide-react'
 import { useApiDef, useWorkspaceAccess } from '../../data/context'
 import { queries } from '../../data/queries'
 import type { Domain, SenderScore } from '../../data/types'
-import { number, shortDateTime } from '../../lib/format'
+import { number, shortDateTimeZoned } from '../../lib/format'
 import { openScoreAbout } from '../../lib/score-about'
 import { standingTitle, standingTone, stepAtLeast, type RaisedStep } from '../../lib/standing'
 import { useTween } from '../../components/motion'
@@ -64,12 +64,12 @@ export function ScoreAboutHost() {
 export function limitNotes(report: SenderScore | undefined): { text: string; tone?: 'warning' }[] {
   const limit = report?.limit, standing = report?.standing
   const notes: { text: string; tone?: 'warning' }[] = []
-  if (limit?.override) notes.push({ text: limit.override.expiresAt ? `Override until ${shortDateTime(limit.override.expiresAt)} UTC` : 'Override with no expiry' })
-  if (limit?.restore) notes.push({ text: `${number(limit.restore.daily)} a day after a resume, until ${shortDateTime(limit.restore.until)} UTC` })
-  if (limit?.strikeCapUntil) notes.push({ text: `Capped at 50% until ${shortDateTime(limit.strikeCapUntil)} UTC` })
+  if (limit?.override) notes.push({ text: limit.override.expiresAt ? `Override until ${shortDateTimeZoned(limit.override.expiresAt)}` : 'Override with no expiry' })
+  if (limit?.restore) notes.push({ text: `${number(limit.restore.daily)} a day after a resume, until ${shortDateTimeZoned(limit.restore.until)}` })
+  if (limit?.strikeCapUntil) notes.push({ text: `Capped at 50% until ${shortDateTimeZoned(limit.strikeCapUntil)}` })
   if (standing && !stepAtLeast(standing.step, 'warn')) {
     if (standing.step === 'notice') notes.push({ text: standing.reasons[0]?.message ?? `${productName} noticed a first problem.`, tone: 'warning' })
-    if (standing.marketingRelease) notes.push({ text: `Marketing at ${standing.marketingRelease.percent}% until ${shortDateTime(standing.marketingRelease.until)} UTC` })
+    if (standing.marketingRelease) notes.push({ text: `Marketing at ${standing.marketingRelease.percent}% until ${shortDateTimeZoned(standing.marketingRelease.until)}` })
   }
   return notes
 }

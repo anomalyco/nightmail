@@ -73,7 +73,7 @@ function DeletionRow({ name }: { name: string }) {
   const cancel = useApiMutation(() => workspaceApi.cancelDeletion(), undefined, false, false)
   const [requesting, setRequesting] = useState(false), [cancelling, setCancelling] = useState(false)
   const requested = request.data?.requested === true
-  const requestedLine = `Requested ${date(request.data?.requestedAt, { month: 'short', day: 'numeric', timeZone: 'UTC' })}. We’ll email you when it’s done.`
+  const requestedLine = `Requested ${date(request.data?.requestedAt, { month: 'short', day: 'numeric' })}. We’ll email you when it’s done.`
   return <SettingsCard danger>
     <Row title="Delete workspace" action={requested ? <Button onClick={() => setCancelling(true)}>Cancel request</Button>
       : <Button variant="danger" disabled={request.isPending} onClick={() => setRequesting(true)}>Delete workspace</Button>}>

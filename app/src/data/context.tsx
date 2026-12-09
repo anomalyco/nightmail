@@ -17,6 +17,7 @@ import { PrivateAddress } from '../components/PrivateAddress'
 import { chunk } from '../lib/preloadable'
 import { canonicalOrigin } from '../lib/public-origin'
 import { validEmail } from '../lib/domain'
+import { shortDateTimeZoned } from '../lib/format'
 import { countdown, keepWait, keptWait, useSecondsLeft, waitDeadline, waitLeft, waitSeconds, type Wait } from '../lib/countdown'
 import { queries, type QueryDef } from './queries'
 import { invalidateResources, resourceOf, staleAfterWrite, type InvalidationTarget } from './invalidation'
@@ -162,7 +163,6 @@ function invitationError(error: unknown) {
   if (error instanceof ApiError && error.status === 404) return 'This invitation is invalid, expired or for another email address. Ask for a new one.'
   return `Couldn’t open the invitation. ${errorText(error, 'Try the link again.')}`
 }
-const expiry = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 // Shown before anything changes: the question, its facts and the two answers. The question is the product's own words;
 // the workspace's name comes as plain words (the API's shownName) and the inviter is their address, which also tells
 // apart two workspaces that share a name. The slug is not shown: it is made from the name the workspace began with. An account whose only way in is this invitation has no workspace yet (M9): cancelling signs it out
@@ -175,7 +175,7 @@ function InvitationReview({ invitation, email, firstWorkspace, joining, error, o
       <dt>Invited by</dt><dd><code><PrivateAddress value={invitation.inviterEmail} /></code></dd>
       {email ? <><dt>Invited as</dt><dd><bdi><PrivateAddress value={email} /></bdi></dd></> : null}
       <dt>Role</dt><dd>{roleLabel[invitation.role]}</dd>
-      <dt>Expires</dt><dd>{expiry.format(new Date(invitation.expiresAt))}</dd>
+      <dt>Expires</dt><dd>{shortDateTimeZoned(invitation.expiresAt)}</dd>
     </dl>
     {error ? <Alert tone="danger">{invitationError(error)}</Alert> : null}
     <div className="cluster"><Button variant="primary" loading={joining} onClick={onJoin}>Join workspace</Button><Button disabled={joining} onClick={onCancel}>{firstWorkspace ? 'Cancel and sign out' : 'Cancel'}</Button></div>

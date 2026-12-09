@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { DataTable, EmptyState, ErrorState, StatusBadge, type Column } from '../../components/ui'
 import { operatorApi, type HealthMxHost, type OperatorHealth } from '../../data/operator'
-import { ago, label, number, shortDateTime } from '../../lib/format'
+import { ago, label, number, shortDateTimeZoned } from '../../lib/format'
 import { HealthFacts, healthColumnDefs } from './skeletons'
 import { columnDef } from '../../lib/columns'
 
@@ -55,7 +55,7 @@ function rows(health: OperatorHealth): Row[] {
     const matched = keys.flatMap(key => { const alert = open.get(key); if (alert) claimed.add(key); return alert ? [alert] : [] })
     const since = matched.map(alert => alert.since).sort()[0]
     const state: Row['state'] = matched.some(alert => alert.severity === 'critical') ? 'critical' : is || matched.length > 0 ? 'warning' : 'ok'
-    return { detail: [...detailParts, since && `since ${shortDateTime(since)} UTC`].filter(Boolean).join(' · '), state }
+    return { detail: [...detailParts, since && `since ${shortDateTimeZoned(since)}`].filter(Boolean).join(' · '), state }
   }
   const measured: Row[] = [
     // A wake queue holds hints to look at the jobs, not work: it is shown and never behind. The Jobs rows say what waits.
@@ -83,7 +83,7 @@ function rows(health: OperatorHealth): Row[] {
     ] : []),
     // Own MX: each lever in force until its expiry, and each slot's last pull of their rules, a warning when stale.
     ...(health.mxControls?.levers ?? []).map(lever => ({ id: `mx-lever:${lever.id}`, area: 'Own MX', what: `${mxLever[lever.kind] ?? label(lever.kind)}${lever.slot ? ` ${lever.slot}` : ''}`,
-      now: `Until ${shortDateTime(lever.expiresAt)} UTC`, detail: label(lever.code), state: 'warning' as const })),
+      now: `Until ${shortDateTimeZoned(lever.expiresAt)}`, detail: label(lever.code), state: 'warning' as const })),
     ...(health.mxControls === null ? [{ id: 'mx-unknown', area: 'Own MX', what: 'Slot status', now: 'Unknown', detail: 'Could not read the current rules', state: 'warning' as const }] : []),
     ...(health.mxControls?.slots ?? []).map(slot => ({ id: `mx-slot:${slot.slot}`, area: 'Own MX', what: `Slot ${slot.slot}`,
       now: slot.version === null ? 'No confirmed rules' : `Rules v${slot.version}${slot.version !== health.mxControls?.version ? ` of v${health.mxControls?.version}` : ''}`,
@@ -100,7 +100,7 @@ function rows(health: OperatorHealth): Row[] {
   const order = { critical: 0, warning: 1, ok: 2 }
   // Emit standalone Alert rows only for alerts without a matching measured row.
   const unbacked = health.alerts.filter(alert => !claimed.has(alert.key))
-    .map(alert => ({ id: `alert:${alert.key}`, area: 'Alert', what: alert.label, now: alert.words, detail: `since ${shortDateTime(alert.since)} UTC`, state: alert.severity }))
+    .map(alert => ({ id: `alert:${alert.key}`, area: 'Alert', what: alert.label, now: alert.words, detail: `since ${shortDateTimeZoned(alert.since)}`, state: alert.severity }))
     .sort((a, b) => order[a.state] - order[b.state])
   return [
     ...unbacked,

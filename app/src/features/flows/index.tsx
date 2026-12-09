@@ -7,7 +7,7 @@ import { flowQueries, flowsApi, flowsChanged, useFlowsOn, type Flow, type FlowCa
 import { Alert, Button, ButtonLink, ConfirmDialog, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, FactsRow, Icon, KeyValues, PageHeader, Pagination, Skeleton, SkeletonText, StatusBadge, useToast, type Fact } from '../../components/ui'
 import { EmailPreview } from '../../components/EmailPreview'
 import { PrivateAddress } from '../../components/PrivateAddress'
-import { date, relativeTime } from '../../lib/format'
+import { date, relativeTime, shortDate } from '../../lib/format'
 import { useCursorPagination } from '../../lib/pagination'
 import { usePhone } from '../../lib/media'
 import { AdminOnlyPage } from '../settings/admin-only'
@@ -183,7 +183,7 @@ function FlowBody({ flow }: { flow: Flow }) {
   const phone = usePhone()
   // When it was approved (a live flow) or last edited (a draft). A phone says it beside the status under the title, in
   // the short date; wider, it is in the summary.
-  const short = (at: string) => date(at, { month: 'short', day: 'numeric', ...(new Date(at).getUTCFullYear() === new Date().getUTCFullYear() ? {} : { year: 'numeric' }), timeZone: 'UTC' })
+  const short = (at: string) => shortDate(at)
   const when = live ? `Version ${live.version} · ${phone ? short(live.publishedAt) : date(live.publishedAt)}` : `Edited ${phone ? short(flow.updatedAt) : date(flow.updatedAt)}`
   const resuming = flow.state === 'paused' && !flow.pendingReview && 'Resuming needs a new review'
   const inIt = live && (stats.data ? peopleText(stats.data.enrollments.active, stats.data.pilot.used, stats.data.pilot.cap) : <SkeletonText width={220} lineHeight={16} />)

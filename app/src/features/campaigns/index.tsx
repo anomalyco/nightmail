@@ -43,7 +43,8 @@ import { StaticEmailBody } from './composer-preview'
 import { composerLoading, invalidSender } from './copy'
 import { campaignRoute, campaignWritable, day } from './shared'
 import { AddressList, PrivateAddress } from '../../components/PrivateAddress'
-import { localLabel, parseUtc, ScheduleField, scheduleError, utcField, utcLabel } from '../../components/ScheduleField'
+import { parseUtc, scheduledLabel, ScheduleField, scheduleError, utcField, utcLabel } from '../../components/ScheduleField'
+import { useTimeZone } from '../../lib/timezone'
 import { useSingleFlight } from '../../lib/single-flight'
 import { modKey, usePhone } from '../../lib/media'
 import { useLeaveGuard } from '../../lib/leave-guard'
@@ -763,7 +764,7 @@ function ScheduledBanner({ campaign }: { campaign: Campaign }) {
   const blocked = canAdminister ? undefined : 'Only owners and admins can change a schedule.'
   return <>
     <div className="campaign-scheduled" role="status">
-      <div className="campaign-scheduled__text"><strong>Scheduled for {utcLabel(at)}</strong><span className="muted">{localLabel(at)} · {number(total)} {total === 1 ? 'recipient' : 'recipients'}</span></div>
+      <div className="campaign-scheduled__text"><strong>Scheduled for {scheduledLabel(at)}</strong><span className="muted">{number(total)} {total === 1 ? 'recipient' : 'recipients'}</span></div>
       <div className="cluster"><Button size="sm" disabled={!canAdminister} title={blocked} onClick={() => setDialog('reschedule')}>Reschedule</Button><Button size="sm" disabled={!canAdminister} title={blocked} onClick={() => setDialog('edit')}>Edit</Button><Button size="sm" variant="ghost" disabled={!canAdminister} title={blocked} onClick={() => setDialog('unschedule')}>Unschedule</Button></div>
     </div>
     <ConfirmDialog open={dialog === 'edit'} onOpenChange={open => setDialog(open ? 'edit' : null)} title="Edit this campaign?" description="Editing turns it back into a draft." confirmLabel="Unschedule and edit" onConfirm={() => unschedule(true)} />
@@ -782,7 +783,7 @@ function RescheduleDialog({ campaign, onClose }: { campaign: Campaign; onClose: 
   // Single flight: a second Reschedule before the first answers would send the same change again.
   const reschedule = useSingleFlight('campaigns.reschedule', async (at: string) => {
     setPending(true)
-    try { const next = await api.campaigns.reschedule(campaign.id, at); accept(next); toast(`Rescheduled for ${utcLabel(next.scheduledAt!)}`, 'success'); onClose() }
+    try { const next = await api.campaigns.reschedule(campaign.id, at); accept(next); toast(`Rescheduled for ${scheduledLabel(next.scheduledAt!)}`, 'success'); onClose() }
     catch (cause) { setError(errorText(cause)) }
     finally { setPending(false) }
   }, campaign.id)
@@ -794,7 +795,7 @@ function RescheduleDialog({ campaign, onClose }: { campaign: Campaign; onClose: 
   }
   return <Dialog open onOpenChange={open => { if (!open && !pending) onClose() }} title="Reschedule campaign">
     <form className="stack" onSubmit={submit} noValidate>
-      <ScheduleField id="campaign-reschedule" value={value} onChange={next => { setValue(next); setError('') }} error={error} disabled={pending} />
+      <ScheduleField id="campaign-reschedule" value={value} onChange={next => { setValue(next); setError('') }} error={error} disabled={pending} showLocal />
       <div className="cluster campaign-dialog-actions"><Button type="button" disabled={pending} onClick={onClose}>Cancel</Button><Button variant="primary" type="submit" loading={pending}>Reschedule</Button></div>
     </form>
   </Dialog>
@@ -960,6 +961,7 @@ function CampaignResults({ campaign, stats: statsQuery }: { campaign: Campaign; 
 }
 
 function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, refresh }: { campaign: Campaign; stats: ReturnType<typeof useCampaignStats>; settings: ReturnType<typeof useApiDef<WorkspaceSettings>>; stale: boolean; refreshing: boolean; refresh: () => void }) {
+  const timeZone = useTimeZone()
   // Review joins the draft's room too: someone still writing sees you here, and you see them.
   const { present, room } = useCampaignPresence(campaignWritable(latest) ? latest.id : null, 'review')
   const { campaign, unread, by, readAgain } = useReadCampaign(latest, room, refresh)
@@ -1104,7 +1106,7 @@ function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, 
   ]
   const bar = <CampaignBar back={campaign.archivedAt ? '/campaigns?archived=true' : issueOf ? newsletterPath(issueOf.id) : '/campaigns'} crumb={null} title={<h1 className="studio-title">{campaign.name}</h1>} status={<StatusBadge status={campaignDisplayStatus(campaign)} />} steps={draft && <CampaignSteps step="review" writeTo={campaignRoute(campaign, 'edit')} />} actions={<><CampaignPresence present={present} room={draft} />{stale && <span className="campaign-note" data-tone="warning" title="Showing the last available counts.">Couldn’t refresh</span>}{!campaignEditable(campaign) && !finished && sentSomething && <ButtonLink size="sm" to={`/logs?campaign=${encodeURIComponent(campaign.id)}`}>View logs</ButtonLink>}{campaign.archivedAt && <CampaignArchiveButton campaign={campaign} />}</>} />
   const dialogs = <>
-    <ConfirmDialog open={confirmation !== null} onOpenChange={open => { if (!open && !sendMutation.isPending) setConfirmation(null) }} title={confirmation?.mode === 'schedule' ? `Schedule this ${thing}?` : `Send this ${thing} now?`} description={confirmation?.mode === 'schedule' ? `Send “${campaign.name}”${origin} to ${recipients}${audienceName} on ${utcLabel(confirmation.scheduledAt!)} (${localLabel(confirmation.scheduledAt!)}).${paceSummary(confirmation)}${cost}${noticeNote}${scoreNote} You can change this until sending starts.` : `Send “${campaign.name}”${origin} to ${recipients}${audienceName} now.${paceSummary(confirmation)}${cost}${noticeNote}${scoreNote} You can’t undo this.`} confirmLabel={confirmation?.mode === 'schedule' ? 'Schedule' : 'Send now'} onConfirm={confirmSend} pending={sendMutation.isPending} />
+    <ConfirmDialog open={confirmation !== null} onOpenChange={open => { if (!open && !sendMutation.isPending) setConfirmation(null) }} title={confirmation?.mode === 'schedule' ? `Schedule this ${thing}?` : `Send this ${thing} now?`} description={confirmation?.mode === 'schedule' ? `Send “${campaign.name}”${origin} to ${recipients}${audienceName} on ${scheduledLabel(confirmation.scheduledAt!)}${timeZone === 'local' ? ` (${utcLabel(confirmation.scheduledAt!)})` : ''}.${paceSummary(confirmation)}${cost}${noticeNote}${scoreNote} You can change this until sending starts.` : `Send “${campaign.name}”${origin} to ${recipients}${audienceName} now.${paceSummary(confirmation)}${cost}${noticeNote}${scoreNote} You can’t undo this.`} confirmLabel={confirmation?.mode === 'schedule' ? 'Schedule' : 'Send now'} onConfirm={confirmSend} pending={sendMutation.isPending} />
     {draft && testOpen && <TestEmailDialog campaign={campaign} open={testOpen} onOpenChange={setTestOpen} />}
     {addressFor && <PostalAddressDialog open onOpenChange={open => { if (!open) setAddressFor(null) }} initial={null} required title="Add your postal address" submitLabel="Continue"
       onSaved={() => { if (addressFor.confirmed) void send(addressFor.input); else setConfirmation(addressFor.input) }} />}
@@ -1126,7 +1128,7 @@ function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, 
     const scoreSummary = sendability.data ? checksSummary(sendability.data) : missing.length ? 'After the message is complete' : !campaign.listId ? 'After you choose a list' : sendability.error ? 'Couldn’t check' : 'Checking…'
     const scheduledAt = mode === 'schedule' && scheduled && !scheduleError(scheduled) ? parseUtc(scheduled)!.toISOString() : null
     const messageSummary = missing.length ? `Add ${missing.join(', ').replace(/, ([^,]*)$/, ' and $1')} in Write` : campaign.subject
-    const whenSummary = mode === 'now' ? 'Send now' : scheduledAt ? utcLabel(scheduledAt) : 'Pick a time'
+    const whenSummary = mode === 'now' ? 'Send now' : scheduledAt ? scheduledLabel(scheduledAt) : 'Pick a time'
     const order: ReviewRowId[] = ['to', 'message', 'score', 'when']
     const next = (row: ReviewRowId) => <>{unreadNote && openRow === row && <ul className="campaign-notes"><li className="campaign-note" data-tone="warning"><span>{unreadNote}</span></li></ul>}<Button variant="primary" onClick={() => setOpenRow(order[order.indexOf(row) + 1]!)}>Next</Button></>
     return <div className="campaign-review campaign-review--draft">

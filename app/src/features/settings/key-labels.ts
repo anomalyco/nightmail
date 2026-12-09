@@ -1,6 +1,6 @@
 // Plain words for what a credential can do, shared by API keys, Create key, Settings → Account and the rules page.
 import type { Agent, ApiKey, AppPasswordProtocol, ApprovalTie, MailPermission } from '../../data/types'
-import { shortDateTime } from '../../lib/format'
+import { shortDateTimeZoned } from '../../lib/format'
 
 // No serial comma, like the rest of the dashboard: "Read, reply and organize".
 const list = new Intl.ListFormat('en-GB', { type: 'conjunction' })
@@ -51,6 +51,6 @@ export const connectionTitle = (agent: Pick<Agent, 'name' | 'clientId' | 'profil
 
 /** A key or webhook tied to MCP approvals: whether all of them are active, and until the earliest end. */
 export function approvalLabel(tie: ApprovalTie) {
-  if (tie.active) return `Active until ${shortDateTime(tie.endsAt)} UTC`
-  return Date.parse(tie.endsAt) <= Date.now() ? `Ended ${shortDateTime(tie.endsAt)} UTC` : 'Inactive'
+  if (tie.active) return `Active until ${shortDateTimeZoned(tie.endsAt)}`
+  return Date.parse(tie.endsAt) <= Date.now() ? `Ended ${shortDateTimeZoned(tie.endsAt)}` : 'Inactive'
 }

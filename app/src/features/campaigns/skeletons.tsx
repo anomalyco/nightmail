@@ -5,6 +5,7 @@ import {
   Select, SkeletonText, StatusBadge, TableSkeleton, type SkeletonColumn,
 } from '../../components/ui'
 import { Notices } from '../../components/Notices'
+import { ZoneHeader } from '../../components/TimeZoneToggle'
 import { CampaignsHeader } from './header'
 import { modKey, usePhone } from '../../lib/media'
 import { useSearchParams } from 'react-router'
@@ -22,7 +23,7 @@ export const campaignColumns: SkeletonColumn[] = [
   { key: 'subject', label: 'Subject', card: 'line', table: false },
   { key: 'recipients', label: 'Recipients', width: 104, align: 'right', skeleton: <SkeletonText width={45} />, card: 'line' },
   { key: 'delivered', label: 'Delivered', width: 96, align: 'right', skeleton: <SkeletonText width={42} />, card: 'inline' },
-  { key: 'updated', label: 'Last activity · UTC', width: 168, skeleton: <SkeletonText width="90%" />, card: 'inline' },
+  { key: 'updated', label: <ZoneHeader prefix="Last activity" />, width: 188, skeleton: <SkeletonText width="90%" />, card: 'inline' },
   { key: 'archive', label: <span className="sr-only">Actions</span>, width: 48, align: 'right', skeleton: <span />, card: 'end' },
 ]
 
@@ -31,7 +32,7 @@ export const templateColumns: SkeletonColumn[] = [
   { key: 'name', label: 'Template', skeleton: campaignColumns[0].skeleton, card: 'title' },
   { key: 'status', label: 'Status', width: 128, skeleton: <SkeletonText width={65} lineHeight={18} />, card: 'aside' },
   { key: 'about', label: 'About', card: 'line', table: false },
-  { key: 'updated', label: 'Updated · UTC', width: 168, skeleton: <SkeletonText width="90%" />, card: 'hide' },
+  { key: 'updated', label: <ZoneHeader prefix="Updated" />, width: 168, skeleton: <SkeletonText width="90%" />, card: 'hide' },
   { key: 'action', label: '', width: 150, align: 'right', skeleton: <span />, card: 'end' },
 ]
 
