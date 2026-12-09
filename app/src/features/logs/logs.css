@@ -148,20 +148,30 @@
 .email-detail[data-mode='stack'] .received-attachments-section { margin-top: var(--space-16); }
 /* The surface is a fixed-height flex column; headers, notices and toolbars keep their height when content overflows. */
 .page-surface .logs-page > :not(.logs-table, .logs-split) { flex-shrink: 0; }
-/* Logs' body (facets.tsx): the filters beside the stream from 1440 px, where the subject still has room; narrower, the
-   toolbar's pickers filter instead. The stream column needs a wider window still: Transactional reads in full or not at all. */
-.ui-split.logs-split { --facet-width: 228px; flex: 1; min-height: 0; }
+/* Logs' body (facets.tsx): from 1200 px the filters are the page's side selector, in every page's place: a 180px
+   column under the header, 64px from the toolbar and the stream (the split's two parts are laid out by the page's own
+   grid). Narrower, the toolbar's pickers filter instead, so each filter is on screen once. */
+.ui-split.logs-split { flex: 1; min-height: 0; padding: 0; }
+.logs-split > .ui-split__main { padding-left: 0; }
 .logs-split > .ui-split__main > :not(.logs-table) { flex-shrink: 0; }
-@media (max-width: 1439px) {
+@media (max-width: 1199px) {
   .ui-split.logs-split { grid-template-columns: minmax(0, 1fr); }
   .ui-split.logs-split > .ui-split__rail { display: none; }
-  .ui-split.logs-split > .ui-split__main { padding-left: 0; }
 }
-@media (min-width: 1440px) { .logs-page .logs-filter { display: none; } }
-.ui-split.logs-split > .ui-split__rail:empty { background: none; }
-/* Collapsed to no width rather than removed: a short list's spacer row spans every column, and a removed one would
+@media (min-width: 1200px) {
+  .page-surface > .logs-page { display: grid; grid-template-columns: var(--page-select) minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); column-gap: var(--page-select-gap); }
+  .logs-page > .ui-page-header.logs-strip { grid-column: 1 / -1; }
+  .logs-page > :not(.logs-strip, .logs-split) { grid-column: 2; }
+  .ui-split.logs-split { display: contents; }
+  /* The selector scrolls when its list is long, so it clips: no row's fill reaches past its column. */
+  .logs-split > .ui-split__rail { grid-area: 2 / 1 / span 2; min-height: 0; padding: 0; overflow-y: auto; overscroll-behavior: contain; }
+  .logs-split > .ui-split__main { grid-area: 3 / 2; }
+  .logs-page .logs-filter { display: none; }
+}
+/* The stream is the selector's second group (and a card's line on a phone), so the table has no column for it.
+   Collapsed to no width rather than removed: a short list's spacer row spans every column, and a removed one would
    leave an empty column at the table's end. */
-@media (max-width: 1759px) { .logs-page .logs-table :is(th, td)[data-col='stream'] { width: 0 !important; padding: 0 !important; visibility: hidden; } }
+.logs-page .logs-table :is(th, td)[data-col='stream'] { width: 0 !important; padding: 0 !important; visibility: hidden; }
 
 /* Tablet: the table drops its stream column to fit without scrolling sideways. */
 @media (max-width: 1100px) {
@@ -228,23 +238,13 @@
 @media (hover: hover) and (pointer: fine) { .thread-rows__row:is(a, button):hover { background: var(--color-hover); } }
 .log-subject > .log-thread { display: inline-flex; flex: none; align-items: center; gap: var(--space-4); height: 18px; padding: 0 var(--space-6); overflow: visible; border-radius: var(--radius-xs); background: var(--color-chip); color: var(--color-muted); font-size: var(--text-label); font-variant-numeric: tabular-nums; line-height: 18px; }
 
-/* ── Console: Logs and a sent email, edge to edge from 900 px ── */
-/* Logs: every page's header (Overview's 44px strip: the title 16px in, the range and Export on the right), then one
-   28px toolbar (the direction, the search with its / key, the filters), over the facet rail and the dense stream, no
-   rule anywhere. Segmented switches (a solid track and a solid selected segment), as Overview's range. */
-.logs-page > .ui-page-header.logs-strip { flex: none; flex-wrap: nowrap; gap: var(--space-12); height: 44px; min-height: 44px; margin: 0; padding: 0 var(--space-16); }
+/* Logs: every page's header (the title, the range and Export on the right), then, beside the side selector, one 28px
+   toolbar (the direction, the search with its / key, the filters) over the stream, no rule anywhere. */
+.logs-page > .ui-page-header.logs-strip { flex: none; flex-wrap: nowrap; gap: var(--space-12); height: var(--control-height); margin: 0 0 var(--page-gap); }
 .logs-strip > .cluster:last-child { flex-wrap: nowrap; gap: var(--space-8); min-width: 0; }
 .logs-strip__region { color: var(--color-muted); font-size: var(--text-xs); }
 .logs-page .logs-controls { flex-wrap: nowrap; gap: var(--space-8); }
-.logs-page .logs-controls .ui-tabs { gap: 0; height: var(--control-height); min-height: 0; margin: 0; padding: var(--space-2); overflow: visible; border-radius: var(--radius-sm); background: var(--color-control); }
-.logs-page .logs-controls .ui-tabs__marker { display: none; }
-.logs-page .logs-controls .ui-tab { height: calc(var(--control-height) - 2 * var(--space-2)); padding: 0 var(--space-8); border-radius: var(--radius-xs); font-size: var(--text-xs); transition: background var(--motion-duration) var(--ease-standard), color var(--motion-duration) var(--ease-standard); }
-.logs-strip .logs-controls .ui-tab { min-width: 38px; }
-.logs-page .logs-controls .ui-tab::before { content: ''; position: absolute; inset: calc(-1 * var(--space-2)) 0; }
-.logs-page .logs-controls .ui-tab[aria-selected='true'] { background: var(--color-segment); color: var(--color-text); }
-.logs-page .logs-controls .ui-tab:focus-visible:not([aria-selected='true']) { background: var(--color-control-focus); }
-.logs-page .logs-controls .ui-tab[aria-selected='true']:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
-.logs-toolbar { display: flex; flex: none; align-items: center; gap: var(--space-8); min-width: 0; min-height: var(--control-height); padding: 0 var(--space-16) var(--space-8); }
+.logs-toolbar { display: flex; flex: none; align-items: center; gap: var(--space-8); min-width: 0; min-height: var(--control-height); padding: 0 0 var(--page-gap); }
 .logs-search.search-box { flex: 0 1 360px; width: auto; min-width: 160px; }
 .logs-search.search-box .ui-input { width: 100%; padding-inline-end: var(--space-32); }
 .logs-search > .ui-kbd { position: absolute; right: 5px; background: var(--color-kbd-inset); pointer-events: none; }
@@ -259,25 +259,13 @@
   .logs-toolbar:has(.logs-campaign-chip) .logs-search.search-box { flex: 1 1 auto; }
 }
 @media (max-width: 1279px) { .logs-export { width: var(--control-height); padding: 0; } .logs-export > span { display: none; } }
-/* The body sits on the page's 16px gutter. The rail: 188px on a solid surface step of its own (#141414 dark, #F6F6F6
-   light), 16px inside, 8px from the stream, no rule; its rows' hover and selection take the frame's solid steps. The
-   stream: 32px rows on their quiet band under a sticky 28px head bar, its text 12px inside the bar. */
-.ui-split.logs-split { column-gap: var(--space-24); padding: var(--space-4) var(--space-16) var(--space-16); }
-/* The rail scrolls, so it clips: it reaches 6px past its column on each side (and pads the same) so a row's hover and
-   selection, which sit 6px outside the dot and the count, are drawn whole. */
-.ui-split.logs-split > .ui-split__rail { min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin-inline: calc(-1 * var(--space-6)); padding: var(--space-4) var(--space-6); background: none; }
-.ui-split.logs-split > .ui-split__main { padding-left: 0; }
-.logs-split .ui-facets { gap: var(--space-12); padding-top: 0; }
-.logs-split .ui-facet { min-height: 26px; }
-.logs-split li.ui-facet--slot { height: 26px; }
 .logs-page .logs-table .ui-table thead th { position: sticky; top: 0; z-index: 2; }
 .logs-page .logs-table .ui-table :is(th, td):first-child { padding-left: var(--space-12); }
 .logs-page .logs-table + .ui-pagination, .logs-page .ui-pagination { min-height: 40px; padding: var(--space-4) 0 0 var(--space-12); }
 /* The compact shell scrolls the document inside the page's margins: the header wraps as Overview's does, the toolbar
    wraps (the direction, then the search, then the filters) and every control is a 44px target. */
 @media (max-width: 899px) {
-  .logs-page > .ui-page-header.logs-strip { flex-wrap: wrap; height: auto; min-height: 0; margin-bottom: var(--space-12); padding: 0; }
-  .ui-split.logs-split { padding: 0; }
+  .logs-page > .ui-page-header.logs-strip { flex-wrap: wrap; height: auto; margin-bottom: var(--space-12); }
   .logs-page .logs-controls .ui-tab { min-width: 44px; }
   .logs-toolbar { flex-wrap: wrap; row-gap: var(--space-8); margin-bottom: var(--space-12); padding: 0; }
   .logs-search.search-box { flex: 1 1 100%; order: 1; }
@@ -293,8 +281,8 @@
 /* A sent email on a desktop, flat: a 44px bar on the canvas (the back button, the kind as a solid tag, the subject, its
    status and ID), a 36px facts strip on a solid surface (#1E1E1E dark, #F5F5F5 light), then the preview card on its matte
    (#131313, #EFEFEF) holding the white email, beside a 320px inspector (#141414, #F6F6F6) with the delivery's waterfall
-   and the checks. All on the page's 16px gutter, 8px apart. */
-.email-bar { display: flex; flex: none; align-items: center; gap: var(--space-12); height: 44px; padding: 0 var(--space-16); }
+   and the checks. All inside the page's one width, 8px apart. */
+.email-bar { display: flex; flex: none; align-items: center; gap: var(--space-12); height: var(--control-height); margin-bottom: var(--space-8); }
 .email-bar > .ui-button { box-shadow: none; background: none; color: var(--color-muted); }
 @media (hover: hover) and (pointer: fine) { .email-bar > .ui-button:hover { background: var(--color-hover); color: var(--color-text); } }
 .email-bar > .ui-button:focus-visible { background: var(--color-hover); color: var(--color-text); }
@@ -310,7 +298,7 @@
 /* The facts strip shares the body's columns: From and To over the preview, the rest over the details column (from 1200 px,
    where the column is always there), Stream's label on the column's edge and the last fact at the strip's end, as the
    column's times are. A longer group (Region, self-hosted) widens its track rather than clipping. */
-.email-detail > .email-facts { display: grid; flex: none; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--space-24); height: 36px; margin: 0 var(--space-16); }
+.email-detail > .email-facts { display: grid; flex: none; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--space-24); height: 36px; margin: 0; }
 .email-detail[data-mode='column'] > .email-facts { grid-template-columns: minmax(0, 1fr) minmax(var(--details-width), max-content); }
 .email-facts > .ui-facts-row { display: flex; gap: var(--space-24); min-width: 0; margin: 0; padding: 0; background: none; }
 .email-detail[data-mode='column'] > .email-facts > .ui-facts-row:last-child { justify-content: space-between; gap: var(--space-16); }
@@ -321,13 +309,13 @@
 .email-facts dd { flex: 1 1 auto; height: 16px; font-size: var(--text-xs); line-height: 16px; }
 .email-facts dd.ui-facts-row__mono { font-size: var(--text-xs); }
 /* Between 900 and 1199 px the delivery runs as one line under the facts, on the canvas, its text level with theirs. */
-.email-detail[data-mode='panel'] > .delivery { min-height: 36px; margin: 0; padding: var(--space-4) var(--space-28); font-size: var(--text-xs); }
+.email-detail[data-mode='panel'] > .delivery { min-height: 36px; margin: 0; padding: var(--space-4) var(--space-12); font-size: var(--text-xs); }
 @media (min-width: 900px) {
-  /* A received message's notices, on the page's 16px gutter between the facts and the preview. */
-  .email-detail__notices { margin: var(--space-8) var(--space-16) 0; }
+  /* A received message's notices, between the facts and the preview. */
+  .email-detail__notices { margin: var(--space-8) 0 0; }
   /* The 8px between the preview and the inspector is the inspector's own margin, so a hidden panel leaves no gap and the
      matte's right edge stays level with the facts strip's. */
-  .email-detail__body { gap: 0; padding: var(--space-8) var(--space-16) var(--space-16); }
+  .email-detail__body { gap: 0; padding: var(--space-8) 0 0; }
   /* The matte: the preview's toolbar and its email on one card; the switches inside step off it. */
   .email-detail__preview { padding: var(--space-12); border: 1px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-matte); }
   .email-detail .ev[data-fill] .ev-stage, :root[data-theme='dark'] .email-detail .ev[data-fill] .ev-stage { border-radius: 0; background: none; }

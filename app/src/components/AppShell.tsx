@@ -377,13 +377,41 @@ function ShellTabs({ links, on, locked, intent }: { links: readonly NavItem[]; o
     row.addEventListener('scroll', scrolled, { passive: true })
     return () => { observer.disconnect(); row.removeEventListener('scroll', scrolled); cancelAnimationFrame(frame) }
   }, [pathname, order])
+  // The line under the page shown: placed by layout under its words (left and width, which the browser snaps to whole
+  // pixels), and slid there from where it was when the page changes (220 ms, the Console's curve; not under reduced motion).
+  const line = useRef<HTMLSpanElement>(null), lineAt = useRef<{ left: number; width: number } | null>(null)
+  useLayoutEffect(() => {
+    const row = list.current, bar = line.current
+    if (!row || !bar) return
+    const place = (animate: boolean) => {
+      const words = row.querySelector<HTMLElement>('.app-tab.active .app-tab__title'), tab = words?.parentElement
+      const at = words && tab ? { left: tab.offsetLeft + words.offsetLeft, width: words.offsetWidth } : null
+      const was = lineAt.current
+      if (at && was && at.left === was.left && at.width === was.width) return
+      const from = animate && at && was ? (() => { const box = row.getBoundingClientRect(), now = bar.getBoundingClientRect(); return { left: now.left - box.left + row.scrollLeft, width: now.width } })() : null
+      bar.getAnimations().forEach(running => running.cancel())
+      lineAt.current = at
+      bar.style.opacity = at ? '1' : '0'
+      row.toggleAttribute('data-lined', true)
+      if (!at) return
+      Object.assign(bar.style, { left: `${at.left}px`, width: `${at.width}px` })
+      if (from && at.width > 0 && from.width > 0 && !matchMedia('(prefers-reduced-motion: reduce)').matches)
+        bar.animate([{ transformOrigin: '0 0', transform: `translateX(${from.left - at.left}px) scaleX(${from.width / at.width})` }, { transformOrigin: '0 0', transform: 'none' }], { duration: 220, easing: 'cubic-bezier(.77, 0, .175, 1)' })
+    }
+    place(true)
+    // The words' widths change once the web font arrives, and the row's when the window does.
+    const observer = new ResizeObserver(() => place(false))
+    observer.observe(row)
+    void document.fonts?.ready.then(() => place(false))
+    return () => observer.disconnect()
+  }, [pathname, order])
   const more = hidden ? links.filter(([path]) => hidden.split('\n').includes(path)) : []
   // The row's place for More is kept while the row is longer than its place, whichever tabs are out of view just now.
   const [long, setLong] = useState(false)
   useLayoutEffect(() => { const row = list.current; if (row) setLong(row.scrollWidth > row.parentElement!.clientWidth) }, [hidden, order])
   return <>
-    <nav ref={list} className="app-tabs__list" aria-label="Main navigation">{links.map(([path, title]) => <Nav key={path} className="app-tab" data-path={path} to={path} on={on(path)} {...locked(path) ? lockedProps : intent(path)}>
-      <span className="app-tab__title">{title}</span>{locked(path) && <Icon icon={Lock} size="xs" label="Owners and admins only" />}
+    <nav ref={list} className="app-tabs__list" aria-label="Main navigation"><span ref={line} className="app-tabs__line" aria-hidden="true" />{links.map(([path, title]) => <Nav key={path} className="app-tab" data-path={path} to={path} on={on(path)} {...locked(path) ? lockedProps : intent(path)}>
+      <span className="app-tab__title" data-text={title}>{title}</span>{locked(path) && <Icon icon={Lock} size="xs" label="Owners and admins only" />}
     </Nav>)}</nav>
     {(long || more.length > 0) && <div className="app-tabs__more"><DropdownMenu label="More pages" title="More pages" trigger={<IconButton size="sm" label="More pages"><Icon icon={ChevronsRight} size="md" /></IconButton>}
       items={more.map(([path, title]) => ({ label: title, onSelect: () => navigate(path), icon: locked(path) ? <Lock /> : undefined }))} /></div>}

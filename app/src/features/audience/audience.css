@@ -1,5 +1,5 @@
 .audience-page { display: flex; flex-direction: column; min-width: 0; min-height: 100%; }
-.audience-page > * { flex-shrink: 0; }
+:is(.audience-page, .audience-page .ui-subnav-main) > * { flex-shrink: 0; }
 /* A contact or a segment reads as label/value rows and a form: it keeps a readable width on a wide window. */
 /* The head of Audience reads as one block: the title, its sections a short step under it, then search and filters. */
 .audience-page .ui-page-header { margin-bottom: var(--space-8); }
@@ -20,10 +20,10 @@
 .audience-topics-list > li { display: flex; align-items: center; min-height: 44px; }
 .data-toolbar .ui-select-trigger.audience-status-filter { width: 170px; }
 .audience-summary > .ui-skeleton-line { width: auto; }
-.audience-page > .data-toolbar > .cluster { flex-wrap: wrap; }
+:is(.audience-page, .audience-page .ui-subnav-main) > .data-toolbar > .cluster { flex-wrap: wrap; }
 .ui-select-trigger.audience-match { width: 220px; max-width: 100%; flex-shrink: 0; }
-.audience-page > .section { margin-block: var(--space-32) 0; }
-.audience-page > .ui-alert { margin-top: var(--space-16); }
+:is(.audience-page, .audience-page .ui-subnav-main) > .section { margin-block: var(--space-32) 0; }
+:is(.audience-page, .audience-page .ui-subnav-main) > .ui-alert { margin-top: var(--space-16); }
 .audience-summary { min-height: var(--space-20); gap: var(--space-8) var(--space-24); }
 .section > .audience-summary { margin-bottom: var(--space-12); }
 .audience-summary strong { font-weight: var(--font-weight-regular); font-variant-numeric: tabular-nums; }
@@ -116,7 +116,7 @@
   .ui-card__title .private-address__value { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .audience-summary > .private-address { max-width: 100%; }
   .audience-summary > .private-address[data-revealed] > .private-address__value { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
-  .audience-page > .data-toolbar > .cluster { min-width: 0; max-width: 100%; }
+  :is(.audience-page, .audience-page .ui-subnav-main) > .data-toolbar > .cluster { min-width: 0; max-width: 100%; }
   .data-toolbar .audience-list-filter { flex: 1 1 0; width: auto; }
 }
 .ui-card__segment .audience-cell-text { display: inline; }

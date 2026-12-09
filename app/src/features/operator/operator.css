@@ -1,9 +1,9 @@
 /* The operator console: a review queue, and one workspace's standing, score, limit math and evidence. Tables use the
    shared one-line rows and render as cards on a phone. No rule draws a row, a column or a control, and no row is striped;
    a standalone fact is a card on the page, with nothing set inside it. */
-.op-page { display: flex; flex-direction: column; gap: var(--page-gap); min-width: 0; }
-.op-page > .ui-tabs + .data-toolbar { margin-top: 0; }
+.op-page { display: flex; flex-direction: column; gap: var(--page-gap); min-width: 0; container-type: inline-size; }
 .op-page > .data-toolbar { padding-bottom: 0; }
+.op-page > .data-toolbar > .cluster { flex-wrap: wrap; }
 .op-section { display: flex; flex-direction: column; min-width: 0; }
 .op-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-32); }
 .op-muted-id { color: var(--color-muted); font-family: var(--font-code); font-size: var(--text-xs); }
@@ -16,8 +16,7 @@
 .op-email { display: block; min-width: 0; }
 .op-email .private-address__value { flex: 0 1 auto; min-width: 0; overflow: hidden; }
 .op-email .private-address[data-revealed] > .private-address__value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* No rule under a row or beside a rail (the shared table and split draw none in the borderless console either). */
-.op-page .ui-table :is(th, td) { border-bottom: 0; }
+/* No rule beside a rail. */
 .op-page .ui-split > .ui-split__rail { border-right: 0; }
 
 /* Facts: each a card with its label and the value. 56px tall in every state. */
@@ -194,7 +193,7 @@ button.glass-tile { width: 100%; font: inherit; text-align: left; }
 /* SES regions: a 40px row per pool region (at least GLASS_REGION_SLOTS), then the total. On a phone a region is three
    lines: its name and rate, its states and when it was checked, its quota. */
 .glass-regions { display: flex; flex-direction: column; min-width: 0; }
-.glass-region { display: grid; grid-template-columns: minmax(150px, 1.3fr) 104px 104px 88px minmax(200px, 2.4fr) 96px; grid-template-areas: 'name sending receiving rate quota checked'; align-items: center; column-gap: var(--space-16); height: 40px; font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.glass-region { display: grid; grid-template-columns: minmax(128px, 1.3fr) 88px 88px 72px minmax(160px, 2.4fr) 80px; grid-template-areas: 'name sending receiving rate quota checked'; align-items: center; column-gap: var(--space-16); height: 40px; font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 .glass-region > * { min-width: 0; }
 .glass-region--head > * { overflow-wrap: anywhere; }
 .glass-region:not(.glass-region--head) > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -288,8 +287,6 @@ button.glass-event__link { width: 100%; border: 0; background: none; font: inher
 
 /* A text-tall placeholder (skeletons.tsx SkeletonLine). */
 .glass-skel-line { display: inline-flex; align-items: center; height: 1lh; vertical-align: top; }
-/* Glass's two views: Live and Deliverability, tabs under the page header. */
-.glass-views { margin: 0 0 var(--space-16); }
 /* A fixed note in a group: the same words loading and loaded, so the same height. */
 .glass-note { margin: 0; padding-top: var(--space-8); color: var(--color-faint); font-size: var(--text-xs); line-height: 16px; }
 .glass-link { display: inline-flex; align-items: center; gap: var(--space-4); color: var(--color-text); font-family: var(--font-body); font-size: var(--text-xs); text-decoration: none; }
@@ -342,7 +339,7 @@ button.glass-event__link { width: 100%; border: 0; background: none; font: inher
 .dlv-row--head { height: 28px; color: var(--color-muted); font-size: var(--text-label); font-weight: var(--font-weight-medium); }
 .dlv-row--head > :not(:first-child) { font-size: var(--text-label); }
 .dlv-row.glass-empty > * { color: var(--color-faint); }
-@container (max-width: 759px) {
+@container (max-width: 819px) {
   .dlv-controls { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-8) var(--space-12); height: auto; align-items: center; }
   .dlv-controls > .ui-tabs { grid-column: 1 / -1; }
   .dlv-note { justify-content: flex-start; }
@@ -366,8 +363,13 @@ button.glass-event__link { width: 100%; border: 0; background: none; font: inher
   .glass-event { transition: none; }
   .glass-event[data-fresh] .glass-event__link, .glass-asof[data-state='live'] .glass-asof__dot { animation: none; }
 }
-/* Narrow: one column, the feed last, its newest 12 rows in a box of their own height. */
+/* Narrow (including beside the side selector at --page-width): one column, the feed last, its newest 12 rows in a box of their own height. */
 @media (max-width: 1100px) {
+  .glass-board { grid-template-columns: minmax(0, 1fr); }
+  .glass-feed { position: static; height: auto; min-height: 0; }
+  .glass-feed__list { flex: none; height: calc(12 * var(--row-height)); overflow: hidden; }
+}
+@container subnav (max-width: 1344px) {
   .glass-board { grid-template-columns: minmax(0, 1fr); }
   .glass-feed { position: static; height: auto; min-height: 0; }
   .glass-feed__list { flex: none; height: calc(12 * var(--row-height)); overflow: hidden; }
@@ -395,6 +397,8 @@ button.glass-event__link { width: 100%; border: 0; background: none; font: inher
   .op-agents-copy .copy-action__text { display: none; }
 }
 
+@container (max-width: 719px) { .op-facts.op-facts--five { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@container (max-width: 679px) { .op-facts.op-facts--four { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 1200px) { .op-facts, .op-facts.op-facts--five { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 960px) { .op-grid { grid-template-columns: minmax(0, 1fr); gap: var(--page-gap); } }
 @media (max-width: 640px) {

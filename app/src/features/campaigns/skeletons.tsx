@@ -6,7 +6,7 @@ import {
 } from '../../components/ui'
 import { Notices } from '../../components/Notices'
 import { ZoneHeader } from '../../components/TimeZoneToggle'
-import { CampaignsHeader } from './header'
+import { CampaignsFrame } from './header'
 import { modKey, usePhone } from '../../lib/media'
 import { useSearchParams } from 'react-router'
 import { useWorkspaceAccess } from '../../data/context'
@@ -59,11 +59,10 @@ export function CampaignRouteSkeleton({ kind, isNew = false, summary }: { kind: 
   const [search] = useSearchParams(), issueOf = isNew ? search.get('newsletter') : null
   if (kind === 'list' || kind === 'templates') {
     const templates = kind === 'templates'
-    return <div className="campaigns-page">
-      <CampaignsHeader actions={<>{!templates && canAdminister && <Button disabled>New newsletter</Button>}<Button variant="primary" disabled>{templates ? 'Create template' : 'Create campaign'}</Button></>} />
+    return <CampaignsFrame busy={templates ? 'Loading templates' : 'Loading campaigns'} actions={<>{!templates && canAdminister && <Button disabled>New newsletter</Button>}<Button variant="primary" disabled>{templates ? 'Create template' : 'Create campaign'}</Button></>}>
       <div className="data-toolbar"><div className="cluster"><SearchField className="search-box--list" aria-label={templates ? 'Search templates' : 'Search campaigns'} placeholder={templates ? 'Search templates' : 'Search campaigns'} disabled /><Select aria-label={templates ? 'Filter templates' : 'Filter by status'} value="all" onValueChange={() => {}} options={[{ value: 'all', label: templates ? 'Active' : 'All campaigns' }]} disabled /></div></div>
       <TableSkeleton className="campaigns-table ui-table--two-line" columns={templates ? templateColumns : campaignColumns} rows={4} />
-    </div>
+    </CampaignsFrame>
   }
   if (kind === 'template') return <div className="campaign-compose-page template-compose-page">
     <PageHeader title="Edit template" backTo="/campaigns/templates" actions={<>{!phone && <span className="campaign-sync-status"><span className="campaign-sync-dot" /></span>}{phone ? <><Button variant="primary" size="sm" disabled>Publish</Button><IconButton label="More actions" disabled><Icon icon={MoreHorizontal} /></IconButton></> : <><Button variant="secondary" size="sm" disabled>Archive</Button><Button variant="primary" size="sm" disabled>Publish</Button></>}</>} />

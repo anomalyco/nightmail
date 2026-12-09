@@ -124,8 +124,10 @@ export function Switch({ checked, onCheckedChange, label, disabled, id: supplied
   </button>;
   return <div data-component="Switch" className={cx('ui-check-field', className)}><SwitchPrimitive.Root {...props} id={id} checked={checked} onCheckedChange={onCheckedChange} disabled={disabled} className="ui-switch"><SwitchPrimitive.Thumb className="ui-switch__thumb" /></SwitchPrimitive.Root><label htmlFor={id}>{label}</label></div>;
 }
-// A count of null is one still loading: its slot is drawn empty, so a page can reserve the count's width (min-width on
-// .ui-tab__count) and the tabs after it never move when it arrives.
+// A segmented control: a few views of one thing, or one list's filter, side by side on a track, the chosen one on a
+// pill (the Console's SegmentedControl). It is never navigation: what is nested under a page's tab is chosen in the
+// page's side selector (SubNav). A count of null is one still loading: its slot is drawn empty, so a page can reserve
+// the count's width (min-width on .ui-tab__count) and the segments after it never move when it arrives.
 export function Tabs({ value, onValueChange, items, label = 'Sections', disabled = false }: { value: string; onValueChange: (value: string) => void | boolean | Promise<void | boolean>; items: { value: string; label: string; count?: number | null }[]; label?: string; disabled?: boolean }) {
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
   const activating = useRef(false);
@@ -145,10 +147,9 @@ export function Tabs({ value, onValueChange, items, label = 'Sections', disabled
       setFocusTarget(accepted === false ? value : items[index].value);
     } finally { activating.current = false; }
   }
-  // One marker under the selected tab slides to the next one (200 ms); it lands without moving on first paint and when
-  // a tab's width changes (a count, the web font). At rest it is placed by layout (left, top, width), whose box the
-  // browser snaps to whole device pixels: placed by a transform it wasn't, and a 1 px line half a pixel off read as a
-  // grey 2 px smear on 1x screens (ultra-wide monitors). Only the slide is a transform, from where it was to its place.
+  // One pill behind the chosen segment slides to the next one (200 ms); it lands without moving on first paint and when
+  // a segment's width changes (a count, the web font). At rest it is placed by layout (left, top, width), whose box the
+  // browser snaps to whole device pixels. Only the slide is a transform, from where it was to its place.
   const marker = useRef<HTMLSpanElement>(null);
   const placed = useRef<{ left: number; top: number; width: number } | null>(null);
   const index = items.findIndex(item => item.value === value), order = items.map(item => item.value).join('\n');
@@ -157,7 +158,7 @@ export function Tabs({ value, onValueChange, items, label = 'Sections', disabled
       const bar = marker.current, tab = refs.current[index];
       if (!bar) return;
       // Layout offsets inside the list (which scrolls with them), untouched by any scale on an ancestor (a dialog opening).
-      const at = tab ? { left: tab.offsetLeft, top: tab.offsetTop + tab.offsetHeight - 1, width: tab.offsetWidth } : null;
+      const at = tab ? { left: tab.offsetLeft, top: tab.offsetTop, width: tab.offsetWidth } : null;
       const was = placed.current;
       if (at && was && at.left === was.left && at.top === was.top && at.width === was.width) return;
       // Mid-slide, it carries on from where it is now, not from where it was going.
@@ -165,6 +166,8 @@ export function Tabs({ value, onValueChange, items, label = 'Sections', disabled
       bar.getAnimations().forEach(running => running.cancel());
       placed.current = at;
       bar.style.opacity = at ? '1' : '0';
+      // Until the pill is placed (a prerendered page before it hydrates) the chosen segment draws its own (ui.css).
+      bar.parentElement!.toggleAttribute('data-ready', Boolean(at));
       if (!at) return;
       Object.assign(bar.style, { left: `${at.left}px`, top: `${at.top}px`, width: `${at.width}px` });
       if (from && at.width > 0 && !matchMedia('(prefers-reduced-motion: reduce)').matches)
@@ -173,7 +176,7 @@ export function Tabs({ value, onValueChange, items, label = 'Sections', disabled
     place(true);
     // A row too long for its width scrolls sideways: the selected tab comes fully into view (moved to with the keyboard,
     // or first shown past the row's right edge). Only the row scrolls, never the page; the last pixel a whole-pixel
-    // marker can stick out by isn't a long row.
+    // pill can stick out by isn't a long row.
     const list = marker.current?.parentElement, tab = refs.current[index];
     if (list && tab && list.scrollWidth - list.clientWidth > 1) {
       const inset = parseFloat(getComputedStyle(list).paddingInlineStart) || 0;
@@ -339,8 +342,10 @@ function CardList<T>({ columns, rows, rowKey, onRowClick, onRowIntent, onRowFocu
     {!loading && rows.length === 0 && <div className="ui-table-empty" style={{ minHeight: minRows * height }}>{empty ?? <EmptyState title="No results" />}</div>}
   </div>;
 }
-export function TableSkeleton({ columns, rows = 5, pagination = false, className }: { columns: SkeletonColumn[]; rows?: number; pagination?: boolean; className?: string }) {
-  return <><DataTable className={className} columns={columns.map(column => ({ ...column, render: () => null }))} rows={[]} rowKey={() => ''} loading skeletonRows={rows} />{pagination && <PaginationSkeleton />}</>;
+// `tableRef`: a list that fits its page to the window (lib/pagination.ts, useAdaptivePageSize) measures its skeleton the
+// same way, so the skeleton has the rows the list will have.
+export function TableSkeleton({ columns, rows = 5, pagination = false, className, tableRef }: { columns: SkeletonColumn[]; rows?: number; pagination?: boolean; className?: string; tableRef?: DataTableProps<unknown>['tableRef'] }) {
+  return <><DataTable className={className} tableRef={tableRef} columns={columns.map(column => ({ ...column, render: () => null }))} rows={[]} rowKey={() => ''} loading skeletonRows={rows} />{pagination && <PaginationSkeleton />}</>;
 }
 // Cursor lists don't know their total: they show the page and its arrows.
 export function Pagination({ page, pageSize, total, nextCursor, onPageChange }: { page: number; pageSize: number; total?: number; nextCursor?: string | null; onPageChange: (page: number) => void; count?: number }) {

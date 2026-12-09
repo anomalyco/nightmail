@@ -1,12 +1,11 @@
-/* Hosted settings: a narrower list of sections (SubNav) beside one section at a time, its top level with the list's first
-   group. */
-/* The Console's settings layout: the list of sections and a 640px column beside it, the two centred in the page. */
-.hosted-settings > .ui-subnav-layout { --subnav-width: 180px; }
-/* A group's name labels its rows: small and faint, so it never reads as one of them. */
-.hosted-settings .ui-subnav__label { height: auto; color: var(--color-faint); font-size: var(--text-label); font-weight: var(--font-weight-medium); line-height: var(--leading-label); }
-@container subnav (width >= 880px) { .hosted-settings > .ui-subnav-layout { grid-template-columns: var(--subnav-width) minmax(0, 640px); justify-content: center; } }
-.hosted-settings__content { display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; padding-top: var(--subnav-head); animation: section-enter 120ms ease-out both; }
-@container subnav (width < 880px) { .hosted-settings__content { padding-top: 0; } }
+/* Hosted settings: the Console's settings layout. One section at a time, made of cards, in a 640px column centred in
+   the page's frame; the list of sections (SubNav) hangs 64px to its left, and the page's title stands over the list.
+   The frame's right padding is the list's width and gap, so the pair centred in what is left puts the column's centre
+   on the frame's; where the frame is too narrow for that it gives the room back, and the pair fills it. */
+@container subnav (width >= 880px) {
+  .hosted-settings > .ui-subnav-layout { --settings-hang: calc(var(--page-select) + var(--page-select-gap)); grid-template-columns: var(--page-select) minmax(0, var(--page-form)); justify-content: center; padding-right: clamp(0px, 100% - var(--page-select) - var(--page-select-gap) - var(--page-form), var(--settings-hang)); }
+}
+.hosted-settings__content { display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; animation: section-enter 120ms ease-out both; }
 /* A page of its own (a webhook, a connected agent) keeps the column's rhythm inside the frame. */
 .hosted-settings__content > .settings-page.stack { gap: var(--space-16); }
 .hosted-settings__content > .ui-section-header { margin-bottom: calc(-1 * var(--space-8)); }

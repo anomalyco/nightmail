@@ -132,9 +132,9 @@ ul.mailbox-attachments button:focus-visible { background: var(--color-control-fo
 .page-surface > .stack.inbound-stack > .section--bordered { margin-top: calc(var(--space-16) - var(--page-gap)); }
 .inbound-stack > .data-toolbar { padding-bottom: 0; margin-bottom: calc(var(--space-12) - var(--page-gap)); }
 
-/* Address settings: one column, its form at a settings column's width rather than the page's. Aliases are plain rows on
+/* Address settings: one column, its form at a settings column's width (640px, the Console's) rather than the page's. Aliases are plain rows on
    the canvas over one input whose domain is fixed. */
-.inbound-settings-form { max-width: var(--page-narrow); }
+.inbound-settings-form { max-width: var(--page-form); }
 .alias-list { display: grid; margin: 0; padding: 0; list-style: none; }
 .alias-editor { container: aliases / inline-size; }
 .alias-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 0 var(--space-8); padding-block: var(--space-6); }

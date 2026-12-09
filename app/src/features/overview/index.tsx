@@ -16,7 +16,7 @@ import { getTimeZoneMode } from '../../lib/timezone'
 import { NextSteps, SidebarScore, StandingCard, useNextSteps, useSenderScore } from '../score'
 // `logColumns` here are Overview's compact set of Logs' columns (skeletons.tsx).
 import { AsideSkeleton, ChartSkeleton, factTitles, FactTilesSkeleton, latestColumns as logColumns, PanelToggle, RegionStatus, ScoreTileSkeleton } from './skeletons'
-import { latestRequest, useLatestRowCount } from './latest'
+import { LATEST_ROWS, latestRequest } from './latest'
 import { logHref, logRowLabel, useLogRowIntent } from '../logs/rows'
 import { preloadRouteChunk, usePrefetchQueries } from '../../data/prefetch'
 import { warmCampaignEditor } from '../campaigns/composer-content'
@@ -24,7 +24,7 @@ import { DailyLimit, useSendingLimitPending, useSetupRead, type SetupRead } from
 import { useCompactShell, useMediaQuery } from '../../lib/media'
 import { setPanelHidden } from './panel'
 import { DomainSetupAlert } from '../settings/domain-setup-alert'
-import { FirstRunStrip, stripSpace, useFirstRun, useStripExit } from './first-run'
+import { FirstRunStrip, useFirstRun, useStripExit } from './first-run'
 import { useSettlingEmail } from '../docs/first-send'
 
 // Overview: is sending healthy? An edge-to-edge console: a 44px control strip (the title, then the range, stream and
@@ -74,11 +74,10 @@ export function OverviewPage() {
   const held = (stacked && setup.loading) || firstRun.pending
   // Latest emails and the figures above it must agree: when a new email (or a new outcome for one) shows in the list,
   // the figures are read again (unless metrics already failed, so we never hammer an over-budget query).
-  const count = useLatestRowCount(strip ? stripSpace() : 0)
   // A stream picked in the header scopes Latest emails too: its sent mail (received mail has no stream).
   const latestParams = latestRequest(regionId, stream)
   const latest = useApiDef(queries.logs(latestParams), { interval: 60_000, keepPrevious: sameRegion(regionId) })
-  const head = latest.data?.items.slice(0, 7).map(row => `${row.id}:${row.status}`).join(',')
+  const head = latest.data?.items.slice(0, LATEST_ROWS).map(row => `${row.id}:${row.status}`).join(',')
   const seen = useRef<string | undefined>(undefined)
   const refetch = query.refetch
   const metricsFailed = query.isError
@@ -87,7 +86,7 @@ export function OverviewPage() {
   // shows in seconds, not at the next minute's read; the list (and with it the figures) then reads again.
   const settling = latest.data?.items.find(row => row.direction === 'sent' && pendingEmailStatuses.includes(row.status) && Date.now() - Date.parse(row.at) < 120_000)
   useSettlingEmail(settling?.id, () => void latest.refetch())
-  const latestEmails = <LatestEmails params={latestParams} count={count} reserve={!stacked} held={held} range={range} figures={data} figuresFailed={query.isError} />
+  const latestEmails = <LatestEmails params={latestParams} count={LATEST_ROWS} reserve={!stacked} held={held} range={range} figures={data} figuresFailed={query.isError} />
   const failed = query.isError && !data
   return <div className="ov-page">
     <PageHeader className="ov-strip" title="Overview" actions={<>{controls}<PanelToggle /></>} />

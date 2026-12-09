@@ -1,9 +1,9 @@
 import { Fragment } from 'react'
 import { useSearchParams } from 'react-router'
 import { SearchField, ControlSkeleton, FieldSkeleton, LoadingRegion, PageHeader, SectionHeader, Select, SkeletonText, TableSkeleton, Tabs, type SkeletonColumn } from '../../components/ui'
-import { AudienceHeader } from './header'
+import { AudienceFrame } from './header'
 import { consentTitle, statusOptions } from './consent'
-import { rememberedPageSize } from '../../lib/pagination'
+import { useAdaptivePageSize } from '../../lib/pagination'
 import './audience.css'
 
 export function AudienceCellSkeleton({ secondary = false }: { secondary?: boolean }) {
@@ -96,13 +96,15 @@ export function SegmentEditorBodySkeleton() {
 export function AudienceRouteSkeleton({ kind, isNew = false }: { kind: 'contacts' | 'contact' | 'lists' | 'list' | 'segments' | 'segment' | 'topics'; isNew?: boolean }) {
   const [params] = useSearchParams()
   const status = statusOptions.some(option => option.value === params.get('status')) ? params.get('status')! : ''
+  // A list's skeleton has the rows the list will have: fitted to the window by the list's own measurement.
+  const { pageSize, tableRef } = useAdaptivePageSize(5, 100, kind === 'contacts' ? 'contacts' : undefined)
   if (kind === 'contact') return <LoadingRegion className="audience-page" label="Loading contact"><PageHeader title={<SkeletonText width={64} lineHeight={24} />} backTo="/audience" actions={<><ControlSkeleton width={109} /><ControlSkeleton width={111} /></>} /><ContactDetailBodySkeleton /></LoadingRegion>
   if (kind === 'list') return <LoadingRegion className="audience-page" label="Loading list"><PageHeader title={<SkeletonText width={96} lineHeight={24} />} backTo="/audience/lists" actions={<><ControlSkeleton width={85} /><ControlSkeleton width={120} /></>} /><AudienceMembersSkeleton /></LoadingRegion>
   if (kind === 'segment') return <LoadingRegion className="audience-page" label="Loading segment"><PageHeader title={isNew ? 'Create segment' : 'Edit segment'} backTo="/audience/segments" actions={<ControlSkeleton width={121} />} /><SegmentEditorBodySkeleton /></LoadingRegion>
-  if (kind === 'topics') return <LoadingRegion className="audience-page" label="Loading topics"><AudienceHeader actions={<ControlSkeleton width={113} />} /><div className="data-toolbar"><Select className="audience-status-filter" aria-label="Show" value="active" onValueChange={() => {}} options={[{ value: 'active', label: 'Active topics' }]} disabled /></div><TableSkeleton className="audience-topics" columns={topicColumns} rows={5} /></LoadingRegion>
+  if (kind === 'topics') return <AudienceFrame busy="Loading topics" actions={<ControlSkeleton width={113} />}><div className="data-toolbar"><Select className="audience-status-filter" aria-label="Show" value="active" onValueChange={() => {}} options={[{ value: 'active', label: 'Active topics' }]} disabled /></div><TableSkeleton className="audience-topics" columns={topicColumns} rows={5} /></AudienceFrame>
   const contacts = kind === 'contacts'
-  return <LoadingRegion className="audience-page" label={`Loading ${kind}`}><AudienceHeader actions={<>{contacts && <ControlSkeleton width={120} />}<ControlSkeleton width={contacts ? 98 : kind === "lists" ? 85 : 121} /></>} />
+  return <AudienceFrame busy={`Loading ${kind}`} actions={<>{contacts && <ControlSkeleton width={120} />}<ControlSkeleton width={contacts ? 98 : kind === "lists" ? 85 : 121} /></>}>
     <div className="data-toolbar"><div className="cluster">{contacts ? <><SearchField className="search-box--list" aria-label="Search contacts" placeholder="Search email or name" disabled /><Select className="audience-status-filter" aria-label="Filter by status" value="" onValueChange={() => {}} options={[{ value: '', label: 'All contacts' }]} disabled /><div className="audience-list-filter"><ControlSkeleton /></div></> : <ControlSkeleton width={320} />}</div></div>
-    <TableSkeleton className={contacts ? 'audience-contacts' : kind === 'lists' ? 'audience-lists' : undefined} columns={contacts ? contactColumnsFor(status) : kind === 'lists' ? listColumns : segmentColumns} rows={contacts ? rememberedPageSize('contacts') || 8 : 5} pagination />
-  </LoadingRegion>
+    <TableSkeleton className={contacts ? 'audience-contacts' : kind === 'lists' ? 'audience-lists' : undefined} columns={contacts ? contactColumnsFor(status) : kind === 'lists' ? listColumns : segmentColumns} tableRef={tableRef} rows={pageSize} pagination />
+  </AudienceFrame>
 }
