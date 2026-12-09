@@ -1,5 +1,5 @@
 import { Checkbox, Field, Tabs, Textarea } from '../../components/ui'
-import { date, number, percent } from '../../lib/format'
+import { clockTime, date, number, percent, utcDate, zoneName } from '../../lib/format'
 import type { CampaignLinkAllowance, CampaignReadiness } from '../../data/types'
 import { linkAllowanceLine } from './CampaignProgress'
 
@@ -7,9 +7,8 @@ import { linkAllowanceLine } from './CampaignProgress'
 // the recommended daily batches with their dates and finish, what it was judged by, and, where a ramp is required and the
 // sender sends another way, the consent source they confirm. One column, so it reads the same on a phone.
 const DAY_MS = 86_400_000
-const utc = (at: number, options: Intl.DateTimeFormatOptions) => date(new Date(at).toISOString(), { ...options, timeZone: 'UTC' })
-const dayLabel = (at: number) => utc(at, { weekday: 'short', month: 'short', day: 'numeric' })
-export const finishLabel = (at: number) => `${utc(at, { month: 'short', day: 'numeric' })}, ${utc(at, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })} UTC`
+const dayLabel = (at: number) => date(new Date(at).toISOString(), { weekday: 'short', month: 'short', day: 'numeric' })
+export const finishLabel = (at: number) => `${date(new Date(at).toISOString(), { month: 'short', day: 'numeric' })}, ${clockTime(at)} ${zoneName(at)}`
 const titles = { ready: 'Ready to send', ramp_recommended: 'We recommend sending in batches', ramp_required: 'This send goes out in batches' } as const
 const tones = { ready: 'success', ramp_recommended: 'warning', ramp_required: 'warning' } as const
 const dmarcLabels = { reject: 'DMARC p=reject', quarantine: 'DMARC p=quarantine', none: 'DMARC p=none', missing: 'no DMARC record', invalid: 'DMARC record invalid' } as const
@@ -24,7 +23,7 @@ function linksLine(domain: CampaignReadiness['domain']) {
 }
 const rate = (value: number | null) => value === null ? null : percent(value, value < 0.01 ? 2 : 1)
 // When the registrable domain was registered (public registry data); nothing when not known yet.
-const registered = (at: string | null | undefined) => at ? `registered ${new Date(`${at}T00:00:00Z`).toLocaleString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' })}` : null
+const registered = (at: string | null | undefined) => at ? `registered ${utcDate(`${at}T00:00:00Z`, { month: 'long', year: 'numeric' })}` : null
 const added = (days: number | null) => days === null ? 'not added to this workspace' : days === 0 ? 'added today' : days === 1 ? 'added yesterday' : `added ${number(days)} days ago`
 function history(h: CampaignReadiness['history']['domain']) {
   if (!h.sent && !h.largestSend) return 'nothing in the last 30 days'

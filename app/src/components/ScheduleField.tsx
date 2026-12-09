@@ -1,9 +1,9 @@
 import { Field, Input } from './ui'
-import { date } from '../lib/format'
+import { clockTime, date, utcDate, zoneName } from '../lib/format'
 
-// A send time, for a campaign or a single email: entered and stored in UTC; every place that shows one also gives the
-// viewer's local time.
-export const utcLabel = (value: string) => `${date(value, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })}, ${date(value, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })} UTC`
+// A send time, for a campaign or a single email: entered and stored in UTC; displayed in the viewer's chosen time zone.
+export const utcLabel = (value: string) => `${utcDate(value, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}, ${utcDate(value, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })} UTC`
+export const scheduledLabel = (value: string) => `${date(value, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}, ${clockTime(value)} ${zoneName(value)}`
 export const localLabel = (value: string) => `${new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(value))} your time`
 export const parseUtc = (value: string) => value ? new Date(`${value}:00Z`) : null
 /** A stored send time as the field's UTC value, whatever offset it was written with (a self-hosted database may answer in its own time zone). */

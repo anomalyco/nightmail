@@ -11,7 +11,8 @@ import { firstOverview, useOverview, type Overview } from './overview'
 import type { DryRun } from './trace'
 import { queries } from '../../data/queries'
 import { ApiError, type InboundAddress, type InboundMessage, type InboundThread, type InboundThreadDetail, type InboundThreadPatch, type InboundThreadView, type MailAddress, errorText } from '../../data/types'
-import { date, label, time } from '../../lib/format'
+import { dateTimeZoned, label } from '../../lib/format'
+import { useTimeZone } from '../../lib/timezone'
 import { useCursorPagination } from '../../lib/pagination'
 import { ownAddressesOf, replyRecipients, senderOf } from '../../lib/reply-recipients'
 import { addressName, addressOption, cleanName, idempotencyFor, nameOf, when } from './shared'
@@ -109,6 +110,7 @@ function MessageCard({ message, addressId, parent, expanded, onToggle, onReply, 
     try { window.open((await api.inbound.attachmentUrl(message.id, attachmentId, { addressId })).url, '_blank', 'noopener') }
     catch (error) { toast(errorText(error, 'The attachment could not be opened.'), 'error') }
   }
+  useTimeZone()
   return <li id={`message-${message.id}`} className="mailbox-message" data-direction={outbound ? 'outbound' : 'inbound'} data-unread={unread || undefined} data-reply-target={isTarget || undefined}>
     <article className="mailbox-message__card">
       {/* Its text is the sender's name: analytics records the click by name, never that text (data-private). */}
@@ -117,7 +119,7 @@ function MessageCard({ message, addressId, parent, expanded, onToggle, onReply, 
         <span className="mailbox-message__meta">
           {unread && <StatusBadge status="New" tone="info" />}
           {outbound && <StatusBadge status={label(message.status)} tone={statusTone(message.status)} />}
-          <time dateTime={message.receivedAt} title={`${date(message.receivedAt)} ${time(message.receivedAt)} UTC`}>{when(message.receivedAt)}</time>
+          <time dateTime={message.receivedAt} title={dateTimeZoned(message.receivedAt)}>{when(message.receivedAt)}</time>
         </span>
       </button>
       <p className="mailbox-message__context">

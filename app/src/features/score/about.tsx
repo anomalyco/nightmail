@@ -2,7 +2,8 @@ import { useEffect, useRef, type CSSProperties } from 'react'
 import { Button, Dialog, Disclosure, ErrorState, Meter, MetricRow, SkeletonText, type Tone } from '../../components/ui'
 import type { SenderScore, SenderScoreFactor } from '../../data/types'
 import { closeScoreAbout, useScoreAbout } from '../../lib/score-about'
-import { number } from '../../lib/format'
+import { clockTime, number, sameDay, shortDateTimeZoned, zoneName } from '../../lib/format'
+import { useTimeZone } from '../../lib/timezone'
 import { GOOD_STANDING, GRADE_BANDS } from '../../../../api/src/standing-model'
 import { useSession } from '../../data/context'
 import { sendsFromBuiltin } from '../settings/builtin-domain'
@@ -17,10 +18,9 @@ function gradeMin(grade: string) { return GRADE_BANDS.find(band => band.grade ==
 // The grades from F up, each with the score it starts at and the one the next starts at.
 const scale = [...GRADE_BANDS].reverse().map((band, i, list) => ({ ...band, max: list[i + 1]?.min ?? 100 }))
 const grades = `${GRADE_BANDS.map((band, i) => band.min ? `${band.grade} from ${band.min}` : `${band.grade} below ${GRADE_BANDS[i - 1].min}`).join(', ')}.`
-// A time in the viewer's own time zone, with the day when it isn't today.
+// A time in the viewer's chosen time zone, with the day when it isn't today.
 function clock(value: string) {
-  const at = new Date(value), today = new Date().toDateString() === at.toDateString()
-  return new Intl.DateTimeFormat('en-US', { ...(today ? {} : { month: 'short', day: 'numeric' }), hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(at)
+  return sameDay(value) ? `${clockTime(value)} ${zoneName(value)}` : shortDateTimeZoned(value)
 }
 /**
  * Before the first grade, one plain sentence: it comes after the evaluation's emails (the API's `needed`, never a number
@@ -55,6 +55,7 @@ function GradeScale({ score, grade }: { score: number; grade: SenderScore['grade
 // the score on the grades' scale, then the six parts, one line each: its score as a meter coloured by its health, what
 // was measured and its score out of 100. Then how it is graded, with what each part measures.
 export function ScoreAbout({ report, error, onRetry }: { report: SenderScore | undefined; error: unknown; onRetry: () => void }) {
+  useTimeZone()
   const { open, focus } = useScoreAbout()
   const list = useRef<HTMLUListElement>(null)
   // Opened for one part: that part is in view and marked.

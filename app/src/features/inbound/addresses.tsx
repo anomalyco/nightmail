@@ -7,6 +7,7 @@ import { Alert, Button, ButtonLink, ConfirmDialog, EmptyState, ErrorState, Field
 import { useApiMutation, useApiQuery, useRequestScope, useWorkspaceAccess } from '../../data/context'
 import { addressForget, cancelOwnQueries, forgetResource, invalidate } from '../../data/invalidation'
 import { date, number } from '../../lib/format'
+import { useTimeZone } from '../../lib/timezone'
 import { AddressMail } from './threads'
 import { FlowPanel } from './panel'
 import { AddressBuilder, builderFits } from './builder'
@@ -132,6 +133,7 @@ export function InboundAddressDetailPage() {
   return <AddressDetail key={id} id={id} />
 }
 function AddressDetail({ id }: { id: string }) {
+  useTimeZone()
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   const { canAdminister } = useWorkspaceAccess()

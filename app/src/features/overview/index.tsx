@@ -11,7 +11,8 @@ import { DataTable, EmptyState, ErrorState, Icon, PageHeader, SectionHeader, Sel
 import { RollingNumber } from '@kitlangton/rolling-number/react'
 import '@kitlangton/rolling-number/styles.css'
 import { Crossfade, useMorph } from '../../components/motion'
-import { date, label, number, percent } from '../../lib/format'
+import { clockTime, date, label, number, percent, zoneName } from '../../lib/format'
+import { getTimeZoneMode, useTimeZone } from '../../lib/timezone'
 import { NextSteps, SidebarScore, StandingCard, useNextSteps, useSenderScore } from '../score'
 // `logColumns` here are Overview's compact set of Logs' columns (skeletons.tsx).
 import { AsideSkeleton, ChartSkeleton, factTitles, FactTilesSkeleton, latestColumns as logColumns, PanelToggle, RegionStatus, ScoreTileSkeleton } from './skeletons'
@@ -252,6 +253,7 @@ function LatestEmails({ params, count, reserve, held, range, figures, figuresFai
 }
 // Up to three, in the detail column's list style: the name, then how it went (or its status while not sent).
 function Campaigns({ rows }: { rows: Campaign[] }) {
+  useTimeZone()
   const api = useApi()
   const cache = useQueryClient()
   const warm = usePrefetchQueries()
@@ -290,8 +292,8 @@ const axisNumber = (value: number, compact: boolean) => {
 }
 const HOUR = 3_600_000, DAY = 86_400_000
 const bucketOf = (points: ChartPoint[]) => points.length > 1 ? Math.max(60_000, Date.parse(points[1].at) - Date.parse(points[0].at)) : HOUR
-const clock = (at: string | number) => date(typeof at === 'number' ? new Date(at).toISOString() : at, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })
-const day = (at: string | number) => date(typeof at === 'number' ? new Date(at).toISOString() : at, { month: 'short', day: 'numeric', timeZone: 'UTC' })
+const clock = (at: string | number) => clockTime(at)
+const day = (at: string | number) => date(typeof at === 'number' ? new Date(at).toISOString() : at, { month: 'short', day: 'numeric' })
 // The API's buckets (ten minutes over 24h, an hour over 7d, four over 30d) are too fine to read as a line: a quiet day
 // draws as a row of spikes. The chart sums them into at most MAX_SHOWN buckets on round UTC steps (30 minutes, 3 hours,
 // 12 hours), and its curve, readout and labels all read those, so what it draws is what the readout says.
@@ -313,10 +315,10 @@ function displayBuckets(points: ChartPoint[]): { points: ChartPoint[]; step: num
 function bucketLabel(points: ChartPoint[], step: number, i: number, domainStart: number, domainEnd: number) {
   const start = Math.max(domainStart, Date.parse(points[i].at)), end = Math.min(domainEnd, Date.parse(points[i].at) + step)
   if (step >= DAY) return day(start)
-  return `${day(start)}, ${clock(start)}–${clock(end)} UTC`
+  return `${day(start)}, ${clock(start)}–${clock(end)} ${zoneName(start)}`
 }
-// Time ticks on round UTC boundaries across the exact [domainStart, domainEnd] domain, plus "Now" at the right edge
-// when the final round tick leaves room.
+// Time ticks on round boundaries in the viewer's chosen time zone across the exact [domainStart, domainEnd] domain,
+// plus "Now" at the right edge when the final round tick leaves room.
 function domainTicks(domainStart: number, domainEnd: number, left: number, right: number, minGap: number) {
   const span = Math.max(1, domainEnd - domainStart), plotWidth = Math.max(1, right - left)
   const steps = span <= 2 * DAY ? [1, 2, 3, 4, 6, 12].map(h => h * HOUR)
@@ -325,12 +327,40 @@ function domainTicks(domainStart: number, domainEnd: number, left: number, right
   const step = steps.find(s => (s / span) * plotWidth >= minGap) ?? steps[steps.length - 1]
   const xOf = (ms: number) => left + ((ms - domainStart) / span) * plotWidth
   const out: { key: string; x: number; text: string; anchor: 'start' | 'middle' | 'end' }[] = []
-  const first = Math.ceil(domainStart / step) * step
-  for (let ms = first; ms <= domainEnd; ms += step) {
+  const push = (ms: number, midnight: boolean) => {
     const x = xOf(ms)
-    const text = step >= DAY || ms % DAY === 0 ? day(ms) : clock(ms)
+    const text = step >= DAY || midnight ? day(ms) : clock(ms)
     const anchor = x - left < 24 ? 'start' : right - x < 24 ? 'end' : 'middle'
     out.push({ key: String(ms), x, text, anchor })
+  }
+  if (getTimeZoneMode() === 'utc') {
+    const first = Math.ceil(domainStart / step) * step
+    for (let ms = first; ms <= domainEnd; ms += step) push(ms, ms % DAY === 0)
+  } else {
+    const start = new Date(domainStart)
+    const y = start.getFullYear(), m = start.getMonth(), d0 = start.getDate()
+    if (step < DAY) {
+      const stepHours = Math.round(step / HOUR)
+      for (let dayOffset = 0; ; dayOffset++) {
+        const dayStart = new Date(y, m, d0 + dayOffset, 0, 0, 0, 0).getTime()
+        if (dayStart > domainEnd) break
+        for (let h = 0; h < 24; h += stepHours) {
+          const ms = new Date(y, m, d0 + dayOffset, h, 0, 0, 0).getTime()
+          if (ms < domainStart) continue
+          if (ms > domainEnd) break
+          push(ms, h === 0)
+        }
+      }
+    } else {
+      const stepDays = Math.round(step / DAY)
+      let firstDay = d0
+      if (new Date(y, m, firstDay, 0, 0, 0, 0).getTime() < domainStart) firstDay++
+      for (let dayOffset = 0; ; dayOffset += stepDays) {
+        const ms = new Date(y, m, firstDay + dayOffset, 0, 0, 0, 0).getTime()
+        if (ms > domainEnd) break
+        push(ms, true)
+      }
+    }
   }
   const firstTick = out[0]
   if (!firstTick || firstTick.x - left >= 52) {
@@ -374,6 +404,7 @@ function Line({ xs, ys, minY, maxY, tone, keep = () => true }: { xs: number[]; y
 // baseline markers only in buckets where they are > 0, and a hover crosshair + readout inspect each bucket's counts.
 // New counts over the same buckets morph.
 function ActivityChart({ data, points: target, step, empty = false }: { data: Overview; points: ChartPoint[]; step: number; empty?: boolean }) {
+  useTimeZone()
   const washId = useId()
   const [active, setActive] = useState<number | null>(null)
   // The buckets are one tab stop (the last one focused, else the newest); the arrow keys, Home and End step between them.

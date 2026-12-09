@@ -5,7 +5,8 @@ import { invalidate } from '../../data/invalidation'
 import { queries } from '../../data/queries'
 import { useResolvedAddresses } from '../../data/addresses'
 import type { Agent, AgentTokenSummary, ApiKey, AppPassword, ApprovalTie } from '../../data/types'
-import { date, shortDateTime } from '../../lib/format'
+import { date, shortDateTimeZoned } from '../../lib/format'
+import { useTimeZone } from '../../lib/timezone'
 import { useCursorPagination } from '../../lib/pagination'
 import { actionLabel } from '../../data/activity'
 import { Who } from './activity'
@@ -48,12 +49,13 @@ const editable = (row: Row): row is Extract<Row, { kind: 'key' }> => row.kind ==
 const revokeLabel = (row: Row) => row.kind === 'key' ? 'Revoke key' : row.kind === 'agent' ? (row.agent.own ? 'Revoke agent' : 'Revoke its tokens') : row.kind === 'token' ? 'Revoke token' : 'Revoke password'
 // An agent's key says which agent it is for, where its name doesn't already (a key named before it did, or renamed).
 const agentClient = (key: ApiKey) => key.agent?.client && !key.name.startsWith(key.agent.client) ? `${key.agent.client} · ` : ''
-const expiry = (token: AgentTokenSummary) => tokenState(token) ?? `Expires ${shortDateTime(token.expiresAt)} UTC`
+const expiry = (token: AgentTokenSummary) => tokenState(token) ?? `Expires ${shortDateTimeZoned(token.expiresAt)}`
 
 /** The credentials list: API keys, agent tokens and app passwords in one table, in the type the page shows (`type`).
  *  The SMTP & IMAP page's IMAP section is the app passwords, under its settings; `onConnectAgent` is its empty state's
  *  way to connect one. Typed by the page's tabs, it remounts on each, so a tab starts on its first page. */
 export function KeyTable({ type, showRevoked, onConnectAgent }: { type: KeyTypeFilter; showRevoked: boolean; onConnectAgent?: () => void }) {
+  useTimeZone()
   const toast = useToast()
   // Where the installation has SMTP, a key that signs in to it says so beside what it reaches.
   const smtp = useMailServers()?.smtp ?? null
@@ -149,9 +151,9 @@ export function KeyTable({ type, showRevoked, onConnectAgent }: { type: KeyTypeF
   // Everything a row shows, in full: the table and the phone's cards clip long names, scopes and address lists.
   const details = (row: Row): [string, ReactNode][] => {
     const { first, second } = access(row, false)
-    if (row.kind === 'key') return [['Type', typeName.key], ...(row.key.agent ? [['Client', row.key.agent.client ? <><bdi>{row.key.agent.client}</bdi><span className="muted"> · as the agent named itself</span></> : <span className="muted">The agent didn’t name itself</span>] as [string, ReactNode]] : []), ['Access', first], ...(row.key.senderId ? [['Sender', <Identifier value={row.key.senderId} copyLabel="Copy sender ID" />] as [string, ReactNode]] : []), [row.key.access.type === 'workspace' ? 'Domains' : 'Mail', second], ...(smtp !== null && smtpLogin(row.key) ? [['SMTP', <>Signs in to {smtp} as <code>apikey</code></>] as [string, ReactNode]] : []), ['Key prefix', <code>{row.key.prefix}</code>], ['Created', date(row.key.createdAt)], ['Expires', row.key.expiresAt ? `${past(row.key.expiresAt) ? 'Ended ' : ''}${shortDateTime(row.key.expiresAt)} UTC` : 'Never'], ['Last used', lastUsed(row.key.lastUsedAt)], ...(row.key.lastChange ? [['Last changed', <>{date(row.key.lastChange.at)} · <Who actor={row.key.lastChange.actor} /></>] as [string, ReactNode]] : []), ...(row.key.approval ? [['Agent approval', tiedTo(row.key.approval)] as [string, ReactNode]] : []), ...(row.key.revokedAt ? [['Revoked', date(row.key.revokedAt)] as [string, ReactNode]] : [])]
+    if (row.kind === 'key') return [['Type', typeName.key], ...(row.key.agent ? [['Client', row.key.agent.client ? <><bdi>{row.key.agent.client}</bdi><span className="muted"> · as the agent named itself</span></> : <span className="muted">The agent didn’t name itself</span>] as [string, ReactNode]] : []), ['Access', first], ...(row.key.senderId ? [['Sender', <Identifier value={row.key.senderId} copyLabel="Copy sender ID" />] as [string, ReactNode]] : []), [row.key.access.type === 'workspace' ? 'Domains' : 'Mail', second], ...(smtp !== null && smtpLogin(row.key) ? [['SMTP', <>Signs in to {smtp} as <code>apikey</code></>] as [string, ReactNode]] : []), ['Key prefix', <code>{row.key.prefix}</code>], ['Created', date(row.key.createdAt)], ['Expires', row.key.expiresAt ? `${past(row.key.expiresAt) ? 'Ended ' : ''}${shortDateTimeZoned(row.key.expiresAt)}` : 'Never'], ['Last used', lastUsed(row.key.lastUsedAt)], ...(row.key.lastChange ? [['Last changed', <>{date(row.key.lastChange.at)} · <Who actor={row.key.lastChange.actor} /></>] as [string, ReactNode]] : []), ...(row.key.approval ? [['Agent approval', tiedTo(row.key.approval)] as [string, ReactNode]] : []), ...(row.key.revokedAt ? [['Revoked', date(row.key.revokedAt)] as [string, ReactNode]] : [])]
     if (row.kind === 'agent') return [['Type', typeName.agent], ['Access', first], ['Client', row.agent.clientId], ['Account', row.agent.own ? 'You' : <PrivateAddress value={row.agent.userEmail} />], ['Signed in', date(row.agent.createdAt)], ['Last used', lastUsed(row.agent.lastUsedAt)], ['Status', agentState(row.agent) ?? 'Active']]
-    if (row.kind === 'token') return [['Type', typeName.token], ['Access', first], ['Domains', second], ['Expires', tokenState(row.token) ?? `${shortDateTime(row.token.expiresAt)} UTC`], ['Last used', lastUsed(row.token.lastUsedAt)]]
+    if (row.kind === 'token') return [['Type', typeName.token], ['Access', first], ['Domains', second], ['Expires', tokenState(row.token) ?? shortDateTimeZoned(row.token.expiresAt)], ['Last used', lastUsed(row.token.lastUsedAt)]]
     return [['Type', typeName.app], ['Access', first], ['Inbox', second], ['Created', date(row.password.createdAt)]]
   }
   const [nameColumn, typeColumn, accessColumn, prefixColumn, lastColumn, actionsColumn] = settingsColumns.keys
@@ -225,13 +227,14 @@ function changedFields(summary: Record<string, unknown>) {
   return Object.keys(fieldWords).filter(field => (field in before || field in after) && JSON.stringify(before[field]) !== JSON.stringify(after[field])).map(field => fieldWords[field]).join(', ')
 }
 function KeyChanges({ keyId }: { keyId: string }) {
+  useTimeZone()
   const changes = useApiDef(queries.keyChanges(keyId))
   if (changes.error) return <ErrorState error={changes.error} onRetry={() => void changes.refetch()} />
   if (!changes.data) return <p className="muted" role="status">Loading changes…</p>
   if (!changes.data.length) return <EmptyState title="No changes in the last year" />
   return <ol className="keys-change-list">{changes.data.map(entry => { const fields = entry.action === 'api_key.update' ? changedFields(entry.summary) : ''; return <li key={entry.id}>
     <span>{actionLabel(entry.action)}{fields && <span className="muted">: {fields}</span>}</span>
-    <span className="muted">{shortDateTime(entry.at)} UTC · <Who actor={entry.actor} /></span>
+    <span className="muted">{shortDateTimeZoned(entry.at)} · <Who actor={entry.actor} /></span>
   </li> })}</ol>
 }
 

@@ -13,6 +13,7 @@ import type { Agent, DisconnectSummary, ProviderConnection, WorkspaceMembership 
 import { AwsDisconnectDialog } from './aws-disconnect'
 import { roleLabel, useMembershipCache, workspaceApi } from '../../data/workspaces'
 import { ago, date, label, number } from '../../lib/format'
+import { useTimeZone } from '../../lib/timezone'
 import { useSenderScore } from '../score'
 import { inEvaluation, limitSummary, useSendingLimit } from '../overview/setup'
 import { openScoreAbout } from '../../lib/score-about'
@@ -68,12 +69,13 @@ function WorkspaceRows() {
 // section never moves when it lands.
 const deletionRequestKey = ['nightmail', 'workspace-deletion-request'] as const
 function DeletionRow({ name }: { name: string }) {
+  useTimeZone()
   const client = useQueryClient()
   const request = useQuery({ queryKey: deletionRequestKey, queryFn: ({ signal }) => workspaceApi.deletionRequest(signal) })
   const cancel = useApiMutation(() => workspaceApi.cancelDeletion(), undefined, false, false)
   const [requesting, setRequesting] = useState(false), [cancelling, setCancelling] = useState(false)
   const requested = request.data?.requested === true
-  const requestedLine = `Requested ${date(request.data?.requestedAt, { month: 'short', day: 'numeric', timeZone: 'UTC' })}. We’ll email you when it’s done.`
+  const requestedLine = `Requested ${date(request.data?.requestedAt, { month: 'short', day: 'numeric' })}. We’ll email you when it’s done.`
   return <SettingsCard danger>
     <Row title="Delete workspace" action={requested ? <Button onClick={() => setCancelling(true)}>Cancel request</Button>
       : <Button variant="danger" disabled={request.isPending} onClick={() => setRequesting(true)}>Delete workspace</Button>}>

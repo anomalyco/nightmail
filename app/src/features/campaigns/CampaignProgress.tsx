@@ -4,7 +4,8 @@ import { Link } from 'react-router'
 import { useApiMutation, useWorkspaceAccess } from '../../data/context'
 import { campaignResumable, errorText, type Campaign, type CampaignLinkAllowance, type CampaignLinkDaily, type CampaignPacingInput } from '../../data/types'
 import { Button, Checkbox, Input } from '../../components/ui'
-import { approxRelativeTime, date, localTime, number, relativeTime, time } from '../../lib/format'
+import { approxRelativeTime, dateTimeZoned, localTime, number, relativeTime, utcDate } from '../../lib/format'
+import { useTimeZone } from '../../lib/timezone'
 import { isDuplicateSubmission } from '../../lib/single-flight'
 import { estimateFinish } from '../../../../api/src/standing-model'
 
@@ -24,8 +25,8 @@ const releasing = (campaign: Progress) => ['preparing', 'sending'].includes(camp
 // Paused or waiting for a pacing window / SES quota: nothing new is released for a while.
 export const sendingHeld = (campaign: Progress) => campaign.status === 'paused' || (releasing(campaign) && Boolean(campaign.delivery?.waiting))
 const waitingLabel = { pacing_window: 'Waiting for the next daily slice', ses_daily_quota: 'Holding for the SES daily quota', hosted_daily_quota: 'Waiting for Hosted sending capacity', list_probe: 'Waiting for test batch feedback', balance: 'Waiting for account credit', feedback_lag: 'Waiting for delivery reports to catch up', ramp: 'Ramping up', link_record: 'Waiting to resume' } as const
-const atUtc = (value: string) => `${date(value)} · ${time(value)} UTC`
-const resetUtc = (value: string) => `${date(value, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })} UTC`
+const atZoned = (value: string) => dateTimeZoned(value)
+const resetUtc = (value: string) => `${utcDate(value, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })} UTC`
 /** The ramp step a new sender's campaign is on (API sendEstimate.ramp), as the status line says it. */
 const rampLine = (ramp: NonNullable<NonNullable<Campaign['sendEstimate']>['ramp']>) => `Ramping up: step ${ramp.step} of ${ramp.steps}, up to ${number(ramp.ceilingPerHour)} an hour.`
 /** Plain status text while a campaign waits for the shared link domain's 00:00 UTC reset. */
@@ -109,7 +110,8 @@ export function CampaignProgress({ campaign }: { campaign: Campaign }) {
   const ramp = campaign.sendEstimate?.ramp ?? null
   // The API estimates as of the campaign's last change; one already past says nothing more.
   const finishAt = activeStatus && Date.parse(campaign.sendEstimate?.finishAt ?? '') > Date.now() ? campaign.sendEstimate!.finishAt : null
-  const statusTitle = wait ? atUtc(wait.until) : undefined
+  useTimeZone()
+  const statusTitle = wait ? atZoned(wait.until) : undefined
   const statusText = wait
     ? wait.reason === 'feedback_lag'
       ? 'Waiting for delivery reports to catch up.'
@@ -135,7 +137,7 @@ export function CampaignProgress({ campaign }: { campaign: Campaign }) {
       {total > 0 ? <progress className="campaign-progress-bar" aria-label="Campaign send progress" aria-valuetext={`${number(processed)} of ${number(total)} emails processed`} value={processed} max={total} /> : <p className="muted">No email records available.</p>}
     </>}
     {activeStatus && <p className={`campaign-status-line${wait?.linkHold === 'daily_budget' ? ' campaign-status-line--wrap' : ''} muted`} role="status" title={statusTitle}>{statusText}</p>}
-    {finishAt && <SummaryLine label="Estimated finish" figure={<span title={atUtc(finishAt)}>{approxRelativeTime(finishAt)}</span>} />}
+    {finishAt && <SummaryLine label="Estimated finish" figure={<span title={atZoned(finishAt)}>{approxRelativeTime(finishAt)}</span>} />}
     {!preparing && awaitingQueue > 0 && <div className="campaign-summary-line"><span>Awaiting queue</span><span>{number(awaitingQueue)}</span></div>}
     {queued > 0 && <div className="campaign-summary-line"><span>Queued</span><span>{number(queued)}</span></div>}
     {processing > 0 && <div className="campaign-summary-line"><span>Processing</span><span>{number(processing)}</span></div>}
@@ -148,6 +150,7 @@ export function CampaignProgress({ campaign }: { campaign: Campaign }) {
  * where the sender starts on the ramp) through the model the API estimates with. Returns null when empty so review keeps no blank gap.
  */
 export function SendEstimateLine({ campaign, recipients, start, perDay, rateShare }: { campaign: Campaign; recipients: number | null; start: number; perDay: number | null; rateShare: number }) {
+  useTimeZone()
   const estimate = campaign.sendEstimate, left = recipients ?? estimate?.recipients ?? null
   // The ramp only says something when it holds this send back: more recipients than its first step's hour.
   const ramp = estimate?.ramp && left !== null && left > estimate.ramp.ceilingPerHour ? estimate.ramp : null
@@ -163,11 +166,12 @@ export function SendEstimateLine({ campaign, recipients, start, perDay, rateShar
     ? `${linkAllowanceLine(link!, left)}${ramping ? ` Ramps up from ${number(ramp!.ceilingPerHour)} an hour.` : ''}`
     : takes ? `${takes}${ramping ? `: it ${ramping}` : ''}.` : ramping ? `It ${ramping}.` : ''
   if (!text) return null
-  return <p className="review-detail campaign-send-estimate" title={finish === null ? undefined : `Last recipients go out about ${atUtc(new Date(finish).toISOString())}`}>{text}</p>
+  return <p className="review-detail campaign-send-estimate" title={finish === null ? undefined : `Last recipients go out about ${atZoned(new Date(finish).toISOString())}`}>{text}</p>
 }
 
 // Pause, resume, and daily-limit controls for a send that is still releasing recipients.
 export function CampaignPacing({ campaign }: { campaign: Campaign }) {
+  useTimeZone()
   const cache = useQueryClient()
   // Pausing, resuming and pacing are delivery controls: owners and admins only.
   const { canAdminister, multiTenant } = useWorkspaceAccess()
@@ -223,14 +227,14 @@ export function CampaignPacing({ campaign }: { campaign: Campaign }) {
   return <div className="campaign-pacing">
     {paused && <div className="campaign-scheduled" data-tone={campaign.status === 'failed' ? 'danger' : 'warning'} role="status">
       <div className="campaign-pacing-banner">{campaign.status === 'failed' ? <><strong>Sending failed</strong>
-        <span>Resume continues where it stopped.{expansion.pausedAt && <span className="muted" title={atUtc(expansion.pausedAt)}> Paused {relativeTime(expansion.pausedAt)}.</span>}</span></>
+        <span>Resume continues where it stopped.{expansion.pausedAt && <span className="muted" title={atZoned(expansion.pausedAt)}> Paused {relativeTime(expansion.pausedAt)}.</span>}</span></>
         // An automatic pause says why first.
-        : <span>{expansion.pauseReason && `${expansion.pauseReason.message} `}{expansion.pausedAt && <><span title={atUtc(expansion.pausedAt)}>Paused {relativeTime(expansion.pausedAt)}.</span> </>}Queued emails still send.</span>}
+        : <span>{expansion.pauseReason && `${expansion.pauseReason.message} `}{expansion.pausedAt && <><span title={atZoned(expansion.pausedAt)}>Paused {relativeTime(expansion.pausedAt)}.</span> </>}Queued emails still send.</span>}
         {canAdminister && <Button variant="primary" size="sm" loading={resume.isPending} disabled={busy} onClick={() => void run(() => resume.mutateAsync(campaign.id))}>Resume</Button>}
       </div>
     </div>}
     <div className="campaign-summary-line">
-      <span>{perDay ? <>{released} · {number(perDay)}/day{nextSlice && <span title={atUtc(pacing!.nextWindowAt!)}>{nextSlice}</span>}</> : released}{rateShare}</span>
+      <span>{perDay ? <>{released} · {number(perDay)}/day{nextSlice && <span title={atZoned(pacing!.nextWindowAt!)}>{nextSlice}</span>}</> : released}{rateShare}</span>
       {active && canAdminister && <Button variant="secondary" size="sm" loading={pause.isPending} disabled={busy} onClick={() => void run(() => pause.mutateAsync(campaign.id))}>Pause</Button>}
     </div>
     {perDay && (active || paused) && <div className="campaign-summary-line muted"><span>Released in this 24-hour slice</span><span>{number(pacing?.windowExpanded ?? 0)} / {number(perDay)}</span></div>}

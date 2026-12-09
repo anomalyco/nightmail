@@ -7,6 +7,7 @@ import { queries } from '../../data/queries'
 import { request } from '../../data/live'
 import type { BuiltinDomain, Identity, SenderScore, SendingLimit } from '../../data/types'
 import { date, number } from '../../lib/format'
+import { useTimeZone } from '../../lib/timezone'
 import { Dialog, SkeletonText } from '../../components/ui'
 import { limitNotes } from '../score'
 import { LimitStoryList, limitStory } from '../score/limits'
@@ -47,6 +48,7 @@ export function limitSummary(limit: SendingLimit, evaluating = false) {
 // would say the same fact twice. The row opens what the limit is now, why and what raises it (score/limits.tsx); every
 // rule is in the docs it links to.
 export function DailyLimit({ report }: { report: SenderScore | undefined }) {
+  useTimeZone()
   const limit = useSendingLimit(), builtin = useBuiltinSending()
   const domains = useSession()?.identity?.connection?.domains, ownPending = !!domains && domains.total > 0 && domains.verified === 0
   const [explaining, setExplaining] = useState(false)

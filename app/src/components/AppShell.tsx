@@ -22,6 +22,7 @@ import { Notices } from './Notices'
 import { AgentWaiting } from './AgentWaiting'
 import { LegalFooterLinks } from './LegalLinks'
 import { PrivacyToggle } from './PrivacyToggle'
+import { TimeZoneToggle } from './TimeZoneToggle'
 import { NightmailWordmark } from './NightmailLogo'
 import { togglePrivacy } from '../lib/privacy'
 import { SupportHost, SupportLauncher, useSupportChat } from './SupportChat'
@@ -287,6 +288,7 @@ export function AppShell() {
   // More's foot: the legal links, privacy mode and, self-hosted, the region's setup and SES's quota.
   const footer = <>
     <LegalFooterLinks />
+    <TimeZoneToggle />
     <PrivacyToggle />
     {access.canAdminister && !access.multiTenant && needsProvisioning && <Link className="sidebar-setup" to={`/settings?region=${encodeURIComponent(regionId)}`}><span>Region needs provisioning</span><span className="sidebar-setup-action">Set up {regionId} →</span></Link>}
     <div className="sidebar-quota">{!access.canAdminister || access.multiTenant ? null : quota?.sentLast24Hours != null && quota.max24HourSend != null ? <>

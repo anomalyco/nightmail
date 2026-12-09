@@ -3,6 +3,7 @@ import { useRegion, useSession, useWorkspaceAccess } from '../../data/context'
 import { MailCards, SmtpImapHeader } from './mail-cards'
 import { ownersOnly, Row, SettingsCard, SettingsFrame, SettingsSubPage, useSettingsSection } from './sections'
 import { AdminOnly } from './admin-only'
+import { ZoneHeader } from '../../components/TimeZoneToggle'
 import './settings.css'
 import './domain-records.css'
 import './api-keys.css'
@@ -87,7 +88,7 @@ export const settingsColumns = {
   ],
   // A delivery's card: when and its status, the event and response, then Retry and Inspect.
   deliveries: [
-    { key: 'time', label: 'Time · UTC', width: 128, skeleton: twoLines, card: 'title' },
+    { key: 'time', label: <ZoneHeader prefix="Time" />, width: 152, skeleton: twoLines, card: 'title' },
     { key: 'region', label: 'Region', width: 112, card: 'hide' },
     { key: 'event', label: 'Event', card: 'line' },
     { key: 'status', label: 'Status', width: '30%', skeleton: twoLines, card: 'aside' },

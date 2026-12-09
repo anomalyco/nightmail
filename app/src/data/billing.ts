@@ -1,4 +1,5 @@
 import { request } from './live'
+import { utcDate } from '../lib/format'
 
 // Billing (hosted only): a prepaid USD balance that usage comes off hourly, the free allowance, auto-recharge and the
 // saved card. Money crosses the API as integer micro-cents in strings (1¢ = 1,000,000 µ¢); inputs are whole cents.
@@ -94,5 +95,5 @@ export function billingStatus(state: SessionBilling | null | undefined, summary:
   if (state.sending === 'low') return !summary ? null : nearlyUsed(summary.free.sent) || nearlyUsed(summary.free.received) ? { label: 'Low', tone: 'warning' } : { label: 'Free allowance', tone: 'neutral' }
   return { label: 'Funded', tone: 'success' }
 }
-export const monthDay = (iso: string) => new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
-export const fullDay = (iso: string) => new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
+export const monthDay = (iso: string) => utcDate(iso, { month: 'short', day: 'numeric' })
+export const fullDay = (iso: string) => utcDate(iso, { month: 'short', day: 'numeric', year: 'numeric' })

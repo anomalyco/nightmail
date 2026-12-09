@@ -8,6 +8,7 @@
 //
 // From app/: bun run cls (builds first), or node scripts/cls.mjs against an existing build.
 //   CLS_ONLY=<regex>   only pages whose name matches
+//   CLS_TIMEZONE=<tz>  browser IANA time zone (default: America/Los_Angeles, deterministic non-UTC)
 //   CLS_WORKERS=<n>    override the number of pages measured at once (default: 2 per CPU, at most 8)
 //   CLS_PG_URL=<url>   Postgres admin URL (CI); otherwise Docker or a local initdb (see cls-fixture.mjs)
 //   CLS_CHROME=<path>  Chrome executable; otherwise the installed Google Chrome
@@ -1330,7 +1331,7 @@ async function measure(browser, job, fx) {
   // load is the painted page's.
   const docs = [job.path, job.from].some(path => path?.startsWith('/docs'));
   const origin = docs && paintedPort ? fx.origins[0] : fx.origins[job.index % fx.origins.length];
-  const context = await browser.newContext({ ...devices[job.device], colorScheme: job.scheme, ...job.still && { reducedMotion: 'reduce' } });
+  const context = await browser.newContext({ ...devices[job.device], colorScheme: job.scheme, timezoneId: process.env.CLS_TIMEZONE || 'America/Los_Angeles', ...job.still && { reducedMotion: 'reduce' } });
   const result = { page: job.name, path: job.path, scheme: job.scheme, device: job.device, mode: job.mode, cls: null, entries: [], longTask: null, error: null };
   let page, net;
   const problems = [];

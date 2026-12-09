@@ -2,12 +2,13 @@ import { useRef } from 'react'
 import { Alert, Button, ErrorText, StatusBadge, type Tone } from '../../components/ui'
 import { isoTime } from '../../data/operator'
 import type { StandingStep } from '../../data/types'
-import { shortDateTime } from '../../lib/format'
+import { shortDateTimeZoned } from '../../lib/format'
+import { useTimeZone } from '../../lib/timezone'
 
-// What every operator view shares: a time in UTC, a standing step's badge, a list's Load more, a dialog's last action,
-// and the audit reason its actions ask for.
-export const when = (value: string | null | undefined) => value ? `${shortDateTime(isoTime(value))} UTC` : '—'
-export const At = ({ value }: { value: string | null | undefined }) => <span className="nowrap">{when(value)}</span>
+// What every operator view shares: a formatted time in the viewer's chosen zone, a standing step's badge, a list's Load more,
+// a dialog's last action, and the audit reason its actions ask for.
+export const when = (value: string | null | undefined) => value ? shortDateTimeZoned(isoTime(value)) : '—'
+export function At({ value }: { value: string | null | undefined }) { useTimeZone(); return <span className="nowrap">{when(value)}</span> }
 const stepTone: Record<StandingStep, Tone> = { ok: 'success', notice: 'neutral', warn: 'warning', restrict: 'warning', pause: 'danger' }
 const stepLabel: Record<StandingStep, string> = { ok: 'Good', notice: 'Notice', warn: 'Warn', restrict: 'Restrict', pause: 'Pause' }
 export const StepBadge = ({ step }: { step: StandingStep }) => <StatusBadge status={stepLabel[step]} tone={stepTone[step]} />

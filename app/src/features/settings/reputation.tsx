@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { StatusBadge } from '../../components/ui'
 import type { SesDiscovery, SesReputation } from '../../data/types'
 import { date } from '../../lib/format'
+import { useTimeZone } from '../../lib/timezone'
 import { accountStatus, ratePercent, rateStatus, reputationThresholds, type ReputationMetric } from '../../lib/reputation'
 
 export function ReputationSection({ report }: { report: SesDiscovery }) {
@@ -31,6 +32,7 @@ function RatePanel({ metric, title, reputation }: { metric: ReputationMetric; ti
 const H = 132, L = 44, T = 8, B = H - 22
 const axisPercent = (value: number) => `${Number((value * 100).toFixed(2))}%`
 function RateChart({ metric, title, series }: { metric: ReputationMetric; title: string; series: SesReputation['series'] }) {
+  useTimeZone()
   const container = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(480)
   useLayoutEffect(() => {
@@ -51,7 +53,7 @@ function RateChart({ metric, title, series }: { metric: ReputationMetric; title:
   const x = (at: string) => L + (Date.parse(at) - start) / Math.max(1, end - start) * (R - L)
   const y = (value: number) => B - value / max * (B - T)
   const path = points.map((point, i) => `${i ? 'L' : 'M'} ${x(point.at).toFixed(1)} ${y(point[metric]!).toFixed(1)}`).join(' ')
-  const day = (at: string) => date(at, { month: 'short', day: 'numeric', timeZone: 'UTC' })
+  const day = (at: string) => date(at, { month: 'short', day: 'numeric' })
   return <div ref={container} className="reputation-chart">
     <svg width={width} height={H} role="img" aria-label={`${title} over the last 14 days. Latest ${ratePercent(values[values.length - 1])}; warning at ${ratePercent(limits.warning)}, at risk at ${ratePercent(limits.risk)}.`}>
       <line x1={L} x2={R} y1={B} y2={B} className="chart-grid" />

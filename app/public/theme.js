@@ -81,6 +81,8 @@
 
 // Overview's detail column, where this browser hid it (features/overview/panel.ts): laid out without it from the first paint.
 try { if (localStorage.getItem('nightmail.overview-panel') === 'hidden') document.documentElement.dataset.overviewPanel = 'hidden' } catch {}
+// Time zone (lib/timezone.ts): Local by default, UTC when chosen; marked before the first paint.
+try { document.documentElement.dataset.timezone = localStorage.getItem('nightmail.timezone') === 'utc' ? 'utc' : 'local' } catch {}
 
 // Start the session check while the app's scripts download. The app (data/live.ts) takes these
 // responses over, and only when the account and workspace headers match what it would have sent itself.

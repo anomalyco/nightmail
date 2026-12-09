@@ -10,7 +10,8 @@ import { productName } from '../../../../api/src/brand'
 import { useSession } from '../../data/context'
 import { ApiError } from '../../data/types'
 import { channelLabels, conversationPath, detailQuery, inboxDraft, inboxKeys, listQuery, prefetchConversation, scopeOf, scopes, subscribeInboxDrafts, supportInboxApi, updateInboxDraft, type Channel, type HeldReason, type InboxScope, type SupportBrief, type SupportConversation, type SupportDetail, type SupportEmail, type SupportEvent, type SupportMessage } from '../../data/support-inbox'
-import { ago, label, number, shortDateTime } from '../../lib/format'
+import { ago, clockTime, dayKey, dayLabel, label, number, shortDateTime } from '../../lib/format'
+import { useTimeZone } from '../../lib/timezone'
 import { useTouch } from '../../lib/media'
 import { StaffOnly } from '../operator/skeletons'
 import { Markdown } from '../support/markdown'
@@ -163,17 +164,11 @@ type ChatMessage = { type: 'message'; key: string; m: SupportMessage; role: Role
 /** A proposal waiting for approval, or an automatic email the support platform sent by itself: one quiet line each. */
 type ChatRow = { type: 'day'; key: string; label: string } | { type: 'proposal'; key: string; at: string; text: string } | { type: 'automatic'; key: string; at: string; text: string } | ChatMessage
 
-const day = (iso: string) => new Date(iso).toISOString().slice(0, 10)
-const dayFormat = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' })
-const dayFormatYear = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
-function dayLabel(iso: string, now = Date.now()) {
-  const d = day(iso)
-  if (d === day(new Date(now).toISOString())) return 'Today'
-  if (d === day(new Date(now - 86_400_000).toISOString())) return 'Yesterday'
-  return (new Date(iso).getUTCFullYear() === new Date(now).getUTCFullYear() ? dayFormat : dayFormatYear).format(new Date(iso))
+const day = (iso: string) => dayKey(iso)
+function Time({ at }: { at: string }) {
+  useTimeZone()
+  return <time className="sinbox-chat__time" dateTime={at} title={when(at)}>{clockTime(at)}</time>
 }
-const clockFormat = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })
-const Time = ({ at }: { at: string }) => <time className="sinbox-chat__time" dateTime={at} title={when(at)}>{clockFormat.format(new Date(at))}</time>
 const initials = (name: string) => name.replace(/@.*/, '').split(/[\s._-]+/).filter(Boolean).slice(0, 2).map(part => part[0]!.toUpperCase()).join('') || '?'
 /** Our sender's mark: the agent's bot, a person's initials. */
 const Mark = ({ name, agent }: { name: string; agent: boolean }) => <span className="sinbox-mark" data-agent={agent || undefined} aria-hidden="true">{agent ? <Bot size={12} /> : initials(name)}</span>
@@ -281,6 +276,7 @@ function useStickToBottom(scroller: RefObject<HTMLElement | null>, content: RefO
 }
 
 function Thread({ detail, canAct, actions, composer, onConfirm }: { detail: SupportDetail; canAct: boolean; actions: Actions; composer: RefObject<ComposerHandle | null>; onConfirm: (confirming: Confirming) => void }) {
+  useTimeZone()
   const c = detail.conversation, user = useSession()?.identity?.id ?? ''
   const scroller = useRef<HTMLDivElement>(null), content = useRef<HTMLDivElement>(null)
   const rows = chatRows(detail), last = rows.at(-1)
