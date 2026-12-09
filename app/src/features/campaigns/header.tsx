@@ -1,10 +1,14 @@
 import type { ReactNode } from 'react'
-import { PageHeader } from '../../components/ui'
-import { SectionNav } from '../../components/SectionNav'
+import { LayoutTemplate, Send } from 'lucide-react'
+import { useLocation } from 'react-router'
+import { Icon, PageHeader, SubNav } from '../../components/ui'
 
-const sections = [{ to: '/campaigns', label: 'Campaigns' }, { to: '/campaigns/templates', label: 'Templates' }]
+const sections = [{ to: '/campaigns', label: 'Campaigns', icon: Send }, { to: '/campaigns/templates', label: 'Templates', icon: LayoutTemplate }]
 
-// Campaigns and the templates they start from share one page; each section keeps its own URL.
-export function CampaignsHeader({ actions }: { actions?: ReactNode }) {
-  return <><PageHeader title="Campaigns" actions={actions} /><SectionNav label="Campaign sections" items={sections} /></>
+// Campaigns and the templates they start from share one page; each section keeps its own URL and is chosen in the
+// page's side selector, under its header.
+export function CampaignsFrame({ actions, children, busy }: { actions?: ReactNode; children: ReactNode; busy?: string }) {
+  const { pathname } = useLocation()
+  return <SubNav className="campaigns-page" label="Campaign sections" busy={busy} header={<PageHeader title="Campaigns" actions={actions} />}
+    groups={[{ items: sections.map(section => ({ to: section.to, label: section.label, lead: <Icon icon={section.icon} />, current: pathname === section.to })) }]}>{children}</SubNav>
 }

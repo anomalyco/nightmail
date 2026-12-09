@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useLocation, useNavigate } from 'react-router'
 import { ArrowUpRight, BadgeCheck, Bot, CirclePause, Globe, Link2, Megaphone, Send, ShieldAlert, ShieldCheck, TriangleAlert, UserPlus, ZapOff, type LucideIcon } from 'lucide-react'
-import { ButtonLink, Dialog, Dot, ErrorState, PageHeader, Tooltip, type Tone } from '../../components/ui'
+import { ButtonLink, Dialog, Dot, ErrorState, Tooltip, type Tone } from '../../components/ui'
 import { useTween } from '../../components/motion'
 import { PrivateAddress } from '../../components/PrivateAddress'
 import { useSession } from '../../data/context'
@@ -13,7 +13,8 @@ import { operatorApi, type Glass, type GlassCount, type GlassEvent, type GlassGr
 import { ago, number, percent, time, utcDate, utcTime, zoneName } from '../../lib/format'
 import { DeliverabilityView, useDeliverability } from './deliverability'
 import { funnelStep, visitorsToday } from './funnel'
-import { GLASS_EVENT_HEIGHT, GlassAsOf, GlassBoard, GlassHeaderActions, GlassTabs, glassPeriod, glassView, StaffOnly, type GlassBoardFill, type GlassFill, type GlassRegionFill, type GlassTileFill } from './skeletons'
+import { GLASS_EVENT_HEIGHT, GlassAsOf, GlassBoard, glassPeriod, glassView, StaffOnly, type GlassBoardFill, type GlassFill, type GlassRegionFill, type GlassTileFill } from './skeletons'
+import { GlassFrame } from './frame'
 
 // Glass (/glass): a live board of everything going on in Nightmail, for operators only (anyone else gets the app's "Page
 // not found", and the API the refusal of an operator path that doesn't exist). The figures are one read
@@ -316,12 +317,12 @@ function GlassView() {
   const asOf = view === 'live' ? <GlassAsOf at={glass && <span title={stalled ? 'The last refresh failed: trying again' : 'Refreshed every 5 seconds'}>{time(glass.generatedAt)} {zoneName(glass.generatedAt)}</span>} state={stalled ? 'stalled' : 'live'} />
     : <GlassAsOf at={dlv && <span title="Refreshed every minute">{time(dlv.generatedAt)} {zoneName(dlv.generatedAt)}</span>} state={deliverability.isError ? 'stalled' : 'live'} />
   return <>
-    <PageHeader title="Glass" actions={<GlassHeaderActions asOf={asOf} />} />
-    <GlassTabs value={view} onValueChange={next => navigate(next === 'live' ? '/glass' : '/glass?view=deliverability')} />
-    {view === 'deliverability' ? <DeliverabilityView />
-      : query.isError && !glass ? <ErrorState error={query.error} onRetry={() => void query.refetch()} />
-      : <GlassBoard fill={glass && board(glass, setAlerts)} feed={activity.events && <Feed events={activity.events} fresh={activity.fresh} open={setAlerts} />} period={glassPeriod(search)}
-          onPeriod={next => navigate(next === 'week' ? '/glass' : `/glass?funnel=${next}`, { replace: true })} />}
+    <GlassFrame view={view} asOf={asOf}>
+      {view === 'deliverability' ? <DeliverabilityView />
+        : query.isError && !glass ? <ErrorState error={query.error} onRetry={() => void query.refetch()} />
+        : <GlassBoard fill={glass && board(glass, setAlerts)} feed={activity.events && <Feed events={activity.events} fresh={activity.fresh} open={setAlerts} />} period={glassPeriod(search)}
+            onPeriod={next => navigate(next === 'week' ? '/glass' : `/glass?funnel=${next}`, { replace: true })} />}
+    </GlassFrame>
     <AlertsDialog opened={view === 'live' ? alerts : null} glass={glass} onClose={() => setAlerts(null)} />
   </>
 }

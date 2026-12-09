@@ -33,7 +33,7 @@ const config = {
     flat: {
       level: 'error',
       title: 'Flat: no gradients, no decorative shadows',
-      why: 'The dashboard wears the OpenCode Console\'s system flat: an area is a card (a faint border, one step of fill) and a control a hairlined box; nothing carries a gradient, a glow, a gloss or a shadow of its own. Only what floats over the page lifts (tokens.css, --shadow-popover and --shadow-dialog).',
+      why: 'The dashboard wears the OpenCode Console\'s system flat: an area is a card (a faint border, one step of fill) and a control a hairlined box; nothing carries a gradient, a glow, a gloss or a shadow of its own. Only what floats over the page lifts (tokens.css, --shadow-popover and --shadow-dialog), and the app\'s one panel has the Console\'s raised edge instead of a border (--shadow-panel: a half-pixel ring and the faintest lift).',
       use: 'Remove the gradient or shadow. A card: border: 1px solid var(--color-border-muted); background: var(--color-card) (or <Panel>). What floats over the page: box-shadow: var(--shadow-popover) (a menu, a toast) or var(--shadow-dialog).',
       allow: [
         email,
@@ -119,8 +119,8 @@ const config = {
     'page-full-width': {
       level: 'error',
       title: 'Page widths from the page tokens',
-      why: 'A page\'s column is the shell\'s (app.css, .page-surface): the full frame, or narrower when the page\'s root is .ui-page--narrow (784px, a reading or settings column) or .ui-page--wide (1024px). A cap of its own puts a page off the columns every other page shares.',
-      use: 'Remove the max-width; give the page\'s root class ui-page--narrow or ui-page--wide instead, or lay it out with <PageColumns> for a main column and a rail. Keep a reading measure on prose itself (max-width in ch or rem on the <p>).',
+      why: 'Every page is one width (tokens.css, --page-width: 1128px), centred by the shell (app.css, .page-surface), with a side selector (<SubNav>) or a rail (<PageColumns>) inside it. A cap of its own puts a page off the two edges every other page shares.',
+      use: 'Remove the max-width; the page takes the shell\'s width. Lay it out with <SubNav> for a side selector or <PageColumns> for a main column and a rail. Keep a reading measure on prose itself (max-width in ch or rem on the <p>).',
       // A cap of at least this many px on a block that is not text, a control or an overlay is a page container's cap.
       // Measures in ch or em are text measures and never count.
       minCapPx: 400,

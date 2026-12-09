@@ -83,7 +83,7 @@ export function cssPlugins(ctx: Context) {
   return [
     plugin('flat', (decl, _selector, emit) => {
       if (/^(background|background-image|border-image)$/.test(decl.prop) && /gradient\(/.test(bare(decl.value))) emit(shown(decl))
-      if (decl.prop === 'box-shadow' && !/^(none|inherit|initial|unset|var\(--shadow-(popover|dialog|raised|button)\))$/.test(plain(primary(decl.value))) && shadows(decl.value).some(s => !s.clear && !isLine(s))) emit(shown(decl))
+      if (decl.prop === 'box-shadow' && !/^(none|inherit|initial|unset|var\(--shadow-(popover|dialog|raised|button|panel)\))$/.test(plain(primary(decl.value))) && shadows(decl.value).some(s => !s.clear && !isLine(s))) emit(shown(decl))
       if (decl.prop === 'text-shadow' && !/^(none|inherit|initial|unset)$/.test(plain(decl.value))) emit(shown(decl))
     }),
     plugin('sentence-case', (decl, _selector, emit) => {

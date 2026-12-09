@@ -170,6 +170,8 @@
   --text-title: 15px;
   --text-xl: 24px;
   --text-figure: 24px;
+  /* A stat card's figure (Overview). */
+  --text-figure-lg: 28px;
   --text-display: 26px;
   /* A field on a touch screen: 16px, so iOS never zooms in on focus. */
   --text-touch: 16px;
@@ -228,12 +230,12 @@
   /* Table rows: 48px under a 32px head (DataTable). A table whose cells stack two lines takes the two-line row
      (ui.css, .ui-table--two-line). */
   --row-height: 48px;
-  --row-height-two-line: 64px;
+  --row-height-two-line: 56px;
   --row-height-lg: 48px;
   --table-head: 32px;
   /* Event timelines (delivery waterfall, facts): one line. */
   --row-height-dense: 28px;
-  /* Mail streams (Logs, Overview's latest mail): one dense row per message. */
+  /* A row of a facts list (an email's details): one dense line. */
   --row-height-log: 32px;
   --facet-width: 188px;
   /* The shell: a 44px top bar on the deep frame, then the panel, whose first row is the 48px row of tabs over a
@@ -247,11 +249,18 @@
   --page-pad-x: var(--space-32);
   --page-pad-top: var(--space-64);
   --page-pad-bottom: var(--space-64);
-  /* A page's columns: a reading or settings column, a table that needs room, and main with a 400px rail. */
-  --page-narrow: 784px;
-  --page-wide: 1024px;
-  --page-full: 1424px;
-  --page-rail: 400px;
+  /* Every page is one width, centred in the panel: 1128px, the Console's column (720px) with its context panel (352px)
+     56px beside it. A page's side selector (180px, 64px from its content) and its rail are inside that width, so every
+     page starts and ends on the same two edges. */
+  --page-width: 1128px;
+  /* The row of tabs sits 5px inside the panel (the Console's), so a tab's 11px of padding puts its label 16px + 8px in. */
+  --tabs-inset: 5px;
+  --page-rail: 352px;
+  --page-rail-gap: 56px;
+  --page-select: 180px;
+  --page-select-gap: var(--space-64);
+  /* A form that reads better short than at its column's width (an address's settings): the Console's settings column. */
+  --page-form: 640px;
   --page-gap: var(--space-12);
   /* Colour, fill and border changes on controls, links, rows and tabs. */
   --motion-duration: 150ms;
@@ -268,6 +277,10 @@
   --shadow-button: none;
   --shadow-popover: 0 4px 8px rgb(0 0 0 / 8%), 0 8px 16px rgb(0 0 0 / 4%);
   --shadow-dialog: 0 8px 16px rgb(0 0 0 / 8%), 0 16px 32px rgb(0 0 0 / 4%);
+  /* The app's panel on the deep ground: the Console's raised edge, a half-pixel ring and the faintest lift. */
+  --shadow-panel: 0 0 0 .5px rgb(0 0 0 / 12%), 0 1px 2px -1px rgb(0 0 0 / 8%), 0 2px 4px 0 rgb(0 0 0 / 4%);
+  /* The line under the tab of the page shown. */
+  --color-line-inverse: #242424;
   /* The sender score card's hover and focus steps (features/score/score.css); its resting fill is the card's. */
   --score-neutral-hover: var(--color-control-hover);
 }
@@ -281,6 +294,8 @@
   --color-overlay: rgb(0 0 0 / 60%);
   --shadow-popover: 0 4px 8px rgb(0 0 0 / 30%), 0 8px 16px rgb(0 0 0 / 30%);
   --shadow-dialog: 0 8px 16px rgb(0 0 0 / 30%), 0 16px 32px rgb(0 0 0 / 30%);
+  --shadow-panel: 0 -.5px 0 0 rgb(255 255 255 / 6%), 0 0 0 .5px rgb(255 255 255 / 16%), 0 1px 2px 0 rgb(0 0 0 / 30%), 0 2px 4px 0 rgb(0 0 0 / 30%);
+  --color-line-inverse: #FAFAFA;
 }
 
 /* ── Colour ──

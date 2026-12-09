@@ -1570,14 +1570,24 @@ async function measure(browser, job, fx) {
       if (job.switchTo) {
         // Open the switcher (a dropdown opens on pointer down, the phone's sheet on click) and pick the other account's workspace.
         await page.evaluate(() => { const trigger = document.querySelector('#sidebar-workspace'); trigger?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerType: 'mouse' })); trigger?.click(); });
-        const item = await page.waitForFunction(text => [...document.querySelectorAll('[role=menuitem], .account-sheet button')].find(el => el.textContent.includes(text)), job.switchTo, { timeout: 10_000 }).catch(() => null);
+        const item = await page.waitForFunction(text => [...document.querySelectorAll('[role=menuitem], [role=menuitemradio], .account-sheet button')].find(el => el.textContent.includes(text)), job.switchTo, { timeout: 10_000 }).catch(() => null);
         result.via = item ? 'switch' : `no workspace “${job.switchTo}” in the switcher`;
         if (item) await item.evaluate(el => el.click());
       } else result.via = await page.evaluate(({ path, click, row }) => {
         const shown = el => el.getClientRects().length > 0, text = el => el.textContent.replace(/\s+/g, ' ').trim();
         // A table row, or on a phone its card (whose link covers it).
         if (row) { const tr = [...document.querySelectorAll('tbody tr, .ui-card')].find(tr => shown(tr) && text(tr).includes(row)); (tr?.querySelector('.ui-card__link') ?? tr)?.click(); return tr ? 'row' : `no row with “${row}”`; }
-        if (click) { const el = [...document.querySelectorAll('a, button, [role=tab]')].find(el => shown(el) && text(el).startsWith(click)); el?.click(); return el ? 'control' : `no control “${click}”`; }
+        if (click) {
+          const el = [...document.querySelectorAll('a, button, [role=tab]')].find(el => shown(el) && text(el).startsWith(click));
+          if (el) { el.click(); return 'control'; }
+          // A page's side selector is a picker where its column doesn't fit (a phone): choose the row there, as a person does.
+          const option = [...document.querySelectorAll('.ui-subnav__picker select option')].find(option => shown(option.parentElement.closest('select')) && !option.disabled && text(option).startsWith(click));
+          if (!option) return `no control “${click}”`;
+          const select = option.closest('select');
+          Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, option.value);
+          select.dispatchEvent(new Event('change', { bubbles: true }));
+          return 'picker';
+        }
         const target = new URL(path, location.href);
         const link = [...document.querySelectorAll('a[href]')].find(a => a.href === target.href && shown(a));
         if (link) { link.click(); return 'link'; }
@@ -1639,7 +1649,7 @@ async function measure(browser, job, fx) {
       }
     }
     if (job.user === 'rae') {
-      const leak = await page.evaluate(async () => [document.querySelector('.uin-pill, .uin-pin, .uin-layer') && 'the notes layer', [...document.querySelectorAll('[role=tab], [role=menuitem]')].some(el => el.textContent.startsWith('UI notes')) && 'a UI notes control',
+      const leak = await page.evaluate(async () => [document.querySelector('.uin-pill, .uin-pin, .uin-layer') && 'the notes layer', [...document.querySelectorAll('[role=tab], [role=menuitem], .ui-subnav__row, .ui-subnav__picker option')].some(el => el.textContent.startsWith('UI notes')) && 'a UI notes control',
         await fetch('/v1/operator/ui-notes').then(r => r.status !== 404 && `GET /v1/operator/ui-notes answered ${r.status}`)].filter(Boolean));
       for (const what of leak) problems.push(`${what} for an operator outside UI_NOTES_SUBJECTS`);
     }
@@ -1650,20 +1660,13 @@ async function measure(browser, job, fx) {
     if (job.notFound ? broken !== 'Page not found' : broken) problems.push(broken ?? `expected "Page not found", found ${JSON.stringify(await page.evaluate(() => ({ headings: [...document.querySelectorAll('h1,h2')].map(h => h.textContent.slice(0, 60)), text: document.body.innerText.slice(0, 120) })))}`);
     problems.push(...await page.evaluate(flowchartProblems));
     problems.push(...await masking(page, job.mode === 'load' && job.device === 'desktop', job.user !== null));
-    // Overview's latest emails reserve as many 32px rows as reach the page's bottom edge (features/overview/latest.ts):
-    // the list must end less than a row above it and never past it. The list never keeps fewer than seven rows, so where
-    // the window is too short for seven under what stands over them (the shell's notices, the get-started strip) the
-    // page scrolls instead: there the list must be exactly those seven rows (its head and seven rows, 256px).
+    // Overview's latest emails are a fixed five rows (features/overview/latest.ts) under the table's 32px head, at the
+    // table row height every list has (48px): 272px, whatever the window and whatever stands over the list. It no
+    // longer grows to the page's bottom edge, so the old rule (end within a row of that edge, never fewer than seven
+    // rows) is gone with the behaviour it checked.
     if (job.device === 'desktop' && job.path === '/overview') {
-      const fit = await page.evaluate(() => {
-        const list = document.querySelector('.ov-latest'), surface = document.querySelector('.page-surface');
-        if (!list || !surface) return null;
-        const bottom = surface.getBoundingClientRect().bottom - parseFloat(getComputedStyle(surface).paddingTop);
-        const table = list.querySelector('.ui-table-scroll');
-        return { gap: Math.round(bottom - list.getBoundingClientRect().bottom - parseFloat(getComputedStyle(list).marginBottom) - surface.scrollTop), scrolls: surface.scrollHeight - surface.clientHeight > 1, table: table ? Math.round(table.getBoundingClientRect().height) : null };
-      });
-      if (fit !== null && fit.scrolls && fit.gap < 0) { if (fit.table !== 8 * 32) problems.push(`Latest emails run ${-fit.gap}px past the page's bottom edge with a ${fit.table}px table (expected its minimum, 256px: a head and seven rows): latest.ts's fixed heights are out of date`); }
-      else if (fit !== null && (fit.gap < 0 || fit.gap >= 32)) problems.push(`Latest emails end ${fit.gap}px above the page's bottom edge (expected 0–31): latest.ts's fixed heights are out of date`);
+      const table = await page.evaluate(() => { const box = document.querySelector('.ov-latest .ui-table-scroll'); return box ? { height: Math.round(box.getBoundingClientRect().height), rows: box.querySelectorAll('tbody tr:not(.ui-table-spacer)').length } : null; });
+      if (table !== null && table.height !== 32 + 5 * 48) problems.push(`Latest emails are a ${table.height}px table with ${table.rows} rows (expected 272px: a 32px head and five 48px rows; features/overview/latest.ts and --row-height)`);
     }
     if (result.cls > LIMIT || process.env.CLS_SHOTS) {
       await page.evaluate(() => { for (const n of window.__cls.nodes) if (n.isConnected && n.style) n.style.outline = '2px solid #f0f'; });

@@ -1,12 +1,6 @@
-/* Hosted settings: a narrower list of sections (SubNav) beside one section at a time, its top level with the list's first
-   group. */
-/* The Console's settings layout: the list of sections and a 640px column beside it, the two centred in the page. */
-.hosted-settings > .ui-subnav-layout { --subnav-width: 180px; }
-/* A group's name labels its rows: small and faint, so it never reads as one of them. */
-.hosted-settings .ui-subnav__label { height: auto; color: var(--color-faint); font-size: var(--text-label); font-weight: var(--font-weight-medium); line-height: var(--leading-label); }
-@container subnav (width >= 880px) { .hosted-settings > .ui-subnav-layout { grid-template-columns: var(--subnav-width) minmax(0, 640px); justify-content: center; } }
-.hosted-settings__content { display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; padding-top: var(--subnav-head); animation: section-enter 120ms ease-out both; }
-@container subnav (width < 880px) { .hosted-settings__content { padding-top: 0; } }
+/* Hosted settings: the page's side selector (SubNav) lists the sections beside one section at a time, made of cards.
+   The list and the section share the page's one width, so Settings starts and ends where every page does. */
+.hosted-settings__content { display: flex; flex-direction: column; gap: var(--space-16); min-width: 0; animation: section-enter 120ms ease-out both; }
 /* A page of its own (a webhook, a connected agent) keeps the column's rhythm inside the frame. */
 .hosted-settings__content > .settings-page.stack { gap: var(--space-16); }
 .hosted-settings__content > .ui-section-header { margin-bottom: calc(-1 * var(--space-8)); }

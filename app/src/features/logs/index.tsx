@@ -95,7 +95,7 @@ function Logs({ regionId, campaignId }: { regionId: string; campaignId?: string 
   const setStatus = (value: string) => update({ status: value, ...receivedStatuses.includes(value) ? { stream: null } : {} })
   // No mail at all yet: the first-run message alone, without a rail of zeros (its place stays, so nothing moves).
   const blank = Boolean(query.data && !query.isPlaceholderData && !query.data.items.length && !filtered && page === 1)
-  const railed = useMediaQuery('(min-width: 1440px)')
+  const railed = useMediaQuery('(min-width: 1200px)')
   const rowsReady = measured && Boolean(query.data) && !query.isPlaceholderData && !query.isError && !(campaignOnly && campaign.isPending)
   const { cut, authorizationLost, view } = useLogFacets({
     filters: filtersForRows,

@@ -281,11 +281,17 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
 .template-compose-page > .ui-page-header > .cluster:first-child { flex: 1 1 auto; }
 .template-compose-page > .ui-page-header h1 { flex: none; font-size: var(--text-md); line-height: 20px; font-weight: var(--font-weight-semibold); letter-spacing: var(--tracking-body); white-space: nowrap; }
 /* The bar lines up with what sits under it: in the studio, back over the rail's tools (24 px in) and the actions ending on
-   the Style panel's 16 px edge; on Review, both ends on its stages' edges (32 px in). On a phone the composer keeps the
-   sheet's 8 px, and Review takes the page's gutter and top padding (below). */
+   the Style panel's 16 px edge; on Review, both ends on its stages' edges, which are the page's (--review-pad: every
+   page's one width, centred). On a phone the composer keeps the sheet's 8 px, and Review takes the page's gutter and
+   top padding (below). */
 @media (min-width: 900px) {
   .campaign-compose-page > :is(.studio-bar, .ui-page-header) { padding-inline: var(--space-24) var(--space-16); }
-  .campaign-review > .studio-bar { padding-inline: var(--space-32); }
+  .campaign-review { --review-pad: max(var(--page-pad-x), calc((100% - var(--page-width)) / 2)); }
+  /* Review is a page like any other: its bar stands where a page's header does, under the page's top padding, and
+     its stages start a page's gap under it. */
+  .campaign-review { padding-top: var(--page-pad-top); }
+  .campaign-review > .studio-bar { height: auto; min-height: var(--control-height); padding: 0 var(--review-pad) var(--page-gap); }
+  .campaign-review .campaign-review__body, .campaign-review .review-stages { padding: 0 var(--review-pad) var(--space-32); }
 }
 /* The tool rail (EmailComposer, from 900 px): one step off the desk (#FFFFFF; #202020 in dark mode), floating 16px in from the
    desk's top-left corner, beside the sheet's top, edged by a hairline. 28px tools with static 16px glyphs, in groups set
