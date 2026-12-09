@@ -109,7 +109,7 @@ function rows(health: OperatorHealth): Row[] {
 }
 const columns: Column<Row>[] = [
   { ...columnDef(healthColumnDefs, 'area'), render: row => <span className="muted">{row.area}</span> },
-  { ...columnDef(healthColumnDefs, 'what'), render: row => <span className={row.area === 'Alert' ? 'op-cell' : 'op-cell op-health-what'} title={row.what}>{row.what}</span> },
+  { ...columnDef(healthColumnDefs, 'what'), render: row => <span className="op-cell" title={row.what}>{row.what}</span> },
   { ...columnDef(healthColumnDefs, 'state'), render: row => row.state === 'ok' ? <span className="muted">OK</span> : <StatusBadge status={label(row.state)} tone={row.state === 'critical' ? 'danger' : 'warning'} /> },
   { ...columnDef(healthColumnDefs, 'now'), render: row => <span className="op-cell" title={row.now}>{row.now}</span> },
   { ...columnDef(healthColumnDefs, 'detail'), render: row => row.detail ? <span className="op-cell muted" title={row.detail}>{row.detail}</span> : <span className="muted">—</span>, cardRender: row => row.detail || null },
