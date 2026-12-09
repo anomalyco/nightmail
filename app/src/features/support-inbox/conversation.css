@@ -65,12 +65,16 @@
 .sinbox-mark[data-agent] { color: var(--color-muted); }
 .sinbox-msg__author { flex: none; color: var(--color-text); font-weight: var(--font-weight-medium); }
 .sinbox-msg__note { display: inline-flex; flex: none; align-items: center; gap: var(--space-4); color: var(--color-warning); cursor: default; }
-.sinbox-msg__bubble { min-width: 0; max-width: min(85%, 72ch); padding: var(--space-8) var(--space-12); border: 1px solid var(--color-border-muted); border-radius: var(--radius-sheet); background: var(--color-card); }
+.sinbox-msg__bubble { min-width: 0; max-width: min(85%, 72ch); padding: var(--space-8) var(--space-12); border: 1px solid transparent; border-radius: var(--radius-sheet); background: var(--color-card); }
+.sinbox-msg__bubble:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.sinbox-msg__bubble:where(:focus-visible) { border-color: var(--color-border-muted); }
 .sinbox-msg[data-email] .sinbox-msg__bubble { max-width: 100%; }
 .sinbox-msg:not([data-first]) .sinbox-msg__bubble { border-top-left-radius: var(--radius-xs); }
 .sinbox-msg:not([data-last]) .sinbox-msg__bubble { border-bottom-left-radius: var(--radius-xs); }
 .sinbox-msg__prose { width: 100%; min-width: 0; padding-left: var(--space-28); }
-.sinbox-msg__card { width: calc(100% - var(--space-28)); min-width: 0; margin-left: var(--space-28); padding: var(--space-12); border: 1px solid var(--color-border-muted); border-radius: var(--radius-lg); background: var(--color-card); }
+.sinbox-msg__card { width: calc(100% - var(--space-28)); min-width: 0; margin-left: var(--space-28); padding: var(--space-12); border: 1px solid transparent; border-radius: var(--radius-lg); background: var(--color-card); }
+.sinbox-msg__card:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.sinbox-msg__card:where(:focus-visible) { border-color: var(--color-border-muted); }
 .sinbox-msg__below { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-12); }
 .sinbox-msg:not([data-role='customer']) .sinbox-msg__below { padding-left: var(--space-28); }
 .sinbox-plain, .sinbox-text { min-width: 0; font-size: var(--text-md); line-height: 20px; overflow-wrap: anywhere; }

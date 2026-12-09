@@ -355,7 +355,9 @@ ul.mailbox-attachments button:focus-visible { background: var(--color-control-fo
   .app-shell--compact .mailbox-page, .app-shell--compact .mailbox-layout, .app-shell--compact .mailbox-list { flex: none; min-height: 0; }
   /* Each conversation a card, 8px from the next and from the row above. */
   .app-shell--compact .mailbox-threads { flex: none; overflow: visible; margin: 0; padding: var(--space-8) 0 var(--space-16); gap: var(--space-8); }
-  .app-shell--compact .mailbox-thread-row { padding-inline: var(--space-12); border: 1px solid var(--color-border-muted); background: var(--color-card); }
+  .app-shell--compact .mailbox-thread-row { padding-inline: var(--space-12); border: 1px solid transparent; background: var(--color-card); }
+  .app-shell--compact .mailbox-thread-row:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+  .app-shell--compact .mailbox-thread-row:where(:focus-visible) { border-color: var(--color-border-muted); }
   .app-shell--compact .mailbox-thread-row[data-selected] { background: var(--color-active-bg); }
   /* On a card, hover and focus take the hover step. */
   @media (hover: hover) and (pointer: fine) { .app-shell--compact .mailbox-thread-row:not([data-selected]):hover { background: var(--color-hover); } }

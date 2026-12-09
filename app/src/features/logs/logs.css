@@ -240,7 +240,7 @@
 
 /* Logs: every page's header (the title, the range and Export on the right), then, beside the side selector, one 28px
    toolbar (the direction, the search with its / key, the filters) over the stream, no rule anywhere. */
-.logs-page > .ui-page-header.logs-strip { flex: none; flex-wrap: nowrap; gap: var(--space-12); height: var(--control-height); margin: 0 0 var(--page-gap); }
+.logs-page > .ui-page-header.logs-strip { flex: none; flex-wrap: nowrap; gap: var(--space-12); height: var(--control-height); margin: 0 0 var(--page-head-gap); }
 .logs-strip > .cluster:last-child { flex-wrap: nowrap; gap: var(--space-8); min-width: 0; }
 .logs-strip__region { color: var(--color-muted); font-size: var(--text-xs); }
 .logs-page .logs-controls { flex-wrap: nowrap; gap: var(--space-8); }
@@ -317,7 +317,9 @@
      matte's right edge stays level with the facts strip's. */
   .email-detail__body { gap: 0; padding: var(--space-8) 0 0; }
   /* The matte: the preview's toolbar and its email on one card; the switches inside step off it. */
-  .email-detail__preview { padding: var(--space-12); border: 1px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-matte); }
+  .email-detail__preview { padding: var(--space-12); border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-matte); }
+  .email-detail__preview:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+  .email-detail__preview:where(:focus-visible) { border-color: var(--color-border-muted); }
   .email-detail .ev[data-fill] .ev-stage, :root[data-theme='dark'] .email-detail .ev[data-fill] .ev-stage { border-radius: 0; background: none; }
   .email-detail .ev[data-fill] .ev-captions { padding-inline: 0; }
   .email-detail .ev[data-fill] .ev-canvas { padding: var(--space-8) 0 0; }

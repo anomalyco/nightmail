@@ -1,8 +1,6 @@
 .audience-page { display: flex; flex-direction: column; min-width: 0; min-height: 100%; }
 :is(.audience-page, .audience-page .ui-subnav-main) > * { flex-shrink: 0; }
 /* A contact or a segment reads as label/value rows and a form: it keeps a readable width on a wide window. */
-/* The head of Audience reads as one block: the title, its sections a short step under it, then search and filters. */
-.audience-page .ui-page-header { margin-bottom: var(--space-8); }
 .audience-cell-text { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* A contact's row: the address, then its name muted on the same line. Tight, the name gives way well before the address. */
 .audience-contact { display: flex; align-items: baseline; gap: var(--space-8); min-width: 0; white-space: nowrap; }
@@ -85,7 +83,9 @@
 .audience-condition-day { display: flex; align-items: center; gap: var(--space-8); min-width: 0; }
 .audience-condition-day > .ui-input { flex: 1 1 auto; }
 /* A nested group: its rule as one line on a card, and Edit as JSON beside it (the builder edits one level). */
-.audience-condition-group { --color-hover: var(--color-well-hover); grid-column: 1 / 4; display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); min-width: 0; min-height: var(--control-height); padding: var(--space-4) var(--space-4) var(--space-4) var(--space-12); border: 1px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-card); }
+.audience-condition-group { --color-hover: var(--color-well-hover); grid-column: 1 / 4; display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); min-width: 0; min-height: var(--control-height); padding: var(--space-4) var(--space-4) var(--space-4) var(--space-12); border: 1px solid transparent; border-radius: var(--radius-md); background: var(--color-card); }
+.audience-condition-group:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.audience-condition-group:where(:focus-visible) { border-color: var(--color-border-muted); }
 .audience-condition-group > .ui-button { flex-shrink: 0; }
 .ui-textarea.audience-json { --textarea-leading: var(--leading-xs); font-family: var(--font-code); font-size: var(--text-xs); }
 @media (pointer: coarse), (max-width: 640px) { .ui-textarea.audience-json { --textarea-leading: var(--leading-lg); font-size: var(--text-lg); } }

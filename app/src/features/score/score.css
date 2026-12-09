@@ -6,12 +6,16 @@
    loads. In the bar it is words in a slot, not a card (styles/app.css, .topbar-score). */
 .score-card {
   display: flex; flex-direction: column; justify-content: space-between; width: 100%; height: 64px; padding: var(--space-12) var(--space-12) var(--space-8); overflow: hidden;
-  border: 1px solid var(--color-border-muted); border-radius: var(--radius-md); background-color: var(--color-card);
+  border: 1px solid transparent; border-radius: var(--radius-md); background-color: var(--color-card);
   color: var(--color-text); font: inherit; text-align: left; text-decoration: none; font-variant-numeric: tabular-nums;
   transition: transform 160ms var(--ease-out-strong);
 }
-/* The bar's item keeps its own look (styles/app.css, .topbar-score): no card of its own. */
+.score-card:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.score-card:where(:focus-visible) { border-color: var(--color-border-muted); }
+/* The bar's item keeps its own look (styles/app.css, .topbar-score): no card of its own, so no edge. The edge's line is
+   removed only while the button shows no keyboard focus: with focus the outline is the focus ring's, as everywhere. */
 .topbar-score > .score-card { border: 0; }
+.topbar-score > .score-card:where(:not(:focus-visible)) { outline: 0; }
 :is(a, button).score-card { cursor: pointer; }
 :is(a, button).score-card:active { transform: scale(.98); }
 @media (hover: hover) and (pointer: fine) { :is(a, button).score-card:hover { background-color: var(--score-neutral-hover); } }

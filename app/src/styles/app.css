@@ -80,6 +80,8 @@ html[data-privacy='on']:not([data-peek]) .private-field:not(:focus)::placeholder
 .quota-meter { display: block; height: 3px; width: 100%; border-radius: var(--radius-2xs); background: var(--color-layer-2); overflow: hidden; }
 .page-surface > :is(.stack, .audience-page, .ui-loading-layout) { flex: 1; }
 .page-surface > .stack { gap: var(--page-gap); }
+/* The page's header keeps the Console's 28px over what follows it in a stack. */
+.page-surface > .stack > .ui-page-header { margin-bottom: calc(var(--page-head-gap) - var(--page-gap)); }
 .page-surface > .stack > .section { margin-block: 0; }
 /* Route transitions: a new page (or a skeleton giving way to content) crossfades in 120 ms. Opacity only, no movement. */
 .page-surface > * { animation: section-enter 120ms ease-out both; }
@@ -247,9 +249,10 @@ html[data-privacy='on']:not([data-peek]) .private-field:not(:focus)::placeholder
 .account-switcher__workspace { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* Initials on a small rounded square: in the menu a step off the overlay, on the frame one control step off it, a step
    stronger as the trigger under it steps. */
-.account-avatar { display: inline-flex; flex: none; align-items: center; justify-content: center; border-radius: var(--radius-xs); background: var(--color-layer-3); color: var(--color-text); font-weight: var(--font-weight-medium); line-height: 1; letter-spacing: 0; }
+.account-avatar { display: inline-flex; flex: none; align-items: center; justify-content: center; border-radius: var(--radius-xs); background: var(--color-layer-3); color: var(--color-text); font-weight: var(--font-weight-medium); line-height: 1; letter-spacing: 0; text-overflow: clip; }
 .account-avatar--md { width: 28px; height: 28px; border-radius: var(--radius-sm); font-size: var(--text-xs); }
-.account-avatar--sm { width: 18px; height: 18px; font-size: var(--text-label); }
+.account-avatar--sm { width: 16px; height: 16px; border-radius: var(--radius-xs); color: var(--color-muted); font-size: var(--text-label); }
+.account-avatar--round { width: 18px; height: 18px; border-radius: 50%; color: var(--color-muted); font-size: var(--text-label); }
 .account-menu { display: flex; flex-direction: column; width: 280px; max-height: min(480px, var(--radix-dropdown-menu-content-available-height)); }
 /* Groups of the menu sit apart by a hairline across it, as every menu's do (ui.css, .ui-menu-separator). */
 .account-menu__group + .account-menu__group { margin-top: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--color-border-muted); }
@@ -317,32 +320,35 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--dock-clear); }
 .topbar__context > :is(.ui-select-trigger, select) { width: auto; max-width: min(280px, 100%); }
 .topbar__end { display: flex; flex: none; align-items: center; gap: var(--space-4); margin-left: auto; }
 .topbar :is(.ui-button, .ui-input) { font-size: var(--text-md); }
-.topbar__button { position: relative; color: var(--color-muted); }
+.topbar__button { position: relative; color: var(--color-faint); transition: background-color 85ms ease-out, color 85ms ease-out; }
+.topbar__button:focus-visible { color: var(--color-text); }
+.topbar__button:is([data-state='open'], [aria-expanded='true']) { background: var(--color-pressed); color: var(--color-text); }
 /* ⌘K: the glyph and its keys, a quiet button like the others in the bar. */
-.command-trigger { position: relative; display: flex; flex: none; align-items: center; gap: var(--space-6); height: 28px; padding: 0 var(--space-8); border: 0; border-radius: var(--radius-sm); background: var(--color-transparent); color: var(--color-muted); cursor: pointer; transition: background-color 85ms ease-out; }
-.command-trigger > .ui-kbd { height: auto; min-width: 0; padding: 0; background: none; color: inherit; font-size: var(--text-md); }
+.command-trigger { position: relative; display: flex; flex: none; align-items: center; gap: calc(var(--space-6) / 2); height: 28px; padding: 0 var(--space-8); border: 0; border-radius: var(--radius-sm); background: var(--color-transparent); color: var(--color-faint); font-size: var(--text-md); font-weight: var(--font-weight-medium); cursor: pointer; transition: background-color 85ms ease-out, color 85ms ease-out; }
+.command-trigger > .ui-kbd { height: auto; min-width: 0; padding: 0 calc(var(--space-6) / 2); background: none; color: inherit; font-size: var(--text-md); font-weight: var(--font-weight-medium); }
 @media (hover: hover) and (pointer: fine) { :is(.command-trigger, .topbar__button):hover { background: var(--color-hover); color: var(--color-text); } }
+.command-trigger:focus-visible { color: var(--color-text); }
 :is(.command-trigger, .topbar__button):active { background: var(--color-pressed); }
 @media (pointer: coarse) { :is(.command-trigger, .topbar__button)::after { content: ''; position: absolute; inset: calc(-1 * var(--space-8)) calc(-1 * var(--space-2)); } }
-/* The account and workspace switcher (components/AccountSwitcher.tsx), in the bar: the signed-in person's initials, the
-   workspace's name and a chevron, with no box of its own until it is pointed at or open. */
-.account-switcher { --input-pad-x: var(--space-8); width: auto; max-width: min(280px, 100%); gap: var(--space-8); border-color: var(--color-transparent); background: var(--color-transparent); color: var(--color-muted); font-weight: var(--font-weight-medium); }
+/* The workspace switcher (components/AccountSwitcher.tsx), in the bar: the workspace's initials, name and chevron,
+   with no box of its own until it is pointed at or open. */
+.account-switcher { display: flex; align-items: center; width: auto; max-width: min(280px, 100%); height: var(--control-height); gap: var(--space-8); padding: var(--space-4) var(--space-8) var(--space-4) var(--space-6); border: 0; border-radius: var(--radius-sm); background: var(--color-transparent); color: var(--color-faint); font: inherit; font-size: var(--text-md); font-weight: var(--font-weight-medium); line-height: var(--leading-xs); cursor: pointer; transition: background-color 85ms ease-out, color 85ms ease-out; }
 .account-switcher:disabled { opacity: 1; }
 @media (hover: hover) and (pointer: fine) { .account-switcher:hover:not(:disabled) { background-color: var(--color-hover); color: var(--color-text); } }
 .account-switcher[data-state='open'] { background-color: var(--color-pressed); color: var(--color-text); }
-.account-switcher:is(:focus, :focus-visible) { border-color: var(--color-transparent); }
-.account-switcher:focus-visible { outline: var(--focus-width) solid var(--color-focus); outline-offset: 2px; }
+.account-switcher:focus-visible { color: var(--color-text); outline: var(--focus-width) solid var(--color-focus); outline-offset: 2px; }
 /* The sender score in the bar (features/score, SidebarScore): its label, figure and grade on one 28px line, in a slot of
    one width in every state. Its move, its bar and the line that stands in before a first grade are in the explainer it opens. */
 .topbar-score { flex: none; width: 160px; height: 28px; }
-.topbar-score > .score-card { flex-direction: row; align-items: center; justify-content: flex-end; gap: var(--space-6); height: 28px; padding: 0 var(--space-8); background-color: var(--color-transparent); color: var(--color-muted); transition: background-color 85ms ease-out; }
-.topbar-score > :is(a, button).score-card:active { transform: none; background-color: var(--color-pressed); }
-@media (hover: hover) and (pointer: fine) { .topbar-score > :is(a, button).score-card:hover { background-color: var(--color-hover); } }
+.topbar-score > .score-card { flex-direction: row; align-items: center; justify-content: flex-end; gap: var(--space-6); height: 28px; padding: 0 var(--space-8); border-radius: var(--radius-sm); background-color: var(--color-transparent); color: var(--color-faint); font-size: var(--text-md); font-weight: var(--font-weight-medium); transition: background-color 85ms ease-out, color 85ms ease-out; }
+.topbar-score > :is(a, button).score-card:active { transform: none; background-color: var(--color-pressed); color: var(--color-text); }
+@media (hover: hover) and (pointer: fine) { .topbar-score > :is(a, button).score-card:hover { background-color: var(--color-hover); color: var(--color-text); } }
+.topbar-score > :is(a, button).score-card:focus-visible { background-color: var(--color-hover); color: var(--color-text); }
 .topbar-score > .score-card[data-loading] { background-color: var(--color-skeleton); }
 .topbar-score .score-card__head { display: contents; }
-.topbar-score .score-card__label { flex: none; order: 1; font-size: var(--text-md); font-weight: var(--font-weight-medium); }
+.topbar-score .score-card__label { flex: none; order: 1; color: inherit; font-size: var(--text-md); font-weight: var(--font-weight-medium); }
 .topbar-score .score-card__row { order: 2; height: auto; }
-.topbar-score .score-card__figure b { font-size: var(--text-md); line-height: 16px; font-weight: var(--font-weight-medium); letter-spacing: 0; }
+.topbar-score .score-card__figure b { color: inherit; font-size: var(--text-md); line-height: 16px; font-weight: var(--font-weight-medium); letter-spacing: 0; }
 .topbar-score .score-card__status { order: 3; }
 .topbar-score :is(.score-card__note, .score-card__pending) { display: none; }
 .app-panel { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border-radius: var(--radius-panel) var(--radius-panel) var(--radius-panel-end) var(--radius-panel-end); background: var(--color-surface); box-shadow: var(--shadow-panel); }
@@ -352,7 +358,8 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--dock-clear); }
    under its words, on the row's own line. A tab is always as wide as its words set medium (its title's ::after), so
    choosing one moves no other. Pointed at, a tab lights behind its button. */
 .app-tabs { position: relative; flex: none; display: flex; align-items: flex-end; gap: var(--space-16); height: var(--tabs-height); padding: 0 var(--space-24) 0 var(--space-8); }
-.app-tabs::after { content: ''; position: absolute; inset: auto 0 .25px; height: .5px; background: var(--color-border-strong); pointer-events: none; }
+/* The row's one line: a hairline, on a 2x screen a quarter pixel up from the row's edge as the Console's is. */
+.app-tabs::after { content: ''; position: absolute; inset: auto 0 calc(var(--hairline-rest) / 2); height: var(--hairline); background: var(--color-border-strong); pointer-events: none; }
 /* A row too long for its width scrolls sideways: the end with more beyond it fades over 48px (a whole short word, so
    it reads as a fade and not a cut), and More, at the row's end, lists the pages out of view. */
 .app-tabs__list[data-more-left] { --fade-left: 48px; }
@@ -381,18 +388,20 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--dock-clear); }
    padding, fill or line): with no notice, or one a reader's browser hides (a content blocker's cosmetic filter), there
    is no band and no second line under the tabs. */
 .app-notices { flex: none; display: flex; flex-direction: column; }
+.app-notices > :is(.standing-banner, .page-notice):where(:not(:focus-visible)) { outline: 0; }
 .app-notices > :is(.standing-banner, .page-notice) { margin: 0; border: 0; border-bottom: 1px solid var(--color-border-muted); border-radius: 0; background: var(--color-layer-1); }
 .app-notices > .standing-banner { padding: var(--space-8) var(--space-24); }
 .app-notices > .page-notice { padding: var(--space-2) var(--space-16); }
+.app-notices > .page-notice > .ui-alert:where(:not(:focus-visible)) { outline: 0; }
 .app-notices > .page-notice > .ui-alert { border: 0; background: none; padding-inline: var(--space-8); }
 /* The page: it scrolls inside the panel, under the tabs. Every page sits 64px under the tabs (32px on a phone) in one
    column of one width (--page-width, at most 1376px), centred in the panel and never closer than 64px to its sides (16px on a
    phone): pages with a side selector or a rail keep them inside that width, so every page shares two edges. */
-.page-surface { position: relative; display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; padding: var(--page-pad-top) max(var(--page-pad-x), calc((100% - var(--page-width)) / 2)) var(--page-pad-bottom); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; background: var(--color-surface); }
+.page-surface { position: relative; display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; padding: var(--page-pad-top) var(--page-inset-end) var(--page-pad-bottom) var(--page-inset-start); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; background: var(--color-surface); }
 /* Outside the dashboard's panel (an invitation's review) a page is the window's height. */
 :not(.app-panel) > .page-surface:not(.onboarding-surface) { height: 100dvh; }
 /* More (ShellMenu): the shell's actions, then its foot (the legal links, privacy mode, SES's quota). */
-.shell-menu { width: 240px; }
+.shell-menu { width: 240px; max-height: var(--radix-dropdown-menu-content-available-height); overflow-y: auto; }
 .shell-menu__footer { display: flex; flex-direction: column; }
 .shell-menu__footer > .legal-footer-links { padding: var(--space-2) var(--space-12); }
 .shell-menu__footer > .privacy-toggle { min-height: var(--control-height); padding: var(--space-4) var(--space-12); border-radius: var(--radius-xs); font-size: var(--text-md); }
@@ -422,11 +431,15 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--dock-clear); }
 /* A phone scrolls the document: Tab brings a control clear of the window's edge and its ring. */
 html:has(.app-shell--compact) { scroll-padding-bottom: calc(env(safe-area-inset-bottom) + var(--focus-reach)); }
 /* More as a sheet: Connect your agent, the theme, Help and Sign out, then the foot and the sender score card. */
+.more-sheet__account { display: flex; align-items: center; min-width: 0; margin-bottom: var(--space-8); padding: var(--space-4) var(--space-4) var(--space-12); border-bottom: 1px solid var(--color-border-muted); color: var(--color-muted); font-size: var(--text-xs); line-height: var(--leading-xs); cursor: default; user-select: none; }
 .more-sheet__links { display: flex; flex-direction: column; margin: 0 calc(-1 * var(--focus-reach)); }
+.more-sheet__account-actions { margin-top: var(--space-12); padding-top: var(--space-8); border-top: 1px solid var(--color-border-muted); }
 .more-sheet__link { display: flex; align-items: center; gap: var(--space-12); width: 100%; min-height: 52px; margin: 0; padding-inline: calc(var(--space-8) - var(--focus-reach)); border: 0; border-radius: var(--radius-sm); background: none; color: var(--color-text); font: inherit; font-size: var(--text-lg); text-align: left; text-decoration: none; cursor: pointer; }
 .more-sheet__link:focus-visible { background: var(--color-hover); outline: none; }
 .more-sheet__link:active { background: var(--color-pressed); }
+.more-sheet__link--danger { color: var(--color-danger); }
 .more-sheet__icon { display: grid; place-items: center; width: 28px; color: var(--color-muted); }
+.more-sheet__link--danger .more-sheet__icon { color: var(--color-danger); }
 .more-sheet__icon svg { width: 20px; height: 20px; stroke-width: 1.6; }
 .more-sheet__footer { display: flex; flex-direction: column; gap: 0; margin-top: var(--space-16); padding-top: var(--space-8); border-top: 1px solid var(--color-border-muted); }
 .more-sheet__footer .legal-footer-links a { display: flex; align-items: center; min-height: 44px; }
@@ -441,13 +454,15 @@ html:has(.app-shell--compact) { scroll-padding-bottom: calc(env(safe-area-inset-
    agent's waiting card) sit: 24px off the window's edges, 12px and the safe area on the compact shell and Get started. */
 :root { --dock-right: calc(var(--frame-pad) + var(--space-16)); --dock-clear: calc(var(--frame-pad) + var(--space-16)); }
 :root:has(.app-shell--compact, .onboarding-shell) { --dock-right: calc(env(safe-area-inset-right) + var(--space-12)); --dock-clear: calc(env(safe-area-inset-bottom) + var(--space-12)); }
-.ui-button.support-launcher { position: relative; gap: var(--space-6); height: 28px; padding: 0 var(--space-8); color: var(--color-muted); font-size: var(--text-md); }
-.ui-button.support-launcher[aria-expanded='true'] { background: var(--color-pressed); color: var(--color-text); }
+.ui-button.ui-button--ghost.support-launcher { position: relative; gap: var(--space-6); height: 28px; padding: 0 var(--space-8); border-radius: var(--radius-sm); color: var(--color-faint); font-size: var(--text-md); font-weight: var(--font-weight-medium); transition: background-color 85ms ease-out, color 85ms ease-out; }
+@media (hover: hover) and (pointer: fine) { .ui-button.ui-button--ghost.support-launcher:hover:not(:disabled, [aria-disabled='true']) { background: var(--color-hover); color: var(--color-text); } }
+.ui-button.ui-button--ghost.support-launcher:focus-visible { color: var(--color-text); }
+.ui-button.ui-button--ghost.support-launcher[aria-expanded='true'] { background: var(--color-pressed); color: var(--color-text); }
 .support-launcher::before { content: ''; position: absolute; top: var(--space-4); right: var(--space-4); width: 6px; height: 6px; border-radius: 50%; background: var(--color-info-marker); opacity: 0; transform: scale(.4); transition: opacity 160ms ease-out, transform 240ms var(--ease-out-strong); pointer-events: none; }
 /* The chat as a phone's sheet reaches the screen's foot (there is no bar under it any more). */
 .app-shell--compact .support-panel--sheet { bottom: var(--keyboard-inset, 0px); }
 /* The sender score before a first grade: its label and a dash, so the item never reads as cut short. */
-.topbar-score > .score-card:not(:has(.score-card__row), [data-loading])::after { content: '–'; order: 2; color: var(--color-faint); font-size: var(--text-md); line-height: 16px; }
+.topbar-score > .score-card:not(:has(.score-card__row), [data-loading])::after { content: '–'; order: 2; color: inherit; font-size: var(--text-md); line-height: 16px; }
 /* The focus ring is for someone moving with the keyboard (lib/focus.ts): until Tab or an arrow is pressed, and again
    after a click or any other key (Escape closing a menu, Enter on a button), focus is handed on without a ring. */
 :root[data-focus-quiet] :focus-visible, :root[data-focus-quiet] :focus-visible::before { outline-color: var(--color-transparent) !important; }
