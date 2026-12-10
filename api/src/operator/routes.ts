@@ -19,6 +19,7 @@ import { ScreenComparison, screenComparison } from '../screening/comparison.js';
 import { diskAlertSetup } from './disk-alert.js';
 import { registerOperatorLists } from './lists.js';
 import { registerMxLevers } from './mx-levers.js';
+import { registerOperatorReparseAppended } from './reparse-appended.js';
 
 // The operator API: Anomaly staff with a platform role act on any Hosted workspace through one audited path. The
 // /operator dashboard area, Ryan's support platform (phase 2) and scripts are its clients. Roles live in
@@ -241,6 +242,7 @@ export const hostedWorkspaceOf = (db: DbExecutor, id: string) => hostedWorkspace
 export function registerOperator(app: App) {
   registerOperatorLists(app);
   registerMxLevers(app);
+  registerOperatorReparseAppended(app);
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'post', path: '/v1/operator/users/{userId}/workspaces', operationId: 'operatorCreateWorkspaceForUser',
     description: `Create a workspace owned and sponsored by a user, bypassing non-staff Hosted eligibility (the hard cap of ${maxOwnedWorkspaces} owned workspaces still applies).`,
     request: { params: z.object({ userId: z.string().min(1).max(100) }), headers: z.object({ 'Idempotency-Key': Mutation['Idempotency-Key'] }), body: json(z.object({ name: z.string().trim().min(1).max(120) }).strict()) },

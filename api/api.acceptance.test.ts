@@ -4815,7 +4815,220 @@ test('mail gateway: APPEND parses text, html, snippet and search per ingest rule
   assert.deepEqual([hugeRow.text, hugeRow.html, hugeRow.snippet, hugeRow.body_truncated, hugeRow.status], [null, null, '', true, 'unparsed']);
   assert.equal(hugeRow.verdicts.fields, true);
   assert.deepEqual((await rpc({ op: 'search', kid, folder: 'inbox', field: 'subject', term: 'huge attachment' })).body, [hugeUid]);
+});
+// Staff-only operator action: synchronously re-parse empty IMAP APPEND rows for one workspace (cursor-paged, audited).
+test('operator: reparse-appended-mail fills one workspace, pages by cursor, leaves unreadable rows untouched, and refuses non-staff', async t => {
+  if (!fixtureWorker) return t.skip('requires isolated loopback storage and simulated SES');
+  const { drizzle } = await import('drizzle-orm/node-postgres');
+  const { mailKey } = await import('./src/mailbox/objects.js');
+  const db = await fixtureDatabase(t), pool = new pg.Pool({ connectionString: FIXTURE_DATABASE_URL, max: 2, connectionTimeoutMillis: 1000 });
+  t.after(() => pool.end());
+  const wid = unique('oprep'), otherWid = unique('oprep_other'), bid = unique('mbx'), otherBid = unique('mbx');
+  const origin = fixtureWorker.runtime.config.publicUrl;
+  const hash = (s: string | Uint8Array) => createHash('sha256').update(s).digest('hex');
 
+  // In-memory R2 bucket for Hosted multi-tenant mail objects.
+  const objects = new Map<string, Uint8Array>();
+  const r2Name = 'op-reparse-fixture', bucket = `r2:${r2Name}`;
+  const mailR2 = {
+    name: r2Name,
+    write: true,
+    bucket: {
+      put: async (k: string, b: Uint8Array) => { objects.set(k, new Uint8Array(b)); },
+      get: async (k: string) => {
+        const bytes = objects.get(k);
+        if (!bytes) return null;
+        return { body: new Blob([bytes as BlobPart]).stream(), size: bytes.byteLength };
+      },
+      head: async (k: string) => {
+        const bytes = objects.get(k);
+        return bytes ? { size: bytes.byteLength } : null;
+      },
+      delete: async (keys: string | string[]) => { for (const k of Array.isArray(keys) ? keys : [keys]) objects.delete(k); },
+    } as unknown as R2Bucket,
+  };
+  const rt = {
+    ...fixtureWorker.runtime,
+    db: drizzle(pool),
+    mailR2,
+    config: { ...fixtureWorker.runtime.config, multiTenant: true, workspaceId: wid },
+  };
+  const app = (await import('./src/app.js')).createApp();
+
+  // Seed two workspaces + persistent inboxes.
+  for (const [w, b] of [[wid, bid], [otherWid, otherBid]] as const) {
+    const addr = `box@${w}.invalid`;
+    await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [w]);
+    await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status) VALUES($1,$2,$1,$3,$4,'active')", [b, w, addr.split('@')[1], REGION]);
+    await db.query("INSERT INTO mailboxes(id,workspace_id,domain_id,address,kind,retention_mode) VALUES($1,$2,$1,$3,'inbox','forever')", [b, w, addr]);
+    await db.query("INSERT INTO mailbox_addresses(workspace_id,address,mailbox_id,kind) VALUES($1,$2,$3,'primary')", [w, addr, b]);
+    await db.query('INSERT INTO inbox_state(inbox_id,workspace_id,protocol_passwords) VALUES($1,$2,1)', [b, w]);
+  }
+
+  // Seed auth fixtures: staff operator (Google), operator:read (Google), operator (non-staff GitHub), regular user, API key, mailbox key.
+  const staffOp = await sessionFixture(t, { staff: true });
+  const readOp = await sessionFixture(t, { staff: true });
+  const nonStaffOp = await sessionFixture(t, { staff: false });
+  const regularUser = await sessionFixture(t, { staff: false });
+  await db.query("INSERT INTO platform_operators(user_id,role,reason) VALUES($1,'operator','reparse fixture'),($2,'operator:read','reparse fixture'),($3,'operator','reparse fixture')", [staffOp.userId, readOp.userId, nonStaffOp.userId]);
+  const apiKey = `nm_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
+  const mbxKey = `nm_mbx_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
+  await db.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) VALUES($1,$2,'cust',$3,$4,'["read","manage"]','[]')`, [unique('key'), wid, hash(apiKey), apiKey.slice(0, 14)]);
+  await db.query(`INSERT INTO mailbox_keys(id,workspace_id,name,hash,prefix,mailbox_ids,permissions) VALUES($1,$2,'mbx',$3,$4,NULL,'["read","modify"]')`, [unique('mbk'), wid, hash(mbxKey), mbxKey.slice(0, 14)]);
+  cleanup(t, async () => {
+    await db.query('DELETE FROM operator_idempotency WHERE operator_id=$1', [staffOp.userId]);
+    await db.query('DELETE FROM hosted_operator_audit WHERE workspace_id=ANY($1)', [[wid, otherWid]]);
+    await db.query('DELETE FROM workspaces WHERE id=ANY($1)', [[wid, otherWid]]);
+  });
+
+  const post = async (targetWid: string, body: Json, headers: Record<string, string>) => {
+    const res = await app.fetch(new Request(`${origin}/v1/operator/workspaces/${targetWid}/reparse-appended-mail`, {
+      method: 'POST',
+      headers: { origin, 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+    }), rt);
+    return { status: res.status, body: await res.json() as Json };
+  };
+
+  // 1. Non-staff callers are refused; unknown workspace is 404; invalid cursor is 422.
+  const expectErr = async (targetWid: string, body: Json, headers: Record<string, string>, status: number, code: string) => {
+    const r = await post(targetWid, body, headers);
+    assert.deepEqual([r.status, r.body.error?.code], [status, code]);
+  };
+  await expectErr(wid, {}, { authorization: `Bearer ${apiKey}` }, 403, 'OPERATOR_REQUIRED');
+  await expectErr(wid, {}, { authorization: `Bearer ${mbxKey}` }, 403, 'OPERATOR_REQUIRED');
+  await expectErr(wid, {}, { cookie: regularUser.cookie }, 403, 'OPERATOR_REQUIRED');
+  await expectErr(wid, {}, { cookie: readOp.cookie }, 403, 'OPERATOR_REQUIRED');
+  await expectErr(wid, {}, { cookie: nonStaffOp.cookie }, 403, 'OPERATOR_REQUIRED');
+  await expectErr('ws_missing_reparse', {}, { cookie: staffOp.cookie }, 404, 'NOT_FOUND');
+  await expectErr(wid, { cursor: 'not-valid-base64-json' }, { cookie: staffOp.cookie }, 422, 'INVALID_CURSOR');
+
+  // Helper to seed a pre-fix empty appended message in a workspace.
+  const seed = async (w: string, b: string, msgId: string, raw: Buffer | null, opts: { sizeBytes?: number; flags?: string[] } = {}) => {
+    const key = mailKey(w, 'kept', b, msgId);
+    if (raw !== null) objects.set(key, new Uint8Array(raw));
+    const sz = opts.sizeBytes ?? raw?.length ?? 64;
+    await db.query(
+      "SELECT mailgw_append($1,$2,'inbox',$3,$4,NULL,'Imported','imp@example.invalid','',now(),$5,$6,$7,'{\"headerLength\":48}'::jsonb,$8::text[])",
+      [w, b, msgId, unique('thr'), sz, bucket, key, opts.flags ?? []],
+    );
+    await db.query(`UPDATE mail_messages SET verdicts=verdicts||'{"fields":true}'::jsonb WHERE workspace_id=$1 AND id=$2`, [w, msgId]);
+    return key;
+  };
+
+  // 2. Seed rows in target workspace (multipart QP, plain, empty-body, oversized) and a row in another workspace.
+  const pfx = `msg_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  const mMulti = `${pfx}_a_multi`, mPlain = `${pfx}_b_plain`, mEmpty = `${pfx}_c_empty`, mHuge = `${pfx}_d_huge`, mOther = `${pfx}_e_other`;
+  const multiRaw = Buffer.from([
+    'From: Ana <ana@example.invalid>', 'Subject: Multi', 'MIME-Version: 1.0',
+    'Content-Type: multipart/alternative; boundary="b1"', '',
+    '--b1', 'Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: quoted-printable', '',
+    'Caf=C3=A9 sapphiretoken body.', '',
+    '--b1', 'Content-Type: text/html; charset=utf-8', '', '<p>Caf&eacute; body.</p>', '--b1--',
+  ].join('\r\n'));
+  const plainRaw = Buffer.from('From: Bob <bob@example.invalid>\r\nSubject: Plain\r\n\r\nPlain imported text.\r\n');
+  const emptyRaw = Buffer.from('From: Empty <empty@example.invalid>\r\nSubject: Empty\r\n\r\n');
+  await seed(wid, bid, mMulti, multiRaw, { flags: ['\\Flagged'] });
+  await seed(wid, bid, mPlain, plainRaw, { flags: ['\\Seen'] });
+  await seed(wid, bid, mEmpty, emptyRaw);
+  await seed(wid, bid, mHuge, null, { sizeBytes: 7 * 1024 * 1024 });
+  await seed(otherWid, otherBid, mOther, Buffer.from('From: Other <o@example.invalid>\r\nSubject: Other\r\n\r\nOther workspace body.\r\n'));
+
+  const snapState = async () => ({
+    inbox: (await db.query('SELECT messages, unread, modseq::text FROM inbox_state WHERE inbox_id=$1', [bid])).rows[0],
+    entries: (await db.query('SELECT message_id, uid, role, deleted FROM inbox_entries WHERE inbox_id=$1 ORDER BY message_id', [bid])).rows,
+    links: (await db.query('SELECT message_id, thread_id, read, flags, labels, modseq::text, received_at::text FROM mailbox_messages WHERE mailbox_id=$1 ORDER BY message_id', [bid])).rows,
+    msgs: (await db.query('SELECT id, thread_id, received_at::text FROM mail_messages WHERE workspace_id=$1 ORDER BY id', [wid])).rows,
+  });
+  const before = await snapState();
+
+  const idemKey = `reparse-${randomUUID()}`;
+  const run1 = await post(wid, { reason: 'Repair imported mail for ticket #1315' }, { cookie: staffOp.cookie, 'idempotency-key': idemKey });
+  assert.equal(run1.status, 200);
+  assert.deepEqual(run1.body, { processed: 4, parsed: 3, oversized: 1, unreadable: [], nextCursor: null, remaining: 0 });
+  // Idempotency replay returns cached response; different body conflicts.
+  const replay = await post(wid, { reason: 'Repair imported mail for ticket #1315' }, { cookie: staffOp.cookie, 'idempotency-key': idemKey });
+  assert.deepEqual([replay.status, replay.body], [200, run1.body]);
+  assert.deepEqual([(await post(wid, { limit: 10 }, { cookie: staffOp.cookie, 'idempotency-key': idemKey })).status, (await post(wid, { limit: 10 }, { cookie: staffOp.cookie, 'idempotency-key': idemKey })).body.error.code], [409, 'IDEMPOTENCY_CONFLICT']);
+
+  // Target workspace rows filled; other workspace untouched; flags/UIDs/threads/timestamps/unread untouched.
+  const rowsAfter = (await db.query('SELECT id, text, html, snippet, body_truncated, status, verdicts, updated_at::text FROM mail_messages WHERE workspace_id=$1 ORDER BY id', [wid])).rows;
+  assert.equal(rowsAfter[0].text, 'Café sapphiretoken body.\n');
+  assert.equal(rowsAfter[0].html, '<p>Caf&eacute; body.</p>');
+  assert.equal(rowsAfter[0].snippet, 'Café sapphiretoken body.');
+  assert.equal(rowsAfter[1].text, 'Plain imported text.\n');
+  assert.deepEqual([rowsAfter[2].text, rowsAfter[2].verdicts.body], [null, { parsed: true }]);
+  assert.deepEqual([rowsAfter[3].text, rowsAfter[3].body_truncated, rowsAfter[3].status, rowsAfter[3].verdicts.body], [null, true, 'unparsed', { parsed: false }]);
+  assert.deepEqual(await snapState(), before);
+  const otherRow = (await db.query('SELECT text, html, (verdicts ? \'body\') AS has_body FROM mail_messages WHERE workspace_id=$1 AND id=$2', [otherWid, mOther])).rows[0];
+  assert.deepEqual(otherRow, { text: '', html: null, has_body: false }, 'other workspace must not be touched');
+
+  // Audit event records counts only (no message content).
+  const auditRow = (await db.query("SELECT action, operator_id, reason, after FROM hosted_operator_audit WHERE workspace_id=$1 AND action='operator-reparse-appended-mail'", [wid])).rows[0];
+  assert.equal(auditRow.operator_id, staffOp.userId);
+  assert.equal(auditRow.reason, 'Repair imported mail for ticket #1315');
+  assert.deepEqual(auditRow.after, { processed: 4, parsed: 3, oversized: 1, unreadableCount: 0, remaining: 0 });
+  assert.ok(!JSON.stringify(auditRow).includes('sapphiretoken'));
+
+  // 3. Second call is a strict no-op.
+  const run2 = await post(wid, {}, { cookie: staffOp.cookie });
+  assert.deepEqual([run2.status, run2.body], [200, { processed: 0, parsed: 0, oversized: 0, unreadable: [], nextCursor: null, remaining: 0 }]);
+  assert.deepEqual(
+    (await db.query('SELECT id, updated_at::text FROM mail_messages WHERE workspace_id=$1 ORDER BY id', [wid])).rows,
+    rowsAfter.map(r => ({ id: r.id, updated_at: r.updated_at })),
+  );
+
+  // 4. Unreadable rows between two good rows: good rows fill, unreadable rows reported & left untouched, retry succeeds once object exists.
+  const g1 = `${pfx}_f1_good`, badMiss = `${pfx}_f2_miss`, badSize = `${pfx}_f3_size`, g2 = `${pfx}_f4_good`;
+  await seed(wid, bid, g1, Buffer.from('From: g1@example.invalid\r\nSubject: G1\r\n\r\nGood one.\r\n'));
+  const missKey = await seed(wid, bid, badMiss, null, { sizeBytes: 64 });
+  await seed(wid, bid, badSize, Buffer.from('From: bs@example.invalid\r\nSubject: BS\r\n\r\nShort.\r\n'), { sizeBytes: 9999 });
+  await seed(wid, bid, g2, Buffer.from('From: g2@example.invalid\r\nSubject: G2\r\n\r\nGood two.\r\n'));
+
+  const runUnreadable = await post(wid, {}, { cookie: staffOp.cookie });
+  assert.equal(runUnreadable.status, 200);
+  assert.deepEqual(runUnreadable.body, {
+    processed: 4, parsed: 2, oversized: 0,
+    unreadable: [{ id: badMiss, reason: 'object_missing' }, { id: badSize, reason: 'size_mismatch' }],
+    nextCursor: null, remaining: 2,
+  });
+  const unCheck = (await db.query("SELECT id, text, (verdicts ? 'body') AS has_body FROM mail_messages WHERE workspace_id=$1 AND id=ANY($2::text[]) ORDER BY id", [wid, [g1, badMiss, badSize, g2]])).rows;
+  assert.deepEqual(unCheck, [
+    { id: g1, text: 'Good one.\n', has_body: true },
+    { id: badMiss, text: '', has_body: false },
+    { id: badSize, text: '', has_body: false },
+    { id: g2, text: 'Good two.\n', has_body: true },
+  ]);
+
+  // Restore missing object & fix size_bytes on badMiss, then retry: badMiss fills cleanly while badSize remains untouched.
+  const restoredRaw = Buffer.from('From: r@example.invalid\r\nSubject: Restored\r\n\r\nRestored body.\r\n');
+  objects.set(missKey, new Uint8Array(restoredRaw));
+  await db.query('UPDATE mail_messages SET size_bytes=$1 WHERE workspace_id=$2 AND id=$3', [restoredRaw.length, wid, badMiss]);
+  const retryUn = await post(wid, {}, { cookie: staffOp.cookie });
+  assert.deepEqual(retryUn.body, {
+    processed: 2, parsed: 1, oversized: 0,
+    unreadable: [{ id: badSize, reason: 'size_mismatch' }],
+    nextCursor: null, remaining: 1,
+  });
+  assert.equal((await db.query('SELECT text FROM mail_messages WHERE workspace_id=$1 AND id=$2', [wid, badMiss])).rows[0].text, 'Restored body.\n');
+  await db.query('DELETE FROM mail_messages WHERE workspace_id=$1 AND id=$2', [wid, badSize]);
+
+  // 5. Cursor paging: limit=2 across 5 rows pages via nextCursor until nextCursor is null.
+  const pagedIds = Array.from({ length: 5 }, (_, i) => `${pfx}_p${i}`);
+  for (const [i, id] of pagedIds.entries()) {
+    await seed(wid, bid, id, Buffer.from(`From: p${i}@example.invalid\r\nSubject: P${i}\r\n\r\nPaged body ${i}.\r\n`));
+  }
+  const p1 = await post(wid, { limit: 2 }, { cookie: staffOp.cookie });
+  assert.equal(p1.status, 200);
+  assert.equal(p1.body.processed, 2); assert.equal(p1.body.parsed, 2); assert.equal(p1.body.remaining, 3); assert.ok(typeof p1.body.nextCursor === 'string');
+  const p2 = await post(wid, { limit: 2, cursor: p1.body.nextCursor }, { cookie: staffOp.cookie });
+  assert.equal(p2.status, 200);
+  assert.equal(p2.body.processed, 2); assert.equal(p2.body.parsed, 2); assert.equal(p2.body.remaining, 1); assert.ok(typeof p2.body.nextCursor === 'string');
+  const p3 = await post(wid, { limit: 2, cursor: p2.body.nextCursor }, { cookie: staffOp.cookie });
+  assert.equal(p3.status, 200);
+  assert.deepEqual(p3.body, { processed: 1, parsed: 1, oversized: 0, unreadable: [], nextCursor: null, remaining: 0 });
+  const pagedRows = (await db.query('SELECT id, text FROM mail_messages WHERE workspace_id=$1 AND id=ANY($2::text[]) ORDER BY id', [wid, pagedIds])).rows;
+  assert.deepEqual(pagedRows, pagedIds.map((id, i) => ({ id, text: `Paged body ${i}.\n` })));
 });
 // Migration 346: the gateway closes a send-only key's sessions and drops its cached sign-ins when this names the key.
 test('send-only SMTP: revoking a key, changing what it may send or when it expires, tells the gateway; using or renaming it does not', async t => {
