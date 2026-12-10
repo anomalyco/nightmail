@@ -25,7 +25,7 @@ import { Match, RouteIcon, TargetIcon, Targets, targetName } from './parts'
 import { RulesSummary, RulesTab } from './recipes'
 import { CreatedEndpointDialog, EndpointDialog, endpointStatusLabel, endpointStatusTone, type EditableEndpoint, type Endpoint } from './ritual-connections'
 import { RouteEditor } from './routing'
-import { ReceivingBodySkeleton } from './skeletons'
+import { RECEIVING_DOCKED, ReceivingBodySkeleton } from './skeletons'
 import { actorText, useLiveVersion } from './live'
 import '../settings/settings.css'
 import './inbound.css'
@@ -88,20 +88,13 @@ function GettingStarted({ overview, onCreate }: { overview: Overview; onCreate: 
 }
 
 const EMAIL = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/
-/** The panel sits beside the list from this width; below it, it opens over the page (a full-height sheet on a phone). */
-const DOCKED = '(min-width: 1180px)'
 
-function AddressesTab({ overview, fetching, filters, setFilter, page, onPage, onCreate, onEditRoute, onBuild }: { overview: Overview; fetching: boolean; filters: { kind: KindFilter; domain: string; q: string }; setFilter: (patch: Partial<{ kind: KindFilter; domain: string; q: string }>) => void; page: number; onPage: (next: number) => void; onCreate: (address?: string) => void; onEditRoute: (r: RouteEntry) => void; onBuild: (address: InboundAddress) => void }) {
-  const { canAdminister } = useWorkspaceAccess()
-  const navigate = useNavigate()
-  const [params, setParams] = useSearchParams()
-  const docked = useMediaQuery(DOCKED)
-  const [newInbox, setNewInbox] = useState(false)
-  const [draft, type] = useSearchDraft(filters.q, value => setFilter({ q: value }))
+function addressSelection(overview: Overview, filters: { kind: KindFilter; domain: string; q: string }, params: URLSearchParams, docked: boolean) {
   const hosts = receivingDomains(overview.domains)
   const total = kindCount(overview.counts, 'all')
-  if (!overview.manage && !total && !filters.q) return <EmptyState title="No addresses to show" />
-  if (overview.manage && !hosts.length && !total) return <GettingStarted overview={overview} onCreate={() => onCreate()} />
+  if ((!overview.manage && !total && !filters.q) || (overview.manage && !hosts.length && !total)) {
+    return { hosts, total, chosen: undefined, selected: undefined, lookup: undefined, showPanel: false }
+  }
   const rows = overview.routes.data
   // A full address typed in the search opens its row, or, when it has none, where its mail would go.
   const typed = filters.q.trim().toLowerCase(), complete = EMAIL.test(typed)
@@ -110,14 +103,21 @@ function AddressesTab({ overview, fetching, filters, setFilter, page, onPage, on
   const chosen = rows.find(r => r.id === params.get('open'))
   // Beside the list, the panel always shows one: the chosen row, the typed one, or the first.
   const selected = chosen ?? exact ?? rows.find(r => r.address?.id === params.get('build')) ?? (docked && !lookup ? rows[0] : undefined)
-  const choose = (r: RouteEntry | null) => setParams(previous => { const next = new URLSearchParams(previous); if (r) next.set('open', r.id); else next.delete('open'); return next }, { replace: true })
-  // An address opens the builder when it can draw its flow, else its steps on its page; an agent inbox its own page; a
-  // wildcard or catch-all its route.
-  const edit = (r: RouteEntry) => { const own = r.address && r.kind !== 'pattern'; if (own && r.kind === 'inbox') navigate(`/receiving/inboxes/${r.address!.id}`); else if (own && builderFits(r, overview)) onBuild(r.address!); else if (own) navigate(`/receiving/addresses/${r.address!.id}?tab=flow&edit=1`); else onEditRoute(r) }
-  const showPanel = overview.manage && (!!selected || !!lookup)
+  return { hosts, total, chosen, selected, lookup, showPanel: overview.manage && (!!selected || !!lookup) }
+}
+
+function AddressesTab({ overview, fetching, filters, setFilter, page, onPage, onCreate, docked, selected, chosen, lookup, choose, panel }: { overview: Overview; fetching: boolean; filters: { kind: KindFilter; domain: string; q: string }; setFilter: (patch: Partial<{ kind: KindFilter; domain: string; q: string }>) => void; page: number; onPage: (next: number) => void; onCreate: (address?: string) => void; docked: boolean; selected?: RouteEntry; chosen?: RouteEntry; lookup?: string; choose: (r: RouteEntry | null) => void; panel: ReactNode }) {
+  const { canAdminister } = useWorkspaceAccess()
+  const navigate = useNavigate()
+  const [newInbox, setNewInbox] = useState(false)
+  const [draft, type] = useSearchDraft(filters.q, value => setFilter({ q: value }))
+  const hosts = receivingDomains(overview.domains)
+  const total = kindCount(overview.counts, 'all')
+  if (!overview.manage && !total && !filters.q) return <EmptyState title="No addresses to show" />
+  if (overview.manage && !hosts.length && !total) return <GettingStarted overview={overview} onCreate={() => onCreate()} />
+  const rows = overview.routes.data
   const empty = filters.q ? 'Nothing matches' : kinds[filters.kind].empty
   const addRule = (r: RouteEntry) => overview.manage && r.address && r.kind !== 'pattern' ? <Link className="rcv-add" to={`/receiving/rules/new?address=${encodeURIComponent(r.address.id)}`} onClick={e => e.stopPropagation()}>Add a rule</Link> : null
-  const panel = showPanel && <FlowPanel key={selected?.id ?? lookup} entry={lookup ? undefined : selected} lookup={lookup} overview={overview} onEdit={edit} onCreate={address => onCreate(address)} />
   return <div className="stack rcv-tab">
     <div className="rcv-toolbar">
       <div className="rcv-toolbar__end">
@@ -127,7 +127,7 @@ function AddressesTab({ overview, fetching, filters, setFilter, page, onPage, on
       {/* New address is the page's own action; agent inboxes add theirs while they are the filter. */}
       {canAdminister && filters.kind === 'inbox' && <div className="cluster"><ConnectAgentButton /><Button onClick={() => setNewInbox(true)}>New agent inbox</Button></div>}
     </div>
-    <div className="rcv-browse" data-docked={(docked && showPanel) || undefined}>
+    <div className="rcv-browse">
       <div className="rcv-browse__list">
         <DataTable className="rcv-table ui-table--two-line" rows={rows} rowKey={r => r.id} selectedId={docked ? selected?.id : undefined} rowLabel={r => r.match}
           onRowClick={overview.manage ? r => choose(r) : r => { const to = mailOf(r); if (to) navigate(to) }} loading={false} minRows={Math.min(8, rows.length)}
@@ -148,7 +148,6 @@ function AddressesTab({ overview, fetching, filters, setFilter, page, onPage, on
         </div>
         {!docked && lookup && panel}
       </div>
-      {docked && panel}
     </div>
     {/* Smaller screens: the chosen row's flow opens over the page, a full-height sheet on a phone. */}
     <Dialog size="lg" open={!docked && !!chosen && overview.manage} onOpenChange={open => { if (!open) choose(null) }} title="Where its mail goes">{!docked && chosen && panel}</Dialog>
@@ -279,8 +278,10 @@ function ReplyForwardingDialog({ name, open, onOpenChange }: { name: string | nu
 }
 
 export function ReceivingPage() {
+  const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   const { canAdminister } = useWorkspaceAccess()
+  const docked = useMediaQuery(RECEIVING_DOCKED)
   // A link from before a rename shows today's tab at once, and the address bar then says its name.
   const asked = params.get('tab') ?? '', legacy = legacyTab[asked]
   const tab: Tab = legacy ?? (asked === 'rules' || asked === 'destinations' ? asked : 'addresses')
@@ -359,20 +360,24 @@ export function ReceivingPage() {
   const picked = tab === 'addresses' && filters.kind !== 'all' && kindRows.some(row => row.current)
   const pickerGroups = [{ items: [{ ...sections[0]!, current: tab === 'addresses' && !picked }, ...kindRows.map(row => ({ ...row, nested: true, onSelect: () => update({ tab: 'addresses', kind: shownKinds[kindRows.indexOf(row)]!, address: null }) })), ...sections.slice(1)] }]
   const loading = !overview.error && (!data || !counts)
+  const choose = (r: RouteEntry | null) => setParams(previous => { const next = new URLSearchParams(previous); if (r) next.set('open', r.id); else next.delete('open'); return next }, { replace: true })
+  const editAddress = (r: RouteEntry) => { if (!data) return; const own = r.address && r.kind !== 'pattern'; if (own && r.kind === 'inbox') navigate(`/receiving/inboxes/${r.address!.id}`); else if (own && builderFits(r, data)) setBuilding(r.address!); else if (own) navigate(`/receiving/addresses/${r.address!.id}?tab=flow&edit=1`); else setEditing(r) }
+  const sel = data && tab === 'addresses' ? addressSelection(data, filters, params, docked) : null
+  const flowPanel = data && sel?.showPanel ? <FlowPanel key={sel.selected?.id ?? sel.lookup} entry={sel.lookup ? undefined : sel.selected} lookup={sel.lookup} overview={data} onEdit={editAddress} onCreate={address => setCreating({ address })} /> : null
   return <>
     {/* The page's one action. An address's mail is on its own page; every address's mail is in Logs. */}
     {/* Until a domain receives, the first-run steps carry the way in; a dead button here would only say no. */}
-    <SubNav label="Mail routing" busy={loading ? 'Loading receiving' : undefined}
+    <SubNav className={manage && docked ? 'rcv-frame rcv-frame--docked' : 'rcv-frame'} label="Mail routing" busy={loading ? 'Loading receiving' : undefined}
       header={<PageHeader title="Mail routing" actions={manage && (!data || receivingDomains(data.domains).length > 0) && <Button variant="primary" disabled={!data} onClick={() => setCreating({ address: '' })}>New address</Button>} />}
-      groups={groups} pickerGroups={pickerGroups}>
+      groups={groups} pickerGroups={pickerGroups} aside={docked ? flowPanel : undefined}>
       {overview.error && !data ? <ErrorState error={overview.error} onRetry={() => void overview.refetch()} />
         : !data || !counts ? <ReceivingBodySkeleton />
         : tab === 'rules' && data.manage ? <RulesTab overview={data} refresh={() => overview.refetch()} />
-        : tab === 'destinations' && data.manage ? <DestinationsTab overview={data} refresh={() => void overview.refetch()} />
-        : <AddressesTab overview={data} fetching={overview.isFetching} filters={filters} onCreate={address => setCreating({ address: address ?? '' })} onEditRoute={setEditing} onBuild={setBuilding}
-            page={pagination.page} onPage={next => pagination.onPageChange(next, data.routes.nextCursor)} setFilter={patch => update(patch)} />}
+        : tab === 'destinations' && data.manage ? <DestinationsTab overview={data} refresh={() => overview.refetch()} />
+        : <AddressesTab overview={data} fetching={overview.isFetching} filters={filters} onCreate={address => setCreating({ address: address ?? '' })}
+            page={pagination.page} onPage={next => pagination.onPageChange(next, data.routes.nextCursor)} setFilter={patch => update(patch)}
+            docked={docked} selected={sel?.selected} chosen={sel?.chosen} lookup={sel?.lookup} choose={choose} panel={flowPanel} />}
     </SubNav>
-    {data && <AddressBuilder open={!!creating} initial={creating?.address} onOpenChange={open => { if (!open) setCreating(null) }} domains={data.domains} onPattern={setPattern} />}
     {data && shown && <AddressBuilder open address={shown} rule={!building ? params.get('rule') ?? undefined : undefined} split={!building && splitParam && conditions.some(c => c.value === splitParam) ? splitParam : undefined} onOpenChange={open => { if (!open) closeBuilder() }} domains={data.domains} />}
     {editing && <RouteEditor match={editing.match} route={editing.route} version={data?.version} onClose={() => { setEditing(null); void overview.refetch() }} />}
     {pattern && <RouteEditor match={pattern} route={data?.routes.data.find(r => r.match === pattern)?.route ?? null} version={data?.version} onClose={() => { setPattern(null); void overview.refetch() }} />}

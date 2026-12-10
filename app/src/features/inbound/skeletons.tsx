@@ -2,7 +2,11 @@ import { AtSign, Send, Workflow } from 'lucide-react'
 import { useSearchParams } from 'react-router'
 import { Button, ControlSkeleton, Icon, PageHeader, Skeleton, SkeletonText, SubNav, type SubNavItem } from '../../components/ui'
 import { useWorkspaceAccess } from '../../data/context'
+import { useMediaQuery } from '../../lib/media'
 import { concepts } from './concepts'
+
+/** The flow panel hangs off the right of the centred list from this width; below it, it opens in a dialog. */
+export const RECEIVING_DOCKED = '(min-width: 1400px)'
 
 // Mail routing's loading block, shared between the route skeleton (before the inbound chunk and its CSS arrive) and the
 // page while its first overview read is in flight. Shared classes only, so nothing shifts when the feature CSS loads.
@@ -16,6 +20,7 @@ export function ReceivingBodySkeleton() {
 // Mail routing's frame as the page draws it before its overview arrives, over the page's own loading block.
 export function ReceivingRouteSkeleton() {
   const { canAdminister } = useWorkspaceAccess()
+  const docked = useMediaQuery(RECEIVING_DOCKED)
   const [params] = useSearchParams()
   const asked = params.get('tab') ?? ''
   const tab = asked === 'rules' || asked === 'rituals' ? 'rules' : asked === 'destinations' || asked === 'endpoints' ? 'destinations' : 'addresses'
@@ -26,7 +31,7 @@ export function ReceivingRouteSkeleton() {
       { id: 'destinations', label: concepts.destinations.title, lead: <Icon icon={Send} />, current: tab === 'destinations', onSelect: () => {} },
     ] : []),
   ]
-  return <SubNav label="Mail routing" busy="Loading receiving"
+  return <SubNav className={canAdminister && docked ? 'rcv-frame rcv-frame--docked' : 'rcv-frame'} label="Mail routing" busy="Loading receiving"
     header={<PageHeader title="Mail routing" actions={canAdminister && <Button variant="primary" disabled>New address</Button>} />}
     groups={[{ items }]}>
     <ReceivingBodySkeleton />

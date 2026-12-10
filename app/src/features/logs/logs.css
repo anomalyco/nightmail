@@ -148,23 +148,23 @@
 .email-detail[data-mode='stack'] .received-attachments-section { margin-top: var(--space-16); }
 /* The surface is a fixed-height flex column; headers, notices and toolbars keep their height when content overflows. */
 .page-surface .logs-page > :not(.logs-table, .logs-split) { flex-shrink: 0; }
-/* Logs' body (facets.tsx): from 1200 px the filters are the page's side selector, in every page's place: a 180px
-   column under the header, 64px from the toolbar and the stream (the split's two parts are laid out by the page's own
-   grid). Narrower, the toolbar's pickers filter instead, so each filter is on screen once. */
+/* Logs' body (facets.tsx): from 1272 px (1128 px inside the page's frame, matching SubNav) the filters hang off the
+   left of the centred table: a 180px column 64px to its left, balanced on the right so the header, toolbar and table
+   stay centred in the panel. Narrower, the toolbar's pickers filter instead, so each filter is on screen once. */
 .ui-split.logs-split { flex: 1; min-height: 0; padding: 0; }
 .logs-split > .ui-split__main { padding-left: 0; }
 .logs-split > .ui-split__main > :not(.logs-table) { flex-shrink: 0; }
-@media (max-width: 1199px) {
+@media (max-width: 1271px) {
   .ui-split.logs-split { grid-template-columns: minmax(0, 1fr); }
   .ui-split.logs-split > .ui-split__rail { display: none; }
 }
-@media (min-width: 1200px) {
-  .page-surface > .logs-page { display: grid; grid-template-columns: var(--page-select) minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); column-gap: var(--page-select-gap); }
-  .logs-page > .ui-page-header.logs-strip { grid-column: 1 / -1; }
+@media (min-width: 1272px) {
+  .page-surface > .logs-page { --logs-wing: calc(var(--page-select) + var(--page-select-gap)); display: grid; grid-template-columns: var(--logs-wing) minmax(0, 1fr) var(--logs-wing); grid-template-rows: auto auto minmax(0, 1fr); column-gap: 0; }
+  .logs-page > .ui-page-header.logs-strip { grid-column: 2; }
   .logs-page > :not(.logs-strip, .logs-split) { grid-column: 2; }
   .ui-split.logs-split { display: contents; }
   /* The selector scrolls when its list is long, so it clips: no row's fill reaches past its column. */
-  .logs-split > .ui-split__rail { grid-area: 2 / 1 / span 2; min-height: 0; padding: 0; overflow-y: auto; overscroll-behavior: contain; }
+  .logs-split > .ui-split__rail { grid-area: 2 / 1 / span 2; width: var(--page-select); justify-self: end; margin-inline-end: var(--page-select-gap); min-height: 0; padding: 0; overflow-y: auto; overscroll-behavior: contain; }
   .logs-split > .ui-split__main { grid-area: 3 / 2; }
   .logs-page .logs-filter { display: none; }
 }

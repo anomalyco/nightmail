@@ -377,7 +377,7 @@ button.glass-event__link { width: 100%; border: 0; background: none; font: inher
   .glass-feed { position: static; height: auto; min-height: 0; }
   .glass-feed__list { flex: none; height: calc(12 * var(--row-height)); overflow: hidden; }
 }
-@container subnav (max-width: 1344px) {
+@container subnav (max-width: 1368px) {
   .glass-board { grid-template-columns: minmax(0, 1fr); }
   .glass-feed { position: static; height: auto; min-height: 0; }
   .glass-feed__list { flex: none; height: calc(12 * var(--row-height)); overflow: hidden; }

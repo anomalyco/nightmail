@@ -29,14 +29,16 @@
 
 /* Standalone: the bar says Docs, so the column has no title of its own. The contents are 264 px across: their labels
    stand on the wordmark's left edge (24 px), and the page starts 48 px past them, on one left edge for every page. */
-.docs-page .ui-subnav-layout { --subnav-width: 264px; column-gap: 0; }
+.docs-page .ui-subnav-layout { --subnav-width: 264px; --subnav-gap: 0px; grid-template-columns: var(--subnav-width) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); grid-template-areas: 'title main' 'nav main'; column-gap: 0; }
 .docs-page .ui-subnav__title { display: none; }
-.docs-page .ui-subnav { top: var(--docs-top); height: calc(100dvh - var(--docs-top)); max-height: none; padding: var(--space-16) var(--space-16) 0 var(--space-24); }
+.docs-page .ui-subnav { display: flex; width: auto; justify-self: stretch; margin-inline-end: 0; top: var(--docs-top); height: calc(100dvh - var(--docs-top)); max-height: none; padding: var(--space-16) var(--space-16) 0 var(--space-24); }
+.docs-page .ui-subnav__picker { display: none; }
 .docs-page .ui-subnav-main { padding: var(--space-40) var(--space-24) calc(2 * var(--space-40)) calc(2 * var(--space-24)); }
 .docs-page .docs-operation { margin-inline: 0; }
 .docs-page .ui-subnav-main [id] { scroll-margin-top: calc(var(--docs-top) + var(--space-16)); }
 @container subnav (width < 880px) {
-  .docs-page .ui-subnav-layout { row-gap: 0; }
-  .docs-page .ui-subnav__picker { padding: var(--space-16) var(--space-16) 0; }
+  .docs-page .ui-subnav-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: 'title' 'picker' 'main'; row-gap: 0; }
+  .docs-page .ui-subnav { display: none; }
+  .docs-page .ui-subnav__picker { display: block; padding: var(--space-16) var(--space-16) 0; }
   .docs-page .ui-subnav-main { padding: var(--space-28) var(--space-16) var(--space-40); }
 }
