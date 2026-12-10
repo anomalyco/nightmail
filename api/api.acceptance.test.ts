@@ -4683,6 +4683,140 @@ test('mail gateway: quota, deleted counts, expunges alone and a conditional flag
   await db.query('SELECT inbox_revoke_password($1,$2,$3)',[wid,bid,kid]);
   assert.equal((await rpc({op:'quota',kid})).status,403);
 });
+// Issue #1315: IMAP APPEND parses bodies with the inbound ingest parser and limits.
+test('mail gateway: APPEND parses text, html, snippet and search per ingest rules', async t => {
+  if (!fixtureWorker) return t.skip('requires isolated loopback storage and simulated SES');
+  const { drizzle } = await import('drizzle-orm/node-postgres');
+  const { extractParsedBody, parseInboundMime } = await import('./src/mailbox/ingest/pipeline.js');
+  const db = await fixtureDatabase(t), pool = new pg.Pool({ connectionString: FIXTURE_DATABASE_URL, max: 2, connectionTimeoutMillis: 1000 });
+  t.after(() => pool.end());
+  const wid = unique('imapb'), bid = unique('mbx'), kid = 'app_' + randomUUID(), address = `box@${wid}.invalid`, key = randomUUID();
+  const apiKey = `nm_${randomUUID().replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`;
+  const rt = { ...fixtureWorker.runtime, db: drizzle(pool), config: { ...fixtureWorker.runtime.config, workspaceId: wid, mailGatewayToken: key } };
+  const hash = (s: string | Uint8Array) => createHash('sha256').update(s).digest('hex');
+  await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [wid]);
+  await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status) VALUES($1,$2,$1,$3,$4,'active')", [bid, wid, address.split('@')[1], REGION]);
+  await db.query("INSERT INTO mailboxes(id,workspace_id,domain_id,address,kind,retention_mode) VALUES($1,$2,$1,$3,'inbox','forever')", [bid, wid, address]);
+  await db.query("INSERT INTO mailbox_addresses(workspace_id,address,mailbox_id,kind) VALUES($1,$2,$3,'primary')", [wid, address, bid]);
+  await db.query('INSERT INTO inbox_state(inbox_id,workspace_id,protocol_passwords) VALUES($1,$2,1)', [bid, wid]);
+  await db.query("INSERT INTO inbox_app_passwords(id,inbox_id,name,hash,protocols) VALUES($1,$2,'fixture',$1,ARRAY['imap'])", [kid, bid]);
+  await db.query(`INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) VALUES($1,$2,'append-body',$3,$4,'["read","manage"]','[]')`, [unique('key'), wid, hash(apiKey), apiKey.slice(0, 14)]);
+  const path = '/internal/v1/mail', app = (await import('./src/app.js')).createApp();
+  const rpc = async (body: Json) => {
+    const raw = JSON.stringify(body), ts = String(Math.floor(Date.now() / 1000)), scope = hash(kid), digest = hash(raw);
+    const res = await app.fetch(new Request('http://127.0.0.1' + path, { method: 'POST', body: raw, headers: { 'x-bane-content': digest, 'x-bane-timestamp': ts, 'x-bane-scope': scope, 'x-bane-signature': createHmac('sha256', key).update(['POST', path, ts, digest, scope].join('\n')).digest('hex') } }), rt);
+    return { status: res.status, body: await res.json() as Json };
+  };
+  const append = async (raw: Buffer, flags: string[] = [], date = new Date().toISOString()) => {
+    const meta = Buffer.from(JSON.stringify({ kid, folder: 'inbox', date, flags, size: raw.length })).toString('base64'), ts = String(Math.floor(Date.now() / 1000)), scope = hash(kid), digest = hash(raw);
+    const res = await app.fetch(new Request('http://127.0.0.1' + path, { method: 'POST', body: raw, duplex: 'half', headers: { 'x-bane-append': meta, 'content-length': String(raw.length), 'x-bane-content': digest, 'x-bane-timestamp': ts, 'x-bane-scope': scope, 'x-bane-signature': createHmac('sha256', key).update(['POST', path, ts, digest, scope, hash(meta)].join('\n')).digest('hex') } } as RequestInit), rt);
+    assert.equal(res.status, 200);
+    return (await res.json() as Json).pairs[0][1] as number;
+  };
+  const apiGet = async (p: string) => {
+    const res = await app.fetch(new Request('http://127.0.0.1' + p, { headers: { authorization: `Bearer ${apiKey}` } }), rt);
+    assert.equal(res.status, 200, `${p}: ${res.status}`);
+    return await res.json() as Json;
+  };
+  const msgByUid = async (uid: number) => (await db.query("SELECT m.id,m.thread_id,m.text,m.html,m.snippet,m.body_truncated,m.status,m.mime,m.headers,m.verdicts FROM mail_messages m JOIN inbox_entries e ON e.message_id=m.id WHERE m.workspace_id=$1 AND e.inbox_id=$2 AND e.role='inbox' AND e.uid=$3", [wid, bid, uid])).rows[0];
+
+  // 1. Multipart/alternative quoted-printable message + single-part text/plain + HTML-only.
+  const multiRaw = Buffer.from([
+    'From: Ana Sender <ana@example.invalid>',
+    'To: Bob <bob@example.invalid>',
+    'Subject: =?utf-8?q?Caf=C3=A9_notes?=',
+    'Message-ID: <multi-1315@example.invalid>',
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/alternative; boundary="alt-1315"',
+    '',
+    '--alt-1315',
+    'Content-Type: text/plain; charset=utf-8',
+    'Content-Transfer-Encoding: quoted-printable',
+    '',
+    'Caf=C3=A9 quarterly update:=20',
+    'revenue=3D100% and quartzneedle token.',
+    '',
+    '--alt-1315',
+    'Content-Type: text/html; charset=utf-8',
+    'Content-Transfer-Encoding: quoted-printable',
+    '',
+    '<p>Caf=C3=A9 <b>quarterly</b> update: revenue=3D100%.</p>',
+    '--alt-1315--',
+  ].join('\r\n'));
+  const plainRaw = Buffer.from('From: Carl <carl@example.invalid>\r\nTo: Bob <bob@example.invalid>\r\nSubject: Plain note\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSimple plain body with velvetcompass.\r\n');
+  const htmlOnlyRaw = Buffer.from('From: Dana <dana@example.invalid>\r\nTo: Bob <bob@example.invalid>\r\nSubject: Html only\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<div><p>Rendered HTML fallback paragraph.</p></div>\r\n');
+
+  const expectedMulti = extractParsedBody(await parseInboundMime(multiRaw), multiRaw);
+  const expectedPlain = extractParsedBody(await parseInboundMime(plainRaw), plainRaw);
+  const expectedHtml = extractParsedBody(await parseInboundMime(htmlOnlyRaw), htmlOnlyRaw);
+
+  const multiUid = await append(multiRaw);
+  const plainUid = await append(plainRaw);
+  const htmlUid = await append(htmlOnlyRaw);
+
+  const multiRow = await msgByUid(multiUid), plainRow = await msgByUid(plainUid), htmlRow = await msgByUid(htmlUid);
+  assert.deepEqual([multiRow.text, multiRow.html, multiRow.snippet, multiRow.body_truncated, multiRow.status], [expectedMulti.text, expectedMulti.html, expectedMulti.snippet, false, 'received']);
+  assert.deepEqual([plainRow.text, plainRow.html, plainRow.snippet, plainRow.body_truncated, plainRow.status], [expectedPlain.text, expectedPlain.html, expectedPlain.snippet, false, 'received']);
+  assert.deepEqual([htmlRow.text, htmlRow.html, htmlRow.snippet, htmlRow.body_truncated, htmlRow.status], [null, expectedHtml.html, expectedHtml.snippet, false, 'received']);
+  assert.equal(multiRow.mime?.type, 'multipart/alternative');
+  assert.equal(multiRow.mime?.parts?.length, 2);
+  assert.ok(Array.isArray(multiRow.headers) && multiRow.headers.length > 0);
+
+  // Visible through GET /v1/inbound/threads, GET /v1/inbound/messages/{id}?includeHtml=true, and full-text search.
+  const threads = await apiGet('/v1/inbound/threads');
+  const multiThread = threads.data.find((x: Json) => x.id === multiRow.thread_id);
+  const plainThread = threads.data.find((x: Json) => x.id === plainRow.thread_id);
+  const htmlThread = threads.data.find((x: Json) => x.id === htmlRow.thread_id);
+  assert.equal(multiThread?.snippet, expectedMulti.snippet);
+  assert.equal(plainThread?.snippet, expectedPlain.snippet);
+  assert.equal(htmlThread?.snippet, expectedHtml.snippet);
+
+  const multiDetail = await apiGet(`/v1/inbound/messages/${multiRow.id}?includeHtml=true`);
+  assert.equal(multiDetail.text, expectedMulti.text);
+  assert.equal(multiDetail.html, expectedMulti.html);
+  assert.equal(multiDetail.snippet, expectedMulti.snippet);
+  assert.ok(multiDetail.replyText.includes('Café quarterly update'));
+  assert.equal(multiDetail.bodyTruncated, false);
+  const plainDetail = await apiGet(`/v1/inbound/messages/${plainRow.id}?includeHtml=true`);
+  assert.equal(plainDetail.text, expectedPlain.text);
+  assert.equal(plainDetail.html, null);
+  assert.equal(plainDetail.snippet, expectedPlain.snippet);
+  assert.ok(plainDetail.replyText.includes('velvetcompass'));
+  const htmlDetail = await apiGet(`/v1/inbound/messages/${htmlRow.id}?includeHtml=true`);
+  assert.ok(htmlDetail.text.includes('Rendered HTML fallback paragraph.'));
+  assert.equal(htmlDetail.html, expectedHtml.html);
+
+  // Full-text search column (`search` generated tsvector) indexes appended body text.
+  const searchMulti = await apiGet('/v1/inbound/messages?q=quartzneedle');
+  assert.deepEqual(searchMulti.data.map((m: Json) => m.id), [multiRow.id]);
+  const searchPlain = await apiGet('/v1/inbound/messages?q=velvetcompass');
+  assert.deepEqual(searchPlain.data.map((m: Json) => m.id), [plainRow.id]);
+
+  // 2. Oversized body (> 1,000,000 chars within 6 MiB PARSE_LIMIT) -> truncated per ingest BODY_LIMIT rule.
+  const longBody = 'B'.repeat(1_050_000);
+  const longBodyRaw = Buffer.from(`From: Long <long@example.invalid>\r\nSubject: Long Body\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${longBody}\r\n`);
+  const expectedLong = extractParsedBody(await parseInboundMime(longBodyRaw), longBodyRaw);
+  const longUid = await append(longBodyRaw);
+  const longRow = await msgByUid(longUid);
+  assert.equal(longRow.text.length, 1_000_000);
+  assert.equal(longRow.text, expectedLong.text);
+  assert.equal(longRow.snippet, expectedLong.snippet);
+  assert.equal(longRow.body_truncated, true);
+  assert.equal(longRow.status, 'received');
+  const longDetail = await apiGet(`/v1/inbound/messages/${longRow.id}`);
+  assert.equal(longDetail.bodyTruncated, true);
+  assert.equal(longDetail.text.length, 1_000_000);
+
+  // 3. Oversized raw message (> 6 MiB PARSE_LIMIT) -> body unparsed/truncated per ingest rule, headers still searchable.
+  const hugeHead = 'From: Huge <huge@example.invalid>\r\nSubject: Huge Attachment Mail\r\nContent-Type: text/plain\r\n\r\n';
+  const hugeRaw = Buffer.concat([Buffer.from(hugeHead), Buffer.alloc(6 * 1024 * 1024 + 4096, 'Z')]);
+  const hugeUid = await append(hugeRaw);
+  const hugeRow = await msgByUid(hugeUid);
+  assert.deepEqual([hugeRow.text, hugeRow.html, hugeRow.snippet, hugeRow.body_truncated, hugeRow.status], [null, null, '', true, 'unparsed']);
+  assert.equal(hugeRow.verdicts.fields, true);
+  assert.deepEqual((await rpc({ op: 'search', kid, folder: 'inbox', field: 'subject', term: 'huge attachment' })).body, [hugeUid]);
+
+});
 // Migration 346: the gateway closes a send-only key's sessions and drops its cached sign-ins when this names the key.
 test('send-only SMTP: revoking a key, changing what it may send or when it expires, tells the gateway; using or renaming it does not', async t => {
   const listener = await fixtureDatabase(t), db = await fixtureDatabase(t), heard: string[] = [];
