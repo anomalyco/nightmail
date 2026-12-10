@@ -1354,8 +1354,10 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
     const text = (m.text || (m.html ? htmlToPlain(m.html) : '')).slice(0, FORWARD_BODY);
     const rich = m.html ? safeForwardHtml(m.html) : null;
     const footer = `<div style="margin-top:24px;padding-top:8px;border-top:1px solid #ddd;color:#666;font-size:12px">Forwarded by ${escapeHtml(senderAddress)}.${notes ? ' ' + escapeHtml(notes) : ''} <a href="${escapeHtml(stopUrl)}">Stop these forwards</a></div>`;
-    const sendForwardMail = (msg: Omit<Parameters<typeof sendFromMailbox>[2], 'mailbox'>) =>
-      box ? sendFromMailbox(runtime, tx, { ...msg, mailbox: box }) : sendFromDomain(runtime, tx, msg);
+    const sendForwardMail = (msg: Omit<Parameters<typeof sendFromMailbox>[2], 'mailbox'>) => {
+      const forwarded = { ...msg, forwardedCopy: true as const };
+      return box ? sendFromMailbox(runtime, tx, { ...forwarded, mailbox: box }) : sendFromDomain(runtime, tx, forwarded);
+    };
     if (replies) {
       const list = (values: { address: string }[]) => values.map(v => v.address.toLowerCase()), to = list(m.to), cc = list(m.cc), wire = (v: string | null) => !!v && /^[\x21-\x3b\x3d\x3f-\x7e]{1,900}$/.test(v);
       const snapshot = { from: (m.fromAddress ?? '').toLowerCase(), replyTo: list(m.replyTo), to, cc, bccOnly: ![...to, ...cc].some(a => a === business || a === plusBase(business)), messageId: wire(m.messageId) ? m.messageId : null, references: m.references.filter(wire), subject: m.subject };

@@ -36053,6 +36053,147 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     });
   });
 
+  test('own-domain forwards: forwarded copies bypass mailbox reply-loop limits without consuming ordinary send budgets, while FORWARDS_PER_HOUR, loop headers, ordinary sends and relayed replies stay enforced', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      const [{ sendFromDomain, sendFromMailbox }, { mailboxEventJobs }, { forwardEligibility }] = await Promise.all([
+        import('./src/mailbox/send.js'), import('./src/mailbox/events.js'), import('./src/mailbox/ingest/pipeline.js'),
+      ]);
+      const wid = runtime.config.workspaceId;
+      const parent = `${unique('capf')}.email`, label = unique('capl'), builtin = `${label}.${parent}`;
+      const prev = { multiTenant: runtime.config.multiTenant, builtinDomain: runtime.config.builtinDomain, builtinScope: runtime.config.builtinScope };
+      t.after(() => { Object.assign(runtime.config, prev); });
+      Object.assign(runtime.config, { multiTenant: true, builtinDomain: parent, builtinScope: 'anyone' });
+      runtime.mailR2 = { write: true, name: 'fake', bucket: { put: async () => {}, get: async () => null } } as unknown as typeof runtime.mailR2;
+      const account = (await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state,receiving_state,inbound_bucket) VALUES ($1,'111122223333',$2,'ready','ready','fixture')
+        ON CONFLICT (region) DO UPDATE SET sending_state='ready',receiving_state='ready',inbound_bucket=coalesce(provider_pool_regions.inbound_bucket,'fixture') RETURNING aws_account_id`,
+        [REGION, `arn:aws:sns:${REGION}:111122223333:receiving-fixture`])).rows[0].aws_account_id;
+      await db.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES ($1,$1,$2,'ready','shared',$3,'ready') ON CONFLICT DO NOTHING`, [wid, REGION, account]);
+      await db.query('DELETE FROM mailboxes WHERE workspace_id=$1', [wid]);
+      const own = `${unique('capown')}.example`, ownDomainId = unique('dom'), ownMdom = unique('mdom');
+      const ownIdentity = { proven: true, mx: null, note: null, ses: { VerificationStatus: 'SUCCESS', VerifiedForSendingStatus: true, DkimAttributes: { SigningEnabled: true, Status: 'SUCCESS', Tokens: ['t1', 't2', 't3'], SigningAttributesOrigin: 'AWS_SES', SigningHostedZone: 'dkim.amazonses.com' } } };
+      await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state,receiving_state,receiving_host,ever_proven,identity,receiving_proved_at,receiving_identity_at)
+        VALUES ($1,$2,$2,'verified','active',$1,true,$3::jsonb,now(),now())`, [own, wid, JSON.stringify(ownIdentity)]);
+      await db.query('INSERT INTO operation_domains(id,workspace_id,name,region) VALUES ($1,$2,$3,$4)', [ownDomainId, wid, own, REGION]);
+      await db.query(`INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,receiving_host,status,catch_all,enabled_at) VALUES ($1,$2,$3,$4,$5,$4,'active','store',now())`, [ownMdom, wid, ownDomainId, own, REGION]);
+
+      // Helper to deliver one forwarded copy to endpoint `hookId` for inbound `recipient`.
+      const deliver = async (hookId: string, recipient: string, tag: string, eligible = true) => {
+        const mid = unique('msg'), thr = unique('thr'), del = unique('mwd'), seq = Math.floor(Math.random() * 1e9);
+        await db.query('INSERT INTO mail_threads(id,workspace_id,subject,message_count,last_message_at) VALUES($1,$2,$3,1,now())', [thr, wid, `Msg ${tag}`]);
+        await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,subject,from_address,"to",envelope_to,verdicts,text,received_at)
+          VALUES($1,$2,'inbound',$3,$4,$5,'sender@example.org',$6::jsonb,$7::jsonb,$8::jsonb,'Body',now())`,
+          [mid, wid, thr, REGION, `Msg ${tag}`, JSON.stringify([{ name: null, address: recipient }]), JSON.stringify([recipient]), JSON.stringify({ forwardEligible: eligible, dmarc: 'PASS' })]);
+        await db.query(`INSERT INTO mailbox_webhook_deliveries(id,workspace_id,webhook_id,event_seq,routed,payload,created_at,updated_at) VALUES($1,$2,$3,$4,true,$5::jsonb,clock_timestamp(),clock_timestamp())`,
+          [del, wid, hookId, seq, JSON.stringify({ id: unique('mev'), type: 'message.received', messageId: mid, data: { recipients: [recipient], junk: false } })]);
+        await mailboxEventJobs['mailbox.webhook']!(runtime, { deliveryId: del, generation: 0 }, { id: unique('job'), workspaceId: wid, attempts: 1 }).catch(() => {});
+        return { mid, delivery: (await db.query('SELECT status,last_error FROM mailbox_webhook_deliveries WHERE id=$1', [del])).rows[0] };
+      };
+
+      // 1. Mailbox-less forward delivers >20 copies to the same recipient within an hour.
+      const domainHook = unique('con');
+      const { encrypt } = await import('./src/webhooks/crypto.js');
+      const target = 'confirmed@outside.example';
+      await db.query(`INSERT INTO mailbox_webhooks(id,workspace_id,type,key,name,event_types,encrypted_target,verified,confirmed_at,request_from)
+        VALUES($1,$2,'forward','domfwd','domfwd','[]',$3,true,now()-interval '1 minute',NULL)`,
+        [domainHook, wid, await encrypt(runtime, target, `${wid}:endpoint:${domainHook}`)]);
+      for (let i = 0; i < 22; i++) {
+        const res = await deliver(domainHook, `sales@${own}`, `ml-${i}`);
+        assert.deepEqual(res.delivery, { status: 'delivered', last_error: null }, `mailbox-less copy ${i + 1}`);
+      }
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM mail_forward_once WHERE workspace_id=$1 AND endpoint=$2', [wid, domainHook])).rows[0].n, 22);
+
+      // 2. Mailbox-backed forward delivers >20 copies to the same recipient within an hour, and does NOT consume the
+      // mailbox's ordinary 20/hr send budget (nor do ordinary sends count against forwards).
+      const ops = ok(await local('POST', '/v1/inbound/addresses', { address: `ops@${own}` }), 201);
+      const boxHook = unique('con');
+      await db.query(`INSERT INTO mailbox_webhooks(id,workspace_id,type,key,name,event_types,encrypted_target,verified,confirmed_at,request_from)
+        VALUES($1,$2,'forward','boxfwd','boxfwd','[]',$3,true,now()-interval '1 minute',$4)`,
+        [boxHook, wid, await encrypt(runtime, target, `${wid}:endpoint:${boxHook}`), ops.address]);
+      for (let i = 0; i < 22; i++) {
+        const res = await deliver(boxHook, ops.address, `mb-${i}`);
+        assert.deepEqual(res.delivery, { status: 'delivered', last_error: null }, `mailbox-backed copy ${i + 1}`);
+      }
+      // Ordinary send from ops@own to the same recipient still succeeds (22 forwarded copies did not consume its 20/hr cap).
+      const firstOrdinary = ok(await local('POST', '/v1/inbound/threads', { addressId: ops.id, to: [target], subject: 'Ordinary 1', text: 'Hi' }, 'live', { 'idempotency-key': unique('idem') }), 202);
+      // Seed 19 more ordinary outbound messages from ops@own to target -> 20 total ordinary sends in the last hour.
+      await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,domain_id,sender_mailbox_id,subject,from_address,"to",envelope_to,verdicts,text,created_at,received_at)
+        SELECT 'msg_ord_'||g,$1,'outbound',$2,$3,$4,$5,'Ord',$6,$7::jsonb,$8::jsonb,'{}','hi',now()-interval '20 minutes',now()-interval '20 minutes' FROM generate_series(1,19) g`,
+        [wid, firstOrdinary.threadId, REGION, ownMdom, ops.id, ops.address, JSON.stringify([{ name: null, address: target }]), JSON.stringify([target])]);
+      // 21st ordinary send is stopped at 20/hr.
+      error(await local('POST', '/v1/inbound/threads', { addressId: ops.id, to: [target], subject: 'Ordinary 21', text: 'Hi' }, 'live', { 'idempotency-key': unique('idem') }), 429, 'RECIPIENT_SEND_LIMIT');
+      // Another forwarded copy from ops@own to target STILL succeeds despite the 20 ordinary sends!
+      assert.deepEqual((await deliver(boxHook, ops.address, 'mb-after-ordinary')).delivery, { status: 'delivered', last_error: null });
+
+      // 3. Thread limit (10/10m): exempted for forwardedCopy on both paths, still enforced for ordinary mailbox sends
+      // and relayed replies (both mailbox-backed and mailbox-less).
+      const thr = unique('thr');
+      await db.query('INSERT INTO mail_threads(id,workspace_id,subject,message_count,last_message_at) VALUES($1,$2,$3,1,now())', [thr, wid, 'Busy thread']);
+      const [opsRow] = (await db.query('SELECT * FROM mailboxes WHERE id=$1', [ops.id])).rows;
+      const boxObj = { id: opsRow.id, workspaceId: opsRow.workspace_id, key: opsRow.key, domainId: opsRow.domain_id, address: opsRow.address, displayName: opsRow.display_name, rules: opsRow.rules, metadata: opsRow.metadata, origin: opsRow.origin, sendLimits: opsRow.send_limits, requireDmarc: opsRow.require_dmarc, expiresAt: opsRow.expires_at, kind: opsRow.kind, retentionMode: opsRow.retention_mode, deleteAfter: opsRow.delete_after, createdAt: opsRow.created_at, updatedAt: opsRow.updated_at };
+      await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,domain_id,sender_mailbox_id,subject,from_address,"to",envelope_to,verdicts,text,created_at,received_at)
+        SELECT 'msg_thr_box_'||g,$1,'outbound',$2,$3,$4,$5,'T',$6,$7::jsonb,$8::jsonb,'{}','hi',now()-interval '1 minute',now()-interval '1 minute' FROM generate_series(1,10) g`,
+        [wid, thr, REGION, ownMdom, ops.id, ops.address, JSON.stringify([{ name: null, address: 'peer@example.net' }]), JSON.stringify(['peer@example.net'])]);
+      // Ordinary / relayed reply on mailbox-backed path is stopped at 10/10m.
+      await assert.rejects(() => runtime.db.transaction(tx => sendFromMailbox(runtime, tx, {
+        asWorkspace: true, actor: { workspaceId: wid, keyId: 'relay:' + boxHook, permissions: ['send'], domains: [] }, scope: { workspaceId: wid },
+        mailbox: boxObj, from: ops.address, to: ['other-peer@example.net'], cc: [], bcc: [], replyTo: [], subject: 'Re: Busy', text: 'hi',
+        screen: false, threadId: thr, inReplyTo: null, references: [], headers: [], attachments: [],
+      })), { code: 'THREAD_LOOP_SUSPECTED' });
+      // Forwarded copy on the same thread succeeds (>10 in 10 minutes).
+      await runtime.db.transaction(tx => sendFromMailbox(runtime, tx, {
+        asWorkspace: true, forwardedCopy: true, actor: { workspaceId: wid, keyId: 'forward:' + boxHook, permissions: ['send'], domains: [] }, scope: { workspaceId: wid },
+        mailbox: boxObj, from: ops.address, to: [target], cc: [], bcc: [], replyTo: [], subject: 'Fwd: Busy', text: 'hi',
+        screen: false, threadId: thr, inReplyTo: null, references: [], headers: [], attachments: [],
+      }));
+      // Mailbox-less relayed reply is NOT tripped by the 22 prior forwarded copies from sales@own to target,
+      // and IS still stopped at 10/10m per thread and 20/hr per recipient for non-forwarded sends.
+      await runtime.db.transaction(tx => sendFromDomain(runtime, tx, {
+        asWorkspace: true, actor: { workspaceId: wid, keyId: 'relay:' + domainHook, permissions: ['send'], domains: [] }, scope: { workspaceId: wid },
+        from: `sales@${own}`, to: [target], cc: [], bcc: [], replyTo: [], subject: 'Re: Sales', text: 'hi',
+        screen: false, inReplyTo: null, references: [], headers: [], attachments: [],
+      }));
+      const domThr = unique('thr');
+      await db.query('INSERT INTO mail_threads(id,workspace_id,subject,message_count,last_message_at) VALUES($1,$2,$3,1,now())', [domThr, wid, 'Dom thread']);
+      await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,subject,from_address,"to",envelope_to,verdicts,text,created_at,received_at)
+        SELECT 'msg_thr_dom_'||g,$1,'outbound',$2,$3,'T',$4,$5::jsonb,$6::jsonb,'{}','hi',now()-interval '1 minute',now()-interval '1 minute' FROM generate_series(1,10) g`,
+        [wid, domThr, REGION, `sales@${own}`, JSON.stringify([{ name: null, address: 'dom-peer@example.net' }]), JSON.stringify(['dom-peer@example.net'])]);
+      await assert.rejects(() => runtime.db.transaction(tx => sendFromDomain(runtime, tx, {
+        asWorkspace: true, actor: { workspaceId: wid, keyId: 'relay:' + domainHook, permissions: ['send'], domains: [] }, scope: { workspaceId: wid },
+        from: `sales@${own}`, to: ['dom-other@example.net'], cc: [], bcc: [], replyTo: [], subject: 'Re: Dom', text: 'hi',
+        screen: false, threadId: domThr, inReplyTo: null, references: [], headers: [], attachments: [],
+      })), { code: 'THREAD_LOOP_SUSPECTED' });
+      // Forwarded copy on the same mailbox-less thread succeeds.
+      await runtime.db.transaction(tx => sendFromDomain(runtime, tx, {
+        asWorkspace: true, forwardedCopy: true, actor: { workspaceId: wid, keyId: 'forward:' + domainHook, permissions: ['send'], domains: [] }, scope: { workspaceId: wid },
+        from: `sales@${own}`, to: [target], cc: [], bcc: [], replyTo: [], subject: 'Fwd: Dom', text: 'hi',
+        screen: false, threadId: domThr, inReplyTo: null, references: [], headers: [], attachments: [],
+      }));
+      await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,subject,from_address,"to",envelope_to,verdicts,text,created_at,received_at)
+        SELECT 'msg_rec_dom_'||g,$1,'outbound',$2,$3,'T',$4,$5::jsonb,$6::jsonb,'{}','hi',now()-interval '20 minutes',now()-interval '20 minutes' FROM generate_series(1,10) g`,
+        [wid, domThr, REGION, `sales@${own}`, JSON.stringify([{ name: null, address: 'dom-peer@example.net' }]), JSON.stringify(['dom-peer@example.net'])]);
+      await assert.rejects(() => runtime.db.transaction(tx => sendFromDomain(runtime, tx, {
+        asWorkspace: true, actor: { workspaceId: wid, keyId: 'relay:' + domainHook, permissions: ['send'], domains: [] }, scope: { workspaceId: wid },
+        from: `sales@${own}`, to: ['dom-peer@example.net'], cc: [], bcc: [], replyTo: [], subject: 'Re: Dom 21', text: 'hi',
+        screen: false, inReplyTo: null, references: [], headers: [], attachments: [],
+      })), { code: 'RECIPIENT_SEND_LIMIT' });
+
+      // 4. The forward's own 1,000/hour cap (FORWARDS_PER_HOUR) still stops it at 1,000.
+      await db.query(`INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES($1,$2,date_trunc('hour',now()),999)
+        ON CONFLICT(workspace_id,key_id) DO UPDATE SET used=excluded.used,window_start=excluded.window_start`, [wid, 'forward-hourly:' + domainHook]);
+      assert.deepEqual((await deliver(domainHook, `sales@${own}`, 'at-1000')).delivery, { status: 'delivered', last_error: null });
+      const over = await deliver(domainHook, `sales@${own}`, 'over-1000');
+      assert.deepEqual(over.delivery, { status: 'pending', last_error: 'FORWARD_LIMIT' });
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM mail_forward_once WHERE workspace_id=$1 AND message_id=$2', [wid, over.mid])).rows[0].n, 0);
+
+      // 5. Loop headers (X-Nightmail-Loop / Auto-Submitted) are still never forwarded.
+      const clean = { spam: false, status: 'received', automated: false, verdicts: { virus: 'PASS', dmarc: 'PASS' }, sesMessageId: 'ses-ok' };
+      assert.equal(forwardEligibility(clean, ['from', 'subject', 'x-nightmail-loop']), false);
+      assert.equal(forwardEligibility({ ...clean, automated: true }, ['from', 'subject', 'auto-submitted']), false);
+      const blocked = await deliver(boxHook, ops.address, 'loop-blocked', false);
+      assert.deepEqual(blocked.delivery, { status: 'failed', last_error: 'FORWARD_BLOCKED' });
+    });
+  });
+
   test('MX receiving hosts: DNS conflicts are checked when a host is suggested or chosen and in the hourly recheck', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
       const [{ operationJobs }, { baneRecordUse, receivingCandidates }] = await Promise.all([import('./src/webhooks/operations.js'), import('./src/domains/receiving/host.js')]);

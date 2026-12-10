@@ -212,6 +212,8 @@ export type OutgoingMessage = {
   answering?: string;
   /** Set false when the caller already owns sender selection (sendEmail with replyAddressId via sendThrough). */
   resolveSender?: boolean;
+  /** True only for forwarded copies sent by sendForward: governed by FORWARDS_PER_HOUR and forward loop guards, not mailbox per-recipient / per-thread reply-loop limits. Never set from public API inputs. */
+  forwardedCopy?: boolean;
   /** The classifier's verdicts on this message, asked before the caller's transaction (prescreenMailboxSend). With them
    *  nothing under the locks asks the classifier; without them, queueMailboxEmail asks it there. */
   prescreen?: Prescreen;
@@ -228,13 +230,18 @@ async function enforceLimits(tx: DbExecutor, message: OutgoingMessage) {
   // submission never read perDay (a persistent inbox without send.enabled stores 0 there).
   if (stored.perHour === 0 || (stored.perDay === 0 && !message.protocolArchive))
     throw new ApiError(403, 'MAILBOX_SEND_DISABLED', 'Sending is off for this address: its sendLimits.perHour or perDay is 0. Set it to any other number to turn sending on.');
+  // Forwarded copies are governed by FORWARDS_PER_HOUR and forward loop protections, not mailbox reply-loop guards.
+  if (message.forwardedCopy) return;
   const recipients = [...message.to, ...message.cc, ...message.bcc];
   // Counted here, per recipient: an address without a cap can send thousands an hour, so no list of them leaves the database.
+  // Forwarded copies (recorded in mail_forward_once) do not consume the mailbox's own reply-loop budget.
   const { rows: [counts] } = await tx.execute<{ thread: number; recent: Record<string, number> }>(sql`SELECT
-    (SELECT count(*)::int FROM mail_messages WHERE direction='outbound' AND sender_mailbox_id=${message.mailbox.id} AND thread_id=${message.threadId??null} AND created_at>now()-interval '10 minutes') AS thread,
+    (SELECT count(*)::int FROM mail_messages m WHERE m.direction='outbound' AND m.sender_mailbox_id=${message.mailbox.id} AND m.thread_id=${message.threadId??null} AND m.created_at>now()-interval '10 minutes'
+      AND NOT EXISTS (SELECT 1 FROM mail_forward_once f WHERE f.email_id=m.sending_email_id AND f.workspace_id=m.workspace_id)) AS thread,
     (SELECT coalesce(jsonb_object_agg(address,sent),'{}') FROM (SELECT r.address,count(*)::int AS sent FROM mail_messages m
       CROSS JOIN LATERAL (SELECT DISTINCT lower(e->>'address') AS address FROM jsonb_array_elements(m."to"||m.cc||m.bcc) e) r
       WHERE m.sender_mailbox_id=${message.mailbox.id} AND m.direction='outbound' AND m.created_at>now()-interval '1 hour'
+        AND NOT EXISTS (SELECT 1 FROM mail_forward_once f WHERE f.email_id=m.sending_email_id AND f.workspace_id=m.workspace_id)
         AND r.address=ANY(${sql.param([...new Set(recipients.map(r=>r.toLowerCase()))])}::text[]) GROUP BY r.address) s) AS recent`);
   for (const recipient of recipients) {
     const sent = counts!.recent[recipient.toLowerCase()] ?? 0;
@@ -431,10 +438,12 @@ async function enforceDomainLimits(tx: DbExecutor, workspaceId: string, from: st
   // Serialize loop-guard counts per (workspace, from) before lockSendScope, matching sendFromMailbox's lock order.
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${'domain-send:' + workspaceId + ':' + fromLower}, 0))`);
   const { rows: [counts] } = await tx.execute<{ thread: number; recent: Record<string, number> }>(sql`SELECT
-    (SELECT count(*)::int FROM mail_messages WHERE workspace_id=${workspaceId} AND direction='outbound' AND sender_mailbox_id IS NULL AND lower(from_address)=${fromLower} AND thread_id=${threadId ?? null} AND received_at>now()-interval '10 minutes' AND created_at>now()-interval '10 minutes') AS thread,
+    (SELECT count(*)::int FROM mail_messages m WHERE m.workspace_id=${workspaceId} AND m.direction='outbound' AND m.sender_mailbox_id IS NULL AND lower(m.from_address)=${fromLower} AND m.thread_id=${threadId ?? null} AND m.received_at>now()-interval '10 minutes' AND m.created_at>now()-interval '10 minutes'
+      AND NOT EXISTS (SELECT 1 FROM mail_forward_once f WHERE f.email_id=m.sending_email_id AND f.workspace_id=m.workspace_id)) AS thread,
     (SELECT coalesce(jsonb_object_agg(address,sent),'{}') FROM (SELECT r.address,count(*)::int AS sent FROM mail_messages m
       CROSS JOIN LATERAL (SELECT DISTINCT lower(e->>'address') AS address FROM jsonb_array_elements(m."to"||m.cc||m.bcc) e) r
       WHERE m.workspace_id=${workspaceId} AND m.direction='outbound' AND m.sender_mailbox_id IS NULL AND lower(m.from_address)=${fromLower} AND m.received_at>now()-interval '1 hour' AND m.created_at>now()-interval '1 hour'
+        AND NOT EXISTS (SELECT 1 FROM mail_forward_once f WHERE f.email_id=m.sending_email_id AND f.workspace_id=m.workspace_id)
         AND r.address=ANY(${sql.param([...new Set(recipients.map(r => r.toLowerCase()))])}::text[]) GROUP BY r.address) s) AS recent`);
   for (const recipient of recipients) {
     const sent = counts!.recent[recipient.toLowerCase()] ?? 0;
@@ -447,7 +456,7 @@ export async function sendFromDomain(runtime: Runtime, tx: DbExecutor, message: 
   const recipients = [...message.to, ...message.cc, ...message.bcc];
   if (!recipients.length) throw new ApiError(422, 'RECIPIENT_REQUIRED', 'Add at least one recipient.', 'to');
   if (recipients.length > 50) throw new ApiError(422, 'TOO_MANY_RECIPIENTS', 'At most 50 recipients across to, cc and bcc.', 'to');
-  await enforceDomainLimits(tx, message.scope.workspaceId, message.from, message.threadId, recipients);
+  if (!message.forwardedCopy) await enforceDomainLimits(tx, message.scope.workspaceId, message.from, message.threadId, recipients);
   const host = message.from.slice(message.from.lastIndexOf('@') + 1).toLowerCase();
   const domainRegion = regionalSending(runtime) || message.region ? message.region
     : (await tx.execute<{ region: string }>(runtime.config.multiTenant
