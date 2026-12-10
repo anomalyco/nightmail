@@ -55,18 +55,12 @@ function firstScreen(path: string, { regionId, multiTenant, canAdminister, newsl
   }
 }
 
-// Cheap single-page reads safe to warm on an 80 ms hover: omits heavy aggregates (/v1/metrics, /v1/logs?limit=100,
-// /v1/inbound/overview), write-on-GET endpoints (/v1/newsletters/:id), and multi-page loops.
+// Reads safe to warm on an 80 ms hover/focus: warms each tab's first-screen reads while omitting write-on-GET
+// endpoints (/v1/newsletters/:id) and multi-page loops.
 function hoverQueries(path: string, scope: Scope): QueryDef<unknown>[] {
-  const { regionId, multiTenant, canAdminister } = scope
-  const scoped = multiTenant || Boolean(regionId)
   const newsletter = /^\/newsletters\/(?!new$)([^/]+)$/.exec(path)?.[1]
   if (newsletter) return [queries.campaigns(issuesRequest(decodeURIComponent(newsletter)))]
-  switch (path) {
-    case '/overview': return scoped ? [queries.recentCampaigns(regionId), queries.senderScore(), ...(canAdminister ? [queries.overviewSetup()] : [])] : []
-    case '/receiving': return []
-    default: return firstScreen(path, scope)
-  }
+  return firstScreen(path, scope)
 }
 
 /** The Campaigns page's first request. With newsletters, their issues are on their own pages, not here. */
@@ -97,7 +91,7 @@ export function usePrefetchRoute(mode: 'active' | 'hover' = 'active') {
     const chunk = preloadRouteChunk(path)
     const defs = (mode === 'hover' ? hoverQueries : firstScreen)(path, { regionId, multiTenant, canAdminister, newsletters, logsVisibility, mailGateway, flows, senders, operator })
     const data = defs.length ? prefetchQueries(cache, api, defs) : undefined
-    const addresses = path === '/receiving' && mode === 'active' ? prefetchAddressOptions(cache, api).catch(() => {}) : undefined
+    const addresses = path === '/receiving' ? prefetchAddressOptions(cache, api).catch(() => {}) : undefined
     // The docs read the public API definition, not the workspace's API.
     const docs = path === '/docs' || path.startsWith('/docs/') ? cache.prefetchQuery(openApiQuery) : undefined
     // Operator and Glass use their own query keys outside ['nightmail', ...].
@@ -113,17 +107,37 @@ export function usePrefetchRoute(mode: 'active' | 'hover' = 'active') {
   }, [cache, api, mode, regionId, multiTenant, canAdminister, newsletters, logsVisibility, mailGateway, flows, senders, operator])
 }
 
-// Hover intent: a pointer that rests on a link for a moment (not one crossing it) or focuses/presses it warms the chunk
-// and cheap first-screen queries only.
+const MAX_INTENT_INFLIGHT = 2
+const saveDataEnabled = () => Boolean((navigator as { connection?: { saveData?: boolean } }).connection?.saveData)
+
+// Hover/focus/touch intent: a pointer or keyboard focus resting on a tab for 80 ms (never a sweep across the row)
+// or a press/touch start warms that route's chunk and first-screen queries. Bounded to avoid prefetch storms and
+// disabled when the user enabled Data Saver (navigator.connection.saveData).
 export function useRouteIntent() {
   const prefetchHover = usePrefetchRoute('hover')
   const prefetchActive = usePrefetchRoute('active')
   const timer = useRef<number | undefined>(undefined)
+  const inFlight = useRef(new Set<string>())
   useEffect(() => () => window.clearTimeout(timer.current), [])
+  const run = (path: string, immediate: boolean) => {
+    if (saveDataEnabled() || inFlight.current.has(path)) return
+    if (!immediate && inFlight.current.size >= MAX_INTENT_INFLIGHT) return
+    inFlight.current.add(path)
+    void (immediate ? prefetchActive(path) : prefetchHover(path)).finally(() => { inFlight.current.delete(path) })
+  }
+  const schedule = (path: string) => {
+    window.clearTimeout(timer.current)
+    if (saveDataEnabled()) return
+    timer.current = window.setTimeout(() => run(path, false), 80)
+  }
+  const cancel = () => window.clearTimeout(timer.current)
+  const press = (path: string) => { window.clearTimeout(timer.current); run(path, true) }
   return (path: string) => ({
-    onPointerEnter: () => { window.clearTimeout(timer.current); timer.current = window.setTimeout(() => void prefetchHover(path), 80) },
-    onPointerLeave: () => window.clearTimeout(timer.current),
-    onPointerDown: () => { window.clearTimeout(timer.current); void prefetchActive(path) },
-    onFocus: () => { window.clearTimeout(timer.current); void prefetchHover(path) },
+    onPointerEnter: () => schedule(path),
+    onPointerLeave: cancel,
+    onPointerDown: () => press(path),
+    onTouchStart: () => press(path),
+    onFocus: () => schedule(path),
+    onBlur: cancel,
   })
 }
