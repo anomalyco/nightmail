@@ -31,7 +31,7 @@ export function ReceivingRouteSkeleton() {
       { id: 'destinations', label: concepts.destinations.title, lead: <Icon icon={Send} />, current: tab === 'destinations', onSelect: () => {} },
     ] : []),
   ]
-  return <SubNav className={canAdminister && docked ? 'rcv-frame rcv-frame--docked' : 'rcv-frame'} label="Mail routing" busy="Loading receiving"
+  return <SubNav className="rcv-frame" asideReserve={canAdminister && docked} label="Mail routing" busy="Loading receiving"
     header={<PageHeader title="Mail routing" actions={canAdminister && <Button variant="primary" disabled>New address</Button>} />}
     groups={[{ items }]}>
     <ReceivingBodySkeleton />

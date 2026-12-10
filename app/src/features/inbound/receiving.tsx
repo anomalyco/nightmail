@@ -367,7 +367,7 @@ export function ReceivingPage() {
   return <>
     {/* The page's one action. An address's mail is on its own page; every address's mail is in Logs. */}
     {/* Until a domain receives, the first-run steps carry the way in; a dead button here would only say no. */}
-    <SubNav className={manage && docked ? 'rcv-frame rcv-frame--docked' : 'rcv-frame'} label="Mail routing" busy={loading ? 'Loading receiving' : undefined}
+    <SubNav className="rcv-frame" asideReserve={manage && docked} label="Mail routing" busy={loading ? 'Loading receiving' : undefined}
       header={<PageHeader title="Mail routing" actions={manage && (!data || receivingDomains(data.domains).length > 0) && <Button variant="primary" disabled={!data} onClick={() => setCreating({ address: '' })}>New address</Button>} />}
       groups={groups} pickerGroups={pickerGroups} aside={docked ? flowPanel : undefined}>
       {overview.error && !data ? <ErrorState error={overview.error} onRetry={() => void overview.refetch()} />
@@ -378,6 +378,7 @@ export function ReceivingPage() {
             page={pagination.page} onPage={next => pagination.onPageChange(next, data.routes.nextCursor)} setFilter={patch => update(patch)}
             docked={docked} selected={sel?.selected} chosen={sel?.chosen} lookup={sel?.lookup} choose={choose} panel={flowPanel} />}
     </SubNav>
+    {data && <AddressBuilder open={!!creating} initial={creating?.address} onOpenChange={open => { if (!open) setCreating(null) }} domains={data.domains} onPattern={setPattern} />}
     {data && shown && <AddressBuilder open address={shown} rule={!building ? params.get('rule') ?? undefined : undefined} split={!building && splitParam && conditions.some(c => c.value === splitParam) ? splitParam : undefined} onOpenChange={open => { if (!open) closeBuilder() }} domains={data.domains} />}
     {editing && <RouteEditor match={editing.match} route={editing.route} version={data?.version} onClose={() => { setEditing(null); void overview.refetch() }} />}
     {pattern && <RouteEditor match={pattern} route={data?.routes.data.find(r => r.match === pattern)?.route ?? null} version={data?.version} onClose={() => { setPattern(null); void overview.refetch() }} />}

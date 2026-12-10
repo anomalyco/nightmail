@@ -90,8 +90,8 @@ export type SubNavGroup = { title?: string; items: SubNavItem[] };
  * content starts level with it (Docs): h1 when the title is the page's, a plain label when the page has its own.
  * `busy` names what is loading while the content is a skeleton (as LoadingRegion does for a whole page).
  */
-export function SubNav({ header, title, titleAs = 'h1', label, groups, top, after, pickerGroups = groups, fallback, picker, aside, replace = false, scrollRef, main = 'div', busy, children, className }: {
-  header?: ReactNode; busy?: string; title?: ReactNode; titleAs?: 'h1' | 'div'; label: string; groups: SubNavGroup[]; top?: ReactNode; after?: ReactNode; pickerGroups?: SubNavGroup[]; fallback?: string; picker?: ReactNode; aside?: ReactNode;
+export function SubNav({ header, title, titleAs = 'h1', label, groups, top, after, pickerGroups = groups, fallback, picker, aside, asideReserve = false, replace = false, scrollRef, main = 'div', busy, children, className }: {
+  header?: ReactNode; busy?: string; title?: ReactNode; titleAs?: 'h1' | 'div'; label: string; groups: SubNavGroup[]; top?: ReactNode; after?: ReactNode; pickerGroups?: SubNavGroup[]; fallback?: string; picker?: ReactNode; aside?: ReactNode; asideReserve?: boolean;
   replace?: boolean; scrollRef?: Ref<HTMLDivElement>; main?: 'div' | 'main'; children: ReactNode; className?: string;
 }) {
   const navigate = useNavigate();
@@ -111,7 +111,7 @@ export function SubNav({ header, title, titleAs = 'h1', label, groups, top, afte
       ? <Link key={rowId(item)} {...shared} to={item.to} replace={replace} aria-current={item.current ? 'page' : undefined}>{inner}</Link>
       : <button key={rowId(item)} type="button" {...shared} aria-pressed={Boolean(item.current)} disabled={item.disabled} onClick={item.onSelect}>{inner}</button>;
   };
-  return <div data-component="SubNav" className={cx('ui-subnav-frame', header != null && 'ui-subnav-frame--head', className)}><div className={cx('ui-subnav-layout', header != null && 'ui-subnav-layout--head')}>
+  return <div data-component="SubNav" className={cx('ui-subnav-frame', header != null && 'ui-subnav-frame--head', (aside != null || asideReserve) && 'ui-subnav-frame--aside', className)}><div className={cx('ui-subnav-layout', header != null && 'ui-subnav-layout--head')}>
     {header != null ? <div className="ui-subnav__head">{header}</div> : <Title className="ui-subnav__title">{title}</Title>}
     <div className="ui-subnav">
       {top && <div className="ui-subnav__top">{top}</div>}
