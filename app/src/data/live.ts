@@ -78,6 +78,7 @@ export function clearInterruptedWrites(account?: string | null) {
 }
 
 function bumpScope() {
+  clearEarlyRequests()
   for (const write of activeWrites) interruptedWrites.add(scopeId(write.account, write.workspace))
   selectionEpoch += 1
   scopeController.abort()
@@ -121,16 +122,27 @@ export function socketUrl(path: string, query: Record<string, string> = {}) {
   for (const [name, value] of Object.entries({ ...query, ...(accountSelection ? { account: accountSelection } : {}), ...(workspaceSelection ? { workspace: workspaceSelection } : {}) })) url.searchParams.set(name, value)
   return url.href
 }
-// Responses public/theme.js started before the app loaded. Each is used once, and only while fresh
-// and for the account and workspace the app would have asked about.
+// Responses public/theme.js started before the app loaded. Strictly one-shot for the first committed boot identity:
+// cleared on any scope/auth transition and after a short hard expiry, never restored on abort, and non-2xx or rejected
+// early fetches return null so callers fall back to a normal request and normal auth/error handling.
 type EarlyRequests = { account?: string | null; workspace: string | null; at: number; responses: Record<string, Promise<Response> | undefined> }
-// Tab-scoped role flags for public/theme.js early boot fetches (never customer data, cleared on sign-out/switch).
+const EARLY_MAX_AGE_MS = 4_000
+export function clearEarlyRequests() {
+  try { delete (window as { __nightmailEarly?: EarlyRequests }).__nightmailEarly } catch { /* Non-browser environment. */ }
+}
+export function earlyMatchesScope(account: string | null, workspace: string | null) {
+  try {
+    const early = (window as { __nightmailEarly?: EarlyRequests }).__nightmailEarly
+    return Boolean(early && (early.account ?? null) === account && early.workspace === workspace)
+  } catch { return false }
+}
+// Tab-scoped, timestamped role flags for public/theme.js early boot fetches (never customer data, cleared on sign-out/switch/auth loss).
 const bootHintKey = (account: string, workspace: string) => `nightmail.boot:${account}:${workspace}`
 export function rememberBootHints(identity: Identity) {
   try {
     if (!identity.multiTenant) return
     const flags = `${identity.role === 'owner' || identity.role === 'admin' ? 'a' : ''}${identity.operator ? 'o' : ''}`
-    sessionStorage.setItem(bootHintKey(identity.id, identity.workspaceId), flags)
+    sessionStorage.setItem(bootHintKey(identity.id, identity.workspaceId), JSON.stringify({ f: flags, at: Date.now() }))
   } catch { /* Boot hints are optional. */ }
 }
 export function clearBootHints() {
@@ -141,22 +153,33 @@ export function clearBootHints() {
     }
   } catch { /* Boot hints are optional. */ }
 }
-// A request that is aborted before it reads the response (React StrictMode's first mount) puts it back for the next one.
-async function consumeEarly(path: string, scoped: boolean, signal?: AbortSignal) {
+async function consumeEarly(path: string, scoped: boolean, signal?: AbortSignal): Promise<Response | null> {
   const early = (window as { __nightmailEarly?: EarlyRequests }).__nightmailEarly
   const pending = early?.responses[path]
   if (!early || !pending) return null
   delete early.responses[path]
-  if (Date.now() - early.at >= 10_000) return null
+  if (Object.keys(early.responses).length === 0) clearEarlyRequests()
+  if (Date.now() - early.at >= EARLY_MAX_AGE_MS) { clearEarlyRequests(); return null }
   if (scoped && ((early.account ?? null) !== accountSelection || early.workspace !== workspaceSelection)) return null
-  const restore = () => { early.responses[path] ??= pending }
-  if (signal?.aborted) { restore(); throw aborted() }
-  signal?.addEventListener('abort', restore, { once: true })
+  if (signal?.aborted) throw aborted()
+  let response: Response
   try {
-    const response = await pending
-    if (signal?.aborted) { restore(); throw aborted() }
-    return response
-  } finally { signal?.removeEventListener('abort', restore) }
+    response = await new Promise<Response>((resolve, reject) => {
+      const onAbort = () => reject(aborted())
+      signal?.addEventListener('abort', onAbort, { once: true })
+      pending.then(
+        value => { signal?.removeEventListener('abort', onAbort); resolve(value) },
+        error => { signal?.removeEventListener('abort', onAbort); reject(error) },
+      )
+    })
+  } catch (error) {
+    if (isAbortError(error)) throw error
+    return null
+  }
+  if (signal?.aborted) throw aborted()
+  if (scoped && ((early.account ?? null) !== accountSelection || early.workspace !== workspaceSelection)) return null
+  if (response.status < 200 || response.status >= 300) return null
+  return response
 }
 const takeEarly = (path: string, signal?: AbortSignal) => consumeEarly(path, true, signal)
 export const takeEarlyPublic = (path: string, signal?: AbortSignal) => consumeEarly(path, false, signal)
@@ -189,7 +212,7 @@ export async function request<T = Json>(path: string, options: { method?: string
   let data: any
   try {
     try {
-      const early = !probe && method === 'GET' && options.body === undefined && !options.file ? takeEarly(path, signal) : null
+      const early = !probe && method === 'GET' && options.body === undefined && !options.file && options.ifMatch === undefined && !options.idempotencyKey ? takeEarly(path, signal) : null
       response = (early && await early) ?? await fetch(path, { method, credentials: 'include', signal,
         headers: { Accept: 'application/json', ...(options.ifMatch===undefined?{}:{'If-Match':String(options.ifMatch)}), ...(options.body === undefined ? {} : { 'Content-Type': 'application/json' }), ...options.file?.headers, ...(options.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}), ...(account ? { [accountHeader]: account } : {}), ...(workspace ? { [workspaceHeader]: workspace } : {}) },
         body: options.file?.bytes ?? (options.body === undefined ? undefined : JSON.stringify(options.body)) })

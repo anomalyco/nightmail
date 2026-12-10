@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useLocation, useNavigate } from 'react-router'
 import { ApiError, type Identity, type Api, type WorkspaceInvitationPreview, errorText, tooBroadCode } from './types'
 import { roleLabel, workspaceApi } from './workspaces'
-import { aborted, asksOnlyIfLikely, clearBootHints, clearInterruptedWrites, createLiveApi, currentScope, isCurrentScope, rememberBootHints, rememberedWorkspace, rememberSession, request, selectAccount, selectedAccount, selectedWorkspace, selectWorkspace, sessionLikely, takeInterruptedWrite, type RequestScope } from './live'
+import { aborted, asksOnlyIfLikely, clearBootHints, clearEarlyRequests, clearInterruptedWrites, createLiveApi, currentScope, earlyMatchesScope, isCurrentScope, rememberBootHints, rememberedWorkspace, rememberSession, request, selectAccount, selectedAccount, selectedWorkspace, selectWorkspace, sessionLikely, takeInterruptedWrite, type RequestScope } from './live'
 import { accountApi, accountsKey, announce, expectAccount, onAccountEvent, POPUP_PATH, takeExpectedAccount, type AccountList } from './accounts'
 import { forgetInboxDrafts } from './support-inbox'
 import { regionCatalogKey } from './regions'
@@ -137,12 +137,15 @@ async function loadIdentity(signal?: AbortSignal, override?: { account?: string 
   let result: Identity
   try { result = await read() }
   catch (error) {
+    if (!override && error instanceof ApiError && (error.status === 401 || error.code === 'WORKSPACE_ACCESS_DENIED')) { clearBootHints(); clearEarlyRequests() }
     if (!override && error instanceof ApiError && error.status === 401 && error.code === 'AUTH_REQUIRED') rememberSession(false)
     if (error instanceof ApiError && error.code === 'ACCOUNT_SIGNED_OUT' && account) { account = null; workspace = null; if (!override) selectAccount(null) }
     else if (error instanceof ApiError && error.code === 'WORKSPACE_ACCESS_DENIED' && workspace) { workspace = null; if (!override) selectWorkspace(null) }
     else throw error
     try { result = await read() }
     catch (retry) {
+      if (!override && retry instanceof ApiError && (retry.status === 401 || retry.code === 'WORKSPACE_ACCESS_DENIED')) { clearBootHints(); clearEarlyRequests() }
+      if (!override && retry instanceof ApiError && retry.status === 401 && retry.code === 'AUTH_REQUIRED') rememberSession(false)
       if (!(retry instanceof ApiError && retry.code === 'WORKSPACE_ACCESS_DENIED' && workspace)) throw retry
       workspace = null
       if (!override) selectWorkspace(null)
@@ -150,8 +153,10 @@ async function loadIdentity(signal?: AbortSignal, override?: { account?: string 
     }
   }
   if (!override) {
+    const nextWorkspace = result.multiTenant ? result.workspaceId : null
+    if (!earlyMatchesScope(result.id, nextWorkspace)) clearEarlyRequests()
     selectAccount(result.id)
-    selectWorkspace(result.multiTenant ? result.workspaceId : null)
+    selectWorkspace(nextWorkspace)
     rememberSession(true)
     rememberBootHints(result)
   }
@@ -388,6 +393,7 @@ export function ApiProvider({ children }: { children: ReactNode }) {
   // every screen. Entering an account selects it and keeps the account list, now with it active.
   function commitIdentity(next: Identity, { path, entered = false }: { path?: string; entered?: boolean }) {
     const nextWorkspace = next.multiTenant ? next.workspaceId : null
+    clearEarlyRequests()
     clearBootHints()
     if (entered) selectAccount(next.id)
     selectWorkspace(nextWorkspace)
@@ -404,7 +410,9 @@ export function ApiProvider({ children }: { children: ReactNode }) {
   // No account is left in this tab: drop its selection, abort and clear everything it read, remount, and read the
   // session again (the signed-out page).
   async function resetSignedOutScope() {
+    clearEarlyRequests()
     clearBootHints()
+    rememberSession(false)
     selectAccount(null); selectWorkspace(null)
     void cache.cancelQueries()
     cache.clear()
@@ -413,6 +421,7 @@ export function ApiProvider({ children }: { children: ReactNode }) {
   }
   // The active account's session ended (signed out here): every tab's dashboard learns so, and the next load starts cold.
   function endActiveSession() {
+    clearEarlyRequests()
     clearBootHints()
     window.dispatchEvent(new Event('nightmail:active-session-ended'))
     rememberDashboardReady(selectedWorkspace(), false)
@@ -495,6 +504,8 @@ export function ApiProvider({ children }: { children: ReactNode }) {
     // Another tab signed this tab's account out: leave it now rather than at its next request.
     const mine = selectedAccount()
     if (event.accounts === 'all' || (mine && event.accounts.includes(mine))) {
+      clearEarlyRequests()
+      clearBootHints()
       window.dispatchEvent(new Event('nightmail:active-session-ended'))
       void enter(null, { path: sectionPath() }).catch(() => {})
     }
@@ -505,6 +516,8 @@ export function ApiProvider({ children }: { children: ReactNode }) {
   const leaving = useRef(false)
   useEffect(() => {
     const gone = () => {
+      clearEarlyRequests()
+      clearBootHints()
       if (leaving.current) return
       leaving.current = true
       void enter(null, { path: sectionPath() }).then(() => toast('That account was signed out', 'info'), () => {}).finally(() => { leaving.current = false })
@@ -536,8 +549,16 @@ export function ApiProvider({ children }: { children: ReactNode }) {
       void cache.prefetchQuery({ queryKey: ['nightmail', ...settings.key], queryFn: ({ signal }) => settings.read(client, signal), staleTime: 30_000 })
     }
   }, [cache, client, identity.data])
+  // Drop any unclaimed early boot responses once the initial session check settles (immediately on error, or after
+  // initial route effects have mounted on success) so pre-boot promises never linger past first load.
+  useEffect(() => {
+    if (identity.isError) { clearEarlyRequests(); return }
+    if (!identity.data) return
+    const timer = window.setTimeout(clearEarlyRequests, 1_500)
+    return () => window.clearTimeout(timer)
+  }, [identity.data, identity.isError])
   // Before a session is known, a 401 from the boot prefetch is answered by /v1/me itself.
-  useEffect(() => { const denied = () => { if (!isPublicPath(window.location.pathname) && cache.getQueryData(['identity']) === undefined) return; cache.clear(); void identity.refetch() }; window.addEventListener('nightmail:unauthorized', denied); return () => window.removeEventListener('nightmail:unauthorized', denied) }, [cache])
+  useEffect(() => { const denied = () => { clearEarlyRequests(); clearBootHints(); if (!isPublicPath(window.location.pathname) && cache.getQueryData(['identity']) === undefined) return; cache.clear(); void identity.refetch() }; window.addEventListener('nightmail:unauthorized', denied); return () => window.removeEventListener('nightmail:unauthorized', denied) }, [cache])
   async function logout() { setAuthError(null); try { await signOutAccount() } catch (error) { setAuthError(error) } }
   // Every sign-in request replaces the browser's single OAuth state cookie, so it starts on pointer down
   // (the click that follows is milliseconds away) rather than on hover or focus. The pending request is

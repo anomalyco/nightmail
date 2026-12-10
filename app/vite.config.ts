@@ -12,6 +12,7 @@ import { pricePages } from './price-pages.ts'
 import { sitePages } from './site-pages.ts'
 import { headerPrefix, publicOrigin as hostedOrigin } from '../api/src/brand.ts'
 import { PUBLIC_PAGE } from '../api/src/docs/site-index.ts'
+import { LOGS_RAIL_QUERY } from './src/features/logs/rail.ts'
 
 // @react-email/editor's own "react-email" imports resolve to a slim shim (src/features/campaigns/react-email-shim.ts
 // explains why); everything else, the shim included, gets the real package.
@@ -80,8 +81,8 @@ const brandedBootScript = (): Plugin => {
   let publicDir = '', outDir = ''
   const filled = () => {
     const source = readFileSync(resolve(publicDir, file), 'utf8')
-    for (const mark of ['%HEADER_PREFIX%', "'%PUBLIC_PAGE%'"]) if (!source.includes(mark)) throw new Error(`public/${file} has no ${mark} to fill in.`)
-    return source.replaceAll('%HEADER_PREFIX%', headerPrefix).replaceAll("'%PUBLIC_PAGE%'", JSON.stringify(PUBLIC_PAGE.source))
+    for (const mark of ['%HEADER_PREFIX%', "'%PUBLIC_PAGE%'", "'%LOGS_RAIL_QUERY%'"]) if (!source.includes(mark)) throw new Error(`public/${file} has no ${mark} to fill in.`)
+    return source.replaceAll('%HEADER_PREFIX%', headerPrefix).replaceAll("'%PUBLIC_PAGE%'", JSON.stringify(PUBLIC_PAGE.source)).replaceAll("'%LOGS_RAIL_QUERY%'", JSON.stringify(LOGS_RAIL_QUERY))
   }
   return {
     name: 'nightmail:branded-boot-script',

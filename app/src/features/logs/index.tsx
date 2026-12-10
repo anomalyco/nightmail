@@ -15,6 +15,7 @@ import { ReceivedEmailDetailPage } from './received-detail'
 import { useScheduledActions } from './scheduled'
 import { useMediaQuery } from '../../lib/media'
 import { LogsBody, logStatuses, pickerStatuses, receivedStatuses, withStream, type LogFilters } from './facets'
+import { LOGS_RAIL_QUERY } from './rail'
 import { keptRangeStart, logRange, touchRangeStart } from './range'
 import { LogsDirection, LogsHeader } from './skeletons'
 import { useLogFacets } from './facet-query'
@@ -95,7 +96,7 @@ function Logs({ regionId, campaignId }: { regionId: string; campaignId?: string 
   const setStatus = (value: string) => update({ status: value, ...receivedStatuses.includes(value) ? { stream: null } : {} })
   // No mail at all yet: the first-run message alone, without a rail of zeros (its place stays, so nothing moves).
   const blank = Boolean(query.data && !query.isPlaceholderData && !query.data.items.length && !filtered && page === 1)
-  const railed = useMediaQuery('(min-width: 1200px)')
+  const railed = useMediaQuery(LOGS_RAIL_QUERY)
   const rowsReady = measured && Boolean(query.data) && !query.isPlaceholderData && !query.isError && !(campaignOnly && campaign.isPending)
   const { cut, authorizationLost, view } = useLogFacets({
     filters: filtersForRows,

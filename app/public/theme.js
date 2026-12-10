@@ -90,20 +90,28 @@ try { document.documentElement.dataset.timezone = localStorage.getItem('nightmai
 ;(() => {
   const path = location.pathname, query = new URLSearchParams(location.search)
   if (query.get('invitation') || query.get('account')) return
-  let account = null, workspace = null, ready = null, session = null, bootFlags = '', logsSize = null
+  let account = null, workspace = null, ready = null, session = null, bootHint = null, logsSize = null
   try {
     account = sessionStorage.getItem('nightmail.account')
     workspace = account && localStorage.getItem('nightmail.workspace:' + account)
     ready = localStorage.getItem('nightmail.dashboard-ready')
     session = localStorage.getItem('nightmail.session')
-    if (account && workspace) bootFlags = sessionStorage.getItem('nightmail.boot:' + account + ':' + workspace) || ''
+    if (account && workspace) {
+      const raw = sessionStorage.getItem('nightmail.boot:' + account + ':' + workspace)
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (parsed && typeof parsed.f === 'string' && typeof parsed.at === 'number' && Date.now() - parsed.at >= 0 && Date.now() - parsed.at < 30 * 60 * 1000) bootHint = parsed
+      }
+    }
     const compact = matchMedia('(max-width: 899px)').matches
     logsSize = compact ? '25' : localStorage.getItem('nightmail.page-size.logs')
   } catch {}
   // A visitor on a public page with no trace of a session here isn't asked about one (data/live.ts, sessionLikely). The
   // pages are api/src/docs/site-index.ts's PUBLIC_PAGE, filled in by vite.config.ts, as data/live.ts's asksOnlyIfLikely reads them.
+  // When session === 'out' (signed out), start no authenticated /v1/* requests on dashboard routes either: let the app check /v1/me itself.
   const marketing = new RegExp('%PUBLIC_PAGE%').test(path)
-  const visitor = marketing && session !== 'in' && (session === 'out' || (ready === null && account === null))
+  const signedOut = session === 'out'
+  const visitor = signedOut || (marketing && session !== 'in' && ready === null && account === null)
   const header = '%HEADER_PREFIX%' // api/src/brand.ts's headerPrefix, filled in by vite.config.ts
   const start = url => {
     const response = fetch(url, { credentials: 'include', headers: { Accept: 'application/json', ...(account ? { [header + 'Account']: account } : {}), ...(workspace ? { [header + 'Workspace']: workspace } : {}) } })
@@ -121,23 +129,24 @@ try { document.documentElement.dataset.timezone = localStorage.getItem('nightmai
   const isDocs = path === '/docs' || path.startsWith('/docs/')
   const paintedWaiting = document.currentScript?.dataset?.plain !== undefined && document.documentElement.dataset.shell !== 'off'
   if (isDocs && !paintedWaiting) responses['/openapi.json'] = startPublic('/openapi.json')
-  // For a returning, ready hosted dashboard workspace, start the active route's primary reads alongside /v1/me and
-  // the JS bundle so route data does not wait for JS download or /v1/me. Role-gated endpoints require the tab's own
-  // boot hint from the previous /v1/me so members and non-operators never send unauthorized probes.
-  const readyHosted = !visitor && Boolean(account) && Boolean(workspace) && ready === workspace
-  const isAdmin = bootFlags.includes('a'), isOperator = bootFlags.includes('o')
+  // For a known signed-in, ready hosted dashboard workspace with a fresh boot hint from a successful /v1/me of the same
+  // account and workspace, start the active route's primary reads alongside /v1/me and the JS bundle.
+  const readyHosted = session === 'in' && Boolean(account) && Boolean(workspace) && ready === workspace && bootHint !== null
+  const isAdmin = Boolean(bootHint && bootHint.f.includes('a')), isOperator = Boolean(bootHint && bootHint.f.includes('o'))
   if (readyHosted && (!marketing || isDocs)) {
     responses['/v1/sender-score'] = start('/v1/sender-score')
     const minuteIso = days => new Date(Math.floor((Date.now() - days * 86400000) / 60000) * 60000).toISOString()
     if (path === '/overview') {
-      const stream = query.get('stream')
+      const stream = query.get('stream'), range = query.get('range')
       const validStream = stream === 'transactional' || stream === 'marketing' ? stream : ''
-      const metricsParams = new URLSearchParams({ from: minuteIso(1) })
-      if (validStream) metricsParams.set('stream', validStream)
-      metricsParams.set('granularity', '10m')
-      metricsParams.set('include', 'previous')
-      const metricsUrl = '/v1/metrics?' + metricsParams
-      responses[metricsUrl] = start(metricsUrl)
+      if (!range || range === '24h') {
+        const metricsParams = new URLSearchParams({ from: minuteIso(1) })
+        if (validStream) metricsParams.set('stream', validStream)
+        metricsParams.set('granularity', '10m')
+        metricsParams.set('include', 'previous')
+        const metricsUrl = '/v1/metrics?' + metricsParams
+        responses[metricsUrl] = start(metricsUrl)
+      }
       responses['/v1/campaigns?limit=4&archived=false'] = start('/v1/campaigns?limit=4&archived=false')
       const latestUrl = validStream ? '/v1/logs?limit=100&direction=sent&kind=' + validStream : '/v1/logs?limit=100'
       responses[latestUrl] = start(latestUrl)
@@ -151,7 +160,7 @@ try { document.documentElement.dataset.timezone = localStorage.getItem('nightmai
         const logsUrl = '/v1/logs?' + new URLSearchParams({ limit: String(n), from: minuteIso(30) })
         responses[logsUrl] = start(logsUrl)
       }
-      if (matchMedia('(min-width: 1200px)').matches) {
+      if (matchMedia('%LOGS_RAIL_QUERY%').matches) {
         responses['/v1/logs/facets?mode=last&range=30d'] = start('/v1/logs/facets?mode=last&range=30d')
       }
     } else if (path === '/receiving' && !query.toString()) {
