@@ -89,9 +89,17 @@ try { document.documentElement.dataset.timezone = localStorage.getItem('nightmai
 // The account is this tab's (sessionStorage); a new tab asks as the browser default account.
 ;(() => {
   const path = location.pathname, query = new URLSearchParams(location.search)
-  if (path === '/docs' || path.startsWith('/docs/') || query.get('invitation') || query.get('account')) return
-  let account = null, workspace = null, ready = null, session = null
-  try { account = sessionStorage.getItem('nightmail.account'); workspace = account && localStorage.getItem('nightmail.workspace:' + account); ready = localStorage.getItem('nightmail.dashboard-ready'); session = localStorage.getItem('nightmail.session') } catch {}
+  if (query.get('invitation') || query.get('account')) return
+  let account = null, workspace = null, ready = null, session = null, bootFlags = '', logsSize = null
+  try {
+    account = sessionStorage.getItem('nightmail.account')
+    workspace = account && localStorage.getItem('nightmail.workspace:' + account)
+    ready = localStorage.getItem('nightmail.dashboard-ready')
+    session = localStorage.getItem('nightmail.session')
+    if (account && workspace) bootFlags = sessionStorage.getItem('nightmail.boot:' + account + ':' + workspace) || ''
+    const compact = matchMedia('(max-width: 899px)').matches
+    logsSize = compact ? '25' : localStorage.getItem('nightmail.page-size.logs')
+  } catch {}
   // A visitor on a public page with no trace of a session here isn't asked about one (data/live.ts, sessionLikely). The
   // pages are api/src/docs/site-index.ts's PUBLIC_PAGE, filled in by vite.config.ts, as data/live.ts's asksOnlyIfLikely reads them.
   const marketing = new RegExp('%PUBLIC_PAGE%').test(path)
@@ -102,8 +110,61 @@ try { document.documentElement.dataset.timezone = localStorage.getItem('nightmai
     response.catch(() => {}) // The app awaits the real rejection; this only silences the unhandled one.
     return response
   }
+  const startPublic = url => {
+    const response = fetch(url, { headers: { Accept: 'application/json' } })
+    response.catch(() => {})
+    return response
+  }
   const responses = visitor ? {} : { '/v1/me': start('/v1/me') }
   // The public homepage check, for visitors whose workspace is not remembered as ready.
   if (path === '/' && ready !== (workspace ?? '*')) responses['/health'] = start('/health')
+  const isDocs = path === '/docs' || path.startsWith('/docs/')
+  const paintedWaiting = document.currentScript?.dataset?.plain !== undefined && document.documentElement.dataset.shell !== 'off'
+  if (isDocs && !paintedWaiting) responses['/openapi.json'] = startPublic('/openapi.json')
+  // For a returning, ready hosted dashboard workspace, start the active route's primary reads alongside /v1/me and
+  // the JS bundle so route data does not wait for JS download or /v1/me. Role-gated endpoints require the tab's own
+  // boot hint from the previous /v1/me so members and non-operators never send unauthorized probes.
+  const readyHosted = !visitor && Boolean(account) && Boolean(workspace) && ready === workspace
+  const isAdmin = bootFlags.includes('a'), isOperator = bootFlags.includes('o')
+  if (readyHosted && (!marketing || isDocs)) {
+    responses['/v1/sender-score'] = start('/v1/sender-score')
+    const minuteIso = days => new Date(Math.floor((Date.now() - days * 86400000) / 60000) * 60000).toISOString()
+    if (path === '/overview') {
+      const stream = query.get('stream')
+      const validStream = stream === 'transactional' || stream === 'marketing' ? stream : ''
+      const metricsParams = new URLSearchParams({ from: minuteIso(1) })
+      if (validStream) metricsParams.set('stream', validStream)
+      metricsParams.set('granularity', '10m')
+      metricsParams.set('include', 'previous')
+      const metricsUrl = '/v1/metrics?' + metricsParams
+      responses[metricsUrl] = start(metricsUrl)
+      responses['/v1/campaigns?limit=4&archived=false'] = start('/v1/campaigns?limit=4&archived=false')
+      const latestUrl = validStream ? '/v1/logs?limit=100&direction=sent&kind=' + validStream : '/v1/logs?limit=100'
+      responses[latestUrl] = start(latestUrl)
+      if (isAdmin) {
+        responses['/v1/overview/setup'] = start('/v1/overview/setup')
+        responses['/v1/inbound/domains'] = start('/v1/inbound/domains')
+      }
+    } else if (path === '/logs' && !query.toString()) {
+      const n = Number(logsSize)
+      if (Number.isInteger(n) && n >= 5 && n <= 100) {
+        const logsUrl = '/v1/logs?' + new URLSearchParams({ limit: String(n), from: minuteIso(30) })
+        responses[logsUrl] = start(logsUrl)
+      }
+      if (matchMedia('(min-width: 1200px)').matches) {
+        responses['/v1/logs/facets?mode=last&range=30d'] = start('/v1/logs/facets?mode=last&range=30d')
+      }
+    } else if (path === '/receiving' && !query.toString()) {
+      responses['/v1/inbound/overview?limit=50'] = start('/v1/inbound/overview?limit=50')
+      responses['/v1/inbound/addresses?limit=100'] = start('/v1/inbound/addresses?limit=100')
+    } else if (path === '/operator' && !query.toString() && isOperator) {
+      responses['/v1/operator/workspaces?limit=200'] = start('/v1/operator/workspaces?limit=200')
+    } else if (path === '/glass' && !query.get('view') && isOperator) {
+      responses['/v1/operator/glass'] = start('/v1/operator/glass')
+      responses['/v1/operator/glass/activity'] = start('/v1/operator/glass/activity')
+    } else if ((path === '/docs' || path === '/docs/') && isAdmin) {
+      responses['/v1/domains?limit=10&refresh=false'] = start('/v1/domains?limit=10&refresh=false')
+    }
+  }
   window.__nightmailEarly = { account, workspace: workspace || null, at: Date.now(), responses }
 })()

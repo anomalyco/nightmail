@@ -99,7 +99,7 @@ export function useNextSteps(report: SenderScore | undefined): { items: NextItem
   const setup = useApiDef(queries.overviewSetup(), { enabled: canAdminister })
   const list = setup.data?.domains ?? []
   const receiving = list.find(d => d.receiving === 'verified')
-  const inbound = useApiDef(queries.inboundDomains(), { enabled: canAdminister && !!receiving })
+  const inbound = useApiDef(queries.inboundDomains(), { enabled: canAdminister })
   if (!canAdminister) return { items: [], ready: true }
   const ready = !setup.isPending && !(receiving && inbound.isPending && !inbound.error)
   const items: NextItem[] = []

@@ -1,7 +1,7 @@
 import { useMemo } from 'react'
-import { useInfiniteQuery, useQueries, useQuery } from '@tanstack/react-query'
+import { useInfiniteQuery, useQueries, useQuery, type QueryClient } from '@tanstack/react-query'
 import { useApi } from './context'
-import type { InboundAddress } from './types'
+import type { Api, InboundAddress } from './types'
 
 const SINGLE_LOOKUP_LIMIT = 8
 const MAX_BULK_PAGES = 10
@@ -11,6 +11,16 @@ const MAX_BULK_PAGES = 10
  * Loads 100 addresses per page (never looping 10 pages automatically), supports server-side search via ?q=,
  * and keeps previous results on screen while typing.
  */
+export const defaultAddressOptionsKey = ['nightmail', 'inbound-addresses', 'options', 'all', 'any', ''] as const
+export function prefetchAddressOptions(cache: QueryClient, api: Api) {
+  return cache.prefetchInfiniteQuery({
+    queryKey: defaultAddressOptionsKey,
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam, signal }) => api.inbound.addresses({ cursor: pageParam }, signal),
+    staleTime: 60_000,
+  })
+}
+
 export function useAddressOptions({ enabled = true, search = '', kind, permanent = false }: { enabled?: boolean; search?: string; kind?: 'address' | 'inbox'; permanent?: boolean } = {}) {
   const api = useApi()
   const q = search.trim()

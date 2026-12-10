@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useLocation, useNavigate } from 'react-router'
 import { ArrowUpRight, BadgeCheck, Bot, CirclePause, Globe, Link2, Megaphone, Send, ShieldAlert, ShieldCheck, TriangleAlert, UserPlus, ZapOff, type LucideIcon } from 'lucide-react'
 import { ButtonLink, Dialog, Dot, ErrorState, Tooltip, type Tone } from '../../components/ui'
@@ -9,7 +9,7 @@ import { useSession } from '../../data/context'
 import { ApiError } from '../../data/types'
 import { usd } from '../../data/billing'
 import { conversationPath, type Channel } from '../../data/support-inbox'
-import { operatorApi, type Glass, type GlassCount, type GlassEvent, type GlassGrade, type GlassRegion, type AlertWords } from '../../data/operator'
+import { operatorApi, type Glass, type GlassActivity, type GlassCount, type GlassEvent, type GlassGrade, type GlassRegion, type AlertWords } from '../../data/operator'
 import { ago, number, percent, time, utcDate, utcTime, zoneName } from '../../lib/format'
 import { DeliverabilityView, useDeliverability } from './deliverability'
 import { funnelStep, visitorsToday } from './funnel'
@@ -221,10 +221,27 @@ function eventText(e: GlassEvent): [ReactNode, ReactNode] {
 }
 const order = (a: GlassEvent, b: GlassEvent) => a.at < b.at ? 1 : a.at > b.at ? -1 : a.id < b.id ? 1 : a.id > b.id ? -1 : 0
 function useActivity(enabled: boolean) {
-  const [state, setState] = useState<{ events: GlassEvent[]; fresh: Set<string> }>()
-  const newest = useRef<string>(undefined)
-  const query = useQuery({ queryKey: ['operator', 'glass', 'activity'], queryFn: ({ signal }) => operatorApi.glassActivity(newest.current, signal), staleTime: 0, gcTime: 0, enabled,
-    refetchInterval: current => refused(current.state.error) ? false : POLL_MS, refetchIntervalInBackground: false })
+  const client = useQueryClient()
+  const cached = client.getQueryData<GlassActivity>(['operator', 'glass', 'activity'])
+  const [state, setState] = useState<{ events: GlassEvent[]; fresh: Set<string> } | undefined>(() =>
+    cached ? { events: cached.events, fresh: new Set() } : undefined)
+  const newest = useRef<string | undefined>(cached?.events[0]?.at)
+  const query = useQuery({
+    queryKey: ['operator', 'glass', 'activity'],
+    queryFn: async ({ signal }) => {
+      const next = await operatorApi.glassActivity(newest.current, signal)
+      const previous = client.getQueryData<GlassActivity>(['operator', 'glass', 'activity'])
+      if (!previous || !newest.current) return next
+      const known = new Map(previous.events.map(e => [e.id, e]))
+      const added = next.events.filter(e => !known.has(e.id))
+      if (!added.length) return { ...previous, generatedAt: next.generatedAt }
+      return { events: [...added, ...previous.events].sort(order).slice(0, FEED), generatedAt: next.generatedAt }
+    },
+    staleTime: POLL_MS - 1_000,
+    enabled,
+    refetchInterval: current => refused(current.state.error) ? false : POLL_MS,
+    refetchIntervalInBackground: false,
+  })
   useEffect(() => {
     if (!query.data) return
     setState(previous => {
