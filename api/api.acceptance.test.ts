@@ -51165,6 +51165,115 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
     });
   });
+  test('own MX: a stalled or transient S3 HEAD is retried once within the budget, while 404 and 403 are not retried', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, fetch }) => {
+      const f = await mxFixture(t, runtime, db, fetch), to = `inbox@${f.host}`, lines: Json[] = [];
+      for (const level of ['info', 'warn', 'error'] as const) t.mock.method(console, level, (line: string) => { try { lines.push(JSON.parse(line)); } catch {} });
+      const stall = (signal: AbortSignal) => new Promise((_, reject) => {
+        if (signal.aborted) { reject(Object.assign(new Error('aborted'), { name: 'AbortError' })); return; }
+        signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+      });
+      const headsFor = (key: string) => f.sent.filter(s => s.name === 'HeadObjectCommand' && s.input.Key === 'staging/' + key);
+
+      // Commit: first HEAD stalls (aborted at ~800 ms), second succeeds within the budget.
+      const p1 = f.stage(mxMessage(to), [to]);
+      const signals1: AbortSignal[] = [];
+      f.s3.onCheck = signal => { signals1.push(signal); if (signals1.length === 1) return stall(signal); };
+      const t1 = performance.now();
+      assert.deepEqual(await f.rpc(p1), { status: 200, body: { recorded: 1, queued: 1 } });
+      const d1 = performance.now() - t1;
+      assert.ok(d1 >= 650 && d1 < 2_200, `commit retry duration ${d1.toFixed(0)} ms`);
+      assert.equal(headsFor(p1.id).length, 2);
+      assert.deepEqual(signals1.map(s => s.aborted), [true, false]);
+      assert.equal(lines.filter(l => l.code === 'MX_COMMIT' && l.result === 'recorded').at(-1)?.head_tries, 2);
+
+      // Probe: first HEAD stalls, second succeeds.
+      const probeKey = `mx-probe-${Buffer.from(randomBytes(8)).toString('hex')}`, probeBytes = Buffer.from(probeKey);
+      const probeBodyObj: Json = { op: 'probe', key: probeKey, size: probeBytes.length, sha256: mxHash(probeBytes) }, probeBody = JSON.stringify(probeBodyObj);
+      f.staged.set('staging/' + probeKey, probeBytes); f.modified.set('staging/' + probeKey, new Date()); f.metadata.set('staging/' + probeKey, { 'commit-sha256': mxHash(probeBody) });
+      const probe = () => f.rpc(probeBodyObj, '@mx-probe');
+      const probeLinesBefore = lines.filter(l => l.event === 'probe').length;
+      const signals2: AbortSignal[] = [];
+      f.s3.onCheck = signal => { signals2.push(signal); if (signals2.length === 1) return stall(signal); };
+      const t2 = performance.now();
+      assert.deepEqual(await probe(), { status: 200, body: { probed: true } });
+      const d2 = performance.now() - t2;
+      assert.ok(d2 >= 650 && d2 < 2_200, `probe retry duration ${d2.toFixed(0)} ms`);
+      assert.deepEqual(signals2.map(s => s.aborted), [true, false]);
+      assert.equal(lines.filter(l => l.event === 'probe').length, probeLinesBefore, 'recovered probe emits no failure line');
+
+      // Probe: retryable 503 and fetch TypeError each recover on the second attempt.
+      for (const err of [Object.assign(new Error('unavailable'), { name: 'ServiceUnavailable', $metadata: { httpStatusCode: 503 } }), new TypeError('fetch failed')]) {
+        const before = headsFor(probeKey).length;
+        let calls = 0;
+        f.s3.onCheck = () => { if (++calls === 1) throw err; };
+        assert.deepEqual(await probe(), { status: 200, body: { probed: true } });
+        assert.equal(headsFor(probeKey).length - before, 2);
+      }
+
+      // Probe: both HEAD attempts stall -> 503 MX_OBJECT_UNAVAILABLE within the 3 s budget, with per-attempt steps logged.
+      const beforeBothProbe = headsFor(probeKey).length;
+      f.s3.onCheck = stall;
+      const t3 = performance.now();
+      const bothProbe = await probe();
+      const d3 = performance.now() - t3;
+      assert.deepEqual([bothProbe.status, bothProbe.body.error?.code], [503, 'MX_OBJECT_UNAVAILABLE']);
+      assert.ok(d3 >= 2_500 && d3 < 4_500, `both-stall probe duration ${d3.toFixed(0)} ms`);
+      assert.equal(headsFor(probeKey).length - beforeBothProbe, 2);
+      const probeFailSteps = lines.filter(l => l.event === 'probe' && l.code === 'MX_OBJECT_UNAVAILABLE').at(-1)?.steps;
+      assert.equal(probeFailSteps?.at, 'head');
+      assert.equal(probeFailSteps?.headTries, 2);
+      assert.ok(Array.isArray(probeFailSteps?.headAttemptsMs) && probeFailSteps.headAttemptsMs.length === 2, JSON.stringify(probeFailSteps));
+      assert.ok(probeFailSteps.headAttemptsMs[0] >= 650 && probeFailSteps.headAttemptsMs[0] < 1_500, JSON.stringify(probeFailSteps));
+      assert.ok(probeFailSteps.headAttemptsMs[1] >= 1_500, JSON.stringify(probeFailSteps));
+
+      // Commit: both HEAD attempts stall -> 503 MX_OBJECT_UNAVAILABLE within the 3 s budget, with per-attempt steps logged.
+      const p2 = f.stage(mxMessage(to), [to]);
+      f.s3.onCheck = stall;
+      const t4 = performance.now();
+      const bothCommit = await f.rpc(p2);
+      const d4 = performance.now() - t4;
+      assert.deepEqual([bothCommit.status, bothCommit.body.error?.code], [503, 'MX_OBJECT_UNAVAILABLE']);
+      assert.ok(d4 >= 2_500 && d4 < 4_500, `both-stall commit duration ${d4.toFixed(0)} ms`);
+      assert.equal(headsFor(p2.id).length, 2);
+      const commitFailSteps = lines.filter(l => l.event === 'request' && l.code === 'MX_OBJECT_UNAVAILABLE').at(-1)?.steps;
+      assert.equal(commitFailSteps?.at, 'head');
+      assert.equal(commitFailSteps?.headTries, 2);
+      assert.ok(Array.isArray(commitFailSteps?.headAttemptsMs) && commitFailSteps.headAttemptsMs.length === 2, JSON.stringify(commitFailSteps));
+
+      // Definite 404 is never retried (commit and probe).
+      f.s3.onCheck = () => { throw Object.assign(new Error('missing'), { name: 'NotFound', $metadata: { httpStatusCode: 404 } }); };
+      const p3 = f.stage(mxMessage(to), [to]);
+      assert.deepEqual((await f.rpc(p3)).status, 409);
+      assert.equal(headsFor(p3.id).length, 1, '404 commit is not retried');
+      const before404Probe = headsFor(probeKey).length;
+      assert.deepEqual((await probe()).status, 409);
+      assert.equal(headsFor(probeKey).length - before404Probe, 1, '404 probe is not retried');
+
+      // Non-retryable 403 is not retried and logs headTries: 1.
+      const before403 = headsFor(probeKey).length;
+      f.s3.onCheck = () => { throw Object.assign(new Error('denied'), { name: 'AccessDenied', $metadata: { httpStatusCode: 403 } }); };
+      assert.deepEqual((await probe()).status, 503);
+      assert.equal(headsFor(probeKey).length - before403, 1, '403 is not retried');
+      const deniedSteps = lines.filter(l => l.event === 'probe' && l.code === 'MX_OBJECT_UNAVAILABLE').at(-1)?.steps;
+      assert.equal(deniedSteps?.headTries, 1);
+      assert.ok(Array.isArray(deniedSteps?.headAttemptsMs) && deniedSteps.headAttemptsMs.length === 1, JSON.stringify(deniedSteps));
+
+      // Tight remaining budget (< 1050 ms): single attempt uses remaining budget and never exceeds the deadline.
+      const beforeTight = headsFor(probeKey).length;
+      f.s3.onCheck = stall;
+      const nowTight = Date.now(), t5 = performance.now();
+      const tight = await f.post(probeBody, mxHeaders(probeBody, '@mx-probe', f.key, nowTight, mxPath, nowTight + 2_200));
+      const d5 = performance.now() - t5;
+      assert.deepEqual([tight.status, tight.body.error?.code], [503, 'MX_OBJECT_UNAVAILABLE']);
+      assert.ok(d5 >= 450 && d5 < 1_500, `tight-budget probe duration ${d5.toFixed(0)} ms`);
+      assert.equal(headsFor(probeKey).length - beforeTight, 1, 'no retry when remaining budget is too small');
+      const tightSteps = lines.filter(l => l.event === 'probe' && l.code === 'MX_OBJECT_UNAVAILABLE').at(-1)?.steps;
+      assert.equal(tightSteps?.headTries, 1);
+      assert.ok(Array.isArray(tightSteps?.headAttemptsMs) && tightSteps.headAttemptsMs.length === 1, JSON.stringify(tightSteps));
+      f.s3.onCheck = undefined;
+    });
+  });
   test('own MX: the null sender, a message with no From value, unfinished authentication and the longest request are recorded', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
       const f = await mxFixture(t, runtime, db, fetch), to = `inbox@${f.host}`;

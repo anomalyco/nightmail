@@ -45,6 +45,13 @@ const DEADLINE_SKEW_MS = 1000, ANSWER_MS = 500, TRY_MS = 7000;
 // Within that, the object is checked within CHECK_MS, and a writing statement is cancelled at WRITE_MS, waits for locks
 // included.
 const CHECK_MS = 3000, WRITE_MS = 4000;
+// First HEAD attempt gets a short per-attempt abort timeout so a stalled connection leaves room for one retry within
+// CHECK_MS. Only cap attempt 1 when at least HEAD_RETRY_MIN_MS remains for a retry, and only retry while that much
+// budget remains.
+const HEAD_ATTEMPT_MS = 800, HEAD_RETRY_MIN_MS = 250;
+// Disable SDK internal retries (handled explicitly with per-attempt abort signals) and FetchHttpHandler's un-cancelled
+// 15 s timeout race; every attempt is bounded by an AbortSignal that cancels fetch() directly.
+const MX_S3_OPTIONS = { maxAttempts: 1, requestTimeout: 0 } as const;
 type SignedTry = { deadline: number; length: number; arrived: number; answerBy: AbortSignal };
 function recordingTime({ deadline, length, arrived, answerBy }: SignedTry) {
   const until = deadline - DEADLINE_SKEW_MS - ANSWER_MS, remaining = until - Date.now();
@@ -89,11 +96,14 @@ const rpc = z.discriminatedUnion('op', [host, drops, commit, probe, configPull])
 /** The probe failed in the database: its cause kept, so that the failure's SQLSTATE is counted and logged. */
 const writeFailed = (cause?: unknown) => Object.assign(new ApiError(503, 'MX_PROBE_WRITE_FAILED', 'The probe could not write.', undefined, true), { cause });
 type MxStep = 'pool' | 'client' | 'head' | 'write';
+type MxSteps = Record<string, number | string | number[]>;
 const STEP_LOG_CODES = new Set(['MX_OBJECT_UNAVAILABLE', 'MX_DEADLINE', 'MX_PROBE_WRITE_FAILED']);
 /** Per-step wall times (integer ms) for MX probe and commit object-check failures, with `at` marking the active step. */
 function stepTimer() {
   const times: Record<string, number> = {};
+  const headAttempts: number[] = [];
   let active: { name: MxStep; started: number } | undefined;
+  let activeHead: { started: number } | undefined;
   let failedAt: MxStep | undefined;
   const ms = (started: number) => Math.max(0, Math.round(performance.now() - started));
   const step = async <T>(name: MxStep, work: () => Promise<T>): Promise<T> => {
@@ -112,17 +122,36 @@ function stepTimer() {
       throw error;
     }
   };
-  const snapshot = (): Record<string, number | string> => {
-    const out: Record<string, number | string> = { ...times };
+  const headAttempt = async <T>(work: () => Promise<T>): Promise<T> => {
+    const started = performance.now();
+    const entry = { started };
+    activeHead = entry;
+    try {
+      return await work();
+    } finally {
+      if (activeHead === entry) {
+        headAttempts.push(ms(started));
+        activeHead = undefined;
+      }
+    }
+  };
+  const headTries = () => headAttempts.length + (activeHead ? 1 : 0);
+  const snapshot = (): MxSteps => {
+    const out: MxSteps = { ...times };
     if (active) {
       out[`${active.name}Ms`] = ms(active.started);
       out.at = active.name;
     } else if (failedAt) {
       out.at = failedAt;
     }
+    const attempts = activeHead ? [...headAttempts, ms(activeHead.started)] : headAttempts;
+    if (attempts.length) {
+      out.headTries = attempts.length;
+      out.headAttemptsMs = attempts;
+    }
     return out;
   };
-  return { step, snapshot };
+  return { step, headAttempt, headTries, snapshot };
 }
 function attachSteps<E extends ApiError>(error: E, timer: ReturnType<typeof stepTimer>): E {
   if (!error.logSteps) {
@@ -130,6 +159,58 @@ function attachSteps<E extends ApiError>(error: E, timer: ReturnType<typeof step
     if (Object.keys(steps).length) error.logSteps = steps;
   }
   return error;
+}
+function isRetryableHeadError(error: unknown, timedOut: boolean): boolean {
+  if (timedOut) return true;
+  const e = error as { name?: string; code?: string; retryable?: boolean; $retryable?: unknown; $metadata?: { httpStatusCode?: number }; cause?: unknown };
+  const status = e?.$metadata?.httpStatusCode;
+  if (typeof status === 'number') return status >= 500 || status === 408 || status === 429;
+  if (e?.retryable === true || e?.$retryable !== undefined) return true;
+  if (error instanceof TypeError) return true; // fetch() network failures in Workers and Node (undici)
+  if (e?.name && /^(TimeoutError|RequestTimeout|RequestTimeoutException|SlowDown|ServiceUnavailable|InternalError|NetworkingError)$/.test(e.name)) return true;
+  const code = e?.code ?? (e?.cause as { code?: string } | undefined)?.code;
+  return typeof code === 'string' && /^(ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|UND_ERR_)/.test(code);
+}
+type MxS3Client = Awaited<ReturnType<typeof mailboxS3>>;
+type HeadObjectCtor = Awaited<ReturnType<typeof loadS3>>['HeadObjectCommand'];
+/** Check the staged S3 object with a short first-attempt abort timeout and at most one fresh retry within the budget. */
+async function headObject(
+  s3: MxS3Client,
+  HeadObjectCommand: HeadObjectCtor,
+  target: { bucket: string; account: string; key: string },
+  signal: AbortSignal,
+  until: number,
+  timer: ReturnType<typeof stepTimer>,
+  commitId?: string,
+) {
+  return timer.step('head', async () => {
+    for (let attempt = 1; ; attempt++) {
+      if (signal.aborted) throw unavailable();
+      const capFirst = attempt === 1 && until - performance.now() >= HEAD_ATTEMPT_MS + HEAD_RETRY_MIN_MS;
+      const attemptAbort = capFirst ? new AbortController() : undefined;
+      const attemptTimer = attemptAbort
+        ? setTimeout(() => attemptAbort.abort(new DOMException('Head attempt timed out', 'TimeoutError')), HEAD_ATTEMPT_MS)
+        : undefined;
+      const attemptSignal = attemptAbort ? AbortSignal.any([signal, attemptAbort.signal]) : signal;
+      try {
+        return await timer.headAttempt(() => beforeAbort(attemptSignal, () =>
+          s3.send(new HeadObjectCommand({ Bucket: target.bucket, ExpectedBucketOwner: target.account, Key: target.key, ChecksumMode: 'ENABLED' }), { abortSignal: attemptSignal }),
+        ));
+      } catch (error) {
+        const e = error as { name?: string; $metadata?: { httpStatusCode?: number } };
+        const status = e?.$metadata?.httpStatusCode;
+        // A definite "not found" is never retried and keeps its 409 MX_OBJECT_MISMATCH meaning.
+        if (e?.name === 'NotFound' || e?.name === 'NoSuchKey' || status === 404) return null;
+        if (signal.aborted) throw unavailable();
+        const timedOut = attemptAbort?.signal.aborted === true;
+        if (attempt === 1 && isRetryableHeadError(error, timedOut) && until - performance.now() >= HEAD_RETRY_MIN_MS) continue;
+        if (commitId) log('warn', { code: 'MX_OBJECT_UNAVAILABLE', id: commitId, error: timedOut ? 'TimeoutError' : e?.name, status });
+        throw unavailable();
+      } finally {
+        clearTimeout(attemptTimer);
+      }
+    }
+  });
 }
 /** Ends the probe's transaction once its write is in: rolled back. */
 class Probed<T> extends Error {
@@ -231,15 +312,17 @@ async function record(runtime: Runtime, { region }: NonNullable<Config['mxInboun
   const { arrived, answerBy } = attempt;
   const { until, remaining: forHead, reason } = recordingTime(attempt), left = () => until - Date.now();
   let headMs: number | null = null, dbStarted: number | null = null;
+  const timer = stepTimer();
   const timed = (reason: string, stage: 'arrival' | 'head' | 'db' | 'commit', error = late()) => {
-    const now = Date.now();
-    log('warn', { code: 'MX_COMMIT', result: 'refused', reason, stage, head_ms: headMs, db_ms: dbStarted === null ? null : now - dbStarted, total_ms: now - arrived, left_ms: until - now });
+    const now = Date.now(), tries = timer.headTries();
+    log('warn', { code: 'MX_COMMIT', result: 'refused', reason, stage, head_ms: headMs, ...(tries > 1 ? { head_tries: tries } : {}), db_ms: dbStarted === null ? null : now - dbStarted, total_ms: now - arrived, left_ms: until - now });
     return Object.assign(error, { logReason: reason });
   };
   // The deadline lies no further ahead than the try's own length allows: else the server's clock runs ahead of ours.
   if (reason) throw timed(reason, 'arrival');
   const writeBy = AbortSignal.any([answerBy, AbortSignal.timeout(forHead)]);
   // The object's check ends with the try when that is sooner than its own limit.
+  const headUntil = performance.now() + Math.min(CHECK_MS, forHead);
   const signal = AbortSignal.any([caller, writeBy, AbortSignal.timeout(CHECK_MS)]), wid = runtime.config.workspaceId;
   // The ID was made at the start of the transaction: an old one is no commit of ours, nor an object written long after it.
   const made = mxIdTime(p.id)!, now = Date.now();
@@ -249,7 +332,6 @@ async function record(runtime: Runtime, { region }: NonNullable<Config['mxInboun
     ${storageBinding(wid, sql`p.region`, sql`p.inbound_bucket`)} AS binding
     FROM provider_pool_regions p WHERE region=${region} AND ${poolReceives()} AND inbound_bucket IS NOT NULL AND inbound_topic_arn IS NOT NULL`)).rows[0];
   const objectKey = STAGING_PREFIX + p.id;
-  const timer = stepTimer();
   const { pool, head } = await beforeAbort(signal, async () => {
     const pool = await timer.step('pool', () => clients ? withClient(clients, signal, client => regionRow(drizzle(client))) : regionRow(runtime.db));
     signal.throwIfAborted();
@@ -257,20 +339,13 @@ async function record(runtime: Runtime, { region }: NonNullable<Config['mxInboun
     const { HeadObjectCommand, s3 } = await timer.step('client', async () => {
       const { HeadObjectCommand } = await loadS3();
       signal.throwIfAborted();
-      const s3 = await mailboxS3(runtime, wid, region, pool.bucket, runtime.db, pool.binding);
+      const s3 = await mailboxS3(runtime, wid, region, pool.bucket, runtime.db, pool.binding, MX_S3_OPTIONS);
       return { HeadObjectCommand, s3 };
     });
     try {
       // A client constructed after cancellation is destroyed without issuing the HEAD.
       signal.throwIfAborted();
-      const head = await timer.step('head', () => beforeAbort(signal, () => s3.send(new HeadObjectCommand({ Bucket: pool.bucket, ExpectedBucketOwner: pool.account, Key: objectKey, ChecksumMode: 'ENABLED' }), { abortSignal: signal }))
-        .catch((e: { name?: string; $metadata?: { httpStatusCode?: number } }) => {
-          const status = e.$metadata?.httpStatusCode;
-          if (e.name === 'NotFound' || e.name === 'NoSuchKey' || status === 404) return null;
-          signal.throwIfAborted();
-          log('warn', { code: 'MX_OBJECT_UNAVAILABLE', id: p.id, error: e.name, status });
-          throw unavailable();
-        }));
+      const head = await headObject(s3, HeadObjectCommand, { bucket: pool.bucket, account: pool.account, key: objectKey }, signal, headUntil, timer, p.id);
       return { pool, head };
     } finally { s3.destroy(); }
   }).catch(error => {
@@ -395,7 +470,8 @@ async function record(runtime: Runtime, { region }: NonNullable<Config['mxInboun
     }
   }
   // No ID, hash, address or host: the line is a measurement, not a record of the message.
-  log('info', { code: 'MX_COMMIT', result: 'recorded', size: p.size, recorded, queued, head_ms: headMs, db_ms: dbMs, total_ms: Date.now() - arrived, left_ms: left() });
+  const tries = timer.headTries();
+  log('info', { code: 'MX_COMMIT', result: 'recorded', size: p.size, recorded, queued, head_ms: headMs, ...(tries > 1 ? { head_tries: tries } : {}), db_ms: dbMs, total_ms: Date.now() - arrived, left_ms: left() });
   return { recorded, queued };
 }
 
@@ -514,12 +590,12 @@ async function probed(runtime: Runtime, { region }: NonNullable<Config['mxInboun
       FROM provider_pool_regions p WHERE region=${region} AND ${poolReceives()} AND inbound_bucket IS NOT NULL AND inbound_topic_arn IS NOT NULL`)));
     if (!pool) throw new ApiError(503, 'MX_REGION_UNAVAILABLE', 'The configured region does not receive mail.', undefined, true);
     const objectKey = STAGING_PREFIX + p.key;
-    const [{ HeadObjectCommand }, s3] = await timer.step('client', () => Promise.all([loadS3(), mailboxS3(runtime, wid, region, pool.bucket, runtime.db, pool.binding)]));
-    const head = await timer.step('head', () => s3.send(new HeadObjectCommand({ Bucket: pool.bucket, ExpectedBucketOwner: pool.account, Key: objectKey, ChecksumMode: 'ENABLED' }), { abortSignal: signal })
-      .catch((e: { name?: string; $metadata?: { httpStatusCode?: number } }) => {
-        if (e.name === 'NotFound' || e.name === 'NoSuchKey' || e.$metadata?.httpStatusCode === 404) return null;
-        throw unavailable();
-      }).finally(() => s3.destroy()));
+    const [{ HeadObjectCommand }, s3] = await timer.step('client', () => Promise.all([loadS3(), mailboxS3(runtime, wid, region, pool.bucket, runtime.db, pool.binding, MX_S3_OPTIONS)]));
+    let head: Awaited<ReturnType<typeof headObject>>;
+    try {
+      if (signal.aborted) throw unavailable();
+      head = await headObject(s3, HeadObjectCommand, { bucket: pool.bucket, account: pool.account, key: objectKey }, signal, until, timer);
+    } finally { s3.destroy(); }
     if (head?.ContentLength !== p.size || head.ChecksumSHA256 !== Buffer.from(p.sha256, 'hex').toString('base64')
       || head.Metadata?.['commit-sha256'] !== content) throw mismatch();
     if (signal.aborted) throw unavailable();
