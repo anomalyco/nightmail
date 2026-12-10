@@ -330,7 +330,7 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--dock-clear); }
 .command-trigger:focus-visible { color: var(--color-text); }
 :is(.command-trigger, .topbar__button):active { background: var(--color-pressed); }
 @media (pointer: coarse) { :is(.command-trigger, .topbar__button)::after { content: ''; position: absolute; inset: calc(-1 * var(--space-8)) calc(-1 * var(--space-2)); } }
-/* The workspace switcher (components/AccountSwitcher.tsx), in the bar: the workspace's initials, name and chevron,
+/* The workspace switcher (components/AccountSwitcher.tsx), in the bar: the workspace's mark, name and chevron,
    with no box of its own until it is pointed at or open. */
 .account-switcher { display: flex; align-items: center; width: auto; max-width: min(280px, 100%); height: var(--control-height); gap: var(--space-8); padding: var(--space-4) var(--space-8) var(--space-4) var(--space-6); border: 0; border-radius: var(--radius-sm); background: var(--color-transparent); color: var(--color-faint); font: inherit; font-size: var(--text-md); font-weight: var(--font-weight-medium); line-height: var(--leading-xs); cursor: pointer; transition: background-color 85ms ease-out, color 85ms ease-out; }
 .account-switcher:disabled { opacity: 1; }

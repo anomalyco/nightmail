@@ -4,7 +4,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { Check, ChevronDown, LogOut, MessageCircleQuestionMark, Plus, UserPlus } from 'lucide-react'
 import { sectionPath, useApiMutation, useSession } from '../data/context'
 import { isAbortError } from '../data/live'
-import { accountApi, accountsKey, initials, useAccounts, withOwnAccount, type ConnectedAccount } from '../data/accounts'
+import { accountApi, accountsKey, initials, useAccounts, withOwnAccount, workspaceMark, type ConnectedAccount } from '../data/accounts'
 import { useMembershipCache, workspaceApi } from '../data/workspaces'
 import { usePhone } from '../lib/media'
 import { PrivateAddress } from './PrivateAddress'
@@ -17,8 +17,10 @@ import { errorText } from '../data/types'
 // onboarding passes `help` and keeps account actions here via `actions`.
 type WorkspaceChoice = { value: string; name: string; checked: boolean; onSelect: () => void }
 type ActionEntry = { key: string; label: ReactNode; icon: ReactNode; destructive?: boolean; onSelect: () => void }
-export function AccountAvatar({ name, email, size = 'md' }: { name: string | null | undefined; email?: string | null; size?: 'sm' | 'md' | 'round' }) {
-  const letters = name || email ? initials(name, email) : size === 'round' ? '' : initials(name, email)
+export function AccountAvatar({ name, email, size = 'md', kind = 'account' }: { name: string | null | undefined; email?: string | null; size?: 'sm' | 'md' | 'round'; kind?: 'account' | 'workspace' }) {
+  const letters = kind === 'workspace'
+    ? workspaceMark(name, email)
+    : name || email ? initials(name, email) : size === 'round' ? '' : initials(name, email)
   return <span className={`account-avatar account-avatar--${size}`} aria-hidden="true">{letters}</span>
 }
 export function AccountLabel({ account }: { account: Pick<ConnectedAccount, 'name' | 'email'> }) {
@@ -112,7 +114,7 @@ export function AccountSwitcher({ help, actions }: { help?: (() => void) | null;
   const named = (key: string) => 'account/' + key
   const trigger = <button ref={triggerRef} type="button" id="sidebar-workspace" className="ui-select-trigger account-switcher" disabled={busy} data-private data-analytics="account/switcher"
     aria-label={`${self.name || 'Account'}, ${workspace?.name ?? 'workspace'}. Switch account or workspace`} title={[workspace?.name, self.name].filter(Boolean).join(' · ')} onPointerEnter={intent} onPointerDown={intent} onFocus={intent} onClick={phone ? () => void openSheet() : undefined}>
-    <AccountAvatar name={workspace?.name || self.name} email={workspace?.name ? undefined : self.email} size="sm" />
+    <AccountAvatar name={workspace?.name || self.name} email={workspace?.name ? undefined : self.email} size="sm" kind="workspace" />
     <span className="account-switcher__workspace">{workspace?.name ?? 'Workspace'}</span>
     <span><ChevronDown size={16} aria-hidden="true" /></span>
   </button>
@@ -130,7 +132,7 @@ export function AccountSwitcher({ help, actions }: { help?: (() => void) | null;
           {group.workspaces.map(item => <button key={item.value} type="button" role="radio" aria-checked={item.checked} data-analytics="account/workspace"
             className="ui-action-sheet__item"
             onClick={() => { setOpen(false); if (!item.checked) setTimeout(item.onSelect, 0) }}>
-            <AccountAvatar name={item.name} size="sm" />
+            <AccountAvatar name={item.name} size="sm" kind="workspace" />
             <span className="account-menu__workspace-name">{item.name}</span>
             {item.checked && <Check className="account-menu__check" size={16} aria-label="Current workspace" />}
           </button>)}
@@ -178,7 +180,7 @@ export function AccountSwitcher({ help, actions }: { help?: (() => void) | null;
 
 function WorkspaceRadioItem({ item }: { item: WorkspaceChoice }) {
   return <DropdownPrimitive.RadioItem value={item.value} onSelect={item.onSelect} data-analytics="account/workspace" className="ui-menu-item account-menu__workspace">
-    <AccountAvatar name={item.name} size="sm" />
+    <AccountAvatar name={item.name} size="sm" kind="workspace" />
     <span className="account-menu__workspace-name">{item.name}</span>
     <DropdownPrimitive.ItemIndicator className="account-menu__check"><Check size={14} aria-label="Current workspace" /></DropdownPrimitive.ItemIndicator>
   </DropdownPrimitive.RadioItem>
