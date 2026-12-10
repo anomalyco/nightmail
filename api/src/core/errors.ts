@@ -24,8 +24,8 @@ export class ApiError extends Error {
   attachmentTypes?: AttachmentTypes;
   /** Which condition refused it, as a fixed code the request log may carry (builtin-domain.ts BuiltinReplyRefusal), never text. */
   logReason?: string;
-  /** Per-step wall times (integer ms) and in-progress step label (`at`) carried on the request log line on failure. */
-  logSteps?: Record<string, number | string>;
+  /** Per-step wall times (integer ms), per-attempt timings, and active step label (`at`) logged on failure. */
+  logSteps?: Record<string, number | string | number[]>;
   constructor(public status: number, public code: string, message: string, public field?: string, public retryable = false, public resetAt?: string) { super(message); }
 }
 /** What a log line may say about an AWS refusal: the IAM action AWS's message names and AWS's request ID, never the
