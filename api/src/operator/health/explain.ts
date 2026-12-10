@@ -23,7 +23,7 @@ const WAITING: Record<string, string> = {
 const JOBS: Record<string, string> = {
   'mailbox.ingest': 'Inbound mail', 'mailbox.recoverStaging': 'Inbound mail recovery', 'mailbox.sweepStaging': 'Inbound mail sweep', 'mailbox.replayHolds': 'Held inbound mail',
   'mailbox.claimUnrouted': 'Unrouted inbound mail', 'mailbox.cleanUploads': 'Inbound upload cleanup', 'mailbox.webhook': 'Inbound webhook', 'mailbox.fanout': 'Inbound event fan-out',
-  'mailbox.resumeDeliveries': 'Inbound webhook resume', 'mailbox.reconcile': 'Inbox setup', 'mailbox.syncOutbound': 'Sent mail sync', 'mail.archiveSent': 'Sent mail archive', 'mail.deleteObjects': 'Mail storage cleanup',
+  'mailbox.resumeDeliveries': 'Inbound webhook resume', 'mailbox.reconcile': 'Inbox setup', 'mailbox.syncOutbound': 'Sent mail sync', 'mail.archiveSent': 'Sent mail archive', 'mail.backfillSent': 'Sent mail archive backfill', 'mail.deleteObjects': 'Mail storage cleanup',
   'campaign.prepare': 'Campaign preparing', 'campaign.expand': 'Campaign expanding', 'campaign.run': 'Campaign sending', 'campaign.finish': 'Campaign finishing',
   'sending.release': 'Scheduled send', 'sending.campaignStats': 'Campaign stats', 'sending.cancelPage': 'Campaign cancel',
   'operation.webhook': 'Webhook delivery', 'operation.resumeDeliveries': 'Webhook resume', 'operation.ses': 'SES event', 'operation.publish': 'Event publishing', 'operation.publishBatch': 'Event publishing',
