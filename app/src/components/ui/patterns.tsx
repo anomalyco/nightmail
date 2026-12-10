@@ -131,8 +131,8 @@ export function SubNav({ header, title, titleAs = 'h1', label, groups, top, afte
 }
 
 /**
- * A notice across the top of every dashboard page (the account's standing, an empty balance, sending not set up, a policy
- * change): its tone's icon, a bold line (`title`) over a muted one (`body`), and one `action` (a small ButtonLink or
+ * A notice across the top of every dashboard page (the account's standing, an empty balance, sending not set up):
+ * its tone's icon, a bold line (`title`) over a muted one (`body`), and one `action` (a small ButtonLink or
  * Button) or a dismiss button. Each line holds one line's height, so `title` may be a skeleton until it loads and
  * nothing under the banner moves when it does; `fullTitle` says a title cut by its ellipsis whole, on hover. `role` is
  * status unless the notice stops something (alert). Styles: .standing-banner in styles/ui.css.
