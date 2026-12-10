@@ -32,12 +32,12 @@ const PARSE_ESCAPE_LIMIT = 131_072; // PostalMime escapeHtml expands [<>"'?&] 6x
 const DEGRADED_PARSE_LIMIT = 256 * 1024; // Raw byte cap if postal-mime's internal hook is unavailable.
 const BODY_LIMIT = 1_000_000;
 const MAX_ATTACHMENTS = 100; // More parts would exhaust the Worker subrequest budget; the message is stored without them.
-const HEADER_LIMIT = 64 * 1024;
+export const HEADER_LIMIT = 64 * 1024;
 const INGEST_OUTAGE_MS = 48 * 3600_000; // Below the 3-day staging lifecycle (mail-controls.ts), with a day to spare.
 
 export const flatten = (list: Address[] | Address | undefined): MailAddress[] => (Array.isArray(list) ? list : list ? [list] : []).flatMap(item => item.group ? item.group : [item])
   .filter(item => typeof item.address === 'string' && item.address.includes('@')).map(item => ({ name: item.name?.trim().slice(0, INBOUND_ADDRESS_NAME_LIMIT) || null, address: item.address!.trim().toLowerCase().slice(0, INBOUND_ADDRESS_ADDR_LIMIT) }));
-const capAddresses = (list: MailAddress[]) => ({ items: list.slice(0, INBOUND_ADDRESS_STORE_LIMIT), count: list.length });
+export const capAddresses = (list: MailAddress[]) => ({ items: list.slice(0, INBOUND_ADDRESS_STORE_LIMIT), count: list.length });
 const verdict = (value: { status?: string } | undefined) => typeof value?.status === 'string' ? value.status : undefined;
 /**
  * Whether a From field is exactly `address` (lowercase): one literal addr-spec, optionally with a display name. The
@@ -123,6 +123,46 @@ function authenticatedFrom(email: Email | null, address: string, mail: ReceivedN
   });
 }
 const cap = (value: string | undefined | null) => value && value.length > BODY_LIMIT ? { value: value.slice(0, BODY_LIMIT), truncated: true } : { value: value ?? null, truncated: false };
+export type ParsedMailBody = {
+  text: string | null;
+  html: string | null;
+  snippet: string;
+  bodyTruncated: boolean;
+  mime: ReturnType<typeof mimeIndex>;
+  headers: MailHeader[];
+  status: 'received' | 'unparsed';
+  inReplyTo: string | null;
+  references: string[];
+  referencesCount: number;
+  replyTo: MailAddress[];
+  replyToCount: number;
+  sentAt: string | null;
+};
+/** Shared parsed-body projection used by inbound receipt ingest and IMAP APPEND. */
+export function extractParsedBody(email: Email | null, raw: Uint8Array | null, skipAttachments = false): ParsedMailBody {
+  const status = email ? 'received' : 'unparsed';
+  const text = cap(email?.text), html = cap(email?.html);
+  const refs = messageIdListCounted(email?.references);
+  const replyToList = capAddresses(flatten(email?.replyTo));
+  // The store reads years 1 to 9999. A Date header outside them says nothing about when the mail was sent.
+  const sentMs = email?.date ? Date.parse(email.date) : NaN;
+  const sentAt = sentMs >= -62135596800000 && sentMs <= 253402300799999 ? new Date(sentMs).toISOString() : null;
+  return {
+    text: text.value,
+    html: html.value,
+    snippet: snippetOf(text.value, html.value),
+    bodyTruncated: text.truncated || html.truncated || status === 'unparsed' || skipAttachments,
+    mime: email && raw ? mimeIndex(raw) : null,
+    headers: headersOf(email),
+    status,
+    inReplyTo: normalizeMessageId(email?.inReplyTo),
+    references: refs.items,
+    referencesCount: refs.count,
+    replyTo: replyToList.items,
+    replyToCount: replyToList.count,
+    sentAt,
+  };
+}
 // Loop markers (ours, under every name, and other installations'), auto-replies and list mail.
 const FORWARD_BLOCKING_HEADERS = new Set([...loopHeaderNames, 'auto-submitted', 'x-autoreply', 'x-autorespond', 'list-id', 'precedence']);
 /**
@@ -654,16 +694,10 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
   const copied=await copyRaw(store.rawKey,p.initiallyKept?'kept':'raw',store).catch(error=>{throw mapS3ReadError(rewritten(error,p.notAfter));});
   const rawMs=performance.now()-started,{bytes:raw,sizeBytes}=copied;
   const email = copied.large ? null : await parseInboundMime(raw);
-  const status = email ? 'received' : 'unparsed';
   const common = notification.mail?.commonHeaders ?? {};
   const commonFrom = common.from?.[0] && withinFieldLimit(common.from[0]) ? flatten(addressParser(common.from[0]))[0] : undefined;
   const from = flatten(email?.from)[0] ?? { name: null, address: (commonFrom?.address ?? notification.mail?.source ?? '').trim().toLowerCase() };
-  const refs = messageIdListCounted(email?.references);
-  const text = cap(email?.text), html = cap(email?.html);
   const verifiedFrom = !!p.sesTimestamp && authenticatedFrom(email, from.address, notification.mail, verdicts, mxIdPattern.test(sesMessageId));
-  // The store reads years 1 to 9999. A Date header outside them says nothing about when the mail was sent.
-  const sentMs = email?.date ? Date.parse(email.date) : NaN;
-  const sentAt = sentMs >= -62135596800000 && sentMs <= 253402300799999 ? new Date(sentMs).toISOString() : null;
 
   // Attachments are uploaded before the database commit with deterministic keys, so retries overwrite rather than duplicate.
   const attachments: (typeof mailAttachments.$inferInsert)[] = [];
@@ -690,17 +724,19 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
     throw new ApiError(503, 'MAILBOX_ATTACHMENT_UPLOAD_FAILED', 'An attachment could not be stored in S3; retrying.', undefined, true);
   }
 
-  const toList = capAddresses(flatten(email?.to)), ccList = capAddresses(flatten(email?.cc)), replyToList = capAddresses(flatten(email?.replyTo));
+  const body = extractParsedBody(email, raw, skipAttachments);
+  const status = body.status;
+  const toList = capAddresses(flatten(email?.to)), ccList = capAddresses(flatten(email?.cc));
   if (toList.count > INBOUND_ADDRESS_STORE_LIMIT) verdicts.toCount = toList.count;
   if (ccList.count > INBOUND_ADDRESS_STORE_LIMIT) verdicts.ccCount = ccList.count;
-  if (replyToList.count > INBOUND_ADDRESS_STORE_LIMIT) verdicts.replyToCount = replyToList.count;
-  if (refs.count > INBOUND_ADDRESS_STORE_LIMIT) verdicts.referencesCount = refs.count;
+  if (body.replyToCount > INBOUND_ADDRESS_STORE_LIMIT) verdicts.replyToCount = body.replyToCount;
+  if (body.referencesCount > INBOUND_ADDRESS_STORE_LIMIT) verdicts.referencesCount = body.referencesCount;
   const message:Incoming={
-        id: messageRowId, workspaceId, direction: 'inbound', region: receipt.region, sesMessageId, messageId: normalizeMessageId(email?.messageId ?? common.messageId), inReplyTo: normalizeMessageId(email?.inReplyTo), references: refs.items, subject: (email?.subject ?? common.subject ?? '').slice(0, 998),
-         fromAddress: from.address, fromName: from.name, to: toList.items, cc: ccList.items, bcc: [], replyTo: replyToList.items,
-        envelopeFrom: notification.mail?.source?.toLowerCase() ?? null, envelopeTo: receipt.recipients, sentAt, receivedAt: p.receivedAt,
-        text: text.value, html: html.value, bodyTruncated: text.truncated || html.truncated || status === 'unparsed' || skipAttachments, snippet: snippetOf(text.value, html.value),
-        mime:email?mimeIndex(raw):null, headers: headersOf(email), attachmentCount: attachments.length, sizeBytes, rawBucket: store.bucket, rawKey: store.rawKey, lifecycle: store.lifecycle,
+        id: messageRowId, workspaceId, direction: 'inbound', region: receipt.region, sesMessageId, messageId: normalizeMessageId(email?.messageId ?? common.messageId), inReplyTo: body.inReplyTo, references: body.references, subject: (email?.subject ?? common.subject ?? '').slice(0, 998),
+         fromAddress: from.address, fromName: from.name, to: toList.items, cc: ccList.items, bcc: [], replyTo: body.replyTo,
+        envelopeFrom: notification.mail?.source?.toLowerCase() ?? null, envelopeTo: receipt.recipients, sentAt: body.sentAt, receivedAt: p.receivedAt,
+        text: body.text, html: body.html, bodyTruncated: body.bodyTruncated, snippet: body.snippet,
+        mime: body.mime, headers: body.headers, attachmentCount: attachments.length, sizeBytes, rawBucket: store.bucket, rawKey: store.rawKey, lifecycle: store.lifecycle,
         verdicts, spam: p.spam, automated: automated(email, raw, from.address), status,
       };
   const verifiedAuthor=replyAuthorVerified(email,from.address,notification.mail,verdicts);
