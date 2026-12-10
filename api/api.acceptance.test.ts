@@ -36032,6 +36032,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
 
       // (h) Byte-identical From preservation for forwards that already work on dev, once permanent addresses exist on own:
       const ops = ok(await local('POST', '/v1/inbound/addresses', { address: `ops@${own}` }), 201);
+      // Distinct created_at inside the single-transaction fixture so permanentSenders' ORDER BY created_at, id is deterministic.
+      await db.query("UPDATE mailboxes SET created_at=now()-interval '1 minute' WHERE id=$1", [ops.id]);
       const fwdAddr = ok(await local('POST', '/v1/inbound/addresses', { address: `forward@${own}` }), 201);
       // Preverified forward (request_from = null) on bare route & catch-all still uses oldest permanent address ops@own.
       assert.equal((await resolveForwardSender(runtime, runtime.db, wid, `sales@${own}`, null)).from, ops.address);
