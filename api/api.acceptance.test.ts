@@ -24145,7 +24145,7 @@ describe('Billing: metering, gate and settlement', () => {
     await a.query('INSERT INTO workspaces (id, name, slug) VALUES ($1, $1, $1)', [wid]);
     await a.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES ($1,$1,$2,'ready','shared',$3,'ready')`, [wid, REGION, pool]);
     const ids = (await a.query(`INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,created_at)
-      SELECT $1||'-'||i,$1,$2,'fixture','hello@billing.example','["r@example.net"]','[]','[]','Queued','{}',false,now()-make_interval(days=>CASE WHEN i<=2 THEN 70 ELSE 40 END)
+      SELECT $1||'-'||i,$1,$2,'fixture','hello@billing.example','["r@example.net"]','[]','[]','Queued','{}',false,(date_trunc('month',now() AT TIME ZONE 'UTC')-make_interval(months=>CASE WHEN i<=2 THEN 3 ELSE 2 END)+interval '14 days 12 hours') AT TIME ZONE 'UTC'
       FROM generate_series(1,4) i ORDER BY i RETURNING id`, [wid, REGION])).rows.map(r => r.id as string);
     const waiting = async () => {
       for (const until = Date.now() + 4000; ;) {
