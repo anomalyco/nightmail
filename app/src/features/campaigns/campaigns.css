@@ -62,7 +62,7 @@ body:has(.campaign-compose-page) .ui-select-item[data-state='checked'] { color: 
   .studio-notices .standing-banner__text > .standing-banner__did { height: auto; }
   .studio-notices .standing-banner__text > .standing-banner__what { display: -webkit-box; height: calc(2 * var(--leading-sm)); -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
   .studio-notices .standing-banner__text > .standing-banner__what:has(.ui-skeleton-block) { display: flex; align-items: flex-start; padding-top: var(--space-4); }
-  .studio-notices :is(.billing-banner, .setup-banner, .change-notice) .standing-banner__text > .standing-banner__what { display: block; height: auto; -webkit-line-clamp: unset; }
+  .studio-notices :is(.billing-banner, .setup-banner) .standing-banner__text > .standing-banner__what { display: block; height: auto; -webkit-line-clamp: unset; }
 }
 /* What sits on the sheet (the mail header rows, a phone's toolbar, the attachments, the fallbacks, their loading
    states) takes the light theme's steps and inks in either theme. */
