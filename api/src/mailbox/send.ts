@@ -425,10 +425,29 @@ export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message:
  * the same send admission, content screening, suppression and billing path as sendFromMailbox, and records the outbound
  * mail_messages row without attaching it to a mailbox Sent folder.
  */
+/** Enforces the same per-recipient-per-hour and per-thread-per-10-minute loop guards as enforceLimits for mailbox-less sends, keyed by workspace and From address. */
+async function enforceDomainLimits(tx: DbExecutor, workspaceId: string, from: string, threadId: string | undefined, recipients: string[]) {
+  const fromLower = from.trim().toLowerCase();
+  // Serialize loop-guard counts per (workspace, from) before lockSendScope, matching sendFromMailbox's lock order.
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${'domain-send:' + workspaceId + ':' + fromLower}, 0))`);
+  const { rows: [counts] } = await tx.execute<{ thread: number; recent: Record<string, number> }>(sql`SELECT
+    (SELECT count(*)::int FROM mail_messages WHERE workspace_id=${workspaceId} AND direction='outbound' AND sender_mailbox_id IS NULL AND lower(from_address)=${fromLower} AND thread_id=${threadId ?? null} AND received_at>now()-interval '10 minutes' AND created_at>now()-interval '10 minutes') AS thread,
+    (SELECT coalesce(jsonb_object_agg(address,sent),'{}') FROM (SELECT r.address,count(*)::int AS sent FROM mail_messages m
+      CROSS JOIN LATERAL (SELECT DISTINCT lower(e->>'address') AS address FROM jsonb_array_elements(m."to"||m.cc||m.bcc) e) r
+      WHERE m.workspace_id=${workspaceId} AND m.direction='outbound' AND m.sender_mailbox_id IS NULL AND lower(m.from_address)=${fromLower} AND m.received_at>now()-interval '1 hour' AND m.created_at>now()-interval '1 hour'
+        AND r.address=ANY(${sql.param([...new Set(recipients.map(r => r.toLowerCase()))])}::text[]) GROUP BY r.address) s) AS recent`);
+  for (const recipient of recipients) {
+    const sent = counts!.recent[recipient.toLowerCase()] ?? 0;
+    if (sent >= DEFAULT_SEND_LIMITS.perRecipientPerHour) throw new ApiError(429, 'RECIPIENT_SEND_LIMIT', `This address already sent ${sent} messages to ${recipient} in the last hour. This guards against reply loops.`, undefined, true);
+  }
+  if (threadId && counts!.thread >= DEFAULT_SEND_LIMITS.perThreadPer10Minutes) throw new ApiError(429, 'THREAD_LOOP_SUSPECTED', `This address sent ${counts!.thread} messages in this conversation in the last 10 minutes. Wait before replying again.`, undefined, true);
+}
+
 export async function sendFromDomain(runtime: Runtime, tx: DbExecutor, message: Omit<OutgoingMessage, 'mailbox' | 'protocolArchive' | 'answering'>) {
   const recipients = [...message.to, ...message.cc, ...message.bcc];
   if (!recipients.length) throw new ApiError(422, 'RECIPIENT_REQUIRED', 'Add at least one recipient.', 'to');
   if (recipients.length > 50) throw new ApiError(422, 'TOO_MANY_RECIPIENTS', 'At most 50 recipients across to, cc and bcc.', 'to');
+  await enforceDomainLimits(tx, message.scope.workspaceId, message.from, message.threadId, recipients);
   const host = message.from.slice(message.from.lastIndexOf('@') + 1).toLowerCase();
   const domainRegion = regionalSending(runtime) || message.region ? message.region
     : (await tx.execute<{ region: string }>(runtime.config.multiTenant
@@ -457,7 +476,12 @@ export async function sendFromDomain(runtime: Runtime, tx: DbExecutor, message: 
   const senderId = message.resolveSender === false ? message.actor.senderId : await resolveDomainSender(runtime, tx, message.actor, message.from);
   const sendActor: Actor = senderId && !message.actor.senderId ? { ...message.actor, senderId } : message.actor;
   const emailIds: string[] = [];
-  for (const request of requests) emailIds.push((await queueMailboxEmail(runtime, tx, held, sendActor, request, null, message.prescreen)).emailId);
+  let resolvedRegion = domainRegion;
+  for (const request of requests) {
+    const queued = await queueMailboxEmail(runtime, tx, held, sendActor, request, null, message.prescreen);
+    emailIds.push(queued.emailId);
+    resolvedRegion ??= queued.snapshot.region;
+  }
   if (sendActor !== message.actor) {
     if (sendActor.dispatchAccount) message.actor.dispatchAccount = sendActor.dispatchAccount;
     if (sendActor.dispatchTargets) message.actor.dispatchTargets = sendActor.dispatchTargets;
@@ -470,7 +494,7 @@ export async function sendFromDomain(runtime: Runtime, tx: DbExecutor, message: 
   const address = (value: string): MailAddress => ({ name: null, address: value });
   const [row] = await tx.insert(mailMessages).values({
     lifecycle: 'default', rawBucket: null,
-    id: id('msg'), ...message.scope, direction: 'outbound', threadId, region: domainRegion ?? null, domainId: null, sendingEmailId: emailId, senderMailboxId: null,
+    id: id('msg'), ...message.scope, direction: 'outbound', threadId, region: resolvedRegion ?? null, domainId: null, sendingEmailId: emailId, senderMailboxId: null,
     inReplyTo: message.inReplyTo, references: message.references, subject: message.subject, fromAddress: message.from, fromName,
     to: message.to.map(address), cc: message.cc.map(address), bcc: message.bcc.map(address), replyTo: message.replyTo.map(address), envelopeFrom: message.from, envelopeTo: recipients,
     sentAt: now, receivedAt: now, ...(() => { const seal = (v: string) => message.sealed ? sealCapabilities(v) : v; const text = message.text ?? (message.html ? htmlToPlain(message.html) : null); return { text: text === null ? null : seal(text), html: message.html ? seal(message.html) : null, snippet: seal(snippetOf(message.text, message.html)) }; })(),
