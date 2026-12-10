@@ -4622,6 +4622,182 @@ test('mail gateway: bodies by folder and UID, and SEARCH FROM, TO and CC from th
   assert.equal((await call({op:'body',kid,folder:'inbox',uid})).status,404);
   assert.equal((await rpc({op:'search',kid,folder:'inbox',field:'from',term:'ana'})).status,403);
 });
+test('mail gateway: unarchived Sent mail stays hidden until archived once via backfill with monotonic UIDs and exact accounting',async t=>{
+  if(!fixtureWorker)return t.skip('requires isolated loopback storage and simulated SES');
+  const {drizzle}=await import('drizzle-orm/node-postgres');
+  const {archiveSentMessage,backfillSentMessages,syncOutboundMessages}=await import('./src/mailbox/send.js');
+  const {mimeIndex}=await import('./src/mailbox/mime-index.js');
+  // Multi-connection pool so concurrent SELECT Sent, archiveSentMessage, and syncOutboundMessages exercise real lock ordering.
+  const db=await fixtureDatabase(t),pool=new pg.Pool({connectionString:FIXTURE_DATABASE_URL,max:6,connectionTimeoutMillis:5000});
+  t.after(()=>pool.end());
+  const wid=unique('imap'),bid=unique('mbx'),otherBid=unique('mbx'),kid='app_'+randomUUID(),otherKid='app_'+randomUUID();
+  const address=`box@${wid}.invalid`,otherAddress=`other@${wid}.invalid`,key=randomUUID();
+  let wakes=0;
+  const rt={...fixtureWorker.runtime,db:drizzle(pool),wake:async(n=1)=>{wakes+=n;},config:{...fixtureWorker.runtime.config,workspaceId:wid,mailGatewayToken:key}};
+  await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)',[wid]);
+  await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status) VALUES($1,$2,$1,$3,$4,'active')",[bid,wid,address.split('@')[1],REGION]);
+  // Start bid as a regular default-retention address (no app password yet) to prove default mail is NOT archived before mail-app adoption.
+  await db.query("INSERT INTO mailboxes(id,workspace_id,domain_id,address,kind,retention_mode) VALUES($1,$2,$1,$3,'address','default'),($4,$2,$1,$5,'address','forever')",[bid,wid,address,otherBid,otherAddress]);
+  await db.query("INSERT INTO mailbox_addresses(workspace_id,address,mailbox_id,kind) VALUES($1,$2,$3,'primary'),($1,$4,$5,'primary')",[wid,address,bid,otherAddress,otherBid]);
+  await db.query('INSERT INTO inbox_state(inbox_id,workspace_id,protocol_passwords) VALUES($1,$2,0),($3,$2,1) ON CONFLICT(inbox_id) DO UPDATE SET protocol_passwords=excluded.protocol_passwords',[bid,wid,otherBid]);
+  const path='/internal/v1/mail',app=(await import('./src/app.js')).createApp(),hash=(s:string|Uint8Array)=>createHash('sha256').update(s).digest('hex');
+  const callAs=async(actorKid:string,body:Json)=>{
+    const raw=JSON.stringify(body),ts=String(Math.floor(Date.now()/1000)),scope=hash(actorKid),digest=hash(raw);
+    return app.fetch(new Request('http://127.0.0.1'+path,{method:'POST',body:raw,headers:{'x-bane-content':digest,'x-bane-timestamp':ts,'x-bane-scope':scope,'x-bane-signature':createHmac('sha256',key).update(['POST',path,ts,digest,scope].join('\n')).digest('hex')}}),rt);
+  };
+  const rpc=(body:Json)=>callAs(kid,body).then(async res=>({status:res.status,body:await res.json() as Json}));
+  const insertSent=async(opts:{id:string;subject:string;text:string|null;html:string|null;receivedAt:string;lifecycle?:'default'|'kept';rawBucket?:string|null;rawKey?:string|null;sizeBytes?:number|null;mime?:Json|null;status?:string;emailId?:string|null;attachments?:{id:string;filename:string;contentType:string;bytes:Buffer;disposition?:'attachment'|'inline';contentId?:string|null;store?:boolean}[]})=>{
+    const tid=unique('thr');
+    await db.query('INSERT INTO mail_threads(id,workspace_id,subject,message_count,last_message_at) VALUES($1,$2,$3,1,$4)',[tid,wid,opts.subject,opts.receivedAt]);
+    await db.query(
+      `INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,domain_id,sender_mailbox_id,sending_email_id,subject,from_address,from_name,"to",cc,reply_to,envelope_from,envelope_to,sent_at,received_at,text,html,headers,attachment_count,size_bytes,raw_bucket,raw_key,mime,lifecycle,status)
+       VALUES($1,$2,'outbound',$3,$4,$5,$6,$7,$8,$9,'Sender Box',$10::jsonb,'[]'::jsonb,'[]'::jsonb,$9,$11::jsonb,$12,$12,$13,$14,'[]'::jsonb,$15,$16,$17,$18,$19::jsonb,$20,$21)`,
+      [opts.id,wid,tid,REGION,bid,bid,opts.emailId??null,opts.subject,address,JSON.stringify([{name:null,address:'rcpt@example.invalid'}]),JSON.stringify(['rcpt@example.invalid']),opts.receivedAt,opts.text,opts.html,opts.attachments?.length??0,opts.sizeBytes??null,opts.rawBucket??null,opts.rawKey??null,opts.mime?JSON.stringify(opts.mime):null,opts.lifecycle??'default',opts.status??'sent'],
+    );
+    for(const a of opts.attachments??[]){
+      const storageKey=`a/${wid}/${opts.id}/sent/${a.id}`;
+      if(a.store!==false) await rt.storage.put(storageKey,a.bytes,a.contentType);
+      await db.query(
+        'INSERT INTO mail_attachments(id,workspace_id,message_id,filename,content_type,size_bytes,content_id,disposition,sha256,bucket,storage_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
+        [a.id,wid,opts.id,a.filename,a.contentType,a.bytes.length,a.contentId??null,a.disposition??'attachment',hash(a.bytes),'local:',storageKey],
+      );
+    }
+    await db.query("INSERT INTO mailbox_messages(mailbox_id,message_id,workspace_id,thread_id,direction,read,received_at) VALUES($1,$2,$3,$4,'outbound',true,$5)",[bid,opts.id,wid,tid,opts.receivedAt]);
+    return (await db.query("SELECT uid::int FROM inbox_entries WHERE inbox_id=$1 AND role='sent' AND message_id=$2",[bid,opts.id])).rows[0].uid as number;
+  };
+  // 1. Old unarchived lifecycle='default' Sent mail created BEFORE any app password:
+  //    - mid1: plain+HTML; mid2: with stored attachment; mid3: plain (used in concurrent outboundStatusSync test);
+  //    - midBad: attachment object permanently missing (must stay unarchivable & never appear in IMAP).
+  const mid1=unique('msg'),uid1Old=await insertSent({id:mid1,subject:'Earlier plain',text:'Hello from Sent',html:'<p>Hello from <b>Sent</b></p>',receivedAt:'2026-02-01T10:00:00.000Z'});
+  const mid2=unique('msg'),attBytes=Buffer.from('Invoice attachment bytes\n'),uid2Old=await insertSent({
+    id:mid2,subject:'Earlier with file',text:'See attached',html:null,receivedAt:'2026-02-02T11:00:00.000Z',
+    attachments:[{id:'matt_ok_1',filename:'invoice.txt',contentType:'text/plain',bytes:attBytes,store:true}],
+  });
+  const midBad=unique('msg'),uidBadOld=await insertSent({
+    id:midBad,subject:'Earlier broken file',text:'Missing file body',html:null,receivedAt:'2026-02-03T12:00:00.000Z',
+    attachments:[{id:'matt_gone_1',filename:'gone.pdf',contentType:'application/pdf',bytes:Buffer.from('never stored'),store:false}],
+  });
+  // Before an app password / forever retention, archiveSentMessage leaves default mail untouched.
+  await archiveSentMessage(rt,wid,mid1);
+  assert.equal((await db.query('SELECT raw_key FROM mail_messages WHERE id=$1',[mid1])).rows[0].raw_key,null);
+  // Now switch the address to forever + issue app passwords (simulating an existing workspace with an already-issued password).
+  await db.query("UPDATE mailboxes SET retention_mode='forever' WHERE id=$1",[bid]);
+  await db.query('UPDATE inbox_state SET protocol_passwords=1 WHERE inbox_id=$1',[bid]);
+  await db.query("INSERT INTO inbox_app_passwords(id,inbox_id,name,hash,protocols) VALUES($1,$2,'fixture',$1,ARRAY['imap']),($3,$4,'other',$3,ARRAY['imap'])",[kid,bid,otherKid,otherBid]);
+  // Add a newer kept Sent message with a stored raw copy (already archived verbatim) at a higher UID than uid1Old/uid2Old.
+  const midKept=unique('msg'),keptRaw=Buffer.from('From: box@example.invalid\r\nTo: rcpt@example.invalid\r\nSubject: Kept verbatim\r\nDate: Wed, 04 Feb 2026 13:00:00 GMT\r\n\r\nStored verbatim bytes!\r\n'),keptKey=`k/${wid}/${midKept}.eml`;
+  await rt.storage.put(keptKey,keptRaw,'message/rfc822');
+  const uidKept=await insertSent({id:midKept,subject:'Kept verbatim',text:'different text column',html:null,receivedAt:'2026-02-04T13:00:00.000Z',lifecycle:'kept',rawBucket:'local:',rawKey:keptKey,sizeBytes:keptRaw.length,mime:mimeIndex(keptRaw)});
+  // Seed a queued outbound message with a sending_emails row + mail_outbound_sync so syncOutboundMessages contends on mail_messages concurrently.
+  const syncEmailId=unique('em'),mid3=unique('msg');
+  await db.query("INSERT INTO sending_emails(id,workspace_id,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,region,status,provider_id,snapshot,simulated) VALUES($1,$2,'fixture',$3,'[\"rcpt@example.invalid\"]'::jsonb,'[]'::jsonb,'[]'::jsonb,'Earlier queued',$4,'delivered','ses-sync-1','{}'::jsonb,true)",[syncEmailId,wid,address,REGION]);
+  await insertSent({id:mid3,subject:'Earlier queued',text:'Queued body',html:null,receivedAt:'2026-02-05T14:00:00.000Z',status:'queued',emailId:syncEmailId});
+  await db.query('INSERT INTO mail_outbound_sync(id,due) VALUES($1,now()) ON CONFLICT(id) DO UPDATE SET due=now()',[mid3]);
+  const bytesBeforeBackfill=Number((await db.query('SELECT bytes::bigint FROM inbox_state WHERE inbox_id=$1',[bid])).rows[0].bytes);
+  assert.equal(bytesBeforeBackfill,keptRaw.length);
+  // 2. Before backfill runs: IMAP snapshot, folders.total, search, subject, projections, and body NEVER expose unarchived Sent mail.
+  const snapBefore=await rpc({op:'snapshot',kid,path:'Sent',handles:true});
+  assert.equal(snapBefore.status,200);
+  const sentFolderBefore=(snapBefore.body.folders as Json[]).find((f:Json)=>f.key==='sent')!;
+  assert.equal(sentFolderBefore.total,1,'only the archived kept message is counted in Sent');
+  assert.deepEqual(snapBefore.body.entries.map((e:Json)=>e.uid),[uidKept]);
+  assert.equal(snapBefore.body.entries[0].size,keptRaw.length);
+  assert.deepEqual((await rpc({op:'search',kid,folder:'sent',field:'subject',term:'Earlier'})).body,[]);
+  assert.deepEqual((await rpc({op:'subject',kid,folder:'sent',term:'Earlier'})).body,[]);
+  assert.deepEqual((await rpc({op:'projections',kid,folder:'sent',uids:[uid1Old,uid2Old,uidBadOld,uidKept]})).body.map((x:Json)=>x.uid),[uidKept]);
+  for(const u of [uid1Old,uid2Old,uidBadOld])assert.equal((await callAs(kid,{op:'body',kid,folder:'sent',uid:u})).status,404);
+  // First SELECT lazily enqueued ONE backfill-sent coordinator job; repeated SELECTs do NOT enqueue duplicates.
+  assert.equal(wakes,1);
+  for(let i=0;i<3;i++)await rpc({op:'snapshot',kid,path:'Sent',handles:false});
+  assert.equal(wakes,1,'repeated SELECTs dedupe backfill enqueue');
+  const coordJobs=(await db.query("SELECT id,type,payload FROM jobs WHERE workspace_id=$1 AND type='mail.backfillSent'",[wid])).rows;
+  assert.deepEqual(coordJobs.map((j:Json)=>j.id),[`backfill-sent:${bid}`]);
+  // 3. Run backfillSentMessages -> fans out individual mail.archiveSent jobs (excluding already-archived midKept), deduped on replay.
+  await backfillSentMessages(rt,wid,coordJobs[0].payload);
+  await backfillSentMessages(rt,wid,coordJobs[0].payload);
+  const archiveJobs=(await db.query("SELECT id,payload->>'messageId' AS mid FROM jobs WHERE workspace_id=$1 AND type='mail.archiveSent' ORDER BY id",[wid])).rows;
+  assert.deepEqual(archiveJobs.map((j:Json)=>j.mid).sort(),[mid1,mid2,mid3,midBad].sort());
+  // 4. Run archiveSentMessage for all 4 jobs concurrently with repeated SELECT Sent and syncOutboundMessages -> zero deadlocks.
+  await Promise.all([
+    ...archiveJobs.map((j:Json)=>archiveSentMessage(rt,wid,j.mid)),
+    rpc({op:'snapshot',kid,path:'Sent',handles:false}),
+    rpc({op:'snapshot',kid,path:'Sent',handles:false}),
+    syncOutboundMessages(rt),
+  ]);
+  // Verify syncOutboundMessages updated mid3 status without deadlocking with archiveSentMessage.
+  assert.equal((await db.query('SELECT status FROM mail_messages WHERE id=$1',[mid3])).rows[0].status,'delivered');
+  // 5. Incremental snapshot from a client that was ALREADY connected before backfill (since = sentFolderBefore.highest):
+  //    newly archived messages appear with fresh UIDs >= sentFolderBefore.next (strictly > uidKept), so mailgw's entry list stays sorted.
+  const snapDelta=await rpc({op:'snapshot',kid,path:'Sent',since:sentFolderBefore.highest,handles:true});
+  assert.equal(snapDelta.status,200);
+  const sentFolderAfter=(snapDelta.body.folders as Json[]).find((f:Json)=>f.key==='sent')!;
+  assert.equal(sentFolderAfter.total,4,'midKept + mid1 + mid2 + mid3 (midBad stays hidden)');
+  assert.equal(snapDelta.body.entries.length,3);
+  for(const e of snapDelta.body.entries){
+    assert.ok(e.uid>=sentFolderBefore.next,`re-filed UID ${e.uid} must be >= previous UIDNEXT ${sentFolderBefore.next}`);
+    assert.ok(e.uid>uidKept,`re-filed UID ${e.uid} must exceed already-visible UID ${uidKept}`);
+  }
+  const snapFull=await rpc({op:'snapshot',kid,path:'Sent',handles:true});
+  assert.equal(snapFull.body.entries.length,4);
+  const fullUids=snapFull.body.entries.map((e:Json)=>e.uid as number);
+  assert.deepEqual(fullUids,[...fullUids].sort((a,b)=>a-b),'UIDs strictly ascending');
+  // Unarchivable midBad never became archived and never appears in IMAP.
+  const badRow=(await db.query('SELECT lifecycle,raw_bucket,raw_key,size_bytes FROM mail_messages WHERE id=$1',[midBad])).rows[0];
+  assert.deepEqual(badRow,{lifecycle:'default',raw_bucket:null,raw_key:null,size_bytes:null});
+  assert.equal((await callAs(kid,{op:'body',kid,folder:'sent',uid:uidBadOld})).status,404);
+  assert.deepEqual((await rpc({op:'subject',kid,folder:'sent',term:'Earlier broken file'})).body,[]);
+  // 6. Verify archived messages serve exact immutable bytes from object storage (full body, headers, handle, ranged slices, attachments).
+  const entryUid=async(mid:string)=>(await db.query("SELECT uid::int FROM inbox_entries WHERE inbox_id=$1 AND role='sent' AND message_id=$2",[bid,mid])).rows[0].uid as number;
+  const uid1=await entryUid(mid1),uid2=await entryUid(mid2),uid3=await entryUid(mid3);
+  assert.equal(await entryUid(midKept),uidKept,'already-archived kept message keeps its UID');
+  const entryOf=(uid:number)=>snapFull.body.entries.find((e:Json)=>e.uid===uid) as Json;
+  const r1a=await callAs(kid,{op:'body',kid,folder:'sent',uid:uid1});assert.equal(r1a.status,200);
+  const b1a=Buffer.from(await r1a.arrayBuffer());
+  const r1b=await callAs(kid,{op:'body',kid,folder:'sent',uid:uid1});assert.equal(r1b.status,200);
+  const b1b=Buffer.from(await r1b.arrayBuffer());
+  const stored1=(await rt.storage.get(`k/${wid}/${mid1}.eml`))!.body;
+  assert.equal(b1a.length,entryOf(uid1).size);
+  assert.ok(b1a.equals(Buffer.from(stored1)),'served body equals stored object verbatim');
+  assert.ok(b1a.equals(b1b));
+  assert.ok(Buffer.concat([b1a.subarray(0,50),b1b.subarray(50)]).equals(b1a),'ranged slices match full stored object');
+  const rh=await callAs(kid,{op:'body',kid,handle:entryOf(uid1).handle});assert.equal(rh.status,200);
+  assert.ok(Buffer.from(await rh.arrayBuffer()).equals(b1a));
+  const head1=await callAs(kid,{op:'body',kid,folder:'sent',uid:uid1,headers:true});assert.equal(head1.status,200);
+  assert.equal(Buffer.from(await head1.arrayBuffer()).toString(),b1a.subarray(0,b1a.indexOf('\r\n\r\n')+4).toString());
+  const r2=await callAs(kid,{op:'body',kid,folder:'sent',uid:uid2});assert.equal(r2.status,200);
+  const b2=Buffer.from(await r2.arrayBuffer());
+  assert.equal(b2.length,entryOf(uid2).size);
+  assert.ok(b2.toString().includes(attBytes.toString('base64')),'archived Sent message includes its attachment');
+  // Kept message already archived is untouched and served verbatim.
+  const rKept=await callAs(kid,{op:'body',kid,folder:'sent',uid:uidKept});assert.equal(rKept.status,200);
+  assert.ok(Buffer.from(await rKept.arrayBuffer()).equals(keptRaw));
+  // Another inbox's credential cannot read it.
+  assert.equal((await callAs(otherKid,{op:'body',kid:otherKid,folder:'sent',uid:uid1})).status,404);
+  assert.equal((await callAs(otherKid,{op:'body',kid:otherKid,handle:entryOf(uid1).handle})).status,403);
+  // 7. Storage accounting matches normally sent kept mail: lifecycle='kept', exact size_bytes, inbox_state.bytes increased by exact sum.
+  const storedSizes=await Promise.all([mid1,mid2,mid3].map(async m=>(await db.query('SELECT lifecycle,raw_bucket,raw_key,size_bytes FROM mail_messages WHERE id=$1',[m])).rows[0]));
+  for(const row of storedSizes){
+    assert.equal(row.lifecycle,'kept');assert.equal(row.raw_bucket,'local:');assert.ok(row.raw_key);assert.ok(row.size_bytes>0);
+  }
+  const addedBytes=storedSizes.reduce((n,r)=>n+Number(r.size_bytes),0);
+  const bytesAfterBackfill=Number((await db.query('SELECT bytes::bigint FROM inbox_state WHERE inbox_id=$1',[bid])).rows[0].bytes);
+  assert.equal(bytesAfterBackfill,bytesBeforeBackfill+addedBytes);
+  // Re-running archiveSentMessage on an already-archived message is a strict no-op (never double-counts bytes or bumps UID).
+  await archiveSentMessage(rt,wid,mid1);
+  assert.equal(Number((await db.query('SELECT bytes::bigint FROM inbox_state WHERE inbox_id=$1',[bid])).rows[0].bytes),bytesAfterBackfill);
+  assert.equal(await entryUid(mid1),uid1);
+  // Expunging a backfilled message decrements inbox_state.bytes by its exact size_bytes.
+  await db.query("SELECT mailgw_mutate($1,$2,'sent',NULL,'flags',$3::bigint[],'add','{\"deleted\":true}'::jsonb,ARRAY[]::text[])",[wid,bid,[uid1]]);
+  await db.query("SELECT mailgw_mutate($1,$2,'sent',NULL,'expunge',$3::bigint[],'add','{}'::jsonb,ARRAY[]::text[])",[wid,bid,[uid1]]);
+  assert.equal(Number((await db.query('SELECT bytes::bigint FROM inbox_state WHERE inbox_id=$1',[bid])).rows[0].bytes),bytesAfterBackfill-b1a.length);
+  // Download allowance is still enforced for full-body fetches and headers remain free.
+  const totalEgress=Number((await db.query('SELECT coalesce(sum(bytes),0)::bigint AS n FROM inbox_protocol_egress WHERE inbox_id=$1',[bid])).rows[0].n);
+  assert.ok(totalEgress>=b1a.length*3+b2.length+keptRaw.length);
+  await db.query('UPDATE inbox_state SET egress_daily_bytes=$2 WHERE inbox_id=$1',[bid,totalEgress]);
+  assert.equal((await callAs(kid,{op:'body',kid,folder:'sent',uid:uid2})).status,509);
+  assert.equal((await callAs(kid,{op:'body',kid,folder:'sent',uid:uid2,headers:true})).status,200);
+  void uid3;
+});
 // IMAP QUOTA reads the inbox's limits and use, and a folder's \Deleted messages for STATUS; QRESYNC asks a snapshot for
 // expunges alone; STORE UNCHANGEDSINCE leaves entries changed after its MODSEQ alone and answers them as modified.
 test('mail gateway: quota, deleted counts, expunges alone and a conditional flag change',async t=>{
@@ -49397,12 +49573,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.deepEqual(now.entries.filter((e:Json)=>where(before)[e.message_id]),before.entries,'earlier mail keeps its folders and UIDs');
         const uid=(s:Json,id:string)=>s.entries.find((e:Json)=>e.message_id===id).uid,next=(s:Json,role:string)=>s.folders.find((f:Json)=>f.role===role).uid_next;
         assert.equal(uid(now,later.id),next(before,'inbox'));assert.equal(uid(now,after.id),next(before,'sent'));
-        // A mail app reads kept mail and mail still inside its 90 days. A message with no stored copy (sent before the
-        // password) answers 404 MISSING_BODY, which the gateway tells the app; never a 500.
+        // Creating the first app password enqueued one Sent backfill job for earlier unarchived Sent mail (deduped on a second password).
+        assert.deepEqual((await db.query("SELECT id FROM jobs WHERE workspace_id=$1 AND type='mail.backfillSent'",[wid])).rows.map((r:Json)=>r.id),[`backfill-sent:${a.id}`]);
+        // A mail app reads kept mail and mail still inside its 90 days. Before backfill archives it, an unarchived Sent message
+        // is omitted from IMAP snapshots and answers 404 MISSING_BODY on direct UID fetch.
         const gatewayKey=randomUUID(),gateway=async(rpc:Json)=>{
           const raw=JSON.stringify(rpc),ts=String(Math.floor(Date.now()/1000)),h=(s:string)=>createHash('sha256').update(s).digest('hex'),scope=h(issued.id),digest=h(raw),path='/internal/v1/mail';
           return app.fetch(new Request('http://127.0.0.1'+path,{method:'POST',body:raw,headers:{'x-bane-content':digest,'x-bane-timestamp':ts,'x-bane-scope':scope,'x-bane-signature':createHmac('sha256',gatewayKey).update(['POST',path,ts,digest,scope].join('\n')).digest('hex')}}),{...runtime,config:{...runtime.config,mailGatewayToken:gatewayKey}});
         };
+        const sentSnap=await (await gateway({op:'snapshot',kid:issued.id,path:'Sent',handles:false})).json() as Json;
+        assert.deepEqual(sentSnap.entries.map((e:Json)=>e.uid),[uid(now,after.id)],'unarchived Sent mail stays hidden until archived');
         const body=(folder:string,id:string)=>gateway({op:'body',kid:issued.id,folder,uid:uid(now,id)});
         const fetched=await body('inbox',later.id);assert.equal(fetched.status,200);assert.match(Buffer.from(await fetched.arrayBuffer()).toString(),/app-later/);
         assert.equal((await body('inbox',unread.id)).status,200);assert.equal((await body('sent',after.id)).status,200);

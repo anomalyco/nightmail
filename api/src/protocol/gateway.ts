@@ -13,6 +13,7 @@ import { receivingPolicy } from '../mailbox/ingest/input.js';
 import { withMailObjects } from '../mailbox/objects.js';
 import { flagNames } from '../mailbox/inboxes/folders.js';
 import {objectProjection} from './preview.js';
+import { enqueueSentBackfill } from '../mailbox/send.js';
 
 const bad = () => new ApiError(403, 'PROTOCOL_DENIED', 'Protocol access denied.');
 const name = z.string().max(255),
@@ -96,7 +97,9 @@ function equal(a: string, b: string) {
  *  its first password (migration 632). One with a lease or an end never does. */
 export const principal = (runtime: Runtime, protocol: 'imap' | 'smtp', identity: ReturnType<typeof sql>) =>
   sql`SELECT b.workspace_id AS w,b.id AS b,p.id AS k FROM inbox_app_passwords p JOIN mailboxes b ON b.id=p.inbox_id WHERE ${identity} AND p.revoked_at IS NULL AND ${protocol}=ANY(p.protocols) AND b.retention_mode='forever' AND b.expires_at IS NULL AND b.delete_after IS NULL AND NOT EXISTS(SELECT FROM mail_grant_objects g WHERE g.kind='protocol' AND g.workspace_id=b.workspace_id AND g.resource=p.id AND NOT mail_receiving_grant(b.workspace_id,g.grant_id,${receivingPolicy(runtime.config)}::jsonb))`;
-const folders = sql`(SELECT jsonb_agg(jsonb_build_object('key',f.role,'path',inbox_folder_path(f),'next',f.uid_next,'validity',f.uid_validity,'highest',f.highest_modseq,'subscribed',f.subscribed,'total',f.total,'unseen',f.unseen) ORDER BY role) FROM inbox_folders f WHERE f.inbox_id=a.b)`;
+/** IMAP only lists and serves outbound messages once they have an immutable stored raw copy. */
+const imapServable = sql`(m.direction<>'outbound' OR (m.raw_key IS NOT NULL AND m.raw_bucket IS NOT NULL))`;
+const folders = sql`(SELECT jsonb_agg(jsonb_build_object('key',f.role,'path',inbox_folder_path(f),'next',f.uid_next,'validity',f.uid_validity,'highest',f.highest_modseq,'subscribed',f.subscribed,'total',greatest(f.total-coalesce(h.total,0),0),'unseen',greatest(f.unseen-coalesce(h.unseen,0),0)) ORDER BY f.role) FROM inbox_folders f LEFT JOIN (SELECT e.role,count(*)::int AS total,count(*) FILTER (WHERE NOT l.read)::int AS unseen FROM mail_messages m JOIN inbox_entries e ON e.inbox_id=a.b AND e.message_id=m.id JOIN mailbox_messages l ON l.mailbox_id=a.b AND l.message_id=m.id AND l.held_reason IS NULL WHERE m.workspace_id=a.w AND m.sender_mailbox_id=a.b AND m.direction='outbound' AND (m.raw_key IS NULL OR m.raw_bucket IS NULL) GROUP BY e.role) h ON h.role=f.role WHERE f.inbox_id=a.b)`;
 /** Snapshot entries per page: a 100,000-message folder selects in ten pages. */
 const PAGE = 10000;
 /** An IMAP keyword is any RFC 3501 atom (printable ASCII but ( ) { % * " \ ] and space), at most 64 characters;
@@ -206,7 +209,7 @@ export function registerMailGateway(app: App) {
       const { previewPage } = await import('./preview.js');
       const row = (
         await runtime.db.execute<{ w: string; items: Parameters<typeof previewPage>[2] }>(
-          sql`WITH a AS (${auth}) SELECT a.w,ARRAY(SELECT jsonb_build_object('uid',e.uid,'mid',m.id,'key',m.raw_key,'bucket',m.raw_bucket,'region',m.region,'size',m.size_bytes,'header',m.mime->'headerLength','raw',v.prefix,'complete',v.complete) FROM inbox_entries e JOIN mailbox_messages l ON l.mailbox_id=e.inbox_id AND l.message_id=e.message_id JOIN mail_messages m ON m.id=e.message_id AND m.workspace_id=a.w LEFT JOIN mailgw_previews v ON v.mid=m.id AND v.object_key=m.raw_key WHERE l.held_reason IS NULL AND e.inbox_id=a.b AND e.role=${p.folder} AND e.uid=ANY(${sql.param(p.uids)}::bigint[])) AS items FROM a`,
+          sql`WITH a AS (${auth}) SELECT a.w,ARRAY(SELECT jsonb_build_object('uid',e.uid,'mid',m.id,'key',m.raw_key,'bucket',m.raw_bucket,'region',m.region,'size',m.size_bytes,'header',m.mime->'headerLength','raw',v.prefix,'complete',v.complete) FROM inbox_entries e JOIN mailbox_messages l ON l.mailbox_id=e.inbox_id AND l.message_id=e.message_id JOIN mail_messages m ON m.id=e.message_id AND m.workspace_id=a.w AND ${imapServable} LEFT JOIN mailgw_previews v ON v.mid=m.id AND v.object_key=m.raw_key WHERE l.held_reason IS NULL AND e.inbox_id=a.b AND e.role=${p.folder} AND e.uid=ANY(${sql.param(p.uids)}::bigint[])) AS items FROM a`,
         )
       ).rows[0];
       if (!row) throw bad();
@@ -227,7 +230,7 @@ export function registerMailGateway(app: App) {
               SELECT u.unkept, CASE WHEN u.unkept THEN '{}'::float8[] ELSE ARRAY(
                 SELECT e.uid::float8 FROM inbox_entries e
                 WHERE e.inbox_id=u.b AND e.role=${p.folder}
-                  AND EXISTS(SELECT 1 FROM mail_messages m WHERE m.id=e.message_id AND m.workspace_id=u.w AND ${match})
+                  AND EXISTS(SELECT 1 FROM mail_messages m WHERE m.id=e.message_id AND m.workspace_id=u.w AND ${imapServable} AND ${match})
                 ORDER BY e.uid LIMIT 100001
               ) END AS uids FROM u`,
         ), searchBudget)
@@ -243,7 +246,7 @@ export function registerMailGateway(app: App) {
               SELECT ARRAY(
                 SELECT e.uid::float8 FROM inbox_entries e
                 WHERE e.inbox_id=a.b AND e.role=${p.folder}
-                  AND EXISTS(SELECT 1 FROM mail_messages m WHERE m.id=e.message_id AND m.workspace_id=a.w AND strpos(lower(m.subject),lower(${p.term}))>0)
+                  AND EXISTS(SELECT 1 FROM mail_messages m WHERE m.id=e.message_id AND m.workspace_id=a.w AND ${imapServable} AND strpos(lower(m.subject),lower(${p.term}))>0)
                 ORDER BY e.uid LIMIT 100001
               ) AS uids FROM a`,
         ), searchBudget)
@@ -255,7 +258,7 @@ export function registerMailGateway(app: App) {
     if (p.op === 'quota') {
       // The limits (null: none) and use APPEND checks (protocol-append.ts).
       const deleted = p.folder === undefined ? sql`NULL::jsonb`
-        : sql`(SELECT jsonb_build_object('messages',count(*)::float8,'bytes',coalesce(sum(m.size_bytes),0)::float8) FROM inbox_entries e JOIN mailbox_messages l ON l.mailbox_id=e.inbox_id AND l.message_id=e.message_id JOIN mail_messages m ON m.id=e.message_id AND m.workspace_id=a.w WHERE e.inbox_id=a.b AND e.role=${p.folder} AND e.deleted AND l.held_reason IS NULL)`;
+        : sql`(SELECT jsonb_build_object('messages',count(*)::float8,'bytes',coalesce(sum(m.size_bytes),0)::float8) FROM inbox_entries e JOIN mailbox_messages l ON l.mailbox_id=e.inbox_id AND l.message_id=e.message_id JOIN mail_messages m ON m.id=e.message_id AND m.workspace_id=a.w AND ${imapServable} WHERE e.inbox_id=a.b AND e.role=${p.folder} AND e.deleted AND l.held_reason IS NULL)`;
       const row = (
         await runtime.db.execute<{ bytes: number; messages: number; quotaBytes: number | null; quotaMessages: number | null; deleted: { messages: number; bytes: number } | null }>(
           sql`WITH a AS (${auth}) SELECT s.bytes::float8 AS bytes,s.messages::float8 AS messages,b.quota_bytes::float8 AS "quotaBytes",b.quota_messages::float8 AS "quotaMessages",${deleted} AS deleted FROM a JOIN inbox_state s ON s.inbox_id=a.b JOIN mailboxes b ON b.id=a.b`,
@@ -283,33 +286,40 @@ export function registerMailGateway(app: App) {
       };
       // Resolve the target folder role once, then page inbox_entries in UID order (stopping at PAGE + 1)
       // before joining mailbox_messages and mail_messages so a 200k-entry folder never sorts or scans all rows per page.
-      const entries = p.changed
-        ? sql`coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY uid) FROM (
-            WITH page AS MATERIALIZED (
-              SELECT e.uid,e.modseq,e.internal_date AS date,e.deleted,e.message_id
-              FROM inbox_entries e
-              WHERE t.role IS NOT NULL AND e.inbox_id=t.b AND e.role=t.role AND e.uid>${p.after} AND e.modseq>${p.since}
-              ORDER BY e.uid LIMIT ${PAGE + 1}
-            )
-            SELECT p.uid,p.modseq,p.date,l.flags bits,l.read seen,p.deleted,l.labels,coalesce(m.size_bytes,0) size,m.raw_key key,m.raw_bucket bucket,m.region,m.id mid,(m.mime->>'headerLength')::int header
-            FROM page p
-            JOIN mailbox_messages l ON l.mailbox_id=t.b AND l.message_id=p.message_id AND l.held_reason IS NULL
-            JOIN mail_messages m ON m.id=p.message_id AND m.workspace_id=t.w
-            ORDER BY p.uid
-          )x),'[]')`
-        : sql`'[]'::jsonb`;
+      // page_next comes from the pre-filter page so a run of unarchived Sent entries never truncates pagination.
       const r = (
-        await runtime.db.execute<{ w: string; folders: unknown; entries: E[]; gone: { uid: number }[]; floor: string }>(
+        await runtime.db.execute<{ w: string; b: string; folders: unknown; entries: E[]; gone: { uid: number }[]; floor: string; page_next: string | null; has_unarchived: boolean }>(
           sql`WITH a AS MATERIALIZED (${auth}),
-              t AS MATERIALIZED (SELECT a.w,a.b,(SELECT f.role FROM inbox_folders f WHERE f.inbox_id=a.b AND inbox_folder_path(f)=${p.path} LIMIT 1) AS role FROM a)
-              SELECT t.w,${folders} folders,(SELECT changes_floor::text FROM inbox_state WHERE inbox_id=t.b) floor,
+              t AS MATERIALIZED (SELECT a.w,a.b,(SELECT f.role FROM inbox_folders f WHERE f.inbox_id=a.b AND inbox_folder_path(f)=${p.path} LIMIT 1) AS role FROM a),
+              page AS MATERIALIZED (
+                SELECT e.uid,e.modseq,e.internal_date AS date,e.deleted,e.message_id
+                FROM t JOIN inbox_entries e ON ${p.changed} AND t.role IS NOT NULL AND e.inbox_id=t.b AND e.role=t.role AND e.uid>${p.after} AND e.modseq>${p.since}
+                ORDER BY e.uid LIMIT ${PAGE + 1}
+              )
+              SELECT t.w,t.b,${folders} folders,(SELECT changes_floor::text FROM inbox_state WHERE inbox_id=t.b) floor,
+                (CASE WHEN (SELECT count(*) FROM page)>${PAGE} THEN (SELECT uid::text FROM page ORDER BY uid OFFSET ${PAGE - 1} LIMIT 1) END) AS page_next,
+                EXISTS(
+                  SELECT 1 FROM mail_messages m
+                  JOIN inbox_entries e ON e.inbox_id=t.b AND e.message_id=m.id
+                  JOIN mailbox_messages l ON l.mailbox_id=t.b AND l.message_id=m.id AND l.held_reason IS NULL
+                  WHERE ${p.path !== null && p.changed} AND m.workspace_id=t.w AND m.sender_mailbox_id=t.b AND m.direction='outbound' AND (m.raw_key IS NULL OR m.raw_bucket IS NULL)
+                ) AS has_unarchived,
                 coalesce((SELECT jsonb_agg(x ORDER BY uid) FROM (SELECT v.uid FROM inbox_vanished v WHERE ${p.since}::bigint>0 AND t.role IS NOT NULL AND v.inbox_id=t.b AND v.role=t.role AND v.modseq>${p.since} AND v.uid>${p.after} ORDER BY v.uid LIMIT ${PAGE + 1})x),'[]') AS gone,
-                ${entries} AS entries FROM t a JOIN t USING(w,b)`,
+                coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY uid) FROM (
+                  SELECT p.uid,p.modseq,p.date,l.flags bits,l.read seen,p.deleted,l.labels,coalesce(m.size_bytes,0) size,m.raw_key key,m.raw_bucket bucket,m.region,m.id mid,(m.mime->>'headerLength')::int header
+                  FROM page p
+                  JOIN mailbox_messages l ON l.mailbox_id=t.b AND l.message_id=p.message_id AND l.held_reason IS NULL
+                  JOIN mail_messages m ON m.id=p.message_id AND m.workspace_id=t.w AND ${imapServable}
+                  ORDER BY p.uid
+                )x),'[]') AS entries FROM t a JOIN t USING(w,b)`,
         )
       ).rows[0];
       if (!r) throw bad();
+      if (r.has_unarchived && await enqueueSentBackfill(runtime.db, r.w, r.b)) {
+        try { await runtime.wake?.(1); } catch { /* Durable. */ }
+      }
       const next = Math.min(
-        r.entries.length > PAGE ? r.entries[PAGE - 1]!.uid : Infinity,
+        r.page_next !== null ? Number(r.page_next) : Infinity,
         r.gone.length > PAGE ? r.gone[PAGE - 1]!.uid : Infinity,
       );
       const gone = r.gone.filter((v) => v.uid <= next).map((v) => v.uid);

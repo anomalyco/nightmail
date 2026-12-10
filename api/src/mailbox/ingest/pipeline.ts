@@ -978,5 +978,5 @@ const claimUnroutedJob: JobHandler = retryDatabaseFailures(async (runtime, paylo
   if (again?.rescan) throw new JobDeferred(new Date(Date.now() + 100).toISOString());
 });
 
-export const mailboxIngestJobs: Record<string, JobHandler> = { ...stagingJobs, 'mail.archiveSent': retryDatabaseFailures(async (r, p, j) => (await import('../send.js')).archiveSentMessage(r, j.workspaceId, String(p.messageId))), 'mail.deleteObjects': deleteMailObjects, [recoveryPage]: retryDatabaseFailures(async runtime => recoverMailReceipts(runtime, true)), 'mailbox.claimUnrouted': claimUnroutedJob, 'mailbox.ingest': mailboxIngestHandler,
+export const mailboxIngestJobs: Record<string, JobHandler> = { ...stagingJobs, 'mail.archiveSent': retryDatabaseFailures(async (r, p, j) => (await import('../send.js')).archiveSentMessage(r, j.workspaceId, String(p.messageId))), 'mail.backfillSent': retryDatabaseFailures(async (r, p, j) => (await import('../send.js')).backfillSentMessages(r, j.workspaceId, p)), 'mail.deleteObjects': deleteMailObjects, [recoveryPage]: retryDatabaseFailures(async runtime => recoverMailReceipts(runtime, true)), 'mailbox.claimUnrouted': claimUnroutedJob, 'mailbox.ingest': mailboxIngestHandler,
   'mailbox.relayReply': retryDatabaseFailures(async (r, p, j) => (await import('../relay/replies.js')).relayReplyJob(r, p, j)) };
