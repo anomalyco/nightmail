@@ -11,8 +11,8 @@ import { isoTime, json, response, security } from '../../core/http.js';
 import type { App, Ctx, DbExecutor } from '../../core/types.js';
 import { docsUrl, productName } from '../../brand.js';
 import { decrypt } from '../../webhooks/crypto.js';
-import { forwardSender, targetBinding } from '../../webhooks/endpoints.js';
-import { automatedFromName, sendFromMailbox } from '../send.js';
+import { resolveForwardSender, targetBinding } from '../../webhooks/endpoints.js';
+import { automatedFromName, sendFromDomain, sendFromMailbox } from '../send.js';
 import { ADDRESS, lockMailboxLane } from '../store.js';
 import { loopMark, newCopyId, recipientHash, relayCharge, relayConflict, relayWorkspace, TESTS_PER_HOUR } from './replies.js';
 
@@ -59,12 +59,13 @@ async function find(db: DbExecutor, w: string, name: string) {
   return row;
 }
 
-/** The address a forward's test is sent from: the first address a route forwards to it, else the one its confirmation came from. */
-async function testSender(tx: DbExecutor, w: string, row: Row) {
+/** The address a forward's test is sent from: the first address a route forwards to it that can send, else the forward's resolved sender. */
+async function testSender(c: Ctx, tx: DbExecutor, w: string, row: Row) {
   const { rows: [route] } = await tx.execute<{ match: string }>(sql`SELECT r.match FROM mail_routes r WHERE r.workspace_id=${w} AND r.enabled AND position('*' IN r.match)=0 AND jsonb_typeof(r.destinations)='array' AND r.destinations ? ${row.id}
     AND EXISTS(SELECT FROM mailbox_domains d WHERE d.workspace_id=r.workspace_id AND d.status='active' AND lower(coalesce(d.receiving_host,d.name))=split_part(r.match,'@',2)) ORDER BY r.created_at,r.id LIMIT 1`);
-  const business = route && ADDRESS.test(route.match) ? route.match : null, box = await forwardSender(tx, w, business ?? '', row.request_from);
-  return { box, from: business ?? box.address };
+  const business = route && ADDRESS.test(route.match) ? route.match : null;
+  const chosen = await resolveForwardSender(c.env, tx, w, business ?? '', row.request_from);
+  return { box: chosen.box, from: business && chosen.recipientCanSend ? business : chosen.from };
 }
 /**
  * Sends the test email and marks the forward as testing. A new test replaces the one before: only a reply to the latest
@@ -76,17 +77,18 @@ async function startTest(c: Ctx, tx: DbExecutor, w: string, row: Row) {
   const other = await relayConflict(tx, w, row.id);
   if (other) throw new ApiError(409, 'REPLY_FORWARDING_CONFLICT', `${other.key ?? 'Another forward'} already has replies on for an address this forward is on. Only one forward per address can: turn it off there first.`);
   if (!await relayCharge(tx, w, 'relay-test-hourly:' + row.id, TESTS_PER_HOUR, 'hour')) throw new ApiError(429, 'REPLY_TEST_LIMIT', `At most ${TESTS_PER_HOUR} test emails per forward per hour.`, undefined, true);
-  const recipient = (await decrypt(c.env, row.encrypted_target, targetBinding(w, row.id))).toLowerCase(), { box, from } = await testSender(tx, w, row), copyId = newCopyId(from);
+  const recipient = (await decrypt(c.env, row.encrypted_target, targetBinding(w, row.id))).toLowerCase(), { box, from } = await testSender(c, tx, w, row), copyId = newCopyId(from);
   const { renderNotice } = await wrapModuleLoad(() => import('../../auth/customer-notices.js'));
   const { subject, text, html } = renderNotice({ subject: `Reply to turn on replies from ${from}`, lines: [
     { text: `Reply to this email with anything, from ${recipient}.`, tone: 'strong' },
     `When your reply arrives, email forwarded to you comes from the address it was sent to, such as ${from}, and your Reply or Reply all goes out from that address to everyone on the email you answer.`,
   ], why: 'If you didn’t ask for this, ignore this email: nothing changes.' }, c.env.config.publicUrl);
-  const sent = await sendFromMailbox(c.env, tx, {
-    asWorkspace: true, actor: { workspaceId: w, keyId: 'relay-note:' + row.id, permissions: ['send'], domains: [] }, scope: { workspaceId: w }, mailbox: box, from, fromName: await automatedFromName(tx, w, box, from),
+  const testMsg = {
+    asWorkspace: true, actor: { workspaceId: w, keyId: 'relay-note:' + row.id, permissions: ['send' as const], domains: [] }, scope: { workspaceId: w }, from, fromName: await automatedFromName(tx, w, box ?? { address: from, displayName: null }, from),
     to: [recipient], cc: [], bcc: [], replyTo: [], subject, text, html, screen: true,
-    inReplyTo: null, references: [copyId], autoSubmitted: 'auto-generated', headers: [await loopMark(c.env, w, 'test:' + copyId), { name: 'X-Auto-Response-Suppress', value: 'All' }], attachments: [],
-  });
+    inReplyTo: null, references: [copyId], autoSubmitted: 'auto-generated' as const, headers: [await loopMark(c.env, w, 'test:' + copyId), { name: 'X-Auto-Response-Suppress', value: 'All' }], attachments: [],
+  };
+  const sent = box ? await sendFromMailbox(c.env, tx, { ...testMsg, mailbox: box }) : await sendFromDomain(c.env, tx, testMsg);
   const snapshot = { from, replyTo: [], to: [recipient], cc: [], bccOnly: false, messageId: null, references: [], subject: '' };
   await tx.execute(sql`INSERT INTO mail_forward_copies(copy_id,workspace_id,endpoint_id,email_id,recipient,business_address,snapshot,is_setup_test) VALUES(${copyId},${w},${row.id},${sent.message.sendingEmailId},${recipient},${from},${JSON.stringify(snapshot)}::jsonb,true)`);
   // Only a forward still allowed and not paused: one stopped while the test was being sent keeps what the Stop left, and the test is not sent.

@@ -15,7 +15,7 @@ import { regionalSending } from '../domains/claims.js';
 import { resolveDomainSender } from '../senders/gate.js';
 import { lockSendScope } from '../sending/scope.js';
 import { actorJson, admission, admitted, type Admitted, type Refused } from '../sending/admission.js';
-import { claimReceives, connectionReady, poolReceives } from '../core/states.js';
+import { claimReceives, claimSends, connectionReady, poolReceives } from '../core/states.js';
 import { mailAttachments, mailboxAddresses, mailboxDomains, mailboxes, mailboxMessages, mailMessages, mailThreads, type MailAddress, type SendLimits } from '../db/mailbox.js';
 import { recordEvents, mailboxEventCtes } from './events.js';
 import { hostedMailBucket, isS3Bucket, mailKey, readMailBytes, sentMailKey, withMailObjects } from './objects.js';
@@ -417,6 +417,66 @@ export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message:
   if(stored&&archived&&(!message.protocolArchive||files.length))await tx.execute(sql`INSERT INTO jobs(id,type,workspace_id,payload) VALUES(${'archive:'+messageRowId},'mail.archiveSent',${message.scope.workspaceId},jsonb_build_object('messageId',${messageRowId}::text))`);
   const queued = await recordEvents(tx, message.scope.workspaceId, [{ type: 'message.queued', mailboxId: message.mailbox.id, threadId, messageId: row!.id, data: { to: message.to, subject: message.subject, emailId } }]);
   return { message: row!, runnable: queued };
+}
+
+/**
+ * Queues a workspace-authored message (a forward, relayed reply, or relay notice) directly from a verified sending
+ * domain when no permanent sender mailbox exists on an own verified domain. Runs inside the caller's transaction through
+ * the same send admission, content screening, suppression and billing path as sendFromMailbox, and records the outbound
+ * mail_messages row without attaching it to a mailbox Sent folder.
+ */
+export async function sendFromDomain(runtime: Runtime, tx: DbExecutor, message: Omit<OutgoingMessage, 'mailbox' | 'protocolArchive' | 'answering'>) {
+  const recipients = [...message.to, ...message.cc, ...message.bcc];
+  if (!recipients.length) throw new ApiError(422, 'RECIPIENT_REQUIRED', 'Add at least one recipient.', 'to');
+  if (recipients.length > 50) throw new ApiError(422, 'TOO_MANY_RECIPIENTS', 'At most 50 recipients across to, cc and bcc.', 'to');
+  const host = message.from.slice(message.from.lastIndexOf('@') + 1).toLowerCase();
+  const domainRegion = regionalSending(runtime) || message.region ? message.region
+    : (await tx.execute<{ region: string }>(runtime.config.multiTenant
+      ? sql`SELECT d.region FROM operation_domains d JOIN domain_claims dc ON dc.workspace_id=d.workspace_id AND dc.name=d.name
+          WHERE d.workspace_id=${message.scope.workspaceId} AND ${claimSends()} AND (d.name=${host} OR right(${host},length(d.name)+1)='.'||d.name)
+          ORDER BY length(d.name) DESC, dc.sending_state<>'verified', d.created_at LIMIT 1`
+      : sql`SELECT d.region FROM operation_domains d
+          WHERE d.workspace_id=${message.scope.workspaceId} AND (d.name=${host} OR right(${host},length(d.name)+1)='.'||d.name)
+          ORDER BY length(d.name) DESC, d.created_at LIMIT 1`)).rows[0]?.region;
+  const sendingIds = message.attachments.map(f => f.id);
+  const references = referencesHeader(message.references);
+  const headers = [
+    ...(message.inReplyTo ? [{ Name: 'In-Reply-To', Value: `<${message.inReplyTo}>` }] : []),
+    ...(references ? [{ Name: 'References', Value: references }] : []),
+    ...(message.autoSubmitted ? [{ Name: 'Auto-Submitted', Value: message.autoSubmitted }] : []),
+    ...message.headers.map(header => ({ Name: header.name, Value: header.value })),
+  ];
+  const fromName = message.fromName ?? null;
+  const requests: MailboxSendRequest[] = envelopeParts(message).map(part => ({
+    protocolEnvelope: false, from: message.from, fromName: fromName ?? undefined, ...part, replyTo: message.replyTo,
+    region: regionalSending(runtime) ? message.region : domainRegion, subject: message.subject, html: message.html, text: message.text,
+    mime: message.mime, attachments: sendingIds, headers, tracking: message.tracking, screen: message.screen, sealed: message.sealed,
+  }));
+  const { queueMailboxEmail } = await wrapModuleLoad(() => import('../sending/front-door.js'));
+  const held = await lockSendScope(tx, message.scope.workspaceId);
+  const senderId = message.resolveSender === false ? message.actor.senderId : await resolveDomainSender(runtime, tx, message.actor, message.from);
+  const sendActor: Actor = senderId && !message.actor.senderId ? { ...message.actor, senderId } : message.actor;
+  const emailIds: string[] = [];
+  for (const request of requests) emailIds.push((await queueMailboxEmail(runtime, tx, held, sendActor, request, null, message.prescreen)).emailId);
+  if (sendActor !== message.actor) {
+    if (sendActor.dispatchAccount) message.actor.dispatchAccount = sendActor.dispatchAccount;
+    if (sendActor.dispatchTargets) message.actor.dispatchTargets = sendActor.dispatchTargets;
+  }
+  const emailId = emailIds[0]!;
+  const now = new Date().toISOString();
+  let threadId = message.threadId;
+  if (!threadId) { threadId = rowId('thr'); await tx.insert(mailThreads).values({ id: threadId, ...message.scope, subject: normalizeSubject(message.subject).slice(0, 998), messageCount: 0, lastMessageAt: now }); }
+  await tx.update(mailThreads).set({ messageCount: sql`${mailThreads.messageCount} + 1`, lastMessageAt: sql`greatest(${mailThreads.lastMessageAt}, ${now}::timestamptz)` }).where(eq(mailThreads.id, threadId));
+  const address = (value: string): MailAddress => ({ name: null, address: value });
+  const [row] = await tx.insert(mailMessages).values({
+    lifecycle: 'default', rawBucket: null,
+    id: id('msg'), ...message.scope, direction: 'outbound', threadId, region: domainRegion ?? null, domainId: null, sendingEmailId: emailId, senderMailboxId: null,
+    inReplyTo: message.inReplyTo, references: message.references, subject: message.subject, fromAddress: message.from, fromName,
+    to: message.to.map(address), cc: message.cc.map(address), bcc: message.bcc.map(address), replyTo: message.replyTo.map(address), envelopeFrom: message.from, envelopeTo: recipients,
+    sentAt: now, receivedAt: now, ...(() => { const seal = (v: string) => message.sealed ? sealCapabilities(v) : v; const text = message.text ?? (message.html ? htmlToPlain(message.html) : null); return { text: text === null ? null : seal(text), html: message.html ? seal(message.html) : null, snippet: seal(snippetOf(message.text, message.html)) }; })(),
+    headers: headers.map(header => ({ name: header.Name, value: header.Value })), attachmentCount: message.attachments.length, status: 'queued', automated: !!message.autoSubmitted,
+  }).returning();
+  return { message: row!, runnable: 0 };
 }
 
 /** Any From on a domain (or parent domain) registered in the sending region. SES enforces the final verification. */
