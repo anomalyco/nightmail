@@ -115,8 +115,10 @@
 /* Destinations wrap between destinations to at most two lines, at a line height that keeps the two-line row's 52 px. */
 .rcv-to { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; min-width: 0; overflow: hidden; white-space: normal; line-height: 18px; }
 .rcv-to > .rcv-targets, .rcv-card-to .rcv-targets { display: inline; }
-:is(.rcv-to, .rcv-card-to) .rcv-target { display: inline; margin-right: var(--space-12); }
-:is(.rcv-to, .rcv-card-to) .rcv-target > .rcv-icon { height: 1lh; margin-right: var(--space-6); vertical-align: top; }
+:is(.rcv-to, .rcv-card-to) .rcv-target { display: inline-flex; align-items: center; gap: var(--space-6); max-width: 100%; min-width: 0; margin-right: var(--space-12); vertical-align: top; }
+:is(.rcv-to, .rcv-card-to) .rcv-target > span:not(.rcv-via) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+:is(.rcv-to, .rcv-card-to) .rcv-target > .rcv-via { flex: none; margin-left: 0; }
+:is(.rcv-to, .rcv-card-to) .rcv-target > .rcv-icon { height: 1lh; vertical-align: top; }
 /* A rule in plain words on one line, and how many more. */
 .rcv-rules { display: flex; align-items: baseline; gap: var(--space-6); min-width: 0; }
 .rcv-rules__first { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -152,13 +154,11 @@
 .rcv-kind[aria-pressed='true']:focus-visible { background: var(--color-control-pressed); }
 .rcv-last { display: inline-flex; align-items: baseline; justify-content: flex-end; gap: var(--space-8); font-size: var(--text-xs); white-space: nowrap; }
 
-/* The list and, beside it from 1180 px, the chosen address's flow (under the list when it doesn't fit beside it): the
-   flow sits on the canvas, 24px from the list, its boxes the only step. */
+/* The chosen address's flow hangs off the right of the centred list from 1400 px (in SubNav's aside column, balanced
+   on the left so the table stays centred); narrower, it opens in a dialog. */
 .rcv-browse { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-24); align-items: start; }
-.rcv-browse[data-docked] { grid-template-columns: minmax(0, 1fr) 320px; }
 .rcv-browse__list { display: flex; flex-direction: column; gap: var(--space-12); min-width: 0; }
 .rcv-browse__list > .flow-panel { margin-top: var(--space-12); }
-.rcv-browse > .flow-panel { position: sticky; top: 0; }
 .rcv-table tr[data-selected] > td { background-color: var(--color-active-bg); }
 
 /* The flow: Receive, Process, Deliver, each a card on the canvas and 24px from the next, joined by a short stem with an

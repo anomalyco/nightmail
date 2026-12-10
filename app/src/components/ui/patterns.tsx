@@ -90,8 +90,9 @@ export type SubNavGroup = { title?: string; items: SubNavItem[] };
  * content starts level with it (Docs): h1 when the title is the page's, a plain label when the page has its own.
  * `busy` names what is loading while the content is a skeleton (as LoadingRegion does for a whole page).
  */
-export function SubNav({ header, title, titleAs = 'h1', label, groups, top, after, pickerGroups = groups, fallback, picker, replace = false, scrollRef, main = 'div', busy, children, className }: {
-  header?: ReactNode; busy?: string; title?: ReactNode; titleAs?: 'h1' | 'div'; label: string; groups: SubNavGroup[]; top?: ReactNode; after?: ReactNode; pickerGroups?: SubNavGroup[]; fallback?: string; picker?: ReactNode;
+export type SubNavPrimaryMin = 640 | 760 | 800 | 820 | 860 | 1148;
+export function SubNav({ header, title, titleAs = 'h1', label, groups, top, after, pickerGroups = groups, fallback, picker, aside, asideReserve = false, primaryMin, replace = false, scrollRef, main = 'div', busy, children, className }: {
+  header?: ReactNode; busy?: string; title?: ReactNode; titleAs?: 'h1' | 'div'; label: string; groups: SubNavGroup[]; top?: ReactNode; after?: ReactNode; pickerGroups?: SubNavGroup[]; fallback?: string; picker?: ReactNode; aside?: ReactNode; asideReserve?: boolean; primaryMin?: SubNavPrimaryMin;
   replace?: boolean; scrollRef?: Ref<HTMLDivElement>; main?: 'div' | 'main'; children: ReactNode; className?: string;
 }) {
   const navigate = useNavigate();
@@ -111,7 +112,7 @@ export function SubNav({ header, title, titleAs = 'h1', label, groups, top, afte
       ? <Link key={rowId(item)} {...shared} to={item.to} replace={replace} aria-current={item.current ? 'page' : undefined}>{inner}</Link>
       : <button key={rowId(item)} type="button" {...shared} aria-pressed={Boolean(item.current)} disabled={item.disabled} onClick={item.onSelect}>{inner}</button>;
   };
-  return <div data-component="SubNav" className={cx('ui-subnav-frame', header != null && 'ui-subnav-frame--head', className)}><div className={cx('ui-subnav-layout', header != null && 'ui-subnav-layout--head')}>
+  return <div data-component="SubNav" data-primary-min={primaryMin} className={cx('ui-subnav-frame', header != null && 'ui-subnav-frame--head', (aside != null || asideReserve) && 'ui-subnav-frame--aside', className)}><div data-primary-min={primaryMin} className={cx('ui-subnav-layout', header != null && 'ui-subnav-layout--head')}>
     {header != null ? <div className="ui-subnav__head">{header}</div> : <Title className="ui-subnav__title">{title}</Title>}
     <div className="ui-subnav">
       {top && <div className="ui-subnav__top">{top}</div>}
@@ -127,6 +128,7 @@ export function SubNav({ header, title, titleAs = 'h1', label, groups, top, afte
       {pickerGroups.map((group, index) => { const options = group.items.map(item => <option key={id(item)} value={id(item)} disabled={item.disabled}>{item.nested ? `\u2003${text(item)}` : text(item)}</option>); return group.title != null ? <optgroup key={group.title} label={group.title}>{options}</optgroup> : <Fragment key={index}>{options}</Fragment>; })}
     </select>}</div>
     <Main className="ui-subnav-main" aria-busy={busy != null || undefined}>{busy != null && <span role="status" className="sr-only">{busy}</span>}{children}</Main>
+    {aside != null && <aside className="ui-subnav-aside">{aside}</aside>}
   </div></div>;
 }
 

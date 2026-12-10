@@ -683,19 +683,26 @@ button.ui-facet[aria-pressed='true'] > .ui-facet__count { color: var(--color-mut
    from the page's content: the Console's settings list. The row shown takes the text colour on the selected fill; a
    count is set at a row's end. The column stays put while the page scrolls, its list scrolling inside it when it is
    long. Where two columns don't fit (the frame is a container) it is a picker under the header. */
-.ui-subnav-frame { container: subnav / inline-size; }
+.ui-subnav-frame { --primary-min: 640px; container: subnav / inline-size; }
+.ui-subnav-frame[data-primary-min='760'] { --primary-min: 760px; }
+.ui-subnav-frame[data-primary-min='800'] { --primary-min: 800px; }
+.ui-subnav-frame[data-primary-min='820'] { --primary-min: 820px; }
+.ui-subnav-frame[data-primary-min='860'] { --primary-min: 860px; }
+.ui-subnav-frame[data-primary-min='1148'] { --primary-min: 1148px; }
 /* The frame is at least the page's height and grows with its content, never shorter than it: the selector is sticky
    inside the layout, and a layout cut to the window's height would end (and take the selector with it) before a tall
    page does. */
 .ui-subnav-frame--head { display: flex; flex: 1 0 auto; flex-direction: column; min-width: 0; }
 .ui-subnav-frame--head > .ui-subnav-layout { flex: 1 0 auto; }
-.ui-subnav-layout { --subnav-width: var(--page-select); --subnav-inset: var(--space-6); --subnav-hang: 0px; --subnav-head: calc(var(--control-height) + var(--space-16)); display: grid; grid-template-columns: var(--subnav-width) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); grid-template-areas: 'title main' 'nav main'; column-gap: var(--page-select-gap); align-items: start; }
-.ui-subnav-layout--head { grid-template-areas: 'head head' 'nav main'; row-gap: var(--page-head-gap); }
+.ui-subnav-layout { --subnav-width: var(--page-select); --subnav-gap: var(--page-select-gap); --subnav-aside: 0px; --subnav-aside-gap: 0px; --subnav-wing: max(calc(var(--subnav-width) + var(--subnav-gap)), calc(var(--subnav-aside) + var(--subnav-aside-gap))); --subnav-inset: var(--space-6); --subnav-hang: 0px; --subnav-head: calc(var(--control-height) + var(--space-16)); display: grid; grid-template-columns: var(--subnav-wing) minmax(0, 1fr) var(--subnav-wing); grid-template-rows: auto minmax(0, 1fr); grid-template-areas: 'title main .' 'nav main aside'; column-gap: 0; align-items: start; }
+.ui-subnav-layout--head { grid-template-areas: '. head .' 'nav main aside'; row-gap: var(--page-head-gap); }
+.ui-subnav-frame--aside > .ui-subnav-layout { --subnav-aside: 320px; --subnav-aside-gap: var(--space-24); }
 .ui-subnav__head { grid-area: head; min-width: 0; }
 .ui-subnav__head > .ui-page-header { margin-bottom: 0; }
-.ui-subnav__title { grid-area: title; display: flex; align-items: center; min-height: var(--control-height); margin: 0; font-size: var(--text-title); line-height: var(--leading-title); font-weight: var(--font-weight-semibold); letter-spacing: var(--tracking-title); }
-.ui-subnav { grid-area: nav; position: sticky; top: 0; display: flex; flex-direction: column; gap: var(--space-16); max-height: calc(100dvh - var(--chrome-height) - var(--frame-pad) - 2 * var(--space-16)); min-height: 0; padding-top: var(--space-16); }
+.ui-subnav__title { grid-area: title; width: var(--subnav-width); justify-self: end; margin: 0 var(--subnav-gap) 0 0; display: flex; align-items: center; min-height: var(--control-height); font-size: var(--text-title); line-height: var(--leading-title); font-weight: var(--font-weight-semibold); letter-spacing: var(--tracking-title); }
+.ui-subnav { grid-area: nav; width: var(--subnav-width); justify-self: end; margin-inline-end: var(--subnav-gap); position: sticky; top: 0; display: flex; flex-direction: column; gap: var(--space-16); max-height: calc(100dvh - var(--chrome-height) - var(--frame-pad) - 2 * var(--space-16)); min-height: 0; padding-top: var(--space-16); }
 .ui-subnav-layout--head > .ui-subnav { padding-top: 0; }
+.ui-subnav-aside { grid-area: aside; width: var(--subnav-aside); justify-self: start; margin-inline-start: var(--subnav-aside-gap); position: sticky; top: 0; min-width: 0; }
 .ui-subnav__top { flex: none; margin-inline-start: calc(-1 * var(--subnav-hang)); }
 .ui-subnav__top .ui-input { --input-pad-x: var(--subnav-inset); }
 .ui-subnav__scroll { flex: 1 1 auto; min-height: 0; margin-inline-start: calc(-1 * var(--subnav-hang)); padding-bottom: var(--space-16); overflow-y: auto; overscroll-behavior: contain; }
@@ -718,13 +725,50 @@ button.ui-facet[aria-pressed='true'] > .ui-facet__count { color: var(--color-mut
 .ui-subnav__picker > select { width: 100%; }
 .ui-subnav-main { grid-area: main; min-width: 0; }
 .ui-subnav-layout--head > .ui-subnav-main { display: flex; flex-direction: column; align-self: stretch; min-height: 0; }
-@container subnav (width < 880px) {
+@container subnav (width < 1128px) {
   .ui-subnav-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: 'title' 'picker' 'main'; row-gap: var(--space-16); }
   /* The content takes what is left of a page that fills its window: the header and the picker keep their own heights. */
   .ui-subnav-layout--head { grid-template-areas: 'head' 'picker' 'main'; grid-template-rows: auto auto minmax(0, 1fr); row-gap: var(--page-gap); }
   .ui-subnav-layout--head > .ui-subnav__head { margin-bottom: calc(var(--page-head-gap) - var(--page-gap)); }
-  .ui-subnav { display: none; }
+  .ui-subnav__title { width: auto; justify-self: stretch; margin-inline-end: 0; }
+  .ui-subnav, .ui-subnav-aside { display: none; }
   .ui-subnav__picker { display: block; }
+}
+/* Pages whose widest table needs more than 640px collapse to the picker until frame - 2 * wing >= --primary-min. */
+@container subnav (width < 1248px) {
+  .ui-subnav-layout[data-primary-min='760'] { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: 'title' 'picker' 'main'; row-gap: var(--space-16); }
+  .ui-subnav-layout--head[data-primary-min='760'] { grid-template-areas: 'head' 'picker' 'main'; grid-template-rows: auto auto minmax(0, 1fr); row-gap: var(--page-gap); }
+  .ui-subnav-layout--head[data-primary-min='760'] > .ui-subnav__head { margin-bottom: calc(var(--page-head-gap) - var(--page-gap)); }
+  .ui-subnav-layout[data-primary-min='760'] > :is(.ui-subnav, .ui-subnav-aside) { display: none; }
+  .ui-subnav-layout[data-primary-min='760'] > .ui-subnav__picker { display: block; }
+}
+@container subnav (width < 1288px) {
+  .ui-subnav-layout[data-primary-min='800'] { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: 'title' 'picker' 'main'; row-gap: var(--space-16); }
+  .ui-subnav-layout--head[data-primary-min='800'] { grid-template-areas: 'head' 'picker' 'main'; grid-template-rows: auto auto minmax(0, 1fr); row-gap: var(--page-gap); }
+  .ui-subnav-layout--head[data-primary-min='800'] > .ui-subnav__head { margin-bottom: calc(var(--page-head-gap) - var(--page-gap)); }
+  .ui-subnav-layout[data-primary-min='800'] > :is(.ui-subnav, .ui-subnav-aside) { display: none; }
+  .ui-subnav-layout[data-primary-min='800'] > .ui-subnav__picker { display: block; }
+}
+@container subnav (width < 1308px) {
+  .ui-subnav-layout[data-primary-min='820'] { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: 'title' 'picker' 'main'; row-gap: var(--space-16); }
+  .ui-subnav-layout--head[data-primary-min='820'] { grid-template-areas: 'head' 'picker' 'main'; grid-template-rows: auto auto minmax(0, 1fr); row-gap: var(--page-gap); }
+  .ui-subnav-layout--head[data-primary-min='820'] > .ui-subnav__head { margin-bottom: calc(var(--page-head-gap) - var(--page-gap)); }
+  .ui-subnav-layout[data-primary-min='820'] > :is(.ui-subnav, .ui-subnav-aside) { display: none; }
+  .ui-subnav-layout[data-primary-min='820'] > .ui-subnav__picker { display: block; }
+}
+@container subnav (width < 1348px) {
+  .ui-subnav-layout[data-primary-min='860'] { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: 'title' 'picker' 'main'; row-gap: var(--space-16); }
+  .ui-subnav-layout--head[data-primary-min='860'] { grid-template-areas: 'head' 'picker' 'main'; grid-template-rows: auto auto minmax(0, 1fr); row-gap: var(--page-gap); }
+  .ui-subnav-layout--head[data-primary-min='860'] > .ui-subnav__head { margin-bottom: calc(var(--page-head-gap) - var(--page-gap)); }
+  .ui-subnav-layout[data-primary-min='860'] > :is(.ui-subnav, .ui-subnav-aside) { display: none; }
+  .ui-subnav-layout[data-primary-min='860'] > .ui-subnav__picker { display: block; }
+}
+@container subnav (width < 1636px) {
+  .ui-subnav-layout[data-primary-min='1148'] { grid-template-columns: minmax(0, var(--page-width)); justify-content: center; grid-template-rows: none; grid-template-areas: 'title' 'picker' 'main'; row-gap: var(--space-16); }
+  .ui-subnav-layout--head[data-primary-min='1148'] { grid-template-areas: 'head' 'picker' 'main'; grid-template-rows: auto auto minmax(0, 1fr); row-gap: var(--page-gap); }
+  .ui-subnav-layout--head[data-primary-min='1148'] > .ui-subnav__head { margin-bottom: calc(var(--page-head-gap) - var(--page-gap)); }
+  .ui-subnav-layout[data-primary-min='1148'] > :is(.ui-subnav, .ui-subnav-aside) { display: none; }
+  .ui-subnav-layout[data-primary-min='1148'] > .ui-subnav__picker { display: block; }
 }
 /* Detail: one row of facts under the header, each a muted label over its value, set off by the space below. Every value
    holds one line (cut with an ellipsis), so the row is as tall loaded as loading. */
