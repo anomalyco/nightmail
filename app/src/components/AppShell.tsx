@@ -158,9 +158,11 @@ export function AppShell() {
       release = done
       document.addEventListener('visibilitychange', onChange)
     })
+    let startTimer: number | undefined
     const idle = () => new Promise<void>(resolve => typeof requestIdleCallback === 'function' ? requestIdleCallback(() => resolve(), { timeout: 3000 }) : void setTimeout(resolve, 300))
     void (async () => {
-      await new Promise(resolve => setTimeout(resolve, 600))
+      // Wait until the active page has had time to settle before background-warming unvisited route chunks.
+      await new Promise<void>(resolve => { startTimer = window.setTimeout(resolve, 3500) })
       for (const path of [...sidebarPaths, ...latest.current.newsletters.map(([path]) => path)]) {
         await visible()
         await idle()
@@ -170,7 +172,7 @@ export function AppShell() {
         await preloadRouteChunk(path)
       }
     })()
-    return () => { stopped = true; release?.(); warming.current = false }
+    return () => { stopped = true; window.clearTimeout(startTimer); release?.(); warming.current = false }
   }, [regionReady])
   // Scroll: a new page starts at the top (filter and tab changes on the same page keep their place); Back and Forward
   // restore where that entry was left, waiting a moment for its (usually cached) content to be tall enough again.
