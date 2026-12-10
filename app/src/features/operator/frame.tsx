@@ -31,7 +31,7 @@ export const useOperatorTabs = () => useSession()?.identity?.uiNotes === true ? 
 // between them or loading a view never moves the frame.
 export function OperatorFrame({ current, actions, busy, children }: { current: OperatorTab; actions?: ReactNode; busy?: string; children: ReactNode }) {
   const sections = useOperatorTabs()
-  return <SubNav className="op-frame" label="Operator views" busy={busy} header={<PageHeader title="Operator" actions={actions} />}
+  return <SubNav className="op-frame" primaryMin={1148} label="Operator views" busy={busy} header={<PageHeader title="Operator" actions={actions} />}
     groups={[{ items: sections.map(section => ({ to: operatorTabPath(section.value), label: section.label, lead: <Icon icon={section.icon} />, current: current === section.value })) }]}>{children}</SubNav>
 }
 
@@ -47,6 +47,6 @@ export function GlassHeaderActions({ asOf }: { asOf: ReactNode }) {
 }
 // Glass's two boards (Live, Deliverability) share one header (with the live clock) and side selector.
 export function GlassFrame({ view, asOf, busy, children }: { view: GlassView; asOf: ReactNode; busy?: string; children: ReactNode }) {
-  return <SubNav className="glass-frame" label="Glass views" busy={busy} header={<PageHeader title="Glass" actions={<GlassHeaderActions asOf={asOf} />} />}
+  return <SubNav className="glass-frame" primaryMin={820} label="Glass views" busy={busy} header={<PageHeader title="Glass" actions={<GlassHeaderActions asOf={asOf} />} />}
     groups={[{ items: glassSections.map(section => ({ to: section.to, label: section.label, lead: <Icon icon={section.icon} />, current: view === section.value })) }]}>{children}</SubNav>
 }

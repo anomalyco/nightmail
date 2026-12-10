@@ -9,6 +9,6 @@ const sections = [{ to: '/campaigns', label: 'Campaigns', icon: Send }, { to: '/
 // page's side selector, under its header.
 export function CampaignsFrame({ actions, children, busy }: { actions?: ReactNode; children: ReactNode; busy?: string }) {
   const { pathname } = useLocation()
-  return <SubNav className="campaigns-page" label="Campaign sections" busy={busy} header={<PageHeader title="Campaigns" actions={actions} />}
+  return <SubNav className="campaigns-page" primaryMin={760} label="Campaign sections" busy={busy} header={<PageHeader title="Campaigns" actions={actions} />}
     groups={[{ items: sections.map(section => ({ to: section.to, label: section.label, lead: <Icon icon={section.icon} />, current: pathname === section.to })) }]}>{children}</SubNav>
 }

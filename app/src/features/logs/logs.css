@@ -148,17 +148,18 @@
 .email-detail[data-mode='stack'] .received-attachments-section { margin-top: var(--space-16); }
 /* The surface is a fixed-height flex column; headers, notices and toolbars keep their height when content overflows. */
 .page-surface .logs-page > :not(.logs-table, .logs-split) { flex-shrink: 0; }
-/* Logs' body (facets.tsx): from 1272 px (1128 px inside the page's frame, matching SubNav) the filters hang off the
-   left of the centred table: a 180px column 64px to its left, balanced on the right so the header, toolbar and table
-   stay centred in the panel. Narrower, the toolbar's pickers filter instead, so each filter is on screen once. */
+/* Logs' body (facets.tsx): --primary-min is 800px (416px fixed + 24% From/To + >=192px Subject). The filters hang off
+   the left of the centred table only when the page frame is at least 1288px (800px + 2 * 244px wings, i.e. 1432px
+   window). Narrower, the toolbar's pickers filter instead, so each filter is on screen once and Subject never squeezes. */
+.page-surface > .logs-page { --primary-min: 800px; }
 .ui-split.logs-split { flex: 1; min-height: 0; padding: 0; }
 .logs-split > .ui-split__main { padding-left: 0; }
 .logs-split > .ui-split__main > :not(.logs-table) { flex-shrink: 0; }
-@media (max-width: 1271px) {
+@container page (width < 1288px) {
   .ui-split.logs-split { grid-template-columns: minmax(0, 1fr); }
   .ui-split.logs-split > .ui-split__rail { display: none; }
 }
-@media (min-width: 1272px) {
+@container page (width >= 1288px) {
   .page-surface > .logs-page { --logs-wing: calc(var(--page-select) + var(--page-select-gap)); display: grid; grid-template-columns: var(--logs-wing) minmax(0, 1fr) var(--logs-wing); grid-template-rows: auto auto minmax(0, 1fr); column-gap: 0; }
   .logs-page > .ui-page-header.logs-strip { grid-column: 2; }
   .logs-page > :not(.logs-strip, .logs-split) { grid-column: 2; }
@@ -171,7 +172,7 @@
 /* The stream is the selector's second group (and a card's line on a phone), so the table has no column for it.
    Collapsed to no width rather than removed: a short list's spacer row spans every column, and a removed one would
    leave an empty column at the table's end. */
-.logs-page .logs-table :is(th, td)[data-col='stream'] { width: 0 !important; padding: 0 !important; visibility: hidden; }
+.logs-page .logs-table :is(th, td)[data-col='stream'] { width: 0 !important; max-width: 0; padding: 0 !important; overflow: hidden; visibility: hidden; }
 
 /* Tablet: the table drops its stream column to fit without scrolling sideways. */
 @media (max-width: 1100px) {

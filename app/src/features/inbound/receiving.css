@@ -115,8 +115,10 @@
 /* Destinations wrap between destinations to at most two lines, at a line height that keeps the two-line row's 52 px. */
 .rcv-to { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; min-width: 0; overflow: hidden; white-space: normal; line-height: 18px; }
 .rcv-to > .rcv-targets, .rcv-card-to .rcv-targets { display: inline; }
-:is(.rcv-to, .rcv-card-to) .rcv-target { display: inline; margin-right: var(--space-12); }
-:is(.rcv-to, .rcv-card-to) .rcv-target > .rcv-icon { height: 1lh; margin-right: var(--space-6); vertical-align: top; }
+:is(.rcv-to, .rcv-card-to) .rcv-target { display: inline-flex; align-items: center; gap: var(--space-6); max-width: 100%; min-width: 0; margin-right: var(--space-12); vertical-align: top; }
+:is(.rcv-to, .rcv-card-to) .rcv-target > span:not(.rcv-via) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+:is(.rcv-to, .rcv-card-to) .rcv-target > .rcv-via { flex: none; margin-left: 0; }
+:is(.rcv-to, .rcv-card-to) .rcv-target > .rcv-icon { height: 1lh; vertical-align: top; }
 /* A rule in plain words on one line, and how many more. */
 .rcv-rules { display: flex; align-items: baseline; gap: var(--space-6); min-width: 0; }
 .rcv-rules__first { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

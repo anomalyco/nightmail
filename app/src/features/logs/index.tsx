@@ -13,7 +13,6 @@ import { useAdaptivePageSize, useSearchDraft } from '../../lib/pagination'
 import { EmailDetailPage } from './email-detail'
 import { ReceivedEmailDetailPage } from './received-detail'
 import { useScheduledActions } from './scheduled'
-import { useMediaQuery } from '../../lib/media'
 import { LogsBody, logStatuses, pickerStatuses, receivedStatuses, withStream, type LogFilters } from './facets'
 import { keptRangeStart, logRange, touchRangeStart } from './range'
 import { LogsDirection, LogsHeader } from './skeletons'
@@ -32,6 +31,31 @@ function useRangeStart(range: TimeRange) {
 }
 // A substring search needs 3 characters (the API refuses fewer): until then the list isn't searched.
 const searchTerm = (value: string) => value.trim().length >= 3 ? value.trim() : ''
+// Matches logs.css's `@container page (width >= 1288px)` (--primary-min: 800px + 2 * 244px wings) so facets aren't
+// fetched or polled while the rail is hidden, even when the panel is narrower than the window.
+const LOGS_RAIL_FRAME = 1288
+const measurePageFrame = (el: HTMLElement) => {
+  const style = getComputedStyle(el)
+  return el.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
+}
+function useLogsRailed(ref: React.RefObject<HTMLDivElement | null>) {
+  const [railed, setRailed] = useState(() => {
+    const surface = typeof document !== 'undefined' ? document.querySelector<HTMLElement>('.page-surface') : null
+    if (surface) return measurePageFrame(surface) >= LOGS_RAIL_FRAME
+    return typeof window !== 'undefined' && window.innerWidth >= 1432
+  })
+  useEffect(() => {
+    const surface = ref.current?.closest<HTMLElement>('.page-surface')
+    if (!surface) return
+    const sync = () => setRailed(measurePageFrame(surface) >= LOGS_RAIL_FRAME)
+    sync()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(sync)
+    observer.observe(surface)
+    return () => observer.disconnect()
+  }, [ref])
+  return railed
+}
 
 // Logs: sent and received mail in one list, newest first (GET /v1/logs). Received mail follows the API's rules: owners
 // and admins see every received message, including unrouted mail; members see mail on receiving addresses.
@@ -95,7 +119,8 @@ function Logs({ regionId, campaignId }: { regionId: string; campaignId?: string 
   const setStatus = (value: string) => update({ status: value, ...receivedStatuses.includes(value) ? { stream: null } : {} })
   // No mail at all yet: the first-run message alone, without a rail of zeros (its place stays, so nothing moves).
   const blank = Boolean(query.data && !query.isPlaceholderData && !query.data.items.length && !filtered && page === 1)
-  const railed = useMediaQuery('(min-width: 1200px)')
+  const pageRef = useRef<HTMLDivElement>(null)
+  const railed = useLogsRailed(pageRef)
   const rowsReady = measured && Boolean(query.data) && !query.isPlaceholderData && !query.isError && !(campaignOnly && campaign.isPending)
   const { cut, authorizationLost, view } = useLogFacets({
     filters: filtersForRows,
@@ -109,7 +134,7 @@ function Logs({ regionId, campaignId }: { regionId: string; campaignId?: string 
   // but can't be exported, and neither can rows while the search box holds text the list hasn't searched for yet.
   const exportable = !authorizationLost && Boolean(query.data?.items.length) && !query.isPlaceholderData && draft.trim() === searched
   const shownRegion = campaign.data?.regionId ?? regionId
-  return <div className="logs-page"><LogsHeader region={!multiTenant && (!canAdminister || shownRegion !== regionId) ? shownRegion : undefined} range={range} onRange={value => update({ range: value === '30d' ? null : value })}
+  return <div ref={pageRef} className="logs-page"><LogsHeader region={!multiTenant && (!canAdminister || shownRegion !== regionId) ? shownRegion : undefined} range={range} onRange={value => update({ range: value === '30d' ? null : value })}
     end={<Button className="logs-export" aria-label="Export this page as CSV" title="Download the rows on this page as a CSV file" disabled={!exportable} onClick={() => downloadCsv(campaignId ? `nightmail-${campaignId}-logs-page.csv` : 'nightmail-logs-page.csv', logCsvRows(query.data?.items ?? [], !multiTenant))}><Icon icon={Download} /><span>Export</span></Button>} />
     <div className="logs-toolbar"><LogsDirection value={direction} onChange={setDirection} disabled={Boolean(campaignId)} />{campaignId && <Button variant="secondary" size="sm" aria-label={`Remove campaign filter: ${campaign.data?.name ?? campaignId}`} onClick={clearCampaign} title={campaign.data?.name}><span className="logs-campaign-chip">Campaign:<span className="logs-campaign-chip__name">{campaign.data?.name ?? campaignId}</span></span><Icon icon={X} size="sm" /></Button>}<div className="search-box logs-search"><Icon icon={Search} size="sm" /><Input type="search" aria-label="Search logs" placeholder="Search logs" maxLength={200} value={draft} onChange={event => type(event.target.value)} /><kbd className="ui-kbd" aria-hidden="true">/</kbd></div>
       <Select className="logs-filter" aria-label="Email status" value={visibleStatus} onValueChange={setStatus} options={['all', ...pickerStatuses(visibleStatuses, visibleStatus)].map(value => ({ ...option(value), disabled: !withStream(value, stream) }))} />

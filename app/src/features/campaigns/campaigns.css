@@ -5,7 +5,7 @@
 /* A name over its subject: each stays on one line, so every row is the two-line 52 px; the full text is in the cell's title. */
 .campaigns-table .ui-table td[data-col='name'] { overflow: clip; text-overflow: ellipsis; white-space: nowrap; }
 /* The figures keep their widths: a narrow window scrolls the table sideways before the name gets too short. */
-.campaigns-table .ui-table { min-width: 720px; }
+.campaigns-table .ui-table { min-width: 760px; }
 /* Last activity and Updated read as data: a size down, tabular figures, like the counts beside them. */
 .campaigns-table .ui-table td[data-col='updated'] { font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .campaign-row-name > span { min-width: 0; overflow: clip; text-overflow: ellipsis; white-space: nowrap; }

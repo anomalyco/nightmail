@@ -9,6 +9,6 @@ const sections = [{ to: '/audience', label: 'Contacts', icon: Users }, { to: '/a
 // selector, under its header.
 export function AudienceFrame({ actions, children, busy }: { actions?: ReactNode; children: ReactNode; busy?: string }) {
   const { pathname } = useLocation()
-  return <SubNav className="audience-page" label="Audience sections" busy={busy} header={<PageHeader title="Audience" actions={actions} />}
+  return <SubNav className="audience-page" primaryMin={860} label="Audience sections" busy={busy} header={<PageHeader title="Audience" actions={actions} />}
     groups={[{ items: sections.map(section => ({ to: section.to, label: section.label, lead: <Icon icon={section.icon} />, current: pathname === section.to })) }]}>{children}</SubNav>
 }

@@ -6,7 +6,7 @@ import { useMediaQuery } from '../../lib/media'
 import { concepts } from './concepts'
 
 /** The flow panel hangs off the right of the centred list from this width; below it, it opens in a dialog. */
-export const RECEIVING_DOCKED = '(min-width: 1400px)'
+export const RECEIVING_DOCKED = '(min-width: 1432px)'
 
 // Mail routing's loading block, shared between the route skeleton (before the inbound chunk and its CSS arrive) and the
 // page while its first overview read is in flight. Shared classes only, so nothing shifts when the feature CSS loads.
