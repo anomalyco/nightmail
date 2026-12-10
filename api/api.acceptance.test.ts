@@ -35882,6 +35882,177 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     });
   });
 
+  test('own-domain forwards: verifying an own domain heals forwards confirmed on the built-in domain without altering working dev senders, leaking into inbox Sent folders, or skipping loop guards', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, run }) => {
+      const [{ resolveForwardSender }, { sendFromDomain }, { mailboxEventJobs }] = await Promise.all([
+        import('./src/webhooks/endpoints.js'), import('./src/mailbox/send.js'), import('./src/mailbox/events.js'),
+      ]);
+      const wid = runtime.config.workspaceId;
+      const parent = `${unique('fwdp')}.email`, label = unique('fwdl'), builtin = `${label}.${parent}`;
+      const prevBuiltin = { multiTenant: runtime.config.multiTenant, builtinDomain: runtime.config.builtinDomain, builtinScope: runtime.config.builtinScope };
+      t.after(() => { Object.assign(runtime.config, prevBuiltin); });
+      Object.assign(runtime.config, { multiTenant: true, builtinDomain: parent, builtinScope: 'members' });
+      runtime.mailR2 = { write: true, name: 'fake', bucket: { put: async () => {}, get: async () => null } } as unknown as typeof runtime.mailR2;
+      const account = (await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state,receiving_state,inbound_bucket) VALUES ($1,'111122223333',$2,'ready','ready','fixture')
+        ON CONFLICT (region) DO UPDATE SET sending_state='ready',receiving_state='ready',inbound_bucket=coalesce(provider_pool_regions.inbound_bucket,'fixture') RETURNING aws_account_id`,
+        [REGION, `arn:aws:sns:${REGION}:111122223333:receiving-fixture`])).rows[0].aws_account_id;
+      await db.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES ($1,$1,$2,'ready','shared',$3,'ready') ON CONFLICT DO NOTHING`, [wid, REGION, account]);
+      // Start with only the built-in domain and its default persistent inbox (hello@) + a second built-in inbox (other@).
+      await db.query('DELETE FROM mailboxes WHERE workspace_id=$1', [wid]);
+      const builtinDomainId = unique('dom'), builtinMdom = unique('mdom');
+      const builtinIdentity = { builtin: true, proven: true, mx: null, note: null, ses: { VerificationStatus: 'SUCCESS', VerifiedForSendingStatus: true, DkimAttributes: { Status: 'SUCCESS', SigningEnabled: true, SigningAttributesOrigin: 'AWS_SES' } } };
+      await db.query('INSERT INTO builtin_domains(workspace_id,label,name) VALUES ($1,$2,$3)', [wid, label, builtin]);
+      await db.query(`INSERT INTO domain_claims(workspace_id,name,connection_id,sending_state,receiving_state,receiving_host,identity,receiving_proved_at,receiving_identity_at) VALUES ($1,$2,$1,'verified','active',$2,$3::jsonb,now(),now())`, [wid, builtin, JSON.stringify(builtinIdentity)]);
+      await db.query('INSERT INTO operation_domains(id,workspace_id,name,region) VALUES ($1,$2,$3,$4)', [builtinDomainId, wid, builtin, REGION]);
+      await db.query(`INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,receiving_host,status,catch_all,enabled_at) VALUES ($1,$2,$3,$4,$5,$4,'active','store',now())`, [builtinMdom, wid, builtinDomainId, builtin, REGION]);
+      const helloInbox = ok(await local('POST', '/v1/inboxes', { type: 'persistent', domain: builtin, localPart: 'hello', send: { enabled: true } }), 201);
+      const otherBuiltinInbox = ok(await local('POST', '/v1/inboxes', { type: 'persistent', domain: builtin, localPart: 'other', send: { enabled: true } }), 201);
+
+      // Confirm a forward to the workspace member while still only on the built-in domain: request_from is hello@<builtin>.
+      const fwd = ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'team', address: AUTH_EMAIL, from: helloInbox.id }), 201);
+      assert.equal(fwd.requestFrom, helloInbox.address);
+      await db.query("UPDATE mailbox_webhooks SET verified=true,confirmed_at=now()-interval '1 minute',proof_hash=NULL WHERE workspace_id=$1 AND id=$2", [wid, fwd.id]);
+      const hookId = fwd.id as string;
+
+      // 1. Pre-existing behaviour while still only on the built-in domain is unchanged.
+      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, helloInbox.address, helloInbox.address)).from, helloInbox.address);
+      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, otherBuiltinInbox.address, helloInbox.address)).from, helloInbox.address);
+      ok(await local('POST', '/v1/routing/routes', { match: `legacy@${builtin}`, to: ['forward:team'] }), 201);
+      assert.deepEqual(ok(await local('POST', '/v1/routing/test', { envelope: { to: [`legacy@${builtin}`] } })).recipients[0].warnings, []);
+
+      // Helper to insert a forward-eligible inbound message, queue a routed forward delivery, run it and return outcome.
+      const deliverForward = async (label: string, recipient: string) => {
+        const mid = unique('msg'), thr = unique('thr'), del = unique('mwd'), seq = Math.floor(Math.random() * 1e9);
+        await db.query(`INSERT INTO mail_threads(id,workspace_id,subject,message_count,last_message_at) VALUES($1,$2,$3,1,now())`, [thr, wid, `Subj ${label}`]);
+        await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,subject,from_address,"to",envelope_to,verdicts,text,received_at)
+          VALUES($1,$2,'inbound',$3,$4,$5,'ana@example.org',$6::jsonb,$7::jsonb,'{"forwardEligible":true,"dmarc":"PASS"}','Body',now())`,
+          [mid, wid, thr, REGION, `Subj ${label}`, JSON.stringify([{ name: null, address: recipient }]), JSON.stringify([recipient])]);
+        const payload = { id: unique('mev'), type: 'message.received', messageId: mid, data: { recipients: [recipient], junk: false } };
+        await db.query(`INSERT INTO mailbox_webhook_deliveries(id,workspace_id,webhook_id,event_seq,routed,payload,created_at,updated_at) VALUES($1,$2,$3,$4,true,$5::jsonb,clock_timestamp(),clock_timestamp())`,
+          [del, wid, hookId, seq, JSON.stringify(payload)]);
+        await mailboxEventJobs['mailbox.webhook']!(runtime, { deliveryId: del, generation: 0 }, { id: unique('job'), workspaceId: wid, attempts: 1 }).catch(() => {});
+        const delivery = (await db.query('SELECT id,status,last_error,attempt_count FROM mailbox_webhook_deliveries WHERE id=$1', [del])).rows[0];
+        const sent = (await db.query(`SELECT e.id,e.from_address,e.status,m.sender_mailbox_id,m.region FROM mail_forward_once f JOIN sending_emails e ON e.id=f.email_id
+          LEFT JOIN mail_messages m ON m.sending_email_id=e.id AND m.direction='outbound' WHERE f.workspace_id=$1 AND f.message_id=$2 AND f.endpoint=$3`, [wid, mid, hookId])).rows[0] ?? null;
+        return { mid, delivery, sent };
+      };
+
+      // 2. Verify an own domain (sending + receiving), with NO mailbox rows on it yet.
+      const own = `${unique('ownfwd')}.example`, ownDomainId = unique('dom'), ownMdom = unique('mdom');
+      const ownIdentity = { proven: true, mx: null, note: null, ses: { VerificationStatus: 'SUCCESS', VerifiedForSendingStatus: true, DkimAttributes: { SigningEnabled: true, Status: 'SUCCESS', Tokens: ['t1', 't2', 't3'], SigningAttributesOrigin: 'AWS_SES', SigningHostedZone: 'dkim.amazonses.com' } } };
+      await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state,receiving_state,receiving_host,ever_proven,identity,receiving_proved_at,receiving_identity_at)
+        VALUES ($1,$2,$2,'verified','active',$1,true,$3::jsonb,now(),now())`, [own, wid, JSON.stringify(ownIdentity)]);
+      await db.query('INSERT INTO operation_domains(id,workspace_id,name,region) VALUES ($1,$2,$3,$4)', [ownDomainId, wid, own, REGION]);
+      await db.query(`INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,receiving_host,status,catch_all,enabled_at) VALUES ($1,$2,$3,$4,$5,$4,'active','store',now())`, [ownMdom, wid, ownDomainId, own, REGION]);
+      ok(await local('POST', '/v1/routing/routes', { match: `sales@${own}`, to: ['forward:team'] }), 201);
+      ok(await local('POST', '/v1/routing/routes', { match: `*@${own}`, to: ['forward:team'] }), 201);
+
+      // (a) Bare routed address on the own domain: mailbox-less send from sales@own, resolved region stored on mail_messages.
+      assert.deepEqual(ok(await local('POST', '/v1/routing/test', { envelope: { to: [`sales@${own}`] } })).recipients[0].warnings, []);
+      const bare = await deliverForward('bare', `sales@${own}`);
+      assert.deepEqual([bare.delivery.status, bare.delivery.last_error], ['delivered', null]);
+      assert.deepEqual([bare.sent.from_address, bare.sent.sender_mailbox_id, bare.sent.region], [`sales@${own}`, null, REGION]);
+      await run('email.dispatch');
+      assert.equal((await db.query('SELECT status FROM sending_emails WHERE id=$1', [bare.sent.id])).rows[0].status, 'accepted');
+
+      // (b) Catch-all address on the own domain: sent from the addressed own-domain recipient and delivered.
+      assert.deepEqual(ok(await local('POST', '/v1/routing/test', { envelope: { to: [`random@${own}`] } })).recipients[0].warnings, []);
+      const catchAll = await deliverForward('catchall', `random@${own}`);
+      assert.deepEqual([catchAll.delivery.status, catchAll.delivery.last_error], ['delivered', null]);
+      assert.equal(catchAll.sent.from_address, `random@${own}`);
+
+      // (c) Persistent sending inbox at the routed address (route delivers ONLY to the forward, excluding the inbox):
+      // sent From that address via mailbox-less fallback; nothing filed in the inbox's Sent and no message.queued for it.
+      const sendInbox = ok(await local('POST', '/v1/inboxes', { type: 'persistent', domain: own, localPart: 'desk', send: { enabled: true } }), 201);
+      ok(await local('POST', '/v1/routing/routes', { match: sendInbox.address, to: ['forward:team'] }), 201);
+      const fromInbox = await deliverForward('send-inbox', sendInbox.address);
+      assert.deepEqual([fromInbox.delivery.status, fromInbox.delivery.last_error], ['delivered', null]);
+      assert.deepEqual([fromInbox.sent.from_address, fromInbox.sent.sender_mailbox_id], [sendInbox.address, null]);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM mailbox_messages WHERE workspace_id=$1 AND mailbox_id=$2', [wid, sendInbox.id])).rows[0].n, 0, 'Nothing filed in inbox Sent.');
+      assert.equal((await db.query("SELECT count(*)::int AS n FROM mailbox_events WHERE workspace_id=$1 AND mailbox_id=$2 AND type='message.queued'", [wid, sendInbox.id])).rows[0].n, 0, 'No message.queued emitted for inbox.');
+
+      // (d) Closer pending claim on a subdomain (sub.own under verified own) is NOT chosen for mailbox-less send;
+      // routing/test and rules/test both warn with FORWARD_SENDER_REQUIRED and delivery fails with FORWARD_SENDER_REQUIRED.
+      const sub = `sub.${own}`, subDomainId = unique('dom'), subMdom = unique('mdom');
+      await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state,receiving_state,receiving_host,ever_proven) VALUES ($1,$2,$2,'pending','active',$1,true)`, [sub, wid]);
+      await db.query('INSERT INTO operation_domains(id,workspace_id,name,region) VALUES ($1,$2,$3,$4)', [subDomainId, wid, sub, REGION]);
+      await db.query(`INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,receiving_host,status,catch_all,enabled_at) VALUES ($1,$2,$3,$4,$5,$4,'active','store',now())`, [subMdom, wid, subDomainId, sub, REGION]);
+      ok(await local('POST', '/v1/routing/routes', { match: `sales@${sub}`, to: ['forward:team'] }), 201);
+      const subRouteWarn = ok(await local('POST', '/v1/routing/test', { envelope: { to: [`sales@${sub}`] } })).recipients[0].warnings as string[];
+      assert.equal(subRouteWarn.length, 1);
+      assert.match(subRouteWarn[0]!, /FORWARD_SENDER_REQUIRED/);
+      const subRulesWarn = ok(await local('POST', '/v1/rules/test', { mime: `From: Ana <ana@example.org>\r\nTo: sales@${sub}\r\nSubject: Sub\r\n\r\nHi` })).recipients[0].warnings as string[];
+      assert.equal(subRulesWarn.length, 1);
+      assert.match(subRulesWarn[0]!, /FORWARD_SENDER_REQUIRED/);
+      const subFail = await deliverForward('sub-pending', `sales@${sub}`);
+      assert.deepEqual([subFail.delivery.status, subFail.delivery.last_error], ['failed', 'FORWARD_SENDER_REQUIRED']);
+
+      // (e) Redelivering a delivery that previously failed with OWN_DOMAIN_VERIFIED re-sends it from the own domain.
+      const priorMid = unique('msg'), priorThr = unique('thr'), priorDel = unique('mwd');
+      await db.query('INSERT INTO mail_threads(id,workspace_id,subject,message_count,last_message_at) VALUES($1,$2,$3,1,now())', [priorThr, wid, 'Prior failed']);
+      await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,subject,from_address,"to",envelope_to,verdicts,text,received_at)
+        VALUES($1,$2,'inbound',$3,$4,'Prior failed','ana@example.org',$5::jsonb,$6::jsonb,'{"forwardEligible":true,"dmarc":"PASS"}','Retry me',now())`,
+        [priorMid, wid, priorThr, REGION, JSON.stringify([{ name: null, address: `sales@${own}` }]), JSON.stringify([`sales@${own}`])]);
+      await db.query(`INSERT INTO mailbox_webhook_deliveries(id,workspace_id,webhook_id,event_seq,routed,status,attempt_count,last_error,payload,created_at,updated_at)
+        VALUES($1,$2,$3,$4,true,'failed',1,'OWN_DOMAIN_VERIFIED',$5::jsonb,clock_timestamp(),clock_timestamp())`,
+        [priorDel, wid, hookId, Math.floor(Math.random() * 1e9), JSON.stringify({ id: unique('mev'), type: 'message.received', messageId: priorMid, data: { recipients: [`sales@${own}`], junk: false } })]);
+      assert.deepEqual(ok(await local('POST', `/v1/inbound/messages/${priorMid}/redeliver`, {}), 202), { queued: 1 });
+      const redeliverJob = (await db.query(`SELECT id,payload FROM jobs WHERE workspace_id=$1 AND type='mailbox.webhook' AND payload->>'deliveryId'=$2 ORDER BY created_at DESC LIMIT 1`, [wid, priorDel])).rows[0];
+      await mailboxEventJobs['mailbox.webhook']!(runtime, redeliverJob.payload, { id: redeliverJob.id, workspaceId: wid, attempts: 1 });
+      assert.deepEqual((await db.query('SELECT status,last_error FROM mailbox_webhook_deliveries WHERE id=$1', [priorDel])).rows[0], { status: 'delivered', last_error: null });
+      assert.equal((await db.query('SELECT e.from_address FROM mail_forward_once f JOIN sending_emails e ON e.id=f.email_id WHERE f.message_id=$1 AND f.endpoint=$2', [priorMid, hookId])).rows[0].from_address, `sales@${own}`);
+
+      // (f) No usable sender on retired built-in route: routing/test warns, delivery fails with FORWARD_SENDER_REQUIRED,
+      // and GET /v1/endpoints/team surfaces it in nextStep.
+      const testWarn = ok(await local('POST', '/v1/routing/test', { envelope: { to: [`legacy@${builtin}`] } })).recipients[0].warnings as string[];
+      assert.equal(testWarn.length, 1);
+      assert.match(testWarn[0]!, /FORWARD_SENDER_REQUIRED/);
+      assert.match(testWarn[0]!, new RegExp(own.replace(/\./g, '\\.')));
+      const noSender = await deliverForward('no-sender', `legacy@${builtin}`);
+      assert.deepEqual([noSender.delivery.status, noSender.delivery.last_error], ['failed', 'FORWARD_SENDER_REQUIRED']);
+      assert.equal(noSender.sent, null);
+      assert.match(ok(await local('GET', '/v1/endpoints/team')).nextStep, /FORWARD_SENDER_REQUIRED/);
+
+      // (g) Mailbox-less sends enforce the same per-thread (10/10m) and per-recipient (20/hr) reply-loop guards.
+      const loopThr = unique('thr'), loopFrom = `relay-loop@${own}`, loopTo = 'loop-target@example.net';
+      await db.query('INSERT INTO mail_threads(id,workspace_id,subject,message_count,last_message_at) VALUES($1,$2,$3,1,now())', [loopThr, wid, 'Loop']);
+      const sendLoop = (threadId: string | undefined, to: string) => runtime.db.transaction(tx => sendFromDomain(runtime, tx, {
+        asWorkspace: true, actor: { workspaceId: wid, keyId: 'relay:' + hookId, permissions: ['send'], domains: [] }, scope: { workspaceId: wid },
+        from: loopFrom, to: [to], cc: [], bcc: [], replyTo: [], subject: 'Re: Loop', text: 'Reply',
+        screen: false, threadId, inReplyTo: null, references: [], headers: [], attachments: [],
+      }));
+      await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,subject,from_address,"to",envelope_to,verdicts,text,created_at,received_at)
+        SELECT 'msg_loop_t_'||g,$1,'outbound',$2,$3,'Re: Loop',$4,$5::jsonb,$6::jsonb,'{}','r',now()-interval '1 minute',now()-interval '1 minute' FROM generate_series(1,10) g`,
+        [wid, loopThr, REGION, loopFrom, JSON.stringify([{ name: null, address: loopTo }]), JSON.stringify([loopTo])]);
+      await assert.rejects(() => sendLoop(loopThr, loopTo), { code: 'THREAD_LOOP_SUSPECTED' });
+      await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,subject,from_address,"to",envelope_to,verdicts,text,created_at,received_at)
+        SELECT 'msg_loop_r_'||g,$1,'outbound',$2,$3,'Re: Loop',$4,$5::jsonb,$6::jsonb,'{}','r',now()-interval '20 minutes',now()-interval '20 minutes' FROM generate_series(1,10) g`,
+        [wid, loopThr, REGION, loopFrom, JSON.stringify([{ name: null, address: loopTo }]), JSON.stringify([loopTo])]);
+      await assert.rejects(() => sendLoop(undefined, loopTo), { code: 'RECIPIENT_SEND_LIMIT' });
+
+      // (h) Byte-identical From preservation for forwards that already work on dev, once permanent addresses exist on own:
+      const ops = ok(await local('POST', '/v1/inbound/addresses', { address: `ops@${own}` }), 201);
+      // Distinct created_at inside the single-transaction fixture so permanentSenders' ORDER BY created_at, id is deterministic.
+      await db.query("UPDATE mailboxes SET created_at=now()-interval '1 minute' WHERE id=$1", [ops.id]);
+      const fwdAddr = ok(await local('POST', '/v1/inbound/addresses', { address: `forward@${own}` }), 201);
+      // Preverified forward (request_from = null) on bare route & catch-all still uses oldest permanent address ops@own.
+      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, `sales@${own}`, null)).from, ops.address);
+      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, `random@${own}`, null)).from, ops.address);
+      // Forward whose request_from mailbox was deleted still falls back to ops@own.
+      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, `sales@${own}`, `deleted@${own}`)).from, ops.address);
+      // Forward with request_from = forward@own whose route address has a sending persistent inbox still uses forward@own.
+      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, sendInbox.address, fwdAddr.address)).from, fwdAddr.address);
+      // And legacy@<builtin> now falls back to ops@own, clears the warning, redelivers cleanly, and clears GET nextStep.
+      assert.deepEqual(ok(await local('POST', '/v1/routing/test', { envelope: { to: [`legacy@${builtin}`] } })).recipients[0].warnings, []);
+      assert.deepEqual(ok(await local('POST', `/v1/inbound/messages/${noSender.mid}/redeliver`, {}), 202), { queued: 1 });
+      const retryJob = (await db.query(`SELECT id,payload FROM jobs WHERE workspace_id=$1 AND type='mailbox.webhook' AND payload->>'deliveryId'=$2 ORDER BY created_at DESC LIMIT 1`, [wid, noSender.delivery.id])).rows[0];
+      await mailboxEventJobs['mailbox.webhook']!(runtime, retryJob.payload, { id: retryJob.id, workspaceId: wid, attempts: 1 });
+      assert.deepEqual((await db.query('SELECT status,last_error FROM mailbox_webhook_deliveries WHERE id=$1', [noSender.delivery.id])).rows[0], { status: 'delivered', last_error: null });
+      assert.equal((await db.query('SELECT e.from_address FROM mail_forward_once f JOIN sending_emails e ON e.id=f.email_id WHERE f.message_id=$1 AND f.endpoint=$2', [noSender.mid, hookId])).rows[0].from_address, ops.address);
+      assert.doesNotMatch(ok(await local('GET', '/v1/endpoints/team')).nextStep, /Last forward failed/);
+    });
+  });
+
   test('MX receiving hosts: DNS conflicts are checked when a host is suggested or chosen and in the hourly recheck', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
       const [{ operationJobs }, { baneRecordUse, receivingCandidates }] = await Promise.all([import('./src/webhooks/operations.js'), import('./src/domains/receiving/host.js')]);

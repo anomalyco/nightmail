@@ -580,6 +580,8 @@ export function registerRituals(app: App) {
           }
         : undefined,
     );
+    const { warnForwardSenders } = await import('../webhooks/endpoints.js');
+    await warnForwardSenders(c.env, c.env.db, w, plan.recipients);
     // The rule operations name each endpoint call's stable action ID actionId, and each trace row's kind rule.
     const recipients = plan.recipients.map(r => 'actions' in r && r.actions ? { ...r, actions: Object.fromEntries(Object.entries(r.actions).map(([id, list]) => [id, list.map(({ ritualAction, ...a }) => ({ actionId: ritualAction, ...a }))])) } : r);
     const decisionScores = evaluateLive && Object.keys(answers).length ? { ...answers } : undefined;

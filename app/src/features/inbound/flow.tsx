@@ -213,9 +213,11 @@ export function Delivered({ recipient: r, overview, addresses = [] }: { recipien
     ...(r.inboxes ?? []).map(id => <FlowItem key={id} icon={<TargetIcon type="inbox" />} hit>{(box => !box ? 'An inbox' : box.displayName ? `${box.displayName} inbox` : <><PrivateAddress value={box.address} /> inbox</>)(inboxes.get(id))}</FlowItem>),
     ...(r.webhooks ?? []).map(id => { const e = ends.find(x => x.id === id); return <FlowItem key={id} icon={<TargetIcon type={e?.type ?? 'webhook'} />} hit>{e?.name ?? 'A destination'}</FlowItem> }),
   ]
+  const warnings = (r.warnings ?? []).filter(w => w !== 'Decision unavailable.' && !w.startsWith('AI decisions skipped:'))
   return <>{items.length ? items : <FlowItem icon={<TargetIcon type="store" />} hit>{outcomes.store}</FlowItem>}
     {!!r.labels?.length && <FlowItem><span className="muted">Labeled {r.labels.join(', ')}</span></FlowItem>}
-    {r.junk && <FlowItem><span className="muted">Kept as junk</span></FlowItem>}</>
+    {r.junk && <FlowItem><span className="muted">Kept as junk</span></FlowItem>}
+    {warnings.map((w, i) => <Alert key={i} tone="warning">{w}</Alert>)}</>
 }
 
 // ---------------------------------------------------------------- test: send a sample and see where it goes
