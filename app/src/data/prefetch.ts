@@ -12,13 +12,16 @@ import { keptRangeStart } from '../features/logs/range'
 import { issuesRequest, useNewsletters } from '../features/newsletters/shared'
 import { flowQueries } from './flows'
 import { senderQueries } from './senders'
+import { operatorApi } from './operator'
+import { prefetchAddressOptions } from './addresses'
 
 // A warmed result stays fresh this long, so repeated hovers and the idle sweep never refetch it.
 const FRESH = 30_000
 export const sidebarPaths = ['/overview', '/logs', '/receiving', '/campaigns', '/audience', '/flows', '/domains', '/api-keys', '/senders', '/smtp-imap', '/settings'] as const
+export const bootPrefetchPaths = new Set<string>([...sidebarPaths, '/docs', '/operator', '/glass'])
 
 // newsletters: whether the workspace has any (Campaigns then leaves their issues out).
-type Scope = { regionId: string; multiTenant: boolean; canAdminister: boolean; newsletters: boolean; logsVisibility: string | null; mailGateway: boolean; flows: boolean; senders: boolean }
+type Scope = { regionId: string; multiTenant: boolean; canAdminister: boolean; newsletters: boolean; logsVisibility: string | null; mailGateway: boolean; flows: boolean; senders: boolean; operator: boolean }
 /** Preloads only the JS chunk for a route (no API requests): used by the idle sweep so opening one page never scans every other page's data. */
 export const preloadRouteChunk = (path: string) => routeHandle(path).handle.preload?.().catch(() => {}) ?? Promise.resolve()
 
@@ -29,10 +32,11 @@ function firstScreen(path: string, { regionId, multiTenant, canAdminister, newsl
   const newsletter = /^\/newsletters\/(?!new$)([^/]+)$/.exec(path)?.[1]
   if (newsletter) { const id = decodeURIComponent(newsletter); return [queries.newsletter(id), queries.campaigns(issuesRequest(id))] }
   switch (path) {
-    case '/overview': return scoped ? [queries.overview(regionId, '24h', 'all'), queries.recentCampaigns(regionId), queries.senderScore(), queries.logs(latestRequest(regionId)), ...(canAdminister ? [queries.overviewSetup()] : [])] : []
+    case '/overview': return scoped ? [queries.overview(regionId, '24h', 'all'), queries.recentCampaigns(regionId), queries.senderScore(), queries.logs(latestRequest(regionId)), ...(canAdminister ? [queries.overviewSetup(), queries.inboundDomains()] : [])] : []
     case '/logs': { const pageSize = rememberedPageSize('logs'); return scoped && pageSize && logsVisibility ? [queries.logs({ regionId, direction: 'all', search: '', status: undefined, stream: undefined, from: keptRangeStart('30d'), page: 1, pageSize }, logsVisibility)] : [] }
-    // Mail routing is one read: addresses (routes), counts, rules, destinations (endpoints) and domains.
+    // Mail routing: overview is prefetched here; FlowPanel's infinite address options are prefetched alongside it below.
     case '/receiving': return [overviewQuery(firstOverview) as QueryDef<unknown>]
+    case '/docs': return canAdminister ? [queries.sendingDomains()] : []
     case '/campaigns': return [queries.campaigns(campaignsRequest(newsletters))]
     case '/newsletters': return [queries.newsletters()]
     case '/audience': { const pageSize = rememberedPageSize('contacts'); return [queries.audienceLists(), ...(pageSize ? [queries.contacts({ page: 1, pageSize, search: '', status: '', listId: '' })] : [])] }
@@ -88,15 +92,25 @@ export function usePrefetchRoute(mode: 'active' | 'hover' = 'active') {
   const { multiTenant, canAdminister } = useWorkspaceAccess()
   const logsVisibility = useLogsVisibility()
   const newsletters = useNewsletters().length > 0
-  const identity = useSession()?.identity, mailGateway = Boolean(identity?.mailServers), flows = identity?.flows === true, senders = identity?.senders === true
+  const identity = useSession()?.identity, mailGateway = Boolean(identity?.mailServers), flows = identity?.flows === true, senders = identity?.senders === true, operator = Boolean(identity?.operator)
   return useCallback(async (path: string) => {
     const chunk = preloadRouteChunk(path)
-    const defs = (mode === 'hover' ? hoverQueries : firstScreen)(path, { regionId, multiTenant, canAdminister, newsletters, logsVisibility, mailGateway, flows, senders })
+    const defs = (mode === 'hover' ? hoverQueries : firstScreen)(path, { regionId, multiTenant, canAdminister, newsletters, logsVisibility, mailGateway, flows, senders, operator })
     const data = defs.length ? prefetchQueries(cache, api, defs) : undefined
+    const addresses = path === '/receiving' && mode === 'active' ? prefetchAddressOptions(cache, api).catch(() => {}) : undefined
     // The docs read the public API definition, not the workspace's API.
-    const docs = path === '/docs' ? cache.prefetchQuery(openApiQuery) : undefined
-    await Promise.all([chunk, data, docs])
-  }, [cache, api, mode, regionId, multiTenant, canAdminister, newsletters, logsVisibility, mailGateway, flows, senders])
+    const docs = path === '/docs' || path.startsWith('/docs/') ? cache.prefetchQuery(openApiQuery) : undefined
+    // Operator and Glass use their own query keys outside ['nightmail', ...].
+    const staff = operator && path === '/operator'
+      ? cache.prefetchQuery({ queryKey: ['operator', 'queue', '', ''], queryFn: ({ signal }) => operatorApi.queue({}, signal), staleTime: FRESH })
+      : operator && path === '/glass'
+        ? Promise.allSettled([
+            cache.prefetchQuery({ queryKey: ['operator', 'glass'], queryFn: ({ signal }) => operatorApi.glass(signal), staleTime: 4_000 }),
+            cache.prefetchQuery({ queryKey: ['operator', 'glass', 'activity'], queryFn: ({ signal }) => operatorApi.glassActivity(undefined, signal), staleTime: 4_000 }),
+          ])
+        : undefined
+    await Promise.all([chunk, data, addresses, docs, staff])
+  }, [cache, api, mode, regionId, multiTenant, canAdminister, newsletters, logsVisibility, mailGateway, flows, senders, operator])
 }
 
 // Hover intent: a pointer that rests on a link for a moment (not one crossing it) or focuses/presses it warms the chunk

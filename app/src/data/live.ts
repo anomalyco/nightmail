@@ -124,13 +124,31 @@ export function socketUrl(path: string, query: Record<string, string> = {}) {
 // Responses public/theme.js started before the app loaded. Each is used once, and only while fresh
 // and for the account and workspace the app would have asked about.
 type EarlyRequests = { account?: string | null; workspace: string | null; at: number; responses: Record<string, Promise<Response> | undefined> }
+// Tab-scoped role flags for public/theme.js early boot fetches (never customer data, cleared on sign-out/switch).
+const bootHintKey = (account: string, workspace: string) => `nightmail.boot:${account}:${workspace}`
+export function rememberBootHints(identity: Identity) {
+  try {
+    if (!identity.multiTenant) return
+    const flags = `${identity.role === 'owner' || identity.role === 'admin' ? 'a' : ''}${identity.operator ? 'o' : ''}`
+    sessionStorage.setItem(bootHintKey(identity.id, identity.workspaceId), flags)
+  } catch { /* Boot hints are optional. */ }
+}
+export function clearBootHints() {
+  try {
+    for (let i = sessionStorage.length - 1; i >= 0; i--) {
+      const key = sessionStorage.key(i)
+      if (key?.startsWith('nightmail.boot:')) sessionStorage.removeItem(key)
+    }
+  } catch { /* Boot hints are optional. */ }
+}
 // A request that is aborted before it reads the response (React StrictMode's first mount) puts it back for the next one.
-async function takeEarly(path: string, signal?: AbortSignal) {
+async function consumeEarly(path: string, scoped: boolean, signal?: AbortSignal) {
   const early = (window as { __nightmailEarly?: EarlyRequests }).__nightmailEarly
   const pending = early?.responses[path]
   if (!early || !pending) return null
   delete early.responses[path]
-  if ((early.account ?? null) !== accountSelection || early.workspace !== workspaceSelection || Date.now() - early.at >= 10_000) return null
+  if (Date.now() - early.at >= 10_000) return null
+  if (scoped && ((early.account ?? null) !== accountSelection || early.workspace !== workspaceSelection)) return null
   const restore = () => { early.responses[path] ??= pending }
   if (signal?.aborted) { restore(); throw aborted() }
   signal?.addEventListener('abort', restore, { once: true })
@@ -140,6 +158,8 @@ async function takeEarly(path: string, signal?: AbortSignal) {
     return response
   } finally { signal?.removeEventListener('abort', restore) }
 }
+const takeEarly = (path: string, signal?: AbortSignal) => consumeEarly(path, true, signal)
+export const takeEarlyPublic = (path: string, signal?: AbortSignal) => consumeEarly(path, false, signal)
 // The request IDs of the last few failed API calls, newest first: the support chat's handoff sends them so support can find
 // the errors. Only the API's own IDs: the handoff refuses anything else, and with it the chat.
 const failedRequests: string[] = []
@@ -169,7 +189,7 @@ export async function request<T = Json>(path: string, options: { method?: string
   let data: any
   try {
     try {
-      const early = !probe && options.method === undefined && options.body === undefined && !options.file ? takeEarly(path, signal) : null
+      const early = !probe && method === 'GET' && options.body === undefined && !options.file ? takeEarly(path, signal) : null
       response = (early && await early) ?? await fetch(path, { method, credentials: 'include', signal,
         headers: { Accept: 'application/json', ...(options.ifMatch===undefined?{}:{'If-Match':String(options.ifMatch)}), ...(options.body === undefined ? {} : { 'Content-Type': 'application/json' }), ...options.file?.headers, ...(options.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}), ...(account ? { [accountHeader]: account } : {}), ...(workspace ? { [workspaceHeader]: workspace } : {}) },
         body: options.file?.bytes ?? (options.body === undefined ? undefined : JSON.stringify(options.body)) })
@@ -307,7 +327,7 @@ export function createLiveApi(scope?: RequestScope): Api {
     overview: { get: async (input, signal) => {
       // The window ends at the API's now, not this device's: a browser clock ahead of the server can't send a start after
       // the end, and the chart below is laid out from the from/to the API answers with.
-      const params = new URLSearchParams({ ...(input.regionId ? { region: input.regionId } : {}), from: new Date(Date.now() - ({ '24h': 1, '7d': 7, '30d': 30 }[input.range]) * 86400000).toISOString() })
+      const params = new URLSearchParams({ ...(input.regionId ? { region: input.regionId } : {}), from: new Date(Math.floor((Date.now() - ({ '24h': 1, '7d': 7, '30d': 30 }[input.range]) * 86400000) / 60_000) * 60_000).toISOString() })
       if (input.stream) params.set('stream', input.stream)
       // 24h uses 10-minute buckets (sending_metrics_ten_minute); 7d uses 1-hour and 30d folds 1-hour into 4-hour
       // buckets (sending_metrics_hourly), keeping every range around 144–180 points with zero raw table scans.

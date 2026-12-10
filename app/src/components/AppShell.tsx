@@ -8,7 +8,7 @@ import { isAbortError } from '../data/live'
 import { accountApi, accountsKey, useAccounts, withOwnAccount, type ConnectedAccount } from '../data/accounts'
 import { useMembershipCache } from '../data/workspaces'
 import { errorText } from '../data/types'
-import { preloadRouteChunk, sidebarPaths, usePrefetchQueries, usePrefetchRoute, useRouteIntent } from '../data/prefetch'
+import { bootPrefetchPaths, preloadRouteChunk, sidebarPaths, usePrefetchQueries, usePrefetchRoute, useRouteIntent } from '../data/prefetch'
 import { useRegionCatalog, useRegionDiscovery } from '../data/regions'
 import { label, number, percent } from '../lib/format'
 import { chunk, ChunkFallback } from '../lib/preloadable'
@@ -135,10 +135,9 @@ export function AppShell() {
   // The page in front of the user: its first-screen requests start with its code, not after it, on a cold load too.
   useEffect(() => {
     const path = latest.current.pathname
-    // Logs starts its actual filtered rows at the table ref's first fit. Warming a
-    // remembered default page here can race that read with a different range or size.
-    if (regionReady && path === '/logs') void preloadRouteChunk(path)
-    else if (regionReady && ((sidebarPaths as readonly string[]).includes(path) || path.startsWith('/newsletters'))) void latest.current.prefetchRoute(path)
+    // Filtered Logs URLs wait for the page to read URL params; plain /logs with a remembered page size warms with its chunk.
+    if (regionReady && path === '/logs' && window.location.search) void preloadRouteChunk(path)
+    else if (regionReady && (bootPrefetchPaths.has(path) || path.startsWith('/newsletters') || path.startsWith('/docs/'))) void latest.current.prefetchRoute(path)
     if (access.multiTenant) { void score.preload().catch(() => {}); void prefetchQueries([queries.senderScore()]) }
   }, [regionReady])
   // Once the page in front of the user has settled, warm every other sidebar page's JS chunk one at a time (never

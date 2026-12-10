@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useLocation, useNavigate } from 'react-router'
 import { ApiError, type Identity, type Api, type WorkspaceInvitationPreview, errorText, tooBroadCode } from './types'
 import { roleLabel, workspaceApi } from './workspaces'
-import { aborted, asksOnlyIfLikely, clearInterruptedWrites, createLiveApi, currentScope, isCurrentScope, rememberedWorkspace, rememberSession, request, selectAccount, selectedAccount, selectedWorkspace, selectWorkspace, sessionLikely, takeInterruptedWrite, type RequestScope } from './live'
+import { aborted, asksOnlyIfLikely, clearBootHints, clearInterruptedWrites, createLiveApi, currentScope, isCurrentScope, rememberBootHints, rememberedWorkspace, rememberSession, request, selectAccount, selectedAccount, selectedWorkspace, selectWorkspace, sessionLikely, takeInterruptedWrite, type RequestScope } from './live'
 import { accountApi, accountsKey, announce, expectAccount, onAccountEvent, POPUP_PATH, takeExpectedAccount, type AccountList } from './accounts'
 import { forgetInboxDrafts } from './support-inbox'
 import { regionCatalogKey } from './regions'
@@ -153,6 +153,7 @@ async function loadIdentity(signal?: AbortSignal, override?: { account?: string 
     selectAccount(result.id)
     selectWorkspace(result.multiTenant ? result.workspaceId : null)
     rememberSession(true)
+    rememberBootHints(result)
   }
   return result
 }
@@ -387,8 +388,10 @@ export function ApiProvider({ children }: { children: ReactNode }) {
   // every screen. Entering an account selects it and keeps the account list, now with it active.
   function commitIdentity(next: Identity, { path, entered = false }: { path?: string; entered?: boolean }) {
     const nextWorkspace = next.multiTenant ? next.workspaceId : null
+    clearBootHints()
     if (entered) selectAccount(next.id)
     selectWorkspace(nextWorkspace)
+    rememberBootHints(next)
     void cache.cancelQueries()
     const accounts = entered ? cache.getQueryData<AccountList>(accountsKey) : undefined
     cache.clear()
@@ -401,6 +404,7 @@ export function ApiProvider({ children }: { children: ReactNode }) {
   // No account is left in this tab: drop its selection, abort and clear everything it read, remount, and read the
   // session again (the signed-out page).
   async function resetSignedOutScope() {
+    clearBootHints()
     selectAccount(null); selectWorkspace(null)
     void cache.cancelQueries()
     cache.clear()
@@ -409,6 +413,7 @@ export function ApiProvider({ children }: { children: ReactNode }) {
   }
   // The active account's session ended (signed out here): every tab's dashboard learns so, and the next load starts cold.
   function endActiveSession() {
+    clearBootHints()
     window.dispatchEvent(new Event('nightmail:active-session-ended'))
     rememberDashboardReady(selectedWorkspace(), false)
     accountChanged(true)
