@@ -259,19 +259,15 @@
   /* A page's own padding inside the panel, the Console's: 64px beside it (16px on a phone), 64px above its first line
      (32px) and 32px under its last. */
   --page-pad-x: var(--space-64);
-  --page-pad-x-end: 56px;
   --page-pad-top: var(--space-64);
   --page-pad-bottom: var(--space-32);
-  /* Every page is one width, centred in the panel: at most 1376px, the Console's frame (measured on the live Console:
-     a 960px main column and a 352px rail 64px apart). A page's side selector (180px, 64px from its content) and its
-     rail are inside that width, so every page starts and ends on the same two edges. Settings alone is the Console's
-     settings layout: a 640px column (--page-form) centred in that frame, its list hanging 64px to its left. */
-  --page-width: 1376px;
-  /* The Console's frame holds that width 32px in from its left and 24px from its right, so the page's two edges are
-     where the Console's are at every window width. */
-  --page-frame: 1432px;
-  --page-inset-start: max(var(--page-pad-x), calc((100% - var(--page-frame)) / 2 + var(--space-32)));
-  --page-inset-end: max(var(--page-pad-x-end), calc((100% - var(--page-frame)) / 2 + var(--space-24)));
+  /* Every page is one width, centred in the panel: at most 1368px, with symmetric insets (at least 64px on each side,
+     matching the left edge of a 1432px frame inset 32px on both sides). A page's side selector (180px, 64px from its
+     content) and its rail are inside that width, so every page starts and ends on the same two edges. Settings alone is
+     the Console's settings layout: a 640px column (--page-form) centred in that frame, its list hanging 64px to its left. */
+  --page-width: 1368px;
+  --page-inset-start: max(var(--page-pad-x), calc((100% - var(--page-width)) / 2));
+  --page-inset-end: var(--page-inset-start);
   /* Under a page's header: the Console's 28px before the page's content. */
   --page-head-gap: 28px;
   /* The row of tabs sits 5px inside the panel (the Console's), so a tab's 11px of padding puts its label 16px + 8px in. */
