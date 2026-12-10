@@ -129,26 +129,39 @@ export async function applyChange(db: DbExecutor, change: Change): Promise<{ eve
 
 // ---------- the job ----------
 type Candidate = StandingRow & { connection_id: string; paused_at: string | null; pause_reason: string | null; marketing_hold_reason: string | null; legacy_hold: boolean; exempt: boolean; screened_workspace: boolean; accepted_total: number; accepted_day: number;
-  sponsor_key: string; pace: number | null; override: boolean;
+  sponsor_key: string; pace: number | null; override: boolean; evidence_due: boolean;
   days: DayEvidence[] | null; domains: DomainAuth[] | null; win: { day: Window; week: Window } | null; screen: { screened: number; rejected: number } | null };
 type Cursor = { at: string; id: string };
-type DueWorkspace = { workspace_id: string; since: string; fence: Cursor | null; has_screen: boolean; has_unsub: boolean };
+type DueWorkspace = { workspace_id: string; since: string; upper_at: string; fence: Cursor | null; has_screen: boolean; has_unsub: boolean; checkpoint: string | null };
 type DailyCounts = {
   day: string; emails: number; accepted: number; delivered: number; bounced: number; first_sends: number;
   first_bounced: number; complained: number; screened: number; rejected: number; suppressed: number;
   marketing_delivered: number; unsubscribed: number; clicked: number;
 };
+type EvidenceCheckpoint = {
+  v: 1; since: string; upperAt: string; fence: Cursor | null; cursor: Cursor | null;
+  mailDone: boolean; hasScreen: boolean; hasUnsub: boolean; pageSize: number;
+  days: Record<string, DailyCounts>; updatedAt: string;
+};
+export type EvidenceTuning = {
+  pageRows?: number; minPageRows?: number; budgetMs?: number; sliceMs?: number;
+  readTimeoutMs?: number; fallbackReadTimeoutMs?: number;
+};
 type RoutineEntry = Record<string, unknown> & { workspace_id: string };
+type ActiveLease = { fence: string; renewedAt: number };
 
-const READ_TIMEOUT_MS = 5_000, WRITE_TIMEOUT_MS = 3_000, LOCK_TIMEOUT_MS = 500;
+const READ_TIMEOUT_MS = 5_000, FALLBACK_READ_TIMEOUT_MS = 30_000, WRITE_TIMEOUT_MS = 3_000, LOCK_TIMEOUT_MS = 500;
 const EVIDENCE_PAGE_ROWS = 25_000, MIN_EVIDENCE_PAGE_ROWS = 2_000;
-const EVIDENCE_BUDGET_MS = 20_000, EVIDENCE_WORKSPACE_BUDGET_MS = 45_000;
+const EVIDENCE_BUDGET_MS = 20_000, WORKSPACE_SLICE_MS = 3_000;
+const CHECKPOINT_STALE_MS = 24 * 3600_000;
 const IDLE_MARK_BATCH = 50, ROUTINE_BATCH = 25;
-const ACTIVE_LEASE_KEY = 'maintenance:standing:active';
+const ACTIVE_LEASE_KEY = 'maintenance:standing:active', ACTIVE_LEASE_TTL = '3 minutes', LEASE_RENEW_MS = 30_000;
+const EVIDENCE_CURSOR_KEY = 'standing-evidence-after', EVIDENCE_CHECKPOINT_PREFIX = 'standing-evidence:';
 
 class LockSkipped extends Error {}
 const isLockBusy = (error: unknown) => ['55P03', '40P01'].includes(databaseCodeOf(error) ?? '');
 const isTimedOut = (error: unknown) => databaseCodeOf(error) === '57014';
+const checkpointKey = (wid: string) => `${EVIDENCE_CHECKPOINT_PREFIX}${wid}`;
 
 /**
  * Runs one short transaction with local statement/lock bounds and restores prior settings before returning so a nested
@@ -170,190 +183,381 @@ async function boundedTx<T>(db: Runtime['db'], limits: { statementMs: number; lo
   });
 }
 
+async function renewActiveLease(db: Runtime['db'], lease: ActiveLease | undefined): Promise<boolean> {
+  if (!lease) return true;
+  if (Date.now() - lease.renewedAt < LEASE_RENEW_MS) return true;
+  try {
+    const { rows } = await boundedTx(db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, tx => tx.execute<{ fence: string }>(sql`UPDATE job_schedule
+      SET wake_not_before=clock_timestamp()+${ACTIVE_LEASE_TTL}::interval
+      WHERE workspace_id=${ACTIVE_LEASE_KEY} AND wake_not_before=${lease.fence}::timestamptz
+      RETURNING wake_not_before::text AS fence`));
+    if (!rows[0]?.fence) return false;
+    lease.fence = rows[0].fence;
+    lease.renewedAt = Date.now();
+    return true;
+  } catch (error) {
+    if (isLockBusy(error) || isTimedOut(error)) return false;
+    throw error;
+  }
+}
+
 // Only real Hosted mail is evidence: never simulated runs, mail only to the SES mailbox simulator, or mail the workspace
 // sent through its own (BYO) account before (the unit is one email, in numerator and denominator alike).
 const MAIL_REAL = sql`NOT e.simulated AND (${hasRealRecipient('e')})
   AND (e.feedback_topic_arn IS NULL OR EXISTS (SELECT FROM provider_feedback_history h WHERE h.topic_arn=e.feedback_topic_arn AND h.kind='shared'))`;
 
-/**
- * Reads one workspace's daily evidence with no locks held: walks sending_emails_created_page in keyset pages of
- * EVIDENCE_PAGE_ROWS (halving on a read timeout), then reads screen verdicts and unsubscribes in one small query.
- * Returns null if a page times out even at MIN_EVIDENCE_PAGE_ROWS or the per-workspace budget expires.
- */
-async function computeWorkspaceEvidence(db: Runtime['db'], due: DueWorkspace): Promise<DailyCounts[] | null> {
-  const byDay = new Map<string, DailyCounts>();
-  const slot = (day: string) => {
-    let row = byDay.get(day);
-    if (!row) {
-      row = { day, emails: 0, accepted: 0, delivered: 0, bounced: 0, first_sends: 0, first_bounced: 0, complained: 0, screened: 0, rejected: 0, suppressed: 0, marketing_delivered: 0, unsubscribed: 0, clicked: 0 };
-      byDay.set(day, row);
-    }
-    return row;
-  };
-  const deadline = Date.now() + EVIDENCE_WORKSPACE_BUDGET_MS;
-  if (due.fence) {
-    let cursor: Cursor = due.fence, first = true, pageSize = EVIDENCE_PAGE_ROWS;
-    for (;;) {
-      if (Date.now() >= deadline) {
-        log('warn', { code: 'STANDING_EVIDENCE_TIMEOUT', workspaceId: due.workspace_id, reason: 'budget' });
-        return null;
-      }
-      let page: { oldest: Cursor | null; scanned: number; days: Omit<DailyCounts, 'screened' | 'rejected' | 'unsubscribed'>[] };
-      try {
-        const cmp = first ? sql`<=` : sql`<`;
-        page = (await boundedTx(db, { statementMs: READ_TIMEOUT_MS, jitOff: true }, tx => tx.execute<typeof page>(sql`WITH page AS MATERIALIZED (
-            SELECT e.id, e.created_at, (${MAIL_REAL}) AS is_real,
-              ${emailAccepted()} AS accepted, ${emailDelivered()} AS delivered, ${emailBounced()} AS bounced,
-              ${emailComplained()} AS complained, e.status='suppressed' AS suppressed, e.campaign_id IS NOT NULL AS first_send,
-              coalesce(e.snapshot->>'kind'='marketing' OR e.campaign_id IS NOT NULL OR e.snapshot ? 'bulk', false) AS marketing,
-              ${emailHas('e', 'clicked')} AS clicked
-            FROM sending_emails e
-            WHERE e.workspace_id=${due.workspace_id}
-              AND e.created_at>=${due.since}::timestamptz
-              AND e.created_at<=${cursor.at}::timestamptz
-              AND (e.created_at, e.id) ${cmp} (${cursor.at}::timestamptz, ${cursor.id})
-            ORDER BY e.created_at DESC, e.id DESC
-            LIMIT ${pageSize}
-          )
-          SELECT
-            (SELECT json_build_object('at', created_at::text, 'id', id) FROM page ORDER BY created_at ASC, id ASC LIMIT 1) AS oldest,
-            (SELECT count(*)::int FROM page) AS scanned,
-            coalesce((SELECT json_agg(row_to_json(agg)) FROM (
-              SELECT to_char((created_at AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS day,
-                count(*)::int AS emails,
-                count(*) FILTER (WHERE accepted)::int AS accepted,
-                count(*) FILTER (WHERE delivered)::int AS delivered,
-                count(*) FILTER (WHERE bounced)::int AS bounced,
-                count(*) FILTER (WHERE accepted AND first_send)::int AS first_sends,
-                count(*) FILTER (WHERE bounced AND first_send)::int AS first_bounced,
-                count(*) FILTER (WHERE complained)::int AS complained,
-                count(*) FILTER (WHERE suppressed AND first_send)::int AS suppressed,
-                count(*) FILTER (WHERE delivered AND marketing)::int AS marketing_delivered,
-                count(*) FILTER (WHERE clicked AND marketing)::int AS clicked
-              FROM page WHERE is_real GROUP BY (created_at AT TIME ZONE 'UTC')::date
-            ) agg), '[]'::json) AS days`))).rows[0]!;
-      } catch (error) {
-        if (isTimedOut(error) && pageSize > MIN_EVIDENCE_PAGE_ROWS) {
-          pageSize = Math.max(MIN_EVIDENCE_PAGE_ROWS, Math.floor(pageSize / 2));
-          continue;
-        }
-        if (isTimedOut(error)) {
-          log('warn', { code: 'STANDING_EVIDENCE_TIMEOUT', workspaceId: due.workspace_id, pageSize });
-          return null;
-        }
-        throw error;
-      }
-      for (const d of page.days) {
-        const s = slot(d.day);
-        s.emails += d.emails; s.accepted += d.accepted; s.delivered += d.delivered; s.bounced += d.bounced;
-        s.first_sends += d.first_sends; s.first_bounced += d.first_bounced; s.complained += d.complained;
-        s.suppressed += d.suppressed; s.marketing_delivered += d.marketing_delivered; s.clicked += d.clicked;
-      }
-      if (page.scanned < pageSize || !page.oldest) break;
-      cursor = page.oldest;
-      first = false;
-    }
-  }
-  if (due.has_screen || due.has_unsub) {
+function parseCheckpoint(raw: string | null, due: DueWorkspace, defaultPageSize: number, minPageSize: number): { cp: EvidenceCheckpoint; persisted: boolean } {
+  if (raw) {
     try {
-      const { rows: [extra] } = await boundedTx(db, { statementMs: READ_TIMEOUT_MS, jitOff: true }, tx => tx.execute<{
-        screen: { day: string; screened: number; rejected: number }[];
-        unsub: { day: string; n: number }[];
-      }>(sql`SELECT
-        ${due.has_screen ? sql`coalesce((SELECT json_agg(row_to_json(sc)) FROM (
-            -- What the screen judged, by the day it judged it (src/sending/claim.ts): mail it never saw does not dilute the rate.
-            SELECT to_char((v.hour AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS day, sum(v.screened)::int AS screened, sum(v.rejected)::int AS rejected
-            FROM hosted_screen_hourly v WHERE v.workspace_id=${due.workspace_id} AND v.hour>=${due.since}::timestamptz
-            GROUP BY (v.hour AT TIME ZONE 'UTC')::date
-          ) sc), '[]'::json)` : sql`'[]'::json`} AS screen,
-        ${due.has_unsub ? sql`coalesce((SELECT json_agg(row_to_json(un)) FROM (
-            -- People, not decisions: one who leaves two topics and then everything (src/audience/topics.ts) is one unsubscribe that day.
-            -- Read index-only (migration 545 carries the contact) and made distinct by hash, not by sorting each day's rows.
-            SELECT to_char(day, 'YYYY-MM-DD') AS day, count(*)::int AS n FROM (
-              SELECT DISTINCT (a.occurred_at AT TIME ZONE 'UTC')::date AS day, a.contact_id
-              FROM audience_consent_audit a WHERE a.workspace_id=${due.workspace_id} AND a.status='unsubscribed'
-                AND a.source IN ('footer-confirm','rfc8058-post','ses-subscription','preferences')
-                AND a.occurred_at>=${due.since}::timestamptz
-            ) people GROUP BY day
-          ) un), '[]'::json)` : sql`'[]'::json`} AS unsub`));
-      for (const s of extra?.screen ?? []) { const row = slot(s.day); row.screened += s.screened; row.rejected += s.rejected; }
-      for (const u of extra?.unsub ?? []) { slot(u.day).unsubscribed += u.n; }
+      const parsed = JSON.parse(raw) as Partial<EvidenceCheckpoint>;
+      if (
+        parsed.v === 1 &&
+        typeof parsed.updatedAt === 'string' && Date.now() - Date.parse(parsed.updatedAt) < CHECKPOINT_STALE_MS &&
+        typeof parsed.since === 'string' && Date.parse(parsed.since) <= Date.parse(due.since) &&
+        typeof parsed.upperAt === 'string' && parsed.days && typeof parsed.days === 'object'
+      ) {
+        const pageSize = typeof parsed.pageSize === 'number' && parsed.pageSize >= minPageSize ? Math.min(parsed.pageSize, defaultPageSize) : defaultPageSize;
+        return {
+          persisted: true,
+          cp: {
+            v: 1, since: parsed.since, upperAt: parsed.upperAt, fence: parsed.fence ?? null, cursor: parsed.cursor ?? null,
+            mailDone: Boolean(parsed.mailDone), hasScreen: Boolean(parsed.hasScreen), hasUnsub: Boolean(parsed.hasUnsub),
+            pageSize, days: parsed.days, updatedAt: parsed.updatedAt,
+          },
+        };
+      }
+    } catch { /* Corrupt or incompatible checkpoint: start a fresh pass. */ }
+  }
+  return {
+    persisted: Boolean(raw),
+    cp: {
+      v: 1, since: due.since, upperAt: due.upper_at, fence: due.fence, cursor: null,
+      mailDone: due.fence === null, hasScreen: due.has_screen, hasUnsub: due.has_unsub,
+      pageSize: defaultPageSize, days: {}, updatedAt: new Date().toISOString(),
+    },
+  };
+}
+
+async function saveCheckpoint(db: Runtime['db'], wid: string, cp: EvidenceCheckpoint) {
+  cp.updatedAt = new Date().toISOString();
+  try {
+    await boundedTx(db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, tx => tx.execute(sql`INSERT INTO sending_upload_reconcile(id,after)
+      VALUES (${checkpointKey(wid)}, ${JSON.stringify(cp)}) ON CONFLICT(id) DO UPDATE SET after=excluded.after`));
+  } catch (error) {
+    if (!isLockBusy(error) && !isTimedOut(error)) throw error;
+  }
+}
+
+async function saveRotationCursor(db: Runtime['db'], after: string) {
+  try {
+    await boundedTx(db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, tx => tx.execute(sql`INSERT INTO sending_upload_reconcile(id,after)
+      VALUES (${EVIDENCE_CURSOR_KEY}, ${after}) ON CONFLICT(id) DO UPDATE SET after=excluded.after`));
+  } catch (error) {
+    if (!isLockBusy(error) && !isTimedOut(error)) throw error;
+  }
+}
+
+function addDaySlot(days: Record<string, DailyCounts>, day: string): DailyCounts {
+  return days[day] ??= { day, emails: 0, accepted: 0, delivered: 0, bounced: 0, first_sends: 0, first_bounced: 0, complained: 0, screened: 0, rejected: 0, suppressed: 0, marketing_delivered: 0, unsubscribed: 0, clicked: 0 };
+}
+
+/**
+ * Advances one workspace's resumable evidence pass with no locks held: walks sending_emails_created_page in keyset pages
+ * (halving on timeout, escalating to a longer lock-free timeout at minPageRows so a slow page still finishes), reads
+ * screen verdicts and unsubscribes under the same upper timestamp fence, and commits per workspace under SKIP LOCKED.
+ * Never discards accumulated progress: a budget cut, timeout or busy row checkpoints cleanly for the next slice/tick.
+ */
+async function advanceWorkspaceEvidence(
+  db: Runtime['db'],
+  wid: string,
+  state: { cp: EvidenceCheckpoint; persisted: boolean },
+  sliceDeadline: number,
+  cfg: Required<EvidenceTuning>,
+  lease?: ActiveLease,
+): Promise<'done' | 'slice' | 'blocked' | 'lease_lost'> {
+  const { cp } = state;
+  let pagesInSlice = 0;
+  while (!cp.mailDone) {
+    if (!cp.fence) { cp.mailDone = true; break; }
+    if (!await renewActiveLease(db, lease)) {
+      if (pagesInSlice > 0 || state.persisted) { await saveCheckpoint(db, wid, cp); state.persisted = true; }
+      return 'lease_lost';
+    }
+    if (pagesInSlice > 0 && Date.now() >= sliceDeadline) {
+      await saveCheckpoint(db, wid, cp);
+      state.persisted = true;
+      return 'slice';
+    }
+    const bound = cp.cursor ?? cp.fence;
+    const cmp = cp.cursor === null ? sql`<=` : sql`<`;
+    const statementMs = cp.pageSize <= cfg.minPageRows ? cfg.fallbackReadTimeoutMs : cfg.readTimeoutMs;
+    let page: { oldest: Cursor | null; scanned: number; days: Omit<DailyCounts, 'screened' | 'rejected' | 'unsubscribed'>[] };
+    try {
+      page = (await boundedTx(db, { statementMs, jitOff: true }, tx => tx.execute<typeof page>(sql`WITH page AS MATERIALIZED (
+          SELECT e.id, e.created_at, (${MAIL_REAL}) AS is_real,
+            ${emailAccepted()} AS accepted, ${emailDelivered()} AS delivered, ${emailBounced()} AS bounced,
+            ${emailComplained()} AS complained, e.status='suppressed' AS suppressed, e.campaign_id IS NOT NULL AS first_send,
+            coalesce(e.snapshot->>'kind'='marketing' OR e.campaign_id IS NOT NULL OR e.snapshot ? 'bulk', false) AS marketing,
+            ${emailHas('e', 'clicked')} AS clicked
+          FROM sending_emails e
+          WHERE e.workspace_id=${wid}
+            AND e.created_at>=${cp.since}::timestamptz
+            AND e.created_at<=${bound.at}::timestamptz
+            AND (e.created_at, e.id) ${cmp} (${bound.at}::timestamptz, ${bound.id})
+          ORDER BY e.created_at DESC, e.id DESC
+          LIMIT ${cp.pageSize}
+        )
+        SELECT
+          (SELECT json_build_object('at', created_at::text, 'id', id) FROM page ORDER BY created_at ASC, id ASC LIMIT 1) AS oldest,
+          (SELECT count(*)::int FROM page) AS scanned,
+          coalesce((SELECT json_agg(row_to_json(agg)) FROM (
+            SELECT to_char((created_at AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS day,
+              count(*)::int AS emails,
+              count(*) FILTER (WHERE accepted)::int AS accepted,
+              count(*) FILTER (WHERE delivered)::int AS delivered,
+              count(*) FILTER (WHERE bounced)::int AS bounced,
+              count(*) FILTER (WHERE accepted AND first_send)::int AS first_sends,
+              count(*) FILTER (WHERE bounced AND first_send)::int AS first_bounced,
+              count(*) FILTER (WHERE complained)::int AS complained,
+              count(*) FILTER (WHERE suppressed AND first_send)::int AS suppressed,
+              count(*) FILTER (WHERE delivered AND marketing)::int AS marketing_delivered,
+              count(*) FILTER (WHERE clicked AND marketing)::int AS clicked
+            FROM page WHERE is_real GROUP BY (created_at AT TIME ZONE 'UTC')::date
+          ) agg), '[]'::json) AS days`))).rows[0]!;
     } catch (error) {
+      if (isTimedOut(error) && cp.pageSize > cfg.minPageRows) {
+        cp.pageSize = Math.max(cfg.minPageRows, Math.floor(cp.pageSize / 2));
+        if (Date.now() >= sliceDeadline) {
+          await saveCheckpoint(db, wid, cp);
+          state.persisted = true;
+          return 'slice';
+        }
+        continue;
+      }
       if (isTimedOut(error)) {
-        log('warn', { code: 'STANDING_EVIDENCE_TIMEOUT', workspaceId: due.workspace_id, stage: 'screen_unsub' });
-        return null;
+        log('warn', { code: 'STANDING_EVIDENCE_TIMEOUT', workspaceId: wid, pageSize: cp.pageSize });
+        await saveCheckpoint(db, wid, cp);
+        state.persisted = true;
+        return 'blocked';
       }
       throw error;
     }
+    pagesInSlice++;
+    for (const d of page.days) {
+      const s = addDaySlot(cp.days, d.day);
+      s.emails += d.emails; s.accepted += d.accepted; s.delivered += d.delivered; s.bounced += d.bounced;
+      s.first_sends += d.first_sends; s.first_bounced += d.first_bounced; s.complained += d.complained;
+      s.suppressed += d.suppressed; s.marketing_delivered += d.marketing_delivered; s.clicked += d.clicked;
+    }
+    if (page.scanned < cp.pageSize || !page.oldest) {
+      cp.mailDone = true;
+      cp.cursor = null;
+    } else {
+      cp.cursor = page.oldest;
+    }
   }
-  return [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day));
+  if (cp.hasScreen || cp.hasUnsub) {
+    if (!await renewActiveLease(db, lease)) {
+      await saveCheckpoint(db, wid, cp);
+      state.persisted = true;
+      return 'lease_lost';
+    }
+    const readScreenUnsub = (statementMs: number) => boundedTx(db, { statementMs, jitOff: true }, tx => tx.execute<{
+      screen: { day: string; screened: number; rejected: number }[];
+      unsub: { day: string; n: number }[];
+    }>(sql`SELECT
+      ${cp.hasScreen ? sql`coalesce((SELECT json_agg(row_to_json(sc)) FROM (
+          -- What the screen judged, by the day it judged it (src/sending/claim.ts): mail it never saw does not dilute the rate.
+          -- Bounded by cp.upperAt (the mail scan's upper fence) so a new UTC day cannot appear with emails = 0.
+          SELECT to_char((v.hour AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS day, sum(v.screened)::int AS screened, sum(v.rejected)::int AS rejected
+          FROM hosted_screen_hourly v WHERE v.workspace_id=${wid} AND v.hour>=${cp.since}::timestamptz AND v.hour<=${cp.upperAt}::timestamptz
+          GROUP BY (v.hour AT TIME ZONE 'UTC')::date
+        ) sc), '[]'::json)` : sql`'[]'::json`} AS screen,
+      ${cp.hasUnsub ? sql`coalesce((SELECT json_agg(row_to_json(un)) FROM (
+          -- People, not decisions: one who leaves two topics and then everything (src/audience/topics.ts) is one unsubscribe that day.
+          -- Read index-only (migration 545 carries the contact) and made distinct by hash, not by sorting each day's rows.
+          SELECT to_char(day, 'YYYY-MM-DD') AS day, count(*)::int AS n FROM (
+            SELECT DISTINCT (a.occurred_at AT TIME ZONE 'UTC')::date AS day, a.contact_id
+            FROM audience_consent_audit a WHERE a.workspace_id=${wid} AND a.status='unsubscribed'
+              AND a.source IN ('footer-confirm','rfc8058-post','ses-subscription','preferences')
+              AND a.occurred_at>=${cp.since}::timestamptz AND a.occurred_at<=${cp.upperAt}::timestamptz
+          ) people GROUP BY day
+        ) un), '[]'::json)` : sql`'[]'::json`} AS unsub`));
+    let extra: { screen: { day: string; screened: number; rejected: number }[]; unsub: { day: string; n: number }[] } | undefined;
+    try {
+      extra = (await readScreenUnsub(cfg.readTimeoutMs)).rows[0];
+    } catch (error) {
+      if (!isTimedOut(error)) throw error;
+      try {
+        extra = (await readScreenUnsub(cfg.fallbackReadTimeoutMs)).rows[0];
+      } catch (retryError) {
+        if (isTimedOut(retryError)) {
+          log('warn', { code: 'STANDING_EVIDENCE_TIMEOUT', workspaceId: wid, stage: 'screen_unsub' });
+          await saveCheckpoint(db, wid, cp);
+          state.persisted = true;
+          return 'blocked';
+        }
+        throw retryError;
+      }
+    }
+    for (const s of extra?.screen ?? []) { const row = addDaySlot(cp.days, s.day); row.screened += s.screened; row.rejected += s.rejected; }
+    for (const u of extra?.unsub ?? []) { addDaySlot(cp.days, u.day).unsubscribed += u.n; }
+    cp.hasScreen = false;
+    cp.hasUnsub = false;
+  }
+  const dayRows = Object.values(cp.days).sort((a, b) => a.day.localeCompare(b.day));
+  try {
+    await boundedTx(db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, async tx => {
+      // Insert daily evidence first (takes FOR KEY SHARE on workspaces before sender_standing, matching operator lock order),
+      // then lock sender_standing SKIP LOCKED so a busy workspace yields instead of blocking or deadlocking a request.
+      if (dayRows.length) {
+        await tx.execute(sql`INSERT INTO sender_score_daily AS s(workspace_id,day,emails,accepted,delivered,bounced,first_sends,first_bounced,complained,screened,rejected,suppressed,marketing_delivered,unsubscribed,clicked)
+          SELECT ${wid},r.day,r.emails,r.accepted,r.delivered,r.bounced,r.first_sends,r.first_bounced,r.complained,r.screened,r.rejected,r.suppressed,r.marketing_delivered,r.unsubscribed,r.clicked
+          FROM jsonb_to_recordset(${JSON.stringify(dayRows)}::jsonb) AS r(day date,emails int,accepted int,delivered int,bounced int,first_sends int,first_bounced int,complained int,screened int,rejected int,suppressed int,marketing_delivered int,unsubscribed int,clicked int)
+          ORDER BY r.day
+          ON CONFLICT(workspace_id,day) DO UPDATE SET (emails,accepted,delivered,bounced,first_sends,first_bounced,complained,screened,rejected,suppressed,marketing_delivered,unsubscribed,clicked)=
+            (excluded.emails,excluded.accepted,excluded.delivered,excluded.bounced,excluded.first_sends,excluded.first_bounced,excluded.complained,excluded.screened,excluded.rejected,excluded.suppressed,excluded.marketing_delivered,excluded.unsubscribed,excluded.clicked)`);
+      }
+      const { rows: locked } = await tx.execute<{ workspace_id: string }>(sql`WITH locked AS (
+          SELECT workspace_id FROM sender_standing WHERE workspace_id=${wid} FOR NO KEY UPDATE SKIP LOCKED
+        ) UPDATE sender_standing s SET evidence_at=now() FROM locked l WHERE s.workspace_id=l.workspace_id RETURNING s.workspace_id`);
+      if (!locked.length) throw new LockSkipped();
+      if (state.persisted) await tx.execute(sql`DELETE FROM sending_upload_reconcile WHERE id=${checkpointKey(wid)}`);
+    });
+    state.persisted = false;
+    return 'done';
+  } catch (error) {
+    if (error instanceof LockSkipped || isLockBusy(error) || isTimedOut(error)) {
+      await saveCheckpoint(db, wid, cp);
+      state.persisted = true;
+      return 'blocked';
+    }
+    throw error;
+  }
 }
 
 /**
  * Counts each due workspace's mail per UTC day: 30 days the first time, then the last 8 (late feedback). Hourly, or every
  * five minutes during the evaluation, so its recipients are graded soon after their results are in.
- * Computes without locks and writes per workspace under SKIP LOCKED + lock_timeout so request paths never wait on scans.
+ * Computes without locks, checkpoints large workspaces in sending_upload_reconcile across ticks, rotates fairly across
+ * due workspaces so no large workspace starves others, and writes under SKIP LOCKED + lock_timeout.
  */
-async function refreshEvidence(db: Runtime['db'], limit: number, only?: string) {
-  const { rows: due } = await boundedTx(db, { statementMs: READ_TIMEOUT_MS, jitOff: true }, tx => tx.execute<DueWorkspace>(sql`WITH due AS MATERIALIZED (
-      SELECT workspace_id, evidence_at,
-        date_trunc('day', now(), 'UTC') - CASE WHEN evidence_at IS NULL THEN interval '30 days' ELSE interval '7 days' END AS since
-      FROM sender_standing
-      WHERE ${only ? sql`workspace_id=${only} AND ` : sql``}(evidence_at IS NULL OR evidence_at<now()-CASE WHEN phase='calibrating' THEN interval '5 minutes' ELSE interval '1 hour' END)
-      ORDER BY evidence_at NULLS FIRST LIMIT ${limit}
-    )
-    SELECT d.workspace_id, d.since::text AS since,
-      (SELECT json_build_object('at', e.created_at::text, 'id', e.id) FROM sending_emails e
-        WHERE e.workspace_id=d.workspace_id AND e.created_at>=d.since ORDER BY e.created_at DESC, e.id DESC LIMIT 1) AS fence,
-      EXISTS (SELECT 1 FROM hosted_screen_hourly v WHERE v.workspace_id=d.workspace_id AND v.hour>=d.since LIMIT 1) AS has_screen,
-      EXISTS (SELECT 1 FROM audience_consent_audit a WHERE a.workspace_id=d.workspace_id AND a.status='unsubscribed'
-        AND a.source IN ('footer-confirm','rfc8058-post','ses-subscription','preferences') AND a.occurred_at>=d.since LIMIT 1) AS has_unsub
-    FROM due d`));
-  if (!due.length) return 0;
-  let refreshed = 0;
-  const idle = due.filter(d => !d.fence && !d.has_screen && !d.has_unsub).map(d => d.workspace_id).sort();
+async function refreshEvidence(
+  db: Runtime['db'],
+  limit: number,
+  options: { only?: string; lease?: ActiveLease; tuning?: EvidenceTuning } = {},
+): Promise<{ refreshed: string[]; more: boolean; leaseLost: boolean }> {
+  const cfg: Required<EvidenceTuning> = {
+    pageRows: options.tuning?.pageRows ?? EVIDENCE_PAGE_ROWS,
+    minPageRows: options.tuning?.minPageRows ?? MIN_EVIDENCE_PAGE_ROWS,
+    budgetMs: options.tuning?.budgetMs ?? (options.only ? Number.POSITIVE_INFINITY : EVIDENCE_BUDGET_MS),
+    sliceMs: options.tuning?.sliceMs ?? (options.only && options.tuning?.budgetMs === undefined ? Number.POSITIVE_INFINITY : WORKSPACE_SLICE_MS),
+    readTimeoutMs: options.tuning?.readTimeoutMs ?? READ_TIMEOUT_MS,
+    fallbackReadTimeoutMs: options.tuning?.fallbackReadTimeoutMs ?? FALLBACK_READ_TIMEOUT_MS,
+  };
+  let rotateAfter = '';
+  let due: DueWorkspace[] = [];
+  let take = limit, discoveryMs = cfg.readTimeoutMs;
+  try {
+    if (!options.only) {
+      rotateAfter = (await boundedTx(db, { statementMs: cfg.readTimeoutMs, jitOff: true }, tx => tx.execute<{ after: string }>(sql`
+        SELECT after FROM sending_upload_reconcile WHERE id=${EVIDENCE_CURSOR_KEY}`))).rows[0]?.after ?? '';
+    }
+  } catch (error) {
+    if (isTimedOut(error)) {
+      log('warn', { code: 'STANDING_EVIDENCE_TIMEOUT', stage: 'discovery' });
+      return { refreshed: [], more: true, leaseLost: false };
+    }
+    throw error;
+  }
+  for (;;) {
+    try {
+      due = (await boundedTx(db, { statementMs: discoveryMs, jitOff: true }, tx => tx.execute<DueWorkspace>(sql`WITH due AS MATERIALIZED (
+          SELECT workspace_id, evidence_at,
+            date_trunc('day', now(), 'UTC') - CASE WHEN evidence_at IS NULL THEN interval '30 days' ELSE interval '7 days' END AS since
+          FROM sender_standing
+          WHERE ${options.only ? sql`workspace_id=${options.only} AND ` : sql``}(evidence_at IS NULL OR evidence_at<now()-CASE WHEN phase='calibrating' THEN interval '5 minutes' ELSE interval '1 hour' END)
+          ORDER BY ${options.only ? sql`evidence_at NULLS FIRST` : sql`(workspace_id <= ${rotateAfter}), workspace_id ASC`}
+          LIMIT ${take}
+        )
+        SELECT d.workspace_id, d.since::text AS since,
+          coalesce(greatest(now(), f.created_at), now())::text AS upper_at,
+          CASE WHEN f.id IS NOT NULL THEN json_build_object('at', f.created_at::text, 'id', f.id) END AS fence,
+          EXISTS (SELECT 1 FROM hosted_screen_hourly v WHERE v.workspace_id=d.workspace_id AND v.hour>=d.since AND v.hour<=coalesce(greatest(now(), f.created_at), now()) LIMIT 1) AS has_screen,
+          EXISTS (SELECT 1 FROM audience_consent_audit a WHERE a.workspace_id=d.workspace_id AND a.status='unsubscribed'
+            AND a.source IN ('footer-confirm','rfc8058-post','ses-subscription','preferences')
+            AND a.occurred_at>=d.since AND a.occurred_at<=coalesce(greatest(now(), f.created_at), now()) LIMIT 1) AS has_unsub,
+          cp.after AS checkpoint
+        FROM due d
+        LEFT JOIN LATERAL (
+          SELECT e.created_at, e.id FROM sending_emails e
+          WHERE e.workspace_id=d.workspace_id AND e.created_at>=d.since ORDER BY e.created_at DESC, e.id DESC LIMIT 1
+        ) f ON true
+        LEFT JOIN sending_upload_reconcile cp ON cp.id=${EVIDENCE_CHECKPOINT_PREFIX}||d.workspace_id
+        ORDER BY ${options.only ? sql`d.evidence_at NULLS FIRST` : sql`(d.workspace_id <= ${rotateAfter}), d.workspace_id ASC`}`))).rows;
+      break;
+    } catch (error) {
+      if (!isTimedOut(error)) throw error;
+      if (!options.only && take > 25) {
+        take = Math.max(25, Math.floor(take / 4));
+        continue;
+      }
+      if (discoveryMs < cfg.fallbackReadTimeoutMs) {
+        discoveryMs = cfg.fallbackReadTimeoutMs;
+        continue;
+      }
+      log('warn', { code: 'STANDING_EVIDENCE_TIMEOUT', stage: 'discovery', limit: take });
+      return { refreshed: [], more: true, leaseLost: false };
+    }
+  }
+  if (!due.length) {
+    if (!options.only && rotateAfter !== '') await saveRotationCursor(db, '');
+    return { refreshed: [], more: false, leaseLost: false };
+  }
+  const refreshed: string[] = [];
+  const idle = due.filter(d => !d.fence && !d.has_screen && !d.has_unsub && !d.checkpoint).map(d => d.workspace_id);
   for (let i = 0; i < idle.length; i += IDLE_MARK_BATCH) {
-    const batch = idle.slice(i, i + IDLE_MARK_BATCH);
+    if (!await renewActiveLease(db, options.lease)) return { refreshed, more: true, leaseLost: true };
+    const batch = idle.slice(i, i + IDLE_MARK_BATCH).sort();
     try {
       const { rows } = await boundedTx(db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, tx => tx.execute<{ workspace_id: string }>(sql`WITH locked AS (
           SELECT workspace_id FROM sender_standing WHERE workspace_id = ANY(${sql.param(batch)}::text[]) ORDER BY workspace_id FOR NO KEY UPDATE SKIP LOCKED
         ) UPDATE sender_standing s SET evidence_at=now() FROM locked l WHERE s.workspace_id=l.workspace_id RETURNING s.workspace_id`));
-      refreshed += rows.length;
+      for (const r of rows) refreshed.push(r.workspace_id);
     } catch (error) {
       if (!isLockBusy(error) && !isTimedOut(error)) throw error;
     }
   }
-  const active = due.filter(d => d.fence || d.has_screen || d.has_unsub);
-  const deadline = Date.now() + EVIDENCE_BUDGET_MS;
-  for (let i = 0; i < active.length; i++) {
-    if (!only && i > 0 && Date.now() >= deadline) break;
-    const d = active[i]!;
-    const dayRows = await computeWorkspaceEvidence(db, d);
-    if (!dayRows) continue;
-    try {
-      await boundedTx(db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, async tx => {
-        // Insert daily evidence first (takes FOR KEY SHARE on workspaces before sender_standing, matching operator lock order),
-        // then lock sender_standing SKIP LOCKED so a busy workspace yields instead of blocking or deadlocking a request.
-        if (dayRows.length) {
-          await tx.execute(sql`INSERT INTO sender_score_daily AS s(workspace_id,day,emails,accepted,delivered,bounced,first_sends,first_bounced,complained,screened,rejected,suppressed,marketing_delivered,unsubscribed,clicked)
-            SELECT ${d.workspace_id},r.day,r.emails,r.accepted,r.delivered,r.bounced,r.first_sends,r.first_bounced,r.complained,r.screened,r.rejected,r.suppressed,r.marketing_delivered,r.unsubscribed,r.clicked
-            FROM jsonb_to_recordset(${JSON.stringify(dayRows)}::jsonb) AS r(day date,emails int,accepted int,delivered int,bounced int,first_sends int,first_bounced int,complained int,screened int,rejected int,suppressed int,marketing_delivered int,unsubscribed int,clicked int)
-            ORDER BY r.day
-            ON CONFLICT(workspace_id,day) DO UPDATE SET (emails,accepted,delivered,bounced,first_sends,first_bounced,complained,screened,rejected,suppressed,marketing_delivered,unsubscribed,clicked)=
-              (excluded.emails,excluded.accepted,excluded.delivered,excluded.bounced,excluded.first_sends,excluded.first_bounced,excluded.complained,excluded.screened,excluded.rejected,excluded.suppressed,excluded.marketing_delivered,excluded.unsubscribed,excluded.clicked)`);
-        }
-        const { rows: locked } = await tx.execute<{ workspace_id: string }>(sql`WITH locked AS (
-            SELECT workspace_id FROM sender_standing WHERE workspace_id=${d.workspace_id} FOR NO KEY UPDATE SKIP LOCKED
-          ) UPDATE sender_standing s SET evidence_at=now() FROM locked l WHERE s.workspace_id=l.workspace_id RETURNING s.workspace_id`);
-        if (!locked.length) throw new LockSkipped();
-      });
-      refreshed++;
-    } catch (error) {
-      if (error instanceof LockSkipped || isLockBusy(error) || isTimedOut(error)) continue;
-      throw error;
-    }
+  const queue = due
+    .filter(d => d.fence || d.has_screen || d.has_unsub || d.checkpoint)
+    .map(d => ({ wid: d.workspace_id, state: parseCheckpoint(d.checkpoint, d, cfg.pageRows, cfg.minPageRows) }));
+  const runDeadline = Number.isFinite(cfg.budgetMs) ? Date.now() + cfg.budgetMs : Number.POSITIVE_INFINITY;
+  let lastTouched: string | undefined = idle.at(-1);
+  let turns = 0, deferred = 0;
+  // Round-robin slices across active workspaces: every due workspace gets a bounded turn before a huge one gets another,
+  // and if time remains in the run budget we keep cycling through incomplete workspaces until done or the budget expires.
+  while (queue.length) {
+    if (turns > 0 && Date.now() >= runDeadline) break;
+    if (!await renewActiveLease(db, options.lease)) return { refreshed, more: true, leaseLost: true };
+    const item = queue.shift()!;
+    turns++;
+    lastTouched = item.wid;
+    const remaining = runDeadline - Date.now();
+    const sliceDeadline = Number.isFinite(cfg.sliceMs)
+      ? Date.now() + Math.min(cfg.sliceMs, Math.max(0, remaining))
+      : runDeadline;
+    const outcome = await advanceWorkspaceEvidence(db, item.wid, item.state, sliceDeadline, cfg, options.lease);
+    if (outcome === 'lease_lost') return { refreshed, more: true, leaseLost: true };
+    if (outcome === 'done') refreshed.push(item.wid);
+    else if (outcome === 'slice') queue.push(item);
+    else deferred++;
   }
-  return refreshed;
+  const more = queue.length > 0 || deferred > 0 || (!options.only && due.length === take);
+  if (!options.only) {
+    const nextCursor = more ? (lastTouched ?? rotateAfter) : '';
+    if (nextCursor !== rotateAfter) await saveRotationCursor(db, nextCursor);
+  }
+  return { refreshed, more, leaseLost: false };
 }
 
 /**
@@ -405,18 +609,20 @@ const PAUSE_LEAD: Record<Reason['metric'], string> = { complaints: 'high spam-co
   transactional_bounces: 'high hard-bounce rate on transactional mail', bounces: 'high hard-bounce rate', marketing_bounces: 'high hard-bounce rate on marketing mail', external: 'paused' };
 const zero: Window = { accepted: 0, bounces: 0, complaints: 0, marketingAccepted: 0, marketingBounces: 0, marketingComplaints: 0 };
 /** Workspaces worth a look: recent mail or feedback, a step, a moving score, calibration, or six hours since the last run. */
-async function candidates(runtime: Runtime, limit: number, only?: string) {
+async function candidates(runtime: Runtime, limit: number, filter: { only?: string; ids?: string[]; yieldOnTimeout?: boolean; readTimeoutMs?: number; fallbackReadTimeoutMs?: number } = {}): Promise<Candidate[]> {
+  if (filter.ids && !filter.ids.length) return [];
   const screened = Boolean(runtime.config.hostedScreen);
-  return (await boundedTx(runtime.db, { statementMs: READ_TIMEOUT_MS, jitOff: true }, tx => tx.execute<Candidate>(sql`WITH c AS (
-      SELECT s.* FROM sender_standing s WHERE ${only ? sql`s.workspace_id=${only}` : sql`(s.computed_at IS NULL OR s.computed_at<now()-interval '6 hours' OR s.step<>'ok' OR s.reasons<>'[]'::jsonb OR s.phase='seed' OR (s.phase='calibrating' AND s.calibrated_at IS NOT NULL)
+  const query = (take: number, statementMs: number) => boundedTx(runtime.db, { statementMs, jitOff: true }, tx => tx.execute<Candidate>(sql`WITH c AS (
+      SELECT s.* FROM sender_standing s WHERE ${filter.only ? sql`s.workspace_id=${filter.only}` : filter.ids ? sql`s.workspace_id = ANY(${sql.param(filter.ids)}::text[])` : sql`(s.computed_at IS NULL OR s.computed_at<now()-interval '6 hours' OR s.step<>'ok' OR s.reasons<>'[]'::jsonb OR s.phase='seed' OR (s.phase='calibrating' AND s.calibrated_at IS NOT NULL)
         OR s.score IS DISTINCT FROM s.target OR s.evidence_at>s.computed_at OR s.release_until IS NOT NULL OR s.strike_until IS NOT NULL
         OR EXISTS (SELECT FROM hosted_usage_hourly u WHERE u.workspace_id=s.workspace_id AND u.hour>=date_trunc('hour',now(),'UTC')-interval '47 hours')
         OR EXISTS (SELECT FROM hosted_health_hourly h WHERE h.workspace_id=s.workspace_id AND h.hour>=date_trunc('hour',now(),'UTC')-interval '23 hours')
         OR EXISTS (SELECT FROM hosted_screen_hourly v WHERE v.workspace_id=s.workspace_id AND v.hour>=date_trunc('hour',now(),'UTC')-interval '23 hours')
         OR EXISTS (SELECT FROM provider_connections pc WHERE pc.workspace_id=s.workspace_id AND pc.kind='shared' AND (pc.marketing_held_at IS NOT NULL OR pc.paused_at IS NOT NULL)))`}
-      ORDER BY s.computed_at NULLS FIRST LIMIT ${limit})
+      ORDER BY s.computed_at NULLS FIRST LIMIT ${take})
     SELECT c.*,pc.id AS connection_id,CASE WHEN pc.resume_pending_at IS NULL THEN pc.paused_at END AS paused_at,pc.pause_reason,
       pc.marketing_held_at IS NOT NULL AS legacy_hold,pc.marketing_hold_reason,(SELECT exempt_hosted_quotas FROM workspaces WHERE id=c.workspace_id) AS exempt,${screened} AND pc.kind='shared' AS screened_workspace,
+      (c.evidence_at IS NULL OR c.evidence_at<now()-CASE WHEN c.phase='calibrating' THEN interval '5 minutes' ELSE interval '1 hour' END) AS evidence_due,
       (SELECT coalesce(sum(accepted),0)::int FROM sender_score_daily d WHERE d.workspace_id=c.workspace_id) AS accepted_total,
       -- What SES accepted in the rolling 24 hours: what a ladder step freezes a workspace without a limit at.
       hosted_accepted_day(c.workspace_id) AS accepted_day,(SELECT coalesce(quota_sponsor,id) FROM workspaces WHERE id=c.workspace_id) AS sponsor_key,hosted_minute_cap(c.workspace_id) AS pace,
@@ -442,7 +648,26 @@ async function candidates(runtime: Runtime, limit: number, only?: string) {
       -- Screen verdicts in the current epoch, counted when the dispatcher's screen judged the mail (src/sending/claim.ts).
       (SELECT json_build_object('screened',coalesce(sum(v.screened),0),'rejected',coalesce(sum(v.rejected),0)) FROM hosted_screen_hourly v
         WHERE v.workspace_id=c.workspace_id AND v.epoch=coalesce(pc.resumed_at,'-infinity') AND v.hour>=date_trunc('hour',now(),'UTC')-interval '23 hours') AS screen
-    FROM c JOIN provider_connections pc ON pc.workspace_id=c.workspace_id AND pc.kind='shared'`))).rows;
+    FROM c JOIN provider_connections pc ON pc.workspace_id=c.workspace_id AND pc.kind='shared'`));
+  const baseMs = filter.readTimeoutMs ?? READ_TIMEOUT_MS, fallbackMs = filter.fallbackReadTimeoutMs ?? FALLBACK_READ_TIMEOUT_MS;
+  let take = limit, statementMs = baseMs;
+  for (;;) {
+    try {
+      return (await query(take, statementMs)).rows;
+    } catch (error) {
+      if (!filter.yieldOnTimeout || !isTimedOut(error)) throw error;
+      if (!filter.only && take > 25) {
+        take = Math.max(25, Math.floor(take / 4));
+        continue;
+      }
+      if (statementMs < fallbackMs) {
+        statementMs = fallbackMs;
+        continue;
+      }
+      log('warn', { code: 'STANDING_CANDIDATES_TIMEOUT', limit: take });
+      return [];
+    }
+  }
 }
 
 async function applyRoutineChunk(db: Runtime['db'], chunk: RoutineEntry[]) {
@@ -464,41 +689,225 @@ async function applyRoutineChunk(db: Runtime['db'], chunk: RoutineEntry[]) {
     ON CONFLICT(workspace_id,day) DO UPDATE SET score=excluded.score,quality=excluded.quality,target=excluded.target,daily_limit=excluded.daily_limit,step=excluded.step`));
 }
 
+/**
+ * Evaluates a set of candidates: moves steps/pauses/holds via applyChange, and (unless `ladderOnly` for workspaces still
+ * awaiting an evidence refresh) updates scores, limits, growth pace and routine daily rows in small SKIP LOCKED batches.
+ */
+async function evaluateCandidates(
+  runtime: Runtime,
+  rows: Candidate[],
+  now: Date,
+  options: { deferDueScores?: boolean; lease?: ActiveLease } = {},
+): Promise<{ evaluatedIds: string[]; changed: number; leaseLost: boolean }> {
+  const today = now.toISOString().slice(0, 10), routine: RoutineEntry[] = [];
+  const lastHour = new Date(Math.floor(now.getTime() / 3600_000) * 3600_000 - 3600_000).toISOString();
+  const finished: { workspaceId: string; limited: boolean }[] = [];
+  const evaluatedIds: string[] = [];
+  let changed = 0;
+  for (const row of rows) {
+    if (!await renewActiveLease(runtime.db, options.lease)) return { evaluatedIds, changed, leaseLost: true };
+    const ladderOnly = Boolean(options.deferDueScores && row.evidence_due);
+    const input = ladderInput(row);
+    const prev = { step: row.step, reasons: row.reasons, since: row.since, clearSince: row.clear_since, pauseKind: row.pause_kind };
+    let next = nextStanding(prev, input, now);
+    // The connection hold is the truth for a pause: one set outside the ladder (operator script, AWS) is a pause here,
+    // and a pause lifted outside it (an operator resume) leaves the workspace at warn, with its limit frozen.
+    if (row.paused_at && next.step !== 'pause') next = { step: 'pause', reasons: [{ code: 'ACCOUNT_PAUSED', metric: 'external', value: 0, count: 0, threshold: 0, minimum: 0, window: null, step: 'pause', message: row.pause_reason ?? 'Sending is paused.' }], since: row.paused_at, clearSince: null, pauseKind: 'full' };
+    else if (!row.paused_at && prev.step === 'pause' && next.step === 'pause') next = { step: 'warn', reasons: prev.reasons, since: now.toISOString(), clearSince: null, pauseKind: null };
+    // A bounce-only marketing hold from before the standing shipped becomes a restrict, so the ladder releases it.
+    if (row.legacy_hold && !row.exempt && stepRank(next.step) < stepRank('restrict')) next = { step: 'restrict', reasons: [...next.reasons.filter(r => r.step !== 'restrict'), { code: 'MARKETING_HELD', metric: 'bounces', value: 0, count: 0, threshold: 0, minimum: 0, window: '24h', step: 'restrict',
+      message: row.marketing_hold_reason ?? 'Marketing was held after a high hard-bounce rate.' }], since: now.toISOString(), clearSince: null, pauseKind: null };
+    // An exempt (first-party) workspace is never held or paused by the ladder: its standing stops at warn (owners are
+    // emailed, account.standing.changed is published) and the operators are alerted; only an operator pauses it.
+    if (row.exempt && !row.paused_at && stepRank(next.step) > stepRank('warn')) {
+      try { await alertExempt(runtime, row.workspace_id, next, input); }
+      catch (error) { if (!isLockBusy(error) && !isTimedOut(error)) throw error; }
+      next = { ...next, step: 'warn', pauseKind: null, ...(prev.step === 'warn' ? { since: prev.since } : {}) };
+    }
+    // An owner's marketing release and an operator's hold after a self-resume both end on their own.
+    const releaseExpired = !!row.release_until && Date.parse(row.release_until) <= now.getTime();
+    if (ladderOnly) {
+      if (next.step === prev.step && !releaseExpired && !row.legacy_hold) continue;
+    }
+    let q: ReturnType<typeof quality> | undefined;
+    let moved: ReturnType<typeof moveScore> | undefined;
+    let limits: ReturnType<typeof dailyLimit> | undefined;
+    let strikeCapped = false;
+    let was: { until: string | null; cap: number | null; hour: string | null; quality: number | null } | undefined;
+    let graduated = false, pacing = false;
+    let cutoff: string | null = null;
+    let history: TrackRecord | null = null;
+    let exempt: ReturnType<typeof establishedBy> = null;
+    let established = false;
+    let growth: ReturnType<typeof nextGrowth> | undefined;
+    if (!ladderOnly) {
+      q = quality(row.days ?? [], row.domains ?? [], row.screened_workspace, today);
+      // Mail older than the 180 days of evidence counts as resolved: it has had its results.
+      const counted = evaluated(row.days ?? []), mail = { accepted: row.accepted_total, resolved: counted.resolved + Math.max(0, row.accepted_total - counted.accepted) };
+      moved = moveScore({ phase: row.phase, firstRecipients: row.first_recipients, calibratedAt: row.calibrated_at, score: row.score === null ? null : Number(row.score), dayScore: row.day_score === null ? null : Number(row.day_score), scoreDay: row.score_day }, q.target, mail, now);
+      strikeCapped = !!row.strike_until && Date.parse(row.strike_until) > now.getTime();
+      limits = dailyLimit({ phase: moved.phase, score: moved.score, band: row.band_limit, step: next.step, strikeCapped, acceptedDay: Number(row.accepted_day) });
+      // The growth pace, for new senders only: a workspace graded now or on the pace with a track record from before its
+      // evaluation, or an operator override, skips or leaves it (ESTABLISHED). The last completed hour is counted only
+      // while it can still raise an allowance that limits.
+      was = { until: row.growth_until, cap: row.growth_cap, hour: row.growth_hour && new Date(row.growth_hour).toISOString(), quality: row.growth_quality === null ? null : Number(row.growth_quality) };
+      graduated = row.phase === 'calibrating' && moved.phase === 'graded';
+      pacing = !!was.until && Date.parse(was.until) > now.getTime() && was.cap !== null;
+      // The track record ends at the baseline, or earlier when the evaluation's last recipient was counted before it.
+      cutoff = row.history_before && new Date(Math.min(Date.parse(row.history_before), moved.calibratedAt ? Date.parse(moved.calibratedAt) : Infinity)).toISOString();
+      try {
+        history = (graduated || pacing) && !row.override && cutoff && moved.score !== null && moved.score >= GOOD_STANDING && next.step === 'ok' ? await trackRecord(runtime, row.workspace_id, cutoff) : null;
+      } catch (error) {
+        if (isTimedOut(error)) { log('warn', { code: 'STANDING_WORKSPACE_TIMEOUT', workspaceId: row.workspace_id, stage: 'track_record' }); continue; }
+        throw error;
+      }
+      exempt = graduated || pacing ? establishedBy({ override: row.override, history, score: moved.score, step: next.step }) : null;
+      established = exempt !== null;
+      const counts = !established && pacing && next.step === 'ok' && (row.pace === null || was.cap! < 60 * row.pace) && (!was.hour || Date.parse(lastHour) > Date.parse(was.hour));
+      let evidence: GrowthHour | null = null;
+      try {
+        evidence = counts ? await growthHour(runtime, row.sponsor_key, lastHour) : null;
+      } catch (error) {
+        if (isTimedOut(error)) { log('warn', { code: 'STANDING_WORKSPACE_TIMEOUT', workspaceId: row.workspace_id, stage: 'growth_hour' }); continue; }
+        throw error;
+      }
+      growth = nextGrowth(was, { graduated, established, step: next.step, quality: q.quality, hour: lastHour, evidence, now });
+    }
+    if (next.step !== prev.step || releaseExpired || row.legacy_hold) {
+      const pause = next.step === 'pause' && !row.paused_at;
+      const why = next.reasons.find(r => r.step === 'pause');
+      const message = pause ? `Hosted sending paused: ${why ? `${PAUSE_LEAD[why.metric]}. ${why.message}` : 'the reputation ladder reached pause.'}` : '';
+      try {
+        const done = await boundedTx(runtime.db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, async tx => {
+          if (!(await tx.execute(sql`SELECT 1 FROM sender_standing WHERE workspace_id=${row.workspace_id} FOR UPDATE SKIP LOCKED`)).rows.length) throw new LockSkipped();
+          return applyChange(tx, { workspaceId: row.workspace_id, actor: { kind: 'system', via: 'job' }, kind: 'step', expectVersion: row.version,
+            step: next.step, reasons: next.reasons, pauseKind: next.pauseKind, ...(pause ? { pause: { message } } : {}),
+            ...(releaseExpired && row.release_percent === null && row.marketing_hold ? { marketingHold: false } : {}),
+            details: { day: input.day, week: input.week, screen: { screened: input.screened, rejected: input.rejected }, ...(releaseExpired ? { releaseEnded: true } : {}) } });
+        });
+        if (done) { changed++; row.version = done.version; }
+        if (done && next.step !== prev.step) log(stepRank(next.step) >= stepRank('restrict') ? 'warn' : 'info', { code: 'STANDING_CHANGED', workspaceId: row.workspace_id, from: prev.step, to: next.step, reasons: next.reasons.map(r => r.code) });
+      } catch (error) {
+        if (error instanceof LockSkipped || (error instanceof ApiError && error.code === 'STANDING_VERSION_CHANGED') || isLockBusy(error) || isTimedOut(error)) continue; // An owner or operator acted meanwhile; next run.
+        throw error;
+      }
+      if (releaseExpired) {
+        try {
+          await boundedTx(runtime.db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, tx => tx.execute(sql`WITH locked AS (
+              SELECT workspace_id FROM sender_standing WHERE workspace_id=${row.workspace_id} AND release_until<=now() FOR NO KEY UPDATE SKIP LOCKED
+            ) UPDATE sender_standing s SET release_until=NULL,release_percent=NULL FROM locked l WHERE s.workspace_id=l.workspace_id`));
+        } catch (error) { if (!isLockBusy(error) && !isTimedOut(error)) throw error; }
+      }
+    }
+    if (ladderOnly) { evaluatedIds.push(row.workspace_id); continue; }
+    // Skipping or leaving the growth pace is on the timeline and in the operator audit, once: a pace is cleared only while
+    // it is active and the standing is at the version read (else the next run decides), and a graduation skips it once.
+    if (exempt) {
+      const details = { growth: { change: pacing ? 'cleared' : 'skipped', reason: exempt, before: pacing ? { until: was!.until, cap: was!.cap } : null, cutoff: exempt === 'TRACK_RECORD' ? cutoff : null, history: exempt === 'TRACK_RECORD' ? history : null } };
+      try {
+        const done = await boundedTx(runtime.db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, async tx => {
+          if (!(await tx.execute(sql`SELECT 1 FROM sender_standing WHERE workspace_id=${row.workspace_id} FOR UPDATE SKIP LOCKED`)).rows.length) throw new LockSkipped();
+          if (pacing ? !(await tx.execute(sql`UPDATE sender_standing SET growth_until=NULL,growth_cap=NULL,growth_hour=NULL,growth_quality=NULL
+              WHERE workspace_id=${row.workspace_id} AND growth_until>now() RETURNING 1`)).rows.length
+            : (await tx.execute(sql`SELECT FROM standing_events WHERE workspace_id=${row.workspace_id} AND details->'growth'->>'change'='skipped' LIMIT 1`)).rows.length) return null;
+          const change = await applyChange(tx, { workspaceId: row.workspace_id, actor: { kind: 'system', via: 'job' }, kind: 'limit', expectVersion: row.version, details });
+          await tx.execute(sql`INSERT INTO hosted_operator_audit(workspace_id,action,details,via,reason,before,after) VALUES (${row.workspace_id},${pacing ? 'growth-cleared' : 'growth-skipped'},${JSON.stringify(details)}::jsonb,'job',
+            ${exempt === 'OPERATOR_OVERRIDE' ? 'An operator daily-limit override exempts the workspace from the growth pace.' : 'A clean track record from before the growth pace existed.'},${details.growth.before && JSON.stringify(details.growth.before)}::jsonb,'{"until":null,"cap":null}'::jsonb)`);
+          return change;
+        });
+        if (done) { row.version = done.version; log('info', { code: pacing ? 'GROWTH_CLEARED' : 'GROWTH_SKIPPED', workspaceId: row.workspace_id, reason: exempt }); }
+      } catch (error) {
+        if (error instanceof LockSkipped || (error instanceof ApiError && error.code === 'STANDING_VERSION_CHANGED') || isLockBusy(error) || isTimedOut(error)) continue;
+        throw error;
+      }
+    }
+    // A band change is on the timeline (one statement: the sequence row lock orders it with applyChange). Only at the
+    // version read, like the routine update below that writes the new limit: after a concurrent change the next run decides.
+    if (limits!.limit !== row.daily_limit) {
+      try {
+        const { rows: bumped } = await boundedTx(runtime.db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, tx => tx.execute<{ workspace_id: string }>(sql`WITH locked AS (
+            SELECT workspace_id FROM sender_standing WHERE workspace_id=${row.workspace_id} AND version=${row.version} FOR NO KEY UPDATE SKIP LOCKED
+          ), s AS (
+            UPDATE sender_standing s SET sequence=sequence+1 FROM locked l WHERE s.workspace_id=l.workspace_id AND s.version=${row.version} RETURNING s.workspace_id,s.sequence,s.step
+          ) INSERT INTO standing_events(id,workspace_id,sequence,kind,from_step,to_step,actor,details)
+          SELECT ${id('stev')},workspace_id,sequence,'limit',step,step,'{"kind":"system","via":"job"}'::jsonb,${JSON.stringify({ from: row.daily_limit, to: limits!.limit, score: moved!.score })}::jsonb FROM s
+          RETURNING workspace_id`));
+        if (!bumped.length) continue;
+      } catch (error) {
+        if (isLockBusy(error) || isTimedOut(error)) continue;
+        throw error;
+      }
+    }
+    evaluatedIds.push(row.workspace_id);
+    // The evaluation's end (the first grade) is emailed once, with what the sender score is: not to a first-party
+    // workspace (no limit applies to it), not to one that skips the growth pace (its track record or an operator's limit
+    // says more than this email), and not when it ends in a warning, a hold or a pause, which has its own email.
+    if (graduated && !row.exempt && !established && !row.paused_at && stepRank(next.step) < stepRank('warn')) finished.push({ workspaceId: row.workspace_id, limited: limits!.limit !== null });
+    // Keep the OK/Notice card current even when its step doesn't move. A below-line observation is
+    // display evidence, not a standing change or an alert; never replace a concurrent operator decision: the update
+    // applies only at the version read (an operator resume, freeze or growth lift moves it), else the next run recomputes.
+    routine.push({ workspace_id: row.workspace_id, version: row.version, reasons: next.step === 'ok' ? noticeReasons(input.day, 'ok') : next.reasons,
+      phase: moved!.phase, first_recipients: moved!.firstRecipients, calibrated_at: moved!.calibratedAt, score: moved!.score, day_score: moved!.dayScore, score_day: moved!.scoreDay,
+      target: q!.target, quality: q!.quality, volume: q!.volume, factors: q!.factors, band_limit: limits!.band, daily_limit: limits!.limit, clear_since: next.step === prev.step ? next.clearSince : null,
+      strike_until: strikeCapped ? row.strike_until : null, step: next.step, growth_until: growth!.until, growth_cap: growth!.cap, growth_hour: growth!.hour, growth_quality: growth!.quality });
+  }
+  routine.sort((a, b) => a.workspace_id.localeCompare(b.workspace_id));
+  for (let i = 0; i < routine.length; i += ROUTINE_BATCH) {
+    const chunk = routine.slice(i, i + ROUTINE_BATCH);
+    try {
+      await applyRoutineChunk(runtime.db, chunk);
+    } catch (error) {
+      if (!isLockBusy(error) && !isTimedOut(error)) throw error;
+      // One workspace in the batch collided on a workspace FK lock: apply the rest individually and yield only the busy one.
+      for (const item of chunk) {
+        try { await applyRoutineChunk(runtime.db, [item]); }
+        catch (inner) { if (!isLockBusy(inner) && !isTimedOut(inner)) throw inner; }
+      }
+    }
+  }
+  for (const f of finished) {
+    try { await boundedTx(runtime.db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, tx => evaluationFinished(tx, f.workspaceId, f.limited)); }
+    catch (error) { if (!isLockBusy(error) && !isTimedOut(error)) throw error; }
+  }
+  return { evaluatedIds, changed, leaseLost: false };
+}
+
 function ladderInput(row: Pick<Candidate, 'win' | 'screen'>): LadderInput {
   const n = (w: Window | undefined) => Object.fromEntries(Object.entries(w ?? zero).map(([k, v]) => [k, Number(v)])) as Window;
   return { day: n(row.win?.day), week: n(row.win?.week), screened: Number(row.screen?.screened ?? 0), rejected: Number(row.screen?.rejected ?? 0) };
 }
 /** The live 24-hour and 7-day figures for one workspace (an owner's release re-checks them). */
 export async function liveLadder(runtime: Runtime, wid: string) {
-  const [row] = await candidates(runtime, 1, wid);
+  const [row] = await candidates(runtime, 1, { only: wid });
   return row ? ladderInput(row) : null;
 }
 /**
- * One run: count due workspaces' mail, then move each candidate's score, limit and step. A step change (or a pause the
- * connection already has) goes through applyChange; everything else is applied in small SKIP LOCKED batches. Returns what changed.
+ * One run: evaluate current workspaces and urgent ladder steps first (so pauses never wait behind slow scans), then
+ * advance due workspaces' lock-free resumable evidence fairly across ticks, then evaluate newly refreshed workspaces.
  */
-export async function refreshStanding(runtime: Runtime, options: { now?: Date; only?: string; limit?: number } = {}) {
+export async function refreshStanding(runtime: Runtime, options: { now?: Date; only?: string; limit?: number; evidence?: EvidenceTuning } = {}): Promise<{ evaluated: number; changed: number; more?: boolean; skipped?: boolean }> {
   if (!runtime.config.multiTenant) return { evaluated: 0, changed: 0 };
   const now = options.now ?? new Date(), limit = options.limit ?? 500;
   // Prevent two unscoped runs (the 10-minute tick and the hourly upkeep backstop) from overlapping on the same workspaces.
-  let leaseFence: string | undefined;
+  let lease: ActiveLease | undefined;
   if (!options.only) {
     try {
       const { rows } = await runtime.db.execute<{ fence: string | null }>(sql`WITH before AS MATERIALIZED (SELECT current_setting('lock_timeout') AS lt),
         armed AS MATERIALIZED (SELECT set_config('lock_timeout', ${`${LOCK_TIMEOUT_MS}ms`}, true) FROM before),
         leased AS (
           INSERT INTO job_schedule(workspace_id,wake_not_before)
-          SELECT ${ACTIVE_LEASE_KEY},clock_timestamp()+interval '2 minutes' FROM armed
+          SELECT ${ACTIVE_LEASE_KEY},clock_timestamp()+${ACTIVE_LEASE_TTL}::interval FROM armed
           ON CONFLICT(workspace_id) DO UPDATE SET wake_not_before=excluded.wake_not_before
           WHERE job_schedule.wake_not_before IS NULL OR job_schedule.wake_not_before<=clock_timestamp()
           RETURNING wake_not_before::text AS fence
         ),
         restored AS (SELECT set_config('lock_timeout', (SELECT lt FROM before), true) FROM (SELECT count(*) FROM leased) n)
         SELECT (SELECT fence FROM leased) AS fence FROM restored`);
-      leaseFence = rows[0]?.fence ?? undefined;
-      if (!leaseFence) return { evaluated: 0, changed: 0 };
+      const fence = rows[0]?.fence ?? undefined;
+      if (!fence) return { evaluated: 0, changed: 0, skipped: true };
+      lease = { fence, renewedAt: Date.now() };
     } catch (error) {
-      if (isLockBusy(error)) return { evaluated: 0, changed: 0 };
+      if (isLockBusy(error)) return { evaluated: 0, changed: 0, skipped: true };
       throw error;
     }
   }
@@ -518,154 +927,35 @@ export async function refreshStanding(runtime: Runtime, options: { now?: Date; o
     } catch (error) {
       if (!isLockBusy(error) && !isTimedOut(error)) throw error;
     }
-    await refreshEvidence(runtime.db, options.only ? 1 : 200, options.only);
-    const rows = await candidates(runtime, limit, options.only);
-    const today = now.toISOString().slice(0, 10), routine: RoutineEntry[] = [];
-    const lastHour = new Date(Math.floor(now.getTime() / 3600_000) * 3600_000 - 3600_000).toISOString();
-    const finished: { workspaceId: string; limited: boolean }[] = [];
-    let changed = 0;
-    for (const row of rows) {
-      const q = quality(row.days ?? [], row.domains ?? [], row.screened_workspace, today);
-      // Mail older than the 180 days of evidence counts as resolved: it has had its results.
-      const counted = evaluated(row.days ?? []), mail = { accepted: row.accepted_total, resolved: counted.resolved + Math.max(0, row.accepted_total - counted.accepted) };
-      const moved = moveScore({ phase: row.phase, firstRecipients: row.first_recipients, calibratedAt: row.calibrated_at, score: row.score === null ? null : Number(row.score), dayScore: row.day_score === null ? null : Number(row.day_score), scoreDay: row.score_day }, q.target, mail, now);
-      const input = ladderInput(row);
-      const prev = { step: row.step, reasons: row.reasons, since: row.since, clearSince: row.clear_since, pauseKind: row.pause_kind };
-      let next = nextStanding(prev, input, now);
-      // The connection hold is the truth for a pause: one set outside the ladder (operator script, AWS) is a pause here,
-      // and a pause lifted outside it (an operator resume) leaves the workspace at warn, with its limit frozen.
-      if (row.paused_at && next.step !== 'pause') next = { step: 'pause', reasons: [{ code: 'ACCOUNT_PAUSED', metric: 'external', value: 0, count: 0, threshold: 0, minimum: 0, window: null, step: 'pause', message: row.pause_reason ?? 'Sending is paused.' }], since: row.paused_at, clearSince: null, pauseKind: 'full' };
-      else if (!row.paused_at && prev.step === 'pause' && next.step === 'pause') next = { step: 'warn', reasons: prev.reasons, since: now.toISOString(), clearSince: null, pauseKind: null };
-      // A bounce-only marketing hold from before the standing shipped becomes a restrict, so the ladder releases it.
-      if (row.legacy_hold && !row.exempt && stepRank(next.step) < stepRank('restrict')) next = { step: 'restrict', reasons: [...next.reasons.filter(r => r.step !== 'restrict'), { code: 'MARKETING_HELD', metric: 'bounces', value: 0, count: 0, threshold: 0, minimum: 0, window: '24h', step: 'restrict',
-        message: row.marketing_hold_reason ?? 'Marketing was held after a high hard-bounce rate.' }], since: now.toISOString(), clearSince: null, pauseKind: null };
-      // An exempt (first-party) workspace is never held or paused by the ladder: its standing stops at warn (owners are
-      // emailed, account.standing.changed is published) and the operators are alerted; only an operator pauses it.
-      if (row.exempt && !row.paused_at && stepRank(next.step) > stepRank('warn')) {
-        await alertExempt(runtime, row.workspace_id, next, input);
-        next = { ...next, step: 'warn', pauseKind: null, ...(prev.step === 'warn' ? { since: prev.since } : {}) };
+    const evaluatedSet = new Set<string>();
+    let changed = 0, more = false;
+    const readBounds = { readTimeoutMs: options.evidence?.readTimeoutMs, fallbackReadTimeoutMs: options.evidence?.fallbackReadTimeoutMs };
+    if (options.only) {
+      const ev = await refreshEvidence(runtime.db, 1, { only: options.only, tuning: options.evidence });
+      more = ev.more;
+      const rows = await candidates(runtime, limit, { only: options.only, yieldOnTimeout: true, ...readBounds });
+      const pass = await evaluateCandidates(runtime, rows, now, { deferDueScores: ev.more });
+      for (const wid of pass.evaluatedIds) evaluatedSet.add(wid);
+      changed += pass.changed;
+    } else {
+      // Pass 1: evaluate current workspaces and apply urgent ladder steps/pauses for all candidates BEFORE any slow scan.
+      const pass1Rows = await candidates(runtime, limit, { yieldOnTimeout: true, ...readBounds });
+      const pass1 = await evaluateCandidates(runtime, pass1Rows, now, { deferDueScores: true, lease });
+      for (const wid of pass1.evaluatedIds) evaluatedSet.add(wid);
+      changed += pass1.changed;
+      if (pass1.leaseLost) return { evaluated: evaluatedSet.size, changed, more: true };
+      // Fair, lock-free, resumable evidence pass across due workspaces.
+      const ev = await refreshEvidence(runtime.db, 200, { lease, tuning: options.evidence });
+      more = ev.more;
+      if (ev.leaseLost) return { evaluated: evaluatedSet.size, changed, more: true };
+      // Pass 2: evaluate workspaces whose evidence just committed in this run.
+      if (ev.refreshed.length) {
+        const pass2Rows = await candidates(runtime, ev.refreshed.length, { ids: ev.refreshed, yieldOnTimeout: true, ...readBounds });
+        const pass2 = await evaluateCandidates(runtime, pass2Rows, now, { lease });
+        for (const wid of pass2.evaluatedIds) evaluatedSet.add(wid);
+        changed += pass2.changed;
+        if (pass2.leaseLost) return { evaluated: evaluatedSet.size, changed, more: true };
       }
-      const strikeCapped = !!row.strike_until && Date.parse(row.strike_until) > now.getTime();
-      const limits = dailyLimit({ phase: moved.phase, score: moved.score, band: row.band_limit, step: next.step, strikeCapped, acceptedDay: Number(row.accepted_day) });
-      // The growth pace, for new senders only: a workspace graded now or on the pace with a track record from before its
-      // evaluation, or an operator override, skips or leaves it (ESTABLISHED). The last completed hour is counted only
-      // while it can still raise an allowance that limits.
-      const was = { until: row.growth_until, cap: row.growth_cap, hour: row.growth_hour && new Date(row.growth_hour).toISOString(), quality: row.growth_quality === null ? null : Number(row.growth_quality) };
-      const graduated = row.phase === 'calibrating' && moved.phase === 'graded', pacing = !!was.until && Date.parse(was.until) > now.getTime() && was.cap !== null;
-      // The track record ends at the baseline, or earlier when the evaluation's last recipient was counted before it.
-      const cutoff = row.history_before && new Date(Math.min(Date.parse(row.history_before), moved.calibratedAt ? Date.parse(moved.calibratedAt) : Infinity)).toISOString();
-      let history: TrackRecord | null = null;
-      let evidence: GrowthHour | null = null;
-      try {
-        history = (graduated || pacing) && !row.override && cutoff && moved.score !== null && moved.score >= GOOD_STANDING && next.step === 'ok' ? await trackRecord(runtime, row.workspace_id, cutoff) : null;
-      } catch (error) {
-        if (isTimedOut(error)) { log('warn', { code: 'STANDING_WORKSPACE_TIMEOUT', workspaceId: row.workspace_id, stage: 'track_record' }); continue; }
-        throw error;
-      }
-      const exempt = graduated || pacing ? establishedBy({ override: row.override, history, score: moved.score, step: next.step }) : null, established = exempt !== null;
-      const counts = !established && pacing && next.step === 'ok' && (row.pace === null || was.cap! < 60 * row.pace) && (!was.hour || Date.parse(lastHour) > Date.parse(was.hour));
-      try {
-        evidence = counts ? await growthHour(runtime, row.sponsor_key, lastHour) : null;
-      } catch (error) {
-        if (isTimedOut(error)) { log('warn', { code: 'STANDING_WORKSPACE_TIMEOUT', workspaceId: row.workspace_id, stage: 'growth_hour' }); continue; }
-        throw error;
-      }
-      const growth = nextGrowth(was, { graduated, established, step: next.step, quality: q.quality, hour: lastHour, evidence, now });
-      // An owner's marketing release and an operator's hold after a self-resume both end on their own.
-      const releaseExpired = !!row.release_until && Date.parse(row.release_until) <= now.getTime();
-      if (next.step !== prev.step || releaseExpired || row.legacy_hold) {
-        const pause = next.step === 'pause' && !row.paused_at;
-        const why = next.reasons.find(r => r.step === 'pause');
-        const message = pause ? `Hosted sending paused: ${why ? `${PAUSE_LEAD[why.metric]}. ${why.message}` : 'the reputation ladder reached pause.'}` : '';
-        try {
-          const done = await boundedTx(runtime.db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, async tx => {
-            if (!(await tx.execute(sql`SELECT 1 FROM sender_standing WHERE workspace_id=${row.workspace_id} FOR UPDATE SKIP LOCKED`)).rows.length) throw new LockSkipped();
-            return applyChange(tx, { workspaceId: row.workspace_id, actor: { kind: 'system', via: 'job' }, kind: 'step', expectVersion: row.version,
-              step: next.step, reasons: next.reasons, pauseKind: next.pauseKind, ...(pause ? { pause: { message } } : {}),
-              ...(releaseExpired && row.release_percent === null && row.marketing_hold ? { marketingHold: false } : {}),
-              details: { day: input.day, week: input.week, screen: { screened: input.screened, rejected: input.rejected }, ...(releaseExpired ? { releaseEnded: true } : {}) } });
-          });
-          if (done) { changed++; row.version = done.version; }
-          if (done && next.step !== prev.step) log(stepRank(next.step) >= stepRank('restrict') ? 'warn' : 'info', { code: 'STANDING_CHANGED', workspaceId: row.workspace_id, from: prev.step, to: next.step, reasons: next.reasons.map(r => r.code) });
-        } catch (error) {
-          if (error instanceof LockSkipped || (error instanceof ApiError && error.code === 'STANDING_VERSION_CHANGED') || isLockBusy(error) || isTimedOut(error)) continue; // An owner or operator acted meanwhile; next run.
-          throw error;
-        }
-        if (releaseExpired) {
-          try {
-            await boundedTx(runtime.db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, tx => tx.execute(sql`WITH locked AS (
-                SELECT workspace_id FROM sender_standing WHERE workspace_id=${row.workspace_id} AND release_until<=now() FOR NO KEY UPDATE SKIP LOCKED
-              ) UPDATE sender_standing s SET release_until=NULL,release_percent=NULL FROM locked l WHERE s.workspace_id=l.workspace_id`));
-          } catch (error) { if (!isLockBusy(error) && !isTimedOut(error)) throw error; }
-        }
-      }
-      // Skipping or leaving the growth pace is on the timeline and in the operator audit, once: a pace is cleared only while
-      // it is active and the standing is at the version read (else the next run decides), and a graduation skips it once.
-      if (exempt) {
-        const details = { growth: { change: pacing ? 'cleared' : 'skipped', reason: exempt, before: pacing ? { until: was.until, cap: was.cap } : null, cutoff: exempt === 'TRACK_RECORD' ? cutoff : null, history: exempt === 'TRACK_RECORD' ? history : null } };
-        try {
-          const done = await boundedTx(runtime.db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, async tx => {
-            if (!(await tx.execute(sql`SELECT 1 FROM sender_standing WHERE workspace_id=${row.workspace_id} FOR UPDATE SKIP LOCKED`)).rows.length) throw new LockSkipped();
-            if (pacing ? !(await tx.execute(sql`UPDATE sender_standing SET growth_until=NULL,growth_cap=NULL,growth_hour=NULL,growth_quality=NULL
-                WHERE workspace_id=${row.workspace_id} AND growth_until>now() RETURNING 1`)).rows.length
-              : (await tx.execute(sql`SELECT FROM standing_events WHERE workspace_id=${row.workspace_id} AND details->'growth'->>'change'='skipped' LIMIT 1`)).rows.length) return null;
-            const change = await applyChange(tx, { workspaceId: row.workspace_id, actor: { kind: 'system', via: 'job' }, kind: 'limit', expectVersion: row.version, details });
-            await tx.execute(sql`INSERT INTO hosted_operator_audit(workspace_id,action,details,via,reason,before,after) VALUES (${row.workspace_id},${pacing ? 'growth-cleared' : 'growth-skipped'},${JSON.stringify(details)}::jsonb,'job',
-              ${exempt === 'OPERATOR_OVERRIDE' ? 'An operator daily-limit override exempts the workspace from the growth pace.' : 'A clean track record from before the growth pace existed.'},${details.growth.before && JSON.stringify(details.growth.before)}::jsonb,'{"until":null,"cap":null}'::jsonb)`);
-            return change;
-          });
-          if (done) { row.version = done.version; log('info', { code: pacing ? 'GROWTH_CLEARED' : 'GROWTH_SKIPPED', workspaceId: row.workspace_id, reason: exempt }); }
-        } catch (error) {
-          if (error instanceof LockSkipped || (error instanceof ApiError && error.code === 'STANDING_VERSION_CHANGED') || isLockBusy(error) || isTimedOut(error)) continue;
-          throw error;
-        }
-      }
-      // A band change is on the timeline (one statement: the sequence row lock orders it with applyChange). Only at the
-      // version read, like the routine update below that writes the new limit: after a concurrent change the next run decides.
-      if (limits.limit !== row.daily_limit) {
-        try {
-          const { rows: bumped } = await boundedTx(runtime.db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, tx => tx.execute<{ workspace_id: string }>(sql`WITH locked AS (
-              SELECT workspace_id FROM sender_standing WHERE workspace_id=${row.workspace_id} AND version=${row.version} FOR NO KEY UPDATE SKIP LOCKED
-            ), s AS (
-              UPDATE sender_standing s SET sequence=sequence+1 FROM locked l WHERE s.workspace_id=l.workspace_id AND s.version=${row.version} RETURNING s.workspace_id,s.sequence,s.step
-            ) INSERT INTO standing_events(id,workspace_id,sequence,kind,from_step,to_step,actor,details)
-            SELECT ${id('stev')},workspace_id,sequence,'limit',step,step,'{"kind":"system","via":"job"}'::jsonb,${JSON.stringify({ from: row.daily_limit, to: limits.limit, score: moved.score })}::jsonb FROM s
-            RETURNING workspace_id`));
-          if (!bumped.length) continue;
-        } catch (error) {
-          if (isLockBusy(error) || isTimedOut(error)) continue;
-          throw error;
-        }
-      }
-      // The evaluation's end (the first grade) is emailed once, with what the sender score is: not to a first-party
-      // workspace (no limit applies to it), not to one that skips the growth pace (its track record or an operator's limit
-      // says more than this email), and not when it ends in a warning, a hold or a pause, which has its own email.
-      if (graduated && !row.exempt && !established && !row.paused_at && stepRank(next.step) < stepRank('warn')) finished.push({ workspaceId: row.workspace_id, limited: limits.limit !== null });
-      // Keep the OK/Notice card current even when its step doesn't move. A below-line observation is
-      // display evidence, not a standing change or an alert; never replace a concurrent operator decision: the update
-      // applies only at the version read (an operator resume, freeze or growth lift moves it), else the next run recomputes.
-      routine.push({ workspace_id: row.workspace_id, version: row.version, reasons: next.step === 'ok' ? noticeReasons(input.day, 'ok') : next.reasons,
-        phase: moved.phase, first_recipients: moved.firstRecipients, calibrated_at: moved.calibratedAt, score: moved.score, day_score: moved.dayScore, score_day: moved.scoreDay,
-        target: q.target, quality: q.quality, volume: q.volume, factors: q.factors, band_limit: limits.band, daily_limit: limits.limit, clear_since: next.step === prev.step ? next.clearSince : null,
-        strike_until: strikeCapped ? row.strike_until : null, step: next.step, growth_until: growth.until, growth_cap: growth.cap, growth_hour: growth.hour, growth_quality: growth.quality });
-    }
-    routine.sort((a, b) => a.workspace_id.localeCompare(b.workspace_id));
-    for (let i = 0; i < routine.length; i += ROUTINE_BATCH) {
-      const chunk = routine.slice(i, i + ROUTINE_BATCH);
-      try {
-        await applyRoutineChunk(runtime.db, chunk);
-      } catch (error) {
-        if (!isLockBusy(error) && !isTimedOut(error)) throw error;
-        // One workspace in the batch collided on a workspace FK lock: apply the rest individually and yield only the busy one.
-        for (const item of chunk) {
-          try { await applyRoutineChunk(runtime.db, [item]); }
-          catch (inner) { if (!isLockBusy(inner) && !isTimedOut(inner)) throw inner; }
-        }
-      }
-    }
-    for (const f of finished) {
-      try { await boundedTx(runtime.db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, tx => evaluationFinished(tx, f.workspaceId, f.limited)); }
-      catch (error) { if (!isLockBusy(error) && !isTimedOut(error)) throw error; }
     }
     await settlePaused(runtime);
     try {
@@ -676,11 +966,11 @@ export async function refreshStanding(runtime: Runtime, options: { now?: Date; o
       try { await boundedTx(runtime.db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, tx => tx.execute(queueTenantStatus(tenantStatusDrift()))); }
       catch (error) { if (!isLockBusy(error) && !isTimedOut(error)) throw error; }
     }
-    return { evaluated: rows.length, changed };
+    return { evaluated: evaluatedSet.size, changed, ...(more ? { more: true } : {}) };
   } finally {
-    if (leaseFence) {
+    if (lease) {
       await boundedTx(runtime.db, { statementMs: WRITE_TIMEOUT_MS, lockMs: LOCK_TIMEOUT_MS }, tx => tx.execute(sql`UPDATE job_schedule SET wake_not_before=NULL
-        WHERE workspace_id=${ACTIVE_LEASE_KEY} AND wake_not_before=${leaseFence}::timestamptz`)).catch(() => {});
+        WHERE workspace_id=${ACTIVE_LEASE_KEY} AND wake_not_before=${lease.fence}::timestamptz`)).catch(() => {});
     }
   }
 }
@@ -721,15 +1011,32 @@ async function settlePaused(runtime: Runtime) {
 export async function standingTick(runtime: Runtime) {
   if (!runtime.config.multiTenant) return;
   try {
-    const { rows } = await runtime.db.execute(sql`INSERT INTO job_schedule(workspace_id,next_wake_at) VALUES ('maintenance:standing',now()+interval '10 minutes')
-      ON CONFLICT(workspace_id) DO UPDATE SET next_wake_at=excluded.next_wake_at WHERE job_schedule.next_wake_at<=now() RETURNING 1`);
-    if (!rows.length) return;
+    const { rows } = await runtime.db.execute<{ slot: string }>(sql`INSERT INTO job_schedule(workspace_id,next_wake_at)
+      SELECT 'maintenance:standing',now()+interval '10 minutes'
+      WHERE NOT EXISTS (SELECT 1 FROM job_schedule a WHERE a.workspace_id=${ACTIVE_LEASE_KEY} AND a.wake_not_before>clock_timestamp())
+      ON CONFLICT(workspace_id) DO UPDATE SET next_wake_at=excluded.next_wake_at
+      WHERE (job_schedule.next_wake_at IS NULL OR job_schedule.next_wake_at<=now())
+        AND NOT EXISTS (SELECT 1 FROM job_schedule a WHERE a.workspace_id=${ACTIVE_LEASE_KEY} AND a.wake_not_before>clock_timestamp())
+      RETURNING next_wake_at::text AS slot`);
+    const slot = rows[0]?.slot;
+    if (!slot) return;
+    let skipped = false;
     try {
       const result = await refreshStanding(runtime);
-      log('info', { code: 'STANDING_REFRESHED', ...result });
+      if (result.skipped) {
+        skipped = true;
+        await runtime.db.execute(sql`UPDATE job_schedule SET next_wake_at=now()
+          WHERE workspace_id='maintenance:standing' AND next_wake_at=${slot}::timestamptz`).catch(() => {});
+        return;
+      }
+      if (result.more) {
+        await runtime.db.execute(sql`UPDATE job_schedule SET next_wake_at=least(next_wake_at,clock_timestamp()+interval '30 seconds')
+          WHERE workspace_id='maintenance:standing' AND next_wake_at=${slot}::timestamptz`).catch(() => {});
+      }
+      log('info', { code: 'STANDING_REFRESHED', evaluated: result.evaluated, changed: result.changed, ...(result.more ? { more: true } : {}) });
     } finally {
       // Slow sign-in mail, after the run so it never delays it (src/operator/alerts.ts). Time-limited; it never throws.
-      await checkSignInMail(runtime);
+      if (!skipped) await checkSignInMail(runtime);
     }
   } catch (error) { log('warn', { code: 'STANDING_REFRESH_FAILED', message: error instanceof ApiError ? error.code : 'The next run retries.' }); }
 }
