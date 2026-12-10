@@ -1,7 +1,7 @@
 import { Component, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from 'react'
 import { useLocation } from 'react-router'
 import { ChevronDown, MessageCircleQuestionMark, X } from 'lucide-react'
-import { chunk } from '../lib/preloadable'
+import { chunk, ChunkFallback } from '../lib/preloadable'
 import { usePhone } from '../lib/media'
 import { isTyping } from '../lib/hotkeys'
 import { readStorage, removeStorage, writeStorage } from '../lib/storage'
@@ -103,7 +103,7 @@ export function SupportHost({ chat }: { chat: SupportChat }) {
   }, [chat.open])
   if (!chat.mode || !chat.used) return null
   return <SupportErrorBoundary open={chat.open} phone={phone} onClose={() => chat.setOpen(false)}>
-    {attempt => <Panel key={attempt} mode={chat.mode!} resume={chat.resume} open={chat.open} onClose={() => chat.setOpen(false)} onUnread={chat.setUnread} />}
+    {attempt => <ChunkFallback.Provider value={null}><Panel key={attempt} mode={chat.mode!} resume={chat.resume} open={chat.open} onClose={() => chat.setOpen(false)} onUnread={chat.setUnread} /></ChunkFallback.Provider>}
   </SupportErrorBoundary>
 }
 
