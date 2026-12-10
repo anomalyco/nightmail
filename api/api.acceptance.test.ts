@@ -26600,12 +26600,16 @@ describe('Dashboard API capabilities', () => {
       assert.deepEqual([await growth(fresh), await audit(fresh)], [paced, { events: null, audit: null }], 'A new sender stays on the pace.');
       // An operator lifts the pace (a new standing version) while a run is between its read and its write: the run's
       // stale snapshot never puts the pace back.
-      const { PgDialect } = await import('drizzle-orm/pg-core'), dialect = new PgDialect(), execute = runtime.db.execute.bind(runtime.db);
-      const raced = t.mock.method(runtime.db, 'execute', async (query: Parameters<typeof execute>[0]) => {
-        if (dialect.sqlToQuery((query as { getSQL(): import('drizzle-orm').SQL }).getSQL()).sql.includes('updated AS (UPDATE sender_standing s SET phase=r.phase'))
-          await db.query('UPDATE sender_standing SET growth_until=NULL,growth_cap=NULL,growth_hour=NULL,growth_quality=NULL,version=version+1 WHERE workspace_id=$1', [fresh]);
-        return execute(query);
-      });
+      const rawQuery = db.query.bind(db);
+      let injected = false;
+      const raced = t.mock.method(db, 'query', (async (...args: Parameters<typeof rawQuery>) => {
+        const first = args[0], text = typeof first === 'string' ? first : (first as { text?: string } | null)?.text ?? '';
+        if (!injected && text.includes('UPDATE sender_standing s SET phase=r.phase')) {
+          injected = true;
+          await rawQuery('UPDATE sender_standing SET growth_until=NULL,growth_cap=NULL,growth_hour=NULL,growth_quality=NULL,version=version+1 WHERE workspace_id=$1', [fresh]);
+        }
+        return rawQuery(...args);
+      }) as typeof db.query);
       assert.deepEqual(await growth(fresh), skipped);
       raced.mock.restore();
       // A new sender with an operator daily-limit override skips it, on the timeline and in the operator audit, once.
@@ -26768,6 +26772,88 @@ describe('Dashboard API capabilities', () => {
         runs.push({ ...(await db.query('SELECT step,band_limit,daily_limit FROM sender_standing WHERE workspace_id=$1', [wid])).rows[0] });
       }
       assert.deepEqual(runs, [{ step: 'warn', band_limit: 30000, daily_limit: 15000 }, { step: 'ok', band_limit: 30000, daily_limit: 15000 }, { step: 'ok', band_limit: 30000, daily_limit: 15000 }]);
+    });
+  });
+
+  test('sender score: paged evidence refresh matches exact counts for simulator, multi-recipient, campaign, screen and unsubscribe rows', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db }) => {
+      const { refreshStanding } = await import('./src/standing/engine.js');
+      const wid = runtime.config.workspaceId, camp = unique('standing-camp');
+      const sharedTopic = `arn:aws:sns:${REGION}:000000000000:shared-${unique('topic')}`;
+      const byoTopic = `arn:aws:sns:${REGION}:000000000000:byo-${unique('topic')}`;
+      Object.assign(runtime.config, { multiTenant: true, hostedScreen: true });
+      await db.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,tenant_state) VALUES ($1,$1,'shared',$2,'ready','ready')", [wid, REGION]);
+      await db.query("INSERT INTO provider_feedback_history(topic_arn,kind,aws_account_id,region) VALUES ($1,'shared','000000000000',$3),($2,'byo','000000000000',$3)", [sharedTopic, byoTopic, REGION]);
+      await db.query("INSERT INTO sending_campaigns(id,workspace_id,draft,state) VALUES ($1,$2,'{}','draft')", [camp, wid]);
+      const dayAt = (daysAgo: number, secs = 60) => new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate() - daysAgo, 12, 0, secs)).toISOString();
+      const addMail = async (spec: { to: string[]; cc?: string[]; bcc?: string[]; status?: string; outcomes?: number; simulated?: boolean; campaign?: boolean; kind?: 'transactional' | 'marketing'; bulk?: boolean; topic?: string | null; daysAgo?: number; secs?: number; provider?: string | null }) => {
+        const eid = unique('st-ev');
+        const snap = { kind: spec.kind ?? 'transactional', ...(spec.bulk ? { bulk: true } : {}) };
+        await db.query(
+          `INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,campaign_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,status,provider_id,event_outcomes,feedback_topic_arn,created_at)
+           VALUES ($1,$2,$3,'fixture',$4,'sender@standing-fixture.example',$5::jsonb,$6::jsonb,$7::jsonb,'Fixture',$8::jsonb,$9,$10,$11,$12,$13,$14::timestamptz)`,
+          [eid, wid, REGION, spec.campaign ? camp : null, JSON.stringify(spec.to), JSON.stringify(spec.cc ?? []), JSON.stringify(spec.bcc ?? []),
+            JSON.stringify(snap), spec.simulated ?? false, spec.status ?? 'delivered', spec.provider === undefined ? `p-${eid}` : spec.provider,
+            spec.outcomes ?? 3, spec.topic ?? null, dayAt(spec.daysAgo ?? 0, spec.secs ?? 60)]);
+      };
+      // Day 0: mix of real single/multi recipients, simulator-only (single and multi), simulated=true, BYO topic, shared topic, campaign, bulk, clicks, complaints, suppressions.
+      await addMail({ to: ['a@example.net'], status: 'delivered', outcomes: 3, secs: 1 });
+      await addMail({ to: ['bounce@simulator.amazonses.com'], status: 'bounced', outcomes: 5, secs: 2 }); // simulator-only single: excluded
+      await addMail({ to: ['bounce@simulator.amazonses.com', 'ooto@simulator.amazonses.com'], status: 'bounced', outcomes: 5, secs: 3 }); // simulator-only multi: excluded
+      await addMail({ to: ['bounce@simulator.amazonses.com', 'b@example.net'], status: 'delivered', outcomes: 3, secs: 4 }); // mixed multi (simulator first, real second): included
+      await addMail({ to: ['bounce@simulator.amazonses.com'], cc: ['c@example.net'], status: 'bounced', outcomes: 5, secs: 5 }); // simulator to, real cc: included
+      await addMail({ to: [], bcc: ['d@example.net'], status: 'complained', outcomes: 11, secs: 6 }); // real bcc: included
+      await addMail({ to: ['e@example.net'], simulated: true, status: 'delivered', outcomes: 3, secs: 7 }); // simulated: excluded
+      await addMail({ to: ['f@example.net'], topic: byoTopic, status: 'delivered', outcomes: 3, secs: 8 }); // BYO topic: excluded
+      await addMail({ to: ['g@example.net'], topic: sharedTopic, kind: 'marketing', status: 'delivered', outcomes: 35, secs: 9 }); // shared topic marketing + click: included
+      await addMail({ to: ['h@example.net'], campaign: true, kind: 'marketing', status: 'delivered', outcomes: 35, secs: 10 }); // campaign delivered + click
+      await addMail({ to: ['i@example.net'], campaign: true, kind: 'marketing', status: 'bounced', outcomes: 5, secs: 11 }); // campaign bounced
+      await addMail({ to: ['j@example.net'], campaign: true, kind: 'marketing', status: 'suppressed', provider: null, outcomes: 0, secs: 12 }); // campaign suppressed
+      await addMail({ to: ['k@example.net'], kind: 'transactional', bulk: true, status: 'delivered', outcomes: 3, secs: 13 }); // bulk transactional counts as marketing_delivered
+      // Day 2: real mail + screen verdicts + duplicate unsubscribe from one contact.
+      await addMail({ to: ['m@example.net'], daysAgo: 2, status: 'delivered', outcomes: 3, secs: 1 });
+      await db.query(`INSERT INTO hosted_screen_hourly(workspace_id,epoch,hour,screened,rejected) VALUES ($1,'-infinity',date_trunc('hour',$2::timestamptz,'UTC'),20,2),($1,'-infinity',date_trunc('hour',$3::timestamptz,'UTC'),5,1)`, [wid, dayAt(2), dayAt(4)]);
+      const [c1, c2] = [unique('ct'), unique('ct')];
+      await db.query(`INSERT INTO audience_contacts(id,workspace_id,email) VALUES ($1,$3,'u1@example.net'),($2,$3,'u2@example.net')`, [c1, c2, wid]);
+      await db.query(`INSERT INTO audience_consent_audit(id,workspace_id,contact_id,email,status,source,occurred_at) VALUES
+        ($1,$4,$5,'u1@example.net','unsubscribed','footer-confirm',$7::timestamptz),($2,$4,$5,'u1@example.net','unsubscribed','preferences',$8::timestamptz),($3,$4,$6,'u2@example.net','unsubscribed','rfc8058-post',$9::timestamptz)`,
+        [unique('aud'), unique('aud'), unique('aud'), wid, c1, c2, dayAt(2, 10), dayAt(2, 20), dayAt(5, 10)]);
+
+      const now = new Date();
+      await refreshStanding(runtime, { only: wid, now });
+      const actual = (await db.query(`SELECT (now() AT TIME ZONE 'UTC')::date - day AS age,emails,accepted,delivered,bounced,first_sends,first_bounced,complained,screened,rejected,suppressed,marketing_delivered,unsubscribed,clicked
+        FROM sender_score_daily WHERE workspace_id=$1 ORDER BY day DESC`, [wid])).rows;
+      // Cross-check directly against the reference hosted_real_cost SQL definition.
+      const ref = (await db.query(`WITH mail AS (
+          SELECT (e.created_at AT TIME ZONE 'UTC')::date AS day,
+            (e.status<>'suppressed' AND (e.provider_id IS NOT NULL OR e.status IN ('accepted','sent','delivered','bounced','complained','delayed') OR (e.event_outcomes & 1)<>0)) AS accepted,
+            (e.status='delivered' OR (e.event_outcomes & 2)<>0) AS delivered,(e.status='bounced' OR (e.event_outcomes & 4)<>0) AS bounced,
+            (e.status='complained' OR (e.event_outcomes & 8)<>0) AS complained,e.status='suppressed' AS suppressed,e.campaign_id IS NOT NULL AS first_send,
+            coalesce(e.snapshot->>'kind'='marketing' OR e.campaign_id IS NOT NULL OR e.snapshot ? 'bulk',false) AS marketing,(e.event_outcomes & 32)<>0 AS clicked
+          FROM sending_emails e WHERE e.workspace_id=$1 AND NOT e.simulated AND hosted_real_cost(e.to_addresses||e.cc_addresses||e.bcc_addresses)>0
+            AND (e.feedback_topic_arn IS NULL OR EXISTS (SELECT FROM provider_feedback_history h WHERE h.topic_arn=e.feedback_topic_arn AND h.kind='shared'))
+            AND e.created_at>=date_trunc('day',now(),'UTC')-interval '30 days'
+        ), parts AS (
+          SELECT day,count(*)::int AS emails,count(*) FILTER (WHERE accepted)::int AS accepted,count(*) FILTER (WHERE delivered)::int AS delivered,
+            count(*) FILTER (WHERE bounced)::int AS bounced,count(*) FILTER (WHERE accepted AND first_send)::int AS first_sends,count(*) FILTER (WHERE bounced AND first_send)::int AS first_bounced,
+            count(*) FILTER (WHERE complained)::int AS complained,0 AS screened,0 AS rejected,count(*) FILTER (WHERE suppressed AND first_send)::int AS suppressed,
+            count(*) FILTER (WHERE delivered AND marketing)::int AS marketing_delivered,0 AS unsubscribed,count(*) FILTER (WHERE clicked AND marketing)::int AS clicked FROM mail GROUP BY 1
+          UNION ALL SELECT (hour AT TIME ZONE 'UTC')::date,0,0,0,0,0,0,0,sum(screened)::int,sum(rejected)::int,0,0,0,0 FROM hosted_screen_hourly WHERE workspace_id=$1 AND hour>=date_trunc('day',now(),'UTC')-interval '30 days' GROUP BY 1
+          UNION ALL SELECT day,0,0,0,0,0,0,0,0,0,0,0,count(*)::int,0 FROM (SELECT DISTINCT (occurred_at AT TIME ZONE 'UTC')::date AS day,contact_id FROM audience_consent_audit
+            WHERE workspace_id=$1 AND status='unsubscribed' AND source IN ('footer-confirm','rfc8058-post','ses-subscription','preferences') AND occurred_at>=date_trunc('day',now(),'UTC')-interval '30 days') u GROUP BY 1
+        ) SELECT (now() AT TIME ZONE 'UTC')::date - day AS age,sum(emails)::int AS emails,sum(accepted)::int AS accepted,sum(delivered)::int AS delivered,sum(bounced)::int AS bounced,
+          sum(first_sends)::int AS first_sends,sum(first_bounced)::int AS first_bounced,sum(complained)::int AS complained,sum(screened)::int AS screened,sum(rejected)::int AS rejected,
+          sum(suppressed)::int AS suppressed,sum(marketing_delivered)::int AS marketing_delivered,sum(unsubscribed)::int AS unsubscribed,sum(clicked)::int AS clicked
+        FROM parts GROUP BY day ORDER BY day DESC`, [wid])).rows;
+      assert.deepEqual(actual, ref, 'Paged lock-free evidence refresh matches hosted_real_cost reference counts exactly.');
+      assert.deepEqual(actual, [
+        { age: 0, emails: 9, accepted: 8, delivered: 6, bounced: 2, first_sends: 2, first_bounced: 1, complained: 1, screened: 0, rejected: 0, suppressed: 1, marketing_delivered: 3, unsubscribed: 0, clicked: 2 },
+        { age: 2, emails: 1, accepted: 1, delivered: 1, bounced: 0, first_sends: 0, first_bounced: 0, complained: 0, screened: 20, rejected: 2, suppressed: 0, marketing_delivered: 0, unsubscribed: 1, clicked: 0 },
+        { age: 4, emails: 0, accepted: 0, delivered: 0, bounced: 0, first_sends: 0, first_bounced: 0, complained: 0, screened: 5, rejected: 1, suppressed: 0, marketing_delivered: 0, unsubscribed: 0, clicked: 0 },
+        { age: 5, emails: 0, accepted: 0, delivered: 0, bounced: 0, first_sends: 0, first_bounced: 0, complained: 0, screened: 0, rejected: 0, suppressed: 0, marketing_delivered: 0, unsubscribed: 1, clicked: 0 },
+      ]);
+      const st = (await db.query('SELECT phase,first_recipients,daily_limit,step,evidence_at IS NOT NULL AS ev,computed_at IS NOT NULL AS comp FROM sender_standing WHERE workspace_id=$1', [wid])).rows[0];
+      assert.deepEqual(st, { phase: 'calibrating', first_recipients: 9, daily_limit: 500, step: 'ok', ev: true, comp: true });
     });
   });
 
@@ -69498,4 +69584,397 @@ describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'n
       await q('DELETE FROM domain_claims WHERE workspace_id=$1 AND name=$2', [w, domain]);
     }
   });
+});
+
+test('sender standing refresh yields to request locks and never blocks request paths mid-run', async t => {
+  const [{ drizzle }, { loadConfig }, { applyChange, refreshStanding, standingTick }] = await Promise.all([
+    import('drizzle-orm/node-postgres'), import('./src/config.js'), import('./src/standing/engine.js'),
+  ]);
+  const adminDb = await fixtureDatabase(t), refreshClient = await fixtureDatabase(t), reqClient = await fixtureDatabase(t), overlapClient = await fixtureDatabase(t);
+  const wid1 = unique('standing-lock-a'), wid2 = unique('standing-lock-b');
+  const clearStandingState = async () => {
+    await adminDb.query("DELETE FROM job_schedule WHERE workspace_id IN ('maintenance:standing:active','maintenance:standing')").catch(() => {});
+    await adminDb.query("DELETE FROM sending_upload_reconcile WHERE id = 'standing-evidence-after' OR id = ANY($1::text[])", [[`standing-evidence:${wid1}`, `standing-evidence:${wid2}`]]).catch(() => {});
+  };
+  await clearStandingState();
+  cleanup(t, async () => {
+    await clearStandingState();
+    for (const w of [wid1, wid2]) {
+      await adminDb.query('DELETE FROM sending_emails WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM sending_metrics_hourly WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM sending_metrics_ten_minute WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM hosted_usage_hourly WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM jobs WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM workspaces WHERE id=$1', [w]).catch(() => {});
+    }
+  });
+  for (const w of [wid1, wid2]) {
+    await adminDb.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1)', [w]);
+    await adminDb.query("INSERT INTO ses_installation_settings(workspace_id,installation_id,default_region,enabled_regions) VALUES ($1,$1,$2,jsonb_build_array($2::text))", [w, REGION]);
+    await adminDb.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,tenant_state,aws_account_id) VALUES ($1,$1,'shared',$2,'ready','ready','000000000000')", [w, REGION]);
+    await adminDb.query("INSERT INTO sender_standing(workspace_id,phase,daily_limit,band_limit,evidence_at,computed_at) VALUES ($1,'calibrating',500,500,now()-interval '2 hours',now()-interval '7 hours')", [w]);
+    await adminDb.query(
+      `INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,status,provider_id,event_outcomes,created_at)
+       SELECT $1||n,$2,$3,'fixture','sender@lock-fixture.example',jsonb_build_array('u'||n||'@example.net'),'[]','[]','Lock','{"kind":"transactional"}',false,'delivered','p-'||$1||n,3,now()-make_interval(mins=>n)
+       FROM generate_series(1,25) n`,
+      [unique('sl-'), w, REGION],
+    );
+  }
+  const config = loadConfig({
+    PUBLIC_URL: PUBLIC_ORIGIN, BANE_ROOT_SECRET: AUTH_SECRET, MULTI_TENANT: 'true',
+    ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', ACCOUNT_ISSUER: process.env.ACCOUNT_ISSUER,
+    ACCOUNT_CLIENT_ID: 'fixture', ACCOUNT_CLIENT_PRIVATE_KEY: 'unused-in-session-fixture',
+    ENABLE_LIVE_SES: 'false', DEFAULT_SES_REGION: REGION,
+  });
+  // Part A: pause refreshStanding mid-evidence-scan and prove request paths (applyChange + hosted_allowance), an
+  // overlapping unscoped refresh, and standingTick neither wait on refreshStanding nor burn standingTick's 10-minute slot.
+  const refreshPid = (await refreshClient.query('SELECT pg_backend_pid() AS pid')).rows[0].pid as number;
+  let enteredScan!: () => void, releaseScan!: () => void, paused = false;
+  const inScan = new Promise<void>(resolve => { enteredScan = resolve; });
+  const resumeScan = new Promise<void>(resolve => { releaseScan = resolve; });
+  const rawQuery = refreshClient.query.bind(refreshClient) as (...args: unknown[]) => unknown;
+  (refreshClient as unknown as { query: (...args: unknown[]) => unknown }).query = (...args: unknown[]) => {
+    const first = args[0], text = typeof first === 'string' ? first : (first as { text?: string } | null)?.text ?? '';
+    if (!paused && text.includes('WITH page AS MATERIALIZED')) {
+      paused = true;
+      const promise = Promise.resolve(rawQuery(...args));
+      return promise.then(async result => { enteredScan(); await resumeScan; return result; });
+    }
+    return rawQuery(...args);
+  };
+  const refreshRuntime = { db: drizzle(refreshClient), config, storage: {} as never } as import('./src/core/types.js').Runtime;
+  const overlapRuntime = { db: drizzle(overlapClient), config, storage: {} as never } as import('./src/core/types.js').Runtime;
+  await adminDb.query("INSERT INTO job_schedule(workspace_id,next_wake_at) VALUES ('maintenance:standing',now()-interval '1 minute') ON CONFLICT(workspace_id) DO UPDATE SET next_wake_at=excluded.next_wake_at");
+  const running = refreshStanding(refreshRuntime);
+  await inScan;
+  try {
+    // Mid-scan: refreshStanding holds zero row/table locks on sender_standing or provider_connections.
+    const heldLocks = (await adminDb.query(
+      `SELECT relation::regclass::text AS rel, mode FROM pg_locks
+       WHERE pid=$1 AND granted AND locktype='relation' AND mode IN ('RowShareLock','RowExclusiveLock','ShareUpdateExclusiveLock','ShareLock','ExclusiveLock','AccessExclusiveLock')
+         AND relation::regclass::text IN ('sender_standing','provider_connections')`,
+      [refreshPid],
+    )).rows;
+    assert.deepEqual(heldLocks, [], 'Evidence scan must hold zero locks on sender_standing or provider_connections.');
+    // Request paths complete under a tight 250 ms lock_timeout while refreshStanding is mid-scan.
+    await reqClient.query('BEGIN');
+    try {
+      await reqClient.query("SET LOCAL lock_timeout = '250ms'");
+      const allowance = await reqClient.query('SELECT allowance FROM hosted_allowance($1,1,0,500,NULL,NULL,10)', [wid1]);
+      assert.equal(allowance.rows.length, 1);
+      const applied = await applyChange(drizzle(reqClient), { workspaceId: wid1, actor: { kind: 'operator', via: 'console' }, kind: 'operator', watch: true });
+      assert.ok(applied && applied.version >= 2);
+      await reqClient.query('COMMIT');
+    } catch (error) {
+      await reqClient.query('ROLLBACK').catch(() => {});
+      throw error;
+    }
+    // An overlapping unscoped refresh returns immediately instead of piling up behind the active run.
+    const overlap = await refreshStanding(overlapRuntime);
+    assert.deepEqual(overlap, { evaluated: 0, changed: 0, skipped: true });
+    // standingTick must not advance its 10-minute maintenance:standing slot when the active lease is held.
+    await standingTick(overlapRuntime);
+    const slotStillDue = (await adminDb.query("SELECT next_wake_at <= now() AS due FROM job_schedule WHERE workspace_id='maintenance:standing'")).rows[0]?.due;
+    assert.equal(slotStillDue, true, 'standingTick must leave maintenance:standing due when active lease is held.');
+  } finally {
+    releaseScan();
+  }
+  await running;
+  assert.equal((await adminDb.query('SELECT sum(emails)::int AS n FROM sender_score_daily WHERE workspace_id=$1', [wid1])).rows[0].n, 25);
+  // Once the active lease is released, standingTick runs and advances maintenance:standing into the future.
+  await standingTick(overlapRuntime);
+  const slotAdvanced = (await adminDb.query("SELECT next_wake_at > now() + interval '5 minutes' AS future FROM job_schedule WHERE workspace_id='maintenance:standing'")).rows[0]?.future;
+  assert.equal(slotAdvanced, true, 'standingTick should advance its 10-minute slot once the active lease is free.');
+
+  // Part B: when requests hold locks on sender_standing (applyChange) or workspaces+provider_connections (operator limit),
+  // refreshStanding yields via SKIP LOCKED / lock_timeout instead of blocking or deadlocking. Delete wid2's sender_score_daily
+  // rows first so INSERT INTO sender_score_daily inserts a fresh row and genuinely takes FOR KEY SHARE on workspaces.
+  await adminDb.query('DELETE FROM sender_score_daily WHERE workspace_id=$1', [wid2]);
+  await adminDb.query('UPDATE sender_standing SET evidence_at=NULL WHERE workspace_id=ANY($1::text[])', [[wid1, wid2]]);
+  await reqClient.query('BEGIN');
+  try {
+    await reqClient.query('SELECT 1 FROM sender_standing WHERE workspace_id=$1 FOR UPDATE', [wid1]);
+    await reqClient.query("SELECT 1 FROM workspaces w JOIN provider_connections pc ON pc.workspace_id=w.id AND pc.kind='shared' WHERE w.id=$1 FOR UPDATE OF w,pc", [wid2]);
+    await refreshStanding(overlapRuntime, { only: wid1 });
+    await refreshStanding(overlapRuntime, { only: wid2 });
+    // While locks are held, both refreshes must have yielded without updating evidence_at (saving checkpoints instead).
+    const during = (await adminDb.query('SELECT workspace_id, evidence_at IS NULL AS pending FROM sender_standing WHERE workspace_id=ANY($1::text[]) ORDER BY workspace_id', [[wid1, wid2]])).rows;
+    assert.deepEqual(during, [{ workspace_id: wid1, pending: true }, { workspace_id: wid2, pending: true }]);
+    // The request holding wid2 can still advance sender_standing.sequence and commit with zero deadlock.
+    await reqClient.query('UPDATE sender_standing SET sequence=sequence+1 WHERE workspace_id=$1', [wid2]);
+    await reqClient.query('COMMIT');
+  } catch (error) {
+    await reqClient.query('ROLLBACK').catch(() => {});
+    throw error;
+  }
+  // Once the request releases its locks, the next refresh commits cleanly from checkpoints and deletes them.
+  await refreshStanding(overlapRuntime, { only: wid1 });
+  await refreshStanding(overlapRuntime, { only: wid2 });
+  const after = (await adminDb.query('SELECT workspace_id, evidence_at IS NOT NULL AS ev FROM sender_standing WHERE workspace_id=ANY($1::text[]) ORDER BY workspace_id', [[wid1, wid2]])).rows;
+  assert.deepEqual(after, [{ workspace_id: wid1, ev: true }, { workspace_id: wid2, ev: true }]);
+  assert.equal((await adminDb.query('SELECT sum(emails)::int AS n FROM sender_score_daily WHERE workspace_id=$1', [wid2])).rows[0].n, 25);
+  const leftovers = (await adminDb.query('SELECT id FROM sending_upload_reconcile WHERE id=ANY($1::text[])', [[`standing-evidence:${wid1}`, `standing-evidence:${wid2}`]])).rows;
+  assert.deepEqual(leftovers, []);
+});
+
+test('sender standing refresh pages across ties, resumes checkpoints, rotates fairly, fences screen/unsub, and yields on 57014', async t => {
+  const [{ drizzle }, { loadConfig }, { refreshStanding }] = await Promise.all([
+    import('drizzle-orm/node-postgres'), import('./src/config.js'), import('./src/standing/engine.js'),
+  ]);
+  const adminDb = await fixtureDatabase(t), workClient = await fixtureDatabase(t);
+  const widA = unique('standing-mp-a'), widB = unique('standing-mp-b'), widC = unique('standing-mp-c');
+  const byoTopic = `arn:aws:sns:${REGION}:111111111111:${unique('byo-topic')}`;
+  const sharedTopic = `arn:aws:sns:${REGION}:000000000000:${unique('shared-topic')}`;
+  const campA = unique('cmp-standing');
+  const clearState = async () => {
+    await adminDb.query("DELETE FROM job_schedule WHERE workspace_id IN ('maintenance:standing:active','maintenance:standing')").catch(() => {});
+    await adminDb.query("DELETE FROM sending_upload_reconcile WHERE id = 'standing-evidence-after' OR id = ANY($1::text[])",
+      [[`standing-evidence:${widA}`, `standing-evidence:${widB}`, `standing-evidence:${widC}`]]).catch(() => {});
+  };
+  await clearState();
+  cleanup(t, async () => {
+    await clearState();
+    await adminDb.query('DELETE FROM provider_feedback_history WHERE topic_arn=ANY($1::text[])', [[byoTopic, sharedTopic]]).catch(() => {});
+    for (const w of [widA, widB, widC]) {
+      await adminDb.query('DELETE FROM sending_emails WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM sending_campaigns WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM audience_consent_audit WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM hosted_screen_hourly WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM hosted_health_hourly WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM sending_metrics_hourly WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM sending_metrics_ten_minute WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM hosted_usage_hourly WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM jobs WHERE workspace_id=$1', [w]).catch(() => {});
+      await adminDb.query('DELETE FROM workspaces WHERE id=$1', [w]).catch(() => {});
+    }
+  });
+  await adminDb.query("INSERT INTO provider_feedback_history(topic_arn,region,aws_account_id,kind) VALUES ($1,$2,'111111111111','byo'),($3,$2,'000000000000','shared')", [byoTopic, REGION, sharedTopic]);
+  for (const w of [widA, widB, widC]) {
+    await adminDb.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1)', [w]);
+    await adminDb.query("INSERT INTO ses_installation_settings(workspace_id,installation_id,default_region,enabled_regions) VALUES ($1,$1,$2,jsonb_build_array($2::text))", [w, REGION]);
+    await adminDb.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,tenant_state,aws_account_id) VALUES ($1,$1,'shared',$2,'ready','ready','000000000000')", [w, REGION]);
+    await adminDb.query("INSERT INTO sender_standing(workspace_id,phase,daily_limit,band_limit,evidence_at,computed_at) VALUES ($1,'calibrating',500,500,$2,now()-interval '7 hours')",
+      [w, w === widC ? new Date() : null]);
+  }
+  await adminDb.query("INSERT INTO sending_campaigns(id,workspace_id,draft) VALUES ($1,$2,'{}')", [campA, widA]);
+  // Seed widA with 56 emails spanning 3 UTC days, including a 12-row exact created_at tie straddling page boundaries,
+  // marketing/campaign/clicked/bounced/complained/suppressed/multi-recipient/simulator-only/simulated/BYO/shared rows.
+  const todayMidnight = new Date(); todayMidnight.setUTCHours(0, 0, 0, 0);
+  const ts = (dayOffset: number, minsAfterMidnight: number) => new Date(todayMidnight.getTime() - dayOffset * 86_400_000 + minsAfterMidnight * 60_000);
+  const tieTs = ts(1, 300);
+  for (let i = 1; i <= 56; i++) {
+    const dayOffset = i <= 18 ? 0 : i <= 40 ? 1 : 2;
+    const createdAt = i >= 19 && i <= 30 ? tieTs : ts(dayOffset, 10 + i);
+    const simulated = i === 3 || i === 45;
+    const to = i === 4 ? ['success@simulator.amazonses.com']
+      : i === 5 ? ['success@simulator.amazonses.com', 'real-second@example.net']
+      : i === 6 ? []
+      : [`r${i}@example.net`];
+    const cc = i === 6 ? ['cc-real@example.net'] : [];
+    const topic = i === 7 ? byoTopic : i === 8 ? sharedTopic : null;
+    const campaignId = i % 5 === 0 ? campA : null;
+    const snapshot = i % 4 === 0 ? { kind: 'marketing' } : i % 7 === 0 ? { bulk: true } : { kind: 'transactional' };
+    let status = 'delivered', providerId: string | null = `p-mp-${i}`, outcomes = 3;
+    if (i === 10 || i === 25) { status = 'suppressed'; providerId = null; outcomes = 0; }
+    else if (i === 11 || i === 35) { status = 'bounced'; outcomes = 5; }
+    else if (i === 12 || i === 40) { status = 'complained'; outcomes = 11; }
+    else if (i % 6 === 0) { outcomes = 35; } // accepted + delivered + clicked
+    await adminDb.query(
+      `INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,status,provider_id,event_outcomes,campaign_id,feedback_topic_arn,created_at)
+       VALUES ($1,$2,$3,'fixture','sender@mp.example',$4::jsonb,$5::jsonb,'[]','MP',$6::jsonb,$7,$8,$9,$10,$11,$12,$13)`,
+      [`mp-e-${String(i).padStart(3, '0')}`, widA, REGION, JSON.stringify(to), JSON.stringify(cc), JSON.stringify(snapshot), simulated, status, providerId, outcomes, campaignId, topic, createdAt],
+    );
+  }
+  // Screen and unsubscribe evidence across today and yesterday (including duplicate contact unsubscribes on same day).
+  const todayHour = new Date(todayMidnight.getTime());
+  const yestHour = new Date(todayMidnight.getTime() - 86_400_000 + 3600_000);
+  await adminDb.query("INSERT INTO hosted_screen_hourly(workspace_id,epoch,hour,screened,rejected) VALUES ($1,'-infinity',$2,14,2),($1,'-infinity',$3,20,3)", [widA, todayHour, yestHour]);
+  await adminDb.query(
+    `INSERT INTO audience_consent_audit(id,workspace_id,contact_id,email,status,source,occurred_at) VALUES
+     ($1,$5,'c1','c1@example.net','unsubscribed','footer-confirm',$6),
+     ($2,$5,'c1','c1@example.net','unsubscribed','rfc8058-post',$6),
+     ($3,$5,'c2','c2@example.net','unsubscribed','preferences',$7),
+     ($4,$5,'c3','c3@example.net','unsubscribed','api',$7)`,
+    [unique('au'), unique('au'), unique('au'), unique('au'), widA, new Date(todayMidnight.getTime() + 60_000), new Date(todayMidnight.getTime() - 43_200_000)],
+  );
+  // Seed widB (small due workspace: 4 emails).
+  await adminDb.query(
+    `INSERT INTO sending_emails(id,workspace_id,region,actor_key_id,from_address,to_addresses,cc_addresses,bcc_addresses,subject,snapshot,simulated,status,provider_id,event_outcomes,created_at)
+     SELECT $1||n,$2,$3,'fixture','b@mp.example',jsonb_build_array('b'||n||'@example.net'),'[]','[]','B','{"kind":"transactional"}',false,'delivered','pb-'||n,3,now()-make_interval(mins=>n)
+     FROM generate_series(1,4) n`,
+    [unique('mpb-'), widB, REGION],
+  );
+  // Seed widC (current evidence, crossing complaint pause threshold: 10 complaints / 200 accepted = 5%).
+  await adminDb.query("INSERT INTO hosted_health_hourly(workspace_id,epoch,hour,accepted,bounces,complaints) VALUES ($1,'-infinity',date_trunc('hour',now(),'UTC'),200,0,10)", [widC]);
+
+  const config = loadConfig({
+    PUBLIC_URL: PUBLIC_ORIGIN, BANE_ROOT_SECRET: AUTH_SECRET, MULTI_TENANT: 'true',
+    ACCOUNT_REQUIRED_ACR: 'urn:anomaly:acr:google', ACCOUNT_ISSUER: process.env.ACCOUNT_ISSUER,
+    ACCOUNT_CLIENT_ID: 'fixture', ACCOUNT_CLIENT_PRIVATE_KEY: 'unused-in-session-fixture',
+    ENABLE_LIVE_SES: 'false', DEFAULT_SES_REGION: REGION,
+  });
+
+  // Intercept queries on workClient so we can inject 57014 timeouts deterministically at specific stages.
+  let failOnLimit16 = true, failOnLimit8 = true, failDiscovery = false, failCandidates = false;
+  let sawFallbackTimeout = false;
+  const rawWorkQuery = workClient.query.bind(workClient) as (...args: unknown[]) => unknown;
+  (workClient as unknown as { query: (...args: unknown[]) => unknown }).query = (...args: unknown[]) => {
+    const first = args[0], text = typeof first === 'string' ? first : (first as { text?: string } | null)?.text ?? '';
+    const values = Array.isArray(args[1]) ? args[1] : (first as { values?: unknown[] } | null)?.values ?? [];
+    if (text.includes("set_config('statement_timeout'") && values.includes('15000ms')) sawFallbackTimeout = true;
+    if (failOnLimit16 && text.includes('WITH page AS MATERIALIZED') && values.includes(16)) {
+      failOnLimit16 = false;
+      return Promise.reject(Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }));
+    }
+    if (failOnLimit8 && text.includes('WITH page AS MATERIALIZED') && values.includes(8)) {
+      failOnLimit8 = false;
+      return Promise.reject(Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }));
+    }
+    if (failDiscovery && text.includes('LEFT JOIN sending_upload_reconcile cp')) {
+      return Promise.reject(Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }));
+    }
+    if (failCandidates && text.includes('FROM c JOIN provider_connections pc')) {
+      return Promise.reject(Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }));
+    }
+    return rawWorkQuery(...args);
+  };
+  const runtime = { db: drizzle(workClient), config, storage: {} as never } as import('./src/core/types.js').Runtime;
+
+  // 1. Multi-page parity across ties, forced halving (16 -> 8 -> 5 = minPageRows + fallbackReadTimeoutMs), and checkpoint resume.
+  let ticks = 0;
+  let res: Awaited<ReturnType<typeof refreshStanding>> = { evaluated: 0, changed: 0, more: true };
+  while (res.more && ticks < 30) {
+    res = await refreshStanding(runtime, { only: widA, evidence: { pageRows: 16, minPageRows: 5, budgetMs: 0, sliceMs: 0, readTimeoutMs: 5000, fallbackReadTimeoutMs: 15000 } });
+    ticks++;
+    if (ticks <= 3) {
+      assert.equal(res.more, true, `Tick ${ticks} with 0 ms budget must checkpoint mid-scan.`);
+      const cpRow = (await adminDb.query('SELECT after FROM sending_upload_reconcile WHERE id=$1', [`standing-evidence:${widA}`])).rows[0];
+      assert.ok(cpRow, `Checkpoint must be persisted in sending_upload_reconcile after tick ${ticks}.`);
+      const cp = JSON.parse(cpRow.after as string) as { pageSize: number; cursor: { at: string; id: string } | null };
+      if (ticks === 1) assert.equal(cp.pageSize, 8, 'First 57014 must halve pageSize 16 -> 8 and persist it.');
+      if (ticks === 2) assert.equal(cp.pageSize, 5, 'Second 57014 must halve pageSize 8 -> 5 (minPageRows) and persist it.');
+      if (ticks === 3) {
+        assert.equal(cp.pageSize, 5);
+        assert.ok(cp.cursor, 'Tick 3 at minPageRows must succeed under fallbackReadTimeoutMs and record keyset cursor.');
+      }
+    }
+  }
+  assert.ok(ticks >= 3, `Expected >= 3 multi-page resume ticks, got ${ticks}.`);
+  assert.equal(res.more, undefined, 'widA must finish cleanly.');
+  assert.equal(sawFallbackTimeout, true, 'At minPageRows, scan must escalate to fallbackReadTimeoutMs.');
+  assert.equal((await adminDb.query('SELECT 1 FROM sending_upload_reconcile WHERE id=$1', [`standing-evidence:${widA}`])).rowCount, 0, 'Checkpoint must be deleted on commit.');
+  // Exact count parity against ground-truth hosted_real_cost(...) > 0 query across every column.
+  const actual = (await adminDb.query(
+    `SELECT to_char(day,'YYYY-MM-DD') AS day,emails,accepted,delivered,bounced,first_sends,first_bounced,complained,screened,rejected,suppressed,marketing_delivered,unsubscribed,clicked
+     FROM sender_score_daily WHERE workspace_id=$1 ORDER BY day`, [widA],
+  )).rows;
+  const expected = (await adminDb.query(
+    `WITH mail AS (
+       SELECT (e.created_at AT TIME ZONE 'UTC')::date AS day,
+         count(*)::int AS emails,
+         count(*) FILTER (WHERE e.status<>'suppressed' AND (e.provider_id IS NOT NULL OR e.status IN ('accepted','sent','delivered','bounced','complained','delayed') OR (e.event_outcomes & 1)<>0))::int AS accepted,
+         count(*) FILTER (WHERE e.status='delivered' OR (e.event_outcomes & 2)<>0)::int AS delivered,
+         count(*) FILTER (WHERE e.status='bounced' OR (e.event_outcomes & 4)<>0)::int AS bounced,
+         count(*) FILTER (WHERE e.campaign_id IS NOT NULL AND e.status<>'suppressed' AND (e.provider_id IS NOT NULL OR e.status IN ('accepted','sent','delivered','bounced','complained','delayed') OR (e.event_outcomes & 1)<>0))::int AS first_sends,
+         count(*) FILTER (WHERE e.campaign_id IS NOT NULL AND (e.status='bounced' OR (e.event_outcomes & 4)<>0))::int AS first_bounced,
+         count(*) FILTER (WHERE e.status='complained' OR (e.event_outcomes & 8)<>0)::int AS complained,
+         count(*) FILTER (WHERE e.status='suppressed' AND e.campaign_id IS NOT NULL)::int AS suppressed,
+         count(*) FILTER (WHERE (e.status='delivered' OR (e.event_outcomes & 2)<>0) AND coalesce(e.snapshot->>'kind'='marketing' OR e.campaign_id IS NOT NULL OR e.snapshot ? 'bulk', false))::int AS marketing_delivered,
+         count(*) FILTER (WHERE (e.event_outcomes & 32)<>0 AND coalesce(e.snapshot->>'kind'='marketing' OR e.campaign_id IS NOT NULL OR e.snapshot ? 'bulk', false))::int AS clicked
+       FROM sending_emails e
+       WHERE e.workspace_id=$1 AND NOT e.simulated AND hosted_real_cost(e.to_addresses || e.cc_addresses || e.bcc_addresses) > 0
+         AND (e.feedback_topic_arn IS NULL OR EXISTS (SELECT FROM provider_feedback_history h WHERE h.topic_arn=e.feedback_topic_arn AND h.kind='shared'))
+       GROUP BY 1
+     ), sc AS (
+       SELECT (v.hour AT TIME ZONE 'UTC')::date AS day, sum(v.screened)::int AS screened, sum(v.rejected)::int AS rejected
+       FROM hosted_screen_hourly v WHERE v.workspace_id=$1 GROUP BY 1
+     ), un AS (
+       SELECT day, count(*)::int AS unsubscribed FROM (
+         SELECT DISTINCT (a.occurred_at AT TIME ZONE 'UTC')::date AS day, a.contact_id
+         FROM audience_consent_audit a WHERE a.workspace_id=$1 AND a.status='unsubscribed'
+           AND a.source IN ('footer-confirm','rfc8058-post','ses-subscription','preferences')
+       ) p GROUP BY 1
+     ), all_days AS (SELECT day FROM mail UNION SELECT day FROM sc UNION SELECT day FROM un)
+     SELECT to_char(d.day,'YYYY-MM-DD') AS day,
+       coalesce(m.emails,0)::int AS emails, coalesce(m.accepted,0)::int AS accepted, coalesce(m.delivered,0)::int AS delivered,
+       coalesce(m.bounced,0)::int AS bounced, coalesce(m.first_sends,0)::int AS first_sends, coalesce(m.first_bounced,0)::int AS first_bounced,
+       coalesce(m.complained,0)::int AS complained, coalesce(s.screened,0)::int AS screened, coalesce(s.rejected,0)::int AS rejected,
+       coalesce(m.suppressed,0)::int AS suppressed, coalesce(m.marketing_delivered,0)::int AS marketing_delivered,
+       coalesce(u.unsubscribed,0)::int AS unsubscribed, coalesce(m.clicked,0)::int AS clicked
+     FROM all_days d LEFT JOIN mail m USING (day) LEFT JOIN sc s USING (day) LEFT JOIN un u USING (day) ORDER BY d.day`,
+    [widA],
+  )).rows;
+  assert.deepEqual(actual, expected, 'Multi-page evidence counts must match hosted_real_cost ground truth exactly.');
+
+  // 2. Upper fence on screen/unsub: resuming a checkpoint fenced before today's UTC midnight must not create a today row with emails = 0.
+  const yestKey = ts(1, 0).toISOString().slice(0, 10), todayKey = todayMidnight.toISOString().slice(0, 10);
+  const fencedUpper = new Date(todayMidnight.getTime() - 5_000).toISOString();
+  const fencedSince = new Date(todayMidnight.getTime() - 31 * 86_400_000).toISOString();
+  await adminDb.query('DELETE FROM sender_score_daily WHERE workspace_id=$1', [widA]);
+  await adminDb.query('UPDATE sender_standing SET evidence_at=NULL WHERE workspace_id=$1', [widA]);
+  await adminDb.query(
+    `INSERT INTO sending_upload_reconcile(id,after) VALUES ($1,$2) ON CONFLICT(id) DO UPDATE SET after=excluded.after`,
+    [`standing-evidence:${widA}`, JSON.stringify({
+      v: 1, since: fencedSince, upperAt: fencedUpper, fence: null, cursor: null,
+      mailDone: true, hasScreen: true, hasUnsub: true, pageSize: 16,
+      days: { [yestKey]: { day: yestKey, emails: 1, accepted: 1, delivered: 1, bounced: 0, first_sends: 0, first_bounced: 0, complained: 0, screened: 0, rejected: 0, suppressed: 0, marketing_delivered: 0, unsubscribed: 0, clicked: 0 } },
+      updatedAt: new Date().toISOString(),
+    })],
+  );
+  await refreshStanding(runtime, { only: widA });
+  const fencedRows = (await adminDb.query("SELECT to_char(day,'YYYY-MM-DD') AS day,emails,screened,rejected,unsubscribed FROM sender_score_daily WHERE workspace_id=$1 ORDER BY day", [widA])).rows;
+  const fencedToday = fencedRows.find(r => r.day === todayKey);
+  assert.equal(fencedToday?.screened ?? 0, 0, 'Screen rows after cp.upperAt must not bleed into today.');
+  assert.equal(fencedToday?.rejected ?? 0, 0, 'Rejected rows after cp.upperAt must not bleed into today.');
+  assert.equal(fencedToday?.unsubscribed ?? 0, 0, 'Unsubscribe rows after cp.upperAt must not bleed into today.');
+  const fencedYest = fencedRows.find(r => r.day === yestKey);
+  assert.deepEqual({ screened: fencedYest?.screened, rejected: fencedYest?.rejected, unsubscribed: fencedYest?.unsubscribed }, { screened: 20, rejected: 3, unsubscribed: 1 });
+
+  // 3. Fair rotation & no head-of-line blocking: Pass 1 pauses widC on Tick 1 before widA finishes scanning,
+  // and widA rotates behind widB on Tick 2 so widB finishes without waiting for widA.
+  await adminDb.query("UPDATE sender_standing SET evidence_at=now() WHERE workspace_id <> ALL($1::text[]) AND (evidence_at IS NULL OR evidence_at < now() - interval '1 hour')", [[widA, widB, widC]]);
+  await adminDb.query("UPDATE sender_standing SET evidence_at=NULL, computed_at=now()-interval '7 hours' WHERE workspace_id=ANY($1::text[])", [[widA, widB]]);
+  await adminDb.query('DELETE FROM sender_score_daily WHERE workspace_id=ANY($1::text[])', [[widA, widB]]);
+  await clearState();
+  const tick1 = await refreshStanding(runtime, { evidence: { pageRows: 10, minPageRows: 5, budgetMs: 0, sliceMs: 0 } });
+  assert.equal(tick1.more, true);
+  // widC must already be paused on Tick 1 (Pass 1 runs before evidence scans).
+  const widCAfter1 = (await adminDb.query("SELECT s.step, pc.paused_at IS NOT NULL AS paused FROM sender_standing s JOIN provider_connections pc ON pc.workspace_id=s.workspace_id AND pc.kind='shared' WHERE s.workspace_id=$1", [widC])).rows[0];
+  assert.deepEqual(widCAfter1, { step: 'pause', paused: true }, 'Current-evidence pause must apply on Tick 1 without waiting for widA scan.');
+  // widA scanned 1 page and rotated cursor past widA; widB has not run yet.
+  const evAfter1 = (await adminDb.query('SELECT workspace_id, evidence_at IS NOT NULL AS done FROM sender_standing WHERE workspace_id=ANY($1::text[]) ORDER BY workspace_id', [[widA, widB]])).rows;
+  assert.deepEqual(evAfter1, [{ workspace_id: widA, done: false }, { workspace_id: widB, done: false }]);
+  const tick2 = await refreshStanding(runtime, { evidence: { pageRows: 10, minPageRows: 5, budgetMs: 0, sliceMs: 0 } });
+  // On Tick 2, widB was rotated ahead of incomplete widA and completes on Tick 2!
+  const evAfter2 = (await adminDb.query('SELECT workspace_id, evidence_at IS NOT NULL AS done FROM sender_standing WHERE workspace_id=ANY($1::text[]) ORDER BY workspace_id', [[widA, widB]])).rows;
+  assert.deepEqual(evAfter2, [{ workspace_id: widA, done: false }, { workspace_id: widB, done: true }], 'widB must complete on Tick 2 ahead of rotated incomplete widA.');
+  assert.equal((await adminDb.query('SELECT sum(emails)::int AS n FROM sender_score_daily WHERE workspace_id=$1', [widB])).rows[0].n, 4);
+  // Remaining ticks complete widA cleanly with exact parity and reset rotation cursor.
+  let rotRes = tick2, rotTicks = 2;
+  while (rotRes.more && rotTicks < 20) {
+    rotRes = await refreshStanding(runtime, { evidence: { pageRows: 10, minPageRows: 5, budgetMs: 0, sliceMs: 0 } });
+    rotTicks++;
+  }
+  assert.equal(rotRes.more, undefined);
+  const actualAfterRot = (await adminDb.query(
+    `SELECT to_char(day,'YYYY-MM-DD') AS day,emails,accepted,delivered,bounced,first_sends,first_bounced,complained,screened,rejected,suppressed,marketing_delivered,unsubscribed,clicked
+     FROM sender_score_daily WHERE workspace_id=$1 ORDER BY day`, [widA],
+  )).rows;
+  assert.deepEqual(actualAfterRot, expected);
+
+  // 4. 57014 resilience in discovery and candidates: neither aborts the run; discovery timeout still lets Pass 1 pause widB.
+  await adminDb.query("INSERT INTO hosted_health_hourly(workspace_id,epoch,hour,accepted,bounces,complaints) VALUES ($1,'-infinity',date_trunc('hour',now(),'UTC'),200,0,10)", [widB]);
+  await adminDb.query('UPDATE sender_standing SET evidence_at=NULL WHERE workspace_id=$1', [widB]);
+  failDiscovery = true;
+  const discRes = await refreshStanding(runtime, { evidence: { readTimeoutMs: 500, fallbackReadTimeoutMs: 500 } });
+  failDiscovery = false;
+  assert.equal(discRes.more, true, 'Discovery 57014 must yield cleanly with more: true.');
+  const widBPaused = (await adminDb.query("SELECT step FROM sender_standing WHERE workspace_id=$1", [widB])).rows[0]?.step;
+  assert.equal(widBPaused, 'pause', 'Pass 1 pause on widB must succeed even when evidence discovery times out with 57014.');
+
+  failCandidates = true;
+  await refreshStanding(runtime, { evidence: { readTimeoutMs: 500, fallbackReadTimeoutMs: 500 } });
+  failCandidates = false;
+  const widBEvDone = (await adminDb.query('SELECT evidence_at IS NOT NULL AS done FROM sender_standing WHERE workspace_id=$1', [widB])).rows[0]?.done;
+  assert.equal(widBEvDone, true, 'Candidates 57014 must yield cleanly and still allow evidence refresh to complete.');
 });
