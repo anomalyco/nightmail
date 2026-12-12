@@ -9,16 +9,17 @@ import { ApiError } from './errors.js';
  * holds one of the database's few connections for up to the proxy's 60 seconds, beside sending: past its limit it is
  * refused instead, and the caller narrows it.
  */
-export type ReadBudget = { seconds: number; refusal: () => ApiError };
+export type ReadBudget = { seconds: number; refusal: () => ApiError; locksRows?: boolean };
 /** A list or aggregate the caller can narrow (Logs, listEmails, metrics, campaign counts, inbound lists). */
 export const readLimit = (seconds: number): ReadBudget => ({ seconds,
   refusal: () => new ApiError(422, 'READ_TOO_LARGE', `This request is too broad to answer within ${seconds} seconds. Narrow the dates or filters.`) });
 /** The OpenAPI description of that refusal, for the routes that take a budget. */
 export const readLimitNote = (seconds: number) => `Each statement stops after ${seconds} seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.`;
 /**
- * One read-only transaction whose every statement stops after the budget's seconds (SET LOCAL statement_timeout), so a
+ * One transaction whose every statement stops after the budget's seconds (SET LOCAL statement_timeout), so a
  * slow read is refused (SQLSTATE 57014 becomes the budget's refusal) instead of holding its connection. Costs BEGIN,
- * SET and COMMIT: three round trips on the read's own connection.
+ * SET and COMMIT: three round trips on the read's own connection. Default to READ ONLY; even SELECT FOR SHARE
+ * needs READ WRITE, including when a function called by the query takes the lock.
  */
 export async function budgetedRead<T>(db: Runtime['db'], work: (tx: DbExecutor) => Promise<T>, budget: ReadBudget, isolationLevel?: 'repeatable read'): Promise<T> {
   if (!Number.isInteger(budget.seconds) || budget.seconds < 1) throw new Error('A read budget is a whole number of seconds.');
@@ -26,7 +27,7 @@ export async function budgetedRead<T>(db: Runtime['db'], work: (tx: DbExecutor) 
     return await db.transaction(async tx => {
       await tx.execute(sql.raw(`SET LOCAL statement_timeout = '${budget.seconds}s'`));
       return work(tx);
-    }, { accessMode: 'read only', ...(isolationLevel && { isolationLevel }) });
+    }, { accessMode: budget.locksRows ? 'read write' : 'read only', ...(isolationLevel && { isolationLevel }) });
   } catch (error) {
     if (statementTimedOut(error)) throw budget.refusal();
     throw error;
