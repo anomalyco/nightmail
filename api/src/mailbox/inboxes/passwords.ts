@@ -7,6 +7,7 @@ import { ApiError, denied, errors, fullAccessRefusal, type Required } from '../.
 import { id, isoTime, json, response, security } from '../../core/http.js';
 import type { App, Ctx, MailboxAccess } from '../../core/types.js';
 import { inboxStoreReady } from '../objects.js';
+import { enqueueSentBackfill } from '../send.js';
 
 export function passwordDigest(pepper: string, value: string) {
   return createHmac('sha256', hkdfSync('sha256', pepper, '', 'bane:protocol-password:v1', 32))
@@ -71,6 +72,7 @@ export function registerInboxPasswords(app: App, access: (c: Ctx) => MailboxAcce
       if (!inboxStoreReady(c.env)) throw new ApiError(503, 'INBOXES_UNAVAILABLE', 'Mail app access is not enabled on this deployment yet.');
       // A permanent address keeps its mail from its first password on (migration 632 inbox_keep_for_mail_apps), in the
       // transaction that issues it: refused or rolled back, the address stays as it was.
+      let backfillQueued = false;
       const { rows } = await c.env.db.transaction(async tx => {
         const { rows: [kept] } = await tx.execute<{ state: 'ready' | 'policy' | 'unavailable' }>(sql`SELECT inbox_keep_for_mail_apps(${wid},${bid},${c.env.config.multiTenant}) AS state`);
         if (kept?.state === 'policy') throw new ApiError(409, 'BYO_KEPT_POLICY_REQUIRED', 'Update the BYO receiving stack to kept-v1 and have the installation operator verify the binding before opening an address in a mail app.');
@@ -84,8 +86,18 @@ export function registerInboxPasswords(app: App, access: (c: Ctx) => MailboxAcce
             'INBOX_UNAVAILABLE',
             'Choose a permanent address or a persistent inbox with fewer than 20 app passwords. An expiring or sandbox inbox and a temporary address can’t open in a mail app.',
           );
+        const { rows: [unarchived] } = await tx.execute<{ any: boolean }>(sql`SELECT EXISTS(
+          SELECT 1 FROM mail_messages m
+          JOIN mailbox_messages l ON l.mailbox_id=${bid} AND l.message_id=m.id AND l.held_reason IS NULL
+          JOIN inbox_entries e ON e.inbox_id=${bid} AND e.message_id=m.id
+          WHERE m.workspace_id=${wid} AND m.sender_mailbox_id=${bid} AND m.direction='outbound' AND (m.raw_key IS NULL OR m.raw_bucket IS NULL)
+        ) AS any`);
+        if (unarchived?.any) backfillQueued = await enqueueSentBackfill(tx, wid, bid);
         return issued;
       });
+      if (backfillQueued) {
+        try { await c.env.wake?.(1); } catch { /* Durable. */ }
+      }
       c.header('Cache-Control', 'no-store');
       return c.json({ id: kid, name: q.name, protocols, password, createdAt: rows[0]!.created }, 201);
     },

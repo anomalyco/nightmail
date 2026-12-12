@@ -436,6 +436,17 @@ async fn refusal(r: reqwest::Response) -> (u16, String) {
         error["code"].as_str().unwrap_or_default().to_owned(),
     )
 }
+/// The IMAP answer to a refused body or header read: 509 is the inbox's download cap (migration 297),
+/// 404 is a permanently missing body, 413 is a message too large to serve inline, and anything else is
+/// a transient backend failure.
+fn body_error(status: u16) -> store::Error {
+    match status {
+        509 => store::Error::DownloadLimit,
+        404 => store::Error::BodyMissing,
+        413 => store::Error::Limit,
+        _ => store::Error::Unavailable,
+    }
+}
 /// The IMAP answer to a refused call: the API's code where it names one, else its status.
 fn store_error(status: u16, code: &str) -> store::Error {
     match code {
@@ -1235,7 +1246,7 @@ impl MailStore for Store {
         let raw = self
             .api
             .call(self.body(p, e.uid, true)?)
-            .map_err(|_| store::Error::Unavailable)?;
+            .map_err(body_error)?;
         let mut entry = e.clone();
         entry.raw = raw.into();
         if entry.raw.len() <= 8192 {
@@ -1265,14 +1276,7 @@ impl MailStore for Store {
         let raw = self
             .api
             .call(self.body(p, e.uid, false)?)
-            // 509: the API's fair-use download cap for this inbox (migration 297).
-            .map_err(|s| {
-                if s == 509 {
-                    store::Error::DownloadLimit
-                } else {
-                    store::Error::Unavailable
-                }
-            })?;
+            .map_err(body_error)?;
         if raw.len() != e.size {
             return Err(store::Error::Unavailable);
         }
@@ -2848,5 +2852,17 @@ mod tests {
         store.deadline = Instant::now() + COMMAND;
         assert!(change(&mut store).is_ok());
         assert_eq!(script.mutations.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn body_errors_distinguish_permanent_missing_and_oversize_from_unavailable() {
+        assert!(matches!(body_error(404), store::Error::BodyMissing));
+        assert_eq!(
+            body_error(404).to_string(),
+            "[CANNOT] Message body no longer available"
+        );
+        assert!(matches!(body_error(413), store::Error::Limit));
+        assert!(matches!(body_error(509), store::Error::DownloadLimit));
+        assert!(matches!(body_error(503), store::Error::Unavailable));
     }
 }

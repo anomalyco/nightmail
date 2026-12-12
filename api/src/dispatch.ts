@@ -43,7 +43,7 @@ export function resolveJobHandler(type: string): Promise<JobHandler | undefined>
     if (type === 'mailbox.webhook' || type==='mailbox.fanout' || type==='mailbox.resumeDeliveries') return (await import('./mailbox/events.js')).mailboxEventJobs[type];
     if (type === 'mailbox.syncOutbound') return async runtime=>{await (await import('./mailbox/send.js')).syncOutboundMessages(runtime);};
     if (type === 'mailbox.reconcile' || type === 'maintenance.domainDns') return (await import('./mailbox/setup.js')).mailboxSetupJobs[type];
-    if (type.startsWith('mailbox.') || type==='mail.deleteObjects' || type==='mail.archiveSent') return (await import('./mailbox/ingest/pipeline.js')).mailboxIngestJobs[type];
+    if (type.startsWith('mailbox.') || type==='mail.deleteObjects' || type==='mail.archiveSent' || type==='mail.backfillSent') return (await import('./mailbox/ingest/pipeline.js')).mailboxIngestJobs[type];
     if (type === 'hosted.trusted') return (await import('./ses/trusted-pool.js')).trustedProvision;
     if (type === 'byo.verify') return (await import('./ses/byo/connections.js')).byoVerifyJob;
     if (type === 'tenant.provision') return (await import('./ses/byo/connections.js')).tenantJob;

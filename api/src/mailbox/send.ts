@@ -18,7 +18,8 @@ import { actorJson, admission, admitted, type Admitted, type Refused } from '../
 import { claimReceives, claimSends, connectionReady, poolReceives } from '../core/states.js';
 import { mailAttachments, mailboxAddresses, mailboxDomains, mailboxes, mailboxMessages, mailMessages, mailThreads, type MailAddress, type SendLimits } from '../db/mailbox.js';
 import { recordEvents, mailboxEventCtes } from './events.js';
-import { hostedMailBucket, isS3Bucket, mailKey, readMailBytes, sentMailKey, withMailObjects } from './objects.js';
+import { boundMailBucket, hostedMailBucket, isS3Bucket, mailKey, readMailBytes, sentMailKey, withMailObjects } from './objects.js';
+import { ZodError } from 'zod';
 import { readableMailboxKey } from './setup.js';
 import { attachToMailboxes, htmlToPlain, messageIdList, normalizeSubject, permanentMailbox, replyOnlyInbox, sesMessageId, snippetOf, type Scope } from './store.js';
 import type { SendRequest } from '../sending/schemas.js';
@@ -130,16 +131,130 @@ export async function archiveMailboxFiles(runtime:Runtime,wid:string,messageId:s
     DELETE FROM sending_attachment_links l USING copied c WHERE l.workspace_id=${wid} AND l.owner_type='mailbox' AND l.owner_id=c.id`);
 }
 export async function finishMailboxArchive(runtime:Runtime,wid:string,messageId:string){
-  try{await archiveSentMessage(runtime,wid,messageId);}catch{log('warn',{code:'MAILBOX_ARCHIVE_DEFERRED',messageId});}
+  try{await archiveSentMessage(runtime,wid,messageId,{inline:true});}catch{log('warn',{code:'MAILBOX_ARCHIVE_DEFERRED',messageId});}
+}
+
+function isMissingMailObject(error: unknown): boolean {
+  if (error instanceof ApiError) {
+    return error.code === 'MAILBOX_OBJECT_NOT_FOUND' || error.code === 'ATTACHMENT_STORAGE_UNAVAILABLE';
+  }
+  return error instanceof Error && (error.name === 'NoSuchKey' || error.name === 'NotFound');
+}
+
+/** Resolve the kept raw-object bucket for a permanent mail-app mailbox (same placement rules as mailboxRequests for
+ *  lifecycle='kept'). Returns null when the mailbox is not permanent + retention_mode='forever' or has no store. */
+async function keptSentPlacement(runtime: Runtime, wid: string, bid: string, domainId: string | null) {
+  const hostedSentBucket = hostedMailBucket(runtime, 'kept');
+  const bucket = runtime.config.multiTenant
+    ? sql`(SELECT CASE c.kind WHEN 'shared' THEN ${hostedSentBucket ? sql`${hostedSentBucket}::text` : sql`p.inbound_bucket`} ELSE r.bucket END FROM provider_connections c
+        LEFT JOIN provider_pool_regions p ON p.region=c.region AND p.aws_account_id=c.aws_account_id
+        LEFT JOIN mailbox_regions r ON r.region=c.region AND r.workspace_id=c.workspace_id AND r.account_id=c.aws_account_id
+        WHERE c.workspace_id=d.workspace_id AND c.region=d.region AND ${connectionReady(sql`c`)})`
+    : sql`(SELECT r.bucket FROM mailbox_regions r WHERE r.region=d.region AND r.workspace_id=d.workspace_id)`;
+  const hosted = runtime.config.multiTenant;
+  const archive = hosted
+    ? sql`CASE WHEN pin.name IS NULL THEN ${bucket} WHEN pin.inbound_bucket IS NOT NULL THEN coalesce(${hostedSentBucket}::text,pin.inbound_bucket) END`
+    : bucket;
+  const { rows: [row] } = await runtime.db.execute<{ region: string | null; bucket: string | null }>(sql`
+    SELECT d.region, ${archive} AS bucket
+    FROM mailboxes b
+    LEFT JOIN mailbox_domains d ON d.id=coalesce(${domainId}::text, b.domain_id) AND d.workspace_id=b.workspace_id
+    ${hosted ? sql`LEFT JOIN LATERAL (${pinnedMailboxPlacement(runtime, wid, sql`d.domain_id`, sql`d.region`)}) pin ON d.id IS NOT NULL` : sql``}
+    WHERE b.workspace_id=${wid} AND b.id=${bid}
+      AND b.retention_mode='forever' AND b.expires_at IS NULL AND b.delete_after IS NULL`);
+  if (!row) return null;
+  const resolved = row.bucket ?? boundMailBucket(runtime) ?? (!runtime.config.multiTenant ? 'local:' : null);
+  if (!resolved) return null;
+  return { bucket: resolved, region: row.region };
+}
+
+/** Idempotently enqueue the per-inbox Sent backfill coordinator job. Deduped by job ID so repeated
+ *  app-password creations or IMAP SELECTs do not enqueue duplicate work. Returns true if a new job was inserted. */
+export async function enqueueSentBackfill(db: DbExecutor, wid: string, inboxId: string): Promise<boolean> {
+  const { rowCount } = await db.execute(sql`
+    INSERT INTO jobs(id, type, workspace_id, payload)
+    VALUES (${'backfill-sent:' + inboxId}, 'mail.backfillSent', ${wid}, jsonb_build_object('inboxId', ${inboxId}::text))
+    ON CONFLICT (id) DO NOTHING`);
+  return (rowCount ?? 0) > 0;
+}
+
+const BACKFILL_SENT_PAGE = 100;
+
+/** Bounded batch coordinator for older unarchived Sent mail of a mail-app-enabled inbox: fans out up to 100
+ *  individual idempotent `mail.archiveSent` jobs per turn in chronological order and chains itself while more remain. */
+export async function backfillSentMessages(runtime: Runtime, wid: string, payload: Record<string, unknown>) {
+  const inboxId = typeof payload.inboxId === 'string' ? payload.inboxId : '';
+  if (!inboxId) return;
+  const { rows: [box] } = await runtime.db.execute<{ ok: boolean }>(sql`
+    SELECT (retention_mode='forever' AND expires_at IS NULL AND delete_after IS NULL) AS ok
+    FROM mailboxes WHERE workspace_id=${wid} AND id=${inboxId}`);
+  if (!box?.ok) return;
+  const afterAt = typeof payload.afterAt === 'string' ? payload.afterAt : null;
+  const afterId = typeof payload.afterId === 'string' ? payload.afterId : null;
+  const { rows } = await runtime.db.execute<{ id: string; received_at: string }>(sql`
+    SELECT m.id, m.received_at::text AS received_at
+    FROM mail_messages m
+    JOIN mailbox_messages l ON l.mailbox_id=${inboxId} AND l.message_id=m.id AND l.held_reason IS NULL
+    JOIN inbox_entries e ON e.inbox_id=${inboxId} AND e.message_id=m.id
+    WHERE m.workspace_id=${wid} AND m.sender_mailbox_id=${inboxId} AND m.direction='outbound'
+      AND (m.raw_key IS NULL OR m.raw_bucket IS NULL)
+      AND (${afterId}::text IS NULL OR (m.received_at, m.id) > (${afterAt}::timestamptz, ${afterId}::text))
+    GROUP BY m.id, m.received_at
+    ORDER BY m.received_at ASC, m.id ASC
+    LIMIT ${BACKFILL_SENT_PAGE}`);
+  if (!rows.length) return;
+  const ids = rows.map(r => r.id);
+  const { rowCount: enqueued } = await runtime.db.execute(sql`
+    INSERT INTO jobs(id, type, workspace_id, payload)
+    SELECT 'archive:' || id, 'mail.archiveSent', ${wid}, jsonb_build_object('messageId', id)
+    FROM unnest(${sql.param(ids)}::text[]) AS id
+    ON CONFLICT (id) DO NOTHING`);
+  let wakes = enqueued ?? 0;
+  if (rows.length === BACKFILL_SENT_PAGE) {
+    const last = rows[rows.length - 1]!;
+    const { rowCount: nextQueued } = await runtime.db.execute(sql`
+      INSERT INTO jobs(id, type, workspace_id, payload)
+      VALUES (
+        ${'backfill-sent:' + inboxId + ':' + last.id},
+        'mail.backfillSent',
+        ${wid},
+        jsonb_build_object('inboxId', ${inboxId}::text, 'afterAt', ${last.received_at}::text, 'afterId', ${last.id}::text)
+      )
+      ON CONFLICT (id) DO NOTHING`);
+    wakes += nextQueued ?? 0;
+  }
+  if (wakes > 0) {
+    try { await runtime.wake?.(wakes); } catch { /* Durable. */ }
+  }
 }
 
 /** Render the accepted reply, never resubmit it. The send transaction enqueues a retry
- * before commit. Both the object name and its bytes are stable on replay. */
-export async function archiveSentMessage(runtime:Runtime,wid:string,mid:string){
-  await archiveMailboxFiles(runtime,wid,mid);
+ * before commit, and mail-app backfills reuse this exact path for older lifecycle='default' Sent mail.
+ * Both the object name and its bytes are stable on replay; a permanently unarchivable message
+ * (missing attachment object, oversize, or unencodable metadata) is skipped without storing a partial copy. */
+export async function archiveSentMessage(runtime:Runtime,wid:string,mid:string,options?:{inline?:boolean}){
+  try {
+    await archiveMailboxFiles(runtime,wid,mid);
+  } catch (error) {
+    if (!options?.inline && (isMissingMailObject(error) || (error instanceof ApiError && error.status === 404))) {
+      log('warn', { code: 'MAILBOX_ARCHIVE_UNARCHIVABLE', workspaceId: wid, messageId: mid, reason: 'missing_upload' });
+      return;
+    }
+    throw error;
+  }
   const [m]=await runtime.db.select().from(mailMessages).where(and(eq(mailMessages.id,mid),eq(mailMessages.workspaceId,wid),eq(mailMessages.direction,'outbound')));
-  if(!m?.rawBucket||!m.senderMailboxId||!m.region||m.rawKey||m.lifecycle==='default')return;
-  const key=isS3Bucket(m.rawBucket)?`workspaces/${wid}/raw/sent/${mid}.eml`:mailKey(wid,m.lifecycle==='kept'?'kept':'ephemeral',m.senderMailboxId,mid);
+  if(!m||!m.senderMailboxId||m.rawKey)return;
+  const isBackfill=m.lifecycle==='default'||!m.rawBucket;
+  let targetBucket=m.rawBucket,region=m.region;
+  if(isBackfill){
+    const placement=await keptSentPlacement(runtime,wid,m.senderMailboxId,m.domainId);
+    if(!placement)return;
+    targetBucket=placement.bucket;
+    region=region??placement.region;
+  }
+  if(!targetBucket||(isS3Bucket(targetBucket)&&!region))return;
+  const targetLifecycle=m.lifecycle==='default'?'kept':m.lifecycle;
+  const key=isS3Bucket(targetBucket)?`workspaces/${wid}/raw/sent/${mid}.eml`:mailKey(wid,targetLifecycle==='kept'?'kept':'ephemeral',m.senderMailboxId,mid);
   const files=await runtime.db.select().from(mailAttachments).where(and(eq(mailAttachments.workspaceId,wid),eq(mailAttachments.messageId,mid))).orderBy(mailAttachments.id);
   const {inlineMessage}=await import('../sending/mime.js');
   // Its peak, reserved from the isolate's budget (isolate-memory.ts): the files, then the Sent message built from them
@@ -147,24 +262,128 @@ export async function archiveSentMessage(runtime:Runtime,wid:string,mid:string){
   // strings. The files are let go before the message is stored. To R2 it streams, so there is no third copy; an S3
   // client may copy the message it is handed, so there the peak is two messages. The files' own archive above held its
   // share and is done.
-  const fileBytes=files.reduce((n,f)=>n+f.sizeBytes,0),bodyChars=(m.html?.length??0)+(m.text?.length??0),streamed=m.rawBucket.startsWith('r2:');
-  await withMemory(fileBytes*(streamed?2.45:2.85)+bodyChars*(streamed?12:21)+1024*1024,()=>withMailObjects(runtime,wid,m.region!,m.rawBucket!,async objects=>{
-    const parts=[];let total=0;
-    for(const f of files){
-      if(f.bucket!==m.rawBucket||(total+=f.sizeBytes)>MAX_TOTAL_ATTACHMENT_BYTES)throw new Error('Invalid Sent attachment binding');
-      const object=await objects.get(f.storageKey);if(!object)throw new Error('Missing Sent attachment');
-      parts.push({FileName:f.filename,ContentType:f.contentType,ContentId:f.contentId??undefined,ContentDisposition:f.disposition==='inline'?'INLINE' as const:'ATTACHMENT' as const,RawContent:await readMailBytes(object,f.sizeBytes,MAX_TOTAL_ATTACHMENT_BYTES)});
+  const fileBytes=files.reduce((n,f)=>n+f.sizeBytes,0),bodyChars=(m.html?.length??0)+(m.text?.length??0),streamed=targetBucket.startsWith('r2:');
+  const reservation=fileBytes*(streamed?2.45:2.85)+bodyChars*(streamed?12:21)+1024*1024;
+  if(fileBytes>MAX_TOTAL_ATTACHMENT_BYTES||reservation>SEND_LIMITS.isolateWorkingBytes){
+    log('warn',{code:'MAILBOX_ARCHIVE_UNARCHIVABLE',workspaceId:wid,messageId:mid,reason:'too_large'});
+    return;
+  }
+  await withMemory(reservation,async()=>{
+    const loaded=new Map<string,Uint8Array>();
+    if(files.length){
+      const byBucket=new Map<string,typeof files>();
+      for(const f of files){const list=byBucket.get(f.bucket)??[];list.push(f);byBucket.set(f.bucket,list);}
+      for(const [attBucket,group] of byBucket){
+        if(isS3Bucket(attBucket)&&!region){
+          log('warn',{code:'MAILBOX_ARCHIVE_UNARCHIVABLE',workspaceId:wid,messageId:mid,reason:'missing_attachment'});
+          return;
+        }
+        try{
+          await withMailObjects(runtime,wid,region??'',attBucket,async(objects,s3)=>{
+            for(const f of group){
+              const attKey=s3?await readableMailboxKey(runtime,wid,region!,attBucket,f.storageKey,'att',runtime.db,s3):f.storageKey;
+              const object=await objects.get(attKey);
+              if(!object)throw new ApiError(404,'MAILBOX_OBJECT_NOT_FOUND','Missing Sent attachment.');
+              loaded.set(f.id,await readMailBytes(object,f.sizeBytes,MAX_TOTAL_ATTACHMENT_BYTES));
+            }
+          });
+        }catch(error){
+          if(isMissingMailObject(error)){
+            log('warn',{code:'MAILBOX_ARCHIVE_UNARCHIVABLE',workspaceId:wid,messageId:mid,reason:'missing_attachment'});
+            return;
+          }
+          throw error;
+        }
+      }
     }
-    let wire:Uint8Array|null=inlineMessage({kind:'transactional',from:m.fromAddress,fromName:m.fromName??undefined,to:m.to.map(a=>a.address),cc:m.cc.map(a=>a.address),bcc:[],replyTo:m.replyTo.map(a=>a.address),subject:m.subject,html:m.html??undefined,text:m.text??undefined,region:m.region!,tracking:false,attachments:[],headers:m.headers.map(h=>({Name:h.name,Value:h.value}))},parts,{id:mid,date:m.receivedAt});
+    const parts=files.map(f=>({FileName:f.filename,ContentType:f.contentType,ContentId:f.contentId??undefined,ContentDisposition:f.disposition==='inline'?'INLINE' as const:'ATTACHMENT' as const,RawContent:loaded.get(f.id)!}));
+    loaded.clear();
+    let wire:Uint8Array|null;
+    try{
+      wire=inlineMessage({kind:'transactional',from:m.fromAddress,fromName:m.fromName??undefined,to:m.to.map(a=>a.address),cc:m.cc.map(a=>a.address),bcc:[],replyTo:m.replyTo.map(a=>a.address),subject:m.subject,html:m.html??undefined,text:m.text??undefined,region:region??'',tracking:false,attachments:[],headers:m.headers.map(h=>({Name:h.name,Value:h.value}))},parts,{id:mid,date:m.receivedAt});
+    }catch(error){
+      if((error instanceof ApiError&&(error.status===413||error.status===422))||error instanceof ZodError){
+        log('warn',{code:'MAILBOX_ARCHIVE_UNARCHIVABLE',workspaceId:wid,messageId:mid,reason:error instanceof ApiError?error.code:'INVALID_MESSAGE'});
+        return;
+      }
+      throw error;
+    }
     parts.length=0;
     const size=wire.length,index=JSON.stringify(mimeIndex(wire));
-    let at=0;
-    const stream=new ReadableStream<Uint8Array>({pull(c){if(!wire||at>=size){wire=null;c.close();return;}const next=Math.min(size,at+1024*1024);c.enqueue(wire.subarray(at,next));at=next;},cancel(){wire=null;}});
-    await objects.put(key,streamed?{stream,length:size}:wire,'message/rfc822');
-    wire=null;
-    const done=await runtime.db.execute(sql`WITH updated AS (UPDATE mail_messages SET raw_key=${key},size_bytes=${size},mime=${index}::jsonb WHERE workspace_id=${wid} AND id=${mid} AND raw_key IS NULL RETURNING sender_mailbox_id), usage AS (UPDATE inbox_state s SET bytes=bytes+${size} FROM updated WHERE s.inbox_id=sender_mailbox_id AND EXISTS(SELECT FROM mailbox_messages WHERE mailbox_id=s.inbox_id AND message_id=${mid})) SELECT FROM mail_messages WHERE workspace_id=${wid} AND id=${mid}`);
-    if(!done.rowCount)await objects.delete([key]);
-  }));
+    await withMailObjects(runtime,wid,region??'',targetBucket!,async objects=>{
+      let at=0;
+      const stream=new ReadableStream<Uint8Array>({pull(c){if(!wire||at>=size){wire=null;c.close();return;}const next=Math.min(size,at+1024*1024);c.enqueue(wire.subarray(at,next));at=next;},cancel(){wire=null;}});
+      await objects.put(key,streamed?{stream,length:size}:wire!,'message/rfc822');
+      wire=null;
+      const committed=await runtime.db.transaction(async tx=>{
+        // Lock order: inbox_state FOR UPDATE first (matching inbox_file_delivery, mailgw_mutate, inbox_apply_mutation,
+        // and inbox_end), then the single mail_messages row, then inbox_folders and inbox_entries.
+        const {rows:[state]}=await tx.execute<{inbox_id:string}>(
+          sql`SELECT inbox_id FROM inbox_state WHERE workspace_id=${wid} AND inbox_id=${m.senderMailboxId!} FOR UPDATE`,
+        );
+        if(isBackfill){
+          const {rows:[box]}=await tx.execute<{ok:boolean}>(
+            sql`SELECT (retention_mode='forever' AND expires_at IS NULL AND delete_after IS NULL) AS ok FROM mailboxes WHERE workspace_id=${wid} AND id=${m.senderMailboxId!}`,
+          );
+          if(!box?.ok)return {exists:true,updated:false};
+        }
+        const {rows:[updated]}=await tx.execute<{sender_mailbox_id:string|null}>(sql`
+          UPDATE mail_messages
+          SET raw_bucket=${targetBucket},raw_key=${key},size_bytes=${size},mime=${index}::jsonb,
+              lifecycle=CASE WHEN lifecycle='default' THEN 'kept' ELSE lifecycle END
+          WHERE workspace_id=${wid} AND id=${mid} AND raw_key IS NULL
+          RETURNING sender_mailbox_id`);
+        if(!updated){
+          const {rowCount}=await tx.execute(sql`SELECT 1 FROM mail_messages WHERE workspace_id=${wid} AND id=${mid}`);
+          return {exists:!!rowCount,updated:false};
+        }
+        if(state){
+          const {rows:[member]}=await tx.execute<{ok:boolean}>(
+            sql`SELECT true AS ok FROM mailbox_messages WHERE mailbox_id=${state.inbox_id} AND message_id=${mid}`,
+          );
+          if(member?.ok){
+            const {rows:[bumped]}=await tx.execute<{modseq:string}>(sql`
+              UPDATE inbox_state SET bytes=bytes+${size},modseq=modseq+1
+              WHERE inbox_id=${state.inbox_id}
+              RETURNING modseq::text AS modseq`);
+            const stamp=bumped!.modseq;
+            await tx.execute(sql`UPDATE mailbox_messages SET modseq=${stamp}::bigint WHERE mailbox_id=${state.inbox_id} AND message_id=${mid}`);
+            // Re-file unseen inbox_entries rows so the newly visible message gets a fresh monotonic UID >= any
+            // previously announced UIDNEXT (and > every visible UID) and advances highest_modseq for incremental sync.
+            // Inline finishMailboxArchive (same HTTP request as send) keeps its just-allocated UID when it is still
+            // the folder's latest (uid = uid_next - 1), while still advancing modseq and highest_modseq.
+            const {rows:entries}=await tx.execute<{role:string;uid:string;uid_next:string}>(sql`
+              SELECT e.role,e.uid::text AS uid,f.uid_next::text AS uid_next
+              FROM inbox_entries e
+              JOIN inbox_folders f ON f.inbox_id=e.inbox_id AND f.role=e.role
+              WHERE e.inbox_id=${state.inbox_id} AND e.message_id=${mid}
+              ORDER BY e.role,e.uid`);
+            for(const ent of entries){
+              const needsNewUid=!options?.inline||BigInt(ent.uid)<BigInt(ent.uid_next)-1n;
+              if(needsNewUid){
+                const {rows:[f]}=await tx.execute<{allocated:string}>(sql`
+                  UPDATE inbox_folders SET uid_next=uid_next+1,highest_modseq=${stamp}::bigint
+                  WHERE inbox_id=${state.inbox_id} AND role=${ent.role}
+                  RETURNING (uid_next-1)::text AS allocated`);
+                await tx.execute(sql`
+                  UPDATE inbox_entries SET uid=${f!.allocated}::bigint,modseq=${stamp}::bigint
+                  WHERE inbox_id=${state.inbox_id} AND role=${ent.role} AND uid=${ent.uid}::bigint`);
+              }else{
+                await tx.execute(sql`
+                  UPDATE inbox_folders SET highest_modseq=${stamp}::bigint
+                  WHERE inbox_id=${state.inbox_id} AND role=${ent.role}`);
+                await tx.execute(sql`
+                  UPDATE inbox_entries SET modseq=${stamp}::bigint
+                  WHERE inbox_id=${state.inbox_id} AND role=${ent.role} AND uid=${ent.uid}::bigint`);
+              }
+            }
+          }
+        }
+        return {exists:true,updated:true};
+      });
+      if(!committed.exists)await objects.delete([key]);
+    });
+  });
 }
 
 const wireId = (v: string, header: string) => /^[\x21-\x3b\x3d\x3f-\x7e]+$/.test(v) && v.length + 2 + header.length <= 996;

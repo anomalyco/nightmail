@@ -41,6 +41,9 @@ pub enum Error {
     /// A valid command the store refuses (an invalid or protected folder name, a keyword it can't keep): NO, not BAD.
     #[error("[CANNOT] Not permitted")]
     Cannot,
+    /// A listed message whose body is permanently gone (expired or unrecoverable object): permanent [CANNOT], not transient [UNAVAILABLE].
+    #[error("[CANNOT] Message body no longer available")]
+    BodyMissing,
     #[error("[LIMIT] Inbox limit exceeded")]
     Limit,
     /// The inbox's own storage quota (RFC 9208).
