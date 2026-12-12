@@ -211,8 +211,19 @@ pub fn router(proxy: Proxy, owned: Option<Arc<Owned>>) -> Router {
 async fn dispatch(
     State(app): State<Arc<App>>,
     Extension(Peer(peer)): Extension<Peer>,
-    request: Request,
+    mut request: Request,
 ) -> Response {
+    // Both native requests and requests that fall back to Node use the same authenticated peer.
+    let peer = match app.proxy.authorize(peer, &mut request) {
+        Ok(peer) => peer,
+        Err(status) => {
+            return Failure::known(status, "ORIGIN_REFUSED", "Request refused by the origin.")
+                .response(&RequestId::new());
+        }
+    };
+    if request.method() == Method::GET && request.uri() == "/readyz" {
+        return crate::readiness::probe(&app.proxy, app.owned.as_deref(), peer).await;
+    }
     match &app.owned {
         Some(owned) => guarded(&app.proxy, owned, peer, request).await,
         None => forward(&app.proxy, peer, request).await,
@@ -232,7 +243,7 @@ async fn guarded(
     let sns = request.method() == Method::POST
         && matches!(
             request.uri().path(),
-            "/v1/events/ses" | "/v1/events/cloudformation"
+            "/v1/events/ses" | "/v1/events/cloudformation" | "/v1/events/mx"
         );
     let admitted = sns || owned.admission.admit(minute, &address);
     let peer_hash = digest(&address);
@@ -256,11 +267,11 @@ async fn guarded(
     // A task of its own: a client that goes away neither takes back the charge nor leaves its request unlogged.
     let answer = {
         let (owned, peer_hash) = (owned.clone(), guard.peer_hash.clone());
+        let reads_only = proxy.reads_only();
         async move {
             let Target { id, key_hash } = target;
-            match emails::get_email(&owned.db, &owned.settings, &key_hash, &id).await {
-                // Nothing was charged, touched or read for it: TypeScript answers the request.
-                emails::Read::Sender => None,
+            match emails::get_email(&owned.db, &owned.settings, &key_hash, &id, reads_only).await {
+                emails::Read::Unowned => None,
                 emails::Read::Answered(outcome) => {
                     let unauthorized = matches!(&outcome.result, Err(failure) if failure.status == StatusCode::UNAUTHORIZED);
                     if unauthorized && verdict == Verdict::Counted {
@@ -1183,6 +1194,7 @@ pub(crate) mod tests {
             rate_limit: 1200,
             account_issuer: "https://account.example".into(),
             multi_tenant: false,
+            senders: false,
             allowed_subjects: vec!["s".into()],
             sends: options.sends,
         };
@@ -1298,6 +1310,7 @@ pub(crate) mod tests {
                 text("2026-11-29 14:30:00.123456+00"),
             ),
             ("updated_at", Type::TEXT, text("2026-11-29 14:30:02.001+00")),
+            ("email_sender_id", Type::TEXT, None),
         ]
     }
 

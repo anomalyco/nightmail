@@ -1,5 +1,5 @@
 import {mxCredentials,mxRingSetting} from './protocol/mx-keys.js';
-import {gatewayLane,mxRequestLane,runtimeLine} from './protocol/admission.js';
+import {gatewayLane,mxRequestLane} from './protocol/admission.js';
 import { getPath } from 'hono/utils/url';
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import type { Config, FeedbackItem, Runtime } from './core/types.js';
@@ -8,20 +8,18 @@ import { CampaignRoom } from './campaigns/room.js';
 import { durableInboxWake } from './mailbox/inboxes/wake.js';
 import { ROOM_PEER_HEADER } from './campaigns/room-protocol.js';
 import type { PlatformReply, SupportPlatformApi, SupportPlatformRpc } from './support/platform.js';
-import { SECURITY_HEADERS } from './core/security-headers.js';
-import { clientIpHeader, clientNetworkHeader, healthService, legacyClientIpHeaders, requestHeaderNames, setting } from './brand.js';
+import * as admission from './core/admission.js';
+import * as logging from './log.js';
+import { healthService, legacySlugs, requestHeaderNames, setting } from './brand.js';
 import { oldDashboardReference } from './docs/dashboard-reference.js';
 import { isMissingComparePage, isMissingDocsPage, isMissingLegalPage, isPublicPage, movedPage, SITE_INDEX, withSiteIndex } from './docs/site-index.js';
 import { linkHostRequest, sharedLinkPage } from './domains/link-hosts.js';
+import { clientHeaders, originOrLocal, originRequest, workerResponse } from './adapters/origin-edge.js';
 export { DispatcherShard, CampaignRoom };
 
 // Keep top-level evaluation empty so cold-started isolates answer /health without
 // loading OpenAPI/Zod schemas, Better Auth, MCP, Drizzle, pg or AWS SDK clients.
-function fastSecure(response: Response): Response {
-  const headers = new Headers(response.headers);
-  for (const [name, value] of Object.entries(SECURITY_HEADERS)) if (!headers.has(name)) headers.set(name, value);
-  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
-}
+const fastSecure = admission.secureResponse;
 
 // A page this Worker answers from the static assets (the homepage, a dashboard route's shell, a page not found), as
 // Workers Assets sent it but never transformed on the way, and compressed here, which no-transform stops Cloudflare
@@ -471,61 +469,56 @@ export default {
       const kept = await (caches as unknown as { default: Cache }).default.match(new Request(url.origin + pathname)).catch(() => undefined);
       if (kept) return kept;
     }
-    let deps: Awaited<ReturnType<typeof loadHttpDeps>> | undefined;
     try {
-      deps = await loadHttpDeps();
-      const { app, core } = deps;
-      stampLogs(env, core);
+      stampLogs(env, logging);
       const admissionStarted = performance.now();
-      const address = core.admissionPeer(request.headers.get('CF-Connecting-IP') ?? '127.0.0.1');
-      const peer = await core.digest(core.admissionKey(address, request.headers.get('CF-Worker')));
+      const address = admission.admissionPeer(request.headers.get('CF-Connecting-IP') ?? '127.0.0.1');
+      const admissionKey = admission.admissionKey(address, request.headers.get('CF-Worker'));
+      const peer = await admission.digest(admissionKey);
       // SNS shares egress IPs across subscriptions. This byte-bounded route
       // verifies the signature before looking up a topic or queuing feedback.
-      const feedbackIngress = core.snsIngress(pathname) && request.method === 'POST';
+      const feedbackIngress = admission.snsIngress(pathname) && request.method === 'POST';
       const lane = gatewayLane(request.method,pathname,request.headers,'MAILGW_API_TOKEN' in env ? env.MAILGW_API_TOKEN : undefined)
         ?? await mxRequestLane(request,pathname === '/internal/v1/mx' ? mxInboundKey(env) : undefined);
-      if (!feedbackIngress && !(await env.ADMISSION.limit({ key: lane ?? `bane:default:${peer}` })).success) return core.admissionDenied({ limiter: 'worker' });
+      if (!feedbackIngress && !(await env.ADMISSION.limit({ key: lane ?? `${legacySlugs[0]}:default:${peer}` })).success) return admission.admissionDenied({ limiter: 'worker' });
       const admissionMs = performance.now() - admissionStarted;
-      const headers = new Headers(request.headers);
-      for (const name of legacyClientIpHeaders) headers.delete(name);
-      headers.set(clientIpHeader, address);
-      // The network Cloudflare resolved the client to, never a value the request carried.
-      headers.delete(clientNetworkHeader);
+      const headers = clientHeaders(request, address);
       // A browser's WebSocket can't send headers: the campaign room's upgrade names its account and workspace in the query,
       // which stand in for the headers the dashboard sends with every other request (campaigns/routes.ts, the room route).
       if (/^\/v1\/campaigns\/[^/]+\/room$/.test(pathname) && request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
         for (const name of ['account', 'workspace']) { const value = url.searchParams.get(name); if (value && !requestHeaderNames(name).some(header => headers.has(header))) headers.set(requestHeaderNames(name)[0]!, value); }
       }
       const cf = (request as Request & { cf?: { asn?: unknown; country?: string; botManagement?: { verifiedBot?: boolean; score?: number } } }).cf;
-      if (typeof cf?.asn === 'number' || typeof cf?.country === 'string') headers.set(clientNetworkHeader, `${typeof cf.asn === 'number' ? `AS${cf.asn}` : ''};${typeof cf.country === 'string' ? cf.country : ''}`);
       const runtimeStarted = performance.now();
-      let response = staticDoc
-        ? await app.fetch(new Request(request, { headers }), {} as Runtime)
-        : await core.guardPublicRequest(pathname, headers, peer, () => withRuntime(env, async runtime =>
+      // Cross-zone Workers share an egress IP. Keep their per-zone buckets at the edge.
+      const origin = admissionKey === address ? originRequest(env, request, url, headers) : undefined;
+      // Don't initialize the OpenAPI routes, database drivers or SDKs just to forward a read.
+      const local = async () => {
+        const { app } = await loadHttpDeps();
+        if (staticDoc) return app.fetch(new Request(request, { headers }), {} as Runtime);
+        return withRuntime(env, async runtime =>
           app.fetch(new Request(request, { headers }), pathname === '/internal/v1/analytics' ? { ...runtime, analyticsPeer: {
             ip: request.headers.get('CF-Connecting-IP') ?? '', country: cf?.country,
             bot: cf?.botManagement?.verifiedBot === true || (cf?.botManagement?.score ?? 100) === 1,
-          } } : runtime), 1, ctx));
+          } } : runtime), 1, ctx);
+      };
+      let response = staticDoc ? await local() : await admission.guardPublicRequest(pathname, headers, peer,
+        () => origin ? originOrLocal(origin, env, runtimeStarted, local) : local());
       if (pathname === '/llms.txt' && request.method === 'GET' && response.ok && assets) response = await withSitePages(response, assets, url);
       const runtimeMs = performance.now() - runtimeStarted;
       // What this isolate counted (app.ts logRequest), written after the response, at most every 20 seconds. Without a
       // context (a handler called directly) nothing is written, and nothing here can throw into the request.
-      if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(flushDueCounters(env, ctx));
+      if (runtimeDepsPromise && typeof ctx?.waitUntil === 'function') ctx.waitUntil(flushDueCounters(env, ctx));
       // The campaign room's accepted upgrade goes back as it is: a copy would drop its socket.
       if (response.webSocket) return response;
-      const responseHeaders = new Headers(response.headers);
-      const innerTiming = responseHeaders.get('server-timing');
-      if(innerTiming) responseHeaders.set('server-timing', [innerTiming, `admission;dur=${admissionMs.toFixed(1)}`, `runtime;dur=${runtimeMs.toFixed(1)}`].join(', '));
-      // A config pull or recording probe of the inbound mail server (every few seconds from each server) gets no line here.
-      if (runtimeLine(responseHeaders, response.status, feedbackIngress)) core.log('info', { requestId: responseHeaders.get('x-request-id'), operation: 'worker-runtime', status: response.status, admissionMs: Number(admissionMs.toFixed(1)), runtimeMs: Number(runtimeMs.toFixed(1)) });
-      const answer = core.secureResponse(new Response(response.body, { status: response.status, statusText: response.statusText, headers: responseHeaders }));
-      return answer;
+      return workerResponse(response, admissionMs, runtimeMs, !!origin, feedbackIngress);
     }
     catch (error) {
       const requestId = `req_${crypto.randomUUID().replaceAll('-', '')}`;
-      const known = deps && error instanceof deps.core.ApiError ? error : null;
+      const errors = await import('./core/errors.js').catch(() => null);
+      const known = errors && error instanceof errors.ApiError ? error : null;
       const code = known ? known.code : 'RUNTIME_UNAVAILABLE';
-      if (deps) { stampLogs(env, deps.core); deps.core.logError(known ?? error, { event: 'request', requestId, route: 'worker-runtime', method: request.method, status: 503, code }); }
+      if (errors) errors.logError(known ?? error, { event: 'request', requestId, route: 'worker-runtime', method: request.method, status: 503, code });
       else console.error(JSON.stringify({ level: 'error', timestamp: new Date().toISOString(), service: 'worker', event: 'request', requestId, route: 'worker-runtime', method: request.method, status: 503, code, message: 'Unable to load the Worker runtime modules.' }));
       return fastSecure(Response.json({ error: { code, message: 'Server runtime is unavailable; use the request ID to inspect logs.', requestId, retryable: true } }, { status: 503, headers: { 'x-request-id': requestId, 'cache-control': 'no-store' } }));
     }

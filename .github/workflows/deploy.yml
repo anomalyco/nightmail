@@ -454,6 +454,12 @@ jobs:
           DEFAULT_SES_REGION: us-east-2
           MULTI_TENANT: 'true'
 
+      - name: Bootstrap the private email reader's database role
+        working-directory: api
+        run: node --import tsx scripts/grant-origin-reads.ts
+        env:
+          DATABASE_URL: ${{ env.DATABASE_URL }}
+
       # The live E2E's fixture workspace is exempt from the Hosted warm-up quota, so E2E volume can never hold its
       # campaigns (Nov 12: three red deploys on hosted_daily_quota). Dev only, idempotent, audited in
       # hosted_operator_audit; the script refuses any other stage or workspace (scripts/dev-e2e-fixture.ts).

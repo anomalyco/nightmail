@@ -1,0 +1,56 @@
+# Linux only. release.sh validates the slot, image digests, mode and per-role files.
+x-service: &service
+  network_mode: host
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  cpus: 2
+  mem_limit: 1g
+  pids_limit: 128
+  # Rust drains for at most 150 seconds and flushes counters before exit.
+  stop_grace_period: 3m
+  logging:
+    driver: local
+    options: { max-size: "10m", max-file: "3" }
+
+configs:
+  ingress:
+    file: ./haproxy.cfg
+
+services:
+  gate:
+    <<: *service
+    image: haproxy@sha256:eafff59d618230cbbfac285637a1d4e8320b44f36d5fafde41926e86b2bb126e
+    user: "65532:65532"
+    cpus: 0.5
+    mem_limit: 128m
+    stop_signal: SIGUSR1
+    environment:
+      GATE_PORT: "${GATE_PORT:?Missing gate port}"
+      RUST_PORT: "${RUST_PORT:?Missing Rust port}"
+    configs:
+      - source: ingress
+        target: /usr/local/etc/haproxy/haproxy.cfg
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -T 4 -O /dev/null http://127.0.0.1:$GATE_PORT/readyz"]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      start_interval: 1s
+      retries: 3
+
+  rust:
+    <<: *service
+    image: "${RUST_REPOSITORY:?Use release.sh}@sha256:${RUST_SHA256:?Missing Rust digest}"
+    user: "65532:65532"
+    env_file:
+      - path: "${ORIGIN_ENV_DIR:?Missing env directory}/rust.env"
+        format: raw
+    environment:
+      HOST: "127.0.0.1"
+      NIGHTMAIL_ORIGIN_MODE: "reads"
+      ENABLE_LIVE_SES: "${ENABLE_LIVE_SES:?Match the Worker stage}"
+      PORT: "${RUST_PORT:?Missing Rust port}"
+      # Required by the gateway config. Read mode never dispatches to an upstream.
+      NIGHTMAIL_TS_UPSTREAM: "http://127.0.0.1:${NODE_PORT:?Missing Node port}"

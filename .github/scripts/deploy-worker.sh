@@ -220,6 +220,36 @@ if [[ -n ${link_token:-} ]]; then
 else
   obsolete+=(NIGHTMAIL_LINK_SAAS_TOKEN)
 fi
+# The first read rollout uses the API Worker's own local path for unselected requests.
+# Never upload a partially configured canary or put the proof in a public variable.
+traffic=$(node - "$config" <<'JS'
+const ts = require('typescript');
+const {config, error} = ts.parseConfigFileTextToJson('w', require('fs').readFileSync(process.argv[2], 'utf8'));
+if (error) throw Error('Cannot parse Worker config');
+const vars = config.vars ?? {};
+const traffic = vars.NIGHTMAIL_ORIGIN_TRAFFIC ?? 'off';
+if ('NIGHTMAIL_ORIGIN_TOKEN' in vars) throw Error('Origin proof must be a secret');
+if (traffic !== 'off') {
+  const services = config.vpc_services?.filter(s => s.binding === 'NIGHTMAIL_ORIGIN_VPC');
+  if (traffic !== 'canary' || (vars.NIGHTMAIL_BACKGROUND_OWNER ?? 'worker') !== 'worker' ||
+      services?.length !== 1 || !services[0].service_id || !/^http:\/\/127\.0\.0\.1:(8789|8889)$/.test(vars.NIGHTMAIL_ORIGIN_URL))
+    throw Error('Expected a private blue or green read gate and Worker job ownership');
+}
+process.stdout.write(traffic);
+JS
+)
+if [[ $traffic == off ]]; then
+  obsolete+=(NIGHTMAIL_ORIGIN_TOKEN)
+else
+  origin_token=$(aws secretsmanager get-secret-value --secret-id "nightmail/$STAGE/NIGHTMAIL_ORIGIN_TOKEN" --query SecretString --output text) ||
+    { echo "::error::Cannot read the $STAGE origin proof"; exit 1; }
+  [[ $origin_token =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid $STAGE origin proof"; exit 1; }
+  echo "::add-mask::$origin_token"
+  # shellcheck disable=SC2016 # $ENV is jq's, not the shell's.
+  NIGHTMAIL_ORIGIN_TOKEN=$origin_token jq '. + ($ENV | {NIGHTMAIL_ORIGIN_TOKEN})' "$secrets_file" >"$tmp/origin.json"
+  unset origin_token
+  mv "$tmp/origin.json" "$secrets_file"
+fi
 # Omitted secrets are inherited. Blank an obsolete binding in the incoming version only, so
 # it cannot authenticate or enable a feature during cleanup; the serving version still has its value.
 existing=$(list_bindings)

@@ -27,6 +27,7 @@ pub struct Owned {
     pub rate_limit: i32,
     pub account_issuer: String,
     pub multi_tenant: bool,
+    pub senders: bool,
     pub allowed_subjects: Vec<String>,
     /// NIGHTMAIL_RS_SENDS=self-hosted-simulated: this server answers the sends it owns (routes.rs).
     pub sends: bool,
@@ -67,9 +68,7 @@ impl Config {
         let host: IpAddr = read("HOST", "127.0.0.1")?
             .parse()
             .map_err(|_| Invalid("HOST"))?;
-        // Loopback only, for now. The TypeScript server behind this one takes the client's address from its own socket,
-        // which is this process, unless it runs as a test fixture: on a public address every caller would share one
-        // rate-limit and audit identity. This goes when the two servers have an authenticated way to pass the address.
+        // The origin's TLS terminator and Node upstream live on the same host.
         if !host.is_loopback() {
             return Err(Invalid("HOST"));
         }
@@ -174,6 +173,11 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         "false" => false,
         _ => return Err(Invalid("MULTI_TENANT")),
     };
+    let senders = match read(&env, "NIGHTMAIL_SENDERS", "off")?.as_str() {
+        "on" => multi_tenant,
+        "off" => false,
+        _ => return Err(Invalid("NIGHTMAIL_SENDERS")),
+    };
     let mut allowed_subjects: Vec<String> = Vec::new();
     for subject in read(&env, "AUTH_ALLOWED_SUBJECTS", "")?.split(',') {
         let subject = subject.trim();
@@ -188,6 +192,7 @@ fn owned(env: impl Fn(&str) -> Option<OsString>) -> Result<Option<Owned>, Invali
         rate_limit,
         account_issuer,
         multi_tenant,
+        senders,
         allowed_subjects,
         sends,
     }))
@@ -406,6 +411,7 @@ mod tests {
             ("API_RATE_LIMIT_PER_MINUTE", "10000"),
             ("ACCOUNT_ISSUER", "https://account.example/x"),
             ("MULTI_TENANT", "true"),
+            ("NIGHTMAIL_SENDERS", "on"),
             ("AUTH_ALLOWED_SUBJECTS", " b ,a,, b,a "),
         ])
         .unwrap()
@@ -417,6 +423,7 @@ mod tests {
         assert_eq!(owned.rate_limit, 10_000);
         assert_eq!(owned.account_issuer, "https://account.example/x");
         assert!(owned.multi_tenant);
+        assert!(owned.senders);
         assert_eq!(owned.allowed_subjects, ["b", "a"]);
         let empty = load(&[UPSTREAM, LOCAL, ("ACCOUNT_ISSUER", "")]).unwrap();
         let issuer = empty.owned.unwrap().account_issuer;

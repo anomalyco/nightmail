@@ -10,21 +10,28 @@ mod emails;
 mod guard;
 mod health;
 mod log;
+mod origin;
 mod proxy;
+mod readiness;
 mod respond;
 mod routes;
 mod send;
 mod server;
 
 use std::env;
+use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep, timeout_at};
 
+// The listener, requests that outlive their clients and the pool share this budget.
 const DRAIN: Duration = Duration::from_secs(10);
+const RUNTIME_STOP: Duration = Duration::from_millis(250);
 
 fn main() -> ExitCode {
     log::init(env::var("DEPLOY_SHA").ok().as_deref());
@@ -77,8 +84,8 @@ fn serve() -> Result<(), Stopped> {
 fn block_on(work: impl Future<Output = Result<(), Stopped>>) -> Result<(), Stopped> {
     let runtime = tokio::runtime::Runtime::new().map_err(|_| "STARTUP_FAILED")?;
     let ended = runtime.block_on(work);
-    // A lookup of the upstream's name may still hold a blocking thread; it must not delay the exit.
-    runtime.shutdown_background();
+    // Let aborted tasks release their sockets. A blocking DNS lookup must not hold the process open.
+    runtime.shutdown_timeout(RUNTIME_STOP);
     ended
 }
 
@@ -103,10 +110,42 @@ fn parity_ledger() -> Result<(), Stopped> {
     Ok(())
 }
 
+/// Validate the authority the connector will use, including the configured port before bind.
+fn origin_upstream(config: &config::Config) -> Result<SocketAddr, config::Invalid> {
+    let settings = config
+        .owned
+        .as_ref()
+        .ok_or(config::Invalid("DATABASE_URL"))?;
+    if settings.sends {
+        return Err(config::Invalid("NIGHTMAIL_RS_SENDS"));
+    }
+    // No DNS or IPv6 zone identifiers: the HTTP connector must see the same loopback literal.
+    let authority = config.upstream.as_str();
+    let upstream = authority
+        .parse::<SocketAddr>()
+        .map_err(|_| config::Invalid("NIGHTMAIL_TS_UPSTREAM"))?;
+    if authority.contains('%') || !upstream.ip().is_loopback() || upstream == config.listen {
+        return Err(config::Invalid("NIGHTMAIL_TS_UPSTREAM"));
+    }
+    Ok(upstream)
+}
+
 async fn run(config: config::Config, limits: server::Limits) -> Result<(), Stopped> {
     let mut terminate = signal(SignalKind::terminate()).map_err(|_| "STARTUP_FAILED")?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| "STARTUP_FAILED")?;
-    let proxy = proxy::Proxy::new(&config);
+    let origin = origin::Origin::load()?;
+    let upstream = origin
+        .as_ref()
+        .map(|_| origin_upstream(&config))
+        .transpose()?;
+    // In the hosted slot let a send already at Node finish its response before replacing
+    // the front. Bound the total below the slot's three-minute stop grace.
+    let drain = if origin.is_some() {
+        config.header_timeout.clamp(DRAIN, Duration::from_secs(150))
+    } else {
+        DRAIN
+    };
+    let proxy = proxy::Proxy::new(&config).with_origin(origin);
     let owned = match config.owned {
         Some(settings) => Some(Arc::new(
             routes::Owned::new(settings).ok_or("STARTUP_FAILED")?,
@@ -116,18 +155,58 @@ async fn run(config: config::Config, limits: server::Limits) -> Result<(), Stopp
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|_| "LISTEN_FAILED")?;
-    let port = listener.local_addr().map_err(|_| "LISTEN_FAILED")?.port();
-    // Ends with the runtime: nothing is written on the way out, as with the Node server.
-    if let Some(owned) = &owned {
-        tokio::spawn(health::flush_every(owned.clone()));
-        let swept = owned.clone();
-        tokio::spawn(async move { swept.db.sweep_every().await });
-        drop(owned.start());
+    let address = listener.local_addr().map_err(|_| "LISTEN_FAILED")?;
+    // PORT=0: the kernel chose the actual port.
+    if upstream == Some(address) {
+        return Err(config::Invalid("NIGHTMAIL_TS_UPSTREAM").into());
     }
-    tracing::info!(code = "API_READY", port);
+    tracing::info!(code = "API_READY", port = address.port());
+    let (stopping, shutdown) = watch::channel(());
+    let mut end = Instant::now();
     let stop = async {
         tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
+        end = Instant::now() + drain;
+        // No new periodic writes. A write in flight finishes alongside the HTTP drain.
+        drop(stopping);
     };
-    server::serve(listener, routes::router(proxy, owned), stop, DRAIN, limits).await;
+    let serve = server::serve(
+        listener,
+        routes::router(proxy, owned.clone()),
+        stop,
+        drain,
+        limits,
+    );
+    let Some(owned) = owned else {
+        serve.await;
+        return Ok(());
+    };
+
+    let jit = owned.start();
+    tokio::join!(
+        serve,
+        owned.db.sweep_every(shutdown.clone()),
+        health::flush_every(&owned, shutdown),
+    );
+    if let Some(task) = jit {
+        task.abort();
+        if let Ok(Err(error)) = timeout_at(end, task).await
+            && !error.is_cancelled()
+        {
+            tracing::warn!(code = "DATABASE_JIT_UNKNOWN");
+        }
+    }
+    // The router is gone. Only answers that survived a disconnect and best-effort dispatcher wakes
+    // can still hold an Owned clone. Give them the rest of the same drain before taking the last batch.
+    let pending = async {
+        while Arc::strong_count(&owned) > 1 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    if timeout_at(end, pending).await.is_err() {
+        tracing::warn!(code = "REQUEST_TASK_DRAIN_EXPIRED");
+    }
+    owned.db.drain(end).await;
+    owned.health.flush_final(&owned.db).await;
+    owned.db.close();
     Ok(())
 }

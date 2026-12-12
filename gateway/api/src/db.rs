@@ -2,12 +2,14 @@
 
 use std::error::Error as _;
 use std::io;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use deadpool_postgres::{Hook, HookError, Manager, ManagerConfig, Object, Pool, RecyclingMethod};
 use serde_json::Value;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::SqlState;
@@ -46,10 +48,10 @@ macro_rules! visible_email {
             r#"  SELECT e.campaign_id IS NULL AND e.snapshot->'untrustedContent' IS DISTINCT FROM 'false'::jsonb AS untrusted_content,
     e.id AS email_id, e.region, e.campaign_id, e.from_address,
     coalesce(e.snapshot->>'fromName', CASE WHEN e.review_id IS NOT NULL THEN
-      (SELECT cr.draft->>'fromName' FROM sending_campaign_reviews cr WHERE cr.id = e.review_id) END) AS from_name,
+      (SELECT cr.draft->>'fromName' FROM sending_campaign_reviews cr WHERE cr.id = e.review_id AND cr.workspace_id = e.workspace_id) END) AS from_name,
     e.snapshot->>'kind' AS kind, e.to_addresses, e.cc_addresses, e.bcc_addresses, e.subject, e.status, e.provider_id, e.simulated,
     e.attempt_started_at::text AS attempt_started_at, e.error_code, e.suppression_reason, e.scheduled_at::text AS scheduled_at,
-    e.created_at::text AS created_at, e.updated_at::text AS updated_at
+    e.created_at::text AS created_at, e.updated_at::text AS updated_at, e.sender_id AS email_sender_id
   FROM sending_emails e
 "#,
             r#"  WHERE "#,
@@ -86,12 +88,12 @@ macro_rules! visible_email {
 }
 
 /// The key, its charge and, for a working key no approval stands behind, the email: credentialCtes and apiKeyRow of
-/// api/src/auth/keys.ts. A key made for a sender is TypeScript's to answer: this statement reads no email for it, and
-/// unlike an approval's key it is not charged either, because TypeScript charges the request itself. Parameters: the
-/// minute budget, the key's hash, this process's clock, the email's ID. The final query must not name `touched`.
+/// api/src/auth/keys.ts. Sender keys, and approval keys in the dedicated read slot, are handed back uncharged.
+/// An empty chargeable also leaves budget empty, so touched updates nothing. Parameters: the minute budget, the
+/// key's hash, this process's clock, the email's ID, reads only. The final query must not name `touched`.
 pub static KEY_GET_EMAIL: Statement = Statement {
     name: "key_get_email",
-    params: &[Type::INT4, Type::TEXT, Type::TEXT, Type::TEXT],
+    params: &[Type::INT4, Type::TEXT, Type::TEXT, Type::TEXT, Type::BOOL],
     sql: concat!(
         r#"WITH deadline AS MATERIALIZED (SELECT set_config('lock_timeout','5000',true) AS lock_timeout),
 credential AS MATERIALIZED (
@@ -102,6 +104,7 @@ credential AS MATERIALIZED (
   FROM deadline, api_keys k LEFT JOIN mail_grant_objects g ON g.workspace_id=k.workspace_id AND g.kind='api_key' AND g.resource=k.id
   WHERE k.hash = $2 ), chargeable AS MATERIALIZED (
       SELECT workspace_id, key_id, max_requests FROM credential WHERE NOT credential.ended AND credential.sender_id IS NULL
+        AND (NOT $5 OR credential.grant_id IS NULL)
     ), budget_charge AS (
       INSERT INTO api_request_budgets AS b(workspace_id, key_id, window_start, used)
       SELECT c.workspace_id, c.key_id, date_trunc('minute', now()), 1 FROM chargeable c
@@ -386,6 +389,8 @@ pub struct Admission<'a> {
 
 pub struct Database {
     pool: Pool,
+    /// Taken once at shutdown. Late requests must not start another cleanup task.
+    abandoned: Mutex<Option<JoinSet<()>>>,
     statements: Statements,
     /// How long a request waits for a connection.
     checkout: Duration,
@@ -394,6 +399,28 @@ pub struct Database {
     lifetime: Duration,
     /// How long a request waits for its statement's answer.
     deadline: Duration,
+}
+
+/// The pool's fast recycling checks only for a closed socket. Until a statement is complete,
+/// even cancellation (a disconnected probe or an aborted task) must discard the connection.
+struct InFlight(Option<Object>);
+
+impl InFlight {
+    fn recycle(mut self) -> bool {
+        if self.0.as_ref().is_none_or(|client| client.is_closed()) {
+            return false;
+        }
+        drop(self.0.take());
+        true
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.take() {
+            drop(Object::take(connection));
+        }
+    }
 }
 
 impl Database {
@@ -430,6 +457,7 @@ impl Database {
             .pre_recycle(fresh);
         Some(Self {
             pool: pool.build().ok()?,
+            abandoned: Mutex::new(Some(JoinSet::new())),
             statements: connection.statements,
             checkout: CHECKOUT_TIMEOUT,
             idle,
@@ -440,12 +468,57 @@ impl Database {
 
     /// Closes the idle connections past either limit, so none is held open long after its last use: in the background,
     /// for as long as the process runs.
-    pub async fn sweep_every(&self) {
+    pub async fn sweep_every(&self, mut shutdown: watch::Receiver<()>) {
         let every = (self.idle.min(self.lifetime) / 2).max(Duration::from_secs(1));
         loop {
-            tokio::time::sleep(every).await;
-            self.sweep();
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                () = tokio::time::sleep(every) => self.sweep(),
+            }
         }
+    }
+
+    /// The checkout and the read share the probe's deadline. No named statements or application tables.
+    pub async fn ready(&self, end: Instant) -> bool {
+        let Ok(Ok(connection)) = timeout_at(end, self.pool.get()).await else {
+            return false;
+        };
+        let probe = InFlight(Some(connection));
+        let Some(client) = probe.0.as_ref() else {
+            return false;
+        };
+        if let Ok(Ok(rows)) = timeout_at(end, client.query_typed("SELECT 1", &[])).await
+            && let [row] = rows.as_slice()
+            && row.len() == 1
+            && matches!(row.try_get::<_, i32>(0), Ok(1))
+            && Instant::now() < end
+        {
+            return probe.recycle();
+        }
+        false
+    }
+
+    /// Give abandoned statements the remaining request drain, not another 60 seconds. Dropping
+    /// the set aborts any stragglers so the last counter write can acquire a pool slot.
+    pub async fn drain(&self, end: Instant) {
+        let Some(mut tasks) = self
+            .abandoned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        if timeout_at(end, async { while tasks.join_next().await.is_some() {} })
+            .await
+            .is_err()
+        {
+            tracing::warn!(code = "DATABASE_DRAIN_EXPIRED");
+        }
+    }
+
+    pub fn close(&self) {
+        self.pool.close();
     }
 
     fn sweep(&self) {
@@ -484,7 +557,8 @@ impl Database {
         statement: &Statement,
         values: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, Failure> {
-        let connection = self.connection().await?;
+        let request = InFlight(Some(self.connection().await?));
+        let connection = request.0.as_ref().ok_or_else(Failure::internal)?;
         let sent = async {
             match self.statements {
                 Statements::Unnamed => {
@@ -511,16 +585,21 @@ impl Database {
                 code = "DATABASE_STATEMENT_DEADLINE",
                 statement = statement.name
             );
-            abandon(connection);
+            self.abandon(request);
             return Err(unavailable());
         };
         // The server no longer knows a statement this connection's cache holds (a pooler that does not track them):
-        // every later use of the connection would fail the same way. Any other refusal of a statement sent outside a
-        // transaction (57014 cancelled, 55P03 a lock wait cut short, ...) leaves the connection as it was: Postgres ends
-        // the statement's implicit transaction with it and is ready for the next. A lost connection is never taken again.
-        let unknown = rows.as_ref().err().and_then(Error::code);
-        if unknown == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) {
-            drop(Object::take(connection));
+        // every later use of the connection would fail the same way. Discard connection exceptions (08) and driver
+        // errors too. Ordinary refusals (57014 cancelled, 55P03 a lock wait cut short, ...) end the statement's
+        // implicit transaction and leave Postgres ready for the next one.
+        let reusable = match &rows {
+            Ok(_) => true,
+            Err(error) => error.code().is_some_and(|code| {
+                code != &SqlState::INVALID_SQL_STATEMENT_NAME && !code.code().starts_with("08")
+            }),
+        };
+        if reusable {
+            request.recycle();
         }
         rows.map_err(|error| failure(&error))
     }
@@ -530,8 +609,10 @@ impl Database {
         rate_limit: i32,
         key_hash: &str,
         id: &str,
+        reads_only: bool,
     ) -> Result<Option<KeyRow>, Failure> {
-        let values: [&(dyn ToSql + Sync); 4] = [&rate_limit, &key_hash, &clock::now_iso(), &id];
+        let values: [&(dyn ToSql + Sync); 5] =
+            [&rate_limit, &key_hash, &clock::now_iso(), &id, &reads_only];
         let rows = self.query(&KEY_GET_EMAIL, &values).await?;
         rows.first().map(key_row).transpose()
     }
@@ -622,7 +703,11 @@ impl Database {
     /// statement still running, must never be in front of a request's statement on the same connection.
     pub async fn write_health(&self, rows: &[health::Row], deadline: Duration) -> bool {
         let end = Instant::now() + deadline;
-        let Ok(Ok(mut connection)) = timeout_at(end, self.pool.get()).await else {
+        let Ok(Ok(connection)) = timeout_at(end, self.pool.get()).await else {
+            return false;
+        };
+        let mut write = InFlight(Some(connection));
+        let Some(connection) = write.0.as_mut() else {
             return false;
         };
         let batch = Json(rows);
@@ -635,9 +720,9 @@ impl Database {
         })
         .await;
         if matches!(written, Ok(Ok(()))) {
+            write.recycle();
             return true;
         }
-        drop(Object::take(connection));
         false
     }
 
@@ -660,18 +745,28 @@ impl Database {
         }
         Ok(())
     }
-}
 
-/// A connection whose statement is still running past its deadline, which may yet commit (a send it admits stays
-/// admitted, as when a connection is lost mid-statement). Its answer is never read. The connection stays out of the pool
-/// until Postgres has answered an empty query sent behind the statement, so the pool never opens more connections than
-/// its size while abandoned statements run, and is then closed, never reused. Cancelling the statement would take a
-/// second connection, and a cancel through a transaction pooler can reach another client's statement.
-fn abandon(connection: Object) {
-    tokio::spawn(async move {
-        timeout(ABANDONED, connection.simple_query("")).await.ok();
-        drop(Object::take(connection));
-    });
+    /// A connection whose statement is still running past its deadline, which may yet commit (a send it admits stays
+    /// admitted, as when a connection is lost mid-statement). Its answer is never read. The connection stays out of the pool
+    /// until Postgres has answered an empty query sent behind the statement, so the pool never opens more connections than
+    /// its size while abandoned statements run, and is then closed, never reused. Cancelling the statement would take a
+    /// second connection, and a cancel through a transaction pooler can reach another client's statement.
+    fn abandon(&self, request: InFlight) {
+        let mut abandoned = self
+            .abandoned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(tasks) = abandoned.as_mut() else {
+            return;
+        };
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
+            if let Some(connection) = &request.0 {
+                drop(timeout(ABANDONED, connection.simple_query("")).await);
+            }
+            drop(request);
+        });
+    }
 }
 
 /// The server's chain verified against `roots` and its host name always, no client certificate, on the crypto provider
@@ -751,6 +846,7 @@ fn mail_row(row: &Row) -> Found {
         scheduled_at: column(row, "scheduled_at")?,
         created_at: column(row, "created_at")?,
         updated_at: column(row, "updated_at")?,
+        sender_id: column(row, "email_sender_id")?,
     }))
 }
 
@@ -788,7 +884,16 @@ fn connection_lost(kind: io::ErrorKind) -> bool {
 fn refused(code: &str, message: &str) -> Failure {
     let transient = matches!(
         code,
-        "58000" | "53300" | "57P01" | "57P02" | "57P03" | "25006" | "53100" | "57014" | "55P03"
+        "58000"
+            | "53300"
+            | "57P01"
+            | "57P02"
+            | "57P03"
+            | "25006"
+            | "53100"
+            | "57014"
+            | "55P03"
+            | "25P04"
     );
     let mut failure =
         if transient || code.starts_with("08") || code == "XX000" && read_only_cluster(message) {
@@ -1098,7 +1203,7 @@ pub(crate) mod tests {
             (
                 &[
                     "58000", "53300", "57P01", "57P02", "57P03", "25006", "53100", "57014",
-                    "55P03", "08000", "08006", "08P01",
+                    "55P03", "25P04", "08000", "08006", "08P01",
                 ][..],
                 transient,
             ),
@@ -1301,15 +1406,14 @@ pub(crate) mod tests {
                 "the budget's upsert and touched"
             );
         }
-        // A sender's key is TypeScript's: getEmail's charge and email gates exclude it as S1's do, and every key
-        // statement returns whether the key was made for one.
+        // getEmail never charges a sender's key, and skips approval charges only in the dedicated read slot.
         assert_eq!(
             between(
                 KEY_GET_EMAIL.sql,
                 "SELECT workspace_id, key_id, max_requests FROM credential WHERE ",
                 "\n    ), budget_charge"
             ),
-            "NOT credential.ended AND credential.sender_id IS NULL"
+            "NOT credential.ended AND credential.sender_id IS NULL\n        AND (NOT $5 OR credential.grant_id IS NULL)"
         );
         assert!(KEY_GET_EMAIL.sql.contains(
             "NOT credential.ended AND budget.used <= credential.max_requests AND credential.grant_id IS NULL AND credential.sender_id IS NULL\n    AND "
@@ -1483,7 +1587,10 @@ pub(crate) mod tests {
         // To a request, what TypeScript answers a certificate its own TLS refuses (not one of api/src/core/errors.ts's
         // transient failures): a retry does not mend it.
         let get = trusted(address);
-        let failed = get.key_get_email(1200, "hash", "em_1").await.unwrap_err();
+        let failed = get
+            .key_get_email(1200, "hash", "em_1", false)
+            .await
+            .unwrap_err();
         assert_eq!(code_of(&failed), (500, "INTERNAL_ERROR", false, None));
         assert!(seen.try_recv().is_err(), "no session");
 
@@ -1519,7 +1626,7 @@ pub(crate) mod tests {
         );
         assert_eq!(database.check().await, Err("connect -----".to_owned()));
         // As TypeScript answers "The server does not support SSL connections".
-        let failed = database.key_get_email(1200, "hash", "em_1").await;
+        let failed = database.key_get_email(1200, "hash", "em_1", false).await;
         let failed = failed.unwrap_err();
         assert_eq!(code_of(&failed), (500, "INTERNAL_ERROR", false, None));
     }
@@ -1539,7 +1646,7 @@ pub(crate) mod tests {
         let (_, roots) = authority("test CA");
         let database = Database::trusting(&connection(&tls_url(address, ""), "unnamed"), roots);
         let database = database.unwrap();
-        let failed = database.key_get_email(1200, "hash", "em_1").await;
+        let failed = database.key_get_email(1200, "hash", "em_1", false).await;
         let failed = failed.unwrap_err();
         let unavailable = (503, "DATABASE_UNAVAILABLE", true, Some("1"));
         assert_eq!(code_of(&failed), unavailable);
@@ -1566,7 +1673,7 @@ pub(crate) mod tests {
         let (address, mut seen) = stand_in(replies).await;
         let url = format!("postgres://api@{address}/test");
         let database = Database::new(&connection(&url, "prepared")).unwrap();
-        let get = || database.key_get_email(1200, "hash", "em_1");
+        let get = || database.key_get_email(1200, "hash", "em_1", false);
         assert!(get().await.unwrap().is_none());
         let prepare = seen.recv().await.unwrap();
         assert_eq!(prepare.tags, "PDS");
@@ -1576,7 +1683,7 @@ pub(crate) mod tests {
         assert!(
             prepare.parse[name_end..].starts_with(format!("\0{}\0", KEY_GET_EMAIL.sql).as_bytes())
         );
-        let mut types = vec![0, 4];
+        let mut types = vec![0, 5];
         for kind in KEY_GET_EMAIL.params {
             types.extend(kind.oid().to_be_bytes());
         }
@@ -1666,7 +1773,7 @@ pub(crate) mod tests {
         ];
         let (address, mut seen) = stand_in(replies).await;
         let database = database(address);
-        let get = || database.key_get_email(1200, "hash", "em_1");
+        let get = || database.key_get_email(1200, "hash", "em_1", false);
         let first = database.made().await;
         for code in ["55P03", "57014"] {
             let failed = get().await.unwrap_err();

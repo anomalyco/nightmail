@@ -93,7 +93,8 @@ pub fn counts_failures(path: &str, headers: &HeaderMap) -> bool {
     let api = path == "/v1" || path.starts_with("/v1/");
     let other_lane = path.starts_with("/v1/forwarding/")
         || path == "/v1/events/ses"
-        || path == "/v1/events/cloudformation";
+        || path == "/v1/events/cloudformation"
+        || path == "/v1/events/mx";
     api && !other_lane && (headers.contains_key(AUTHORIZATION) || has_session_cookie(headers))
 }
 
@@ -246,6 +247,7 @@ mod tests {
             ("/api/auth/x", false),
             ("/v1/events/ses", false),
             ("/v1/events/cloudformation", false),
+            ("/v1/events/mx", false),
             ("/v1/events", true),
             ("/v1/forwarding/x", false),
             ("/v1/forwarding", true),

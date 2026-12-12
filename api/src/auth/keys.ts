@@ -9,7 +9,7 @@ import type { Actor, App, AppEnv, Ctx, DbExecutor, MailboxAccess, RequestOrigin,
 import { agentTokens, apiKeys } from '../db/core.js';
 import { mailboxKeys } from '../db/mailbox.js';
 import { AuditEntry, auditContext, auditInsert, keyTrail, LastChange, lastChanges, recordAudit, type AuditVia } from './audit.js';
-import { inboxKeyPrefix, productName, secretPrefixes, shownPrefix } from '../brand.js';
+import { apiKeyBearer, inboxKeyPrefix, productName, secretPrefixes, shownPrefix } from '../brand.js';
 import { idempotencyGate, idempotent, IdempotencyHeaders, idempotentRequest, validIdempotencyKey } from '../core/idempotency.js';
 import { approvalField, approvalTie, approvalTies, tiedNextStep } from '../mcp/approval-ties.js';
 
@@ -182,7 +182,7 @@ export const requireReceivingConsent: MiddlewareHandler<AppEnv> = async (c,next)
 
 // bane_/os_: remove after rename cleanup.
 const AGENT_TOKEN = /^(?:nm|bane|os)_agent_/;
-export const API_KEY = /^(?:nm_|bane_|os_(?:live_)?)[0-9a-f]{64}$/i;
+export const API_KEY = apiKeyBearer;
 /** A workspace API key or agent token (not an inbox key, not an account-service token): what bearerActor takes. */
 export const workspaceBearer = (token: string) => /^(?:nm|bane|os)_/.test(token) && !inboxKeyPrefix.test(token);
 /** How a revoked key was revoked: its newest revocation's `via` (audit_events_key_target), read only for a revoked key. */
