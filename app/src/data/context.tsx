@@ -554,7 +554,7 @@ export function ApiProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (identity.isError) { clearEarlyRequests(); return }
     if (!identity.data) return
-    const timer = window.setTimeout(clearEarlyRequests, 1_500)
+    const timer = window.setTimeout(() => clearEarlyRequests('unclaimed'), 1_500)
     return () => window.clearTimeout(timer)
   }, [identity.data, identity.isError])
   // Before a session is known, a 401 from the boot prefetch is answered by /v1/me itself.

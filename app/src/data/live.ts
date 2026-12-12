@@ -131,8 +131,13 @@ type EarlyRequests = {
   responses: Record<string, Promise<Response> | undefined>
 }
 const bootWindow = () => window as Window & { __nightmailEarly?: EarlyRequests }
-export function clearEarlyRequests() {
-  if (typeof window !== 'undefined') delete bootWindow().__nightmailEarly
+export function clearEarlyRequests(mode: 'all' | 'unclaimed' = 'all') {
+  if (typeof window === 'undefined') return
+  const early = bootWindow().__nightmailEarly
+  if (!early) return
+  // A claimed response still checks this object's identity after its body downloads.
+  if (mode === 'unclaimed') early.responses = {}
+  else delete bootWindow().__nightmailEarly
 }
 // Only the live identity may release speculative rows, never a tab's remembered role alone.
 export function confirmEarlyIdentity(identity: Identity) {
