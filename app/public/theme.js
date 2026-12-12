@@ -100,7 +100,7 @@ try { document.documentElement.dataset.timezone = localStorage.getItem('nightmai
       const raw = sessionStorage.getItem('nightmail.boot:' + account + ':' + workspace)
       if (raw) {
         const parsed = JSON.parse(raw)
-        if (parsed && typeof parsed.f === 'string' && typeof parsed.at === 'number' && Date.now() - parsed.at >= 0 && Date.now() - parsed.at < 30 * 60 * 1000) bootHint = parsed
+        if ((parsed?.role === 'admin' || parsed?.role === 'owner') && typeof parsed.at === 'number' && Date.now() - parsed.at >= 0 && Date.now() - parsed.at < 30 * 60 * 1000) bootHint = parsed
       }
     }
     const compact = matchMedia('(max-width: 899px)').matches
@@ -129,10 +129,10 @@ try { document.documentElement.dataset.timezone = localStorage.getItem('nightmai
   const isDocs = path === '/docs' || path.startsWith('/docs/')
   const paintedWaiting = document.currentScript?.dataset?.plain !== undefined && document.documentElement.dataset.shell !== 'off'
   if (isDocs && !paintedWaiting) responses['/openapi.json'] = startPublic('/openapi.json')
-  // For a known signed-in, ready hosted dashboard workspace with a fresh boot hint from a successful /v1/me of the same
-  // account and workspace, start the active route's primary reads alongside /v1/me and the JS bundle.
-  const readyHosted = session === 'in' && Boolean(account) && Boolean(workspace) && ready === workspace && bootHint !== null
-  const isAdmin = Boolean(bootHint && bootHint.f.includes('a')), isOperator = Boolean(bootHint && bootHint.f.includes('o'))
+  // Only administrators can safely reuse a list fetched before we know its visibility. A member
+  // waits for /v1/me. The app checks the exact role and staff access again before using any rows.
+  const readyHosted = session === 'in' && account && workspace && ready === workspace && bootHint
+  const isOperator = Boolean(bootHint?.operator)
   if (readyHosted && (!marketing || isDocs)) {
     responses['/v1/sender-score'] = start('/v1/sender-score')
     const minuteIso = days => new Date(Math.floor((Date.now() - days * 86400000) / 60000) * 60000).toISOString()
@@ -150,10 +150,8 @@ try { document.documentElement.dataset.timezone = localStorage.getItem('nightmai
       responses['/v1/campaigns?limit=4&archived=false'] = start('/v1/campaigns?limit=4&archived=false')
       const latestUrl = validStream ? '/v1/logs?limit=100&direction=sent&kind=' + validStream : '/v1/logs?limit=100'
       responses[latestUrl] = start(latestUrl)
-      if (isAdmin) {
-        responses['/v1/overview/setup'] = start('/v1/overview/setup')
-        responses['/v1/inbound/domains'] = start('/v1/inbound/domains')
-      }
+      responses['/v1/overview/setup'] = start('/v1/overview/setup')
+      responses['/v1/inbound/domains'] = start('/v1/inbound/domains')
     } else if (path === '/logs' && !query.toString()) {
       const n = Number(logsSize)
       if (Number.isInteger(n) && n >= 5 && n <= 100) {
@@ -171,9 +169,20 @@ try { document.documentElement.dataset.timezone = localStorage.getItem('nightmai
     } else if (path === '/glass' && !query.get('view') && isOperator) {
       responses['/v1/operator/glass'] = start('/v1/operator/glass')
       responses['/v1/operator/glass/activity'] = start('/v1/operator/glass/activity')
-    } else if ((path === '/docs' || path === '/docs/') && isAdmin) {
+    } else if (path === '/docs' || path === '/docs/') {
       responses['/v1/domains?limit=10&refresh=false'] = start('/v1/domains?limit=10&refresh=false')
     }
   }
-  window.__nightmailEarly = { account, workspace: workspace || null, at: Date.now(), responses }
+  const early = window.__nightmailEarly = { account, workspace: workspace || null, session, role: bootHint?.role, operator: bootHint?.operator, at: Date.now(), responses }
+  // A tab can sign us out while the app and its account listener are still downloading.
+  // Signing out just one account can leave the browser's shared session hint set to 'in'.
+  if (!visitor && typeof BroadcastChannel !== 'undefined') {
+    try {
+      const channel = new BroadcastChannel('bane.accounts')
+      channel.onmessage = ({ data }) => {
+        if (data?.type === 'signed-out' && window.__nightmailEarly === early) delete window.__nightmailEarly
+      }
+      setTimeout(() => channel.close(), 4_000)
+    } catch {}
+  }
 })()

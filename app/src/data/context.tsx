@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useLocation, useNavigate } from 'react-router'
 import { ApiError, type Identity, type Api, type WorkspaceInvitationPreview, errorText, tooBroadCode } from './types'
 import { roleLabel, workspaceApi } from './workspaces'
-import { aborted, asksOnlyIfLikely, clearBootHints, clearEarlyRequests, clearInterruptedWrites, createLiveApi, currentScope, earlyMatchesScope, isCurrentScope, rememberBootHints, rememberedWorkspace, rememberSession, request, selectAccount, selectedAccount, selectedWorkspace, selectWorkspace, sessionLikely, takeInterruptedWrite, type RequestScope } from './live'
+import { aborted, asksOnlyIfLikely, clearBootHints, clearEarlyRequests, clearInterruptedWrites, confirmEarlyIdentity, createLiveApi, currentScope, isCurrentScope, rememberBootHints, rememberedWorkspace, rememberSession, request, selectAccount, selectedAccount, selectedWorkspace, selectWorkspace, sessionLikely, takeInterruptedWrite, type RequestScope } from './live'
 import { accountApi, accountsKey, announce, expectAccount, onAccountEvent, POPUP_PATH, takeExpectedAccount, type AccountList } from './accounts'
 import { forgetInboxDrafts } from './support-inbox'
 import { regionCatalogKey } from './regions'
@@ -154,7 +154,7 @@ async function loadIdentity(signal?: AbortSignal, override?: { account?: string 
   }
   if (!override) {
     const nextWorkspace = result.multiTenant ? result.workspaceId : null
-    if (!earlyMatchesScope(result.id, nextWorkspace)) clearEarlyRequests()
+    confirmEarlyIdentity(result)
     selectAccount(result.id)
     selectWorkspace(nextWorkspace)
     rememberSession(true)
