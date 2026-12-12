@@ -36,7 +36,6 @@ function firstScreen(path: string, { regionId, multiTenant, canAdminister, newsl
     case '/logs': { const pageSize = rememberedPageSize('logs'); return scoped && pageSize && logsVisibility ? [queries.logs({ regionId, direction: 'all', search: '', status: undefined, stream: undefined, from: keptRangeStart('30d'), page: 1, pageSize }, logsVisibility)] : [] }
     // Mail routing: overview is prefetched here; FlowPanel's infinite address options are prefetched alongside it below.
     case '/receiving': return [overviewQuery(firstOverview) as QueryDef<unknown>]
-    case '/docs': return canAdminister ? [queries.sendingDomains()] : []
     case '/campaigns': return [queries.campaigns(campaignsRequest(newsletters))]
     case '/newsletters': return [queries.newsletters()]
     case '/audience': { const pageSize = rememberedPageSize('contacts'); return [queries.audienceLists(), ...(pageSize ? [queries.contacts({ page: 1, pageSize, search: '', status: '', listId: '' })] : [])] }
@@ -92,7 +91,7 @@ export function usePrefetchRoute(mode: 'active' | 'hover' = 'active') {
     const defs = (mode === 'hover' ? hoverQueries : firstScreen)(path, { regionId, multiTenant, canAdminister, newsletters, logsVisibility, mailGateway, flows, senders, operator })
     const data = defs.length ? prefetchQueries(cache, api, defs) : undefined
     const addresses = path === '/receiving' ? prefetchAddressOptions(cache, api).catch(() => {}) : undefined
-    // The docs read the public API definition, not the workspace's API.
+    // Warm the public definition only. The mounted Docs page can walk all 50 pages of sending domains.
     const docs = path === '/docs' || path.startsWith('/docs/') ? cache.prefetchQuery(openApiQuery) : undefined
     // Operator and Glass use their own query keys outside ['nightmail', ...].
     const staff = operator && path === '/operator'
