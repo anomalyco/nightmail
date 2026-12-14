@@ -83,6 +83,9 @@
     // tools, and each connection works only once its person approves it from a staff dashboard session (Operator →
     // Agents). "off" refuses every agent at once, approvals included.
     "SUPPORT_AGENT_ACCESS": "on",
+    // Public allowlist fingerprints, not credentials: one staff approval and one reviewed case at one standing
+    // version. Neither value can be presented by a caller. Remove this setting to stop listing the pause tool.
+    "OPERATOR_PAUSE_AUTHORIZATION": "1cadbbb667697a0360836505039798e5966a210adb9cd616a7aa8504d158567e.de0dd0221007b72111621a42448d6044fd440d6cc72f2d01b8bda150370349ac",
     // The domain setup reminder email (src/domains/setup.ts). On since 2026-11-24 (Ryan approved, Statusglass A89).
     // The DNS check and the dashboard's banner run either way.
     "DOMAIN_SETUP_REMINDER": "on",
