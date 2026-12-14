@@ -119,6 +119,8 @@ export interface Config {
   dashboardAnalytics?: boolean;
   /** Hosted: staff members' approved agents may use the support inbox over MCP (src/support/agents.ts, SUPPORT_AGENT_ACCESS=on). Off unless set. */
   supportAgentAccess?: boolean;
+  /** SHA-256 fingerprints of a staff approval and the one support case it may pause. */
+  operatorPause?: { approval: string; target: string };
   /** Hosted: flows, automated mail an app's events start (src/flows/, NIGHTMAIL_FLOWS=on). Off unless set: their routes answer 404 (flows/gate.ts). */
   flows?: boolean;
   /** Hosted: senders, sub-tenants inside a workspace (src/senders/, NIGHTMAIL_SENDERS=on). Off unless set: their routes answer 404 (senders/gate.ts). */

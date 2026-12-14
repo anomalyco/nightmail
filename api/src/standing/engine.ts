@@ -19,7 +19,7 @@ import { emailAccepted, emailBounced, emailComplained, emailDelivered, emailHas,
 // owner or an operator, goes through applyChange: one transaction writes the row, its event, the webhook, the owner
 // email and, for a pause or resume, the connection hold and the SES tenant switch.
 
-export type StandingActor = { kind: 'system' | 'owner' | 'operator'; id?: string | null; via?: 'job' | 'dashboard' | 'console' | 'script' | 'ses' };
+export type StandingActor = { kind: 'system' | 'owner' | 'operator'; id?: string | null; via?: 'job' | 'dashboard' | 'console' | 'mcp' | 'script' | 'ses' };
 export type StandingRow = {
   workspace_id: string; phase: ScoreState['phase']; first_recipients: number; calibrated_at: string | null; score: string | null; day_score: string | null; score_day: string | null;
   target: string; quality: string; volume: number; factors: Factor[]; band_limit: number | null; daily_limit: number | null; step: Step; reasons: Reason[]; since: string; clear_since: string | null;

@@ -491,6 +491,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ steps.cloudflare.outputs.token }}
           DEPLOY_SHA: ${{ needs.authorize.outputs.sha }}
+          OPERATOR_PAUSE_AUTHORIZATION: ${{ vars.OPERATOR_PAUSE_AUTHORIZATION }}
         run: bash ../.github/scripts/deploy-worker.sh "$WRANGLER_CONFIG"
 
       # The pre-deploy Pulumi apply excluded these resources. Rotate only after deploy-worker.sh

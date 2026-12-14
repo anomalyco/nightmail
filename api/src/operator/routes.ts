@@ -114,7 +114,7 @@ export type OperatorAudit = { action: string; before?: unknown; after?: unknown;
 export const operatorRequestHash = (c: Ctx, body: unknown) => createHash('sha256').update(JSON.stringify([c.req.method, c.req.path, body])).digest('hex');
 /** The audit row for one operator change. Call it inside the transaction that makes the change. */
 export const writeOperatorAudit = (tx: DbExecutor, c: Ctx, operator: OperatorIdentity, workspaceId: string, audit: OperatorAudit) => tx.execute(sql`INSERT INTO hosted_operator_audit(workspace_id,action,details,operator_id,via,reason,ticket_ref,request_id,before,after)
-  VALUES(${workspaceId},${audit.action},${JSON.stringify({ operatorRole: operator.role, ...audit.internal })}::jsonb,${operator.userId},'console',${audit.reason ?? null},${audit.ticketRef ?? null},${c.get('requestId') ?? null},
+  VALUES(${workspaceId},${audit.action},${JSON.stringify({ operatorRole: operator.role, ...operator.agent ? { agentApproval: operator.agent.approvalId } : {}, ...audit.internal })}::jsonb,${operator.userId},${operator.agent ? 'mcp' : 'console'},${audit.reason ?? null},${audit.ticketRef ?? null},${c.get('requestId') ?? null},
     ${JSON.stringify(audit.before ?? null)}::jsonb,${JSON.stringify(audit.after ?? null)}::jsonb)`);
 /**
  * Idempotency, If-Match and the audit row around one mutation, all in one transaction. Billing's operator tools use it
@@ -159,7 +159,7 @@ const done = (result: { version: number; step: string } | null | undefined) => (
 async function standingChange(tx: DbExecutor, operator: OperatorIdentity, wid: string, body: Reasons, action: string, build: (current: Standing) => Built, expectVersion?: number): OperatorChange<ReturnType<typeof done>> {
   const before = await standingOf(tx, wid);
   if (!before) notFound('Hosted workspace');
-  const result = await applyChange(tx, { workspaceId: wid, actor: { kind: 'operator', id: operator.userId, via: 'console' }, expectVersion, ...build(before!),
+  const result = await applyChange(tx, { workspaceId: wid, actor: { kind: 'operator', id: operator.userId, via: operator.agent ? 'mcp' : 'console' }, expectVersion, ...build(before!),
     details: { reason: body.reason, ...(body.ticketRef ? { ticketRef: body.ticketRef } : {}), ...build(before!).details } });
   const after = await standingOf(tx, wid);
   return { result: done(result), audit: { action, before, after, reason: body.reason, ticketRef: body.ticketRef, internal: body.internal } };

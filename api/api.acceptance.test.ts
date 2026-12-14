@@ -14868,6 +14868,62 @@ describe('Hosted MCP OAuth and tools', () => {
             assert.equal(((await (await direct(actor, 'GET', inbox)).json()) as Json).error.code, 'SUPPORT_AGENTS_OFF');
             refused(await call(mine.token, 'supportInbox'), 'TOOL_UNAVAILABLE');
             runtime.config.supportAgentAccess = true;
+            // The inbox approval alone cannot stop mail. Only one pinned approval, and only a verified owner's
+            // support case, can use the same versioned, audited pause as the dashboard.
+            const pauseTool = 'operatorPauseWorkspace', customerCase = conversation(), unbound = conversation();
+            const address = `pause-${hex().slice(0, 8)}@example.invalid`, configured = runtime.config.support!.addressIds;
+            // Registration, not an address match, binds an account. The first email predates this account's ownership
+            // of the address. The second is verified and account-bound, but (like any email) has no workspace ID.
+            const { box, store } = await supportAddress();
+            runtime.config.support!.addressIds = [box];
+            try {
+              const register = async (conversationId: string) => ok(reply(await platform.registerConversation({
+                conversationId, evidence: { kind: 'email', messageId: await store(address, 'PASS') },
+              })), 201).mode;
+              assert.equal(await register(unbound), 'non_member');
+              await db.query('UPDATE nightmail_users SET email=$2, email_verified=true, mailbox_proved=$2, mailbox_proved_at=now() WHERE id=$1', [owner.userId, address]);
+              assert.equal(await register(customerCase), 'member');
+            } finally { runtime.config.support!.addressIds = configured; }
+            const version = (await db.query("UPDATE sender_standing SET notified=notified-'pause' WHERE workspace_id=$1 RETURNING version", [acme])).rows[0].version;
+            const pause = { conversationId: customerCase, workspaceId: acme, version, reason: 'Promotions after a warning', confirm: true, idempotencyKey: unique('staff-pause') };
+            const authorize = (request: typeof pause) => {
+              runtime.config.operatorPause = {
+                approval: createHash('sha256').update(approval.id).digest('hex'),
+                target: createHash('sha256').update(`${approval.id}:${request.conversationId}:${request.version}:${request.workspaceId}`).digest('hex'),
+              };
+            };
+            refused(await call(mine.token, pauseTool, pause), 'TOOL_UNAVAILABLE');
+            authorize(pause);
+            assert.ok((await names(mine.token)).includes(pauseTool));
+            assert.ok(await wire(mine.token) <= 50_000);
+            for (const token of [customer.token, readOnly.token, second.token]) refused(await call(token, pauseTool, pause), 'TOOL_UNAVAILABLE');
+            refused(await call(mine.token, pauseTool, { ...pause, confirm: false }), 'INVALID_ARGUMENTS');
+            refused(await call(mine.token, pauseTool, { ...pause, workspace: beta }), 'INVALID_ARGUMENTS');
+            refused(await call(mine.token, pauseTool, { ...pause, conversationId: chatAgent }), 'PAUSE_NOT_AUTHORIZED');
+            refused(await call(mine.token, pauseTool, { ...pause, workspaceId: beta }), 'PAUSE_NOT_AUTHORIZED');
+            refused(await call(mine.token, pauseTool, { ...pause, version: version + 1 }), 'PAUSE_NOT_AUTHORIZED');
+            for (const mismatch of [{ ...pause, conversationId: unbound }, { ...pause, conversationId: chatAgent }, { ...pause, workspaceId: beta }]) {
+              authorize(mismatch);
+              refused(await call(mine.token, pauseTool, mismatch), 'PAUSE_TARGET_MISMATCH');
+            }
+            const stale = { ...pause, version: version + 1 };
+            authorize(stale);
+            refused(await call(mine.token, pauseTool, stale), 'STANDING_VERSION_CHANGED');
+            authorize(pause);
+            const paused = fine(await call(mine.token, pauseTool, pause));
+            assert.deepEqual(paused, { workspaceId: acme, step: 'pause', version: version + 1 });
+            assert.deepEqual(fine(await call(mine.token, pauseTool, pause)), paused);
+            refused(await call(mine.token, pauseTool, { ...pause, reason: 'A different reason' }), 'IDEMPOTENCY_CONFLICT');
+            assert.deepEqual((await db.query(`SELECT a.via,a.details->>'agentApproval' AS approval,pc.paused_at IS NOT NULL AS paused,s.pause_kind,
+                m.via AS mirror,e.actor->>'via' AS standing, j.status AS notice, t.status AS tenant
+              FROM hosted_operator_audit a JOIN provider_connections pc USING(workspace_id) JOIN sender_standing s USING(workspace_id)
+              JOIN audit_events m ON m.request_id=a.request_id AND m.actor_id=a.operator_id AND m.ticket_ref=a.ticket_ref AND m.action='operator.operator_pause'
+              JOIN standing_events e ON e.workspace_id=a.workspace_id AND e.details->>'ticketRef'=a.ticket_ref
+              JOIN jobs j ON j.type='standing.notify' AND j.payload->>'eventId'=e.id
+              JOIN jobs t ON t.id='hosted.tenantStatus:'||a.workspace_id
+              WHERE a.workspace_id=$1 AND a.ticket_ref=$2 AND a.action='operator-pause'`, [acme, customerCase])).rows,
+              [{ via: 'mcp', approval: approval.id, paused: true, pause_kind: 'full', mirror: 'mcp', standing: 'mcp', notice: 'pending', tenant: 'pending' }]);
+
             // Losing the operator role ends every approval that person gave; getting it back revives none.
             await db.query("UPDATE platform_operators SET role = 'operator:read', granted_at = clock_timestamp() WHERE user_id = $1", [operator.userId]);
             assert.equal(((await (await direct(actor, 'GET', inbox)).json()) as Json).error.code, 'OPERATOR_REQUIRED');
@@ -14879,6 +14935,8 @@ describe('Hosted MCP OAuth and tools', () => {
             const again = refused(await call(mine.token, 'supportInbox'), 'SUPPORT_AGENT_APPROVAL_REQUIRED').details[0].userCode;
             const renewed = ok(await send('POST', '/v1/operator/support-agents/approve', session(operator), { userCode: again }), 201);
             fine(await call(mine.token, 'supportInbox'));
+            refused(await call(mine.token, pauseTool, pause), 'TOOL_UNAVAILABLE');
+            delete runtime.config.operatorPause;
             error(await send('DELETE', `/v1/operator/support-agents/${renewed.id}`, session(other)), 404);
             ok(await send('DELETE', `/v1/operator/support-agents/${renewed.id}`, session(operator)));
             refused(await call(mine.token, 'supportInbox'), 'SUPPORT_AGENT_APPROVAL_REQUIRED');

@@ -261,6 +261,10 @@ args+=(--secrets-file "$secrets_file")
 # Every log line names the commit it runs (core.ts setLogContext), for the nightly report's 5xx-by-deploy table; Glass
 # shows the commit and when it went out.
 if [[ ${DEPLOY_SHA:-} =~ ^[0-9a-f]{40}$ ]]; then args+=(--var "DEPLOY_SHA:$DEPLOY_SHA" --var "DEPLOY_AT:$(date -u +%Y-%m-%dT%H:%M:%SZ)"); fi
+# Optional, stage-scoped authorization for one operator pause. No customer or connection IDs in the bundle.
+if [[ ${OPERATOR_PAUSE_AUTHORIZATION:-} =~ ^[0-9a-f]{64}\.[0-9a-f]{64}$ ]]; then
+  args+=(--var "OPERATOR_PAUSE_AUTHORIZATION:$OPERATOR_PAUSE_AUTHORIZATION")
+fi
 # shellcheck source=/dev/null
 source "$(dirname "$0")/cloudflare-retry.sh"
 WRANGLER_OUTPUT_FILE_PATH="$tmp/receipt.jsonl" WRANGLER_LOG=error cloudflare_retry "$wrangler" "${args[@]}"

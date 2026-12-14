@@ -74,6 +74,11 @@ const values = z.object({
   // from a staff dashboard session. Off by default; off, operators' MCP sign-ins list no support tools and every call
   // is refused, approvals included.
   SUPPORT_AGENT_ACCESS: z.enum(['on', 'off']).default('off'),
+  // Two non-bearer fingerprints: one explicit staff approval, then its one reviewed case and standing version.
+  OPERATOR_PAUSE_AUTHORIZATION: optional(z.string().regex(/^[a-f0-9]{64}\.[a-f0-9]{64}$/).transform(value => {
+    const [approval, target] = value.split('.');
+    return { approval: approval!, target: target! };
+  })),
   // Hosted: the one email to a domain's owners when its records are still missing an hour after it was added
   // (src/domains/setup.ts). Off by default; the dashboard's banner and the DNS check run either way.
   DOMAIN_SETUP_REMINDER: z.enum(['on', 'off']).default('off'),
@@ -331,7 +336,7 @@ const featureSettings = {
   stripe: ['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'STRIPE_AUTOMATIC_TAX', 'STRIPE_API_BASE'],
   diskWebhook: ['PLANETSCALE_WEBHOOK_SECRET'],
   operatorAlerts: ['OPERATOR_SLACK_WEBHOOK_URL'], operatorMention: ['OPERATOR_SLACK_MENTION'], abuseAlerts: ['ABUSE_SLACK_WEBHOOK_URL'], reputationAlerts: ['REPUTATION_ALERT_SLACK_URL'],
-  dashboardAnalytics: ['DASHBOARD_ANALYTICS'], supportAgentAccess: ['SUPPORT_AGENT_ACCESS'], domainSetupReminder: ['DOMAIN_SETUP_REMINDER'], noDomainReminder: ['NO_DOMAIN_REMINDER'], flows: ['NIGHTMAIL_FLOWS'], senders: ['NIGHTMAIL_SENDERS'], claimFence: ['NIGHTMAIL_CLAIM_FENCE'],
+  dashboardAnalytics: ['DASHBOARD_ANALYTICS'], supportAgentAccess: ['SUPPORT_AGENT_ACCESS'], operatorPause: ['OPERATOR_PAUSE_AUTHORIZATION'], domainSetupReminder: ['DOMAIN_SETUP_REMINDER'], noDomainReminder: ['NO_DOMAIN_REMINDER'], flows: ['NIGHTMAIL_FLOWS'], senders: ['NIGHTMAIL_SENDERS'], claimFence: ['NIGHTMAIL_CLAIM_FENCE'],
   placementShadow: ['NIGHTMAIL_PLACEMENT_SHADOW'], devClaims: ['NIGHTMAIL_DEV_CLAIM_SUFFIX'], abuseMonitoring: ['NIGHTMAIL_ABUSE_MONITORING'],
   uiNotes: ['UI_NOTES_SUBJECTS'], notices: ['NIGHTMAIL_NOTIFY_FROM'], diskCapacity: ['DATABASE_DISK_GB'], placementDns: ['NIGHTMAIL_PLACEMENT_DBL_ZONE'],
 } satisfies Record<string, (keyof typeof values.shape)[]>;
@@ -542,6 +547,7 @@ export function loadConfig(input: Record<string, unknown>, devWorker = isDevWork
     hostedSendCaps: { firstWeek: EVALUATION.limit },
     domainConnect,
     allowedSubjects, staffGoogleDomains, defaultWorkspaceOwners, accountRequiredAcr: requiredAcr, uiNotesSubjects, dashboardAnalytics: v.DASHBOARD_ANALYTICS === 'on',
+    operatorPause: v.MULTI_TENANT === 'true' && v.SUPPORT_AGENT_ACCESS === 'on' ? v.OPERATOR_PAUSE_AUTHORIZATION : undefined,
     supportAgentAccess: v.MULTI_TENANT === 'true' && v.SUPPORT_AGENT_ACCESS === 'on', flows: v.MULTI_TENANT === 'true' && v.NIGHTMAIL_FLOWS === 'on', senders: v.MULTI_TENANT === 'true' && v.NIGHTMAIL_SENDERS === 'on', claimFence: v.NIGHTMAIL_CLAIM_FENCE === 'on',
     domainSetupReminder: v.MULTI_TENANT === 'true' && v.DOMAIN_SETUP_REMINDER === 'on', domainNsCheck: v.MULTI_TENANT === 'true', noDomainReminder: v.MULTI_TENANT === 'true' && v.NO_DOMAIN_REMINDER === 'on',
     analyticsPush: v.ANALYTICS_PUSH_URL && v.ANALYTICS_PUSH_SECRET ? { url: v.ANALYTICS_PUSH_URL, secret: v.ANALYTICS_PUSH_SECRET } : undefined,
