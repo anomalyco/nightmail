@@ -243,7 +243,7 @@ const WorkspaceSummary = z.object({
   id: z.string(), name: z.string(), role: z.enum(['owner', 'admin', 'member']).describe('The customer’s role in this workspace.'), createdAt: z.string(),
   sending: z.object({ kind: z.string().describe(`shared (${productName} Hosted) or byo (their own AWS).`), region: z.string(), state: z.string().nullable(), paused: z.boolean(), pauseReason: z.string().nullable(),
     dailyLimitOverride: z.number().nullable() }).nullable().describe('The sending connection, or null when none is set up.'),
-  counts: z.record(z.string(), z.number()).describe('How many of each resource the workspace has: domains, apiKeys, webhooks, inboxes, addresses, routes, endpoints, campaigns, templates, contacts (counted up to 100,000).'),
+  counts: z.record(z.string(), z.number()).describe('How many of each resource the workspace has: domains, apiKeys, webhooks, inboxes, addresses, routes, endpoints, campaigns, templates, contacts (counted up to 1,000: 1001 means more; the audience health read has the sizes).'),
 }).openapi('SupportWorkspace');
 const DomainSummary = z.object({
   workspaceId: z.string(), id: z.string(), name: z.string(), region: z.string().nullable(), createdAt: z.string().nullable(),
@@ -275,7 +275,7 @@ async function workspaceSummaries(db: DbExecutor, list: SupportScope['workspaces
         'inboxes', (SELECT count(*) FROM mailboxes WHERE workspace_id = w.id AND kind = 'inbox'), 'addresses', (SELECT count(*) FROM mailboxes WHERE workspace_id = w.id AND kind = 'address'),
         'routes', (SELECT count(*) FROM mail_routes WHERE workspace_id = w.id), 'endpoints', (SELECT count(*) FROM mailbox_webhooks WHERE workspace_id = w.id AND type <> 'webhook'),
         'campaigns', (SELECT count(*) FROM sending_campaigns WHERE workspace_id = w.id), 'templates', (SELECT count(*) FROM campaign_templates WHERE workspace_id = w.id),
-        'contacts', (SELECT count(*) FROM (SELECT FROM audience_contacts WHERE workspace_id = w.id LIMIT 100000) x)) AS counts
+        'contacts', (SELECT count(*) FROM (SELECT FROM audience_contacts WHERE workspace_id = w.id LIMIT 1001) x)) AS counts
     FROM workspaces w WHERE w.id = ANY(${ids(list.map(w => w.id))})`);
   const counts = (all: Record<string, number> | undefined) => { if (!all || !email) return all ?? {}; const { apiKeys: _keys, ...rest } = all; return rest; };
   return list.map(w => { const r = rows.find(x => x.id === w.id); return { ...w, createdAt: r ? new Date(r.created_at).toISOString() : '', sending: r?.sending ?? null, counts: counts(r?.counts) }; });
