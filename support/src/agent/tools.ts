@@ -157,9 +157,9 @@ export function staffProposal(args: Record<string, unknown>) {
 }
 
 export const TOOLS: ToolSpec[] = [
-  { name: 'account_context', description: 'Start here for any account question: who the customer is, their workspaces and roles, sending setup and limits, domains and verification, failures in the last 24 hours, open enforcement, recent changes and request IDs.',
+  { name: 'account_context', description: 'Start here for any account question: who the customer is, their workspaces and roles, sending setup and limits, domains and verification, failures in the last 24 hours, open enforcement, recent changes and request IDs. A workspace’s contacts count stops at 1,000: 1001 means “more than 1,000”, never a total (audience_health has the sizes).',
     params: { workspaceId: workspaceParam }, label: fixed('Looking up your account…', 'Looked up your account'), execute: read((a, h) => `/v1/support/context${query(a, h)}`) },
-  { name: 'list_workspaces', description: 'The customer’s workspaces with their role, sending connection and resource counts.', params: { workspaceId: workspaceParam },
+  { name: 'list_workspaces', description: 'The customer’s workspaces with their role, sending connection and resource counts (contacts are counted up to 1,000: 1001 means more).', params: { workspaceId: workspaceParam },
     label: fixed('Listing your workspaces…', 'Listed your workspaces'), execute: read((a, h) => `/v1/support/workspaces${query(a, h)}`) },
   { name: 'list_domains', description: 'Domains with sending verification (DKIM, MAIL FROM, DMARC) and receiving state.', params: { workspaceId: workspaceParam },
     label: fixed('Checking your domains…', 'Checked your domains'), execute: read((a, h) => `/v1/support/domains${query(a, h)}`) },

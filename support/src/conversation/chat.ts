@@ -419,7 +419,10 @@ export class Chat {
       if (this.s.meta()!.status !== 'closed') await this.a.endForAccess(); else await this.s.retireModel();
       return true;
     }
-    return this.s.meta()!.status === 'closed';
+    if (this.s.meta()!.status !== 'closed') return false;
+    // Closed meanwhile: a panel still connected drops what streamed.
+    this.s.broadcast({ type: 'message.end', messageId, text: '', redacted: false });
+    return true;
   }
   label(tool: string, args: Record<string, unknown>) {
     return labels(tool, args);

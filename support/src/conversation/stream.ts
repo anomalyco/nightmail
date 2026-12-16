@@ -8,6 +8,10 @@ import { unfenced } from '../agent/projection.js';
  * key's header on. Once the gate objects nothing more is sent: the turn's end checks the whole answer again and
  * replaces what the panel showed (message.end, support/PROTOCOL.md §4.2). Parts are joined as the final text is.
  */
+const LIVE_LIMIT = 16_000;
+/** Where the word that contains (or ends at) `at` starts. A backward scan: a regex from the front is quadratic in long words. */
+const wordStart = (text: string, at: number) => { while (at > 0 && !/\s/.test(text[at - 1]!)) at--; return at; };
+
 export class AnswerStream {
   /** What the panel has so far: always a prefix of the answer, with the fence's escapes undone. */
   sent = '';
@@ -15,7 +19,8 @@ export class AnswerStream {
   private part = '';
   private stopped = false;
   constructor(private readonly emit: (delta: string) => void) {}
-  delta(text: string) { this.part += text; this.release(false); }
+  /** The held word only grows until white space arrives, so nothing can be released (or needs checking) before then. */
+  delta(text: string) { this.part += text; if (/\s/.test(text)) this.release(false); }
   /** A part ended: `text` is the part whole, as the runtime kept it. */
   end(text: string) {
     const whole = text.trim();
@@ -29,12 +34,15 @@ export class AnswerStream {
     const all = unfenced(!writing ? this.done : this.done ? `${this.done}\n\n${writing}` : writing);
     let cut = all.length;
     if (writing) {
-      cut = /\S+$/.exec(all)?.index ?? all.length;
+      cut = wordStart(all, all.length);
+      // From the start of the word the header is in: the dashes can be the tail of a credential written against it.
       const key = all.indexOf('-----BEGIN');
-      if (key >= 0) cut = Math.min(cut, key);
+      if (key >= 0) cut = Math.min(cut, wordStart(all, key));
     }
     const next = all.slice(0, cut).trimEnd();
     if (next.length <= this.sent.length) return;
+    // Each release checks the whole answer so far; past this length the rest arrives with message.end.
+    if (next.length > LIVE_LIMIT) { this.stopped = true; return; }
     if (!next.startsWith(this.sent) || !gate(next).ok) { this.stopped = true; return; }
     this.emit(next.slice(this.sent.length));
     this.sent = next;
