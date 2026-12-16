@@ -15,6 +15,7 @@ import { TURNS_PER_CONVERSATION, MAX_FRAME, MAX_TEXT, MAX_PENDING_TURNS, MAX_PEN
 import type { ConversationStore } from './store.js';
 import { ActionHinter, proposalsBlock, type Access } from './actions.js';
 import type { Inbox } from './inbox.js';
+import { AnswerStream } from './stream.js';
 
 export class Chat {
   readonly hinter: ActionHinter;
@@ -272,7 +273,10 @@ export class Chat {
     }
     // Staff have paused the agent (api/src/support-inbox.ts): the message is recorded and mirrored, and no turn runs. The
     // customer is told once per pause.
-    if (await this.i.pausedBy(meta, false)) {
+    // Read together with the scope below (two independent reads): a paused conversation's scope is read and unused.
+    const [paused, scope] = await Promise.all([this.i.pausedBy(meta, false),
+      this.a.stamped<Scope>('GET', '/v1/support/scope').catch((error): null => { logError(error, { event: 'chat', code: 'SCOPE_READ_FAILED' }); return null; })]);
+    if (paused) {
       if (!meta.pauseNotice) { this.s.notice(PAUSED); this.s.update(m => { m.pauseNotice = true; }); }
       return;
     }
@@ -280,8 +284,6 @@ export class Chat {
     // Who this conversation is for now: Nightmail's scope rebuilds <customer> before every turn, and ends the conversation
     // when it gives less than the last turn ran with (reduced).
     {
-      let scope: PlatformReply<Scope> | null = null;
-      try { scope = await this.a.stamped<Scope>('GET', '/v1/support/scope'); } catch (error) { logError(error, { event: 'chat', code: 'SCOPE_READ_FAILED' }); }
       if (scope?.status !== 200) { await this.passToTeam(meta, 'failed', input); return; }
       if (this.a.reduced(meta, scope.body)) { await this.a.endForAccess(); return; }
       meta = this.a.applyScope(scope.body);
@@ -313,6 +315,8 @@ export class Chat {
     // and their input opens again. A turn cut short (stoppedTurn) ends itself, with no idle status; one the customer
     // cancelled ends empty, with nothing it wrote kept or mirrored.
     let ended = false, idle = false;
+    // The answer as it is written, a word behind the model and only what the gate passes (stream.ts).
+    const stream = new AnswerStream(delta => this.s.broadcast({ type: 'text.delta', messageId, delta }));
     const end = (text = '', redacted = false) => { ended = true; this.s.broadcast({ type: 'message.end', messageId, text, redacted }); };
     const settle = () => { if (!idle) { idle = true; this.s.broadcast({ type: 'status', busy: false }); } };
     const turn: ActiveTurn = this.s.turn = { channel: 'chat', stop: new AbortController(), stopReason: null, unticketed: false };
@@ -331,11 +335,15 @@ export class Chat {
         // Stopped while it was being set up (cancelled, closed): no model call, nothing spent.
         if (await stopped()) return;
         if (cancelled()) { end(); settle(); return; }
-        // The text comes only with the result, once the turn has ended, and reaches the panel only after the gate has passed
-        // it. Meanwhile the panel shows its working line and each step's label.
+        // The panel shows its working line and each step's label, and the answer as it is written (through the gate, a
+        // word behind). The result's text is what is checked whole, kept and sent as the message's end.
         result = await agent.turn({ text, context: [customerBlock(this.s.customer(meta)), account, kept, proposals].filter(Boolean).join('\n'), images, tools: offered }, this.a.toolHost(), (event: HarnessEvent) => {
           if (event.type === 'tool.start') { const label = this.label(event.tool, event.args); tools.push({ id: event.callId, label: label.done, ok: true }); this.s.broadcast({ type: 'tool.start', messageId, toolCallId: event.callId, tool: event.tool, label: label.running }); }
-          else { const t = tools.find(x => x.id === event.callId); if (t) t.ok = event.ok; this.s.broadcast({ type: 'tool.end', toolCallId: event.callId, ok: event.ok, label: t?.label ?? 'Done' }); }
+          else if (event.type === 'tool.end') { const t = tools.find(x => x.id === event.callId); if (t) t.ok = event.ok; this.s.broadcast({ type: 'tool.end', toolCallId: event.callId, ok: event.ok, label: t?.label ?? 'Done' }); }
+          // Nothing more is shown of a turn that was stopped (cancelled, closed, access lost).
+          else if (turn.stopReason) return;
+          else if (event.type === 'text.delta') stream.delta(event.delta);
+          else stream.end(event.text);
         }, turn.stop.signal);
       } catch (error) {
         this.s.chargeLost(error, 1);
@@ -387,8 +395,9 @@ export class Chat {
       }
       // A held answer with no ticket (the ticket caps) isn't an answer: No reply sent holds the conversation for staff.
       this.s.record({ id: messageId, role: 'assistant', kind: unticketed ? 'unanswered' : 'reply', text: final, at: new Date().toISOString(), tools });
-      // Only now does any of the answer reach the panel: the checked text as one delta (the panel reveals it), then its end.
-      if (final) this.s.broadcast({ type: 'text.delta', messageId, delta: final });
+      // What the stream held back (its last word, or all of it), when the checked text only continues what the panel has;
+      // otherwise (held by the gate, declined) the end's text replaces what was shown.
+      if (final.startsWith(stream.sent) && final.length > stream.sent.length) this.s.broadcast({ type: 'text.delta', messageId, delta: final.slice(stream.sent.length) });
       end(final, redacted);
       settle();
       await this.s.saveUsage(meta);

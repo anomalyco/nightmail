@@ -125,7 +125,16 @@ export function modelFetch(env: Env): Fetch {
     headers.delete('x-api-key');
     headers.set('authorization', `Bearer ${key}`);
     const send = new Request(request, { headers, redirect: 'manual' });
-    return env.MODEL_FAKE ? env.MODEL_FAKE.fetch(send) : fetch(send);
+    const started = Date.now(), response = await (env.MODEL_FAKE ? env.MODEL_FAKE.fetch(send) : fetch(send));
+    if (!response.body) return response;
+    // One line per model call: how long the gateway took to answer, to send its first bytes and to finish (no content).
+    const headersMs = Date.now() - started;
+    let firstByteMs: number | undefined, bytes = 0;
+    const timed = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) { firstByteMs ??= Date.now() - started; bytes += chunk.byteLength; controller.enqueue(chunk); },
+      flush() { log('info', { event: 'model', code: 'MODEL_CALL', status: response.status, headersMs, firstByteMs, durationMs: Date.now() - started, bytes }); },
+    }));
+    return new Response(timed, response);
   };
 }
 
@@ -251,6 +260,7 @@ export async function createHarness<H = ToolHost>(env: Env, storage: DurableObje
       current.host = tools; current.allowed = new Set(input.tools); current.context = input.context;
       const usage: Usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costUsd: 0 }, started = Date.now();
       const texts: string[] = [], names = new Map<string, string>();
+      let firstTextMs: number | undefined;
       let outcome = 'failed' as 'succeeded' | 'failed' | 'interrupted', error: string | undefined, failure: string | undefined, refused = false;
       const listen = new AbortController();
       const done = (async () => {
@@ -258,8 +268,10 @@ export async function createHarness<H = ToolHost>(env: Env, storage: DurableObje
           const data = event.data ?? {};
           if (data.sessionID !== sessionID) continue;
           switch (event.type) {
-            // Text is taken whole when each part ends: nothing the model writes is passed on before the turn is over.
-            case 'session.text.ended': if (typeof data.text === 'string' && data.text.trim()) texts.push(data.text.trim()); break;
+            // The turn's text is each part taken whole when it ends. As it is written it is only reported: a chat
+            // releases it to the panel through the output gate, an email ignores it.
+            case 'session.text.delta': if (typeof data.delta === 'string' && data.delta) { firstTextMs ??= Date.now() - started; onEvent({ type: 'text.delta', delta: data.delta }); } break;
+            case 'session.text.ended': if (typeof data.text === 'string') { if (data.text.trim()) texts.push(data.text.trim()); onEvent({ type: 'text.end', text: data.text }); } break;
             case 'session.tool.input.started': names.set(String(data.id), String(data.name)); break;
             case 'session.tool.called': onEvent({ type: 'tool.start', callId: String(data.id), tool: names.get(String(data.id)) ?? 'tool', args: (data.input ?? {}) as Record<string, unknown> }); break;
             case 'session.tool.success': onEvent({ type: 'tool.end', callId: String(data.id), tool: names.get(String(data.id)) ?? 'tool', ok: true }); break;
@@ -318,7 +330,7 @@ export async function createHarness<H = ToolHost>(env: Env, storage: DurableObje
       // One line per model turn: its outcome, time, tokens and cost, and how many tools and images it used. A refusal is
       // the model's answer, not a failure: the conversation sends its fixed decline and logs MODEL_REFUSAL.
       const failed = outcome === 'failed' && !refused;
-      log(failed ? 'error' : 'info', { event: 'turn', agent: profile.agent, outcome: refused ? 'refused' : outcome, code: failed ? 'TURN_FAILED' : undefined, failure: failed ? failure : undefined, durationMs: Date.now() - started, ...usage, tools: names.size, images: input.images?.length ?? 0 });
+      log(failed ? 'error' : 'info', { event: 'turn', agent: profile.agent, outcome: refused ? 'refused' : outcome, code: failed ? 'TURN_FAILED' : undefined, failure: failed ? failure : undefined, durationMs: Date.now() - started, firstTextMs, ...usage, tools: names.size, images: input.images?.length ?? 0 });
       if (refused) return { text: '', usage, aborted: false, refused: true };
       return { text: unfenced(texts.join('\n\n')), usage, aborted: outcome === 'interrupted', ...(failed ? { error: error ?? 'failed' } : {}) };
     },

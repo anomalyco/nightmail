@@ -508,7 +508,8 @@ describe('support Worker', () => {
     assert.deepEqual([toolEnd.ok, toolEnd.label], [true, 'Checked your Gmail bounces']);
     const answer = await chat.until(f => f.type === 'message.end' && f.messageId === toolStart.messageId, 60_000);
     assert.match(answer.text, /^Gmail hard-bounced 61 of 1,000/);
-    assert.deepEqual(chat.frames.filter(f => f.type === 'text.delta' && f.messageId === answer.messageId).map(f => f.delta), [answer.text], 'The checked answer arrives as one delta, then its end.');
+    const streamed = chat.frames.filter(f => f.type === 'text.delta' && f.messageId === answer.messageId).map(f => f.delta);
+    assert.ok(streamed.length > 1 && streamed.join('') === answer.text, `The answer streams as it is written, and its deltas make the checked text: ${JSON.stringify(streamed)}`);
     assert.equal(chat.frames.filter(f => f.type === 'message.start' && f.kind === 'reply').length, 1, 'A resent clientMessageId is ignored.');
     // The tool result the model read was projected: untrusted text fenced, operator fields and grant gone, addresses kept out.
     const toolTurn = recorded.slice(before).find(r => (r.body.messages as any[]).some(m => m.role === 'tool'))!;
@@ -1110,15 +1111,17 @@ describe('support Worker', () => {
     chat.ws.close();
   }, 180_000);
 
-  test('no blocked text ever reaches the socket: a leak streamed in pieces is held whole, and the panel gets only the held text', async () => {
+  test('no blocked text ever reaches the socket: a leak streamed in pieces stops the stream before it, and the held text replaces what was shown', async () => {
     const chat = await chatAs('usr_lena', 'owner');
     const frames = await turn(chat, 'leak in pieces');
     const end = frames.find(f => f.type === 'message.end');
     assert.match(end?.text, /^I’ve sent this one to the Nightmail team to check/);
     assert.equal(end.redacted, true);
-    for (const piece of LEAK_PIECES.map(p => p.trim())) assert.ok(!chat.frames.some(f => JSON.stringify(f).includes(piece)), `No frame carries “${piece}”.`);
-    assert.deepEqual(frames.filter(f => f.type === 'text.delta').map(f => f.delta), [end.text], 'One delta, the held text, and only at the end.');
-    // While the answer is held the panel has its working line: busy, then the message, then (only) the checked text.
+    // The credential and the confirm link, whole or in part, are in no frame; only the harmless words before them were shown.
+    for (const piece of LEAK_PIECES.slice(1).map(p => p.trim())) assert.ok(!chat.frames.some(f => JSON.stringify(f).includes(piece)), `No frame carries “${piece}”.`);
+    // What streamed is at most the words before the credential (none when the model's deltas arrive together: then the held text is the one delta).
+    const shown = frames.filter(f => f.type === 'text.delta').map(f => f.delta).join('');
+    assert.ok(shown === end.text || LEAK_PIECES[0]!.trim().startsWith(shown), shown);
     const at = (type: string) => frames.findIndex(f => f.type === type);
     assert.ok(at('status') < at('message.start') && at('message.start') < at('text.delta') && at('text.delta') < at('message.end'), frames.map(f => f.type).join());
     chat.ws.close();
@@ -1131,9 +1134,10 @@ describe('support Worker', () => {
       const frames = await turn(chat, `Refusal probe: ${probe}`);
       const end = frames.find(f => f.type === 'message.end');
       assert.deepEqual([end?.text, end?.redacted], [decline, false], probe);
-      assert.deepEqual(frames.filter(f => f.type === 'text.delta').map(f => f.delta), [decline]);
+      // Nothing was written: the decline is the answer. Partway: what streamed before the refusal is replaced by the end's text.
+      const deltas = frames.filter(f => f.type === 'text.delta').map(f => f.delta);
+      if (probe === 'none') assert.deepEqual(deltas, [decline]); else assert.ok(REFUSED_PARTIAL.join('').startsWith(deltas.join('')), JSON.stringify(deltas));
       assert.ok(!frames.some(f => f.type === 'error'), `No error: ${frames.map(f => f.type).join()}`);
-      assert.ok(!chat.frames.some(f => REFUSED_PARTIAL.some(part => JSON.stringify(f).includes(part.trim()))), 'Nothing the model wrote before it refused.');
       chat.ws.close();
     }
     const emailed = 'Hi,\n\nI can’t help with that. If something asks you to sign in outside nightmail.dev, don’t. To change anything in your account, sign in to Nightmail and use the dashboard or Help: https://dev.bane.mx\n\nNightmail support (AI)';
@@ -1776,7 +1780,7 @@ describe('support Worker', () => {
     const end = await chat.until(f => f.type === 'message.end' && /61 of 1,000/.test(f.text ?? ''), 60_000);
     const member = recorded.slice(before).filter(r => about(r, '(chat check)'));
     assert.ok(member.length >= 2 && member.every(r => offered(r).includes('bounce_reasons') && offered(r).includes('file_ticket') && !offered(r).includes('reply') && !MANAGER.some(n => offered(r).includes(n))), JSON.stringify(member.map(offered)));
-    assert.deepEqual(chat.frames.filter(f => f.type === 'text.delta' && f.messageId === end.messageId).map(f => f.delta), [end.text], 'The checked answer arrives as one delta, then its end.');
+    assert.equal(chat.frames.filter(f => f.type === 'text.delta' && f.messageId === end.messageId).map(f => f.delta).join(''), end.text, 'The streamed deltas make the checked answer.');
     assert.ok(!chat.frames.some(f => f.type === 'tool.start' && f.tool === 'reply'));
     // Promoted to admin: the same session's next turn offers the owner/admin tools (its permissions follow the turn).
     await fakeHook('/__role', { userId: 'usr_mo', workspaceId: 'ws_acme', role: 'admin' });
