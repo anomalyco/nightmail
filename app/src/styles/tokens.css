@@ -249,12 +249,16 @@
   /* A row of a facts list (an email's details): one dense line. */
   --row-height-log: 32px;
   --facet-width: 188px;
-  /* The shell: a 44px top bar on the deep frame, then the panel, whose first row is the 48px row of tabs over a
-     hairline. The frame shows 8px beside and under the panel (4px on a phone, with a 36px bar). */
+  /* The compact shell (below 900px): a top bar on the deep frame, then the panel, whose first row is the 48px row of tabs
+     over a hairline. The frame shows 8px beside and under the panel (4px on a phone, with a 36px bar). */
   --topbar-height: 44px;
   --tabs-height: 49px;
   --frame-pad: 8px;
-  --chrome-height: calc(var(--topbar-height) + var(--tabs-height));
+  /* The shell from 900px: a 208px sidebar on the deep frame beside the panel, whose first row is a 48px bar. */
+  --sidenav-width: 208px;
+  --sidenav-gap: 1px;
+  --panelbar-height: 48px;
+  --chrome-height: calc(var(--frame-pad) + var(--panelbar-height));
   --sidebar-inset: var(--space-8);
   /* A page's own padding inside the panel, the Console's: 64px beside it (16px on a phone), 64px above its first line
      (32px) and 32px under its last. */
@@ -365,6 +369,12 @@
   --color-hover: rgb(0 0 0 / 4%);
   --color-pressed: rgb(0 0 0 / 8%);
   --color-active-bg: rgb(0 0 0 / 8%);
+  /* The sidebar (the Console's): a row pointed at or shown, a glyph lit and at rest (a group's chevron), and the line
+     under the panel's bar (the strong border at 75%). */
+  --color-nav-hover: rgb(0 0 0 / 4%);
+  --color-icon: #3A3A3A;
+  --color-icon-faint: #AEAEAE;
+  --color-bar-line: rgb(0 0 0 / 15%);
   /* The surfaces a page is made of: a card, a table's panel, a figure's well, the matte behind an email, a chip. */
   --color-well: var(--color-layer-1);
   --color-well-hover: var(--color-layer-2);
@@ -462,6 +472,10 @@
   --color-hover: rgb(255 255 255 / 6%);
   --color-pressed: rgb(255 255 255 / 10%);
   --color-active-bg: rgb(255 255 255 / 10%);
+  --color-nav-hover: rgb(255 255 255 / 10%);
+  --color-icon: #DBDBDB;
+  --color-icon-faint: #5C5C5C;
+  --color-bar-line: rgb(255 255 255 / 15%);
   --color-note-bg: #4B4025;
   --color-gridline: rgb(255 255 255 / 8%);
   --color-text: #FAFAFA;
@@ -530,7 +544,7 @@
 }
 /* A phone or tablet: the frame is 4px and the bar 36px, and a page's padding halves. */
 @media (max-width: 899px) {
-  :root { --topbar-height: 36px; --frame-pad: 4px; --page-pad-x: var(--space-16); --page-pad-top: var(--space-32); --page-pad-bottom: var(--space-32); }
+  :root { --topbar-height: 36px; --frame-pad: 4px; --page-pad-x: var(--space-16); --page-pad-top: var(--space-32); --page-pad-bottom: var(--space-32); --chrome-height: calc(var(--topbar-height) + var(--tabs-height)); }
 }
 
 /* ── Outside the dashboard ──

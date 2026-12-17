@@ -42,7 +42,7 @@ export function useSettingsSection(section?: SectionKey) {
  *  sections are one page. Keyed by section, so switching fades the new one in. A page with its own title in the column
  *  (a webhook, a connected agent) passes `titleAs="div"`, so its header is the page's title. */
 export function SettingsFrame({ nav, section, titleAs = 'h1', children }: { nav: SubNavGroup[]; section: SectionKey; titleAs?: 'h1' | 'div'; children: ReactNode }) {
-  return <SubNav className="hosted-settings" label="Settings sections" replace groups={nav}
+  return <SubNav inSidebar className="hosted-settings" label="Settings sections" replace groups={nav}
     header={titleAs === 'h1' ? <PageHeader title="Settings" /> : <div className="ui-page-header"><div className="ui-subnav__title">Settings</div></div>}>
     <div key={section} className="hosted-settings__content" data-section={section}>{children}</div>
   </SubNav>

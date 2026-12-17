@@ -305,11 +305,13 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--dock-clear); }
 .support-error p { margin: 0; }
 
 /* ── The shell (components/AppShell.tsx) ──
-   The OpenCode Console's frame, value for value: a 44px top bar on the deep ground (8px over and under its 28px
-   controls), then the app in one raised panel a step lighter (10px corners above, 14px below, 18px in Safari, whose
-   window is rounder; no border, the Console's raised edge), 8px of the ground showing beside and under it. The panel's
-   first row is the 49px row of tabs over one half-pixel line; the page scrolls under them. Nothing here waits on data: the bar, the tabs
-   and the panel are the same size from the first paint. */
+   The OpenCode Console's frame, value for value: the app in one raised panel a step lighter than the deep ground (10px
+   corners above, 14px below, 18px in Safari, whose window is rounder; no border, the Console's raised edge), 8px of the
+   ground showing round it. From 900px the sidebar (208px, on the ground) stands beside the panel, whose first row is a
+   48px bar over one half-pixel line (the sidebar shell, below). Below 900px a top bar on the ground (8px over and under
+   its 28px controls) stands over the panel, whose first row is the 49px row of tabs over one half-pixel line; the page
+   scrolls under them. Nothing here waits on data: the sidebar, the bars, the tabs and the panel are the same size from
+   the first paint. */
 .app-shell { display: flex; flex-direction: column; height: 100dvh; padding: 0 var(--frame-pad) var(--frame-pad); overflow: hidden; background: var(--color-deep); }
 /* The bar's controls are 28px at every width; a touch screen widens their targets, not their boxes. */
 .topbar { --control-height: 28px; --control-height-sm: 24px; flex: none; display: flex; align-items: center; gap: var(--space-4); height: calc(var(--topbar-height) + env(safe-area-inset-top)); padding: env(safe-area-inset-top) var(--space-8) 0; }
@@ -353,6 +355,76 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--dock-clear); }
 .topbar-score :is(.score-card__note, .score-card__pending) { display: none; }
 .app-panel { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border-radius: var(--radius-panel) var(--radius-panel) var(--radius-panel-end) var(--radius-panel-end); background: var(--color-surface); box-shadow: var(--shadow-panel); }
 @supports (font: -apple-system-body) { .app-panel { --radius-panel-end: 18px; } }
+/* ── The sidebar shell, from 900px (components/ShellSidebar.tsx) ── */
+.app-shell:not(.app-shell--compact) { flex-direction: row; gap: var(--frame-pad); padding-top: calc(var(--frame-pad) + env(safe-area-inset-top)); }
+/* Its controls are 28px at every pointer, as the bar's are; a touch screen gets 40px rows. */
+.sidenav { --control-height: 28px; --control-height-sm: 24px; display: flex; flex: none; flex-direction: column; width: var(--sidenav-width); min-height: 0; }
+.sidenav[hidden] { display: none; }
+.sidenav__head { display: flex; flex: none; align-items: center; gap: var(--space-4); height: var(--panelbar-height); padding: 0 var(--space-4); }
+.sidenav__head > .wordmark { flex: none; margin-inline: var(--space-8); }
+.sidenav__head > .ui-select-trigger { flex: 1; width: auto; min-width: 0; max-width: none; font-size: var(--text-md); }
+.sidenav__head > .ui-button { flex: none; font-size: var(--text-md); }
+.sidenav__head > .account-switcher { padding: var(--space-4) var(--space-8); color: var(--color-text); }
+.sidenav__head > .account-switcher > span:last-child { display: flex; color: var(--color-faint); transition: color 85ms ease-out; }
+@media (hover: hover) and (pointer: fine) {
+  .sidenav__head > .account-switcher:hover:not(:disabled) { background-color: var(--color-nav-hover); }
+  .sidenav__head > .account-switcher:hover:not(:disabled) > span:last-child { color: var(--color-icon); }
+}
+.sidenav__head > .account-switcher[data-state='open'] { background-color: var(--color-nav-hover); }
+.sidenav__head > .account-switcher[data-state='open'] > span:last-child { color: var(--color-icon); rotate: 180deg; }
+.sidenav__search { flex: none; padding: var(--space-8) var(--space-4); }
+.sidenav__search-field { display: flex; align-items: center; gap: var(--space-8); width: 100%; min-width: 0; height: var(--control-height); padding: 0 var(--space-8); overflow: hidden; border: 0; border-radius: var(--radius-sm); background: var(--color-layer-1); color: var(--color-muted); font: inherit; font-size: var(--text-md); font-weight: var(--font-weight-medium); line-height: var(--leading-lg); text-align: start; cursor: pointer; transition: background-color 85ms ease-out; }
+.sidenav__search-field:where(:not(:focus-visible)) { outline: var(--hairline) solid var(--color-border-muted); outline-offset: calc(-1 * var(--hairline)); }
+.sidenav__search-field:focus-visible { outline: var(--focus-width) solid var(--color-focus); outline-offset: 2.5px; }
+.sidenav__search-field > .ui-icon { flex: none; color: var(--color-faint); transition: color 85ms ease-out; }
+.sidenav__search-label { flex: 1; min-width: 0; transition: color 85ms ease-out; }
+.sidenav__kbd { flex: none; color: var(--color-faint); font: inherit; }
+@media (pointer: coarse) { .sidenav__kbd { display: none; } }
+@media (hover: hover) and (pointer: fine) {
+  .sidenav__search-field:hover { background: var(--color-layer-2); }
+  .sidenav__search-field:hover > .ui-icon { color: var(--color-icon); }
+  .sidenav__search-field:hover > .sidenav__search-label { color: var(--color-text); }
+}
+.sidenav__nav { display: flex; flex: 1; flex-direction: column; gap: var(--sidenav-gap); min-height: 0; padding: var(--space-8) var(--space-4); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
+.sidenav__nav::-webkit-scrollbar { display: none; }
+.sidenav__row { display: flex; flex: none; align-items: center; gap: var(--space-8); width: 100%; min-width: 0; min-height: var(--control-height-lg); padding: var(--space-6) var(--space-8); border: 0; border-radius: var(--radius-sm); background: var(--color-transparent); color: var(--color-muted); font: inherit; font-size: var(--text-md); font-weight: var(--font-weight-medium); line-height: var(--leading-lg); text-align: start; text-decoration: none; cursor: pointer; outline: none; transition: background-color 85ms ease, color 85ms ease; }
+@media (pointer: coarse) { .sidenav__row { min-height: var(--space-40); } }
+@media (hover: hover) and (pointer: fine) {
+  .sidenav__row:hover { background: var(--color-nav-hover); color: var(--color-text); }
+  .sidenav__row:hover > :is(.sidenav__icon, .sidenav__chevron) { color: var(--color-icon); }
+}
+.sidenav__row[aria-current='page'] { background: var(--color-nav-hover); color: var(--color-text); }
+.sidenav__row[aria-current='page'] > .sidenav__icon { color: var(--color-icon); }
+.sidenav__row:focus-visible { outline: var(--focus-width) solid var(--color-focus); outline-offset: 0; }
+a.sidenav__row:focus-visible { outline-offset: 1px; }
+.sidenav__icon { display: flex; flex: none; color: var(--color-faint); transition: color 85ms ease; }
+.sidenav__label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+/* A newsletter's own name keeps to one line; its page and its title say it whole. */
+.sidenav__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidenav__lock { flex: none; color: var(--color-faint); }
+.sidenav__chevron { display: flex; flex: none; color: var(--color-icon-faint); transition: color 85ms ease, rotate 85ms ease; }
+.sidenav__row[aria-expanded='false'] > .sidenav__chevron { rotate: -90deg; }
+.sidenav__group { display: flex; flex: none; flex-direction: column; gap: var(--sidenav-gap); }
+.sidenav__group[data-open] { padding-bottom: var(--space-8); }
+.sidenav__sub { position: relative; display: flex; flex-direction: column; gap: var(--sidenav-gap); padding-inline-start: calc(var(--space-16) + var(--space-6)); }
+.sidenav__sub::before { content: ''; position: absolute; top: 0; bottom: 0; inset-inline-start: var(--space-16); width: 1px; translate: -50%; background: var(--color-border-strong); opacity: .6; pointer-events: none; }
+.sidenav__sub > .sidenav__row { padding-inline-start: calc(var(--space-4) + var(--space-6)); }
+/* The panel's bar: the sidebar's toggle, where the page sits in the sidebar, then the score, Help and More. */
+.app-panel > .topbar { position: relative; gap: var(--space-8); height: var(--panelbar-height); padding: 0 var(--space-8) 0 calc(var(--space-4) + var(--space-6)); }
+.app-panel > .topbar::after { content: ''; position: absolute; inset: auto 0 0; height: var(--hairline); background: var(--color-bar-line); pointer-events: none; }
+.app-panel > .topbar > .topbar__end { flex: 1; justify-content: flex-end; gap: var(--space-8); min-width: 0; margin-left: 0; }
+.topbar__toggle { position: relative; display: grid; flex: none; place-items: center; width: var(--control-height); height: var(--control-height); padding: 0; border: 0; border-radius: var(--radius-sm); background: var(--color-transparent); color: var(--color-faint); cursor: pointer; outline: none; transition: background-color 85ms ease, color 85ms ease; }
+@media (hover: hover) and (pointer: fine) { .topbar__toggle:hover { background: var(--color-hover); color: var(--color-icon); } }
+.topbar__toggle:focus-visible { outline: var(--focus-width) solid var(--color-focus); outline-offset: 0; }
+@media (pointer: coarse) { .topbar__toggle::after { content: ''; position: absolute; inset: calc(-1 * var(--space-8)); } }
+.topbar__crumbs { display: flex; flex: 1; align-items: center; align-self: stretch; gap: calc(var(--space-4) + var(--space-6)); min-width: 0; margin-inline-start: calc(-1 * var(--space-4)); padding-inline: var(--space-4); overflow: hidden; color: var(--color-muted); font-size: var(--text-md); font-weight: var(--font-weight-medium); line-height: var(--leading-lg); white-space: nowrap; }
+.topbar__crumb { flex: none; color: inherit; text-decoration: none; transition: color 85ms ease; }
+@media (hover: hover) and (pointer: fine) { a.topbar__crumb:hover { color: var(--color-text); } }
+.topbar__crumb-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.topbar__crumb-sep { flex: none; color: var(--color-faint); }
+/* The sidebar before the session answers (ShellSkeleton): bones in the rows' own boxes. */
+.shell-skeleton .sidenav__head { gap: var(--space-8); padding: 0 calc(var(--space-4) + var(--space-8)); }
+.shell-skeleton :is(.sidenav__row, .sidenav__search-field) { cursor: default; pointer-events: none; }
 /* The tabs: every page in one row of 28px buttons (11px inside, 2px apart, their words 24px from the panel's edge),
    13px, faint and regular until it is the page shown, which takes the text colour, the medium weight and a 1px line
    under its words, on the row's own line. A tab is always as wide as its words set medium (its title's ::after), so
@@ -381,7 +453,7 @@ body:has(.support-launcher) .agent-waiting { bottom: var(--dock-clear); }
 .app-tab:focus-visible { background: var(--color-hover); color: var(--color-text); text-decoration: none; outline: var(--focus-width) solid var(--color-focus); outline-offset: -2px; }
 /* A full-screen editor (the campaign composer, from 900 px) lies over the frame: the bar and the tabs keep their place
    under it (campaigns.css takes the bar out, which would move the panel and everything in it up). */
-@media (min-width: 900px) { body:has(.campaign-compose-page) .app-shell > .topbar { display: flex; } }
+@media (min-width: 900px) { body:has(.campaign-compose-page) .app-shell .topbar { display: flex; } }
 /* Notices (the account's standing, an empty balance, sending not set up, an announced change, a refused invitation) are
    the shell's: under the tabs, each a line on the card's step over a hairline of its own. The page scrolls under them,
    as it does under the tabs, and no page's own padding ever moves a notice. The container draws nothing itself (no

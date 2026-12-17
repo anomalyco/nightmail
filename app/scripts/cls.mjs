@@ -1,6 +1,7 @@
 // CLS gate: cumulative layout shift on every main dashboard page, light and dark, on a cold full load and on in-app
 // navigation, over a throttled network with slow API responses that arrive out of order (web fonts load before any text,
-// the same way every run; CLS_FONTS=late delays them instead); the main pages again on a
+// the same way every run; CLS_FONTS=late delays them instead), the desktop passes in the sidebar shell (its groups open,
+// as a reader's own click leaves them: `sidebar` below); the main pages again on a
 // phone (390 × 844, touch: the scrolling row of tabs, cards and native selects). Fails when any page's CLS
 // exceeds 0.001 (or a page errors). The longest task during each in-app navigation is reported, not gated: on CI's
 // shared runner the composer and rules chunks measured 105–179 ms between runs of the same page, too close to a
@@ -80,14 +81,16 @@ if (!Number.isSafeInteger(shards) || shards < 1 || (exclusive ? shards < 2 : !Nu
 const began = Date.now();
 const elapsed = () => `${((Date.now() - began) / 1000).toFixed(1)}s`;
 
-// [name, path, { user, from, click, row, switchTo, support, notes, panel, dialog, tab, still, alone, phoneOnly, notFound, waitlist }]. The in-app navigation starts on `from` and clicks the
-// control whose text starts with `click`, the table row containing `row`, picks the workspace `switchTo` in the account
+// [name, path, { user, from, click, row, switchTo, support, notes, panel, sidebar, dialog, tab, still, alone, phoneOnly, notFound, waitlist }]. The in-app navigation starts on `from` and clicks the
+// control whose text starts with `click` (in the page first, then the shell), the table row containing `row`, picks the workspace `switchTo` in the account
 // switcher, or else a link to `path`; with none of those (pages reached from a dropdown menu) it pushes `path` through
 // the router's history. It must land on `path`. `support` opens the support chat first (`'menu'`: from the workspace menu's
 // Help, on Get started), `dialog` a dialog (see above);
 // `tab` clicks the tab whose text starts with it once the page has settled, and the measurement covers both;
 // `phoneOnly` measures a page in the phone pass alone (a control only a phone shows); `notFound` is a page that must say "Page not found";
 // `waitlist` is the address the refused sign-in's cookie names; `panel` is Overview's saved detail-column choice;
+// `sidebar` is the shell's sidebar as this browser left it: every group open unless `'closed'` (none stored), `'hidden'`
+// hidden by its toggle (components/ShellSidebar.tsx);
 // `skipped` is a workspace whose onboarding domain step this browser skipped (data/onboarding.ts); `start` is
 // [workspace, how this browser left Overview's get-started strip for it] (features/overview/first-run.tsx); `wide`
 // measures the page on a 3440 × 1440 1x screen instead of the 1440 × 900 desktop.
@@ -116,6 +119,9 @@ const pages = ids => [
   ['Overview · stream', '/overview?stream=marketing', {}],
   // The detail column hidden (features/overview/panel.ts): the main column takes its width from the first paint.
   ['Overview · panel hidden', '/overview', { from: '/logs', panel: 'hidden' }],
+  // The shell's sidebar hidden by its toggle: the panel takes the frame's width from the first paint.
+  ['Overview · sidebar hidden', '/overview', { sidebar: 'hidden' }],
+  ['Logs · sidebar hidden', '/logs', { from: '/overview', sidebar: 'hidden' }],
   ['Logs · from an Overview tile', '/logs?view=sent&status=bounced&range=24h', { from: '/overview', click: 'Bounced' }],
   // "/" is the homepage signed in too: its button opens Overview (cold, then in the app).
   ['Homepage · signed in', '/', { still: true }],
@@ -234,6 +240,9 @@ const pages = ids => [
   ['Audience · risky', '/audience?status=risky', { from: '/audience' }],
   ['Contact', `/audience/contacts/${ids.contact}`, { from: '/audience' }],
   ['Lists', '/audience/lists', { from: '/audience' }],
+  // No group open in this browser: the current page's group opens in the shell's first commit (and in the skeleton).
+  ['Audience · sidebar groups closed', '/audience', { sidebar: 'closed' }],
+  ['Lists · sidebar groups closed', '/audience/lists', { from: '/audience', sidebar: 'closed' }],
   ['List', `/audience/lists/${ids.list}`, { from: '/audience/lists' }],
   ['List · risky', `/audience/lists/${ids.list}?status=risky`, { from: `/audience/lists/${ids.list}` }],
   ['Segments', '/audience/segments', { from: '/audience' }],
@@ -1368,6 +1377,10 @@ async function measure(browser, job, fx) {
     if (job.start) await context.addInitScript(([workspace, value]) => { try { localStorage.setItem(`nightmail.overview.start.${workspace}`, value); } catch {} }, job.start);
     // Overview's detail column hidden, as its toggle leaves it (features/overview/panel.ts).
     if (job.panel) await context.addInitScript(panel => { try { localStorage.setItem('nightmail.overview-panel', panel); } catch {} }, job.panel);
+    // The shell's sidebar (components/ShellSidebar.tsx): every group open, as a reader's clicks leave them. A synthetic
+    // navigation has no recent input, so a group opening as it arrives would be scored; a person's click or key is not.
+    if (job.user && job.sidebar !== 'closed') await context.addInitScript(() => { try { localStorage.setItem('nightmail.sidebar-open', 'receiving,campaigns,audience,settings,operator,glass'); } catch {} });
+    if (job.user && job.sidebar === 'hidden') await context.addInitScript(() => { try { localStorage.setItem('nightmail.sidebar-hidden', '1'); } catch {} });
     // Logs in a browser that has never opened it (every job's context is new, so nothing is remembered): the route
     // skeleton must already have the rows the list will have. The skeleton and the list are different nodes, so a
     // skeleton of the wrong height is not a layout shift to the browser; this counts the rows of each frame instead.
@@ -1579,7 +1592,9 @@ async function measure(browser, job, fx) {
         // A table row, or on a phone its card (whose link covers it).
         if (row) { const tr = [...document.querySelectorAll('tbody tr, .ui-card')].find(tr => shown(tr) && text(tr).includes(row)); (tr?.querySelector('.ui-card__link') ?? tr)?.click(); return tr ? 'row' : `no row with “${row}”`; }
         if (click) {
-          const el = [...document.querySelectorAll('a, button, [role=tab]')].find(el => shown(el) && text(el).startsWith(click));
+          // The page's own controls before the shell's: Operator's Abuse view has a "Lists" of its own, as Audience's group does.
+          const pool = sel => [...(document.querySelector('#main-content')?.querySelectorAll(sel) ?? []), ...document.querySelectorAll(sel)];
+          const el = pool('a, button, [role=tab]').find(el => shown(el) && text(el).startsWith(click));
           if (el) { el.click(); return 'control'; }
           // A page's side selector is a picker where its column doesn't fit (a phone): choose the row there, as a person does.
           const option = [...document.querySelectorAll('.ui-subnav__picker select option')].find(option => shown(option.parentElement.closest('select')) && !option.disabled && text(option).startsWith(click));
@@ -1650,7 +1665,7 @@ async function measure(browser, job, fx) {
       }
     }
     if (job.user === 'rae') {
-      const leak = await page.evaluate(async () => [document.querySelector('.uin-pill, .uin-pin, .uin-layer') && 'the notes layer', [...document.querySelectorAll('[role=tab], [role=menuitem], .more-sheet__link, .ui-subnav__row, .ui-subnav__picker option')].some(el => el.textContent.startsWith('UI notes')) && 'a UI notes control',
+      const leak = await page.evaluate(async () => [document.querySelector('.uin-pill, .uin-pin, .uin-layer') && 'the notes layer', [...document.querySelectorAll('[role=tab], [role=menuitem], .more-sheet__link, .sidenav__row, .ui-subnav__row, .ui-subnav__picker option')].some(el => el.textContent.startsWith('UI notes')) && 'a UI notes control',
         await fetch('/v1/operator/ui-notes').then(r => r.status !== 404 && `GET /v1/operator/ui-notes answered ${r.status}`)].filter(Boolean));
       for (const what of leak) problems.push(`${what} for an operator outside UI_NOTES_SUBJECTS`);
     }
@@ -1781,13 +1796,13 @@ try {
   console.log(`${elapsed()} seeded`);
   const jobs = [];
   const passes = [['desktop', 'light'], ['desktop', 'dark'], ...process.env.CLS_PHONE === '0' ? [] : [['phone', 'light']]];
-  for (const [pass, scheme] of passes) for (const [name, path, { user = 'dana', from, click, row, switchTo, support, live, leave, notes, disclose, dialog, tab, menu, still, alone, phoneOnly, notFound, waitlist, guard, panel, skipped, step, start, wide, firstTouch, lands, other }] of television ? televisionPages : pages(ids)) {
+  for (const [pass, scheme] of passes) for (const [name, path, { user = 'dana', from, click, row, switchTo, support, live, leave, notes, disclose, dialog, tab, menu, still, alone, phoneOnly, notFound, waitlist, guard, panel, sidebar, skipped, step, start, wide, firstTouch, lands, other }] of television ? televisionPages : pages(ids)) {
     if (only && !only.test(name) || pass === 'phone' && !television && !phonePages.has(name) || phoneOnly && pass !== 'phone') continue;
     // `wide` pages take the desktop passes at 3440 × 1440.
     const device = wide && pass === 'desktop' ? 'wide' : pass;
     const slug = `${name}-${device === 'phone' ? 'phone' : scheme}`.toLowerCase().replace(/[^a-z0-9]+/g, '-');
     // What both ways of reaching a page share; a load adds what only a cold load checks, an in-app visit how it gets there.
-    const base = { name, path, user, scheme, device, support, notes, panel, skipped, step, start, still, alone };
+    const base = { name, path, user, scheme, device, support, notes, panel, sidebar, skipped, step, start, still, alone };
     jobs.push({ ...base, live, leave: leave && device === 'desktop' && scheme === 'light', disclose, dialog, tab, menu, notFound, waitlist, guard: guard && device === 'desktop' && scheme === 'light' || guard === 'sign-in-press' && device === 'phone' ? guard : undefined, firstTouch, lands, other, mode: 'load', slug: slug + '-load' });
     if (from) jobs.push({ ...base, from, click, row, switchTo, mode: 'in-app', slug: slug + '-in-app' });
   }

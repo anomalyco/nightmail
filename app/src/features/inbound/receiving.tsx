@@ -12,7 +12,7 @@ import { isAbortError, request } from '../../data/live'
 import { errorText, type InboundAddress, type WebhookSecrets } from '../../data/types'
 import { WebhookSecretsDialog } from './shared'
 import { number, relativeTime } from '../../lib/format'
-import { useMediaQuery } from '../../lib/media'
+import { useCompactShell, useMediaQuery } from '../../lib/media'
 import { FlowPanel, mailOf } from './panel'
 import { splitOf } from './flow'
 import { useCursorPagination, useSearchDraft } from '../../lib/pagination'
@@ -91,11 +91,12 @@ const EMAIL = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/
 /** The panel sits beside the list from this width; below it, it opens over the page (a full-height sheet on a phone). */
 const DOCKED = '(min-width: 1180px)'
 
-function AddressesTab({ overview, fetching, filters, setFilter, page, onPage, onCreate, onEditRoute, onBuild }: { overview: Overview; fetching: boolean; filters: { kind: KindFilter; domain: string; q: string }; setFilter: (patch: Partial<{ kind: KindFilter; domain: string; q: string }>) => void; page: number; onPage: (next: number) => void; onCreate: (address?: string) => void; onEditRoute: (r: RouteEntry) => void; onBuild: (address: InboundAddress) => void }) {
+function AddressesTab({ overview, fetching, filters, setFilter, shownKinds, page, onPage, onCreate, onEditRoute, onBuild }: { overview: Overview; fetching: boolean; shownKinds: KindFilter[]; filters: { kind: KindFilter; domain: string; q: string }; setFilter: (patch: Partial<{ kind: KindFilter; domain: string; q: string }>) => void; page: number; onPage: (next: number) => void; onCreate: (address?: string) => void; onEditRoute: (r: RouteEntry) => void; onBuild: (address: InboundAddress) => void }) {
   const { canAdminister } = useWorkspaceAccess()
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   const docked = useMediaQuery(DOCKED)
+  const compact = useCompactShell()
   const [newInbox, setNewInbox] = useState(false)
   const [draft, type] = useSearchDraft(filters.q, value => setFilter({ q: value }))
   const hosts = receivingDomains(overview.domains)
@@ -121,6 +122,8 @@ function AddressesTab({ overview, fetching, filters, setFilter, page, onPage, on
   return <div className="stack rcv-tab">
     <div className="rcv-toolbar">
       <div className="rcv-toolbar__end">
+        {/* From 900px the sidebar lists the page's sections, so the kinds of address are this filter. */}
+        {!compact && shownKinds.length > 0 && <Select className="rcv-kind-filter" aria-label="Kind" value={filters.kind} onValueChange={v => setFilter({ kind: v as KindFilter })} options={[{ value: 'all', label: 'All kinds' }, ...shownKinds.map(k => ({ value: k, label: kinds[k].label }))]} />}
         {hosts.length > 1 && <Select className="rcv-domain" aria-label="Domain" value={filters.domain || 'all'} onValueChange={v => setFilter({ domain: v === 'all' ? '' : v })} options={[{ value: 'all', label: 'All domains' }, ...hosts.map(d => ({ value: d.name, label: d.name }))]} />}
         <SearchField className="search-box--list rcv-search" aria-label="Search or type an address" placeholder="Search or type an address" value={draft} onChange={e => type(e.target.value)} />
       </div>
@@ -362,14 +365,14 @@ export function ReceivingPage() {
   return <>
     {/* The page's one action. An address's mail is on its own page; every address's mail is in Logs. */}
     {/* Until a domain receives, the first-run steps carry the way in; a dead button here would only say no. */}
-    <SubNav label="Mail routing" busy={loading ? 'Loading receiving' : undefined}
+    <SubNav inSidebar label="Mail routing" busy={loading ? 'Loading receiving' : undefined}
       header={<PageHeader title="Mail routing" actions={manage && (!data || receivingDomains(data.domains).length > 0) && <Button variant="primary" disabled={!data} onClick={() => setCreating({ address: '' })}>New address</Button>} />}
       groups={groups} pickerGroups={pickerGroups}>
       {overview.error && !data ? <ErrorState error={overview.error} onRetry={() => void overview.refetch()} />
         : !data || !counts ? <ReceivingBodySkeleton />
         : tab === 'rules' && data.manage ? <RulesTab overview={data} refresh={() => overview.refetch()} />
         : tab === 'destinations' && data.manage ? <DestinationsTab overview={data} refresh={() => void overview.refetch()} />
-        : <AddressesTab overview={data} fetching={overview.isFetching} filters={filters} onCreate={address => setCreating({ address: address ?? '' })} onEditRoute={setEditing} onBuild={setBuilding}
+        : <AddressesTab overview={data} fetching={overview.isFetching} filters={filters} shownKinds={shownKinds} onCreate={address => setCreating({ address: address ?? '' })} onEditRoute={setEditing} onBuild={setBuilding}
             page={pagination.page} onPage={next => pagination.onPageChange(next, data.routes.nextCursor)} setFilter={patch => update(patch)} />}
     </SubNav>
     {data && <AddressBuilder open={!!creating} initial={creating?.address} onOpenChange={open => { if (!open) setCreating(null) }} domains={data.domains} onPattern={setPattern} />}

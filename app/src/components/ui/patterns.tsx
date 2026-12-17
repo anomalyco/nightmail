@@ -4,6 +4,7 @@ import { Link, useNavigate } from 'react-router';
 import { CopyButton, IconButton, PageHeader, type Tone } from './primitives';
 import { Icon } from './icon';
 import { cx } from './cx';
+import { useCompactShell } from '../../lib/media';
 
 // The dashboard's page patterns, built from the primitives. Styles: "Page patterns" in styles/ui.css.
 
@@ -90,11 +91,16 @@ export type SubNavGroup = { title?: string; items: SubNavItem[] };
  * content starts level with it (Docs): h1 when the title is the page's, a plain label when the page has its own.
  * `busy` names what is loading while the content is a skeleton (as LoadingRegion does for a whole page).
  */
-export function SubNav({ header, title, titleAs = 'h1', label, groups, top, after, pickerGroups = groups, fallback, picker, replace = false, scrollRef, main = 'div', busy, children, className }: {
+export function SubNav({ header, title, titleAs = 'h1', label, groups, top, after, pickerGroups = groups, fallback, picker, replace = false, scrollRef, main = 'div', busy, inSidebar = false, children, className }: {
   header?: ReactNode; busy?: string; title?: ReactNode; titleAs?: 'h1' | 'div'; label: string; groups: SubNavGroup[]; top?: ReactNode; after?: ReactNode; pickerGroups?: SubNavGroup[]; fallback?: string; picker?: ReactNode;
   replace?: boolean; scrollRef?: Ref<HTMLDivElement>; main?: 'div' | 'main'; children: ReactNode; className?: string;
+  /** The shell's sidebar lists these rows as the page's nested rows (ShellSidebar.tsx): from 900px the column and the
+   *  picker are not drawn and the content takes the page's width. Below 900px nothing changes. Needs `header`. */
+  inSidebar?: boolean;
 }) {
   const navigate = useNavigate();
+  const compact = useCompactShell();
+  const bySidebar = inSidebar && header != null && !compact;
   const Title = titleAs, Main = main;
   const listed = pickerGroups.flatMap(group => group.items);
   const current = listed.find(item => item.current);
@@ -111,9 +117,9 @@ export function SubNav({ header, title, titleAs = 'h1', label, groups, top, afte
       ? <Link key={rowId(item)} {...shared} to={item.to} replace={replace} aria-current={item.current ? 'page' : undefined}>{inner}</Link>
       : <button key={rowId(item)} type="button" {...shared} aria-pressed={Boolean(item.current)} disabled={item.disabled} onClick={item.onSelect}>{inner}</button>;
   };
-  return <div data-component="SubNav" className={cx('ui-subnav-frame', header != null && 'ui-subnav-frame--head', className)}><div className={cx('ui-subnav-layout', header != null && 'ui-subnav-layout--head')}>
+  return <div data-component="SubNav" className={cx('ui-subnav-frame', header != null && 'ui-subnav-frame--head', bySidebar && 'ui-subnav-frame--sidebar', className)}><div className={cx('ui-subnav-layout', header != null && 'ui-subnav-layout--head')}>
     {header != null ? <div className="ui-subnav__head">{header}</div> : <Title className="ui-subnav__title">{title}</Title>}
-    <div className="ui-subnav">
+    {!bySidebar && <div className="ui-subnav">
       {top && <div className="ui-subnav__top">{top}</div>}
       <div className="ui-subnav__scroll" ref={scrollRef}><nav aria-label={label}>
         {groups.map((group, index) => <div key={group.title ?? index} className="ui-subnav__group">{group.title != null && <h2 className="ui-subnav__label">{group.title}</h2>}
@@ -121,11 +127,11 @@ export function SubNav({ header, title, titleAs = 'h1', label, groups, top, afte
         </div>)}
         {after}
       </nav></div>
-    </div>
-    <div className="ui-subnav__picker">{picker ?? <select className="ui-input ui-select-trigger ui-native-select" aria-label={label} value={current ? id(current) : ''} onChange={event => choose(event.target.value)}>
+    </div>}
+    {!bySidebar && <div className="ui-subnav__picker">{picker ?? <select className="ui-input ui-select-trigger ui-native-select" aria-label={label} value={current ? id(current) : ''} onChange={event => choose(event.target.value)}>
       {!current && <option value="" disabled>{fallback ?? ''}</option>}
       {pickerGroups.map((group, index) => { const options = group.items.map(item => <option key={id(item)} value={id(item)} disabled={item.disabled}>{item.nested ? `\u2003${text(item)}` : text(item)}</option>); return group.title != null ? <optgroup key={group.title} label={group.title}>{options}</optgroup> : <Fragment key={index}>{options}</Fragment>; })}
-    </select>}</div>
+    </select>}</div>}
     <Main className="ui-subnav-main" aria-busy={busy != null || undefined}>{busy != null && <span role="status" className="sr-only">{busy}</span>}{children}</Main>
   </div></div>;
 }

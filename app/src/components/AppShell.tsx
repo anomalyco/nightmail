@@ -2,7 +2,7 @@ import { Component, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, 
 import { Link, NavLink, Outlet, useLocation, useNavigate, useNavigationType, type NavLinkProps } from 'react-router'
 import * as DropdownPrimitive from '@radix-ui/react-dropdown-menu'
 import { useQueryClient } from '@tanstack/react-query'
-import { BookOpen, Bot, Building2, Gauge, Globe, Inbox, KeyRound, LayoutGrid, LifeBuoy, Lock, LogOut, MessageCircleQuestionMark, Moon, Newspaper, ChevronsRight, ScrollText, Search, Send, Server, Settings, ShieldCheck, StickyNote, Sun, UserPlus, Users, Workflow, type LucideIcon } from 'lucide-react'
+import { BookOpen, Bot, Building2, Gauge, Globe, Inbox, KeyRound, LayoutGrid, LifeBuoy, Lock, LogOut, MessageCircleQuestionMark, Moon, Newspaper, ChevronsRight, PanelLeft, ScrollText, Search, Send, Server, Settings, ShieldCheck, StickyNote, Sun, UserPlus, Users, Workflow, type LucideIcon } from 'lucide-react'
 import { useRegion, useSession, useWorkspaceAccess } from '../data/context'
 import { isAbortError } from '../data/live'
 import { accountApi, accountsKey, useAccounts, withOwnAccount, type ConnectedAccount } from '../data/accounts'
@@ -34,6 +34,7 @@ import { SupportHost, SupportLauncher, useSupportChat } from './SupportChat'
 import { notesModifierLabel, toggleUiNotesMode, useUiNotesMode, useUiNotesShortcut } from '../lib/ui-notes-mode'
 import { productName } from '../../../api/src/brand'
 import { newsletterLinks, useNewsletters, useShownNewsletter } from '../features/newsletters/shared'
+import { lockedProps, ShellSidebar, SIDEBAR_ID, sidebarEntries, sidebarPlace, useSidebarHidden } from './ShellSidebar'
 
 // The sender score card (hosted): its code and data load with the shell, into a slot that already has its final size.
 const score = chunk(() => import('../features/score'))
@@ -56,10 +57,12 @@ const navigation: readonly NavItem[] = [['/overview', 'Overview'], ['/logs', 'Lo
 const staffLinks: readonly NavItem[] = [['/support', 'Support'], ['/operator', 'Operator'], ['/glass', 'Glass']]
 // A self-hosted installation has no operator area; the same address is its Health page (features/operator/health.tsx).
 const selfHostedLinks: readonly NavItem[] = [['/operator', 'Health']]
-// The shell is the OpenCode Console's: a top bar on the deep frame (the wordmark, the workspace, the sender score, ⌘K and
-// More), then the app in one rounded panel whose first row is every page as a tab. A row too long for its width (a
-// narrow window, a phone) scrolls sideways, its clipped end fading; the page you're on is brought into view. What isn't
-// a page (Connect your agent, the theme, privacy mode, the legal links, SES's quota) is in More, at the bar's end.
+// The shell is the OpenCode Console's. From 900 px: the sidebar on the deep frame (the workspace, Search, then every page
+// as a row, a page's own pages in a group under it; components/ShellSidebar.tsx) beside the app in one rounded panel,
+// whose first row is a bar with the sidebar's toggle, where the page sits in the sidebar, the sender score, Help and
+// More. Below it: a top bar on the frame (the wordmark, the workspace, ⌘K and More), then the panel, whose first row is
+// every page as a tab; a row too long for its width scrolls sideways, its clipped end fading, the page you're on brought
+// into view. What isn't a page (Connect your agent, the theme, privacy mode, the legal links, SES's quota) is in More.
 const icons: Record<string, LucideIcon> = { '/overview': LayoutGrid, '/logs': ScrollText, '/receiving': Inbox, '/campaigns': Send, '/audience': Users, '/flows': Workflow, '/domains': Globe, '/api-keys': KeyRound, '/senders': Building2, '/smtp-imap': Server, '/docs': BookOpen, '/settings': Settings, '/support': LifeBuoy, '/operator': ShieldCheck, '/glass': Gauge }
 const glyphOf = (path: string) => icons[path] ?? (path.startsWith('/newsletters') ? Newspaper : null)
 // The tabs' order: four groups (unnamed in the row). A newsletter sits with Campaigns; staff and self-hosted pages close Workspace.
@@ -308,8 +311,16 @@ export function AppShell() {
   const commands = useMemo<Command[]>(() => commandLinks.map(([path, title]) => ({ id: commandId(path), path, title, section: 'Pages', icon: glyphOf(path), words: pageWords[path], locked: locked(path),
     shortcut: goKeys[path] ? { keys: ['G', goKeys[path]], label: `G then ${goKeys[path]}` } : undefined, run: () => navigate(path) })), [commandLinks.map(([path, title]) => `${path}:${title}`).join('\n'), access.canAdminister, navigate]) // eslint-disable-line react-hooks/exhaustive-deps
   const ordered = groups.flatMap(([name]) => links.filter(([path]) => groupOf(path) === name))
+  // The sidebar's rows, built only from /v1/me and the workspace's access, which are there at the first render: no row
+  // waits on a later answer, so none arrives under the others and moves them.
+  const identity = session?.identity
+  const ownAws = identity?.connection?.kind === 'byo' || identity?.byo === true
+  const staff = Boolean(identity?.operator || identity?.staffSignIn)
+  const entries = sidebarEntries(ordered, { canAdminister: access.canAdminister, hosted: access.multiTenant, ownAws, staff, uiNotes: canNote }, glyphOf, locked)
+  const place = sidebarPlace(entries, location, shownUnder)
+  const [sidebarHidden, toggleSidebar] = useSidebarHidden()
   const overlays = <><AgentWaiting />{connectHost}{support.mode && <SupportHost chat={support} />}{notesOn && <UiNotesLayer />}<CommandMenu open={commandOpen} onOpenChange={setCommandOpen} pages={commands} help={help} signOut={signOut} /></>
-  // Notices are the shell's, under the tabs and over the page: in one place on every page, so going from one page to
+  // Notices are the shell's, under the bar (the tabs below 900 px) and over the page: in one place on every page, so going from one page to
   // another never moves them (a page's own padding would: Overview's and Logs' run edge to edge, the rest keep a margin).
   const notices = <div className="app-notices">{session?.notice && <div className="page-notice"><Alert tone="danger" title="Invitation not accepted" onDismiss={session.dismissNotice}>{session.notice}</Alert></div>}<Notices /></div>
   const main = <main ref={content} id="main-content" className="page-surface" tabIndex={-1}>
@@ -321,27 +332,48 @@ export function AppShell() {
     </Suspense></ChunkFallback.Provider>
   </main>
   // `app-shell--support`: pages keep their last line clear of the corner's launcher (styles/app.css).
-  // One frame at every width: below 900 px (`app-shell--compact`) the document scrolls, so the browser's bars collapse.
+  // Below 900 px (`app-shell--compact`) the bar is on the frame over the panel and its row of tabs, and the document
+  // scrolls, so the browser's bars collapse. From 900 px the sidebar stands beside the panel and the bar is the panel's
+  // first row. The panel, its notices and the page keep their places in both, so crossing 900 px never remounts the page.
   const shellClass = ['app-shell', support.mode && 'app-shell--support', compact && 'app-shell--compact'].filter(Boolean).join(' ')
+  const wordmark = <NavLink className="wordmark" to="/overview" aria-label={`${productName.toLowerCase()} overview`}><NightmailWordmark /></NavLink>
+  const toggleLabel = sidebarHidden ? 'Show sidebar' : 'Hide sidebar'
+  // Where the page sits in the sidebar: its group, then its row, which links to the row's page from any deeper address.
+  const crumb = place.row, crumbClass = crumb?.name ? 'topbar__crumb topbar__crumb-name' : 'topbar__crumb'
+  const crumbs = crumb && <>
+    {place.group && <><span key={place.group.key} className="topbar__crumb">{place.group.label}</span><span key={`${place.group.key}/`} className="topbar__crumb-sep" aria-hidden="true">/</span></>}
+    {location.pathname === crumb.to.split(/[?#]/)[0]
+      ? <span key={crumb.key} className={crumbClass} aria-current="page" title={crumb.name ? crumb.label : undefined}>{crumb.label}</span>
+      : <Link key={crumb.key} className={crumbClass} to={crumb.to} title={crumb.name ? crumb.label : undefined}>{crumb.label}</Link>}
+  </>
   return <div className={shellClass}>
     <a className="skip-link" href="#main-content">Skip to content</a>
-    <header className="topbar">
-      <NavLink className="wordmark" to="/overview" aria-label={`${productName.toLowerCase()} overview`}><NightmailWordmark /></NavLink>
+    {compact ? <header className="topbar">
+      {wordmark}
       <span className="topbar__divider" aria-hidden="true" />
       <div className="topbar__context">{context}</div>
       <div className="topbar__end">
-        {/* The sender score keeps one place and size in every state, so nothing beside it moves when it loads. */}
-        {access.multiTenant && !compact && <div className="topbar-score"><SidebarScore /></div>}
-        {/* Help is in the bar, so it never lies over the page; on a phone or tablet it is in More. */}
-        {support.mode && !compact && <SupportLauncher chat={support} />}
         <button type="button" className="command-trigger" aria-haspopup="dialog" aria-keyshortcuts="Meta+K Control+K" title="Search or jump" onClick={() => setCommandOpen(true)}><Icon icon={Search} size="md" /><span className="sr-only">Search or jump…</span><Kbd>{commandKey}</Kbd></button>
         <ShellMenu compact={compact} footer={footer} score={access.multiTenant ? <div className="sidebar-score-slot"><SidebarScore /></div> : null} actions={{ help, preloadHelp: support.preload }} />
       </div>
     </header>
+      : <ShellSidebar entries={entries} place={place} hidden={sidebarHidden} onSearch={() => setCommandOpen(true)} intent={intent}
+        head={access.multiTenant || access.canAdminister ? context : wordmark} />}
     {scoreHost}
     <div className="app-panel">
       {/* Members see every page: owner and admin ones carry a lock and explain who can use them. */}
-      <div className="app-tabs"><ShellTabs links={ordered} on={on} locked={locked} intent={intent} /></div>
+      {compact ? <div className="app-tabs"><ShellTabs links={ordered} on={on} locked={locked} intent={intent} /></div>
+        : <header className="topbar">
+          <button type="button" className="topbar__toggle" aria-label={toggleLabel} title={toggleLabel} aria-controls={SIDEBAR_ID} aria-expanded={!sidebarHidden} onClick={toggleSidebar}><Icon icon={PanelLeft} /></button>
+          <nav className="topbar__crumbs" aria-label="Breadcrumb">{crumbs}</nav>
+          <div className="topbar__end">
+            {/* The sender score keeps one place and size in every state, so nothing beside it moves when it loads. */}
+            {access.multiTenant && <div className="topbar-score"><SidebarScore /></div>}
+            {/* Help is in the bar, so it never lies over the page; on a phone or tablet it is in More. */}
+            {support.mode && <SupportLauncher chat={support} />}
+            <ShellMenu compact={false} footer={footer} score={null} actions={{ help, preloadHelp: support.preload }} />
+          </div>
+        </header>}
       {notices}
       {main}
     </div>
@@ -439,7 +471,6 @@ class PageErrorBoundary extends Component<{ resetKey: string; children: ReactNod
 // More, at the top bar's end: what the shell offers that isn't a page. A menu from 900 px; below it a sheet, opened as a
 // history entry of its own, so Back (or a swipe back) closes it instead of leaving the page.
 const issued = new Set<string>()
-const lockedProps = { title: 'Owners and admins only', 'data-locked': true }
 // On a phone or tablet the sheet also has Help and the sender score card: each row closes More, then acts.
 type MoreActions = { help: (() => void) | null; preloadHelp: () => void }
 function ShellMenu({ compact, footer, score, actions }: { compact: boolean; footer: ReactNode; score: ReactNode; actions: MoreActions }) {

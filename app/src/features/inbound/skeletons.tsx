@@ -26,7 +26,7 @@ export function ReceivingRouteSkeleton() {
       { id: 'destinations', label: concepts.destinations.title, lead: <Icon icon={Send} />, current: tab === 'destinations', onSelect: () => {} },
     ] : []),
   ]
-  return <SubNav label="Mail routing" busy="Loading receiving"
+  return <SubNav inSidebar label="Mail routing" busy="Loading receiving"
     header={<PageHeader title="Mail routing" actions={canAdminister && <Button variant="primary" disabled>New address</Button>} />}
     groups={[{ items }]}>
     <ReceivingBodySkeleton />
