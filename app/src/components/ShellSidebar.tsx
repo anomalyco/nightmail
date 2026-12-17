@@ -5,9 +5,10 @@ import { modKey } from '../lib/media'
 import { Icon, Skeleton } from './ui'
 
 // The shell's sidebar from 900 px, the OpenCode Console's (styles/app.css, "The sidebar shell"): the workspace at its
-// head, Search (the command menu), then every page as a row. A page with pages of its own is a group that opens to list
-// them; a group that would list one page is that page's row. Which groups are open is kept in this browser, and the
-// group of the page shown opens as it is reached, in the same render, so nothing under it moves a frame later.
+// head, Search (the command menu), then every page as a row. Pages that belong together (Inbound, Outbound, a page's own
+// sections) are a group that opens to list them; a group that would list one page is a row. Which groups are open is
+// kept in this browser, and the group of the page shown opens as it is reached, in the same render, so nothing under it
+// moves a frame later.
 
 export const SIDEBAR_ID = 'app-sidebar'
 /** A page in the sidebar. `key`: a top-level row's path, or `<group key>/<slug>` for a group's row. `warm`: the top-level
@@ -15,7 +16,8 @@ export const SIDEBAR_ID = 'app-sidebar'
 export type SidebarRow = { key: string; to: string; label: string; icon?: LucideIcon; locked?: boolean; name?: boolean; warm: string }
 export type SidebarGroup = { key: string; label: string; icon: LucideIcon; rows: SidebarRow[] }
 export type SidebarEntry = SidebarRow | SidebarGroup
-/** Where the page shown sits: its row, and the group that row is in. Neither for an address no row owns. */
+/** Where the page shown sits: its row, and the group that row is in. For an address no row owns, the group holding it
+ *  (open, as the skeleton draws it, with no row current), or neither. */
 export type SidebarPlace = { group?: SidebarGroup; row?: SidebarRow }
 export type SidebarGates = { canAdminister: boolean; hosted: boolean; ownAws: boolean; staff: boolean; uiNotes: boolean }
 type Address = { pathname: string; search: string; hash: string }
@@ -29,30 +31,34 @@ const pathOf = (to: string) => to.split(/[?#]/)[0]
 const view = (at: Address, path: string, name: string, ...values: string[]) => at.pathname === path && values.includes(new URLSearchParams(at.search).get(name) ?? '')
 const section = (at: Address, ...values: string[]) => { try { return values.includes(decodeURIComponent(at.hash.slice(1))) } catch { return false } }
 
-// The pages each group lists, with the labels and addresses of the page's own frame (AudienceFrame, CampaignsFrame,
-// OperatorFrame, GlassFrame, useSettingsSection, Mail routing's sections). `on`: the addresses that are that row's; any
-// other address under the group's path is its first row's. `admin`: locked for a member.
+// The groups, each in the place of the first of the shell's links it holds. `holds`: those links, in the order the
+// group lists them; a link is one row under its own name, or its own pages (`rows`, with the labels and addresses of the
+// page's frame: CampaignsFrame, OperatorFrame, GlassFrame, useSettingsSection, Mail routing's sections). `on`: the
+// addresses that are that row's; any other address under a link is its first row's. `admin`: locked for a member.
 type Nested = { slug: string; label: string; to: string; shown?: (gates: SidebarGates) => boolean; admin?: boolean; on?: (at: Address) => boolean }
-type NestedGroup = { key: string; path: string; when?: (gates: SidebarGates) => boolean; rows: readonly Nested[] }
+type NestedGroup = { key: string; label?: string; when?: (gates: SidebarGates) => boolean; holds: readonly { path: string; rows?: readonly Nested[] }[] }
 const manage = (gates: SidebarGates) => gates.canAdminister
 const groups: readonly NestedGroup[] = [
-  { key: 'receiving', path: '/receiving', rows: [
-    { slug: 'addresses', label: 'Addresses', to: '/receiving' },
-    { slug: 'rules', label: 'Rules', to: '/receiving?tab=rules', shown: manage, on: at => under(at.pathname, '/receiving/rules') || view(at, '/receiving', 'tab', 'rules', 'rituals') },
-    { slug: 'destinations', label: 'Destinations', to: '/receiving?tab=destinations', shown: manage, on: at => under(at.pathname, '/receiving/webhooks') || view(at, '/receiving', 'tab', 'destinations', 'endpoints') },
+  { key: 'inbound', label: 'Inbound', holds: [
+    { path: '/receiving', rows: [
+      { slug: 'addresses', label: 'Addresses', to: '/receiving' },
+      { slug: 'rules', label: 'Rules', to: '/receiving?tab=rules', shown: manage, on: at => under(at.pathname, '/receiving/rules') || view(at, '/receiving', 'tab', 'rules', 'rituals') },
+      { slug: 'destinations', label: 'Destinations', to: '/receiving?tab=destinations', shown: manage, on: at => under(at.pathname, '/receiving/webhooks') || view(at, '/receiving', 'tab', 'destinations', 'endpoints') },
+    ] },
+    { path: '/flows' },
   ] },
-  { key: 'campaigns', path: '/campaigns', rows: [
-    { slug: 'campaigns', label: 'Campaigns', to: '/campaigns' },
-    { slug: 'templates', label: 'Templates', to: '/campaigns/templates', on: at => under(at.pathname, '/campaigns/templates') },
-  ] },
-  { key: 'audience', path: '/audience', rows: [
-    { slug: 'contacts', label: 'Contacts', to: '/audience' },
-    { slug: 'lists', label: 'Lists', to: '/audience/lists', on: at => under(at.pathname, '/audience/lists') },
-    { slug: 'segments', label: 'Segments', to: '/audience/segments', on: at => under(at.pathname, '/audience/segments') },
-    { slug: 'topics', label: 'Topics', to: '/audience/topics', on: at => under(at.pathname, '/audience/topics') },
+  // A newsletter's own name (or Newsletters, past three) after Campaigns' sections.
+  { key: 'outbound', label: 'Outbound', holds: [
+    { path: '/campaigns', rows: [
+      { slug: 'campaigns', label: 'Campaigns', to: '/campaigns' },
+      { slug: 'templates', label: 'Templates', to: '/campaigns/templates', on: at => under(at.pathname, '/campaigns/templates') },
+    ] },
+    { path: '/newsletters' },
+    { path: '/audience' },
+    { path: '/senders' },
   ] },
   // Hosted settings are sections of one page; a self-hosted installation's Settings is a row.
-  { key: 'settings', path: '/settings', when: gates => gates.hosted, rows: [
+  { key: 'settings', when: gates => gates.hosted, holds: [{ path: '/settings', rows: [
     { slug: 'general', label: 'General', to: '/settings' },
     { slug: 'members', label: 'Members', to: '/settings#members', admin: true, on: at => section(at, 'members') },
     { slug: 'sending', label: 'Sending', to: '/settings#sending', admin: true, shown: gates => gates.ownAws, on: at => section(at, 'sending') },
@@ -60,9 +66,9 @@ const groups: readonly NestedGroup[] = [
     { slug: 'activity', label: 'Activity', to: '/settings#activity', admin: true, on: at => section(at, 'activity') },
     { slug: 'billing', label: 'Billing', to: '/settings#billing', on: at => section(at, 'billing', 'usage') },
     { slug: 'account', label: 'Account', to: '/settings#account', on: at => section(at, 'account') || under(at.pathname, '/settings/mcp') },
-  ] },
+  ] }] },
   // Staff's Operator; a self-hosted installation's /operator is its Health row.
-  { key: 'operator', path: '/operator', when: gates => gates.staff, rows: [
+  { key: 'operator', when: gates => gates.staff, holds: [{ path: '/operator', rows: [
     { slug: 'queue', label: 'Review queue', to: '/operator' },
     { slug: 'health', label: 'Health', to: '/operator?view=health', on: at => view(at, '/operator', 'view', 'health') },
     { slug: 'signups', label: 'Sign-ups', to: '/operator?view=signups', on: at => view(at, '/operator', 'view', 'signups', 'waitlist') },
@@ -70,23 +76,29 @@ const groups: readonly NestedGroup[] = [
     { slug: 'actions', label: 'Actions', to: '/operator?view=actions', on: at => view(at, '/operator', 'view', 'actions') },
     { slug: 'feedback', label: 'Feedback', to: '/operator/feedback', on: at => under(at.pathname, '/operator/feedback') },
     { slug: 'notes', label: 'UI notes', to: '/operator/notes', shown: gates => gates.uiNotes, on: at => at.pathname === '/operator/notes' },
-  ] },
-  { key: 'glass', path: '/glass', rows: [
+  ] }] },
+  { key: 'glass', holds: [{ path: '/glass', rows: [
     { slug: 'live', label: 'Live', to: '/glass' },
     { slug: 'deliverability', label: 'Deliverability', to: '/glass?view=deliverability', on: at => view(at, '/glass', 'view', 'deliverability') },
-  ] },
+  ] }] },
 ]
+const matchers = new Map<string, (at: Address) => boolean>(groups.flatMap(group => group.holds.flatMap(held => (held.rows ?? []).flatMap(item => item.on ? [[`${group.key}/${item.slug}`, item.on] as const] : []))))
+const groupOf = (path: string) => groups.find(group => group.holds.some(held => under(path, held.path)))
 
-/** The sidebar's entries: the shell's links in order, each a row, or a group where it lists two pages or more. */
+/** The sidebar's entries: the shell's links in order, each a row, or in a group where it lists two pages or more. */
 export function sidebarEntries(links: readonly (readonly [path: string, title: string])[], gates: SidebarGates, glyph: (path: string) => LucideIcon | null, locked: (path: string) => boolean): SidebarEntry[] {
-  return links.map(([path, title]): SidebarEntry => {
-    const icon = glyph(path) ?? undefined
-    const row: SidebarRow = { key: path, to: path, label: title, icon, locked: locked(path), name: path.startsWith('/newsletters/'), warm: path }
-    const group = groups.find(item => item.path === path)
-    if (!group || !icon || (group.when && !group.when(gates))) return row
-    const rows = group.rows.filter(item => !item.shown || item.shown(gates))
-      .map(item => ({ key: `${group.key}/${item.slug}`, to: item.to, label: item.label, locked: Boolean(item.admin) && !gates.canAdminister, warm: path }))
-    return rows.length < 2 ? { ...row, to: rows[0]?.to ?? path } : { key: group.key, label: title, icon, rows }
+  const plain = (path: string, title: string): SidebarRow => ({ key: path, to: path, label: title, icon: glyph(path) ?? undefined, locked: locked(path), name: path.startsWith('/newsletters/'), warm: path })
+  const placed = new Set<string>()
+  return links.flatMap(([path, title]): SidebarEntry[] => {
+    const group = groupOf(path)
+    if (!group || (group.when && !group.when(gates))) return [plain(path, title)]
+    if (placed.has(group.key)) return []
+    placed.add(group.key)
+    const rows = group.holds.flatMap(held => links.filter(([link]) => under(link, held.path)).flatMap(([link, name]): SidebarRow[] => held.rows
+      ? held.rows.filter(item => !item.shown || item.shown(gates)).map(item => ({ key: `${group.key}/${item.slug}`, to: item.to, label: item.label, locked: locked(link) || (Boolean(item.admin) && !gates.canAdminister), warm: link }))
+      : [{ ...plain(link, name), key: `${group.key}${link}`, icon: undefined }]))
+    const label = group.label ?? title, icon = glyph(group.holds[0].path)
+    return rows.length < 2 || !icon ? [{ key: rows[0].warm, to: rows[0].to, label, icon: icon ?? undefined, locked: rows[0].locked, warm: rows[0].warm }] : [{ key: group.key, label, icon, rows }]
   })
 }
 
@@ -101,10 +113,10 @@ export function sidebarPlace(entries: SidebarEntry[], at: Address, shownUnder: s
   }
   for (const entry of entries) {
     if (!isGroup(entry)) { if (under(at.pathname, pathOf(entry.to))) return { row: entry }; continue }
-    const group = groups.find(item => item.key === entry.key)
-    if (!group || !under(at.pathname, group.path)) continue
-    const match = group.rows.find(item => item.on?.(at))
-    return { group: entry, row: entry.rows.find(row => match && row.key === `${group.key}/${match.slug}`) ?? entry.rows[0] }
+    const held = entry.rows.filter(row => under(at.pathname, row.warm))
+    const row = held.find(item => matchers.get(item.key)?.(at)) ?? held[0]
+    if (row) return { group: entry, row }
+    if (groupOf(at.pathname)?.key === entry.key) return { group: entry }
   }
   return {}
 }
@@ -175,7 +187,7 @@ export function ShellSidebar({ head, entries, place, hidden, onSearch, intent }:
 const bones = [56, 68, 44, 80, 32, 52, 64, 48]
 export function SidebarSkeleton() {
   const shape = (read(SHAPE) ?? '').split(',').filter(Boolean)
-  const reached = groups.find(group => under(window.location.pathname, group.path))?.key
+  const reached = groupOf(window.location.pathname)?.key
   const open = new Set([...storedOpen(), reached])
   let next = 0
   const row = (key: Key, icon: boolean) => <div key={key} className="sidenav__row">

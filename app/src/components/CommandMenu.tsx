@@ -147,7 +147,7 @@ function Palette({ close, pages, help, signOut }: { close: () => void; pages: re
   let index = -1
   const option = (command: Command) => {
     const mine = ++index
-    return <div key={command.id} id={`${id}-${mine}`} role="option" aria-selected={mine === at} aria-disabled={command.current || undefined} className="command-menu__item"
+    return <div key={command.path ?? command.id} id={`${id}-${mine}`} role="option" aria-selected={mine === at} aria-disabled={command.current || undefined} className="command-menu__item"
       data-analytics={`command/${command.personal ? 'workspace' : command.id}`} data-private={command.personal || undefined}
       onMouseMove={() => { if (mine !== at) setActive(mine) }} onClick={() => run(command)}>
       <span className="command-menu__icon" aria-hidden="true">{command.icon && <Icon icon={command.icon} size="sm" />}</span>

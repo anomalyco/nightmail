@@ -58,21 +58,23 @@ const staffLinks: readonly NavItem[] = [['/support', 'Support'], ['/operator', '
 // A self-hosted installation has no operator area; the same address is its Health page (features/operator/health.tsx).
 const selfHostedLinks: readonly NavItem[] = [['/operator', 'Health']]
 // The shell is the OpenCode Console's. From 900 px: the sidebar on the deep frame (the workspace, Search, then every page
-// as a row, a page's own pages in a group under it; components/ShellSidebar.tsx) beside the app in one rounded panel,
-// whose first row is a bar with the sidebar's toggle, where the page sits in the sidebar, the sender score, Help and
-// More. Below it: a top bar on the frame (the wordmark, the workspace, ⌘K and More), then the panel, whose first row is
-// every page as a tab; a row too long for its width scrolls sideways, its clipped end fading, the page you're on brought
-// into view. What isn't a page (Connect your agent, the theme, privacy mode, the legal links, SES's quota) is in More.
+// as a row, Inbound, Outbound and a page's own pages as groups; components/ShellSidebar.tsx) beside the app in one
+// rounded panel, whose first row is a bar with the sidebar's toggle, where the page sits in the sidebar, the sender
+// score, Help and More. Below it: a top bar on the frame (the wordmark, the workspace, ⌘K and More), then the panel,
+// whose first row is every page as a tab; a row too long for its width scrolls sideways, its clipped end fading, the
+// page you're on brought into view. What isn't a page (Connect your agent, the theme, privacy mode, the legal links,
+// SES's quota) is in More.
 const icons: Record<string, LucideIcon> = { '/overview': LayoutGrid, '/logs': ScrollText, '/receiving': Inbox, '/campaigns': Send, '/audience': Users, '/flows': Workflow, '/domains': Globe, '/api-keys': KeyRound, '/senders': Building2, '/smtp-imap': Server, '/docs': BookOpen, '/settings': Settings, '/support': LifeBuoy, '/operator': ShieldCheck, '/glass': Gauge }
 const glyphOf = (path: string) => icons[path] ?? (path.startsWith('/newsletters') ? Newspaper : null)
 // The tabs' order: four groups (unnamed in the row). A newsletter sits with Campaigns; staff and self-hosted pages close Workspace.
+// The sidebar takes the same order and groups the pages its own way (ShellSidebar.tsx).
 const groups = [['Mail', ['/overview', '/logs', '/receiving']], ['Marketing', ['/campaigns', '/audience', '/flows']], ['Infra', ['/domains', '/api-keys', '/senders', '/smtp-imap']], ['Workspace', ['/docs', '/settings']]] as const
 const groupOf = (path: string) => path.startsWith('/newsletters') ? 'Marketing' : groups.find(([, paths]) => (paths as readonly string[]).includes(path))?.[0] ?? 'Workspace'
 // Keyboard-first: G then a letter opens a page from anywhere you aren't typing (G O Overview, G L Logs…; G R kept its
 // letter when Receiving became Mail routing), ⌘K finds any page or action, and J and K move through a list's rows.
 const goKeys: Record<string, string> = { '/overview': 'O', '/logs': 'L', '/receiving': 'R', '/campaigns': 'C', '/audience': 'A', '/flows': 'F', '/domains': 'D', '/api-keys': 'K', '/smtp-imap': 'M', '/settings': 'S' }
 // What else ⌘K finds each page by: its old name, the things on it.
-const pageWords: Record<string, string> = { '/overview': 'home dashboard', '/flows': 'automations sequences welcome events activate', '/logs': 'emails sent received delivered bounced', '/receiving': 'receiving inbound addresses rules destinations inboxes', '/campaigns': 'marketing broadcast templates', '/audience': 'contacts lists segments subscribers', '/domains': 'dns dkim verify', '/api-keys': 'tokens app passwords agents', '/senders': 'customers tenants daily limit pause domains keys', '/smtp-imap': 'smtp imap mail app server port password', '/docs': 'documentation guides reference', '/settings': 'billing members webhooks account', '/support': 'inbox conversations', '/operator': 'staff admin health', '/glass': 'live board deliverability health status' }
+const pageWords: Record<string, string> = { '/overview': 'home dashboard', '/flows': 'inbound automations sequences welcome events activate', '/logs': 'emails sent received delivered bounced', '/receiving': 'receiving inbound addresses rules destinations inboxes', '/campaigns': 'outbound marketing broadcast templates', '/newsletters': 'outbound', '/audience': 'outbound contacts lists segments subscribers', '/domains': 'dns dkim verify', '/api-keys': 'tokens app passwords agents', '/senders': 'outbound customers tenants daily limit pause domains keys', '/smtp-imap': 'smtp imap mail app server port password', '/docs': 'documentation guides reference', '/settings': 'billing members webhooks account', '/support': 'inbox conversations', '/operator': 'staff admin health', '/glass': 'live board deliverability health status' }
 const commandId = (path: string) => path.startsWith('/newsletters') ? 'go-newsletter' : `go-${path.slice(1).replace(/[^a-z0-9]+/g, '-')}`
 const commandKey = `${modKey}K`
 // A link of the navigation. `on`: undefined lets the address decide, as everywhere; a boolean decides for it.
@@ -130,7 +132,7 @@ export function AppShell() {
   const prefetchRoute = usePrefetchRoute()
   const intent = useRouteIntent()
   const prefetchQueries = usePrefetchQueries()
-  // A newsletter is an item under its own name where Campaigns sits (features/newsletters/shared.ts has the rule).
+  // A newsletter is an item under its own name beside Campaigns (features/newsletters/shared.ts has the rule).
   const newsletters = newsletterLinks(useNewsletters())
   const latest = useRef({ prefetchRoute, pathname: location.pathname, canAdminister: access.canAdminister, newsletters, mailGateway, flowsOn, sendersOn })
   latest.current = { prefetchRoute, pathname: location.pathname, canAdminister: access.canAdminister, newsletters, mailGateway, flowsOn, sendersOn }
@@ -306,9 +308,9 @@ export function AppShell() {
       <span>{number(quota.sentLast24Hours)} / {number(quota.max24HourSend)} sent</span>
     </> : discovery.isFetching ? <><div className="quota-label"><span>Checking SES…</span><Skeleton width={28} /></div><Skeleton height={3} /><SkeletonText lineHeight={18} /></> : needsProvisioning ? null : <><span>SES · {discovery.isError ? 'Check failed' : label(current?.discoveryStatus ?? 'not_discovered')}</span><Link to="/settings">Set up SES</Link></>}</div>
   </>
-  // ⌘K lists every page of the navigation in the sidebar's order, each with its G shortcut.
+  // ⌘K lists every page of the navigation in the tabs' order, each with its G shortcut.
   const commandLinks: readonly NavItem[] = links
-  const commands = useMemo<Command[]>(() => commandLinks.map(([path, title]) => ({ id: commandId(path), path, title, section: 'Pages', icon: glyphOf(path), words: pageWords[path], locked: locked(path),
+  const commands = useMemo<Command[]>(() => commandLinks.map(([path, title]) => ({ id: commandId(path), path, title, section: 'Pages', icon: glyphOf(path), words: pageWords[path.startsWith('/newsletters') ? '/newsletters' : path], locked: locked(path),
     shortcut: goKeys[path] ? { keys: ['G', goKeys[path]], label: `G then ${goKeys[path]}` } : undefined, run: () => navigate(path) })), [commandLinks.map(([path, title]) => `${path}:${title}`).join('\n'), access.canAdminister, navigate]) // eslint-disable-line react-hooks/exhaustive-deps
   const ordered = groups.flatMap(([name]) => links.filter(([path]) => groupOf(path) === name))
   // The sidebar's rows, built only from /v1/me and the workspace's access, which are there at the first render: no row

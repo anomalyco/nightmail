@@ -1379,7 +1379,7 @@ async function measure(browser, job, fx) {
     if (job.panel) await context.addInitScript(panel => { try { localStorage.setItem('nightmail.overview-panel', panel); } catch {} }, job.panel);
     // The shell's sidebar (components/ShellSidebar.tsx): every group open, as a reader's clicks leave them. A synthetic
     // navigation has no recent input, so a group opening as it arrives would be scored; a person's click or key is not.
-    if (job.user && job.sidebar !== 'closed') await context.addInitScript(() => { try { localStorage.setItem('nightmail.sidebar-open', 'receiving,campaigns,audience,settings,operator,glass'); } catch {} });
+    if (job.user && job.sidebar !== 'closed') await context.addInitScript(() => { try { localStorage.setItem('nightmail.sidebar-open', 'inbound,outbound,settings,operator,glass'); } catch {} });
     if (job.user && job.sidebar === 'hidden') await context.addInitScript(() => { try { localStorage.setItem('nightmail.sidebar-hidden', '1'); } catch {} });
     // Logs in a browser that has never opened it (every job's context is new, so nothing is remembered): the route
     // skeleton must already have the rows the list will have. The skeleton and the list are different nodes, so a
@@ -1592,7 +1592,7 @@ async function measure(browser, job, fx) {
         // A table row, or on a phone its card (whose link covers it).
         if (row) { const tr = [...document.querySelectorAll('tbody tr, .ui-card')].find(tr => shown(tr) && text(tr).includes(row)); (tr?.querySelector('.ui-card__link') ?? tr)?.click(); return tr ? 'row' : `no row with “${row}”`; }
         if (click) {
-          // The page's own controls before the shell's: Operator's Abuse view has a "Lists" of its own, as Audience's group does.
+          // The page's own controls before the shell's: a sidebar row can share a name with a control on the page.
           const pool = sel => [...(document.querySelector('#main-content')?.querySelectorAll(sel) ?? []), ...document.querySelectorAll(sel)];
           const el = pool('a, button, [role=tab]').find(el => shown(el) && text(el).startsWith(click));
           if (el) { el.click(); return 'control'; }
