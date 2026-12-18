@@ -63,7 +63,7 @@ Deferred from Milestone R2 to R4 (12 of the 33 planned R2 operations remain prox
 - `getNewsletter` (`GET /v1/newsletters/{id}`): read-side background `audience.newsletterReaders` job enqueue for stale large lists (`> 10,000` members).
 - `getContactImport` (`GET /v1/contact-imports/{id}`): streams up to 50,000-row JSON payloads under `IMPORT_GET_RESERVATION_BYTES` concurrency lease (`429`/`503 IMPORT_CONCURRENCY_LIMIT`).
 
-Coverage: 42/258 public OpenAPI operations owned in Rust on their stated request shapes (40 GET reads: 1 existing `getEmail` + 39 R1/R2 reads [18 R1 + 21 R2], of which 2 — `getEmail` and `listEmails` — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; 2 POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). 216/258 pass through to TypeScript.
+Coverage: 42/259 public OpenAPI operations owned in Rust on their stated request shapes (40 GET reads: 1 existing `getEmail` + 39 R1/R2 reads [18 R1 + 21 R2], of which 2 — `getEmail` and `listEmails` — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; 2 POST sends behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated`). 217/259 pass through to TypeScript.
 
 | Operation | Method | Path | Owner |
 | --- | --- | --- | --- |
@@ -122,6 +122,7 @@ Coverage: 42/258 public OpenAPI operations owned in Rust on their stated request
 | commitContactImport | POST | /v1/contact-imports/{id}/commit | typescript |
 | listContacts | GET | /v1/contacts | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100, consent, suppressed and risky=true (no search, email or listId), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | createContact | POST | /v1/contacts | typescript |
+| upsertContacts | POST | /v1/contacts/batch | typescript |
 | deleteContact | DELETE | /v1/contacts/{id} | typescript |
 | getContact | GET | /v1/contacts/{id} | rust: reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), ordinary bearer API key (not sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD) |
 | updateContact | PATCH | /v1/contacts/{id} | typescript |
