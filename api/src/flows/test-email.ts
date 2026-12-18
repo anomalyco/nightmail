@@ -14,6 +14,7 @@ import { IdParams, json, response, security } from '../core/http.js';
 import { IdempotencyHeaders } from '../core/idempotency.js';
 import { admitCampaignTest } from '../campaigns/views.js';
 import { claimedSend, mayRunAcceptPolicy, prepareFrontDoor, sendCall, type Outgoing } from '../sending/front-door.js';
+import { isSimulatedSes } from '../core/ses.js';
 import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
 import { Address, CAMPAIGN_RENDERER_VERSION, draftRegion } from '../sending/schemas.js';
 import { hostedCost, CAMPAIGN_TESTS } from '../sending/hosted-sending.js';
@@ -62,7 +63,7 @@ export function registerFlowTestEmail(app: App) {
       const snapshot = { ...rest, testFlowId: flowId, linkOrigin: origin };
       stepFooter(snapshot, checked.postalAddress, origin);
       const out: Outgoing[] = [{ snapshot, recipients: hostedCost(input.to), marketing: false }];
-      await loadRuntimeOverrides(c.env);
+      if (!isSimulatedSes(c.env)) await loadRuntimeOverrides(c.env);
       if (mayRunAcceptPolicy(c.env, out, screenPolicyOverrides(c.env, a.workspaceId, 'api'))) await prepareFrontDoor(c.env, a, out, false);
       return { out };
     }, { batch: false });

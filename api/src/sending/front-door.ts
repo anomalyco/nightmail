@@ -699,8 +699,7 @@ export async function tryAtomicKeyAdmission(c:Ctx,credentialCtes:(charge?:SQL)=>
   const parsed=batch?BatchInput.safeParse(body):SingleSendInput.safeParse(body);
   if(!parsed.success)return;
   const input=parsed.data,mails='emails' in input?input.emails:[input];
-  // Fall through to the authenticated handler whenever front-door content screening or an active screen override may apply (keeps JevF outside DB locks).
-  if (!isSimulatedSes(c.env)) await loadRuntimeOverrides(c.env);
+  // Fall through to the authenticated handler whenever front-door content screening or a cached screen override applies (keeps JevF outside DB locks without adding a blocking DB round trip to the 1-statement fast path; worker.ts refreshes overrides in waitUntil).
   if (hasAnyActiveScreenOverride(c.env) || mayScreenAtAccept(c.env, mails)) return;
   // A send that names a sender is resolved by its handler (senders/gate.ts sendThrough).
   if(input.senderId!==undefined||('replyAddressId' in input && input.replyAddressId)||('replyMailboxId' in input && input.replyMailboxId)||('scheduledAt' in input && input.scheduledAt)||mails.some(m=>m.template || m.kind==='marketing' || isBuiltinHost(c.env.config,m.from.split('@')[1]!) || m.attachments.some(a=>a.includes('\0')) || m.headers?.some(h=>h.name.toLowerCase()==='in-reply-to')))return;
