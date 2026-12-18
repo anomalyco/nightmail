@@ -846,6 +846,7 @@ export function registerSupportInbox(app: App) {
    * approved "Send the held answer" (support-approvals.ts) both send through here.
    */
   async function sendDraft(tx: DbExecutor, operator: OperatorIdentity, conversation: Locked, id: string, messageId: string, edited?: string) {
+    if (conversation.status === 'closed') throw closedConversation();
     const draft = await heldDraft(tx, id, messageId), written = draft.text.trim(), asWritten = conversation.channel === 'email' ? plainText(written) : written;
     // What the check held stays held for an agent, as written or edited: a person sends it from the dashboard.
     if (operator.agent && draft.reason === 'gate') throw new CheckRefusal(['held by the output check'],
