@@ -40351,7 +40351,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await realDb.transaction(async tx => {
         let txCalls = 0;
         const counted = counting(tx, () => txCalls++);
-        await tx.execute(sql`SET LOCAL search_path TO pg_catalog`);
+        const prevSearchPath = (await tx.execute<{ p: string }>(sql`SELECT current_setting('search_path') AS p`)).rows[0]!.p;
+        await tx.execute(sql`SELECT set_config('search_path', 'pg_catalog', true)`);
         txOpen = true;
         try {
           assert.deepEqual(await loadRuntimeOverrides(pooled, { db: counted }), [], 'A cold cache fails closed');
@@ -40360,7 +40361,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.equal((await tx.execute<{ one: number }>(sql`SELECT 1 AS one`)).rows[0]?.one, 1, 'The savepoint kept the transaction usable');
           assert.deepEqual(await loadRuntimeOverrides(pooled, { db: counted }), []);
           assert.equal(txCalls, failed, 'A transaction whose read failed is not asked again');
-        } finally { txOpen = false; }
+        } finally {
+          txOpen = false;
+          await tx.execute(sql`SELECT set_config('search_path', ${prevSearchPath}, true)`);
+        }
       });
       assert.equal(trapped, 0);
       const before = poolCalls;
