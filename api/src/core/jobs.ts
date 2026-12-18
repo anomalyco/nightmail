@@ -345,7 +345,7 @@ export async function processJobs(runtime: Runtime, handlers: JobHandlerResolver
       try { rawClaimed = await runtime.db.execute<ClaimedRow | SentinelRow>(sql`WITH RECURSIVE ${hookPage} exhausted AS (
         SELECT EXISTS (
           SELECT 1 FROM jobs j WHERE j.status='running' AND j.lease_until < now() AND ${exhausted} ${pool==='ingest'?sql`AND j.type='mailbox.ingest'`:sql``}
-        ) AS any
+        ) AS has_any
       ), feedback AS (
         ${feedbackSlots ? sql`SELECT id FROM (${head('feedback', 1)}) f` : sql`SELECT NULL::text AS id WHERE false`}
       ), ${slots > 0 ? sql`ingest_head AS MATERIALIZED (
@@ -396,9 +396,9 @@ export async function processJobs(runtime: Runtime, handlers: JobHandlerResolver
         FROM due WHERE jobs.id = due.id RETURNING jobs.*,jobs.lease_until::text AS lease_fence)${slots > 0 ? sql`, served AS (INSERT INTO mail_ingest_turns(workspace_id,served_at) SELECT DISTINCT ON (workspace_id) workspace_id,clock_timestamp() FROM claimed WHERE type='mailbox.ingest' AND workspace_id IN (SELECT workspace_id FROM ingest_head) ORDER BY workspace_id
           ON CONFLICT(workspace_id) DO UPDATE SET served_at=excluded.served_at)` : sql``}${hooks ? sql`, hook_served AS (INSERT INTO webhook_turns SELECT DISTINCT workspace_id,statement_timestamp() FROM claimed WHERE public.job_class(type)='hook' ORDER BY 1
           ON CONFLICT(workspace_id) DO UPDATE SET served_at=excluded.served_at), ${webhookClaimCtes}, ${inboundHookClaim}` : sql`` }
-        SELECT j.id,j.workspace_id,j.type,j.payload,j.attempts,j.lease_fence,${!hooks?sql`NULL::text`:sql`(SELECT wid FROM owners WHERE step=${claimBatchSize*4})`} AS hook_cursor,${hooks?sql`coalesce(to_jsonb(h),to_jsonb(mh))`:sql`NULL::jsonb`} AS webhook,${slots>0?sql`CASE WHEN j.type='mailbox.ingest' THEN ${ingestInput(runtime.config,sql`j.workspace_id`,sql`j.payload->>'sesMessageId'`)} END`:sql`NULL::jsonb`} AS ingest,${runtime.config.multiTenant && pool!=='webhooks' && pool!=='ingest' && pool!=='abuseSample' ? sql`CASE WHEN j.type='mail.deleteObjects' AND strpos(j.payload->>'bucket',':')=0 THEN ${storageBinding(sql`j.workspace_id`,sql`j.payload->>'region'`,sql`j.payload->>'bucket'`)} END` : sql`NULL::jsonb`} AS delete_binding,(SELECT any FROM exhausted) AS has_expired FROM claimed j ${hooks ? sql`${hookJoin} LEFT JOIN inbound_hooks mh ON mh.job_id=j.id AND mh.blocked IS NULL` : sql``}
+        SELECT j.id,j.workspace_id,j.type,j.payload,j.attempts,j.lease_fence,${!hooks?sql`NULL::text`:sql`(SELECT wid FROM owners WHERE step=${claimBatchSize*4})`} AS hook_cursor,${hooks?sql`coalesce(to_jsonb(h),to_jsonb(mh))`:sql`NULL::jsonb`} AS webhook,${slots>0?sql`CASE WHEN j.type='mailbox.ingest' THEN ${ingestInput(runtime.config,sql`j.workspace_id`,sql`j.payload->>'sesMessageId'`)} END`:sql`NULL::jsonb`} AS ingest,${runtime.config.multiTenant && pool!=='webhooks' && pool!=='ingest' && pool!=='abuseSample' ? sql`CASE WHEN j.type='mail.deleteObjects' AND strpos(j.payload->>'bucket',':')=0 THEN ${storageBinding(sql`j.workspace_id`,sql`j.payload->>'region'`,sql`j.payload->>'bucket'`)} END` : sql`NULL::jsonb`} AS delete_binding,(SELECT has_any FROM exhausted) AS has_expired FROM claimed j ${hooks ? sql`${hookJoin} LEFT JOIN inbound_hooks mh ON mh.job_id=j.id AND mh.blocked IS NULL` : sql``}
         UNION ALL
-        SELECT NULL::text,NULL::text,NULL::text,NULL::jsonb,NULL::int,NULL::text,NULL::text,NULL::jsonb,NULL::jsonb,NULL::jsonb,true WHERE NOT EXISTS (SELECT 1 FROM claimed) AND (SELECT any FROM exhausted)`); }
+        SELECT NULL::text,NULL::text,NULL::text,NULL::jsonb,NULL::int,NULL::text,NULL::text,NULL::jsonb,NULL::jsonb,NULL::jsonb,true WHERE NOT EXISTS (SELECT 1 FROM claimed) AND (SELECT has_any FROM exhausted)`); }
       finally { ingestReserved-=slots-(rawClaimed?.rows.filter(j=>j.type==='mailbox.ingest').length??0); }
       const hasExpired = rawClaimed.rows.some(r => r.has_expired);
       const claimedRows = rawClaimed.rows.filter((r): r is ClaimedRow => r.id !== null);
