@@ -112,6 +112,7 @@ const REFRESH_LEASE_MS = 10_000;
 const LOAD_WARN_COOLDOWN_MS = 30_000;
 const cache = new WeakMap<object, { rows: CachedOverride[]; fetchedAt: number }>();
 const retryAfter = new WeakMap<object, number>();
+const failedExecutors = new WeakSet<object>();
 const refreshReservedUntil = new WeakMap<object, number>();
 const inflight = new WeakMap<object, Promise<CachedOverride[]>>();
 let lastLoadWarnAt = 0;
@@ -165,6 +166,7 @@ export function releaseRuntimeOverridesRefresh(scope: object | undefined): void 
  *  single-connection Worker pool. Failures back off for FAIL_BACKOFF_MS and keep unexpired cached rows. */
 export function loadRuntimeOverrides(runtime: OverrideRuntime, options?: { force?: boolean; db?: DbExecutor }): Promise<CachedOverride[]> {
   const executor = options?.db ?? runtime.db;
+  const inTx = Boolean(options?.db && options.db !== runtime.db);
   const key = runtime.db ? scopeOf(runtime) : undefined;
   if (!runtime.config.multiTenant || !executor || typeof executor.execute !== 'function') {
     releaseRuntimeOverridesRefresh(key);
@@ -177,7 +179,7 @@ export function loadRuntimeOverrides(runtime: OverrideRuntime, options?: { force
     syncOriginOverride(runtime.config.publicUrl, rows);
     return Promise.resolve(rows);
   }
-  if (!options?.force && (retryAfter.get(cacheKey) ?? 0) > now) {
+  if (!options?.force && ((retryAfter.get(cacheKey) ?? 0) > now || (inTx && failedExecutors.has(executor)))) {
     releaseRuntimeOverridesRefresh(cacheKey);
     const fallback = hit ? activeOnly(hit.rows, now) : [];
     syncOriginOverride(runtime.config.publicUrl, fallback);
@@ -189,22 +191,42 @@ export function loadRuntimeOverrides(runtime: OverrideRuntime, options?: { force
   }
   let load: Promise<CachedOverride[]> | undefined;
   const run = async (): Promise<CachedOverride[]> => {
+    let savepoint = false;
     try {
+      // Inside a caller transaction, isolate the read behind a savepoint (as audience/counts.ts does) so a
+      // timeout or SQL error here never leaves the caller's transaction in 25P02 aborted state.
+      if (inTx) {
+        await executor.execute(sql`SAVEPOINT runtime_overrides_read`);
+        savepoint = true;
+      }
       const { rows: raw } = await executor.execute<{ id: string; key: string; value: unknown; scope: unknown; expiresAtMs: number; version: number }>(sql`
         SELECT id, key, value, scope, (extract(epoch FROM expires_at) * 1000)::float8 AS "expiresAtMs", version::int AS version
         FROM runtime_overrides
         WHERE ended_at IS NULL AND expires_at > now()
         ORDER BY version DESC, created_at DESC, id DESC
         LIMIT 200`);
+      if (savepoint) {
+        await executor.execute(sql`RELEASE SAVEPOINT runtime_overrides_read`);
+        savepoint = false;
+      }
       const fetchedAt = Date.now();
-      const parsed = raw.map(parseCachedRow).filter((r): r is CachedOverride => r !== null && r.expiresAtMs > fetchedAt);
       retryAfter.delete(cacheKey);
+      const parsed = raw.map(parseCachedRow).filter((r): r is CachedOverride => r !== null && r.expiresAtMs > fetchedAt);
       cache.set(cacheKey, { rows: parsed, fetchedAt });
       syncOriginOverride(runtime.config.publicUrl, parsed);
       return parsed;
     } catch (error) {
+      if (savepoint) {
+        try {
+          await executor.execute(sql`ROLLBACK TO SAVEPOINT runtime_overrides_read`);
+          await executor.execute(sql`RELEASE SAVEPOINT runtime_overrides_read`);
+        } catch { /* Connection is already broken; the caller's next statement surfaces it. */ }
+      }
       const at = Date.now();
-      retryAfter.set(cacheKey, at + FAIL_BACKOFF_MS);
+      // Only a failure on the isolate's own runtime.db backs off the whole isolate; a caller-supplied
+      // transaction failure (e.g. already aborted by earlier work) stays scoped to that executor.
+      if (inTx) failedExecutors.add(executor);
+      else retryAfter.set(cacheKey, at + FAIL_BACKOFF_MS);
       if (at - lastLoadWarnAt >= LOAD_WARN_COOLDOWN_MS) {
         lastLoadWarnAt = at;
         const databaseCode = databaseCodeOf(error);
