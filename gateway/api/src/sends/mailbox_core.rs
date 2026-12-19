@@ -2348,7 +2348,7 @@ pub(crate) async fn send_from_mailbox(
             value.to_owned()
         }
     };
-    let text = message.text.as_deref().map(&seal);
+    let text = message.text.as_deref().map(seal);
     let snippet = seal(&snippet_of(message.text.as_deref()));
     let addresses = |list: &[String]| -> Value {
         list.iter()
