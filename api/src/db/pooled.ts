@@ -14,7 +14,7 @@ const EXHAUSTED = new Set<string | undefined>(['58000', '53300']);
  * Nor does anything listen for a checked-out client's own error, which ends a Node process when its connection drops.
  *
  * BEGIN is also where a pooled connection that died idle is found out. None of the transaction has run by then, so it
- * begins once more on a new connection; once its work has started, a failure is the caller's, as before.
+ * begins once more on another connection; once its work has started, a failure is the caller's, as before.
  */
 export function pooledDb(pool: Pool) {
   const db = drizzle(pool);
@@ -27,7 +27,7 @@ export function pooledDb(pool: Pool) {
       try {
         return await drizzle(client).transaction(tx => { began = true; return work(tx); }, config);
       } catch (error) {
-        if (began || retried || !transientDatabaseError(error) || EXHAUSTED.has(databaseCodeOf(error))) throw error;
+        if (began || retried || pool.ending || !transientDatabaseError(error) || EXHAUSTED.has(databaseCodeOf(error))) throw error;
         log('warn', { code: 'DATABASE_BEGIN_RETRIED', databaseCode: databaseCodeOf(error), reason: transientReason(error) });
       } finally {
         client.off('error', dropped);
