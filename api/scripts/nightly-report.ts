@@ -165,7 +165,7 @@ function publishedRoute(route?: string) {
 // Legacy lines (before the request line carried `route` and `code`) named the route `operation`; an auth failure
 // logged the middleware's `/v1/*`, and the error line the handler's template when it threw there.
 function routeOf(line: Json, error?: Json) {
-  if (str(line.code)?.startsWith('ORIGIN_')) return publishedRoute(str(line.route)) ?? 'unmatched';
+  if (line.event !== 'request' && str(line.code)?.startsWith('ORIGIN_')) return publishedRoute(str(line.route)) ?? 'unmatched';
   if (str(line.route)) return line.route as string;
   const named = [error?.operation, line.operation].find(value => typeof value === 'string' && !value.endsWith('*')) ?? str(line.operation) ?? 'unmatched';
   return named === '/*' ? 'unmatched' : named;
@@ -193,7 +193,7 @@ async function aggregate(target: Stage, from: number, to: number): Promise<Windo
     if (source.operation === 'worker-runtime' || typeof source.status !== 'number') continue;
     const status = source.status, error = errors.get(source.requestId);
     const weight = typeof source.sampleRate === 'number' && source.sampleRate > 0 ? 1 / source.sampleRate
-      : source.event === undefined && source.level === 'info' && (status === 200 || status === 202) ? 100 : 1; // Legacy lines sampled 200/202 at 1%.
+      : source.event === undefined && source.code !== 'ORIGIN_RESPONSE' && source.level === 'info' && (status === 200 || status === 202) ? 100 : 1; // Legacy lines sampled 200/202 at 1%.
     const method = str(source.method) ?? 'GET', route = routeOf(source, error), key = `${method} ${route}`;
     const entry = window.routes[key] ??= { method, route, total: 0, c4: 0, c5: 0, codes: {}, failures: {}, n: 0 };
     entry.total += weight; window.requests.total += weight;
