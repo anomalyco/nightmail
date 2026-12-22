@@ -2,7 +2,7 @@
 # Usage: dev-proof.sh <sha>. Require live dev E2E and every CI check for this exact SHA: build and preview from the merge
 # queue and the suites from a run on dev, or all of them from a direct dev push.
 set -euo pipefail
-sha=$1 repo="repos/$GITHUB_REPOSITORY" wait=${CI_WAIT_SECONDS:-1500} poll=${CI_POLL_SECONDS:-5}
+sha=$1 repo="repos/$GITHUB_REPOSITORY" wait=${CI_WAIT_SECONDS:-1500} poll=${CI_POLL_SECONDS:-15}
 [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "usage: $0 <sha>" >&2; exit 2; }
 
 # The dev deploy job's name comes from the same pinned output as its checkout, so its E2E step proves this commit.

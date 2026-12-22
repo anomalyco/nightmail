@@ -56,7 +56,7 @@ A run on dev, a direct dev push and the `full-ci` label select everything. The q
 | When | Job | What it proves |
 | --- | --- | --- |
 | PR, merge group, direct `dev` push | `build` | Types, SDK and docs regenerate cleanly, both Workers bundle, the public API stays compatible, and the **pre-merge invariants** below |
-| `dev`'s tip every 30 minutes if it is new, or by hand; fork and `full-ci` PRs; direct `dev` push | `acceptance` | Four isolated Postgres/S3 shards (two integration, two simulated), each with the **deadlock guard** |
+| `dev`'s tip every 30 minutes if it is new, or by hand; fork and `full-ci` PRs; direct `dev` push | `acceptance` | Five isolated Postgres/S3 shards (three integration, two simulated), each with the **deadlock guard** |
 | Merge group, fork and `full-ci` PRs, direct `dev` push | `preview` | The real Worker under `wrangler dev` on a database upgraded from `dev`'s schema; see **Preview stack** |
 | With `acceptance` | `gateway`, `cls`, `support` | The Rust mail gateway, layout shift on every main page across nine independent runners, and the support Worker tests on two fixtures |
 | Every CI run | `audit` | Dependency advisories |
@@ -66,7 +66,7 @@ A run on dev, a direct dev push and the `full-ci` label select everything. The q
 | Daily 03:00 ET, on Ryan's Mac | Nightly report | The last 24 hours of production and dev logs against the previous week; files `nightly` issues and starts a self-improve session (below) |
 | On demand (`api/ bun run tear:ci`) | Model-based tear suite | Runs on demand against a disposable local Postgres (`anomalyco/tear` is private); public CI's `acceptance` shard verifies the disposable-DB guard on every real `api/tear/**/*.host.ts` process |
 
-CI, nightly and deploy use Blacksmith Ubuntu 24.04 (4 vCPUs for builds, tests and deploys; 2 for the support shards and lightweight checks). `release.yml` stays on GitHub-hosted runners for npm trusted publishing. Blacksmith routes `actions/cache` to its local cache. Postgres runs on tmpfs; the CLS cache holds the locked Playwright browser and an exact-SHA Vite build, never a deploy artifact. Each protected suite check requires every selected matrix job to succeed. Acceptance, support and CLS also require a report from each expected shard and check the sum against the unsharded inventory (production and TV separately for CLS). Acceptance counts runnable registered cases; opt-in skips and nightly-only quarantines are excluded, and nested subtests run with their parent.
+CI, nightly and deploy use Blacksmith Ubuntu 24.04 (4 vCPUs for builds, tests and deploys; 2 for the support shards and lightweight checks). `release.yml` stays on GitHub-hosted runners for npm trusted publishing. Blacksmith routes `actions/cache` to its local cache. Postgres runs on tmpfs; the CLS cache holds the locked Playwright browser and an exact-SHA Vite build, never a deploy artifact. Each suite check requires every selected matrix job to succeed. Acceptance, support and CLS also require a report from each expected shard and check the sum against the unsharded inventory (production and TV separately for CLS). Acceptance counts runnable registered cases; opt-in skips and nightly-only quarantines are excluded, and nested subtests run with their parent.
 
 ## Releasing to production
 
@@ -213,7 +213,7 @@ Locally: `PGPORT=<port> PG_CONTAINER=<container> RUNNER_TEMP=$(mktemp -d) bash .
 
 ## Flakes: quarantine and the nightly runs
 
-A flaky check costs every PR a re-run and teaches everyone to ignore red. The policy:
+A flaky check holds back a release or a PR and teaches everyone to ignore red. The policy:
 
 - **Fix it first.** Most flakes are a race with something else in the shared fixture, or a measurement that depends on timing. Two fixed this way: `database connection refusals…` claimed whichever job was due, so under the full suite it could take another test's job (it now shadows the queue with a transaction-scoped `CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP`, as the campaign-run tests do); and the CLS gate's `Settings · webhook` phone measurement (below).
 - **Quarantine while you fix it.** Open an issue, then add `[flaky #<issue>]` to the test's name. The required `acceptance` job skips it; the nightly runs it. `check-premerge.ts` fails the build if the tag names no issue or a closed one. Remove the tag when the fix lands, or when the nightly report lists it as passing every run.
@@ -223,7 +223,7 @@ A flaky check costs every PR a re-run and teaches everyone to ignore red. The po
 
 ### Acceptance through the Rust front (`acceptance-rust`)
 
-`acceptance-rust` runs the same four acceptance shards with the Rust server (`nightmail-api`, `gateway/api`) on each shard's port and the Node server behind it on that port + 2000 (`API_TARGET=rust bash ../.github/scripts/acceptance.sh`), whenever the gateway or the API changed. Before the shards start, `nightmail-api --check-statements` prepares every SQL statement the Rust server owns against the migrated schema; a statement that no longer fits fails the job by name. It is not required yet: it fails no required check and not the run, so read its own result. **When it fails** and `acceptance` passes, the Rust front changed behaviour: read `rust.log` and `server.log` at the end of the job's output, and fix the front, not the test.
+`acceptance-rust` runs the same five acceptance shards with the Rust server (`nightmail-api`, `gateway/api`) on each shard's port and the Node server behind it on that port + 2000 (`API_TARGET=rust bash ../.github/scripts/acceptance.sh`), with every suite run on dev. Before the shards start, `nightmail-api --check-statements` prepares every SQL statement the Rust server owns against the migrated schema; a statement that no longer fits fails the job by name. It is not required yet: it fails no required check and not the run, so read its own result. **When it fails** and `acceptance` passes, the Rust front changed behaviour: read `rust.log` and `server.log` at the end of the job's output, and fix the front, not the test.
 
 ### CLS shards
 

@@ -91,6 +91,6 @@ try {
 }
 console.log(`${done} docs pages read, painted and in the app (${guides.length} guides and overview, ${reference.length} reference pages${all ? ', each in four views' : ''}); slowest takeover ${slowest} ms; ${waited} read again after the server's limit of a minute; ${((Date.now() - started) / 1000).toFixed(0)} s`)
 for (const problem of problems) console.log(`  ${problem}`)
-// CI's shard coverage (ci.yml, required-cls): this runner's report, the pages read of the pages to read.
+// CI's shard coverage (ci.yml, suites): this runner's report, the pages read of the pages to read.
 if (process.env.SHARD_REPORT) appendFileSync(process.env.SHARD_REPORT, JSON.stringify({ id: 'docs', ran: done, total: planned }) + '\n')
 if (problems.length) process.exitCode = 1

@@ -78,7 +78,8 @@ jobs:
           key: bun-1.3.14-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('*/bun.lock', '.github/s3-fixture/bun.lock') }}
       - run: for pkg in api sdk app; do (cd "$pkg" && bun install --frozen-lockfile); done
       # docs:check compiles the regenerated SDK.
-      - if: needs.changes.outputs.api == 'true' || needs.changes.outputs.sdk == 'true' || needs.changes.outputs.acceptance == 'true'
+      # The acceptance tests, checked here, import dashboard modules too.
+      - if: needs.changes.outputs.api == 'true' || needs.changes.outputs.sdk == 'true' || needs.changes.outputs.dashboard == 'true' || needs.changes.outputs.acceptance == 'true'
         run: cd api && bun run check
       - name: Type-check the live SDK CLI probe
         if: needs.changes.outputs.api == 'true' || needs.changes.outputs.sdk == 'true'
@@ -632,7 +633,7 @@ jobs:
   # No pull request waits on a suite run on dev, so a failure opens (or comments on) one issue and a pass closes it.
   report-dev:
     needs: [changes, suites]
-    if: always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && needs.changes.outputs.suites == 'true'
+    if: always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:

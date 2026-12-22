@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Starts the suites on dev's tip, unless they passed on it, are running on it, or failed on it twice: a flake gets one more
-# try, and a real failure waits for the next commit (or for someone to start a run by hand).
+# Starts the suites on dev's tip, unless its newest run passed, one is going, or two failed: a flake gets one more try, and
+# a real failure waits for the next commit (or for someone to start a run by hand). dev-proof.sh reads the newest too.
 #   env: GH_TOKEN, GITHUB_REPOSITORY
 set -euo pipefail
 repo="repos/$GITHUB_REPOSITORY"
@@ -11,11 +11,12 @@ failures=0
 while read -r id status; do
   [[ -n $id ]] || continue
   if [[ $status != completed ]]; then echo "Run $id is testing $sha."; exit 0; fi
-  if gh api --paginate --slurp "$repo/actions/runs/$id/jobs?filter=latest&per_page=100" |
-    jq -e '[.[].jobs[]] as $jobs | ["acceptance", "cls", "gateway", "support"] | all(. as $name | $jobs | any(.name == $name and .conclusion == "success"))' >/dev/null; then
+  jobs=$(gh api --paginate --slurp "$repo/actions/runs/$id/jobs?filter=latest&per_page=100")
+  if ! jq -e '[.[].jobs[]] as $jobs | ["acceptance", "cls", "gateway", "support"] | all(. as $name | $jobs | any(.name == $name and .conclusion == "success"))' <<< "$jobs" >/dev/null; then
+    failures=$((failures + 1))
+  elif (( failures == 0 )); then
     echo "The suites passed on $sha in run $id."; exit 0
   fi
-  failures=$((failures + 1))
 done <<< "$runs"
 if (( failures >= 2 )); then echo "The suites failed on $sha $failures times. Waiting for the next commit."; exit 0; fi
 gh workflow run ci.yml -R "$GITHUB_REPOSITORY" --ref dev

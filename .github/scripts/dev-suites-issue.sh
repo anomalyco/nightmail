@@ -17,7 +17,10 @@ body=$(mktemp)
   echo
   echo 'Commits not in production yet, newest first:'
   echo
-  git log --first-parent --max-count=30 --format='- %h %s' "origin/production..$GITHUB_SHA"
+  # In a code block, so a subject can't mention people or link pull requests.
+  echo '```'
+  git log --first-parent --max-count=30 --format='%h %s' "origin/production..$GITHUB_SHA"
+  echo '```'
   echo
   echo 'What to do: docs/ci.md, "When the suites fail on dev".'
 } > "$body"
