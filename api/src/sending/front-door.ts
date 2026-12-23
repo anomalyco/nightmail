@@ -422,7 +422,7 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
   }
   const rejected = judged.filter(v => v.rejected);
   if (rejected.length) {
-    // Count every judged real-destination Hosted verdict toward reputation even though nothing enters sending_emails.
+    // Count every judged real-destination Hosted verdict on the workspace's own content toward reputation even though nothing enters sending_emails.
     const hostedJudged = judged.filter(v => v.task.hosted && ownContent(a.keyId)).map(v => ({
       recipients: [...v.task.message.snapshot.to, ...v.task.message.snapshot.cc, ...v.task.message.snapshot.bcc],
       rejected: v.rejected ? 1 : 0,
