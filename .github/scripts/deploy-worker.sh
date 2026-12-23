@@ -205,8 +205,8 @@ echo "Content screen: nightmail/$STAGE/JEVF_API_KEY is $jevf_key."
 postmaster_err="$tmp/postmaster.err"
 postmaster=off
 if grant=$(aws secretsmanager get-secret-value --secret-id "nightmail/$STAGE/NIGHTMAIL_POSTMASTER_CREDENTIALS" --query SecretString --output text 2>"$postmaster_err"); then
-  if grant=$(jq -ce 'select(type=="object" and ([.clientId, .clientSecret, .refreshToken] | all(type=="string" and length>0)))' <<<"$grant" 2>/dev/null) && (( ${#grant} <= 4000 )); then
-    # One line after jq -c; the secret parts are masked on their own too, in case a tool prints them alone.
+  if grant=$(jq -cse 'select(length==1) | .[0] | select(type=="object" and ([.clientId, .clientSecret, .refreshToken] | all(type=="string" and length>0)))' <<<"$grant" 2>/dev/null) && (( ${#grant} <= 4000 )); then
+    # Exactly one object, so one line after jq -c; the secret parts are masked on their own too, in case a tool prints them alone.
     echo "::add-mask::$grant"
     echo "::add-mask::$(jq -r .clientSecret <<<"$grant")"
     echo "::add-mask::$(jq -r .refreshToken <<<"$grant")"
