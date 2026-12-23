@@ -48,7 +48,7 @@ In `GET /v1/sender-score`, no daily limit is `limit.daily: null` with `limit.unl
 
 ## When something goes wrong: the ladder
 
-Nightmail checks every 10 minutes. Every feedback or screen line needs **both** the minimum event count and the minimum rate. Feedback rates use accepted mail in the same stream, with one extra day to allow for late feedback (24 hours of events against 48 hours of accepted mail, or 7 days against 8). Screen rates use screened mail in 24 hours. Without volume there is no measured rate.
+Nightmail checks every 10 minutes. Every feedback or screen line needs **both** the minimum event count and the minimum rate. Feedback rates use accepted mail in the same stream, with one extra day to allow for late feedback (24 hours of events against 48 hours of accepted mail, or 7 days against 8). Screen rates use screened mail in 24 hours, without forwards: a forward passes on what someone else wrote, so spam in one is refused but never counts against the workspace. Without volume there is no measured rate.
 
 | Signal | ① Warn | ② Restrict | ③ Pause |
 | --- | --- | --- | --- |
