@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { log, onErrorLine } from '../../log.js';
+import { log, onErrorLine, serverFault } from '../../log.js';
 import { REQUESTS } from './thresholds.js';
 import type { Database } from '../../core/types.js';
 
@@ -38,9 +38,9 @@ function add(kind: string, key: string, errors = 0, ms?: number) {
 }
 /** One request, as its request line describes it (app.ts logRequest). */
 export function countRequest(r: { route: string; method: string; status: number; durationMs: number; workspace?: string; code?: string; databaseCode?: string }) {
-  const failed = r.status >= 500 ? 1 : 0;
+  const failed = serverFault(r.status) ? 1 : 0;
   add('route', `${r.method} ${r.route}`, failed, r.durationMs);
-  if (!OPERATOR_POLLS.has(r.route)) add('status', `${Math.min(5, Math.max(1, Math.floor(r.status / 100)))}xx`, failed, r.durationMs);
+  if (!OPERATOR_POLLS.has(r.route)) add('status', `${failed ? 5 : Math.min(4, Math.max(1, Math.floor(r.status / 100)))}xx`, failed, r.durationMs);
   if (r.workspace && (r.method === 'GET' || r.method === 'HEAD')) add('read', r.workspace);
   if (failed) add('code', r.code ?? 'UNKNOWN_ERROR');
   if (r.databaseCode) add('sqlstate', r.databaseCode);

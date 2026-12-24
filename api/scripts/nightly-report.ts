@@ -23,6 +23,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { serverFault } from '../src/log.js';
 
 type Json = Record<string, any>;
 type Stage = { name: 'production' | 'dev'; account: string; script: string; awsProfile?: string };
@@ -203,8 +204,8 @@ async function aggregate(target: Stage, from: number, to: number): Promise<Windo
     if (status < 400) { const list = samples.get(key) ?? []; if (typeof source.durationMs === 'number') list.push({ ms: source.durationMs, weight }); samples.set(key, list); continue; }
     const code = str(source.originCode) ?? str(source.code) ?? str(error?.code) ?? `HTTP_${status}`;
     entry.codes[code] = (entry.codes[code] ?? 0) + weight;
-    note(code, status >= 500 ? 'error' : 'warn', key, weight);
-    if (status >= 500) {
+    note(code, serverFault(status) ? 'error' : 'warn', key, weight);
+    if (serverFault(status)) {
       entry.c5 += weight; window.requests.c5 += weight; release.c5 += weight;
       const when = iso(at), failure = entry.failures[code] ??= { count: 0, first: when, last: when, workspaces: 0, requestIds: [] };
       failure.count += weight; if (when < failure.first) failure.first = when; if (when > failure.last) failure.last = when;

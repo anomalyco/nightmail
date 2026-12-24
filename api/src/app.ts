@@ -11,7 +11,7 @@ import { getPath } from 'hono/utils/url';
 import { actor, agentSetupRefusal, filteredInboxPasswords, mailboxRoute, memberRefused, receivingConsentRoute, unrestrictedRoute } from './core/access.js';
 import { budgetExhausted, id, secureResponse, timed } from './core/http.js';
 import { restrictedArea, ApiError, apiFailureBody, describeApiFailure, denied, requiredHeader, requiredHeaderValue, requiredOf, unrestrictedRequired, databaseCodeOf, lazyModule, logError, ModuleLoadError, wrapModuleLoad } from './core/errors.js';
-import { errorCodeOf, log } from './log.js';
+import { errorCodeOf, log, serverFault } from './log.js';
 import { newRequestId } from './core/types.js';
 import { SECURITY_HEADERS } from './core/security-headers.js';
 import type { App, Runtime } from './core/types.js';
@@ -280,7 +280,7 @@ function logRequest(c: Ctx, durationMs: number, startMono: number, retiringRoute
     return;
   }
   countRequest({ route, method: c.req.method, status, durationMs: activeMs, workspace: workspace || undefined, code, databaseCode: failure?.databaseCode });
-  log(status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info', {
+  log(serverFault(status) ? 'error' : status >= 400 ? 'warn' : 'info', {
     event: 'request', requestId: c.get('requestId'), route, method: c.req.method, status, durationMs: activeMs, slow: activeMs >= SLOW_REQUEST_MS || undefined,
     pollWaitMs: pollWaitMs ? Math.round(pollWaitMs) : undefined,
     ...(noticeDay && { deprecationDay: noticeDay, deprecationEvent: 'attempt' }),
