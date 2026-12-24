@@ -1241,9 +1241,11 @@ test('Nightly report: a day with too few samples is no p95 baseline, and a real 
       requests: { total: 1, c4: 0, c5: 0 }, codes: {}, deploys: {}, background: {},
       routes: { 'POST /v1/emails/batch': route('/v1/emails/batch', batch), 'POST /v1/emails/send': route('/v1/emails/send', { n: 10, p95: 1000 }) } }));
   }
-  // Workers Logs: 25 successful requests of 4.1 s on each route in today's production window, and nothing else.
-  const lines = ['/v1/emails/batch', '/v1/emails/send'].flatMap(route => Array.from({ length: 25 }, (_, i) => ({ timestamp: end - 60_000, $metadata: { id: `${route}:${i}` },
+  // Workers Logs: 25 successful requests of 4.1 s on each route in today's production window, and one download refused
+  // for a spent allowance (509), which is no server error.
+  const lines: Json[] = ['/v1/emails/batch', '/v1/emails/send'].flatMap(route => Array.from({ length: 25 }, (_, i) => ({ timestamp: end - 60_000, $metadata: { id: `${route}:${i}` },
     source: { event: 'request', level: 'info', method: 'POST', route, status: 202, durationMs: 4100, sampleRate: 1 } })));
+  lines.push({ timestamp: end - 60_000, $metadata: { id: 'refused' }, source: { event: 'request', level: 'warn', method: 'POST', route: '/internal/v1/mail', status: 509, code: 'DOWNLOAD_LIMIT', durationMs: 20 } });
   const preload = join(dir, 'workers-logs.mjs');
   await writeFile(preload, `const lines = ${JSON.stringify(lines)};
 globalThis.fetch = async (url, init) => {
@@ -6575,6 +6577,28 @@ test('mail gateway: bodies by folder and UID, and SEARCH FROM, TO and CC from th
   assert.deepEqual(bigVerdict,{origin:'client-append',has_fields:false});
   assert.equal(await search('subject','oversized'),null);
   assert.equal(await search('from','big'),null);
+  // Past the inbox's download allowance: refused with the 509 the gateway answers NO [LIMIT] to, nothing counted against
+  // the allowance, and logged and counted as a refusal (not a server error). Headers stay free.
+  await t.test('a spent download allowance is a refusal, not a server error',async t=>{
+    const counters=await import('./src/operator/health/counters.js');
+    await pool.query('CREATE TEMP TABLE health_minutes (LIKE public.health_minutes INCLUDING ALL)');
+    counters.resetCounters();t.after(counters.resetCounters);
+    const lines:Json[]=[];
+    for(const level of ['error','info','warn'] as const)t.mock.method(console,level,(line:string)=>{try{lines.push(JSON.parse(line));}catch{/* Not a log line. */}});
+    const spent=async()=>(await db.query('SELECT coalesce(sum(bytes),0)::int AS n FROM inbox_protocol_egress WHERE inbox_id=$1',[bid])).rows[0].n;
+    const used=await spent();
+    await db.query('UPDATE inbox_state SET egress_daily_bytes=$2 WHERE inbox_id=$1',[bid,used]);
+    const over=await call({op:'body',kid,folder:'inbox',uid});
+    assert.deepEqual([over.status,((await over.json()) as Json).error.code],[509,'DOWNLOAD_LIMIT']);
+    assert.equal((await call({op:'body',kid,folder:'inbox',uid,headers:true})).status,200);
+    assert.equal(await spent(),used);
+    assert.deepEqual(lines.filter(l=>l.event==='request'&&l.code==='DOWNLOAD_LIMIT').map(l=>[l.level,l.status]),[['warn',509]]);
+    await counters.flushCounters(rt.db);
+    assert.deepEqual((await pool.query("SELECT kind,key,n::int,errors::int FROM health_minutes WHERE kind IN ('route','status','code') ORDER BY kind,key")).rows,
+      [{kind:'route',key:'POST /internal/v1/mail',n:2,errors:0},{kind:'status',key:'2xx',n:1,errors:0},{kind:'status',key:'4xx',n:1,errors:0}]);
+    await db.query('UPDATE inbox_state SET egress_daily_bytes=NULL WHERE inbox_id=$1',[bid]);
+    assert.equal((await call({op:'body',kid,folder:'inbox',uid})).status,200);
+  });
   // Revoked: no body and no search.
   await db.query('SELECT inbox_revoke_password($1,$2,$3)',[wid,bid,kid]);
   assert.equal((await call({op:'body',kid,folder:'inbox',uid})).status,404);

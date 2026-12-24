@@ -26,6 +26,12 @@ const ROUTINE_CODES = new Set([
  * 2026 a 45-second "Send now" answered 202 and was sampled out. Ordinary requests answer in well under a second.
  */
 export const SLOW_REQUEST_MS = 2_000;
+/**
+ * Whether a status is a failure of ours, for a request line's level, the health counters and the nightly report. 509 is
+ * the mail gateway's answer to an inbox that spent its download allowance (protocol/gateway.ts): a limit working as
+ * meant, so it counts with the client errors. The gateway maps the status itself, so it stays 509 on the wire.
+ */
+export const serverFault = (status: number) => status >= 500 && status !== 509;
 const slow = (fields: Record<string, unknown>) => [fields.durationMs, fields.runtimeMs, fields.jobMs, fields.ms, fields.totalMs].some(ms => typeof ms === 'number' && ms >= SLOW_REQUEST_MS);
 // Sample routine successes at the source, NOT whole invocations: a sampled-out request still logs every failure, and
 // a kept line carries its `sampleRate` so counts are estimated as 1/sampleRate lines each. A slow one is never sampled.
