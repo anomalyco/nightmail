@@ -45,6 +45,8 @@ pub struct Report {
     pub spf_ms: Option<u64>,
     pub dkim_ms: Option<u64>,
     pub dmarc_ms: Option<u64>,
+    /// The lowercase ASCII From domain DMARC was evaluated against, when authentication parsed one.
+    pub dmarc_domain: Option<String>,
 }
 
 /// A whole message and how it came.
@@ -255,11 +257,13 @@ async fn both(
         spf: Verdict::ProcessingFailed,
         dkim: Verdict::ProcessingFailed,
         dmarc: Verdict::ProcessingFailed,
+        dmarc_domain: None,
     });
     // The session's own reading of the From fields is what the commit has, and it is all of them or none.
     if mail.froms != 1 {
-        (auth.dkim, auth.dmarc) = (Verdict::Fail, Verdict::Fail);
+        (auth.dkim, auth.dmarc, auth.dmarc_domain) = (Verdict::Fail, Verdict::Fail, None);
     }
+    report.dmarc_domain = auth.dmarc_domain;
     let (spam, virus) = scan.unwrap_or((Verdict::ProcessingFailed, Verdict::ProcessingFailed));
     let verdicts = Verdicts {
         spf: auth.spf,
@@ -358,6 +362,7 @@ pub mod tests {
                 spf: Verdict::ProcessingFailed,
                 dkim: Verdict::ProcessingFailed,
                 dmarc: Verdict::ProcessingFailed,
+                dmarc_domain: None,
             }
         }
         /// Reports as the real scanner does: not a scan that is given up on.

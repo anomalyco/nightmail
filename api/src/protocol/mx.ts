@@ -80,6 +80,7 @@ const commit = z.object({
   recipients,
   receivedAt: z.iso.datetime().refine(at => Math.abs(Date.now() - Date.parse(at)) <= CLOCK_SKEW_MS),
   verdicts: z.object({ spf: verdict, dkim: verdict, dmarc: verdict, spam: verdict, virus: verdict }),
+  dmarcDomain: z.string().max(253).regex(/^(?:[a-z0-9_-]{1,63}\.)+[a-z0-9_-]{1,63}$/).optional(),
   headers: z.object({ from: z.array(text(998)).max(8), subject: text(998).optional(), messageId: text(998).optional() }),
   peer: z.string().regex(/^[0-9a-fA-F:.]{1,64}$/),
   helo: text(255),
@@ -370,6 +371,7 @@ async function record(runtime: Runtime, { region }: NonNullable<Config['mxInboun
     mail: { messageId: p.id, timestamp: p.receivedAt, source: p.mailFrom, commonHeaders: p.headers },
     receipt: { timestamp: p.receivedAt, recipients: [...new Set(p.recipients.map(r => r.toLowerCase()))], spamVerdict: scan(p.verdicts.spam), virusVerdict: scan(p.verdicts.virus),
       spfVerdict: scan(p.verdicts.spf), dkimVerdict: scan(p.verdicts.dkim), dmarcVerdict: scan(p.verdicts.dmarc),
+      ...(p.dmarcDomain ? { dmarcDomain: p.dmarcDomain } : {}),
       action: { type: 'S3', bucketName: pool.bucket, topicArn: pool.topic, objectKey } },
   };
   // Every wait of the transaction ends in the time left, and it is committed only while some is: a statement that waits

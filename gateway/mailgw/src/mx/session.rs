@@ -782,6 +782,7 @@ impl Server {
             recipients: mx.recipients().to_vec(),
             received_at,
             verdicts,
+            dmarc_domain: report.dmarc_domain,
             headers,
             peer: peer.ip,
             helo: clean(mx.helo(), HELO),

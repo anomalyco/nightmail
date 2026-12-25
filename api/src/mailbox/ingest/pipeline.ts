@@ -44,13 +44,19 @@ const verdict = (value: { status?: string } | undefined) => typeof value?.status
  * display parser recovers addresses from malformed text (even multiple angle addresses); identity evidence must not.
  * Support registration (src/support/conversations.ts) applies it to the stored headers too.
  */
+const ASCII_VISIBLE = /^[\x21-\x7e]+$/;
+/** Matches `protocol/mx.ts`'s `dmarcDomain` and `mailgw`'s `is_domain` (including punycode TLDs and underscores). */
+const DMARC_ADDRESS = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@((?:[a-z0-9_-]{1,63}\.)+[a-z0-9_-]{1,63})$/;
 export function literalFrom(value: string, address: string) {
-  if (!withinFieldLimit(value)) return false;
-  const field = value.trim().toLowerCase(), angle = `<${address}>`;
-  if (field === address) return true;
-  if (!field.endsWith(angle)) return false;
-  const display = field.slice(0,-angle.length).trim();
-  return !/[()<>@,;:\\"\[\]\x00-\x1f]/.test(display) || /^"(?:[^"\\\r\n]|\\[^\r\n])*"$/.test(display);
+  if (!withinFieldLimit(value) || !address || address.includes('=?') || address.includes('?=')) return false;
+  const trimmed = value.trim();
+  if (trimmed.length === address.length && ASCII_VISIBLE.test(trimmed) && trimmed.toLowerCase() === address) return true;
+  const angle = `<${address}>`;
+  if (trimmed.length < angle.length) return false;
+  const tail = trimmed.slice(-angle.length);
+  if (!ASCII_VISIBLE.test(tail) || tail.toLowerCase() !== angle) return false;
+  const display = trimmed.slice(0, -angle.length).trim();
+  return !/[()<>@,;:\\"\[\]\x00-\x1f\x7f]/.test(display) || /^"(?:[^"\\\x00-\x08\x0a-\x1f\x7f]|\\[^\x00-\x08\x0a-\x1f\x7f])*"$/.test(display);
 }
 /**
  * Whether an aggregate DKIM PASS can be attributed to `domain`: SES does not say which signature passed, so only a sole
@@ -67,7 +73,7 @@ export function soleAlignedSignature(signatures: string[], domain: string) {
 const FIELD_NAME = /^[\x21-\x39\x3b-\x7e]+$/;
 /** One From, and only one: every field name well formed, one From field that is exactly `address`, and SES's own From (when
  * it gave one; the author check requires it) agreeing. */
-function singleFrom(email:Email,address:string,mail:ReceivedNotification['mail'],requireSes=false) {
+function singleFrom(email:{headers:{key:string;value:string}[]},address:string,mail:ReceivedNotification['mail'],requireSes=false) {
   if (!email.headers.every(h => FIELD_NAME.test(h.key))) return false;
   const from = email.headers.filter(h => h.key === 'from');
   const sesFrom = mail?.commonHeaders?.from;
@@ -97,7 +103,7 @@ function authenticatedFrom(email: Email | null, address: string, mail: ReceivedN
   if (!dmarcPass && !(noDmarc && verdicts.dkim === 'PASS')) return false;
   // DKIM signs the bottommost occurrence; the MIME parser reads the first Date. Reject ambiguity.
   if (!email || !ADDRESS.test(address) || email.headers.filter(h => h.key === 'date').length !== 1) return false;
-  if(!singleFrom(email,address,mail))return false;
+  if(!singleFrom(email,address,mail,ownMx))return false;
   const signatures = email.headers.filter(h => h.key === 'dkim-signature');
   const domain = address.split('@')[1];
   // DMARC through SPF authenticates this delivery. If it could instead be a replay of a
@@ -680,6 +686,53 @@ async function planIngest(runtime:Runtime,job:JobContext,sesMessageId:string,poo
   return {workspaceId,receipt,notification,sesMessageId,sourceKey,notAfter,messageRowId,verdicts,spam,sesTimestamp,receivedAt,plan,initiallyKept,unverifiedKept,mightKeep:initiallyKept||possibleKept,s3:client,
     store:stores(initiallyKept?keptReceipt:needsDefault||receipt.delivery?.lifecycle==='kept'?{...receipt,delivery:undefined}:receipt),keptStore:stores(keptReceipt)};
 }
+/** Whether the top-level header block (up to HEADER_LIMIT) contains a bare CR not followed by LF. */
+function hasBareCrInHeader(raw: Uint8Array): boolean {
+  const limit = Math.min(raw.length, HEADER_LIMIT);
+  for (let i = 0; i < limit; i++) {
+    if (raw[i] === 13 && raw[i + 1] !== 10) return true;
+    if (raw[i] === 10 && (raw[i + 1] === 10 || (raw[i + 1] === 13 && raw[i + 2] === 10))) break;
+  }
+  return false;
+}
+/**
+ * Top-level header fields read directly from raw MIME bytes without invoking PostalMime, so an oversized or unparsed
+ * message's From header can still be checked for DMARC attribution. Returns null if the header block does not end
+ * within HEADER_LIMIT, contains a bare CR, or has a malformed line.
+ */
+function rawHeaderFields(raw: Uint8Array): { headers: { key: string; value: string }[] } | null {
+  const limit = Math.min(raw.length, HEADER_LIMIT);
+  let end = -1;
+  if (limit >= 1 && raw[0] === 10) end = 0;
+  else if (limit >= 2 && raw[0] === 13 && raw[1] === 10) end = 0;
+  else {
+    for (let i = 0; i < limit; i++) {
+      if (raw[i] === 10 && ((i + 1 < limit && raw[i + 1] === 10) || (i + 2 < limit && raw[i + 1] === 13 && raw[i + 2] === 10))) {
+        end = i + 1;
+        break;
+      }
+    }
+  }
+  if (end < 0) return null;
+  for (let i = 0; i < end; i++) if (raw[i] === 13 && raw[i + 1] !== 10) return null;
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(raw.subarray(0, end));
+  const headers: { key: string; value: string }[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line) continue;
+    if (line[0] === ' ' || line[0] === '\t') {
+      const prev = headers.at(-1);
+      if (!prev) return null;
+      prev.value += ' ' + line.slice(1);
+      continue;
+    }
+    const colon = line.indexOf(':');
+    if (colon <= 0) return null;
+    const key = line.slice(0, colon);
+    if (!FIELD_NAME.test(key)) return null;
+    headers.push({ key: key.toLowerCase(), value: line.slice(colon + 1) });
+  }
+  return { headers };
+}
 /** A message's header fields alone, parsed: what is read of one before deciding whether to read the rest, or when the whole could not be parsed. */
 async function headerBlock(raw:Uint8Array){
   let end=-1;
@@ -701,7 +754,13 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
   const common = notification.mail?.commonHeaders ?? {};
   const commonFrom = common.from?.[0] && withinFieldLimit(common.from[0]) ? flatten(addressParser(common.from[0]))[0] : undefined;
   const from = flatten(email?.from)[0] ?? { name: null, address: (commonFrom?.address ?? notification.mail?.source ?? '').trim().toLowerCase() };
-  const verifiedFrom = !!p.sesTimestamp && authenticatedFrom(email, from.address, notification.mail, verdicts, mxIdPattern.test(sesMessageId));
+  const ownMx = mxIdPattern.test(sesMessageId);
+  const checkedDomain = typeof notification.receipt?.dmarcDomain === 'string' ? notification.receipt.dmarcDomain.toLowerCase() : undefined;
+  const matchedDomain = DMARC_ADDRESS.exec(from.address)?.[1] ?? null;
+  const fromDomain = matchedDomain && matchedDomain.length <= 253 ? matchedDomain : null;
+  const dmarcDomainMatches = !checkedDomain || checkedDomain === fromDomain;
+  const authVerdicts = dmarcDomainMatches || verdicts.dmarc !== 'PASS' ? verdicts : { ...verdicts, dmarc: 'FAIL' };
+  const verifiedFrom = !!p.sesTimestamp && authenticatedFrom(email, from.address, notification.mail, authVerdicts, ownMx);
 
   // Attachments are uploaded before the database commit with deterministic keys, so retries overwrite rather than duplicate.
   const attachments: (typeof mailAttachments.$inferInsert)[] = [];
@@ -743,8 +802,22 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
         mime: body.mime, headers: body.headers, attachmentCount: attachments.length, sizeBytes, rawBucket: store.bucket, rawKey: store.rawKey, lifecycle: store.lifecycle,
         verdicts, spam: p.spam, automated: automated(email, raw, from.address), status,
       };
-  const verifiedAuthor=replyAuthorVerified(email,from.address,notification.mail,verdicts);
+  const verifiedAuthor=replyAuthorVerified(email,from.address,notification.mail,authVerdicts);
   for (const code of authorRefusals(email,from.address,notification.mail,verdicts)) log('warn', { code, workspaceId });
+  // A DMARC PASS only holds when the message has one unambiguous literal From matching the stored address (and, when
+  // our own MX reported the domain it evaluated, that exact domain). Otherwise downgrade to FAIL so no event, read,
+  // requireDmarc check or forward treats a parser-split From header as authenticated.
+  let dmarcDomain: string | null = null, dmarcDowngraded = false;
+  if (verdicts.dmarc === 'PASS') {
+    const fromHeaders = email ?? rawHeaderFields(raw);
+    if (fromHeaders && fromDomain && dmarcDomainMatches && !hasBareCrInHeader(raw) && singleFrom(fromHeaders, from.address, notification.mail, ownMx)) {
+      if (singleFrom(fromHeaders, from.address, notification.mail, true)) dmarcDomain = checkedDomain ?? fromDomain;
+    } else {
+      verdicts.dmarc = 'FAIL';
+      dmarcDowngraded = true;
+      log('warn', { code: 'DMARC_FROM_AMBIGUOUS', workspaceId });
+    }
+  }
   // A forward can be queued later than this first store (a reopened receipt, another receipt of the same email,
   // rules saved meanwhile) and reads these verdicts from the stored message. Forward eligibility is recorded for
   // every message; the author check by any workspace that routes, not only one whose rules already run.
@@ -755,7 +828,7 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
     const fields=email??await headerBlock(raw);
     if(fields)await (await import('../relay/replies.js')).relayIntake(runtime,{workspaceId,messageRowId,sesMessageId,email:fields,from:flatten(fields.from)[0]?.address??from.address,envelopeFrom:notification.mail?.source?.toLowerCase()??null,sesFrom:common.from,verdicts,automated:!!message.automated,amazon:!mxIdPattern.test(sesMessageId)});
   }
-  let plan=p.plan;
+  let plan=dmarcDowngraded && receipt.routing ? matchRouting(receipt.routing,receipt.recipients,p.spam,verdicts.dmarc??'',p.receivedAt) : p.plan;
   if(receipt.routing)Object.assign(verdicts,{ritualVerified:verifiedAuthor});
   if(receipt.routing?.programs){const {ritualPipeline,projectEmail}=await import('../../rituals/pipeline.js');const evaluated=await ritualPipeline(runtime,workspaceId,receipt.routing,projectEmail(message,attachments,verifiedAuthor),undefined,false,receipt.createdAt);plan=evaluated.plan;Object.assign(verdicts,{ritualScores:evaluated.answers},evaluated.omenCalls?{omenCalls:evaluated.omenCalls}:{},evaluated.acted.length?{ritualsActed:evaluated.acted}:{});}
   if(!p.initiallyKept&&keptRoute(receipt,plan)){
@@ -765,7 +838,7 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
     Object.assign(message,{rawKey:keptStore.rawKey,rawBucket:keptStore.bucket,lifecycle:'kept'});
   }
   const preview=message.lifecycle==='kept'?wirePreview(raw,sizeBytes):undefined;
-  const entry:IncomingBatchEntry={m:message,files:attachments,verifiedFrom,allowCreate:!receipt.notification.stagingEtag,replyAuthorVerified:verifiedAuthor,plan,platformHosts:runtime.config.multiTenant?platformHosts(runtime.config):null,preview};
+  const entry:IncomingBatchEntry={m:message,files:attachments,verifiedFrom,allowCreate:!receipt.notification.stagingEtag,replyAuthorVerified:verifiedAuthor,dmarcDomain,plan,platformHosts:runtime.config.multiTenant?platformHosts(runtime.config):null,preview};
   return {entry,status,sizeBytes,rawMs};
 }
 const logIngested=(p:Planned,prepared:Prepared,rawMs:number,row:{wait_ms:number;hold_ms:number}|undefined,batch?:number)=>log('info',{code:'MAILBOX_MESSAGE_INGESTED',workspaceId:p.workspaceId,status:prepared.status,spam:p.spam,rawMs,waitMs:row?.wait_ms??0,holdMs:row?.hold_ms??0,lagMs:Date.now()-Date.parse(p.receipt.createdAt),bytes:prepared.sizeBytes,attachments:prepared.entry.files.length,...batch?{batch}:{}});

@@ -52428,6 +52428,113 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   }
   const mxMessage = (to: string, body = 'Hello.\r\n') => `From: Sender <sender@example.org>\r\nTo: ${to}\r\nSubject: Hello\r\nDate: Sun, 29 Nov 2026 18:04:00 +0000\r\nMessage-ID: <${randomUUID()}@example.org>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${body}`;
 
+  test('own MX: DMARC PASS requires one unambiguous literal From and records dmarcDomain on events', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
+      const { literalFrom } = await import('./src/mailbox/ingest/pipeline.js');
+      const { storeIncomingBatch } = await import('./src/mailbox/ingest/store.js');
+      const f = await mxFixture(t, runtime, db, fetch);
+      const openTo = `open@${f.host}`, strictTo = `strict@${f.host}`;
+      const open = ok(await local('POST', '/v1/inbound/addresses', { address: openTo }), 201);
+      const strict = ok(await local('POST', '/v1/inbound/addresses', { address: strictTo, requireDmarc: true }), 201);
+      const hook = ok(await local('POST', '/v1/inbound/webhooks', { url: 'https://example.com/dmarc-hook', addressIds: [open.id, strict.id], eventTypes: ['message.received'] }), 201);
+
+      // literalFrom rejects Unicode case-folding, encoded-word markers inside addr-spec, and DEL/control bytes.
+      assert.equal(literalFrom('\u212Aate@example.org', 'kate@example.org'), false);
+      assert.equal(literalFrom('Kate <\u212Aate@example.org>', 'kate@example.org'), false);
+      assert.equal(literalFrom('=?utf-8?q?a?=b@example.org', '=?utf-8?q?a?=b@example.org'), false);
+      assert.equal(literalFrom('=?utf-8?q?x<a?=@example.org>', 'a?=@example.org'), false);
+      assert.equal(literalFrom('Ann\x7f <ann@example.org>', 'ann@example.org'), false);
+      assert.equal(literalFrom('=?utf-8?q?x"?= attacker@attacker.example " <customer@victim.example>', 'customer@victim.example'), false);
+      assert.equal(literalFrom('=?utf-8?q?Jos=C3=A9?= <jose@example.org>', 'jose@example.org'), true);
+      assert.equal(literalFrom('"=?utf-8?q?Jos=C3=A9?=" <jose@example.org>', 'jose@example.org'), true);
+      assert.equal(literalFrom('"Ann, Inc." <ANN@EXAMPLE.ORG>', 'ann@example.org'), true);
+
+      const deliverMx = async (fromHeader: string, extra: Json = {}, recipients = [openTo, strictTo], rawOverride?: string) => {
+        const id = mxId();
+        const body = rawOverride ?? `From: ${fromHeader}\r\nTo: ${openTo}\r\nSubject: Check\r\nDate: Sun, 29 Nov 2026 18:04:00 +0000\r\nMessage-ID: <${randomUUID()}@example.org>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHi.\r\n`;
+        const raw = Buffer.from(mxReceived(id) + body, 'utf8');
+        f.staged.set('staging/' + id, raw);
+        f.modified.set('staging/' + id, new Date());
+        const p = f.seal(f.request(raw, recipients, { id, headers: { from: [fromHeader], subject: 'Check' }, ...extra }));
+        assert.deepEqual(await f.rpc(p), { status: 200, body: { recorded: 1, queued: 1 } });
+        await f.ingest(id);
+        await expandFixtureOutbox(runtime, f.wid);
+        const [m] = await f.messages(id);
+        const evs = ok(await local('GET', '/v1/inbound/events?types=message.received&after=0&limit=100')).data.filter((e: Json) => e.messageId === m.id);
+        const hooks = (await db.query("SELECT payload FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2", [hook.id, m.id])).rows.map(r => r.payload);
+        const labels = Object.fromEntries((await db.query('SELECT mailbox_id, labels, reply_author_verified FROM mailbox_messages WHERE message_id=$1', [m.id])).rows.map(r => [r.mailbox_id, { labels: r.labels, verified: r.reply_author_verified }]));
+        return { m, evs, hooks, labels };
+      };
+
+      // 1. RFC 2047 quote-splitting From (and other ambiguous From shapes): downgraded to FAIL, no dmarcDomain, held on requireDmarc.
+      for (const bad of [
+        '=?utf-8?q?x"?= attacker@attacker.example " <customer@victim.example>',
+        'Ann (note) <customer@victim.example>',
+        'Ann @ Org <customer@victim.example>',
+        'Us: Ann <customer@victim.example>;',
+      ]) {
+        const res = await deliverMx(bad);
+        assert.equal(res.m.verdicts.dmarc, 'FAIL', bad);
+        assert.equal(res.m.verdicts.forwardEligible, false, bad);
+        assert.deepEqual(res.labels[strict.id], { labels: ['unverified'], verified: false }, bad);
+        assert.deepEqual(res.labels[open.id], { labels: [], verified: false }, bad);
+        assert.deepEqual(res.evs.map((e: Json) => [e.addressId, e.data.dmarc, e.data.dmarcDomain]), [[open.id, 'FAIL', undefined]], bad);
+        assert.deepEqual(res.hooks.map((h: Json) => [h.addressId, h.data.dmarc, h.data.dmarcDomain]), [[open.id, 'FAIL', undefined]], bad);
+        const detail = ok(await local('GET', `/v1/inbound/messages/${res.m.id}?includeDelivery=true`));
+        assert.equal(detail.verdicts.dmarc, 'FAIL', bad);
+      }
+
+      // 2. Explicit dmarcDomain from own MX that disagrees with the parsed From domain: downgraded to FAIL.
+      const mismatch = await deliverMx('Customer <customer@victim.example>', { dmarcDomain: 'attacker.example' });
+      assert.equal(mismatch.m.verdicts.dmarc, 'FAIL');
+      assert.deepEqual(mismatch.labels[strict.id], { labels: ['unverified'], verified: false });
+      assert.deepEqual(mismatch.evs.map((e: Json) => [e.addressId, e.data.dmarc, e.data.dmarcDomain]), [[open.id, 'FAIL', undefined]]);
+
+      // 3. Own MX missing From in headers.from (e.g. truncated/non-plain header block): downgraded to FAIL.
+      const missingHdr = await deliverMx('Sender <sender@example.org>', { headers: { from: [], subject: 'Check' } });
+      assert.equal(missingHdr.m.verdicts.dmarc, 'FAIL');
+      assert.deepEqual(missingHdr.evs.map((e: Json) => [e.data.dmarc, e.data.dmarcDomain]), [['FAIL', undefined]]);
+
+      // 4. Unambiguous literal From (plain, encoded-word, quoted encoded-word, quoted comma) with or without dmarcDomain: PASS + dmarcDomain.
+      for (const [good, extra] of [
+        ['Sender <sender@example.org>', { dmarcDomain: 'example.org' }],
+        ['=?utf-8?q?Jos=C3=A9?= <jose@example.org>', {}],
+        ['"=?utf-8?q?Jos=C3=A9?=" <jose@example.org>', { dmarcDomain: 'example.org' }],
+        ['"Ann, Inc." <ANN@EXAMPLE.ORG>', { dmarcDomain: 'example.org' }],
+      ] as const) {
+        const res = await deliverMx(good, extra, [openTo]);
+        assert.equal(res.m.verdicts.dmarc, 'PASS', good);
+        assert.deepEqual(res.evs.map((e: Json) => [e.data.dmarc, e.data.dmarcDomain]), [['PASS', 'example.org']], good);
+        assert.deepEqual(res.hooks.map((h: Json) => [h.data.dmarc, h.data.dmarcDomain]), [['PASS', 'example.org']], good);
+      }
+
+      const puny = await deliverMx('Ann <user@xn--e1afmkfd.xn--p1ai>', { dmarcDomain: 'xn--e1afmkfd.xn--p1ai' }, [openTo]);
+      assert.deepEqual([puny.m.verdicts.dmarc, puny.evs[0].data.dmarcDomain], ['PASS', 'xn--e1afmkfd.xn--p1ai']);
+      const bareCr = await deliverMx('Customer <customer@victim.example>', {}, [openTo], `X-Note: a\rFrom: x@attacker.example\r\nFrom: Customer <customer@victim.example>\r\nTo: ${openTo}\r\nSubject: Check\r\nMessage-ID: <${randomUUID()}@example.org>\r\n\r\nHi.\r\n`);
+      assert.deepEqual([bareCr.m.verdicts.dmarc, bareCr.evs[0].data.dmarcDomain], ['FAIL', undefined]);
+
+      // 5. Batched store fast path (mail_store_incoming_batch) also records dmarcDomain only when PASS and supplied.
+      const bIds = [unique('bd1'), unique('bd2')];
+      await db.query("INSERT INTO mail_receipts(workspace_id,ses_message_id,region,bucket,object_key,recipients,notification) SELECT $1,m,$2,$3,'k',$4::jsonb,'{}' FROM unnest($5::text[]) m", [f.wid, f.region, f.bucket, JSON.stringify([openTo]), bIds]);
+      const nowIso = new Date().toISOString();
+      const mkBatch = (i: number, dmarc: string, dmarcDomain: string | null) => ({
+        m: { id: `msg_${bIds[i]}`, workspaceId: f.wid, direction: 'inbound' as const, region: f.region, sesMessageId: bIds[i]!, messageId: `${bIds[i]}@example.org`, inReplyTo: null, references: [], subject: `B${i}`, fromAddress: `b${i}@example.org`, fromName: null, to: [{ name: null, address: openTo }], cc: [], bcc: [], replyTo: [], envelopeFrom: `b${i}@example.org`, envelopeTo: [openTo], sentAt: nowIso, receivedAt: nowIso, text: 'hi', html: null, bodyTruncated: false, snippet: 'hi', mime: null, headers: [], attachmentCount: 0, sizeBytes: 100, rawBucket: f.bucket, rawKey: `workspaces/${f.wid}/raw/${bIds[i]}.eml`, lifecycle: 'default' as const, verdicts: { dmarc }, spam: false, automated: false, status: 'received' as const },
+        files: [], verifiedFrom: dmarc === 'PASS', allowCreate: false, replyAuthorVerified: dmarc === 'PASS', dmarcDomain, plan: null,
+      });
+      await storeIncomingBatch(runtime.db, f.wid, [mkBatch(0, 'PASS', 'example.org'), mkBatch(1, 'FAIL', null)]);
+      const bEvs = (await db.query("SELECT message_id, data FROM mailbox_events WHERE workspace_id=$1 AND type='message.received' AND message_id = ANY($2::text[]) ORDER BY seq", [f.wid, bIds.map(x => `msg_${x}`)])).rows;
+      assert.deepEqual(bEvs.map(r => [r.message_id, r.data.dmarc, r.data.dmarcDomain]), [[`msg_${bIds[0]}`, 'PASS', 'example.org'], [`msg_${bIds[1]}`, 'FAIL', undefined]]);
+
+      // 6. Unparsed (over 30,000 lines) message: clean From keeps PASS + dmarcDomain; split From downgrades to FAIL.
+      const manyLines = 'x\r\n'.repeat(30_005);
+      const bigClean = await deliverMx('Sender <sender@example.org>', { dmarcDomain: 'example.org' }, [openTo], `From: Sender <sender@example.org>\r\nTo: ${openTo}\r\nSubject: Big\r\nMessage-ID: <${randomUUID()}@example.org>\r\n\r\n${manyLines}`);
+      assert.deepEqual([bigClean.m.status, bigClean.m.verdicts.dmarc, bigClean.evs[0].data.dmarcDomain], ['unparsed', 'PASS', 'example.org']);
+      const split = '=?utf-8?q?x"?= attacker@attacker.example " <customer@victim.example>';
+      const bigSplit = await deliverMx(split, {}, [openTo], `From: ${split}\r\nTo: ${openTo}\r\nSubject: Big\r\nMessage-ID: <${randomUUID()}@example.org>\r\n\r\n${manyLines}`);
+      assert.deepEqual([bigSplit.m.status, bigSplit.m.verdicts.dmarc, bigSplit.evs[0].data.dmarcDomain], ['unparsed', 'FAIL', undefined]);
+    });
+  });
+
   test('own MX: a committed message is routed, stored, delivered and metered exactly as an SES-staged one', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, fetch }) => {
       const { acceptInboundNotification } = await import('./src/mailbox/ingest/pipeline.js');
