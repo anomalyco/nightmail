@@ -12,7 +12,7 @@ import {TAG_PREFIX} from '../../core/resource-tags.js';
 export type ReceivedNotification = {
   notificationType?: string;
   mail?: { messageId?: string; timestamp?: string; source?: string; destination?: string[]; commonHeaders?: { from?: string[]; to?: string[]; subject?: string; messageId?: string; date?: string } };
-  receipt?: { timestamp?: string; recipients?: string[]; spamVerdict?: { status?: string }; virusVerdict?: { status?: string }; spfVerdict?: { status?: string }; dkimVerdict?: { status?: string }; dmarcVerdict?: { status?: string };
+  receipt?: { timestamp?: string; recipients?: string[]; spamVerdict?: { status?: string }; virusVerdict?: { status?: string }; spfVerdict?: { status?: string }; dkimVerdict?: { status?: string }; dmarcVerdict?: { status?: string }; dmarcDomain?: string;
     action?: { type?: string; bucketName?: string; objectKey?: string; topicArn?: string } };
 };
 export const sesIdPattern=/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}$/;
@@ -137,8 +137,8 @@ export async function acceptInboundNotification(runtime:Runtime,input:{topicArn:
   const legacy=!runtime.config.multiTenant && action?.objectKey===`raw/${mid}`;
   if (!action?.bucketName || action.type!=='S3' || action.topicArn!==input.topicArn || (!legacy && action.objectKey!==STAGING_PREFIX+mid) || typeof mid!=='string' || !sesIdPattern.test(mid)) throw new ApiError(403,'MAILBOX_NOTIFICATION_UNTRUSTED','The inbound notification does not match this installation’s receiving resources.');
   const recipients=[...new Set((message.receipt?.recipients??[]).filter((s):s is string=>typeof s==='string' && /^[^@\s]+@[^@\s]+$/.test(s)).map(s=>s.toLowerCase()))];
-  const {timestamp,spamVerdict,virusVerdict,spfVerdict,dkimVerdict,dmarcVerdict}=message.receipt!,common=message.mail?.commonHeaders;
-  const metadata={ownMx:input.ownMx,mail:{source:message.mail?.source,timestamp:message.mail?.timestamp,commonHeaders:{from:common?.from,subject:common?.subject,messageId:common?.messageId}},receipt:{timestamp,spamVerdict,virusVerdict,spfVerdict,dkimVerdict,dmarcVerdict},legacy,stagingEtag:orphan?.etag};
+  const {timestamp,spamVerdict,virusVerdict,spfVerdict,dkimVerdict,dmarcVerdict,dmarcDomain}=message.receipt!,common=message.mail?.commonHeaders;
+  const metadata={ownMx:input.ownMx,mail:{source:message.mail?.source,timestamp:message.mail?.timestamp,commonHeaders:{from:common?.from,subject:common?.subject,messageId:common?.messageId}},receipt:{timestamp,spamVerdict,virusVerdict,spfVerdict,dkimVerdict,dmarcVerdict,...(input.ownMx && typeof dmarcDomain==='string'?{dmarcDomain}:{})},legacy,stagingEtag:orphan?.etag};
   const receivedAt=timestamp??message.mail?.timestamp;
   if(runtime.config.multiTenant && (!receivedAt || !Number.isFinite(Date.parse(receivedAt)))) throw new ApiError(400,'SES_INVALID_EVENT','The receiving timestamp is missing or invalid.');
   const at=receivedAt && Number.isFinite(Date.parse(receivedAt))?new Date(receivedAt).toISOString():new Date().toISOString();

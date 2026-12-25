@@ -13,13 +13,14 @@ export type IncomingBatchEntry = {
   verifiedFrom: boolean;
   allowCreate: boolean;
   replyAuthorVerified?: boolean;
+  dmarcDomain?: string | null;
   plan?: import('../routing-match.js').RoutingResult | null;
   platformHosts?: string | readonly string[] | null;
   preview?: { prefix: string; complete: boolean };
 };
 
 function encodeIncoming(entry: IncomingBatchEntry) {
-  const { m, files, verifiedFrom, allowCreate, replyAuthorVerified = false, plan, platformHosts = null, preview } = entry;
+  const { m, files, verifiedFrom, allowCreate, replyAuthorVerified = false, dmarcDomain = null, plan, platformHosts = null, preview } = entry;
   const columns = getTableColumns(mailMessages);
   const row = Object.fromEntries(Object.entries(m).filter(([, v]) => v !== undefined).map(([k, v]) => [columns[k as keyof typeof columns].name, v]));
   const refs = [...new Set([m.inReplyTo, ...[...(m.references ?? [])].reverse(), m.messageId].filter((s): s is string => !!s))].slice(0, 101);
@@ -27,7 +28,7 @@ function encodeIncoming(entry: IncomingBatchEntry) {
   const envelopes = m.envelopeTo.map((addr, n) => ({ addr, n, valid: ADDRESS.test(addr) && !platformValidationMailbox(addr, platformHosts) }));
   return {
     // The message's own author-verified result, kept with it: a later delivery becomes this message only on it (migration 603).
-    msg: { ...row, verdicts: { ...m.verdicts, author: { verified: replyAuthorVerified } }, reply_author_verified: replyAuthorVerified },
+    msg: { ...row, verdicts: { ...m.verdicts, author: { verified: replyAuthorVerified } }, reply_author_verified: replyAuthorVerified, ...(dmarcDomain ? { dmarc_domain: dmarcDomain } : {}) },
     files,
     refs,
     envelopes,

@@ -303,6 +303,9 @@ pub struct Commit {
     #[serde(serialize_with = "milliseconds")]
     pub received_at: DateTime<Utc>,
     pub verdicts: Verdicts,
+    /// The lowercase ASCII From domain DMARC was evaluated against, when one was parsed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dmarc_domain: Option<String>,
     pub headers: Headers,
     pub peer: IpAddr,
     pub helo: String,
@@ -1036,6 +1039,7 @@ mod tests {
                 spam: Verdict::Pass,
                 virus: Verdict::ProcessingFailed,
             },
+            dmarc_domain: None,
             headers: Headers {
                 from: vec!["Sender <sender@example.org>".into()],
                 subject: None,
@@ -1078,6 +1082,11 @@ mod tests {
                 "headers":{"from":["Sender <sender@example.org>"],"messageId":"<x@example.org>"},
                 "peer":"203.0.113.9","helo":"mail.example.org","tls":true
             })
+        );
+        commit.dmarc_domain = Some("example.org".into());
+        assert_eq!(
+            serde_json::to_value(&commit).unwrap()["dmarcDomain"],
+            "example.org"
         );
     }
     #[test]

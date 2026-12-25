@@ -133,6 +133,8 @@ pub struct Verdicts {
     pub spf: Verdict,
     pub dkim: Verdict,
     pub dmarc: Verdict,
+    /// The lowercase ASCII From domain DMARC was evaluated against, when one unambiguous address was parsed.
+    pub dmarc_domain: Option<String>,
 }
 /// How long each part took in milliseconds, none if it wasn't reached, and what decided a verdict other than the
 /// answers themselves: the registry's check causes (time, the budget, DNS), in the order they came, nothing of the message
@@ -317,10 +319,14 @@ impl<C: DnsCache> Auth<C> {
                 },
             )
         };
-        let (dkim, dmarc) = match message {
-            Ok(Some(message)) => self.message(Arc::new(message), &spf, start, took).await,
-            Ok(None) => (Verdict::Fail, Verdict::Fail),
-            Err(Unread) => (Verdict::ProcessingFailed, Verdict::ProcessingFailed),
+        let (dkim, dmarc, dmarc_domain) = match message {
+            Ok(Some(message)) => {
+                let domain = message.head.from.clone();
+                let (dkim, dmarc) = self.message(Arc::new(message), &spf, start, took).await;
+                (dkim, dmarc, Some(domain))
+            }
+            Ok(None) => (Verdict::Fail, Verdict::Fail, None),
+            Err(Unread) => (Verdict::ProcessingFailed, Verdict::ProcessingFailed, None),
         };
         if let Some(read) = took.read {
             took.dkim.get_or_insert(read);
@@ -334,6 +340,7 @@ impl<C: DnsCache> Auth<C> {
             },
             dkim,
             dmarc,
+            dmarc_domain,
         }
     }
 
@@ -1004,7 +1011,7 @@ fn signing_domain(value: &[u8]) -> Option<String> {
     let domain = domain.trim().to_ascii_lowercase();
     (!domain.is_empty()).then_some(domain)
 }
-/// The domain of the one address in a From field.
+/// The lowercase ASCII domain of the one unambiguous literal address in a From field.
 fn from_domain(value: &[u8]) -> Option<String> {
     if value.len() > FIELD {
         return None;
@@ -1015,7 +1022,97 @@ fn from_domain(value: &[u8]) -> Option<String> {
         return None;
     };
     let (local, domain) = address.split_once('@')?;
-    (!local.is_empty() && is_domain(domain)).then(|| domain.to_owned())
+    let local_ok = !local.is_empty()
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".!#$%&'*+/=?^_`{|}~-".contains(&b));
+    if !local_ok || !is_domain(domain) {
+        return None;
+    }
+    let unfolded = unfold_from(value)?;
+    literal_from(&unfolded, address).then(|| domain.to_ascii_lowercase())
+}
+/// Unfolds a single From header value (ending in CRLF), rejecting bare CR/LF and control bytes other than HTAB.
+fn unfold_from(value: &[u8]) -> Option<String> {
+    let value = value.strip_suffix(b"\r\n").unwrap_or(value);
+    let mut out = Vec::with_capacity(value.len());
+    let mut i = 0;
+    while i < value.len() {
+        let b = value[i];
+        if b == b'\r' {
+            if value.get(i + 1) == Some(&b'\n') && matches!(value.get(i + 2), Some(b' ' | b'\t')) {
+                out.push(b' ');
+                i += 3;
+                continue;
+            }
+            return None;
+        }
+        if b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7f {
+            return None;
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+/// Whether an unfolded From value is unambiguously the single ASCII `address`, optionally preceded by one plain or
+/// quoted display name (matching `literalFrom` in `api/src/mailbox/ingest/pipeline.ts`).
+fn literal_from(value: &str, address: &str) -> bool {
+    if address.is_empty()
+        || !address.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        || address.contains("=?")
+        || address.contains("?=")
+    {
+        return false;
+    }
+    let trimmed = value.trim_matches(|c| c == ' ' || c == '\t');
+    if trimmed.eq_ignore_ascii_case(address) {
+        return true;
+    }
+    let Some(before_gt) = trimmed.strip_suffix('>') else {
+        return false;
+    };
+    let Some(open) = before_gt.len().checked_sub(address.len() + 1) else {
+        return false;
+    };
+    if !before_gt.is_char_boundary(open) {
+        return false;
+    }
+    let (head, tail) = before_gt.split_at(open);
+    let Some(addr) = tail.strip_prefix('<') else {
+        return false;
+    };
+    if !addr.eq_ignore_ascii_case(address) {
+        return false;
+    }
+    let display = head.trim_matches(|c| c == ' ' || c == '\t');
+    let plain = !display.bytes().any(|b| {
+        matches!(
+            b,
+            b'(' | b')' | b'<' | b'>' | b'@' | b',' | b';' | b':' | b'\\' | b'"' | b'[' | b']'
+        ) || b < 0x20
+            || b == 0x7f
+    });
+    if plain {
+        return true;
+    }
+    let Some(inner) = display.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return false;
+    };
+    let mut escaped = false;
+    for b in inner.bytes() {
+        if (b < 0x20 && b != b'\t') || b == 0x7f {
+            return false;
+        }
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return false;
+        }
+    }
+    !escaped
 }
 /// A name of at least two labels that can be in the DNS, as it is written there (no U-labels: SMTPUTF8 isn't offered).
 fn is_domain(name: &str) -> bool {
@@ -1955,10 +2052,17 @@ pub mod tests {
             "From: <@example.org>\r\n",
             "From: ann@eve.example@example.org\r\n",
             "From: ann@ex\u{e4}mple.org\r\n",
+            "From: =?utf-8?q?x\"?= ann@example.org \" <bob@victim.example>\r\n",
+            "From: Ann (note) <ann@example.org>\r\n",
+            "From: Ann @ Org <ann@example.org>\r\n",
+            "from: Us: Ann <Ann@Example.Org>;\r\n",
+            "From: =?utf-8?q?a?=b@example.org\r\n",
         ] {
             let message = MESSAGE.replace(field, from);
-            let verdicts = check(&records, &message).await;
-            assert_eq!(verdicts, ["PASS", "FAIL", "FAIL"], "{from}");
+            let (raw, _) =
+                verified(&records, &message, "ann@example.org", "mail.example.org").await;
+            assert_eq!(names(&raw), ["PASS", "FAIL", "FAIL"], "{from}");
+            assert_eq!(raw.dmarc_domain, None, "{from}");
             if from.contains("example.org") {
                 let signed = key.sign("example.org", SIGNED, &message);
                 assert_eq!(check(&records, &signed).await[1..], ["FAIL"; 2], "{from}");
@@ -1967,8 +2071,20 @@ pub mod tests {
         for nothing in ["", "\r\n", "\r\nbody only\r\n", "\u{0}"] {
             assert_eq!(check(&records, nothing).await[1..], ["FAIL"; 2]);
         }
-        let group = MESSAGE.replace(field, "from: Us: Ann <Ann@Example.Org>;\r\n");
-        assert_eq!(check(&records, &group).await[2], "PASS");
+        for from in [
+            "from: Ann <Ann@Example.Org>\r\n",
+            "From: =?utf-8?q?Jos=C3=A9?= <ann@example.org>\r\n",
+            "From: \"=?utf-8?q?Jos=C3=A9?=\" <ann@example.org>\r\n",
+            "From: \"Ann, Inc.\" <ann@example.org>\r\n",
+            "From: \"Ann \\\"A\\\"\" <ann@example.org>\r\n",
+            "From: Ann\r\n <ann@example.org>\r\n",
+        ] {
+            let message = MESSAGE.replace(field, from);
+            let (raw, _) =
+                verified(&records, &message, "ann@example.org", "mail.example.org").await;
+            assert_eq!(names(&raw)[2], "PASS", "{from}");
+            assert_eq!(raw.dmarc_domain.as_deref(), Some("example.org"), "{from}");
+        }
     }
     #[tokio::test]
     async fn a_header_that_can_be_read_in_two_ways_fails() {
