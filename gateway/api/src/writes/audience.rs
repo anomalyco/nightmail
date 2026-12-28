@@ -95,10 +95,17 @@ static TOPIC_INSERT: Statement = Statement::write(
     concat!(
         "INSERT INTO audience_topics (id, workspace_id, name, description, subscribed_by_default, created_at, updated_at) \
          SELECT $1, $2, $3, $4, $5, $6::timestamptz, $6::timestamptz \
-         WHERE (SELECT count(*) FROM audience_topics WHERE workspace_id = $2 AND archived_at IS NULL) < 100 \
+         WHERE (SELECT count(*) FROM audience_topics WHERE workspace_id = $2 AND archived_at IS NULL) < workspace_topic_limit($2) \
          RETURNING ",
         topic_columns!()
     ),
+);
+
+/// A workspace's active topic limit (migration 644; default 100).
+static TOPIC_LIMIT: Statement = Statement::write(
+    "write_w1_topic_limit",
+    &[Type::TEXT],
+    "SELECT workspace_topic_limit($1)::int AS topic_limit",
 );
 
 /// updateTopic's read of the topic, unlocked as TypeScript's is (`api/src/audience/topics.ts:181`).
@@ -110,7 +117,7 @@ static TOPIC_FIND: Statement = Statement::write(
 
 /// updateTopic's update (`api/src/audience/topics.ts:184-185`). Parameters: workspace, ID, name or null, description
 /// or null, whether archivedAt is set, its new value, now, whether an archived topic is coming back (then only
-/// while fewer than 100 aren't archived).
+/// while fewer than the workspace's topic limit aren't archived).
 static TOPIC_UPDATE: Statement = Statement::write(
     "write_w1_topic_update",
     &[
@@ -127,7 +134,7 @@ static TOPIC_UPDATE: Statement = Statement::write(
         "UPDATE audience_topics SET name = coalesce($3, name), description = coalesce($4, description), \
          archived_at = CASE WHEN $5::bool THEN $6::timestamptz ELSE archived_at END, updated_at = $7::timestamptz \
          WHERE workspace_id = $1 AND id = $2 \
-         AND (NOT $8::bool OR (SELECT count(*) FROM audience_topics WHERE workspace_id = $1 AND archived_at IS NULL) < 100) \
+         AND (NOT $8::bool OR (SELECT count(*) FROM audience_topics WHERE workspace_id = $1 AND archived_at IS NULL) < workspace_topic_limit($1)) \
          RETURNING ",
         topic_columns!()
     ),
@@ -312,6 +319,7 @@ static CONTACT_MEMBERS_ADD: Statement = Statement::write(
 pub(crate) fn statements() -> Vec<&'static Statement> {
     vec![
         &TOPIC_INSERT,
+        &TOPIC_LIMIT,
         &TOPIC_FIND,
         &TOPIC_UPDATE,
         &LIST_INSERT,
@@ -887,7 +895,10 @@ async fn run(
                 )
                 .await
                 .map_err(topic_error)?;
-            let body = topic_view(rows.first().ok_or_else(topic_limit)?)?;
+            let Some(row) = rows.first() else {
+                return Err(topic_limit_reached(tx, workspace).await);
+            };
+            let body = topic_view(row)?;
             complete(tx, key, path, idem.as_ref(), &body).await?;
             Ok(WriteOk::json(body))
         }
@@ -1040,7 +1051,9 @@ async fn update_topic(
         )
         .await
         .map_err(topic_error)?;
-    let row = rows.first().ok_or_else(topic_limit)?;
+    let Some(row) = rows.first() else {
+        return Err(topic_limit_reached(tx, workspace).await);
+    };
     Ok(WriteOk::json(topic_view(row)?))
 }
 
@@ -1229,12 +1242,34 @@ fn conflict(code: &'static str, message: &str, field: &'static str) -> Failure {
 }
 
 /// `api/src/audience/topics.ts limitReached`.
-fn topic_limit() -> Failure {
+fn topic_limit(limit: i32) -> Failure {
+    let shown = if limit >= 1_000 {
+        format!("{},{:03}", limit / 1_000, limit % 1_000)
+    } else {
+        limit.to_string()
+    };
     Failure::new(
         StatusCode::CONFLICT,
         "TOPIC_LIMIT_REACHED",
-        "A workspace has at most 100 topics that aren\u{2019}t archived. Archive one you no longer send.",
+        format!(
+            "A workspace has at most {shown} topics that aren\u{2019}t archived. Archive one you no longer send."
+        ),
     )
+}
+
+async fn topic_limit_reached(tx: &mut WriteTx<'_>, workspace: &str) -> Failure {
+    let rows = match tx.query(&TOPIC_LIMIT, &[&workspace]).await {
+        Ok(rows) => rows,
+        Err(error) => return map_db_error(error),
+    };
+    let limit = match rows.first() {
+        Some(row) => match column::<i32>(row, "topic_limit") {
+            Ok(limit) => limit,
+            Err(failure) => return failure,
+        },
+        None => 100,
+    };
+    topic_limit(limit)
 }
 
 /// `api/src/audience/topics.ts named`: the unique index on the names of topics that aren't archived
@@ -1347,7 +1382,7 @@ mod tests {
     fn statements_are_w1s_and_distinct() {
         let all = statements();
         let names: HashSet<&str> = all.iter().map(|statement| statement.name).collect();
-        assert_eq!(all.len(), 21);
+        assert_eq!(all.len(), 22);
         assert_eq!(names.len(), all.len());
         assert!(names.iter().all(|name| name.starts_with("write_w1_")));
     }
@@ -1660,7 +1695,7 @@ mod tests {
 
     #[test]
     fn refusals_are_typescripts() {
-        let limit = topic_limit();
+        let limit = topic_limit(100);
         assert_eq!(
             (limit.status, limit.code, limit.field),
             (StatusCode::CONFLICT, "TOPIC_LIMIT_REACHED", None)
@@ -1668,6 +1703,10 @@ mod tests {
         assert_eq!(
             limit.message,
             "A workspace has at most 100 topics that aren’t archived. Archive one you no longer send."
+        );
+        assert_eq!(
+            topic_limit(5_000).message,
+            "A workspace has at most 5,000 topics that aren’t archived. Archive one you no longer send."
         );
         let risky = conflict("CONTACT_NOT_RISKY", "x", "riskAllowed");
         assert_eq!(

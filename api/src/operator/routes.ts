@@ -86,6 +86,8 @@ const WorkspaceSummary = z.object({ id: z.string(), name: z.string(), createdAt:
   sent: z.number().describe('Recipients sent to, ever (the send meters).'), standing: z.enum(['ok', 'notice', 'warn', 'restrict', 'pause']).nullable().describe('Hosted sending standing, pause while sending is paused; null without hosted sending.') }).openapi('OperatorWorkspaceSummary');
 const DomainLimit = z.object({ used: z.number().int(), limit: z.number().int(), custom: z.boolean().describe('An operator set this limit; otherwise it is the default of 100.') }).openapi('OperatorDomainLimit');
 const domainLimitOf = (wid: string) => sql`SELECT json_build_object('used',(SELECT count(*)::int FROM domain_claims WHERE workspace_id=${wid}),'limit',workspace_domain_limit(${wid}),'custom',domain_limit IS NOT NULL) FROM workspaces WHERE id=${wid}`;
+const TopicLimit = z.object({ used: z.number().int(), limit: z.number().int(), custom: z.boolean().describe('An operator set this limit; otherwise it is the default of 100.') }).openapi('OperatorTopicLimit');
+const topicLimitOf = (wid: string) => sql`SELECT json_build_object('used',(SELECT count(*)::int FROM audience_topics WHERE workspace_id=${wid} AND archived_at IS NULL),'limit',workspace_topic_limit(${wid}),'custom',topic_limit IS NOT NULL) FROM workspaces WHERE id=${wid}`;
 const WorkspaceView = z.object({ workspace: z.object({ id: z.string(), name: z.string(), createdAt: z.string() }), score: z.unknown(), standing: StandingSchema.nullable(),
   connection: z.object({ region: z.string(), paused: z.boolean(), resuming: z.boolean(), pauseReason: z.string().nullable(), tenantGeneration: z.number().int(),
     tenants: z.array(z.object({ region: z.string(), applied: z.enum(['ENABLED', 'DISABLING', 'DISABLED']).describe(`DISABLING: ${productName} asked AWS and does not know the outcome yet, so it treats the tenant as possibly disabled.`), generation: z.number().int(), appliedAt: z.string() }))
@@ -94,6 +96,7 @@ const WorkspaceView = z.object({ workspace: z.object({ id: z.string(), name: z.s
   members: z.array(z.object({ userId: z.string(), email: z.string(), role: z.string() })), siblings: z.array(z.object({ id: z.string(), name: z.string() })),
   override: z.object({ daily: z.number().int(), expiresAt: z.string().nullable() }).nullable(), exempt: z.boolean(),
   domainLimit: DomainLimit,
+  topicLimit: TopicLimit,
   relayRepliesEnabled: z.boolean().describe('Reply forwarding: this workspace may turn on "replies go out from this address" on its forwards (src/mailbox/relay/).'),
   ownMxEnabled: z.boolean().describe('Own inbound MX: a domain this workspace adds on the shared pool points its MX at our own mail server (config ownMxHost), while NIGHTMAIL_RECEIVING_MX is off. Domains it holds never change.'),
   campaigns: z.array(z.object({ id: z.string(), name: z.string(), state: z.string(), pauseReason: z.unknown().nullable(), quarantines: z.number().int() })) }).openapi('OperatorWorkspace');
@@ -208,6 +211,14 @@ export const operatorChanges = {
     await tx.execute(sql`UPDATE workspaces SET domain_limit=${body.limit} WHERE id=${wid}`);
     const { rows: [view] } = await tx.execute<{ domainLimit: z.infer<typeof DomainLimit> }>(sql`SELECT (${domainLimitOf(wid)}) AS "domainLimit"`);
     return { result: { ok: true as const, domainLimit: view!.domainLimit }, audit: { action: 'operator-set-domain-limit', before: { limit: before!.limit }, after: { limit: body.limit }, reason: body.reason, ticketRef: body.ticketRef } };
+  },
+  /** The topic limit (null: back to the default of 100). Lowering it archives or removes nothing. */
+  topicLimit: async (tx: DbExecutor, wid: string, body: Reasons & { limit: number | null }): OperatorChange<{ ok: true; topicLimit: z.infer<typeof TopicLimit> }> => {
+    const { rows: [before] } = await tx.execute<{ limit: number | null }>(sql`SELECT topic_limit AS "limit" FROM workspaces WHERE id=${wid} FOR NO KEY UPDATE`);
+    if (!before) notFound('Workspace');
+    await tx.execute(sql`UPDATE workspaces SET topic_limit=${body.limit} WHERE id=${wid}`);
+    const { rows: [view] } = await tx.execute<{ topicLimit: z.infer<typeof TopicLimit> }>(sql`SELECT (${topicLimitOf(wid)}) AS "topicLimit"`);
+    return { result: { ok: true as const, topicLimit: view!.topicLimit }, audit: { action: 'operator-set-topic-limit', before: { limit: before!.limit }, after: { limit: body.limit }, reason: body.reason, ticketRef: body.ticketRef } };
   },
   /** Reply forwarding for the workspace's forwards (src/mailbox/relay/). Off stops relaying at once: each forward keeps its own switch for when it is on again. */
   relayReplies: async (tx: DbExecutor, wid: string, body: Reasons & { enabled: boolean }): OperatorChange<{ ok: true; relayRepliesEnabled: boolean }> => {
@@ -361,6 +372,7 @@ export function registerOperator(app: App) {
       (SELECT CASE WHEN send_cap_override IS NOT NULL THEN json_build_object('daily',send_cap_override,'expiresAt',send_cap_override_expires_at) END FROM workspaces WHERE id=${wid}) AS override,
       (SELECT exempt_hosted_quotas FROM workspaces WHERE id=${wid}) AS exempt,
       (${domainLimitOf(wid)}) AS "domainLimit",
+      (${topicLimitOf(wid)}) AS "topicLimit",
       (SELECT relay_replies_enabled FROM workspaces WHERE id=${wid}) AS "relayRepliesEnabled",
       (SELECT own_mx_enabled FROM workspaces WHERE id=${wid}) AS "ownMxEnabled",
       coalesce((SELECT json_agg(x) FROM (SELECT id,coalesce(draft->>'name',id) AS name,state,pause_reason AS "pauseReason",quarantines FROM sending_campaigns
@@ -451,6 +463,15 @@ export function registerOperator(app: App) {
     const body = c.req.valid('json'), wid = c.req.valid('param').id;
     const operator = await operatorActor(c, 'operator');
     return c.json(await mutate(c, operator, wid, body, tx => operatorChanges.domainLimit(tx, wid, body)), 200);
+  });
+  // A workspace's topic limit (default 100 active topics). Lowering it below the current count archives or removes
+  // nothing; it only refuses creating or restoring topics until the workspace is under it again.
+  app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'put', path: '/v1/operator/workspaces/{id}/topic-limit', operationId: 'operatorSetTopicLimit',
+    request: { params: WorkspaceParam, headers: z.object(Mutation), body: json(z.object({ limit: z.number().int().min(1).max(10_000).nullable().describe('null returns the workspace to the default of 100.'), reason: Reason, ticketRef: TicketRef }).strict()) },
+    responses: { 200: response(z.object({ ok: z.literal(true), topicLimit: TopicLimit })), ...errors } }), async c => {
+    const body = c.req.valid('json'), wid = c.req.valid('param').id;
+    const operator = await operatorActor(c, 'operator');
+    return c.json(await mutate(c, operator, wid, body, tx => operatorChanges.topicLimit(tx, wid, body)), 200);
   });
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'put', path: '/v1/operator/workspaces/{id}/relay-replies', operationId: 'operatorSetRelayReplies',
     request: { params: WorkspaceParam, headers: z.object(Mutation), body: json(z.object({ enabled: z.boolean(), reason: Reason, ticketRef: TicketRef }).strict()) },

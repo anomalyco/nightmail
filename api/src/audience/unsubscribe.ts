@@ -49,7 +49,7 @@ export function registerUnsubscribe(app: App) {
     const prefs = await audience.linkPreferences(c.env.db, token.workspaceId, token.email, token.topicId);
     const linked = prefs.linked, named = linked ? escapeText(linked.name) : '';
     if (method === 'get') {
-      if (!linked && !prefs.topics.length) return c.html(unsubscribePage('Unsubscribe from marketing emails?', `<p>You will no longer receive marketing emails from this sender.${destination}</p><form method="post"><input type="hidden" name="confirm" value="footer">${button('Unsubscribe')}</form>`), 200);
+      if (!linked && !prefs.hasTopics) return c.html(unsubscribePage('Unsubscribe from marketing emails?', `<p>You will no longer receive marketing emails from this sender.${destination}</p><form method="post"><input type="hidden" name="confirm" value="footer">${button('Unsubscribe')}</form>`), 200);
       return c.html(unsubscribePage('Email preferences', preferencesBody(prefs, destination)), 200);
     }
     const form = await c.req.parseBody({ all: true }).catch(() => ({} as Record<string, unknown>));
@@ -62,11 +62,12 @@ export function registerUnsubscribe(app: App) {
       return c.html(unsubscribePage('Too many requests', '<p>This link was used many times in the last minute. Try again in a minute.</p>'), 429);
     }
     const list = (value: unknown) => (Array.isArray(value) ? value : value === undefined ? [] : [value]).filter((item): item is string => typeof item === 'string');
-    const again = prefs.topics.length ? '<p><a href="">Back to your email preferences</a></p>' : '';
+    const again = prefs.hasTopics ? '<p><a href="">Back to your email preferences</a></p>' : '';
     // The preference page's own forms: Save, and everything from a link about one topic. One-click and the confirmation
     // below never carry these fields.
     if (form.preferences === 'save') {
-      const changed = await audience.recordPreferences(c.env, token.workspaceId, token.email, list(form.shown), new Set(list(form.topic)));
+      const shown = [...new Set(list(form.shown).filter(id => id.length > 0 && id.length <= 128 && !id.includes('\0')))].slice(0, PREFERENCE_TOPICS_MAX), shownSet = new Set(shown);
+      const changed = await audience.recordPreferences(c.env, token.workspaceId, token.email, shown, new Set(list(form.topic).filter(id => shownSet.has(id))));
       // Unsubscribed from everything (or no longer a contact): there was nothing left to save.
       if (!changed) return c.html(unsubscribePage('Already unsubscribed', `<p>You’re unsubscribed from all marketing emails from this sender, so there was nothing to change.</p>${again}`), 200);
       // The page only removes: a topic asked to be turned on is ignored (recordPreferences), so only what was left can show here.
@@ -90,6 +91,7 @@ export function registerUnsubscribe(app: App) {
 }
 
 const PREFERENCE_SAVES_PER_MINUTE = 10;
+const PREFERENCE_TOPICS_MAX = 10_000;
 const escapeText = (text: string) => text.replace(/[&<>"']/g, ch => `&#${ch.charCodeAt(0)};`);
 const button = (label: string, secondary = false) => `<button type="submit"${secondary ? ' class="secondary"' : ''}>${label}</button>`;
 /**

@@ -8338,6 +8338,52 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             await pool.query('DELETE FROM domain_claims WHERE workspace_id=$1 AND name LIKE $2',[wid,prefix+'%']);
           }
         });
+        await providerTest.test('Workspace topic limit: 100 by default, set per workspace only by an audited operator; lowering it archives nothing',async()=>{
+          const prefix=unique('toplim'),wid=b.org.id;
+          const activeTopics=async()=>(await pool.query('SELECT count(*)::int AS n FROM audience_topics WHERE workspace_id=$1 AND archived_at IS NULL',[wid])).rows[0].n;
+          const setLimit=(cookie:string,body:Json)=>local('PUT',`/v1/operator/workspaces/${wid}/topic-limit`,body,cookie);
+          const createTopic=(name:string)=>local('POST','/v1/topics',{name,subscribedByDefault:false},b.cookie);
+          const operatorId=ok(await local('GET','/v1/me',undefined,a.cookie)).id, created:string[]=[];
+          const fill=100-await activeTopics();assert.ok(fill>=0);
+          await pool.query(`INSERT INTO audience_topics(id,workspace_id,name,description,subscribed_by_default) SELECT $1||n,$2,$1||'-'||n,'',false FROM generate_series(1,$3::int) n`,[prefix,wid,fill]);
+          try {
+            const full=await createTopic(`${prefix}-101`);error(full,409,'TOPIC_LIMIT_REACHED');
+            assert.match(full.body.error.message,/at most 100 topics/);
+            // Non-operators (both the workspace owner and a regular staff-less user) get 403 and nothing is audited.
+            error(await setLimit(b.cookie,{limit:500,reason:'Raising my own topic limit'}),403,'OPERATOR_REQUIRED');
+            error(await setLimit(a.cookie,{limit:500,reason:'Raising my own topic limit'}),403,'OPERATOR_REQUIRED');
+            await pool.query(`INSERT INTO platform_operators(user_id,role,reason) VALUES($1,'operator','Synthetic topic-limit operator')`,[operatorId]);
+            await pool.query('UPDATE nightmail_sessions SET staff=true WHERE user_id=$1',[operatorId]);
+            assert.deepEqual(ok(await local('GET',`/v1/operator/workspaces/${wid}`,undefined,a.cookie)).topicLimit,{used:100,limit:100,custom:false});
+            error(await setLimit(a.cookie,{limit:102,reason:'short'}),422,'VALIDATION_FAILED');
+            error(await setLimit(a.cookie,{limit:0,reason:'Workspace needs more topics'}),422,'VALIDATION_FAILED');
+            error(await setLimit(a.cookie,{limit:10_001,reason:'Workspace needs more topics'}),422,'VALIDATION_FAILED');
+            assert.deepEqual(ok(await setLimit(a.cookie,{limit:102,reason:'Workspace needs more topics',ticketRef:'T-12'})).topicLimit,{used:100,limit:102,custom:true});
+            assert.deepEqual(ok(await local('GET',`/v1/operator/workspaces/${wid}`,undefined,a.cookie)).topicLimit,{used:100,limit:102,custom:true});
+            const [audit]=(await pool.query(`SELECT operator_id,reason,ticket_ref,before,after FROM hosted_operator_audit WHERE workspace_id=$1 AND action='operator-set-topic-limit'`,[wid])).rows;
+            assert.deepEqual(audit,{operator_id:operatorId,reason:'Workspace needs more topics',ticket_ref:'T-12',before:{limit:null},after:{limit:102}});
+            const t101=ok(await createTopic(`${prefix}-101`),201);created.push(t101.id);
+            const t102=ok(await createTopic(`${prefix}-102`),201);created.push(t102.id);
+            const t103=await createTopic(`${prefix}-103`);error(t103,409,'TOPIC_LIMIT_REACHED');
+            assert.match(t103.body.error.message,/at most 102 topics/);
+            // Archiving frees a slot; restoring enforces the workspace's current limit.
+            ok(await local('PATCH',`/v1/topics/${t102.id}`,{archived:true},b.cookie));
+            assert.deepEqual(ok(await setLimit(a.cookie,{limit:101,reason:'Lower limit before restore test'})).topicLimit,{used:101,limit:101,custom:true});
+            const blockedRestore=await local('PATCH',`/v1/topics/${t102.id}`,{archived:false},b.cookie);error(blockedRestore,409,'TOPIC_LIMIT_REACHED');
+            assert.match(blockedRestore.body.error.message,/at most 101 topics/);
+            assert.deepEqual(ok(await setLimit(a.cookie,{limit:102,reason:'Raise limit to allow restore'})).topicLimit,{used:101,limit:102,custom:true});
+            assert.equal(ok(await local('PATCH',`/v1/topics/${t102.id}`,{archived:false},b.cookie)).archivedAt,null);
+            // Resetting to null restores the default of 100 without archiving or removing existing topics.
+            assert.deepEqual(ok(await setLimit(a.cookie,{limit:null,reason:'Return to the default topic limit'})).topicLimit,{used:102,limit:100,custom:false});
+            assert.equal(await activeTopics(),102);
+            const overDefault=await createTopic(`${prefix}-104`);error(overDefault,409,'TOPIC_LIMIT_REACHED');
+            assert.match(overDefault.body.error.message,/at most 100 topics/);
+          } finally {
+            await pool.query('DELETE FROM platform_operators WHERE user_id=$1',[operatorId]);
+            await pool.query('UPDATE workspaces SET topic_limit=NULL WHERE id=$1',[wid]);
+            await pool.query('DELETE FROM audience_topics WHERE workspace_id=$1 AND (id LIKE $2 OR id=ANY($3::text[]))',[wid,prefix+'%',created]);
+          }
+        });
         await providerTest.test('Domain Connect: inline cached discovery, sorted signature and workspace-bound dashboard return',async dc=>{
           const { operationJobs }=await import('./src/webhooks/operations.js'), {JobDeferred}=await import('./src/core/jobs.js');
           const { domainConnectProviderIds, linkHostTarget }=await import('./src/brand.js');
@@ -32105,6 +32151,22 @@ describe('Hosted unsubscribe and dispatch-time consent', () => {
     assert.ok(limited && limited.headers.get('retry-after') === '60' && /Too many requests/.test(String(limited.body)) && replies.filter(reply => reply.status === 200).length >= 9, replies.map(reply => reply.status).join());
     assert.match(ok(await http('POST', bens)), /unsubscribed/, 'A one-click POST is never refused by the link’s limit.');
     assert.match(ok(await http('POST', bens, undefined, 'confirm=footer', form)), /unsubscribed/, 'Nor is the confirmation.');
+    // A workspace whose only active topic is an unchosen opt-in topic still shows the preference page (never the plain
+    // confirmation) and preserves the empty-shown fast path on Save for subscribed and unsubscribed contacts alike.
+    for (const id of [news.id, later.id, latest.id]) ok(await http('PATCH', `/v1/topics/${id}`, key.secret, { archived: true }));
+    const cara = await person(), caras = await linkOf(cara.email);
+    const optInOnly = ok(await http('GET', caras));
+    assert.ok(optInOnly.includes('Email preferences') && !offered(optInOnly, events.id) && confirmationForm(optInOnly), 'An opt-in-only workspace still shows the preference page, without offering unchosen opt-in topics.');
+    assert.match(await post(caras, save([], [])), /Nothing changed[\s\S]*Back to your email preferences/);
+    assert.deepEqual(await recorded(cara), [[], []]);
+    assert.match(await post(caras, save([events.id], [events.id])), /Nothing changed/);
+    assert.deepEqual(await recorded(cara), [[], []]);
+    ok(await consent(key.secret, cara.id, 'subscribed', { topicId: events.id }));
+    assert.ok(checked(ok(await http('GET', caras)), events.id), 'Once opted in, the opt-in topic is offered on the preference page.');
+    assert.match(await post(caras, save([], [events.id])), new RegExp(`Preferences saved[\\s\\S]*You’ll no longer receive: ${events.name}\\.`));
+    assert.deepEqual(await states(cara, events.id), [[events.id, false]]);
+    ok(await consent(key.secret, cara.id, 'unsubscribed'));
+    assert.ok((await post(caras, save([], []))).includes('<h1>Already unsubscribed</h1>'), 'Empty shown still reports Already unsubscribed for an unsubscribed contact.');
   });
 
   test('a campaign’s own unsubscribe page changes only the footer link: List-Unsubscribe keeps its one HTTPS one-click address', async () => {

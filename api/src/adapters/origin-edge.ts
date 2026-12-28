@@ -340,6 +340,8 @@ function excludedPath(method: OriginMethod, path: string, mode: 'owned' | 'activ
     if (directSendPaths.has(path)) return sends === 'off' || (sends === 'shadow' && mode !== 'owned');
     if (extendedSendPattern.test(path)) return sends !== 'on';
   }
+  // Keep topic writes on the Worker until the deployed Rust origin includes workspace_topic_limit (migration 644).
+  if ((method === 'POST' && path === '/v1/topics') || (method === 'PATCH' && /^\/v1\/topics\/[^/]+$/.test(path))) return true;
   if (previewImagePattern.test(path)) return method !== 'GET' || mode !== 'owned';
   return path === '/v1/inbound/events' || path.startsWith('/v1/events/') || excludedPattern.test(path);
 }

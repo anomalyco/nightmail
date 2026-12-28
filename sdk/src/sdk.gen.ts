@@ -1017,7 +1017,7 @@ export const listTopics = <ThrowOnError extends boolean = false>(options?: Optio
 });
 
 /**
- * Make a topic, a kind of marketing mail recipients can opt out of on its own (up to 100 that aren’t archived). Recipients see its name and description on the preference page. subscribedByDefault is fixed once made.
+ * Make a topic, a kind of marketing mail recipients can opt out of on its own (up to 100 by default that aren’t archived). Recipients see its name and description on the preference page. subscribedByDefault is fixed once made.
  */
 export const createTopic = <ThrowOnError extends boolean = false>(options: Options<CreateTopicData, ThrowOnError>): RequestResult<CreateTopicResponses, CreateTopicErrors, ThrowOnError> => (options.client ?? client).post<CreateTopicResponses, CreateTopicErrors, ThrowOnError>({
     security: [

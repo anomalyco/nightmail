@@ -166,8 +166,10 @@ export async function linkPreferences(db: DbExecutor, workspaceId: string, email
   const [contact] = await db.select({ id: contacts.id, consent: contacts.marketingConsent, deletedAt: contacts.deletedAt }).from(contacts)
     .where(and(eq(contacts.workspaceId, workspaceId), eq(contacts.email, email.trim().toLowerCase()))).limit(1);
   const current = contact && !contact.deletedAt ? contact : null;
-  const topics = await topicStates(db, workspaceId, current?.id ?? null, topicId);
-  return { consent: current?.consent ?? null, topics: topics.filter(topic => !topic.archived), linked: topics.find(topic => topic.id === topicId) ?? null };
+  const states = await topicStates(db, workspaceId, current?.id ?? null, topicId, { relevantOnly: true });
+  const active = states.filter(topic => !topic.archived);
+  const hasTopics = active.length > 0 || (await db.execute<{ has: boolean }>(sql`SELECT EXISTS (SELECT 1 FROM audience_topics WHERE workspace_id = ${workspaceId} AND archived_at IS NULL) AS has`)).rows[0]?.has === true;
+  return { consent: current?.consent ?? null, topics: active, linked: states.find(topic => topic.id === topicId) ?? null, hasTopics };
 }
 /**
  * The preference page's Save, which only ever removes: of the topics it showed (`shown`) that still reach the person, those
@@ -178,10 +180,12 @@ export async function linkPreferences(db: DbExecutor, workspaceId: string, email
  * nothing here. Returns the topics it turned off, or null for such a person.
  */
 export async function recordPreferences(runtime: Runtime, workspaceId: string, email: string, shown: string[], on: Set<string>) {
+  const ids = [...new Set(shown)];
   return runtime.db.transaction(async tx => {
     const [contact] = await tx.select().from(contacts).where(and(eq(contacts.workspaceId, workspaceId), eq(contacts.email, email.trim().toLowerCase()), isNull(contacts.deletedAt))).limit(1).for('update');
     if (contact?.marketingConsent !== 'subscribed') return null;
-    const off = (await topicStates(tx, workspaceId, contact.id, null)).filter(topic => !topic.archived && topic.subscribed && shown.includes(topic.id) && !on.has(topic.id));
+    if (!ids.length) return [];
+    const off = (await topicStates(tx, workspaceId, contact.id, null, { ids })).filter(topic => !topic.archived && topic.subscribed && !on.has(topic.id));
     if (off.length) await recordTopicChoices(tx, workspaceId, contact, off.map(topic => ({ topicId: topic.id, subscribed: false })), { source: 'preferences', evidence: RECIPIENT_EVIDENCE.preferences, occurredAt: new Date().toISOString(), actorKeyId: null }, false);
     return off.map(topic => ({ topicId: topic.id, name: topic.name }));
   });
