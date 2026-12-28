@@ -3844,7 +3844,7 @@ export type DomainPage = {
     data: Array<DomainReadiness>;
     nextCursor: string | null;
     /**
-     * Hosted only, and only for credentials without domain restrictions. Absent when the workspace sends through its own AWS account, which has no domain total. Adding a domain past the limit fails with DOMAIN_LIMIT_REACHED; at most 10 of them may be unproven at once.
+     * Hosted only, and only for credentials without domain restrictions. Absent when the workspace sends through its own AWS account, which has no domain total. Adding a domain past the limit fails with DOMAIN_LIMIT_REACHED; at most 10 (or 10% of the workspace domain limit, capped at 100) may be unproven at once.
      */
     quota?: {
         /**

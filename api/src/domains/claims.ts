@@ -134,8 +134,9 @@ export const domainClaimed = () => new ApiError(409, 'DOMAIN_CLAIMED', `Another 
 /** Whether the workspace sends through its own AWS account: its identities live in that account's SES, so no domain total applies (migration 355). */
 export const byoWorkspace = (workspace: string) => sql`EXISTS (SELECT FROM provider_connections WHERE workspace_id=${workspace} AND kind='byo')`;
 /** Domains the workspace holds and how many it may hold: 100 unless an operator set another limit, and no total (null) with its own AWS account. */
-export const domainQuota = async (db: DbExecutor, workspace: string) => (await db.execute<{ used: number; limit: number | null; unproven: number }>(sql`SELECT count(*)::int AS used,
-  count(*) FILTER (WHERE NOT ever_proven)::int AS unproven,CASE WHEN ${byoWorkspace(workspace)} THEN NULL ELSE workspace_domain_limit(${workspace}) END AS "limit" FROM domain_claims WHERE workspace_id=${workspace} AND NOT ${builtinClaim()}`)).rows[0]!;
+export const domainQuota = async (db: DbExecutor, workspace: string) => (await db.execute<{ used: number; limit: number | null; unproven: number; unprovenLimit: number }>(sql`SELECT count(*)::int AS used,
+  count(*) FILTER (WHERE NOT ever_proven)::int AS unproven,CASE WHEN ${byoWorkspace(workspace)} THEN NULL ELSE workspace_domain_limit(${workspace}) END AS "limit",
+  CASE WHEN ${byoWorkspace(workspace)} THEN 10 ELSE workspace_unproven_domain_limit(${workspace}) END AS "unprovenLimit" FROM domain_claims WHERE workspace_id=${workspace} AND NOT ${builtinClaim()}`)).rows[0]!;
 /** A workspace's built-in domain (builtin-domain.ts), which no domain total or unproven limit counts. */
 export const builtinClaim = (dc: SQL = sql`domain_claims`) => sql`coalesce(${dc}.identity ? 'builtin',false)`;
 /** How long a new workspace's built-in domain counts as ready while the request that made the workspace still sets it up. */
@@ -148,11 +149,11 @@ export const BUILTIN_SETUP_GRACE_SECONDS = 60;
 export const builtinSettingUp = (dc: SQL, parent: string) => sql`(${dc}.sending_state='pending' AND EXISTS (SELECT FROM jobs j WHERE j.id='domain.builtin:'||${dc}.workspace_id
   AND j.status IN ('pending','running') AND j.payload ? 'inline' AND j.created_at>now()-make_interval(secs=>${BUILTIN_SETUP_GRACE_SECONDS}))
   AND EXISTS (SELECT FROM builtin_parent p WHERE p.name=${parent} AND p.ok))`;
-/** The refusal names whichever limit was reached: the workspace's total (its own, which an operator can change) or the 10 unproven domains. */
-export const domainLimitError = (used: number, limit: number | null) => new ApiError(409, 'DOMAIN_LIMIT_REACHED', limit !== null && used >= limit
+/** The refusal names whichever limit was reached: the workspace's total (its own, which an operator can change) or its unproven-domain limit. */
+export const domainLimitError = (used: number, limit: number | null, unprovenLimit = 10) => new ApiError(409, 'DOMAIN_LIMIT_REACHED', limit !== null && used >= limit
   ? `This workspace has ${used.toLocaleString('en-US')} of its ${limit.toLocaleString('en-US')} domains. Remove a domain first, or ask ${productName} support for a higher limit.`
-  : 'A workspace can have at most 10 domains whose ownership is not yet proven. Verify or remove one first.');
-const domainLimitReached = async (db: DbExecutor, workspace: string) => { const q = await domainQuota(db, workspace); return domainLimitError(q.used, q.limit); };
+  : `A workspace can have at most ${unprovenLimit} domains whose ownership is not yet proven. Verify or remove one first.`);
+const domainLimitReached = async (db: DbExecutor, workspace: string) => { const q = await domainQuota(db, workspace); return domainLimitError(q.used, q.limit, q.unprovenLimit); };
 
 export async function importByoClaims(db: DbExecutor, connection: { id: string; workspace_id: string; region: string }, domains: { name: string; ses: IdentityFacts['ses'] }[]) {
   if (!domains.length) return;
