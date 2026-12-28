@@ -8237,10 +8237,12 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
         await providerTest.test('MX serializes workspace claim limits across unrelated DNS names',async()=>{
           const prefix=unique('quota'),wid=b.org.id;
           await pool.query(`INSERT INTO domain_claims(name,workspace_id) SELECT $1||n||'.invalid',$2 FROM generate_series(1,9) n`,[prefix,wid]);
-          const names=[prefix+'a.invalid',prefix+'b.invalid'],start=calls.length;
+          const names=[prefix+'a.invalid',prefix+'b.invalid'],start=calls.length,extraIds:string[]=[];
           try {
             const race=await Promise.all(names.map(name=>add(b.cookie,name)));
-            assert.deepEqual(race.map(r=>r.status).sort(),[201,409]);error(race.find(r=>r.status===409)!,409,'DOMAIN_LIMIT_REACHED');
+            assert.deepEqual(race.map(r=>r.status).sort(),[201,409]);
+            const refused=race.find(r=>r.status===409)!;error(refused,409,'DOMAIN_LIMIT_REACHED');
+            assert.match(refused.body.error.message,/at most 10 domains whose ownership is not yet proven/);
             assert.deepEqual(calls.slice(start),['CreateEmailIdentityCommand','PutEmailIdentityFeedbackAttributesCommand']);
             const last=ok(race.find(r=>r.status===201)!,201);
             assert.equal(identities.get(`${platform}:${last.name}`)!.FeedbackForwardingStatus,false);
@@ -8253,7 +8255,25 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             ok(await local('DELETE',`/v1/domains/${last.id}`,undefined,b.cookie));
             const replacement=ok(await add(b.cookie,names.find(n=>n!==last.name)!),201);
             ok(await local('DELETE',`/v1/domains/${replacement.id}`,undefined,b.cookie));
-          } finally { await pool.query('DELETE FROM domain_claims WHERE workspace_id=$1 AND name LIKE $2',[wid,prefix+'%']); }
+            // Unproven cap scales with workspace_domain_limit: default 10, 500 -> 50, capped at 100 (2000 -> 100), and 120 -> 12.
+            const unprovenCap=async()=>(await pool.query('SELECT workspace_unproven_domain_limit($1)::int AS n',[wid])).rows[0].n;
+            assert.equal(await unprovenCap(),10);
+            for (const [limit,expected] of [[500,50],[2000,100],[120,12]] as const) {
+              await pool.query('UPDATE workspaces SET domain_limit=$1 WHERE id=$2',[limit,wid]);
+              assert.equal(await unprovenCap(),expected);
+            }
+            await pool.query('DELETE FROM domain_claims WHERE workspace_id=$1 AND name LIKE $2',[wid,prefix+'%']);
+            await pool.query(`INSERT INTO domain_claims(name,workspace_id) SELECT $1||'s'||n||'.invalid',$2 FROM generate_series(1,10) n`,[prefix,wid]);
+            extraIds.push(ok(await add(b.cookie,prefix+'s11.invalid'),201).id);
+            extraIds.push(ok(await add(b.cookie,prefix+'s12.invalid'),201).id);
+            const overUnproven=await add(b.cookie,prefix+'s13.invalid');
+            error(overUnproven,409,'DOMAIN_LIMIT_REACHED');
+            assert.match(overUnproven.body.error.message,/at most 12 domains whose ownership is not yet proven/);
+          } finally {
+            for (const id of extraIds) await local('DELETE',`/v1/domains/${id}`,undefined,b.cookie);
+            await pool.query('UPDATE workspaces SET domain_limit=NULL WHERE id=$1',[wid]);
+            await pool.query('DELETE FROM domain_claims WHERE workspace_id=$1 AND name LIKE $2',[wid,prefix+'%']);
+          }
         });
         await providerTest.test('MX domain limit: 100 by default, set per workspace only by an audited operator; lowering it removes nothing',async()=>{
           const prefix=unique('limit'),wid=b.org.id,count=async()=>(await pool.query('SELECT count(*)::int AS n FROM domain_claims WHERE workspace_id=$1',[wid])).rows[0].n;
