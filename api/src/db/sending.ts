@@ -55,6 +55,8 @@ export type EmailSnapshot = {
   threadId?: string;
   /** A marketing send's topic (src/audience/topics.ts): who opted out of it is skipped, and its unsubscribe link is about it alone. */
   topicId?: string;
+  /** A marketing send's own unsubscribe or preference page (sending/outbound-content.ts): the footer links there with unsubscribe_token; List-Unsubscribe keeps the one-click address. */
+  unsubscribePageUrl?: string;
 };
 export type CampaignDraft = {
   regionPinned?: boolean;

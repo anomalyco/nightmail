@@ -2191,6 +2191,10 @@ export type SendEmailInput = {
         url: string;
     };
     /**
+     * kind marketing only (422 UNSUBSCRIBE_PAGE_REQUIRES_MARKETING otherwise). Your own unsubscribe or preference page: HTTPS, no user name, password, whitespace or unsubscribe_token parameter, at most 1,000 characters. The footer's Unsubscribe link opens it with unsubscribe_token=<token> added; your page records the opt-out by POSTing that token to /unsubscribe/<token> on this API (idempotent). List-Unsubscribe keeps this API's one-click address, which records the opt-out itself and, opened in a browser, confirms it and then continues to your page. Omit to use the hosted page.
+     */
+    unsubscribePageUrl?: string;
+    /**
      * kind marketing only (422 TOPIC_REQUIRES_MARKETING otherwise): the topic it is about (listTopics). A recipient who opted out of the topic is refused (reason topic_unsubscribed), and its one-click unsubscribe opts out of this topic only.
      */
     topicId?: string;
@@ -2290,6 +2294,10 @@ export type BatchSendEmailItem = {
          */
         url: string;
     };
+    /**
+     * kind marketing only (422 UNSUBSCRIBE_PAGE_REQUIRES_MARKETING otherwise). Your own unsubscribe or preference page: HTTPS, no user name, password, whitespace or unsubscribe_token parameter, at most 1,000 characters. The footer's Unsubscribe link opens it with unsubscribe_token=<token> added; your page records the opt-out by POSTing that token to /unsubscribe/<token> on this API (idempotent). List-Unsubscribe keeps this API's one-click address, which records the opt-out itself and, opened in a browser, confirms it and then continues to your page. Omit to use the hosted page.
+     */
+    unsubscribePageUrl?: string;
     /**
      * kind marketing only (422 TOPIC_REQUIRES_MARKETING otherwise): the topic it is about (listTopics). A recipient who opted out of the topic is refused (reason topic_unsubscribed), and its one-click unsubscribe opts out of this topic only.
      */

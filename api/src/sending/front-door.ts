@@ -80,7 +80,7 @@ export function footerParts(parts: { html?: string; text?: string }, url: string
 }
 function structuredSnapshot(input:SendRequest & {region:string}):EmailSnapshot {
   const unsubHeaders = input.unsubscribe && input.kind === 'transactional' ? [{ Name: 'List-Unsubscribe', Value: `<${input.unsubscribe.url}>` }, { Name: 'List-Unsubscribe-Post', Value: 'List-Unsubscribe=One-Click' }] : [];
-  return { testCampaignId: null, untrustedContent: !!input.headers?.some(h => h.name.toLowerCase() === 'in-reply-to'), from: input.from, ...(input.fromName !== undefined ? { fromName: input.fromName } : {}), to: Array.isArray(input.to) ? input.to : [input.to], cc: input.cc, bcc: input.bcc, replyTo: input.replyTo, region: input.region, kind: input.kind, subject: input.subject ?? '', html: input.html, text: input.text, attachments: input.attachments, tracking: input.tracking ?? input.kind === 'marketing', headers: [...(input.headers ?? []).map(header => ({ Name: header.name, Value: header.value })), ...unsubHeaders], ...(input.screen && input.kind === 'transactional' ? { screen: true } : {}), ...(input.topicId && input.kind === 'marketing' ? { topicId: input.topicId } : {}) };
+  return { testCampaignId: null, untrustedContent: !!input.headers?.some(h => h.name.toLowerCase() === 'in-reply-to'), from: input.from, ...(input.fromName !== undefined ? { fromName: input.fromName } : {}), to: Array.isArray(input.to) ? input.to : [input.to], cc: input.cc, bcc: input.bcc, replyTo: input.replyTo, region: input.region, kind: input.kind, subject: input.subject ?? '', html: input.html, text: input.text, attachments: input.attachments, tracking: input.tracking ?? input.kind === 'marketing', headers: [...(input.headers ?? []).map(header => ({ Name: header.name, Value: header.value })), ...unsubHeaders], ...(input.screen && input.kind === 'transactional' ? { screen: true } : {}), ...(input.topicId && input.kind === 'marketing' ? { topicId: input.topicId } : {}), ...(input.unsubscribePageUrl && input.kind === 'marketing' ? { unsubscribePageUrl: input.unsubscribePageUrl } : {}) };
 }
 // A live Hosted campaign needs screening coverage before dispatch, even when the classifier is unavailable.
 export function screenedAtDispatch(runtime: Runtime, shared: boolean, overrides?: ScreenPolicyOverrides) {
@@ -188,7 +188,8 @@ async function directMessages(runtime: Runtime, mails: SendRequest[], batch: boo
         // Only the token's hash and destination come from local preparation; the statement gives it the workspace.
         const link = await (await loadOpsUnsub()).createUnsubscribeLink(origins[i] ?? linkHostMissing(), '', snapshot.to[0]!);
         snapshot.linkOrigin = origins[i];
-        marketingFooter(snapshot, link.url, { postalAddress }); message.token = { hash: link.record.tokenHash, email: link.record.email };
+        marketingFooter(snapshot, link.url, { postalAddress, unsubscribePageUrl: m.unsubscribePageUrl });
+        message.token = { hash: link.record.tokenHash, email: link.record.email };
       }
     } catch (e) { if (e instanceof ModuleLoadError) throw e; message.invalid = atItem(e, batch ? i : undefined); }
     out.push(message);
@@ -553,7 +554,7 @@ async function admitSends(call: SendCall, body: unknown, out: Outgoing[], identi
   ${out.some(m => m.countScreened) ? sql`screen_counted AS (${countScreened(sql`SELECT workspace_id, 0 AS rejected FROM submitted WHERE count_screened AND hosted_real_cost(destinations) > 0`)}),` : sql``}
   ${at ? sql`scheduled AS (${scheduledEvent(sql`SELECT workspace_id,id FROM submitted`, 'scheduled', at, sim)}), release AS (${queueRelease(sql`SELECT workspace_id,id FROM submitted`, at)}),` : sql``}
   links AS (INSERT INTO sending_attachment_links(workspace_id,attachment_id,owner_type,owner_id) SELECT workspace_id,a,'email',id FROM submitted,jsonb_array_elements_text(snapshot->'attachments') a),
-  tokens AS (INSERT INTO operation_unsubscribe_tokens(workspace_id,token_hash,email,topic_id) SELECT workspace_id,hash,email,snapshot->>'topicId' FROM submitted WHERE hash IS NOT NULL)
+  tokens AS (INSERT INTO operation_unsubscribe_tokens(workspace_id,token_hash,email,topic_id${out.some(m => m.snapshot.unsubscribePageUrl) ? sql`,page_url` : sql``}) SELECT workspace_id,hash,email,snapshot->>'topicId'${out.some(m => m.snapshot.unsubscribePageUrl) ? sql`,snapshot->>'unsubscribePageUrl'` : sql``} FROM submitted WHERE hash IS NOT NULL)
   SELECT k.id,k.workspace_id,k.permissions,k.domains,k.used,k.max_requests,k.s,
     (SELECT jsonb_agg(to_jsonb(i)) FROM ineligible i) AS ineligible,
     (SELECT l.max_send_rate FROM provider_account_limits l WHERE l.aws_account_id = (k.s->'mails'->0->'connection'->>'aws_account_id') AND l.region = (k.s->'mails'->0->>'region') AND l.max_send_rate > 0) AS max_send_rate
@@ -633,6 +634,8 @@ export async function admitEmails(call: SendCall, a: Actor, input: SendRequest |
   if (plain >= 0) throw new ApiError(422, 'TOPIC_REQUIRES_MARKETING', 'A topic is for marketing mail (kind: marketing): transactional mail has no unsubscribe.', at(plain, 'topicId'));
   const mktUnsub = mails.findIndex(m => m.unsubscribe && m.kind !== 'transactional');
   if (mktUnsub >= 0) throw new ApiError(422, 'UNSUBSCRIBE_REQUIRES_TRANSACTIONAL', `Marketing mail already includes ${productName}\u2019s one-click unsubscribe headers; use unsubscribe only on kind: transactional.`, at(mktUnsub, 'unsubscribe'));
+  const plainPage = mails.findIndex(m => m.unsubscribePageUrl && m.kind !== 'marketing');
+  if (plainPage >= 0) throw new ApiError(422, 'UNSUBSCRIBE_PAGE_REQUIRES_MARKETING', 'An unsubscribe page is for marketing mail (kind: marketing): transactional mail has no unsubscribe footer.', at(plainPage, 'unsubscribePageUrl'));
   await assertTopics(call.db ?? call.runtime.db, a.workspaceId, mails.map(m => m.topicId), i => at(i, 'topicId'));
   // Marketing mail's footer carries the workspace's postal address when it has one. Unlike a campaign, a marketing send
   // without one is not refused: its caller writes the whole message and may include the address itself.
@@ -719,7 +722,7 @@ export async function tryAtomicKeyAdmission(c:Ctx,credentialCtes:(charge?:SQL)=>
   // Fall through to the authenticated handler whenever front-door content screening or a cached screen override applies (keeps JevF outside DB locks without adding a blocking DB round trip to the 1-statement fast path; worker.ts refreshes overrides in waitUntil).
   if (hasAnyActiveScreenOverride(c.env) || mayScreenAtAccept(c.env, mails)) return;
   // A send that names a sender is resolved by its handler (senders/gate.ts sendThrough).
-  if(input.senderId!==undefined||('replyAddressId' in input && input.replyAddressId)||('replyMailboxId' in input && input.replyMailboxId)||('scheduledAt' in input && input.scheduledAt)||mails.some(m=>m.template || m.kind==='marketing' || isBuiltinHost(c.env.config,m.from.split('@')[1]!) || m.attachments.some(a=>a.includes('\0')) || m.headers?.some(h=>h.name.toLowerCase()==='in-reply-to')))return;
+  if(input.senderId!==undefined||('replyAddressId' in input && input.replyAddressId)||('replyMailboxId' in input && input.replyMailboxId)||('scheduledAt' in input && input.scheduledAt)||mails.some(m=>m.template || m.kind==='marketing' || m.topicId || m.unsubscribePageUrl || isBuiltinHost(c.env.config,m.from.split('@')[1]!) || m.attachments.some(a=>a.includes('\0')) || m.headers?.some(h=>h.name.toLowerCase()==='in-reply-to')))return;
   const key=c.req.header('Idempotency-Key');if(key!==undefined && !validIdempotencyKey(key))return;
   if(batch && batchContent(mails)>SEND_LIMITS.batchContentChars)return;
   // The statement authenticates the key and answers 401, 429 and 403 before any admission answer. A duplicate of a
