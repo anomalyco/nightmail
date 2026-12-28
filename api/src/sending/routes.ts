@@ -59,6 +59,7 @@ export function registerSending(app: App) {
     await sendThrough(c, a, input.senderId, { scheduled: !!input.scheduledAt, tracked: !!replyAddressId }, input.attachments.length > 0);
     if (replyAddressId) {
       if (a.domains.length || !a.permissions.includes('manage')) throw denied('MAILBOX_ACCESS_REQUIRED', 'Use manage permission on all domains, or start the thread with a key limited to that address.', { permission: 'sendEmail', level: 'on', scope: `address:${replyAddressId}` });
+      if (input.unsubscribePageUrl && input.kind !== 'marketing') throw new ApiError(422, 'UNSUBSCRIBE_PAGE_REQUIRES_MARKETING', 'An unsubscribe page is for marketing mail (kind: marketing): transactional mail has no unsubscribe footer.', 'unsubscribePageUrl');
       if (input.html) await validateHtmlUrls(input.html);
       const { finishMailboxArchive, trackedAttachments, queueTrackedMailboxSend, prescreenTrackedSend, screensMailboxSend } = await wrapModuleLoad(() => import('../mailbox/send.js'));
       const field = input.replyAddressId ? 'replyAddressId' : 'replyMailboxId';
