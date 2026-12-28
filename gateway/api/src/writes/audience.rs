@@ -1382,7 +1382,7 @@ mod tests {
     fn statements_are_w1s_and_distinct() {
         let all = statements();
         let names: HashSet<&str> = all.iter().map(|statement| statement.name).collect();
-        assert_eq!(all.len(), 21);
+        assert_eq!(all.len(), 22);
         assert_eq!(names.len(), all.len());
         assert!(names.iter().all(|name| name.starts_with("write_w1_")));
     }

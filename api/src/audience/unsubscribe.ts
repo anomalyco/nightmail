@@ -66,7 +66,7 @@ export function registerUnsubscribe(app: App) {
     // The preference page's own forms: Save, and everything from a link about one topic. One-click and the confirmation
     // below never carry these fields.
     if (form.preferences === 'save') {
-      const shown = [...new Set(list(form.shown))].slice(0, PREFERENCE_TOPICS_MAX), shownSet = new Set(shown);
+      const shown = [...new Set(list(form.shown).filter(id => id.length > 0 && id.length <= 128 && !id.includes('\0')))].slice(0, PREFERENCE_TOPICS_MAX), shownSet = new Set(shown);
       const changed = await audience.recordPreferences(c.env, token.workspaceId, token.email, shown, new Set(list(form.topic).filter(id => shownSet.has(id))));
       // Unsubscribed from everything (or no longer a contact): there was nothing left to save.
       if (!changed) return c.html(unsubscribePage('Already unsubscribed', `<p>You’re unsubscribed from all marketing emails from this sender, so there was nothing to change.</p>${again}`), 200);
