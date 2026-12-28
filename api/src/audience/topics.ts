@@ -37,16 +37,44 @@ export const ContactTopic = z.object({
   updatedAt: z.string().nullable().describe('When the choice was last recorded; null without one.'),
 }).openapi('ContactTopic');
 
-const limitReached = () => new ApiError(409, 'TOPIC_LIMIT_REACHED', `A workspace has at most ${TOPICS_MAX} topics that aren\u2019t archived. Archive one you no longer send.`);
+const limitReached = (limit = TOPICS_MAX) => new ApiError(409, 'TOPIC_LIMIT_REACHED', `A workspace has at most ${limit.toLocaleString('en-US')} topics that aren\u2019t archived. Archive one you no longer send.`);
+const workspaceTopicLimit = async (db: DbExecutor, workspaceId: string) =>
+  Number((await db.execute<{ limit: number }>(sql`SELECT workspace_topic_limit(${workspaceId})::int AS "limit"`)).rows[0]?.limit ?? TOPICS_MAX);
 // The unique index on the names of topics that aren't archived (migration 541) settles two writes racing for one name.
 const named = <T>(work: Promise<T>) => work.catch(error => { throw databaseCodeOf(error) === '23505' ? new ApiError(409, 'TOPIC_EXISTS', 'The workspace already has a topic with this name.', 'name') : error; });
 const activeCount = (workspaceId: string) => sql`(SELECT count(*) FROM audience_topics WHERE workspace_id = ${workspaceId} AND archived_at IS NULL)`;
 const topicView = (row: typeof topics.$inferSelect) => ({ id: row.id, workspaceId: row.workspaceId, name: row.name, description: row.description, subscribedByDefault: row.subscribedByDefault, archivedAt: isoTime(row.archivedAt), createdAt: isoTime(row.createdAt)!, updatedAt: isoTime(row.updatedAt)! });
 
+type TopicStateRow = { id: string; name: string; description: string; subscribed: boolean; chosen: boolean; updatedAt: string | null; archived: boolean };
 /** Every topic that isn't archived, and `include` whether archived or not, with the contact's state of each (none for a
- *  null contact: each topic's default), oldest first. */
-export async function topicStates(db: DbExecutor, workspaceId: string, contactId: string | null, include: string | null) {
-  const { rows } = await db.execute<{ id: string; name: string; description: string; subscribed: boolean; chosen: boolean; updatedAt: string | null; archived: boolean }>(sql`
+ *  null contact: each topic's default), oldest first. `opts.ids` restricts to those topic IDs; `opts.relevantOnly`
+ *  returns only topics the contact gets by default, chose, or `include` (skipping unchosen opt-in topics). */
+export async function topicStates(db: DbExecutor, workspaceId: string, contactId: string | null, include: string | null, opts?: { relevantOnly?: boolean; ids?: string[] }) {
+  if (opts?.ids) {
+    const ids = [...new Set(opts.ids)];
+    if (!ids.length) return [];
+    const { rows } = await db.execute<TopicStateRow>(sql`
+      SELECT t.id, t.name, t.description, coalesce(c.subscribed, t.subscribed_by_default) AS subscribed, c.topic_id IS NOT NULL AS chosen, c.updated_at AS "updatedAt", t.archived_at IS NOT NULL AS archived
+      FROM audience_topics t LEFT JOIN audience_contact_topics c ON c.workspace_id = t.workspace_id AND c.topic_id = t.id AND c.contact_id = ${contactId}
+      WHERE t.workspace_id = ${workspaceId} AND t.id = ANY(${sql.param(ids)}::text[]) AND (t.archived_at IS NULL OR t.id = ${include}) ORDER BY t.id`);
+    return rows.map(row => ({ ...row, updatedAt: isoTime(row.updatedAt) }));
+  }
+  if (opts?.relevantOnly) {
+    const { rows } = await db.execute<TopicStateRow>(sql`
+      WITH candidate_ids AS (
+        SELECT id FROM audience_topics WHERE workspace_id = ${workspaceId} AND archived_at IS NULL AND subscribed_by_default
+        ${contactId ? sql`UNION SELECT topic_id AS id FROM audience_contact_topics WHERE workspace_id = ${workspaceId} AND contact_id = ${contactId}` : sql``}
+        ${include ? sql`UNION SELECT ${include}::text AS id` : sql``}
+      )
+      SELECT t.id, t.name, t.description, coalesce(c.subscribed, t.subscribed_by_default) AS subscribed, c.topic_id IS NOT NULL AS chosen, c.updated_at AS "updatedAt", t.archived_at IS NOT NULL AS archived
+      FROM candidate_ids k
+      JOIN audience_topics t ON t.workspace_id = ${workspaceId} AND t.id = k.id
+      LEFT JOIN audience_contact_topics c ON c.workspace_id = t.workspace_id AND c.topic_id = t.id AND c.contact_id = ${contactId}
+      WHERE t.archived_at IS NULL OR t.id = ${include}
+      ORDER BY t.id`);
+    return rows.map(row => ({ ...row, updatedAt: isoTime(row.updatedAt) }));
+  }
+  const { rows } = await db.execute<TopicStateRow>(sql`
     SELECT t.id, t.name, t.description, coalesce(c.subscribed, t.subscribed_by_default) AS subscribed, c.topic_id IS NOT NULL AS chosen, c.updated_at AS "updatedAt", t.archived_at IS NOT NULL AS archived
     FROM audience_topics t LEFT JOIN audience_contact_topics c ON c.workspace_id = t.workspace_id AND c.topic_id = t.id AND c.contact_id = ${contactId}
     WHERE t.workspace_id = ${workspaceId} AND (t.archived_at IS NULL OR t.id = ${include}) ORDER BY t.id`);
@@ -168,11 +196,11 @@ export function registerTopics(app: App) {
     const listed = rows.slice(0, query.limit), counted = query.counts === 'true' ? await topicCounts(c.env.db, a.workspaceId, listed.map(row => row.id)) : undefined;
     return c.json({ data: listed.map(row => ({ ...topicView(row), ...counted === undefined ? {} : { counts: counted ? counted.get(row.id) ?? { optedIn: 0, optedOut: 0 } : null } })), nextCursor: rows.length > query.limit ? rows[query.limit - 1]!.id : null }, 200);
   });
-  app.openapi(createRoute({ method: 'post', path: '/v1/topics', operationId: 'createTopic', tags, security, description: `Make a topic, a kind of marketing mail recipients can opt out of on its own (up to ${TOPICS_MAX} that aren\u2019t archived). Recipients see its name and description on the preference page. subscribedByDefault is fixed once made.`, request: { body: json(TopicInput) }, responses: { 201: response(Topic), ...errors } }), async c => {
+  app.openapi(createRoute({ method: 'post', path: '/v1/topics', operationId: 'createTopic', tags, security, description: `Make a topic, a kind of marketing mail recipients can opt out of on its own (up to ${TOPICS_MAX} by default that aren\u2019t archived). Recipients see its name and description on the preference page. subscribedByDefault is fixed once made.`, request: { body: json(TopicInput) }, responses: { 201: response(Topic), ...errors } }), async c => {
     const a = actor(c, 'manage'), input = c.req.valid('json'), now = new Date().toISOString();
     const [row] = (await named(c.env.db.execute<{ id: string }>(sql`INSERT INTO audience_topics (id, workspace_id, name, description, subscribed_by_default, created_at, updated_at)
-      SELECT ${rowId('top')}, ${a.workspaceId}, ${input.name}, ${input.description}, ${input.subscribedByDefault}, ${now}, ${now} WHERE ${activeCount(a.workspaceId)} < ${TOPICS_MAX} RETURNING id`))).rows;
-    if (!row) throw limitReached();
+      SELECT ${rowId('top')}, ${a.workspaceId}, ${input.name}, ${input.description}, ${input.subscribedByDefault}, ${now}, ${now} WHERE ${activeCount(a.workspaceId)} < workspace_topic_limit(${a.workspaceId}) RETURNING id`))).rows;
+    if (!row) throw limitReached(await workspaceTopicLimit(c.env.db, a.workspaceId));
     const [created] = await c.env.db.select().from(topics).where(and(eq(topics.workspaceId, a.workspaceId), eq(topics.id, row.id)));
     return c.json(topicView(created!), 201);
   });
@@ -182,8 +210,8 @@ export function registerTopics(app: App) {
     if (!found) notFound('Topic');
     const restoring = archived === false && found.archivedAt !== null;
     const [row] = await named(c.env.db.update(topics).set({ ...input, ...archived === undefined ? {} : { archivedAt: archived ? found.archivedAt ?? now : null }, updatedAt: now })
-      .where(and(eq(topics.workspaceId, a.workspaceId), eq(topics.id, id), restoring ? sql`${activeCount(a.workspaceId)} < ${TOPICS_MAX}` : undefined)).returning());
-    if (!row) throw limitReached();
+      .where(and(eq(topics.workspaceId, a.workspaceId), eq(topics.id, id), restoring ? sql`${activeCount(a.workspaceId)} < workspace_topic_limit(${a.workspaceId})` : undefined)).returning());
+    if (!row) throw limitReached(await workspaceTopicLimit(c.env.db, a.workspaceId));
     return c.json(topicView(row), 200);
   });
 }

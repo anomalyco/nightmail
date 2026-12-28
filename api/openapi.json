@@ -29975,7 +29975,7 @@
             "secureDashboardSession": []
           }
         ],
-        "description": "Make a topic, a kind of marketing mail recipients can opt out of on its own (up to 100 that aren’t archived). Recipients see its name and description on the preference page. subscribedByDefault is fixed once made.",
+        "description": "Make a topic, a kind of marketing mail recipients can opt out of on its own (up to 100 by default that aren’t archived). Recipients see its name and description on the preference page. subscribedByDefault is fixed once made.",
         "requestBody": {
           "required": true,
           "content": {
