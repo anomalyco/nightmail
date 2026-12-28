@@ -34274,6 +34274,12 @@ async function queryBudget(t:TestContext,db:pg.Client,{writeVolume=true}={}){
 // A graded Hosted sender with this daily limit, as the standing job stores it, for tests about something else.
 const gradedSender = (db: { query: (text: string, values: unknown[]) => Promise<unknown> }, wid: string, limit = 10_000) => db.query(`INSERT INTO sender_standing(workspace_id,phase,first_recipients,score,target,quality,band_limit,daily_limit,computed_at,evidence_at)
   VALUES($1,'graded',100,90,90,95,$2,$2,now(),now()) ON CONFLICT(workspace_id) DO UPDATE SET phase='graded',score=90,target=90,quality=95,band_limit=$2,daily_limit=$2,computed_at=now(),evidence_at=now()`, [wid, limit]);
+/** Collects how each campaign failure is logged from now on: its level and cause. */
+function campaignFailures(t: TestContext) {
+  const lines: Json[] = [];
+  for (const level of ['warn', 'error'] as const) t.mock.method(console, level, (line: string) => { try { lines.push(JSON.parse(line)); } catch { /* Not a log line. */ } });
+  return () => lines.filter(line => line.code === 'CAMPAIGN_FAILED').map(({ level, cause }) => ({ level, cause }));
+}
 async function simulatedSesFixture(t: TestContext, scenario: (fixture: {
   runtime: import('./src/core/types.js').Runtime;
   db: pg.Client;
@@ -63737,7 +63743,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const path = `/v1/campaigns/${campaign.id}`, revision = campaign.revision;
       assert.equal(ok(await local('POST', `${path}/send`, {revision}), 202).simulated, simulated);
       runtime.config.liveEnabled = simulated;
+      const logs = campaignFailures(t);
       await run('campaign.run');
+      assert.deepEqual(logs(), [{ level: 'error', cause: 'SES_MODE_CHANGED' }], 'Nothing the sender did: still an error.');
       const result = ok(await local('GET', path));
       assert.equal(result.state, 'failed');
       assert.equal(result.delivery.error.code, 'SES_MODE_CHANGED');
@@ -64595,7 +64603,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(frozen[1].ordinal, 2);
       assert.equal(frozen[1].recipient.id, invalidContactId);
       assert.equal(frozen[1].recipient.email, invalidAddress);
+      const logs = campaignFailures(t);
       await run('campaign.run');
+      // The sender's own list stopped it, so it is no error of ours for the health alerts or the nightly report to raise.
+      assert.deepEqual(logs(), [{ level: 'warn', cause: 'CAMPAIGN_RECIPIENT_INVALID' }]);
       const failed = ok(await local('GET', `/v1/campaigns/${campaign.id}`));
       assert.equal(failed.state, 'failed');
       assert.equal(failed.delivery.error.code, 'CAMPAIGN_RECIPIENT_INVALID');

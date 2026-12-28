@@ -24,7 +24,7 @@ import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrid
 import { keyedOrigin, type RunRow, campaignScreened, currentScreen, screenCampaignStep, campaignRejected, placeholderKeys, staticMessage, reviewedMail, recipientChunk, staleReview, SCREEN_AHEAD, screenAhead, saveScreen, isSupportedContentHash, unsupportedHashFormat, readRun } from './materialize.js';
 import { type AttachmentFacts, validateInterpolationTemplate, validateHtmlUrls, sizeCheck, withPreheader } from '../sending/mime.js';
 import { marketingFooter, actorAssets, campaignTopic, requiredNoticesAllowed } from '../sending/front-door.js';
-import { campaignRef, cancelCampaignWork, reserveCampaign, deliveredBefore, backgroundFailure } from './launch.js';
+import { campaignRef, cancelCampaignWork, reserveCampaign, deliveredBefore, backgroundFailure, failureLevel } from './launch.js';
 
 // One slice is one UPDATE under the campaign row's FOR UPDATE lock, which cancel and pause wait on; runCampaign loops
 // slices within its run budget, so a smaller slice bounds that wait without slowing preparation much.
@@ -703,7 +703,7 @@ export const runCampaign: JobHandler = async (runtime, payload, job) => {
     if (retry && job.attempts < MAX_ATTEMPTS) throw new ApiError(503, error instanceof ApiError ? error.code : 'CAMPAIGN_RUN_FAILED', 'The campaign run will retry from its durable cursors.', undefined, true);
     try {
       const failed = await runtime.db.execute(failCampaign(ref, backgroundFailure(error)));
-      if (failed.rows.length) log('error', { code: 'CAMPAIGN_FAILED', campaignId, jobId: job.id, cause: error instanceof ApiError ? error.code : 'CAMPAIGN_DEPENDENCY_FAILED' });
+      if (failed.rows.length) log(failureLevel(error), { code: 'CAMPAIGN_FAILED', campaignId, jobId: job.id, cause: error instanceof ApiError ? error.code : 'CAMPAIGN_DEPENDENCY_FAILED' });
     } catch { throw new ApiError(503, 'JOB_FINALIZATION_FAILED', 'Campaign failure state will retry until it is durable.', undefined, true); }
   } finally { if (a.wakeJobs) await wakeWebhooks(runtime,a.wakeJobs); }
 };

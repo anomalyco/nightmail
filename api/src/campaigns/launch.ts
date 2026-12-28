@@ -78,6 +78,11 @@ export async function deliveredBefore(db: DbExecutor, wid: string, campaignId: s
       AND lower(t.addr) IN (SELECT lower(x) FROM jsonb_array_elements_text(${JSON.stringify(emails)}::jsonb) x)`);
   return new Set(rows.map(r => r.email));
 }
+// What the sender's own content, list or limits stopped: the campaign says so, and nothing of ours failed.
+const SENDER_CAUSED = new Set(['EMPTY_AUDIENCE', 'AUDIENCE_LIMIT_EXCEEDED', 'CAMPAIGN_PENDING_LIMIT_EXCEEDED', 'CAMPAIGN_RECIPIENT_INVALID', 'CAMPAIGN_RECIPIENT_DATA_TOO_LARGE', 'MISSING_TEMPLATE_VARIABLE',
+  'UNSUPPORTED_TEMPLATE_SYNTAX', 'UNSAFE_TEMPLATE_CONTEXT', 'UNSAFE_HTML_URL', 'RENDERED_CONTENT_TOO_LARGE', 'ENCODED_MESSAGE_TOO_LARGE', 'CONTENT_TOO_LARGE_TO_SCREEN', 'CONTENT_REJECTED_SPAM']);
+/** The level a failed campaign is logged at: the health alerts and the nightly report count error lines as our failures. */
+export const failureLevel = (error: unknown) => error instanceof ApiError && SENDER_CAUSED.has(error.code) ? 'warn' : 'error';
 export function backgroundFailure(error: unknown) {
   const code = error instanceof ApiError ? error.code : 'CAMPAIGN_DEPENDENCY_FAILED';
   // A missing placeholder value says what fixes it. Never name the contact: campaign errors are shown to everyone who can
