@@ -32312,6 +32312,99 @@ describe('Hosted unsubscribe and dispatch-time consent', () => {
     assert.deepEqual(new URL(confirmed.headers.get('location')!).searchParams.getAll('unsubscribe_token'), [bens]);
     assert.equal(await consentOf(anna.contact), 'subscribed');
   });
+
+  test('a direct marketing send’s own unsubscribe page: validated, marketing-only, single/batch/scheduled, topic-aware one-click and 303 browser redirect', async t => {
+    const key = await keyFixture(t), reader = await keyFixture(t, { permissions: ['read'] }), db = await fixtureDatabase(t);
+    const form = { 'content-type': 'application/x-www-form-urlencoded' };
+    const own = 'https://prefs.example/u/shop?sig=1';
+    const topic = ok(await http('POST', '/v1/topics', key.secret, { name: unique('DirectPageTopic'), description: 'Synthetic topic' }), 201);
+    cleanup(t, async () => { ok(await http('PATCH', `/v1/topics/${topic.id}`, key.secret, { archived: true })); });
+    const [ana, ben, cai, dee] = await Promise.all([0, 1, 2, 3].map(async () => {
+      const c = await resource(t, key.secret, '/v1/contacts', { email: address() });
+      ok(await consent(key.secret, c.id, 'subscribed'));
+      return c;
+    }));
+    const listUnsubOf = async (emailId: string) => {
+      const [row] = (await db.query('SELECT snapshot FROM sending_emails WHERE id = $1', [emailId])).rows;
+      const header = row.snapshot.headers.find((h: Json) => h.Name.toLowerCase() === 'list-unsubscribe')?.Value as string;
+      const url = header.slice(1, -1), token = url.slice(url.lastIndexOf('/') + 1);
+      secrets.add(token);
+      return { snapshot: row.snapshot, url, token };
+    };
+    const tokenRow = async (token: string) =>
+      (await db.query("SELECT page_url, topic_id FROM operation_unsubscribe_tokens WHERE token_hash = encode(sha256(convert_to($1, 'UTF8')), 'hex')", [token])).rows[0];
+
+    // URL validation matches campaigns (HTTPS, no credentials/spaces, no unsubscribe_token parameter).
+    for (const bad of ['http://prefs.example/u', 'https://user:pass@prefs.example/u', `${own}&unsubscribe_token=u_${'a'.repeat(64)}`, 'https://prefs.example/u nsub']) {
+      error(await http('POST', '/v1/emails/send', key.secret, mail({ to: ana.email, kind: 'marketing', unsubscribePageUrl: bad })), 422, 'VALIDATION_FAILED');
+    }
+    // Marketing only on both single and batch sends (default kind transactional is refused with its field path).
+    assert.equal(error(await http('POST', '/v1/emails/send', key.secret, mail({ to: ana.email, kind: 'transactional', unsubscribePageUrl: own })), 422, 'UNSUBSCRIBE_PAGE_REQUIRES_MARKETING').field, 'unsubscribePageUrl');
+    assert.equal(error(await http('POST', '/v1/emails/send', key.secret, mail({ to: ana.email, unsubscribePageUrl: own })), 422, 'UNSUBSCRIBE_PAGE_REQUIRES_MARKETING').field, 'unsubscribePageUrl');
+    assert.equal(error(await http('POST', '/v1/emails/batch', key.secret, {
+      emails: [
+        mail({ to: ana.email, kind: 'marketing', unsubscribePageUrl: own }),
+        mail({ to: ben.email, kind: 'transactional', unsubscribePageUrl: own }),
+      ],
+    }), 422, 'UNSUBSCRIBE_PAGE_REQUIRES_MARKETING').field, 'emails.1.unsubscribePageUrl');
+
+    // Single marketing send with topicId + unsubscribePageUrl: footer links to page with existing query preserved,
+    // List-Unsubscribe keeps this API's one-click address, and token stores both page_url and topic_id.
+    const single = ok(await http('POST', '/v1/emails/send', key.secret, mail({
+      to: ana.email, kind: 'marketing', topicId: topic.id, unsubscribePageUrl: own,
+      html: '<p>Direct marketing body</p>', text: 'Direct marketing body',
+    })), 202);
+    const { snapshot: singleSnap, url: singleUnsubUrl, token: anaToken } = await listUnsubOf(single.id);
+    const expectedLink = `${own}&unsubscribe_token=${anaToken}`;
+    assert.equal(singleSnap.headers.find((h: Json) => h.Name === 'List-Unsubscribe-Post')?.Value, 'List-Unsubscribe=One-Click');
+    assert.match(singleUnsubUrl, /^https?:\/\/[^/]+\/unsubscribe\/u_[0-9a-f]{64}$/);
+    const content = ok(await http('GET', `/v1/emails/${single.id}/content`, key.secret));
+    assert.ok(content.html.includes(`<a href="${expectedLink.replace('&', '&amp;')}" style="color:#595959;text-decoration:underline">Unsubscribe</a>`), 'HTML footer links to unsubscribePageUrl with token.');
+    assert.ok(content.text.includes(`Unsubscribe: ${expectedLink}`), 'Text footer links to unsubscribePageUrl with token.');
+    assert.ok(!content.html.includes('/unsubscribe/u_') && !content.text.includes('/unsubscribe/u_'), 'Body does not expose hosted /unsubscribe URL.');
+    assert.deepEqual(await tokenRow(anaToken), { page_url: own, topic_id: topic.id });
+    assert.ok(!JSON.stringify(ok(await http('GET', `/v1/emails/${single.id}/content`, reader.secret))).includes(anaToken), 'Readers without manage get the token redacted from the page link.');
+
+    // RFC 8058 one-click POST opts out of topicId only and never redirects; browser confirm=footer redirects 303 to own page.
+    const oneClick = await http('POST', `/unsubscribe/${anaToken}`, undefined, 'List-Unsubscribe=One-Click', form);
+    assert.match(ok(oneClick), /unsubscribed/i);
+    assert.equal(oneClick.headers.get('location'), null);
+    const anaAfter = ok(await http('GET', `/v1/contacts/${ana.id}`, key.secret));
+    assert.equal(anaAfter.marketingConsent, 'subscribed', 'Topic opt-out leaves workspace marketingConsent subscribed.');
+    assert.equal(anaAfter.topics.find((row: Json) => row.topicId === topic.id)?.subscribed, false);
+    const confirmed = await http('POST', `/unsubscribe/${anaToken}`, undefined, 'confirm=footer', form);
+    ok(confirmed, 303);
+    assert.equal(confirmed.headers.get('location'), expectedLink);
+    assert.equal(ok(await http('GET', `/v1/contacts/${ana.id}`, key.secret)).marketingConsent, 'subscribed');
+
+    // Batch marketing send: mixed item with unsubscribePageUrl and item without it.
+    const batch = ok(await http('POST', '/v1/emails/batch', key.secret, {
+      emails: [
+        mail({ to: ben.email, kind: 'marketing', unsubscribePageUrl: own, html: '<p>Ben</p>', text: 'Ben' }),
+        mail({ to: cai.email, kind: 'marketing', html: '<p>Cai</p>', text: 'Cai' }),
+      ],
+    }), 202);
+    const benUnsub = await listUnsubOf(batch.data[0].id), caiUnsub = await listUnsubOf(batch.data[1].id);
+    assert.deepEqual(await tokenRow(benUnsub.token), { page_url: own, topic_id: null });
+    assert.deepEqual(await tokenRow(caiUnsub.token), { page_url: null, topic_id: null });
+    assert.ok(ok(await http('GET', `/v1/emails/${batch.data[0].id}/content`, key.secret)).text.includes(`Unsubscribe: ${own}&unsubscribe_token=${benUnsub.token}`));
+    assert.ok(ok(await http('GET', `/v1/emails/${batch.data[1].id}/content`, key.secret)).text.includes(`Unsubscribe: ${caiUnsub.url}`));
+    const benRedirect = await http('POST', `/unsubscribe/${benUnsub.token}`, undefined, 'confirm=footer', form);
+    ok(benRedirect, 303);
+    assert.equal(benRedirect.headers.get('location'), `${own}&unsubscribe_token=${benUnsub.token}`);
+    assert.equal(ok(await http('GET', `/v1/contacts/${ben.id}`, key.secret)).marketingConsent, 'unsubscribed');
+
+    // Scheduled direct marketing send with unsubscribePageUrl stores page_url and rewrites footer at schedule time.
+    const scheduled = ok(await http('POST', '/v1/emails/send', key.secret, mail({
+      to: dee.email, kind: 'marketing', unsubscribePageUrl: own,
+      scheduledAt: new Date(Date.now() + 3_600_000).toISOString(),
+      html: '<p>Scheduled</p>', text: 'Scheduled',
+    })), 202);
+    const deeUnsub = await listUnsubOf(scheduled.id);
+    assert.deepEqual(await tokenRow(deeUnsub.token), { page_url: own, topic_id: null });
+    assert.ok(ok(await http('GET', `/v1/emails/${scheduled.id}/content`, key.secret)).text.includes(`Unsubscribe: ${own}&unsubscribe_token=${deeUnsub.token}`));
+    ok(await http('POST', `/v1/emails/${scheduled.id}/cancel`, key.secret));
+  });
 });
 
 describe('Billing: API, MCP and notices', () => {

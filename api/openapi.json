@@ -4965,6 +4965,12 @@
             "additionalProperties": false,
             "description": "kind transactional only (422 UNSUBSCRIBE_REQUIRES_TRANSACTIONAL on marketing, where Nightmail manages unsubscribe headers). Writes List-Unsubscribe and List-Unsubscribe-Post: List-Unsubscribe=One-Click headers for apps managing their own notification opt-outs."
           },
+          "unsubscribePageUrl": {
+            "type": "string",
+            "maxLength": 1000,
+            "format": "uri",
+            "description": "kind marketing only (422 UNSUBSCRIBE_PAGE_REQUIRES_MARKETING otherwise). Your own unsubscribe or preference page: HTTPS, no user name, password, whitespace or unsubscribe_token parameter, at most 1,000 characters. The footer's Unsubscribe link opens it with unsubscribe_token=<token> added; your page records the opt-out by POSTing that token to /unsubscribe/<token> on this API (idempotent). List-Unsubscribe keeps this API's one-click address, which records the opt-out itself and, opened in a browser, confirms it and then continues to your page. Omit to use the hosted page."
+          },
           "topicId": {
             "type": "string",
             "minLength": 1,
@@ -5233,6 +5239,12 @@
             ],
             "additionalProperties": false,
             "description": "kind transactional only (422 UNSUBSCRIBE_REQUIRES_TRANSACTIONAL on marketing, where Nightmail manages unsubscribe headers). Writes List-Unsubscribe and List-Unsubscribe-Post: List-Unsubscribe=One-Click headers for apps managing their own notification opt-outs."
+          },
+          "unsubscribePageUrl": {
+            "type": "string",
+            "maxLength": 1000,
+            "format": "uri",
+            "description": "kind marketing only (422 UNSUBSCRIBE_PAGE_REQUIRES_MARKETING otherwise). Your own unsubscribe or preference page: HTTPS, no user name, password, whitespace or unsubscribe_token parameter, at most 1,000 characters. The footer's Unsubscribe link opens it with unsubscribe_token=<token> added; your page records the opt-out by POSTing that token to /unsubscribe/<token> on this API (idempotent). List-Unsubscribe keeps this API's one-click address, which records the opt-out itself and, opened in a browser, confirms it and then continues to your page. Omit to use the hosted page."
           },
           "topicId": {
             "type": "string",
