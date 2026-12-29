@@ -32,26 +32,27 @@ export type FlowReviewStep =
   | { node: string; type: 'wait'; duration: string }
   | { node: string; type: 'exit' }
 export type FlowReviewState = 'open' | 'expired' | 'consumed' | 'stale'
-export interface FlowLimits { enrollments: { cap: number; used: number } }
+export interface FlowQuota { cap: number; used: number }
+export interface FlowLimits { activeEnrollments: FlowQuota; dailyEnrollments: FlowQuota }
 /** getFlowActivationReview: the content fields come only while the review is open. */
 export interface FlowReview {
   id: string; flowId: string; flowName: string; kind: 'activate' | 'resume'; state: FlowReviewState
   requestedBy: { credential: string; label?: string }; requestedAt: string; expiresAt: string; digest: string
   from?: string; postalAddress?: string; caps?: FlowCaps
-  trigger?: { type: string; name: string }; steps: FlowReviewStep[]; limits?: FlowLimits; enrolledNow?: number
+  trigger?: { type: string; name: string }; steps: FlowReviewStep[]; limits?: FlowLimits; enrolledNow?: number; note?: string
 }
 /** One email rendered as a recipient gets it: data for the sandboxed preview, never markup for this page. */
 export interface FlowEmail { node: string; subject: string; html: string | null; text: string; unsubscribeHost: string | null }
 
 /** validateFlow: each problem with a definition, at the field it names (a JSON pointer) and, for a step's, the step. */
 export interface FlowIssue { pointer: string; node?: string; code: string; message: string; hint?: string }
-/** getFlowStats: the whole flow's enrollments and the pilot, and per step of the shown (live) version its counts. */
+/** getFlowStats: the whole flow's enrollments and workspace usage, and per step of the shown (live) version its counts. */
 export interface FlowStepCounts { node: string; type: 'send' | 'wait' | 'exit'; entered: number; waiting: number; skipped: Record<string, number> }
-export interface FlowStats { flowId: string; asOf: string; version: number | null; pilot: { used: number; cap: number }; enrollments: Record<FlowEnrollmentState, number>; steps: FlowStepCounts[] }
-export type FlowEnrollmentState = 'active' | 'completed' | 'exited' | 'failed'
+export interface FlowStats { flowId: string; asOf: string; version: number | null; usage: { active: FlowQuota; daily: FlowQuota }; enrollments: Record<FlowEnrollmentState, number>; steps: FlowStepCounts[] }
+export type FlowEnrollmentState = 'active' | 'completed' | 'exited' | 'failed' | 'unknown'
 export interface FlowEnrollmentSummary { id: string; contactId: string; version: number; state: FlowEnrollmentState; reason: string | null; startedAt: string; endedAt: string | null; nextAt: string | null }
 /** One step a person reached: when it was due and settled, and why it went as it did. */
-export interface FlowTraceStep { node: string; type: 'send' | 'wait' | 'exit'; state: 'pending' | 'skipped' | 'done' | 'cancelled'; dueAt: string; at: string | null; decision: { reason?: string } }
+export interface FlowTraceStep { node: string; type: 'send' | 'wait' | 'exit'; state: 'pending' | 'sending' | 'awaiting' | 'sent' | 'skipped' | 'done' | 'cancelled' | 'rejected' | 'unknown'; dueAt: string; at: string | null; decision: { reason?: string } }
 export interface FlowEnrollment extends FlowEnrollmentSummary { flowId: string; trace: FlowTraceStep[] }
 
 // A dot segment is never sent: a browser resolves it, so the read would answer as another address (a flow in place of one

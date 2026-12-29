@@ -39,7 +39,7 @@ export async function eraseWorkspaceFlows(tx: DbExecutor, workspaceId: string) {
  *   else), so a contact deleted and later restored (an import revives the retained row) never goes through the same
  *   flow again. It goes with the workspace, or once the contact's row itself is gone (retention, maintenance.ts);
  * - their emails in each flow's tally (flow_send_tally, no contact in it), so deleting a contact gives no flow its daily
- *   room back; and the pilot enrollments they used, never given back;
+ *   room back; and today's daily enrollment count (flow_workspace_usage), never refunded (their active slot is freed);
  * - the closed key of each email that was being sent (keys.ts: no content in it), so no attempt at it sends it later;
  * - the contact's consent and suppression, on its row.
  */

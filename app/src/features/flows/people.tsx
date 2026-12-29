@@ -34,10 +34,10 @@ export function sendCounts(counts: FlowStepCounts | undefined, skipTag?: string)
 /** A wait's count: how many are waiting there now, only when anyone is. */
 export const waitCounts = (counts: FlowStepCounts | undefined) => counts?.waiting ? `${counts.waiting} waiting` : undefined
 
-/** How many people are in it now and how much of the pilot is used. */
-export const peopleText = (inFlow: number, used: number, cap: number) => `${inFlow} in this flow · ${used} of ${cap} pilot places used`
+/** How many people are in it now and how much of today's workspace enrollment cap is used. */
+export const peopleText = (inFlow: number, used: number, cap: number) => `${inFlow.toLocaleString('en-US')} in this flow · ${used.toLocaleString('en-US')} of ${cap.toLocaleString('en-US')} today`
 
-const stateWords: Record<FlowEnrollmentState, string> = { active: 'Active', completed: 'Completed', exited: 'Stopped', failed: 'Stopped' }
+const stateWords: Record<FlowEnrollmentState, string> = { active: 'Active', completed: 'Completed', exited: 'Stopped', failed: 'Stopped', unknown: 'Unknown' }
 const stateText = (state: FlowEnrollmentState) => own(stateWords, state) ?? words(state)
 const stateTone = (state: FlowEnrollmentState) => state === 'active' || state === 'completed' ? 'success' : 'neutral'
 const day = (at: string) => date(at, { month: 'short', day: 'numeric' })
@@ -79,9 +79,14 @@ function outcome(step: FlowTraceStep) {
   const when = step.at ?? step.dueAt
   switch (step.state) {
     case 'pending': return step.type === 'send' ? 'Waiting at this email' : step.type === 'wait' ? `Waiting until ${day(step.dueAt)}` : 'Waiting'
+    case 'sending': return 'Sending'
+    case 'awaiting': return 'Queued to send'
+    case 'sent': return `Sent · ${shortDateTimeZoned(when)}`
     case 'skipped': return `Skipped: ${reasonWords(step.decision.reason)}`
     case 'done': return step.type === 'exit' ? `Completed · ${shortDateTimeZoned(when)}` : `Waited until ${day(when)}`
     case 'cancelled': return `Stopped: ${reasonWords(step.decision.reason)}`
+    case 'rejected': return 'Not sent'
+    case 'unknown': return step.decision.reason ? `Outcome unknown: ${reasonWords(step.decision.reason)}` : 'Outcome unknown'
   }
 }
 const stepIcon = { send: Mail, wait: Hourglass, exit: CircleCheck } as const

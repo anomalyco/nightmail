@@ -40,9 +40,10 @@ const SAMPLE_ADDRESS = 'person@example.com';
 
 const Digest = z.string().regex(/^[0-9a-f]{64}$/, 'A digest is 64 lower-case hex characters.').openapi({ example: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' });
 const Limits = z.object({
-  enrollments: z.object({ cap: z.number().int(), used: z.number().int() }).describe('The pilot: people a workspace may enroll in all its flows, for life.'),
+  activeEnrollments: z.object({ cap: z.number().int(), used: z.number().int() }).describe('Open enrollments across all of this workspace’s flows right now, and the cap.'),
+  dailyEnrollments: z.object({ cap: z.number().int(), used: z.number().int() }).describe('Enrollments started across all of this workspace’s flows today (UTC), and the cap.'),
   sendsPerEnrollment: z.number().int().describe('The most emails one person gets from one run.'),
-  maxSends: z.number().int().describe('The most emails this flow can send in the pilot.'),
+  maxSends: z.number().int().describe('The most emails one full UTC day of enrollments can trigger across their runs.'),
   maxSpend: z.string().describe('What maxSends would cost at the email rate, in US dollars, before any free allowance.'),
 });
 const ActivationInput = z.object({
@@ -88,7 +89,8 @@ const ReviewView = z.object({ id: z.string(), flowId: z.string(), flowName: z.st
   requestedBy: z.object({ credential: z.string(), label: z.string().optional() }), requestedAt: z.string(), expiresAt: z.string(), digest: z.string(),
   from: sender.from.optional(), postalAddress: sender.postalAddress.optional(),
   trigger: z.object({ type: z.literal('event'), name: z.string() }).optional(), caps: Caps.optional(), steps: z.array(ReviewStep).describe('In the order a person meets them; empty unless the review is open.'),
-  limits: Limits.optional(), enrolledNow: z.number().int().optional() });
+  limits: Limits.optional(), enrolledNow: z.number().int().optional(),
+  note: z.string().optional().describe('What flows do not do here yet, even once confirmed.') });
 const ConfirmInput = z.object({ digest: Digest.describe('The digest the review showed.') }).strict();
 const Confirmed = z.object({ activeVersion: z.number().int(), digest: z.string(), activatedAt: z.string() });
 
@@ -97,9 +99,13 @@ function dollars(uc: bigint) {
   const whole = uc / 100_000_000n, frac = (uc % 100_000_000n).toString().padStart(8, '0').replace(/0+$/, '').padEnd(2, '0');
   return `${whole}.${frac}`;
 }
-const limitsOf = (def: FlowDefinition, used: number) => {
-  const sendsPerEnrollment = estimatedMaxSends(def), maxSends = FLOW_LIMITS.pilotEnrollments * sendsPerEnrollment;
-  return { enrollments: { cap: FLOW_LIMITS.pilotEnrollments, used }, sendsPerEnrollment, maxSends, maxSpend: dollars(BigInt(maxSends) * RATES.emailUc) };
+const limitsOf = (def: FlowDefinition, counts: { active: number; daily: number }) => {
+  const sendsPerEnrollment = estimatedMaxSends(def), maxSends = FLOW_LIMITS.enrollmentsPerDay * sendsPerEnrollment;
+  return {
+    activeEnrollments: { cap: FLOW_LIMITS.activeEnrollments, used: counts.active },
+    dailyEnrollments: { cap: FLOW_LIMITS.enrollmentsPerDay, used: counts.daily },
+    sendsPerEnrollment, maxSends, maxSpend: dollars(BigInt(maxSends) * RATES.emailUc),
+  };
 };
 /** A step's values with its literals and fallbacks only: what anyone without a property gets. */
 const sampleValues = (step: FlowSendStep) => Object.fromEntries(Object.entries(step.variables).map(([name, binding]) => [name, 'literal' in binding ? binding.literal : binding.fallback]));
@@ -116,9 +122,11 @@ function emailView(step: FlowSendStep, copy: FlowTemplateCopy, topics: Readonly<
 const capsOf = (def: FlowDefinition) => ({ perContact24h: def.caps.perContact24h, perFlow24h: def.caps.perFlow24h });
 /** The flow's sender address and the footer's postal address (each email's sender name and reply-to are its own: emailView). */
 const senderOf = (shown: Shown) => ({ from: shown.definition.from, postalAddress: shown.postalAddress! });
-/** The pilot enrollments the workspace has used in all its flows, and this flow's enrollments still under way. */
+/** The workspace's active and UTC-day enrollment counts across all its flows, and this flow's open enrollments. */
 async function enrolled(db: DbExecutor, workspaceId: string, flowId: string) {
-  const { rows: [row] } = await db.execute<{ used: number; open: number }>(sql`SELECT coalesce((SELECT pilot_enrollments FROM flow_workspace_usage WHERE workspace_id = ${workspaceId}), 0)::int AS used,
+  const { rows: [row] } = await db.execute<{ active: number; daily: number; open: number }>(sql`SELECT
+    (SELECT count(*) FROM flow_enrollments WHERE workspace_id = ${workspaceId} AND ended_at IS NULL)::int AS active,
+    coalesce((SELECT CASE WHEN day = (statement_timestamp() AT TIME ZONE 'UTC')::date THEN daily_enrollments ELSE 0 END FROM flow_workspace_usage WHERE workspace_id = ${workspaceId}), 0)::int AS daily,
     (SELECT count(*) FROM flow_enrollments WHERE workspace_id = ${workspaceId} AND flow_id = ${flowId} AND ended_at IS NULL)::int AS open`);
   return row!;
 }
@@ -248,7 +256,7 @@ export function registerFlowActivation(app: App) {
       const [made] = await tx.insert(flowReviews).values({ workspaceId: a.workspaceId, id: id('frv'), flowId, kind: review.kind, revision: flow.revision, version: review.version, digest: review.digest,
         requester: await requesterOf(tx, a), expiresAt: sql`now() + make_interval(secs => ${FLOW_LIMITS.reviewMs / 1000})` }).returning();
       return { reviewId: made!.id, reviewUrl: reviewUrl(c.env.config.publicUrl, flowId, made!.id), expiresAt: isoTime(made!.expiresAt)!, digest: review.digest,
-        firstSubjects: firstSubjects(review.definition, review.templates), limits: limitsOf(review.definition, (await enrolled(tx, a.workspaceId, flowId)).used), caps: capsOf(review.definition), estimatedReach: null };
+        firstSubjects: firstSubjects(review.definition, review.templates), limits: limitsOf(review.definition, await enrolled(tx, a.workspaceId, flowId)), caps: capsOf(review.definition), estimatedReach: null };
     });
     // Beside the stored answer, so a replay says what is true now.
     return c.json({ ...result, ...sendsNote(c.env.config) }, 202);
@@ -264,7 +272,7 @@ export function registerFlowActivation(app: App) {
       requestedAt: isoTime(review.createdAt)!, expiresAt: isoTime(review.expiresAt)!, digest: review.digest };
     if (!shown) return c.json({ ...facts, steps: [] }, 200);
     const def = shown.definition, counts = await enrolled(c.env.db, a.workspaceId, flowId);
-    return c.json({ ...facts, ...senderOf(shown), trigger: { type: def.trigger.type, name: def.trigger.name }, caps: capsOf(def), steps: pathSteps(shown), limits: limitsOf(def, counts.used), enrolledNow: counts.open }, 200);
+    return c.json({ ...facts, ...senderOf(shown), trigger: { type: def.trigger.type, name: def.trigger.name }, caps: capsOf(def), steps: pathSteps(shown), limits: limitsOf(def, counts), enrolledNow: counts.open, ...sendsNote(c.env.config) }, 200);
   });
 
   app.openapi(createRoute({ method: 'get', path: '/v1/flows/{id}/approvals/{reviewId}/emails/{node}', operationId: 'getFlowActivationReviewEmail', tags, security: dashboard, summary: 'Get a flow activation review email',

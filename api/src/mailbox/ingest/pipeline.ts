@@ -1,8 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { receivedMailStore, withMailObjects } from '../objects.js';
-import {mimeIndex} from '../mime-index.js';
+import {mimeIndex, type MimePart} from '../mime-index.js';
 import {wirePreview} from '../../protocol/preview.js';
-import { headWorkspaceRaw, transferWorkspaceRaw, PARSE_LIMIT, type RawObjectHead } from '../mime.js';
+import { headWorkspaceRaw, readWorkspaceRawRange, transferWorkspaceRaw, PARSE_LIMIT, RAW_MESSAGE_LIMIT, type RawObjectHead } from '../mime.js';
+import { canLiftLargeMime, decodeLiftedStream, LARGE_MIME_BASE_BYTES, matchLiftedAttachments, MAX_MIME_ATTACHMENTS, scanLargeMime, type LiftedPart } from '../mime-lift.js';
+import { reserveMemory, runInMemoryScope, withMemory } from '../../core/isolate-memory.js';
 import { matchRouting, plusBase } from '../routing-match.js';
 import { storeNotice, wakeTargets } from '../inboxes/wake.js';
 import { storeIncoming, storeIncomingBatch, type Incoming, type IncomingBatchEntry } from './store.js';
@@ -32,7 +34,7 @@ const PARSE_LINE_LIMIT = 120_000; // Covers a full 6 MiB PARSE_LIMIT base64 mess
 const PARSE_ESCAPE_LIMIT = 131_072; // PostalMime escapeHtml expands [<>"'?&] 6x with per-match callbacks.
 const DEGRADED_PARSE_LIMIT = 256 * 1024; // Raw byte cap if postal-mime's internal hook is unavailable.
 const BODY_LIMIT = 1_000_000;
-const MAX_ATTACHMENTS = 100; // More parts would exhaust the Worker subrequest budget; the message is stored without them.
+const MAX_ATTACHMENTS = MAX_MIME_ATTACHMENTS; // More parts would exhaust the Worker subrequest budget; the message is stored without them.
 export const HEADER_LIMIT = 64 * 1024;
 const INGEST_OUTAGE_MS = 48 * 3600_000; // Below the 3-day staging lifecycle (mail-controls.ts), with a day to spare.
 
@@ -146,7 +148,7 @@ export type ParsedMailBody = {
   sentAt: string | null;
 };
 /** Shared parsed-body projection used by inbound receipt ingest and IMAP APPEND. */
-export function extractParsedBody(email: Email | null, raw: Uint8Array | null, skipAttachments = false): ParsedMailBody {
+export function extractParsedBody(email: Email | null, raw: Uint8Array | null, skipAttachments = false, index?: MimePart | null): ParsedMailBody {
   const status = email ? 'received' : 'unparsed';
   // Withhold quoted forward stop tokens before capping or building the snippet so readers never see them (or a prefix).
   const text = cap(email?.text ? sealStopTokens(email.text) : email?.text), html = cap(email?.html ? sealStopTokens(email.html) : email?.html);
@@ -160,7 +162,7 @@ export function extractParsedBody(email: Email | null, raw: Uint8Array | null, s
     html: html.value,
     snippet: snippetOf(text.value, html.value),
     bodyTruncated: text.truncated || html.truncated || status === 'unparsed' || skipAttachments,
-    mime: email && raw ? mimeIndex(raw) : null,
+    mime: email ? (index !== undefined ? index : raw ? mimeIndex(raw) : null) : null,
     headers: headersOf(email),
     status,
     inReplyTo: normalizeMessageId(email?.inReplyTo),
@@ -509,6 +511,87 @@ export async function parseInboundMime(raw: Uint8Array, mode:'receipt'|'submissi
   catch { if(submission && performance.now()>=budget.deadline)throw new ApiError(503,'MIME_BUSY','Submission parser timed out.',undefined,true);return null; }
 }
 
+const isMemoryBusy = (error: unknown) => error instanceof ApiError && (error.code === 'ISOLATE_MEMORY_BUSY' || error.code === 'MEMORY_CONCURRENCY_LIMIT');
+const LARGE_MIME_WAIT_MS = 5_000;
+const MiB = 1024 * 1024;
+export type LargeParsedMime = { mail: Email; index: MimePart; lifted: (LiftedPart | null)[] };
+/**
+ * Parses a > PARSE_LIMIT (up to RAW_MESSAGE_LIMIT = 40 MiB) Bcc-scrubbed inbound message in bounded memory by scanning
+ * the wire stream into a <= PARSE_LIMIT skeleton with attachments >= 64 KiB lifted out, then parsing only the skeleton
+ * with parseInboundMime. Peak reservation: 4 MiB for typical small-body mail; at most skeleton * 6 + 4 MiB (40 MiB for
+ * a 6 MiB skeleton, inside isolateWorkingBytes = 64 MiB and maxWorkspaceBytes = 60 MiB). Returns null (caller stores as
+ * unparsed) on un-liftable/malformed structure, > MAX_ATTACHMENTS, or isolate memory pressure; throws only on I/O errors.
+ */
+export async function parseLargeInboundMime(input: {
+  prefix: Uint8Array;
+  sizeBytes: number;
+  readRange: (offset: number, length: number) => Promise<ReadableStream<Uint8Array>>;
+  workspaceId?: string;
+}): Promise<LargeParsedMime | null> {
+  if (input.sizeBytes > RAW_MESSAGE_LIMIT) return null;
+  if (canLiftLargeMime(input.prefix, HEADER_LIMIT) === null) return null;
+  const fallback = (reason: 'memory' | 'structure') => {
+    log('info', { code: 'MAILBOX_LARGE_MIME_UNPARSED', reason, ...(input.workspaceId && { workspaceId: input.workspaceId }), sizeBytes: input.sizeBytes });
+    return null;
+  };
+  let lease: Awaited<ReturnType<typeof reserveMemory>>;
+  try {
+    lease = await reserveMemory(LARGE_MIME_BASE_BYTES, { route: 'mailbox.ingest.large', workspaceId: input.workspaceId, maxWaitMs: LARGE_MIME_WAIT_MS });
+  } catch (error) {
+    if (isMemoryBusy(error)) return fallback('memory');
+    throw error;
+  }
+  let held = LARGE_MIME_BASE_BYTES, memoryDenied = false;
+  try {
+    const scanInput = {
+      prefix: input.prefix,
+      sizeBytes: input.sizeBytes,
+      readRange: input.readRange,
+      onProgress: () => lease.touch(),
+      options: {
+        skeletonLimit: PARSE_LIMIT,
+        maxAttachments: MAX_ATTACHMENTS,
+        maxDepth: MIME_DEPTH,
+        maxRfc822Depth: 4,
+        maxNodes: 200,
+        maxHeaderBytes: HEADER_LIMIT,
+        maxHeaderLines: HEADER_LINES,
+        maxTotalHeaderBytes: TOTAL_HEADER_LIMIT,
+        maxTotalHeaderLines: TOTAL_HEADER_LINES,
+        hashLifted: true,
+        requireLiftableRoot: true,
+        onSkeletonGrow: (bytes: number) => {
+          // 2x covers the 64 KiB slabs plus the contiguous skeleton buffer during finish(), plus 2 MiB scratch/chunk.
+          const need = Math.max(LARGE_MIME_BASE_BYTES, bytes * 2 + 2 * MiB);
+          if (need <= held) return true;
+          if (!lease.tryResize(need)) { memoryDenied = true; return false; }
+          held = need;
+          return true;
+        },
+      },
+    };
+    input.prefix = new Uint8Array(0);
+    const scanned = await scanLargeMime(scanInput);
+    if (!scanned) return fallback(memoryDenied ? 'memory' : 'structure');
+    // PostalMime peaks around 5.3x on a 6 MiB HTML skeleton (measured ~31.5 MiB); reserve 6x + 4 MiB (max 40 MiB).
+    const parseNeed = Math.max(LARGE_MIME_BASE_BYTES, scanned.skeleton.byteLength * 6 + 4 * MiB);
+    if (parseNeed > held) {
+      if (!lease.tryResize(parseNeed)) return fallback('memory');
+      held = parseNeed;
+    }
+    let skeleton: Uint8Array | null = scanned.skeleton;
+    scanned.skeleton = new Uint8Array(0);
+    const mail = await runInMemoryScope(held, () => parseInboundMime(skeleton!), () => lease.touch());
+    skeleton = null;
+    if (!mail) return fallback('structure');
+    const lifted = matchLiftedAttachments(mail, scanned.lifted, scanned.nonce, MAX_ATTACHMENTS);
+    if (!lifted) return fallback('structure');
+    return { mail, index: scanned.index, lifted };
+  } finally {
+    lease.release();
+  }
+}
+
 // A terminal write settles the receipt only as this attempt claimed it: still pending, with the same
 // recipients. A reopen while the job ran holds the receipt until the job ends (155), and a stale or
 // lapsed attempt must not retire the newer recipients. A failure also names the claim (settled_by):
@@ -758,8 +841,92 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
   const copyRaw=(key:string,kind:'raw'|'kept',to:typeof store)=>transferWorkspaceRaw(s3,receipt.region,receipt.bucket,sourceKey,key,receipt.recipients,kind,head,to.r2?to.objects:undefined);
   const started=performance.now();
   const copied=await copyRaw(store.rawKey,p.initiallyKept?'kept':'raw',store).catch(error=>{throw mapS3ReadError(rewritten(error,p.notAfter));});
-  const rawMs=performance.now()-started,{bytes:raw,sizeBytes}=copied;
-  const email = copied.large ? null : await parseInboundMime(raw);
+  const rawMs=performance.now()-started,{sizeBytes,large:isLarge}=copied;
+  let raw:Uint8Array=copied.bytes;
+  const removed=head.size-sizeBytes;
+  const readRange=async(offset:number,length:number):Promise<ReadableStream<Uint8Array>>=>{
+    if(store.r2){
+      const stream=await store.objects.get(store.rawKey,{offset,length});
+      if(!stream)throw new Error('Missing mail object range');
+      return stream;
+    }
+    return readWorkspaceRawRange(s3,receipt.bucket,sourceKey,head,offset+removed,length);
+  };
+  let largeParsed:LargeParsedMime|null=null;
+  let email:Email|null;
+  if(isLarge){
+    const liftHeaderEnd=canLiftLargeMime(raw,HEADER_LIMIT);
+    if(liftHeaderEnd!==null){
+      const scanInput={prefix:raw,sizeBytes,readRange,workspaceId};
+      // Keep only the root header block (<= 64 KiB) and 16 KiB wirePreview prefix so the 2 MiB scrub buffer can be GC'd.
+      raw=raw.slice(0,Math.min(raw.byteLength,Math.max(liftHeaderEnd,16384)));
+      copied.bytes=raw;
+      largeParsed=await parseLargeInboundMime(scanInput).catch(error=>{throw mapS3ReadError(rewritten(error,p.notAfter));});
+    }
+    email=largeParsed?.mail??null;
+  } else {
+    email=await parseInboundMime(raw);
+  }
+
+  // Attachments are uploaded before the database commit with deterministic keys, so retries overwrite rather than duplicate.
+  const attachments: (typeof mailAttachments.$inferInsert)[] = [];
+  let skipAttachments = (email?.attachments.length ?? 0) > MAX_ATTACHMENTS;
+  if (skipAttachments) log('warn', { code: 'MAILBOX_ATTACHMENTS_SKIPPED', count: email!.attachments.length, limit: MAX_ATTACHMENTS });
+  // Project (and seal/cap) the body before streaming large attachments so uncapped PostalMime strings can be freed.
+  let body = extractParsedBody(email, isLarge ? null : raw, skipAttachments, largeParsed?.index);
+  if (largeParsed && email) { email.text = undefined; email.html = undefined; }
+  const parts = skipAttachments ? [] : email?.attachments ?? [];
+  let uploadStarted = false;
+  const uploadParts = async () => {
+    uploadStarted = true;
+    // Stable on retry. Reopening a processed receipt strictly grows its envelope, so a
+    // cleanup already tagging the old batch can never touch the newly published keys.
+    const batch=parts.length ? await digest(JSON.stringify([messageRowId,receipt.createdAt,receipt.recipients,...(store.r2?[store.bucket]:[])])) : null;
+    const ids=await Promise.all(parts.map(async(_,i)=>`matt_${(await digest(`${messageRowId}:${i}`)).slice(0,32)}`));
+    const keys=ids.map(id=>store.fileKey(batch!,id));
+    if(keys.length)await runtime.db.execute(sql`INSERT INTO mail_candidate_uploads(batch,workspace_id,ses_message_id,bucket,region,message_id,keys) VALUES(${batch},${workspaceId},${sesMessageId},${store.bucket},${receipt.region},${messageRowId},ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::jsonb))) ON CONFLICT(batch) DO UPDATE SET check_at=now()+interval '1 hour'`);
+    for (const [index, part] of parts.entries()) {
+      const key = keys[index]!;
+      const contentType = /^[\w.+-]+\/[\w.+-]+$/.test(part.mimeType) ? part.mimeType : 'application/octet-stream';
+      const lifted = largeParsed?.lifted[index] ?? null;
+      let attSize: number, sha256: string, payload: Parameters<typeof store.objects.put>[1];
+      if (lifted) {
+        payload = lifted.decodedSize === 0
+          ? new Uint8Array(0)
+          : { stream: decodeLiftedStream(await readRange(lifted.bodyStart, lifted.bodyEnd - lifted.bodyStart), lifted), length: lifted.decodedSize, sha256: lifted.sha256 };
+        attSize = lifted.decodedSize;
+        sha256 = lifted.sha256;
+      } else {
+        const bytes = part.content instanceof ArrayBuffer ? part.content : typeof part.content === 'string' ? new TextEncoder().encode(part.content).buffer as ArrayBuffer : (part.content.buffer as ArrayBuffer).slice(part.content.byteOffset, part.content.byteOffset + part.content.byteLength);
+        payload = new Uint8Array(bytes);
+        attSize = bytes.byteLength;
+        sha256 = hex(await crypto.subtle.digest('SHA-256', bytes));
+        if (largeParsed) part.content = new ArrayBuffer(0);
+      }
+      await store.objects.put(key, payload, contentType);
+      attachments.push({ id: ids[index]!, workspaceId, messageId: messageRowId, filename: (part.filename ?? `attachment-${index + 1}`).slice(0, 255), contentType, sizeBytes: attSize, contentId: normalizeMessageId(part.contentId), disposition: part.disposition === 'inline' || part.related ? 'inline' as const : 'attachment' as const, sha256, bucket: store.bucket, storageKey: key });
+    }
+  };
+  try {
+    if (largeParsed && parts.length) {
+      const inlineBytes = parts.reduce((sum, part, i) => sum + (largeParsed!.lifted[i] ? 0 : typeof part.content === 'string' ? part.content.length * 2 : part.content.byteLength), 0);
+      const retained = ((body.text?.length ?? 0) + (body.html?.length ?? 0)) * 2 + inlineBytes;
+      await withMemory(retained + LARGE_MIME_BASE_BYTES, uploadParts, { route: 'mailbox.ingest.large', workspaceId, maxWaitMs: LARGE_MIME_WAIT_MS });
+    } else {
+      await uploadParts();
+    }
+  } catch (error) {
+    if (largeParsed && !uploadStarted && isMemoryBusy(error)) {
+      log('info', { code: 'MAILBOX_LARGE_MIME_UNPARSED', reason: 'memory', workspaceId, sizeBytes });
+      email = null; largeParsed = null; skipAttachments = false; body = extractParsedBody(null, null);
+    } else {
+      const mapped = rewritten(error, p.notAfter);
+      if (mapped instanceof ModuleLoadError || (mapped instanceof ApiError && mapped.code === 'RAW_MESSAGE_MISSING')) throw mapped;
+      if (mapped instanceof Error && mapped.name==='AccessDenied') throw new ApiError(403,'MAILBOX_ATTACHMENT_ACCESS_DENIED','Access to mailbox attachment storage was denied.');
+      throw new ApiError(503, 'MAILBOX_ATTACHMENT_UPLOAD_FAILED', 'An attachment could not be stored in S3; retrying.', undefined, true);
+    }
+  }
+
   const common = notification.mail?.commonHeaders ?? {};
   const commonFrom = common.from?.[0] && withinFieldLimit(common.from[0]) ? flatten(addressParser(common.from[0]))[0] : undefined;
   const from = flatten(email?.from)[0] ?? { name: null, address: (commonFrom?.address ?? notification.mail?.source ?? '').trim().toLowerCase() };
@@ -770,33 +937,6 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
   const dmarcDomainMatches = !checkedDomain || checkedDomain === fromDomain;
   const authVerdicts = dmarcDomainMatches || verdicts.dmarc !== 'PASS' ? verdicts : { ...verdicts, dmarc: 'FAIL' };
   const verifiedFrom = !!p.sesTimestamp && authenticatedFrom(email, from.address, notification.mail, authVerdicts, ownMx);
-
-  // Attachments are uploaded before the database commit with deterministic keys, so retries overwrite rather than duplicate.
-  const attachments: (typeof mailAttachments.$inferInsert)[] = [];
-  const skipAttachments = (email?.attachments.length ?? 0) > MAX_ATTACHMENTS;
-  if (skipAttachments) log('warn', { code: 'MAILBOX_ATTACHMENTS_SKIPPED', count: email!.attachments.length, limit: MAX_ATTACHMENTS });
-  const parts = skipAttachments ? [] : email?.attachments ?? [];
-  try {
-    // Stable on retry. Reopening a processed receipt strictly grows its envelope, so a
-    // cleanup already tagging the old batch can never touch the newly published keys.
-    const batch=parts.length ? await digest(JSON.stringify([messageRowId,receipt.createdAt,receipt.recipients,...(store.r2?[store.bucket]:[])])) : null;
-    const ids=await Promise.all(parts.map(async(_,i)=>`matt_${(await digest(`${messageRowId}:${i}`)).slice(0,32)}`));
-    const keys=ids.map(id=>store.fileKey(batch!,id));
-    if(keys.length)await runtime.db.execute(sql`INSERT INTO mail_candidate_uploads(batch,workspace_id,ses_message_id,bucket,region,message_id,keys) VALUES(${batch},${workspaceId},${sesMessageId},${store.bucket},${receipt.region},${messageRowId},ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::jsonb))) ON CONFLICT(batch) DO UPDATE SET check_at=now()+interval '1 hour'`);
-    for (const [index, part] of parts.entries()) {
-      const bytes = part.content instanceof ArrayBuffer ? part.content : typeof part.content === 'string' ? new TextEncoder().encode(part.content).buffer as ArrayBuffer : (part.content.buffer as ArrayBuffer).slice(part.content.byteOffset, part.content.byteOffset + part.content.byteLength);
-      const key = keys[index]!;
-      const contentType = /^[\w.+-]+\/[\w.+-]+$/.test(part.mimeType) ? part.mimeType : 'application/octet-stream';
-      await store.objects.put(key, new Uint8Array(bytes), contentType);
-      attachments.push({ id: ids[index]!, workspaceId, messageId: messageRowId, filename: (part.filename ?? `attachment-${index + 1}`).slice(0, 255), contentType, sizeBytes: bytes.byteLength, contentId: normalizeMessageId(part.contentId), disposition: part.disposition === 'inline' || part.related ? 'inline' as const : 'attachment' as const, sha256: hex(await crypto.subtle.digest('SHA-256', bytes)), bucket: store.bucket, storageKey: key });
-    }
-  } catch (error) {
-    if (error instanceof ModuleLoadError) throw error;
-    if (error instanceof Error && error.name==='AccessDenied') throw new ApiError(403,'MAILBOX_ATTACHMENT_ACCESS_DENIED','Access to mailbox attachment storage was denied.');
-    throw new ApiError(503, 'MAILBOX_ATTACHMENT_UPLOAD_FAILED', 'An attachment could not be stored in S3; retrying.', undefined, true);
-  }
-
-  const body = extractParsedBody(email, raw, skipAttachments);
   const status = body.status;
   const toList = capAddresses(flatten(email?.to)), ccList = capAddresses(flatten(email?.cc));
   if (toList.count > INBOUND_ADDRESS_STORE_LIMIT) verdicts.toCount = toList.count;

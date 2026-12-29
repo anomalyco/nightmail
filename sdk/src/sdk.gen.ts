@@ -1272,7 +1272,7 @@ export const listFlows = <ThrowOnError extends boolean = false>(options?: Option
 /**
  * Create a flow
  *
- * Save a new draft flow. The definition is stored as sent, even if it is incomplete; validateFlow and simulateFlow judge it, and it goes live only when a person approves it. A workspace keeps at most 20 flows.
+ * Save a new draft flow. The definition is stored as sent, even if it is incomplete; validateFlow and simulateFlow judge it, and it goes live only when a person approves it. A workspace keeps at most 100 flows.
  */
 export const createFlow = <ThrowOnError extends boolean = false>(options: Options<CreateFlowData, ThrowOnError>): RequestResult<CreateFlowResponses, CreateFlowErrors, ThrowOnError> => (options.client ?? client).post<CreateFlowResponses, CreateFlowErrors, ThrowOnError>({
     security: [
@@ -1587,7 +1587,7 @@ export const sendFlowTestEmail = <ThrowOnError extends boolean = false>(options:
 /**
  * Get flow stats
  *
- * Per step of one version (the live one, or version): how many of the enrollments on that version reached it, are still at it, skipped it, by reason, and while flows do not send are parked at it (the people a send step would email wait there). The enrollment totals cover the whole flow, and the pilot count (at most 30) the workspace. An event that enrolled nobody (such as already_entered) says why in its own response and is not counted.
+ * Per step of one version (the live one, or version): how many of the enrollments on that version reached it, are still at it, skipped it, by reason, and while flows do not send are parked at it (the people a send step would email wait there). The enrollment totals cover the whole flow, and usage covers the workspace (at most 10,000 active and 1,000 a UTC day). An event that enrolled nobody (such as already_entered) says why in its own response and is not counted.
  */
 export const getFlowStats = <ThrowOnError extends boolean = false>(options: Options<GetFlowStatsData, ThrowOnError>): RequestResult<GetFlowStatsResponses, GetFlowStatsErrors, ThrowOnError> => (options.client ?? client).get<GetFlowStatsResponses, GetFlowStatsErrors, ThrowOnError>({
     security: [

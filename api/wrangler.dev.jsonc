@@ -67,7 +67,7 @@
     "NO_DOMAIN_REMINDER": "off",
     // Flows (src/flows/): automated mail an app's events start. Off: every flows route answers 404 and MCP lists none of
     // its tools. Turning it on is a pull request that changes this line.
-    "NIGHTMAIL_FLOWS": "off",
+    "NIGHTMAIL_FLOWS": "on",
     // Senders (src/senders/): sub-tenants inside a workspace, each with its own daily limit carved from the workspace's.
     // Off: every senders route answers 404, MCP lists none of their tools and no send is judged by them. Turning it on is
     // a pull request that changes this line.

@@ -1,16 +1,19 @@
 /**
- * Flows (automations), first release: every number the pilot is held to, in one place. They are code, not settings: a
+ * Flows (automations): every limit a workspace and flow are held to, in one place. They are code, not settings: a
  * change is a pull request. The switch itself is NIGHTMAIL_FLOWS (config.ts); with it off none of this is reachable.
  */
 export const FLOW_LIMITS = {
   /** A flow definition. */
-  definitionBytes: 64 * 1024, steps: 8, sends: 3,
+  definitionBytes: 64 * 1024, steps: 25, sends: 10,
   /** One wait step, and a whole run from entry to exit. */
   waitMinMs: 60_000, waitMaxMs: 30 * 86_400_000, runMaxMs: 90 * 86_400_000,
   /** Flows a workspace may keep, and active flows one event name may start. */
-  flowsPerWorkspace: 20, flowsPerTrigger: 10,
-  /** The pilot: enrollments a workspace gets in total, across all its flows and for life (deleting never gives one back). */
-  pilotEnrollments: 30,
+  flowsPerWorkspace: 100, flowsPerTrigger: 10,
+  /** Open enrollments a workspace may hold at once across all its flows (ending a run or deleting a contact frees one). */
+  activeEnrollments: 10_000,
+  /** New enrollments a workspace may start per UTC day across all its flows (deleting a contact does not refund today's count).
+   *  Actual sends remain separately bounded by send_admission, standing, ramp, screening, billing and each flow's caps. */
+  enrollmentsPerDay: 1_000,
   /** How long a send step's email decided but refused for now (a held or paused workspace, an exhausted limit or
    *  balance) waits before it is not sent: long enough for a hold that needs a person, short enough that an email
    *  frozen when it was decided is not sent weeks stale. */

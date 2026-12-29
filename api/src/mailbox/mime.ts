@@ -7,6 +7,7 @@ const loadS3Commands = lazyModule(() => import('@aws-sdk/client-s3'));
 
 const MiB=1024*1024, PREFIX=2*MiB, FIRST_PART=5.25*MiB;
 export const PARSE_LIMIT=6*MiB;
+export const RAW_MESSAGE_LIMIT=40*MiB;
 
 // One top-level header field, with its folds: the first 12 characters of its name in lower case, and its text (latin1) on demand.
 type HeaderField = { name: string; size: number; firstLine: () => string; text: () => string };
@@ -82,9 +83,28 @@ export async function headWorkspaceRaw(client: S3Client, bucket: string, source:
   const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: source }));
   if (head.ContentLength === undefined || !head.ETag) throw new Error('Raw message metadata unavailable');
   if (etag && head.ETag !== etag) throw new ApiError(409, 'MAILBOX_STAGING_CHANGED', 'The recovered message no longer matches the inspected object.');
-  if (head.ContentLength > 40 * MiB) throw new ApiError(413, 'RAW_MESSAGE_TOO_LARGE', 'The raw message exceeds 40 MiB.');
+  if (head.ContentLength > RAW_MESSAGE_LIMIT) throw new ApiError(413, 'RAW_MESSAGE_TOO_LARGE', 'The raw message exceeds 40 MiB.');
   if (notAfter && !(head.LastModified && head.LastModified <= notAfter)) throw new ApiError(404, 'RAW_MESSAGE_MISSING', 'The staging object is missing.');
   return { size: head.ContentLength, etag: head.ETag, ...(notAfter && { notAfter }) };
+}
+
+/** Stream a bounded byte range of an already-inspected staging object, pinned to its ETag with identity encoding. */
+export async function readWorkspaceRawRange(client: S3Client, bucket: string, source: string, head: RawObjectHead, start: number, length: number): Promise<ReadableStream<Uint8Array>> {
+  const end = start + length;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(length) || start < 0 || length <= 0 || end > head.size) {
+    throw new Error('Invalid S3 range');
+  }
+  const { GetObjectCommand } = await loadS3Commands();
+  const object = await client.send(new GetObjectCommand({
+    Bucket: bucket, Key: source, IfMatch: head.etag,
+    ...(head.notAfter && { IfUnmodifiedSince: head.notAfter }),
+    ResponseContentEncoding: 'identity',
+    Range: `bytes=${start}-${end - 1}`,
+  }));
+  if (!object.Body || object.ContentRange !== `bytes ${start}-${end - 1}/${head.size}`) {
+    throw new Error('Expected a bounded S3 range response');
+  }
+  return object.Body.transformToWebStream() as ReadableStream<Uint8Array>;
 }
 
 /** Read, scrub blind headers, and store an already-inspected and byte-reserved staging object. */

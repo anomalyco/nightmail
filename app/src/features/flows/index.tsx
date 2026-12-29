@@ -186,7 +186,7 @@ function FlowBody({ flow }: { flow: Flow }) {
   const short = (at: string) => shortDate(at)
   const when = live ? `Version ${live.version} · ${phone ? short(live.publishedAt) : date(live.publishedAt)}` : `Edited ${phone ? short(flow.updatedAt) : date(flow.updatedAt)}`
   const resuming = flow.state === 'paused' && !flow.pendingReview && 'Resuming needs a new review'
-  const inIt = live && (stats.data ? peopleText(stats.data.enrollments.active, stats.data.pilot.used, stats.data.pilot.cap) : <SkeletonText width={220} lineHeight={16} />)
+  const inIt = live && (stats.data ? peopleText(stats.data.enrollments.active, stats.data.usage.daily.used, stats.data.usage.daily.cap) : <SkeletonText width={220} lineHeight={16} />)
   const review = flow.pendingReview && canAdminister ? <ButtonLink variant="primary" to={`${flowPath(flow.id)}/review/${encodeURIComponent(flow.pendingReview.id)}`}>{reviewLabel(flow.pendingReview.kind, Boolean(live))}</ButtonLink> : null
   const badge = <StatusBadge status={status(flow.state)} />, pausable = flow.state === 'active' && canAdminister
   // On a phone the status goes under the title and at most one button shows: the waiting review's, with Pause in the
@@ -295,13 +295,15 @@ function ReviewBody({ review, live }: { review: FlowReview; live: boolean }) {
     <FlowGraph label="Steps" nodes={reviewed.nodes} end={reviewGraph.end} />
     <div className="flow-page__lines">
       {review.caps && <p className="flow-page__line">{capsText(review.caps)}</p>}
-      {limits && <p className="flow-page__line">{peopleText(review.enrolledNow ?? 0, limits.enrollments.used, limits.enrollments.cap)}</p>}
+      {limits && <p className="flow-page__line">{peopleText(review.enrolledNow ?? 0, limits.dailyEnrollments.used, limits.dailyEnrollments.cap)}</p>}
       {keeps && <p className="flow-page__line">People in it keep their version</p>}
       <p className="flow-page__line">Asked by <AskedBy {...review.requestedBy} /> · expires {relativeTime(review.expiresAt)}</p>
     </div>
     {actions}
     {shown && <EmailDialog email={shown} from={review.from} onClose={() => setViewing(null)} queryKey={['flow-review-email', review.flowId, review.id, shown.node]} read={signal => flowsApi.reviewEmail(review.flowId, review.id, shown.node, signal)} />}
     <ConfirmDialog className="flow-confirm" open={confirming} onOpenChange={setConfirming} returnFocus={opener} title={`${verb} ${review.flowName}?`} confirmLabel={verb} onConfirm={activate}
-      description={review.kind === 'resume' ? 'People in it move again. Nothing is sent.' : 'People who trigger it enter the flow. Nothing is sent.'} />
+      description={review.note
+        ? (review.kind === 'resume' ? 'People in it move again. Nothing is sent.' : 'People who trigger it enter the flow. Nothing is sent.')
+        : (review.kind === 'resume' ? 'People in it move again and receive its emails.' : 'People who trigger it enter the flow and receive its emails.')} />
   </div>
 }

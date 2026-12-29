@@ -74,8 +74,8 @@ export function registerFlows(app: App) {
     description: 'The JSON Schema of exactly the flow definitions this release accepts, the limits a flow is held to, and an example to start from.',
     responses: { 200: response(FlowSchemaResult), ...errors } }), c => {
     actor(c);
-    const { definitionBytes, steps, sends, waitMinMs, waitMaxMs, runMaxMs, flowsPerWorkspace, flowsPerTrigger, pilotEnrollments } = FLOW_LIMITS;
-    return c.json({ schemaVersion: 1 as const, definition: flowJsonSchema(), limits: { definitionBytes, steps, sends, waitMinMs, waitMaxMs, runMaxMs, flowsPerWorkspace, activeFlowsPerEvent: flowsPerTrigger, pilotEnrollments }, ...sendsNote(c.env.config), example: flowExample() }, 200);
+    const { definitionBytes, steps, sends, waitMinMs, waitMaxMs, runMaxMs, flowsPerWorkspace, flowsPerTrigger, activeEnrollments, enrollmentsPerDay } = FLOW_LIMITS;
+    return c.json({ schemaVersion: 1 as const, definition: flowJsonSchema(), limits: { definitionBytes, steps, sends, waitMinMs, waitMaxMs, runMaxMs, flowsPerWorkspace, activeFlowsPerEvent: flowsPerTrigger, activeEnrollments, enrollmentsPerDay }, ...sendsNote(c.env.config), example: flowExample() }, 200);
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/flows', operationId: 'createFlow', tags, security, summary: 'Create a flow',
     description: `Save a new draft flow. The definition is stored as sent, even if it is incomplete; validateFlow and simulateFlow judge it, and it goes live only when a person approves it. A workspace keeps at most ${FLOW_LIMITS.flowsPerWorkspace} flows.`,
