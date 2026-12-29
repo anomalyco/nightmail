@@ -53,6 +53,8 @@ export type CopySnapshot = {
   /** The original's References, without angle brackets, oldest first. */
   references: string[];
   subject: string;
+  /** MCP receiving-grant IDs that authorized the forward (or setup test) that produced this copy. */
+  grants?: string[];
 };
 
 export type RelayRecipients = { to: string[]; cc: string[]; /** More than 50 in all: nothing is sent. */ over: boolean };

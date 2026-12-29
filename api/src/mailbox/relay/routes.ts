@@ -28,7 +28,7 @@ export const ReplyForwarding = z.object({
     .describe('Why the last reply to a test did not turn the switch on. null when none failed.'),
   nextStep: z.string().describe('What to do next, for people and agents.'),
 }).openapi('EndpointReplyForwarding');
-type Row = { id: string; key: string; type: string; verified: boolean; paused: boolean; declined_at: string | null; encrypted_target: string; request_from: string | null; status: 'off' | 'testing' | 'on'; test_copy: string | null; test_at: string | null;
+type Row = { id: string; key: string; type: string; verified: boolean; paused: boolean; reconfirm: boolean; declined_at: string | null; encrypted_target: string; request_from: string | null; status: 'off' | 'testing' | 'on'; test_copy: string | null; test_at: string | null;
   failure: { code: string; at: string } | null; test_from: string | null };
 
 /** What to fix, by the reason the reply to a test was refused. */
@@ -50,7 +50,7 @@ async function view(c: Ctx, w: string, row: Row): Promise<z.infer<typeof ReplyFo
     : `Off. Turn it on with setEndpointReplyForwarding { "enabled": true }: ${recipient} gets one test email to reply to.`;
   return { status: row.status, address: row.status === 'off' ? null : row.test_from, recipient, testSentAt: isoTime(row.test_at), failure, nextStep };
 }
-const select = (w: string, name: string) => sql`SELECT h.id,h.key,h.type,h.verified,h.paused,h.declined_at,h.encrypted_target,h.request_from,h.relay_replies_status AS status,h.relay_replies_test_copy AS test_copy,h.relay_replies_test_at AS test_at,
+const select = (w: string, name: string) => sql`SELECT h.id,h.key,h.type,h.verified,h.paused,h.reconfirm,h.declined_at,h.encrypted_target,h.request_from,h.relay_replies_status AS status,h.relay_replies_test_copy AS test_copy,h.relay_replies_test_at AS test_at,
   h.relay_replies_failure AS failure,(SELECT c.business_address FROM mail_forward_copies c WHERE c.workspace_id=h.workspace_id AND c.endpoint_id=h.id AND c.is_setup_test ORDER BY c.created_at DESC LIMIT 1) AS test_from
   FROM mailbox_webhooks h WHERE h.workspace_id=${w} AND h.key=${name}`;
 async function find(db: DbExecutor, w: string, name: string) {
@@ -89,17 +89,18 @@ async function buildTestMessage(c: Ctx, db: DbExecutor, w: string, row: Row) {
   return { recipient, box, from, copyId, testMsg };
 }
 async function startTest(c: Ctx, tx: DbExecutor, w: string, row: Row, prescreen?: Prescreen) {
-  if (!row.verified || row.declined_at || row.paused) throw new ApiError(409, 'FORWARD_NOT_CONFIRMED', 'Reply forwarding needs a forward its recipient has allowed and that is not paused.');
+  if (!row.verified || row.declined_at || row.paused || row.reconfirm) throw new ApiError(409, 'FORWARD_NOT_CONFIRMED', 'Reply forwarding needs a forward its recipient has allowed and that is not paused.');
   const other = await relayConflict(tx, w, row.id);
   if (other) throw new ApiError(409, 'REPLY_FORWARDING_CONFLICT', `${other.key ?? 'Another forward'} already has replies on for an address this forward is on. Only one forward per address can: turn it off there first.`);
   if (!await relayCharge(tx, w, 'relay-test-hourly:' + row.id, TESTS_PER_HOUR, 'hour')) throw new ApiError(429, 'REPLY_TEST_LIMIT', `At most ${TESTS_PER_HOUR} test emails per forward per hour.`, undefined, true);
   const { recipient, box, from, copyId, testMsg } = await buildTestMessage(c, tx, w, row);
   const sent = box ? await sendFromMailbox(c.env, tx, { ...testMsg, mailbox: box, prescreen }) : await sendFromDomain(c.env, tx, { ...testMsg, prescreen });
-  const snapshot = { from, replyTo: [], to: [recipient], cc: [], bccOnly: false, messageId: null, references: [], subject: '' };
+  const grantId = c.get('actor').grantId;
+  const snapshot = { from, replyTo: [], to: [recipient], cc: [], bccOnly: false, messageId: null, references: [], subject: '', ...(grantId ? { grants: [grantId] } : {}) };
   await tx.execute(sql`INSERT INTO mail_forward_copies(copy_id,workspace_id,endpoint_id,email_id,recipient,business_address,snapshot,is_setup_test) VALUES(${copyId},${w},${row.id},${sent.message.sendingEmailId},${recipient},${from},${JSON.stringify(snapshot)}::jsonb,true)`);
   // Only a forward still allowed and not paused: one stopped while the test was being sent keeps what the Stop left, and the test is not sent.
   if (!(await tx.execute(sql`UPDATE mailbox_webhooks SET relay_replies_enabled=false,relay_replies_status='testing',relay_replies_test_copy=${copyId},relay_replies_test_at=now(),relay_replies_failure=NULL,relay_replies_auth_mode=NULL,relay_replies_signer=NULL,
-    relay_replies_recipient_hash=${await recipientHash(c.env, w, recipient)},updated_at=now() WHERE workspace_id=${w} AND id=${row.id} AND verified AND declined_at IS NULL AND NOT paused RETURNING 1`)).rowCount)
+    relay_replies_recipient_hash=${await recipientHash(c.env, w, recipient)},updated_at=now() WHERE workspace_id=${w} AND id=${row.id} AND verified AND declined_at IS NULL AND NOT paused AND NOT reconfirm RETURNING 1`)).rowCount)
     throw new ApiError(409, 'FORWARD_NOT_CONFIRMED', 'Reply forwarding needs a forward its recipient has allowed and that is not paused.');
 }
 
@@ -140,7 +141,7 @@ export function registerReplyForwarding(app: App) {
       if (!row) throw new ApiError(404, 'NOT_FOUND', `No endpoint named ${name}. List them with listEndpoints.`);
       if (row.type !== 'forward') throw new ApiError(422, 'NOT_A_FORWARD', 'Only a forward endpoint has reply forwarding.');
       await approvalChanges(tx, c, w, row);
-      await ownReceiving(tx, c, 'endpoint', row.id);
+      await ownReceiving(tx, c, 'endpoint', row.id, false);
       await startTest(c, tx, w, row, prescreen);
     });
     if (enabled) c.get('actor').wakeJobs = 1;

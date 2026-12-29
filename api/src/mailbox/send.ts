@@ -28,7 +28,7 @@ import { decodeBase64, displayNameAllowed, MAX_JSON_ATTACHMENT_BYTES, mib, valid
 import { SEND_LIMITS } from '../sending/limits.js';
 import { withMemory } from '../core/isolate-memory.js';
 import { productName } from '../brand.js';
-import { capabilityPattern, FORWARD_CONFIRM_TOKEN, SIGNIN_LINK_TOKEN } from '../core/capabilities.js';
+import { capabilityPattern, FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN, SIGNIN_LINK_TOKEN } from '../core/capabilities.js';
 import { builtinRefusal, isBuiltinHost } from '../domains/builtin-domain.js';
 import { ownsUploadKey } from '../core/storage-keys.js';
 
@@ -226,8 +226,8 @@ export type OutgoingMessage = {
    *  issuing a live classifier fetch inside the transaction. */
   prescreen?: Prescreen;
 };
-/** Withholds single-use capabilities (a forward confirmation; a sign-in link, signups.ts signinLinkUrl) from stored, workspace-visible copies of sealed mail. */
-const SEALED = capabilityPattern(FORWARD_CONFIRM_TOKEN, SIGNIN_LINK_TOKEN);
+/** Withholds recipient-only capabilities (a forward confirmation or stop link; a sign-in link, signups.ts signinLinkUrl) from stored, workspace-visible copies of sealed mail. */
+const SEALED = capabilityPattern(FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN, SIGNIN_LINK_TOKEN);
 export const sealCapabilities = (value: string) => value.replace(SEALED, '[link withheld: only the recipient can use it]');
 
 /** Enforces the loop guards. There is no hourly or daily cap per address: the send admission applies the workspace's

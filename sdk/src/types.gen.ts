@@ -6433,7 +6433,7 @@ export type UpdateInboundAddress = {
     };
     requireDmarc?: boolean;
     /**
-     * Claim earlier unrouted mail (kept 30 days) matching newly added aliases or supplied rules. Defaults to true; set false to skip backfilling.
+     * Claim earlier unrouted mail (kept 30 days) matching newly added aliases or rules. Defaults to true; set false to skip backfilling.
      */
     claimUnrouted?: boolean;
 };
@@ -25421,13 +25421,13 @@ export type UpdateInboxData = {
         };
         expiresAt?: string;
         /**
-         * Workspace admin only: turn sending on or off for a persistent or ephemeral inbox. Sandbox inboxes cannot send.
+         * Workspace admin only (not temporary agent tokens): turn REST and MCP sending on or off for a persistent or ephemeral inbox. Sandbox inboxes cannot send. Does not disable SMTP app passwords on a persistent inbox; revoke the app password to stop mail-client sending.
          */
         send?: {
             enabled: boolean;
         };
         /**
-         * Workspace admin only: update delivery caps. On persistent inboxes, pass null to clear a cap; omitted fields stay unchanged. Ephemeral and sandbox inboxes stay capped at 200 messages and 25 MiB.
+         * Workspace admin only (not temporary agent tokens): update delivery caps. On persistent inboxes, pass null to clear a cap; omitted fields stay unchanged. Ephemeral and sandbox inboxes stay capped at 200 messages and 25 MiB.
          */
         limits?: {
             /**

@@ -3535,8 +3535,8 @@ test('capability links: unsubscribe, forward confirm and stop, and sign-in links
     assert.ok(!feedback.includes(token), `A feedback report keeps ${token}`);
   }
   assert.match(readOnly, /\/stop\/\[redacted\]\. Sign in: https:\/\/mail\.example\/overview\?link=\[redacted\]$/);
-  // A sealed copy withholds what only its recipient may use; the rest of the message is as sent.
-  assert.deepEqual([confirm, link, unsubscribe, stop].map(token => sealed.includes(token)), [false, false, true, true]);
+  // A sealed copy withholds what only its recipient may use (including forward stop links); the rest of the message is as sent.
+  assert.deepEqual([confirm, link, unsubscribe, stop].map(token => sealed.includes(token)), [false, false, true, false]);
   // The route gate lets exactly a well-formed emailed link through without a credential.
   const { createApp } = await import('./src/app.js'), app = createApp();
   const gate = async (path: string) => (await app.fetch(new Request(`https://api.example${path}`), fixtureWorker?.runtime ?? {} as never)).status;
@@ -10773,6 +10773,9 @@ describe('Hosted MCP OAuth and tools', () => {
       // A mail client password outlives the token that asks for it, so a temporary token cannot issue one. It can still list them.
       error(await http('POST','/v1/inboxes/fixture/app-passwords',managed.token,{name:'fixture',protocols:['imap']}),403,'CREDENTIAL_DELEGATION_FORBIDDEN');
       ok(await http('GET','/v1/inboxes/fixture/app-passwords',managed.token));
+      // Temporary agent tokens also cannot change an inbox's sending toggle or delivery limits.
+      error(await http('PATCH','/v1/inboxes/fixture',managed.token,{send:{enabled:true}}),403,'CREDENTIAL_DELEGATION_FORBIDDEN');
+      error(await http('PATCH','/v1/inboxes/fixture',managed.token,{limits:{messages:10}}),403,'CREDENTIAL_DELEGATION_FORBIDDEN');
       // Full receiving control over MCP: endpoints by toolset, idempotent creates, and an API key that dies with the approval.
       const fullListing = ok(await http('POST','/mcp',token,{jsonrpc:'2.0',id:1,method:'tools/list',params:{}},rpcHeaders));
       const wireBytes = Buffer.byteLength(JSON.stringify(fullListing));
@@ -39007,6 +39010,18 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       // (A subdomain of its own verified domain: the domain itself receives here now, and a forward there would loop.)
       const own = ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'own-auto', address: `ops@team.${name}`, preverify: 'auto' }), 201);
       assert.deepEqual([own.status, own.confirmation, own.requestFrom], ['ready', 'skipped', null]);
+      // A child or intermediate host claimed by another workspace, or a closer non-sending claim here, cannot inherit preverify.
+      const otherChildWs = unique('ws');
+      await db.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1)', [otherChildWs]);
+      await db.query('INSERT INTO domain_claims(name,workspace_id,ever_proven) VALUES ($1,$2,true)', [`child.${name}`, otherChildWs]);
+      await db.query('INSERT INTO domain_claims(name,workspace_id) VALUES ($1,$2)', [`pending.${name}`, wid]);
+      try {
+        for (const [k, addr] of [['child-other', `ops@child.${name}`], ['deep-other', `ops@deep.child.${name}`], ['child-pending', `ops@pending.${name}`]] as const)
+          error(await local('POST', '/v1/endpoints', { type: 'forward', name: k, address: addr, preverify: true }), 422, 'PREVERIFY_NOT_ALLOWED');
+      } finally {
+        await db.query('DELETE FROM domain_claims WHERE (workspace_id=$1 AND name=$2) OR (workspace_id=$3 AND name=$4)', [otherChildWs, `child.${name}`, wid, `pending.${name}`]);
+        await db.query('DELETE FROM workspaces WHERE id=$1', [otherChildWs]);
+      }
       const outside = ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'outside-auto', address: 'auto@outside.example', preverify: 'auto' }), 201);
       assert.deepEqual([outside.status, outside.confirmation, outside.requestFrom], ['pending', 'emailed', fresh.address]);
       assert.ok(Date.parse(outside.expiresAt) - Date.now() > 6 * 86_400_000, 'forward confirmation link lives 7 days');
@@ -41833,6 +41848,14 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.ok(recipient_hashes.every((h:string)=>/^[0-9a-f]{64}$/.test(h)));
       const visible=JSON.stringify([ok(await local('GET',`/v1/emails/${email_id}/events`)),(await db.query(`SELECT data FROM operation_events WHERE workspace_id=$1`,[wid])).rows]);
       assert.ok(!visible.includes('recipient_hashes') && !visible.includes(bcc[0]) && !recipient_hashes.some((h:string)=>visible.includes(h)));
+      // A simulator-only complaint records [] (excluded); an unmatched non-simulator complaint on a real-only email stays NULL (counts as one).
+      const beforeSim = (await check()).complaints;
+      await feedback('Complaint', 1, [simulator]);
+      assert.deepEqual((await db.query("SELECT recipient_hashes FROM sending_email_events WHERE workspace_id=$1 AND provider_id=$2 AND type='complaint' ORDER BY created_at DESC, id DESC LIMIT 1", [wid, wid + '1'])).rows[0].recipient_hashes, []);
+      assert.equal((await check()).complaints, beforeSim);
+      await feedback('Complaint', 4, ['forwarded-unmatched@other.example']);
+      assert.equal((await db.query("SELECT recipient_hashes FROM sending_email_events WHERE workspace_id=$1 AND provider_id=$2 AND type='complaint' ORDER BY created_at DESC, id DESC LIMIT 1", [wid, wid + '4'])).rows[0].recipient_hashes, null);
+      assert.equal((await check()).complaints, beforeSim + 1);
 
       const single='one@example.net';
       await db.query(`UPDATE sending_emails SET to_addresses=$2, bcc_addresses='[]' WHERE provider_id=$1`,[wid+'3',JSON.stringify([single])]);
@@ -49235,14 +49258,32 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       }
       await db.query('DELETE FROM api_request_budgets WHERE workspace_id=$1 AND key_id=$2', [wid, smtp.id]);
 
-      // Address-key SMTP relay honors sendLimits perHour=0 and perDay=0 off-switches.
-      for (const off of [{ perDay: 0 }, { perDay: 1000, perHour: 0 }]) {
+      // Address-key SMTP relay honors all four sendLimits=0 off-switches, including at dispatch for already-queued mail.
+      const fullLimits = { perDay: 1000, perHour: 100, perRecipientPerHour: 20, perThreadPer10Minutes: 10 };
+      for (const off of [{ ...fullLimits, perDay: 0 }, { ...fullLimits, perHour: 0 }, { ...fullLimits, perRecipientPerHour: 0 }, { ...fullLimits, perThreadPer10Minutes: 0 }]) {
         ok(await local('PATCH', `/v1/inbound/addresses/${box.id}`, { sendLimits: off }));
         assert.deepEqual(await refusal(login(addressKey.secret)), [403, 'PROTOCOL_DENIED'], JSON.stringify(off));
         assert.deepEqual(await refusal(submit(addressKey.id, 'alerts@relay.example', ['reader@example.net'], ['From: alerts@relay.example', 'To: reader@example.net', 'Subject: Off'])), [403, 'CREDENTIAL_REVOKED'], JSON.stringify(off));
       }
-      ok(await local('PATCH', `/v1/inbound/addresses/${box.id}`, { sendLimits: { perDay: 1000, perHour: 100 } }));
+      ok(await local('PATCH', `/v1/inbound/addresses/${box.id}`, { sendLimits: fullLimits }));
       assert.equal((await login(addressKey.secret)).status, 200);
+      const mbkQueued = await submit(addressKey.id, 'alerts@relay.example', ['reader@example.net'], ['From: alerts@relay.example', 'To: reader@example.net', 'Subject: Disabled while queued']);
+      assert.equal(mbkQueued.status, 200, JSON.stringify(mbkQueued.body));
+      ok(await local('PATCH', `/v1/inbound/addresses/${box.id}`, { sendLimits: { ...fullLimits, perRecipientPerHour: 0 } }));
+      await run('email.dispatch');
+      assert.deepEqual((await db.query('SELECT status,error_code FROM sending_emails WHERE id=$1', [mbkQueued.body.id])).rows, [{ status: 'canceled', error_code: 'ORIGIN_KEY_REVOKED' }]);
+      ok(await local('PATCH', `/v1/inbound/addresses/${box.id}`, { sendLimits: fullLimits }));
+      // Built-in-domain SMTP relay enforces assertBuiltinInput: no foreign Reply-To, custom headers, or sealed MIME.
+      const prevBuiltin = runtime.config.builtinDomain, biKey = await key({ permissions: ['send'], domains: ['ws.builtin.example'] });
+      runtime.config.builtinDomain = 'builtin.example';
+      try {
+        assert.deepEqual(await refusal(submit(biKey.id, 'app@ws.builtin.example', ['reader@example.net'], ['From: app@ws.builtin.example', 'To: reader@example.net', 'Reply-To: else@other.example', 'Subject: Foreign'])), [422, 'BUILTIN_DOMAIN_UNSUPPORTED']);
+        assert.deepEqual(await refusal(submit(biKey.id, 'app@ws.builtin.example', ['reader@example.net'], ['From: app@ws.builtin.example', 'To: reader@example.net', 'X-Custom-Tag: 1', 'Subject: Header'])), [422, 'BUILTIN_DOMAIN_UNSUPPORTED']);
+        assert.deepEqual(await refusal(submit(biKey.id, 'app@ws.builtin.example', ['reader@example.net'], ['From: app@ws.builtin.example', 'To: reader@example.net', 'Subject: Sealed', 'MIME-Version: 1.0',
+          'Content-Type: multipart/signed; protocol="application/pgp-signature"; micalg=pgp-sha256; boundary=s'], '--s\r\nContent-Type: text/plain\r\n\r\nHi\r\n--s--')), [422, 'SEALED_MAIL_UNAVAILABLE']);
+      } finally {
+        runtime.config.builtinDomain = prevBuiltin;
+      }
       // Sealed MIME with a distinct Sender header is rechecked at dispatch if the key/address scope is narrowed while queued.
       const sealedBody = ['--s', 'Content-Type: text/plain', '', 'Signed text.', '--s',
         'Content-Type: application/pgp-signature; name="signature.asc"', '', '-----BEGIN PGP SIGNATURE-----', 'fixture', '-----END PGP SIGNATURE-----', '--s--'].join('\r\n');
@@ -50167,15 +50208,32 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await queueClaimUnrouted(runtime.db, wid, mixBox.id);
       const extraJobs = (await db.query("SELECT count(*)::int n FROM jobs WHERE workspace_id=$1 AND type='mailbox.claimUnrouted' AND payload->>'mailboxId'=$2 AND status='pending'", [wid, mixBox.id])).rows[0].n;
       assert.equal(extraJobs, 1, 'separate pending claim job queued while existing job is running');
-      // 5. claimUnrouted: false skips backfilling earlier unrouted mail on POST and PATCH.
-      const skipThr = unique('thr'), skipM1 = unique('msg'), skipM2 = unique('msg'), skipAddr = 'skipclaim@' + host, skipAlias = 'skipalias@' + host;
+      // 5. claimUnrouted: false skips backfilling earlier unrouted mail on POST and PATCH, including across a later
+      //    >100-match overflow continuation job and when a previously saved rule is resent in PATCH.
+      const skipThr = unique('thr'), skipM1 = unique('msg'), skipM2 = unique('msg'), skipM3 = unique('msg'), skipM4 = unique('msg');
+      const skipAddr = 'skipclaim@' + host, skipAlias = 'skipalias@' + host, skipRule = 'skipwild-*@' + host, skipRuleAddr = 'skipwild-1@' + host;
+      const bulkAlias = 'bulkclaim@' + host, newRule = 'newwild-*@' + host, newRuleAddr = 'newwild-1@' + host, bulkCount = CLAIM_UNROUTED_INLINE + 5;
       await db.query('INSERT INTO mail_threads(id,workspace_id) VALUES($1,$2)', [skipThr, wid]);
-      await db.query("INSERT INTO mail_messages(id,workspace_id,thread_id,direction,received_at,size_bytes,lifecycle) VALUES($1,$3,$4,'inbound',now(),100,'default'),($2,$3,$4,'inbound',now(),100,'default')", [skipM1, skipM2, wid, skipThr]);
-      await db.query('INSERT INTO mail_unrouted(workspace_id,message_id,address) VALUES($1,$2,$4),($1,$3,$5)', [wid, skipM1, skipM2, skipAddr, skipAlias]);
+      await db.query("INSERT INTO mail_messages(id,workspace_id,thread_id,direction,received_at,size_bytes,lifecycle) VALUES($1,$5,$6,'inbound',now(),100,'default'),($2,$5,$6,'inbound',now(),100,'default'),($3,$5,$6,'inbound',now(),100,'default'),($4,$5,$6,'inbound',now(),100,'default')", [skipM1, skipM2, skipM3, skipM4, wid, skipThr]);
+      await db.query('INSERT INTO mail_unrouted(workspace_id,message_id,address) VALUES($1,$2,$6),($1,$3,$7),($1,$4,$8),($1,$5,$9)', [wid, skipM1, skipM2, skipM3, skipM4, skipAddr, skipAlias, skipRuleAddr, newRuleAddr]);
       const skipBox = ok(await local('POST', '/v1/inbound/addresses', { address: skipAddr, claimUnrouted: false }), 201);
-      ok(await local('PATCH', `/v1/inbound/addresses/${skipBox.id}`, { aliases: [skipAlias], claimUnrouted: false }));
+      ok(await local('PATCH', `/v1/inbound/addresses/${skipBox.id}`, { aliases: [skipAlias], rules: [skipRule], claimUnrouted: false }));
       assert.equal((await db.query('SELECT count(*)::int n FROM mailbox_messages WHERE mailbox_id=$1', [skipBox.id])).rows[0].n, 0, 'claimUnrouted:false skips backfill on create and patch');
-      assert.equal((await db.query('SELECT count(*)::int n FROM mail_unrouted WHERE workspace_id=$1 AND address=ANY($2::text[])', [wid, [skipAddr, skipAlias]])).rows[0].n, 2);
+      assert.equal((await db.query('SELECT count(*)::int n FROM mail_unrouted WHERE workspace_id=$1 AND address=ANY($2::text[])', [wid, [skipAddr, skipAlias, skipRuleAddr]])).rows[0].n, 3);
+      await db.query("INSERT INTO mail_threads(id,workspace_id) SELECT format('%s-t%s', $1::text, i), $2 FROM generate_series(1, $3::int) i", [skipBox.id, wid, bulkCount]);
+      await db.query("INSERT INTO mail_messages(id,workspace_id,thread_id,direction,received_at,size_bytes,lifecycle) SELECT format('%s-b%s', $1::text, i), $2, format('%s-t%s', $1::text, i), 'inbound', now(), 100, 'default' FROM generate_series(1, $3::int) i", [skipBox.id, wid, bulkCount]);
+      await db.query("INSERT INTO mail_unrouted(workspace_id,message_id,address) SELECT $2, format('%s-b%s', $1::text, i), $4 FROM generate_series(1, $3::int) i", [skipBox.id, wid, bulkCount, bulkAlias]);
+      ok(await local('PATCH', `/v1/inbound/addresses/${skipBox.id}`, { aliases: [skipAlias, bulkAlias], rules: [skipRule, newRule] }));
+      const skipJob = (await db.query('SELECT status, payload FROM jobs WHERE id=$1', ['claim-unrouted:' + skipBox.id])).rows[0];
+      assert.equal(skipJob?.status, 'pending');
+      assert.deepEqual([skipJob.payload.addresses, skipJob.payload.rules], [[bulkAlias], [newRule]]);
+      for (let step = 0; step < 10; step++) {
+        try { await mailboxIngestJobs['mailbox.claimUnrouted']!(runtime, skipJob.payload, { id: 'claim-unrouted:' + skipBox.id, attempts: 1, workspaceId: wid }); break; }
+        catch (e) { if (!(e instanceof JobDeferred)) throw e; }
+      }
+      assert.equal((await db.query('SELECT count(*)::int n FROM mail_unrouted WHERE workspace_id=$1 AND address=ANY($2::text[])', [wid, [bulkAlias, newRuleAddr]])).rows[0].n, 0, 'newly added opted-in alias and rule drained');
+      assert.equal((await db.query('SELECT count(*)::int n FROM mail_unrouted WHERE workspace_id=$1 AND address=ANY($2::text[])', [wid, [skipAddr, skipAlias, skipRuleAddr]])).rows[0].n, 3, 'earlier claimUnrouted:false address, alias and rule stay unrouted');
+      assert.equal((await db.query('SELECT count(*)::int n FROM mailbox_messages WHERE mailbox_id=$1 AND message_id=ANY($2::text[])', [skipBox.id, [skipM1, skipM2, skipM3]])).rows[0].n, 0);
     });
   });
   test('inbox long-poll and from filter: modseq wake skips idle rescans, catches out-of-order inbox_seq and mutable flags, matches all email forms, and surfaces 422 READ_TOO_LARGE',async t=>{
@@ -59637,7 +59695,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const allowed=await page('POST',`/v1/forwarding/confirm/${token}`,'choice=allow',{origin:'null','sec-fetch-site':'same-origin'});assert.equal(allowed.status,200);assert.match(await allowed.text(),/Forwarding allowed/);assert.equal((await page('POST',`/v1/forwarding/confirm/${token}`,'choice=decline')).status,410);assert.equal((await call('GET',`${dest}/team`)).status,'ready');
         const hookId=(await db.query("SELECT id AS hook_id FROM mailbox_webhooks WHERE workspace_id=$1 AND key=$2 AND type='forward' AND verified",[wid,'team'])).rows[0].hook_id;await call('PUT',root,config);
         const send=async(mid:string)=>{const row=(await db.query("SELECT id FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2",[hookId,mid])).rows[0];await mailboxEventJobs['mailbox.webhook'](runtime,{deliveryId:row.id},{id:row.id,workspaceId:wid,attempts:1});return row.id};
-        const m=await ingest('forward-handler',[box.address]);await send(m.id);await send(m.id);const rows=(await db.query("SELECT from_address,from_name,text FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Test forward-handler'",[wid])).rows;assert.equal(rows.length,1);assert.equal(rows[0].from_address,box.address);assert.equal(rows[0].from_name,'a at example.org');
+        const m=await ingest('forward-handler',[box.address]);await send(m.id);await send(m.id);const rows=(await db.query("SELECT m.from_address,m.from_name,m.text,e.id AS email_id,e.snapshot->>'text' AS sent_text FROM mail_messages m JOIN sending_emails e ON e.id=m.sending_email_id WHERE m.workspace_id=$1 AND m.direction='outbound' AND m.subject='Test forward-handler'",[wid])).rows;assert.equal(rows.length,1);assert.equal(rows[0].from_address,box.address);assert.equal(rows[0].from_name,'a at example.org');
+        assert.doesNotMatch(rows[0].text,/con_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}/);assert.match(rows[0].text,/link withheld/);
+        assert.doesNotMatch(JSON.stringify(await call('GET',`/v1/emails/${rows[0].email_id}/content`)),/con_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}/);
         await (await import('./src/sending/dispatcher.js')).dispatchDue(runtime,REGION);
         assert.equal((await db.query('SELECT e.status FROM sending_emails e JOIN mail_forward_once f ON f.email_id=e.id WHERE f.message_id=$1 AND f.endpoint=$2',[m.id,hookId])).rows[0].status,'accepted');
         // No daily forwarding budget: a forward is a send and its admission applies the workspace's limits. 1,000 forwards
@@ -59651,7 +59711,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await db.query("DELETE FROM api_request_budgets WHERE workspace_id=$1 AND key_id IN ('forward-daily',$2)",[wid,'forward-hourly:'+hookId]);
         // Every forward carries a signed stop link; a forged one is refused and stopping blocks new requests for 30 days.
         // A link whose signature is the wrong shape isn't a capability at all: the gate refuses it before the route (src/core/capabilities.ts).
-        const stop=new URL(/Stop these forwards: (\S+)/.exec(rows[0].text)![1]).pathname;
+        const stop=new URL(/Stop these forwards: (\S+)/.exec(rows[0].sent_text)![1]).pathname;
         for (const [link,status] of [[stop,200],[stop.replace(/\.[^.]+$/,'.'+'A'.repeat(43)),404],[stop.replace(/\.[^.]+$/,'.forged'),401]] as const) {
           const get=await page('GET',link), head=await page('HEAD',link);
           assert.equal(get.status,status);
@@ -59661,7 +59721,17 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const stopView=await page('GET',stop);assert.equal(stopView.headers.get('referrer-policy'),'same-origin');assert.match(await stopView.text(),new RegExp(`<dt>To</dt><dd>${address}</dd>[\\s\\S]*<button name="choice" value="decline">Stop forwarding</button>`));
         for(const headers of foreign)assert.equal((await page('POST',stop,'choice=decline',headers)).status,403,JSON.stringify(headers));
         assert.equal((await call('GET',`${dest}/team`)).status,'ready','Another site could not stop it.');
-        assert.equal((await page('POST',stop,'choice=decline',{origin:'null','sec-fetch-site':'same-origin'})).status,200);assert.equal((await call('GET',`${dest}/team`)).status,'declined');error(await local('POST',`${dest}/team/verification`,{}),409,'FORWARD_DECLINED');await db.query('DELETE FROM mail_forward_declines WHERE workspace_id=$1',[wid]);await db.query("UPDATE mailbox_webhooks SET verified=true,declined_at=NULL WHERE workspace_id=$1 AND key='team' AND type='forward'",[wid]);
+        // Stopping one forward also declines sibling forwards to the same recipient in this workspace and blocks queued dispatch.
+        const {encrypt:encTarget}=await import('./src/webhooks/crypto.js'),sibId='con_'+randomUUID().replaceAll('-','');
+        await db.query("INSERT INTO mailbox_webhooks(id,workspace_id,type,key,encrypted_target,event_types,verified) VALUES($1,$2,'forward','team-sib',$3,'[]',true)",[sibId,wid,await encTarget(runtime,address,`${wid}:endpoint:${sibId}`)]);
+        const sibQueued=(await db.query('SELECT email_id FROM mail_forward_once WHERE message_id=$1 AND endpoint=$2',[busy.id,hookId])).rows[0].email_id;
+        assert.equal((await page('POST',stop,'choice=decline',{origin:'null','sec-fetch-site':'same-origin'})).status,200);assert.equal((await call('GET',`${dest}/team`)).status,'declined');assert.equal((await call('GET',`${dest}/team-sib`)).status,'declined');error(await local('POST',`${dest}/team/verification`,{}),409,'FORWARD_DECLINED');
+        // Even if the endpoint row were still marked verified, mail_forward_declines cancels queued dispatch to that recipient.
+        await db.query("UPDATE mailbox_webhooks SET verified=true,declined_at=NULL WHERE workspace_id=$1 AND id=$2",[wid,hookId]);
+        await (await import('./src/sending/dispatcher.js')).dispatchDue(runtime,REGION);
+        assert.equal((await db.query('SELECT status FROM sending_emails WHERE id=$1',[sibQueued])).rows[0].status,'canceled');
+        await db.query('DELETE FROM mailbox_webhooks WHERE workspace_id=$1 AND id=$2',[wid,sibId]);
+        await db.query('DELETE FROM mail_forward_declines WHERE workspace_id=$1',[wid]);await db.query("UPDATE mailbox_webhooks SET verified=true,declined_at=NULL WHERE workspace_id=$1 AND key='team' AND type='forward'",[wid]);
         const mid='forward-loop';raw.set(mid,Buffer.from(`From: Agent <a@example.org>\r\nX-Bane-Loop: synthetic\r\nSubject: Loop\r\n\r\nHello`));await submit(mid,[box.address]);await run('mailbox.ingest',{sesMessageId:mid});await expandFixtureOutbox(runtime,wid);const loop=(await db.query('SELECT id FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];await assert.rejects(send(loop.id));assert.equal((await db.query('SELECT FROM mail_forward_once WHERE message_id=$1',[loop.id])).rowCount,0);await call('PUT',root,{});
       });
       await t.test('rituals: a forward queued by a reopened receipt sends mail first stored before any ritual ran',async()=>{
@@ -60132,7 +60202,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.match(copy.copy_id,/^copy-[0-9a-f]{32}@receive\.example$/);assert.ok(header(sent,'References')[0]!.startsWith(`<${copy.copy_id}>`));
           assert.deepEqual([header(sent,'Auto-Submitted'),header(sent,'X-Auto-Response-Suppress'),header(sent,'Disposition-Notification-To'),header(sent,'Return-Receipt-To')],[['auto-generated'],['All'],[],[]]);
           assert.match(header(sent,'X-Nightmail-Loop')[0]!,/^v1\.1\./);
-          assert.match(sent.text,/^Please send a quote\.\s+--\nForwarded by marketing@receive\.example\. Reply or Reply all goes to everyone on this email: ana@example\.org, ben@example\.org\.\nStop these forwards: \S+\/v1\/forwarding\/stop\/\S+$/);
+          const sentWire=(await db.query("SELECT snapshot->>'text' AS text FROM sending_emails WHERE id=$1",[copy.email_id])).rows[0].text as string;
+          assert.doesNotMatch(sent.text,/con_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}/);assert.match(sent.text,/link withheld/);
+          assert.match(sentWire,/^Please send a quote\.\s+--\nForwarded by marketing@receive\.example\. Reply or Reply all goes to everyone on this email: ana@example\.org, ben@example\.org\.\nStop these forwards: \S+\/v1\/forwarding\/stop\/\S+$/);
           assert.deepEqual([copy.recipient,copy.business_address,copy.snapshot.from,copy.snapshot.cc,copy.snapshot.bccOnly,copy.snapshot.messageId,copy.is_setup_test,copy.thread_id],[owner,biz,'ana@example.org',['ben@example.org'],false,'rtf-one@example.org',false,first.thread_id]);
           await dispatchDue(runtime,REGION);
           const copyId=wire((await db.query('SELECT ses_message_id FROM mail_forward_copies WHERE copy_id=$1',[copy.copy_id])).rows[0].ses_message_id);
@@ -60140,7 +60212,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           // 4. Reply all: out from the business address to everyone on the email answered, in the customer's conversation, with
           // only IDs the other side has seen. The footer and stop link are gone from the quote, the recipient's address is the
           // business one inside the quote only, and their own text is as written.
-          const stop=/Stop these forwards: (\S+)/.exec(sent.text)![1]!;
+          const stop=/Stop these forwards: (\S+)/.exec(sentWire)![1]!;
           const body=['Sure, 40 each. Write to me at rae@inbox.example if urgent.','','On Thu, 3 Dec 2026, Ana Buyer <marketing@receive.example> wrote:','> Please send a quote. Copy rae@inbox.example.','>','> --',
             '> Forwarded by marketing@receive.example. Reply or Reply all goes to everyone on this email: ana@example.org, ben@example.org.',`> Stop these forwards: ${stop}`].join('\r\n');
           const answer=await take('rtf-answer',[biz],reply('rtf-answer',{irt:copyId,refs:[copy.copy_id,copyId],body}));
@@ -60276,6 +60348,28 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
               await take('rtf-screened-other',[biz],reply('rtf-screened-other',{irt:'nothing@example.org'}));
               assert.deepEqual(await receiptOf('rtf-screened-other'),{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'});
             });
+            // Expired copies, stale Dates, paused/reconfirm forwards, and copies with an inactive grant do not lift spam quarantine.
+            await take('rtf-spam-expired',[biz],reply('rtf-spam-expired',{refs:[blind.copy_id]}),{scans:spam});
+            assert.deepEqual([await receiptOf('rtf-spam-expired'),await decided('rtf-spam-expired')],[{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'},undefined]);
+            await take('rtf-spam-stale',[biz],reply('rtf-spam-stale',{irt:copyId,date:new Date(Date.now()-8*86_400_000)}),{scans:spam});
+            assert.deepEqual([await receiptOf('rtf-spam-stale'),await decided('rtf-spam-stale')],[{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'},undefined]);
+            await db.query('UPDATE mailbox_webhooks SET paused=true WHERE id=$1',[hook]);
+            try{
+              await take('rtf-spam-paused',[biz],reply('rtf-spam-paused',{irt:copyId}),{scans:spam});
+              assert.deepEqual([await receiptOf('rtf-spam-paused'),await decided('rtf-spam-paused')],[{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'},undefined]);
+              await screening(0.95,async()=>{
+                await take('rtf-screened-paused',[biz],reply('rtf-screened-paused',{irt:copyId}));
+                assert.deepEqual(await receiptOf('rtf-screened-paused'),{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'});
+              });
+              await db.query('UPDATE mailbox_webhooks SET paused=false,reconfirm=true WHERE id=$1',[hook]);
+              await take('rtf-spam-reconfirm',[biz],reply('rtf-spam-reconfirm',{irt:copyId}),{scans:spam});
+              assert.deepEqual([await receiptOf('rtf-spam-reconfirm'),await decided('rtf-spam-reconfirm')],[{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'},undefined]);
+            }finally{await db.query('UPDATE mailbox_webhooks SET paused=false,reconfirm=false WHERE id=$1',[hook]);}
+            await db.query(`UPDATE mail_forward_copies SET snapshot=snapshot||'{"grants":["revoked-grant-fixture"]}'::jsonb WHERE copy_id=$1`,[copy.copy_id]);
+            try{
+              await take('rtf-spam-grant',[biz],reply('rtf-spam-grant',{irt:copyId}),{scans:spam});
+              assert.deepEqual([await receiptOf('rtf-spam-grant'),await decided('rtf-spam-grant')],[{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'},undefined]);
+            }finally{await db.query("UPDATE mail_forward_copies SET snapshot=snapshot-'grants' WHERE copy_id=$1",[copy.copy_id]);}
             // A virus is never let through, and never reaches the reply path: no decision, so no notice.
             await take('rtf-virus',[biz],reply('rtf-virus',{irt:copyId}),{scans:{virusVerdict:{status:'FAIL'}}});
             assert.deepEqual([await receiptOf('rtf-virus'),await decided('rtf-virus')],[{status:'failed',error:'MAILBOX_VIRUS_QUARANTINED'},undefined]);
@@ -60332,13 +60426,31 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.equal((await call('PUT',setting('released'),{enabled:false})).status,'off');
           await call('DELETE','/v1/routing/routes/released');await call('DELETE','/v1/endpoints/released');
 
-          // 13. Switched off: a relayed reply still queued is not sent, a late reply gets the notice, and the next forward is as it always was.
+          // 13. Copy grant provenance: a copy whose original receiving grant is no longer active cannot relay, and a
+          //     reply queued before revocation is canceled at dispatch even if the endpoint itself is untied and on.
+          await take('rtf-grant-queued',[biz],reply('rtf-grant-queued',{irt:copyId}));const grantQueued=await act('rtf-grant-queued');assert.equal(grantQueued.outcome,'relayed');
+          await db.query(`UPDATE mail_forward_copies SET snapshot=snapshot||'{"grants":["revoked-grant-fixture"]}'::jsonb WHERE copy_id=$1`,[copy.copy_id]);
+          try{
+            await dispatchDue(runtime,REGION);
+            assert.deepEqual((await db.query('SELECT status,provider_id FROM sending_emails WHERE id=$1',[grantQueued.email_id])).rows[0],{status:'canceled',provider_id:null});
+            await take('rtf-grant-refused',[biz],reply('rtf-grant-refused',{irt:copyId}));await freshNotices();
+            assert.equal((await act('rtf-grant-refused')).outcome,'noticed:FORWARD_OFF');
+          }finally{await db.query("UPDATE mail_forward_copies SET snapshot=snapshot-'grants' WHERE copy_id=$1",[copy.copy_id]);}
+          // Switched off: a relayed reply still queued is not sent, a late reply gets the notice (canceled if the
+          // workspace kill switch turns off before dispatch), and the next forward is as it always was.
           await take('rtf-queued',[biz],reply('rtf-queued',{irt:copyId}));const queued=await act('rtf-queued');assert.equal(queued.outcome,'relayed');
           assert.equal((await call('PUT',setting('replies'),{enabled:false})).status,'off');
           await dispatchDue(runtime,REGION);
           assert.deepEqual((await db.query('SELECT status,provider_id FROM sending_emails WHERE id=$1',[queued.email_id])).rows[0],{status:'canceled',provider_id:null});
           await take('rtf-late',[biz],reply('rtf-late',{irt:copyId}));await freshNotices();
           assert.equal((await act('rtf-late')).outcome,'noticed:FORWARD_OFF');
+          const lateNote=(await db.query("SELECT id FROM sending_emails WHERE workspace_id=$1 AND actor_key_id=$2 AND status='queued' ORDER BY created_at DESC LIMIT 1",[wid,'relay-note:'+hook])).rows[0];
+          assert.ok(lateNote,'queued relay-note');
+          await flag(false);
+          try{
+            await dispatchDue(runtime,REGION);
+            assert.deepEqual((await db.query('SELECT status,provider_id FROM sending_emails WHERE id=$1',[lateNote.id])).rows[0],{status:'canceled',provider_id:null});
+          }finally{await flag(true);}
           const after=await take('rtf-after',[biz],customer('rtf-after',{from:'hal@example.org'}),from('hal@example.org'));
           assert.deepEqual(await forwardDelivery(hook,after.id),{status:'delivered',last_error:null,routed:true});
           const plainAfter=await sentRow((await db.query('SELECT email_id FROM mail_forward_once WHERE message_id=$1',[after.id])).rows[0].email_id);assert.deepEqual([plainAfter.from_address,plainAfter.subject,addresses(plainAfter.reply_to)],['support@receive.example','Quote',['hal@example.org']]);

@@ -1055,7 +1055,12 @@ const claimUnroutedJob: JobHandler = retryDatabaseFailures(async (runtime, paylo
   const mailboxId = String(payload.mailboxId ?? '');
   if (!mailboxId) return;
   const { drainClaimUnrouted } = await import('../store.js');
-  const res = await drainClaimUnrouted(runtime, job.workspaceId, mailboxId);
+  const strings = (value: unknown) => Array.isArray(value) ? value.filter((x): x is string => typeof x === 'string') : [];
+  // Legacy in-flight jobs omit addresses/rules and keep scanning the mailbox's live assignments.
+  const match = Array.isArray(payload.addresses) || Array.isArray(payload.rules)
+    ? { addresses: strings(payload.addresses), rules: strings(payload.rules) }
+    : undefined;
+  const res = await drainClaimUnrouted(runtime, job.workspaceId, mailboxId, match ? { match } : undefined);
   if (!res.done) throw new JobDeferred(new Date(Date.now() + 250).toISOString());
   // If an alias or rule was added while this job was running, queueClaimUnrouted marked rescan:true.
   const { rows: [again] } = await runtime.db.execute<{ rescan: boolean }>(sql`UPDATE jobs SET payload=payload-'rescan' WHERE id=${job.id} AND payload->>'rescan'='true' RETURNING true AS rescan`);

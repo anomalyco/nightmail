@@ -13,6 +13,7 @@ import { FORWARD_STOP_TOKEN } from '../../core/capabilities.js';
 import { digest } from '../../core/http.js';
 import { JobDeferred } from '../../core/jobs.js';
 import { tieAllows } from '../../mcp/approval-ties.js';
+import { receivingPolicy } from '../ingest/input.js';
 import type { DbExecutor, JobHandler, Runtime } from '../../core/types.js';
 import { loopHeader, productName } from '../../brand.js';
 import { mailMessages } from '../../db/mailbox.js';
@@ -142,18 +143,43 @@ export async function relayIntake(runtime: Runtime, i: IntakeInput) {
   log('info', { code: 'RELAY_REPLY_DECIDED', workspaceId: w, decision, ...reason ? { reason } : {} });
   return { decision, reason };
 }
+/** Whether the endpoint's current approval ties and every receiving grant recorded on the copy are still active.
+ *  Checks and locks grants before mailbox_webhooks, matching revokeApproval's lock order. */
+async function relayGrantsAllowed(runtime: Runtime, db: DbExecutor, w: string, endpointId: string, copy: Copy) {
+  const grants = Array.isArray(copy.snapshot.grants) ? copy.snapshot.grants.filter((g): g is string => typeof g === 'string' && g.length > 0) : [];
+  const copyOk = grants.length
+    ? sql`NOT EXISTS(SELECT FROM jsonb_array_elements_text(${JSON.stringify(grants)}::jsonb) gid WHERE NOT mail_receiving_grant(${w},gid,${receivingPolicy(runtime.config)}::jsonb))`
+    : sql`true`;
+  return !!(await db.execute<{ ok: boolean }>(sql`SELECT ${tieAllows(runtime.config, w, endpointId, 'endpoint')} AND ${copyOk} AS ok`)).rows[0]?.ok;
+}
+/** A recipient once seen with aligned DKIM is never accepted on the SPF fallback again, and (outside a setup test) the
+ *  fallback counts only for a forward whose own test recorded it with the same provider signature. */
+async function spfFallbackAllowed(db: DbExecutor, w: string, recipient: string, mode: RelayAuthMode | null, signer: string | null | undefined, forward: Forward, isSetupTest: boolean) {
+  if (mode !== 'spf_fallback') return true;
+  if (!isSetupTest && (forward.auth_mode !== 'spf_fallback' || !signer || forward.signer !== signer)) return false;
+  return !(await db.execute(sql`SELECT FROM mail_relay_dkim_domains WHERE workspace_id=${w} AND domain=${domainOf(recipient)}`)).rowCount;
+}
 /**
- * Whether a message that would be quarantined as spam is instead let through to the reply path: it answers a copy and
- * passes the sender check for that copy's recipient. A From and a copy ID alone don't: a leaked ID would put
- * unauthenticated spam in the mailbox. Read from the header block alone, before the message is copied anywhere. A virus
- * quarantine is never lifted.
+ * Whether a message that would be quarantined as spam is instead let through to the reply path: it answers a current
+ * copy (or active setup test) on an eligible, unpaused forward whose approval ties and copy grants are still active,
+ * and passes the sender and pinned-signer checks for that copy's recipient. Read from the header block alone, before
+ * the message is copied anywhere. A virus quarantine is never lifted.
  */
 export async function relayExempt(runtime: Runtime, w: string, head: Email | null, auth: Pick<IntakeInput, 'envelopeFrom' | 'sesFrom' | 'verdicts' | 'amazon'>) {
   if (!head) return false;
   const from = head.headers.filter(h => h.key === 'from'), address = (head.from?.address ?? '').trim().toLowerCase();
   if (from.length !== 1 || !ADDRESS.test(address)) return false;
   const copy = await matchCopy(runtime.db, w, threadIds(head));
-  return !!copy && copy.recipient === address && senderCheck({ headers: head.headers.map(h => ({ key: h.key, value: h.value })), expected: address, ...auth }).ok;
+  if (!copy || copy.recipient !== address || copy.expired) return false;
+  if (!copy.is_setup_test && !(Math.abs(Date.now() - Date.parse(head.date ?? '')) <= REPLY_AGE_MS)) return false;
+  const checked = senderCheck({ headers: head.headers.map(h => ({ key: h.key, value: h.value })), expected: address, ...auth });
+  if (!checked.ok) return false;
+  const forward = await forwardFor(runtime, runtime.db, w, address, copy.endpoint_id);
+  if (!forward || !forward.workspace_on || !forward.confirmed) return false;
+  const eligible = copy.is_setup_test ? forward.status === 'testing' && forward.test_copy === copy.copy_id : forward.relay_on && forward.status === 'on';
+  if (!eligible) return false;
+  if (!await spfFallbackAllowed(runtime.db, w, address, checked.mode, checked.signer, forward, copy.is_setup_test)) return false;
+  return relayGrantsAllowed(runtime, runtime.db, w, forward.id, copy);
 }
 
 const finish = (db: DbExecutor, w: string, messageId: string, outcome: string, emailId: string | null = null) => db.execute(sql`UPDATE mail_relay_replies SET outcome=${outcome},email_id=coalesce(${emailId},email_id),done_at=now() WHERE workspace_id=${w} AND message_id=${messageId}`);
@@ -164,10 +190,11 @@ const finish = (db: DbExecutor, w: string, messageId: string, outcome: string, e
  */
 async function forwardFor(runtime: Runtime, db: DbExecutor, w: string, recipient: string, through: string | null): Promise<Forward | null> {
   const { decrypt } = await import('../../webhooks/crypto.js'), { targetBinding } = await import('../../webhooks/endpoints.js');
-  const { rows } = await db.execute<Forward>(sql`SELECT h.id,h.key,h.encrypted_target,h.request_from,h.verified AND h.declined_at IS NULL AS allowed,h.verified AND h.declined_at IS NULL AND NOT h.paused AS confirmed,h.relay_replies_enabled AS relay_on,h.relay_replies_status AS status,
+  const declined = sql`EXISTS(SELECT FROM mail_forward_declines fd WHERE fd.workspace_id=h.workspace_id AND fd.address_hash=${await digest(recipient.toLowerCase())} AND fd.declined_at>now()-interval '30 days')`;
+  const { rows } = await db.execute<Forward>(sql`SELECT h.id,h.key,h.encrypted_target,h.request_from,h.verified AND h.declined_at IS NULL AND NOT ${declined} AS allowed,h.verified AND h.declined_at IS NULL AND NOT h.paused AND NOT h.reconfirm AND NOT ${declined} AS confirmed,h.relay_replies_enabled AS relay_on,h.relay_replies_status AS status,
       h.relay_replies_auth_mode AS auth_mode,h.relay_replies_signer AS signer,h.relay_replies_test_copy AS test_copy,ws.relay_replies_enabled AS workspace_on
     FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id WHERE h.workspace_id=${w} AND h.type='forward' AND h.relay_replies_recipient_hash=${await recipientHash(runtime, w, recipient)}
-    ORDER BY h.id=${through} DESC,h.verified AND h.declined_at IS NULL AND NOT h.paused DESC,h.relay_replies_status='on' DESC,h.relay_replies_status='testing' DESC,h.created_at`);
+    ORDER BY h.id=${through} DESC,h.verified AND h.declined_at IS NULL AND NOT h.paused AND NOT h.reconfirm DESC,h.relay_replies_status='on' DESC,h.relay_replies_status='testing' DESC,h.created_at`);
   for (const row of rows) if ((await decrypt(runtime, row.encrypted_target, targetBinding(w, row.id))).toLowerCase() === recipient) return row;
   return null;
 }
@@ -271,9 +298,8 @@ class StaleTest extends Error {}
 async function buildRelayDraft(runtime: Runtime, db: DbExecutor, w: string, forward: Forward, reply: Reply, copy: Copy, m: typeof mailMessages.$inferSelect, files: Awaited<ReturnType<typeof import('../../webhooks/endpoints.js')['forwardAttachments']>>) {
   const { resolveForwardSender } = await import('../../webhooks/endpoints.js'), { safeForwardHtml } = await import('../send.js');
   if (!forward.workspace_on || !forward.confirmed || !forward.relay_on || forward.status !== 'on') throw new Refused('FORWARD_OFF');
-  // A recipient once seen with aligned DKIM is never accepted on the SPF fallback again, and the fallback counts only for a
-  // forward whose own test recorded it, with the same provider signature (the tenant's own name) that test carried.
-  if (reply.auth_mode === 'spf_fallback' && (forward.auth_mode !== 'spf_fallback' || !reply.auth_signer || forward.signer !== reply.auth_signer || (await db.execute(sql`SELECT FROM mail_relay_dkim_domains WHERE workspace_id=${w} AND domain=${domainOf(reply.recipient)}`)).rowCount)) throw new Refused('SPF_FALLBACK_REFUSED');
+  if (!await relayGrantsAllowed(runtime, db, w, forward.id, copy)) throw new Refused('FORWARD_OFF');
+  if (!await spfFallbackAllowed(db, w, reply.recipient, reply.auth_mode, reply.auth_signer, forward, false)) throw new Refused('SPF_FALLBACK_REFUSED');
   if (m.headers.some(h => h.name.toLowerCase() === 'content-type' && SEALED_TYPE.test(h.value))) throw new Refused('SEALED');
   if (files.left.length || m.bodyTruncated) throw new Refused('ATTACHMENTS');
   const hosts = await ownHosts(db, w), owner = reply.recipient, business = copy.business_address;
@@ -329,7 +355,7 @@ async function completeTest(runtime: Runtime, tx: DbExecutor, w: string, forward
   let failure: string | null = reply.reason;
   if (!failure && !forward.workspace_on) failure = 'FORWARD_OFF';
   if (!failure && !forward.confirmed) failure = 'FORWARD_OFF';
-  if (!failure && reply.auth_mode === 'spf_fallback' && (await tx.execute(sql`SELECT FROM mail_relay_dkim_domains WHERE workspace_id=${w} AND domain=${domainOf(reply.recipient)}`)).rowCount) failure = 'SPF_FALLBACK_REFUSED';
+  if (!failure && !await spfFallbackAllowed(tx, w, reply.recipient, reply.auth_mode, reply.auth_signer, forward, true)) failure = 'SPF_FALLBACK_REFUSED';
   if (!failure && await relayConflict(tx, w, forward.id)) failure = 'CONFLICT';
   if (failure) {
     await tx.execute(sql`UPDATE mailbox_webhooks SET relay_replies_failure=jsonb_build_object('code',${failure}::text,'at',now()),updated_at=now() WHERE workspace_id=${w} AND id=${forward.id} AND relay_replies_status='testing' AND relay_replies_test_copy=${copy.copy_id}`);
@@ -340,9 +366,9 @@ async function completeTest(runtime: Runtime, tx: DbExecutor, w: string, forward
   await send({ ...msg, prescreen });
   // The forward's row last, after the send's own locks, in the order a forward takes them (sendForward).
   // Only while every current approval tie is active (locked before mailbox_webhooks) and this test still waits.
-  if (!(await tx.execute<{ ok: boolean }>(sql`SELECT ${tieAllows(runtime.config, w, forward.id, 'endpoint')} AS ok`)).rows[0]?.ok) throw new StaleTest();
+  if (!await relayGrantsAllowed(runtime, tx, w, forward.id, copy)) throw new StaleTest();
   if (!(await tx.execute(sql`UPDATE mailbox_webhooks SET relay_replies_enabled=true,relay_replies_status='on',relay_replies_auth_mode=${reply.auth_mode},relay_replies_signer=${reply.auth_mode === 'spf_fallback' ? reply.auth_signer : null},relay_replies_failure=NULL,relay_replies_test_copy=NULL,updated_at=now()
-    WHERE workspace_id=${w} AND id=${forward.id} AND relay_replies_status='testing' AND relay_replies_test_copy=${copy.copy_id} AND verified AND declined_at IS NULL AND NOT paused
+    WHERE workspace_id=${w} AND id=${forward.id} AND relay_replies_status='testing' AND relay_replies_test_copy=${copy.copy_id} AND verified AND declined_at IS NULL AND NOT paused AND NOT reconfirm
       AND EXISTS(SELECT FROM workspaces ws WHERE ws.id=${w} AND ws.relay_replies_enabled) RETURNING 1`)).rowCount) throw new StaleTest();
   return 'test_passed';
 }
@@ -408,11 +434,11 @@ export const relayReplyJob: JobHandler = async (runtime, payload, job) => {
       if (!m) throw new Refused('REFUSED');
       const emailId = await relay(runtime, tx, w, forward, reply, copy, m, files, prescreen);
       // Last, once the reply is queued: still on, under the lock a Stop, a pause or switching it off waits for (as sendForward ends).
-      // Check and lock current endpoint approval ties before mailbox_webhooks (matching revokeApproval's lock order).
-      if (!(await tx.execute<{ ok: boolean }>(sql`SELECT ${tieAllows(runtime.config, w, forward.id, 'endpoint')} AS ok`)).rows[0]?.ok) throw new Refused('FORWARD_OFF');
+      // Check and lock current endpoint approval ties and the copy's original grants before mailbox_webhooks (matching revokeApproval's lock order).
+      if (!await relayGrantsAllowed(runtime, tx, w, forward.id, copy)) throw new Refused('FORWARD_OFF');
       // Taken for writing when this reply moves the forward to DKIM below: a share lock could not be raised beside another reply's.
       await tx.execute(reply.auth_mode === 'dkim' && forward.auth_mode !== 'dkim' ? sql`SELECT FROM mailbox_webhooks WHERE workspace_id=${w} AND id=${forward.id} FOR NO KEY UPDATE` : sql`SELECT FROM mailbox_webhooks WHERE workspace_id=${w} AND id=${forward.id} FOR SHARE`);
-      if (!(await tx.execute(sql`SELECT FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id WHERE h.workspace_id=${w} AND h.id=${forward.id} AND h.verified AND h.declined_at IS NULL AND NOT h.paused AND h.relay_replies_enabled AND ws.relay_replies_enabled`)).rowCount) throw new Refused('FORWARD_OFF');
+      if (!(await tx.execute(sql`SELECT FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id WHERE h.workspace_id=${w} AND h.id=${forward.id} AND h.verified AND h.declined_at IS NULL AND NOT h.paused AND NOT h.reconfirm AND h.relay_replies_enabled AND h.relay_replies_status='on' AND ws.relay_replies_enabled`)).rowCount) throw new Refused('FORWARD_OFF');
       if (reply.auth_mode === 'dkim') {
         await tx.execute(sql`INSERT INTO mail_relay_dkim_domains(workspace_id,domain) VALUES(${w},${domainOf(reply.recipient)}) ON CONFLICT DO NOTHING`);
         await tx.execute(sql`UPDATE mailbox_webhooks SET relay_replies_auth_mode='dkim',relay_replies_signer=NULL WHERE workspace_id=${w} AND id=${forward.id} AND relay_replies_auth_mode IS DISTINCT FROM 'dkim'`);

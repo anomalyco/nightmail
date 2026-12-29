@@ -1,6 +1,6 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql, type SQL } from 'drizzle-orm';
-import { agentCredentialRefusal } from '../../core/access.js';
+import { agentCredentialRefusal, lasting } from '../../core/access.js';
 import { ApiError, denied, errors } from '../../core/errors.js';
 import { budgetedRead, digest, id, randomSecret, readLimit, readLimitNote, json, response } from '../../core/http.js';
 import type { App, Ctx, DbExecutor, MailboxAccess } from '../../core/types.js';
@@ -346,16 +346,22 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
       name: z.string().max(200).optional(),
       metadata: metadata.optional(),
       expiresAt: z.iso.datetime().optional(),
-      send: z.object({ enabled: z.boolean() }).strict().optional().describe('Workspace admin only: turn sending on or off for a persistent or ephemeral inbox. Sandbox inboxes cannot send.'),
-      limits: limits.optional().describe('Workspace admin only: update delivery caps. On persistent inboxes, pass null to clear a cap; omitted fields stay unchanged. Ephemeral and sandbox inboxes stay capped at 200 messages and 25 MiB.'),
+      send: z.object({ enabled: z.boolean() }).strict().optional().describe('Workspace admin only (not temporary agent tokens): turn REST and MCP sending on or off for a persistent or ephemeral inbox. Sandbox inboxes cannot send. Does not disable SMTP app passwords on a persistent inbox; revoke the app password to stop mail-client sending.'),
+      limits: limits.optional().describe('Workspace admin only (not temporary agent tokens): update delivery caps. On persistent inboxes, pass null to clear a cap; omitted fields stay unchanged. Ephemeral and sandbox inboxes stay capped at 200 messages and 25 MiB.'),
     }).strict()) },
     responses: { 200: response(Inbox), ...errors },
   }), async c => {
     const v = access(c, 'modify'), { id } = c.req.valid('param'), q = c.req.valid('json');
     const hasSend = q.send !== undefined, sendEnabled = q.send?.enabled ?? false;
     const hasMsgLimit = q.limits?.messages !== undefined, hasByteLimit = q.limits?.bytes !== undefined;
-    if (hasSend && !v.admin) throw denied('ADMIN_REQUIRED', 'Changing whether an inbox can send requires workspace management permission.', { permission: 'inboxes', level: 'write', scope: 'workspace' }, 'send');
-    if (q.limits !== undefined && !v.admin) throw denied('ADMIN_REQUIRED', 'Changing inbox limits requires workspace management permission.', { permission: 'inboxes', level: 'write', scope: 'workspace' }, 'limits');
+    if (hasSend) {
+      if (!v.admin) throw denied('ADMIN_REQUIRED', 'Changing whether an inbox can send requires workspace management permission.', { permission: 'inboxes', level: 'write', scope: 'workspace' }, 'send');
+      lasting(c, 'change whether an inbox can send');
+    }
+    if (q.limits !== undefined) {
+      if (!v.admin) throw denied('ADMIN_REQUIRED', 'Changing inbox limits requires workspace management permission.', { permission: 'inboxes', level: 'write', scope: 'workspace' }, 'limits');
+      lasting(c, 'change inbox limits');
+    }
     const msgFitsTemp = !hasMsgLimit || (q.limits!.messages !== null && q.limits!.messages! <= MAX_MESSAGES);
     const byteFitsTemp = !hasByteLimit || (q.limits!.bytes !== null && q.limits!.bytes! <= MAX_BYTES);
     const row = (await c.env.db.execute<{ type: string | null; retention_mode: string; updated: boolean; box: Box | null }>(

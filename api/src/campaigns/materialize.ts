@@ -41,7 +41,7 @@ export async function visibleEmailContent(runtime: Runtime,a: Actor,row: typeof 
 }
 /**
  * The subject, HTML and text of a stored email as a reader sees them, wherever mail is read (here, and the support
- * platform's reads, src/support/routes.ts). Sealed notices (forward confirmations, sign-in links) carry a capability meant
+ * platform's reads, src/support/routes.ts). Sealed mail (forward confirmations and stop links, sign-in links) carries a capability meant
  * only for the recipient: withheld from every reader. App-owned capabilities (src/core/capabilities.ts) are redacted for a
  * reader without manage; this is not a general sanitizer for transactional bearer links.
  */

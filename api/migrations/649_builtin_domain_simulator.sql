@@ -134,6 +134,11 @@ BEGIN
         IF i IS NOT NULL THEN d := jsonb_build_object('code','BUILTIN_DOMAIN_UNSUPPORTED','item',i,'field','kind','host',bd.name); EXIT decide; END IF;
         i := (SELECT min(o-1) FROM jsonb_array_elements(mails) WITH ORDINALITY e(v,o) WHERE lower(v->>'host')=bd.name AND jsonb_array_length(coalesce(v->'attachments','[]'))>0);
         IF i IS NOT NULL THEN d := jsonb_build_object('code','BUILTIN_DOMAIN_UNSUPPORTED','item',i,'field','attachments','host',bd.name); EXIT decide; END IF;
+        i := (SELECT min(o-1) FROM jsonb_array_elements(mails) WITH ORDINALITY e(v,o) WHERE lower(v->>'host')=bd.name
+          AND EXISTS (SELECT FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(v->'replyTo')='array' THEN v->'replyTo' ELSE '[]'::jsonb END) r(addr) WHERE lower(split_part(r.addr,'@',2))<>bd.name));
+        IF i IS NOT NULL THEN d := jsonb_build_object('code','BUILTIN_DOMAIN_UNSUPPORTED','item',i,'field','replyTo','host',bd.name); EXIT decide; END IF;
+        i := (SELECT min(o-1) FROM jsonb_array_elements(mails) WITH ORDINALITY e(v,o) WHERE lower(v->>'host')=bd.name AND jsonb_typeof(v->'headers')='array' AND jsonb_array_length(v->'headers')>0);
+        IF i IS NOT NULL THEN d := jsonb_build_object('code','BUILTIN_DOMAIN_UNSUPPORTED','item',i,'field','headers','host',bd.name); EXIT decide; END IF;
         i := (SELECT min(o-1) FROM jsonb_array_elements(mails) WITH ORDINALITY e(v,o) WHERE lower(v->>'host')=bd.name AND jsonb_typeof(v->'recipients') IS DISTINCT FROM 'array');
         IF i IS NOT NULL THEN d := jsonb_build_object('code','BUILTIN_DOMAIN_UNAVAILABLE','item',i,'host',bd.name); EXIT decide; END IF;
         -- Never mix @simulator.amazonses.com and real recipients in one built-in-domain message: SES complaint events

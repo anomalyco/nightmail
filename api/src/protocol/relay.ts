@@ -15,6 +15,7 @@ import { sealedPassthrough, submittedFile, type Submitted } from './submit.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 import { parseSubmission, sealedMime } from './submission-mime.js';
 import { sendThrough } from '../senders/gate.js';
+import { assertBuiltinInput, isBuiltinHost } from '../domains/builtin-domain.js';
 
 /**
  * Outbound SMTP relay for apps. An app signs in to the mail gateway's SMTP with the username `apikey` and, as the
@@ -38,8 +39,10 @@ type Kind = NonNullable<ReturnType<typeof relayKind>>;
 /** The addresses a key for receiving addresses sends from (its addresses and their aliases; never an agent inbox's,
  *  because inbox keys are reply-only to inbound thread authors), for the key row `k`. */
 const sendable = sql`SELECT lower(b.address) FROM mailbox_addresses b JOIN mailboxes m ON m.workspace_id=b.workspace_id AND m.id=b.mailbox_id
-  WHERE b.workspace_id=k.workspace_id AND (k.mailbox_ids IS NULL OR k.mailbox_ids ? b.mailbox_id) AND m.kind='address' AND (m.expires_at IS NULL OR m.expires_at>now())
-    AND coalesce((m.send_limits->>'perHour')::numeric,1)>0 AND coalesce((m.send_limits->>'perDay')::numeric,1)>0`;
+  WHERE b.workspace_id=k.workspace_id AND (k.mailbox_ids IS NULL OR k.mailbox_ids ? b.mailbox_id) AND m.kind='address'
+    AND (m.expires_at IS NULL OR m.expires_at>now()) AND (m.delete_after IS NULL OR m.delete_after>now())
+    AND coalesce((m.send_limits->>'perHour')::numeric,1)>0 AND coalesce((m.send_limits->>'perDay')::numeric,1)>0
+    AND coalesce((m.send_limits->>'perRecipientPerHour')::numeric,1)>0 AND coalesce((m.send_limits->>'perThreadPer10Minutes')::numeric,1)>0`;
 /** An active key allowed to relay over SMTP, as a row `k` with the columns credentialCtes reads. `match` picks it by
  *  hash or ID. `permissions` is projected as `["send"]` so admission treats the SMTP session as strictly send-only.
  *  A workspace key for every domain (domains []) or a child-sender key leaves domain/sender checks to send_admission. */
@@ -106,6 +109,10 @@ export async function relaySubmit(c: Ctx, p: Submitted) {
   const rawSender = m.sender?.address?.toLowerCase();
   if (sealed && kind === 'api_key' && rawSender && rawSender.split('@')[1]! !== sender.split('@')[1]!.toLowerCase())
     throw new ApiError(403, 'SENDER_NOT_OWNED', 'Send from an address this key may use.');
+  // Built-in domains send only plain transactional mail without custom headers, foreign Reply-To or attachments;
+  // raw signed/encrypted MIME goes out as written and would bypass those checks.
+  if (sealed && isBuiltinHost(rt.config, sender.split('@')[1]!))
+    throw new ApiError(422, 'SEALED_MAIL_UNAVAILABLE', 'Signed and encrypted mail cannot be sent from the built-in domain. Verify a domain of your own.');
   const mime = sealed ? await sealedPassthrough(rt, key.workspace_id, raw, sender, m.sender?.address) : undefined, files = mime ? [] : parsed.files;
   const senderHeader = mime && rawSender && rawSender !== sender.toLowerCase() ? rawSender : undefined;
   if (files.length > SEND_LIMITS.attachments) throw new ApiError(422, 'VALIDATION_FAILED', `At most ${SEND_LIMITS.attachments} attachments.`, 'attachments');
@@ -117,7 +124,11 @@ export async function relaySubmit(c: Ctx, p: Submitted) {
   const { storeAttachmentBytes } = await wrapModuleLoad(() => import('../sending/mime.js')), { admitRelayed, checkRelayed } = await wrapModuleLoad(() => import('../sending/front-door.js'));
   const a: Actor = { keyId: p.kid, workspaceId: key.workspace_id, permissions: ['send'], domains: key.domains, ...(senderId ? { senderId } : {}) };
   await sendThrough(c, a, undefined, { scheduled: false, tracked: false }, parsed.files.length > 0 || files.length > 0);
-  if (files.length) await checkRelayed(rt, a, messages([])[0]!);
+  if (files.length) {
+    const draft = messages([])[0]!;
+    assertBuiltinInput(rt.config, [{ ...draft, attachments: files }]);
+    await checkRelayed(rt, a, draft);
+  }
   // One file decoded at a time, each let go once it is stored.
   const attachments: string[] = [];
   for (const f of files.map(submittedFile)) attachments.push((await storeAttachmentBytes(rt, { workspaceId: key.workspace_id }, f, f.bytes(), p.kid)).id);

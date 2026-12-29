@@ -216,7 +216,8 @@ async function builtinReputation(db: DbExecutor, parent: string): Promise<Worksp
     ), mail AS MATERIALIZED (
       SELECT b.workspace_id,b.revoked_at IS NOT NULL AS revoked,e.id,e.recipients,e.complained
       FROM p CROSS JOIN builtin_domains b CROSS JOIN LATERAL (SELECT e.id,((e.status='complained' OR e.event_outcomes & 8 <> 0) AND (
-            NOT EXISTS (SELECT 1 FROM sending_email_events v WHERE v.workspace_id=e.workspace_id AND v.email_id=e.id AND v.type='complaint' AND NOT v.simulated)
+            NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(e.to_addresses||e.cc_addresses||e.bcc_addresses) x WHERE lower(x) LIKE '%@simulator.amazonses.com')
+            OR NOT EXISTS (SELECT 1 FROM sending_email_events v WHERE v.workspace_id=e.workspace_id AND v.email_id=e.id AND v.type='complaint' AND NOT v.simulated)
             OR EXISTS (SELECT 1 FROM sending_email_events v WHERE v.workspace_id=e.workspace_id AND v.email_id=e.id AND v.type='complaint' AND NOT v.simulated AND (v.recipient_hashes IS NULL OR cardinality(v.recipient_hashes)>0))
           )) AS complained,
           (SELECT count(*) FROM jsonb_array_elements_text(e.to_addresses||e.cc_addresses||e.bcc_addresses) x WHERE lower(x) NOT LIKE '%@simulator.amazonses.com')::int AS recipients

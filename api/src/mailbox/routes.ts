@@ -20,7 +20,7 @@ import { eventView, inboundEventTypes, latestCursor, readEvents, recordEvents } 
 import { queueReconcile,saveMailboxMx } from './setup.js';
 import { CLAIM_UNROUTED_INLINE, claimUnroutedBatch, checkRuleCapacity, checkTemporaryMailboxRouting, createMailbox, htmlToPlain, lockMailboxLane, permanentMailbox, queueClaimUnrouted, replyOnlyInbox, validateRule, ADDRESS, type Scope } from './store.js';
 import { currentVersion, detachDestination, registerRouting, RoutingKey } from './routing.js';
-import { applyFlow, CreateFlow, registerAddressFlow, releaseAddress } from './inboxes/address-flow.js';
+import { applyFlow, CreateFlow, precheckFlowForward, registerAddressFlow, releaseAddress } from './inboxes/address-flow.js';
 import { registerRituals } from '../rituals/routes.js';
 import { Endpoint, endpointRowOf, endpointView, Ok, registerInboundWebhooks } from '../webhooks/endpoints.js';
 import { AttachmentContentId, AttachmentContentType, AttachmentDisposition, AttachmentFilename, MAX_ATTACHMENT_BASE64 } from '../sending/outbound-content.js';
@@ -278,10 +278,17 @@ async function claimUnrouted(tx: Parameters<Parameters<Runtime['db']['transactio
   if (!enabled || mailbox.expiresAt !== null) return { claimed: 0, queued: false }; // A new lease starts with an empty mailbox, including on address reuse.
   const res = await claimUnroutedBatch(tx, scope, mailbox.id, addresses, rules, CLAIM_UNROUTED_INLINE);
   if (res.picked >= CLAIM_UNROUTED_INLINE) {
-    await queueClaimUnrouted(tx, scope.workspaceId, mailbox.id);
+    await queueClaimUnrouted(tx, scope.workspaceId, mailbox.id, { addresses, rules });
     return { claimed: res.attached, queued: true };
   }
   return { claimed: res.attached, queued: false };
+}
+/** Rules in `next` that were not already saved on `mailboxId` (read under the address lane before updating). */
+async function newlyAddedRules(tx: Parameters<Parameters<Runtime['db']['transaction']>[0]>[0], scope: Scope, mailboxId: string, next: string[] | undefined) {
+  if (!next?.length) return [];
+  const [prev] = await tx.select({ rules: mailboxes.rules }).from(mailboxes).where(and(eq(mailboxes.id, mailboxId), eq(mailboxes.workspaceId, scope.workspaceId)));
+  const saved = new Set(Array.isArray(prev?.rules) ? prev.rules : []);
+  return next.filter(rule => !saved.has(rule));
 }
 
 function registerReceivingDomains(app: App) {
@@ -563,6 +570,7 @@ function registerAddresses(app: App) {
       if (identity.DkimAttributes?.SigningEnabled !== true || identity.DkimAttributes.Status !== 'SUCCESS') throw new ApiError(409, 'PUBLIC_DOMAIN_DKIM_NOT_READY', `Enable and verify DKIM signing for ${publicHost} in ${domain.region}.`, 'publicAddress');
       }
     }
+    const verifiedSelfHosted = await precheckFlowForward(c.env, scope.workspaceId, input.flow);
     // A failure inside this transaction rolled all of it back: its Idempotency-Key is released for a retry.
     const { row, runnable, claimQueued, forward, domain } = await c.env.db.transaction(async tx => { try {
       await lockMailboxLane(tx,scope.workspaceId, 'address');
@@ -583,7 +591,7 @@ function registerAddresses(app: App) {
         const [claimed] = await tx.insert(mailboxAddresses).values({ ...scope, address: publicAddress, mailboxId: created.id, kind: 'public' }).onConflictDoNothing().returning({ address: mailboxAddresses.address });
         if (!claimed) throw new ApiError(409, 'ADDRESS_TAKEN', `${publicAddress} already belongs to a mailbox.`, 'publicAddress');
       }
-      const flowed = input.flow ? await applyFlow(tx, c, scope.workspaceId, created, input.flow, await currentVersion(tx, scope.workspaceId)) : undefined;
+      const flowed = input.flow ? await applyFlow(tx, c, scope.workspaceId, created, input.flow, await currentVersion(tx, scope.workspaceId), verifiedSelfHosted) : undefined;
       const { queued: claimQueued } = await claimUnrouted(tx, scope, created, [created.address, ...input.aliases], created.rules, input.claimUnrouted);
       // Temporary addresses are agent working state, created at a high rate: only permanent ones are audited.
       if (input.ttlSeconds === undefined) await recordAudit(tx, c, { action: 'address.create', workspaceId: scope.workspaceId, target: { type: 'address', id: created.id }, after: { address: created.address, key: input.key ?? null, publicAddress: publicAddress ?? null, aliases: input.aliases.length, rules: created.rules.length } });
@@ -603,7 +611,7 @@ function registerAddresses(app: App) {
     return c.json((await mailboxViews(c.env, [mailbox]))[0]!, 200);
   });
   const fields = MailboxInput.shape;
-  const patch = z.object({key:fields.key, displayName: fields.displayName, aliases: fields.aliases.removeDefault().optional(), rules: fields.rules.removeDefault().optional(), metadata: fields.metadata.removeDefault().optional(), sendLimits: fields.sendLimits, requireDmarc: fields.requireDmarc.removeDefault().optional(), claimUnrouted: fields.claimUnrouted.removeDefault().optional().describe('Claim earlier unrouted mail (kept 30 days) matching newly added aliases or supplied rules. Defaults to true; set false to skip backfilling.') }).strict().openapi('UpdateInboundAddress');
+  const patch = z.object({key:fields.key, displayName: fields.displayName, aliases: fields.aliases.removeDefault().optional(), rules: fields.rules.removeDefault().optional(), metadata: fields.metadata.removeDefault().optional(), sendLimits: fields.sendLimits, requireDmarc: fields.requireDmarc.removeDefault().optional(), claimUnrouted: fields.claimUnrouted.removeDefault().optional().describe('Claim earlier unrouted mail (kept 30 days) matching newly added aliases or rules. Defaults to true; set false to skip backfilling.') }).strict().openapi('UpdateInboundAddress');
   app.openapi(createRoute({ ...meta, method: 'patch', path: detail, ...addressAlias('updateInboundAddress'), description: 'Admin only. Only supplied fields change. The address, public sender and expiry are immutable. A persistent inbox takes the same edits except sendLimits; an expiring inbox is refused with MANAGED_INBOX.',
     request: { params, body: json(patch) }, responses: { 200: response(InboundAddressSchema), ...errors } }), async c => {
     admin(c); const { mailbox, scope } = await mailboxFor(c, c.req.valid('param').addressId); const input = c.req.valid('json');
@@ -624,6 +632,7 @@ function registerAddresses(app: App) {
       const rules = input.rules ? [...new Set(input.rules.map(rule => validateRule(rule, domain)))] : undefined;
       if(rules || input.aliases)await lockMailboxLane(tx,scope.workspaceId,'address');
       if(rules?.length)await checkRuleCapacity(tx,scope.workspaceId,mailbox.domainId,mailbox.id);
+      const addedRules = await newlyAddedRules(tx, scope, mailbox.id, rules);
       const [updated] = await tx.update(mailboxes).set({key:input.key, ...(input.displayName !== undefined ? { displayName: input.displayName } : {}), ...(rules ? { rules } : {}), ...(input.metadata ? { metadata: input.metadata } : {}), ...(input.sendLimits ? { sendLimits: { ...mailbox.sendLimits, ...input.sendLimits } } : {}), ...(input.requireDmarc !== undefined ? { requireDmarc: input.requireDmarc } : {}), updatedAt: new Date().toISOString() }).where(and(eq(mailboxes.id, mailbox.id), sql`(${mailboxes.deleteAfter} IS NULL OR ${mailboxes.deleteAfter} > statement_timestamp())`)).returning();
       // An inbox ended since it was read keeps its row until it is erased: nothing is attached to it.
       if (!updated) throw new ApiError(404, 'NOT_FOUND', 'Receiving address was not found.');
@@ -642,7 +651,7 @@ function registerAddresses(app: App) {
           await tx.insert(mailboxAddresses).values(added.map(address => ({ ...scope, address, mailboxId: mailbox.id, kind: 'alias' as const })));
         }
       }
-      const { queued } = input.claimUnrouted !== false && (added.length || rules?.length) ? await claimUnrouted(tx, scope, updated!, added, rules ?? []) : { queued: false };
+      const { queued } = input.claimUnrouted !== false && (added.length || addedRules.length) ? await claimUnrouted(tx, scope, updated!, added, addedRules) : { queued: false };
       if (mailbox.expiresAt === null) await recordAudit(tx, c, { action: 'address.update', workspaceId: scope.workspaceId, target: { type: 'address', id: mailbox.id }, details: { fields: Object.keys(input) }, after: { address: mailbox.address, key: input.key, requireDmarc: input.requireDmarc } });
       return queued;
     });

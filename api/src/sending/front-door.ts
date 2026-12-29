@@ -206,7 +206,7 @@ type SendCall = IdempotentRequest & { runtime: Runtime; db?: DbExecutor; timings
 export const sendCall = (c: Ctx): SendCall => ({ runtime: c.env, ...idempotentRequest(c), timings: c.get('serverTimings') });
 // used is null for an uncharged duplicate of a request that still holds its key.
 export type Principal = { id:string;workspace_id:string;permissions:Actor['permissions'];domains:string[];used:number|null;max_requests:number };
-type Identity = { credential: SQL; authorize: (key: Principal) => Actor; senderId?: string } | { actor: Actor };
+type Identity = { credential: SQL; authorize: (key: Principal) => Actor; senderId?: string; screenActor?: Actor } | { actor: Actor };
 export type SendReceipt = { id: string; status: 'queued'; simulated: boolean; scheduledAt?: string; screen?: ScreenSummaryValue };
 const SCREEN_RETRY_AFTER_S = 30;
 const BATCH_SCREEN_CONCURRENCY = 4;
@@ -484,7 +484,11 @@ export async function prepareFrontDoor(runtime: Runtime, a: Actor, out: Outgoing
 // A built-in domain's mail also names its recipients: send_admission checks them against its send scope and caps.
 const admissionMails = (runtime: Runtime, out: Outgoing[]): AdmissionMail[] => out.map(({ snapshot: s, duplicate, invalid, oversize }) => ({ host: s.from.split('@')[1]!.toLowerCase(), region: s.region || undefined,
   kind: s.kind, attachments: [...new Set(s.attachments)], bodyBytes: contentBytes(s), duplicate: !!duplicate, invalid: !!invalid, oversize: !!oversize,
-  ...(isBuiltinHost(runtime.config, s.from.split('@')[1]!) ? { recipients: [...s.to, ...s.cc, ...s.bcc].map(e => e.toLowerCase()) } : {}) }));
+  ...(isBuiltinHost(runtime.config, s.from.split('@')[1]!) ? {
+    recipients: [...s.to, ...s.cc, ...s.bcc].map(e => e.toLowerCase()),
+    ...(s.replyTo.length ? { replyTo: s.replyTo.map(e => e.toLowerCase()) } : {}),
+    ...(s.headers.some(h => !/^list-unsubscribe(?:-post)?$/i.test(h.Name)) ? { headers: s.headers.filter(h => !/^list-unsubscribe(?:-post)?$/i.test(h.Name)).map(h => h.Name) } : {}),
+  } : {}) }));
 
 /**
  * Admits a send in one statement: the API key's authentication and budget (a warm key), the idempotency claim, the
@@ -500,7 +504,7 @@ async function admitSends(call: SendCall, body: unknown, out: Outgoing[], identi
   // A scheduled send keeps the region it asked for, if any: its release resolves the sender's region again.
   if (at) for (const m of out) if (m.snapshot.region) m.snapshot.requestedRegion = m.snapshot.region;
   let expanded = 0;
-  const actorId = 'actor' in identity ? identity.actor : undefined;
+  const actorId = 'actor' in identity ? identity.actor : identity.screenActor;
   for (const [i, m] of out.entries()) {
     if (cfg.screen && !sim && cfg.hostedScreen && !hostedClassifierBypassed(runtime, actorId?.workspaceId, actorId?.keyId, m.snapshot)) m.oversize = await screenRefusal(runtime, m.snapshot, batch ? i : undefined);
     expanded += Buffer.byteLength(JSON.stringify(m.snapshot)) + 40;
@@ -676,6 +680,7 @@ async function relayedMessage(runtime: Runtime, input: RelayedMessage) {
   const { mime, senderHeader, ...fields } = input;
   const parsed = ProtocolSendInput.safeParse({ ...fields, to: [...input.to, ...input.cc, ...input.bcc], cc: [], bcc: [] });
   if (!parsed.success) throw new ApiError(422, 'VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Message fields are invalid.', parsed.error.issues.map(issue => issue.path.join('.')).filter(Boolean).join(', '));
+  assertBuiltinInput(runtime.config, [parsed.data]);
   const out = await directMessages(runtime, [parsed.data], false), message = out[0]!;
   if (message.invalid) throw message.invalid;
   if (mime) { passThrough(message.snapshot, mime, message.marketing); if (senderHeader) message.snapshot.senderHeader = senderHeader.toLowerCase(); }
@@ -700,15 +705,16 @@ export async function admitRelayed(runtime: Runtime, inputs: RelayedMessage[], c
   for (const input of inputs) each.push(await relayedMessage(runtime, input));
   const out = each.flatMap(e => e.out), batch = out.length > 1;
   if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime);
+  let screenActor: Actor | undefined;
   if (hasAnyActiveScreenOverride(runtime) || mayScreenAtAccept(runtime, out)) {
     const { rows: [keyRow] } = await runtime.db.execute<Principal>(sql`WITH ${credential} SELECT k.*, b.used FROM credential k LEFT JOIN budget b ON true`);
     if (!keyRow) throw new ApiError(401, 'AUTH_INVALID', 'The API key is invalid or has been revoked.');
-    const a = authorize(keyRow);
-    await prepareFrontDoor(runtime, a, out, batch);
-    const receipt = await admitSends({ runtime, path: '/v1/emails/send' }, batch ? { emails: each.map(e => e.parsed) } : each[0]!.parsed, out, { actor: a }, { batch });
-    return 'data' in receipt ? receipt.data : [receipt];
+    screenActor = authorize(keyRow);
+    await prepareFrontDoor(runtime, screenActor, out, batch);
   }
-  const receipt = await admitSends({ runtime, path: '/v1/emails/send' }, batch ? { emails: each.map(e => e.parsed) } : each[0]!.parsed, out, { credential, authorize, ...(senderId ? { senderId } : {}) }, { batch });
+  // Always re-read `credential` (key state, sender ownership, and mailbox sendability) in the final admission statement,
+  // including after front-door screening ran.
+  const receipt = await admitSends({ runtime, path: '/v1/emails/send' }, batch ? { emails: each.map(e => e.parsed) } : each[0]!.parsed, out, { credential, authorize, ...(senderId ? { senderId } : {}), ...(screenActor ? { screenActor } : {}) }, { batch });
   return 'data' in receipt ? receipt.data : [receipt];
 }
 // Auth middleware calls this only for ordinary bearer keys, after the request size gate. Malformed inputs, mailbox

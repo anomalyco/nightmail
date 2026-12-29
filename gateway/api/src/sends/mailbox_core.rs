@@ -421,10 +421,10 @@ pub(crate) fn is_reply_only_inbox(mailbox: &MailboxRow, as_workspace: bool) -> b
             && mailbox.retention_mode == RetentionMode::Forever)
 }
 
-/// Redacts single-use capability tokens from workspace-visible copies of sealed mail
-/// (`api/src/mailbox/send.ts:224 sealCapabilities`): a forward confirmation's `fwd_` token anywhere,
-/// and a sign-in link's token only after `link=` (`api/src/core/capabilities.ts capabilityPattern`).
-/// One left-to-right pass over the bytes, so the cost is linear in the input.
+/// Redacts recipient-only capability tokens from workspace-visible copies of sealed mail
+/// (`api/src/mailbox/send.ts sealCapabilities`): a forward confirmation's `fwd_` token or stop link's
+/// `con_` token anywhere, and a sign-in link's token only after `link=`
+/// (`api/src/core/capabilities.ts capabilityPattern`). One left-to-right pass over the bytes.
 pub(crate) fn seal_capabilities(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = String::with_capacity(value.len());
@@ -449,13 +449,21 @@ pub(crate) fn seal_capabilities(value: &str) -> String {
 fn capability_at(bytes: &[u8], at: usize) -> Option<usize> {
     let token = |b: &u8| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-');
     let rest = bytes.get(at..)?;
+    let lower_hex = |b: &u8| b.is_ascii_digit() || (b'a'..=b'f').contains(b);
     // FORWARD_CONFIRM_TOKEN: /fwd_[0-9a-f]{64}/.
     if let Some(hex) = rest.strip_prefix(b"fwd_").and_then(|rest| rest.get(..64))
-        && hex
-            .iter()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        && hex.iter().all(lower_hex)
     {
         return Some(68);
+    }
+    // FORWARD_STOP_TOKEN: /con_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}/.
+    if let Some(after) = rest.strip_prefix(b"con_")
+        && let (Some(id), Some(b'.'), Some(mac)) =
+            (after.get(..32), after.get(32), after.get(33..76))
+        && id.iter().all(lower_hex)
+        && mac.iter().all(token)
+    {
+        return Some(80);
     }
     // SIGNIN_LINK_TOKEN after `\blink=`: /(?<=\blink=)[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{43}/.
     let before = bytes.get(..at)?;
@@ -3163,6 +3171,23 @@ mod tests {
             format!("fwd_{}", "a".repeat(63)),
             format!("fwd_{}", "A".repeat(64)),
             format!("fwd-{}", "a".repeat(64)),
+        ] {
+            assert_eq!(seal_capabilities(&kept), kept);
+        }
+    }
+
+    #[test]
+    fn seals_a_forward_stop_token_anywhere() {
+        let token = format!("con_{}.{}", "0d".repeat(16), "A".repeat(43));
+        assert_eq!(
+            seal_capabilities(&format!("Stop: https://x.test/v1/forwarding/stop/{token}.")),
+            format!("Stop: https://x.test/v1/forwarding/stop/{WITHHELD}.")
+        );
+        for kept in [
+            format!("con_{}.{}", "d".repeat(31), "A".repeat(43)),
+            format!("con_{}.{}", "D".repeat(32), "A".repeat(43)),
+            format!("con_{}.{}", "d".repeat(32), "A".repeat(42)),
+            format!("con_{}", "d".repeat(32)),
         ] {
             assert_eq!(seal_capabilities(&kept), kept);
         }
