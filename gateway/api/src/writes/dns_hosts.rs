@@ -123,7 +123,7 @@ macro_rules! w1e_address_count {
         concat!(
             "(SELECT count(*)::int FROM mailboxes counted WHERE counted.workspace_id = $1::text AND counted.domain_id = ",
             $host_id,
-            ")"
+            " AND (counted.delete_after IS NULL OR counted.delete_after > statement_timestamp()))"
         )
     };
 }
