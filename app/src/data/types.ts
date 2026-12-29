@@ -170,7 +170,7 @@ export type MailPermission = 'read' | 'send' | 'modify' | 'create'
  *  address, including new ones; [] with create: only the inboxes it creates). inbox: one agent inbox. */
 export interface ApiKeyAccess { type: 'workspace' | 'addresses' | 'inbox'; addressIds: string[] | null; inboxId: string | null; mail: MailPermission[] }
 export interface ApiKey { id: string; name: string; prefix: string; permissions: KeyPermission[]; domains: string[]; createdAt: ISODate; lastUsedAt: ISODate | null; revokedAt: ISODate | null; expiresAt: ISODate | null; /** The child sender it was made for (only where senders are on): it only sends, as that sender. */ senderId?: string | null; access: ApiKeyAccess; approval: ApprovalTie | null; lastChange: Pick<AuditEntry, 'at' | 'action' | 'actor'> | null; agent: { client: string | null } | null }
-/** The MCP approvals a key or webhook is tied to: it works only while every one of them is active (active), until the earliest end (endsAt). */
+/** The MCP approvals a key or webhook is tied to: it stays active until an owning approval is revoked or loses owner/admin manage access (endsAt is the sign-in's own expiry). */
 export interface ApprovalTie { active: boolean; endsAt: ISODate; owners: { id: string; endsAt: ISODate; active: boolean }[] }
 export type CreateApiKeyAccess = { type: 'workspace' } | { type: 'addresses'; addressIds?: string[]; mail?: MailPermission[] } | { type: 'inbox'; inboxId: string; mail?: MailPermission[] }
 /** A limited access takes its abilities in access.mail, without permissions or domains. expiresAt: null never expires. */
@@ -447,6 +447,7 @@ export interface Api {
     webhook(id: string, signal?: AbortSignal): Promise<InboundWebhook>
     updateWebhook(id: string, patch: Partial<InboundWebhookInput> & { paused?: boolean }, signal?: AbortSignal): Promise<InboundWebhook & WebhookSecrets>
     deleteWebhook(id: string, signal?: AbortSignal): Promise<void>
+    revealWebhookSecret(id: string, signal?: AbortSignal): Promise<WebhookSecrets & { secret: string }>
     rotateWebhookSecret(id: string, signal?: AbortSignal): Promise<WebhookSecrets & { secret: string }>
     webhookDeliveries(id: string, cursor?: string, signal?: AbortSignal): Promise<CursorItems<MailboxWebhookDelivery>>
   }

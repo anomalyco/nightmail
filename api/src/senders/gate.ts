@@ -16,15 +16,19 @@ export const unknownSenderField = () => Object.assign(new ApiError(422, 'VALIDAT
  * The sender a send goes through, set on the request's actor, which admission reads (sending/admission.ts actorJson,
  * send_admission): a key bound to a child sends as that child, and a workspace key names one with senderId (the root's
  * ID, or none, is the root). A send through a child can be scheduled, and is released as that child at its time
- * (sending/scheduled.ts); it still can't be tracked as a conversation. A child's key sends no attachments: it can't upload
+ * (sending/scheduled.ts); a workspace key may also track a conversation (replyAddressId) with an explicit senderId, while
+ * a child-sender key stays isolated from workspace mailboxes. A child's key sends no attachments: it can't upload
  * one, and any it named would be the workspace's (sending/front-door.ts visibleAssets reads a key without sender domains
  * as one that sees them all).
  */
 export async function sendThrough(c: Ctx, a: Actor, senderId: string | undefined, later: { scheduled: boolean; tracked: boolean }, attachments: boolean) {
   if (!c.env.config.senders) {
     if (senderId !== undefined) throw unknownSenderField();
+    if (a.senderId && later.tracked) throw new ApiError(422, 'SENDER_SEND_UNSUPPORTED',
+      'A tracked conversation (replyAddressId) cannot be sent with a child-sender key. Use a workspace key with senderId.', 'replyAddressId');
     return;
   }
+  const boundKey = !!a.senderId;
   if (a.senderId) {
     if (senderId !== undefined && senderId !== a.senderId) throw new ApiError(403, 'SENDER_KEY_RESTRICTED', `This key sends only as sender ${a.senderId}.`, 'senderId');
     if (attachments) throw new ApiError(403, 'SENDER_KEY_RESTRICTED', `This key belongs to sender ${a.senderId}: it sends without attachments. Send attachments as the sender with a workspace key (senderId).`, 'attachments');
@@ -33,8 +37,10 @@ export async function sendThrough(c: Ctx, a: Actor, senderId: string | undefined
     if (!row) throw new ApiError(404, 'NOT_FOUND', 'Sender was not found.', 'senderId');
     if (row.child) a.senderId = senderId;
   }
-  if (a.senderId && later.tracked) throw new ApiError(422, 'SENDER_SEND_UNSUPPORTED',
-    'A tracked conversation (replyAddressId) is not supported through a child sender yet.', 'replyAddressId');
+  // A workspace key may track a conversation through an explicit senderId (sendFromMailbox passes it to admission);
+  // a key bound to a child sender stays isolated from workspace mailboxes.
+  if (boundKey && later.tracked) throw new ApiError(422, 'SENDER_SEND_UNSUPPORTED',
+    'A tracked conversation (replyAddressId) cannot be sent with a child-sender key. Use a workspace key with senderId.', 'replyAddressId');
 }
 
 /**

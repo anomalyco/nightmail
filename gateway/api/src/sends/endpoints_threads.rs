@@ -3076,7 +3076,9 @@ async fn execute_thread(
             domains: caller.row.domains.clone(),
             sender_id: None,
         },
-        as_workspace: !caller.row.agent_setup,
+        // workspace_key! already requires an unrestricted manage key, and approval-backed/sender-bound
+        // keys pass through uncharged; agent setup keys now act as workspace operators on persistent inboxes.
+        as_workspace: true,
     };
     let claim = idempotency.map(|keyed| Claim {
         db,

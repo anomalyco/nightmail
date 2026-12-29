@@ -66,7 +66,7 @@ export function redactSummary(value: unknown, depth = 0): unknown {
     if (entry === undefined) continue;
     if (SECRET_KEY.test(key) && !/^(?:has|hasSecret|secretSet|tokenId|tokenPrefix|keyId|hashPrefix)$/.test(key)) out[key] = entry === null ? null : '[redacted]';
     else if (CONTENT_KEY.test(key)) out[key] = entry === null ? null : '[content]';
-    else if (URL_KEY.test(key) && typeof entry === 'string') out[key] = webhookUrlHint(entry);
+    else if (URL_KEY.test(key) && typeof entry === 'string') out[key] = webhookUrlHint(entry, false);
     else out[key] = redactSummary(entry, depth + 1);
   }
   return out;

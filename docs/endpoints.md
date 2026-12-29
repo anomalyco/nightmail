@@ -39,12 +39,12 @@ Applies to Hosted Nightmail (on top of provider at-rest encryption):
 
 | Field | Application encryption (AES-256-GCM) | Returned by API? |
 | --- | --- | --- |
-| Slack incoming webhook URL | Yes | Masked to last 4 characters |
-| Discord webhook URL | Yes | Masked to last 4 characters |
+| Slack incoming webhook URL | Yes | Origin + masked path (`https://hooks.slack.com/••••last4`) |
+| Discord webhook URL | Yes | Origin + masked path (`https://discord.com/••••last4`) |
 | Forward destination address | Yes (on the endpoint row) | Yes (shown to workspace admins); also stored in plain text on sent-mail and reply-forwarding records |
 | Webhook signing secret | Yes | Shown **once** on create or rotation |
 | Webhook custom header values | Yes | Write-only; readers see header names, managers also see masked hints and `updatedAt` |
-| Webhook URL | **No** (plain text in database) | Masked to last 4 characters |
+| Webhook URL | **No** (plain text in database) | Managers: origin + path (query strings, capability paths and token-like segments masked); readers/audit: origin + masked path |
 
 See [/docs/receiving.md#storage-and-encryption](/docs/receiving.md#storage-and-encryption) for transport TLS and mail storage details.
 
@@ -91,7 +91,7 @@ Creating a webhook via `POST /v1/endpoints` creates a route-only webhook (`event
   - `Webhook-Signature`: `v1,<hmac>` over `${Webhook-Id}.${timestamp}.${body}` (see [/docs/webhook-signatures.md](/docs/webhook-signatures.md))
   - `Idempotency-Key`: delivery ID (`mwd_…`), included on routed and rule deliveries
   - Inbound webhook test deliveries do **not** send `Nightmail-Test` (that header is sent on email-event `/v1/webhooks` tests only). Instead, `nightmail`-format tests set `data: { test: true }` and `inbound`-format tests use synthetic `msg_example` / `Test delivery` payloads.
-- **Secret rotation:** Call `rotateInboundWebhookSecret` to issue a new `secret` (and `verificationToken` for `inbound` format), shown once. Moving an `inbound`-format webhook to a new `url`, or switching a webhook to or from `inbound` format, rotates its secret automatically and returns the new secret once.
+- **Secret reveal and rotation:** Call `revealInboundWebhookSecret` (`GET /v1/inbound/webhooks/{id}/secret`, dashboard or untied `manage` API key, audited, shared 10/min workspace limit) to read the current `secret` (and `verificationToken` for `inbound` format), or `rotateInboundWebhookSecret` to issue a new one. Moving an `inbound`-format webhook to a new `url`, or switching a webhook to or from `inbound` format, rotates its secret automatically and returns the new secret once.
 - **Attachment and raw URLs in payloads:** `downloadUrl` (`inbound` format) / `url` (`nightmail` format) calls `downloadInboundAttachment` and answers `307` to a 5-minute download URL for any credential that can read the message (including an address-scoped inbound key). `rawUrl` exposes full raw MIME (all recipients) and requires an owner/admin session or unrestricted manage API key.
 
 ## Forward confirmation and delivery
@@ -141,7 +141,7 @@ In workspaces where an operator has enabled reply forwarding (otherwise `404 REP
 - **Switching types:** `updateEndpoint` can switch `slack` ↔ `discord` if a new `url` is supplied (`422 ENDPOINT_URL_REQUIRED`) and no attached rule calls the endpoint (`409 ENDPOINT_IN_USE`). `webhook` and `forward` types cannot be changed.
 - **Renaming:** Refused while an attached rule calls `endpoints.<name>` (`409 ENDPOINT_IN_USE`).
 - **MCP approval ties:** Endpoints created or modified under an MCP approval stop delivering and enter `paused` when that approval is revoked (`reconfirm: true`). Because URLs are write-only, resuming a Slack, Discord or webhook endpoint held this way requires resending its URL: `{ "url": "…", "paused": false }` (`ENDPOINT_URL_REQUIRED` otherwise, including on tests unless `overrideUrl` is passed to `testInboundWebhook`). A held forward resumes with `{ "paused": false }`.
-- **Ownership:** An MCP approval can edit, test, rotate the secret of, or delete only endpoints **it created** and that no other owner's rule or route uses (`403 ENDPOINT_NOT_OWNED`). Temporary agent tokens cannot create, edit, delete or test webhooks.
+- **Ownership:** An owner or admin's own MCP sign-in (with `manage`) can edit, test, rotate the secret of, or delete any endpoint in the workspace (changing `url`, `type`, `headers` or `format`, or rotating the secret, ties it to that approval; metadata-only edits do not). An API key created by an MCP approval can edit, test, rotate or delete only endpoints **that approval created** and that no other owner's rule or route uses (`403 ENDPOINT_NOT_OWNED`). Temporary agent tokens cannot create, edit, delete or test webhooks.
 - **Deletion:**
   - `deleteEndpoint` (`DELETE /v1/endpoints/{name}`) refuses if any attached rule **or** route references the endpoint (`409 ENDPOINT_IN_USE`).
   - `deleteInboundWebhook` (`DELETE /v1/inbound/webhooks/{id}`) refuses if any route references it (`409 REFERENCED`) unless `?detach=true` is passed, which removes it from all routes in one routing version. Delegated MCP credentials cannot pass `?detach=true` (`403 ADMIN_REQUIRED`). Deletion still fails with `409 ENDPOINT_IN_USE` if an attached rule calls the webhook.
@@ -259,7 +259,8 @@ An explicit `*@host` route takes precedence over the domain's `catchAll`.
 | `PATCH /v1/inbound/webhooks/{id}` | `updateInboundWebhook` | Update webhook fields (rotates secret on `inbound` URL/format switch) |
 | `DELETE /v1/inbound/webhooks/{id}` | `deleteInboundWebhook` | Delete a webhook (`?detach=true` removes it from routes in one version) |
 | `POST /v1/inbound/webhooks/{id}/test` | `testInboundWebhook` | Send a synthetic `message.received` (`format`, `overrideUrl`) |
-| `POST /v1/inbound/webhooks/{id}/rotate-secret` | `rotateInboundWebhookSecret` | Rotate signing secret (returns new `secret` once) |
+| `GET /v1/inbound/webhooks/{id}/secret` | `revealInboundWebhookSecret` | Reveal signing secret (dashboard or untied `manage` key; audited, 10/min shared) |
+| `POST /v1/inbound/webhooks/{id}/rotate-secret` | `rotateInboundWebhookSecret` | Rotate signing secret (returns new `secret`) |
 | `GET /v1/inbound/webhooks/{id}/deliveries` | `listInboundWebhookDeliveries` | List deliveries (30-day history) |
 | `POST /v1/inbound/webhooks/{id}/deliveries/{deliveryId}/retry` | `retryInboundWebhookDelivery` | Retry a failed delivery (`202`) |
 | `POST /v1/inbound/messages/{messageId}/redeliver` | `redeliverInboundMessage` | Redeliver routed copies of a message |

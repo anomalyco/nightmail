@@ -3162,11 +3162,11 @@ mod tests {
         );
         assert_eq!(
             summary["before"],
-            json!({ "url": "••••hook", "paused": false, "eventTypes": ["message.received"] })
+            json!({ "url": "https://old.example.com/hook", "paused": false, "eventTypes": ["message.received"] })
         );
         assert_eq!(
             summary["after"],
-            json!({ "url": "••••m/cb", "paused": true, "eventTypes": ["message.junk"], "format": "nightmail",
+            json!({ "url": "https://hooks.example.com/cb", "paused": true, "eventTypes": ["message.junk"], "format": "nightmail",
                 "junk": "include", "headerNames": [] })
         );
 

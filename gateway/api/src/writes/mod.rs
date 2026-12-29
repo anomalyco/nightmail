@@ -63,7 +63,7 @@ use crate::db::{
 };
 use crate::emails::{Outcome, Read};
 use crate::reads::audience_campaigns::{js_json, js_number};
-use crate::reads::webhook_crypto::{WebhookKeys, webhook_url_hint};
+use crate::reads::webhook_crypto::{WebhookKeys, webhook_url_hint, webhook_url_hint_for};
 use crate::reads::workspace_identity::READ_AUTH_ONLY;
 use crate::reads::{plain_id, row_key_id};
 use crate::respond::{Details, Failure, RequestId};
@@ -1005,7 +1005,7 @@ pub(crate) fn redact_summary(value: &Value, depth: usize) -> Value {
                 } else if is_url_audit_key(k)
                     && let Some(s) = v.as_str()
                 {
-                    Value::String(webhook_url_hint(s))
+                    Value::String(webhook_url_hint_for(s, false))
                 } else {
                     redact_summary(v, depth + 1)
                 };
@@ -5818,7 +5818,7 @@ mod tests {
         assert_eq!(redacted["name"], "ok");
         assert_eq!(redacted["headerNames"], json!(["X-Foo"]));
         assert_eq!(redacted["headers"], "[redacted]");
-        assert_eq!(redacted["url"], "••••hook");
+        assert_eq!(redacted["url"], "https://example.com/••••");
         assert_eq!(redacted["hasSecret"], true);
         assert_eq!(redacted["apiKey"], "[redacted]");
         assert_eq!(redacted["html"], "[content]");

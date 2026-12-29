@@ -24,7 +24,9 @@ use crate::config::Owned;
 use crate::db::{Database, Statement, column};
 use crate::emails::Read;
 use crate::reads::audience_campaigns::Object;
-use crate::reads::webhook_crypto::{WebhookKeys, webhook_header_views_json, webhook_url_hint};
+use crate::reads::webhook_crypto::{
+    WebhookKeys, webhook_header_views_json, webhook_url_hint, webhook_url_hint_for,
+};
 use crate::reads::workspace_identity::{Approval, approval, receiving_policy};
 use crate::reads::{
     EndpointsQuery, IdPageQuery, InboundWebhooksQuery, iso_any, iso_any_opt, not_found, row_key_id,
@@ -323,7 +325,7 @@ pub(crate) fn webhook_view(
     manage: bool,
     raw: RawWebhook,
 ) -> Result<String, Failure> {
-    let hint = webhook_url_hint(&raw.url);
+    let hint = webhook_url_hint_for(&raw.url, manage);
     let binding = format!("{workspace_id}:live:{}", raw.id);
     let headers =
         webhook_header_views_json(keys, raw.encrypted_headers.as_deref(), &binding, manage)?;
@@ -447,7 +449,7 @@ pub(crate) fn inbound_webhook_view(
     } else {
         "nightmail"
     };
-    let hint = webhook_url_hint(raw.url.as_deref().ok_or_else(Failure::internal)?);
+    let hint = webhook_url_hint_for(raw.url.as_deref().ok_or_else(Failure::internal)?, admin);
     // api/src/mailbox/events.ts webhookSecretBinding.
     let binding = format!("{workspace_id}:live:mailbox:{}", raw.id);
     let headers =
@@ -1109,7 +1111,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             webhook_view(&keys(), "ws_1", true, raw).unwrap(),
-            r#"{"id":"wh_1","url":"••••abcd","description":"Orders","eventTypes":["email.sent","email.bounced"],"regions":null,"paused":false,"createdAt":"2026-12-01 09:00:00+00","updatedAt":"2026-12-02 09:00:00.5+00","headers":[],"approval":null}"#
+            r#"{"id":"wh_1","url":"https://example.com/hooks/abcd","description":"Orders","eventTypes":["email.sent","email.bounced"],"regions":null,"paused":false,"createdAt":"2026-12-01 09:00:00+00","updatedAt":"2026-12-02 09:00:00.5+00","headers":[],"approval":null}"#
         );
     }
 
@@ -1128,7 +1130,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             inbound_webhook_view(&keys(), "ws_1", false, raw).unwrap(),
-            r#"{"key":null,"name":"CRM","format":"nightmail","junk":"skip","include":["message"],"timeoutSeconds":5,"retryAttempts":9,"id":"mwh_1","url":"••••wxyz","description":"","eventTypes":["message.received"],"addressIds":["mbx_1"],"paused":true,"headers":[],"createdAt":"2026-12-01T09:00:00.000Z","updatedAt":"2026-12-02T09:00:00.250Z","approval":{"active":true,"endsAt":"2027-01-01T00:00:00.000Z","owners":[{"id":"mcp_1","endsAt":"2027-01-01T00:00:00.000Z","active":true}]}}"#
+            r#"{"key":null,"name":"CRM","format":"nightmail","junk":"skip","include":["message"],"timeoutSeconds":5,"retryAttempts":9,"id":"mwh_1","url":"https://example.com/••••","description":"","eventTypes":["message.received"],"addressIds":["mbx_1"],"paused":true,"headers":[],"createdAt":"2026-12-01T09:00:00.000Z","updatedAt":"2026-12-02T09:00:00.250Z","approval":{"active":true,"endsAt":"2027-01-01T00:00:00.000Z","owners":[{"id":"mcp_1","endsAt":"2027-01-01T00:00:00.000Z","active":true}]}}"#
         );
     }
 
@@ -1192,7 +1194,7 @@ mod tests {
         let raw = endpoint(webhook_endpoint());
         assert_eq!(
             endpoint_view(&keys(), "ws_1", &raw, 0).unwrap(),
-            r#"{"id":"mwh_1","name":"crm","type":"webhook","status":"ready","call":"endpoints.crm","target":"••••hook","policy":{"perMinute":600,"retryOnTimeout":false,"idempotent":false},"expiresAt":null,"requestFrom":null,"nextStep":"Call it from a rule: endpoints.crm(payload?).","createdAt":"2026-12-01T09:00:00.000Z"}"#
+            r#"{"id":"mwh_1","name":"crm","type":"webhook","status":"ready","call":"endpoints.crm","target":"https://example.com/hook","policy":{"perMinute":600,"retryOnTimeout":false,"idempotent":false},"expiresAt":null,"requestFrom":null,"nextStep":"Call it from a rule: endpoints.crm(payload?).","createdAt":"2026-12-01T09:00:00.000Z"}"#
         );
     }
 

@@ -565,9 +565,188 @@ fn js_slice_last4(value: &str) -> String {
     String::from_utf16_lossy(&units[start..])
 }
 
-/// `api/src/core/access.ts webhookUrlHint`: `'••••' + url.slice(-4)`.
+const URL_MASK: &str = "••••";
+const ENCODED_URL_MASK: &str = "%E2%80%A2%E2%80%A2%E2%80%A2%E2%80%A2";
+const CAPABILITY_URL_HOSTS: &[&str] = &[
+    "hooks.slack.com",
+    "hooks.slack-gov.com",
+    "discord.com",
+    "discordapp.com",
+    "ptb.discord.com",
+    "canary.discord.com",
+    "hooks.zapier.com",
+    "maker.ifttt.com",
+    "chat.googleapis.com",
+    "api.telegram.org",
+    "webhook.site",
+    "play.svix.com",
+    "smee.io",
+];
+const CAPABILITY_URL_SUFFIXES: &[&str] = &[
+    ".make.com",
+    ".integromat.com",
+    ".webhook.office.com",
+    ".logic.azure.com",
+    ".m.pipedream.net",
+];
+
+fn is_capability_webhook(host: &str, pathname: &str) -> bool {
+    if CAPABILITY_URL_HOSTS.contains(&host)
+        || CAPABILITY_URL_SUFFIXES
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+    {
+        return true;
+    }
+    let mut parts = pathname.split('/').filter(|seg| !seg.is_empty());
+    let p0 = parts.next();
+    let p1 = parts.next();
+    let p2 = parts.next();
+    let p3 = parts.next();
+    if let (Some("services"), Some(t), Some(b), Some(_)) = (p0, p1, p2, p3)
+        && t.starts_with('T')
+        && b.starts_with('B')
+    {
+        return true;
+    }
+    if let (Some("api"), Some("webhooks"), Some(id), Some(_)) = (p0, p1, p2, p3)
+        && !id.is_empty()
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some(first) = p0
+        && let Some(rest) = first.strip_prefix("bot")
+        && let Some((digits, _)) = rest.split_once(':')
+        && !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+fn is_uuid_segment(segment: &str) -> bool {
+    if segment.len() != 36 {
+        return false;
+    }
+    segment.bytes().enumerate().all(|(i, byte)| {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            byte == b'-'
+        } else {
+            byte.is_ascii_hexdigit()
+        }
+    })
+}
+
+fn is_secret_path_segment(segment: &str) -> bool {
+    if is_uuid_segment(segment) {
+        return true;
+    }
+    if segment.len() >= 20 && segment.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return true;
+    }
+    if segment.len() >= 24
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'~' | b'-'))
+    {
+        let mut digits = 0usize;
+        let mut letters = 0usize;
+        for byte in segment.bytes() {
+            if byte.is_ascii_digit() {
+                digits += 1;
+            } else if byte.is_ascii_alphabetic() {
+                letters += 1;
+            }
+        }
+        if digits >= 4 && letters >= 4 {
+            return true;
+        }
+    }
+    false
+}
+
+fn masked_tail(segment: &str) -> String {
+    if let Some(rest) = segment.strip_prefix(ENCODED_URL_MASK) {
+        return js_slice_last4(rest);
+    }
+    let utf16_len = if segment.is_ascii() {
+        segment.len()
+    } else {
+        segment.encode_utf16().count()
+    };
+    if utf16_len > 8 {
+        js_slice_last4(segment)
+    } else {
+        String::new()
+    }
+}
+
+/// `api/src/core/access.ts webhookUrlHint(url, true)`.
 pub(crate) fn webhook_url_hint(url: &str) -> String {
-    format!("••••{}", js_slice_last4(url))
+    webhook_url_hint_for(url, true)
+}
+
+/// `api/src/core/access.ts webhookUrlHint(url, showPath)`.
+pub(crate) fn webhook_url_hint_for(url: &str, show_path: bool) -> String {
+    if url.starts_with(URL_MASK) {
+        return if url.encode_utf16().count() <= 8 {
+            url.to_owned()
+        } else {
+            format!("{URL_MASK}{}", js_slice_last4(url))
+        };
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return format!("{URL_MASK}{}", js_slice_last4(url));
+    };
+    let scheme = parsed.scheme();
+    let Some(host_raw) = parsed.host_str() else {
+        return format!("{URL_MASK}{}", js_slice_last4(url));
+    };
+    if (scheme != "https" && scheme != "http") || host_raw.is_empty() {
+        return format!("{URL_MASK}{}", js_slice_last4(url));
+    }
+    let origin = match parsed.port() {
+        Some(port) => format!("{scheme}://{host_raw}:{port}"),
+        None => format!("{scheme}://{host_raw}"),
+    };
+    let query = if parsed.query().is_some_and(|q| !q.is_empty()) {
+        "?••••"
+    } else {
+        ""
+    };
+    let pathname = parsed.path();
+    if pathname == "/" || pathname.is_empty() {
+        return format!("{origin}/{query}");
+    }
+    let host = host_raw.to_ascii_lowercase();
+    if !show_path || is_capability_webhook(&host, pathname) {
+        let last = pathname
+            .split('/')
+            .rfind(|seg| !seg.is_empty())
+            .unwrap_or("");
+        return format!("{origin}/{URL_MASK}{}{query}", masked_tail(last));
+    }
+    let mut masked = String::with_capacity(pathname.len());
+    for (idx, seg) in pathname.split('/').enumerate() {
+        if idx > 0 {
+            masked.push('/');
+        }
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some(rest) = seg.strip_prefix(ENCODED_URL_MASK) {
+            masked.push_str(URL_MASK);
+            masked.push_str(&js_slice_last4(rest));
+        } else if is_secret_path_segment(seg) {
+            masked.push_str(URL_MASK);
+            masked.push_str(&masked_tail(seg));
+        } else {
+            masked.push_str(seg);
+        }
+    }
+    format!("{origin}{masked}{query}")
 }
 
 #[derive(Deserialize)]
@@ -680,7 +859,49 @@ mod tests {
                 .code,
             "KEY_ROTATION_REQUIRED"
         );
-        assert_eq!(webhook_url_hint("https://example.com/hook"), "••••hook");
+        assert_eq!(
+            webhook_url_hint("https://example.com/hook"),
+            "https://example.com/hook"
+        );
+        assert_eq!(
+            webhook_url_hint(
+                "https://user:pass@example.com:8443/hooks/nightmail?token=secret#frag"
+            ),
+            "https://example.com:8443/hooks/nightmail?••••"
+        );
+        assert_eq!(
+            webhook_url_hint_for("https://example.com/hooks/nightmail?token=secret", false),
+            "https://example.com/••••mail?••••"
+        );
+        assert_eq!(
+            webhook_url_hint_for("https://example.com/hook", false),
+            "https://example.com/••••"
+        );
+        assert_eq!(
+            webhook_url_hint("https://hooks.slack.com/services/T0/B0/editfixtureslack0001"),
+            "https://hooks.slack.com/••••0001"
+        );
+        assert_eq!(
+            webhook_url_hint("https://hooks.slack.com/••••0001"),
+            "https://hooks.slack.com/••••0001"
+        );
+        assert_eq!(
+            webhook_url_hint("https://discord.com/api/webhooks/123/synthetic"),
+            "https://discord.com/••••etic"
+        );
+        assert_eq!(
+            webhook_url_hint("https://example.com/webhook/550e8400-e29b-41d4-a716-446655440000"),
+            "https://example.com/webhook/••••0000"
+        );
+        assert_eq!(
+            webhook_url_hint("https://example.com/webhook/••••0000"),
+            "https://example.com/webhook/••••0000"
+        );
+        assert_eq!(
+            webhook_url_hint("https://example.com/"),
+            "https://example.com/"
+        );
+        assert_eq!(webhook_url_hint("••••hook"), "••••hook");
         assert_eq!(webhook_url_hint("ab"), "••••ab");
         let dbg = format!("{keys:?}");
         assert!(dbg.contains("be8569c24dffdd6f"));

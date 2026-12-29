@@ -258,7 +258,7 @@ const EmailSummary = z.object({
 const DeliveryEvent = z.object({ workspaceId: z.string(), id: z.string(), emailId: z.string(), type: z.string().describe('send, delivery, bounce, complaint, reject, open, click…'), at: z.string(),
   detail: z.record(z.string(), z.unknown()).describe('The provider’s event detail (bounce type, complaint feedback type, and for a bounce or a delay the receiving server’s reply in diagnosticCode, redacted: addresses are <address>, IPs <ip>, 160 characters). Never the content screen’s score, model or threshold on a refused email.') }).openapi('SupportDeliveryEvent');
 const WebhookDelivery = z.object({ workspaceId: z.string(), id: z.string(), source: z.enum(['email', 'inbound']).describe('email: sending events; inbound: received mail.'), webhookId: z.string(),
-  endpoint: z.string().describe('The last four characters of the URL; URLs are credentials.'), eventType: z.string().nullable(), status: z.string(), attempts: z.number(), lastStatusCode: z.number().nullable(),
+  endpoint: z.string().describe('The URL origin and masked path; full URLs are not shown.'), eventType: z.string().nullable(), status: z.string(), attempts: z.number(), lastStatusCode: z.number().nullable(),
   lastError: z.string().nullable(), createdAt: z.string(), updatedAt: z.string() }).openapi('SupportWebhookDelivery');
 const Standing = z.object({ workspaceId: z.string(), connection: z.record(z.string(), z.unknown()).nullable(), limits: z.record(z.string(), z.unknown()),
   standing: z.record(z.string(), z.unknown()).nullable().describe('The sender standing (step, reasons, score, daily limit) where the reputation system is enabled.'),
@@ -523,7 +523,7 @@ export function registerSupport(app: App) {
         UNION ALL SELECT d.workspace_id, d.id, 'inbound', d.webhook_id, w.url, d.payload ->> 'type', d.status, d.attempt_count, d.last_status_code, left(d.last_error, 300), d.created_at::text, d.updated_at::text,
           d.updated_at, d.updated_at::text, d.id FROM mailbox_webhook_deliveries d LEFT JOIN mailbox_webhooks w ON w.id = d.webhook_id WHERE ${filters(sql`d`)}
       ) x ${cursor ? sql`WHERE (sort, key) < (${cursor.at}::timestamptz, ${cursor.key})` : sql``} ORDER BY sort DESC, key DESC LIMIT ${q.limit + 1}`);
-    return c.json({ data: rows.slice(0, q.limit).map(r => { const { url, sort: _s, ...rest } = strip(r) as typeof r & { sort?: unknown }; return { ...rest, endpoint: url ? webhookUrlHint(url) : '', createdAt: new Date(r.createdAt).toISOString(), updatedAt: new Date(r.updatedAt).toISOString() }; }),
+    return c.json({ data: rows.slice(0, q.limit).map(r => { const { url, sort: _s, ...rest } = strip(r) as typeof r & { sort?: unknown }; return { ...rest, endpoint: url ? webhookUrlHint(url, false) : '', createdAt: new Date(r.createdAt).toISOString(), updatedAt: new Date(r.updatedAt).toISOString() }; }),
       nextCursor: nextCursor(rows, q.limit) }, 200);
   });
   const StandingDetail = Standing.extend({

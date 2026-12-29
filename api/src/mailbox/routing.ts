@@ -364,7 +364,14 @@ export async function save(
       sql`INSERT INTO mail_routes(id,workspace_id,key,domain_id,match,destinations,subaddresses,enabled,note,created_at) SELECT id,${w},key,domain,match,"to",subaddresses,enabled,note,"createdAt" FROM jsonb_to_recordset(${JSON.stringify(rows.slice(i, i + CHUNK))}::jsonb) AS x(id text,key text,domain text,match text,"to" jsonb,subaddresses boolean,enabled boolean,note text,"createdAt" timestamptz)`,
     );
   }
-  const who = c.get('actor');if(who.grantId&&rows.length)await (await import('../rituals/routes.js')).ownReceiving(tx,c,'route',rows.map(r=>r.id));
+  const who = c.get('actor');
+  if (who.grantId && rows.length) {
+    // Tie newly created routes and edits that change where mail matches or goes; metadata-only edits (note, key, enabled) only hold the approval.
+    const tied = diff.flatMap(d => d.after && (!d.before || d.before.match !== d.after.match || d.before.subaddresses !== d.after.subaddresses || JSON.stringify(d.before.to) !== JSON.stringify(d.after.to)) ? [d.after.id] : []);
+    const rituals = await import('../rituals/routes.js');
+    if (tied.length) await rituals.ownReceiving(tx, c, 'route', tied);
+    else await rituals.holdReceiving(tx, c);
+  }
   await tx.execute(sql`INSERT INTO mail_routing_versions(workspace_id,version,route_ids,changed_ids,actor_type,actor_id,note)
     VALUES(${w},${next},ARRAY(SELECT id FROM mail_routes WHERE workspace_id=${w} ORDER BY id),${sql.param([...changedIds].sort())}::text[],${who.credential??'apiKey'},${who.keyId},${note||null})`);
   // At most one retired manifest on a normal write; its audit rows share the same transaction.

@@ -45,7 +45,7 @@ const Target = z.object({
   type: z.enum(['inbox', 'webhook', 'slack', 'discord', 'forward', 'store', 'drop', 'create_address']).describe('inbox: the address keeps the thread. webhook, slack, discord, forward: an endpoint or an inbound webhook. store: kept without an inbox. drop: not stored. create_address: the domain creates an address for the recipient.'),
   id: z.string().nullable().describe('Address ID for an inbox, endpoint ID (mwh_… for a webhook, con_… for Slack, Discord or a forward); null for store, drop and create_address.'),
   name: z.string().describe('Display name, endpoint name or address.'),
-  detail: z.string().nullable().describe('Where it delivers. Webhook, Slack and Discord URLs are write-only; only the last four characters are shown.'),
+  detail: z.string().nullable().describe('Where it delivers. Webhook URLs show origin and path with query strings and token-like segments masked; Slack, Discord and other capability URLs mask the path.'),
   via: z.string().nullable().describe('The rule that sends mail here. A rule may do so for only some mail; null when routing always does.'),
   status: z.enum(['ready', 'pending', 'expired', 'declined', 'paused']).nullable().describe('Endpoint status; paused for a paused inbound webhook; null for inboxes and outcomes.'),
 }).openapi('InboundOverviewTarget');
@@ -54,7 +54,7 @@ const OverviewEndpoint = z.object({
   source: z.enum(['endpoint', 'inbound_webhook']).describe('endpoint: a named endpoint, which rules call (listEndpoints). inbound_webhook: a webhook without a name (listInboundWebhooks lists every webhook, named or not).'),
   name: z.string(), type: z.enum(['webhook', 'slack', 'discord', 'forward']),
   status: z.enum(['ready', 'pending', 'expired', 'declined', 'paused']),
-  target: z.string().describe('Where it delivers; URLs are write-only (last four characters).'),
+  target: z.string().describe('Where it delivers; webhook URLs mask query strings and token-like segments, and capability URLs mask the path.'),
   call: z.string().nullable().describe('How a rule calls an endpoint; null for an inbound webhook.'),
   eventTypes: z.array(z.string()).describe('Events a webhook subscribes to; empty for a route-only webhook and for Slack, Discord and forward endpoints.'),
   routes: z.number().int().describe('Routes that name it.'),

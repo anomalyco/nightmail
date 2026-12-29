@@ -314,7 +314,7 @@ export function resourceTools(operations: ReadonlyMap<string, McpOperation>): To
       return { action, properties, defs, required, fields: new Map(fields.map(([k, v]) => [k, fieldSummary(v, defs)])) };
     });
     // The optional retry key and the write confirmation, like pagination, are uniform: listed once per resource, by type
-    // (describe_tool has their schemas); each write still requires confirm.
+    // (describe_tool has their schemas); high-impact writes require confirm.
     const shared = ['cursor', 'limit', 'idempotencyKey', 'confirm'].filter(k => summaries.some(s => Object.hasOwn(s.properties, k)));
     const names = [...new Set([...shared, ...summaries.flatMap(s => [...s.fields.keys()])])];
     const properties = Object.fromEntries(names.map(k => [k, union(summaries.filter(s => Object.hasOwn(s.properties, k)).map(s =>

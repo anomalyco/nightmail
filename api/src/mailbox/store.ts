@@ -96,8 +96,8 @@ type Lease = { kind: 'inbox' | 'address'; expiresAt: string | null; deleteAfter:
 export const permanentMailbox = (box: Pick<Lease, 'expiresAt' | 'deleteAfter'>) => box.expiresAt === null && box.deleteAfter === null;
 /**
  * An inbox that only replies, to the people who wrote to it: every expiring or sandbox inbox, whoever asks, and a
- * persistent one unless the workspace itself is sending (`asWorkspace`: an owner, admin or unrestricted manage key, or
- * the workspace's own forwarding). An inbox key, a key limited to addresses and an MCP approval never are the workspace.
+ * persistent one unless the workspace itself is sending (`asWorkspace`: core/access.ts workspaceMailboxOperator, or
+ * the workspace's own forwarding). Inbox keys, address- or domain-scoped keys, agent tokens and approval-created keys stay reply-only.
  */
 export const replyOnlyInbox = (box: Lease, asWorkspace: boolean) => box.kind === 'inbox' && !(asWorkspace && permanentMailbox(box) && box.retentionMode === 'forever');
 /** The same test for a row read already (workspaceSender is its SQL). */

@@ -200,9 +200,81 @@ export function domainMailAccess(actor: Actor, method: string, path: string): Ma
   if (method.toUpperCase() !== 'GET' || !DOMAIN_MAIL_READS.test(path)) return null;
   return { keyId: actor.keyId, workspaceId: actor.workspaceId, admin: false, mailboxIds: [], permissions: ['read'], domains: [...actor.domains] };
 }
+/**
+ * Whether an actor acts as the workspace itself on a persistent inbox (store.ts replyOnlyInbox): an owner or admin
+ * dashboard session, an unrestricted manage API key (including an agent setup key, which can already send to anyone and
+ * manage addresses), or an owner/admin's own MCP sign-in with manage and receivingConsent. Never a member, a
+ * domain-scoped key, a temporary agent token, or an API key created by an MCP approval.
+ */
+export function workspaceMailboxOperator(a: Actor | undefined): boolean {
+  if (!a || !a.permissions.includes('manage') || a.domains.length > 0 || a.role === 'member' || a.credential === 'agentToken') return false;
+  return !a.grantId || (a.credential === 'mcp' && a.receivingConsent === true);
+}
 export function senderDomainAllowed(allowed: readonly string[], candidate: string) {
   const domain = candidate.toLowerCase();
   return !allowed.length || allowed.some(value => { const parent = value.toLowerCase(); return domain === parent || domain.endsWith(`.${parent}`); });
 }
-export const webhookUrlHint = (url: string) => '••••' + url.slice(-4);
-export const WebhookUrlHint = z.string().describe('Write-only HTTPS endpoint. Only the last four characters are shown; omit url on update to keep the saved URL.');
+const URL_MASK = '••••';
+const ENCODED_URL_MASK = '%E2%80%A2%E2%80%A2%E2%80%A2%E2%80%A2';
+const CAPABILITY_URL_HOSTS = new Set([
+  'hooks.slack.com', 'hooks.slack-gov.com',
+  'discord.com', 'discordapp.com', 'ptb.discord.com', 'canary.discord.com',
+  'hooks.zapier.com', 'maker.ifttt.com', 'chat.googleapis.com', 'api.telegram.org',
+  'webhook.site', 'play.svix.com', 'smee.io',
+]);
+const CAPABILITY_URL_SUFFIXES = ['.make.com', '.integromat.com', '.webhook.office.com', '.logic.azure.com', '.m.pipedream.net'];
+function isCapabilityWebhook(host: string, pathname: string): boolean {
+  if (CAPABILITY_URL_HOSTS.has(host) || CAPABILITY_URL_SUFFIXES.some(suffix => host.endsWith(suffix))) return true;
+  const parts = pathname.split('/').filter(Boolean);
+  if (parts[0] === 'services' && parts.length >= 4 && parts[1]!.startsWith('T') && parts[2]!.startsWith('B')) return true;
+  if (parts[0] === 'api' && parts[1] === 'webhooks' && parts.length >= 4 && /^\d+$/.test(parts[2]!)) return true;
+  return !!parts[0] && /^bot\d+:/.test(parts[0]);
+}
+function isSecretPathSegment(segment: string): boolean {
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(segment)) return true;
+  if (segment.length >= 20 && /^[0-9a-f]+$/i.test(segment)) return true;
+  if (segment.length >= 24 && /^[A-Za-z0-9_~-]+$/.test(segment)) {
+    let digits = 0, letters = 0;
+    for (let i = 0; i < segment.length; i++) {
+      const ch = segment.charCodeAt(i);
+      if (ch >= 48 && ch <= 57) digits++;
+      else if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)) letters++;
+    }
+    if (digits >= 4 && letters >= 4) return true;
+  }
+  return false;
+}
+function maskedTail(segment: string): string {
+  if (segment.startsWith(ENCODED_URL_MASK)) return segment.slice(ENCODED_URL_MASK.length).slice(-4);
+  return segment.length > 8 ? segment.slice(-4) : '';
+}
+/**
+ * Redacted display form of a webhook URL (idempotent so audit and idempotency re-masking leave it unchanged).
+ * Strips userinfo and fragments, and replaces any non-empty query string with `?••••`.
+ * Known capability-URL hosts/paths (Slack, Discord, Zapier, Make, Teams, etc.) and `showPath = false`
+ * (read-only callers, support views and audit summaries) mask the whole path to `/••••` plus the last 4
+ * characters of the final segment when it is longer than 8 characters. Otherwise the pathname is shown,
+ * with UUID and long opaque token-like segments masked the same way.
+ */
+export function webhookUrlHint(url: string, showPath = true): string {
+  if (url.startsWith(URL_MASK)) return url.length <= 8 ? url : URL_MASK + url.slice(-4);
+  let parsed: URL;
+  try { parsed = new URL(url); } catch { return URL_MASK + url.slice(-4); }
+  if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || !parsed.hostname) return URL_MASK + url.slice(-4);
+  const origin = `${parsed.protocol}//${parsed.host}`;
+  const query = parsed.search ? `?${URL_MASK}` : '';
+  const pathname = parsed.pathname;
+  if (pathname === '/' || pathname === '') return `${origin}/${query}`;
+  const host = parsed.hostname.toLowerCase();
+  if (!showPath || isCapabilityWebhook(host, pathname)) {
+    const last = pathname.split('/').filter(Boolean).at(-1) ?? '';
+    return `${origin}/${URL_MASK}${maskedTail(last)}${query}`;
+  }
+  const maskedPath = pathname.split('/').map(seg => {
+    if (!seg) return '';
+    if (seg.startsWith(ENCODED_URL_MASK)) return URL_MASK + seg.slice(ENCODED_URL_MASK.length).slice(-4);
+    return isSecretPathSegment(seg) ? URL_MASK + maskedTail(seg) : seg;
+  }).join('/');
+  return `${origin}${maskedPath}${query}`;
+}
+export const WebhookUrlHint = z.string().describe('Masked HTTPS endpoint URL. Managers see the origin and path with query strings, fragments, userinfo, known capability-URL paths (such as Slack, Discord and Zapier) and token-like path segments masked; read-only callers see the origin and a masked path. Omit url on update to keep the saved URL.');

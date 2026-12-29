@@ -1370,11 +1370,11 @@ mod tests {
         );
         assert_eq!(
             summary["before"],
-            json!({ "url": "••••hook", "eventTypes": ["email.clicked"], "regions": ["us-east-1"], "paused": false })
+            json!({ "url": "https://old.example.com/hook", "eventTypes": ["email.clicked"], "regions": ["us-east-1"], "paused": false })
         );
         assert_eq!(
             summary["after"],
-            json!({ "url": "••••m/cb", "eventTypes": ["email.sent"], "paused": true, "headerNames": [] })
+            json!({ "url": "https://hooks.example.com/cb", "eventTypes": ["email.sent"], "paused": true, "headerNames": [] })
         );
         assert_eq!(
             update_summary(&empty, &locked),
