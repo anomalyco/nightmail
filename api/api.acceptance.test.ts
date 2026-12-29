@@ -3604,7 +3604,8 @@ test('event webhooks: only 408, 429 and 5xx answers are retried, each retry wait
     AUTH_ALLOWED_SUBJECTS: AUTH_SUBJECT, PUBLIC_URL: PUBLIC_ORIGIN, DEFAULT_SES_REGION: REGION, ENABLE_LIVE_SES: 'false', S3_BUCKET: 'synthetic-webhook-fixture', S3_ACCESS_KEY_ID: 'synthetic-storage-id', S3_SECRET_ACCESS_KEY: 'synthetic-storage-secret' });
   cleanup(t, instance.close);
   const runtime = instance.runtime, wid = unique('hook-workspace');
-  // No delivery here touches the database: the claim is given, and the settlement is handed back unwritten.
+  // No delivery here touches the database: the claim is given, the pre-post fence is stubbed open, and the settlement is handed back unwritten.
+  t.mock.method(runtime.db, 'execute', async () => ({ rows: [{ paused: false, reconfirm: false, current: true, stale: false, allowed: true }] }));
   const answers: { status: number; retryAfter?: string }[] = [];
   let posts = 0;
   runtime.webhookFetch = async () => { posts++; return answers.shift()!; };
