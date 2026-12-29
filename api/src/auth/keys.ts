@@ -374,7 +374,8 @@ const KeyAccessInput = z.discriminatedUnion('type', [
 const KeyExpiry = z.iso.datetime().nullable().describe('When the key stops working, a time to come (UTC). Null: it never expires; an inbox key then ends with its inbox. Requests with an expired key get 401 AUTH_INVALID saying when it ended, and a later expiry brings it back with the same secret.');
 // Any text, 1 to 100 characters once trimmed; names needn't be unique (the dashboard says the same under the field).
 const KeyName = z.string().trim().min(1, 'Enter a name for this key.').max(100, 'Use at most 100 characters.').describe('Any text, 1 to 100 characters once trimmed. Need not be unique.'), KeyPermissions = z.array(z.enum(['read', 'send', 'manage'])).min(1).max(3);
-const SenderDomains = z.array(z.string().trim().toLowerCase().regex(/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/)).max(50);
+const MAX_KEY_DOMAINS = 500;
+const SenderDomains = z.array(z.string().trim().toLowerCase().refine(v => v.length <= 253, 'A domain name may not exceed 253 characters.').regex(/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/)).max(MAX_KEY_DOMAINS);
 const KeyInput = z.object({ name: KeyName,
   permissions: KeyPermissions.optional().describe('Workspace keys: read, send and manage. Defaults to send.'),
   domains: SenderDomains.optional().describe('Workspace keys: sender domains it is limited to, including their subdomains. Defaults to all.'),
@@ -426,7 +427,7 @@ export async function keyInputRefusal(c: Ctx, issues: readonly KeyIssue[], targe
     if (head === 'access' && path[1] === 'mail') return [{ field, message: `${valueOf}: a key for addresses or an inbox takes a list of ${MAIL_WORDS}` }];
     if (head === 'access' && path[1] === 'addressIds') return [{ field, message: `${valueOf}: addressIds are receiving address IDs (mbx_…, from GET /v1/inbound/addresses), up to 500; omit them for every address` }];
     if (head === 'access' && path.length === 1) return [{ field, message: `${valueOf}: access is an object such as {"type":"addresses","addressIds":["mbx_…"],"mail":["read","send"]}` }];
-    if (head === 'domains' || head === 'addDomains' || head === 'removeDomains') return [{ field, message: `${valueOf}: domains are sender domains such as example.com (no scheme, path or @), up to 50; they include their subdomains` }];
+    if (head === 'domains' || head === 'addDomains' || head === 'removeDomains') return [{ field, message: `${valueOf}: domains are sender domains such as example.com (no scheme, path or @), up to ${MAX_KEY_DOMAINS}; they include their subdomains` }];
     if (head === 'name') return [{ field, message: sent === undefined ? 'name is missing: enter a name for this key, 1 to 100 characters' : `name: ${issue.message}` }];
     return [{ field, message: `${valueOf}: ${issue.message}` }];
   }).map(p => ({ ...p, message: p.message.replace(/\.$/, '') }));
@@ -541,7 +542,7 @@ function nextDomains(current: string[], input: Pick<z.infer<typeof KeyUpdate>, '
   }
   const next = [...new Set([...current, ...add])].filter(d => !remove.includes(d));
   if (!next.length) throw new ApiError(422, 'DOMAIN_SCOPE_REQUIRED', 'Removing its last domain would let this key send from every domain. Keep one, or set domains: [] for all of them.', 'removeDomains');
-  if (next.length > 50) throw new ApiError(422, 'VALIDATION_FAILED', 'A key is limited to at most 50 domains. Use a key for all domains instead.', 'addDomains');
+  if (next.length > MAX_KEY_DOMAINS) throw new ApiError(422, 'VALIDATION_FAILED', `A key is limited to at most ${MAX_KEY_DOMAINS} domains. Use a key for all domains instead.`, 'addDomains');
   return next;
 }
 /** A workspace key's name, permissions, sender domains and expiry, in place. Requests and queued mail use the new ones at
