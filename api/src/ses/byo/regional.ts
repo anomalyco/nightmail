@@ -14,7 +14,7 @@ import { requirePlatformAccount } from '../../config.js';
 import { awsError, byoFeedbackUrl, loadSetupSdk, provisionJournaledFeedback, readSelectedDomains, removeByoFeedbackResource, scanRegionPage, setupResources, type Inventory, type CandidateIdentity, type JournalEntry, type ScanStage, byoStackName } from '../setup.js';
 import { JobDeferred, MAX_ATTEMPTS, retryDatabaseFailures } from '../../core/jobs.js';
 import { acquireRegionProvisioning, campaignReserved, finishRegionProvisioning, verifyImportedClaims } from '../../core/states.js';
-import { claimNameAllowed, domainClaimed, domainLimitError, releaseConnectionClaims } from '../../domains/claims.js';
+import { BYO_UNPROVEN_DOMAIN_LIMIT, claimNameAllowed, domainClaimed, domainLimitError, releaseConnectionClaims } from '../../domains/claims.js';
 import { getRegionSettings } from '../region-state.js';
 import { lockSendScope } from '../../sending/scope.js';
 import { byoEnabled } from './pilot.js';
@@ -267,7 +267,7 @@ async function saveIntent(db:DbExecutor,c:V5Connection,region:string,name:string
   // counting this intent.
   const cap=(await db.execute<{unproven:number}>(sql`SELECT
     (SELECT count(*) FROM domain_claims WHERE workspace_id=${c.workspace_id} AND NOT ever_proven)+(SELECT count(*) FROM byo_domain_intents WHERE connection_id=${c.id} AND closed_reason IS NULL AND NOT importing) AS unproven`)).rows[0]!;
-  if (!importing && Number(cap.unproven)>10) throw domainLimitError(0,null);
+  if (!importing && Number(cap.unproven)>BYO_UNPROVEN_DOMAIN_LIMIT) throw domainLimitError(0,null,BYO_UNPROVEN_DOMAIN_LIMIT);
   if (row.sending_state==='ready') await queueBinding(db,c,intent);
   else await job(db,c,'byo.provision',regionJobId(c,region),{region});
 }

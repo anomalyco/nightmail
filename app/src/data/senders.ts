@@ -24,6 +24,7 @@ export const sendersApi = {
   list: (cursor: string | undefined, signal?: AbortSignal) => request<{ data: Sender[]; nextCursor: string | null }>(`/v1/senders?limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { signal }),
   create: (input: SenderInput) => request<Sender>('/v1/senders', { method: 'POST', body: input }),
   update: (id: string, change: SenderChange) => request<Sender>(one(id), { method: 'PATCH', body: change }),
+  remove: (id: string, force = false) => request<{ id: string; deleted: true; revokedKeys: number; canceledEmails: number }>(`${one(id)}${force ? '?force=true' : ''}`, { method: 'DELETE' }),
 }
 const def = <T,>(key: readonly unknown[], read: (signal: AbortSignal) => Promise<T>): QueryDef<T> => ({ key, read: (_api, signal) => read(signal) })
 export const senderQueries = {

@@ -74,7 +74,7 @@ Object.assign(SKIP, {
 });
 SKIP.retryInboundWebhookDelivery='Requires an exhausted run-owned inbound delivery; retries and leases are exercised offline.';
 SKIP.sendFeedback='Files a ticket in the support inbox that staff read; covered by isolated acceptance.';
-for (const op of ['createSender', 'updateSender'] as const) SKIP[op] = 'A child sender carves the shared fixture\u2019s daily limit and is never deleted; covered by isolated acceptance.';
+for (const op of ['createSender', 'updateSender', 'deleteSender'] as const) SKIP[op] = 'Creating a child sender on the shared fixture adds senderId to concurrent webhook events; covered by isolated acceptance.';
 SKIP.identifyContact='Flows are switched off on dev (NIGHTMAIL_FLOWS); covered by isolated acceptance.';
 SKIP.trackAppEvent='Flows are switched off on dev (NIGHTMAIL_FLOWS); covered by isolated acceptance.';
 for (const op of ['getFlowSchema', 'createFlow', 'updateFlowDraft', 'listFlows', 'getFlow', 'validateFlow', 'simulateFlow', 'requestFlowActivation', 'pauseFlow', 'getFlowVersion', 'getFlowVersionEmail', 'getFlowActivationReview', 'getFlowActivationReviewEmail', 'approveFlowActivation', 'sendFlowTestEmail', 'getFlowStats', 'listFlowEnrollments', 'getFlowEnrollment'] as const) SKIP[op] = 'Flows are switched off on dev (NIGHTMAIL_FLOWS); covered by isolated acceptance.';

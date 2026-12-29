@@ -335,3 +335,4 @@ The remaining rows are human steps: OAuth consent, a forward recipient's confirm
 | `createSender` | `senders` · `create` · admin |
 | `getSender` | `senders` · `get` · admin |
 | `updateSender` | `senders` · `update` · admin |
+| `deleteSender` | `senders` · `delete` · admin |

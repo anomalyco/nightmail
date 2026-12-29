@@ -1,22 +1,27 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
-import { actor } from '../core/access.js';
+import { auditContext, auditInsert } from '../auth/audit.js';
+import { actor, keyAdminRefusal } from '../core/access.js';
 import { ApiError, databaseCodeOf, errors, notFound } from '../core/errors.js';
 import { IdParams, isoTime, json, page, PageQuery, response, rowId, security } from '../core/http.js';
+import { wakeWebhooks } from '../core/jobs.js';
+import { CAMPAIGN_ACTIVE, terminalColumns, terminalEvents } from '../core/states.js';
 import type { App, Ctx, DbExecutor } from '../core/types.js';
 import { hostedAllowance, type HostedAllowance } from '../sending/hosted-sending.js';
 
 /**
  * A workspace's senders (gate.ts, migration 620): the root, which is the workspace itself, and the children under it, one
  * level for now. A child sends from the domains assigned to it, through the workspace's own sending (its SES tenant, its
- * standing, its bounce and complaint lines), within a daily limit carved from the workspace's: the children's limits
- * together never exceed the workspace's own daily limit, and each child's recipients count against both (send_admission,
+ * standing, its bounce and complaint lines), within a per-sender daily ceiling (at most the workspace's own daily limit,
+ * not a reservation: children may overcommit), and each child's recipients count against both (send_admission,
  * migration 624). Pausing a child stops its sends alone, the mail it already queued included (gate.ts senderSends). Billing, members and sign-in stay the workspace's.
  */
 const DomainName = z.string().trim().toLowerCase().regex(/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/);
 const Name = z.string().trim().min(1).max(100);
 const ClientReference = z.string().trim().min(1).max(200).describe('Your own ID for it (a customer or account ID in your system), unique in the workspace.');
-const DailyLimit = z.number().int().min(0).max(100_000_000).describe('Recipients it may send to in any rolling 24 hours. The children\u2019s limits together may not exceed the workspace\u2019s own daily limit when it has one (409 SENDER_LIMIT_EXCEEDS_WORKSPACE).');
+const DELETE_CANCEL_MAX = 5_000;
+const DailyLimit = z.number().int().min(0).max(100_000_000).describe('Per-sender ceiling on recipients in any rolling 24 hours (at most the workspace\u2019s own daily limit when it has one, 409 SENDER_LIMIT_EXCEEDS_WORKSPACE). Not a reservation: children\u2019s limits may sum above the workspace\u2019s daily limit, and the workspace\u2019s own daily, hourly and standing limits always cap total sends across all senders.');
+const DeletedSender = z.object({ id: z.string(), deleted: z.literal(true), revokedKeys: z.number().int().describe('Active API keys bound to this sender that were revoked.'), canceledEmails: z.number().int().describe('Queued or scheduled emails canceled when force=true was passed.') }).openapi('DeletedSender');
 const Domains = z.array(DomainName).max(50).describe('Domains of this workspace (domain names, as createDomain added them) assigned to it: their mail then goes only through it. Replaces what it had; a domain assigned to another child is refused (409 DOMAIN_ASSIGNED).');
 export const Sender = z.object({
   id: z.string(), parentId: z.string().nullable().describe('Null for the root sender, the workspace itself.'), name: z.string(), clientReference: z.string().nullable(),
@@ -52,22 +57,21 @@ const referenced = <T>(work: Promise<T>) => work.catch(error => {
   throw databaseCodeOf(error) === '23505' ? new ApiError(409, 'SENDER_EXISTS', 'Another sender in this workspace has this clientReference.', 'clientReference') : error;
 });
 /**
- * Every change takes the root's row first, so changes to one workspace's senders take turns: two children made at once
- * can't both fit under the workspace's limit. The children's limits are then summed with `carving` more and `except`
- * left out, against the workspace's daily limit as admission counts it (none: no daily limit, nothing to exceed).
+ * Every change takes the root's row first, so changes to one workspace's senders (and domain assignments) take turns.
+ * A child's dailyLimit is a per-sender ceiling checked against the workspace's own daily limit (none: no daily limit,
+ * nothing to exceed); children's limits may sum above it because send_admission enforces the workspace cap on every send.
  */
 async function lockRoot(tx: DbExecutor, workspaceId: string) {
   await ensureRoot(tx, workspaceId);
   const { rows: [root] } = await tx.execute<{ id: string }>(sql`SELECT id FROM senders WHERE workspace_id = ${workspaceId} AND parent_id IS NULL FOR UPDATE`);
   return root!.id;
 }
-async function fitsWorkspace(c: Ctx, tx: DbExecutor, workspaceId: string, carving: number, except?: string) {
-  const { rows: [row] } = await tx.execute<{ carved: number; allowance: HostedAllowance | null }>(sql`SELECT coalesce(sum(daily_limit), 0)::bigint::float8 AS carved, ${hostedAllowance(c.env.config, workspaceId, 0, 0, true)} AS allowance
-    FROM senders WHERE workspace_id = ${workspaceId} AND parent_id IS NOT NULL ${except ? sql`AND id <> ${except}` : sql``}`);
+async function fitsWorkspace(c: Ctx, tx: DbExecutor, workspaceId: string, limit: number) {
+  const { rows: [row] } = await tx.execute<{ allowance: HostedAllowance | null }>(sql`SELECT ${hostedAllowance(c.env.config, workspaceId, 0, 0, true)} AS allowance`);
   const cap = row?.allowance?.cap ?? null;
-  if (cap !== null && row!.carved + carving > cap) {
-    const error = new ApiError(409, 'SENDER_LIMIT_EXCEEDS_WORKSPACE', `The workspace sends at most ${cap.toLocaleString('en-US')} recipients a day, and its children already have ${row!.carved.toLocaleString('en-US')} of them: ${Math.max(0, cap - row!.carved).toLocaleString('en-US')} are left for this one.`, 'dailyLimit');
-    error.details = [{ workspaceDailyLimit: cap, carved: row!.carved, available: Math.max(0, cap - row!.carved) }];
+  if (cap !== null && limit > cap) {
+    const error = new ApiError(409, 'SENDER_LIMIT_EXCEEDS_WORKSPACE', `The workspace sends at most ${cap.toLocaleString('en-US')} recipients a day; a child sender’s dailyLimit cannot exceed that ceiling.`, 'dailyLimit');
+    error.details = [{ workspaceDailyLimit: cap, requested: limit }];
     throw error;
   }
 }
@@ -94,7 +98,7 @@ export function registerSenders(app: App) {
     return c.json({ data: rows.slice(0, q.limit).map(view), nextCursor: rows.length > q.limit ? rows[q.limit - 1]!.id : null }, 200);
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/senders', operationId: 'createSender', summary: 'Create a sender', tags, security,
-    description: 'A child sender under the root: one of your own customers, say, sending from their own domains within a daily limit carved from the workspace\u2019s. Give its domains here or with updateSender, then send as it with senderId on sendEmail and sendEmailBatch, or with a key made for it (createApiKey senderId).',
+    description: 'A child sender under the root, sending from its own domains within a per-sender daily ceiling (children may overcommit; the workspace\u2019s own limits still cap total sends). Assign domains here or with updateSender, then send with senderId on sendEmail/sendEmailBatch or a key made for it (createApiKey senderId).',
     request: { body: json(SenderInput) }, responses: { 201: response(Sender), ...errors } }), async c => {
     const a = actor(c, 'manage'), input = c.req.valid('json'), id = rowId('snd');
     await c.env.db.transaction(async tx => {
@@ -125,7 +129,7 @@ export function registerSenders(app: App) {
       if (!row) notFound('Sender');
       if (row.parent_id === null && (input.dailyLimit !== undefined || input.status !== undefined || input.domains !== undefined))
         throw new ApiError(422, 'SENDER_ROOT_FIXED', 'The root sender is the workspace itself: its limit and status are the workspace\u2019s, and it sends from every domain not assigned to a child. Rename it, or change a child.', input.dailyLimit !== undefined ? 'dailyLimit' : input.status !== undefined ? 'status' : 'domains');
-      if (input.dailyLimit !== undefined && input.dailyLimit > row.daily_limit!) await fitsWorkspace(c, tx, a.workspaceId, input.dailyLimit, id);
+      if (input.dailyLimit !== undefined && input.dailyLimit > row.daily_limit!) await fitsWorkspace(c, tx, a.workspaceId, input.dailyLimit);
       await referenced(tx.execute(sql`UPDATE senders SET name = coalesce(${input.name ?? null}, name),
         client_reference = CASE WHEN ${input.clientReference !== undefined} THEN ${input.clientReference ?? null} ELSE client_reference END,
         daily_limit = coalesce(${input.dailyLimit ?? null}::int, daily_limit), status = coalesce(${input.status ?? null}, status), updated_at = now()
@@ -133,5 +137,95 @@ export function registerSenders(app: App) {
       if (input.domains) await assignDomains(tx, a.workspaceId, id, input.domains);
     });
     return c.json(view(await read(c.env.db, a.workspaceId, id)), 200);
+  });
+  app.openapi(createRoute({ method: 'delete', path: '/v1/senders/{id}', operationId: 'deleteSender', summary: 'Delete a sender', tags, security,
+    description: 'Delete a child sender, unassign its domains, revoke its API keys, and release its clientReference. Historical emails keep their senderId. Refuses the root sender (422 SENDER_ROOT_FIXED) and any sender with active campaigns or in-flight mail (409 SENDER_HAS_ACTIVE_MAIL). Pass force=true to cancel up to 5,000 queued or scheduled emails before deleting.',
+    request: { params: IdParams, query: z.object({ force: z.enum(['true', 'false']).default('false').describe('true cancels up to 5,000 queued or scheduled emails for this sender before deleting it. Active campaigns and currently attempting emails are still refused.') }) },
+    responses: { 200: response(DeletedSender), ...errors } }), async c => {
+    const a = actor(c, 'manage'), id = c.req.valid('param').id, force = c.req.valid('query').force === 'true', audit = auditContext(c);
+    const outcome = await c.env.db.transaction(async tx => {
+      await lockRoot(tx, a.workspaceId);
+      const { rows: [row] } = await tx.execute<{
+        parent_id: string | null; name: string; client_reference: string | null; status: 'active' | 'paused'; daily_limit: number | null;
+        active_keys: number; campaigns: number; queued: number; scheduled: number; attempting: number;
+      }>(sql`WITH target AS MATERIALIZED (
+          SELECT id, parent_id, name, client_reference, status, daily_limit
+          FROM senders WHERE workspace_id = ${a.workspaceId} AND id = ${id} FOR UPDATE
+        ), keys AS MATERIALIZED (
+          SELECT k.id FROM api_keys k JOIN target t ON t.parent_id IS NOT NULL
+          WHERE k.workspace_id = ${a.workspaceId} AND k.sender_id = t.id AND k.revoked_at IS NULL
+          ORDER BY k.id FOR UPDATE OF k
+        )
+        SELECT t.parent_id, t.name, t.client_reference, t.status, t.daily_limit,
+          (SELECT count(*)::int FROM keys) AS active_keys,
+          (SELECT count(*)::int FROM sending_campaigns WHERE workspace_id = ${a.workspaceId} AND sender_id = t.id AND state = ANY(${sql.param([...CAMPAIGN_ACTIVE])}::text[])) AS campaigns,
+          m.queued, m.scheduled, m.attempting
+        FROM target t
+        CROSS JOIN LATERAL (
+          SELECT count(*) FILTER (WHERE status = 'queued')::int AS queued,
+            count(*) FILTER (WHERE status = 'scheduled')::int AS scheduled,
+            count(*) FILTER (WHERE status = 'attempting')::int AS attempting
+          FROM sending_emails WHERE sender_id = t.id AND workspace_id = ${a.workspaceId} AND status IN ('queued', 'scheduled', 'attempting')
+        ) m`);
+      if (!row) notFound('Sender');
+      if (row.parent_id === null) throw new ApiError(422, 'SENDER_ROOT_FIXED', 'The root sender is the workspace itself and cannot be deleted.');
+      // Deleting a sender revokes its active API keys (keeping sender_id set so none can ever become a workspace key).
+      if (row.active_keys > 0) {
+        const refusal = keyAdminRefusal(a);
+        if (refusal) throw refusal;
+      }
+      const { campaigns, queued, scheduled, attempting } = row, pending = queued + scheduled;
+      if (campaigns > 0 || attempting > 0 || (!force && pending > 0) || (force && pending > DELETE_CANCEL_MAX)) {
+        const why = campaigns > 0 ? 'Cancel or wait for its active campaigns first.'
+          : attempting > 0 ? 'Wait for emails currently being sent to finish, then retry.'
+          : pending > DELETE_CANCEL_MAX ? `It has ${pending.toLocaleString('en-US')} queued or scheduled emails, above the ${DELETE_CANCEL_MAX.toLocaleString('en-US')} force=true cancels at once.`
+          : 'Wait for them to finish, cancel them, or pass force=true to cancel queued and scheduled emails.';
+        const error = new ApiError(409, 'SENDER_HAS_ACTIVE_MAIL', `This sender still has active mail and cannot be deleted. ${why}`);
+        error.details = [{ queued, scheduled, attempting, campaigns }];
+        throw error;
+      }
+      let canceledEmails = 0, webhooks = 0;
+      if (force && pending > 0) {
+        // The sender row is held FOR UPDATE, so the dispatcher (FOR SHARE SKIP LOCKED in senderSends) cannot claim
+        // any of these rows while they are canceled, and operation_events_sender still sees the sender for webhooks.
+        const { rows: [canceled] } = await tx.execute<{ canceled: number; webhooks: number }>(sql`WITH canceled AS (
+            UPDATE sending_emails SET status = 'canceled', error_code = 'SENDER_DELETED', updated_at = clock_timestamp()
+            WHERE workspace_id = ${a.workspaceId} AND sender_id = ${id} AND status IN ('queued', 'scheduled')
+            RETURNING ${terminalColumns}
+          ), ${terminalEvents(sql`SELECT * FROM canceled`, sql`'{"providerCalled":false}'::jsonb`)},
+          retired AS (
+            UPDATE jobs SET status = 'completed', lease_until = NULL, last_error = 'SENDER_DELETED'
+            WHERE id IN (SELECT 'release:' || c.id FROM canceled c) AND status = 'pending'
+            RETURNING 1
+          )
+          SELECT (SELECT count(*)::int FROM canceled) AS canceled, (SELECT count(*)::int FROM webhook_jobs) AS webhooks`);
+        canceledEmails = canceled?.canceled ?? 0;
+        webhooks = canceled?.webhooks ?? 0;
+      }
+      const { rows: [done] } = await tx.execute<{ revoked: number }>(sql`WITH locked_domains AS MATERIALIZED (
+          SELECT name FROM domain_claims WHERE workspace_id = ${a.workspaceId} AND sender_id = ${id} ORDER BY name FOR UPDATE
+        ), freed AS (
+          UPDATE domain_claims dc SET sender_id = NULL
+          FROM locked_domains ld
+          WHERE dc.workspace_id = ${a.workspaceId} AND dc.name = ld.name AND dc.sender_id = ${id}
+          RETURNING dc.name
+        ), k AS (
+          UPDATE api_keys SET revoked_at = now()
+          WHERE workspace_id = ${a.workspaceId} AND sender_id = ${id} AND revoked_at IS NULL
+          RETURNING id, name, left(prefix, 9) AS prefix
+        ), key_audit AS (${auditInsert(audit, { action: 'api_key.revoke', workspaceId: a.workspaceId, target: { type: 'api_key', id: sql`k.id` },
+          before: sql`jsonb_build_object('name', k.name, 'prefix', k.prefix, 'senderId', ${id}::text)` }, { from: sql`k` })}),
+        removed AS (
+          DELETE FROM senders WHERE workspace_id = ${a.workspaceId} AND id = ${id} RETURNING id
+        ), summary AS (
+          SELECT coalesce((SELECT jsonb_agg(name ORDER BY name) FROM freed), '[]'::jsonb) AS domains, (SELECT count(*)::int FROM k) AS revoked
+        ), sender_audit AS (${auditInsert(audit, { action: 'sender.delete', workspaceId: a.workspaceId, target: { type: 'sender', id },
+          before: sql`jsonb_strip_nulls(jsonb_build_object('name', ${row.name}::text, 'clientReference', ${row.client_reference}::text, 'status', ${row.status}::text, 'dailyLimit', ${row.daily_limit}::int, 'domains', summary.domains))`,
+          after: sql`jsonb_build_object('revokedKeys', summary.revoked, 'canceledEmails', ${canceledEmails}::int)` }, { from: sql`removed CROSS JOIN summary` })})
+        SELECT revoked FROM summary`);
+      return { revokedKeys: done?.revoked ?? 0, canceledEmails, webhooks };
+    });
+    if (outcome.webhooks) await wakeWebhooks(c.env, outcome.webhooks);
+    return c.json({ id, deleted: true as const, revokedKeys: outcome.revokedKeys, canceledEmails: outcome.canceledEmails }, 200);
   });
 }

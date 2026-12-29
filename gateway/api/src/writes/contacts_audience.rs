@@ -264,8 +264,9 @@ static LISTS_SHARE: Statement = Statement::write(
     "SELECT id FROM audience_lists WHERE workspace_id = $1 AND id = ANY($2::text[]) ORDER BY id ASC FOR SHARE",
 );
 
-/// createContact's insert (`api/src/audience/routes.ts:138`): no row for an address that has a contact or a
-/// retained consent record. Parameters: ID, workspace, email, name or null, the properties' JSON, the risk or null.
+/// createContact's insert (`api/src/audience/routes.ts`): restores a soft-deleted contact with the new profile while
+/// keeping its marketing consent, suppression, and consent/topic history; returns no row for an active contact.
+/// Parameters: ID, workspace, email, name or null, the properties' JSON, the risk or null.
 static CONTACT_INSERT: Statement = Statement::write(
     "write_w2c_contact_insert",
     &[
@@ -277,9 +278,11 @@ static CONTACT_INSERT: Statement = Statement::write(
         Type::TEXT,
     ],
     concat!(
-        "INSERT INTO audience_contacts (id, workspace_id, email, name, properties, risk) VALUES ($1, $2, $3, $4, $5::jsonb, ",
+        "INSERT INTO audience_contacts AS c (id, workspace_id, email, name, properties, risk) VALUES ($1, $2, $3, $4, $5::jsonb, ",
         stored_risk!("$6", "$3", "$2"),
-        ") ON CONFLICT DO NOTHING RETURNING ",
+        ") ON CONFLICT ON CONSTRAINT audience_contacts_email_scope DO UPDATE SET ",
+        "name = excluded.name, properties = excluded.properties, deleted_at = NULL, updated_at = now(), ",
+        "risk = excluded.risk, risk_allowed = false WHERE c.deleted_at IS NOT NULL RETURNING c.id AS id, ",
         contact_item!()
     ),
 );
@@ -294,8 +297,9 @@ static CONTACT_MEMBERS_ADD: Statement = Statement::write(
 );
 
 /// upsertContacts's one statement over the batch (`api/src/audience/routes.ts:50-73`), contacts written in email
-/// order: a new one is inserted, an active one has its name and properties merged, a deleted one is left alone
-/// (no row). `bad`: the merged properties are past 50 keys or the size the table allows. Parameters: workspace,
+/// order: a new one is inserted, an active one has its name and properties merged, and a soft-deleted one is restored
+/// with the new profile while keeping consent, suppression, and topic history. `bad`: the merged properties are past 50
+/// keys or the size the table allows. Parameters: workspace,
 /// the batch's JSON (ID, email, name, properties, risk), now.
 static BATCH_UPSERT: Statement = Statement::write(
     "write_w2c_batch_upsert",
@@ -307,8 +311,11 @@ static BATCH_UPSERT: Statement = Statement::write(
      SELECT 1 FROM audience_contacts b WHERE b.email = i.email AND b.suppressed AND b.suppression_reason = 'hard_bounce' \
      AND b.workspace_id <> $1::text AND b.suppressed_at > now() - interval '365 days') THEN 'dead' END \
      FROM incoming i ON CONFLICT ON CONSTRAINT audience_contacts_email_scope DO UPDATE SET \
-     name = coalesce(excluded.name, c.name), properties = c.properties || excluded.properties, updated_at = $3::timestamptz \
-     WHERE c.deleted_at IS NULL \
+     name = CASE WHEN c.deleted_at IS NULL THEN coalesce(excluded.name, c.name) ELSE excluded.name END, \
+     properties = CASE WHEN c.deleted_at IS NULL THEN c.properties || excluded.properties ELSE excluded.properties END, \
+     deleted_at = NULL, updated_at = $3::timestamptz, \
+     risk = CASE WHEN c.deleted_at IS NULL THEN c.risk ELSE excluded.risk END, \
+     risk_allowed = c.risk_allowed AND c.deleted_at IS NULL \
      RETURNING c.id, c.workspace_id, c.email, c.name, c.properties::text AS properties_text, c.marketing_consent, \
      c.suppressed, c.suppression_reason, c.risk, c.risk_allowed, c.last_open_at::text AS last_open_at, \
      c.last_click_at::text AS last_click_at, c.observed_since::text AS observed_since, \
@@ -946,7 +953,7 @@ pub(super) fn email_text(text: &str) -> Option<String> {
     (ends && is_valid_mail_address(text)).then(|| text.to_ascii_lowercase())
 }
 
-/// One `ContactInput`.
+/// One `ContactInput` without `consent` (entries carrying `consent` pass through uncharged to TypeScript).
 fn contact_input(value: &Value) -> Option<ContactInput> {
     let fields = value.as_object()?;
     known(fields, &["email", "name", "properties", "listIds"])?;
@@ -1617,12 +1624,14 @@ async fn create_contact(
         Failure::new(
             StatusCode::CONFLICT,
             "CONTACT_EXISTS",
-            "This address already has a contact or retained consent record. Use imports to restore a deleted contact without changing consent.",
+            "This address already has a contact in this workspace.",
         )
     })?;
+    // A restored soft-deleted contact keeps its existing ID rather than the newly generated one.
+    let created_id: String = column(created, "id")?;
     let body = contact_body(item(created)?)?;
     if !desired.is_empty() {
-        tx.query(&CONTACT_MEMBERS_ADD, &[&workspace, &id, &desired])
+        tx.query(&CONTACT_MEMBERS_ADD, &[&workspace, &created_id, &desired])
             .await
             .map_err(|error| contact_error(error, "properties"))?;
     }
@@ -3212,6 +3221,7 @@ mod tests {
             br#"{"email":"ada@example.com","properties":{"big":12345678901234567890}}"#,
             br#"{"email":"ada@example.com","listIds":[""]}"#,
             br#"{"email":"ada@example.com","extra":1}"#,
+            br#"{"email":"ada@example.com","consent":{"status":"subscribed","evidence":"signup"}}"#,
             br#"{"email":"ada@example.com","name":"a\u0000b"}"#,
             b"{\"email\":\"ada@example.com\",\"name\":\"\xc2\x85Ada\"}",
             br#"["ada@example.com"]"#,

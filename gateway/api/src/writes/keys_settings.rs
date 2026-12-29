@@ -1421,7 +1421,11 @@ async fn change_workspace_key(
             "This key was revoked or has ended, so it can't be changed. Create a new key instead.",
         ));
     }
-    let scoped = cmd.permissions.is_some()
+    let bad_sender_perms = cmd
+        .permissions
+        .as_deref()
+        .is_some_and(|perms| perms.iter().any(|p| !matches!(p.as_str(), "send" | "read")));
+    let scoped = bad_sender_perms
         || cmd.domains.is_some()
         || cmd.add_domains.is_some()
         || cmd.remove_domains.is_some();
@@ -1432,10 +1436,10 @@ async fn change_workspace_key(
             StatusCode::UNPROCESSABLE_ENTITY,
             "SENDER_KEY_FIXED",
             format!(
-                "This key is made for sender {sender}: it only sends, from that sender\u{2019}s domains (updateSender domains). Its name and expiry can change."
+                "This key is made for sender {sender}: its permissions may only include send and read, and its domains come from the sender (updateSender domains). Its name, expiry and send/read permissions can change."
             ),
         );
-        failure.field = Some(if cmd.permissions.is_some() {
+        failure.field = Some(if bad_sender_perms {
             "permissions"
         } else {
             "domains"

@@ -226,7 +226,6 @@ function SegmentCounts({ id, at, listId, stale }: { id: string; at: string; list
   const query = useApiQuery(['segments', 'preview', id, at, listId], (api, signal) => api.segments.preview({ id, listId: listId || undefined }, signal))
   if (query.isPending) return <LoadingRegion label="Counting matching contacts"><AudienceSummarySkeleton /></LoadingRegion>
   if (query.isError) {
-    if (query.error instanceof ApiError && query.error.code === 'AUDIENCE_LIMIT_EXCEEDED') return <div className="audience-summary cluster"><span><strong>Over 1,000</strong> match</span></div>
     if (query.error instanceof ApiError && query.error.code === 'READ_TOO_LARGE') return <ErrorState error={new ApiError('This segment took too long to count across all contacts. Narrow the rules or pick a list to count within.', query.error.code, query.error.fields, query.error.requestId, query.error.status)} onRetry={() => query.refetch()} />
     return <ErrorState error={query.error} onRetry={() => query.refetch()} />
   }

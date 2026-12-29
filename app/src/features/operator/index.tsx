@@ -249,7 +249,7 @@ function Waitlist() {
 
 // ---------------------------------------------------------------- one workspace
 
-type ActionKind = 'pause' | 'resume' | 'hold' | 'release' | 'limit' | 'growth' | 'domains' | 'repliesOn' | 'repliesOff' | 'ownMxOn' | 'ownMxOff' | 'campaign'
+type ActionKind = 'pause' | 'resume' | 'hold' | 'release' | 'limit' | 'growth' | 'domains' | 'topics' | 'repliesOn' | 'repliesOff' | 'ownMxOn' | 'ownMxOff' | 'campaign'
 type PendingAction = { kind: ActionKind; key: string; campaign?: OperatorCampaign }
 const open = (kind: ActionKind, campaign?: OperatorCampaign): PendingAction => ({ kind, key: crypto.randomUUID(), campaign })
 
@@ -269,6 +269,7 @@ export function OperatorWorkspacePage() {
     { label: 'Set daily limit…', onSelect: () => setAction(open('limit')) },
     ...(data?.score?.limit?.growth ? [{ label: 'Lift growth pace…', onSelect: () => setAction(open('growth')) }] : []),
     { label: 'Set domain limit…', onSelect: () => setAction(open('domains')) },
+    { label: 'Set topic limit…', onSelect: () => setAction(open('topics')) },
     data?.relayRepliesEnabled ? { label: 'Turn off reply forwarding…', onSelect: () => setAction(open('repliesOff')) } : { label: 'Turn on reply forwarding…', onSelect: () => setAction(open('repliesOn')) },
     ...(data?.ownMxGlobal ? [] : [data?.ownMxEnabled ? { label: 'Turn off own inbound MX…', onSelect: () => setAction(open('ownMxOff')) } : { label: 'Turn on own inbound MX…', onSelect: () => setAction(open('ownMxOn')) }]),
   ]
@@ -344,6 +345,7 @@ function WorkspaceBody({ data, canAct, onReleaseCampaign }: { data: OperatorWork
           ['SES tenants', !connection ? '—' : connection.resuming ? 'Enabling before sending resumes' : connection.tenants.length ? connection.tenants.map(t => `${t.region} ${t.applied === 'DISABLED' ? 'disabled' : t.applied === 'DISABLING' ? 'possibly disabled' : 'enabled'}`).join(' · ') : 'Enabled'],
           ['Reply forwarding', data.relayRepliesEnabled ? 'On' : 'Off'],
           ['Inbound MX', data.ownMxGlobal ? 'On (global)' : data.ownMxEnabled ? 'On' : 'Off'],
+          ['Topics', `${number(data.topicLimit.used)} of ${number(data.topicLimit.limit)}${data.topicLimit.custom ? ' · set by an operator' : ''}`],
           ['Marketing', standing?.marketingRelease ? `Released at ${standing.marketingRelease.percent}% until ${when(standing.marketingRelease.until)}` : standing?.marketingHeld ? 'Held' : 'Flowing'],
           ['Self-service', !offer ? '—' : offer.available ? `${label(offer.action ?? 'none')} available` : offer.reason ? `${offer.reason}${offer.availableAt ? ` From ${when(offer.availableAt)}.` : ''}` : 'Nothing to release'],
           ['Version', standing ? `${standing.version} · sequence ${standing.sequence}` : '—'],
@@ -437,6 +439,7 @@ const actionCopy: Record<ActionKind, { title: string; description?: string; conf
   limit: { title: 'Set the daily limit', confirm: 'Save limit', done: 'Limit saved' },
   growth: { title: 'Lift the growth pace?', confirm: 'Lift growth pace', done: 'Growth pace lifted' },
   domains: { title: 'Set the domain limit', confirm: 'Save limit', done: 'Domain limit saved' },
+  topics: { title: 'Set the topic limit', confirm: 'Save limit', done: 'Topic limit saved' },
   repliesOn: { title: 'Turn on reply forwarding?', confirm: 'Turn on', done: 'Reply forwarding on' },
   repliesOff: { title: 'Turn off reply forwarding?', confirm: 'Turn off', done: 'Reply forwarding off' },
   ownMxOn: { title: 'Turn on own inbound MX?', description: 'New domains point their MX at our own mail server. Existing domains don’t change.', confirm: 'Turn on', done: 'Own inbound MX on' },
@@ -500,9 +503,11 @@ function ActionForm({ action, workspace, onClose }: { action: PendingAction; wor
   const band = workspace.score.limit?.band
   const [daily, setDaily] = useState(workspace.override ? String(workspace.override.daily) : band ? String(band) : ''), [expires, setExpires] = useState(''), [clear, setClear] = useState(false)
   const [domainLimit, setDomainLimit] = useState(String(workspace.domainLimit.limit)), [defaultDomains, setDefaultDomains] = useState(false)
+  const [topicLimit, setTopicLimit] = useState(String(workspace.topicLimit.limit)), [defaultTopics, setDefaultTopics] = useState(false)
   const [tried, setTried] = useState(false)
   const reasonError = reasonCheck(reason)
   const domainValue = Number(domainLimit), domainError = action.kind === 'domains' && !defaultDomains && !(Number.isInteger(domainValue) && domainValue >= 1 && domainValue <= 10_000) ? 'A whole number from 1 to 10,000.' : ''
+  const topicValue = Number(topicLimit), topicError = action.kind === 'topics' && !defaultTopics && !(Number.isInteger(topicValue) && topicValue >= 1 && topicValue <= 10_000) ? 'A whole number from 1 to 10,000.' : ''
   const dailyValue = Number(daily), dailyError = action.kind === 'limit' && !clear && !(Number.isInteger(dailyValue) && dailyValue >= 1 && dailyValue <= 10_000_000) ? dailyLimitError : ''
   const expiresAt = Date.parse(expires), expiresError = action.kind === 'limit' && !clear && expires ? !(expiresAt > Date.now()) ? futureError : expiresAt > Date.now() + 366 * 86_400_000 ? 'At most a year ahead.' : '' : ''
   const mutation = useMutation({
@@ -516,6 +521,7 @@ function ActionForm({ action, workspace, onClose }: { action: PendingAction; wor
         case 'growth': return operatorApi.liftGrowth(id, why, guard)
         case 'limit': return operatorApi.limit(id, { ...why, daily: clear ? null : dailyValue, expiresAt: expires ? new Date(expires).toISOString() : null }, guard)
         case 'domains': return operatorApi.domainLimit(id, { ...why, limit: defaultDomains ? null : domainValue }, guard).then(() => undefined)
+        case 'topics': return operatorApi.topicLimit(id, { ...why, limit: defaultTopics ? null : topicValue }, guard).then(() => undefined)
         case 'repliesOn': return operatorApi.relayReplies(id, { ...why, enabled: true }, guard).then(() => undefined)
         case 'repliesOff': return operatorApi.relayReplies(id, { ...why, enabled: false }, guard).then(() => undefined)
         case 'ownMxOn': return operatorApi.ownMx(id, { ...why, enabled: true }, guard).then(() => undefined)
@@ -530,7 +536,7 @@ function ActionForm({ action, workspace, onClose }: { action: PendingAction; wor
   function submit(event: FormEvent) {
     event.preventDefault()
     setTried(true)
-    if (reasonError || dailyError || expiresError || domainError) return
+    if (reasonError || dailyError || expiresError || domainError || topicError) return
     mutation.mutate()
   }
   return <form className="op-dialog-fields" onSubmit={submit} noValidate>
@@ -542,6 +548,10 @@ function ActionForm({ action, workspace, onClose }: { action: PendingAction; wor
     {action.kind === 'domains' && <>
       <Checkbox checked={defaultDomains} onCheckedChange={setDefaultDomains} label="Return to the default of 100" disabled={!workspace.domainLimit.custom} />
       <Field label={`Domain limit (${number(workspace.domainLimit.used)} in use)`} error={tried ? domainError : ''}><Input type="number" inputMode="numeric" min={1} max={10_000} step={1} value={defaultDomains ? '' : domainLimit} disabled={defaultDomains} onChange={event => setDomainLimit(event.target.value)} /></Field>
+    </>}
+    {action.kind === 'topics' && <>
+      <Checkbox checked={defaultTopics} onCheckedChange={setDefaultTopics} label="Return to the default of 100" disabled={!workspace.topicLimit.custom} />
+      <Field label={`Topic limit (${number(workspace.topicLimit.used)} active)`} error={tried ? topicError : ''}><Input type="number" inputMode="numeric" min={1} max={10_000} step={1} value={defaultTopics ? '' : topicLimit} disabled={defaultTopics} onChange={event => setTopicLimit(event.target.value)} /></Field>
     </>}
     <Field label={reasonLabel} error={tried ? reasonError : ''}><Textarea value={reason} maxLength={1000} onChange={event => setReason(event.target.value)} /></Field>
     <Field label={ticketLabel}><Input value={ticket} maxLength={200} onChange={event => setTicket(event.target.value)} /></Field>

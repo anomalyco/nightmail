@@ -1,5 +1,5 @@
 import { createRoute, z } from '@hono/zod-openapi';
-import { and, eq, isNull, notInArray, sql, gt, asc } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull, notInArray, sql, gt, asc } from 'drizzle-orm';
 import type { Actor, App, DbExecutor, Runtime } from '../core/types.js';
 import { actor } from '../core/access.js';
 import { errors, ApiError, databaseCodeOf, notFound } from '../core/errors.js';
@@ -13,7 +13,10 @@ import { AUDIENCE_READ_SECONDS, CONTACT_PROPERTIES_DB_MAX_BYTES, CONTACT_PROPERT
 import { boundedContactPage, readContacts, recordConsent, searchText, readLists, lockContacts } from './consent.js';
 import { PREVIEW_READ_SECONDS, previewSegmentCounts } from './segments.js';
 import { registerAudienceImports } from './imports.js';
+import { noteEnqueued } from '../core/jobs.js';
 import { eraseContactFlowData } from '../flows/erase.js';
+
+const defaultConsentSource = (identity: Actor) => identity.credential === 'dashboard' ? 'dashboard' : identity.credential === 'mcp' ? 'mcp' : identity.credential === 'agentToken' ? 'agent-token' : 'api';
 
 type BatchContactRow = {
   id: string; workspace_id: string; email: string; name: string | null;
@@ -58,10 +61,12 @@ async function upsertContactsBatch(runtime: Runtime, identity: Actor, items: z.i
             CASE WHEN i.risk IS NOT NULL THEN i.risk WHEN ${bouncedElsewhere(sql`i.email`, sql`${identity.workspaceId}::text`)} THEN 'dead' END
           FROM incoming i
           ON CONFLICT ON CONSTRAINT audience_contacts_email_scope DO UPDATE SET
-            name = coalesce(excluded.name, c.name),
-            properties = c.properties || excluded.properties,
-            updated_at = ${now}
-          WHERE c.deleted_at IS NULL
+            name = CASE WHEN c.deleted_at IS NULL THEN coalesce(excluded.name, c.name) ELSE excluded.name END,
+            properties = CASE WHEN c.deleted_at IS NULL THEN c.properties || excluded.properties ELSE excluded.properties END,
+            deleted_at = NULL,
+            updated_at = ${now},
+            risk = CASE WHEN c.deleted_at IS NULL THEN c.risk ELSE excluded.risk END,
+            risk_allowed = c.risk_allowed AND c.deleted_at IS NULL
           RETURNING c.id, c.workspace_id, c.email, c.name, c.properties, c.marketing_consent, c.suppressed, c.suppression_reason,
             c.risk, c.risk_allowed, c.last_open_at::text AS last_open_at, c.last_click_at::text AS last_click_at,
             c.observed_since::text AS observed_since, c.open_observed_since::text AS open_observed_since, c.click_observed_since::text AS click_observed_since,
@@ -73,6 +78,88 @@ async function upsertContactsBatch(runtime: Runtime, identity: Actor, items: z.i
         FROM upserted u`);
       if (rows.some(r => r.bad)) {
         throw new ApiError(422, 'VALIDATION_FAILED', 'Merged contact properties must have at most 50 keys and total at most 16 KiB of JSON.', 'contacts');
+      }
+      // Apply optional consent decisions in their own statement before listMembers so migration 405's statement
+      // triggers count each contact once in its final state. Prior opt-outs stay unsubscribed unless the entry
+      // explicitly sets confirmResubscribe: true, and suppression is never modified.
+      const defaultSource = defaultConsentSource(identity);
+      const decisions: Array<{ contact_id: string; status: 'subscribed' | 'unsubscribed'; source: string; policy_version: string | null; evidence: string | null; occurred_at: string; confirm_resubscribe: boolean; existing: boolean }> = [];
+      for (const row of rows) {
+        const consent = byEmail.get(row.email)?.item.consent;
+        if (!consent || row.marketing_consent === consent.status) continue;
+        if (row.marketing_consent === 'unsubscribed' && consent.status === 'subscribed' && !consent.confirmResubscribe) continue;
+        decisions.push({
+          contact_id: row.id,
+          status: consent.status,
+          source: consent.source ?? defaultSource,
+          policy_version: consent.policyVersion ?? null,
+          evidence: consent.evidence ?? null,
+          occurred_at: consent.occurredAt ?? now,
+          confirm_resubscribe: consent.confirmResubscribe,
+          existing: !row.inserted,
+        });
+      }
+      if (decisions.length) {
+        const resubChecks = decisions.filter(d => d.existing && d.status === 'subscribed').map(d => ({ contact_id: d.contact_id, occurred_at: d.occurred_at }));
+        if (resubChecks.length) {
+          const { rows: stale } = await tx.execute(sql`
+            SELECT 1
+            FROM jsonb_to_recordset(${JSON.stringify(resubChecks)}::jsonb) AS d(contact_id text, occurred_at text)
+            CROSS JOIN LATERAL (
+              SELECT a.occurred_at FROM audience_consent_audit a
+              WHERE a.workspace_id = ${identity.workspaceId} AND a.contact_id = d.contact_id AND a.topic_id IS NULL
+              ORDER BY a.occurred_at DESC LIMIT 1
+            ) latest
+            WHERE d.occurred_at::timestamptz <= latest.occurred_at
+            LIMIT 1`);
+          if (stale.length) throw new ApiError(409, 'STALE_CONSENT', 'Renewed consent must be newer than the prior consent decision.');
+        }
+        const tsHex = Date.now().toString(16).padStart(12, '0');
+        const { rows: [applied] } = await tx.execute<{ changed: Array<{ id: string; status: 'subscribed' | 'unsubscribed'; updated_at: string }>; jobs_enqueued: number }>(sql`
+          WITH decisions AS (
+            SELECT d.contact_id, d.status, d.source, d.policy_version, d.evidence, d.occurred_at::timestamptz AS occurred_at, d.confirm_resubscribe
+            FROM jsonb_to_recordset(${JSON.stringify(decisions)}::jsonb)
+              AS d(contact_id text, status text, source text, policy_version text, evidence text, occurred_at text, confirm_resubscribe boolean)
+            ORDER BY d.contact_id
+          ), changed AS (
+            UPDATE audience_contacts c SET marketing_consent = d.status, updated_at = ${now}
+            FROM decisions d
+            WHERE c.workspace_id = ${identity.workspaceId} AND c.id = d.contact_id
+              AND c.marketing_consent <> d.status
+              AND (c.marketing_consent <> 'unsubscribed' OR d.status <> 'subscribed' OR d.confirm_resubscribe)
+            RETURNING c.id, c.email, c.marketing_consent, c.updated_at::text AS updated_at, d.source, d.policy_version, d.evidence, d.occurred_at
+          ), audited AS (
+            INSERT INTO audience_consent_audit (id, workspace_id, contact_id, email, status, source, policy_version, evidence, actor_key_id, occurred_at)
+            SELECT 'cns_' || ${tsHex}::text || '7' || substr(replace(gen_random_uuid()::text, '-', ''), 14),
+              ${identity.workspaceId}, id, email, marketing_consent, source, policy_version, evidence, ${identity.keyId}, occurred_at
+            FROM changed
+            RETURNING id, contact_id, status, source
+          ), numbered AS (
+            SELECT id, contact_id, status, source, ((row_number() OVER () - 1) / 100) AS grp FROM audited
+          ), batched AS (
+            SELECT grp,
+              jsonb_build_object('events', jsonb_agg(jsonb_build_object(
+                'id', id, 'type', 'contact.subscription_changed', 'createdAt', ${now}::text, 'workspaceId', ${identity.workspaceId}::text, 'region', NULL,
+                'data', jsonb_build_object('contactId', contact_id, 'status', status, 'source', source)
+              ))) AS payload
+            FROM (SELECT grp, id, contact_id, status, source FROM numbered ORDER BY grp) s GROUP BY grp
+          ), enqueued AS (
+            INSERT INTO jobs (id, workspace_id, type, payload)
+            SELECT 'job_' || ${tsHex}::text || '7' || substr(replace(gen_random_uuid()::text, '-', ''), 14),
+              ${identity.workspaceId}, 'operation.publishBatch', payload
+            FROM batched
+            RETURNING 1
+          )
+          SELECT (SELECT coalesce(jsonb_agg(jsonb_build_object('id', id, 'status', marketing_consent, 'updated_at', updated_at)), '[]'::jsonb) FROM changed) AS changed,
+            (SELECT count(*)::int FROM enqueued) AS jobs_enqueued`);
+        noteEnqueued(applied?.jobs_enqueued ?? 0);
+        if (applied?.changed?.length) {
+          const byId = new Map(applied.changed.map(item => [item.id, item]));
+          for (const row of rows) {
+            const next = byId.get(row.id);
+            if (next) { row.marketing_consent = next.status; row.updated_at = next.updated_at; }
+          }
+        }
       }
       if (allListIds.length && rows.length) {
         const idByEmail = new Map(rows.map(r => [r.email, r.id]));
@@ -127,23 +214,45 @@ export function registerAudience(app: App) {
       return new Response(body, { status: 200, headers: { 'content-type': 'application/json; charset=UTF-8' } });
     }) as never;
   });
-  app.openapi(createRoute({ method: 'post', path: '/v1/contacts', operationId: 'createContact', tags: ['Audience'], security, request: { body: json(ContactInput) }, responses: { 201: response(Contact), ...errors } }), async c => {
-    const identity = actor(c, 'editContent'), { listIds, ...input } = c.req.valid('json');
+  app.openapi(createRoute({ method: 'post', path: '/v1/contacts', operationId: 'createContact', tags: ['Audience'], security, description: 'Create a contact, or restore a soft-deleted contact with the same email while preserving its existing marketing consent, suppression, and consent/topic history. Active duplicates return 409 CONTACT_EXISTS. Optional consent records an initial decision (evidence required when subscribed; never overrides a prior unsubscribe without confirmResubscribe: true, and never lifts suppression).', request: { body: json(ContactInput) }, responses: { 201: response(Contact), ...errors } }), async c => {
+    const identity = actor(c, 'editContent'), { listIds, consent, ...input } = c.req.valid('json');
     const desiredLists = listIds ? [...new Set(listIds)].sort() : [];
     if (desiredLists.length) actor(c, 'manage');
     const risk = await riskFor(c.env, input.email, identity.workspaceId) as unknown as Risk;
+    const now = new Date().toISOString();
     let contact: typeof contacts.$inferSelect | undefined;
     try {
+      // Restore a soft-deleted row with the new profile while leaving marketing_consent, suppressed,
+      // suppression_reason, suppressed_at, and consent/topic history untouched. Active rows return nothing (409).
       const createRow = async (db: DbExecutor) => {
-        const [created] = await db.insert(contacts).values({ id: rowId('con'), ...scopeValues(identity), ...input, risk }).onConflictDoNothing().returning();
-        if (!created) throw new ApiError(409, 'CONTACT_EXISTS', 'This address already has a contact or retained consent record. Use imports to restore a deleted contact without changing consent.');
+        const [created] = await db.insert(contacts).values({ id: rowId('con'), ...scopeValues(identity), ...input, risk })
+          .onConflictDoUpdate({
+            target: [contacts.workspaceId, contacts.email],
+            set: { name: sql`excluded.name`, properties: sql`excluded.properties`, deletedAt: null, updatedAt: now, risk: sql`excluded.risk`, riskAllowed: false },
+            setWhere: isNotNull(contacts.deletedAt),
+          }).returning();
+        if (!created) throw new ApiError(409, 'CONTACT_EXISTS', 'This address already has a contact in this workspace.');
         return created;
       };
-      contact = desiredLists.length
+      contact = desiredLists.length || consent
         ? await c.env.db.transaction(async tx => {
-            await lockLists(tx, identity, desiredLists);
-            const created = await createRow(tx);
-            await tx.insert(listMembers).values(desiredLists.map(listId => ({ ...scopeValues(identity), listId, contactId: created.id }))).onConflictDoNothing();
+            if (desiredLists.length) await lockLists(tx, identity, desiredLists);
+            let created = await createRow(tx);
+            if (consent) {
+              const occurredAt = consent.occurredAt ?? now;
+              const source = consent.source ?? defaultConsentSource(identity);
+              if (created.marketingConsent === 'unsubscribed' && consent.status === 'subscribed' && !consent.confirmResubscribe) {
+                throw new ApiError(409, 'RESUBSCRIBE_CONFIRMATION_REQUIRED', 'Explicitly confirm renewed verifiable consent to replace a prior opt-out.', 'consent.confirmResubscribe');
+              }
+              if (created.marketingConsent !== consent.status) {
+                if (consent.status === 'subscribed') {
+                  const [latest] = await tx.select().from(consentAudit).where(and(scope(consentAudit, identity), eq(consentAudit.contactId, created.id), isNull(consentAudit.topicId))).orderBy(sql`${consentAudit.occurredAt} DESC`).limit(1);
+                  if (latest && Date.parse(occurredAt) <= Date.parse(latest.occurredAt)) throw new ApiError(409, 'STALE_CONSENT', 'Renewed consent must be newer than the prior consent decision.');
+                }
+                created = await recordConsent(tx, identity, created, { status: consent.status, source, policyVersion: consent.policyVersion, evidence: consent.evidence, occurredAt, actorKeyId: identity.keyId }, now);
+              }
+            }
+            if (desiredLists.length) await tx.insert(listMembers).values(desiredLists.map(listId => ({ ...scopeValues(identity), listId, contactId: created.id }))).onConflictDoNothing();
             return created;
           })
         : await createRow(c.env.db);
@@ -153,7 +262,7 @@ export function registerAudience(app: App) {
     }
     return c.json(contactBody(contact), 201);
   });
-  app.openapi(createRoute({ method: 'post', path: '/v1/contacts/batch', operationId: 'upsertContacts', tags: ['Audience'], security, summary: 'Upsert contacts in a batch', description: 'Create or update up to 1,000 contacts by email in a single request. Existing active contacts keep their consent, suppression and risk, have properties merged (at most 50 keys and 16 KiB total), and are added to any supplied listIds (manage permission required). Deleted retained-consent contacts are skipped; use imports to restore them. Unknown email domains are checked asynchronously in the background.', request: { body: json(ContactBatchInput) }, responses: { 200: response(ContactBatchResult), ...errors } }), async c => {
+  app.openapi(createRoute({ method: 'post', path: '/v1/contacts/batch', operationId: 'upsertContacts', tags: ['Audience'], security, summary: 'Upsert contacts in a batch', description: 'Create, update, or restore up to 1,000 contacts by email in one request. Active contacts merge properties (at most 50 keys and 16 KiB total) and keep risk; soft-deleted contacts are restored with the new profile while preserving consent, suppression, and topic opt-outs. Optional per-contact consent records decisions (evidence required to subscribe; prior opt-outs stay unsubscribed without confirmResubscribe: true; suppression is never lifted). listIds require manage permission.', request: { body: json(ContactBatchInput) }, responses: { 200: response(ContactBatchResult), ...errors } }), async c => {
     const identity = actor(c, 'editContent'), { contacts: items } = c.req.valid('json');
     if (items.some(item => item.listIds?.length)) actor(c, 'manage');
     return c.json(await upsertContactsBatch(c.env, identity, items), 200);
@@ -226,7 +335,7 @@ export function registerAudience(app: App) {
   app.openapi(createRoute({ method: 'post', path: '/v1/contacts/{id}/consent', operationId: 'updateContactConsent', tags: ['Consent'], security, description: `Set marketing subscription status, or with topicId the contact's choice about one topic (its sends reach a contact only while marketing consent is subscribed too; each topic change is a contact.subscription_changed event with topicId). Look up a contact’s ID by email first with listContacts (GET /v1/contacts?email=<address>). Source, policy version, evidence and occurrence time are optional audit context; ${productName} records the actor and current time when omitted. Does not lift delivery suppression. Profile edits cannot establish consent; an import can only when its commit attests consent.`, request: { params: IdParams, body: json(ConsentInput) }, responses: { 200: response(Contact), ...errors } }), async c => {
     const identity = actor(c, 'editContent'), contactId = c.req.valid('param').id, input = c.req.valid('json');
     const occurredAt = input.occurredAt ?? new Date().toISOString();
-    const source = input.source ?? (identity.credential === 'dashboard' ? 'dashboard' : identity.credential === 'mcp' ? 'mcp' : identity.credential === 'agentToken' ? 'agent-token' : 'api');
+    const source = input.source ?? defaultConsentSource(identity);
     const contact = await c.env.db.transaction(async tx => {
       const [existing] = await tx.select().from(contacts).where(and(scope(contacts, identity), eq(contacts.id, contactId), isNull(contacts.deletedAt))).limit(1).for('update');
       if (!existing) return notFound('Contact');
@@ -298,7 +407,7 @@ export function registerAudience(app: App) {
   app.openapi(createRoute({ method: 'delete', path: '/v1/segments/{id}', operationId: 'deleteSegment', tags: ['Audience'], security, request: { params: IdParams }, responses: { 200: response(Deleted), ...errors } }), async c => {
     const identity = actor(c, 'manage'), segmentId = c.req.valid('param').id; const [row] = await c.env.db.delete(segments).where(and(scope(segments, identity), eq(segments.id, segmentId))).returning(); if (!row) notFound('Segment'); return c.json({ id: segmentId, deleted: true as const }, 200);
   });
-  app.openapi(createRoute({ method: 'post', path: '/v1/segments/{id}/preview', operationId: 'previewSegment', tags: ['Audience'], security, description: `Bounded to 1000 matches. Unknown observation history is never classified as inactive. Counts separate suppressed and other non-consenting contacts. ${readLimitNote(PREVIEW_READ_SECONDS)}`, request: { params: IdParams, body: json(z.object({ listId: z.string().min(1).max(120).optional() }).strict()) }, responses: { 200: response(Counts), ...errors } }), async c => {
+  app.openapi(createRoute({ method: 'post', path: '/v1/segments/{id}/preview', operationId: 'previewSegment', tags: ['Audience'], security, description: `Count active contacts matching a segment (optionally within one list). Unknown observation history is never classified as inactive. Counts separate suppressed and other non-consenting contacts. ${readLimitNote(PREVIEW_READ_SECONDS)}`, request: { params: IdParams, body: json(z.object({ listId: z.string().min(1).max(120).optional() }).strict()) }, responses: { 200: response(Counts), ...errors } }), async c => {
     const identity = actor(c), segmentId = c.req.valid('param').id, listId = c.req.valid('json').listId;
     return await withAudienceReadMemory(c, async () => {
       const result = await budgetedRead(c.env.db, async tx => {

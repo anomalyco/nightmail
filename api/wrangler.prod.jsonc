@@ -51,7 +51,7 @@
     "NIGHTMAIL_LINK_HOST_WORKSPACES": "ws_90b0696c835f49fbaa9396fb726e9fe2",
     // How fast the link domain warms up (src/domains/link-domains.ts): recipients a day on its first day, at full volume, the day it
     // reaches full volume, and the most one workspace may use of a day, in percent.
-    "NIGHTMAIL_LINK_WARMUP": "2000:100000:36:25",
+    "NIGHTMAIL_LINK_WARMUP": "2000:1000000:56:25",
     // Mail apps connect to imap.nightmail.dev and smtp.nightmail.dev (the gateway certificate names both). Shown only
     // while the deploy binds MAILGW_API_TOKEN (bane:mailGatewayEnabled in infra/pulumi/Pulumi.production.yaml).
     "MAILGW_PUBLIC_DOMAIN": "nightmail.dev",

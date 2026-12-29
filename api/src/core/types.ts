@@ -51,6 +51,9 @@ export interface Actor {
   /** The child sender this request sends as (senders/gate.ts sendThrough): its key's (api_keys.sender_id), or the senderId a
    *  workspace key named. Unset for the root. */
   senderId?: string;
+  /** True only when the credential itself is bound to a child sender (api_keys.sender_id), never when a workspace key
+   *  passes senderId on a send: restricts attachment and email reads/writes strictly to that sender. */
+  senderBound?: true;
   // Number of emails queued per region, for a bounded post-commit wake.
   dispatchTargets?: Map<string, { count: number; priority: boolean }>;
   dispatchAccount?: { aws_account_id: string; kind: ReadyConnection['kind']; maxSendRate?: number };

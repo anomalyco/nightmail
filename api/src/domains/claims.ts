@@ -134,9 +134,11 @@ export const domainClaimed = () => new ApiError(409, 'DOMAIN_CLAIMED', `Another 
 /** Whether the workspace sends through its own AWS account: its identities live in that account's SES, so no domain total applies (migration 355). */
 export const byoWorkspace = (workspace: string) => sql`EXISTS (SELECT FROM provider_connections WHERE workspace_id=${workspace} AND kind='byo')`;
 /** Domains the workspace holds and how many it may hold: 100 unless an operator set another limit, and no total (null) with its own AWS account. */
+/** Concurrent unproven-domain cap for bring-your-own AWS workspaces (migration 651), matching the Hosted ceiling. */
+export const BYO_UNPROVEN_DOMAIN_LIMIT = 100;
 export const domainQuota = async (db: DbExecutor, workspace: string) => (await db.execute<{ used: number; limit: number | null; unproven: number; unprovenLimit: number }>(sql`SELECT count(*)::int AS used,
   count(*) FILTER (WHERE NOT ever_proven)::int AS unproven,CASE WHEN ${byoWorkspace(workspace)} THEN NULL ELSE workspace_domain_limit(${workspace}) END AS "limit",
-  CASE WHEN ${byoWorkspace(workspace)} THEN 10 ELSE workspace_unproven_domain_limit(${workspace}) END AS "unprovenLimit" FROM domain_claims WHERE workspace_id=${workspace} AND NOT ${builtinClaim()}`)).rows[0]!;
+  CASE WHEN ${byoWorkspace(workspace)} THEN ${BYO_UNPROVEN_DOMAIN_LIMIT} ELSE workspace_unproven_domain_limit(${workspace}) END AS "unprovenLimit" FROM domain_claims WHERE workspace_id=${workspace} AND NOT ${builtinClaim()}`)).rows[0]!;
 /** A workspace's built-in domain (builtin-domain.ts), which no domain total or unproven limit counts. */
 export const builtinClaim = (dc: SQL = sql`domain_claims`) => sql`coalesce(${dc}.identity ? 'builtin',false)`;
 /** How long a new workspace's built-in domain counts as ready while the request that made the workspace still sets it up. */

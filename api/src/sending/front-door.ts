@@ -80,7 +80,8 @@ export function footerParts(parts: { html?: string; text?: string }, url: string
 }
 function structuredSnapshot(input:SendRequest & {region:string}):EmailSnapshot {
   const unsubHeaders = input.unsubscribe && input.kind === 'transactional' ? [{ Name: 'List-Unsubscribe', Value: `<${input.unsubscribe.url}>` }, { Name: 'List-Unsubscribe-Post', Value: 'List-Unsubscribe=One-Click' }] : [];
-  return { testCampaignId: null, untrustedContent: !!input.headers?.some(h => h.name.toLowerCase() === 'in-reply-to'), from: input.from, ...(input.fromName !== undefined ? { fromName: input.fromName } : {}), to: Array.isArray(input.to) ? input.to : [input.to], cc: input.cc, bcc: input.bcc, replyTo: input.replyTo, region: input.region, kind: input.kind, subject: input.subject ?? '', html: input.html, text: input.text, attachments: input.attachments, tracking: input.tracking ?? input.kind === 'marketing', headers: [...(input.headers ?? []).map(header => ({ Name: header.name, Value: header.value })), ...unsubHeaders], ...(input.screen && input.kind === 'transactional' ? { screen: true } : {}), ...(input.topicId && input.kind === 'marketing' ? { topicId: input.topicId } : {}), ...(input.unsubscribePageUrl && input.kind === 'marketing' ? { unsubscribePageUrl: input.unsubscribePageUrl } : {}) };
+  const autoHeaders = input.autoSubmitted ? [{ Name: 'Auto-Submitted', Value: input.autoSubmitted }] : [];
+  return { testCampaignId: null, untrustedContent: !!input.headers?.some(h => h.name.toLowerCase() === 'in-reply-to'), from: input.from, ...(input.fromName !== undefined ? { fromName: input.fromName } : {}), to: Array.isArray(input.to) ? input.to : [input.to], cc: input.cc, bcc: input.bcc, replyTo: input.replyTo, region: input.region, kind: input.kind, subject: input.subject ?? '', html: input.html, text: input.text, attachments: input.attachments, tracking: input.tracking ?? input.kind === 'marketing', headers: [...(input.headers ?? []).map(header => ({ Name: header.name, Value: header.value })), ...unsubHeaders, ...autoHeaders], ...(input.screen && input.kind === 'transactional' ? { screen: true } : {}), ...(input.topicId && input.kind === 'marketing' ? { topicId: input.topicId } : {}), ...(input.unsubscribePageUrl && input.kind === 'marketing' ? { unsubscribePageUrl: input.unsubscribePageUrl } : {}) };
 }
 // A live Hosted campaign needs screening coverage before dispatch, even when the classifier is unavailable.
 export function screenedAtDispatch(runtime: Runtime, shared: boolean, overrides?: ScreenPolicyOverrides) {
@@ -151,15 +152,19 @@ function atItem(error: unknown, index?: number) {
 }
 // The attachments a sender may use, of those a request names: every upload for a sender with mailbox access (or a
 // conversation, whose mailbox rules admitted them), otherwise the reader rule for its kind (scopedAttachment).
-function visibleAssets(ids: string[], who: { workspace: SQL; uploader: SQL; domains: SQL; mailboxAccess: SQL }) {
+function visibleAssets(ids: string[], who: { workspace: SQL; uploader: SQL; domains: SQL; mailboxAccess: SQL; sender?: SQL }) {
   const requested = sql`${JSON.stringify([...new Set(ids)])}::jsonb`;
-  return ids.length ? sql`CASE WHEN ${who.domains}='[]'::jsonb AND ${who.mailboxAccess} THEN ${requested} ELSE (
+  if (!ids.length) return sql`'[]'::jsonb`;
+  // A key bound to a child sender sees only attachments uploaded for that sender, never the workspace's or a sibling's.
+  if (who.sender) return sql`(SELECT coalesce(jsonb_agg(id),'[]'::jsonb) FROM sending_attachments WHERE workspace_id=${who.workspace} AND sender_id=${who.sender} AND id IN (SELECT jsonb_array_elements_text(${requested})))`;
+  return sql`CASE WHEN ${who.domains}='[]'::jsonb AND ${who.mailboxAccess} THEN ${requested} ELSE (
     SELECT coalesce(jsonb_agg(id),'[]'::jsonb) FROM sending_attachments WHERE workspace_id=${who.workspace} AND id IN (SELECT jsonb_array_elements_text(${requested}))
     AND CASE WHEN ${who.domains}='[]'::jsonb THEN ${sharedAttachmentAccess(who.uploader)} ELSE ${domainAttachmentAccess(who.uploader, who.domains)} END
-  ) END` : sql`'[]'::jsonb`;
+  ) END`;
 }
 export const actorAssets = (a: Actor, ids: string[], conversation = false) => visibleAssets(ids, { workspace: sql`${a.workspaceId}::text`, uploader: sql`${a.tokenId ?? a.keyId}::text`,
-  domains: sql`${JSON.stringify(a.domains)}::jsonb`, mailboxAccess: sql`${conversation || actorMailAccess(a) !== null}::boolean` });
+  domains: sql`${JSON.stringify(a.domains)}::jsonb`, mailboxAccess: sql`${!a.senderBound && (conversation || actorMailAccess(a) !== null)}::boolean`,
+  ...(a.senderBound && a.senderId ? { sender: sql`${a.senderId}::text` } : {}) });
 const nulAttachment = () => new ApiError(422, 'VALIDATION_FAILED', 'Request fields are invalid: text cannot contain the NUL character (U+0000).');
 
 /** One message of a send, as built before admission: what TypeScript alone found wrong with it waits in `invalid`. */
@@ -513,7 +518,7 @@ async function admitSends(call: SendCall, body: unknown, out: Outgoing[], identi
   const sender = 'actor' in identity ? identity.actor.senderId : undefined;
   const assets = visibleAssets(ids, 'credential' in identity
     ? { workspace: sql`k.workspace_id`, uploader: sql`k.id`, domains: sql`k.domains`, mailboxAccess: sql`k.permissions ? 'manage'` }
-    : { workspace: sql`k.workspace_id`, uploader: sql`${identity.actor.tokenId ?? identity.actor.keyId}::text`, domains: sql`k.domains`, mailboxAccess: sql`${actorMailAccess(identity.actor) !== null}::boolean` });
+    : { workspace: sql`k.workspace_id`, uploader: sql`${identity.actor.tokenId ?? identity.actor.keyId}::text`, domains: sql`k.domains`, mailboxAccess: sql`${!identity.actor.senderBound && actorMailAccess(identity.actor) !== null}::boolean`, ...(identity.actor.senderBound && identity.actor.senderId ? { sender: sql`${identity.actor.senderId}::text` } : {}) });
   // A scheduled send is charged nothing now: its release admits it as a send at its time (releaseScheduled).
   // A send with an ineligible recipient writes nothing, so it must not claim its key either: send_admission's claim
   // commits a populated receipt with the statement, and a sibling CTE can't delete a row the function inserted (one
@@ -649,7 +654,7 @@ export async function admitEmails(call: SendCall, a: Actor, input: SendRequest |
   if (sealed) for (const m of out) m.snapshot.sealed = true;
   if (platformTestTo) for (const m of out) m.platformTestTo = platformTestTo;
   // A reply by header joins the conversation it answers only when its sender can read that message.
-  await joinReplies(call.db ?? call.runtime.db, actorMailAccess(a), out.map(m => m.snapshot));
+  await joinReplies(call.db ?? call.runtime.db, a.senderBound ? null : actorMailAccess(a), out.map(m => m.snapshot));
   if (!isSimulatedSes(call.runtime)) await loadRuntimeOverrides(call.runtime, { db: call.db });
   const screened = out.some(m => mayRunAcceptPolicy(call.runtime, [m], screenPolicyOverrides(call.runtime, a.workspaceId, screenSourceOf(a.keyId, m.snapshot)))), needsPrep = out.some(m => m.template) || screened;
   if (!needsPrep) return admitSends(call, input, out, { actor: a }, { batch, scheduledAt });
@@ -722,7 +727,7 @@ export async function tryAtomicKeyAdmission(c:Ctx,credentialCtes:(charge?:SQL)=>
   // Fall through to the authenticated handler whenever front-door content screening or a cached screen override applies (keeps JevF outside DB locks without adding a blocking DB round trip to the 1-statement fast path; worker.ts refreshes overrides in waitUntil).
   if (hasAnyActiveScreenOverride(c.env) || mayScreenAtAccept(c.env, mails)) return;
   // A send that names a sender is resolved by its handler (senders/gate.ts sendThrough).
-  if(input.senderId!==undefined||('replyAddressId' in input && input.replyAddressId)||('replyMailboxId' in input && input.replyMailboxId)||('scheduledAt' in input && input.scheduledAt)||mails.some(m=>m.template || m.kind==='marketing' || m.topicId || m.unsubscribePageUrl || isBuiltinHost(c.env.config,m.from.split('@')[1]!) || m.attachments.some(a=>a.includes('\0')) || m.headers?.some(h=>h.name.toLowerCase()==='in-reply-to')))return;
+  if(input.senderId!==undefined||('replyAddressId' in input && input.replyAddressId)||('replyMailboxId' in input && input.replyMailboxId)||('scheduledAt' in input && input.scheduledAt)||mails.some(m=>m.template || m.kind==='marketing' || m.topicId || m.unsubscribePageUrl || m.from !== m.from.trim() || isBuiltinHost(c.env.config,m.from.split('@')[1]!) || m.attachments.some(a=>a.includes('\0')) || m.headers?.some(h=>h.name.toLowerCase()==='in-reply-to')))return;
   const key=c.req.header('Idempotency-Key');if(key!==undefined && !validIdempotencyKey(key))return;
   if(batch && batchContent(mails)>SEND_LIMITS.batchContentChars)return;
   // The statement authenticates the key and answers 401, 429 and 403 before any admission answer. A duplicate of a

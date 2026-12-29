@@ -444,18 +444,18 @@ export async function saveAttachment(c: Ctx, a: Actor, metadata: AttachmentMetad
   sesAttachment(metadata);
   const input = validateAttachment(metadata, bytes, max);
   const checksum = await bytesDigest(bytes);
-  const upload=attachmentUpload(c.env,a,input,bytes,checksum,a.tokenId ?? a.keyId);
+  const upload=attachmentUpload(c.env,a,input,bytes,checksum,a.tokenId ?? a.keyId,a.senderBound ? a.senderId : undefined);
   try { return await idempotent(c.env.db,keyed(c,a),{...input,size:bytes.length,checksum},async db=>AttachmentInfo.parse(await upload.finish(db)),{prepare:upload.put,fence:c.env.config.claimFence}); }
   finally { await upload.refund(); }
 }
-function attachmentUpload(runtime:Runtime,a:Pick<Actor,'workspaceId'>,input:ReturnType<typeof validateAttachment>,bytes:Uint8Array,checksum:string,uploadedBy?:string){
+function attachmentUpload(runtime:Runtime,a:Pick<Actor,'workspaceId'>,input:ReturnType<typeof validateAttachment>,bytes:Uint8Array,checksum:string,uploadedBy?:string,senderId?:string){
   const attachmentId=id('attachment'),storageKey=uploadKey(a.workspaceId,attachmentId);
   const upload=uploadReservation(runtime,a.workspaceId,attachmentId,storageKey,bytes,input.contentType);
   return {
     put:upload.put,
     async finish(db:DbExecutor){
       await upload.claim(db);
-      const [row]=await db.insert(attachments).values({id:attachmentId,workspaceId:a.workspaceId,uploadedBy,...input,storageKey,checksum,size:bytes.length}).returning();return row!;
+      const [row]=await db.insert(attachments).values({id:attachmentId,workspaceId:a.workspaceId,uploadedBy,...(senderId ? { senderId } : {}),...input,storageKey,checksum,size:bytes.length}).returning();return row!;
     },
     refund:upload.refund,
   };

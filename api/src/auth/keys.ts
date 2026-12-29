@@ -298,7 +298,7 @@ export async function bearerActor(c: Ctx, token: string): Promise<Actor> {
     grant=await getMcpGrantActor(c.env,'mcp_'+key.grant_id,key.workspace_id,undefined,'lasting');
     if (grant?.workspaceId!==key.workspace_id || !grant.permissions.includes('manage')) throw new ApiError(401,'AUTH_INVALID','The originating management approval is no longer active.');
   } else if (!key.sender_id) rememberFingerprint(hash);
-  return { grantId:grant?.grantId, receivingConsent:grant?.receivingConsent, userId:grant?.userId, keyId: key.id, workspaceId: key.workspace_id, permissions: key.permissions, domains: key.domains, credential: 'apiKey', ...(key.agent_setup ? { agentSetup: true } : {}), ...(key.sender_id ? { senderId: key.sender_id } : {}) };
+  return { grantId:grant?.grantId, receivingConsent:grant?.receivingConsent, userId:grant?.userId, keyId: key.id, workspaceId: key.workspace_id, permissions: key.permissions, domains: key.domains, credential: 'apiKey', ...(key.agent_setup ? { agentSetup: true } : {}), ...(key.sender_id ? { senderId: key.sender_id, senderBound: true as const } : {}) };
 }
 
 export const authenticate: MiddlewareHandler<AppEnv> = async (c, next) => {
@@ -361,7 +361,7 @@ const KeySchema = z.object({ id: z.string(), name: z.string(),
   lastChange: LastChange.nullable().describe('The newest entry in its history (listApiKeyChanges): when it was created, changed or revoked, and by whom. Null when none is kept (after a year).'),
   agent: z.object({ client: z.string().nullable().describe('What the agent said it is (client_name), its claim, never verified. Null when it didn\'t say.') }).nullable()
     .describe('A key an agent got through agent setup (exchangeAgentSetupToken or the device flow): the agent it was made for. Null for every other key.'),
-  senderId: z.string().optional().describe('Only on a key made for a child sender (createApiKey senderId): it only sends, as that sender and from its domains.'),
+  senderId: z.string().optional().describe('Only on a key made for a child sender (createApiKey senderId): scoped strictly to that sender’s sends, sent emails, events and attachments.'),
 }).openapi('ApiKey');
 export const AgentTokenRecord = z.object({ id: z.string(), grantId: z.string(), permissions: z.array(z.enum(['read', 'send', 'manage'])), domains: z.array(z.string()), purpose: z.string(), expiresAt: z.string(), createdAt: z.string(), lastUsedAt: z.string().nullable(), revokedAt: z.string().nullable() }).openapi('AgentTokenRecord');
 const KeyAccessInput = z.discriminatedUnion('type', [
@@ -380,7 +380,7 @@ const KeyInput = z.object({ name: KeyName,
   domains: SenderDomains.optional().describe('Workspace keys: sender domains it is limited to, including their subdomains. Defaults to all.'),
   access: KeyAccessInput.optional().describe('What the key is limited to. Defaults to the workspace. A key for addresses or an inbox takes its permissions in access.mail and can never send from other addresses, read other mail or manage the workspace.'),
   expiresAt: KeyExpiry.optional().describe('When the key stops working. Omit or null for a key that never expires; an inbox key also ends with its inbox, and its expiry is at most that end.'),
-  senderId: z.string().min(1).max(120).optional().describe('A child sender (listSenders): the key then only sends (POST /v1/emails/send and /batch), always as that sender and only from the domains assigned to it, and is refused everything else. Takes no permissions but send, no domains and no access. Only where senders are enabled.'),
+  senderId: z.string().min(1).max(120).optional().describe('A child sender (listSenders): scopes the key strictly to that sender and its assigned domains. Accepts permissions from ["send", "read"] (defaults to ["send"]; never "manage"), and no domains or access. With send it sends and uploads/deletes its own attachments; with read it reads only that sender’s sent emails, events, content and attachments. Only where senders are enabled.'),
 }).strict().openapi('CreateApiKey');
 const AddressIds = z.array(z.string().min(1).max(120)).max(500);
 const KeyUpdate = z.object({ name: KeyName.optional(),
@@ -552,7 +552,8 @@ async function updateWorkspaceKey(tx: DbExecutor, c: Ctx, a: Actor, keyId: strin
   const row = await holdKeyAdmin(tx, c, false, { id: keyId, lock: async () => (await tx.select().from(apiKeys).where(and(eq(apiKeys.workspaceId, a.workspaceId), eq(apiKeys.id, keyId))).for('update'))[0] });
   if (!row) throw new ApiError(404, 'NOT_FOUND', 'API key was not found.');
   if (row.revokedAt) throw inactiveKey();
-  if (row.senderId && (input.permissions || input.domains || input.addDomains || input.removeDomains)) throw new ApiError(422, 'SENDER_KEY_FIXED', `This key is made for sender ${row.senderId}: it only sends, from that sender\u2019s domains (updateSender domains). Its name and expiry can change.`, input.permissions ? 'permissions' : 'domains');
+  const badSenderPerms = !!input.permissions?.some(p => p !== 'send' && p !== 'read');
+  if (row.senderId && (badSenderPerms || input.domains || input.addDomains || input.removeDomains)) throw new ApiError(422, 'SENDER_KEY_FIXED', `This key is made for sender ${row.senderId}: its permissions may only include send and read, and its domains come from the sender (updateSender domains). Its name, expiry and send/read permissions can change.`, badSenderPerms ? 'permissions' : 'domains');
   await approvalMadeKey(tx, a, 'api_key', row.id);
   const asked = askedExpiry(input.expiresAt), expiresAt = asked === undefined ? isoTime(row.expiresAt) : asked;
   const next = { name: input.name ?? row.name, permissions: input.permissions ? [...new Set(input.permissions)] : row.permissions, domains: nextDomains(row.domains, input), expiresAt };
@@ -562,12 +563,12 @@ async function updateWorkspaceKey(tx: DbExecutor, c: Ctx, a: Actor, keyId: strin
   await recordAudit(tx, c, { action: 'api_key.update', workspaceId: a.workspaceId, target: { type: 'api_key', id: row.id }, before: keySummary(row), after: keySummary(next) });
   return updated!;
 }
-/** createApiKey with senderId: a key for a child sender of this workspace, which only sends (send, no domains, no access). */
-async function senderKey(c: Ctx, workspaceId: string, input: z.infer<typeof KeyInput>) {
+/** createApiKey with senderId: a key for a child sender of this workspace (send and/or read only, no manage, no domains, no access). */
+async function senderKey(c: Ctx, workspaceId: string, input: z.infer<typeof KeyInput>, db: DbExecutor = c.env.db, lock = false) {
   if (!c.env.config.senders) throw await keyInputRefusal(c, [{ code: 'unrecognized_keys', path: [], message: '', keys: ['senderId'] }], 'json', 'createApiKey');
-  const field = input.access ? 'access' : input.domains?.length ? 'domains' : input.permissions && (input.permissions.length !== 1 || input.permissions[0] !== 'send') ? 'permissions' : null;
-  if (field) throw new ApiError(422, 'VALIDATION_FAILED', 'A key for a sender only sends, as that sender and from its domains: leave out access and domains, and permissions or give ["send"].', field);
-  const { rows: [sender] } = await c.env.db.execute<{ child: boolean }>(sql`SELECT parent_id IS NOT NULL AS child FROM senders WHERE workspace_id = ${workspaceId} AND id = ${input.senderId!}`);
+  const field = input.access ? 'access' : input.domains?.length ? 'domains' : input.permissions?.some(p => p !== 'send' && p !== 'read') ? 'permissions' : null;
+  if (field) throw new ApiError(422, 'VALIDATION_FAILED', 'A key for a sender is scoped to that sender and its domains: leave out access and domains, and use only "send" and/or "read" in permissions.', field);
+  const { rows: [sender] } = await db.execute<{ child: boolean }>(sql`SELECT parent_id IS NOT NULL AS child FROM senders WHERE workspace_id = ${workspaceId} AND id = ${input.senderId!}${lock ? sql` FOR SHARE` : sql``}`);
   if (!sender) throw new ApiError(404, 'NOT_FOUND', 'Sender was not found.', 'senderId');
   if (!sender.child) throw new ApiError(422, 'SENDER_ROOT_FIXED', 'The root sender is the workspace itself, which every workspace key sends as: make the key without senderId.', 'senderId');
 }
@@ -628,10 +629,12 @@ export function registerAuth(app: App) {
       const { row, secret } = await createLimitedKey(c, auth.workspaceId, input.name, access, { addresses: 'access.addressIds', inbox: 'access.inboxId', mail: 'access.mail' }, askedExpiry(input.expiresAt));
       return c.json({ ...limitedKeyView(row), ...await tied(row.id), lastChange: await lastChange(c, auth.workspaceId, row.id), secret }, 201);
     }
-    const permissions = input.permissions ?? ['send'], domains = input.domains ?? [], expiresAt = askedExpiry(input.expiresAt) ?? null;
+    const permissions = input.permissions ? (input.senderId !== undefined ? [...new Set(input.permissions)] : input.permissions) : (['send'] as ('read' | 'send' | 'manage')[]), domains = input.domains ?? [], expiresAt = askedExpiry(input.expiresAt) ?? null;
     const secret = randomSecret(secretPrefixes.apiKey);
     const [key] = await c.env.db.transaction(async tx => {
       await holdKeyAdmin(tx, c, false);
+      // Hold the sender FOR SHARE so a concurrent DELETE /v1/senders/{id} cannot leave a newly minted key behind.
+      if (input.senderId !== undefined) await senderKey(c, auth.workspaceId, input, tx, true);
       const rows = await tx.insert(apiKeys).values({ id: id('key'), workspaceId: auth.workspaceId, name: input.name, permissions, domains, expiresAt, hash: await digest(secret), prefix: shownPrefix(secret), senderId: input.senderId ?? null }).returning();
       // A key created by an MCP agent lives only as long as the approval that created it.
       if (auth.grantId) await tx.execute(sql`INSERT INTO mail_grant_objects(grant_id,workspace_id,kind,resource,created) VALUES(${auth.grantId},${auth.workspaceId},'api_key',${rows[0]!.id},true)`);

@@ -351,7 +351,7 @@ export async function policyFacts() { const settings = await policySettings(); r
  *  configurations, which log and remember the features they disable: generated beside policyFacts, in the child. */
 async function hostedFacts(settings: Json) {
   const { files } = await statementFiles();
-  const owned = (vector: Vector) => { const mail = SingleSendInput.safeParse(JSON.parse(vector.body.replace(/^\uFEFF/, ''))); return mail.success ? exclusion(vector, mail.data) : 'invalid'; };
+  const owned = (vector: Vector) => { const raw = JSON.parse(vector.body.replace(/^\uFEFF/, '')); const mail = SingleSendInput.safeParse(raw); return mail.success ? exclusion(vector, mail.data, raw) : 'invalid'; };
   const shapes = corpus().filter(v => { try { return owned(v) === null; } catch { return false; } });
   return hostedFixtureFiles({ singleNoKey: files[DIR + '/statement-nokey.sql']!, corpus: shapes, owned, settings });
 }
@@ -553,6 +553,10 @@ function corpus(): Vector[] {
   add('excluded-marketing-topic', { ...B, kind: 'marketing', topicId: 'top_1' });
   add('excluded-marketing-unsubscribe', { ...B, kind: 'marketing', unsubscribe: { url: 'https://example.com/u' } });
   add('excluded-screen-true', { ...B, screen: true });
+  add('excluded-auto-submitted', { ...B, autoSubmitted: 'auto-generated' });
+  add('excluded-replyto-string', { ...B, replyTo: 'replies@example.com' });
+  add('excluded-cc-string', { ...B, cc: 'copy@example.net' });
+  add('excluded-bcc-string', { ...B, bcc: 'blind@example.net' });
   add('name-from', { ...B, from: 'Acme <sender@example.com>' });
   add('name-from-quoted', { ...B, from: '"Acme, Inc." <sender@example.com>' });
   add('name-from-conflicting-fromName', { ...B, from: 'Acme <sender@example.com>', fromName: 'Other' });
@@ -611,7 +615,7 @@ function corpus(): Vector[] {
 // path refuses them (admitEmails: topicId; sesHeaders: tooManyHeaders; sendCall: idempotencyKey). "contract:" names are
 // where the Rust send contract (its section 1) is narrower than TypeScript.
 const EXCLUSIONS = ['marketing', 'template', 'replyAddressId', 'replyMailboxId', 'scheduledAt', 'topicId', 'inReplyTo', 'tooManyHeaders', 'idempotencyKey',
-  'contract:screen', 'contract:nameFrom', 'contract:attachments', 'contract:nul', 'contract:html', 'contract:fromName', 'contract:region', 'contract:unsubscribeUrl',
+  'contract:screen', 'contract:autoSubmitted', 'contract:addressShape', 'contract:nameFrom', 'contract:attachments', 'contract:nul', 'contract:html', 'contract:fromName', 'contract:region', 'contract:unsubscribeUrl',
   'contract:bom', 'contract:duplicateKey', 'contract:loneSurrogate', 'contract:bodySize'] as const;
 type Exclusion = (typeof EXCLUSIONS)[number];
 type Mail = ReturnType<typeof SingleSendInput.parse>;
@@ -648,14 +652,24 @@ function duplicateKey(text: string) {
   return value();
 }
 const contractFromName = (name: string) => !/^[\x20-\x7e]*$/.test(name) || /[@<>]/.test(name) || name.includes('=?');
-function exclusionChecks(vector: Vector, mail: Mail, batch = false): Record<Exclusion, () => boolean> {
+const untrimmed = (value: unknown): boolean => typeof value === 'string' ? value !== value.trim() : Array.isArray(value) && value.some(v => typeof v === 'string' && v !== v.trim());
+function contractAddressShape(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.cc === 'string' || typeof r.bcc === 'string' || typeof r.replyTo === 'string') return true;
+  if (typeof r.from === 'string' && !r.from.includes('<') && r.from !== r.from.trim()) return true;
+  return untrimmed(r.to) || untrimmed(r.cc) || untrimmed(r.bcc) || untrimmed(r.replyTo);
+}
+function exclusionChecks(vector: Vector, mail: Mail, batch = false, raw?: unknown): Record<Exclusion, () => boolean> {
   const m = mail as Mail & { replyAddressId?: string; replyMailboxId?: string; scheduledAt?: string };
   return {
     marketing: () => m.kind === 'marketing', template: () => !!m.template, replyAddressId: () => !!m.replyAddressId, replyMailboxId: () => !!m.replyMailboxId,
     scheduledAt: () => !!m.scheduledAt, topicId: () => !!m.topicId, inReplyTo: () => !!m.headers?.some(h => h.name.toLowerCase() === 'in-reply-to'),
-    tooManyHeaders: () => { try { sesHeaders((m.headers?.length ?? 0) + (m.unsubscribe && m.kind === 'transactional' ? 2 : 0)); return false; } catch { return true; } },
+    tooManyHeaders: () => { try { sesHeaders((m.headers?.length ?? 0) + (m.unsubscribe && m.kind === 'transactional' ? 2 : 0) + (m.autoSubmitted ? 1 : 0)); return false; } catch { return true; } },
     idempotencyKey: () => vector.idempotencyKey !== null && !validIdempotencyKey(vector.idempotencyKey),
     'contract:screen': () => m.screen === true,
+    'contract:autoSubmitted': () => m.autoSubmitted !== undefined,
+    'contract:addressShape': () => contractAddressShape(raw),
     'contract:nameFrom': () => {
       const norm = normalizeSender(m);
       if (norm.from === m.from) return false;
@@ -670,8 +684,8 @@ function exclusionChecks(vector: Vector, mail: Mail, batch = false): Record<Excl
     'contract:loneSurrogate': () => strings(m).some(s => LONE.test(s)), 'contract:bodySize': () => Buffer.byteLength(vector.body) > 65536,
   };
 }
-function exclusion(vector: Vector, mail: Mail): Exclusion | null {
-  const checks = exclusionChecks(vector, mail);
+function exclusion(vector: Vector, mail: Mail, raw: unknown): Exclusion | null {
+  const checks = exclusionChecks(vector, mail, false, raw);
   return EXCLUSIONS.find(name => checks[name]()) ?? null;
 }
 const KNOWN_HASHES: [string, string][] = [['known-288945', '288945779e932f905412c68dc7142f005ffbd637b58a1a8ea0e69948a78da883'],
@@ -691,7 +705,7 @@ async function vectorFile() {
     const result = parsed.ok ? SingleSendInput.safeParse(parsed.v) : null;
     const typescript: Record<string, Json> = { schema: !result ? 'unparseable' : result.success ? 'valid' : 'invalid' };
     if (result?.success) {
-      const excluded = exclusion(vector, result.data), hashed = normalizeSender(result.data), text = canonical(hashed);
+      const excluded = exclusion(vector, result.data, parsed.ok ? parsed.v : undefined), hashed = normalizeSender(result.data), text = canonical(hashed);
       Object.assign(typescript, { excluded, canonical: text, hash: sha256(text) });
       if (sha256(text) !== await requestHash(hashed)) throw new Error(vector.name + ": sha256 of the canonical text is not TypeScript's requestHash.");
       if (!excluded) {
@@ -897,8 +911,8 @@ function batchCorpus(): Vector[] {
 // html and text, front-door.ts tryAtomicKeyAdmission) right after idempotencyKey.
 const BATCH_EXCLUSIONS: string[] = [...EXCLUSIONS.slice(0, EXCLUSIONS.indexOf('idempotencyKey') + 1), 'batchContent', ...EXCLUSIONS.slice(EXCLUSIONS.indexOf('idempotencyKey') + 1)];
 const BODY_LEVEL = ['idempotencyKey', 'batchContent', 'contract:bom', 'contract:duplicateKey', 'contract:bodySize'];
-function batchExclusion(vector: Vector, mails: Mail[]): string | null {
-  const checks = mails.map(mail => exclusionChecks(vector, mail, true));
+function batchExclusion(vector: Vector, mails: Mail[], rawMails?: unknown[]): string | null {
+  const checks = mails.map((mail, i) => exclusionChecks(vector, mail, true, rawMails?.[i]));
   for (const reason of BATCH_EXCLUSIONS) {
     if (reason === 'batchContent') { if (batchContent(mails) > SEND_LIMITS.batchContentChars) return reason; continue; }
     if (BODY_LEVEL.includes(reason)) { if (checks[0]![reason as Exclusion]()) return reason; continue; }
@@ -918,7 +932,8 @@ async function batchVectorFile() {
     const typescript: Record<string, Json> = { schema: !result ? 'unparseable' : result.success ? 'valid' : 'invalid' };
     if (result?.success) {
       // The batch is hashed as validated, its items not normalised (routes.ts passes the input to admitEmails as it is).
-      const mails = result.data.emails as Mail[], excluded = batchExclusion(vector, mails);
+      const rawMails = parsed.ok && parsed.v && typeof parsed.v === 'object' && Array.isArray((parsed.v as { emails?: unknown }).emails) ? (parsed.v as { emails: unknown[] }).emails : undefined;
+      const mails = result.data.emails as Mail[], excluded = batchExclusion(vector, mails, rawMails);
       typescript.excluded = excluded;
       if (!excluded) {
         const text = canonical(result.data);

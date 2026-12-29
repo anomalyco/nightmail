@@ -5326,13 +5326,13 @@ pub(crate) const ROUTES: [Route; 141] = [
         operation_id: "createContact",
         method: "POST",
         path: "/v1/contacts",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_HYGIENE_DNS (or unset/off), ordinary bearer API key (not sender-bound or approval-backed), hygiene_lists 'built' row present (passes through uncharged otherwise), no query, optional Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid ContactInput JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_HYGIENE_DNS (or unset/off), ordinary bearer API key (not sender-bound or approval-backed), hygiene_lists 'built' row present (passes through uncharged otherwise), no query, optional Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid ContactInput JSON without consent (bodies with consent pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
     },
     Route {
         operation_id: "upsertContacts",
         method: "POST",
         path: "/v1/contacts/batch",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_HYGIENE_DNS (or unset/off), ordinary bearer API key (not sender-bound or approval-backed), hygiene_lists 'built' row present (passes through uncharged otherwise), no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid ContactBatchInput JSON, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_HYGIENE_DNS (or unset/off), ordinary bearer API key (not sender-bound or approval-backed), hygiene_lists 'built' row present (passes through uncharged otherwise), no query, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid ContactBatchInput JSON without consent (entries with consent pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
     },
     Route {
         operation_id: "updateContactConsent",
@@ -5546,7 +5546,7 @@ pub(crate) const ROUTES: [Route; 141] = [
         operation_id: "previewContactImport",
         method: "POST",
         path: "/v1/contact-imports",
-        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_HYGIENE_DNS setting, ordinary bearer API key (not sender-bound or approval-backed), no query, optional Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536 (larger CSVs pass through), valid ImportInput JSON (no row Zod schema fallback), hygiene_lists built present, and when DNS checks are enabled every checkable domain already fresh in hygiene_mail_domains (stale/unknown domains pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+        shape: "reverse-proxy and owned modes (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_HYGIENE_DNS setting, ordinary bearer API key (not sender-bound or approval-backed), no query, optional Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536 (larger CSVs pass through), valid ImportInput JSON without mapping.properties (mapping.properties and row Zod schema fallbacks pass through uncharged), hygiene_lists built present, and when DNS checks are enabled every checkable domain already fresh in hygiene_mail_domains (stale/unknown domains pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
     },
     Route {
         operation_id: "commitContactImport",

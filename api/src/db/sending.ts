@@ -102,6 +102,7 @@ export const emailEvents = pgTable('sending_email_events', {
 }, t => [index('sending_events_page').on(t.workspaceId, t.emailId, t.id), uniqueIndex('sending_events_external').on(t.workspaceId, t.externalId), index('sending_email_events_retention').on(t.workspaceId, t.createdAt)]);
 export const attachments = pgTable('sending_attachments', {
   uploadedBy: text('uploaded_by'),
+  senderId: text('sender_id'),
   id: text('id').primaryKey(), ...scope(), filename: text('filename').notNull(), contentType: text('content_type').notNull(), size: integer('size').notNull(),
   disposition: text('disposition').$type<'attachment' | 'inline'>().notNull(), contentId: text('content_id'), storageKey: text('storage_key').notNull(), checksum: text('checksum').notNull(), sourceTemplateAssetId: text('source_template_asset_id'),
   createdAt: time('created_at').notNull().defaultNow(),

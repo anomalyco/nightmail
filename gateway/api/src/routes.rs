@@ -56,7 +56,7 @@ const SEND_EMAIL: Route = Route {
     operation_id: "sendEmail",
     method: "POST",
     path: "/v1/emails/send",
-    shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated plain-text mail) or NIGHTMAIL_RS_HOSTED_SENDS=shadow or on (default off; live hosted screened transactional mode, where shadow compares authenticated edge copies read-only and returns 204): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a transactional single send with text (or, in hosted mode, text and/or html, validated and screened strictly after authentication; HTML with non-doctype parser errors passes through uncharged after a non-charging auth probe; no attachments, template, marketing, schedule, reply IDs, topicId, screen: true or In-Reply-To; bare address or printable-ASCII \"Name <address>\" in from; at most 15 headers counting 2 for unsubscribe; strict JSON; in hosted mode BYO connections, built-in domains, and sender-bound or approval-backed keys pass through uncharged; in simulated mode html still passes through), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+    shape: "only with NIGHTMAIL_RS_SENDS=self-hosted-simulated (a self-hosted installation sending simulated plain-text mail) or NIGHTMAIL_RS_HOSTED_SENDS=shadow or on (default off; live hosted screened transactional mode, where shadow compares authenticated edge copies read-only and returns 204): bearer API key, no query, at most one Idempotency-Key, Content-Type application/json, a Content-Length of at most 65,536, a transactional single send with text (or, in hosted mode, text and/or html, validated and screened strictly after authentication; HTML with non-doctype parser errors passes through uncharged after a non-charging auth probe; no attachments, template, marketing, schedule, reply IDs, topicId, autoSubmitted, screen: true or In-Reply-To; trimmed bare addresses with array cc/bcc/replyTo, and bare address or printable-ASCII \"Name <address>\" in from; at most 15 headers counting 2 for unsubscribe; strict JSON; in hosted mode BYO connections, built-in domains, and sender-bound or approval-backed keys pass through uncharged; in simulated mode html still passes through), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
 };
 const SEND_EMAIL_BATCH: Route = Route {
     operation_id: "sendEmailBatch",
@@ -1822,7 +1822,7 @@ never active in `reads` or `shadow` origin modes), the remaining 6 public POST s
   `unsubscribePageUrl`, built-in domain senders, sender-bound/approval-backed keys, ready BYO connections, and
   idempotency replays/in-flight duplicates pass through uncharged).
 
-Remaining public operations solely on TypeScript: 4 of 114 public GETs and 8 of 267 public OpenAPI operations (`revealInboundWebhookSecret`, `listSenders`, `createSender`, `getSender`, `updateSender`, `listSuppressions`, `addSuppressions`, `removeSuppression`).
+Remaining public operations solely on TypeScript: 4 of 114 public GETs and 9 of 268 public OpenAPI operations (`revealInboundWebhookSecret`, `listSenders`, `createSender`, `getSender`, `updateSender`, `deleteSender`, `listSuppressions`, `addSuppressions`, `removeSuppression`).
 
 ";
 

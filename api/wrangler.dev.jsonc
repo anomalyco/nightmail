@@ -83,7 +83,7 @@
     // The same as production, so a dev deploy checks both values first (an invalid one shows on Operator → Health). Both
     // stay idle here: dev has no built-in domain and no link domain for them to pace.
     "NIGHTMAIL_BUILTIN_REPLIES": "5,2",
-    "NIGHTMAIL_LINK_WARMUP": "2000:100000:36:25",
+    "NIGHTMAIL_LINK_WARMUP": "2000:1000000:56:25",
     "ACCOUNT_CLIENT_ID": "bane-dev",
     "MULTI_TENANT": "true",
     "BYO_STACK_PREFIX": "Nightmail",

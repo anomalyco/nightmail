@@ -9,7 +9,7 @@ import { noteEnqueued } from '../core/jobs.js';
 import { MEMORY_LIMITS, type MemoryLease, reserveMemory, runInMemoryScope } from '../core/isolate-memory.js';
 import { streamTextPartsResponse } from '../core/read-bounds.js';
 import { type HygieneLists, noRisks, validAddress, classifyAddress, domainOf, hygieneLists, domainRisks, bouncedElsewhere } from './hygiene/lists.js';
-import { IMPORT_MAX_BYTES, IMPORT_MAX_ROWS, ImportInput, ContactInput, type ImportMeta, receiptRisk, IMPORT_OPEN_PREVIEW_CAP, IMPORT_PREVIEW_RATE_PER_MINUTE, Import, findList, importPreviewReservationBytes, IMPORT_DNS_MS, scopeValues, importMetaColumns, scope, paginate, importSummary, IMPORT_GET_RESERVATION_BYTES, importNotFound, ImportCommit, CommittedImport, IMPORT_COMMIT_RESERVATION_BYTES, CONTACT_PROPERTIES_MAX_KEYS, CONTACT_PROPERTIES_DB_MAX_BYTES, IMPORT_SAMPLE_CONTACT_IDS, isContactSizeCheckViolation } from './schemas.js';
+import { IMPORT_MAX_BYTES, IMPORT_MAX_ROWS, ImportInput, ContactInput, type ImportMeta, receiptRisk, IMPORT_OPEN_PREVIEW_CAP, IMPORT_PREVIEW_RATE_PER_MINUTE, Import, findList, importPreviewReservationBytes, IMPORT_DNS_MS, scopeValues, importMetaColumns, scope, paginate, importSummary, IMPORT_GET_RESERVATION_BYTES, importNotFound, ImportCommit, CommittedImport, IMPORT_COMMIT_RESERVATION_BYTES, CONTACT_PROPERTIES_MAX_KEYS, CONTACT_PROPERTIES_MAX_BYTES, CONTACT_PROPERTIES_DB_MAX_BYTES, IMPORT_MAX_ROWS_JSON_BYTES, IMPORT_SAMPLE_CONTACT_IDS, isContactSizeCheckViolation } from './schemas.js';
 import { riskyFrom } from './counts.js';
 
 function utf8ByteLength(text: string): number {
@@ -102,28 +102,37 @@ class JsonArrayBuilder {
   }
 }
 function previewImport(input: z.infer<typeof ImportInput>, hygiene: HygieneLists) {
-  const mapping = Object.entries(input.mapping);
+  const { properties: customProps, ...fixedMapping } = input.mapping;
+  const fixedEntries = Object.entries(fixedMapping).filter((entry): entry is [string, string] => entry[1] !== undefined);
+  const customEntries = customProps ? Object.entries(customProps) : [];
   let headerLen = 0, emailIdx = -1, nameIdx: number | undefined;
-  let propCols: ReadonlyArray<readonly ['firstName' | 'plan' | 'country', number]> = [];
+  let propCols: ReadonlyArray<readonly [key: string, encodedKey: string, idx: number]> = [];
   const rows = new JsonArrayBuilder(), failures = new JsonArrayBuilder(), seen = new Set<string>(), risky = { total: 0, byReason: noRisks() };
+  let rowsBytes = 2;
   // Rows whose domain the DNS check decides (nothing the address says, or a role name a dead domain outranks), by domain.
   const domains = new Map<string, { plain: number; role: number }>();
+  const resolveColumn = (headers: string[], column: string, label: string, field: string) => {
+    if (!column.trim()) throw new ApiError(422, 'INVALID_CSV_HEADERS', 'Mapped CSV headers must be nonempty and unique.', field);
+    const idx = headers.indexOf(column);
+    if (idx < 0) throw new ApiError(422, 'INVALID_IMPORT_MAPPING', `The mapped column for ${label} was not found.`, field);
+    if (headers.indexOf(column, idx + 1) >= 0) throw new ApiError(422, 'INVALID_CSV_HEADERS', 'Mapped CSV headers must be nonempty and unique.', field);
+    return idx;
+  };
   forEachCsvRow(input.csv, (values, rowNum) => {
     if (rowNum === 1) {
       const headers = values.map(h => h.trim());
       const columnIndex = new Map<string, number>();
-      for (const [field, column] of mapping) {
-        if (!column.trim()) throw new ApiError(422, 'INVALID_CSV_HEADERS', 'Mapped CSV headers must be nonempty and unique.', `mapping.${field}`);
-        const idx = headers.indexOf(column);
-        if (idx < 0) throw new ApiError(422, 'INVALID_IMPORT_MAPPING', `The mapped column for ${field} was not found.`, `mapping.${field}`);
-        if (headers.indexOf(column, idx + 1) >= 0) throw new ApiError(422, 'INVALID_CSV_HEADERS', 'Mapped CSV headers must be nonempty and unique.', `mapping.${field}`);
-        columnIndex.set(field, idx);
+      for (const [field, column] of fixedEntries) columnIndex.set(field, resolveColumn(headers, column, field, `mapping.${field}`));
+      const mappedProps: Array<readonly [string, string, number]> = [];
+      for (const key of ['firstName', 'plan', 'country'] as const) {
+        const idx = columnIndex.get(key);
+        if (idx !== undefined) mappedProps.push([key, JSON.stringify(key), idx]);
+      }
+      for (const [key, column] of customEntries) {
+        mappedProps.push([key, JSON.stringify(key), resolveColumn(headers, column, `properties.${key}`, `mapping.properties.${key}`)]);
       }
       headerLen = headers.length; emailIdx = columnIndex.get('email')!; nameIdx = columnIndex.get('name');
-      propCols = (['firstName', 'plan', 'country'] as const).flatMap(key => {
-        const idx = columnIndex.get(key);
-        return idx !== undefined ? [[key, idx] as const] : [];
-      });
+      propCols = mappedProps;
       return;
     }
     if (values.length !== headerLen) { failures.push(JSON.stringify({ row: rowNum, field: 'row', message: 'The row has a different number of columns than the header.' })); return; }
@@ -133,12 +142,13 @@ function previewImport(input: z.infer<typeof ImportInput>, hygiene: HygieneLists
     let propJson = '';
     if (fastOk) {
       for (let j = 0; j < propCols.length; j++) {
-        const [key, idx] = propCols[j]!;
+        const [, encodedKey, idx] = propCols[j]!;
         const val = values[idx]!.trim();
         if (!val) continue;
         if (val.length > 2000) { fastOk = false; break; }
-        propJson += (propJson ? ',' : '') + `"${key}":${JSON.stringify(val)}`;
+        propJson += (propJson ? ',' : '') + `${encodedKey}:${JSON.stringify(val)}`;
       }
+      if (fastOk && propJson && utf8ByteLength(propJson) + 2 > CONTACT_PROPERTIES_MAX_BYTES) fastOk = false;
     }
     let email: string, rowJson: string;
     if (fastOk) {
@@ -148,7 +158,11 @@ function previewImport(input: z.infer<typeof ImportInput>, hygiene: HygieneLists
         : `{"row":${rowNum},"email":${JSON.stringify(email)},"properties":{${propJson}}}`;
     } else {
       const properties: Record<string, string> = {};
-      for (let j = 0; j < propCols.length; j++) { const [key, idx] = propCols[j]!; const val = values[idx]!.trim(); if (val) properties[key] = val; }
+      for (let j = 0; j < propCols.length; j++) {
+        const [key, , idx] = propCols[j]!;
+        const val = values[idx]!.trim();
+        if (val) Object.defineProperty(properties, key, { value: val, enumerable: true, writable: true, configurable: true });
+      }
       const parsed = ContactInput.safeParse({ email: rawEmail, name: rawName, properties });
       if (!parsed.success) {
         for (const issue of parsed.error.issues) failures.push(JSON.stringify({ row: rowNum, field: issue.path.join('.'), message: issue.message }));
@@ -162,6 +176,11 @@ function previewImport(input: z.infer<typeof ImportInput>, hygiene: HygieneLists
     // The row keeps what its address says (list hygiene): commit stores it on a new contact.
     const risk = classifyAddress(email, hygiene)?.risk;
     if (risk) { risky.byReason[risk]++; risky.total++; rowJson = `${rowJson.slice(0, -1)},"risk":"${risk}"}`; }
+    // Custom property keys (up to 50 × 80 chars) or repeated column mappings can expand a small CSV far past 5 MiB.
+    if (customEntries.length) {
+      rowsBytes += utf8ByteLength(rowJson) + (rows.count ? 1 : 0);
+      if (rowsBytes > IMPORT_MAX_ROWS_JSON_BYTES) throw new ApiError(413, 'IMPORT_TOO_LARGE', 'Expanded import preview exceeds 16 MiB. Split the CSV into smaller files or map fewer properties.');
+    }
     if (!risk || risk === 'role') { const d = domainOf(email), n = domains.get(d) ?? { plain: 0, role: 0 }; n[risk ? 'role' : 'plain']++; domains.set(d, n); }
     rows.push(rowJson);
   });

@@ -14,7 +14,7 @@ import { regionalSending } from '../domains/claims.js';
 import { assertRegionEnabled, regionPattern } from '../ses/region-state.js';
 import { CustomHeaders } from './custom-headers.js';
 import { mailboxMail } from '../mailbox/inbound/thread-view.js';
-import { type EmailStatus, campaigns, emails, type CampaignDraft } from '../db/sending.js';
+import { type EmailStatus, attachments, campaigns, emails, type CampaignDraft } from '../db/sending.js';
 import { mailAddress, senderDisplayName, parseSenderAddress, transactionalUnsubscribeUrl, unsubscribePageUrl } from './outbound-content.js';
 import { clients, type Client } from '../email-preview/support.js';
 import { canonical, idempotentRequest } from '../core/idempotency.js';
@@ -80,6 +80,9 @@ export const workspaceBuffer = (rate: number) => Math.min(50000, Math.max(1000, 
 // regional rate; rechecking sooner only repeats the same work. Unknown rates use a fixed interval.
 export const drainDelayMs = (backlog: number, rate: number, floor = 1000) => rate > 0 ? Math.max(floor, Math.min(15000, Math.ceil(1000 * backlog / rate))) : 5000;
 export const Address = mailAddress();
+// Trims horizontal/surrounding whitespace on direct send inputs while still refusing CR/LF (header injection).
+const SendAddress = mailAddress(z.string().refine(v => !/[\r\n]/.test(v), 'Email address cannot contain line breaks.').trim());
+const SendAddressList = (max: number) => z.union([SendAddress, z.array(SendAddress).max(max)]).default([]).transform(v => Array.isArray(v) ? v : [v]);
 const Subject = z.string().min(1).max(998).refine(v => !/[\r\n]/.test(v), 'Subject cannot contain line breaks.');
 export const FromName = senderDisplayName();
 const PreviewText = z.string().max(200).describe('Optional preheader text. Inserted as escaped hidden text into each outgoing HTML snapshot; draft HTML is unchanged. When set, supply HTML without its own duplicate preheader.');
@@ -109,10 +112,11 @@ const TransactionalUnsubscribe = z.object({
 }).strict().describe(`kind transactional only (422 UNSUBSCRIBE_REQUIRES_TRANSACTIONAL on marketing, where ${productName} manages unsubscribe headers). Writes List-Unsubscribe and List-Unsubscribe-Post: List-Unsubscribe=One-Click headers for apps managing their own notification opt-outs.`);
 const MarketingUnsubscribePage = unsubscribePageUrl();
 export const SendInput = z.object({
-  from: SendFrom.describe('An address at a domain verified in this workspace, or at a subdomain of one — either a bare address or "Display Name <address>" (or set fromName separately). Hosted: also any address at the workspace\u2019s built-in domain (connection.builtinDomain in GET /v1/me) until a domain of its own verifies.'), fromName: FromName.optional(), to: z.union([Address, z.array(Address).min(1).max(50)]), cc: z.array(Address).max(49).default([]), bcc: z.array(Address).max(49).default([]), replyTo: z.array(Address).max(10).default([]),
+  from: SendFrom.describe('An address at a domain verified in this workspace, or at a subdomain of one — either a bare address or "Display Name <address>" (or set fromName separately). Hosted: also any address at the workspace\u2019s built-in domain (connection.builtinDomain in GET /v1/me) until a domain of its own verifies.'), fromName: FromName.optional(), to: z.union([SendAddress, z.array(SendAddress).min(1).max(50)]), cc: SendAddressList(49), bcc: SendAddressList(49), replyTo: SendAddressList(10),
   region: Region.optional().describe(`Usually omitted: hosted ${productName} sends from the region bound to the sender domain, and a different value fails with SENDER_REGION_MISMATCH. Self-hosted installations default to their default region.`), kind: z.enum(['transactional', 'marketing']).default('transactional').describe(`marketing adds ${productName}'s footer (an Unsubscribe link, with the workspace's postal address under it when it has one) and the one-click List-Unsubscribe headers.`), ...ContentFields,
   template: z.object({ name: z.string().min(1).max(64).regex(/^[a-zA-Z0-9_-]+$/), data: StoredTemplateData }).strict().describe('Uses native SES stored-template rendering and snapshots its rendered MIME. SES does not automatically escape HTML; callers must escape untrusted HTML-context values. Simulated deployments do not render AWS templates.').optional(),
   attachments: AttachmentIds, tracking: z.boolean().optional(), headers: CustomHeaders.optional(),
+  autoSubmitted: z.enum(['auto-generated', 'auto-replied']).optional().describe('Adds an RFC 3834 Auto-Submitted header so other automated systems do not reply to this message. Counts toward the 15-header limit.'),
   unsubscribe: TransactionalUnsubscribe.optional(),
   unsubscribePageUrl: MarketingUnsubscribePage.describe(`kind marketing only (422 UNSUBSCRIBE_PAGE_REQUIRES_MARKETING otherwise). ${MarketingUnsubscribePage.description}`).optional(),
   topicId: TopicId.optional().describe('kind marketing only (422 TOPIC_REQUIRES_MARKETING otherwise): the topic it is about (listTopics). A recipient who opted out of the topic is refused (reason topic_unsubscribed), and its one-click unsubscribe opts out of this topic only.'),
@@ -392,7 +396,7 @@ export const READ_LIMIT = { emails: 5, campaign: 3, campaignStats: 5 } as const;
 export async function pageBinding(a: Actor, resource: string, query: Record<string, unknown>) {
   const { cursor: _cursor, limit: _limit, ...filters } = query;
   // This fixed field is part of the hash in already-issued email and campaign cursors.
-  return (await digest(canonical({ workspaceId: a.workspaceId, environment: 'live', resource, filters }))).slice(0, 24);
+  return (await digest(canonical({ workspaceId: a.workspaceId, environment: 'live', resource, filters, ...(a.senderId ? { senderId: a.senderId } : {}) }))).slice(0, 24);
 }
 
 export const scope = (table: { workspaceId: AnyPgColumn }, a: Pick<Actor, 'workspaceId'>) => eq(table.workspaceId, a.workspaceId);
@@ -409,8 +413,10 @@ export function senderDomainWhere(column: AnyPgColumn | SQL, allowed: readonly s
 // Tests are transactional for dispatch and have no campaign_id. Require an explicit JSON null:
 // a missing key (SQL NULL) is an old snapshot that might have been a campaign test, or a flow test (testFlowId).
 const directDelivery = sql`sending_emails.campaign_id IS NULL AND sending_emails.snapshot->'testCampaignId' = 'null'::jsonb`;
-export const mailWhere = (a: Actor, emailId?: string) => and(scope(emails, a), emailId === undefined ? undefined : eq(emails.id, emailId), senderDomainWhere(emails.from, a.domains), a.domains.length ? directDelivery : undefined,
-  actorMailAccess(a) ? undefined : sql`NOT ${mailboxMail}`);
+export const mailWhere = (a: Actor, emailId?: string) => and(scope(emails, a), emailId === undefined ? undefined : eq(emails.id, emailId),
+  a.senderId ? sql`sending_emails.sender_id = ${a.senderId}` : undefined,
+  senderDomainWhere(emails.from, a.domains), a.domains.length || a.senderId ? directDelivery : undefined,
+  !a.senderId && actorMailAccess(a) ? undefined : sql`NOT ${mailboxMail}`);
 
 // The same asset can legitimately be reused: allow the uploader or a link to an independently
 // readable delivery. A link only to a test, a campaign, or ambiguous legacy mail proves nothing.
@@ -432,6 +438,7 @@ export function sharedAttachmentAccess(uploader: SQL) {
 }
 // `conversation`: the mail is sent from a mailbox, whose own rules admitted the sender and its attachments.
 export function scopedAttachment(a: Actor, conversation = false) {
+  if (a.senderBound) return a.senderId ? eq(attachments.senderId, a.senderId) : sql`false`;
   const uploader = sql`${a.tokenId ?? a.keyId}`;
   return a.domains.length ? domainAttachmentAccess(uploader, a.domains) : conversation || actorMailAccess(a) ? undefined : sharedAttachmentAccess(uploader);
 }

@@ -37,6 +37,7 @@ const labels: Record<string, string> = {
   'region.configure': 'Configured a region', 'region.provision': 'Provisioned a region', 'region.auto_validation': 'Changed auto-validation',
   'campaign.pause': 'Paused a campaign', 'campaign.resume': 'Resumed a campaign', 'campaign.cancel': 'Cancelled a campaign', 'audience.bulk_apply': 'Changed contacts in bulk',
   'suppression.add': 'Added suppressions', 'suppression.remove': 'Removed a suppression',
+  'sender.delete': 'Deleted a sender',
   'sending.pause': 'Paused sending', 'sending.resume': 'Resumed sending',
   'support.contact': 'You contacted support', 'support.view': 'Viewed this workspace',
   'billing.topup': 'Added credit', 'billing.grant': `Promotional credit from ${productName}`, 'billing.adjustment': `Adjustment by ${productName}`, 'billing.refund_release': 'Refund canceled: credit restored',
