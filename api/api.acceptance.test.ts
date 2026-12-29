@@ -448,6 +448,8 @@ test('origin edge gates reads mode to the 70 granted reads, allows active-mode w
   assert.equal(ownedPost?.bearerKey, rawKey);
   assert.equal(ownedPost?.headers.get('idempotency-key'), 'idem-owned');
   assert.equal(forwarded('/v1/emails/send', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode excludes hosted sends');
+  assert.equal(forwarded('/v1/webhooks', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode keeps POST /v1/webhooks on the Worker until origin rollout');
+  assert.equal(forwarded('/v1/webhooks/wh_1', { method: 'PATCH', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode keeps PATCH /v1/webhooks/:id on the Worker until origin rollout');
   assert.equal(forwarded('/v1/emails/check', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/emails/check`, 'owned mode routes checkEmail to origin');
   assert.equal(forwarded('/v1/emails/preview', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/emails/preview`, 'owned mode routes previewEmail to origin');
   assert.equal(forwarded('/v1/rules/test', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/rules/test`, 'owned mode routes testRules to origin');
@@ -47846,6 +47848,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       ok(await local('DELETE', `/v1/workspaces/current/invitations?id=${firstEarly.id}`, undefined, 'live', { cookie }));
       const repeatEarly = await inviteFrom('early-0@elsewhere.example');
       assert.deepEqual([repeatEarly.emailed, repeatEarly.notEmailedReason], [false, 'new_workspace']);
+      const plusEarly = await inviteFrom('early-0+tag@elsewhere.example');
+      assert.deepEqual([plusEarly.emailed, plusEarly.notEmailedReason], [false, 'new_workspace']);
       for (let i = 1; i < INVITATION_EMAILS.newWorkspaceDay; i++) {
         assert.equal((await inviteFrom(`early-${i}@elsewhere.example`)).emailed, true);
       }
@@ -47932,6 +47936,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       ok(await local('DELETE', `/v1/workspaces/current/invitations?id=${sixth}`));
       const refused = await invite('named-0@elsewhere.example');
       assert.deepEqual([refused.emailed, refused.notEmailedReason, await deliver()], [false, 'allowance_used', []]);
+      const plusRefused = await invite('named-0+tag@elsewhere.example');
+      assert.deepEqual([plusRefused.emailed, plusRefused.notEmailedReason, await deliver()], [false, 'allowance_used', []]);
       assert.match(refused.nextStep, /^No email was sent: the invitation emails for today, or to this address, are used\. Share acceptUrl with named-0@elsewhere\.example yourself/);
       await rename(name, inviter.name);
 
@@ -49045,7 +49051,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
 
-  test('inbound MIME parsing enforces the 6 MiB byte cap and 30,000-line cap, storing oversized or line-heavy messages raw with SES headers', async t => {
+  test('inbound MIME parsing enforces the 6 MiB byte cap and 120,000-line cap, storing oversized or line-heavy messages raw with SES headers', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
       const { S3Client, GetObjectCommand } = await import('@aws-sdk/client-s3');
       const { readFileSync } = await import('node:fs');
@@ -49231,7 +49237,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       warnSpy.mock.restore();
 
       // Unparsed messages preserve header-based auto-reply detection from the raw header block so reply loop guards still hold.
-      const unparsedTail = 'x\r\n'.repeat(30_005);
+      const unparsedTail = 'x\r\n'.repeat(120_005);
       const autoFolded = await ingest(Buffer.from(`From: Sender <sender@example.net>\r\nTo: caps@example.com\r\nAuto-Submitted:\r\n auto-replied\r\n\r\n${unparsedTail}`), 'OOO unparsed', 'auto-folded@example.net');
       assert.equal(autoFolded.status, 'unparsed');
       assert.equal(autoFolded.automated, true);
@@ -52997,8 +53003,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const bEvs = (await db.query("SELECT message_id, data FROM mailbox_events WHERE workspace_id=$1 AND type='message.received' AND message_id = ANY($2::text[]) ORDER BY seq", [f.wid, bIds.map(x => `msg_${x}`)])).rows;
       assert.deepEqual(bEvs.map(r => [r.message_id, r.data.dmarc, r.data.dmarcDomain]), [[`msg_${bIds[0]}`, 'PASS', 'example.org'], [`msg_${bIds[1]}`, 'FAIL', undefined]]);
 
-      // 6. Unparsed (over 30,000 lines) message: clean From keeps PASS + dmarcDomain; split From downgrades to FAIL.
-      const manyLines = 'x\r\n'.repeat(30_005);
+      // 6. Unparsed (over 120,000 lines) message: clean From keeps PASS + dmarcDomain; split From downgrades to FAIL.
+      const manyLines = 'x\r\n'.repeat(120_005);
       const bigClean = await deliverMx('Sender <sender@example.org>', { dmarcDomain: 'example.org' }, [openTo], `From: Sender <sender@example.org>\r\nTo: ${openTo}\r\nSubject: Big\r\nMessage-ID: <${randomUUID()}@example.org>\r\n\r\n${manyLines}`);
       assert.deepEqual([bigClean.m.status, bigClean.m.verdicts.dmarc, bigClean.evs[0].data.dmarcDomain], ['unparsed', 'PASS', 'example.org']);
       const split = '=?utf-8?q?x"?= attacker@attacker.example " <customer@victim.example>';
@@ -58745,6 +58751,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const stub = it.mock.method(globalThis, 'fetch', async (_input: RequestInfo | URL, init?: RequestInit) => {
           calls++;
           const body = JSON.parse(String(init?.body)) as { questions: Record<string, { instructions: string }> };
+          assert.ok(Object.keys(body.questions).length <= 10, `batch exceeded 10 questions: ${Object.keys(body.questions).length}`);
           const answers = Object.fromEntries(
             Object.entries(body.questions).map(([id, q]) => [
               id,
@@ -58756,6 +58763,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const otherWid = unique('ws');
         let otherKeyId: string | null = null;
         let readKeyId: string | null = null;
+        let secondBoxId: string | null = null;
         const clearBudgets = async (w: string) => {
           await db.query("DELETE FROM api_request_budgets WHERE workspace_id=$1 AND key_id IN ('rule-test-ai:min','rule-test-ai:day')", [w]);
         };
@@ -58862,30 +58870,53 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0);
           assert.equal(await budgetUsed(wid, 'rule-test-ai:day'), 0);
 
-          // >10 distinct prompts in a stored plan: warns, skips classifier, does not charge budget.
+          // Two recipients with 11 distinct prompts total (6 + 5): evaluated in batches of <=10, never skipped to false.
           runtime.config.screen = screenCfg;
           const q = (start: number, count: number) => Array.from({ length: count }, (_, i) => `q${start + i}:"question ${start + i}?"`).join(',');
-          const { compileConfig } = await import('./src/rituals/pipeline.js');
+          const { compileConfig, projectEmail, ritualPipeline } = await import('./src/rituals/pipeline.js');
           const splitRules = [
-            { key: 'p1', source: `export default function route(email){decisions(email,{${q(0, 6)}})}` },
-            { key: 'p2', source: `export default function route(email){decisions(email,{${q(6, 5)}})}` },
+            { key: 'p1', source: `export default function route(email){const r=decisions(email,{${q(0, 6)}});if(r.q0>=0.7)label("hit-p1")}` },
+            { key: 'p2', source: `export default function route(email){const r=decisions(email,{${q(6, 5)}});if(r.q6>=0.7)label("hit-p2")}` },
           ];
           assert.ok(compileConfig({ rituals: splitRules, attachments: [{ ritual: 'p1', target: 'a@receive.example', continue: false }, { ritual: 'p2', target: 'b@receive.example', continue: false }], senderLists: {}, evaluateDomains: ['receive.example'], evaluateRoutes: [] }));
           assert.throws(() => compileConfig({ rituals: splitRules, attachments: [{ ritual: 'p1', target: 'a@receive.example', continue: true }, { ritual: 'p2', target: 'a@receive.example', continue: false }], senderLists: {}, evaluateDomains: ['receive.example'], evaluateRoutes: [] }), /at most ten distinct decision questions/);
+          const secondBox = await call('POST', '/v1/inbound/addresses', { address: 'second-ai@receive.example', key: 'second-ai' }, 201);
+          secondBoxId = secondBox.id;
           await call('PUT', path, {
-            rules: [
-              { key: 'p1', source: `export default function route(email){decisions(email,{${q(0, 6)}})}` },
-              { key: 'p2', source: `export default function route(email){decisions(email,{${q(6, 5)}})}` },
-            ],
-            attachments: [{ rule: 'p1', target: box.id, continue: true }, { rule: 'p2', target: box.id }],
-            evaluateDomains: [],
+            rules: splitRules,
+            attachments: [{ rule: 'p1', target: box.id }, { rule: 'p2', target: secondBox.id }],
+            evaluateDomains: ['receive.example'],
           });
-          await db.query(`UPDATE mail_ritual_configs SET programs = jsonb_set(programs, '{evaluateDomains}', '["receive.example"]'::jsonb) WHERE workspace_id=$1`, [wid]);
+          await clearBudgets(wid);
+          scoreUrgent = 0.94;
+          const callsBeforeSplit = calls;
+          const twoMime = `From: buyer@example.net\r\nTo: ${box.address}, ${secondBox.address}\r\nSubject: Multi\r\n\r\nCheck both targets.`;
+          const twoRes = await call('POST', path + '/test', { mime: twoMime, to: [box.address, secondBox.address], evaluateDecisions: true });
+          assert.equal(calls, callsBeforeSplit + 2, '11 distinct prompts evaluate in two batches of <=10');
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 2, 'live dry-run charges one budget unit per classifier batch');
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:day'), 2);
+          assert.equal(Object.keys(twoRes.decisionScores).length, 11);
+          const rec1 = twoRes.recipients.find((r: Json) => r.address === box.address);
+          const rec2 = twoRes.recipients.find((r: Json) => r.address === secondBox.address);
+          assert.ok(rec1.labels.includes('hit-p1') && !rec1.warnings.length, JSON.stringify(rec1));
+          assert.ok(rec2.labels.includes('hit-p2') && !rec2.warnings.length, JSON.stringify(rec2));
+          // Non-preview delivery path also batches and evaluates both recipients (and records omenCalls = 2).
+          const { receivingPolicy } = await import('./src/mailbox/ingest/input.js');
+          const routeInput = (await db.query('SELECT mail_route_input($1,$2::jsonb,true,$3::jsonb) AS p', [wid, JSON.stringify([box.address, secondBox.address]), receivingPolicy(runtime.config)])).rows[0].p;
+          const delivered = await ritualPipeline(runtime, wid, routeInput, projectEmail({ id: 'msg_split', workspaceId: wid, direction: 'inbound', fromAddress: 'buyer@example.net', subject: 'Multi delivery', text: 'Check both targets.', headers: [], to: [], cc: [], replyTo: [], envelopeTo: [box.address, secondBox.address], receivedAt: new Date().toISOString(), sizeBytes: 64, verdicts: {}, status: 'received' }, [], false));
+          assert.equal(delivered.omenCalls, 2);
+          assert.ok(delivered.plan.recipients.find(r => r.address === box.address)?.labels?.includes('hit-p1'));
+          assert.ok(delivered.plan.recipients.find(r => r.address === secondBox.address)?.labels?.includes('hit-p2'));
+
+          // >200 distinct prompts in a stored plan (above the workspace ceiling): warns, skips classifier, does not charge budget.
+          await clearBudgets(wid);
+          const overOmens = Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`q${i}`, { prompt: `question ${i}?`, type: 'number', threshold: 0.5, onError: 0 }]));
+          await db.query(`UPDATE mail_ritual_configs SET programs = jsonb_set(programs, '{rituals,p1,omens}', $2::jsonb) WHERE workspace_id=$1`, [wid, JSON.stringify(overOmens)]);
           const callsBeforeTooMany = calls;
           const tooMany = await call('POST', path + '/test', { mime, evaluateDecisions: true });
           assert.equal(calls, callsBeforeTooMany);
           assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0);
-          assert.ok(tooMany.recipients[0].warnings.some((w: string) => w.includes('at most 10 distinct decision questions')));
+          assert.ok(tooMany.recipients[0].warnings.some((w: string) => w.includes('at most 200 distinct decision questions')));
 
           // Prepare a second isolated workspace to prove rate limits are strictly per-workspace.
           await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [otherWid]);
@@ -58961,6 +58992,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           await db.query('DELETE FROM api_request_budgets WHERE workspace_id=$1', [otherWid]);
           await db.query('DELETE FROM workspaces WHERE id=$1', [otherWid]).catch(() => undefined);
           await call('PUT', path, {});
+          if (secondBoxId) await local('DELETE', `/v1/inbound/addresses/${secondBoxId}?detach=true`);
         }
       });
       await t.test('rituals: chat credentials are pinned and write-only; durable posts disable mentions',async()=>{

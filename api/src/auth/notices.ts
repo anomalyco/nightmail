@@ -1,6 +1,6 @@
 import { sql, type SQL } from 'drizzle-orm';
 import { ApiError, ModuleLoadError } from '../core/errors.js';
-import { id } from '../core/http.js';
+import { digest, id } from '../core/http.js';
 import { isSimulatedSes } from '../core/ses.js';
 import { log } from '../log.js';
 import type { DbExecutor, JobHandler, Runtime } from '../core/types.js';
@@ -11,6 +11,7 @@ import { customerNotice, plainAddress, type Notice, type NoticeInput, type Score
 import { LINK_MINUTES, signinLinkUrl, supportLinkUrl } from './signups.js';
 import { builtinClaim } from '../domains/claims.js';
 import { workspacePaused } from '../core/states.js';
+import { plusBase } from '../mailbox/routing-match.js';
 
 // Sending the account emails (src/auth/customer-notices.ts writes them). Three jobs send one each, every one through deliverNotice:
 // standing.notify (standing.ts: paused, marketing on hold, warning, resumed, campaign paused), billing.notify
@@ -179,8 +180,10 @@ export type InvitationNotEmailed = 'not_available' | 'paused' | 'new_workspace' 
  * workspaces) so a founder can invite a teammate to help verify DNS without exposing the platform sender to abuse; the
  * email itself carries fixed copy with no workspace name or free-form text (customer-notices.ts).
  */
-export async function inviteByEmail(runtime: Runtime, tx: DbExecutor, invitation: { id: string; workspaceId: string; email: string }, inviterId: string, addressHash: string): Promise<InvitationNotEmailed | null> {
+export async function inviteByEmail(runtime: Runtime, tx: DbExecutor, invitation: { id: string; workspaceId: string; email: string }, inviterId: string): Promise<InvitationNotEmailed | null> {
   if (!runtime.config.multiTenant || !runtime.config.notifyFrom || !runtime.config.platformDomainWorkspace) return 'not_available';
+  // Hash the plus-stripped address so user+tag@ aliases share addressDay and pair caps.
+  const addressHash = await digest(plusBase(invitation.email.toLowerCase()));
   try {
     await tx.execute(sql`SAVEPOINT invitation_email`);
     const { rows: [may] } = await tx.execute<{ inviter: string | null; paused: boolean; established: boolean }>(sql`SELECT (SELECT u.email FROM nightmail_users u WHERE u.id=${inviterId} AND u.email_verified) AS inviter,

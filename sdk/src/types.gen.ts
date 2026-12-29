@@ -23670,7 +23670,7 @@ export type TestRulesData = {
             [key: string]: number;
         };
         /**
-         * Ask the configured AI classifier to evaluate the rule’s decisions(...) questions live (zero retention on the classifier, zero emails sent or stored, zero email bodies logged). Works for both messageId and pasted mime (up to 256 KiB). Capped at 20/min and 500/day per workspace. Cannot be combined with scores.
+         * Ask the configured AI classifier to evaluate the rule’s decisions(...) questions live (zero retention on the classifier, zero emails sent or stored, zero email bodies logged). Works for both messageId and pasted mime (up to 256 KiB). Capped at 20 classifier calls/min and 500/day per workspace (up to 10 distinct questions per call). Cannot be combined with scores.
          */
         evaluateDecisions?: boolean;
     };

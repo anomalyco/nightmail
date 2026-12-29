@@ -172,7 +172,7 @@
   "triggers": { "crons": ["* * * * *", "7 * * * *"] },
   // Rate limiter namespaces are per account; these are unused in anomaly-dev.
   "ratelimits": [
-    { "name": "ADMISSION", "namespace_id": "8794001", "simple": { "limit": 6000, "period": 60 } },
+    { "name": "ADMISSION", "namespace_id": "8794001", "simple": { "limit": 12000, "period": 60 } },
     { "name": "SNS_CERT_MISSES", "namespace_id": "8794002", "simple": { "limit": 60, "period": 60 } },
     // Analytics batches per client address a minute (src/analytics/routes.ts ANALYTICS_BATCHES_PER_MINUTE).
     { "name": "ANALYTICS_INGEST", "namespace_id": "8794003", "simple": { "limit": 60, "period": 60 } },

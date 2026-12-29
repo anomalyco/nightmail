@@ -98,6 +98,11 @@ export class RitualConfigError extends Error {
 }
 export const formatDiagnostic = (d: Diagnostic) => `${d.ritual ? `Rule ${d.ritual}, l` : 'L'}ine ${d.line}, column ${d.column}: ${d.message}${d.hint ? ` ${d.hint}` : ''}`;
 const at = (ritual: string, message: string, hint?: string, line = 1, column = 1): Diagnostic => ({ ritual, line, column, endLine: line, endColumn: column, message, ...(hint ? { hint } : {}) });
+export const MAX_DECISIONS_PER_TARGET = 10;
+export const MAX_DECISIONS_TOTAL = 200;
+const DECISION_BATCH_SIZE = 10;
+// Bounded below a Worker invocation's 6 simultaneous outbound connections; 20 batches of 10 take at most ~5 * 1.5 s.
+const DECISION_BATCH_CONCURRENCY = 4;
 export function compileConfig(c: Config): Programs {
   const diagnostics: Diagnostic[] = [], rituals: Record<string, RitualIR> = Object.create(null);
   if(c.rituals.reduce((n,r)=>n+Buffer.byteLength(r.source),0)>256*1024)throw new RitualConfigError([at('','Workspace rule sources exceed 256 KiB.')]);
@@ -124,8 +129,8 @@ export function compileConfig(c: Config): Programs {
       for (const o of Object.values(rituals[b.ritual]?.omens ?? {})) { set.add(o.prompt); allPrompts.add(o.prompt); }
     }
     for (const [target, prompts] of byTarget)
-      if (prompts.size > 10) diagnostics.push(at('', `Opted-in attachments on ${target} may reference at most ten distinct decision questions.`));
-    if (allPrompts.size > 200) diagnostics.push(at('', 'Opted-in attachments may reference at most 200 distinct decision questions in total.'));
+      if (prompts.size > MAX_DECISIONS_PER_TARGET) diagnostics.push(at('', `Opted-in attachments on ${target} may reference at most ten distinct decision questions.`));
+    if (allPrompts.size > MAX_DECISIONS_TOTAL) diagnostics.push(at('', `Opted-in attachments may reference at most ${MAX_DECISIONS_TOTAL} distinct decision questions in total.`));
   }
   for (const a of c.attachments) {
     if (!known.includes(a.ritual)) { const guess = closest(a.ritual, known); diagnostics.push(at(a.ritual, `Attachment to ${a.target} names rule ${a.ritual}, which does not exist.`, guess ? `Did you mean ${guess}?` : undefined)); continue; }
@@ -278,11 +283,27 @@ async function evaluate(runtime: Runtime, w: string, email: Email, prompts: stri
     return {};
   }
 }
+async function evaluateAll(runtime: Runtime, w: string, email: Email, prompts: string[], calls: { n: number }, useCache = true) {
+  if (!runtime.config.screen?.jevf || !prompts.length) return {};
+  const chunks: string[][] = [];
+  for (let i = 0; i < prompts.length; i += DECISION_BATCH_SIZE) chunks.push(prompts.slice(i, i + DECISION_BATCH_SIZE));
+  const merged: Record<string, number> = Object.create(null);
+  let next = 0;
+  const runChunk = async () => {
+    while (next < chunks.length) {
+      const chunk = chunks[next++]!;
+      // evaluate returns {} on a failed/timed-out chunk, so only that chunk's prompts fall back to onError (or defer).
+      Object.assign(merged, await evaluate(runtime, w, email, chunk, calls, useCache));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(DECISION_BATCH_CONCURRENCY, chunks.length) }, runChunk));
+  return merged;
+}
 export type RitualPipelineOptions = {
   /** In preview mode, ask the configured classifier live when eligible prompts exist. */
   evaluateLive?: boolean;
-  /** Runs outside any rolled-back transaction right before a live classifier call (only when 1–10 prompts apply). */
-  beforeEvaluate?: () => Promise<void>;
+  /** Runs outside any rolled-back transaction right before live classifier calls (1–200 prompts, in batches of up to 10). */
+  beforeEvaluate?: (batches: number) => Promise<void>;
 };
 export async function ritualPipeline(
   runtime: Runtime,
@@ -360,8 +381,8 @@ export async function ritualPipeline(
         if (!opt) {
           const msg = 'AI decisions skipped: this domain or route is not opted in.';
           if (!d.warnings.includes(msg)) d.warnings.push(msg);
-        } else if (prompts.length > 10) {
-          const msg = 'AI decisions skipped: at most 10 distinct decision questions can be evaluated per message.';
+        } else if (prompts.length > MAX_DECISIONS_TOTAL) {
+          const msg = `AI decisions skipped: at most ${MAX_DECISIONS_TOTAL} distinct decision questions can be evaluated per message.`;
           if (!d.warnings.includes(msg)) d.warnings.push(msg);
         }
       }
@@ -370,11 +391,11 @@ export async function ritualPipeline(
           n = enabled && Object.hasOwn(answers, e.prompt) ? answers[e.prompt] : undefined;
         const fallback = enabled ? e.onError : e.type === 'boolean' ? false : 0;
         if (n === undefined) {
-          if (enabled && !(evaluateLive && prompts.length > 10) && !d.warnings.includes('Decision unavailable.')) d.warnings.push('Decision unavailable.');
+          if (enabled && !(evaluateLive && prompts.length > MAX_DECISIONS_TOTAL) && !d.warnings.includes('Decision unavailable.')) d.warnings.push('Decision unavailable.');
           if (fallback === 'defer') {
              if (!preview) {
                const deadline=Date.parse(receiptCreatedAt??'')+30*60000;
-               if (Date.now()<deadline && prompts.length<=10)throw new JobDeferred(new Date(Math.min(deadline,Date.now()+60000)).toISOString());
+               if (Date.now()<deadline && prompts.length<=MAX_DECISIONS_TOTAL)throw new JobDeferred(new Date(Math.min(deadline,Date.now()+60000)).toISOString());
                fail('Decision unavailable after the deferral limit.');return false;
              }
             d.warnings.push('Decision requested deferral.');
@@ -443,9 +464,9 @@ export async function ritualPipeline(
       }),
     ),
   ].sort();
-  if (!recorded && (!preview || evaluateLive) && prompts.length > 0 && prompts.length <= 10) {
-    if (evaluateLive && options?.beforeEvaluate) await options.beforeEvaluate();
-    answers = await evaluate(runtime, w, email, prompts, calls, !evaluateLive);
+  if (!recorded && (!preview || evaluateLive) && prompts.length > 0 && prompts.length <= MAX_DECISIONS_TOTAL) {
+    if (evaluateLive && options?.beforeEvaluate) await options.beforeEvaluate(Math.ceil(prompts.length / DECISION_BATCH_SIZE));
+    answers = await evaluateAll(runtime, w, email, prompts, calls, !evaluateLive);
   }
   for (const run of runs) run();
   return {

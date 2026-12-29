@@ -3,7 +3,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { auditContext, auditInsert, recordAudit, type AuditContext } from './audit.js';
 import { ApiError, denied, errors, notFound, wrapModuleLoad } from '../core/errors.js';
 import { dashboardSession, memberAdminRefusal } from '../core/access.js';
-import { digest, id, IdParams, json, response } from '../core/http.js';
+import { id, IdParams, json, response } from '../core/http.js';
 import type { App, Ctx, DbExecutor } from '../core/types.js';
 import type { WorkspaceFocus } from './workspace-focus.js';
 import { INVITATION_EMAILS, inviteByEmail } from './notices.js';
@@ -213,7 +213,7 @@ async function invite(c: Ctx, input: z.infer<typeof Invite>) {
     if (!result.rows[0]) throw new ApiError(409, 'ALREADY_INVITED_OR_MEMBER', 'This address already has a pending invitation or membership.');
     const view = invitationView(c, result.rows[0]);
     // Its email is queued with it. Without one the inviter shares the link, and is told why there is none.
-    const notEmailedReason = await inviteByEmail(c.env, db, result.rows[0], uid, await digest(view.email)), emailed = !notEmailedReason;
+    const notEmailedReason = await inviteByEmail(c.env, db, result.rows[0], uid), emailed = !notEmailedReason;
     if (emailed) { const a = c.get('actor'); a.wakeJobs = Math.max(a.wakeJobs ?? 0, 1); }
     const joins = `they join as ${view.role} after signing in with that verified address, before ${view.expiresAt}`;
     const why = notEmailedReason === 'new_workspace' ? `No email was sent: ${productName} emails up to ${INVITATION_EMAILS.newWorkspaceDay} invitations a day (once per address) until this workspace has its own verified domain or has finished its evaluation.`

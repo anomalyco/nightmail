@@ -40,16 +40,16 @@ export const RULE_TEST_AI_PER_DAY = 500;
 const RULE_TEST_AI_MIN_KEY = 'rule-test-ai:min';
 const RULE_TEST_AI_DAY_KEY = 'rule-test-ai:day';
 
-/** Atomically charges the workspace's daily (UTC) and per-minute live rule-test AI budgets outside any rolled-back tx. */
-async function chargeRuleTestAiBudget(db: Runtime['db'], workspaceId: string) {
+/** Atomically charges the workspace's daily (UTC) and per-minute live rule-test AI budgets (one unit per classifier batch of up to 10 prompts) outside any rolled-back tx. */
+async function chargeRuleTestAiBudget(db: Runtime['db'], workspaceId: string, batches = 1) {
   await db.transaction(async (tx) => {
     // Fixed lock order (day then min) prevents deadlocks; throwing rolls back both rows so neither cap wastes the other.
     const day = (
       await tx.execute<{ used: number; retry_after: number }>(sql`
         INSERT INTO api_request_budgets(workspace_id, key_id, window_start, used)
-        VALUES (${workspaceId}, ${RULE_TEST_AI_DAY_KEY}, date_trunc('day', now(), 'UTC'), 1)
+        VALUES (${workspaceId}, ${RULE_TEST_AI_DAY_KEY}, date_trunc('day', now(), 'UTC'), ${batches}::int)
         ON CONFLICT (workspace_id, key_id) DO UPDATE SET
-          used = CASE WHEN excluded.window_start > api_request_budgets.window_start THEN 1 ELSE least(api_request_budgets.used + 1, ${RULE_TEST_AI_PER_DAY + 1}) END,
+          used = CASE WHEN excluded.window_start > api_request_budgets.window_start THEN ${batches}::int ELSE least(api_request_budgets.used + ${batches}::int, ${RULE_TEST_AI_PER_DAY + 1}) END,
           window_start = greatest(api_request_budgets.window_start, excluded.window_start)
         RETURNING used, greatest(1, ceil(extract(epoch FROM (window_start + interval '24 hours' - now()))))::int AS retry_after
       `)
@@ -68,9 +68,9 @@ async function chargeRuleTestAiBudget(db: Runtime['db'], workspaceId: string) {
     const min = (
       await tx.execute<{ used: number; retry_after: number }>(sql`
         INSERT INTO api_request_budgets(workspace_id, key_id, window_start, used)
-        VALUES (${workspaceId}, ${RULE_TEST_AI_MIN_KEY}, date_trunc('minute', now()), 1)
+        VALUES (${workspaceId}, ${RULE_TEST_AI_MIN_KEY}, date_trunc('minute', now()), ${batches}::int)
         ON CONFLICT (workspace_id, key_id) DO UPDATE SET
-          used = CASE WHEN excluded.window_start > api_request_budgets.window_start THEN 1 ELSE least(api_request_budgets.used + 1, ${RULE_TEST_AI_PER_MINUTE + 1}) END,
+          used = CASE WHEN excluded.window_start > api_request_budgets.window_start THEN ${batches}::int ELSE least(api_request_budgets.used + ${batches}::int, ${RULE_TEST_AI_PER_MINUTE + 1}) END,
           window_start = greatest(api_request_budgets.window_start, excluded.window_start)
         RETURNING used, greatest(1, ceil(extract(epoch FROM (window_start + interval '1 minute' - now()))))::int AS retry_after
       `)
@@ -438,7 +438,7 @@ export function registerRituals(app: App) {
         .boolean()
         .optional()
         .describe(
-          'Ask the configured AI classifier to evaluate the rule’s decisions(...) questions live (zero retention on the classifier, zero emails sent or stored, zero email bodies logged). Works for both messageId and pasted mime (up to 256 KiB). Capped at 20/min and 500/day per workspace. Cannot be combined with scores.',
+          'Ask the configured AI classifier to evaluate the rule’s decisions(...) questions live (zero retention on the classifier, zero emails sent or stored, zero email bodies logged). Works for both messageId and pasted mime (up to 256 KiB). Capped at 20 classifier calls/min and 500/day per workspace (up to 10 distinct questions per call). Cannot be combined with scores.',
         ),
     })
     .strict();
@@ -571,11 +571,11 @@ export function registerRituals(app: App) {
       evaluateLive
         ? {
             evaluateLive: true,
-            beforeEvaluate: async () => {
+            beforeEvaluate: async (batches) => {
               if (!c.env.config.screen?.jevf) {
                 throw new ApiError(503, 'AI_DECISIONS_UNAVAILABLE', 'AI decisions are not configured on this server.');
               }
-              await chargeRuleTestAiBudget(c.env.db, w);
+              await chargeRuleTestAiBudget(c.env.db, w, batches);
             },
           }
         : undefined,
