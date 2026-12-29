@@ -58,7 +58,10 @@ export function registerSending(app: App) {
     const a = actor(c, 'send'), replyAddressId = input.replyAddressId ?? input.replyMailboxId;
     await sendThrough(c, a, input.senderId, { scheduled: !!input.scheduledAt, tracked: !!replyAddressId }, input.attachments.length > 0);
     if (replyAddressId) {
-      if (a.domains.length || !a.permissions.includes('manage')) throw denied('MAILBOX_ACCESS_REQUIRED', 'Use manage permission on all domains, or start the thread with a key limited to that address.', { permission: 'sendEmail', level: 'on', scope: `address:${replyAddressId}` });
+      // Unrestricted manage (including owner/admin MCP sign-ins and agent setup keys), or a workspace API key with send
+      // (domain-scoped keys are checked against the address's domain in trackedAttachments/trackedMessage, and non-manage
+      // keys cannot copy inbound matt_ attachments or bypass replyOnly on inboxes). Child-sender keys are refused above.
+      if ((a.domains.length || !a.permissions.includes('manage')) && a.credential !== 'apiKey') throw denied('MAILBOX_ACCESS_REQUIRED', 'Use manage permission on all domains, a workspace API key with send permission covering the address domain, or start the thread with a key limited to that address.', { permission: 'sendEmail', level: 'on', scope: `address:${replyAddressId}` });
       if (input.unsubscribePageUrl && input.kind !== 'marketing') throw new ApiError(422, 'UNSUBSCRIBE_PAGE_REQUIRES_MARKETING', 'An unsubscribe page is for marketing mail (kind: marketing): transactional mail has no unsubscribe footer.', 'unsubscribePageUrl');
       if (input.html) await validateHtmlUrls(input.html);
       const { finishMailboxArchive, trackedAttachments, queueTrackedMailboxSend, prescreenTrackedSend, screensMailboxSend } = await wrapModuleLoad(() => import('../mailbox/send.js'));

@@ -5646,7 +5646,13 @@ pub(crate) fn valid_event_data(value: &Value) -> bool {
 
 /// `api/src/auth/audit.ts auditSummary`.
 pub(crate) fn audit_summary(stored: Option<Value>, senders: bool) -> Value {
-    let mut summary = stored.unwrap_or_else(|| Value::Object(Map::new()));
+    let mut out = Map::new();
+    if let Some(Value::Object(map)) = stored {
+        for (k, v) in map.iter().take(40) {
+            out.insert(k.clone(), crate::writes::redact_summary_entry(k, v, 0));
+        }
+    }
+    let mut summary = Value::Object(out);
     if senders {
         return summary;
     }

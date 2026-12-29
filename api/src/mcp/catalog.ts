@@ -79,14 +79,34 @@ export const DASHBOARD_MONEY = ['createBillingTopUp', 'updateBillingAutoRecharge
 // Only a signed-in dashboard session manages connected agents or binds an MCP connection's workspace.
 const DASHBOARD_ONLY = ['bindMcpConnection', 'listAgents', 'revokeAgent'] as const;
 // getRuleVersion is the dashboard's long poll for an agent's saves; an agent reads the version from getRules.
-const EXCLUDED = new Set<string>(['receiveSesSnsEvent', 'receiveCloudFormationSnsEvent', 'revealWebhookSecret', 'downloadInboundAttachment', 'getRuleVersion', ...DASHBOARD_MONEY, ...DASHBOARD_ONLY]);
+const EXCLUDED = new Set<string>(['receiveSesSnsEvent', 'receiveCloudFormationSnsEvent', 'revealWebhookSecret', 'revealInboundWebhookSecret', 'downloadInboundAttachment', 'getRuleVersion', ...DASHBOARD_MONEY, ...DASHBOARD_ONLY]);
 // Self-hosted SES region writes: Hosted always refuses these with 409 CONNECTION_MANAGED_REGION.
 const SELF_HOSTED_ONLY = new Set(['configureRegion', 'provisionRegion', 'configureRegionAutoValidation']);
 // POST operations that change nothing: no confirm argument, read-only hint, read permission.
 export const READ_ONLY_POSTS = new Set(['testRouting', 'testRules', 'checkRule', 'queryAudience', 'previewSegment', 'previewEmail', 'checkEmail', 'validateFlow', 'simulateFlow']);
-// Writes whose calls need no confirm argument. Access to every operation is decided by its
-// REST permission below, never by the HTTP method; confirm=true marks only state changes.
-const NO_CONFIRM = new Set(['planAudienceMutation', 'sendFeedback']);
+// Low-risk, reversible, draft, triage, preview and check writes that need no confirm argument.
+// Default-closed: every other write (sends, schedules, deletes, revokes, secret rotations, credentials,
+// webhooks/endpoints/routing/rules, domain/region/billing changes, consent and bulk audience mutations)
+// keeps literal confirm=true. Access is always decided by the operation's REST permission, never by confirm.
+const NO_CONFIRM = new Set([
+  // Plans, previews, DNS/MX checks and feedback.
+  'planAudienceMutation', 'sendFeedback', 'verifyDomain', 'checkInboundDomain', 'previewContactImport',
+  // Drafts, templates and direct uploads (importTemplateImage fetches externally, so it keeps confirm;
+  // publishing, sending, scheduling, testing and deleting also keep confirm).
+  'createCampaign', 'updateCampaign', 'setCampaignArchived',
+  'createCampaignTemplate', 'updateCampaignTemplate', 'setCampaignTemplateArchived',
+  'uploadTemplateAsset', 'uploadAttachment',
+  'createFlow', 'updateFlowDraft',
+  // Reversible inbox/thread triage and folders (createInbox, updateInbox, moveInboxMessage, simulateInboxMessage,
+  // deletes, expunge and credentials keep confirm).
+  'updateInboxMessage', 'copyInboxMessage',
+  'createInboxFolder', 'updateInboxFolder', 'updateInboundThread',
+  // Single-record, non-consent, non-destructive audience creates and metadata edits.
+  // createContact (optional listIds), addListMembers/updateSegment (deferred campaign capture),
+  // updateContact (riskAllowed) and topics (immutable subscribedByDefault) keep confirm.
+  'createContactList', 'updateContactList',
+  'createSegment', 'createNewsletter', 'updateNewsletter',
+]);
 const EMAIL_SEND_TOOLS = new Set(['sendEmail', 'sendEmailBatch', 'testCampaign', 'sendFlowTestEmail', 'sendCampaign', 'scheduleCampaign']);
 export const EMAIL_SEND_ROUTING = 'Use sendEmail for one-off sends to 50 or fewer people total across the requested send. Use campaigns for shared announcements or outreach to more than 50 people; do not split the audience into transactional batches or repeated sends to bypass this rule. Individual receipts, password resets and other event-triggered emails remain transactional regardless of total volume.';
 /** The server instructions' paragraph on sendFeedback (mcp.ts), for every connection that lists it. */
@@ -134,7 +154,7 @@ function reference(spec: ObjectValue, value: ObjectValue): ObjectValue {
 function toolParameters(spec: ObjectValue, item: ObjectValue, operation: ObjectValue) {
   return [...(item.parameters ?? []), ...(operation.parameters ?? [])].map(p => reference(spec, p)).filter(p => !(p.in === 'query' && p.name === 'includeDelivery'));
 }
-function inputSchema(spec: ObjectValue, item: ObjectValue, operation: ObjectValue, write: boolean): Tool['inputSchema'] | undefined {
+function inputSchema(spec: ObjectValue, item: ObjectValue, operation: ObjectValue, write: boolean, confirm: boolean): Tool['inputSchema'] | undefined {
   const properties: ObjectValue = Object.create(null);
   const required: string[] = [];
   const parameters = toolParameters(spec, item, operation);
@@ -165,9 +185,11 @@ function inputSchema(spec: ObjectValue, item: ObjectValue, operation: ObjectValu
     if (body.required || operation.operationId === 'replyToInboundThread') required.push('body');
   }
   if (write) {
-    properties.confirm = { type: 'boolean', const: true, description: 'Explicit authorization to perform this write. Required; not a dry run.' };
+    if (confirm) {
+      properties.confirm = { type: 'boolean', const: true, description: 'Explicit authorization to perform this write. Required; not a dry run.' };
+      required.push('confirm');
+    }
     properties.idempotencyKey = { type: 'string', minLength: 1, maxLength: 200, pattern: '^[\\x21-\\x7E]+$', description: 'Reuse only for an identical retry. 409 IDEMPOTENCY_IN_PROGRESS: the first is still running; retry after Retry-After with the same key.' };
-    required.push('confirm');
     // A route that requires the key (trackAppEvent records an event once per key) requires it of the tool too.
     if (operation.operationId === 'createInboundThread' || operation.operationId === 'replyToInboundThread' || parameters.some(p => p.in === 'header' && p.required && p.name.toLowerCase() === 'idempotency-key')) required.push('idempotencyKey');
   }
@@ -398,7 +420,7 @@ export function buildMcpCatalog(app: App, senders = true): ReadonlyMap<string, M
       if (operations.has(name) || operations.size >= MAX_OPERATION_TOOLS) invalid('Duplicate operationId or too many tools.');
       const write = method !== 'get' && !READ_ONLY_POSTS.has(name);
       const confirm = write && !NO_CONFIRM.has(name);
-      const input = inputSchema(spec, item as ObjectValue, operation, confirm);
+      const input = inputSchema(spec, item as ObjectValue, operation, write, confirm);
       if (!input) continue; // Never offer reply without the expected-recipient guard.
       const props = input.properties!;
       const queryParameters = toolParameters(spec, item as ObjectValue, operation).filter(p => p.in === 'query').map(p => p.name as string);
@@ -489,6 +511,7 @@ export const HUMAN_STEPS: Record<string, string> = {
   inviteWorkspaceMember: 'The dashboard’s older name for createWorkspaceInvitation, which agents use (settings · invite).',
   downloadInboundAttachment: 'The link webhook payloads carry: it redirects to the file. Agents read the same link with getInboundAttachment (attachments · getInbound), which answers the same credentials.',
   revealWebhookSecret: 'Human step: a signing secret is read back only in the dashboard or with an API key a person made, and every read is recorded. Agents can rotate it (webhooks · rotateSecret).',
+  revealInboundWebhookSecret: 'Human step: a signing secret is read back only in the dashboard or with an API key a person made, and every read is recorded. Agents can rotate it (inboundWebhooks · rotateSecret).',
   bindMcpConnection: 'Human step: a signed-in person binds a connected MCP client to a default workspace in the dashboard. Agents set their own default with setDefaultWorkspace.',
   listAgents: 'Human step: lists connected agents and MCP sign-ins for a signed-in owner or admin in the dashboard.',
   revokeAgent: 'Human step: a signed-in owner or admin revokes a connected agent or MCP sign-in in the dashboard.',

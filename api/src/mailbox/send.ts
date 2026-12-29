@@ -2,6 +2,7 @@ import { and, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import type { S3Client } from '@aws-sdk/client-s3';
 import { serialize, type DefaultTreeAdapterMap } from 'parse5';
 import { boundedHtmlFragment } from '../sending/bounded-html.js';
+import { senderDomainAllowed, workspaceMailboxOperator } from '../core/access.js';
 import { ApiError, ModuleLoadError, wrapModuleLoad } from '../core/errors.js';
 import { isSimulatedSes } from '../core/ses.js';
 import { digest, id, rowId } from '../core/http.js';
@@ -48,7 +49,8 @@ type ResolvedAttachment = typeof sendingAttachments.$inferSelect;
 type MailboxRow = typeof mailboxes.$inferSelect;
 type MessageRow = typeof mailMessages.$inferSelect;
 /** Resolve to immutable sending uploads before admission, never inside a message transaction. */
-export async function resolveAttachments(runtime:Runtime, mailbox:Pick<MailboxRow,'id'|'workspaceId'|'domainId'>, items:AttachmentInput[],from:string):Promise<ResolvedAttachment[]> {
+const uniformAttachmentNotFound = () => new ApiError(404, 'ATTACHMENT_NOT_FOUND', 'One or more attachments were not found in this workspace.');
+export async function resolveAttachments(runtime:Runtime, mailbox:Pick<MailboxRow,'id'|'workspaceId'|'domainId'>, items:AttachmentInput[],from:string,caller?:Actor,scopeAttachments=false):Promise<ResolvedAttachment[]> {
   const scope={workspaceId:mailbox.workspaceId}, out:ResolvedAttachment[]=[];
   // Before any attachment is written outside PostgreSQL: the send admission decision, checking only, on the sender
   // in the mailbox domain's region. The send itself is decided again in its transaction.
@@ -57,7 +59,7 @@ export async function resolveAttachments(runtime:Runtime, mailbox:Pick<MailboxRo
     if(isBuiltinHost(runtime.config,from.split('@')[1]!)) throw builtinRefusal(runtime.config,{code:'BUILTIN_DOMAIN_UNSUPPORTED',field:'attachments',host:from.split('@')[1]!.toLowerCase()});
     const region=regionalSending(runtime) ? sql`NULL::text` : sql`(SELECT region FROM mailbox_domains d WHERE d.id=${mailbox.domainId} AND d.workspace_id=${scope.workspaceId})`;
     const mail=sql`jsonb_build_object('mails',jsonb_build_array(jsonb_build_object('host',${from.split('@')[1]!.toLowerCase()}::text,'region',${region},'kind','transactional','attachments','[]'::jsonb,'bodyBytes',0)))`;
-    const check=await admission(runtime,scope.workspaceId,actorJson({keyId:'',domains:[]}),{stage:'send',locks:'none'},mail);
+    const check=await admission(runtime,scope.workspaceId,actorJson({keyId:'',domains:caller?.domains??[],...(caller?.senderId?{senderId:caller.senderId}:{})}),{stage:'send',locks:'none'},mail);
     admitted(runtime,(await runtime.db.execute<{s:Admitted|Refused}>(sql`SELECT ${check} AS s`)).rows[0]!.s,scope.workspaceId);
   }
   for(const item of items){
@@ -78,8 +80,11 @@ export async function resolveAttachments(runtime:Runtime, mailbox:Pick<MailboxRo
       out.push(await withMemory(await mailCopyReservation(runtime,scope.workspaceId,file.file),async()=>storeAttachmentBytes(runtime,scope,{filename:file.file.filename,contentType:file.file.contentType,disposition:file.file.disposition,contentId:file.file.contentId??undefined},
         await mailAttachmentBytes(runtime,scope.workspaceId,file.region!,file.file))));
     } else {
-      const [source]=await runtime.db.select().from(sendingAttachments).where(and(eq(sendingAttachments.workspaceId,scope.workspaceId),eq(sendingAttachments.id,item.id)));
-      if(!source || !ownsUploadKey(scope.workspaceId,source))throw new ApiError(404,'ATTACHMENT_NOT_FOUND','The upload was not found.','attachments');
+      // Filter caller visibility in the query before size accounting, and match admission's 404 message so missing
+      // and inaccessible attachment IDs are indistinguishable for send-only and domain-scoped callers.
+      const visibility = scopeAttachments && caller ? (await wrapModuleLoad(() => import('../sending/schemas.js'))).scopedAttachment(caller, false) : undefined;
+      const [source]=await runtime.db.select().from(sendingAttachments).where(and(eq(sendingAttachments.workspaceId,scope.workspaceId),eq(sendingAttachments.id,item.id),visibility));
+      if(!source || !ownsUploadKey(scope.workspaceId,source))throw scopeAttachments ? uniformAttachmentNotFound() : new ApiError(404,'ATTACHMENT_NOT_FOUND','The upload was not found.','attachments');
       out.push(source);
     }
     if(out.reduce((sum,file)=>sum+file.size,0)>MAX_TOTAL_ATTACHMENT_BYTES)throw new ApiError(413,'ATTACHMENT_LIMIT_EXCEEDED',`Attachments may not exceed ${mib(MAX_TOTAL_ATTACHMENT_BYTES)} combined.`,'attachments');
@@ -212,6 +217,8 @@ export type OutgoingMessage = {
   answering?: string;
   /** Set false when the caller already owns sender selection (sendEmail with replyAddressId via sendThrough). */
   resolveSender?: boolean;
+  /** Enforce the caller's own sending-attachment visibility (send-only or domain-scoped replyAddressId callers). */
+  scopedAttachments?: boolean;
   /** True only for forwarded copies sent by sendForward: governed by FORWARDS_PER_HOUR and forward loop guards, not mailbox per-recipient / per-thread reply-loop limits. Never set from public API inputs. */
   forwardedCopy?: boolean;
   /** The classifier's verdicts on this message, asked before the caller's transaction (prescreenMailboxSend /
@@ -318,7 +325,7 @@ async function mailboxRequests(runtime: Runtime, db: DbExecutor, message: Outgoi
     ...message.headers.map(header => ({ Name: header.name, Value: header.value })),
   ];
   const fromName = message.fromName ?? current.displayName;
-  const requests: MailboxSendRequest[] = envelopeParts(message).map(part => ({ ...(message.answering ? { builtinReply: { messageId: message.answering, mailboxId: current.id } } : {}),protocolEnvelope:!!message.protocolArchive,from: message.from, fromName: fromName ?? undefined, ...part, replyTo: message.replyTo, region: regionalSending(runtime)?message.region:domain?.send_region, subject: message.subject, html: message.html, text: message.text, mime: message.mime, attachments: sendingIds, headers, tracking: message.tracking, screen: message.screen, sealed: message.sealed }));
+  const requests: MailboxSendRequest[] = envelopeParts(message).map(part => ({ ...(message.answering ? { builtinReply: { messageId: message.answering, mailboxId: current.id } } : {}),protocolEnvelope:!!message.protocolArchive,from: message.from, fromName: fromName ?? undefined, ...part, replyTo: message.replyTo, region: regionalSending(runtime)?message.region:domain?.send_region, subject: message.subject, html: message.html, text: message.text, mime: message.mime, attachments: sendingIds, headers, tracking: message.tracking, screen: message.screen, sealed: message.sealed, scopedAttachments: message.scopedAttachments }));
   return { domain, headers, fromName, requests };
 }
 /** The lifecycle of what a mailbox sends: an inbox's (expiring or kept), an address a mail app opens (kept: retention
@@ -543,10 +550,17 @@ export async function assertRegisteredSender(db: DbExecutor, scope: Scope, regio
 }
 
 /** Explicit bridge only: an ordinary send from the same address must not become readable by a mailbox key. */
+const trackedMailboxVisible = (actor: Actor, mailbox: Pick<MailboxRow, 'address' | 'deleteAfter'>) =>
+  !(mailbox.deleteAfter && Date.parse(mailbox.deleteAfter) <= Date.now())
+  && (!actor.domains.length || senderDomainAllowed(actor.domains, mailbox.address.split('@')[1]!));
+const unrestrictedManage = (actor: Actor) => actor.permissions.includes('manage') && !actor.domains.length;
 export async function trackedAttachments(runtime:Runtime,actor:Actor,mailboxId:string,input:SendRequest){
   const [mailbox]=await runtime.db.select().from(mailboxes).where(and(eq(mailboxes.id,mailboxId),eq(mailboxes.workspaceId,actor.workspaceId)));
-  if(!mailbox)throw new ApiError(404,'NOT_FOUND','Receivable address was not found.');
-  return resolveAttachments(runtime,mailbox,input.attachments.map(id=>({id})),input.from);
+  if(!mailbox || !trackedMailboxVisible(actor, mailbox))throw new ApiError(404,'NOT_FOUND','Receivable address was not found.');
+  // A send-only or domain-scoped key may attach only its own visible uploads, never copy inbound mailbox attachments (matt_).
+  const scoped = !unrestrictedManage(actor);
+  if(scoped && input.attachments.some(id=>id.startsWith('matt_')))throw uniformAttachmentNotFound();
+  return resolveAttachments(runtime,mailbox,input.attachments.map(id=>({id})),input.from,actor,scoped);
 }
 /** A tracked send's message from its address (sendEmail with replyAddressId), the receiving domain held (`lock`) as the
  *  send reads it, or read without a lock for its prescreen. */
@@ -557,7 +571,7 @@ async function trackedMessage(runtime: Runtime, tx: DbExecutor, actor: Actor, ma
   const receiving = runtime.config.multiTenant ? sql<boolean>`${mailboxDomains.status}='active' AND EXISTS (SELECT 1 FROM operation_domains d JOIN domain_claims dc ON dc.name=d.name AND dc.workspace_id=d.workspace_id WHERE d.id=${mailboxDomains.domainId} AND d.workspace_id=${mailboxDomains.workspaceId} AND ${claimReceives()})` : sql<boolean>`${mailboxDomains.status}='active'`;
   const read = tx.select({ mailbox: mailboxes, receiving, region: mailboxDomains.region }).from(mailboxes).innerJoin(mailboxDomains, eq(mailboxDomains.id, mailboxes.domainId)).where(and(eq(mailboxes.workspaceId, scope.workspaceId), eq(mailboxes.id, mailboxId)));
   const [target] = await (lock ? read.for('share', { of: mailboxDomains }) : read);
-  if (!target) throw new ApiError(404, 'NOT_FOUND', 'Receivable address was not found.');
+  if (!target || !trackedMailboxVisible(actor, target.mailbox)) throw new ApiError(404, 'NOT_FOUND', 'Receivable address was not found.');
   if (!target.receiving) throw new ApiError(409, 'MAILBOX_DOMAIN_NOT_READY', 'The receiving domain must be active before starting a tracked conversation.', field);
   const { mailbox } = target;
   const owned = new Set((await tx.select({ address: mailboxAddresses.address }).from(mailboxAddresses).where(eq(mailboxAddresses.mailboxId, mailbox.id))).map(row => row.address));
@@ -567,8 +581,9 @@ async function trackedMessage(runtime: Runtime, tx: DbExecutor, actor: Actor, ma
   if (!runtime.config.multiTenant && !owned.has(input.from.toLowerCase())) await assertRegisteredSender(tx, scope, target.region, input.from, 'from');
   const { inReplyTo, references, rest } = splitThreadingHeaders(input.headers ?? []);
   return {
-    // sendEmail admits replyAddressId only with manage on all domains (sending/routes.ts): the workspace, unless an approval or an agent holds the key.
-    asWorkspace: actor.permissions.includes('manage') && !actor.domains.length && actor.role !== 'member' && !actor.grantId && !actor.agentSetup,
+    // Only a workspace operator may start a thread from a persistent inbox; send-only and domain-scoped keys track regular addresses only.
+    asWorkspace: workspaceMailboxOperator(actor),
+    scopedAttachments: !unrestrictedManage(actor),
     resolveSender: false,
     mailbox, actor, scope, from: input.from.toLowerCase(), fromName: input.fromName, to: Array.isArray(input.to) ? input.to : [input.to], cc: input.cc, bcc: input.bcc, replyTo: input.replyTo,
     region: input.region, tracking: input.tracking, screen: input.screen, subject: input.subject, text: input.text, html: input.html,

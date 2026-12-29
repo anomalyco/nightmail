@@ -96,7 +96,7 @@ Keys issued via `/v1/agent/setup` or `/v1/agent/device` carry `agent: { client }
 
 Any API key, limited key, or app password created by an MCP OAuth sign-in (or by a key that was itself created over MCP) is tied to that approval:
 
-- Works only while **every** owning approval is active: not revoked, agent connected within the last **30 days**, at most **90 days** since consent at the account service, and the user is still an owner or admin of the workspace.
+- Works while **every** owning approval is active: not revoked, keeps the `manage` scope, and the user is still an owner or admin of the workspace. Tied resources keep working after the OAuth sign-in itself expires (30 days idle / 90 days max, reported in `endsAt`).
 - Create responses include `approval: { active, endsAt, owners }` and `nextStep`.
 - Revoking the approval immediately revokes tied keys (and pauses tied webhooks until their URL is resubmitted).
 - For a lasting key not tied to an approval, create it in the dashboard or with an untied workspace `manage` key.

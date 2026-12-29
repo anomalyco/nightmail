@@ -364,7 +364,17 @@ export async function save(
       sql`INSERT INTO mail_routes(id,workspace_id,key,domain_id,match,destinations,subaddresses,enabled,note,created_at) SELECT id,${w},key,domain,match,"to",subaddresses,enabled,note,"createdAt" FROM jsonb_to_recordset(${JSON.stringify(rows.slice(i, i + CHUNK))}::jsonb) AS x(id text,key text,domain text,match text,"to" jsonb,subaddresses boolean,enabled boolean,note text,"createdAt" timestamptz)`,
     );
   }
-  const who = c.get('actor');if(who.grantId&&rows.length)await (await import('../rituals/routes.js')).ownReceiving(tx,c,'route',rows.map(r=>r.id));
+  const who = c.get('actor');
+  if (who.grantId && rows.length) {
+    // Exempt only strictly descriptive `note` edits (and unchanged fields). Created routes record created = true;
+    // edits changing match, subaddresses, to, enabled or key record a revocation tie with created = false.
+    const created = diff.flatMap(d => d.after && !d.before ? [d.after.id] : []);
+    const edited = diff.flatMap(d => d.after && d.before && (d.before.match !== d.after.match || d.before.subaddresses !== d.after.subaddresses || d.before.enabled !== d.after.enabled || d.before.key !== d.after.key || JSON.stringify(d.before.to) !== JSON.stringify(d.after.to)) ? [d.after.id] : []);
+    const rituals = await import('../rituals/routes.js');
+    await rituals.holdReceiving(tx, c);
+    if (created.length) await rituals.recordReceivingTie(tx, c, 'route', created, true);
+    if (edited.length) await rituals.recordReceivingTie(tx, c, 'route', edited, false);
+  }
   await tx.execute(sql`INSERT INTO mail_routing_versions(workspace_id,version,route_ids,changed_ids,actor_type,actor_id,note)
     VALUES(${w},${next},ARRAY(SELECT id FROM mail_routes WHERE workspace_id=${w} ORDER BY id),${sql.param([...changedIds].sort())}::text[],${who.credential??'apiKey'},${who.keyId},${note||null})`);
   // At most one retired manifest on a normal write; its audit rows share the same transaction.

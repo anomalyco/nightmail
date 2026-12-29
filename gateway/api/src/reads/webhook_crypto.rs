@@ -565,9 +565,275 @@ fn js_slice_last4(value: &str) -> String {
     String::from_utf16_lossy(&units[start..])
 }
 
-/// `api/src/core/access.ts webhookUrlHint`: `'••••' + url.slice(-4)`.
+const URL_MASK: &str = "••••";
+const ENCODED_URL_MASK: &str = "%E2%80%A2%E2%80%A2%E2%80%A2%E2%80%A2";
+const MASKED_HOST_PLACEHOLDER: &str = "nm-masked-host.";
+const CAPABILITY_URL_HOSTS: &[&str] = &[
+    "hooks.slack.com",
+    "hooks.slack-gov.com",
+    "discord.com",
+    "discordapp.com",
+    "ptb.discord.com",
+    "canary.discord.com",
+    "hooks.zapier.com",
+    "maker.ifttt.com",
+    "chat.googleapis.com",
+    "api.telegram.org",
+    "webhook.site",
+    "play.svix.com",
+    "smee.io",
+];
+// Suffixes whose subdomain labels identify a tenant, tunnel or capability endpoint (both subdomain and path are masked).
+const CAPABILITY_URL_SUFFIXES: &[&str] = &[
+    ".m.pipedream.net",
+    ".on.aws",
+    ".ngrok-free.app",
+    ".ngrok-free.dev",
+    ".ngrok.dev",
+    ".ngrok.io",
+    ".ngrok.app",
+    ".trycloudflare.com",
+    ".webhook.office.com",
+    ".logic.azure.com",
+    ".make.com",
+    ".integromat.com",
+];
+const SAFE_PATH_EXTENSIONS: &[&str] = &[
+    ".json", ".php", ".xml", ".html", ".htm", ".txt", ".ashx", ".aspx", ".jsp", ".cgi",
+];
+
+fn capability_host_suffix(host: &str) -> Option<&'static str> {
+    CAPABILITY_URL_SUFFIXES
+        .iter()
+        .copied()
+        .find(|suffix| host.ends_with(suffix) && host.len() > suffix.len())
+}
+
+fn is_capability_webhook(host: &str, pathname: &str) -> bool {
+    if CAPABILITY_URL_HOSTS.contains(&host) || capability_host_suffix(host).is_some() {
+        return true;
+    }
+    let mut parts = pathname.split('/').filter(|seg| !seg.is_empty());
+    let p0 = parts.next();
+    let p1 = parts.next();
+    let p2 = parts.next();
+    let p3 = parts.next();
+    if let (Some("services"), Some(t), Some(b), Some(_)) = (p0, p1, p2, p3)
+        && t.starts_with('T')
+        && b.starts_with('B')
+    {
+        return true;
+    }
+    if let (Some("api"), Some("webhooks"), Some(id), Some(_)) = (p0, p1, p2, p3)
+        && !id.is_empty()
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some(first) = p0
+        && let Some(rest) = first.strip_prefix("bot")
+        && let Some((digits, _)) = rest.split_once(':')
+        && !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+fn is_uuid_segment(segment: &str) -> bool {
+    if segment.len() != 36 {
+        return false;
+    }
+    segment.bytes().enumerate().all(|(i, byte)| {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            byte == b'-'
+        } else {
+            byte.is_ascii_hexdigit()
+        }
+    })
+}
+
+fn is_plain_hyphenated_words(segment: &str) -> bool {
+    let mut count = 0usize;
+    for part in segment.split('-') {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_lowercase()) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+fn is_secret_path_segment(segment: &str) -> bool {
+    if segment
+        .bytes()
+        .any(|byte| matches!(byte, b'=' | b'+' | b':' | b'%'))
+    {
+        return true;
+    }
+    if is_uuid_segment(segment) {
+        return true;
+    }
+    let mut stem = segment;
+    if segment.contains('.') {
+        let mut dot_count = 0usize;
+        let mut all_non_empty = true;
+        for part in segment.split('.') {
+            dot_count += 1;
+            if part.is_empty() {
+                all_non_empty = false;
+            }
+        }
+        if dot_count >= 3 && all_non_empty {
+            return true;
+        }
+        let lower = segment.to_ascii_lowercase();
+        let ext = SAFE_PATH_EXTENSIONS
+            .iter()
+            .copied()
+            .find(|e| lower.ends_with(e) && lower.len() > e.len());
+        match ext {
+            None => {
+                if segment.len() >= 16 {
+                    return true;
+                }
+            }
+            Some(e) => {
+                stem = &segment[..segment.len() - e.len()];
+                if stem.contains('.') {
+                    return true;
+                }
+            }
+        }
+    }
+    if stem.len() >= 16 && stem.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return true;
+    }
+    if stem.len() >= 20
+        && stem
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'~' | b'-'))
+    {
+        let mut has_lower = false;
+        let mut has_upper = false;
+        let mut has_digit = false;
+        for byte in stem.bytes() {
+            if byte.is_ascii_digit() {
+                has_digit = true;
+            } else if byte.is_ascii_uppercase() {
+                has_upper = true;
+            } else if byte.is_ascii_lowercase() {
+                has_lower = true;
+            }
+        }
+        if has_digit || (has_lower && has_upper) {
+            return true;
+        }
+    }
+    stem.len() >= 32 && !is_plain_hyphenated_words(stem)
+}
+
+fn masked_tail(segment: &str) -> String {
+    if let Some(rest) = segment.strip_prefix(ENCODED_URL_MASK) {
+        return js_slice_last4(rest);
+    }
+    let utf16_len = if segment.is_ascii() {
+        segment.len()
+    } else {
+        segment.encode_utf16().count()
+    };
+    if utf16_len > 8 {
+        js_slice_last4(segment)
+    } else {
+        String::new()
+    }
+}
+
+fn replace_masked_host_prefix(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let after = rest.strip_prefix("••••.")?;
+    Some(format!("{scheme}://{MASKED_HOST_PLACEHOLDER}{after}"))
+}
+
+/// `api/src/core/access.ts webhookUrlHint(url, true)`.
 pub(crate) fn webhook_url_hint(url: &str) -> String {
-    format!("••••{}", js_slice_last4(url))
+    webhook_url_hint_for(url, true)
+}
+
+/// `api/src/core/access.ts webhookUrlHint(url, showPath)`.
+pub(crate) fn webhook_url_hint_for(url: &str, show_path: bool) -> String {
+    if url.starts_with(URL_MASK) {
+        return if url.encode_utf16().count() <= 8 {
+            url.to_owned()
+        } else {
+            format!("{URL_MASK}{}", js_slice_last4(url))
+        };
+    }
+    // Replace a leading masked subdomain label with ASCII before parsing so JS and Rust never depend on IDNA for U+2022.
+    let replaced = replace_masked_host_prefix(url);
+    let had_masked_host = replaced.is_some();
+    let candidate = replaced.as_deref().unwrap_or(url);
+    let Ok(parsed) = url::Url::parse(candidate) else {
+        return format!("{URL_MASK}{}", js_slice_last4(url));
+    };
+    let scheme = parsed.scheme();
+    let Some(host_raw) = parsed.host_str() else {
+        return format!("{URL_MASK}{}", js_slice_last4(url));
+    };
+    if (scheme != "https" && scheme != "http") || host_raw.is_empty() {
+        return format!("{URL_MASK}{}", js_slice_last4(url));
+    }
+    let host = host_raw.to_ascii_lowercase();
+    let shown_host = if let Some(suffix) = capability_host_suffix(&host) {
+        format!("{URL_MASK}{suffix}")
+    } else if had_masked_host && let Some(rest) = host.strip_prefix(MASKED_HOST_PLACEHOLDER) {
+        format!("{URL_MASK}.{rest}")
+    } else {
+        host.clone()
+    };
+    let origin = match parsed.port() {
+        Some(port) => format!("{scheme}://{shown_host}:{port}"),
+        None => format!("{scheme}://{shown_host}"),
+    };
+    let query = if parsed.query().is_some_and(|q| !q.is_empty()) {
+        "?••••"
+    } else {
+        ""
+    };
+    let pathname = parsed.path();
+    if pathname == "/" || pathname.is_empty() {
+        return format!("{origin}/{query}");
+    }
+    if !show_path || is_capability_webhook(&host, pathname) {
+        let last = pathname
+            .split('/')
+            .rfind(|seg| !seg.is_empty())
+            .unwrap_or("");
+        return format!("{origin}/{URL_MASK}{}{query}", masked_tail(last));
+    }
+    let mut masked = String::with_capacity(pathname.len());
+    for (idx, seg) in pathname.split('/').enumerate() {
+        if idx > 0 {
+            masked.push('/');
+        }
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some(rest) = seg.strip_prefix(ENCODED_URL_MASK) {
+            masked.push_str(URL_MASK);
+            masked.push_str(&js_slice_last4(rest));
+        } else if is_secret_path_segment(seg) {
+            masked.push_str(URL_MASK);
+            masked.push_str(&masked_tail(seg));
+        } else {
+            masked.push_str(seg);
+        }
+    }
+    format!("{origin}{masked}{query}")
 }
 
 #[derive(Deserialize)]
@@ -680,7 +946,77 @@ mod tests {
                 .code,
             "KEY_ROTATION_REQUIRED"
         );
-        assert_eq!(webhook_url_hint("https://example.com/hook"), "••••hook");
+        assert_eq!(
+            webhook_url_hint("https://example.com/hook"),
+            "https://example.com/hook"
+        );
+        assert_eq!(
+            webhook_url_hint(
+                "https://user:pass@example.com:8443/hooks/nightmail?token=secret#frag"
+            ),
+            "https://example.com:8443/hooks/nightmail?••••"
+        );
+        assert_eq!(
+            webhook_url_hint_for("https://example.com/hooks/nightmail?token=secret", false),
+            "https://example.com/••••mail?••••"
+        );
+        assert_eq!(
+            webhook_url_hint_for("https://example.com/hook", false),
+            "https://example.com/••••"
+        );
+        assert_eq!(
+            webhook_url_hint("https://hooks.slack.com/services/T0/B0/editfixtureslack0001"),
+            "https://hooks.slack.com/••••0001"
+        );
+        assert_eq!(
+            webhook_url_hint("https://hooks.slack.com/••••0001"),
+            "https://hooks.slack.com/••••0001"
+        );
+        assert_eq!(
+            webhook_url_hint("https://discord.com/api/webhooks/123/synthetic"),
+            "https://discord.com/••••etic"
+        );
+        assert_eq!(
+            webhook_url_hint("https://example.com/webhook/550e8400-e29b-41d4-a716-446655440000"),
+            "https://example.com/webhook/••••0000"
+        );
+        assert_eq!(
+            webhook_url_hint("https://example.com/webhook/••••0000"),
+            "https://example.com/webhook/••••0000"
+        );
+        assert_eq!(
+            webhook_url_hint("https://example.com/"),
+            "https://example.com/"
+        );
+        assert_eq!(
+            webhook_url_hint("https://eo123456.m.pipedream.net/abc"),
+            "https://••••.m.pipedream.net/••••"
+        );
+        assert_eq!(
+            webhook_url_hint("https://••••.m.pipedream.net/••••"),
+            "https://••••.m.pipedream.net/••••"
+        );
+        assert_eq!(
+            webhook_url_hint("https://abc123.lambda-url.us-east-1.on.aws/hooks/nightmail"),
+            "https://••••.on.aws/••••mail"
+        );
+        assert_eq!(
+            webhook_url_hint("https://example.com/hooks/eyJhbGci.eyJzdWIi.SflKxw"),
+            "https://example.com/hooks/••••lKxw"
+        );
+        assert_eq!(
+            webhook_url_hint("https://example.com/hooks/webhook-handler.json"),
+            "https://example.com/hooks/webhook-handler.json"
+        );
+        assert_eq!(
+            webhook_url_hint("https://abc123.ngrok-free.dev/hook"),
+            "https://••••.ngrok-free.dev/••••"
+        );
+        assert_eq!(
+            webhook_url_hint("https://abc123.ngrok.dev/hook"),
+            "https://••••.ngrok.dev/••••"
+        );
+        assert_eq!(webhook_url_hint("••••hook"), "••••hook");
         assert_eq!(webhook_url_hint("ab"), "••••ab");
         let dbg = format!("{keys:?}");
         assert!(dbg.contains("be8569c24dffdd6f"));

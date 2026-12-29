@@ -51,7 +51,16 @@ export const RETENTION = { standard: '1 year', billing: '7 years', access: '90 d
 
 const SECRET_KEY = /secret|password|passwd|token|api[_-]?key|private|credential|authorization|cookie|signature|hash|^dkim|^headers?$/i;
 const CONTENT_KEY = /^(?:html|text|body|bodies|content|raw|mime|snippet|preview|source|attachments?)$/i;
-const URL_KEY = /(?:^|[a-z])(?:url|uri|endpoint)$/i;
+const URL_KEY = /(?:^|[a-z_])(?:url|uri)$/i;
+// `endpoint` and `target` often hold bare names or IDs (e.g. `endpoint: 'team'`, `target: 'mbx_1'`): mask only URL values.
+const MAYBE_URL_KEY = /(?:^|[a-z_])endpoint$|^target$/i;
+const looksLikeUrl = (entry: string) => /^(?:https?:\/\/|••••)/i.test(entry);
+function redactEntry(key: string, entry: unknown, depth: number): unknown {
+  if (SECRET_KEY.test(key) && !/^(?:has|hasSecret|secretSet|tokenId|tokenPrefix|keyId|hashPrefix)$/.test(key)) return entry === null ? null : '[redacted]';
+  if (CONTENT_KEY.test(key)) return entry === null ? null : '[content]';
+  if (typeof entry === 'string' && (URL_KEY.test(key) || (MAYBE_URL_KEY.test(key) && looksLikeUrl(entry)))) return webhookUrlHint(entry, false);
+  return redactSummary(entry, depth);
+}
 /** Removes secrets, message content and full URLs; bounds depth, strings and arrays. Names, IDs, roles and scopes stay. */
 export function redactSummary(value: unknown, depth = 0): unknown {
   if (value === null || value === undefined) return null;
@@ -64,10 +73,7 @@ export function redactSummary(value: unknown, depth = 0): unknown {
   const out: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value as Record<string, unknown>).slice(0, 40)) {
     if (entry === undefined) continue;
-    if (SECRET_KEY.test(key) && !/^(?:has|hasSecret|secretSet|tokenId|tokenPrefix|keyId|hashPrefix)$/.test(key)) out[key] = entry === null ? null : '[redacted]';
-    else if (CONTENT_KEY.test(key)) out[key] = entry === null ? null : '[content]';
-    else if (URL_KEY.test(key) && typeof entry === 'string') out[key] = webhookUrlHint(entry);
-    else out[key] = redactSummary(entry, depth + 1);
+    out[key] = redactEntry(key, entry, depth + 1);
   }
   return out;
 }
@@ -76,7 +82,8 @@ function summaryJson(event: AuditEvent): SQL {
   const add = (name: string, value: Value<unknown> | undefined) => {
     if (value === undefined) return;
     if (value instanceof SQL) parts.push(sql`${name}::text, ${value}`);
-    else parts.push(sql`${name}::text, ${JSON.stringify(redactSummary(value))}::jsonb`);
+    // Preserve the top-level field name so details keys like url, target, secret or html are redacted too.
+    else parts.push(sql`${name}::text, ${JSON.stringify(redactEntry(name, value, 0))}::jsonb`);
   };
   add('before', event.before); add('after', event.after);
   for (const [key, value] of Object.entries(event.details ?? {})) add(key, value);
@@ -257,9 +264,15 @@ const entrySelect = sql`'aud_' || e.id AS uid, e.at::text AS at_text, e.action, 
 type Row = { uid: string; at_text: string; action: string; actor_type: Entry['actor']['type']; actor_id: string | null; actor_label: string | null; via: string; target_type: string | null;
   target_id: string | null; summary: Record<string, unknown> | null; reason: string | null; request_id: string | null; ip_network: string | null; user_agent: string | null; actor_email: string | null;
   subject_id: string | null; subject_email: string | null };
-/** A stored summary as answered: with senders off, a before and an after that are plain objects carry no senderId (the stored summary keeps it). */
+/** A stored summary as answered: re-redacted on read (so older rows carrying unmasked URLs or secrets are masked too,
+ *  for Activity, key history, operator and support reads alike), and with senders off, before/after drop senderId. */
 export function auditSummary(stored: Record<string, unknown> | null, senders: boolean): Record<string, unknown> {
-  const summary = stored ?? {};
+  const summary: Record<string, unknown> = {};
+  if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
+    for (const [key, entry] of Object.entries(stored).slice(0, 40)) {
+      if (entry !== undefined) summary[key] = redactEntry(key, entry, 0);
+    }
+  }
   if (senders) return summary;
   const plain = (part: unknown): part is Record<string, unknown> => !!part && typeof part === 'object' && !Array.isArray(part);
   return { ...summary, ...(plain(summary.before) ? { before: withoutSenderId(summary.before) } : {}), ...(plain(summary.after) ? { after: withoutSenderId(summary.after) } : {}) };

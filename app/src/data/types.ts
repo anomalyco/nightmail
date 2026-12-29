@@ -170,7 +170,7 @@ export type MailPermission = 'read' | 'send' | 'modify' | 'create'
  *  address, including new ones; [] with create: only the inboxes it creates). inbox: one agent inbox. */
 export interface ApiKeyAccess { type: 'workspace' | 'addresses' | 'inbox'; addressIds: string[] | null; inboxId: string | null; mail: MailPermission[] }
 export interface ApiKey { id: string; name: string; prefix: string; permissions: KeyPermission[]; domains: string[]; createdAt: ISODate; lastUsedAt: ISODate | null; revokedAt: ISODate | null; expiresAt: ISODate | null; /** The child sender it was made for (only where senders are on): it only sends, as that sender. */ senderId?: string | null; access: ApiKeyAccess; approval: ApprovalTie | null; lastChange: Pick<AuditEntry, 'at' | 'action' | 'actor'> | null; agent: { client: string | null } | null }
-/** The MCP approvals a key or webhook is tied to: it works only while every one of them is active (active), until the earliest end (endsAt). */
+/** The MCP approvals a key or webhook is tied to: it stays active until an owning approval is revoked or loses owner/admin manage access (endsAt is the sign-in's own expiry). */
 export interface ApprovalTie { active: boolean; endsAt: ISODate; owners: { id: string; endsAt: ISODate; active: boolean }[] }
 export type CreateApiKeyAccess = { type: 'workspace' } | { type: 'addresses'; addressIds?: string[]; mail?: MailPermission[] } | { type: 'inbox'; inboxId: string; mail?: MailPermission[] }
 /** A limited access takes its abilities in access.mail, without permissions or domains. expiresAt: null never expires. */
@@ -183,7 +183,7 @@ export interface ApiKeyUpdate { name?: string; expiresAt?: ISODate | null; permi
 export interface AgentTokenSummary { id: string; grantId: string; permissions: KeyPermission[]; domains: string[]; purpose: string; expiresAt: ISODate; createdAt: ISODate; lastUsedAt: ISODate | null; revokedAt: ISODate | null }
 /** A connected agent (GET /v1/agents): an MCP sign-in and the short-lived agent tokens it made in this workspace. `own`
  *  false is another member's agent that made tokens here (owners and admins see these). */
-export interface Agent { id: string; clientId: string; name: string | null; profile: string | null; userEmail: string; own: boolean; status: 'active' | 'revoked' | 'expired'; permissions: KeyPermission[]; workspaceId: string | null; createdAt: ISODate; lastUsedAt: ISODate | null; tokens: AgentTokenSummary[] }
+export interface Agent { id: string; clientId: string; name: string | null; profile: string | null; userEmail: string; own: boolean; status: 'active' | 'revoked' | 'expired'; hasTiedResources?: boolean; revocable?: boolean; permissions: KeyPermission[]; workspaceId: string | null; createdAt: ISODate; lastUsedAt: ISODate | null; tokens: AgentTokenSummary[] }
 export type AppPasswordProtocol = 'imap' | 'smtp'
 export interface AppPassword { id: string; name: string; protocols: AppPasswordProtocol[]; createdAt: ISODate; inboxId: string; inboxAddress: string }
 export interface AppPasswordInput { inboxId: string; name: string; protocols: AppPasswordProtocol[] }
@@ -447,6 +447,7 @@ export interface Api {
     webhook(id: string, signal?: AbortSignal): Promise<InboundWebhook>
     updateWebhook(id: string, patch: Partial<InboundWebhookInput> & { paused?: boolean }, signal?: AbortSignal): Promise<InboundWebhook & WebhookSecrets>
     deleteWebhook(id: string, signal?: AbortSignal): Promise<void>
+    revealWebhookSecret(id: string, signal?: AbortSignal): Promise<WebhookSecrets & { secret: string }>
     rotateWebhookSecret(id: string, signal?: AbortSignal): Promise<WebhookSecrets & { secret: string }>
     webhookDeliveries(id: string, cursor?: string, signal?: AbortSignal): Promise<CursorItems<MailboxWebhookDelivery>>
   }

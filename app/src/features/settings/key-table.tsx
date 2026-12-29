@@ -37,10 +37,12 @@ const keyLocked = (key: ApiKey) => Boolean(key.revokedAt) || keyState(key) === '
 const keyDomains = (key: ApiKey) => key.senderId ? 'A sender’s domains' : domainScope(key.domains)
 const tokenState = (token: AgentTokenSummary) => token.revokedAt ? 'Revoked' : past(token.expiresAt) ? 'Expired' : null
 const agentState = (agent: Agent) => agent.status === 'revoked' ? 'Revoked' : agent.status === 'expired' ? 'Expired' : null
-// Another member's agent can only lose the tokens it made here, so once none is active there is nothing to revoke.
+// Your own expired-but-unrevoked agent stays revocable so tied resources can be stopped; another member's agent can only lose its active tokens here.
+const canRevokeAgent = (agent: Agent) => agent.status !== 'revoked' && (agent.own ? agent.revocable !== false : agent.tokens.some(token => !tokenState(token)))
 const rowState = (row: Row): ReactNode => {
-  const state = row.kind === 'key' ? keyLocked(row.key) ? keyState(row.key) : null : row.kind === 'token' ? tokenState(row.token) : row.kind === 'app' ? null : agentState(row.agent)
-  return state ? <span className="muted">{state}</span> : row.kind === 'agent' && !row.agent.own && !row.agent.tokens.some(token => !tokenState(token)) ? <span className="muted">—</span> : null
+  if (row.kind === 'agent') return canRevokeAgent(row.agent) ? null : <span className="muted">{agentState(row.agent) ?? '—'}</span>
+  const state = row.kind === 'key' ? keyLocked(row.key) ? keyState(row.key) : null : row.kind === 'token' ? tokenState(row.token) : null
+  return state ? <span className="muted">{state}</span> : null
 }
 const rowName = (row: Row) => row.kind === 'key' ? row.key.name : row.kind === 'agent' ? connectionTitle(row.agent) : row.kind === 'token' ? row.token.purpose : row.password.name
 // Everything about an API key is edited on its secret, an expired one's expiry included.
@@ -132,7 +134,7 @@ export function KeyTable({ type, showRevoked, onConnectAgent }: { type: KeyTypeF
   }
   const access = (row: Row, marked = true): { first: ReactNode; second: ReactNode } => {
     if (row.kind === 'key') return keyAccess(row.key, marked)
-    if (row.kind === 'agent') return { first: agentAccess(row.agent.permissions), second: `Signed in ${date(row.agent.createdAt)}` }
+    if (row.kind === 'agent') return { first: agentAccess(row.agent.permissions), second: row.agent.status === 'expired' ? (row.agent.hasTiedResources ? 'Expired · tied resources active' : 'Expired') : `Signed in ${date(row.agent.createdAt)}` }
     if (row.kind === 'token') return { first: accessLabel(row.token.permissions, false), second: domainScope(row.token.domains) }
     return { first: protocolLabel(row.password.protocols), second: <PrivateAddress value={row.password.inboxAddress} /> }
   }

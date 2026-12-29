@@ -57,7 +57,7 @@ export async function createLimitedKey(c: Ctx, workspaceId: string, name: string
       } else if (found.filter(box => box.active).length !== mailboxIds.length) throw new ApiError(422, 'MAILBOX_NOT_FOUND', 'Every ID must identify an existing receiving address.', field.addresses);
     }
     const [created] = await tx.insert(mailboxKeys).values({ id: id('mbk'), workspaceId, name, hash: await digest(secret), prefix: shownPrefix(secret), mailboxIds, inboxId, permissions: mail, expiresAt }).returning();
-    await ownReceiving(tx, c, 'key', created!.id);
+    await ownReceiving(tx, c, 'key', created!.id, true);
     await recordAudit(tx, c, { action: 'api_key.create', workspaceId, target: { type: 'api_key', id: created!.id },
       after: { name, access: limitedAccess(created!), expiresAt: isoTime(created!.expiresAt) ?? undefined, mcpGrant: c.get('actor')?.grantId } });
     return created!;

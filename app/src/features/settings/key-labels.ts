@@ -49,8 +49,8 @@ function clientName(raw: string) {
  *  one client are easy to tell apart. The label is display only. */
 export const connectionTitle = (agent: Pick<Agent, 'name' | 'clientId' | 'profile'>) => `${clientName(agent.name || agent.clientId)}${agent.profile ? ` · ${agent.profile}` : ''}`
 
-/** A key or webhook tied to MCP approvals: whether all of them are active, and until the earliest end. */
+/** A key or webhook tied to MCP approvals: stays active past sign-in expiry until revoked or its owner loses access. */
 export function approvalLabel(tie: ApprovalTie) {
-  if (tie.active) return `Active until ${shortDateTimeZoned(tie.endsAt)}`
-  return Date.parse(tie.endsAt) <= Date.now() ? `Ended ${shortDateTimeZoned(tie.endsAt)}` : 'Inactive'
+  if (!tie.active) return 'Inactive'
+  return Date.parse(tie.endsAt) <= Date.now() ? `Active · sign-in ended ${shortDateTimeZoned(tie.endsAt)}` : 'Active until revoked'
 }

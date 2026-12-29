@@ -24,7 +24,7 @@ use crate::config::Owned;
 use crate::db::{Database, Statement, column};
 use crate::emails::Read;
 use crate::reads::audience_campaigns::Object;
-use crate::reads::webhook_crypto::{WebhookKeys, webhook_header_views_json, webhook_url_hint};
+use crate::reads::webhook_crypto::{WebhookKeys, webhook_header_views_json, webhook_url_hint_for};
 use crate::reads::workspace_identity::{Approval, approval, receiving_policy};
 use crate::reads::{
     EndpointsQuery, IdPageQuery, InboundWebhooksQuery, iso_any, iso_any_opt, not_found, row_key_id,
@@ -321,9 +321,10 @@ pub(crate) fn webhook_view(
     keys: &WebhookKeys,
     workspace_id: &str,
     manage: bool,
+    show_path: bool,
     raw: RawWebhook,
 ) -> Result<String, Failure> {
-    let hint = webhook_url_hint(&raw.url);
+    let hint = webhook_url_hint_for(&raw.url, show_path);
     let binding = format!("{workspace_id}:live:{}", raw.id);
     let headers =
         webhook_header_views_json(keys, raw.encrypted_headers.as_deref(), &binding, manage)?;
@@ -373,9 +374,16 @@ pub(crate) async fn list_webhooks(
                 _ => None,
             };
             let manage = key.manages();
+            let show_path = manage && !key.agent_setup;
             let mut data = Vec::with_capacity(rows.len());
             for raw in rows {
-                data.push(webhook_view(keys, &key.workspace_id, manage, raw)?);
+                data.push(webhook_view(
+                    keys,
+                    &key.workspace_id,
+                    manage,
+                    show_path,
+                    raw,
+                )?);
             }
             page(&data, next.as_deref())
         },
@@ -402,7 +410,14 @@ pub(crate) async fn get_webhook(db: &Database, settings: &Owned, key_hash: &str,
             let Some(raw) = found::<RawWebhook>(row, "item")? else {
                 return Err(not_found("Webhook"));
             };
-            webhook_view(keys, &key.workspace_id, key.manages(), raw)
+            let manage = key.manages();
+            webhook_view(
+                keys,
+                &key.workspace_id,
+                manage,
+                manage && !key.agent_setup,
+                raw,
+            )
         },
     )
     .await
@@ -439,6 +454,7 @@ pub(crate) fn inbound_webhook_view(
     keys: &WebhookKeys,
     workspace_id: &str,
     admin: bool,
+    show_path: bool,
     raw: RawInboundWebhook,
 ) -> Result<String, Failure> {
     // shownFormat: the stored earlier name reads as brand.ts webhookFormat.
@@ -447,7 +463,7 @@ pub(crate) fn inbound_webhook_view(
     } else {
         "nightmail"
     };
-    let hint = webhook_url_hint(raw.url.as_deref().ok_or_else(Failure::internal)?);
+    let hint = webhook_url_hint_for(raw.url.as_deref().ok_or_else(Failure::internal)?, show_path);
     // api/src/mailbox/events.ts webhookSecretBinding.
     let binding = format!("{workspace_id}:live:mailbox:{}", raw.id);
     let headers =
@@ -508,7 +524,13 @@ pub(crate) async fn list_inbound_webhooks(
             };
             let mut data = Vec::with_capacity(rows.len());
             for raw in rows {
-                data.push(inbound_webhook_view(keys, &key.workspace_id, admin, raw)?);
+                data.push(inbound_webhook_view(
+                    keys,
+                    &key.workspace_id,
+                    admin,
+                    admin && !key.agent_setup,
+                    raw,
+                )?);
             }
             page(&data, next.as_deref())
         },
@@ -540,7 +562,13 @@ pub(crate) async fn get_inbound_webhook(
             let Some(raw) = found::<RawInboundWebhook>(row, "item")? else {
                 return Err(not_found("Webhook"));
             };
-            inbound_webhook_view(keys, &key.workspace_id, admin, raw)
+            inbound_webhook_view(
+                keys,
+                &key.workspace_id,
+                admin,
+                admin && !key.agent_setup,
+                raw,
+            )
         },
     )
     .await
@@ -702,10 +730,12 @@ fn endpoint_target(
     keys: &WebhookKeys,
     workspace_id: &str,
     raw: &RawEndpoint,
+    show_path: bool,
 ) -> Result<String, Failure> {
     if raw.kind == "webhook" {
-        return Ok(webhook_url_hint(
+        return Ok(webhook_url_hint_for(
             raw.url.as_deref().ok_or_else(Failure::internal)?,
+            show_path,
         ));
     }
     let label = match raw.kind.as_str() {
@@ -720,7 +750,7 @@ fn endpoint_target(
         .ok_or_else(Failure::internal)?;
     let value = keys.decrypt(encrypted, &format!("{workspace_id}:endpoint:{}", raw.id))?;
     Ok(match label {
-        Some(label) => format!("{label} {}", webhook_url_hint(&value)),
+        Some(label) => format!("{label} {}", webhook_url_hint_for(&value, false)),
         None => value,
     })
 }
@@ -783,6 +813,7 @@ pub(crate) fn endpoint_view(
     workspace_id: &str,
     raw: &RawEndpoint,
     now_ms: i64,
+    show_path: bool,
 ) -> Result<String, Failure> {
     let name = raw.key.as_deref().ok_or_else(Failure::internal)?;
     let policy = endpoint_policy(
@@ -793,7 +824,7 @@ pub(crate) fn endpoint_view(
     )
     .ok_or_else(Failure::internal)?;
     let call = endpoint_call(name)?;
-    let target = endpoint_target(keys, workspace_id, raw)?;
+    let target = endpoint_target(keys, workspace_id, raw, show_path)?;
     let status = endpoint_status(raw, now_ms)?;
     let payload = endpoint_payload(&raw.kind, &call).ok_or_else(Failure::internal)?;
     let expires_at = iso_any_opt(raw.expires_at.as_deref())?;
@@ -865,7 +896,13 @@ pub(crate) async fn list_endpoints(
             let now_ms = clock::unix_ms();
             let mut data = Vec::with_capacity(rows.len());
             for raw in &rows {
-                data.push(endpoint_view(keys, &key.workspace_id, raw, now_ms)?);
+                data.push(endpoint_view(
+                    keys,
+                    &key.workspace_id,
+                    raw,
+                    now_ms,
+                    key.manages() && !key.agent_setup,
+                )?);
             }
             // The cursor is the last name shown.
             let next = match rows.last() {
@@ -898,7 +935,13 @@ pub(crate) async fn get_endpoint(
             let Some(raw) = found::<RawEndpoint>(row, "item")? else {
                 return Err(missing_endpoint(name));
             };
-            endpoint_view(keys, &key.workspace_id, &raw, clock::unix_ms())
+            endpoint_view(
+                keys,
+                &key.workspace_id,
+                &raw,
+                clock::unix_ms(),
+                key.manages() && !key.agent_setup,
+            )
         },
     )
     .await
@@ -1108,8 +1151,8 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            webhook_view(&keys(), "ws_1", true, raw).unwrap(),
-            r#"{"id":"wh_1","url":"••••abcd","description":"Orders","eventTypes":["email.sent","email.bounced"],"regions":null,"paused":false,"createdAt":"2026-12-01 09:00:00+00","updatedAt":"2026-12-02 09:00:00.5+00","headers":[],"approval":null}"#
+            webhook_view(&keys(), "ws_1", true, true, raw).unwrap(),
+            r#"{"id":"wh_1","url":"https://example.com/hooks/abcd","description":"Orders","eventTypes":["email.sent","email.bounced"],"regions":null,"paused":false,"createdAt":"2026-12-01 09:00:00+00","updatedAt":"2026-12-02 09:00:00.5+00","headers":[],"approval":null}"#
         );
     }
 
@@ -1127,8 +1170,8 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            inbound_webhook_view(&keys(), "ws_1", false, raw).unwrap(),
-            r#"{"key":null,"name":"CRM","format":"nightmail","junk":"skip","include":["message"],"timeoutSeconds":5,"retryAttempts":9,"id":"mwh_1","url":"••••wxyz","description":"","eventTypes":["message.received"],"addressIds":["mbx_1"],"paused":true,"headers":[],"createdAt":"2026-12-01T09:00:00.000Z","updatedAt":"2026-12-02T09:00:00.250Z","approval":{"active":true,"endsAt":"2027-01-01T00:00:00.000Z","owners":[{"id":"mcp_1","endsAt":"2027-01-01T00:00:00.000Z","active":true}]}}"#
+            inbound_webhook_view(&keys(), "ws_1", false, false, raw).unwrap(),
+            r#"{"key":null,"name":"CRM","format":"nightmail","junk":"skip","include":["message"],"timeoutSeconds":5,"retryAttempts":9,"id":"mwh_1","url":"https://example.com/••••","description":"","eventTypes":["message.received"],"addressIds":["mbx_1"],"paused":true,"headers":[],"createdAt":"2026-12-01T09:00:00.000Z","updatedAt":"2026-12-02T09:00:00.250Z","approval":{"active":true,"endsAt":"2027-01-01T00:00:00.000Z","owners":[{"id":"mcp_1","endsAt":"2027-01-01T00:00:00.000Z","active":true}]}}"#
         );
     }
 
@@ -1141,7 +1184,7 @@ mod tests {
             "updatedAt": "2026-12-01 09:00:00+00", "approval": null
         }))
         .unwrap();
-        let failure = inbound_webhook_view(&keys(), "ws_1", true, raw).unwrap_err();
+        let failure = inbound_webhook_view(&keys(), "ws_1", true, true, raw).unwrap_err();
         assert_eq!(failure.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
@@ -1191,8 +1234,8 @@ mod tests {
     fn webhook_endpoint_is_viewed_without_decrypting() {
         let raw = endpoint(webhook_endpoint());
         assert_eq!(
-            endpoint_view(&keys(), "ws_1", &raw, 0).unwrap(),
-            r#"{"id":"mwh_1","name":"crm","type":"webhook","status":"ready","call":"endpoints.crm","target":"••••hook","policy":{"perMinute":600,"retryOnTimeout":false,"idempotent":false},"expiresAt":null,"requestFrom":null,"nextStep":"Call it from a rule: endpoints.crm(payload?).","createdAt":"2026-12-01T09:00:00.000Z"}"#
+            endpoint_view(&keys(), "ws_1", &raw, 0, true).unwrap(),
+            r#"{"id":"mwh_1","name":"crm","type":"webhook","status":"ready","call":"endpoints.crm","target":"https://example.com/hook","policy":{"perMinute":600,"retryOnTimeout":false,"idempotent":false},"expiresAt":null,"requestFrom":null,"nextStep":"Call it from a rule: endpoints.crm(payload?).","createdAt":"2026-12-01T09:00:00.000Z"}"#
         );
     }
 

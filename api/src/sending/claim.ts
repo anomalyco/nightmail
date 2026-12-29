@@ -446,7 +446,9 @@ export function forwardStillAllowed(runtime: Pick<Runtime, 'config'>, x: SQL) {
     JOIN mail_messages m ON m.workspace_id=f.workspace_id AND m.id=f.message_id AND m.direction='inbound'
     WHERE f.email_id=${x}.id AND f.workspace_id=${x}.workspace_id AND ${x}.actor_key_id='forward:'||f.endpoint AND h.type='forward'
     AND ${dmarcForwardableSql(sql`m.verdicts->>'dmarc'`, sql`m.ses_message_id`)}
-    AND h.verified AND h.declined_at IS NULL AND NOT h.paused AND NOT EXISTS(SELECT FROM jsonb_array_elements_text(f.grants) gid WHERE NOT mail_receiving_grant(f.workspace_id,gid,${receivingPolicy(runtime.config)}::jsonb))
+    AND h.verified AND h.declined_at IS NULL AND NOT h.paused AND NOT h.reconfirm
+    AND mail_key_grant_allows(f.workspace_id,f.endpoint,'endpoint',${receivingPolicy(runtime.config)}::jsonb)
+    AND NOT EXISTS(SELECT FROM jsonb_array_elements_text(f.grants) gid WHERE NOT mail_receiving_grant(f.workspace_id,gid,${receivingPolicy(runtime.config)}::jsonb))
     FOR SHARE OF f, h, m)`;
 }
 function claimCtes(runtime: Runtime, region: string, input: SQL) {
@@ -503,7 +505,8 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
           -- stops what is queued too. A setup test or a notice to the forward's recipient needs only the forward itself.
           WHEN starts_with(x.actor_key_id,'relay:') THEN x.campaign_id IS NULL AND EXISTS (SELECT FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id
             WHERE h.workspace_id=x.workspace_id AND h.id=substr(x.actor_key_id,7) AND h.type='forward' AND h.verified AND h.declined_at IS NULL AND NOT h.paused
-              AND ws.relay_replies_enabled AND h.relay_replies_enabled AND h.relay_replies_status='on' FOR SHARE OF h)
+              AND ws.relay_replies_enabled AND h.relay_replies_enabled AND h.relay_replies_status='on'
+              AND mail_key_grant_allows(h.workspace_id,h.id,'endpoint',${receivingPolicy(runtime.config)}::jsonb) FOR SHARE OF h)
           WHEN starts_with(x.actor_key_id,'relay-note:') THEN x.campaign_id IS NULL AND EXISTS (SELECT FROM mailbox_webhooks h
             WHERE h.workspace_id=x.workspace_id AND h.id=substr(x.actor_key_id,12) AND h.type='forward' AND h.verified AND h.declined_at IS NULL FOR SHARE OF h)
           -- An owner notice (sendSystemEmail): only from the configured platform workspace, about a committed standing event.

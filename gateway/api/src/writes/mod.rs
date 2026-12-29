@@ -63,7 +63,7 @@ use crate::db::{
 };
 use crate::emails::{Outcome, Read};
 use crate::reads::audience_campaigns::{js_json, js_number};
-use crate::reads::webhook_crypto::{WebhookKeys, webhook_url_hint};
+use crate::reads::webhook_crypto::{WebhookKeys, webhook_url_hint_for};
 use crate::reads::workspace_identity::READ_AUTH_ONLY;
 use crate::reads::{plain_id, row_key_id};
 use crate::respond::{Details, Failure, RequestId};
@@ -785,7 +785,10 @@ pub(crate) fn unwrap_create_replay_any(
         && let Some(obj) = body.as_object_mut()
         && let Some(url) = obj.get("url").and_then(Value::as_str).map(str::to_owned)
     {
-        obj.insert("url".to_owned(), Value::String(webhook_url_hint(&url)));
+        obj.insert(
+            "url".to_owned(),
+            Value::String(webhook_url_hint_for(&url, false)),
+        );
     }
     let mut raw = String::new();
     write_jsonb_order(&body, &mut raw)?;
@@ -990,26 +993,7 @@ pub(crate) fn redact_summary(value: &Value, depth: usize) -> Value {
             }
             let mut out = Map::new();
             for (k, v) in map.iter().take(40) {
-                let redacted = if is_secret_audit_key(k) {
-                    if v.is_null() {
-                        Value::Null
-                    } else {
-                        Value::String("[redacted]".to_owned())
-                    }
-                } else if is_content_audit_key(k) {
-                    if v.is_null() {
-                        Value::Null
-                    } else {
-                        Value::String("[content]".to_owned())
-                    }
-                } else if is_url_audit_key(k)
-                    && let Some(s) = v.as_str()
-                {
-                    Value::String(webhook_url_hint(s))
-                } else {
-                    redact_summary(v, depth + 1)
-                };
-                out.insert(k.clone(), redacted);
+                out.insert(k.clone(), redact_summary_entry(k, v, depth + 1));
             }
             Value::Object(out)
         }
@@ -1083,16 +1067,59 @@ fn is_content_audit_key(key: &str) -> bool {
     )
 }
 
+/// `api/src/auth/audit.ts redactEntry`: redacts one named field at `depth`.
+pub(crate) fn redact_summary_entry(key: &str, value: &Value, depth: usize) -> Value {
+    if is_secret_audit_key(key) {
+        if value.is_null() {
+            Value::Null
+        } else {
+            Value::String("[redacted]".to_owned())
+        }
+    } else if is_content_audit_key(key) {
+        if value.is_null() {
+            Value::Null
+        } else {
+            Value::String("[content]".to_owned())
+        }
+    } else if let Some(s) = value.as_str()
+        && (is_url_audit_key(key) || (is_maybe_url_audit_key(key) && looks_like_url(s)))
+    {
+        Value::String(webhook_url_hint_for(s, false))
+    } else {
+        redact_summary(value, depth)
+    }
+}
+
+fn has_key_suffix(lower: &str, suffix: &str) -> bool {
+    lower.strip_suffix(suffix).is_some_and(|prefix| {
+        prefix.is_empty()
+            || prefix
+                .as_bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_lowercase() || *b == b'_')
+    })
+}
+
+fn looks_like_url(value: &str) -> bool {
+    if value.starts_with("••••") {
+        return true;
+    }
+    let Some((scheme, _)) = value.split_once("://") else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+}
+
+/// `endpoint` and `target` often hold bare names or IDs (e.g. `endpoint: "team"`, `target: "mbx_1"`):
+/// mask them only when the value looks like a URL or an existing masked hint.
+fn is_maybe_url_audit_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower == "target" || has_key_suffix(&lower, "endpoint")
+}
+
 fn is_url_audit_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    for suffix in ["url", "uri", "endpoint"] {
-        if let Some(prefix) = lower.strip_suffix(suffix)
-            && (prefix.is_empty() || prefix.as_bytes().last().is_some_and(u8::is_ascii_lowercase))
-        {
-            return true;
-        }
-    }
-    false
+    has_key_suffix(&lower, "url") || has_key_suffix(&lower, "uri")
 }
 
 /// `api/src/auth/audit.ts ipNetwork`: IPv4 `/24` or IPv6 `/48`, never the full client address.
@@ -5818,7 +5845,16 @@ mod tests {
         assert_eq!(redacted["name"], "ok");
         assert_eq!(redacted["headerNames"], json!(["X-Foo"]));
         assert_eq!(redacted["headers"], "[redacted]");
-        assert_eq!(redacted["url"], "••••hook");
+        assert_eq!(redacted["url"], "https://example.com/••••");
+        assert_eq!(redact_summary_entry("endpoint", &json!("team"), 0), "team");
+        assert_eq!(
+            redact_summary_entry(
+                "endpoint",
+                &json!("https://example.com/hooks/secretpath"),
+                0
+            ),
+            "https://example.com/••••path"
+        );
         assert_eq!(redacted["hasSecret"], true);
         assert_eq!(redacted["apiKey"], "[redacted]");
         assert_eq!(redacted["html"], "[content]");

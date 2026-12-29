@@ -251,7 +251,7 @@ function idempotentCreates(paths: RegExp[]) {
       c.header('Idempotent-Replayed', 'true');
       // Receipts created before URL masking contain the full outbound webhook URL.
       if (c.req.path === '/v1/webhooks' && stored.body && typeof stored.body === 'object' && 'url' in stored.body && typeof stored.body.url === 'string') {
-        return c.json({ ...stored.body, url: webhookUrlHint(stored.body.url) }, stored.status as 201);
+        return c.json({ ...stored.body, url: webhookUrlHint(stored.body.url, false) }, stored.status as 201);
       }
       return c.json(stored.body as object, stored.status as 200);
     }

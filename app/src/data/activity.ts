@@ -28,7 +28,7 @@ const labels: Record<string, string> = {
   'address.create': 'Created an address', 'address.update': 'Updated an address', 'address.delete': 'Deleted an address', 'address.release': 'Released an address',
   'inbox.create': 'Created an inbox', 'inbox.update': 'Updated an inbox', 'inbox.delete': 'Deleted an inbox',
   'webhook.create': 'Added a webhook', 'webhook.update': 'Updated a webhook', 'webhook.delete': 'Deleted a webhook', 'webhook.secret_reveal': 'Revealed a signing secret', 'webhook.secret_rotate': 'Rotated a signing secret',
-  'inbound_webhook.create': 'Added an inbound webhook', 'inbound_webhook.update': 'Updated an inbound webhook', 'inbound_webhook.delete': 'Deleted an inbound webhook', 'inbound_webhook.secret_rotate': 'Rotated an inbound signing secret',
+  'inbound_webhook.create': 'Added an inbound webhook', 'inbound_webhook.update': 'Updated an inbound webhook', 'inbound_webhook.delete': 'Deleted an inbound webhook', 'inbound_webhook.secret_reveal': 'Revealed an inbound signing secret', 'inbound_webhook.secret_rotate': 'Rotated an inbound signing secret',
   'endpoint.create': 'Added an endpoint', 'endpoint.update': 'Updated an endpoint', 'endpoint.delete': 'Deleted an endpoint',
   // Rule actions keep the ritual. IDs from before rituals were renamed rules: they name stored audit events.
   'ritual.save': 'Saved a rule', 'ritual.delete': 'Deleted a rule', 'ritual.apply': 'Applied rules', 'ritual.attach': 'Attached a rule', 'ritual.restore': 'Restored rules', 'ritual.omens': 'Changed where AI decisions read mail', 'ritual.recipe': 'Saved a rule from a recipe', 'ritual.enable': 'Turned on a rule', 'ritual.disable': 'Turned off a rule',

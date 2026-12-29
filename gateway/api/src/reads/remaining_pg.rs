@@ -36,7 +36,7 @@ use crate::emails::{MailRow, Outcome, Read, view};
 use crate::reads::audience_campaigns::{Object, js_json};
 use crate::reads::display_text::display_text;
 use crate::reads::domains_campaigns::load_campaign_detail;
-use crate::reads::webhook_crypto::webhook_url_hint;
+use crate::reads::webhook_crypto::webhook_url_hint_for;
 use crate::reads::webhooks_endpoints::{RawEndpoint, endpoint_view};
 use crate::reads::{
     CampaignAudienceQuery, InboundEndpointsQuery, InboundThreadQuery, InboxMessagesQuery,
@@ -47,7 +47,8 @@ use crate::reads::{
 };
 use crate::respond::{
     AUDIENCE_READ, AUDIENCE_READ_WORKSPACE, CONFIGURATION_READ_WORKSPACE, CONFIGURATION_WRITE,
-    Failure, RECEIVING_RULES_READ, RECEIVING_RULES_READ_WORKSPACE, SENT_MAIL_READ,
+    CONFIGURATION_WRITE_NOT_DELEGATED, Failure, RECEIVING_RULES_READ,
+    RECEIVING_RULES_READ_WORKSPACE, SENT_MAIL_READ,
 };
 use crate::writes::{
     AuditMeta, AuthResult, AuthenticatedKey, WriteOk, authenticate, authenticate_gated, begin_tx,
@@ -606,6 +607,15 @@ async fn reveal(
 ) -> Result<String, Failure> {
     auth::require_unrestricted(&key.row, "Webhooks need", &CONFIGURATION_READ_WORKSPACE)?;
     auth::require_manage(&key.row, &CONFIGURATION_WRITE)?;
+    if key.row.agent_setup {
+        let mut failure = Failure::new(
+            StatusCode::FORBIDDEN,
+            "CREDENTIAL_DELEGATION_FORBIDDEN",
+            "Read a signing secret back from the dashboard or with an API key you created. MCP approvals, the API keys they create and agent setup keys can rotate it instead. Needs Configuration: write.",
+        );
+        failure.required = Some(&CONFIGURATION_WRITE_NOT_DELEGATED);
+        return Err(failure);
+    }
     let keys = settings
         .webhook_keys
         .as_ref()
@@ -645,7 +655,7 @@ async fn reveal(
             "webhook.secret_reveal",
             Some("webhook"),
             Some(id),
-            &json!({ "url": webhook_url_hint(&url) }),
+            &json!({ "url": webhook_url_hint_for(&url, false) }),
         )
         .await
         .map_err(map_db_error)?;
@@ -1259,6 +1269,7 @@ pub(crate) async fn list_inbound_endpoints(
                 item,
                 &calls,
                 now_ms,
+                key.manages() && !key.agent_setup,
             )?);
             last = Some(listed);
         }
@@ -1317,13 +1328,15 @@ pub(super) fn endpoint_entry(
     item: Value,
     calls: &[(String, Vec<String>)],
     now_ms: i64,
+    show_path: bool,
 ) -> Result<String, Failure> {
     let mut entry = Object::open();
     put(&mut entry, "id", &listed.id)?;
     if listed.key.is_some() {
         let raw: RawEndpoint = serde_json::from_value(item).map_err(|_| Failure::internal())?;
-        let shown: Value = serde_json::from_str(&endpoint_view(keys, workspace, &raw, now_ms)?)
-            .map_err(|_| Failure::internal())?;
+        let shown: Value =
+            serde_json::from_str(&endpoint_view(keys, workspace, &raw, now_ms, show_path)?)
+                .map_err(|_| Failure::internal())?;
         let member = |name: &str| shown.get(name).ok_or_else(Failure::internal);
         let name = member("name")?.as_str().ok_or_else(Failure::internal)?;
         let rules: Vec<&str> = calls
@@ -1342,7 +1355,10 @@ pub(super) fn endpoint_entry(
         put(&mut entry, "rules", &rules)?;
         put(&mut entry, "rituals", &rules)?;
     } else {
-        let hint = webhook_url_hint(listed.url.as_deref().ok_or_else(Failure::internal)?);
+        let hint = webhook_url_hint_for(
+            listed.url.as_deref().ok_or_else(Failure::internal)?,
+            show_path,
+        );
         let name = [listed.description.as_deref(), listed.name.as_deref()]
             .into_iter()
             .flatten()

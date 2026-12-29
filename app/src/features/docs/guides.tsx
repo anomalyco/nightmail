@@ -152,7 +152,7 @@ export const guides: Guide[] = [
           ['IMAP / SMTP clients', 'TLS before sign-in: 993 / 465, or STARTTLS 143 / 587.'],
           ['At rest (providers)', 'S3 (SSE-S3 AES-256), R2, PlanetScale Postgres.'],
           ['At rest (AES-256-GCM)', 'Webhook secrets/headers, Slack/Discord URLs, forward addresses.'],
-          ['Plain text in DB', 'Webhook URLs (last 4 chars shown); forward addresses on sent-mail and relay records.'],
+          ['Plain text in DB', 'Webhook URLs (origin and path shown to managers; query strings, capability paths and token segments masked); forward addresses on sent-mail and relay records.'],
         ]} />
         <p>No end-to-end, zero-knowledge, or BYOK encryption — {productName} reads mail for search, rules, AI decisions, forwarding and screening.</p>
       </Section>
@@ -166,7 +166,7 @@ export const guides: Guide[] = [
         <Code label="rule example">{ruleExample}</Code>
       </Section>
       <Section title="Ready-made rules">
-        <p>Pick a template in <Link to="/receiving/rules/new">Mail routing → Rules → New rule</Link>. Slack/Discord URLs are stored encrypted; webhook URLs are plain text (last 4 chars) with encrypted secrets and headers. Editing a template’s code makes it a script. AI rules are free.</p>
+        <p>Pick a template in <Link to="/receiving/rules/new">Mail routing → Rules → New rule</Link>. Slack/Discord URLs are stored encrypted; webhook URLs are plain text (query strings and token segments masked) with encrypted secrets and headers. Editing a template’s code makes it a script. AI rules are free.</p>
       </Section>
       <Section title="Writing a script">
         <p>Open <Link to="/receiving/rules/new/script">New rule → Write code</Link>. <strong>⌘↵</strong> dry-runs on recent mail; <strong>⌘S</strong> saves code, addresses and on/off state.</p>
@@ -242,7 +242,7 @@ export const guides: Guide[] = [
         <Table head={['Type', 'Call', 'Notes']} rows={[
           ['Slack', <code key="c">{endpointPayloads.slack.signature('support')}</code>, 'Encrypted URL; plain text, no mentions or previews.'],
           ['Discord', <code key="c">{endpointPayloads.discord.signature('alerts')}</code>, 'Encrypted URL; plain text, no mentions.'],
-          ['Webhook', <code key="c">{endpointPayloads.webhook.signature('crm')}</code>, <>Signed HTTPS JSON; secret shown once, URL plain text (last 4 chars). Defaults to <code>message.received</code>.</>],
+          ['Webhook', <code key="c">{endpointPayloads.webhook.signature('crm')}</code>, <>Signed HTTPS JSON; secret revealable by admins, URL plain text (query/tokens masked). Defaults to <code>message.received</code>.</>],
           ['Forward', <code key="c">{endpointPayloads.forward.signature('team')}</code>, 'Whole email with attachments; needs recipient confirmation. Encrypted address.'],
         ]} />
       </Section>
@@ -374,7 +374,7 @@ export const guides: Guide[] = [
       <Section title="Secrets">
         <ul className="docs-steps">
           <li><strong>Email events</strong> (<Link to="/settings#webhooks">Settings → Webhooks</Link>): <Link to="/docs/api/revealWebhookSecret">revealWebhookSecret</Link> or <Link to="/docs/api/rotateWebhookSecret">rotateWebhookSecret</Link>.</li>
-          <li><strong>Inbound</strong> (<Link to="/receiving?tab=destinations">Mail routing → Destinations</Link>): shown once; <Link to="/docs/api/rotateInboundWebhookSecret">rotateInboundWebhookSecret</Link> only.</li>
+          <li><strong>Inbound</strong> (<Link to="/receiving?tab=destinations">Mail routing → Destinations</Link>): <Link to="/docs/api/revealInboundWebhookSecret">revealInboundWebhookSecret</Link> or <Link to="/docs/api/rotateInboundWebhookSecret">rotateInboundWebhookSecret</Link>.</li>
         </ul>
         <p>MCP approvals can’t reveal secrets (and rotate only inbound webhooks they made). Temporary agent tokens do neither. All access is audited.</p>
       </Section>

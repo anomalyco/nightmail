@@ -206,14 +206,14 @@ In transit:
 At rest:
 
 - Our providers encrypt stored data: Amazon S3 and Cloudflare R2 hold raw mail and attachments (S3, where Amazon SES first writes received mail, with its default server-side encryption, SSE-S3, AES-256), and PlanetScale Postgres holds message text, addresses and settings.
-- On top of that, Nightmail encrypts these in its database with AES-256-GCM: webhook signing secrets and custom webhook headers, Slack and Discord URLs, and forward destination addresses. A webhook's URL is not encrypted (it is shown only as its last four characters). A forward's address is also in plain text on the sent-mail records of mail sent to it (forwards, its confirmation request, reply forwarding's test and notices) and, with reply forwarding on, on the records above.
+- On top of that, Nightmail encrypts these in its database with AES-256-GCM: webhook signing secrets and custom webhook headers, Slack and Discord URLs, and forward destination addresses. A webhook's URL is not encrypted (non-delegated managers see its origin and path with query strings, capability-bearing subdomains/paths and token-like segments masked; read-only, delegated/agent callers, support and audit logs see only the masked origin and a masked path). A forward's address is also in plain text on the sent-mail records of mail sent to it (forwards, its confirmation request, reply forwarding's test and notices) and, with reply forwarding on, on the records above.
 - Stored mail isn't end-to-end or zero-knowledge encrypted, and you can't bring your own key: Nightmail reads stored mail to search it, run rules and AI decisions, forward it and screen it.
 
 ## API, SDK and MCP
 
 The Mail routing screen is a single paginated read: `getInboundOverview` (`GET /v1/inbound/overview`) returns a page of routes merged across kinds, each with the rules that run on it and where its mail goes, plus counts per kind, the rules, up to 100 endpoints and 100 inbound webhooks (`endpointsTruncated` says when there are more; read them all with `listInboundEndpoints`, following `nextCursor`) and the domains. Each route's `to` is complete except for webhook subscribers beyond 50; then `toTruncated` is true, `toTotal` counts every target and `toMore` is the `listInboundWebhooks?addressId=…&eventType=message.received` path that lists them all. Filter with `kind` (`address`, `inbox`, `route`, `pattern`, `catch_all`, comma-separated), `origin` (address rows only: `api` or `auto`), `domain` and `q`; page with `cursor`. 
 
-Access matches the other receiving reads: members and scoped keys see only their own addresses; the full view needs a manage credential, and with an MCP sign-in (approval) an owner or admin. Over MCP it is offered exactly to the approvals REST allows. Webhook, Slack and Discord URLs are write-only: only the last four characters are returned.
+Access matches the other receiving reads: members and scoped keys see only their own addresses; the full view needs a manage credential, and with an MCP sign-in (approval) an owner or admin. Over MCP it is offered exactly to the approvals REST allows. Webhook URLs mask query strings, userinfo, fragments and token-like segments; Slack, Discord and other capability URLs mask the entire path.
 
 | Task | Operation (also the MCP tool name) |
 |---|---|

@@ -2,10 +2,11 @@ import { approvalTie, type Tie } from '../mcp/approval-ties.js';
 import { z } from '@hono/zod-openapi';
 import { eq, sql, isNull, lt, desc, and } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
+import { timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
-import { actor, lasting, WEBHOOK_CHANGE, webhookUrlHint } from '../core/access.js';
-import { unrestrictedRequired, restrictedArea, requiredOf, wrapModuleLoad, ApiError, transientDatabaseError, databaseConflict } from '../core/errors.js';
-import { digest, rowId } from '../core/http.js';
+import { actor, canViewWebhookUrlPath, lasting, WEBHOOK_CHANGE, webhookUrlHint } from '../core/access.js';
+import { denied, unrestrictedRequired, restrictedArea, requiredOf, wrapModuleLoad, ApiError, transientDatabaseError, databaseConflict } from '../core/errors.js';
+import { digest, id, rowId } from '../core/http.js';
 import { log } from '../log.js';
 import { type Actor, type Ctx, type Permission, type DbExecutor, type Runtime, type Config, type Database, withoutVerdict } from '../core/types.js';
 import { JobDeferred, noteEnqueued } from '../core/jobs.js';
@@ -13,7 +14,7 @@ import { ActionRetry, beforeSending, failedBeforeSending, ORIGIN_TLS_HOLD_MS, re
 import { webhookSecretBinding as mailboxSecretBinding } from '../mailbox/events.js';
 import { jobs } from '../db/core.js';
 import { endpoints } from '../db/mailbox.js';
-import { webhooks, type PublishedEvent, eventTypes, events, deliveries } from '../db/operations.js';
+import { webhooks, webhookSecretAudit, type PublishedEvent, eventTypes, events, deliveries } from '../db/operations.js';
 import { productName } from '../brand.js';
 import { withoutSenderId } from '../senders/paths.js';
 
@@ -38,21 +39,47 @@ export function webhookManager(c: Ctx) {
   lasting(c, WEBHOOK_CHANGE);
   return a;
 }
-// A webhook that an approval sets up, changes or rotates the signing secret of is tied to the approval, like the keys it
-// creates: it is posted to only while the approval is active (webhookJob) and is held when the approval is removed
-// (migration 198). The approval is read again here, inside the write's transaction, and held (shared lock) until the
-// write commits: a removal under way finishes first and the write is refused; one that starts later waits for the
-// write and then holds the webhook. It is taken before the webhook row, the order a removal takes the two in.
-export async function ownWebhook(c: Ctx, tx: DbExecutor, a: Actor, webhookId: string) {
+/** Shared per-workspace cap on reading back webhook signing secrets (sending and inbound alike). */
+export const REVEALS_PER_MINUTE = 10;
+/** Refuses delegated and agent-setup credentials from reading back a webhook signing secret (sending or inbound). */
+export function assertCanRevealWebhookSecret(a: Actor) {
+  if (a.credential === 'mcp' || a.credential === 'agentToken' || a.grantId || a.agentSetup)
+    throw denied('CREDENTIAL_DELEGATION_FORBIDDEN', 'Read a signing secret back from the dashboard or with an API key you created. MCP approvals, the API keys they create and agent setup keys can rotate it instead.', { permission: 'configuration', level: 'write', credential: 'notDelegated' });
+}
+export const sameStringSet = (a: readonly string[], b: readonly string[]) => {
+  const sa = new Set(a), sb = new Set(b);
+  return sa.size === sb.size && [...sa].every(v => sb.has(v));
+};
+export const sameNullableStringSet = (a: readonly string[] | null, b: readonly string[] | null) =>
+  a === null || b === null ? a === b : sameStringSet(a, b);
+/** One row in webhook_secret_audit (migration 220) for each hand-out of a signing secret. */
+export const recordWebhookSecret = (db: Pick<Database, 'insert'>, a: Actor, webhookId: string, action: 'created' | 'revealed' | 'rotated') =>
+  db.insert(webhookSecretAudit).values({ workspaceId: a.workspaceId, id: id('wsa'), webhookId, action, actorKeyId: a.keyId, credential: a.credential ?? 'apiKey', actorEmail: a.email ?? null });
+// Reads and holds (shared lock) the MCP approval behind a webhook write until the transaction commits, before locking
+// the webhook row (the order a revocation takes them in). Strictly descriptive edits hold without adding a tie.
+export async function holdWebhook(c: Ctx, tx: DbExecutor, a: Actor) {
   if (!a.grantId) return;
   const { getMcpGrantActor, approvalUse } = await wrapModuleLoad(() => import('../mcp/auth.js'));
   const grant = await getMcpGrantActor(c.env, 'mcp_' + a.grantId, a.workspaceId, tx, approvalUse(a));
   if (grant?.workspaceId !== a.workspaceId || !grant.permissions.includes('manage')) throw new ApiError(401, 'AUTH_INVALID', 'The MCP approval behind this request was revoked while it ran. Nothing was changed.');
-  await tx.execute(sql`INSERT INTO mail_grant_objects VALUES(${a.grantId},${a.workspaceId},'webhook',${webhookId}) ON CONFLICT DO NOTHING`);
+}
+/** Records a revocation tie for an approval the caller already locked with holdWebhook. */
+export async function recordWebhookTie(tx: DbExecutor, a: Actor, webhookId: string, created = false) {
+  if (!a.grantId) return;
+  await tx.execute(sql`INSERT INTO mail_grant_objects(grant_id,workspace_id,kind,resource,created) VALUES(${a.grantId},${a.workspaceId},'webhook',${webhookId},${created}) ON CONFLICT DO NOTHING`);
+}
+// A webhook that an approval creates, changes any delivery setting of, or rotates the signing secret of is tied to the
+// approval, like the keys it creates: it is posted to only while the approval is active (webhookJob) and is held when
+// the approval is revoked (migration 198).
+export async function ownWebhook(c: Ctx, tx: DbExecutor, a: Actor, webhookId: string, created = false) {
+  if (!a.grantId) return;
+  await holdWebhook(c, tx, a);
+  await recordWebhookTie(tx, a, webhookId, created);
 }
 export async function metadata(runtime: Runtime, row: typeof webhooks.$inferSelect, a: Actor, approval?: Tie | null) {
   const { encryptedSecret: _, encryptedHeaders, workspaceId: _w, reconfirm: _r, ...value } = row;
-  return { ...value, url: webhookUrlHint(value.url), headers: await webhookHeaderViews(runtime, encryptedHeaders, secretBinding(row, row.id), a.permissions.includes('manage')),
+  const manage = a.permissions.includes('manage');
+  return { ...value, url: webhookUrlHint(value.url, canViewWebhookUrlPath(a)), headers: await webhookHeaderViews(runtime, encryptedHeaders, secretBinding(row, row.id), manage),
     approval: approval === undefined ? await approvalTie(runtime, row.workspaceId, ['webhook'], row.id) : approval };
 }
 
@@ -184,6 +211,22 @@ export async function encryptWebhookHeaders(runtime: Runtime, headers: HeaderLis
 }
 async function readWebhookHeaders(runtime: Runtime, ciphertext: string | null, binding: string): Promise<{ headers: HeaderList; updatedAt: string }> {
   return ciphertext === null ? { headers: [], updatedAt: '' } : JSON.parse(await decrypt(runtime, ciphertext, `${binding}:headers`));
+}
+/** Whether a supplied header list differs from the stored encrypted headers. Fails closed (true) on decrypt errors. */
+export async function webhookHeadersChanged(runtime: Runtime, ciphertext: string | null, binding: string, next: HeaderList | undefined): Promise<boolean> {
+  if (next === undefined) return false;
+  let current: HeaderList;
+  try { current = (await readWebhookHeaders(runtime, ciphertext, binding)).headers; }
+  catch { return true; }
+  if (current.length !== next.length) return true;
+  const byName = new Map(current.map(h => [h.name.toLowerCase(), h.value]));
+  for (const h of next) {
+    const existing = byName.get(h.name.toLowerCase());
+    if (existing === undefined) return true;
+    const a = Buffer.from(existing, 'utf8'), b = Buffer.from(h.value, 'utf8');
+    if (a.length !== b.length || !timingSafeEqual(a, b)) return true;
+  }
+  return false;
 }
 export async function webhookHeaderViews(runtime: Runtime, ciphertext: string | null, binding: string, manage: boolean) {
   const { headers, updatedAt } = await readWebhookHeaders(runtime, ciphertext, binding);

@@ -196,6 +196,15 @@ pub const CONFIGURATION_WRITE_ADMIN: Required = Required {
     person: Some("admin"),
     header: "configuration=write; person=admin",
 };
+/// Reading back a webhook signing secret (delegated and agent-setup keys are refused).
+pub const CONFIGURATION_WRITE_NOT_DELEGATED: Required = Required {
+    permission: Some("configuration"),
+    level: Some("write"),
+    scope: None,
+    credential: Some("notDelegated"),
+    person: None,
+    header: "configuration=write; credential=not_delegated",
+};
 /// Workspace activity, members, invitations and billing (owner/admin area; no `permission` field).
 pub const PERSON_ADMIN: Required = Required {
     permission: None,

@@ -93,12 +93,14 @@ function WebhookDetail({ id }: { id: string }) {
   const addressQuery = useDebounced(addressSearch)
   const addresses = useAddressOptions({ search: addressQuery })
   const save = useApiMutation((api, patch: Parameters<typeof api.inbound.updateWebhook>[1]) => api.inbound.updateWebhook(id, patch), 'Webhook saved', false, invalidate.inboundWebhooks, id)
+  // Reading the secret changes nothing, so it refreshes nothing.
+  const reveal = useApiMutation((api, _: void) => api.inbound.revealWebhookSecret(id), undefined, false, false)
   const rotate = useApiMutation((api, _: void) => api.inbound.rotateWebhookSecret(id), undefined, false, invalidate.inboundWebhooks, id)
   const remove = useApiMutation((api, _: void) => api.inbound.deleteWebhook(id), 'Webhook deleted', false, invalidate.inboundWebhooks, id)
   const [input, setInput] = useState<Draft | null>(null)
   const [headers, setHeaders] = useState<HeaderDraft>(null)
   const [errors, setErrors] = useState<Record<string, string>>({})
-  const [secrets, setSecrets] = useState<WebhookSecrets | null>(null)
+  const [secrets, setSecrets] = useState<(WebhookSecrets & { revealed?: boolean }) | null>(null)
   const [confirm, setConfirm] = useState<'rotate' | 'delete' | null>(null)
   useEffect(() => { if (webhook.data && !input) setInput(draftOf(webhook.data)) }, [webhook.data, input])
   const current = webhook.data
@@ -124,9 +126,11 @@ function WebhookDetail({ id }: { id: string }) {
   return <div className="stack inbound-stack">
     <PageHeader title={current ? webhookTitle(current) : <SkeletonText width={220} lineHeight={28} />} backTo={list} actions={current && <>
       <Button onClick={() => void save.mutateAsync({ paused: !current.paused }).catch(() => undefined)} loading={save.isPending && !dirty}>{current.paused ? 'Resume' : 'Pause'}</Button>
+      <Button loading={reveal.isPending} onClick={async () => { try { const { secret, verificationToken } = await reveal.mutateAsync(); setSecrets({ secret, verificationToken, revealed: true }) } catch { /* Shown inline. */ } }}>Reveal secret</Button>
       <Button onClick={() => setConfirm('rotate')}>Rotate secret</Button>
       <Button variant="danger" onClick={() => setConfirm('delete')}>Delete</Button>
     </>} />
+    <MutationError error={reveal.error} />
     {!current || addresses.isPending || resolvedSaved.pending || deliveries.isPending ? <SkeletonText width="60%" /> : <>
       <dl className="settings-facts">
         <div><dt>Status</dt><dd><StatusBadge status={current.paused ? 'Paused' : 'Active'} tone={current.paused ? 'neutral' : 'success'} /></dd></div>
@@ -156,6 +160,6 @@ function WebhookDetail({ id }: { id: string }) {
     </>}
     <ConfirmDialog open={confirm === 'rotate'} onOpenChange={open => { if (!open) setConfirm(null) }} title="Rotate signing secret?" description="The old secret stops working at once." confirmLabel="Rotate secret" pending={rotate.isPending} onConfirm={async () => { const { secret, verificationToken } = await rotate.mutateAsync(); setSecrets({ secret, verificationToken }) }} />
     <ConfirmDialog open={confirm === 'delete'} onOpenChange={open => { if (!open) setConfirm(null) }} title="Delete this webhook?" description="Pending deliveries are dropped and addresses stop delivering to it. Events stay readable through the events API." confirmLabel="Delete webhook" danger pending={remove.isPending} onConfirm={async () => { await remove.mutateAsync(); navigate(list) }} />
-    <WebhookSecretsDialog secrets={secrets} title={secrets?.secret ? 'New signing secret' : 'Verification token'} onClose={() => setSecrets(null)} />
+    <WebhookSecretsDialog secrets={secrets} title={secrets?.revealed ? 'Signing secret' : secrets?.secret ? 'New signing secret' : 'Verification token'} description={secrets?.revealed ? `Keep it on your server: anyone with it can sign requests as ${productName}.` : undefined} revealable onClose={() => { setSecrets(null); reveal.reset() }} />
   </div>
 }

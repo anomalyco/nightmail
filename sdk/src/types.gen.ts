@@ -93,10 +93,18 @@ export type Agent = {
      */
     userEmail: string;
     /**
-     * Your own sign-in. Otherwise another member's agent that made agent tokens in this workspace (owners and admins see these).
+     * Your own sign-in. Otherwise another member's agent that made agent tokens or still has tied resources in this workspace (owners and admins see these).
      */
     own: boolean;
     status: 'active' | 'revoked' | 'expired';
+    /**
+     * Whether live keys, webhooks, endpoints, routes, rules or app passwords are still tied to this unrevoked approval (so revoking it stops them).
+     */
+    hasTiedResources: boolean;
+    /**
+     * Whether you can revoke this sign-in in Nightmail (true for your own unrevoked approvals; false for revoked, legacy retired, or another member's approvals).
+     */
+    revocable: boolean;
     /**
      * What the sign-in was approved for, before your role in each workspace narrows it.
      */
@@ -274,19 +282,19 @@ export type ApiKeyAccess = {
 };
 
 /**
- * Set when this is tied to MCP approvals: created, or for a webhook set up or changed, over MCP with a person’s sign-in or with a key that is tied. It works only while every one of them is active. Null: it lasts, not tied to any approval.
+ * Set when this is tied to MCP approvals: created, or for a webhook repointed or re-keyed, over MCP with a person’s sign-in or with a key that is tied. It keeps working past the sign-in’s 30/90-day expiry and stops only when an owning approval is revoked or its person loses owner/admin manage access. Null: not tied to any approval.
  */
 export type ApprovalTie = {
     /**
-     * Every approval that owns it is active, so a key is accepted and a webhook is delivered to. False: a key is refused and a webhook is not delivered to until all of them are active again.
+     * Every approval that owns it is active (not revoked, with manage, and its person an owner or admin here), so a key is accepted and a webhook is delivered to. False: a key is refused and a webhook is not delivered to until all of them are active again.
      */
     active: boolean;
     /**
-     * The earliest end among its owners: when it stops working unless their agents connect again before then.
+     * The earliest MCP sign-in expiry among its owners (30 days idle, 90 days max). Tied resources keep working past this time until an owning approval is revoked or loses owner/admin manage access.
      */
     endsAt: string;
     /**
-     * Each approval that owns it, by ID. A key has one; a webhook has one for each approval that set it up or changed it.
+     * Each approval that owns it, by ID. A key has one; a webhook has one for each approval that created it, changed any delivery setting (beyond name/description), or rotated its secret.
      */
     owners: Array<ApprovalOwner>;
 } | null;
@@ -297,11 +305,11 @@ export type ApprovalOwner = {
      */
     id: string;
     /**
-     * When this approval ends: 30 days after its agent last connected, and no later than 90 days after the person approved the agent. Each connection moves it later, up to that limit; removing the approval ends it at once.
+     * When this MCP sign-in itself expires without reconnecting (30 days after the agent last connected, at most 90 days after approval). Tied resources keep working past this time until the approval is revoked or its person loses owner/admin access.
      */
     endsAt: string;
     /**
-     * This approval is active: not revoked or ended, with the manage scope, and its person an owner or admin here.
+     * This approval is active for tied resources: not revoked, with the manage scope, and its person an owner or admin here.
      */
     active: boolean;
 };
@@ -2266,7 +2274,7 @@ export type SendEmailInput = {
      */
     senderId?: string;
     /**
-     * Track a conversation through this receivable address. Use explicit subject and text/html. Requires unrestricted manage permission; Reply-To must belong to the address, and From may be any allowed sender address on the workspace.
+     * Track a conversation through this receivable address. Use explicit subject and text/html. Requires unrestricted manage permission or a workspace API key with send permission covering the address domain (persistent inboxes still require an owner/admin, unrestricted manage key, or owner/admin MCP sign-in); Reply-To must belong to the address, and From may be any allowed sender address on the workspace.
      */
     replyAddressId?: string;
     /**
@@ -4154,7 +4162,7 @@ export type WebhookPage = {
 export type Webhook = {
     id: string;
     /**
-     * Write-only HTTPS endpoint. Only the last four characters are shown; omit url on update to keep the saved URL.
+     * Masked HTTPS endpoint URL. Non-delegated managers see the origin and path with query strings, fragments, userinfo, capability-bearing subdomains/paths (such as Slack, Discord, Zapier, Pipedream and tunnel hosts) and token-like path segments masked; read-only and delegated/agent callers see only the (masked) origin and a masked path. Omit url on update to keep the saved URL.
      */
     url: string;
     description: string;
@@ -5202,7 +5210,7 @@ export type Endpoint = {
      */
     call: string;
     /**
-     * Where it delivers. Slack, Discord and webhook URLs are write-only; only the last four characters are shown.
+     * Where it delivers. Webhook URLs show origin and path with query strings and token-like segments masked; Slack, Discord and other capability URLs mask the path; forwards show the address.
      */
     target: string;
     policy: EndpointPolicy;
@@ -7006,7 +7014,7 @@ export type InboundOverviewTarget = {
      */
     name: string;
     /**
-     * Where it delivers. Webhook, Slack and Discord URLs are write-only; only the last four characters are shown.
+     * Where it delivers. Webhook URLs show origin and path with query strings and token-like segments masked; Slack, Discord and other capability URLs mask the path.
      */
     detail: string | null;
     /**
@@ -7032,7 +7040,7 @@ export type InboundOverviewEndpoint = {
     type: 'webhook' | 'slack' | 'discord' | 'forward';
     status: 'ready' | 'pending' | 'expired' | 'declined' | 'paused';
     /**
-     * Where it delivers; URLs are write-only (last four characters).
+     * Where it delivers; webhook URLs mask query strings and token-like segments, and capability URLs mask the path.
      */
     target: string;
     /**
@@ -7265,7 +7273,7 @@ export type InboundWebhookSecret = InboundWebhook & {
 export type InboundWebhook = {
     id: string;
     /**
-     * Write-only HTTPS endpoint. Only the last four characters are shown; omit url on update to keep the saved URL.
+     * Masked HTTPS endpoint URL. Non-delegated managers see the origin and path with query strings, fragments, userinfo, capability-bearing subdomains/paths (such as Slack, Discord, Zapier, Pipedream and tunnel hosts) and token-like path segments masked; read-only and delegated/agent callers see only the (masked) origin and a masked path. Omit url on update to keep the saved URL.
      */
     url: string;
     description: string;
@@ -7448,6 +7456,14 @@ export type RedeliverInboundMessage = {
      * A webhook ID: redeliver to that webhook only.
      */
     destination?: string;
+};
+
+export type InboundWebhookRevealedSecret = {
+    secret: string;
+    /**
+     * inbound format: the X-Webhook-Verification-Token value.
+     */
+    verificationToken?: string;
 };
 
 export type InboundWebhookRotatedSecret = {
@@ -8352,7 +8368,7 @@ export type ListAgentsData = {
     path?: never;
     query?: {
         /**
-         * Also list revoked and expired sign-ins and tokens.
+         * Also list revoked sign-ins, expired sign-ins without live tied resources, and inactive tokens.
          */
         includeInactive?: 'true' | 'false';
     };
@@ -28774,6 +28790,73 @@ export type RedeliverInboundMessageResponses = {
 };
 
 export type RedeliverInboundMessageResponse = RedeliverInboundMessageResponses[keyof RedeliverInboundMessageResponses];
+
+export type RevealInboundWebhookSecretData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/v1/inbound/webhooks/{id}/secret';
+};
+
+export type RevealInboundWebhookSecretErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type RevealInboundWebhookSecretError = RevealInboundWebhookSecretErrors[keyof RevealInboundWebhookSecretErrors];
+
+export type RevealInboundWebhookSecretResponses = {
+    /**
+     * Success
+     */
+    200: InboundWebhookRevealedSecret;
+};
+
+export type RevealInboundWebhookSecretResponse = RevealInboundWebhookSecretResponses[keyof RevealInboundWebhookSecretResponses];
 
 export type RotateInboundWebhookSecretData = {
     body?: never;

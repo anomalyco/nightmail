@@ -1887,8 +1887,8 @@ async fn remove_subdomain(
 // ---------- PATCH /v1/inbound/addresses/{addressId} ----------
 
 /// updateInboundAddress without aliases or rules. A persistent inbox takes an address's edits except `sendLimits`,
-/// and only from the workspace itself (never an agent's key); an address with no expiry gets an `address.update`
-/// audit row.
+/// from any unrestricted manage key (including an agent setup key; approval-backed keys pass through); an address
+/// with no expiry gets an `address.update` audit row.
 async fn update_address(
     tx: &mut WriteTx<'_>,
     key: &AuthenticatedKey,
@@ -1911,7 +1911,7 @@ async fn update_address(
         let persistent = unexpiring
             && column::<bool>(row, "unending")?
             && column::<String>(row, "retention_mode")? == "forever";
-        if !persistent || key.row.agent_setup {
+        if !persistent {
             return Err(Failure::new(
                 StatusCode::CONFLICT,
                 "MANAGED_INBOX",

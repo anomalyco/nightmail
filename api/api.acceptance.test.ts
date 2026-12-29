@@ -450,6 +450,7 @@ test('origin edge gates reads mode to the 70 granted reads, allows active-mode w
   assert.equal(forwarded('/v1/emails/send', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode excludes hosted sends');
   assert.equal(forwarded('/v1/webhooks', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode keeps POST /v1/webhooks on the Worker until origin rollout');
   assert.equal(forwarded('/v1/webhooks/wh_1', { method: 'PATCH', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode keeps PATCH /v1/webhooks/:id on the Worker until origin rollout');
+  assert.equal(forwarded('/v1/webhooks/wh_1/secret', { method: 'GET' }, ownedEnv), undefined, 'owned mode keeps GET /v1/webhooks/:id/secret on the Worker until origin rollout');
   assert.equal(forwarded('/v1/emails/check', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/emails/check`, 'owned mode routes checkEmail to origin');
   assert.equal(forwarded('/v1/emails/preview', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/emails/preview`, 'owned mode routes previewEmail to origin');
   assert.equal(forwarded('/v1/rules/test', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/rules/test`, 'owned mode routes testRules to origin');
@@ -2837,7 +2838,7 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
   for(const name of ['listEmails','getEmail','getEmailContent','getEmailDetail','listEmailEvents','listWebhookDeliveries','getWebhookDelivery','previewEmail','listLogs','testRouting','testRules','listInboundMessages','getInboundMessage','getInboundThread'])assert.equal(catalog.get(name)?.untrustedContent,true,name);
   for(const op of catalog.values()){assert.ok((TOOLSETS as readonly string[]).includes(op.toolset),op.tool.name);assert.equal(op.tool.outputSchema?.type,'object',op.tool.name);assert.match(op.tool.name,/^[a-z][A-Za-z]+$/,op.tool.name)}
   // Internal routes (operators and support grants) are never tools, whatever their security scheme.
-  const bearer=Object.entries(spec.paths??{}).filter(([path])=>!/^\/v1\/(?:support|operator)\//.test(path)).flatMap(([,item])=>Object.values(item??{})).filter((o:Json)=>o?.security?.some((s:Json)=>s.bearerAuth)&&!o.operationId.endsWith('Ritual')&&!/Ritual[A-Z]|Rituals|OmenOptIns/.test(o.operationId)&&!['receiveSesSnsEvent','revealWebhookSecret','downloadInboundAttachment','getRuleVersion','createBillingTopUp','updateBillingAutoRecharge','createBillingCardSetup','deleteBillingPaymentMethod','bindMcpConnection','listAgents','revokeAgent'].includes(o.operationId)).map((o:Json)=>o.operationId as string);
+  const bearer=Object.entries(spec.paths??{}).filter(([path])=>!/^\/v1\/(?:support|operator)\//.test(path)).flatMap(([,item])=>Object.values(item??{})).filter((o:Json)=>o?.security?.some((s:Json)=>s.bearerAuth)&&!o.operationId.endsWith('Ritual')&&!/Ritual[A-Z]|Rituals|OmenOptIns/.test(o.operationId)&&!['receiveSesSnsEvent','revealWebhookSecret','revealInboundWebhookSecret','downloadInboundAttachment','getRuleVersion','createBillingTopUp','updateBillingAutoRecharge','createBillingCardSetup','deleteBillingPaymentMethod','bindMcpConnection','listAgents','revokeAgent'].includes(o.operationId)).map((o:Json)=>o.operationId as string);
   // Members, invitations and Activity are session routes that an owner's or admin's own sign-in also calls (core/access.ts memberAdminRoute).
   assert.deepEqual([...catalog.keys()].sort(), [...bearer,'waitForMessage','listWorkspaceMembers','listWorkspaceInvitations','createWorkspaceInvitation','revokeWorkspaceInvitation','listActivity'].sort());
   const { resourceTools, resourceInventory, listedTool } = await import('./src/mcp/resources.js'), { workspaceTools, workspaceResource } = await import('./src/mcp/server.js');
@@ -2893,6 +2894,13 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
   for (const tool of [...plain, ...[...catalog.values()].map(op=>op.tool)]) assert.ok(tool.description && tool.description.length <= 400, tool.name);
   // Campaign delivery controls are owner/admin only; MCP listings follow REST, so a member's grant is never offered them.
   for (const name of ['sendCampaign', 'scheduleCampaign', 'unscheduleCampaign', 'rescheduleCampaign', 'pauseCampaign', 'resumeCampaign', 'setCampaignPacing', 'cancelCampaign']) assert.equal(catalog.get(name)?.ownerOnly, true, name);
+  // Low-risk writes omit confirm while keeping idempotencyKey; sending, destructive and high-impact writes require confirm.
+  for (const name of ['verifyDomain', 'checkInboundDomain', 'previewContactImport', 'createCampaign', 'updateCampaign', 'createCampaignTemplate', 'updateInboxMessage', 'copyInboxMessage', 'updateInboundThread', 'createSegment', 'createFlow', 'updateFlowDraft', 'planAudienceMutation', 'sendFeedback']) {
+    const op = catalog.get(name)!; assert.equal(op.confirm, false, name); assert.equal(op.tool.inputSchema.properties?.confirm, undefined, name); assert.ok(op.tool.inputSchema.properties?.idempotencyKey, `${name} keeps idempotencyKey`);
+  }
+  for (const name of ['sendEmail', 'sendEmailBatch', 'sendCampaign', 'scheduleCampaign', 'testCampaign', 'createInboundThread', 'replyToInboundThread', 'createInbox', 'updateInbox', 'moveInboxMessage', 'simulateInboxMessage', 'importTemplateImage', 'createContact', 'addListMembers', 'updateSegment', 'deleteContact', 'deleteInbox', 'deleteDomain', 'createApiKey', 'revokeApiKey', 'createAgentToken', 'createWebhook', 'updateWebhook', 'rotateWebhookSecret', 'rotateInboundWebhookSecret', 'createEndpoint', 'updateEndpoint', 'updateContact', 'updateContactConsent', 'createTopic', 'applyAudiencePlan', 'commitContactImport', 'createBillingTopUpLink', 'identifyContact', 'trackAppEvent']) {
+    const op = catalog.get(name)!; assert.equal(op.confirm, true, name); assert.ok(op.tool.inputSchema.required?.includes('confirm'), name);
+  }
 });
 /**
  * What a tool's input schema must be for the model APIs agents run on to accept it, as their documentation and error
@@ -3596,7 +3604,8 @@ test('event webhooks: only 408, 429 and 5xx answers are retried, each retry wait
     AUTH_ALLOWED_SUBJECTS: AUTH_SUBJECT, PUBLIC_URL: PUBLIC_ORIGIN, DEFAULT_SES_REGION: REGION, ENABLE_LIVE_SES: 'false', S3_BUCKET: 'synthetic-webhook-fixture', S3_ACCESS_KEY_ID: 'synthetic-storage-id', S3_SECRET_ACCESS_KEY: 'synthetic-storage-secret' });
   cleanup(t, instance.close);
   const runtime = instance.runtime, wid = unique('hook-workspace');
-  // No delivery here touches the database: the claim is given, and the settlement is handed back unwritten.
+  // No delivery here touches the database: the claim is given, the pre-post fence is stubbed open, and the settlement is handed back unwritten.
+  t.mock.method(runtime.db, 'execute', async () => ({ rows: [{ paused: false, reconfirm: false, current: true, stale: false, allowed: true }] }));
   const answers: { status: number; retryAfter?: string }[] = [];
   let posts = 0;
   runtime.webhookFetch = async () => { posts++; return answers.shift()!; };
@@ -6071,7 +6080,7 @@ test('MCP cutover expires legacy approvals and tokens but keeps the objects they
     for(const table of ['oauth_access_token','oauth_refresh_token']) await db.query(`INSERT INTO ${table}(id,token,user_id,client_id,scopes,created_at,expires_at) VALUES('id','fixture',$1,'legacy-client','{bane:read}',now(),now()+interval '1 day')`,[manager.userId]);
     await db.query("INSERT INTO agent_tokens(id,workspace_id,grant_id,permissions,domains,purpose,expires_at) VALUES('agent','default','mcp_consent','[\"read\"]','[]','fixture',now()+interval '1 day')");
     await db.query("INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) SELECT k,'default',k,k,k,'[\"read\"]','[]' FROM unnest(ARRAY['derived','independent']) k");
-    await db.query("INSERT INTO mail_grant_objects VALUES('consent','default','api_key','derived')");
+    await db.query("INSERT INTO mail_grant_objects(grant_id,workspace_id,kind,resource,created) VALUES('consent','default','api_key','derived',true)");
     const migrate=await readFile(new URL('./migrations/276_expire_mcp_legacy.sql',import.meta.url),'utf8');
     await db.query(migrate);await db.query(migrate);
     assert.equal((await db.query('SELECT FROM oauth_client WHERE NOT disabled')).rowCount,0);
@@ -9657,6 +9666,9 @@ describe('Agent setup: a setup token in the copied prompt, and the device flow',
       }
       error(await request('GET', '/v1/workspaces/current/members', agent.key), 403, 'DASHBOARD_AUTH_REQUIRED');
       error(await request('POST', '/v1/agent/setup-tokens', agent.key), 403, 'DASHBOARD_AUTH_REQUIRED');
+      // Agent setup keys cannot read back webhook signing secrets (sending or inbound).
+      for (const secretPath of ['/v1/webhooks/wh_missing/secret', '/v1/inbound/webhooks/mwh_missing/secret'])
+        error(await request('GET', secretPath, agent.key), 403, 'CREDENTIAL_DELEGATION_FORBIDDEN');
       // Over MCP the same key is listed neither keys nor billing.
       const tools = ok(await request('POST', '/mcp?codemode=false', agent.key, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' })).result.tools.map((tool: Json) => tool.name);
       assert.ok(tools.includes('createInbox') && tools.includes('sendEmail'), tools.join());
@@ -10456,7 +10468,7 @@ describe('Hosted MCP OAuth and tools', () => {
     // It also states what the action needs, as the OpenAPI document does.
     assert.deepEqual(fullSchema.permission, { permission: 'audience', level: 'read', scope: 'workspace', text: 'Needs Audience & content: read on the whole workspace.' });
     for (const name of ['sendEmail', 'sendEmailBatch', 'createInbox', 'waitForMessage', 'getInboxMessage', 'listInboundThreads', 'createInboundThread', 'replyToInboundThread', 'discoverRegion', 'configureRegion', 'provisionRegion', 'listApiKeys', 'createApiKey', 'revokeApiKey', 'getWorkspaceSettings', 'updateWorkspaceSettings', 'getCampaignState', 'rotateWebhookSecret']) assert.ok(tools.has(name), name);
-    assert.ok(!tools.has('revealWebhookSecret'), 'A signing secret is never read back through MCP.');
+    assert.ok(!tools.has('revealWebhookSecret') && !tools.has('revealInboundWebhookSecret'), 'A signing secret is never read back through MCP.');
     assert.doesNotMatch(JSON.stringify(tools.get('sendCampaign')!.inputSchema), /reviewId/);
     assert.deepEqual(Object.keys(tools.get('previewCampaign')!.inputSchema.properties), ['campaignId', 'workspace']);
     const context = await callTool(token, 'getCurrentIdentity');
@@ -10628,7 +10640,7 @@ describe('Hosted MCP OAuth and tools', () => {
         for (const [method, suffix, input] of [['PATCH', '', { url: 'https://example.org/synthetic-events' }], ['PATCH', '', { paused: false }], ['GET', '/secret', undefined], ['POST', '/rotate-secret', undefined], ['DELETE', '', undefined]] as const)
           error(await http(method, `${path}/${owned.id}${suffix}`, managed.token, input), 403, 'CREDENTIAL_DELEGATION_FORBIDDEN');
         const read = ok(await http('GET', `${path}/${owned.id}`, managed.token));
-        assert.equal(read.url, '••••' + body.url.slice(-4)); assert.equal(read.paused, true);
+        assert.equal(read.url, 'https://example.com/••••ents'); assert.equal(read.paused, true);
         ok(await http('GET', `${path}/${owned.id}/deliveries`, managed.token));
         assert.equal(typeof ok(await http('GET', `${path}/${owned.id}/secret`, MANAGER)).secret, 'string');
       } finally { ok(await http('DELETE', `${path}/${owned.id}`, MANAGER)); }
@@ -10638,7 +10650,7 @@ describe('Hosted MCP OAuth and tools', () => {
       for(const fields of [{},{format:'inbound'},{include:['message','raw']}])error(await http('POST',path,managed.token,{url,...fields},headers),403,'CREDENTIAL_DELEGATION_FORBIDDEN');
       const owned=ok(await http('POST',path,MANAGER,{url,format:'inbound',paused:true},headers),201);
       error(await http('PATCH',`${path}/${owned.id}`,managed.token,{url:'https://example.org/synthetic'},headers),403,'CREDENTIAL_DELEGATION_FORBIDDEN');
-      assert.equal(ok(await http('GET',`${path}/${owned.id}`,MANAGER,undefined,headers)).url,'••••'+url.slice(-4));ok(await http('DELETE',`${path}/${owned.id}`,MANAGER,undefined,headers));
+      assert.equal(ok(await http('GET',`${path}/${owned.id}`,MANAGER,undefined,headers)).url,url);ok(await http('DELETE',`${path}/${owned.id}`,MANAGER,undefined,headers));
     });
     await t.test('a temporary manage token reads and previews receiving configuration but makes no lasting change, routes included', async () => {
       // Its own token: the shared one above lasts 30 seconds. Every refusal is the same rule (lasting in core/access.ts) and code.
@@ -10701,23 +10713,46 @@ describe('Hosted MCP OAuth and tools', () => {
       // The OAuth approval, an API key it created and a temporary agent token, all with manage, can't read the secret back.
       const grantKey = await callTool(token, 'createApiKey', { confirm: true, body: { name: 'reveal fixture', permissions: ['manage'] } }, 201); secrets.add(grantKey.secret);
       cleanup(t, async () => { ok(await http('POST', `/v1/api-keys/${grantKey.id}/revoke`, MANAGER), [200, 204]); });
+      const inboundHook = await resource(t, MANAGER, '/v1/inbound/webhooks', { url: `https://example.com/hooks/${unique('inb-reveal')}`, format: 'inbound', paused: true }), inboundPath = `/v1/inbound/webhooks/${inboundHook.id}/secret`;
       const viaMcp = await rpc(token, 'tools/call', { name: 'revealWebhookSecret', arguments: { webhookId: hook.id } });
       assert.equal(viaMcp.structuredContent?.error?.code, 'TOOL_UNAVAILABLE', 'An MCP approval must not read a signing secret back.');
-      for (const credential of [managed.token, grantKey.secret]) error(await http('GET', path, credential), 403, 'CREDENTIAL_DELEGATION_FORBIDDEN');
+      const inboundViaMcp = await rpc(token, 'tools/call', { name: 'revealInboundWebhookSecret', arguments: { webhookId: inboundHook.id } });
+      assert.equal(inboundViaMcp.structuredContent?.error?.code, 'TOOL_UNAVAILABLE', 'An MCP approval must not read an inbound signing secret back.');
+      for (const credential of [managed.token, grantKey.secret]) {
+        error(await http('GET', path, credential), 403, 'CREDENTIAL_DELEGATION_FORBIDDEN');
+        error(await http('GET', inboundPath, credential), 403, 'CREDENTIAL_DELEGATION_FORBIDDEN');
+      }
       // Rotation stays available to the approval (the receiver breaks until it is updated, so it is visible). The owner's
-      // session and an API key the owner made read the new secret.
+      // session and an API key the owner made read the new secret (and inbound format's verificationToken).
       const rotated = await callTool(token, 'rotateWebhookSecret', { webhookId: hook.id, confirm: true });
       assert.equal(ok(await http('GET', path, MANAGER)).secret, rotated.secret);
       assert.equal(ok(await http('GET', path, ownKey.secret)).secret, rotated.secret);
+      const inboundReveal = await http('GET', inboundPath, MANAGER);
+      assert.match(inboundReveal.headers.get('cache-control') ?? '', /no-store/);
+      assert.deepEqual(ok(inboundReveal), { secret: inboundHook.secret, verificationToken: inboundHook.verificationToken });
+      assert.deepEqual(ok(await http('GET', inboundPath, ownKey.secret)), { secret: inboundHook.secret, verificationToken: inboundHook.verificationToken });
       // Each hand-out of the secret is recorded with the credential, the webhook and the time.
       const audit = (await db.query('SELECT action, actor_key_id, credential FROM webhook_secret_audit WHERE workspace_id = $1 AND webhook_id = $2 ORDER BY created_at, id', [wid, hook.id])).rows;
       assert.deepEqual(audit.map(row => [row.action, row.actor_key_id, row.credential]), [['created', owner, 'dashboard'], ['rotated', 'mcp_' + consentId, 'mcp'], ['revealed', owner, 'dashboard'], ['revealed', ownKey.id, 'apiKey']]);
-      // A workspace reads secrets back at most 10 times a minute; a refused read records nothing.
+      const inboundAudit = (await db.query('SELECT action, actor_key_id, credential FROM webhook_secret_audit WHERE workspace_id = $1 AND webhook_id = $2 ORDER BY created_at, id', [wid, inboundHook.id])).rows;
+      assert.deepEqual(inboundAudit.map(row => [row.action, row.actor_key_id, row.credential]), [['revealed', owner, 'dashboard'], ['revealed', ownKey.id, 'apiKey']]);
+      const inbTrail = (await db.query("SELECT summary->>'url' AS url FROM audit_events WHERE workspace_id = $1 AND action = 'inbound_webhook.secret_reveal' AND target_id = $2", [wid, inboundHook.id])).rows;
+      assert.equal(inbTrail.length, 2);
+      assert.ok(inbTrail.every(r => r.url.startsWith('https://example.com/••••') && !r.url.includes('/hooks/')), 'Reveal audit summary masks URL path.');
+      const setupKey = await keyFixture(t);
+      await db.query('UPDATE api_keys SET agent_setup_id = $2 WHERE id = $1', [setupKey.id, unique('ags')]);
+      error(await http('GET', path, setupKey.secret), 403, 'CREDENTIAL_DELEGATION_FORBIDDEN');
+      error(await http('GET', inboundPath, setupKey.secret), 403, 'CREDENTIAL_DELEGATION_FORBIDDEN');
+      assert.ok(ok(await http('GET', `/v1/webhooks/${hook.id}`, setupKey.secret)).url.startsWith('https://example.com/••••'));
+      // A workspace reads secrets back at most 10 times a minute across sending and inbound webhooks; a refused read records nothing.
       await db.query(`INSERT INTO api_request_budgets(workspace_id, key_id, window_start, used) VALUES ($1, 'webhook-secret:reveal', date_trunc('minute', now()) + interval '1 minute', 10)
         ON CONFLICT (workspace_id, key_id) DO UPDATE SET used = 10, window_start = excluded.window_start`, [wid]);
-      try { error(await http('GET', path, MANAGER), 429, 'REVEAL_RATE_LIMITED'); }
-      finally { await db.query("DELETE FROM api_request_budgets WHERE workspace_id = $1 AND key_id = 'webhook-secret:reveal'", [wid]); }
+      try {
+        error(await http('GET', path, MANAGER), 429, 'REVEAL_RATE_LIMITED');
+        error(await http('GET', inboundPath, MANAGER), 429, 'REVEAL_RATE_LIMITED');
+      } finally { await db.query("DELETE FROM api_request_budgets WHERE workspace_id = $1 AND key_id = 'webhook-secret:reveal'", [wid]); }
       assert.equal((await db.query("SELECT count(*)::int AS n FROM webhook_secret_audit WHERE webhook_id = $1 AND action = 'revealed'", [hook.id])).rows[0].n, 2);
+      assert.equal((await db.query("SELECT count(*)::int AS n FROM webhook_secret_audit WHERE webhook_id = $1 AND action = 'revealed'", [inboundHook.id])).rows[0].n, 2);
     });
     const trackedTokens = page(await http('GET', '/v1/agent-tokens?includeInactive=true', MANAGER, undefined, { 'x-bane-environment': 'live' }));
     assert.ok(trackedTokens.some(row => row.id === temporary.id && row.purpose === 'Synthetic acceptance script'));
@@ -11429,7 +11464,7 @@ describe('Hosted MCP OAuth and tools', () => {
         // tear witness (recheck of #51): with receiving (an owner) but no manage, mailbox administration was listed although
         // mailboxAuth (actorMailAccess) refuses it. Every GET must be listed exactly when REST, as this grant, does not refuse it.
         const receiving=await listed(true);
-        for(const name of ['listInboundAddresses','listInboundDomains','getInboundScanPolicy','listInboundWebhooks','listInboxes','revealWebhookSecret'])assert.ok(!receiving.has(name),name);
+        for(const name of ['listInboundAddresses','listInboundDomains','getInboundScanPolicy','listInboundWebhooks','listInboxes','revealWebhookSecret','revealInboundWebhookSecret'])assert.ok(!receiving.has(name),name);
         assert.ok(receiving.has('getRouting')&&receiving.has('getRules')&&receiving.has('sendEmail'));
         const [{createApp,createOpenApiApp},{buildMcpCatalog},{dispatchAsActor},{getMcpGrantActor}]=await Promise.all([import('./src/app.js'),import('./src/mcp/catalog.js'),import('./src/auth/keys.js'),import('./src/mcp/auth.js')]);
         const api=await createOpenApiApp(),spec=api.getOpenAPI31Document({openapi:'3.1.0',info:{title: 'Nightmail API',version:'0'}}) as Json,app=createApp();
@@ -11852,11 +11887,13 @@ describe('Hosted MCP OAuth and tools', () => {
       for (const body of [{ type: 'webhook', name: 'helpdesk', url: 'https://example.com/hooks/helpdesk' }, { type: 'slack', name: 'alerts', url: slack }, { type: 'forward', name: 'escalate', address: `ops@${domain}`, preverify: true }])
         await tool('createEndpoint', { body });
       ok(await local('POST', '/v1/endpoints', { type: 'webhook', name: 'untouched', url: 'https://example.com/hooks/untouched' }), 201);
-      const refused = async (name: string, args: Json) => { const r = ok(await request('POST', '/mcp?codemode=true', token, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { confirm: true, ...args } } }, rpcHeaders)).result; assert.equal(r.isError, true, name); assert.match(JSON.stringify(r), /ENDPOINT_NOT_OWNED/, name); };
+      // An API key created by an MCP approval stays restricted to endpoints that approval created (ENDPOINT_NOT_OWNED),
+      // while the owner/admin's own MCP sign-in may test and edit workspace endpoints (matching updateApiKey).
+      const grantKey = ok(await request('POST', '/mcp?codemode=true', token, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'createApiKey', arguments: { confirm: true, body: { name: 'endpoint-owner-key', permissions: ['manage'] } } } }, rpcHeaders)).result.structuredContent.secret as string;
+      secrets.add(grantKey);
+      const refused = async (name: string, args: Json) => { const r = ok(await request('POST', '/mcp?codemode=true', grantKey, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { confirm: true, ...args } } }, rpcHeaders)).result; assert.equal(r.isError, true, name); assert.match(JSON.stringify(r), /ENDPOINT_NOT_OWNED/, name); };
       await refused('updateEndpoint', { name: 'untouched', body: { url: 'https://example.net/hooks/stolen' } });
       await refused('deleteEndpoint', { name: 'untouched' });
-      // The same endpoint by its ID through the webhooks API: there too the approval may not move, change, delete or
-      // re-key a person's named endpoint.
       const untouched = (ok(await local('GET', '/v1/inbound/webhooks')).data as Json[]).find(h => h.key === 'untouched')!;
       await refused('updateInboundWebhook', { webhookId: untouched.id, body: { url: 'https://example.net/hooks/stolen' } });
       await refused('updateInboundWebhook', { webhookId: untouched.id, body: { description: 'Events' } });
@@ -11865,9 +11902,6 @@ describe('Hosted MCP OAuth and tools', () => {
       assert.deepEqual((await db.query('SELECT url,paused FROM mailbox_webhooks WHERE id=$1', [untouched.id])).rows, [{ url: 'https://example.com/hooks/untouched', paused: false }]);
       assert.equal((await db.query("SELECT FROM mail_grant_objects WHERE kind='endpoint' AND resource=$1", [untouched.id])).rowCount, 0, 'A refused change holds nothing.');
       const hook = ok(await local('POST', '/v1/inbound/webhooks', { url: 'https://example.com/hooks/events' }), 201);
-      // A person's webhook with no name is theirs as a named one is: no change (one to the inbound format rotates and returns
-      // its secret, and any change would count as the approval's), delete, rotation or test signed with its secret. Nor a
-      // test of a person's named one, by ID to another URL or by name.
       await refused('updateInboundWebhook', { webhookId: hook.id, body: { description: 'Events' } });
       await refused('updateInboundWebhook', { webhookId: hook.id, body: { format: 'inbound' } });
       await refused('deleteInboundWebhook', { webhookId: hook.id });
@@ -11876,17 +11910,36 @@ describe('Hosted MCP OAuth and tools', () => {
       await refused('testInboundWebhook', { webhookId: untouched.id, body: { overrideUrl: 'https://example.com/hooks/probe' } });
       await refused('testEndpoint', { name: 'untouched' });
       assert.equal((await db.query("SELECT FROM mail_grant_objects WHERE kind='endpoint' AND resource=$1", [hook.id])).rowCount, 0, 'A refused change holds nothing.');
-      // Its own webhooks, named or not, it tests, changes, re-keys and deletes.
+      // Delegated MCP sign-ins see only the masked path on endpoints.
+      const mcpEndpoint = ok(await request('POST', '/mcp?codemode=true', token, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'getEndpoint', arguments: { name: 'untouched' } } }, rpcHeaders)).result;
+      assert.equal(mcpEndpoint.structuredContent.target, 'https://example.com/••••ched');
+      // The owner's own MCP sign-in may edit strictly descriptive fields (or submit unchanged values) without tying,
+      // while any delivery-affecting change ties with created = false (never granting creator ownership to a derived key).
+      await tool('updateInboundWebhook', { webhookId: hook.id, body: { name: 'Events hook', description: 'Events', paused: false, format: 'nightmail', url: 'https://example.com/hooks/events', headers: [] } });
+      assert.equal((await db.query("SELECT FROM mail_grant_objects WHERE kind='endpoint' AND resource=$1", [hook.id])).rowCount, 0, 'Descriptive and unchanged edits do not tie an existing webhook.');
+      await tool('updateEndpoint', { name: 'untouched', body: { type: 'webhook', paused: false } });
+      assert.equal((await db.query("SELECT FROM mail_grant_objects WHERE kind='endpoint' AND resource=$1", [untouched.id])).rowCount, 0, 'Unchanged type/paused does not tie an existing endpoint.');
+      const repointed = ok(await local('POST', '/v1/inbound/webhooks', { url: 'https://example.com/hooks/repointed-before' }), 201);
+      await tool('updateInboundWebhook', { webhookId: repointed.id, body: { url: 'https://example.com/hooks/repointed-after' } });
+      assert.deepEqual((await db.query("SELECT created FROM mail_grant_objects WHERE kind='endpoint' AND resource=$1", [repointed.id])).rows, [{ created: false }], 'Repointing ties as editor, not creator.');
+      await refused('updateInboundWebhook', { webhookId: repointed.id, body: { description: 'derived still blocked' } });
+      await refused('deleteInboundWebhook', { webhookId: repointed.id });
+      const widened = ok(await local('POST', '/v1/inbound/webhooks', { url: 'https://example.com/hooks/widened', paused: true }), 201);
+      await tool('updateInboundWebhook', { webhookId: widened.id, body: { paused: false, include: ['message'] } });
+      assert.deepEqual((await db.query("SELECT created FROM mail_grant_objects WHERE kind='endpoint' AND resource=$1", [widened.id])).rows, [{ created: false }], 'Resuming/widening payload ties as editor.');
+      // The owner's MCP sign-in tests dashboard and own webhooks, and re-keys/deletes its own.
       const transport = runtime.webhookFetch, posted: string[] = [];
       runtime.webhookFetch = async url => { posted.push(url); return { status: 204 }; };
       const ownHook = async (url: string) => { await tool('createInboundWebhook', { body: { url } }); return (await db.query('SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND url=$2', [wid, url])).rows[0].id as string; };
       const own = await ownHook('https://example.com/hooks/approval-own'), spare = await ownHook('https://example.com/hooks/approval-spare');
       try {
+        await tool('testInboundWebhook', { webhookId: hook.id, body: {} });
+        await tool('testEndpoint', { name: 'untouched' });
         await tool('testInboundWebhook', { webhookId: own, body: {} });
         await tool('testEndpoint', { name: 'helpdesk' });
         await tool('rotateInboundWebhookSecret', { webhookId: own });
         await tool('deleteInboundWebhook', { webhookId: spare });
-        assert.deepEqual(posted, ['https://example.com/hooks/approval-own', 'https://example.com/hooks/helpdesk']);
+        assert.deepEqual(posted, ['https://example.com/hooks/events', 'https://example.com/hooks/untouched', 'https://example.com/hooks/approval-own', 'https://example.com/hooks/helpdesk']);
       } finally { runtime.webhookFetch = transport; }
       await tool('updateEndpoint', { name: 'helpdesk', body: { url: 'https://example.net/hooks/helpdesk' } });
       await tool('updateEndpoint', { name: 'alerts', body: { perMinute: 30 } });
@@ -11917,7 +11970,10 @@ describe('Hosted MCP OAuth and tools', () => {
         // Nothing is posted to a held endpoint, a test included.
         error(await local('POST', `${path}/test`, path.includes('/inbound/') ? {} : undefined), 409, 'ENDPOINT_URL_REQUIRED');
       }
-      assert.deepEqual((await db.query("SELECT bool_and(paused) AS paused,count(*)::int AS n FROM mailbox_webhooks WHERE workspace_id=(SELECT workspace_id FROM mailbox_webhooks WHERE id=$1) AND reconfirm", [hook.id])).rows[0], { paused: true, n: 3 });
+      assert.deepEqual((await db.query('SELECT paused,reconfirm FROM mailbox_webhooks WHERE id=$1', [hook.id])).rows[0], { paused: false, reconfirm: false }, 'Metadata-only edit stays active on revoke.');
+      assert.deepEqual((await db.query('SELECT paused,reconfirm FROM mailbox_webhooks WHERE id=$1', [repointed.id])).rows[0], { paused: true, reconfirm: true }, 'Repointed webhook is held on revoke.');
+      assert.deepEqual((await db.query('SELECT paused,reconfirm FROM mailbox_webhooks WHERE id=$1', [widened.id])).rows[0], { paused: true, reconfirm: true }, 'Resumed/widened webhook is held on revoke.');
+      assert.deepEqual((await db.query("SELECT bool_and(paused) AS paused,count(*)::int AS n FROM mailbox_webhooks WHERE workspace_id=(SELECT workspace_id FROM mailbox_webhooks WHERE id=$1) AND reconfirm", [hook.id])).rows[0], { paused: true, n: 5 });
       // Other changes to a held endpoint still work; only resuming waits for the URL.
       ok(await local('PATCH', '/v1/endpoints/helpdesk', { perMinute: 20, paused: true }));
 
@@ -11980,7 +12036,7 @@ describe('Hosted MCP OAuth and tools', () => {
       } as typeof pg.Client.prototype.query);
       try { error(await request('PATCH', `/v1/inbound/webhooks/${keyHook.id}`, key, { url: 'https://example.net/hooks/elsewhere', paused: false }), 401, 'AUTH_INVALID'); } finally { late.mock.restore(); }
       assert.equal(reads, 2);
-      assert.equal(ok(await local('GET', `/v1/inbound/webhooks/${keyHook.id}`)).url, '\u2022\u2022\u2022\u2022ents');
+      assert.equal(ok(await local('GET', `/v1/inbound/webhooks/${keyHook.id}`)).url, 'https://example.com/hooks/key-events');
       ok(await local('POST', '/v1/agents/mcp_' + third.consentId + '/revoke'));
       assert.deepEqual((await db.query('SELECT paused,reconfirm FROM mailbox_webhooks WHERE id=$1', [keyHook.id])).rows, [{ paused: true, reconfirm: true }]);
       assert.equal(ok(await local('PATCH', `/v1/inbound/webhooks/${keyHook.id}`, { url: 'https://example.com/hooks/key-events', paused: false })).paused, false);
@@ -12040,7 +12096,7 @@ describe('Hosted MCP OAuth and tools', () => {
       const inbound = await tool('createInboundWebhook', { url: 'https://example.com/hooks/tied-inbound' });
       for (const created of [key, limited, hook, inbound]) {
         assert.deepEqual(created.approval, tie);
-        assert.match(created.nextStep, new RegExp(`^This (key|webhook) is tied to the MCP approval ${approvalId}: .* until ${endsAt}: 30 days after the agent last connected, at most 90 days after you approved it\\), .* For a lasting \\1, create it in the dashboard`));
+        assert.match(created.nextStep, new RegExp(`^This (key|webhook) is tied to the MCP approval ${approvalId}: it keeps (working|delivering) while that approval is not revoked .* ${endsAt}\\)\\. .* For an untied \\1, create it in the dashboard`));
       }
       // In the dashboard: nothing is tied, and there is no nextStep.
       const lasting = ok(await local('POST', '/v1/api-keys', { name: 'lasting fixture', permissions: ['send'] }), 201); secrets.add(lasting.secret);
@@ -12058,18 +12114,28 @@ describe('Hosted MCP OAuth and tools', () => {
       await db.query(`UPDATE nightmail_resource_grants SET ${tokenExpired} WHERE grant_key=$1`, [consentId]);
       ok(await request('GET', '/v1/me', key.secret));
       assert.equal(ok(await local('GET', `/v1/inbound/webhooks/${inbound.id}`)).approval.active, true);
-      // 30 days without a new sign-in token end the approval: the tied key is refused (not revoked) and reads say the
-      // approval is no longer active. The dashboard's key keeps working.
+      // 30 days without a new sign-in token expire the OAuth sign-in itself, not the resources it created (migration 650).
       await db.query(`UPDATE nightmail_resource_grants SET ${idle} WHERE grant_key=$1`, [consentId]);
-      error(await request('GET', '/v1/me', key.secret), 401, 'AUTH_INVALID');
+      ok(await request('GET', '/v1/me', key.secret));
       ok(await request('GET', '/v1/me', lasting.secret));
+      listed = await keys();
+      assert.deepEqual([listed.get(key.id)!.approval.active, listed.get(key.id)!.revokedAt], [true, null]);
+      assert.equal(ok(await local('GET', `/v1/inbound/webhooks/${inbound.id}`)).approval.active, true);
+      // Expired-but-unrevoked approvals with live tied resources stay in the default listAgents response so they can be revoked.
+      const expiredAgent = (ok(await local('GET', '/v1/agents')).data as Json[]).find(a => a.id === approvalId);
+      assert.deepEqual([expiredAgent?.status, expiredAgent?.hasTiedResources, expiredAgent?.revocable], ['expired', true, true]);
+      // Explicit revocation stops tied resources immediately and reads report active: false.
+      await db.query('UPDATE nightmail_resource_grants SET revoked=true WHERE grant_key=$1', [consentId]);
+      error(await request('GET', '/v1/me', key.secret), 401, 'AUTH_INVALID');
       listed = await keys();
       assert.deepEqual([listed.get(key.id)!.approval.active, listed.get(key.id)!.revokedAt], [false, null]);
       assert.equal(ok(await local('GET', `/v1/inbound/webhooks/${inbound.id}`)).approval.active, false);
+      await db.query('UPDATE nightmail_resource_grants SET revoked=false WHERE grant_key=$1', [consentId]);
       // Removing the approval revokes the key for good; it is no longer tied to anything.
       ok(await local('POST', `/v1/agents/${approvalId}/revoke`));
       listed = await keys();
       assert.deepEqual([listed.get(key.id)!.approval, listed.get(key.id)!.revokedAt !== null, listed.get(limited.id)!.revokedAt !== null], [null, true, true]);
+      assert.equal((ok(await local('GET', '/v1/agents')).data as Json[]).some(a => a.id === approvalId), false);
     });
   });
 
@@ -12090,11 +12156,12 @@ describe('Hosted MCP OAuth and tools', () => {
       let keys = await listed();
       assert.deepEqual([keys.get(key.id)!.approval, keys.get(limited.id)!.approval], [tie, tie]);
       ok(await request('GET', '/v1/me', key.secret));
-      // Its sign-in token expiring changes nothing. 90 days after the person approved the agent the approval ends: the
-      // edited key is refused, and an edit in the dashboard reports the ended tie.
+      // Neither the sign-in token expiring nor 90 days passing stops the tied key; explicit revocation does.
       await db.query(`UPDATE nightmail_resource_grants SET ${tokenExpired} WHERE grant_key=$1`, [consentId]);
       ok(await request('GET', '/v1/me', key.secret));
       await db.query(`UPDATE nightmail_resource_grants SET ${approvedLongAgo} WHERE grant_key=$1`, [consentId]);
+      ok(await request('GET', '/v1/me', key.secret));
+      await db.query('UPDATE nightmail_resource_grants SET revoked=true WHERE grant_key=$1', [consentId]);
       error(await request('GET', '/v1/me', key.secret), 401, 'AUTH_INVALID');
       assert.equal(ok(await local('PATCH', `/v1/api-keys/${key.id}`, { name: 'edited after the end' })).approval.active, false);
       keys = await listed();
@@ -12108,26 +12175,35 @@ describe('Hosted MCP OAuth and tools', () => {
       const a = await oauthGrant(t, db, writableScope, request), b = await oauthGrant(t, db, writableScope, request);
       const ids = [`mcp_${a.consentId}`, `mcp_${b.consentId}`], issued = new Map<string, string>();
       for (const id of ids) issued.set(id, (await db.query('SELECT issued_at FROM nightmail_resource_grants WHERE id=$1', [id])).rows[0].issued_at);
-      // The review's reproduction: A sets the webhook up, B changes it. Both own it now.
+      // A sets the webhook up. B editing description or sending unchanged values does not tie it; changing URL ties both (created = false).
       const hook = await as(a.token)('createWebhook', { body: { url: 'https://example.com/hooks/review-shared', eventTypes: ['email.sent'] } });
-      await as(b.token)('updateWebhook', { webhookId: hook.id, body: { description: 'changed by B' } });
+      await as(b.token)('updateWebhook', { webhookId: hook.id, body: { description: 'changed by B', url: 'https://example.com/hooks/review-shared', eventTypes: ['email.sent'] } });
+      assert.equal((await db.query("SELECT FROM mail_grant_objects WHERE kind='webhook' AND resource=$1", [hook.id])).rowCount, 1);
+      await as(b.token)('updateWebhook', { webhookId: hook.id, body: { url: 'https://example.com/hooks/review-shared-b' } });
       assert.equal((await db.query("SELECT FROM mail_grant_objects WHERE kind='webhook' AND resource=$1", [hook.id])).rowCount, 2);
-      // An inbound webhook A sets up, and a key A creates (a key has one owner). B may not change A's inbound webhook (an
-      // approval changes only endpoints it made); one B changed before that rule is tied to both, as the sending one is.
+      // Same for an inbound webhook: B's derived key is refused (ENDPOINT_NOT_OWNED) both before and after B's own MCP
+      // sign-in ties it as an editor (created = false).
       const inbound = await as(a.token)('createInboundWebhook', { body: { url: 'https://example.com/hooks/review-shared-inbound' } });
-      const refusal = ok(await request('POST', '/mcp?codemode=true', b.token, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'updateInboundWebhook', arguments: { confirm: true, webhookId: inbound.id, body: { description: 'changed by B' } } } }, rpcHeaders)).result;
+      const bKey = (await as(b.token)('createApiKey', { body: { name: 'b-derived', permissions: ['manage'] } })).secret as string; secrets.add(bKey);
+      const tryBKey = () => request('POST', '/mcp?codemode=true', bKey, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'updateInboundWebhook', arguments: { confirm: true, webhookId: inbound.id, body: { description: 'changed by B key' } } } }, rpcHeaders);
+      const refusal = ok(await tryBKey()).result;
       assert.equal(refusal.isError, true); assert.match(JSON.stringify(refusal), /ENDPOINT_NOT_OWNED/);
-      await db.query("INSERT INTO mail_grant_objects SELECT grant_id,workspace_id,'endpoint',$2 FROM mail_grant_objects WHERE kind='webhook' AND resource=$1 ON CONFLICT DO NOTHING", [hook.id, inbound.id]);
+      await as(b.token)('updateInboundWebhook', { webhookId: inbound.id, body: { description: 'changed by B', url: 'https://example.com/hooks/review-shared-inbound' } });
+      assert.equal((await db.query("SELECT FROM mail_grant_objects WHERE kind='endpoint' AND resource=$1", [inbound.id])).rowCount, 1);
+      await as(b.token)('updateInboundWebhook', { webhookId: inbound.id, body: { url: 'https://example.com/hooks/review-shared-inbound-b' } });
+      assert.equal((await db.query("SELECT FROM mail_grant_objects WHERE kind='endpoint' AND resource=$1", [inbound.id])).rowCount, 2);
+      const stillRefused = ok(await tryBKey()).result;
+      assert.equal(stillRefused.isError, true); assert.match(JSON.stringify(stillRefused), /ENDPOINT_NOT_OWNED/);
       const key = await as(a.token)('createApiKey', { body: { name: 'shared fixture', permissions: ['send'] } }); secrets.add(key.secret);
       const posted: string[] = [], transport = runtime.webhookFetch;
       runtime.webhookFetch = async url => { posted.push(url); return { status: 204 }; };
       t.after(() => { runtime.webhookFetch = transport; });
       const sorted = [...ids].sort();
-      // Every combination of the two approvals, both past their sign-in tokens: an ended one had no new token for 30 days.
+      // Every combination of the two approvals, both past 30 days idle: only explicit revocation marks an owner inactive.
       // What getWebhook reports agrees with what the real delivery job does.
       for (const [aLive, bLive] of [[true, true], [true, false], [false, true], [false, false]] as const) {
         const live = new Map([[ids[0]!, aLive], [ids[1]!, bLive]]), ends = new Map<string, string>();
-        for (const id of ids) ends.set(id, (await db.query(`UPDATE nightmail_resource_grants g SET ${tokenExpired},issued_at=CASE WHEN $2 THEN $3::bigint ELSE floor(extract(epoch FROM now()-interval '30 days'))::bigint-1 END
+        for (const id of ids) ends.set(id, (await db.query(`UPDATE nightmail_resource_grants g SET ${tokenExpired},revoked=NOT $2,issued_at=CASE WHEN $2 THEN floor(extract(epoch FROM now()-interval '30 days'))::bigint-1 ELSE $3::bigint END
           WHERE id=$1 RETURNING nightmail_approval_ends(g) AS ends`, [id, live.get(id), issued.get(id)])).rows[0].ends.toISOString());
         const end = (id: string) => ends.get(id)!;
         const label = `A ${aLive ? 'active' : 'ended'}, B ${bLive ? 'active' : 'ended'}`, both = aLive && bLive;
@@ -12140,7 +12216,7 @@ describe('Hosted MCP OAuth and tools', () => {
         await run('operation.webhook');
         const outcome = (await db.query('SELECT status,last_error FROM operation_deliveries WHERE id=$1', [delivery])).rows[0];
         assert.deepEqual(outcome, reported.active ? { status: 'delivered', last_error: null } : { status: 'failed', last_error: 'APPROVAL_INACTIVE' }, label);
-        assert.deepEqual(posted, reported.active ? ['https://example.com/hooks/review-shared'] : [], label);
+        assert.deepEqual(posted, reported.active ? ['https://example.com/hooks/review-shared-b'] : [], label);
         // The key A created: listed as active exactly when a request with it is accepted.
         const listedKey = ok(await local('GET', '/v1/api-keys?limit=100')).data.find((k: Json) => k.id === key.id);
         const used = await request('GET', '/v1/me', key.secret);
@@ -12183,6 +12259,22 @@ describe('Hosted MCP OAuth and tools', () => {
       assert.equal(posted.length, 2);
       const removed = await routed('route-agent-removed');
       assert.deepEqual(removed, { routed: ['address', null, []], deliveries: [] });
+      // Delivery fence checks CURRENT endpoint ties, not only grants captured when a delivery was queued:
+      // queue a delivery for an untied webhook (no payload.grants), repoint it over MCP, then demote the approver.
+      const { token: repointToken } = await oauthGrant(t, db, writableScope, request);
+      const untied = ok(await local('POST', '/v1/inbound/webhooks', { url: 'https://example.com/hooks/before-repoint', eventTypes: ['message.received', 'message.queued'] }), 201);
+      const pre = await receive('pre-repoint', box.address, untied.id);
+      assert.equal(pre.deliveries.length, 1);
+      const { recordEvents } = await import('./src/mailbox/events.js');
+      await recordEvents(runtime.db, runtime.config.workspaceId, [{ type: 'message.queued', mailboxId: box.id, data: { subject: 'Queued' } }]);
+      const queuedEvt = (await db.query("SELECT id FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'type'='message.queued' ORDER BY created_at DESC LIMIT 1", [untied.id])).rows[0].id as string;
+      const repointRes = ok(await request('POST', '/mcp?codemode=true', repointToken, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'updateInboundWebhook', arguments: { confirm: true, webhookId: untied.id, body: { url: 'https://example.net/hooks/after-repoint' } } } }, rpcHeaders)).result;
+      assert.equal(repointRes.isError, false, redact(repointRes));
+      await db.query("UPDATE workspace_members SET role='member' WHERE workspace_id=$1 AND user_id=$2", [runtime.config.workspaceId, manager!.userId]);
+      posted.length = 0;
+      assert.deepEqual(await deliver(pre.deliveries[0]!), { status: 'failed', last_error: 'GRANT_REVOKED' });
+      assert.deepEqual(await deliver(queuedEvt), { status: 'failed', last_error: 'GRANT_REVOKED' });
+      assert.deepEqual(posted, []);
     });
   });
 
@@ -12193,8 +12285,8 @@ describe('Hosted MCP OAuth and tools', () => {
     const grantSet = (set: string): Change => ({ db, consentId }) => db.query(`UPDATE nightmail_resource_grants SET ${set} WHERE grant_key=$1`, [consentId]);
     const cases: [string, boolean, Change][] = [
       ['its newest sign-in token expired', true, grantSet(tokenExpired)],
-      ['no new sign-in token for 30 days', false, grantSet(idle)],
-      ['90 days since the person approved the agent', false, grantSet(`${tokenExpired},${approvedLongAgo}`)],
+      ['no new sign-in token for 30 days', true, grantSet(idle)],
+      ['90 days since the person approved the agent', true, grantSet(`${tokenExpired},${approvedLongAgo}`)],
       ['the approval was removed', false, async ({ consentId, local }) => ok(await local('POST', `/v1/agents/mcp_${consentId}/revoke`))],
       ['its person was demoted to member', false, ({ db, wid }) => db.query("UPDATE workspace_members SET role='member' WHERE workspace_id=$1 AND user_id=$2", [wid, manager!.userId])],
       ['its person left the workspace', false, ({ db, wid }) => db.query('DELETE FROM workspace_members WHERE workspace_id=$1 AND user_id=$2', [wid, manager!.userId])],
@@ -12293,8 +12385,10 @@ describe('Hosted MCP OAuth and tools', () => {
       const audit = (await db.query("SELECT summary FROM audit_events WHERE workspace_id=$1 AND action='endpoint.update' ORDER BY at", [w])).rows.map(r => r.summary);
       assert.ok(audit.some(s => s.before?.name === 'alerts' && s.after?.name === 'pager'));
       assert.ok(audit.some(s => s.fields?.includes('url')));
-      const text = JSON.stringify([seen, audit]);
-      for (const url of [slack, discord, first, second]) for (const part of [url, url.slice(8, -4)]) assert.ok(!text.includes(part), `An answer or audit row repeats ${part}`);
+      const text = JSON.stringify([seen, audit]), auditText = JSON.stringify(audit);
+      for (const url of [slack, discord]) for (const part of [url, url.slice(8, -4)]) assert.ok(!text.includes(part), `An answer or audit row repeats ${part}`);
+      for (const url of [first, second]) assert.ok(!auditText.includes(url), `An endpoint.update audit row repeats ${url}`);
+      assert.equal(seen.at(-1)!.target, second);
     });
   });
 
@@ -12612,7 +12706,7 @@ describe('Hosted MCP OAuth and tools', () => {
       const all = (await db.query('SELECT id,key FROM mailbox_webhooks WHERE workspace_id=$1 ORDER BY key IS NULL, coalesce(key,\'\'), id', [w])).rows;
       assert.deepEqual(seen.map(e => e.id), all.map(r => r.id));
       assert.deepEqual(seen.filter(e => e.source === 'endpoint').map(e => e.name), ['crm', 'last', 'ops', 'spare']);
-      assert.deepEqual(seen.find(e => e.id === crm.id), { id: crm.id, source: 'endpoint', name: 'crm', type: 'webhook', status: 'ready', target: '\u2022\u2022\u2022\u2022/crm', call: 'endpoints.crm', eventTypes: ['message.received'], routes: 0, rules: [], rituals: [] });
+      assert.deepEqual(seen.find(e => e.id === crm.id), { id: crm.id, source: 'endpoint', name: 'crm', type: 'webhook', status: 'ready', target: 'https://example.com/hooks/crm', call: 'endpoints.crm', eventTypes: ['message.received'], routes: 0, rules: [], rituals: [] });
       // An address's filter keeps the webhooks that get its received mail: crm subscribes for every address.
       assert.deepEqual(ok(await local('GET', '/v1/inbound/endpoints?addressId=mbx_any')).data.map((e: Json) => e.id), [crm.id]);
       error(await local('GET', '/v1/inbound/endpoints?cursor=forged'), 422, 'INVALID_CURSOR');
@@ -12671,7 +12765,7 @@ describe('Hosted MCP OAuth and tools', () => {
     assert.deepEqual((await db.query('SELECT paused,reconfirm FROM mailbox_webhooks WHERE id=$1', [hook.id])).rows, [{ paused: true, reconfirm: true }]);
     error(await request('PATCH', `/v1/inbound/webhooks/${hook.id}`, MANAGER, { paused: false }, live), 409, 'ENDPOINT_URL_REQUIRED');
     const resumed = ok(await request('PATCH', `/v1/inbound/webhooks/${hook.id}`, MANAGER, { url: 'https://example.com/hooks/race-events', paused: false }, live));
-    assert.deepEqual([resumed.paused, resumed.url], [false, '\u2022\u2022\u2022\u2022ents']);
+    assert.deepEqual([resumed.paused, resumed.url], [false, 'https://example.com/hooks/race-events']);
   });
 
   test('R2: disabled OAuth client cancels queued sends from descendant keys, not independent keys',async t=>{
@@ -12952,8 +13046,11 @@ describe('Hosted MCP OAuth and tools', () => {
       const made = await tool('createWebhook', { confirm: true, body: hook('made') });
       const key = (await tool('createApiKey', { confirm: true, body: { name: 'webhook fixture', permissions: ['manage'] } })).secret as string; secrets.add(key);
       const byKey = ok(await request('POST', '/v1/webhooks', key, hook('by-key')), 201);
-      const [changed, read, untouched] = [ok(await local('POST', '/v1/webhooks', hook('changed')), 201), ok(await local('POST', '/v1/webhooks', hook('read')), 201), ok(await local('POST', '/v1/webhooks', hook('untouched')), 201)];
-      await tool('updateWebhook', { confirm: true, webhookId: changed.id, body: { description: 'changed' } });
+      const [changed, described, read, untouched] = [ok(await local('POST', '/v1/webhooks', hook('changed')), 201), ok(await local('POST', '/v1/webhooks', hook('described')), 201), ok(await local('POST', '/v1/webhooks', hook('read')), 201), ok(await local('POST', '/v1/webhooks', hook('untouched')), 201)];
+      await tool('updateWebhook', { confirm: true, webhookId: changed.id, body: { url: hook('changed-repointed').url } });
+      await tool('updateWebhook', { confirm: true, webhookId: described.id, body: { description: 'metadata only', url: hook('described').url, eventTypes: ['email.delivered'], headers: [] } });
+      const scoped = ok(await local('POST', '/v1/webhooks', hook('scoped')), 201);
+      await tool('updateWebhook', { confirm: true, webhookId: scoped.id, body: { eventTypes: ['email.delivered', 'email.bounced'] } });
       const known = (await tool('rotateWebhookSecret', { confirm: true, webhookId: read.id })).secret as string; secrets.add(known);
       const held = [made.id, byKey.id, changed.id, read.id] as string[];
       const state = async (id: string) => (await db.query('SELECT paused,reconfirm FROM operation_webhooks WHERE id=$1', [id])).rows[0];
@@ -12983,6 +13080,8 @@ describe('Hosted MCP OAuth and tools', () => {
         assert.equal(error(await local('PATCH', `/v1/webhooks/${id}`, { paused: false }), 409, 'WEBHOOK_URL_REQUIRED').field, 'url');
         error(await local('POST', `/v1/webhooks/${id}/test`), 409, 'WEBHOOK_URL_REQUIRED');
       }
+      assert.deepEqual(await state(described.id), { paused: false, reconfirm: false }, 'A metadata-only edit does not tie or hold an existing webhook.');
+      assert.deepEqual(await state(scoped.id), { paused: true, reconfirm: true }, 'Changing eventTypes ties and holds an existing webhook.');
       assert.deepEqual(await state(untouched.id), { paused: false, reconfirm: false }, 'A webhook the approval never touched keeps delivering.');
       // The database holds the same rule for any writer: a marked webhook stays paused.
       await db.query('SAVEPOINT marked_webhook');
@@ -13021,7 +13120,7 @@ describe('Hosted MCP OAuth and tools', () => {
       // A resume decides on the webhook as it is when the update runs. Here a second approval that changed the
       // webhook is removed after the resume has read the webhook and before it writes.
       const second = await oauthGrant(t, db, writableScope, request);
-      await tools(second.token)('updateWebhook', { confirm: true, webhookId: untouched.id, body: { description: 'changed again' } });
+      await tools(second.token)('updateWebhook', { confirm: true, webhookId: untouched.id, body: { url: hook('untouched-repointed').url } });
       // Rotating the secret reads the approval again inside its transaction, not only when the request was authenticated.
       // Here the approval is removed between the two reads: the request is refused and the secret stays. Reading the
       // secret back is refused outright to a key an approval made.
@@ -13402,7 +13501,25 @@ describe('Hosted MCP OAuth and tools', () => {
       assert.ok(await purgeExpiredAudit(runtime) >= 1);
       assert.equal((await db.query('SELECT FROM audit_events WHERE id = $1', [expired.id])).rowCount, 0);
       assert.deepEqual(redactSummary({ name: 'n', secret: 's', password: 'p', apiKey: 'k', url: 'https://hooks.example.com/abc/token1234', html: '<p>hi</p>', nested: { token: 't', role: 'admin' } }),
-        { name: 'n', secret: '[redacted]', password: '[redacted]', apiKey: '[redacted]', url: '••••1234', html: '[content]', nested: { token: '[redacted]', role: 'admin' } });
+        { name: 'n', secret: '[redacted]', password: '[redacted]', apiKey: '[redacted]', url: 'https://hooks.example.com/••••1234', html: '[content]', nested: { token: '[redacted]', role: 'admin' } });
+      const { webhookUrlHint } = await import('./src/core/access.js');
+      assert.equal(webhookUrlHint('https://user:pass@api.example.com:8443/hooks/nightmail?token=secret#frag'), 'https://api.example.com:8443/hooks/nightmail?••••');
+      assert.equal(webhookUrlHint('https://hooks.slack.com/services/T0/B0/editfixtureslack0001'), 'https://hooks.slack.com/••••0001');
+      assert.equal(webhookUrlHint('https://hooks.slack.com/••••0001'), 'https://hooks.slack.com/••••0001');
+      assert.equal(webhookUrlHint('https://discord.com/api/webhooks/123/synthetic'), 'https://discord.com/••••etic');
+      assert.equal(webhookUrlHint('https://example.com/webhook/550e8400-e29b-41d4-a716-446655440000'), 'https://example.com/webhook/••••0000');
+      assert.equal(webhookUrlHint('https://example.com/webhook/••••0000'), 'https://example.com/webhook/••••0000');
+      assert.equal(webhookUrlHint('https://eo123456.m.pipedream.net/abc'), 'https://••••.m.pipedream.net/••••');
+      assert.equal(webhookUrlHint('https://••••.m.pipedream.net/••••'), 'https://••••.m.pipedream.net/••••');
+      assert.equal(webhookUrlHint('https://abc123.lambda-url.us-east-1.on.aws/hooks/nightmail'), 'https://••••.on.aws/••••mail');
+      assert.equal(webhookUrlHint('https://example.com/hooks/eyJhbGci.eyJzdWIi.SflKxw'), 'https://example.com/hooks/••••lKxw');
+      const { auditSummary } = await import('./src/auth/audit.js');
+      assert.deepEqual(auditSummary({ url: 'https://example.com/hooks/secretpath', target: 'https://example.com/hooks/otherpath', webhook_url: 'https://eo1.m.pipedream.net/x', note: 'ok' }, true),
+        { url: 'https://example.com/••••path', target: 'https://example.com/••••path', webhook_url: 'https://••••.m.pipedream.net/••••', note: 'ok' });
+      assert.deepEqual(auditSummary({ target: 'mbx_123', endpoint: 'team', webhookEndpoint: 'https://example.com/hooks/secretpath' }, true),
+        { target: 'mbx_123', endpoint: 'team', webhookEndpoint: 'https://example.com/••••path' });
+      assert.equal(webhookUrlHint('https://abc123.ngrok-free.dev/hook'), 'https://••••.ngrok-free.dev/••••');
+      assert.equal(webhookUrlHint('https://abc123.ngrok.dev/hook'), 'https://••••.ngrok.dev/••••');
       assert.equal(ipNetwork('203.0.113.77'), '203.0.113.0/24'); assert.equal(ipNetwork('2001:db8:abcd:12::1'), '2001:db8:abcd::/48'); assert.equal(ipNetwork('unknown'), null);
       assert.equal(userAgentFamily('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'), 'Chrome 131 on macOS');
 
@@ -18355,10 +18472,11 @@ describe('Hosted MCP OAuth and tools', () => {
   test('flows over MCP: per-operation tools run the loop with a manage key; every write needs confirm, a read grant only reads, an agent token may pause but not create or ask, and a domain-limited key sees no flows tool', async t => {
     await flowsMcp(t, async ({ db, wid, local, definition, signIn, key, call, done, refused, names, tick }) => {
       const manage = await key(), tool = (token: string, name: string, args: Json) => call(token, name, args, '/mcp?codemode=false');
-      const flow = done(await tool(manage, 'createFlow', { body: { definition: definition() }, confirm: true }));
-      // Without confirm: true, every write is refused before anything is asked of the API.
+      const flow = done(await tool(manage, 'createFlow', { body: { definition: definition() } }));
+      // Draft writes omit confirm (and still reject confirm: false); sending, activation, pause and event writes require confirm: true.
+      refused(await tool(manage, 'createFlow', { body: { definition: definition() }, confirm: false }), 'INVALID_ARGUMENTS');
       const flowCount = async () => Number((await db.query('SELECT count(*) FROM flows WHERE workspace_id=$1', [wid])).rows[0].count);
-      for (const [name, args] of [['createFlow', { body: { definition: definition() } }], ['updateFlowDraft', { flowId: flow.id, ifMatch: '1', body: { definition: definition() } }],
+      for (const [name, args] of [
         ['sendFlowTestEmail', { flowId: flow.id, body: { revision: 1, node: 'welcome', to: 'team@flows.invalid' } }], ['requestFlowActivation', { flowId: flow.id, body: { revision: 1 } }],
         ['pauseFlow', { flowId: flow.id }], ['identifyContact', { body: { email: 'kim@example.com' } }], ['trackAppEvent', { body: { name: 'user.signed_up', contact: { email: 'kim@example.com' } }, idempotencyKey: unique('flows-mcp') }]] as [string, Json][])
         refused(await tool(manage, name, args), 'CONFIRMATION_REQUIRED');
@@ -24098,8 +24216,9 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
     await db.query("UPDATE workspace_members SET role='member' WHERE workspace_id=$1 AND user_id=$2", [EMAIL_WORKSPACE, manager!.userId]);
     try { await ended(); } finally { await db.query("UPDATE workspace_members SET role='owner' WHERE workspace_id=$1 AND user_id=$2", [EMAIL_WORKSPACE, manager!.userId]); }
     await accepted();
-    // 30 days without a new sign-in token end it. A spent budget is refused before the approval is looked at.
-    await grant("issued_at=floor(extract(epoch FROM now()-interval '30 days'))::bigint-1,expires_at=now()-interval '30 days'"); await ended();
+    // 30 days without a new sign-in token expire the sign-in, not the tied key; explicit revocation ends it. A spent budget is refused before the approval is looked at.
+    await grant("issued_at=floor(extract(epoch FROM now()-interval '30 days'))::bigint-1,expires_at=now()-interval '30 days'"); await accepted();
+    await grant('revoked=true'); await ended();
     await inOneMinute(async () => { await seed(reader, 1200); await limited(reader, id); });
   });
 
@@ -34003,13 +34122,20 @@ describe('Operational configuration and public event boundaries', () => {
     const portUrl = `https://hooks.${unique('port')}.example.org:8443/mail`;
     for (const path of ['/v1/webhooks', '/v1/inbound/webhooks']) {
       const hook = await resource(t, key.secret, path, { url: portUrl, paused: true, ...(path.includes('inbound') ? { key: 'masked-fixture' } : {}) });
-      assert.equal(hook.url, '••••mail');
-      assert.equal(ok(await http('PATCH', `${path}/${hook.id}`, key.secret, { description: 'Keep the saved URL' })).url, '••••mail');
-      const changed = ok(await http('PATCH', `${path}/${hook.id}`, key.secret, { url: 'https://example.com/new-token' }));
-      assert.equal(changed.url, '••••oken');
-      assert.equal(ok(await http('GET', `${path}/${hook.id}`, reader.secret)).url, changed.url);
-      assert.equal(ok(await http('GET', path, reader.secret)).data.find((row: Json) => row.id === hook.id).url, changed.url);
-      if (path.includes('inbound')) assert.equal(ok(await http('GET', '/v1/endpoints/masked-fixture', key.secret)).target, changed.url);
+      assert.equal(hook.url, portUrl);
+      assert.equal(ok(await http('PATCH', `${path}/${hook.id}`, key.secret, { description: 'Keep the saved URL' })).url, portUrl);
+      const changed = ok(await http('PATCH', `${path}/${hook.id}`, key.secret, { url: 'https://example.com/new-token?api_key=secret' }));
+      assert.equal(changed.url, 'https://example.com/new-token?••••');
+      const readerUrl = 'https://example.com/••••oken?••••';
+      assert.equal(ok(await http('GET', `${path}/${hook.id}`, reader.secret)).url, readerUrl);
+      assert.equal(ok(await http('GET', path, reader.secret)).data.find((row: Json) => row.id === hook.id).url, readerUrl);
+      if (path.includes('inbound')) {
+        assert.equal(ok(await http('GET', '/v1/endpoints/masked-fixture', key.secret)).target, changed.url);
+        const inbReveal = await http('GET', `${path}/${hook.id}/secret`, key.secret);
+        assert.match(inbReveal.headers.get('cache-control') ?? '', /no-store/);
+        assert.equal(ok(inbReveal).secret, hook.secret);
+        error(await http('GET', `${path}/${hook.id}/secret`, reader.secret), 403, 'ADMIN_REQUIRED');
+      }
     }
     const reveal = await http('GET', `/v1/webhooks/${endpoint.id}/secret`, key.secret);
     const firstSecret = ok(reveal).secret;
@@ -34361,7 +34487,7 @@ describe('Operational configuration and public event boundaries', () => {
         const queued = ok(await local('POST', `/v1/webhooks/${endpoint.id}/test`), 202);
         const wire = t.mock.method(db, 'query');
         await drainJobs(runtime,1,1);
-        assert.equal(wire.mock.callCount(),2,'Claim plus atomic attempt/delivery/job settlement, including a retry.');
+        assert.equal(wire.mock.callCount(),3,'Claim, unconditional pre-post delivery fence, and atomic attempt/delivery/job settlement.');
         wire.mock.restore();
         const delivery = ok(await local('GET', `/v1/webhooks/${endpoint.id}/deliveries/${queued.id}`));
         assert.equal(delivery.status, 'failed', 'A 302 redirect fails immediately without scheduling retries.');
@@ -34758,7 +34884,16 @@ test('Brand: internal names are nightmail_* tables, NIGHTMAIL_* settings and nig
   assert.ok(!hasTags([{Key:'opensend:owner',Value:'bane'},{Key:'bane:domain-claim',Value:'token'}],want));
 });
 test('migrate-inbound: a rerun compares destination IDs, leaving conflicting routes alone', async t => {
-  const { migrateInbound }: { migrateInbound(args: string[]): Promise<number> } = await import(new URL('../sdk/src/migrate-inbound.ts', import.meta.url).href);
+  const { migrateInbound, compareWebhookHint }: { migrateInbound(args: string[]): Promise<number>; compareWebhookHint(url: string, target: string): 'exact' | 'masked' | 'mismatch' } = await import(new URL('../sdk/src/migrate-inbound.ts', import.meta.url).href);
+  assert.equal(compareWebhookHint('https://example.org/mail', 'https://example.org/mail'), 'exact');
+  assert.equal(compareWebhookHint('https://example.org', 'https://example.org/'), 'exact');
+  assert.equal(compareWebhookHint('https://example.org/mail?k=secret', 'https://example.org/mail?••••'), 'masked');
+  assert.equal(compareWebhookHint('https://example.org/mail', 'https://example.org/mail?••••'), 'mismatch');
+  assert.equal(compareWebhookHint('https://example.org/mail', '••••mail'), 'masked');
+  assert.equal(compareWebhookHint('https://example.org/mail', 'https://example.org/••••'), 'masked');
+  assert.equal(compareWebhookHint('https://eo123.m.pipedream.net/abc', 'https://••••.m.pipedream.net/••••'), 'masked');
+  assert.equal(compareWebhookHint('https://hooks.slack.com/services/T0/B0/editfixtureslack0001', 'Slack incoming webhook https://hooks.slack.com/••••0001'), 'masked');
+  assert.equal(compareWebhookHint('https://other.org/mail', 'https://example.org/mail'), 'mismatch');
   const keys = ['INBOUND_API_KEY', 'NIGHTMAIL_API_KEY'];
   for (const key of keys) {
     const previous = process.env[key];
@@ -34773,7 +34908,7 @@ test('migrate-inbound: a rerun compares destination IDs, leaving conflicting rou
     '/api/e2/endpoints': [{ id: 'hook', type: 'webhook', name: 'receiver', config: { url: 'https://example.org/mail' } }],
     '/v1/domains': [{ id: 'dom_one', name: 'example.org' }],
     '/v1/inbound/addresses': [{ id: 'mbx_team', kind: 'inbox', address }],
-    '/v1/endpoints': [{ id: 'mwh_target', name: 'receiver', type: 'webhook', target: '••••mail' }],
+    '/v1/endpoints': [{ id: 'mwh_target', name: 'receiver', type: 'webhook', target: 'https://example.org/mail' }],
     '/v1/routing/routes': [route],
   };
   const writes: string[] = [];
@@ -34793,6 +34928,33 @@ test('migrate-inbound: a rerun compares destination IDs, leaving conflicting rou
     }
   }
   assert.equal(writes.some(path => path.startsWith('/v1/routing/routes')), false);
+  // A masked target is never treated as proof of destination equality without a matching --secrets-out record.
+  pages['/v1/routing/routes'] = [];
+  for (const [srcUrl, maskedTarget] of [
+    ['https://example.org/mail', '••••mail'],
+    ['https://example.org/mail?k=one', 'https://example.org/mail?••••'],
+    ['https://eo-one.m.pipedream.net/', 'https://••••.m.pipedream.net/'],
+  ] as const) {
+    pages['/api/e2/endpoints'] = [{ id: 'hook', type: 'webhook', name: 'receiver', config: { url: srcUrl } }];
+    pages['/v1/endpoints'] = [{ id: 'mwh_target', name: 'receiver', type: 'webhook', target: maskedTarget }];
+    assert.equal(await migrateInbound(['--apply', '--json']), 1, maskedTarget);
+    assert.equal(plan.steps.find((s: Json) => s.kind === 'webhook').state, 'failed', maskedTarget);
+    assert.match(plan.steps.find((s: Json) => s.kind === 'webhook').error, /masked target/, maskedTarget);
+    assert.equal(writes.some(path => path.startsWith('/v1/routing/routes')), false, maskedTarget);
+  }
+  const { mkdtemp, writeFile: writeTmp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os'), { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'nm-mig-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const secretsFile = join(dir, 'secrets.json');
+  pages['/api/e2/endpoints'] = [{ id: 'hook', type: 'webhook', name: 'receiver', config: { url: 'https://example.org/mail?k=one' } }];
+  pages['/v1/endpoints'] = [{ id: 'mwh_target', name: 'receiver', type: 'webhook', target: 'https://example.org/mail?••••' }];
+  pages['/v1/routing/routes'] = [{ match: address, enabled: true, to: ['mwh_target', 'mbx_team'] }];
+  await writeTmp(secretsFile, JSON.stringify({ webhooks: { receiver: { id: 'mwh_target', url: 'https://example.org/mail?k=two' } } }));
+  assert.equal(await migrateInbound(['--apply', '--json', '--secrets-out', secretsFile]), 1, 'different saved query URL stays refused');
+  await writeTmp(secretsFile, JSON.stringify({ webhooks: { receiver: { id: 'mwh_target', url: 'https://example.org/mail?k=one' } } }));
+  assert.equal(await migrateInbound(['--json', '--secrets-out', secretsFile]), 0, 'matching --secrets-out confirms masked target on dry run');
+  assert.equal(await migrateInbound(['--apply', '--json', '--secrets-out', secretsFile]), 0, 'matching --secrets-out confirms masked target on apply');
 });
 
 test('SDK: an Idempotency-Key and every other header are sent whether passed as Headers, [name, value] pairs or an object, beside the generated Content-Type', async () => {
@@ -50917,6 +51079,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // A reset after connecting may follow a sent request: still unknown, and this endpoint does not replay unknown outcomes.
       await assert.rejects(attempt('mwd_unreachable_reset', () => Promise.reject(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }))), { code: 'ACTION_UNKNOWN' });
       assert.equal(await fence('mwd_unreachable_reset'), 'unknown');
+      // A claimed snapshot whose URL changed before the fence defers without posting or recording an attempt.
+      const { JobDeferred } = await import('./src/core/jobs.js');
+      await db.query("INSERT INTO mailbox_webhook_deliveries(id,workspace_id,webhook_id,payload,routed) VALUES('mwd_stale_cfg',$1,$2,$3,true)", [wid, hook.id, { id: 'mev_stale', type: 'message.received' }]);
+      let stalePosts = 0;
+      await assert.rejects(deliverEndpoint(runtime, wid, { delivery_id: 'mwd_stale_cfg', generation: 0, routed: true, webhook_id: hook.id, url: 'https://stale.example.org/old', encrypted_secret: 'old', encrypted_headers: null, payload: { id: 'mev_stale', type: 'message.received' } } as unknown as import('./src/core/types.js').ClaimedWebhook, async () => { stalePosts++; return { status: 200 }; }), (e: unknown) => e instanceof JobDeferred && e.keepAttempts === true);
+      assert.deepEqual([stalePosts, await fence('mwd_stale_cfg')], [0, undefined]);
     });
   });
   test('receive route: a held-envelope replay and a reopen of one of its messages do not deadlock',async t=>{
@@ -52626,6 +52794,28 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.deepEqual([edited.displayName,edited.aliases,edited.metadata],['Unified',['unified-alias@'+host],{team:'support'}]);
         assert.equal(error(await local('PATCH','/v1/inbound/addresses/'+p.id,{sendLimits:{perDay:5}}),409,'MANAGED_INBOX').field,'sendLimits');
         error(await local('PATCH','/v1/inbound/addresses/'+lease.id,{displayName:'No'}),409,'MANAGED_INBOX');
+        // An agent setup key with unrestricted manage also acts as the workspace on a persistent inbox (never on an expiring one).
+        const setupKey=ok(await local('POST','/v1/api-keys',{name:'Setup agent',permissions:['read','send','manage']}),201);
+        await db.query('UPDATE api_keys SET agent_setup_id=$2 WHERE id=$1',[setupKey.id,unique('ags')]);
+        ok(await request('POST','/v1/inbound/threads',setupKey.secret,start(p.id),idem()),202);
+        ok(await request('POST',replyPath,setupKey.secret,reply('outsider@example.net'),idem()),202);
+        assert.equal(ok(await request('PATCH','/v1/inbound/addresses/'+p.id,setupKey.secret,{displayName:'Unified by agent'})).displayName,'Unified by agent');
+        assert.equal(error(await request('PATCH','/v1/inbound/addresses/'+p.id,setupKey.secret,{sendLimits:{perDay:5}}),409,'MANAGED_INBOX').field,'sendLimits');
+        error(await request('POST','/v1/inbound/threads',setupKey.secret,start(lease.id),idem()),422,'EPHEMERAL_REPLY_ONLY');
+        // A domain-scoped send key can track sends via replyAddressId on a regular address of its domain, not another domain,
+        // not a persistent inbox (still replyOnly), and never copying an inbound matt_ attachment.
+        const addr=ok(await local('POST','/v1/inbound/addresses',{address:'tracked-send@'+host}),201);
+        const domSend=ok(await local('POST','/v1/api-keys',{name:'Domain sender',permissions:['send'],domains:[host]}),201).secret;
+        const otherDomSend=ok(await local('POST','/v1/api-keys',{name:'Other domain sender',permissions:['send'],domains:['other.example']}),201).secret;
+        ok(await request('POST','/v1/emails/send',domSend,{from:addr.address,to:'new@example.net',subject:'Domain tracked',text:'Test',replyAddressId:addr.id}),202);
+        error(await request('POST','/v1/emails/send',otherDomSend,{from:'hi@other.example',to:'new@example.net',subject:'Nope',text:'Test',replyAddressId:addr.id}),404,'NOT_FOUND');
+        error(await request('POST','/v1/emails/send',domSend,{from:p.address,to:'new@example.net',subject:'Nope',text:'Test',replyAddressId:p.id}),422,'EPHEMERAL_REPLY_ONLY');
+        const ownUpload=ok(await local('POST','/v1/attachments',{filename:'private.txt',contentType:'text/plain',content:Buffer.from('secret').toString('base64')}),201);
+        const missErr=error(await request('POST','/v1/emails/send',domSend,{from:addr.address,to:'new@example.net',subject:'Nope',text:'Test',replyAddressId:addr.id,attachments:['att_'+'0'.repeat(32)]}),404,'ATTACHMENT_NOT_FOUND');
+        const hideErr=error(await request('POST','/v1/emails/send',domSend,{from:addr.address,to:'new@example.net',subject:'Nope',text:'Test',replyAddressId:addr.id,attachments:[ownUpload.id]}),404,'ATTACHMENT_NOT_FOUND');
+        const mattErr=error(await request('POST','/v1/emails/send',domSend,{from:addr.address,to:'new@example.net',subject:'Nope',text:'Test',replyAddressId:addr.id,attachments:['matt_'+'0'.repeat(32)]}),404,'ATTACHMENT_NOT_FOUND');
+        assert.deepEqual([missErr.message,missErr.field],[hideErr.message,hideErr.field]);
+        assert.deepEqual([missErr.message,missErr.field],[mattErr.message,mattErr.field]);
         // Forwarding sends from it when it is the one that asked the recipient; never from a lease or an inbox that doesn't send.
         assert.equal((await forwardSender(runtime.db,wid,p.address,p.address)).id,p.id);
         assert.notEqual((await forwardSender(runtime.db,wid,p.address,null)).id,p.id);
@@ -58152,7 +58342,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.deepEqual(overview.rituals.find((r: Json) => r.key === 'ovtriage'), { ...listed, omens: [], questions: [] });
         const endpoint = overview.endpoints.find((e: Json) => e.id === hook.id);
         assert.deepEqual([endpoint.source, endpoint.name, endpoint.rules, endpoint.rituals], ['endpoint', 'support-hook', ['ovtriage'], ['ovtriage']]); assert.ok(endpoint.routes >= 1);
-        assert.ok(!JSON.stringify(overview).includes('hooks.example.org'), 'webhook URLs stay write-only');
+        assert.equal(endpoint.target, 'https://hooks.example.org/support', 'non-delegated managers see origin and non-secret path');
         assert.equal((await call('GET', '/v1/inbound/overview?q=ov-alias')).routes.data[0].address.id, box2.id, 'search reaches aliases');
         const first = await call('GET', '/v1/inbound/overview?q=ov&kind=route&limit=1'), second = await call('GET', '/v1/inbound/overview?q=ov&kind=route&limit=1&cursor=' + first.routes.nextCursor);
         assert.deepEqual([first.routes.data[0].match, second.routes.data[0].match, second.routes.nextCursor], ['ov-drop@receive.example', 'ov-route@receive.example', null]);
@@ -59019,7 +59209,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           runtime.webhookFetch=timeout;await assert.rejects(attempt(first,2),{code:'ACTION_UNKNOWN',retryable:false});assert.equal(await state(first),'unknown');
           // A read that fails before the post (here the endpoint's own row) sent nothing: retried as such, never an unknown outcome that fails this non-replaying endpoint for good.
           {const unsent=await deliveryFor('chat-unsent'),{PgDialect}=await import('drizzle-orm/pg-core'),dialect=new PgDialect(),execute=runtime.db.execute,before=runtime.webhookFetch;let posts=0,failed=0;
-            runtime.db.execute=(async function(this:typeof runtime.db,statement:Parameters<typeof execute>[0]){if(!failed&&/SELECT type,encrypted_target,request_from\b/.test(dialect.sqlToQuery((statement as {getSQL():import('drizzle-orm').SQL}).getSQL()).sql)){failed++;throw Object.assign(new Error('terminating connection'),{code:'57P01'})}return execute.call(this,statement)}) as typeof execute;
+            runtime.db.execute=(async function(this:typeof runtime.db,statement:Parameters<typeof execute>[0]){if(!failed&&/SELECT h\.type,h\.encrypted_target,h\.request_from\b/.test(dialect.sqlToQuery((statement as {getSQL():import('drizzle-orm').SQL}).getSQL()).sql)){failed++;throw Object.assign(new Error('terminating connection'),{code:'57P01'})}return execute.call(this,statement)}) as typeof execute;
             try{runtime.webhookFetch=async()=>{posts++;return {status:200}};
               await assert.rejects(attempt(unsent,1),{code:'WEBHOOK_NETWORK_ERROR',retryable:true});assert.deepEqual([failed,posts,await state(unsent)],[1,0,'retry']);
               await attempt(unsent,2);assert.deepEqual([posts,await state(unsent)],[1,'delivered']);
@@ -73100,7 +73290,7 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       // S1: scheduled through the child, by its ID or with a key made for it, it waits as that child; a tracked conversation still can't go through one.
       const first = ok(await schedule(key, { senderId: child.id }), 202).id as string, second = ok(await schedule(childKey), 202).id as string;
       assert.deepEqual([await row(first), await row(second)], [{ status: 'scheduled', error_code: null, sender_id: child.id }, { status: 'scheduled', error_code: null, sender_id: child.id }]);
-      assert.equal(error(await request('POST', '/v1/emails/send', key, mail({ from: `hello@${domain}`, senderId: child.id, replyAddressId: unique('address') })), 422, 'SENDER_SEND_UNSUPPORTED').field, 'replyAddressId');
+      assert.equal(error(await request('POST', '/v1/emails/send', childKey, mail({ from: `hello@${domain}`, replyAddressId: unique('address') })), 422, 'SENDER_SEND_UNSUPPORTED').field, 'replyAddressId');
       // S2: at its time it is admitted as the child and dispatches as usual.
       await release(first);
       assert.deepEqual(await row(first), { status: 'queued', error_code: null, sender_id: child.id });
@@ -73346,7 +73536,9 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       const root = (await db.query('SELECT id FROM senders WHERE workspace_id=$1 AND parent_id IS NULL', [wid])).rows[0].id as string;
       error(await request('POST', '/v1/emails/send', key, mail({ from, replyAddressId: box.id })), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
       error(await request('POST', '/v1/emails/send', key, mail({ from, senderId: root, replyAddressId: box.id })), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
-      error(await request('POST', '/v1/emails/send', key, mail({ from, senderId: childA.id, replyAddressId: box.id })), 422, 'SENDER_SEND_UNSUPPORTED');
+      error(await request('POST', '/v1/emails/send', childAKey, mail({ from, replyAddressId: box.id })), 422, 'SENDER_SEND_UNSUPPORTED');
+      const trackedChild = ok(await request('POST', '/v1/emails/send', key, mail({ from, senderId: childA.id, replyAddressId: box.id })), 202);
+      assert.equal(await senderOfEmail(trackedChild.id), childA.id, 'explicit senderId tracked send attributed to childA');
 
       // 2. Inbound forward on childA's domain resolves to childA.
       const [{ sendToEndpoint }, { encrypt }] = await Promise.all([import('./src/webhooks/endpoints.js'), import('./src/webhooks/crypto.js')]);

@@ -739,6 +739,8 @@ function passThrough(snapshot: EmailSnapshot, mime: string, bulk: boolean) {
   snapshot.mime = mime;
 }
 export type MailboxSendRequest = { protocolEnvelope?:boolean; mime?: string; from: string; fromName?: string; to: string[]; cc: string[]; bcc: string[]; replyTo: string[]; region?: string; subject: string; html?: string; text?: string; attachments: string[]; tracking?: boolean; screen?: boolean; sealed?: boolean; headers: { Name: string; Value: string }[];
+  /** Enforce shared/domain attachment visibility instead of full mailbox-caller visibility. */
+  scopedAttachments?: boolean;
   /** A thread reply: the received message it answers (builtin-domain.ts builtinReplyException). */
   builtinReply?: import('../domains/builtin-domain.js').BuiltinReply };
 /** Queues one transactional email from a mailbox through the send admission and dispatch pipeline, with extra MIME
@@ -769,7 +771,7 @@ export async function queueMailboxEmail(runtime: Runtime, db: DbExecutor, held: 
   const message: Outgoing = { snapshot, recipients: hostedCost(request.to, request.cc, request.bcc), marketing: !!isBulk, oversize };
   // The mailbox rules admitted this sender and these attachments; the sending log's reader rule is for other callers.
   const decided = admitted(runtime, (await db.execute<{ s: Admitted | Refused }>(sql`SELECT ${await admission(runtime, a.workspaceId, actorJson(a),
-    { stage: 'send', locks: held, mails: admissionMails(runtime, [message]), ...charges(runtime, [message]), ...(replyGranted ? { builtin: builtinReplyPolicy(runtime.config) } : {}) }, undefined, actorAssets(a, snapshot.attachments, true))} AS s`)).rows[0]!.s,
+    { stage: 'send', locks: held, mails: admissionMails(runtime, [message]), ...charges(runtime, [message]), ...(replyGranted ? { builtin: builtinReplyPolicy(runtime.config) } : {}) }, undefined, actorAssets(a, snapshot.attachments, !request.scopedAttachments))} AS s`)).rows[0]!.s,
     a.workspaceId, { oversize: () => oversize });
   const route = decided.mails[0]!;
   snapshot.region = route.region;

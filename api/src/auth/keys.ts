@@ -464,11 +464,12 @@ export function askedExpiry(value: string | null | undefined, field = 'expiresAt
  * An agent's change to when a key ends. Over MCP (a person's sign-in, or a key an approval made) an end only moves later
  * up to that approval's end, and is never removed: only a person in the dashboard makes a key permanent or extends it
  * further, so an agent can't hand a lasting key more time than it has itself. Adding or shortening an end only narrows.
- * A key an approval created is exempt: it ends with that approval anyway (approval-ties.ts).
+ * A key this approval created is exempt: it stays tied to the approval and is revoked when that approval is revoked
+ * (or its person loses owner/admin manage access; approval-ties.ts).
  */
 export async function agentExpiryRefusal(tx: DbExecutor, a: Actor, kind: 'api_key' | 'key', keyId: string, before: string | null, after: string | null) {
   if (!a.grantId || before === null || after !== null && Date.parse(after) <= Date.parse(before)) return;
-  const { rows: [tie] } = await tx.execute(sql`SELECT 1 FROM mail_grant_objects WHERE workspace_id = ${a.workspaceId} AND kind = ${kind} AND resource = ${keyId}`);
+  const { rows: [tie] } = await tx.execute(sql`SELECT 1 FROM mail_grant_objects WHERE grant_id = ${a.grantId} AND workspace_id = ${a.workspaceId} AND kind = ${kind} AND resource = ${keyId} AND created`);
   if (tie) return;
   const { rows: [grant] } = await tx.execute<{ ends: string }>(sql`SELECT nightmail_approval_ends(g)::text AS ends FROM nightmail_resource_grants g WHERE g.grant_key = ${a.grantId}`);
   if (after !== null && grant && Date.parse(after) <= Date.parse(grant.ends)) return;
@@ -489,7 +490,7 @@ export const inactiveKey = () => new ApiError(409, 'KEY_INACTIVE', 'This key was
  */
 export async function approvalMadeKey(tx: DbExecutor, a: Actor, kind: 'api_key' | 'key', keyId: string) {
   if (!a.grantId || a.credential !== 'apiKey') return;
-  const { rows } = await tx.execute(sql`SELECT 1 FROM mail_grant_objects WHERE grant_id = ${a.grantId} AND workspace_id = ${a.workspaceId} AND kind = ${kind} AND resource = ${keyId}`);
+  const { rows } = await tx.execute(sql`SELECT 1 FROM mail_grant_objects WHERE grant_id = ${a.grantId} AND workspace_id = ${a.workspaceId} AND kind = ${kind} AND resource = ${keyId} AND created`);
   if (!rows.length) throw denied('PERMISSION_DENIED', 'A key an MCP approval created changes only the keys that approval created. Change this key in the dashboard, over MCP as yourself, or with a key that has manage permission.', { permission: 'configuration', level: 'write', credential: 'notDelegated' });
 }
 /**
@@ -633,7 +634,7 @@ export function registerAuth(app: App) {
       await holdKeyAdmin(tx, c, false);
       const rows = await tx.insert(apiKeys).values({ id: id('key'), workspaceId: auth.workspaceId, name: input.name, permissions, domains, expiresAt, hash: await digest(secret), prefix: shownPrefix(secret), senderId: input.senderId ?? null }).returning();
       // A key created by an MCP agent lives only as long as the approval that created it.
-      if (auth.grantId) await tx.execute(sql`INSERT INTO mail_grant_objects VALUES(${auth.grantId},${auth.workspaceId},'api_key',${rows[0]!.id})`);
+      if (auth.grantId) await tx.execute(sql`INSERT INTO mail_grant_objects(grant_id,workspace_id,kind,resource,created) VALUES(${auth.grantId},${auth.workspaceId},'api_key',${rows[0]!.id},true)`);
       await recordAudit(tx, c, { action: 'api_key.create', workspaceId: auth.workspaceId, target: { type: 'api_key', id: rows[0]!.id },
         after: { name: input.name, permissions, domains, expiresAt: expiresAt ?? undefined, prefix: rows[0]!.prefix.slice(0, 9), mcpGrant: auth.grantId ?? undefined, senderId: input.senderId } });
       return rows;

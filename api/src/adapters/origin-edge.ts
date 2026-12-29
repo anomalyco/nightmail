@@ -344,6 +344,8 @@ function excludedPath(method: OriginMethod, path: string, mode: 'owned' | 'activ
   if ((method === 'POST' && path === '/v1/topics') || (method === 'PATCH' && /^\/v1\/topics\/[^/]+$/.test(path))) return true;
   // Keep operation webhook creates and updates on the Worker until the deployed Rust origin returns rotated reconfirm secrets and enforces the 50-active/100-total cap.
   if ((method === 'POST' && path === '/v1/webhooks') || (method === 'PATCH' && /^\/v1\/webhooks\/[^/]+$/.test(path))) return true;
+  // Keep operation webhook secret reveals on the Worker until the deployed Rust origin refuses agent setup keys.
+  if (method === 'GET' && /^\/v1\/webhooks\/[^/]+\/secret$/.test(path)) return true;
   if (previewImagePattern.test(path)) return method !== 'GET' || mode !== 'owned';
   return path === '/v1/inbound/events' || path.startsWith('/v1/events/') || excludedPattern.test(path);
 }

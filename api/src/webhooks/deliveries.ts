@@ -3,17 +3,17 @@ import { approvalField, approvalTies, tiedNextStep, tieAllows } from '../mcp/app
 import { z, createRoute } from '@hono/zod-openapi';
 import { and, eq, lt, desc, sql, asc } from 'drizzle-orm';
 import { WebhookUrlHint, webhookUrlHint } from '../core/access.js';
-import { ApiError, redactCapabilityData, notFound, errors, denied } from '../core/errors.js';
+import { ApiError, redactCapabilityData, notFound, errors } from '../core/errors.js';
 import { region } from '../core/ses.js';
 import { id, rowId, security, PageQuery, page, response, json, IdParams, chargeBudget, readCursor, nextCursor } from '../core/http.js';
-import type { Database, Actor, Runtime, DbExecutor, App, JobHandler } from '../core/types.js';
+import type { Actor, Runtime, DbExecutor, App, JobHandler } from '../core/types.js';
 import { chargeManualDelivery, enqueue, WEBHOOK_ATTEMPTS, JobDeferred, webhookClaimCtes, claimedWithWebhooks } from '../core/jobs.js';
 import { refusedForGood, ORIGIN_TLS_HOLD_MS, statusRetryAfterMs, ActionRetry } from '../rituals/retry.js';
 import { withRegionSettings } from '../ses/region-state.js';
-import { eventTypes, webhookSecretAudit, deliveries, webhooks, type PublishedEvent, deliveryAttempts } from '../db/operations.js';
+import { eventTypes, deliveries, webhooks, type PublishedEvent, deliveryAttempts } from '../db/operations.js';
 import { webhookUserAgent, webhookTestHeaders } from '../brand.js';
 import { eventSchema } from '../ses/feedback.js';
-import { WebhookHeaderViews, WebhookHeaders, outwardEvent, scoped, webhookUrl, now, workspaceActor, metadata, webhookManager, secretBinding, webhookSecret, encrypt, encryptWebhookHeaders, ownWebhook, decrypt, hmac, postWebhook, webhookBreaker, breakerDeferral, isEndpointFailure } from './crypto.js';
+import { WebhookHeaderViews, WebhookHeaders, outwardEvent, scoped, webhookUrl, now, workspaceActor, metadata, webhookManager, secretBinding, webhookSecret, encrypt, encryptWebhookHeaders, webhookHeadersChanged, assertCanRevealWebhookSecret, holdWebhook, ownWebhook, recordWebhookTie, sameNullableStringSet, sameStringSet, REVEALS_PER_MINUTE, recordWebhookSecret as recordSecret, decrypt, hmac, postWebhook, webhookBreaker, breakerDeferral, isEndpointFailure } from './crypto.js';
 import { notSentTls } from './endpoint-delivery.js';
 
 const webhookSchema = z.object({ id: z.string(), url: WebhookUrlHint, description: z.string(), eventTypes: z.array(z.enum(eventTypes)), regions: z.array(z.string()).nullable(), paused: z.boolean(), headers: WebhookHeaderViews, createdAt: z.string(), updatedAt: z.string(), approval: approvalField }).openapi('Webhook');
@@ -28,11 +28,7 @@ const deletedSchema = z.object({ deleted: z.boolean() }).openapi('WebhookDeleted
 // the URL is sent again. Sending the URL takes the webhook over: the mark goes, and so does the signing secret the
 // approval was given (on create or rotate).
 const webhookNeedsUrl = () => new ApiError(409, 'WEBHOOK_URL_REQUIRED', 'Deliveries were held when the approval that set up or changed this webhook was removed, and its URL is write-only. Send the URL again to resume; the webhook then gets a new signing secret.', 'url');
-const REVEALS_PER_MINUTE = 10;
 const MAX_ACTIVE_WEBHOOKS = 50, MAX_TOTAL_WEBHOOKS = 100;
-/** One row in webhook_secret_audit (migration 220) for each hand-out of a signing secret. */
-const recordSecret = (db: Pick<Database, 'insert'>, a: Actor, webhookId: string, action: 'created' | 'revealed' | 'rotated') =>
-  db.insert(webhookSecretAudit).values({ workspaceId: a.workspaceId, id: id('wsa'), webhookId, action, actorKeyId: a.keyId, credential: a.credential ?? 'apiKey', actorEmail: a.email ?? null });
 function visibleDelivery(row: typeof deliveries.$inferSelect, a: Actor, senders: boolean) {
   return deliverySchema.parse({ ...row, payload: outwardEvent(a.permissions.includes('manage') ? row.payload : { ...row.payload, data: redactCapabilityData(row.payload.data) }, senders) });
 }
@@ -61,6 +57,14 @@ export async function retrySendingDelivery(_runtime: Runtime, tx: DbExecutor, a:
   return { id: deliveryId, status: 'pending' as const };
 }
 
+/** Whether an updateWebhook patch changes any delivery-affecting field (exempting only `description` and unchanged values). */
+async function webhookDeliveryChanged(runtime: Runtime, locked: typeof webhooks.$inferSelect, body: Omit<z.infer<typeof webhookPatch>, 'headers'>, headers: z.infer<typeof WebhookHeaders> | undefined, binding: string) {
+  return (body.url !== undefined && (body.url !== locked.url || locked.reconfirm))
+    || (body.eventTypes !== undefined && !sameStringSet(body.eventTypes, locked.eventTypes))
+    || (body.regions !== undefined && !sameNullableStringSet(body.regions, locked.regions))
+    || (body.paused !== undefined && body.paused !== locked.paused)
+    || await webhookHeadersChanged(runtime, locked.encryptedHeaders, binding, headers);
+}
 export function registerWebhooks(app: App) {
   app.openapi(createRoute({ method: 'get', path: '/v1/webhooks', operationId: 'listWebhooks', tags: ['Webhooks'], security, request: { query: PageQuery }, responses: { 200: response(page(webhookSchema).openapi('WebhookPage')), ...errors } }), async c => {
     const a = workspaceActor(c), q = c.req.valid('query'); const rows = await c.env.db.select().from(webhooks).where(and(scoped(webhooks, a), q.cursor ? lt(webhooks.id, q.cursor) : undefined)).orderBy(desc(webhooks.id)).limit(q.limit + 1);
@@ -70,7 +74,7 @@ export function registerWebhooks(app: App) {
   });
   // The signing secret comes back once with the new endpoint, like an API key, so a first delivery can be verified
   // without a rotation; revealWebhookSecret reads it again later and rotateWebhookSecret replaces it.
-  app.openapi(createRoute({ method: 'post', path: '/v1/webhooks', operationId: 'createWebhook', tags: ['Webhooks'], security, description: 'Create an endpoint for email events. The response includes the signing secret (whsec_…) used for the Webhook-Signature header; store it on your server. Deliveries follow Standard Webhooks: Webhook-Signature is v1,<base64 HMAC-SHA256 of "{Webhook-Id}.{Webhook-Timestamp}.{raw body}"> keyed with the base64 bytes after whsec_. Failed deliveries (408, 429, 5xx or network error) are tried up to 10 times with exponential backoff (15 s, 1 min, 4 min, 16 min, 64 min, ~4.3 h, then 12 h between remaining attempts, honoring Retry-After). Set up over MCP, or with a key that was, it is tied to that approval: approval and nextStep in the result say until when.', request: { body: json(webhookInput) }, responses: { 201: response(webhookSchema.extend({ secret: z.string().describe('The signing secret, whsec_ followed by 32 base64 bytes. Read it again with revealWebhookSecret.'), nextStep: z.string().optional().describe('Only for a webhook tied to an MCP approval: what it depends on and how to make a lasting one.') }).openapi('CreatedWebhook')), ...errors } }), async c => {
+  app.openapi(createRoute({ method: 'post', path: '/v1/webhooks', operationId: 'createWebhook', tags: ['Webhooks'], security, description: 'Create an endpoint for email events. The response includes the signing secret (whsec_…) used for the Webhook-Signature header; store it on your server. Deliveries follow Standard Webhooks: Webhook-Signature is v1,<base64 HMAC-SHA256 of "{Webhook-Id}.{Webhook-Timestamp}.{raw body}"> keyed with the base64 bytes after whsec_. Failed deliveries (408, 429, 5xx or network error) are tried up to 10 times with exponential backoff (15 s, 1 min, 4 min, 16 min, 64 min, ~4.3 h, then 12 h between remaining attempts, honoring Retry-After). Set up over MCP, or with a key that was, it is tied to that approval until revoked: approval and nextStep in the result describe the tie.', request: { body: json(webhookInput) }, responses: { 201: response(webhookSchema.extend({ secret: z.string().describe('The signing secret, whsec_ followed by 32 base64 bytes. Read it again with revealWebhookSecret.'), nextStep: z.string().optional().describe('Only for a webhook tied to an MCP approval: what it depends on and how to make a lasting one.') }).openapi('CreatedWebhook')), ...errors } }), async c => {
     const a = webhookManager(c), { headers, ...body } = c.req.valid('json'), webhookId = id('wh'); const url = webhookUrl(c.env, body.url), binding = secretBinding(a, webhookId), secret = webhookSecret();
     if (body.regions?.length) { const runtime = await withRegionSettings(c.env, a.workspaceId); body.regions.forEach(r => region(runtime, r)); }
     const values = { ...body, id: webhookId, workspaceId: a.workspaceId, url, regions: body.regions ?? null, encryptedSecret: await encrypt(c.env, secret, binding), encryptedHeaders: await encryptWebhookHeaders(c.env, headers, binding) };
@@ -79,10 +83,10 @@ export function registerWebhooks(app: App) {
       const { rows: [counts] } = await tx.execute<{ total: number; active: number }>(sql`SELECT count(*)::int AS total, count(*) FILTER (WHERE NOT paused)::int AS active FROM operation_webhooks WHERE workspace_id=${a.workspaceId}`);
       if ((counts?.total ?? 0) >= MAX_TOTAL_WEBHOOKS) throw new ApiError(409,'WEBHOOK_LIMIT_REACHED',`A workspace can have at most ${MAX_TOTAL_WEBHOOKS} operation webhook endpoints (including paused endpoints).`);
       if (!body.paused && (counts?.active ?? 0) >= MAX_ACTIVE_WEBHOOKS) throw new ApiError(409,'WEBHOOK_LIMIT_REACHED',`A workspace can have at most ${MAX_ACTIVE_WEBHOOKS} active operation webhook endpoints. Pause or delete one first.`);
-      await ownWebhook(c, tx, a, webhookId);
+      await ownWebhook(c, tx, a, webhookId, true);
       const created = await tx.insert(webhooks).values(values).returning();
       await recordSecret(tx, a, webhookId, 'created');
-      await recordAudit(tx, c, { action: 'webhook.create', workspaceId: a.workspaceId, target: { type: 'webhook', id: webhookId }, after: { url: webhookUrlHint(url), eventTypes: body.eventTypes, regions: body.regions ?? null, paused: body.paused, headerNames: headers?.map(h => h.name) } });
+      await recordAudit(tx, c, { action: 'webhook.create', workspaceId: a.workspaceId, target: { type: 'webhook', id: webhookId }, after: { url: webhookUrlHint(url, false), eventTypes: body.eventTypes, regions: body.regions ?? null, paused: body.paused, headerNames: headers?.map(h => h.name) } });
       return created;
     });
     c.header('Cache-Control', 'no-store');
@@ -96,9 +100,9 @@ export function registerWebhooks(app: App) {
     const a = webhookManager(c), current = await getWebhook(c.env, a, c.req.valid('param').id), { headers, ...body } = c.req.valid('json'); if (body.url) body.url = webhookUrl(c.env, body.url);
     if (body.regions?.length) { const runtime = await withRegionSettings(c.env, a.workspaceId); body.regions.forEach(r => region(runtime, r)); }
     const { row, rotatedSecret } = await c.env.db.transaction(async tx => {
-      // Same lock order as createWebhook (advisory lock -> ownWebhook -> webhook row) so resuming enforces the active cap without deadlocking.
+      // Same lock order as createWebhook (advisory lock -> approval -> webhook row) so resuming enforces the active cap without deadlocking.
       if (body.paused === false) await tx.execute(sql`SELECT pg_advisory_xact_lock(140913,hashtext(${a.workspaceId}))`);
-      await ownWebhook(c, tx, a, current.id);
+      await holdWebhook(c, tx, a);
       // Read the active count in the locked row's statement (a fresh snapshot after the advisory lock) to avoid an extra round-trip.
       const [found] = await tx.select({ row: webhooks, active: body.paused === false ? sql<number>`(SELECT count(*)::int FROM operation_webhooks WHERE workspace_id=${a.workspaceId} AND NOT paused)` : sql<number>`0` })
         .from(webhooks).where(and(scoped(webhooks, a), eq(webhooks.id, current.id))).for('update');
@@ -109,6 +113,7 @@ export function registerWebhooks(app: App) {
         throw new ApiError(409,'WEBHOOK_LIMIT_REACHED',`A workspace can have at most ${MAX_ACTIVE_WEBHOOKS} active operation webhook endpoints. Pause or delete one first.`);
       const rotatedSecret = locked.reconfirm && body.url ? webhookSecret() : undefined;
       const takeover = rotatedSecret ? { reconfirm: false, encryptedSecret: await encrypt(c.env, rotatedSecret, secretBinding(a, current.id)) } : {};
+      if (await webhookDeliveryChanged(c.env, locked, body, headers, secretBinding(a, current.id))) await recordWebhookTie(tx, a, current.id, false);
       const [updated] = await tx.update(webhooks).set({ ...body, ...takeover, encryptedHeaders: await encryptWebhookHeaders(c.env, headers ?? (body.url && body.url !== locked.url ? [] : undefined), secretBinding(a, current.id)), updatedAt: now() }).where(and(scoped(webhooks, a), eq(webhooks.id, current.id))).returning();
       if (rotatedSecret) await recordSecret(tx, a, current.id, 'rotated');
       // The first page resumes with the unpause; a full page hands the rest to a resume job (resumeDeliveries).
@@ -116,8 +121,8 @@ export function registerWebhooks(app: App) {
         await enqueue(tx, { type: 'operation.resumeDeliveries', workspaceId: a.workspaceId, payload: { webhookId: current.id } });
       // Changed field names and non-secret values: a URL hint, never header values.
       await recordAudit(tx, c, { action: 'webhook.update', workspaceId: a.workspaceId, target: { type: 'webhook', id: current.id }, details: { fields: [...Object.keys(body), ...(headers ? ['headers'] : [])] },
-        before: { url: body.url ? webhookUrlHint(locked.url) : undefined, eventTypes: body.eventTypes ? locked.eventTypes : undefined, regions: body.regions !== undefined ? locked.regions : undefined, paused: body.paused !== undefined ? locked.paused : undefined },
-        after: { url: body.url ? webhookUrlHint(body.url) : undefined, eventTypes: body.eventTypes, regions: body.regions, paused: body.paused, headerNames: headers?.map(h => h.name) } });
+        before: { url: body.url ? webhookUrlHint(locked.url, false) : undefined, eventTypes: body.eventTypes ? locked.eventTypes : undefined, regions: body.regions !== undefined ? locked.regions : undefined, paused: body.paused !== undefined ? locked.paused : undefined },
+        after: { url: body.url ? webhookUrlHint(body.url, false) : undefined, eventTypes: body.eventTypes, regions: body.regions, paused: body.paused, headerNames: headers?.map(h => h.name) } });
       return { row: updated!, rotatedSecret };
     });
     if (rotatedSecret) c.header('Cache-Control', 'no-store');
@@ -127,16 +132,16 @@ export function registerWebhooks(app: App) {
   app.openapi(createRoute({ method: 'delete', path: '/v1/webhooks/{id}', operationId: 'deleteWebhook', tags: ['Webhooks'], security, request: { params: IdParams }, responses: { 200: response(deletedSchema), ...errors } }), async c => {
     const a = webhookManager(c), row = await getWebhook(c.env, a, c.req.valid('param').id);
     await c.env.db.execute(sql`WITH deleted AS (DELETE FROM operation_webhooks WHERE workspace_id=${a.workspaceId} AND id=${row.id} RETURNING id),
-      audit AS (${auditInsert(auditContext(c), { action: 'webhook.delete', workspaceId: a.workspaceId, target: { type: 'webhook', id: sql`deleted.id` }, before: { url: webhookUrlHint(row.url), eventTypes: row.eventTypes, paused: row.paused } }, { from: sql`deleted` })}) SELECT 1`);
+      audit AS (${auditInsert(auditContext(c), { action: 'webhook.delete', workspaceId: a.workspaceId, target: { type: 'webhook', id: sql`deleted.id` }, before: { url: webhookUrlHint(row.url, false), eventTypes: row.eventTypes, paused: row.paused } }, { from: sql`deleted` })}) SELECT 1`);
     return c.json({ deleted: true }, 200);
   });
   // Reveal hands out a durable capability: whoever holds the secret can sign requests the receiver trusts, with no trace in
   // Nightmail. So only a person's own credentials read it back (a dashboard session, or an API key not made through an MCP
   // approval), at most REVEALS_PER_MINUTE times a minute per workspace, and every hand-out is recorded. Rotation stays open
   // to every manage credential: it breaks the receiver until it is updated, so it can't go unnoticed.
-  app.openapi(createRoute({ method: 'get', path: '/v1/webhooks/{id}/secret', operationId: 'revealWebhookSecret', tags: ['Webhooks'], security, description: `Read the endpoint's signing secret back. Only a dashboard session or an API key you created can: MCP approvals and the API keys they create get 403 CREDENTIAL_DELEGATION_FORBIDDEN (they can rotate it instead); temporary agent tokens get 403 CREDENTIAL_DELEGATION_FORBIDDEN and cannot rotate it either. At most ${REVEALS_PER_MINUTE} reads a minute per workspace (429 REVEAL_RATE_LIMITED); each read is recorded with the credential and time.`, request: { params: IdParams }, responses: { 200: response(secretSchema), ...errors } }), async c => {
+  app.openapi(createRoute({ method: 'get', path: '/v1/webhooks/{id}/secret', operationId: 'revealWebhookSecret', tags: ['Webhooks'], security, description: `Read the endpoint's signing secret back. Only a dashboard session or an API key you created can: MCP approvals, the API keys they create and agent setup keys get 403 CREDENTIAL_DELEGATION_FORBIDDEN (they can rotate it instead); temporary agent tokens get 403 CREDENTIAL_DELEGATION_FORBIDDEN and cannot rotate it either. At most ${REVEALS_PER_MINUTE} reads a minute per workspace (429 REVEAL_RATE_LIMITED); each read is recorded with the credential and time.`, request: { params: IdParams }, responses: { 200: response(secretSchema), ...errors } }), async c => {
     const a = webhookManager(c);
-    if (a.credential === 'mcp' || a.credential === 'agentToken' || a.grantId) throw denied('CREDENTIAL_DELEGATION_FORBIDDEN', 'Read a signing secret back from the dashboard or with an API key you created. MCP approvals and the API keys they create can rotate it instead.', { permission: 'configuration', level: 'write', credential: 'notDelegated' });
+    assertCanRevealWebhookSecret(a);
     const row = await getWebhook(c.env, a, c.req.valid('param').id); c.header('Cache-Control', 'no-store');
     if (!await chargeBudget(c.env, a.workspaceId, 'webhook-secret:reveal', REVEALS_PER_MINUTE)) {
       c.header('Retry-After', '60');
@@ -146,7 +151,7 @@ export function registerWebhooks(app: App) {
     // Both records commit before the secret is returned: the secret hand-out log and the account's audit trail.
     await c.env.db.transaction(async tx => {
       await recordSecret(tx, a, row.id, 'revealed');
-      await recordAudit(tx, c, { action: 'webhook.secret_reveal', workspaceId: a.workspaceId, target: { type: 'webhook', id: row.id }, details: { url: webhookUrlHint(row.url) } });
+      await recordAudit(tx, c, { action: 'webhook.secret_reveal', workspaceId: a.workspaceId, target: { type: 'webhook', id: row.id }, details: { url: webhookUrlHint(row.url, false) } });
     });
     return c.json({ secret }, 200);
   });
@@ -155,12 +160,12 @@ export function registerWebhooks(app: App) {
     // The approval is held and the webhook row locked from the read to the end: the secret written is the one the row
     // holds when this commits, and a removal that lands later holds the webhook, whose URL then takes it over.
     const secret = await c.env.db.transaction(async tx => {
-      await ownWebhook(c, tx, a, webhookId);
+      await ownWebhook(c, tx, a, webhookId, false);
       const [row] = await tx.select().from(webhooks).where(and(scoped(webhooks, a), eq(webhooks.id, webhookId))).for('update'); if (!row) return notFound('Webhook');
       const secret = webhookSecret();
       await tx.update(webhooks).set({ encryptedSecret: await encrypt(c.env, secret, binding), updatedAt: now() }).where(and(scoped(webhooks, a), eq(webhooks.id, webhookId)));
       await recordSecret(tx, a, webhookId, 'rotated');
-      await recordAudit(tx, c, { action: 'webhook.secret_rotate', workspaceId: a.workspaceId, target: { type: 'webhook', id: row.id }, details: { url: webhookUrlHint(row.url) } });
+      await recordAudit(tx, c, { action: 'webhook.secret_rotate', workspaceId: a.workspaceId, target: { type: 'webhook', id: row.id }, details: { url: webhookUrlHint(row.url, false) } });
       return secret;
     });
     return c.json({ secret }, 200);
@@ -211,16 +216,47 @@ export const resumeDeliveries: JobHandler = async (runtime, payload, job) => {
     if (await resumeParked(runtime.db, job.workspaceId, String(payload.webhookId)) < RESUME_PAGE) return;
   throw new JobDeferred(now());
 };
+type OutboundGate = { paused: boolean; reconfirm: boolean; current: boolean; stale: boolean; allowed: boolean };
+/**
+ * Unconditional pre-post fence for every outbound webhook delivery (even when untied at claim time).
+ * Checks and locks current mail_grant_objects ties before locking operation_webhooks (matching
+ * revokeApproval's lock order), parks paused/reconfirm deliveries (and marks deleted ones failed),
+ * and flags `stale` if the endpoint's URL, secret, headers or updated_at changed since claim so the
+ * job defers and re-claims instead of posting to a cached destination.
+ */
+async function outboundGate(runtime: Runtime, w: string, h: import('../core/types.js').ClaimedWebhook, job: { id: string; attempts: number; leaseFence?: string }) {
+  return (await runtime.db.execute<OutboundGate>(sql`WITH ties AS MATERIALIZED (
+      SELECT ${tieAllows(runtime.config, w, h.webhook_id, 'webhook')} AS allowed),
+    g AS MATERIALIZED (
+      SELECT wh.paused, wh.reconfirm,
+        (d.status <> 'delivered' AND d.generation = ${h.generation}
+          AND (${job.leaseFence ?? null}::text IS NULL OR EXISTS(SELECT FROM jobs j WHERE j.id = ${job.id} AND j.attempts = ${job.attempts} AND j.status = 'running' AND j.lease_until = ${job.leaseFence ?? null}::timestamptz))) AS current,
+        (wh.url IS DISTINCT FROM ${h.url ?? null}::text
+          OR wh.encrypted_secret IS DISTINCT FROM ${h.encrypted_secret ?? null}::text
+          OR wh.encrypted_headers IS DISTINCT FROM ${h.encrypted_headers ?? null}::text
+          OR (${h.updated_at ?? null}::text IS NOT NULL AND wh.updated_at IS DISTINCT FROM ${h.updated_at ?? null}::timestamptz)) AS stale,
+        t.allowed
+      FROM ties t, operation_webhooks wh JOIN operation_deliveries d ON d.workspace_id = wh.workspace_id AND d.id = ${h.delivery_id} AND d.webhook_id = wh.id
+      WHERE wh.workspace_id = ${w} AND wh.id = ${h.webhook_id} FOR SHARE OF wh, d),
+    parked AS (UPDATE operation_deliveries x SET status = 'paused', last_error = 'ENDPOINT_PAUSED', updated_at = now() FROM g
+      WHERE g.current AND (g.reconfirm OR (g.paused AND NOT ${!!h.synthetic}::boolean)) AND x.workspace_id = ${w} AND x.id = ${h.delivery_id} AND x.generation = ${h.generation} AND x.status = 'pending'),
+    deleted AS (UPDATE operation_deliveries x SET status = 'failed', last_error = 'ENDPOINT_DELETED', updated_at = now()
+      WHERE NOT EXISTS(SELECT FROM g) AND x.workspace_id = ${w} AND x.id = ${h.delivery_id} AND x.generation = ${h.generation} AND x.status = 'pending'
+        AND NOT EXISTS(SELECT FROM operation_webhooks wh WHERE wh.workspace_id = ${w} AND wh.id = ${h.webhook_id}))
+    SELECT * FROM g`)).rows[0];
+}
 export const webhookJob: JobHandler = async (runtime, payload, job) => {
   const delivery = job.webhook !== undefined ? job.webhook : (await runtime.db.execute<{webhook: import('../core/types.js').ClaimedWebhook | null}>(sql`WITH claimed AS (
     SELECT ${job.id}::text id,${job.workspaceId}::text workspace_id,${JSON.stringify(payload)}::jsonb payload,'operation.webhook'::text type
   ), ${webhookClaimCtes} ${claimedWithWebhooks}`)).rows[0]?.webhook;
   if (!delivery) return;
   const start = Date.now(); let statusCode: number | null = null, error: string | null = null, retryable = true, afterMs = 0, breakerExhausted = false, caught: unknown;
-  // A webhook tied to an approval is posted to only while that approval is active, like a request from a key the
-  // approval created. Otherwise the delivery fails here, unsent; it can be retried by hand once the approval is active.
-  // Every approval that owns it must be active: the rule getWebhook reports as approval.active (approval-ties.ts).
-  const inactive = !!delivery.owned && !(await runtime.db.execute<{ allowed: boolean }>(sql`SELECT ${tieAllows(runtime.config, job.workspaceId, delivery.webhook_id, 'webhook')} AS allowed`)).rows[0]!.allowed;
+  // Always fence before signing and posting, even when the claim saw owned = false: a tie, pause,
+  // revocation, deletion or URL/header/secret change may have committed between claim and here.
+  const fence = await outboundGate(runtime, job.workspaceId, delivery, job);
+  if (!fence || !fence.current || fence.reconfirm || (fence.paused && !delivery.synthetic)) return;
+  const inactive = !fence.allowed;
+  if (!inactive && fence.stale) throw new JobDeferred(now(), undefined, true);
   if (inactive) { error = 'APPROVAL_INACTIVE'; retryable = false; }
   else try {
     const url = webhookUrl(runtime, delivery.url), binding = secretBinding(job, delivery.webhook_id);

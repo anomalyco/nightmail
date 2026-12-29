@@ -587,6 +587,7 @@ export function createLiveApi(scope?: RequestScope): Api {
       webhook: (id, signal) => inboundCall<InboundWebhook>(`/webhooks/${idPath(id)}`, 'GET', undefined, signal),
       updateWebhook: (id, patch, signal) => inboundCall<InboundWebhook & WebhookSecrets>(`/webhooks/${idPath(id)}`, 'PATCH', patch, signal),
       deleteWebhook: async (id, signal) => { await inboundCall(`/webhooks/${idPath(id)}?detach=true`, 'DELETE', undefined, signal) },
+      revealWebhookSecret: (id, signal) => inboundCall<WebhookSecrets & { secret: string }>(`/webhooks/${idPath(id)}/secret`, 'GET', undefined, signal),
       rotateWebhookSecret: (id, signal) => inboundCall<WebhookSecrets & { secret: string }>(`/webhooks/${idPath(id)}/rotate-secret`, 'POST', undefined, signal),
       webhookDeliveries: async (id, cursor, signal) => { const result = await inboundCall<{ data: MailboxWebhookDelivery[]; nextCursor: string | null }>(`/webhooks/${idPath(id)}/deliveries?limit=25${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, 'GET', undefined, signal); return Object.assign(result.data, { nextCursor: result.nextCursor }) },
     },

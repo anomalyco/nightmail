@@ -1,6 +1,6 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { and, asc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
-import { actorMailAccess, filteredInboxPasswords, mailboxRoute, receivingAdmin, receivingConsentRoute, workspaceMailAccess, RECEIVING_HOST_CHANGE, admits, lasting } from '../core/access.js';
+import { actorMailAccess, filteredInboxPasswords, mailboxRoute, receivingAdmin, receivingConsentRoute, workspaceMailAccess, workspaceMailboxOperator, RECEIVING_HOST_CHANGE, admits, lasting } from '../core/access.js';
 import { budgetedRead, readLimit, readLimitNote, digest, id, IdParams, isoTime, json, page, response } from '../core/http.js';
 import { ApiError, denied, requiredOf, restrictedArea, fullAccessRefusal, unrestrictedRequired, receivedMailRead, receivedMailRefusal, errors, lazyModule, ModuleLoadError } from '../core/errors.js';
 import { getSes } from '../core/ses.js';
@@ -50,13 +50,14 @@ function admin(c: Ctx) { const value = access(c); if (!value.admin) throw denied
 /** A change to receiving hosts outlives the credential making it: an administrator, never a temporary agent token (lastingRoute). */
 function hostAdmin(c: Ctx) { const value = admin(c); lasting(c, RECEIVING_HOST_CHANGE); return value; }
 /**
- * The workspace itself, not a delegate (send.ts OutgoingMessage.asWorkspace): an owner or admin, or an unrestricted manage
- * key. Never an inbox key or a key limited to addresses or domains (mailboxIds), an MCP approval (grantId), an agent's
- * key, or the hosted MCP's delegated inbox access.
+ * The workspace itself (send.ts OutgoingMessage.asWorkspace, core/access.ts workspaceMailboxOperator): an owner or admin,
+ * an unrestricted manage key (including an agent setup key), or an owner/admin's own MCP sign-in with manage and
+ * receivingConsent. Never an inbox key, a key limited to addresses or domains, a temporary agent token, an API key
+ * created by an MCP approval, or the hosted MCP's delegated inbox access.
  */
 function workspaceOperator(c: Ctx) {
-  const value = access(c), actor = c.get('actor');
-  return value.admin && value.mailboxIds === null && !value.grantId && !actor?.grantId && !actor?.agentSetup && !delegatedInbox(c.env);
+  const value = access(c);
+  return value.admin && value.mailboxIds === null && !value.grantId && !delegatedInbox(c.env) && workspaceMailboxOperator(c.get('actor'));
 }
 const scopeOf = (value: MailboxAccess): Scope => ({ workspaceId: value.workspaceId });
 async function mailboxFor(c: Ctx, mailboxId: string, permission: MailboxPermission = 'read', db: DbExecutor = c.env.db) {

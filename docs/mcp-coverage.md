@@ -288,6 +288,7 @@ The remaining rows are human steps: OAuth consent, a forward recipient's confirm
 | `deleteInboundWebhook` | `inboundWebhooks` · `delete` · endpoints |
 | `testInboundWebhook` | `inboundWebhooks` · `test` · endpoints |
 | `redeliverInboundMessage` | `inboundWebhooks` · `redeliver` · endpoints |
+| `revealInboundWebhookSecret` | Human step: a signing secret is read back only in the dashboard or with an API key a person made, and every read is recorded. Agents can rotate it (inboundWebhooks · rotateSecret). |
 | `rotateInboundWebhookSecret` | `inboundWebhooks` · `rotateSecret` · endpoints |
 | `retryInboundWebhookDelivery` | `inboundWebhooks` · `retry` · endpoints |
 | `listInboundWebhookDeliveries` | `inboundWebhooks` · `deliveries` · endpoints |

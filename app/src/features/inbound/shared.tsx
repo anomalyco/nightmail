@@ -7,17 +7,18 @@ import { compactWhen } from '../../lib/format'
 export { cleanName }
 /** A secret shown once (an inbox's API key, a webhook endpoint's signing secret) with its copy button, and the one thing
  *  to know about it now. */
-export function SecretField({ label, value, copyLabel }: { label: string; value: string; copyLabel: string }) {
-  return <Field label={label} hint="It won’t be shown again."><div className="settings-copy-cell"><SecretCode>{value}</SecretCode><CopyButton value={value} label={copyLabel} /></div></Field>
+export function SecretField({ label, value, copyLabel, hint = 'It won’t be shown again.' }: { label: string; value: string; copyLabel: string; hint?: string }) {
+  return <Field label={label} hint={hint || undefined}><div className="settings-copy-cell"><SecretCode>{value}</SecretCode><CopyButton value={value} label={copyLabel} /></div></Field>
 }
-/** A webhook's new signing secret and inbound-format verification token, shown once after a save or a rotation that
- *  returned either. Open while `secrets` holds one. */
-export function WebhookSecretsDialog({ secrets, title, onClose }: { secrets: WebhookSecrets | null; title: string; onClose: () => void }) {
+/** A webhook's signing secret and inbound-format verification token, after a reveal, save or rotation that returned
+ *  either. Open while `secrets` holds one. */
+export function WebhookSecretsDialog({ secrets, title, description, revealable, onClose }: { secrets: WebhookSecrets | null; title: string; description?: string; revealable?: boolean; onClose: () => void }) {
+  const hint = revealable ? '' : undefined
   return <Dialog sensitive dismissible={false} open={Boolean(secrets?.secret || secrets?.verificationToken)} onOpenChange={open => { if (!open) onClose() }} title={title}
-    description={secrets?.secret ? 'The old secret stopped working.' : 'Your server checks this in the X-Webhook-Verification-Token header.'} footer={<Button variant="primary" onClick={onClose}>Done</Button>}>
+    description={description ?? (secrets?.secret ? 'The old secret stopped working.' : 'Your server checks this in the X-Webhook-Verification-Token header.')} footer={<Button variant="primary" onClick={onClose}>Done</Button>}>
     <div className="stack">
-      {secrets?.secret && <SecretField label="Signing secret" value={secrets.secret} copyLabel="Copy secret" />}
-      {secrets?.verificationToken && <SecretField label="Verification token" value={secrets.verificationToken} copyLabel="Copy token" />}
+      {secrets?.secret && <SecretField label="Signing secret" value={secrets.secret} copyLabel="Copy secret" hint={hint} />}
+      {secrets?.verificationToken && <SecretField label="Verification token" value={secrets.verificationToken} copyLabel="Copy token" hint={hint} />}
     </div>
   </Dialog>
 }
