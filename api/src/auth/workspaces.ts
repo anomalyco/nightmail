@@ -133,7 +133,7 @@ export type HostedCreateEligibility = { owned: number; hasOwn: boolean; evaluate
  *  paid top-up (matching staff). */
 export const hostedWorkspaceCap = (state: Pick<HostedCreateEligibility, 'evaluated' | 'paid'>) =>
   state.evaluated || state.paid ? maxOwnedWorkspaces : maxHostedOwnedWorkspaces;
-const hostedCapSql = sql`CASE WHEN e.evaluated OR e.paid THEN ${maxOwnedWorkspaces} ELSE ${maxHostedOwnedWorkspaces} END`;
+const hostedCapSql = sql`CASE WHEN e.evaluated OR e.paid THEN ${maxOwnedWorkspaces}::int ELSE ${maxHostedOwnedWorkspaces}::int END`;
 /** Hosted non-staff workspace creation rule (indexed lookups only):
  *  - owned: active (not awaiting deletion) distinct owned-or-sponsored workspaces;
  *  - hasOwn: already owns and sponsors at least one workspace (so invited guests and co-owners cannot bypass the
