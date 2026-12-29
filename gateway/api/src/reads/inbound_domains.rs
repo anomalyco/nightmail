@@ -89,7 +89,7 @@ macro_rules! address_count {
         concat!(
             "(SELECT count(*)::int FROM mailboxes counted WHERE counted.workspace_id = credential.workspace_id AND counted.domain_id = ",
             $host_id,
-            ")"
+            " AND (counted.delete_after IS NULL OR counted.delete_after > statement_timestamp()))"
         )
     };
 }

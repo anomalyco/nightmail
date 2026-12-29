@@ -68,7 +68,7 @@ export async function hostRows(db: DbExecutor, workspaceId: string, domainId: st
   return lock ? query.for('update') : query;
 }
 async function views(db: DbExecutor, rows: Row[], claim?: ClaimFacts | null) {
-  const counts = rows.length ? await db.select({ domainId: mailboxes.domainId, count: sql<number>`count(*)::int` }).from(mailboxes).where(inArray(mailboxes.domainId, rows.map(row => row.id))).groupBy(mailboxes.domainId) : [];
+  const counts = rows.length ? await db.select({ domainId: mailboxes.domainId, count: sql<number>`count(*)::int` }).from(mailboxes).where(and(inArray(mailboxes.domainId, rows.map(row => row.id)), sql`(${mailboxes.deleteAfter} IS NULL OR ${mailboxes.deleteAfter} > statement_timestamp())`)).groupBy(mailboxes.domainId) : [];
   return rows.map(row => hostView(row, counts.find(item => item.domainId === row.id)?.count ?? 0, claim));
 }
 export async function listHosts(c: Ctx, domain: Pick<Domain, 'id' | 'workspaceId'>, only?: string) {

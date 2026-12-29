@@ -172,7 +172,7 @@ async function domainViews(c: Ctx, rows: (typeof domains.$inferSelect)[]) {
   const all = await c.env.db.select().from(mailboxDomains).where(and(eq(mailboxDomains.workspaceId, access(c).workspaceId), inArray(mailboxDomains.domainId, rows.map(row => row.id)))).orderBy(primaryHostOrder(sql`mailbox_domains`));
   const shown = new Map(rows.map(row => [row.id, primaryHost(c.env.config.multiTenant, all.filter(item => item.domainId === row.id))]));
   const ids = [...shown.values()].flatMap(state => state ? [state.id] : []);
-  const counts = ids.length ? await c.env.db.select({ domainId: mailboxes.domainId, count: sql<number>`count(*)::int` }).from(mailboxes).where(inArray(mailboxes.domainId, ids)).groupBy(mailboxes.domainId) : [];
+  const counts = ids.length ? await c.env.db.select({ domainId: mailboxes.domainId, count: sql<number>`count(*)::int` }).from(mailboxes).where(and(inArray(mailboxes.domainId, ids), sql`(${mailboxes.deleteAfter} IS NULL OR ${mailboxes.deleteAfter} > statement_timestamp())`)).groupBy(mailboxes.domainId) : [];
   const shared=c.env.config.regionalSending && rows.some(row=>row.region!=='us-east-2') && (await c.env.db.execute(sql`SELECT FROM provider_connections WHERE workspace_id=${access(c).workspaceId} AND kind='shared'`)).rowCount;
   // Hosted: the setup enableInboundDomain asked for, shown until the domain routes.
   const setups = c.env.config.multiTenant ? new Map((await c.env.db.execute<{ id: string; setup: ReceivingSetup | null; mx_host: string | null }>(sql`SELECT d.id,${receivingSetup()} AS setup,dc.mx_host FROM operation_domains d
@@ -204,7 +204,7 @@ async function operationDomain(c: Ctx, domainId: string) {
 }
 /** A host below the domain's own row, as the subdomain operations show it: active until it is removed. */
 async function subdomainViews(runtime: Runtime, domain: typeof domains.$inferSelect, parent: typeof mailboxDomains.$inferSelect, rows: (typeof mailboxDomains.$inferSelect)[]) {
-  const counts = rows.length ? await runtime.db.select({ domainId: mailboxes.domainId, count: sql<number>`count(*)::int` }).from(mailboxes).where(inArray(mailboxes.domainId, rows.map(row => row.id))).groupBy(mailboxes.domainId) : [];
+  const counts = rows.length ? await runtime.db.select({ domainId: mailboxes.domainId, count: sql<number>`count(*)::int` }).from(mailboxes).where(and(inArray(mailboxes.domainId, rows.map(row => row.id)), sql`(${mailboxes.deleteAfter} IS NULL OR ${mailboxes.deleteAfter} > statement_timestamp())`)).groupBy(mailboxes.domainId) : [];
   const mxHost = await claimMxHost(runtime, domain.workspaceId, domain.id);
   return rows.map(row => ({ id: row.id, name: row.receivingHost ?? row.name, parentDomainId: domain.id, parentName: domain.name, status: hostRemoved(row.status) ? 'disabled' as const : 'active' as const, metadata: row.metadata,
     dns: [expectedMx(row.receivingHost ?? row.name, parent.region, mxHost)], mx: row.mx ?? null, catchAll: row.catchAll, addressCount: counts.find(item => item.domainId === row.id)?.count ?? 0, createdAt: isoTime(row.createdAt)!, updatedAt: isoTime(row.updatedAt)! }));

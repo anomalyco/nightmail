@@ -182,8 +182,16 @@ export type InvitationNotEmailed = 'not_available' | 'paused' | 'new_workspace' 
  */
 export async function inviteByEmail(runtime: Runtime, tx: DbExecutor, invitation: { id: string; workspaceId: string; email: string }, inviterId: string): Promise<InvitationNotEmailed | null> {
   if (!runtime.config.multiTenant || !runtime.config.notifyFrom || !runtime.config.platformDomainWorkspace) return 'not_available';
-  // Hash the plus-stripped address so user+tag@ aliases share addressDay and pair caps.
-  const addressHash = await digest(plusBase(invitation.email.toLowerCase()));
+  // Normalize documented mailbox aliases (plus tags everywhere; Gmail/googlemail dots and domain alias, matching
+  // operator/abuse/monitor.ts ALIASES without importing the monitoring module) so aliases share addressDay and pair caps.
+  // Also keep the pre-normalization hashes so previously capped exact/+tag rows are not reset on deploy.
+  const lower = invitation.email.toLowerCase(), plus = plusBase(lower), at = plus.lastIndexOf('@');
+  const domain = at > 0 ? plus.slice(at + 1) : '';
+  const canonical = domain === 'gmail.com' || domain === 'googlemail.com' ? `${plus.slice(0, at).replaceAll('.', '')}@gmail.com` : plus;
+  const addressHash = await digest(canonical);
+  const plusHash = plus === canonical ? addressHash : await digest(plus);
+  const rawHash = lower === plus ? plusHash : await digest(lower);
+  const legacyKeys = [...new Set([plusHash, rawHash])].filter(h => h !== addressHash).map(h => `invitation-email:${h}`);
   try {
     await tx.execute(sql`SAVEPOINT invitation_email`);
     const { rows: [may] } = await tx.execute<{ inviter: string | null; paused: boolean; established: boolean }>(sql`SELECT (SELECT u.email FROM nightmail_users u WHERE u.id=${inviterId} AND u.email_verified) AS inviter,
@@ -195,12 +203,16 @@ export async function inviteByEmail(runtime: Runtime, tx: DbExecutor, invitation
     const dayLimit = may.established ? INVITATION_EMAILS.workspaceDay : INVITATION_EMAILS.newWorkspaceDay;
     const pairLimit = may.established ? INVITATION_EMAILS.pair : INVITATION_EMAILS.newWorkspacePair;
     const workspaceOk = await budget(tx, invitation.workspaceId, 'invitation-email', dayLimit);
+    const legacyUsed = workspaceOk && legacyKeys.length
+      ? (await tx.execute<{ n: number }>(sql`SELECT coalesce(sum(used),0)::int AS n FROM api_request_budgets WHERE workspace_id='global' AND window_start=date_trunc('day',now()) AND key_id IN (${sql.join(legacyKeys.map(k => sql`${k}`), sql`, `)})`)).rows[0]?.n ?? 0
+      : 0;
+    const addressLimit = INVITATION_EMAILS.addressDay - legacyUsed;
     const globalOk = workspaceOk && (may.established || await budget(tx, 'global', 'invitation-email:new-workspace', INVITATION_EMAILS.newWorkspaceGlobalDay))
-      && await budget(tx, 'global', `invitation-email:${addressHash}`, INVITATION_EMAILS.addressDay);
+      && addressLimit > 0 && await budget(tx, 'global', `invitation-email:${addressHash}`, addressLimit);
     const queued = globalOk
       && (await tx.execute(noticeInsert({ workspaceId: invitation.workspaceId, kind: 'invitation', dedupe: `invitation:${invitation.id}`, data: { invitationId: invitation.id, address: addressHash },
         // The address is kept as its hash; a notice that was never sent (revoked first, or failed) does not count.
-        when: sql`(SELECT count(*) FROM account_notices p WHERE p.workspace_id=${invitation.workspaceId} AND p.kind='invitation' AND p.data->>'address'=${addressHash} AND p.status IN ('pending','sending','sent')
+        when: sql`(SELECT count(*) FROM account_notices p WHERE p.workspace_id=${invitation.workspaceId} AND p.kind='invitation' AND p.data->>'address' IN (${addressHash},${plusHash},${rawHash}) AND p.status IN ('pending','sending','sent')
           AND p.created_at>coalesce((SELECT max(i.created_at) FROM workspace_invitations i WHERE i.workspace_id=${invitation.workspaceId} AND i.email=${invitation.email} AND i.status='accepted'),'-infinity'))<${pairLimit}` }))).rows.length > 0;
     await tx.execute(queued ? sql`RELEASE SAVEPOINT invitation_email` : sql`ROLLBACK TO SAVEPOINT invitation_email`);
     if (queued) return null;

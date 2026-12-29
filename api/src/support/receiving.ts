@@ -51,7 +51,7 @@ export function registerSupportReceiving(app: App, meta: SupportMeta, WorkspaceF
       const claims = domainIds.length ? (await tx.execute<Claim>(sql`SELECT d.id, d.name, dc.receiving_state, dc.receiving_host, dc.receiving_lost_since::text, jsonb_build_object('issue', dc.identity -> 'issue') AS identity,
           ${receivingSetup()} AS receiving_setup, dc.mx_host, dc.workspace_id IS NOT NULL AS claimed
         FROM operation_domains d LEFT JOIN domain_claims dc ON dc.workspace_id = d.workspace_id AND dc.name = d.name WHERE d.workspace_id = ANY(${ids(list)}) AND d.id = ANY(${ids(domainIds)})`)).rows : [];
-      const counts = rows.length ? (await tx.execute<{ id: string; n: number }>(sql`SELECT domain_id AS id, count(*)::int AS n FROM mailboxes WHERE workspace_id = ANY(${ids(list)}) AND domain_id = ANY(${ids(rows.map(row => row.id))}) GROUP BY 1`)).rows : [];
+      const counts = rows.length ? (await tx.execute<{ id: string; n: number }>(sql`SELECT domain_id AS id, count(*)::int AS n FROM mailboxes WHERE workspace_id = ANY(${ids(list)}) AND domain_id = ANY(${ids(rows.map(row => row.id))}) AND (delete_after IS NULL OR delete_after > statement_timestamp()) GROUP BY 1`)).rows : [];
       return { rows, claims, counts };
     });
     const data = rows.slice(0, HOSTS).map(row => {
