@@ -101,8 +101,18 @@ const at = (ritual: string, message: string, hint?: string, line = 1, column = 1
 export const MAX_DECISIONS_PER_TARGET = 10;
 export const MAX_DECISIONS_TOTAL = 200;
 const DECISION_BATCH_SIZE = 10;
-// Bounded below a Worker invocation's 6 simultaneous outbound connections; 20 batches of 10 take at most ~5 * 1.5 s.
-const DECISION_BATCH_CONCURRENCY = 4;
+// Matches the 2 outbound HTTP slots worker.ts poolSize() reserves beside the DB pool (6 total per Worker invocation).
+// Shared across all concurrent messages on one Runtime (per invocation on Workers, never shared across requests).
+const DECISION_BATCH_CONCURRENCY = 2;
+const decisionSlots = new WeakMap<Runtime, { active: number; waiters: (() => void)[] }>();
+async function withDecisionSlot<T>(runtime: Runtime, work: () => Promise<T>): Promise<T> {
+  let gate = decisionSlots.get(runtime);
+  if (!gate) { gate = { active: 0, waiters: [] }; decisionSlots.set(runtime, gate); }
+  if (gate.active >= DECISION_BATCH_CONCURRENCY) await new Promise<void>(resolve => gate!.waiters.push(resolve));
+  gate.active++;
+  try { return await work(); }
+  finally { gate.active--; gate.waiters.shift()?.(); }
+}
 export function compileConfig(c: Config): Programs {
   const diagnostics: Diagnostic[] = [], rituals: Record<string, RitualIR> = Object.create(null);
   if(c.rituals.reduce((n,r)=>n+Buffer.byteLength(r.source),0)>256*1024)throw new RitualConfigError([at('','Workspace rule sources exceed 256 KiB.')]);
@@ -248,23 +258,18 @@ async function evaluate(runtime: Runtime, w: string, email: Email, prompts: stri
   try {
     calls.n++;
     const ids = prompts.map((_, i) => `e${i}`),
-      raw = (await jevQuestions(
-        conf.endpoint,
-        conf.apiKey,
-        conf.model,
-        state,
-        Object.fromEntries(
-          ids.map((id, i) => [
-            id,
-            {
-              type: 'noul',
-              instructions: prompts[i],
-              criteria: { true: 'The criterion matches.', false: 'The criterion does not match.' },
-            },
-          ]),
-        ),
-        1500,
-      )) as { answers?: Record<string, { type?: unknown; noul: unknown }> };
+      questions = Object.fromEntries(
+        ids.map((id, i) => [
+          id,
+          {
+            type: 'noul',
+            instructions: prompts[i],
+            criteria: { true: 'The criterion matches.', false: 'The criterion does not match.' },
+          },
+        ]),
+      ),
+      // Acquire the per-invocation slot before calling jevQuestions so the 1.5 s timeout does not tick while queued.
+      raw = (await withDecisionSlot(runtime, () => jevQuestions(conf.endpoint, conf.apiKey, conf.model, state, questions, 1500))) as { answers?: Record<string, { type?: unknown; noul: unknown }> };
     const answers = raw?.answers;
     if (!answers || Object.keys(answers).length !== ids.length) return {};
     const values: Record<string, number> = Object.create(null);
