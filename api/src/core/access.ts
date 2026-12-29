@@ -107,7 +107,7 @@ export const ownerRoute = (method: string, path: string) => {
 };
 /** UNRESTRICTED_KEY_REQUIRED (app.ts): a sender-domain credential is refused these workspace-wide areas. Audience records
  *  have no sender domain, and a campaign's audience and delivery act on the workspace audience (a draft stays editable). */
-export const unrestrictedRoute = (path: string, flows = true, senders = true) => /^\/v1\/(?:contacts|lists|newsletters|segments|topics|contact-imports|audience-query|settings|webhooks|metrics|sender-score|usage|billing|regions|app-passwords)(?:\/|$)/.test(path)
+export const unrestrictedRoute = (path: string, flows = true, senders = true) => /^\/v1\/(?:contacts|lists|newsletters|segments|topics|suppressions|contact-imports|audience-query|settings|webhooks|metrics|sender-score|usage|billing|regions|app-passwords)(?:\/|$)/.test(path)
   || (flows && flowsPrefix(path)) || (senders && sendersRoute(path)) || !['state', 'preview', 'preview-image', 'archive', undefined].includes(/^\/v1\/campaigns\/[^/]+\/([^/]+)$/.exec(path)?.[1]);
 // The routes of the guards above that handlers call, for the MCP listing (each verified against REST's answers for reads).
 /** receivingAdmin's routes: routing, rules, endpoints, inbox connections and an address's flow (its route and rule

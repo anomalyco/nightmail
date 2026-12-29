@@ -87,6 +87,8 @@ export const OPERATION_PERMISSIONS: Record<string, OperationPermission> = {
   updateNewsletter: needs('audience', 'write', 'workspace', admin), deleteNewsletter: needs('audience', 'write', 'workspace', admin),
   // Topics are read like lists and changed like them by owners and admins; a contact's choices about them are its consent.
   listTopics: needs('audience', 'read', 'workspace'), createTopic: needs('audience', 'write', 'workspace', admin), updateTopic: needs('audience', 'write', 'workspace', admin),
+  // Suppressions cover every send in the workspace: read like contacts, added and removed by owners and admins (manual only).
+  listSuppressions: needs('audience', 'read', 'workspace'), addSuppressions: needs('audience', 'write', 'workspace', admin), removeSuppression: needs('audience', 'write', 'workspace', admin),
   listListMembers: needs('audience', 'read', 'workspace'), addListMembers: needs('audience', 'write', 'workspace', admin), removeListMember: needs('audience', 'write', 'workspace', admin),
   listSegments: needs('audience', 'read', 'workspace'), createSegment: needs('audience', 'write', 'workspace', admin), getSegment: needs('audience', 'read', 'workspace'),
   updateSegment: needs('audience', 'write', 'workspace', admin), deleteSegment: needs('audience', 'write', 'workspace', admin), previewSegment: needs('audience', 'read', 'workspace'),

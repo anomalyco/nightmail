@@ -25,7 +25,7 @@ export function useAudienceLists(search = '', cursor?: string, enabled = true) {
 /** A quoted AudienceQL string literal. */
 export const aqlString = (value: string) => `'${value.replaceAll("'", "''")}'`
 // A contact's suppression reason as the API records it, in plain words.
-const suppressionWords: Record<string, string> = { hard_bounce: 'Bounced', soft_bounce: 'Bounced', transient: 'Bounced', complaint: 'Marked as spam', email_validation: 'Blocked' }
+const suppressionWords: Record<string, string> = { hard_bounce: 'Bounced', soft_bounce: 'Bounced', transient: 'Bounced', complaint: 'Marked as spam', email_validation: 'Blocked', manual: 'Manual' }
 export const suppressionText = (reason?: string) => reason ? suppressionWords[reason] ?? 'Blocked' : undefined
 
 /** A contact's status as a badge with its meaning on hover: Risky (warning) when campaigns skip its address. */

@@ -496,6 +496,9 @@ async function batch() {
   if (destructive) {
     const page = await api('listContacts', { query: { email: bounce, suppressed: 'true' } });
     check(page.data.length === 1 && page.data[0].email === bounce && page.data[0].suppressed, 'permanent SES bounce did not suppress this contact');
+    const bounceSupp = await api('listSuppressions', { query: { email: bounce } });
+    check(bounceSupp.data.length === 1 && bounceSupp.data[0]!.reason === 'hard_bounce' && !bounceSupp.data[0]!.removable, 'bounce suppression not listed as non-removable');
+    await expectDenial(() => api('removeSuppression', { path: { email: bounce } }), 409, 'SUPPRESSION_NOT_REMOVABLE');
     // Suppression is enforced synchronously at accept time: neither a single send nor an all-or-nothing batch containing
     // the suppressed recipient enters sending_emails.
     await expectDenial(() => api('sendEmail', { body: message(bounce), headers: idKey('post-bounce') }), 422, 'RECIPIENT_INELIGIBLE');
@@ -552,6 +555,31 @@ async function audience() {
     const after = (await api('getContact', { path: c })).topics.find(row => row.topicId === tp.id);
     check(after?.subscribed === false && after.chosen && (await api('getContact', { path: c })).marketingConsent === 'subscribed', 'topic opt-out not recorded on its own');
     check((await api('listContactConsentEvents', { path: c })).data.some(row => row.topicId === tp.id && row.status === 'unsubscribed'), 'no topic consent record');
+  });
+  await step('Suppressions: add, list and remove a manual suppression on a plus-tagged simulator address', async () => {
+    const suppressedEmail = simulator('success', '-suppress');
+    let removed = false;
+    const added = await api('addSuppressions', { body: { emails: [`  ${suppressedEmail.toUpperCase()} `, suppressedEmail] }, headers: idKey('suppress') });
+    let contactId: string | undefined;
+    defer(`delete suppressed simulator contact ${suppressedEmail}`, async () => {
+      if (!removed) await api('removeSuppression', { path: { email: suppressedEmail } }).catch(() => {});
+      const id = contactId ?? (await api('listContacts', { query: { email: suppressedEmail } })).data[0]?.id;
+      if (id) check((await api('deleteContact', { path: { id } })).deleted, 'suppressed contact not deleted');
+    });
+    check(added.added === 1 && added.alreadySuppressed === 0 && added.total === 1, 'manual suppression counts differ');
+    const found = await api('listSuppressions', { query: { email: suppressedEmail.toUpperCase(), reason: 'manual' } });
+    const entry = found.data[0];
+    contactId = entry?.contactId;
+    check(found.data.length === 1 && !!entry && entry.email === suppressedEmail && entry.reason === 'manual' && entry.removable && !entry.deleted, 'manual suppression not listed');
+    const replay = await api('addSuppressions', { body: { emails: [`  ${suppressedEmail.toUpperCase()} `, suppressedEmail] }, headers: idKey('suppress') });
+    check(replay.added === 1 && replay.alreadySuppressed === 0 && replay.total === 1, 'manual suppression idempotent replay differs');
+    const again = await api('addSuppressions', { body: { emails: [suppressedEmail] } });
+    check(again.added === 0 && again.alreadySuppressed === 1 && again.total === 1, 'repeat manual suppression was not counted as alreadySuppressed');
+    const cleared = await api('removeSuppression', { path: { email: suppressedEmail } });
+    removed = true;
+    check(cleared.email === suppressedEmail && cleared.deleted, 'manual suppression not removed');
+    check((await api('listSuppressions', { query: { email: suppressedEmail } })).data.length === 0, 'removed suppression still listed');
+    await expectDenial(() => api('removeSuppression', { path: { email: suppressedEmail } }), 404, 'NOT_FOUND');
   });
   await step('Senders: the workspace\u2019s root sender, listed and read', async () => {
     const root = (await api('listSenders', { query: { limit: 100 } })).data.find(row => row.parentId === null);

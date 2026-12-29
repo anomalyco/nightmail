@@ -111,7 +111,7 @@ const PERMISSION_ROUTES: [PermissionName, RegExp][] = [
   ['sentMail', /^\w+ \/v1\/(?:emails|events|logs|metrics|sender-score|usage|overview|attachments)(?:\/|$)|^\w+ \/v1\/campaigns\/[^/]+\/stats$/],
   ['receivedMail', /^\w+ \/v1\/(?:inbound\/(?:messages|threads|events)|inboxes\/[^/]+\/(?:messages|folders|changes|simulate))(?:\/|$)/],
   ['inboxes', /^\w+ \/v1\/(?:inboxes|inbound\/(?:addresses|retired))(?:\/|$)/],
-  ['audience', /^\w+ \/v1\/(?:contacts|lists|newsletters|segments|topics|contact-imports|audience-query|templates|template-assets|campaign-content-guide|campaigns|app-events|flows)(?:\/|$)/],
+  ['audience', /^\w+ \/v1\/(?:contacts|lists|newsletters|segments|topics|suppressions|contact-imports|audience-query|templates|template-assets|campaign-content-guide|campaigns|app-events|flows)(?:\/|$)/],
   ['receivingRules', /^\w+ \/v1\/(?:routing|rules|endpoints|inbox-connections|inbound\/(?:endpoints|policy|domains|overview))(?:\/|$)|^\w+ \/v1\/domains\/[^/]+\/receiving-host$/],
 ];
 /**
@@ -158,7 +158,7 @@ const RESTRICTED_AREAS: [RegExp, string][] = [
   [/^\/v1\/inbound\/addresses(?:\/|$)/, 'Inbound addresses need'], [/^\/v1\/inbound\/domains(?:\/|$)/, 'Inbound domains need'],
   [/^\/v1\/(?:inboxes\/[^/]+\/)?app-passwords(?:\/|$)/, 'Mail client passwords need'], [/^\/v1\/(?:inbound|inboxes)(?:\/|$)/, 'Received mail and inboxes need'],
   [/^\/v1\/billing(?:\/|$)/, 'Billing needs'], [/^\/v1\/campaigns(?:\/|$)/, 'A campaign’s audience and delivery need'],
-  [/^\/v1\/(?:contacts|lists|segments|topics|contact-imports|audience-query|app-events|flows)(?:\/|$)/, 'The workspace audience needs'], [/^\/v1\/newsletters(?:\/|$)/, 'Newsletters need'],
+  [/^\/v1\/(?:contacts|lists|segments|topics|suppressions|contact-imports|audience-query|app-events|flows)(?:\/|$)/, 'The workspace audience needs'], [/^\/v1\/newsletters(?:\/|$)/, 'Newsletters need'],
   [/^\/v1\/(?:templates|template-assets)(?:\/|$)/, 'Templates need'], [/^\/v1\/webhooks(?:\/|$)/, 'Webhooks need'], [/^\/v1\/regions(?:\/|$)/, 'Region settings need'],
   [/^\/v1\/settings(?:\/|$)/, 'Workspace settings need'], [/^\/v1\/senders(?:\/|$)/, 'Senders need'], [/^\/v1\/(?:metrics|sender-score|usage)(?:\/|$)/, 'Workspace-wide numbers need'],
 ];

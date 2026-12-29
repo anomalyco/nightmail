@@ -54,7 +54,7 @@ function routeGroupFor(pathname: string): RouteGroup | null {
   if (/^\/v1\/(?:settings|webhooks|metrics|sender-score|usage)(?:\/|$)/.test(pathname) || pathname === '/unsubscribe' || pathname.startsWith('/unsubscribe/')) return 'ops-other';
   if (pathname === '/v1/emails' || pathname.startsWith('/v1/emails/')) return 'sending-emails';
   if (/^\/v1\/(?:attachments|campaigns|campaign-content-guide|preview-images)(?:\/|$)/.test(pathname)) return 'sending-other';
-  if (/^\/v1\/(?:contacts|lists|segments|contact-imports|topics)(?:\/|$)/.test(pathname)) return 'audience';
+  if (/^\/v1\/(?:contacts|lists|segments|contact-imports|topics|suppressions)(?:\/|$)/.test(pathname)) return 'audience';
   // Flows (src/flows/): their own routes, and while NIGHTMAIL_FLOWS is off the 404 of a path no route answers (flows/gate.ts).
   if (/^\/v1\/(?:flows|app-events)(?:\/|$)/.test(pathname)) return 'flows';
   if (pathname === '/v1/audience-query' || pathname.startsWith('/v1/audience-query/')) return 'audience-query';
@@ -99,8 +99,8 @@ function loadGroupRegistrar(group: Exclude<RouteGroup, 'mcp'>): Promise<(app: Ap
         return (target: App) => { registerMcpAuth(target); registerDashboardAuth(target); };
       }
       case 'audience': {
-        const [{ registerAudience }, { registerTopics }, { registerFlowInputs }] = await Promise.all([import('./audience/routes.js'), import('./audience/topics.js'), import('./flows/inputs.js')]);
-        return (target: App) => { registerAudience(target); registerTopics(target); registerFlowInputs(target); };
+        const [{ registerAudience }, { registerTopics }, { registerSuppressions }, { registerFlowInputs }] = await Promise.all([import('./audience/routes.js'), import('./audience/topics.js'), import('./audience/suppressions.js'), import('./flows/inputs.js')]);
+        return (target: App) => { registerAudience(target); registerTopics(target); registerSuppressions(target); registerFlowInputs(target); };
       }
       case 'flows': {
         const [{ registerAppEvents }, { registerFlows }] = await Promise.all([import('./flows/events.js'), import('./flows/routes.js')]);
@@ -171,6 +171,8 @@ const BODY_LIMITS: [method: string, path: RegExp, bytes: number][] = [
   ['POST', /^\/v1\/app-events$/, 64 * 1024],
   // A flow definition is at most 64 KiB of JSON (flows/routes.ts boundedDraft): no flows route, now or later, takes more than this.
   ['*', /^\/v1\/flows(?:\/|$)/, 256 * 1024],
+  // At most 1,000 email addresses (254 chars each) per suppression batch.
+  ['POST', /^\/v1\/suppressions$/, 512 * 1024],
 ];
 const bodyLimit = (c: Ctx) => BODY_LIMITS.find(([method, path]) => (method === '*' || method === c.req.method) && path.test(c.req.path))?.[2];
 const routeHint = (method: string, path: string) => { const hint = ROUTE_HINTS.find(([m, p]) => m.test(method) && p.test(path)); return hint ? ` ${hint[2]}` : ''; };
@@ -586,8 +588,8 @@ export async function createOpenApiApp(): Promise<App> {
     import('./mailbox/routes.js'), import('./auth/workspaces.js'), import('./ses/byo/connections.js'), import('./mcp/server.js'), import('./analytics/public-stats.js'), import('./domains/overview-setup.js'), import('./operator/routes.js'),
     import('./auth/audit.js'), import('./support/routes.js'), import('./support/conversations.js'), import('./support/inbox.js'), import('./operator/ui-notes.js'),
   ]));
-  const [{ registerBilling }, { registerStripeWebhook }, { registerNewsletters }, { registerAgentSetup }, { registerFeedback }, { registerTopics }, { registerFlowInputs }, { registerAppEvents }, { registerFlows }, { registerSenders }] = await wrapModuleLoad(() => Promise.all([import('./billing/routes.js'), import('./billing/stripe/webhook.js'), import('./campaigns/newsletters.js'), import('./agent/setup.js'), import('./agent/feedback.js'), import('./audience/topics.js'), import('./flows/inputs.js'), import('./flows/events.js'), import('./flows/routes.js'), import('./senders/routes.js')]));
-  registerMcpAuth(full); registerDashboardAuth(full); registerAuth(full); registerAgentSetup(full); registerAudience(full); registerTopics(full); registerFlowInputs(full); registerAppEvents(full); registerFlows(full); registerAudienceQuery(full); registerNewsletters(full);
+  const [{ registerBilling }, { registerStripeWebhook }, { registerNewsletters }, { registerAgentSetup }, { registerFeedback }, { registerTopics }, { registerSuppressions }, { registerFlowInputs }, { registerAppEvents }, { registerFlows }, { registerSenders }] = await wrapModuleLoad(() => Promise.all([import('./billing/routes.js'), import('./billing/stripe/webhook.js'), import('./campaigns/newsletters.js'), import('./agent/setup.js'), import('./agent/feedback.js'), import('./audience/topics.js'), import('./audience/suppressions.js'), import('./flows/inputs.js'), import('./flows/events.js'), import('./flows/routes.js'), import('./senders/routes.js')]));
+  registerMcpAuth(full); registerDashboardAuth(full); registerAuth(full); registerAgentSetup(full); registerAudience(full); registerTopics(full); registerSuppressions(full); registerFlowInputs(full); registerAppEvents(full); registerFlows(full); registerAudienceQuery(full); registerNewsletters(full);
   registerTemplates(full); registerSending(full); registerOperations(full); registerSesRegions(full); registerMailbox(full);
   registerWorkspaces(full); registerProviderConnections(full); registerMcp(full); registerPublicStats(full); registerOverviewSetup(full); registerOperator(full);
   registerAudit(full); registerSupport(full); registerSupportOperator(full); registerSupportConversations(full); registerSupportInbox(full); registerUiNotes(full);

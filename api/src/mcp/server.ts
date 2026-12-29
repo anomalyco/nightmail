@@ -394,7 +394,10 @@ async function serve(app: App, c: Ctx, principal: Principal, catalog: ReadonlyMa
       args = op.apiArgs(args);
       const path = op.path.replace(/\{([^}]+)\}/g, (_, field) => {
         const value = Number.isSafeInteger(args[field]) ? String(args[field]) : args[field];
-        if (typeof value !== 'string' || !/^[A-Za-z0-9._~-]{1,200}$/.test(value) || value === '.' || value === '..') fail('INVALID_PATH', 'Path parameters must be safe single segments; separators, encodings and dot traversal are forbidden.');
+        const safe = typeof value === 'string' && (field === 'email'
+          ? value.length <= 254 && !value.includes('..') && /^[A-Za-z0-9_'+.-]{1,64}@[A-Za-z0-9.-]{1,253}$/.test(value)
+          : /^[A-Za-z0-9._~-]{1,200}$/.test(value) && value !== '.' && value !== '..');
+        if (!safe) fail('INVALID_PATH', 'Path parameters must be safe single segments; separators, encodings and dot traversal are forbidden.');
         return encodeURIComponent(value);
       });
       const url = new URL(path, base.origin);

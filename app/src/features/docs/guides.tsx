@@ -414,12 +414,13 @@ export const guides: Guide[] = [
           [<>Hard bounce (<code>Permanent</code>)</>, <code key="r">hard_bounce</code>],
           [<>Complaint (excluding <code>not-spam</code>)</>, <code key="r">complaint</code>],
           ['SES address validation drop', <code key="r">email_validation</code>],
+          [<>Added via <Link to="/docs/api/addSuppressions">addSuppressions</Link></>, <code key="r">manual</code>],
         ]} />
         <p>Soft bounces and delays do not suppress.</p>
         <ul className="docs-steps">
           <li><strong>Workspace-wide:</strong> blocks transactional, marketing, campaigns, and SMTP (<code>422 RECIPIENT_INELIGIBLE</code>; queued mail emits <code>email.rejected</code> with <code>status: &quot;suppressed&quot;</code>). No bypass flag.</li>
           <li><strong>Exception:</strong> transactional reply to a sender in that thread suppressed only by <code>email_validation</code> and not unsubscribed.</li>
-          <li><strong>Listing and lifting:</strong> query <Link to="/docs/api/listContacts">listContacts</Link> (<code>suppressed=true</code>). No lift API; on Hosted, email <code>{addresses.support}</code> for bounces or validation drops. Complaints are never lifted.</li>
+          <li><strong>Listing and lifting:</strong> query <Link to="/docs/api/listSuppressions">listSuppressions</Link> (includes deleted contacts with retained suppressions). Add manual suppressions with <Link to="/docs/api/addSuppressions">addSuppressions</Link> and remove <code>manual</code> ones with <Link to="/docs/api/removeSuppression">removeSuppression</Link>. SES suppressions cannot be removed through the API (<code>409 SUPPRESSION_NOT_REMOVABLE</code>); on Hosted, email <code>{addresses.support}</code> for bounces or validation drops. Complaints are never lifted.</li>
         </ul>
       </Section>
     </>,

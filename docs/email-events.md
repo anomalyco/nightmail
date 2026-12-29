@@ -52,10 +52,11 @@ Nightmail stops sending to an address for the whole workspace after:
 
 - a hard bounce (`bounceType` `Permanent`): reason `hard_bounce`;
 - a complaint, unless it was marked `not-spam`: reason `complaint`;
-- SES's address validation dropping it: reason `email_validation`.
+- SES's address validation dropping it: reason `email_validation`;
+- adding it with [addSuppressions](/docs/api/addSuppressions): reason `manual`.
 
 Soft bounces and delays don't suppress.
 
 A suppression applies to every email, transactional ones too (password resets, sign-in codes), and to marketing, campaigns and SMTP. There is no field that sends to a suppressed address anyway. A send that names one is refused with `422 RECIPIENT_INELIGIBLE`, and nothing in it is sent: `error.details` lists each address with its `reason` (and on `sendEmailBatch`, each entry also includes `index`). An address suppressed after its email was queued gets that email's `email.rejected` event with `status` `suppressed`. The one exception is a transactional reply to someone who wrote to you in that conversation, when their address was suppressed only by address validation and they haven't unsubscribed.
 
-A suppressed address is a contact with `suppressed` true and its `suppressionReason`: list them with [listContacts](/docs/api/listContacts) and `suppressed=true`. There is no API to lift a suppression. Hosted: once the person's mailbox works again, email support@nightmail.dev to lift a hard-bounce or validation suppression. A complaint suppression is never lifted.
+List every suppressed address in the workspace — including deleted contacts whose suppression is retained — with [listSuppressions](/docs/api/listSuppressions) (filter by `email` or `reason`). Add up to 1,000 manual suppressions per call with [addSuppressions](/docs/api/addSuppressions), and remove a `manual` suppression with [removeSuppression](/docs/api/removeSuppression). Later SES feedback upgrades a `manual` suppression to the SES reason (and already-suppressed addresses keep their existing reason without storing a separate manual hold), so it then follows that SES reason's rules — it cannot be removed through the API (`409 SUPPRESSION_NOT_REMOVABLE`), though a bounce or validation suppression can later be cleared by an authenticated inbound reply or by support. Hosted: once the person's mailbox works again, email support@nightmail.dev to lift a hard-bounce or validation suppression. A complaint suppression is never lifted.

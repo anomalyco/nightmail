@@ -138,7 +138,7 @@ Current facts for general questions, in chat and email: answer from these, with 
 - `409 MARKETING_HELD` and `409 HOSTED_SENDING_PAUSED`: the workspace is restricted or paused. Use the standing playbook.
 - `CONTENT_REJECTED_SPAM`, `CONTENT_IMAGE_ONLY` and `ATTACHMENT_*`: the spam screen rejected the message. Use `screen_rejections` and lint, and `search_docs` for how much text images need. Screen rejections count against the daily limit and are charged as sends.
 - `acceptance_unknown`: **don't resend**. SES may have accepted it.
-- `suppressed`: the address hard-bounced or complained earlier. Customers can't lift a suppression. A hard-bounce suppression whose mailbox now exists is a ticket (`other`, P3). A complaint suppression is never lifted.
+- `suppressed`: the address hard-bounced, complained, failed validation, or was manually suppressed (`manual`). Customers can list, add, and remove their own `manual` suppressions via `/v1/suppressions`, and can't lift SES suppressions. A hard-bounce suppression whose mailbox now exists is a ticket (`other`, P3). A complaint suppression is never lifted.
 - `ACCOUNT_PAUSED` and `SES_ACCOUNT_PAUSE_EXPIRED`: the mail was held during a pause and canceled after its window.
 - Campaign quarantine `LIST_QUALITY`: the list probe's first recipients bounced or complained too much (`search_docs` for the thresholds). An owner can resume once. A second quarantine (`QUARANTINE_REVIEW_REQUIRED`) needs an `enforcement_review` ticket.
 - At the daily limit, campaigns wait for capacity and continue.

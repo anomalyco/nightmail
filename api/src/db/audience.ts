@@ -9,12 +9,18 @@ export type PropertyRule = { field: 'property'; key: string } & ({ type: 'string
 export type SegmentRule = { field: 'email' | 'firstName' | 'plan' | 'country'; operator: 'eq' | 'neq' | 'contains'; value: string } | { field: 'lastOpenAt' | 'lastClickAt'; operator: 'within' | 'inactive'; days: number } | PropertyRule | { operator: 'and' | 'or'; rules: SegmentRule[] };
 export type ImportRow = { row: number; email: string; name?: string; properties: Record<string, string | number | boolean | null>; risk?: Risk };
 export type ImportError = { row: number; field: string; message: string };
-// Both SES feedback paths use the same precedence. Never downgrade an operator/complaint
-// suppression to one a reply could bypass, or a delivery bounce to validation alone.
+// Both SES feedback paths use the same precedence. User-added ('manual') suppressions always upgrade
+// to real SES feedback so a caller cannot remove them to evade a bounce, complaint or validation drop;
+// never downgrade an operator/complaint suppression to one a reply could bypass, or a delivery bounce
+// to validation alone. 'manual' stays out of reversibleReasons so inbound replies and operator bounce
+// lifts never clear it.
+export const MANUAL_SUPPRESSION_REASON = 'manual';
 export const reversibleReasons = sql`('hard_bounce','soft_bounce','transient','email_validation')`;
 export const mergeSuppression = sql`suppressed=c.suppressed OR excluded.suppressed,
   suppression_reason=CASE WHEN NOT c.suppressed THEN excluded.suppression_reason
-    WHEN excluded.suppression_reason IS NULL OR c.suppression_reason IS NULL OR c.suppression_reason NOT IN ${reversibleReasons} THEN c.suppression_reason
+    WHEN excluded.suppression_reason IS NULL OR excluded.suppression_reason='manual' OR c.suppression_reason IS NULL THEN c.suppression_reason
+    WHEN c.suppression_reason='manual' THEN excluded.suppression_reason
+    WHEN c.suppression_reason NOT IN ${reversibleReasons} THEN c.suppression_reason
     WHEN excluded.suppression_reason='email_validation' THEN c.suppression_reason ELSE excluded.suppression_reason END,
   suppressed_at=greatest(CASE WHEN c.suppressed THEN coalesce(c.suppressed_at,c.updated_at) END,excluded.suppressed_at)`;
 export type AudienceOperation = { kind: 'update_contacts'; targets: { id: string; email: string; updatedAt: string; consent: 'unknown' | 'subscribed' | 'unsubscribed' }[]; set: { name?: string | null; consent?: 'subscribed' | 'unsubscribed'; properties?: Record<string, string | number | boolean | null> } } | { kind: 'add_to_list' | 'remove_from_list'; targetIds: string[]; listId: string };
