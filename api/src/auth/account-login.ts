@@ -133,7 +133,7 @@ const seededProof = (origin: string) => ({ [oidc.modifyAssertion]: (_header: Rec
 export const MAX_ACCOUNTS = 5;
 const accountId = /^[A-Za-z0-9._:-]{1,200}$/;
 const POPUP_PATH = '/signed-in/';
-type Jar = { slots: { slot: number; token: string; hash: string }[]; selected: string | null; preferred: string | null };
+type Jar = { slots: { slot: number; hash: string }[]; selected: string | null; preferred: string | null };
 const cookieValue = (headers: Headers, name: string) => {
   const found = headers.get('cookie')?.split(';').map(c => c.trim()).filter(c => c.startsWith(`${name}=`)) ?? [];
   return found.length === 1 ? found[0]!.slice(name.length + 1) : null;
@@ -143,7 +143,7 @@ async function sessionJar(runtime: Runtime, headers: Headers): Promise<Jar> {
   const slots: Jar['slots'] = [];
   for (let slot = 0; slot < MAX_ACCOUNTS; slot++) {
     const token = readCookie(runtime, headers, slotName(slot));
-    if (token && /^[A-Za-z0-9_-]{43}$/.test(token)) slots.push({ slot, token, hash: await digest(token) });
+    if (token && /^[A-Za-z0-9_-]{43}$/.test(token)) slots.push({ slot, hash: await digest(token) });
   }
   // An unknown or malformed account name matches no session: the request is refused rather than acting as another account.
   const header = requestHeader(headers, 'account'), preferred = readCookie(runtime, headers, 'account');
@@ -331,7 +331,7 @@ export async function finishAccountLogin(runtime: Runtime, url: URL, binding: st
   // or Google for a Google-hosted mailbox (provenMailbox), never email_verified alone from GitHub or a password.
   const mailbox = provenMailbox(claims.acr, upstream, emailAtLogin);
   const session = oidc.generateRandomState();
-  let admitted = 'signed_in', slot = 0, userId = '', signedUp = false, created: string | null = null, sessionMaxAge = staff ? STAFF_SESSION_SECONDS : SESSION_SECONDS;
+  let admitted = 'signed_in', slot = 0, userId = '', signedUp = false, created: string | null = null, sessionMaxAge = staff ? STAFF_SESSION_MAX_SECONDS : SESSION_MAX_SECONDS;
   try {
     await phase('signin-db', () => runtime.db.transaction(async db => {
       await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify([claims.iss,claims.sub])},83062))`);
@@ -407,13 +407,16 @@ export async function finishAccountLogin(runtime: Runtime, url: URL, binding: st
       slot = same[0]?.slot ?? free!;
       if (same.length) await db.execute(sql`DELETE FROM nightmail_sessions WHERE token_hash=ANY(${sql.param(same.map(account => account.hash))}::text[])`);
       // Staff and platform operators get the tighter 7-day sliding / 14-day absolute window; regular users get 30d / 90d.
-      const { rows: [issued] } = await db.execute<{ max_age: number }>(sql`INSERT INTO nightmail_sessions(token_hash,user_id,issuer,subject,verified_email,staff,created_at,expires_at)
+      // The browser cookie is issued once with the absolute cap (14d / 90d) while expires_at enforces the sliding idle
+      // window server-side, so background refreshes never emit Set-Cookie and cannot overwrite a newer login in the slot.
+      const { rows: [issued] } = await db.execute<{ cookie_max_age: number }>(sql`INSERT INTO nightmail_sessions(token_hash,user_id,issuer,subject,verified_email,staff,created_at,expires_at)
         SELECT ${await digest(session)},${userId},${claims.iss},${claims.sub},${proven ?? null},${staff},now(),
           now()+make_interval(secs => ttl.seconds::float8)
         FROM (SELECT CASE WHEN ${staff}::boolean OR EXISTS (SELECT 1 FROM platform_operators p WHERE p.user_id=${userId})
           THEN ${STAFF_SESSION_SECONDS}::int ELSE ${SESSION_SECONDS}::int END AS seconds) ttl
-        RETURNING greatest(1, floor(extract(epoch FROM expires_at - created_at))::int) AS max_age`);
-      sessionMaxAge = issued?.max_age ?? sessionMaxAge;
+        RETURNING CASE WHEN expires_at - created_at <= make_interval(secs => ${STAFF_SESSION_SECONDS}::float8)
+          THEN ${STAFF_SESSION_MAX_SECONDS}::int ELSE ${SESSION_MAX_SECONDS}::int END AS cookie_max_age`);
+      sessionMaxAge = issued?.cookie_max_age ?? sessionMaxAge;
     }));
   } catch (error) {
     if (!(error instanceof NotAdmitted)) throw error;
@@ -469,14 +472,14 @@ const clearCookie = (c: Ctx, name: string) => {
   if (cookieValue(c.req.raw.headers, legacyCookieName(c.env, name)) !== null) setCookie(c, legacyCookieName(c.env, name), '', cookieOptions(c.env, 0));
 };
 export { SESSION_SECONDS, SESSION_MAX_SECONDS, STAFF_SESSION_SECONDS, STAFF_SESSION_MAX_SECONDS, SESSION_REFRESH_SECONDS };
-export type PendingSessionRefresh = { slot: number; token: string; hash: string; userId: string };
+export type PendingSessionRefresh = { hash: string; userId: string };
 
 /** Moves a browser's pre-rename bane.* session and default-account cookies to nightmail.*, once, without signing it out. */
 export function migrateLegacyCookies(c: Ctx) {
   for (const name of [...Array.from({ length: MAX_ACCOUNTS }, (_, slot) => slotName(slot)), 'account']) {
     const legacy = cookieValue(c.req.raw.headers, legacyCookieName(c.env, name));
     if (legacy === null) continue;
-    // Legacy bane.* cookies were all issued with a 7-day TTL; sliding refresh extends the slot cookie if the row moves.
+    // Legacy bane.* cookies were all issued with a 7-day TTL; they expire on that schedule and re-login gets the new cap.
     if (cookieValue(c.req.raw.headers, cookieName(c.env, name)) === null) setCookie(c, cookieName(c.env, name), legacy, cookieOptions(c.env, STAFF_SESSION_SECONDS));
     setCookie(c, legacyCookieName(c.env, name), '', cookieOptions(c.env, 0));
   }
@@ -544,31 +547,25 @@ async function resolveAccountSessionActor(runtime: Runtime, headers: Headers, db
     if (selected && runtime.config.multiTenant) throw new ApiError(403,'WORKSPACE_ACCESS_DENIED','This workspace is not available to your session.');
     return null;
   }
-  if (rememberSelection && m.needs_refresh && onRefreshDue) {
-    const hit = jar.slots.find(s => s.hash === m.token_hash);
-    if (hit) onRefreshDue({ slot: hit.slot, token: hit.token, hash: hit.hash, userId: m.id });
-  }
+  if (rememberSelection && m.needs_refresh && onRefreshDue) onRefreshDue({ hash: m.token_hash, userId: m.id });
   return { keyId:`user_${m.id}`, email:m.email, name:m.name, workspaceId:m.workspace, role:m.role, permissions:m.role==='member'?['read','send']:['manage'], domains:[],credential:'dashboard', staff:m.staff };
 }
 
 /**
- * Extends a live dashboard session at most once per 24 hours, capped at created_at + 90 days (14 days for staff and
- * platform operators), and re-issues its slot cookie only when the database row actually moved. Runs sequentially after
- * a successful authenticated response so it never contends on a max:1 Worker pool and never extends a session during a
- * failed, revoked or expired request. Non-fatal when the database is read-only or transiently unavailable. Never
- * modifies created_at, verified_email or nightmail_users.mailbox_proved_at.
+ * Extends a live dashboard session's server-side expires_at at most once per 24 hours, capped at created_at + 90 days
+ * (14 days for staff and platform operators). Never emits Set-Cookie: the browser slot cookie is already issued at login
+ * with the absolute cap, so a delayed in-flight response can never overwrite a newer login (or sign-out) in the same
+ * numeric slot. Runs sequentially after a successful authenticated response so it never contends on a max:1 Worker pool
+ * and never extends a session during a failed, revoked or expired request. Non-fatal when the database is read-only or
+ * transiently unavailable. Never modifies created_at, verified_email or nightmail_users.mailbox_proved_at.
  */
 export async function refreshAccountSession(c: Ctx, pending: PendingSessionRefresh): Promise<void> {
   const runtime = c.env;
   try {
     // refresh_nightmail_session (migration 657) takes the shared operator-sessions lock before updating on a fresh
     // snapshot, so a concurrent operator promotion cannot be missed by READ COMMITTED subquery evaluation.
-    const { rows: [updated] } = await runtime.db.execute<{ max_age: number | null }>(sql`
+    await runtime.db.execute(sql`
       SELECT refresh_nightmail_session(${pending.hash}, ${pending.userId}, ${runtime.config.accountIssuer}) AS max_age`);
-    if (!updated?.max_age) return;
-    // Re-issue only this session's own slot cookie; never rewrite the default `account` cookie on a background refresh
-    // so an in-flight request cannot overwrite a switch made in another tab (settleDefaultAccount refreshes it if gone).
-    setCookie(c, cookieName(runtime, slotName(pending.slot)), pending.token, cookieOptions(runtime, updated.max_age));
   } catch (error) {
     const code = transientDatabaseError(error) || databaseConflict(error) ? 'SESSION_REFRESH_SKIPPED' : 'SESSION_REFRESH_FAILED';
     logError(error, { code }, 'warn');
@@ -582,7 +579,7 @@ export async function refreshAccountSession(c: Ctx, pending: PendingSessionRefre
 export function settleDefaultAccount(c: Ctx, userId: string) {
   if (requestHeader(c.req.raw.headers, 'account') !== null) return;
   const name = cookieName(c.env, 'account');
-  if (readCookie(c.env, c.req.raw.headers, 'account') !== userId) setCookie(c, name, userId, cookieOptions(c.env, SESSION_SECONDS));
+  if (readCookie(c.env, c.req.raw.headers, 'account') !== userId) setCookie(c, name, userId, cookieOptions(c.env, SESSION_MAX_SECONDS));
 }
 
 /** This browser's connected accounts, each with its own workspaces, read with that account's own session. */
@@ -598,7 +595,7 @@ async function accountList(runtime: Runtime, c: Ctx, jar: Jar, connection?: stri
   // Which connected account an MCP approval belongs to, so its page acts as that account and never as whichever is active.
   const owner = connection && unique.length ? (await runtime.db.execute<{ user_id: string }>(sql`SELECT user_id FROM nightmail_resource_grants WHERE id=${connection} AND user_id=ANY(${ids}::text[])`)).rows[0]?.user_id ?? null : null;
   const active = jar.selected !== null ? unique.find(account => account.id === jar.selected) : unique.find(account => account.id === jar.preferred) ?? unique[0];
-  if (jar.selected === null && active && active.id !== jar.preferred) setCookie(c, cookieName(runtime, 'account'), active.id, cookieOptions(runtime, SESSION_SECONDS));
+  if (jar.selected === null && active && active.id !== jar.preferred) setCookie(c, cookieName(runtime, 'account'), active.id, cookieOptions(runtime, SESSION_MAX_SECONDS));
   return {
     accounts: unique.map(({ id, name, email }) => ({ id, name, email, workspaces: memberships.filter(m => m.user_id === id).map(({ id, name, slug, role }) => ({ id, name, slug, role })) })),
     active: active?.id ?? null, limit: MAX_ACCOUNTS, ...connection === undefined ? {} : { connection: { id: connection, account: owner } },
@@ -684,7 +681,7 @@ export async function accountBrowserRoute(c: Ctx) {
       const { session,slot,userId,returnUrl,maxAge } = await finishAccountLogin(runtime,new URL(c.req.url),binding,await jar(),url => { started = url; },requestNetwork(c.req.raw.headers),c.get('serverTimings'),metrics);
       setCookie(c,cookieName(runtime,slotName(slot)),session,cookieOptions(runtime,maxAge));
       // The account just signed in becomes this browser's default, and the page it returns to opens as it.
-      setCookie(c,cookieName(runtime,'account'),userId,cookieOptions(runtime,SESSION_SECONDS));
+      setCookie(c,cookieName(runtime,'account'),userId,cookieOptions(runtime,SESSION_MAX_SECONDS));
       if (cookieValue(c.req.raw.headers,cookieName(runtime,'waitlist')) !== null) clearCookie(c,'waitlist');
       const target = new URL(returnUrl);
       target.searchParams.set('account', userId);
@@ -750,7 +747,7 @@ export async function accountBrowserRoute(c: Ctx) {
     const { account } = await body(z.object({ account: z.string().regex(accountId) }).strict());
     const { accounts } = await connectedAccounts(runtime, await jar());
     if (!accounts.some(connected => connected.id === account)) throw signedOut();
-    setCookie(c,cookieName(runtime,'account'),account,cookieOptions(runtime,SESSION_SECONDS));
+    setCookie(c,cookieName(runtime,'account'),account,cookieOptions(runtime,SESSION_MAX_SECONDS));
     return c.json({account});
   }
   if (path === '/api/auth/sign-out' && c.req.method === 'POST') {
@@ -764,7 +761,7 @@ export async function accountBrowserRoute(c: Ctx) {
     for (const s of leaving) clearCookie(c,slotName(s.slot));
     const remaining = accounts.filter(account => !leaving.some(s => s.slot === account.slot));
     const next = remaining.find(account => account.id === browser.preferred) ?? remaining[0];
-    if (next) setCookie(c,cookieName(runtime,'account'),next.id,cookieOptions(runtime,SESSION_SECONDS));
+    if (next) setCookie(c,cookieName(runtime,'account'),next.id,cookieOptions(runtime,SESSION_MAX_SECONDS));
     else clearCookie(c,'account');
     return c.json({success:true, accounts:[...new Set(remaining.map(account => account.id))], active:next?.id ?? null});
   }

@@ -503,8 +503,19 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
       SELECT DISTINCT ch.workspace_id, ch.host FROM claim_hosts ch, unnest(ch.names) u
       WHERE NOT EXISTS (SELECT FROM claim_rows cr WHERE cr.workspace_id = ch.workspace_id AND cr.name = u)
         AND EXISTS (SELECT FROM domain_claims dc WHERE dc.workspace_id = ch.workspace_id AND dc.name = u)
-    ), eligibility AS MATERIALIZED (
-      SELECT x.id, (x.id IN (SELECT email_id FROM busy) OR (x.workspace_id, ch.host) IN (SELECT workspace_id, host FROM claim_busy)) AS busy,
+    ), ${runtime.config.multiTenant ? sql`invite_notices AS MATERIALIZED (
+      SELECT x.id AS email_id, n.workspace_id
+      FROM input x JOIN account_notices n ON n.id = substr(x.actor_key_id, 8)
+      WHERE starts_with(x.actor_key_id, 'notice:') AND n.kind = 'invitation' AND n.workspace_id IS NOT NULL
+    ), ws_deletion AS MATERIALIZED (
+      -- Share-lock each sending and inviting workspace (SKIP LOCKED, sorted by ID) and recheck
+      -- workspace_deletion_requests on a fresh READ COMMITTED snapshot (migration 658). 'locked' defers without
+      -- canceling; 'pending' holds sending workspaces queued and cancels queued invitation notices.
+      SELECT w.id AS workspace_id, workspace_deletion_state(w.id) AS state
+      FROM (SELECT workspace_id AS id FROM input UNION SELECT workspace_id AS id FROM invite_notices ORDER BY 1 OFFSET 0) w
+    ), ` : sql``}eligibility AS MATERIALIZED (
+      SELECT x.id, (x.id IN (SELECT email_id FROM busy) OR (x.workspace_id, ch.host) IN (SELECT workspace_id, host FROM claim_busy)${runtime.config.multiTenant ? sql`
+        OR EXISTS (SELECT 1 FROM invite_notices iv JOIN ws_deletion wd ON wd.workspace_id = iv.workspace_id WHERE iv.email_id = x.id AND wd.state = 'locked')` : sql``}) AS busy,
         CASE WHEN starts_with(x.actor_key_id, 'mcp_') THEN x.mcp_allowed
           WHEN starts_with(x.actor_key_id,'forward:') THEN ${forwardStillAllowed(runtime, sql`x`)}
           -- Reply through forwards (mailbox/relay/). A relayed reply goes out only while the workspace's switch and the
@@ -531,8 +542,8 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
             AND EXISTS (SELECT FROM billing_notices n WHERE n.id=substr(x.actor_key_id,9))
           -- An account notice (account-notices.ts): the same, about a committed account_notices row.
           WHEN starts_with(x.actor_key_id, 'notice:') THEN x.campaign_id IS NULL AND x.workspace_id=${runtime.config.platformDomainWorkspace ?? null}::text
-            AND EXISTS (SELECT FROM account_notices n WHERE n.id=substr(x.actor_key_id,8)
-              AND (n.kind <> 'invitation' OR NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = n.workspace_id)))
+            AND EXISTS (SELECT FROM account_notices n WHERE n.id=substr(x.actor_key_id,8)${runtime.config.multiTenant ? sql`
+              AND (n.kind <> 'invitation' OR NOT EXISTS (SELECT 1 FROM ws_deletion wd WHERE wd.workspace_id = n.workspace_id AND wd.state = 'pending'))` : sql``})
           WHEN starts_with(x.actor_key_id, 'user_') THEN EXISTS (${approvedOriginUser(runtime, sql`x.workspace_id`, sql`substr(x.actor_key_id, 6)`, sql`x.campaign_id IS NULL`)})
           -- Only the mailbox's key is locked: a mail app's next submission holds that row FOR NO KEY UPDATE. Ending the
           -- inbox revokes its passwords in the same transaction (protocol_stop_on_end); deleting an address takes FOR UPDATE.
@@ -583,14 +594,9 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
           CROSS JOIN LATERAL (SELECT ${recipientIneligibleReasonSql({ marketing: sql`x.marketing`, replyAuthors: sql`x.reply_authors`, topic: sql`x.topic_id`, notice: sql`x.notice`, risk: false })} AS reason) cause
           WHERE d.email_id=x.id AND cause.reason IS NOT NULL ORDER BY d.n LIMIT 1) AS suppression_reason
       FROM input x JOIN claim_hosts ch ON ch.workspace_id = x.workspace_id AND ch.host = split_part(x.sender, '@', 2)
-    ), ${runtime.config.multiTenant ? sql`ws_deletion AS MATERIALIZED (
-      -- Share-lock each workspace (SKIP LOCKED) and recheck workspace_deletion_requests on a fresh READ COMMITTED snapshot
-      -- (migration 658) so a queued row cannot become attempting after requestWorkspaceDeletion commits.
-      SELECT w.id AS workspace_id, workspace_deletion_pending(w.id) AS pending
-      FROM (SELECT DISTINCT workspace_id AS id FROM input ORDER BY 1 OFFSET 0) w
-    ), ` : sql``}budget AS MATERIALIZED (SELECT x.id,${runtime.config.multiTenant && !isSimulatedSes(runtime) ? sql`CASE WHEN x.hosted AND NOT el.busy AND el.origin_ok AND el.binding_ok AND el.sender_domain_ok AND el.campaign_allowed AND el.suppression_reason IS NULL
+    ), budget AS MATERIALIZED (SELECT x.id,${runtime.config.multiTenant && !isSimulatedSes(runtime) ? sql`CASE WHEN x.hosted AND NOT el.busy AND el.origin_ok AND el.binding_ok AND el.sender_domain_ok AND el.campaign_allowed AND el.suppression_reason IS NULL
         -- A paused sender's or pending-deletion workspace's mail spends no allowance here; the election below decides.
-        AND NOT EXISTS (SELECT 1 FROM ws_deletion wd WHERE wd.workspace_id=x.workspace_id AND wd.pending)
+        AND NOT EXISTS (SELECT 1 FROM ws_deletion wd WHERE wd.workspace_id=x.workspace_id AND wd.state <> 'ok')
         AND (SELECT ${senderSends(sql`se`)} FROM sending_emails se WHERE se.workspace_id=x.workspace_id AND se.id=x.id)
         THEN hosted_burst_ok(x.workspace_id,split_part(x.sender,'@',2),jsonb_array_length(x.destinations),NOT x.held_stream) ELSE true END` : sql`true`} AS allowed
       FROM input x JOIN eligibility el USING(id) ORDER BY x.workspace_id,x.sender,x.id), claimed AS (
@@ -609,7 +615,7 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
       WHERE e.workspace_id = x.workspace_id AND e.id = x.id AND e.status = x.status AND e.dispatch_version = x.dispatch_version
         ${runtime.config.multiTenant ? sql`AND EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id=x.workspace_id AND pc.paused_at IS NULL
           AND NOT (x.held_stream AND hosted_marketing_held(x.workspace_id)) FOR SHARE SKIP LOCKED)
-          AND NOT EXISTS (SELECT 1 FROM ws_deletion wd WHERE wd.workspace_id=x.workspace_id AND wd.pending)
+          AND NOT EXISTS (SELECT 1 FROM ws_deletion wd WHERE wd.workspace_id=x.workspace_id AND wd.state <> 'ok')
           AND NOT EXISTS (SELECT 1 FROM sponsor_state ss WHERE ss.workspace_id=x.workspace_id AND ss.paused)` : sql``}
         -- A sender paused since this row was leased leaves it queued, as a paused connection does: not updated,
         -- so not returned, and its lease runs out.

@@ -368,9 +368,13 @@ const CLAIM_GROUP_SQL: &str = r##"WITH lock_cfg AS MATERIALIZED (
   FROM workspaces me JOIN workspaces o ON o.quota_sponsor=me.quota_sponsor AND o.id<>me.id AND NOT o.exempt_hosted_quotas
   JOIN provider_connections sp ON sp.workspace_id=o.id AND sp.kind='shared'
   WHERE me.id IN (SELECT workspace_id FROM input) AND me.quota_sponsor IS NOT NULL AND NOT me.exempt_hosted_quotas ORDER BY sp.id FOR SHARE OF sp
+), invite_notices AS MATERIALIZED (
+  SELECT x.id AS email_id, n.workspace_id
+  FROM input x JOIN account_notices n ON n.id = substr(x.actor_key_id, 8)
+  WHERE starts_with(x.actor_key_id, 'notice:') AND n.kind = 'invitation' AND n.workspace_id IS NOT NULL
 ), ws_deletion AS MATERIALIZED (
-  SELECT w.id AS workspace_id, workspace_deletion_pending(w.id) AS pending
-  FROM (SELECT DISTINCT workspace_id AS id FROM input ORDER BY 1 OFFSET 0) w
+  SELECT w.id AS workspace_id, workspace_deletion_state(w.id) AS state
+  FROM (SELECT workspace_id AS id FROM input UNION SELECT workspace_id AS id FROM invite_notices ORDER BY 1 OFFSET 0) w
 ), conn_rows AS MATERIALIZED (
   SELECT pc.workspace_id, pc.kind='shared' AND pc.marketing_held_at IS NOT NULL AS marketing_held
   FROM provider_connections pc
@@ -381,7 +385,7 @@ const CLAIM_GROUP_SQL: &str = r##"WITH lock_cfg AS MATERIALIZED (
     CASE WHEN cw.any_held THEN c.marketing_held OR hosted_marketing_held(cw.workspace_id) ELSE false END AS marketing_held
   FROM (SELECT workspace_id, bool_or(held_stream) AS any_held FROM input GROUP BY workspace_id) cw
   JOIN (SELECT workspace_id, bool_or(marketing_held) AS marketing_held FROM conn_rows GROUP BY workspace_id) c ON c.workspace_id = cw.workspace_id
-  WHERE NOT EXISTS (SELECT 1 FROM ws_deletion wd WHERE wd.workspace_id = cw.workspace_id AND wd.pending)
+  WHERE NOT EXISTS (SELECT 1 FROM ws_deletion wd WHERE wd.workspace_id = cw.workspace_id AND wd.state <> 'ok')
 ), pinned_routes AS MATERIALIZED (
   SELECT keys.*,r.* FROM (SELECT DISTINCT workspace_id,split_part(sender,'@',2) AS host FROM input WHERE binding IS NOT NULL) keys
     CROSS JOIN LATERAL regional_sender(keys.workspace_id,keys.host,false,$8::text::jsonb) r
@@ -398,7 +402,8 @@ const CLAIM_GROUP_SQL: &str = r##"WITH lock_cfg AS MATERIALIZED (
   WHERE NOT EXISTS (SELECT FROM claim_rows cr WHERE cr.workspace_id = ch.workspace_id AND cr.name = u)
     AND EXISTS (SELECT FROM domain_claims dc WHERE dc.workspace_id = ch.workspace_id AND dc.name = u)
 ), eligibility AS MATERIALIZED (
-  SELECT x.id, (x.id IN (SELECT email_id FROM busy) OR (x.workspace_id, ch.host) IN (SELECT workspace_id, host FROM claim_busy)) AS busy,
+  SELECT x.id, (x.id IN (SELECT email_id FROM busy) OR (x.workspace_id, ch.host) IN (SELECT workspace_id, host FROM claim_busy)
+    OR EXISTS (SELECT 1 FROM invite_notices iv JOIN ws_deletion wd ON wd.workspace_id = iv.workspace_id WHERE iv.email_id = x.id AND wd.state = 'locked')) AS busy,
     CASE WHEN starts_with(x.actor_key_id, 'mcp_') THEN x.mcp_allowed
       WHEN starts_with(x.actor_key_id,'forward:') THEN EXISTS (
         SELECT FROM mail_forward_once f JOIN mailbox_webhooks h ON h.workspace_id=f.workspace_id AND h.id=f.endpoint
@@ -433,7 +438,7 @@ const CLAIM_GROUP_SQL: &str = r##"WITH lock_cfg AS MATERIALIZED (
         AND EXISTS (SELECT FROM billing_notices n WHERE n.id=substr(x.actor_key_id,9))
       WHEN starts_with(x.actor_key_id, 'notice:') THEN x.campaign_id IS NULL AND x.workspace_id=$9::text
         AND EXISTS (SELECT FROM account_notices n WHERE n.id=substr(x.actor_key_id,8)
-          AND (n.kind <> 'invitation' OR NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = n.workspace_id)))
+          AND (n.kind <> 'invitation' OR NOT EXISTS (SELECT 1 FROM ws_deletion wd WHERE wd.workspace_id = n.workspace_id AND wd.state = 'pending')))
       WHEN starts_with(x.actor_key_id, 'user_') THEN EXISTS (SELECT 1 FROM workspace_members m JOIN nightmail_users u ON u.id=m.user_id
         JOIN nightmail_oidc_identities i ON i.user_id=u.id AND i.issuer=$10
         WHERE m.workspace_id=x.workspace_id AND m.user_id=substr(x.actor_key_id, 6)

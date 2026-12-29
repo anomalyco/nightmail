@@ -13,17 +13,30 @@ INSERT INTO workspace_creations (id, sponsor_id, created_at)
   WHERE w.quota_sponsor IS NOT NULL AND w.created_at > now() - interval '30 days'
   ON CONFLICT (id) DO NOTHING;
 
+-- Durable early-fraud-warning timestamp on a payment attempt (never cleared by saving a new card or re-enabling
+-- auto-recharge), so a warning arriving before saveCard records card_fingerprint is never lost.
+ALTER TABLE billing_payment_attempts ADD COLUMN IF NOT EXISTS fraud_warned_at timestamptz;
+
 -- Dispatch-claim fence against a concurrent requestWorkspaceDeletion (which holds workspaces FOR NO KEY UPDATE).
--- Takes FOR SHARE SKIP LOCKED on the workspace row so it never blocks or deadlocks with governance/operator writes;
--- if the row is locked or gone, returns true so the caller leaves the email queued. Otherwise checks
--- workspace_deletion_requests in a separate statement, getting a fresh READ COMMITTED snapshot after the lock.
-CREATE OR REPLACE FUNCTION workspace_deletion_pending(wid text) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+-- Takes FOR SHARE SKIP LOCKED on the workspace row so it never blocks or deadlocks with governance/operator writes.
+-- Returns:
+--   'ok'      — workspace is share-locked for this transaction and has no open deletion request;
+--   'pending' — workspace is share-locked and has an open deletion request, or no longer exists;
+--   'locked'  — a concurrent writer holds the workspace row (defer/leave queued; never permanently cancel).
+-- Separate statements inside a VOLATILE function take a fresh READ COMMITTED snapshot after the lock.
+CREATE OR REPLACE FUNCTION workspace_deletion_state(wid text) RETURNS text LANGUAGE plpgsql VOLATILE AS $$
 BEGIN
   PERFORM 1 FROM workspaces w WHERE w.id = wid FOR SHARE SKIP LOCKED;
   IF NOT FOUND THEN
-    RETURN true;
+    IF EXISTS (SELECT 1 FROM workspaces w WHERE w.id = wid) THEN
+      RETURN 'locked';
+    END IF;
+    RETURN 'pending';
   END IF;
-  RETURN EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = wid);
+  IF EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = wid) THEN
+    RETURN 'pending';
+  END IF;
+  RETURN 'ok';
 END $$;
 
 -- Pause Hosted sending (direct/batch sends, scheduled releases, campaign launches and campaign releases,

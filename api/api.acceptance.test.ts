@@ -4246,9 +4246,10 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   use('github');subject=staffSubject;email=staffEmail;providerEmail=`personal-${randomUUID()}@example.net`;
   const operatorViaGithub=await login();
   assert.equal(accountOf(operatorViaGithub),staffUser);
-  // Platform operators keep the 7-day session TTL even on a non-Google sign-in.
-  assert.match(operatorViaGithub.headers.getSetCookie().find(v=>v.startsWith('__Host-nightmail.session_token='))!, /Max-Age=604800\b/);
+  // Platform operators keep the 7-day sliding TTL (server-side) and 14-day absolute cookie cap even on a non-Google sign-in.
+  assert.match(operatorViaGithub.headers.getSetCookie().find(v=>v.startsWith('__Host-nightmail.session_token='))!, /Max-Age=1209600\b/);
   const githubSession=sessionOf(operatorViaGithub);
+  assert.equal((await db.query('SELECT floor(extract(epoch FROM expires_at - created_at))::int AS ttl FROM nightmail_sessions WHERE token_hash=$1', [createHash('sha256').update(githubSession.slice(githubSession.indexOf('=') + 1)).digest('hex')])).rows[0].ttl, 604800);
   const githubMe=await (await request('/v1/me','GET',githubSession)).json() as {id:string;operator:string|null;staffSignIn:boolean};
   assert.deepEqual([githubMe.id,githubMe.operator,githubMe.staffSignIn],[staffUser,null,true]);
   assert.deepEqual(await errorOf(await request('/v1/operator/waitlist','GET',githubSession)),[403,'OPERATOR_REQUIRED']);
@@ -4377,50 +4378,58 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   use('github'); subject = custSub; email = custEmail; providerEmail = custEmail;
   const custLogin = await login();
   const custSessionCookie = custLogin.headers.getSetCookie().find(v => v.startsWith('__Host-nightmail.session_token='))!;
-  assert.match(custSessionCookie, /Max-Age=2592000\b/, 'Regular user gets a 30-day session cookie');
+  assert.match(custSessionCookie, /Max-Age=7776000\b/, 'Regular user cookie carries the 90-day absolute cap');
   assert.match(custSessionCookie, /HttpOnly/i); assert.match(custSessionCookie, /Secure/i); assert.match(custSessionCookie, /SameSite=Lax/i); assert.match(custSessionCookie, /Path=\//i); assert.doesNotMatch(custSessionCookie, /Domain=/i);
-  assert.match(staffIn.headers.getSetCookie().find(v => v.startsWith('__Host-nightmail.session_token='))!, /Max-Age=604800\b/, 'Staff user gets a 7-day session cookie');
+  assert.match(staffIn.headers.getSetCookie().find(v => v.startsWith('__Host-nightmail.session_token='))!, /Max-Age=1209600\b/, 'Staff user cookie carries the 14-day absolute cap');
   const custSession = sessionOf(custLogin);
-  // Sliding sessions: no refresh within 24h, refresh once >24h old (without extending mailbox_proved_at or rewriting
-  // the default account cookie), no refresh on a failed/denied request, 90d cap for regular users, 7d/14d for staff.
+  // Sliding sessions: cookie is issued once at the absolute cap; server-side expires_at enforces 30d/7d sliding TTL,
+  // refreshed at most once per 24h without emitting Set-Cookie (so a late response can never overwrite a newer login
+  // in the same slot), without extending mailbox_proved_at, and never on a failed/denied request.
   const tokenHashOf = (cookie: string) => createHash('sha256').update(cookie.slice(cookie.indexOf('=') + 1)).digest('hex');
   const custHash = tokenHashOf(custSession), staffHash = tokenHashOf(staffSession);
+  const sessionRow = async (hash: string) => (await db.query('SELECT expires_at::text AS exp, floor(extract(epoch FROM expires_at - created_at))::int AS span, extract(epoch FROM expires_at - now())::float8 AS rem FROM nightmail_sessions WHERE token_hash=$1', [hash])).rows[0] as { exp: string; span: number; rem: number };
+  assert.equal((await sessionRow(custHash)).span, 2592000, 'Regular user starts with 30d server-side TTL');
+  assert.equal((await sessionRow(staffHash)).span, 604800, 'Staff user starts with 7d server-side TTL');
   const sessionCookieOf = (res: Response) => res.headers.getSetCookie().find(v => v.startsWith('__Host-nightmail.session_token='));
   const accountCookieOf = (res: Response) => res.headers.getSetCookie().find(v => v.startsWith('__Host-nightmail.account='));
+  const freshBefore = (await sessionRow(custHash)).exp;
   const freshMe = await request('/v1/me', 'GET', custSession);
   assert.equal(freshMe.status, 200);
-  assert.equal(sessionCookieOf(freshMe), undefined, 'Fresh session is not rewritten within 24h');
+  assert.equal(sessionCookieOf(freshMe), undefined);
+  assert.equal((await sessionRow(custHash)).exp, freshBefore, 'Fresh session is not rewritten within 24h');
   await db.query("UPDATE nightmail_users SET mailbox_proved=lower(email), mailbox_proved_at=now()-interval '8 days' WHERE id=$1", [custId]);
   await db.query("UPDATE nightmail_sessions SET created_at=now()-interval '2 days', expires_at=now()+interval '28 days' WHERE token_hash=$1", [custHash]);
-  const beforeFail = (await db.query('SELECT expires_at FROM nightmail_sessions WHERE token_hash=$1', [custHash])).rows[0].expires_at.toISOString();
+  const beforeFail = (await sessionRow(custHash)).exp;
   const failedReq = await request('/v1/emails/em_missing_session_probe', 'GET', custSession);
   assert.equal(failedReq.status, 404);
-  assert.equal(sessionCookieOf(failedReq), undefined, 'Failed request does not refresh session cookie');
+  assert.equal(sessionCookieOf(failedReq), undefined);
   // operatorGate invokes authenticate with a no-op next() before denying non-operators: must not refresh.
   const deniedOp = await request('/v1/operator/waitlist', 'GET', custSession);
   assert.equal(deniedOp.status, 403);
-  assert.equal(sessionCookieOf(deniedOp), undefined, 'Denied operator route does not refresh session cookie');
-  assert.equal((await db.query('SELECT expires_at FROM nightmail_sessions WHERE token_hash=$1', [custHash])).rows[0].expires_at.toISOString(), beforeFail);
+  assert.equal(sessionCookieOf(deniedOp), undefined);
+  assert.equal((await sessionRow(custHash)).exp, beforeFail, 'Failed or denied requests do not extend expires_at');
   const slidMe = await request('/v1/me', 'GET', `${custSession}; __Host-nightmail.account=${custId}`);
   assert.equal(slidMe.status, 200);
+  assert.equal(sessionCookieOf(slidMe), undefined, 'Background refresh never emits Set-Cookie for the slot');
   assert.equal(accountCookieOf(slidMe), undefined, 'Background refresh does not rewrite the default account cookie');
-  const slidCookie = sessionCookieOf(slidMe)!;
-  assert.ok(slidCookie && /HttpOnly/i.test(slidCookie) && /Secure/i.test(slidCookie) && /SameSite=Lax/i.test(slidCookie) && !/Domain=/i.test(slidCookie), slidCookie);
-  const slidAge = Number(/Max-Age=(\d+)/.exec(slidCookie)![1]);
-  assert.ok(slidAge >= 2591900 && slidAge <= 2592000, `Expected ~30d Max-Age, got ${slidAge}`);
-  const afterSlide = (await db.query("SELECT extract(epoch FROM expires_at - now())::float8 AS rem, (SELECT mailbox_proved_at > now() - interval '7 days' FROM nightmail_users WHERE id=$2) AS proven FROM nightmail_sessions WHERE token_hash=$1", [custHash, custId])).rows[0];
+  const afterSlide = await sessionRow(custHash);
   assert.ok(afterSlide.rem > 29.9 * 86400 && afterSlide.rem <= 30 * 86400 + 5, String(afterSlide.rem));
-  assert.equal(afterSlide.proven, false, 'Sliding session never extends the 7-day mailboxProven window');
-  assert.equal(sessionCookieOf(await request('/v1/me', 'GET', custSession)), undefined, 'Second request within 24h does not rewrite cookie');
+  assert.equal((await db.query("SELECT mailbox_proved_at > now() - interval '7 days' AS proven FROM nightmail_users WHERE id=$1", [custId])).rows[0].proven, false, 'Sliding session never extends the 7-day mailboxProven window');
+  assert.equal((await request('/v1/me', 'GET', custSession)).status, 200);
+  assert.equal((await sessionRow(custHash)).exp, afterSlide.exp, 'Second request within 24h does not rewrite expires_at');
   // Regular user absolute 90-day cap from created_at.
   await db.query("UPDATE nightmail_sessions SET created_at=now()-interval '89 days', expires_at=now()+interval '12 hours' WHERE token_hash=$1", [custHash]);
   const cappedMe = await request('/v1/me', 'GET', custSession);
   assert.equal(cappedMe.status, 200);
-  const cappedAge = Number(/Max-Age=(\d+)/.exec(sessionCookieOf(cappedMe)!)![1]);
-  assert.ok(cappedAge >= 86300 && cappedAge <= 86400, `Expected ~1d capped Max-Age, got ${cappedAge}`);
-  assert.equal(sessionCookieOf(await request('/v1/me', 'GET', custSession)), undefined, 'Already at 90d cap: no further writes');
-  // Read-only failure during refresh is non-fatal (response still 200, no cookie set).
+  assert.equal(sessionCookieOf(cappedMe), undefined);
+  const afterCap = await sessionRow(custHash);
+  assert.equal(afterCap.span, 7776000, 'Regular session caps at exact created_at + 90d');
+  assert.ok(afterCap.rem >= 86300 && afterCap.rem <= 86405, `Expected ~1d remaining, got ${afterCap.rem}`);
+  assert.equal((await request('/v1/me', 'GET', custSession)).status, 200);
+  assert.equal((await sessionRow(custHash)).exp, afterCap.exp, 'Already at 90d cap: no further writes');
+  // Read-only failure during refresh is non-fatal (response still 200, expires_at unchanged, no cookie set).
   await db.query("UPDATE nightmail_sessions SET created_at=now()-interval '2 days', expires_at=now()+interval '28 days' WHERE token_hash=$1", [custHash]);
+  const beforeRo = (await sessionRow(custHash)).exp;
   const origExec = runtime.db.execute.bind(runtime.db);
   runtime.db.execute = (async (...args: Parameters<typeof runtime.db.execute>) => {
     const q = (args[0] as { queryChunks?: unknown[] })?.queryChunks?.map(c => (c as { value?: string[] })?.value?.join('') ?? '').join('') ?? '';
@@ -4430,20 +4439,25 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   try {
     const roMe = await request('/v1/me', 'GET', custSession);
     assert.equal(roMe.status, 200);
-    assert.equal(sessionCookieOf(roMe), undefined, 'Read-only DB skips refresh without setting a cookie');
+    assert.equal(sessionCookieOf(roMe), undefined);
   } finally { runtime.db.execute = origExec; }
-  // Staff session: 7d sliding, 14d absolute cap.
+  assert.equal((await sessionRow(custHash)).exp, beforeRo, 'Read-only DB skips refresh');
+  // Staff session: 7d sliding, 14d absolute cap (server-side, no Set-Cookie).
   await db.query("UPDATE nightmail_sessions SET created_at=now()-interval '2 days', expires_at=now()+interval '5 days' WHERE token_hash=$1", [staffHash]);
   const staffSlid = await request('/v1/me', 'GET', staffSession);
   assert.equal(staffSlid.status, 200);
-  const staffSlidAge = Number(/Max-Age=(\d+)/.exec(sessionCookieOf(staffSlid)!)![1]);
-  assert.ok(staffSlidAge >= 604700 && staffSlidAge <= 604800, `Expected ~7d staff Max-Age, got ${staffSlidAge}`);
+  assert.equal(sessionCookieOf(staffSlid), undefined);
+  const staffAfterSlide = await sessionRow(staffHash);
+  assert.ok(staffAfterSlide.rem >= 604700 && staffAfterSlide.rem <= 604805, `Expected ~7d staff TTL, got ${staffAfterSlide.rem}`);
   await db.query("UPDATE nightmail_sessions SET created_at=now()-interval '13 days', expires_at=now()+interval '12 hours' WHERE token_hash=$1", [staffHash]);
   const staffCapped = await request('/v1/me', 'GET', staffSession);
   assert.equal(staffCapped.status, 200);
-  const staffCappedAge = Number(/Max-Age=(\d+)/.exec(sessionCookieOf(staffCapped)!)![1]);
-  assert.ok(staffCappedAge >= 86300 && staffCappedAge <= 86400, `Expected ~1d staff capped Max-Age, got ${staffCappedAge}`);
-  assert.equal(sessionCookieOf(await request('/v1/me', 'GET', staffSession)), undefined, 'Staff at 14d cap: no further writes');
+  assert.equal(sessionCookieOf(staffCapped), undefined);
+  const staffAfterCap = await sessionRow(staffHash);
+  assert.equal(staffAfterCap.span, 1209600, 'Staff session caps at exact created_at + 14d');
+  assert.ok(staffAfterCap.rem >= 86300 && staffAfterCap.rem <= 86405, `Expected ~1d staff remaining, got ${staffAfterCap.rem}`);
+  assert.equal((await request('/v1/me', 'GET', staffSession)).status, 200);
+  assert.equal((await sessionRow(staffHash)).exp, staffAfterCap.exp, 'Staff at 14d cap: no further writes');
   // Session-bound mailbox proof expires 7 days after that session's created_at, even while the session stays live.
   const { accountSessionUser, accountSessionMailbox } = await import('./src/auth/account-login.js');
   await db.query("UPDATE nightmail_sessions SET verified_email=lower($2), created_at=now()-interval '8 days', expires_at=now()+interval '22 days' WHERE token_hash=$1", [custHash, custEmail]);
@@ -4617,6 +4631,14 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   await db.query("INSERT INTO billing_blocked_cards(fingerprint,reason) VALUES($1,'early_fraud_warning')", [cardFp]);
   assert.equal(await canCreate(custSession), false, 'Early fraud warning blocks 10 workspaces');
   await db.query('DELETE FROM billing_blocked_cards WHERE fingerprint=$1', [cardFp]);
+  // An early fraud warning arriving before saveCard records card_fingerprint still blocks durably via fraud_warned_at,
+  // even after recharge_disabled_reason is cleared (e.g. re-enabling auto-recharge with another card).
+  const { fraudWarning } = await import('./src/billing/stripe/client.js');
+  await db.query('UPDATE billing_payment_attempts SET card_fingerprint=NULL WHERE id=$1', [attemptId]);
+  await fraudWarning(runtime, attemptId, { id: `issfr_${randomUUID().replace(/-/g,'')}`, fraud_type: 'card_never_received' });
+  await db.query('UPDATE billing_accounts SET recharge_disabled_reason=NULL, recharge_disabled_at=NULL WHERE workspace_id=$1', [custWs1]);
+  assert.equal(await canCreate(custSession), false, 'Fraud warning before card_fingerprint is saved still blocks 10 workspaces');
+  await db.query('UPDATE billing_payment_attempts SET fraud_warned_at=NULL, card_fingerprint=$2 WHERE id=$1', [attemptId, cardFp]);
   assert.equal(await canCreate(custSession), true, 'Completed paid top-up raises cap to 10');
   const paidWs4 = await request('/v1/workspaces', 'POST', custSession, { name: 'Paid fourth' });
   assert.equal(paidWs4.status, 201);
@@ -9669,6 +9691,17 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
     const admit = async (wid: string) => (await pool.query("SELECT send_admission($1, '{\"id\":\"k\",\"domains\":[]}'::jsonb, jsonb_build_object('stage','send','simulated',true,'multiTenant',true,'regional',false,'locks','none','cost',0,'marketing',0,'caps',jsonb_build_object('firstWeek',500),'headroom',20,'limits',jsonb_build_object('pendingFloor',100,'pendingCeiling',1000),'mails','[]'::jsonb)) AS d", [wid])).rows[0].d as { allowed: boolean; code?: string };
     assert.deepEqual([ (await admit(a.org.id)).allowed, (await admit(a.org.id)).code ], [false, 'HOSTED_SENDING_PAUSED']);
     assert.equal((await admit(b.org.id)).allowed, true);
+    assert.deepEqual([
+      (await pool.query('SELECT workspace_deletion_state($1) AS s', [a.org.id])).rows[0].s,
+      (await pool.query('SELECT workspace_deletion_state($1) AS s', [b.org.id])).rows[0].s,
+      (await pool.query('SELECT workspace_deletion_state($1) AS s', ['ws_missing_state_probe'])).rows[0].s,
+    ], ['pending', 'ok', 'pending']);
+    const locker = await pool.connect();
+    try {
+      await locker.query('BEGIN');
+      await locker.query('SELECT 1 FROM workspaces WHERE id=$1 FOR NO KEY UPDATE', [b.org.id]);
+      assert.equal((await pool.query('SELECT workspace_deletion_state($1) AS s', [b.org.id])).rows[0].s, 'locked');
+    } finally { await locker.query('ROLLBACK').catch(() => {}); locker.release(); }
     for (const cookie of [admin, member]) error(await local('DELETE', path, undefined, cookie, select(a.org.id)), 403, 'OWNER_REQUIRED');
     // The trail records the request once; the second POST and the wrong name wrote nothing.
     assert.deepEqual(ok(await local('GET', '/v1/activity?action=workspace.deletion_request&limit=10', undefined, a.cookie, select(a.org.id))).data.map((entry: Json) => entry.action), ['workspace.deletion_request']);
@@ -30291,7 +30324,7 @@ describe('Dashboard API capabilities', () => {
         assert.equal(logs.find(line => line.code === 'LONG_POLL_READ_FAILED')?.databaseCode, '58000');
       };
       await interrupted(/from "mailbox_events" left join/, 2); // its second read of the events
-      await interrupted(/^SELECT permissions, domains FROM api_keys/, 1); // the key's re-check before that read
+      await interrupted(/^\s*SELECT k\.permissions, k\.domains,[\s\S]*FROM api_keys k\b/, 1); // the key's re-check before that read
       t.mock.restoreAll();
       for (const level of ['error', 'warn', 'info'] as const) t.mock.method(console, level, (line: string) => { try { logs.push(JSON.parse(line)); } catch {} });
       // Jobs: a refusal is retried with backoff (attempt charged); a real bug still fails the job.

@@ -46,8 +46,17 @@ const claimableInvitationWhere = (invitationId: string, email: string, acceptedF
 export async function claimInvitation(db: DbExecutor, userId: string, email: string, invitationId: string, request: Omit<AuditContext, 'actor'> = { requestId: null, ipNetwork: null, userAgent: null }) {
   const audit = auditInsert({ ...request, actor: { type: 'member', id: userId, userId, via: 'dashboard' } },
     { action: 'member.join', workspaceId: sql`joined.workspace_id`, target: { type: 'member', id: sql`joined.id` }, after: sql`jsonb_build_object('role', joined.role)`, details: { invitationId } }, { from: sql`joined` });
-  const result = await db.execute<{ workspace_id: string }>(sql`WITH pending AS (
-    SELECT i.id FROM workspace_invitations i ${invitationInviterJoin}
+  // Share-lock workspaces FIRST (matching administer() and cancelWorkspaceDeletionRequest's FOR NO KEY UPDATE order,
+  // ahead of workspace_invitations and workspace_members) so an accepted owner invitation cannot slip past a
+  // concurrent deletion cancellation's owner enumeration or deadlock with revokeWorkspaceInvitation/changeMember.
+  const result = await db.execute<{ workspace_id: string }>(sql`WITH ws_lock AS MATERIALIZED (
+    SELECT w.id FROM workspaces w
+    WHERE w.id = (SELECT i.workspace_id FROM workspace_invitations i WHERE i.id = ${invitationId} AND i.email = ${email.toLowerCase()})
+    FOR SHARE OF w
+  ), pending AS (
+    SELECT i.id FROM ws_lock
+    JOIN workspace_invitations i ON i.workspace_id = ws_lock.id
+    ${invitationInviterJoin}
     JOIN nightmail_users recipient ON recipient.id=${userId} AND recipient.email_verified AND lower(recipient.email)=i.email
     WHERE ${claimableInvitationWhere(invitationId, email)} FOR UPDATE OF i FOR SHARE OF inviter,recipient
   ), claimed AS (
@@ -164,8 +173,10 @@ export const hostedCreateEligibilityQuery = (userId: string | SQL) => sql`SELECT
           AND NOT EXISTS (SELECT 1 FROM billing_ledger r
             WHERE r.kind = 'dispute_reversal' AND r.source_id = d.source_id))
       AND NOT EXISTS (SELECT 1 FROM billing_payment_attempts fp
-        JOIN billing_blocked_cards bc ON bc.fingerprint = fp.card_fingerprint AND bc.reason = 'early_fraud_warning'
-        WHERE fp.workspace_id = w.id)
+        WHERE fp.workspace_id = w.id
+          AND (fp.fraud_warned_at IS NOT NULL
+            OR EXISTS (SELECT 1 FROM billing_blocked_cards bc
+              WHERE bc.fingerprint = fp.card_fingerprint AND bc.reason = 'early_fraud_warning')))
       AND NOT EXISTS (SELECT 1 FROM billing_accounts ba
         WHERE ba.workspace_id = w.id AND ba.recharge_disabled_reason IN ('dispute', 'early_fraud_warning'))) AS paid,
   EXISTS (SELECT 1 FROM (${hostedCountedWorkspaces(userId)}) r

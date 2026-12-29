@@ -121,8 +121,11 @@ export async function reservePolls(c: Ctx, workspaceId: string, keyId: string, p
  * spin a poll. The second's read stays as the fallback.
  */
 const WOKEN_GAP_MS = 100;
-export async function longPoll<T>(c: Ctx, seconds: number, read: () => Promise<T>, done: (result: T) => boolean, wake?: { workspaceId: string; inboxId: string }): Promise<T> {
+class PollAuthChanged extends Error {}
+export async function longPoll<T>(c: Ctx, seconds: number, read: (revalidate: () => Promise<void>) => Promise<T>, done: (result: T) => boolean, wake?: { workspaceId: string; inboxId: string }): Promise<T> {
   const deadline = Date.now() + seconds * 1000, unchanged = keyUnchanged(c), inboxes = wake && seconds > 0 ? c.env.inboxWake : undefined;
+  // Passed to `read` so callers that wait on a bounded-read pool slot can re-check authorization right after acquiring it.
+  const revalidate = async () => { if (unchanged && !(await unchanged())) throw new PollAuthChanged(); };
   let fired = false;
   const watch = () => { fired = false; const w = inboxes!.watch(wake!.workspaceId, wake!.inboxId, deadline - Date.now()); return { ...w, woken: w.woken.then(() => { fired = true; }) }; };
   let watching: ReturnType<typeof watch> | undefined, found: { result: T } | undefined;
@@ -130,7 +133,13 @@ export async function longPoll<T>(c: Ctx, seconds: number, read: () => Promise<T
     for (let left = seconds; ; left--) {
       const readAt = Date.now();
       let result: T;
-      try { result = await read(); } catch (error) { return pollEnded(error, found); }
+      try { result = await read(revalidate); } catch (error) {
+        if (error instanceof PollAuthChanged) {
+          if (found) return found.result;
+          throw new ApiError(401, 'AUTH_INVALID', 'This credential changed while the request waited. Retry the request.');
+        }
+        return pollEnded(error, found);
+      }
       found = { result };
       if (done(result) || !left || Date.now() >= deadline || c.req.raw.signal.aborted) return result;
       if (inboxes) watching ??= watch();

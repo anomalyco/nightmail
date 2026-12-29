@@ -34,9 +34,9 @@ BEGIN
       VALUES (v_uid, p_role, p_reason)
       ON CONFLICT (user_id) DO UPDATE SET role = excluded.role, reason = excluded.reason, granted_at = now();
     UPDATE nightmail_sessions s
-      SET expires_at = least(s.expires_at, now() + make_interval(secs => 604800::float8), s.created_at + make_interval(secs => 1209600::float8))
+      SET expires_at = least(s.expires_at, pg_catalog.now() + make_interval(secs => 604800::float8), s.created_at + make_interval(secs => 1209600::float8))
       WHERE s.user_id = v_uid
-        AND s.expires_at > least(now() + make_interval(secs => 604800::float8), s.created_at + make_interval(secs => 1209600::float8));
+        AND s.expires_at > least(pg_catalog.now() + make_interval(secs => 604800::float8), s.created_at + make_interval(secs => 1209600::float8));
   END IF;
   INSERT INTO hosted_operator_audit(workspace_id, action, details, operator_id, via, reason, before, after)
     VALUES ('platform', 'set-operator', jsonb_build_object('userId', v_uid), v_uid, 'script', p_reason,
