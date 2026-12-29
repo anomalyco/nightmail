@@ -58695,7 +58695,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await t.test('rituals: opt-in unions Jev questions, replays recorded scores and lets scripts choose the action',async it=>{
         const path='/v1/rules',prior=runtime.config.screen;runtime.config.screen={ mode: 'reject', jevf: { apiKey: 'synthetic', endpoint: 'https://jev.invalid/fixture', model: 'synthetic', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } };let calls=0;
         const questions=(start:number,count:number)=>Array.from({length:count},(_,i)=>`q${start+i}:"question ${start+i}?"`).join(',');
-        const opt={attachments:[{ritual:'one',target:box.address},{ritual:'two',target:box.id}],evaluateDomains:['receive.example']};
+        const opt={attachments:[{ritual:'one',target:box.address},{ritual:'two',target:box.address}],evaluateDomains:['receive.example']};
         error(await local('PUT',path,{...opt,rituals:['one','two'].map((key,i)=>({key,source:`export default function route(email){const r=omens(email,{${questions(i*6,i?5:6)}});}` }))}),422,'RULE_INVALID');
         runtime.config.screen=undefined;await call('PUT',path,{evaluateDomains:opt.evaluateDomains,attachments:[opt.attachments[0]],rituals:[{key:'one',source:'export default function route(email){const r=omens(email,{q:{prompt:"Needs more review?",onError:"defer"}});if(r.q) block()}' }]});
         await assert.rejects(ingest('defer-deadline',[box.address]),(await import('./src/core/jobs.js')).JobDeferred);
