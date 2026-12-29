@@ -5213,12 +5213,12 @@ mod tests {
     #[test]
     fn statements_carry_the_modules_prefix_once_each() {
         let all = statements();
-        assert_eq!(all.len(), 28);
+        assert_eq!(all.len(), 29);
         let mut names: Vec<&str> = all.iter().map(|statement| statement.name).collect();
         assert!(names.iter().all(|name| name.starts_with("send_r8b_et_")));
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 28);
+        assert_eq!(names.len(), 29);
 
         // Each key's statement takes the three key parameters and its own.
         assert_eq!(GATE_CREATE.params.len(), 5);
