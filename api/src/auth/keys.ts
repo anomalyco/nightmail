@@ -331,17 +331,22 @@ export const authenticate: MiddlewareHandler<AppEnv> = async (c, next) => {
       throw new ApiError(503, 'AUTH_NOT_CONFIGURED', 'Dashboard sign-in is not configured for this deployment.');
     }
     if (!hasSessionCookie(c.req.raw.headers)) throw new ApiError(401, 'AUTH_REQUIRED', 'Sign in or supply a bearer API key.');
-    const { getDashboardActor, migrateLegacyCookies, requireDashboardOrigin, settleDefaultAccount } = await wrapModuleLoad(() => import('./dashboard-session.js'));
+    const { getDashboardActor, migrateLegacyCookies, refreshAccountSession, requireDashboardOrigin, settleDefaultAccount } = await wrapModuleLoad(() => import('./dashboard-session.js'));
     // A background continuation for a private Logs view must not choose a workspace on the user's behalf.
     // It uses the same session, expiry, membership and role resolver without the preference write.
     const facetRefresh=c.req.method==='GET' && c.req.path==='/v1/logs/facets' && c.req.query('mode')==='refresh';
+    let pendingRefresh: import('./account-login.js').PendingSessionRefresh | undefined;
     const dashboard = await timed(c,'session-db',async()=>facetRefresh
       ? (await wrapModuleLoad(()=>import('./account-login.js'))).accountSessionActorOnFacetRetry(c.env,c.req.raw.headers,c.env.db)
-      : getDashboardActor(c.env,c.req.raw.headers));
+      : getDashboardActor(c.env,c.req.raw.headers, pending => { pendingRefresh = pending; }));
     if (!dashboard) throw new ApiError(401, 'AUTH_REQUIRED', 'Sign in or supply a bearer API key.');
     migrateLegacyCookies(c); settleDefaultAccount(c, dashboard.keyId.slice('user_'.length));
     if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) requireDashboardOrigin(c.env, c.req.raw);
     c.set('actor', dashboard);
+    await next();
+    // Extend only after the handler succeeded and released its connection (safe on a max:1 Worker pool).
+    if (pendingRefresh && c.req.method !== 'OPTIONS' && !c.error && c.res.status < 400) await refreshAccountSession(c, pendingRefresh);
+    return;
   }
   await next();
 };

@@ -238,6 +238,7 @@ export async function checkSignInMail(runtime: Runtime) {
             CASE WHEN NOT w.exempt_hosted_quotas AND s.growth_until>now() THEN s.growth_cap END AS growth_cap,coalesce(w.quota_sponsor,w.id) AS growth_key
           FROM provider_connections pc JOIN workspaces w ON w.id=pc.workspace_id LEFT JOIN sender_standing s ON s.workspace_id=pc.workspace_id
           WHERE pc.kind='shared' AND pc.paused_at IS NULL AND hosted_sponsor_hold(pc.workspace_id) IS DISTINCT FROM 'pause'
+            AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id=pc.workspace_id)
             AND EXISTS (SELECT FROM sending_emails e WHERE e.workspace_id=pc.workspace_id AND e.snapshot->>'kind'='transactional' AND e.created_at>=now()-make_interval(mins=>${2 * minutes}))
         ), excess AS (
           -- Each minute, the workspace's recipients so far less what its minute cap carries, every stream counted.

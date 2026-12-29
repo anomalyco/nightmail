@@ -6,8 +6,11 @@
 //! - `GET /v1/inbound/threads` (`listInboundThreads`, api/src/mailbox/inbound/threads.ts threadPage)
 //! - `GET /v1/inbound/messages` (`listInboundMessages`, api/src/mailbox/inbound/threads.ts)
 //!
-//! The four inbox routes are an unrestricted full-access key's (`mailboxAuth`); the two received-mail lists are also a
-//! sender-domain key's with read (`domainMailAccess`), which reads only the mail addressed to its domains on the live
+//! `listInboxes` and `getInbox` answer unrestricted API keys here and hand sender-domain-limited keys back uncharged
+//! (`Read::Unowned`) to TypeScript, where `domainMailAccess` filters to inboxes on those domains and recomputes usage
+//! over visible messages (matching `listInboxMessages`, `getInboxMessage` and `getInboxAttachment`). `listInboxFolders`
+//! and `getInboxChanges` remain an unrestricted full-access key's (`mailboxAuth`); the two received-mail lists are also
+//! a sender-domain key's with read (`domainMailAccess`), which reads only the mail addressed to its domains on the live
 //! receiving addresses there. Every statement gates its data tables on the same checks the handler makes afterwards,
 //! so a refused key reads nothing.
 //!
@@ -32,7 +35,7 @@ use crate::reads::display_text::display_text;
 use crate::reads::{
     InboundMessagesQuery, InboundThreadsQuery, InboxesQuery, PAGE_MAX_BYTES, TemplateCursor,
     build_bounded_page_json, encode_template_cursor, fit_page_by_bytes, iso_any, not_found,
-    page_json, row_key_id, run, with_read_limit,
+    page_json, row_key_id, run, run_gated, with_read_limit,
 };
 use crate::respond::{
     Failure, INBOXES_READ, INBOXES_READ_WORKSPACE, RECEIVED_MAIL_READ,
@@ -262,9 +265,10 @@ const MESSAGES_PARAMS: &[Type] = auth_params!(
 /// Parameters: `$4` type, `$5` status, `$6` the last ID of the page before, `$7` limit + 1.
 /// TypeScript's candidate/sized statement, its kept rows as two arrays in page order: each inbox's ID and
 /// `inbox_view(b)` as text.
-static LIST_INBOXES: Statement = read_statement!(
+static LIST_INBOXES: Statement = read_statement_gated!(
     "read_list_inboxes",
     LIST_INBOXES_PARAMS,
+    "jsonb_array_length(credential.domains) = 0",
     r#"WITH candidate AS (
   SELECT b.id, inbox_view(b) AS box
   FROM mailboxes b
@@ -292,9 +296,10 @@ WHERE "#,
 );
 
 /// Parameter: `$4` the inbox. `found` tells an inbox whose view is null from no inbox.
-static GET_INBOX: Statement = read_statement!(
+static GET_INBOX: Statement = read_statement_gated!(
     "read_get_inbox",
     INBOX_PARAMS,
+    "jsonb_array_length(credential.domains) = 0",
     r#"SELECT true AS found, inbox_view(b)::text AS box
 FROM mailboxes b
 WHERE "#,
@@ -569,7 +574,7 @@ pub(crate) async fn list_inboxes(
     query: &InboxesQuery,
 ) -> Read {
     let take = query.limit.saturating_add(1);
-    let read = run(
+    let read = run_gated(
         db,
         settings,
         key_hash,
@@ -595,7 +600,7 @@ pub(crate) async fn list_inboxes(
 }
 
 pub(crate) async fn get_inbox(db: &Database, settings: &Owned, key_hash: &str, id: &str) -> Read {
-    run(db, settings, key_hash, &GET_INBOX, &[&id], |key, row| {
+    run_gated(db, settings, key_hash, &GET_INBOX, &[&id], |key, row| {
         mailbox_admin(key, row, &INBOXES_READ, &INBOXES_READ_WORKSPACE)?;
         if column::<Option<bool>>(row, "found")? != Some(true) {
             return Err(absent(NO_INBOX_OR_MESSAGE));
@@ -1124,6 +1129,17 @@ mod tests {
             assert!(lateral.contains(domain_mail_ok!()), "{}", statement.name);
             assert!(
                 lateral.ends_with("FROM scope s\n) payload ON true"),
+                "{}",
+                statement.name
+            );
+        }
+        // listInboxes and getInbox hand sender-domain-limited keys back uncharged for TypeScript's domainMailAccess.
+        for statement in [&LIST_INBOXES, &GET_INBOX] {
+            assert!(statement.sql.contains("_r5c_owned"), "{}", statement.name);
+            assert!(
+                statement
+                    .sql
+                    .contains("jsonb_array_length(credential.domains) = 0"),
                 "{}",
                 statement.name
             );

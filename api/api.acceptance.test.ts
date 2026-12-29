@@ -448,6 +448,8 @@ test('origin edge gates reads mode to the 70 granted reads, allows active-mode w
   assert.equal(ownedPost?.bearerKey, rawKey);
   assert.equal(ownedPost?.headers.get('idempotency-key'), 'idem-owned');
   assert.equal(forwarded('/v1/emails/send', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode excludes hosted sends');
+  assert.equal(forwarded('/v1/inboxes', { method: 'GET' }, ownedEnv), undefined, 'owned mode keeps GET /v1/inboxes on the Worker until origin rollout');
+  assert.equal(forwarded('/v1/inboxes/mbx_1', { method: 'GET' }, ownedEnv), undefined, 'owned mode keeps GET /v1/inboxes/:id on the Worker until origin rollout');
   assert.equal(forwarded('/v1/emails/check', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/emails/check`, 'owned mode routes checkEmail to origin');
   assert.equal(forwarded('/v1/emails/preview', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/emails/preview`, 'owned mode routes previewEmail to origin');
   assert.equal(forwarded('/v1/rules/test', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/rules/test`, 'owned mode routes testRules to origin');
@@ -2829,6 +2831,9 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
   const {createOpenApiApp}=await import('./src/app.js'),{buildMcpCatalog,coverageMarkdown,READ_ONLY_POSTS,TOOLSETS}=await import('./src/mcp/catalog.js'),app=await createOpenApiApp();const catalog=buildMcpCatalog(app),spec=app.getOpenAPI31Document({openapi:'3.1.0',info:{title: 'Nightmail API',version:'0.1.0'}});
   assert.ok((spec.paths as Json)['/v1/emails/send']?.post?.responses?.['402'], 'OpenAPI documents 402 BALANCE_EXHAUSTED');
   assert.ok(READ_ONLY_POSTS.has('checkEmail'), 'checkEmail stays in shared READ_ONLY_POSTS');
+  // /v1/inbound/addresses stays un-deprecated until /v1/inboxes reaches full parity (B8).
+  for (const [p, m] of [['/v1/inbound/addresses', 'get'], ['/v1/inbound/addresses', 'post'], ['/v1/inbound/addresses/{addressId}', 'get'], ['/v1/inbound/addresses/{addressId}', 'patch'], ['/v1/inbound/addresses/{addressId}', 'delete'], ['/v1/inbound/addresses/{addressId}/flow', 'patch']] as const)
+    assert.notEqual((spec.paths as Json)[p]?.[m]?.deprecated, true, `${m.toUpperCase()} ${p} must not be deprecated`);
   const markdown=coverageMarkdown(catalog,spec as Json);assert.doesNotMatch(markdown,/UNCOVERED/);assert.equal(String(await readFile(new URL('../docs/mcp-coverage.md',import.meta.url))),markdown,'Run bun run mcp:coverage');
   // Tools that return received mail, or text derived from it, carry the untrusted-content notice.
   // So do an email's events and the webhook delivery log: a bounce's or a delay's diagnosticCode is the receiving server's text.
@@ -4149,11 +4154,11 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   // Its address is a verified user's now, so nothing promises to write to it: the refusal is the plain one.
   assert.equal((await login()).headers.get('location'),origin+'/?auth=error','The same verified address under another subject is refused');
   assert.deepEqual(await waitlisted(email),[]);
-  // Non-staff Hosted accounts need at least one owned workspace that finished its sending evaluation before creating another.
+  // Non-staff Hosted accounts must already own and sponsor a workspace before creating another (invited seats cannot bypass sign-up).
   assert.equal(((await (await request('/v1/me','GET',seatSession)).json()) as {canCreateWorkspace:boolean}).canCreateWorkspace,false);
   const created=await request('/v1/workspaces','POST',seatSession,{name:'Not staff'});
   const refused=((await created.json()) as {error:{code:string;message:string}}).error;
-  assert.deepEqual([created.status,refused.code,refused.message],[403,'WORKSPACE_LIMIT','You can add another workspace once your first one has finished its sending evaluation.']);
+  assert.deepEqual([created.status,refused.code,refused.message],[403,'WORKSPACE_LIMIT','Only an account that already owns its own workspace can add another.']);
 
   // GitHub and Google, as hosted: sign-in asks for no method, so the account service offers both, and the acr names
   // the one used. Staff is a Google Workspace sign-in only. Hosted, nothing is admitted without a verified address.
@@ -4227,18 +4232,30 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   assert.equal(accountOf(viaGithub),accountOf(joined),'One subject, one user, whichever method');
   assert.deepEqual(await proof(),{mailbox_proved:null,fresh:null},'A GitHub sign-in proves no mailbox.');
   assert.deepEqual(await errorOf(await request(`/v1/workspaces/invitations/${again.id}/accept`,'POST',sessionOf(viaGithub),{})),[403,'MAILBOX_SIGN_IN_REQUIRED']);
-  // Review 2: an operator whose account also has GitHub linked (one subject) gets a member session through GitHub: no
-  // Operator, no support sign-in, no new workspace, until that session signs in with Google.
+  // Review 2: an operator whose account also has GitHub linked (one subject) gets an ordinary session through GitHub: no
+  // Operator, no support sign-in, and the non-staff 3-workspace cap (not staff's 10), until that session signs in with Google.
   await db.query("INSERT INTO platform_operators(user_id,role,reason) VALUES($1,'operator:read','sign-in methods acceptance fixture')",[staffUser]);
+  const staffFillers = [0, 1].map(() => `ws_${randomUUID().replace(/-/g,'').slice(0,24)}`);
+  const withStaffAtThree = async (fn: () => Promise<void>) => {
+    for (const wid of staffFillers) {
+      await db.query("INSERT INTO workspaces(id,name,slug,quota_sponsor) VALUES($1,'Filler',$1,$2)",[wid,staffUser]);
+      await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')",[randomUUID(),wid,staffUser]);
+    }
+    try { await fn(); } finally { await db.query('DELETE FROM workspaces WHERE id=ANY($1)',[staffFillers]); }
+  };
   use('github');subject=staffSubject;email=staffEmail;providerEmail=`personal-${randomUUID()}@example.net`;
   const operatorViaGithub=await login();
   assert.equal(accountOf(operatorViaGithub),staffUser);
+  // Platform operators keep the 7-day session TTL even on a non-Google sign-in.
+  assert.match(operatorViaGithub.headers.getSetCookie().find(v=>v.startsWith('__Host-nightmail.session_token='))!, /Max-Age=604800\b/);
   const githubSession=sessionOf(operatorViaGithub);
   const githubMe=await (await request('/v1/me','GET',githubSession)).json() as {id:string;operator:string|null;staffSignIn:boolean};
   assert.deepEqual([githubMe.id,githubMe.operator,githubMe.staffSignIn],[staffUser,null,true]);
   assert.deepEqual(await errorOf(await request('/v1/operator/waitlist','GET',githubSession)),[403,'OPERATOR_REQUIRED']);
   assert.deepEqual(await errorOf(await request('/v1/operator/support-inbox','GET',githubSession)),[403,'OPERATOR_REQUIRED']);
-  assert.deepEqual(await errorOf(await request('/v1/workspaces','POST',githubSession,{name:'Through GitHub'})),[403,'WORKSPACE_LIMIT']);
+  await withStaffAtThree(async () => {
+    assert.deepEqual(await errorOf(await request('/v1/workspaces','POST',githubSession,{name:'Through GitHub'})),[403,'WORKSPACE_LIMIT']);
+  });
   // Sign in with Google: the account service is asked for Google, and that session is staff again.
   use('google');providerHd='example.org';
   const stepUp=await login(undefined,origin+'/operator','google');
@@ -4267,7 +4284,9 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
     const emailSession=sessionOf(signedIn), emailMe=await (await request('/v1/me','GET',emailSession)).json() as {operator:string|null;staffSignIn:boolean};
     assert.deepEqual([emailMe.operator,emailMe.staffSignIn],[null,true],acr);
     assert.deepEqual(await errorOf(await request('/v1/operator/waitlist','GET',emailSession)),[403,'OPERATOR_REQUIRED']);
-    assert.deepEqual(await errorOf(await request('/v1/workspaces','POST',emailSession,{name:'Through email'})),[403,'WORKSPACE_LIMIT']);
+    await withStaffAtThree(async () => {
+      assert.deepEqual(await errorOf(await request('/v1/workspaces','POST',emailSession,{name:'Through email'})),[403,'WORKSPACE_LIMIT']);
+    });
     // A new, verified address at the staff domain is not staff: it is waitlisted, as any other address is.
     viaEmail(acr);fresh(`email-${randomUUID()}@example.org`);
     assert.equal(waitingAt((await login()).headers.get('location')),origin+'/?auth=waitlist',acr);
@@ -4349,29 +4368,97 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   await db.query("INSERT INTO workspaces(id,name,slug,quota_sponsor) VALUES($1,'First',$1,$2)", [custWs1, custId]);
   await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), custWs1, custId]);
   use('github'); subject = custSub; email = custEmail; providerEmail = custEmail;
-  const custSession = sessionOf(await login());
+  const custLogin = await login();
+  const custSessionCookie = custLogin.headers.getSetCookie().find(v => v.startsWith('__Host-nightmail.session_token='))!;
+  assert.match(custSessionCookie, /Max-Age=2592000\b/, 'Regular user gets a 30-day session cookie');
+  assert.match(custSessionCookie, /HttpOnly/i); assert.match(custSessionCookie, /Secure/i); assert.match(custSessionCookie, /SameSite=Lax/i); assert.match(custSessionCookie, /Path=\//i); assert.doesNotMatch(custSessionCookie, /Domain=/i);
+  assert.match(staffIn.headers.getSetCookie().find(v => v.startsWith('__Host-nightmail.session_token='))!, /Max-Age=604800\b/, 'Staff user gets a 7-day session cookie');
+  const custSession = sessionOf(custLogin);
+  // Sliding sessions (B12): no refresh within 24h, refresh once >24h old (without extending mailbox_proved_at),
+  // no refresh on a failed request, 90d absolute cap for regular users, 7d/14d for staff, and no refresh when expired.
+  const tokenHashOf = (cookie: string) => createHash('sha256').update(cookie.slice(cookie.indexOf('=') + 1)).digest('hex');
+  const custHash = tokenHashOf(custSession), staffHash = tokenHashOf(staffSession);
+  const sessionCookieOf = (res: Response) => res.headers.getSetCookie().find(v => v.startsWith('__Host-nightmail.session_token='));
+  const freshMe = await request('/v1/me', 'GET', custSession);
+  assert.equal(freshMe.status, 200);
+  assert.equal(sessionCookieOf(freshMe), undefined, 'Fresh session is not rewritten within 24h');
+  await db.query("UPDATE nightmail_users SET mailbox_proved=lower(email), mailbox_proved_at=now()-interval '8 days' WHERE id=$1", [custId]);
+  await db.query("UPDATE nightmail_sessions SET created_at=now()-interval '2 days', expires_at=now()+interval '28 days' WHERE token_hash=$1", [custHash]);
+  const beforeFail = (await db.query('SELECT expires_at FROM nightmail_sessions WHERE token_hash=$1', [custHash])).rows[0].expires_at.toISOString();
+  const failedReq = await request('/v1/emails/em_missing_session_probe', 'GET', custSession);
+  assert.equal(failedReq.status, 404);
+  assert.equal(sessionCookieOf(failedReq), undefined, 'Failed request does not refresh session cookie');
+  assert.equal((await db.query('SELECT expires_at FROM nightmail_sessions WHERE token_hash=$1', [custHash])).rows[0].expires_at.toISOString(), beforeFail);
+  const slidMe = await request('/v1/me', 'GET', custSession);
+  assert.equal(slidMe.status, 200);
+  const slidCookie = sessionCookieOf(slidMe)!;
+  assert.ok(slidCookie && /HttpOnly/i.test(slidCookie) && /Secure/i.test(slidCookie) && /SameSite=Lax/i.test(slidCookie) && !/Domain=/i.test(slidCookie), slidCookie);
+  const slidAge = Number(/Max-Age=(\d+)/.exec(slidCookie)![1]);
+  assert.ok(slidAge >= 2591900 && slidAge <= 2592000, `Expected ~30d Max-Age, got ${slidAge}`);
+  const afterSlide = (await db.query("SELECT extract(epoch FROM expires_at - now())::float8 AS rem, (SELECT mailbox_proved_at > now() - interval '7 days' FROM nightmail_users WHERE id=$2) AS proven FROM nightmail_sessions WHERE token_hash=$1", [custHash, custId])).rows[0];
+  assert.ok(afterSlide.rem > 29.9 * 86400 && afterSlide.rem <= 30 * 86400 + 5, String(afterSlide.rem));
+  assert.equal(afterSlide.proven, false, 'Sliding session never extends the 7-day mailboxProven window');
+  assert.equal(sessionCookieOf(await request('/v1/me', 'GET', custSession)), undefined, 'Second request within 24h does not rewrite cookie');
+  // Regular user absolute 90-day cap from created_at.
+  await db.query("UPDATE nightmail_sessions SET created_at=now()-interval '89 days', expires_at=now()+interval '12 hours' WHERE token_hash=$1", [custHash]);
+  const cappedMe = await request('/v1/me', 'GET', custSession);
+  assert.equal(cappedMe.status, 200);
+  const cappedAge = Number(/Max-Age=(\d+)/.exec(sessionCookieOf(cappedMe)!)![1]);
+  assert.ok(cappedAge >= 86300 && cappedAge <= 86400, `Expected ~1d capped Max-Age, got ${cappedAge}`);
+  assert.equal(sessionCookieOf(await request('/v1/me', 'GET', custSession)), undefined, 'Already at 90d cap: no further writes');
+  // Read-only failure during refresh is non-fatal (response still 200, no cookie set).
+  await db.query("UPDATE nightmail_sessions SET created_at=now()-interval '2 days', expires_at=now()+interval '28 days' WHERE token_hash=$1", [custHash]);
+  const origExec = runtime.db.execute.bind(runtime.db);
+  runtime.db.execute = (async (...args: Parameters<typeof runtime.db.execute>) => {
+    const q = (args[0] as { queryChunks?: unknown[] })?.queryChunks?.map(c => (c as { value?: string[] })?.value?.join('') ?? '').join('') ?? '';
+    if (q.includes('UPDATE nightmail_sessions')) throw Object.assign(new Error('cannot execute UPDATE in a read-only transaction'), { code: '25006' });
+    return origExec(...args);
+  }) as typeof runtime.db.execute;
+  try {
+    const roMe = await request('/v1/me', 'GET', custSession);
+    assert.equal(roMe.status, 200);
+    assert.equal(sessionCookieOf(roMe), undefined, 'Read-only DB skips refresh without setting a cookie');
+  } finally { runtime.db.execute = origExec; }
+  // Staff session: 7d sliding, 14d absolute cap.
+  await db.query("UPDATE nightmail_sessions SET created_at=now()-interval '2 days', expires_at=now()+interval '5 days' WHERE token_hash=$1", [staffHash]);
+  const staffSlid = await request('/v1/me', 'GET', staffSession);
+  assert.equal(staffSlid.status, 200);
+  const staffSlidAge = Number(/Max-Age=(\d+)/.exec(sessionCookieOf(staffSlid)!)![1]);
+  assert.ok(staffSlidAge >= 604700 && staffSlidAge <= 604800, `Expected ~7d staff Max-Age, got ${staffSlidAge}`);
+  await db.query("UPDATE nightmail_sessions SET created_at=now()-interval '13 days', expires_at=now()+interval '12 hours' WHERE token_hash=$1", [staffHash]);
+  const staffCapped = await request('/v1/me', 'GET', staffSession);
+  assert.equal(staffCapped.status, 200);
+  const staffCappedAge = Number(/Max-Age=(\d+)/.exec(sessionCookieOf(staffCapped)!)![1]);
+  assert.ok(staffCappedAge >= 86300 && staffCappedAge <= 86400, `Expected ~1d staff capped Max-Age, got ${staffCappedAge}`);
+  assert.equal(sessionCookieOf(await request('/v1/me', 'GET', staffSession)), undefined, 'Staff at 14d cap: no further writes');
+  // Expired session is rejected and never extended.
+  await db.query("UPDATE nightmail_sessions SET expires_at=now()-interval '1 second' WHERE token_hash=$1", [custHash]);
+  const expiredMe = await request('/v1/me', 'GET', custSession);
+  assert.equal(expiredMe.status, 401);
+  assert.equal(sessionCookieOf(expiredMe), undefined);
+  await db.query("UPDATE nightmail_sessions SET created_at=now(), expires_at=now()+interval '30 days' WHERE token_hash=$1", [custHash]);
+  await db.query("UPDATE nightmail_sessions SET created_at=now(), expires_at=now()+interval '7 days' WHERE token_hash=$1", [staffHash]);
+
   const canCreate = async (cookie: string) => ((await (await request('/v1/me', 'GET', cookie)).json()) as { canCreateWorkspace: boolean }).canCreateWorkspace;
   const expectLimit = async (cookie: string, name: string, status: number, message: string) => {
     const res = await request('/v1/workspaces', 'POST', cookie, { name });
     const err = ((await res.json()) as { error: { code: string; message: string } }).error;
     assert.deepEqual([res.status, err.code, err.message], [status, 'WORKSPACE_LIMIT', message]);
   };
-  const evalMsg = 'You can add another workspace once your first one has finished its sending evaluation.';
+  const ownMsg = 'Only an account that already owns its own workspace can add another.';
   const holdMsg = 'Resolve the pause or restriction on your workspace before adding another.';
   const capMsg = 'You already own 3 workspaces, the most one account can have.';
-  // No sender_standing row yet -> refused.
-  assert.equal(await canCreate(custSession), false);
-  await expectLimit(custSession, 'Second', 403, evalMsg);
-  // Still calibrating even once calibrated_at is recorded (waiting on delivery results) -> refused.
+  const recentMsg = 'You have already created 3 workspaces in the last 30 days. Wait before adding another.';
+  const wsReq = (path: string, method: string, cookie: string, wid: string, body?: object) =>
+    app.fetch(new Request(origin + path, { method, headers: { origin, cookie, 'x-nightmail-workspace': wid, 'content-type': 'application/json', 'x-nightmail-client-ip': `192.0.2.${peer}` }, body: body ? JSON.stringify(body) : undefined }), runtime);
+  // Ungraded account (no sender_standing row yet, or still calibrating) CAN create up to 3 workspaces without waiting for evaluation.
+  assert.equal(await canCreate(custSession), true);
   await db.query("INSERT INTO sender_standing(workspace_id,phase,calibrated_at) VALUES($1,'calibrating',now())", [custWs1]);
-  assert.equal(await canCreate(custSession), false);
-  await expectLimit(custSession, 'Second', 403, evalMsg);
-  // Once graded, non-staff may create a second workspace — only if they both own AND sponsor it.
-  await db.query("UPDATE sender_standing SET phase='graded',score=92 WHERE workspace_id=$1", [custWs1]);
-  // Invited co-owner of someone else's graded workspace does not qualify (seatId owns custWs1, sponsored by custId).
+  assert.equal(await canCreate(custSession), true);
+  // Invited co-owner of someone else's workspace still cannot create their own (seatId owns custWs1, sponsored by custId).
   await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), custWs1, seatId]);
   assert.equal(await canCreate(seatSession), false);
-  await expectLimit(seatSession, 'Co-owner bypass', 403, evalMsg);
+  await expectLimit(seatSession, 'Co-owner bypass', 403, ownMsg);
   await db.query('DELETE FROM workspace_members WHERE workspace_id=$1 AND user_id=$2', [custWs1, seatId]);
   // A workspace the user sponsors (even without owning it) that is paused blocks creation while under the cap of 3.
   const sponsoredWs = `ws_${randomUUID().replace(/-/g,'').slice(0,24)}`;
@@ -4404,6 +4491,11 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   await db.query("INSERT INTO provider_connections(id,workspace_id,kind,region,state,paused_at,pause_reason) VALUES($1,$1,'shared',$2,'ready',now(),'review')", [custWs2.id, REGION]);
   assert.equal(await canCreate(custSession), false);
   await expectLimit(custSession, 'Blocked paused conn', 403, holdMsg);
+  // Requesting deletion of a paused workspace does NOT hide the hold.
+  assert.equal((await wsReq('/v1/workspaces/current/deletion-request', 'POST', custSession, custWs2.id, { confirm: 'Second' })).status, 200);
+  assert.equal(await canCreate(custSession), false);
+  await expectLimit(custSession, 'Blocked paused pending delete', 403, holdMsg);
+  assert.equal((await wsReq('/v1/workspaces/current/deletion-request', 'DELETE', custSession, custWs2.id)).status, 200);
   await db.query("UPDATE provider_connections SET paused_at=NULL,pause_reason=NULL,marketing_held_at=now(),marketing_hold_reason='review' WHERE workspace_id=$1", [custWs2.id]);
   assert.equal(await canCreate(custSession), false);
   await expectLimit(custSession, 'Blocked marketing_held_at', 403, holdMsg);
@@ -4419,7 +4511,7 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   await expectLimit(custSession, 'Blocked sponsor hold', 403, holdMsg);
   await db.query('UPDATE workspaces SET quota_sponsor=$2 WHERE id=$1', [custWs2.id, custId]);
   await db.query('DELETE FROM workspaces WHERE id=$1', [otherWs]);
-  // After clearing holds, creating the 3rd workspace succeeds and hitting 3 refuses with 403 WORKSPACE_LIMIT.
+  // After clearing holds, creating the 3rd workspace succeeds (still ungraded/unpaid) and hitting 3 refuses with 403 WORKSPACE_LIMIT.
   assert.equal(await canCreate(custSession), true);
   const ws3Res = await request('/v1/workspaces', 'POST', custSession, { name: 'Third' });
   assert.equal(ws3Res.status, 201);
@@ -4434,7 +4526,44 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   await expectLimit(custSession, 'Transfer bypass', 403, capMsg);
   await db.query("UPDATE workspace_members SET role='owner' WHERE workspace_id=$1 AND user_id=$2", [custWs3, custId]);
   await db.query('DELETE FROM workspace_members WHERE workspace_id=$1 AND user_id=$2', [custWs3, otherSponsor]);
-  // Staff can still create a workspace without waiting for evaluation.
+  // Deletion request frees the active slot without holding siblings, while the rolling 30-day creation cap blocks cycling.
+  assert.equal((await wsReq('/v1/workspaces/current/deletion-request', 'POST', custSession, custWs3, { confirm: 'Third' })).status, 200);
+  assert.equal((await db.query('SELECT hosted_sponsor_hold($1) AS hold', [custWs2.id])).rows[0].hold, null, 'Deletion request never triggers sibling sponsor hold');
+  assert.equal(await canCreate(custSession), false, '3 workspaces created within 30 days blocks cycling');
+  await expectLimit(custSession, 'Cycled fourth', 403, recentMsg);
+  // Once the older workspaces are past 30 days, the freed slot can be reused, and cancelling the pending deletion is blocked while at cap.
+  await db.query("UPDATE workspaces SET created_at=now()-interval '31 days' WHERE id=ANY($1)", [[custWs1, custWs2.id, custWs3]]);
+  assert.equal(await canCreate(custSession), true);
+  const replacementRes = await request('/v1/workspaces', 'POST', custSession, { name: 'Replacement' });
+  assert.equal(replacementRes.status, 201);
+  const replacementId = (await replacementRes.json() as { id: string }).id;
+  extraWorkspaces.push(replacementId);
+  assert.deepEqual(await errorOf(await wsReq('/v1/workspaces/current/deletion-request', 'DELETE', custSession, custWs3)), [409, 'WORKSPACE_LIMIT']);
+  await db.query('DELETE FROM workspaces WHERE id=$1', [replacementId]);
+  assert.equal((await wsReq('/v1/workspaces/current/deletion-request', 'DELETE', custSession, custWs3)).status, 200);
+  // Promo grants, setup attempts, fully refunded and disputed top-ups do NOT raise the cap to 10; a completed paid top-up or graded phase does.
+  await db.query("INSERT INTO billing_accounts(workspace_id,promo_uc) VALUES($1,2000000000) ON CONFLICT (workspace_id) DO UPDATE SET promo_uc=2000000000", [custWs1]);
+  assert.equal(await canCreate(custSession), false, 'Promo credit does not unlock 10 workspaces');
+  const attemptId = `bpa_${randomUUID().replace(/-/g,'')}`;
+  cleanup(t, async () => { await db.query('DELETE FROM billing_payment_attempts WHERE id=$1', [attemptId]); await db.query('DELETE FROM billing_accounts WHERE workspace_id=$1', [custWs1]); });
+  await db.query("INSERT INTO billing_payment_attempts(id,workspace_id,kind,status,amount_uc,refunded_uc,idempotency_key,created_by) VALUES($1,$2,'checkout','succeeded',2000000000,2000000000,$3,'user:fixture')", [attemptId, custWs1, `attempt:${attemptId}`]);
+  assert.equal(await canCreate(custSession), false, 'Fully refunded top-up does not unlock 10 workspaces');
+  await db.query('UPDATE billing_payment_attempts SET refunded_uc=0 WHERE id=$1', [attemptId]);
+  await db.query("UPDATE billing_accounts SET recharge_disabled_reason='dispute' WHERE workspace_id=$1", [custWs1]);
+  assert.equal(await canCreate(custSession), false, 'Disputed workspace does not unlock 10 workspaces');
+  await db.query('UPDATE billing_accounts SET recharge_disabled_reason=NULL WHERE workspace_id=$1', [custWs1]);
+  assert.equal(await canCreate(custSession), true, 'Completed paid top-up raises cap to 10');
+  const paidWs4 = await request('/v1/workspaces', 'POST', custSession, { name: 'Paid fourth' });
+  assert.equal(paidWs4.status, 201);
+  const paidWs4Id = (await paidWs4.json() as { id: string }).id;
+  extraWorkspaces.push(paidWs4Id);
+  await db.query('DELETE FROM workspaces WHERE id=$1', [paidWs4Id]);
+  await db.query('DELETE FROM billing_payment_attempts WHERE id=$1', [attemptId]);
+  assert.equal(await canCreate(custSession), false);
+  await db.query("UPDATE sender_standing SET phase='graded',score=92 WHERE workspace_id=$1", [custWs1]);
+  assert.equal(await canCreate(custSession), true, 'Graded workspace raises cap to 10');
+  await db.query("UPDATE sender_standing SET phase='calibrating',score=NULL WHERE workspace_id=$1", [custWs1]);
+  // Staff can still create a workspace without waiting for evaluation, including past the non-staff cap of 3.
   assert.equal(await canCreate(staffSession), true);
   const staffWs2 = await request('/v1/workspaces', 'POST', staffSession, { name: 'Staff second' });
   assert.equal(staffWs2.status, 201);
@@ -9468,11 +9597,28 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
     assert.equal(requested.requested, true);
     assert.match(requested.requestedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/);
     assert.deepEqual(ok(await local('POST', path, { confirm: a.org.name }, a.cookie, select(a.org.id))), { requested: true, requestedAt: requested.requestedAt });
-    // Nothing else changes: the workspace's own key still reads it.
+    // Reads keep working for export, while send_admission pauses sending for this workspace (not others) and non-owners cannot cancel.
     assert.equal(ok(await http('GET', '/v1/me', key.secret, undefined, { origin, ...select(a.org.id) }, 5000, origin, r => app.fetch(r, runtime))).workspaceId, a.org.id);
+    const admit = async (wid: string) => (await pool.query("SELECT send_admission($1, '{\"id\":\"k\",\"domains\":[]}'::jsonb, jsonb_build_object('stage','send','simulated',true,'multiTenant',true,'regional',false,'locks','none','cost',0,'marketing',0,'caps',jsonb_build_object('firstWeek',500),'headroom',20,'limits',jsonb_build_object('pendingFloor',100,'pendingCeiling',1000),'mails','[]'::jsonb)) AS d", [wid])).rows[0].d as { allowed: boolean; code?: string };
+    assert.deepEqual([ (await admit(a.org.id)).allowed, (await admit(a.org.id)).code ], [false, 'HOSTED_SENDING_PAUSED']);
+    assert.equal((await admit(b.org.id)).allowed, true);
+    for (const cookie of [admin, member]) error(await local('DELETE', path, undefined, cookie, select(a.org.id)), 403, 'OWNER_REQUIRED');
     // The trail records the request once; the second POST and the wrong name wrote nothing.
     assert.deepEqual(ok(await local('GET', '/v1/activity?action=workspace.deletion_request&limit=10', undefined, a.cookie, select(a.org.id))).data.map((entry: Json) => entry.action), ['workspace.deletion_request']);
     assert.deepEqual(ok(await local('DELETE', path, undefined, a.cookie, select(a.org.id))), { requested: false, requestedAt: null });
+    assert.equal((await admit(a.org.id)).allowed, true, 'Cancelling the deletion request resumes sending');
+    // When billing is enforced, a prepaid workspace with a negative available balance cannot request deletion.
+    const prevMode = (await pool.query('SELECT mode FROM billing_config WHERE singleton')).rows[0]?.mode as string | undefined;
+    if (prevMode) {
+      await pool.query("UPDATE billing_config SET mode='enforce' WHERE singleton");
+      await pool.query("INSERT INTO billing_accounts(workspace_id,balance_uc) VALUES($1,-1000000) ON CONFLICT (workspace_id) DO UPDATE SET balance_uc=-1000000", [a.org.id]);
+      try {
+        error(await local('POST', path, { confirm: a.org.name }, a.cookie, select(a.org.id)), 409, 'BALANCE_UNSETTLED');
+      } finally {
+        await pool.query('DELETE FROM billing_accounts WHERE workspace_id=$1', [a.org.id]);
+        await pool.query('UPDATE billing_config SET mode=$1 WHERE singleton', [prevMode]);
+      }
+    }
     assert.deepEqual(ok(await local('DELETE', path, undefined, a.cookie, select(a.org.id))), { requested: false, requestedAt: null }, 'A second cancel changes nothing.');
     assert.deepEqual(ok(await local('GET', path, undefined, a.cookie, select(a.org.id))), { requested: false, requestedAt: null });
     assert.deepEqual(ok(await other()), { requested: false, requestedAt: null });
@@ -10079,7 +10225,7 @@ describe('Hosted MCP OAuth and tools', () => {
         manageKey: { kind: 'apiKey', grants: every, covers: ['workspace', 'domain', 'address'], bearer: await key({ permissions: ['manage'] }) },
         domainKey: { kind: 'apiKey', grants: every, covers: ['domain'], bearer: await key({ permissions: ['read', 'send', 'manage'], domains: ['example.com'] }) },
         // Limited to a sender domain, read also reads the received mail addressed to it (the recipient rows).
-        domainReadKey: { kind: 'apiKey', grants: [...reads, 'sendEmail:on', 'receivedMail:read'], covers: ['domain'], bearer: await key({ permissions: ['read', 'send'], domains: ['example.com'] }) },
+        domainReadKey: { kind: 'apiKey', grants: [...reads, 'sendEmail:on', 'receivedMail:read', 'inboxes:read'], covers: ['domain'], bearer: await key({ permissions: ['read', 'send'], domains: ['example.com'] }) },
         addressReader: { kind: 'addressKey', grants: addressed, covers: ['address'], bearer: await key({ access: { type: 'addresses', mail: ['read'] } }) },
         addressSender: { kind: 'addressKey', grants: ['sendEmail:on'], covers: ['address'], bearer: await key({ access: { type: 'addresses', mail: ['send'] } }) },
         addressOrganizer: { kind: 'addressKey', grants: ['receivedMail:write'], covers: ['address'], bearer: await key({ access: { type: 'addresses', mail: ['modify'] } }) },
@@ -11562,8 +11708,8 @@ describe('Hosted MCP OAuth and tools', () => {
       const has = (label: string, op: string) => listings.get(label)!.has(op);
       assert.deepEqual(['createInbox', 'createApiKey', 'createContactList', 'sendEmail', 'applyRouting', 'createAgentToken'].map(op => has('manage key', op)), [true, true, true, true, true, false]);
       assert.deepEqual(['createInbox', 'createApiKey', 'createContactList', 'sendEmail', 'getRouting', 'listContacts'].map(op => has('read key', op)), [false, false, false, false, false, true]);
-      assert.deepEqual(['listContacts', 'createContactList', 'sendEmail', 'listInboxes', 'listWebhooks'].map(op => has('sender-domain key', op)), [false, false, true, false, false]);
-      assert.deepEqual(['listAppPasswords', 'listInboxes', 'listApiKeys', 'listDomains', 'sendEmail'].map(op => has('sender-domain manage key', op)), [false, false, false, true, true]);
+      assert.deepEqual(['listContacts', 'createContactList', 'sendEmail', 'listInboxes', 'createInbox', 'listInboxFolders', 'listWebhooks'].map(op => has('sender-domain key', op)), [false, false, true, true, false, false, false]);
+      assert.deepEqual(['listAppPasswords', 'listInboxes', 'createInbox', 'listInboxFolders', 'listApiKeys', 'listDomains', 'sendEmail'].map(op => has('sender-domain manage key', op)), [false, true, false, false, false, true, true]);
       assert.deepEqual(['createInbox', 'createContactList', 'createApiKey', 'listApiKeys', 'createAgentToken', 'createWebhook', 'applyRouting', 'getRouting'].map(op => has('manage agent token', op)), [true, true, false, false, false, false, false, true]);
 
       // Calls go through REST as the credential, and the audit trail names it.
@@ -12994,11 +13140,71 @@ describe('Hosted MCP OAuth and tools', () => {
       // Over MCP the reader is offered exactly those reads, and a call reads what REST does.
       const toolsOf = async (secret: string) => (ok(await request('POST', '/mcp?codemode=false', secret, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, rpcHeaders)).result.tools as Json[]).map(tool => tool.name as string);
       const [readerTools, senderTools] = [await toolsOf(reader.secret), await toolsOf(sender.secret)];
-      for (const name of ['listInboundMessages', 'getInboundMessage', 'getInboundAttachment', 'listInboundThreads', 'getInboundThread', 'listInboundEvents']) {
+      for (const name of ['listInboundMessages', 'getInboundMessage', 'getInboundAttachment', 'listInboundThreads', 'getInboundThread', 'listInboundEvents', 'listInboxes', 'getInbox', 'listInboxMessages', 'getInboxMessage', 'getInboxAttachment', 'waitForMessage']) {
         assert.ok(readerTools.includes(name), `reader: ${name}`);
         assert.ok(!senderTools.includes(name), `sender: ${name}`);
       }
-      for (const name of ['updateInboundThread', 'replyToInboundThread', 'listInboundAddresses', 'listInboxes', 'waitForMessage']) assert.ok(!readerTools.includes(name), `reader: ${name}`);
+      for (const name of ['updateInboundThread', 'replyToInboundThread', 'listInboundAddresses', 'createInbox', 'updateInbox', 'deleteInbox', 'listInboxFolders', 'getInboxChanges', 'updateInboxMessage', 'listInboxAppPasswords']) assert.ok(!readerTools.includes(name), `reader: ${name}`);
+      // Canonical /v1/inboxes reads (A7): only inboxes on the key's domains (no other-domain or sandbox inboxes),
+      // only non-held messages addressed to (or sent from) its domains, usage recomputed over visible messages,
+      // virus-scanned attachments only, and no folders/changes/raw/writes.
+      const inboxMsgs = ok(await get(`/v1/inboxes/${a.id}/messages?limit=100`)).data as Json[];
+      assert.deepEqual(inboxMsgs.map(m => m.id).sort(), [mine.id, cc.id].sort());
+      assert.equal(ok(await get(`/v1/inboxes/${a.id}/messages/${mine.id}`)).id, mine.id);
+      error(await get(`/v1/inboxes/${a.id}/messages/${routed.id}`), 404, 'NOT_FOUND');
+      error(await get(`/v1/inboxes/${a.id}/messages/${sentElsewhere.id}`), 404, 'NOT_FOUND');
+      error(await get(`/v1/inboxes/${b.id}/messages`), 404, 'NOT_FOUND');
+      error(await get(`/v1/inboxes/${a.id}/messages/${routed.id}/attachments/${routed.file}`), 404, 'NOT_FOUND');
+      // Non-inline (PDF) scanned attachment returns a signed link; failed virus scan returns 404 and null URL on message detail.
+      const pdfId = unique('att');
+      await runtime.db.insert(mailAttachments).values({ id: pdfId, ...scope, messageId: mine.id, filename: 'spec.pdf', contentType: 'application/pdf', sizeBytes: 100, disposition: 'attachment', sha256: '1'.repeat(64), bucket, storageKey: `a/${wid}/${mine.id}/${pdfId}` });
+      assert.match(ok(await get(`/v1/inboxes/${a.id}/messages/${mine.id}/attachments/${pdfId}`)).url, /\/v1\/objects\//);
+      const infected = await store({ thread: threads.mine, boxes: [a.id], envelope: [a.address], subject: 'Infected', n: 7, file: true });
+      await db.query("UPDATE mail_messages SET verdicts='{\"virus\":\"FAIL\"}'::jsonb WHERE id=$1", [infected.id]);
+      assert.equal(ok(await get(`/v1/inboxes/${a.id}/messages/${infected.id}`)).attachments[0].url, null);
+      error(await get(`/v1/inboxes/${a.id}/messages/${infected.id}/attachments/${infected.file}`), 404, 'NOT_FOUND');
+      // Held mail stays hidden for domain-scoped keys even with include=held.
+      const heldMsg = await store({ thread: threads.mine, boxes: [a.id], envelope: [a.address], subject: 'Held', n: 8 });
+      await db.query("UPDATE mailbox_messages SET held_reason='quota' WHERE mailbox_id=$1 AND message_id=$2", [a.id, heldMsg.id]);
+      assert.ok(!(ok(await get(`/v1/inboxes/${a.id}/messages?include=held&limit=100`)).data as Json[]).some(m => m.id === heldMsg.id));
+      error(await get(`/v1/inboxes/${a.id}/messages/${heldMsg.id}`), 404, 'NOT_FOUND');
+      // Agent inboxes: in-domain listed with usage excluding routed cross-domain mail; out-of-domain and sandbox hidden.
+      const [inBox, outBox, sbBox] = [
+        ok(await local('POST', '/v1/inboxes', { type: 'persistent', domain: inHost, localPart: unique('bot') }), 201),
+        ok(await local('POST', '/v1/inboxes', { type: 'persistent', domain: outHost, localPart: unique('bot') }), 201),
+        ok(await local('POST', '/v1/inboxes', { type: 'sandbox' }), 201),
+      ];
+      const boxMine = await store({ thread: threads.mine, boxes: [inBox.id], envelope: [inBox.address], subject: 'Box mine', n: 9 });
+      const boxRouted = await store({ thread: threads.mine, boxes: [inBox.id], envelope: [`sales@${outHost}`], subject: 'Box routed', n: 10 });
+      await db.query('UPDATE mail_messages SET size_bytes=120 WHERE id=$1', [boxMine.id]);
+      await db.query('UPDATE mail_messages SET size_bytes=9999 WHERE id=$1', [boxRouted.id]);
+      await db.query('UPDATE inbox_state SET messages=2, bytes=10119, unread=2 WHERE inbox_id=$1', [inBox.id]);
+      const seenBoxes = ok(await get('/v1/inboxes?limit=100')).data as Json[];
+      assert.deepEqual(seenBoxes.map(x => x.id), [inBox.id]);
+      const boxView = ok(await get(`/v1/inboxes/${inBox.id}`));
+      assert.deepEqual([boxView.usage.messages, boxView.usage.bytes, boxView.usage.unread, boxView.usage.held], [1, 120, 1, 0]);
+      assert.equal(Date.parse(boxView.usage.lastMessageAt), Date.parse(ok(await get(`/v1/inboxes/${inBox.id}/messages/${boxMine.id}`)).receivedAt));
+      for (const hiddenBox of [outBox.id, sbBox.id]) {
+        error(await get(`/v1/inboxes/${hiddenBox}`), 404, 'NOT_FOUND');
+        error(await get(`/v1/inboxes/${hiddenBox}/messages`), 404, 'NOT_FOUND');
+      }
+      for (const [method, path, body] of [
+        ['GET', `/v1/inboxes/${inBox.id}/folders`, undefined],
+        ['GET', `/v1/inboxes/${inBox.id}/changes?since=0`, undefined],
+        ['GET', `/v1/inboxes/${inBox.id}/app-passwords`, undefined],
+        ['POST', '/v1/inboxes', { type: 'sandbox' }],
+        ['PATCH', `/v1/inboxes/${inBox.id}`, { name: 'Nope' }],
+        ['DELETE', `/v1/inboxes/${inBox.id}`, undefined],
+        ['PATCH', `/v1/inboxes/${inBox.id}/messages/${boxMine.id}`, { read: true }],
+      ] as const) error(await request(method, path, reader.secret, body), 403, 'UNRESTRICTED_KEY_REQUIRED');
+      // Unrestricted read-only key still cannot read /v1/inboxes.
+      const unscopedRead = ok(await request('POST', '/v1/api-keys', MANAGER, { name: unique('unscoped-read'), permissions: ['read'], domains: [] }), 201);
+      secrets.add(unscopedRead.secret);
+      error(await request('GET', '/v1/inboxes', unscopedRead.secret), 403, 'ADMIN_REQUIRED');
+      error(await request('GET', `/v1/inboxes/${inBox.id}/messages`, unscopedRead.secret), 403, 'ADMIN_REQUIRED');
+      // Send-only domain key still cannot read /v1/inboxes.
+      error(await request('GET', '/v1/inboxes', sender.secret), 403, 'UNRESTRICTED_KEY_REQUIRED');
+      error(await request('GET', `/v1/inboxes/${inBox.id}/messages`, sender.secret), 403, 'UNRESTRICTED_KEY_REQUIRED');
       const call = async (messageId: string) => ok(await request('POST', '/mcp?codemode=false', reader.secret, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'getInboundMessage', arguments: { messageId } } }, rpcHeaders)).result;
       assert.equal((await call(mine.id)).structuredContent.id, mine.id);
       assert.equal((await call(routed.id)).structuredContent.error.code, 'NOT_FOUND');
@@ -24075,9 +24281,12 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
       assert.match(refused.message, new RegExp(`^This key can only send from allowed\\.example\\.com\\. To read the replies to allowed\\.example\\.com, it needs Read: add Read to it in the dashboard \\(API keys → Edit; it keeps its secret\\) or with a full-access key: PATCH /v1/api-keys/${sender.id} with \\{"permissions":\\["send","read"\\]\\}\\. Or create a key with Read and Send limited to allowed\\.example\\.com, in the dashboard \\(API keys → Create key\\) or with a full-access key: POST /v1/api-keys with \\{"name":"Agent","permissions":\\["read","send"\\],"domains":\\["allowed\\.example\\.com"\\]\\}\\. It reads only received mail addressed to allowed\\.example\\.com\\. Docs: https?://[^ ]+/docs/operations/createApiKey\\.md Needs Received mail: read on the whole workspace\\.$`), path);
       assert.equal(refused.required.scope, 'workspace', path);
     }
-    // What it reads stops there: no agent inboxes, addresses or changes.
-    assert.match(error(await http('GET', '/v1/inboxes/mbx_fixture/messages', replyKey.secret), 403, 'UNRESTRICTED_KEY_REQUIRED').message, /^This key can only send from allowed\.example\.com and read what was sent from there\. It reads the received mail addressed to allowed\.example\.com with GET \/v1\/inbound\/messages, \/v1\/inbound\/threads and \/v1\/inbound\/events, not agent inboxes or the rest of receiving\./);
-    for (const [method, path, body] of [['GET', '/v1/inbound/addresses'], ['PATCH', '/v1/inbound/threads/thr_fixture', { read: true }], ['GET', '/v1/inbound/messages/msg_fixture/raw']] as const)
+    // Canonical /v1/inboxes reads are also allowed (scoped to its domains; none here), while raw MIME, folders, addresses and writes are refused.
+    assert.deepEqual(ok(await http('GET', '/v1/inboxes', replyKey.secret)).data, []);
+    for (const path of ['/v1/inboxes/mbx_fixture', '/v1/inboxes/mbx_fixture/messages', '/v1/inboxes/mbx_fixture/messages/msg_fixture', '/v1/inboxes/mbx_fixture/messages/msg_fixture/attachments/att_fixture'])
+      error(await http('GET', path, replyKey.secret), 404, 'NOT_FOUND');
+    assert.match(error(await http('GET', '/v1/inbound/messages/msg_fixture/raw', replyKey.secret), 403, 'UNRESTRICTED_KEY_REQUIRED').message, /^This key can only send from allowed\.example\.com and read what was sent from there\. It reads the received mail addressed to allowed\.example\.com with GET \/v1\/inbound\/messages, \/v1\/inbound\/threads, \/v1\/inbound\/events and \/v1\/inboxes \(and their messages and attachments\), not raw MIME, folders or the rest of receiving\./);
+    for (const [method, path, body] of [['GET', '/v1/inbound/addresses'], ['GET', '/v1/inboxes/mbx_fixture/folders'], ['GET', '/v1/inboxes/mbx_fixture/changes?since=0'], ['PATCH', '/v1/inbound/threads/thr_fixture', { read: true }], ['PATCH', '/v1/inboxes/mbx_fixture', { name: 'nope' }]] as const)
       error(await http(method, path, replyKey.secret, body), 403, 'UNRESTRICTED_KEY_REQUIRED');
     const unscoped = error(await http('GET', '/v1/inbound/messages', reader.secret), 403, 'ADMIN_REQUIRED');
     assert.ok(unscoped.message.startsWith(`This key can only read. Received mail needs Full access, or a key limited to receiving addresses. Make this key Full access in the dashboard (API keys → Edit; it keeps its secret) or with a full-access key: PATCH /v1/api-keys/${reader.id} with {"permissions":["read","send","manage"]}. Or, for replies at some addresses only, use a key limited to them: with a full-access key`), unscoped.message);

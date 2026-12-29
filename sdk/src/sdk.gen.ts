@@ -5012,7 +5012,7 @@ export const revokeInboxAppPassword = <ThrowOnError extends boolean = false>(opt
 /**
  * List agent inboxes
  *
- * Inboxes this credential can see, ordered by ID, with status and usage. A provisioning key sees the inboxes it created. Pages are also bounded by response size and may return fewer than limit inboxes; pass nextCursor as cursor for the next page. Filtered queries (type, status, q): Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.
+ * Agent inboxes this credential can see, ordered by ID, with status and usage. A provisioning key sees the inboxes it created; a sender-domain-limited read key sees only agent inboxes on its domains with usage counted over messages addressed to them. To also list permanent receiving addresses created via Mail routing or POST /v1/inbound/addresses, use listInboundAddresses. Pages are also bounded by response size and may return fewer than limit inboxes; pass nextCursor as cursor for the next page. Filtered queries (type, status, q) and domain-limited reads: Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.
  */
 export const listInboxes = <ThrowOnError extends boolean = false>(options?: Options<ListInboxesData, ThrowOnError>): RequestResult<ListInboxesResponses, ListInboxesErrors, ThrowOnError> => (options?.client ?? client).get<ListInboxesResponses, ListInboxesErrors, ThrowOnError>({
     security: [
@@ -5035,7 +5035,7 @@ export const listInboxes = <ThrowOnError extends boolean = false>(options?: Opti
 /**
  * Create an agent inbox
  *
- * Creates an inbox with a fresh address. Set type=persistent for forever retention (no lease or default per-inbox cap; workspace manage permission; may also be created while a receiving host is waiting for its MX record, returning receiving with the record to publish). The default is an expiring inbox on one of the workspace’s active receiving domains, or a sandbox inbox that needs no DNS. Then wait for mail with GET /v1/inboxes/{id}/messages?wait=30 (or the SDK’s waitForMessage). Needs a workspace admin or a key with create permission. Limits: 60 creates per minute and 50,000 retained inboxes (including grace and pending erasure) per workspace. Errors: RECEIVING_DOMAIN_REQUIRED and RECEIVING_NOT_ACTIVE name the DNS step to take; ADDRESS_TAKEN, ADDRESS_RETIRED, EPHEMERAL_INBOX_LIMIT, INBOX_CREATE_RATE (with Retry-After) and IDEMPOTENCY_CONFLICT.
+ * Creates an inbox with a fresh address. Set type=persistent for forever retention (no lease or default per-inbox cap; workspace manage permission; may also be created while a receiving host is waiting for its MX record, returning receiving with the record to publish). The default is an expiring inbox on one of the workspace’s active receiving domains, or a sandbox inbox that needs no DNS. Then wait for mail with GET /v1/inboxes/{id}/messages?wait=30 (or the SDK’s waitForMessage). For permanent receiving addresses that need aliases, wildcard rules, publicAddress, requireDmarc, flow, key or sendLimits loop guards, use POST /v1/inbound/addresses instead. Needs a workspace admin or a key with create permission. Limits: 60 creates per minute and 50,000 retained inboxes (including grace and pending erasure) per workspace. Errors: RECEIVING_DOMAIN_REQUIRED and RECEIVING_NOT_ACTIVE name the DNS step to take; ADDRESS_TAKEN, ADDRESS_RETIRED, EPHEMERAL_INBOX_LIMIT, INBOX_CREATE_RATE (with Retry-After) and IDEMPOTENCY_CONFLICT.
  */
 export const createInbox = <ThrowOnError extends boolean = false>(options: Options<CreateInboxData, ThrowOnError>): RequestResult<CreateInboxResponses, CreateInboxErrors, ThrowOnError> => (options.client ?? client).post<CreateInboxResponses, CreateInboxErrors, ThrowOnError>({
     security: [
@@ -5085,7 +5085,7 @@ export const deleteInbox = <ThrowOnError extends boolean = false>(options: Optio
 /**
  * Read an agent inbox
  *
- * Address, status, expiry, limits and usage of one inbox.
+ * Address, status, expiry, limits and usage of one agent inbox. A sender-domain-limited read key sees only inboxes on its domains, with usage counted over messages addressed to them. For receiving addresses with aliases, rules or routing fields, use getInboundAddress.
  */
 export const getInbox = <ThrowOnError extends boolean = false>(options: Options<GetInboxData, ThrowOnError>): RequestResult<GetInboxResponses, GetInboxErrors, ThrowOnError> => (options.client ?? client).get<GetInboxResponses, GetInboxErrors, ThrowOnError>({
     security: [
@@ -5619,9 +5619,7 @@ export const updateInboundSubdomain = <ThrowOnError extends boolean = false>(opt
 /**
  * List receivable addresses
  *
- * An address key sees only addresses it can access. An inbox being deleted isn’t listed, as GET /v1/inboxes doesn’t list it: a real inbox’s address is free to use again at once (a sandbox inbox’s stays reserved). Pages are also bounded by response size and may return fewer than limit addresses; pass nextCursor as cursor to continue. Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.
- *
- * @deprecated
+ * Lists both permanent receiving addresses and agent inboxes (use GET /v1/inboxes for agent inboxes alone, and /v1/inboxes/{id}/messages to read any address’s mail). An address key sees only addresses it can access. An inbox being deleted isn’t listed, as GET /v1/inboxes doesn’t list it: a real inbox’s address is free to use again at once (a sandbox inbox’s stays reserved). Pages are also bounded by response size and may return fewer than limit addresses; pass nextCursor as cursor to continue. Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.
  */
 export const listInboundAddresses = <ThrowOnError extends boolean = false>(options?: Options<ListInboundAddressesData, ThrowOnError>): RequestResult<ListInboundAddressesResponses, ListInboundAddressesErrors, ThrowOnError> => (options?.client ?? client).get<ListInboundAddressesResponses, ListInboundAddressesErrors, ThrowOnError>({
     security: [
@@ -5644,9 +5642,7 @@ export const listInboundAddresses = <ThrowOnError extends boolean = false>(optio
 /**
  * Create a receivable address
  *
- * Admin only. Mail arrives once the domain is verified and its receiving MX record is active. Hosted, an address on one of your own domains (or a subdomain of one), verified or still being verified, where nothing receives yet turns receiving on at its host, as addReceivingHost does, and the answer’s receiving names the MX record to publish, the host’s status and whether the domain is verified yet; a host whose mail another provider receives today is refused with RECEIVING_HOST_IN_USE and the call that moves it. A refused request creates nothing, and receiving stays as it was. Permanent addresses claim earlier unrouted mail (kept 30 days) for their address or rules; temporary addresses start empty. Expiry stops new delivery and sending without deleting history. A permanent address opens in a mail app (IMAP, SMTP) with an app password: createInboxAppPassword with its ID.
- *
- * @deprecated
+ * Admin only. Use this endpoint for permanent receiving addresses and features POST /v1/inboxes does not yet expose: aliases, wildcard rules, publicAddress, requireDmarc, flow, key and sendLimits loop guards. Use POST /v1/inboxes for ephemeral, sandbox or persistent agent inboxes with generated addresses or inline inbox keys. Mail arrives once the domain is verified and its receiving MX record is active. Hosted, an address on one of your own domains (or a subdomain of one), verified or still being verified, where nothing receives yet turns receiving on at its host, as addReceivingHost does, and the answer’s receiving names the MX record to publish, the host’s status and whether the domain is verified yet; a host whose mail another provider receives today is refused with RECEIVING_HOST_IN_USE and the call that moves it. A refused request creates nothing, and receiving stays as it was. Permanent addresses claim earlier unrouted mail (kept 30 days) for their address or rules; temporary addresses start empty. Expiry stops new delivery and sending without deleting history. A permanent address opens in a mail app (IMAP, SMTP) with an app password: createInboxAppPassword with its ID.
  */
 export const createInboundAddress = <ThrowOnError extends boolean = false>(options: Options<CreateInboundAddressData, ThrowOnError>): RequestResult<CreateInboundAddressResponses, CreateInboundAddressErrors, ThrowOnError> => (options.client ?? client).post<CreateInboundAddressResponses, CreateInboundAddressErrors, ThrowOnError>({
     security: [
@@ -5671,9 +5667,7 @@ export const createInboundAddress = <ThrowOnError extends boolean = false>(optio
 });
 
 /**
- * Admin only. Releases this address and removes its per-address state. Stored messages are kept, except mail kept for a mail app (received after the address got its first app password), which is erased with it as a persistent inbox’s mail is; future mail follows normal routing. Its rule attachments go with it: a two-way rule (split, split-by-meaning) that ran only here is deleted, any other rule stays unattached, and a rule shared with another address keeps running there. If a route delivers to this inbox, pass detach=true to remove it from those routes in the same change.
- *
- * @deprecated
+ * Admin only. Releases a receiving address (or ends an agent inbox; use DELETE /v1/inboxes/{id} for agent inboxes) and removes its per-address state. Stored messages are kept, except mail kept for a mail app (received after the address got its first app password), which is erased with it as a persistent inbox’s mail is; future mail follows normal routing. Its rule attachments go with it: a two-way rule (split, split-by-meaning) that ran only here is deleted, any other rule stays unattached, and a rule shared with another address keeps running there. If a route delivers to this inbox, pass detach=true to remove it from those routes in the same change.
  */
 export const deleteInboundAddress = <ThrowOnError extends boolean = false>(options: Options<DeleteInboundAddressData, ThrowOnError>): RequestResult<DeleteInboundAddressResponses, DeleteInboundAddressErrors, ThrowOnError> => (options.client ?? client).delete<DeleteInboundAddressResponses, DeleteInboundAddressErrors, ThrowOnError>({
     security: [
@@ -5696,7 +5690,7 @@ export const deleteInboundAddress = <ThrowOnError extends boolean = false>(optio
 /**
  * Read a receivable address
  *
- * @deprecated
+ * Read a receiving address or agent inbox with its aliases, rules, publicAddress, requireDmarc, key and sendLimits. Use GET /v1/inboxes/{id} for agent-inbox retention/usage fields, and GET /v1/inboxes/{id}/messages to read mail.
  */
 export const getInboundAddress = <ThrowOnError extends boolean = false>(options: Options<GetInboundAddressData, ThrowOnError>): RequestResult<GetInboundAddressResponses, GetInboundAddressErrors, ThrowOnError> => (options.client ?? client).get<GetInboundAddressResponses, GetInboundAddressErrors, ThrowOnError>({
     security: [
@@ -5717,9 +5711,7 @@ export const getInboundAddress = <ThrowOnError extends boolean = false>(options:
 });
 
 /**
- * Admin only. Only supplied fields change. The address, public sender and expiry are immutable. A persistent inbox takes the same edits except sendLimits; an expiring inbox is refused with MANAGED_INBOX.
- *
- * @deprecated
+ * Admin only. Update key, displayName, aliases, wildcard rules, metadata, sendLimits loop guards or requireDmarc (use PATCH /v1/inboxes/{id} for an agent inbox’s expiry, send.enabled or delivery limits). Only supplied fields change. The address, public sender and expiry are immutable. A persistent inbox takes the same edits except sendLimits; an expiring inbox is refused with MANAGED_INBOX.
  */
 export const updateInboundAddress = <ThrowOnError extends boolean = false>(options: Options<UpdateInboundAddressData, ThrowOnError>): RequestResult<UpdateInboundAddressResponses, UpdateInboundAddressErrors, ThrowOnError> => (options.client ?? client).patch<UpdateInboundAddressResponses, UpdateInboundAddressErrors, ThrowOnError>({
     security: [
@@ -6334,6 +6326,8 @@ export const listInboundWebhookDeliveries = <ThrowOnError extends boolean = fals
 
 /**
  * Cancel the workspace deletion request
+ *
+ * Owner only. Cancels an open deletion request and resumes sending (any separate abuse or operator pause stays in place). Refused with 409 WORKSPACE_LIMIT if restoring the workspace would exceed the active workspace cap.
  */
 export const cancelWorkspaceDeletionRequest = <ThrowOnError extends boolean = false>(options?: Options<CancelWorkspaceDeletionRequestData, ThrowOnError>): RequestResult<CancelWorkspaceDeletionRequestResponses, CancelWorkspaceDeletionRequestErrors, ThrowOnError> => (options?.client ?? client).delete<CancelWorkspaceDeletionRequestResponses, CancelWorkspaceDeletionRequestErrors, ThrowOnError>({
     security: [{
@@ -6368,6 +6362,8 @@ export const getWorkspaceDeletionRequest = <ThrowOnError extends boolean = false
 
 /**
  * Request deletion of the workspace
+ *
+ * Owner only. Pauses sending for this workspace (without affecting sibling workspaces) and frees its active workspace slot, while keeping reads and keys working for export until an operator completes deletion after a 7-day grace window (within 30 days). Refused with 409 BALANCE_UNSETTLED when billing is enforced and a prepaid workspace has a negative available balance. Cancel with cancelWorkspaceDeletionRequest to resume sending.
  */
 export const requestWorkspaceDeletion = <ThrowOnError extends boolean = false>(options: Options<RequestWorkspaceDeletionData, ThrowOnError>): RequestResult<RequestWorkspaceDeletionResponses, RequestWorkspaceDeletionErrors, ThrowOnError> => (options.client ?? client).post<RequestWorkspaceDeletionResponses, RequestWorkspaceDeletionErrors, ThrowOnError>({
     security: [{
@@ -6388,7 +6384,7 @@ export const requestWorkspaceDeletion = <ThrowOnError extends boolean = false>(o
 });
 
 /**
- * Create another workspace you own. Hosted: up to 3 owned or sponsored workspaces per account once at least one workspace the account owns and sponsors has finished its sending evaluation and no owned or sponsored workspace is paused, restricted or under a marketing hold (staff may own up to 10 without waiting; ineligible accounts get 403 WORKSPACE_LIMIT, and GET /v1/me reports canCreateWorkspace). Select it with X-Nightmail-Workspace.
+ * Create another workspace you own. Hosted: an account that already owns and sponsors a workspace may have up to 3 active owned or sponsored workspaces (no evaluation wait), or up to 10 once a workspace it owns and sponsors has finished its sending evaluation or completed a paid top-up (promotional grants do not count). Workspaces awaiting deletion are excluded from active slots, at most the same cap may be created per rolling 30 days, and no owned or sponsored workspace may be paused, restricted or under a marketing hold (staff may own up to 10; ineligible accounts get 403 WORKSPACE_LIMIT, and GET /v1/me reports canCreateWorkspace). Select it with X-Nightmail-Workspace.
  */
 export const createWorkspace = <ThrowOnError extends boolean = false>(options: Options<CreateWorkspaceData, ThrowOnError>): RequestResult<CreateWorkspaceResponses, CreateWorkspaceErrors, ThrowOnError> => (options.client ?? client).post<CreateWorkspaceResponses, CreateWorkspaceErrors, ThrowOnError>({
     security: [{

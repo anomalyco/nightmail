@@ -156,7 +156,7 @@ const tagRank = (tag: string) => { const index = tagOrder.indexOf(tag); return i
 const TAG_TIERS: readonly { heading: string; note: string; tags: ReadonlySet<string> }[] = [
   { heading: 'Core API', note: 'Sending, domains, inboxes, receiving, webhooks, attachments, metrics and credentials.', tags: new Set(CORE_TAGS) },
   { heading: 'Campaigns, audience & automation', note: 'Bulk campaigns, templates, contacts/lists/segments, newsletters, routing, rules, endpoints, senders and billing.', tags: new Set(ADVANCED_TAGS) },
-  { heading: 'Dashboard, self-hosted, webhooks & deprecated', note: 'Mostly dashboard-session administration, Amazon SNS receivers, self-hosted SES region setup and deprecated /v1/inbound/addresses aliases.', tags: new Set(PLUMBING_TAGS) },
+  { heading: 'Dashboard, self-hosted, webhooks & deprecated', note: 'Mostly dashboard-session administration, Amazon SNS receivers, self-hosted SES region setup and /v1/inbound/addresses (permanent receiving addresses, aliases, rules and routing options).', tags: new Set(PLUMBING_TAGS) },
 ];
 const START_HERE_OPS = [
   { id: 'createDomain', role: 'Add a domain and get its DNS records' },

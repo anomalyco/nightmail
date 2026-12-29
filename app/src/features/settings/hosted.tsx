@@ -63,17 +63,18 @@ function WorkspaceRows() {
     {current?.role === 'owner' && <DeletionRow name={current.name} />}
   </>
 }
-// An owner's request to have the workspace and its data deleted: an operator carries it out by hand within 30 days, and
-// the owner can take the request back. Nothing else stops meanwhile. One card and one row whatever the answer, so the
-// section never moves when it lands.
+// An owner's request to have the workspace and its data deleted: sending pauses right away and the active workspace
+// slot is freed, while an operator carries out deletion within 30 days (after a 7-day grace window). The owner can
+// cancel to resume sending. One card and one row whatever the answer, so the section never moves when it lands.
 const deletionRequestKey = ['nightmail', 'workspace-deletion-request'] as const
 function DeletionRow({ name }: { name: string }) {
   const client = useQueryClient()
+  const memberships = useMembershipCache()
   const request = useQuery({ queryKey: deletionRequestKey, queryFn: ({ signal }) => workspaceApi.deletionRequest(signal) })
   const cancel = useApiMutation(() => workspaceApi.cancelDeletion(), undefined, false, false)
   const [requesting, setRequesting] = useState(false), [cancelling, setCancelling] = useState(false)
   const requested = request.data?.requested === true
-  const requestedLine = `Requested ${date(request.data?.requestedAt, { month: 'short', day: 'numeric' })}. We’ll email you when it’s done.`
+  const requestedLine = `Requested ${date(request.data?.requestedAt, { month: 'short', day: 'numeric' })}. Sending is paused.`
   return <SettingsCard danger>
     <Row title="Delete workspace" action={requested ? <Button onClick={() => setCancelling(true)}>Cancel request</Button>
       : <Button variant="danger" disabled={request.isPending} onClick={() => setRequesting(true)}>Delete workspace</Button>}>
@@ -81,26 +82,27 @@ function DeletionRow({ name }: { name: string }) {
       {requested && <span className="settings-address"><span className="settings-address__value muted" title={requestedLine}>{requestedLine}</span></span>}
     </Row>
     {requesting && <DeleteWorkspaceDialog name={name} onOpenChange={setRequesting} />}
-    {/* Asked with no body of its own: the row above says what is being cancelled. */}
-    <ConfirmDialog open={cancelling} onOpenChange={setCancelling} title="Cancel the deletion request?" description="" confirmLabel="Cancel request" pending={cancel.isPending}
-      onConfirm={async () => { client.setQueryData(deletionRequestKey, await cancel.mutateAsync(undefined)) }} />
+    <ConfirmDialog open={cancelling} onOpenChange={setCancelling} title="Cancel the deletion request?" description="Sending resumes and this workspace counts toward your workspace limit again." confirmLabel="Cancel request" pending={cancel.isPending}
+      onConfirm={async () => { client.setQueryData(deletionRequestKey, await cancel.mutateAsync(undefined)); void memberships.refresh() }} />
   </SettingsCard>
 }
 // Typing the workspace's name is the confirmation; what was typed stays if the API refuses it.
 function DeleteWorkspaceDialog({ name, onOpenChange }: { name: string; onOpenChange: (open: boolean) => void }) {
   const client = useQueryClient()
+  const memberships = useMembershipCache()
   const [typed, setTyped] = useState('')
   const save = useApiMutation((_api, confirm: string) => workspaceApi.requestDeletion(confirm), undefined, false, false)
   async function submit(event: FormEvent) {
     event.preventDefault()
     try {
       client.setQueryData(deletionRequestKey, await save.mutateAsync(typed))
+      void memberships.refresh()
       onOpenChange(false)
     } catch { /* shown in the dialog */ }
   }
   const error = fieldError(save.error, 'confirm')
   return <Dialog open onOpenChange={next => { if (!save.isPending) onOpenChange(next) }} title="Delete this workspace?"
-    description="We’ll delete this workspace and its data within 30 days and email you when it’s done. Sending keeps working until then."
+    description="Sending pauses right away and this workspace stops counting toward your workspace limit. Reads stay open for export; we’ll delete its data within 30 days (after a 7-day grace window to cancel) and email you when it’s done."
     footer={<><Button disabled={save.isPending} onClick={() => onOpenChange(false)}>Cancel</Button><Button variant="danger" type="submit" form="delete-workspace" loading={save.isPending} disabled={typed !== name}>Request deletion</Button></>}>
     <form id="delete-workspace" className="stack" onSubmit={submit}>
       {!error && <MutationError error={save.error} />}

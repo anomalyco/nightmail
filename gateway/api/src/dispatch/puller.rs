@@ -415,6 +415,7 @@ fn pull_sql(variant: PullVariant) -> String {
       WHERE pc.region = $1 AND pc.aws_account_id = $2 AND pc.kind = 'shared' AND pc.tenant_state = 'ready'
         AND pc.paused_at IS NULL AND {connection_supported}
         AND hosted_sponsor_hold(q.workspace_id) IS DISTINCT FROM 'pause'
+        AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = q.workspace_id)
         AND {shard}
         AND (p.cap IS NULL OR p.cap - coalesce(bm.used, 0) > 0
           OR (p.pool_paced AND g.key IS NULL AND p.tx_cap - coalesce(bt.used, 0) > 0))

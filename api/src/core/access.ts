@@ -186,14 +186,17 @@ export function workspaceMailAccess(actor: Actor, method: string, path: string):
     return { keyId: actor.keyId, workspaceId: actor.workspaceId, admin: false, mailboxIds: null, permissions: [] };
   return actorMailAccess(actor) ?? 'ADMIN_REQUIRED';
 }
-/** The received-mail reads a key limited to sender domains may make: messages, their attachments, threads and events. */
-const DOMAIN_MAIL_READS = /^\/v1\/inbound\/(?:messages(?:\/[^/]+(?:\/(?:attachments|parts)\/[^/]+)?)?|threads(?:\/[^/]+)?|events)$/;
+/** The received-mail reads a key limited to sender domains may make: inbound messages, attachments/parts, threads and
+ *  events, plus canonical /v1/inboxes reads (inboxes, messages and scanned attachments; no raw MIME, folders, changes,
+ *  app passwords or writes). */
+const DOMAIN_MAIL_READS = /^\/v1\/(?:inbound\/(?:messages(?:\/[^/]+(?:\/(?:attachments|parts)\/[^/]+)?)?|threads(?:\/[^/]+)?|events)|inboxes(?:\/[^/]+(?:\/messages(?:\/[^/]+(?:\/attachments\/[^/]+)?)?)?)?)$/;
 /**
  * A workspace API key limited to sender domains that can read (read, or manage) reads the received mail addressed to
- * those domains, so "Read and Send limited to example.com" is a whole agent key: it sends from there and reads the replies.
- * Only those reads: everything else under /v1/inbound and /v1/inboxes stays a full-access key's (UNRESTRICTED_KEY_REQUIRED).
- * mailboxIds start empty, so the access reaches nothing until mailboxAuth puts the receiving addresses there in them.
- * A send-only key stays send-only; agent tokens and MCP sign-ins limited to domains read none.
+ * those domains (and agent inboxes on them), so "Read and Send limited to example.com" is a whole agent key: it sends
+ * from there and reads the replies. Only those reads: everything else under /v1/inbound and /v1/inboxes stays a
+ * full-access key's (UNRESTRICTED_KEY_REQUIRED), and unrestricted read keys (domains: []) remain unable to read
+ * received mail. mailboxIds start empty, so the access reaches nothing until mailboxAuth puts the receiving addresses
+ * there in them. A send-only key stays send-only; agent tokens and MCP sign-ins limited to domains read none.
  */
 export function domainMailAccess(actor: Actor, method: string, path: string): MailboxAccess | null {
   if (actor.credential !== 'apiKey' || !actor.domains.length || (!actor.permissions.includes('read') && !actor.permissions.includes('manage'))) return null;

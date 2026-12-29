@@ -182,7 +182,7 @@ static LEASE_DISCOVER: Statement = Statement::read(
     "SELECT DISTINCT c.aws_account_id, c.region, c.kind, l.max_send_rate::float8 AS max_send_rate
 FROM regional_sending_connections c
 LEFT JOIN provider_account_limits l ON l.aws_account_id = c.aws_account_id AND l.region = c.region AND l.max_send_rate > 0
-WHERE c.paused_at IS NULL AND EXISTS (
+WHERE c.paused_at IS NULL AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = c.workspace_id) AND EXISTS (
   SELECT 1 FROM sending_emails e WHERE e.workspace_id = c.workspace_id AND e.region = c.region AND e.status = 'queued' AND e.screened
     AND e.scheduled_at IS NULL AND (e.lease_until IS NULL OR e.lease_until < now())
   UNION ALL

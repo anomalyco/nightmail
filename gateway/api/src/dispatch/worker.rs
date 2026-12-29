@@ -372,6 +372,7 @@ const CLAIM_GROUP_SQL: &str = r##"WITH lock_cfg AS MATERIALIZED (
   SELECT pc.workspace_id, pc.kind='shared' AND pc.marketing_held_at IS NOT NULL AS marketing_held
   FROM provider_connections pc
   WHERE pc.workspace_id IN (SELECT DISTINCT workspace_id FROM input) AND pc.paused_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = pc.workspace_id)
   ORDER BY pc.id FOR SHARE
 ), conn_state AS MATERIALIZED (
   SELECT cw.workspace_id,

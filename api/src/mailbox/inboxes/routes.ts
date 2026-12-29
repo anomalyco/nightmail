@@ -23,6 +23,7 @@ import {registerInboxPasswords} from './passwords.js';
 import { replyText } from '../store.js';
 import { productName, secretPrefixes, shownPrefix } from '../../brand.js';
 import { claimMxHost } from '../../domains/hosted.js';
+import { addressedToDomains } from '../../domains/mail.js';
 import { expectedMx } from '../dns.js';
 
 // Agent inboxes: `mailboxes` rows with kind='inbox'. One SQL function creates them; ingest and the
@@ -190,6 +191,21 @@ type Box = z.infer<typeof Inbox>;
  * retention mode). Their mail and folders are read and written through the same routes as an agent inbox's (visible).
  */
 const agentInbox = (v: MailboxAccess) => sql`${visible(v)} AND b.kind='inbox'`;
+/** Extra message filter for a sender-domain-limited API key (domainMailAccess), matching thread-view.ts visibleLinks:
+ *  never held mail, and only messages addressed to (or, when outbound, sent from) the key's domains. */
+const domainMessageFilter = (v: MailboxAccess) => v.domains
+  ? sql`AND l.held_reason IS NULL AND ${addressedToDomains(v.domains, sql`m.id`)}`
+  : sql``;
+/** inbox_view(b), with usage recomputed over visible messages for a sender-domain-limited key so mail routed in from
+ *  another domain (or held) never leaks through counts, bytes or lastMessageAt (matching threads.ts threadPage). */
+const inboxViewFor = (v: MailboxAccess) => v.domains
+  ? sql`jsonb_set(inbox_view(b), '{usage}', (
+      SELECT jsonb_build_object('messages', count(*), 'bytes', coalesce(sum(coalesce(m.size_bytes, 0)), 0), 'held', 0,
+        'unread', count(*) FILTER (WHERE NOT l.read), 'lastMessageAt', max(l.received_at))
+      FROM mailbox_messages l JOIN mail_messages m ON m.id=l.message_id AND m.workspace_id=b.workspace_id
+      WHERE l.mailbox_id=b.id AND l.held_reason IS NULL AND ${addressedToDomains(v.domains, sql`m.id`)}))`
+  : sql`inbox_view(b)`;
+const isDomainScoped = (v: MailboxAccess) => Boolean(v.domains);
 type FileRow = { id: string; filename: string; content_type: string; size_bytes: number; bucket: string; storage_key: string };
 type Row = {
   id: string; thread_id: string; inbox_seq: string; from_name: string | null; from_address: string; to: MailAddress[]; to_count: number; subject: string; received_at: string; stored_at: string; processing_ms: number | null;
@@ -270,7 +286,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
   }).openapi('CreatedInbox');
   app.openapi(createRoute({
     ...meta, method: 'post', path: base, operationId: 'createInbox', summary: 'Create an agent inbox',
-    description: 'Creates an inbox with a fresh address. Set type=persistent for forever retention (no lease or default per-inbox cap; workspace manage permission; may also be created while a receiving host is waiting for its MX record, returning receiving with the record to publish). The default is an expiring inbox on one of the workspace’s active receiving domains, or a sandbox inbox that needs no DNS. Then wait for mail with GET /v1/inboxes/{id}/messages?wait=30 (or the SDK’s waitForMessage). Needs a workspace admin or a key with create permission. Limits: 60 creates per minute and 50,000 retained inboxes (including grace and pending erasure) per workspace. Errors: RECEIVING_DOMAIN_REQUIRED and RECEIVING_NOT_ACTIVE name the DNS step to take; ADDRESS_TAKEN, ADDRESS_RETIRED, EPHEMERAL_INBOX_LIMIT, INBOX_CREATE_RATE (with Retry-After) and IDEMPOTENCY_CONFLICT.',
+    description: 'Creates an inbox with a fresh address. Set type=persistent for forever retention (no lease or default per-inbox cap; workspace manage permission; may also be created while a receiving host is waiting for its MX record, returning receiving with the record to publish). The default is an expiring inbox on one of the workspace’s active receiving domains, or a sandbox inbox that needs no DNS. Then wait for mail with GET /v1/inboxes/{id}/messages?wait=30 (or the SDK’s waitForMessage). For permanent receiving addresses that need aliases, wildcard rules, publicAddress, requireDmarc, flow, key or sendLimits loop guards, use POST /v1/inbound/addresses instead. Needs a workspace admin or a key with create permission. Limits: 60 creates per minute and 50,000 retained inboxes (including grace and pending erasure) per workspace. Errors: RECEIVING_DOMAIN_REQUIRED and RECEIVING_NOT_ACTIVE name the DNS step to take; ADDRESS_TAKEN, ADDRESS_RETIRED, EPHEMERAL_INBOX_LIMIT, INBOX_CREATE_RATE (with Retry-After) and IDEMPOTENCY_CONFLICT.',
     request: { body: json(create) }, responses: { 200: response(Inbox), 201: response(created), ...errors },
   }), async c => {
     const v = access(c, 'create'), input = c.req.valid('json');
@@ -302,7 +318,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
   const INBOX_LIST_READ = 5;
   app.openapi(createRoute({
     ...meta, method: 'get', path: base, operationId: 'listInboxes', summary: 'List agent inboxes',
-    description: 'Inboxes this credential can see, ordered by ID, with status and usage. A provisioning key sees the inboxes it created. Pages are also bounded by response size and may return fewer than limit inboxes; pass nextCursor as cursor for the next page. Filtered queries (type, status, q): ' + readLimitNote(INBOX_LIST_READ),
+    description: 'Agent inboxes this credential can see, ordered by ID, with status and usage. A provisioning key sees the inboxes it created; a sender-domain-limited read key sees only agent inboxes on its domains with usage counted over messages addressed to them. To also list permanent receiving addresses created via Mail routing or POST /v1/inbound/addresses, use listInboundAddresses. Pages are also bounded by response size and may return fewer than limit inboxes; pass nextCursor as cursor for the next page. Filtered queries (type, status, q) and domain-limited reads: ' + readLimitNote(INBOX_LIST_READ),
     request: { query: z.object({ type: type.optional(), status: status.optional(), q: z.string().max(200).optional().describe('Search address and name.'), cursor: key.optional(), limit: take }) },
     responses: { 200: response(z.object({ data: z.array(Inbox), nextCursor: z.string().nullable() }).openapi('InboxPage')), ...errors },
   }), async c => {
@@ -310,7 +326,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
     return await withBoundedRead(c, async () => {
       const query = (db: DbExecutor) => db.execute<{ box: Box; candidate_count: number }>(sql`
         WITH candidate AS (
-          SELECT b.id, inbox_view(b) AS box
+          SELECT b.id, ${inboxViewFor(v)} AS box
           FROM mailboxes b
           WHERE ${agentInbox(v)} ${q.type ? sql`AND b.create_request->>'type'=${q.type}` : sql``} ${q.cursor ? sql`AND b.id>${q.cursor}` : sql``} ${q.status ? sql`AND CASE WHEN delete_after<=now() THEN 'deleting' WHEN expires_at<=now() THEN 'expired' ELSE 'active' END=${q.status}` : sql``} ${q.q ? sql`AND strpos(lower(b.address||' '||coalesce(b.display_name,'')),lower(${q.q}))>0` : sql``}
           ORDER BY b.id LIMIT ${q.limit + 1}
@@ -322,7 +338,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
         SELECT box, (SELECT count(*)::int FROM candidate) AS candidate_count
         FROM sized WHERE rn = 1 OR cum_bytes <= ${PAGE_MAX_BYTES}
         ORDER BY rn`);
-      const { rows } = q.q || q.status || q.type
+      const { rows } = q.q || q.status || q.type || isDomainScoped(v)
         ? await budgetedRead(c.env.db, query, readLimit(INBOX_LIST_READ))
         : await query(c.env.db);
       const candidateCount = rows[0]?.candidate_count ?? 0;
@@ -332,11 +348,12 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
     }, { route: 'inboxes.list', workspaceId: v.workspaceId }) as never;
   });
   app.openapi(createRoute({
-    ...meta, method: 'get', path: item, operationId: 'getInbox', summary: 'Read an agent inbox', description: 'Address, status, expiry, limits and usage of one inbox.',
+    ...meta, method: 'get', path: item, operationId: 'getInbox', summary: 'Read an agent inbox', description: 'Address, status, expiry, limits and usage of one agent inbox. A sender-domain-limited read key sees only inboxes on its domains, with usage counted over messages addressed to them. For receiving addresses with aliases, rules or routing fields, use getInboundAddress.',
     request: { params }, responses: { 200: response(Inbox), ...errors },
   }), async c => {
     const v = access(c, 'read'), { id } = c.req.valid('param');
-    const row = (await c.env.db.execute<{ box: Box }>(sql`SELECT inbox_view(b) box FROM mailboxes b WHERE ${agentInbox(v)} AND b.id=${id}`)).rows[0];
+    const query = (db: DbExecutor) => db.execute<{ box: Box }>(sql`SELECT ${inboxViewFor(v)} box FROM mailboxes b WHERE ${agentInbox(v)} AND b.id=${id}`);
+    const row = (isDomainScoped(v) ? await budgetedRead(c.env.db, query, readLimit(INBOX_LIST_READ)) : await query(c.env.db)).rows[0];
     if (!row) throw absent();
     return c.json(row.box, 200);
   });
@@ -449,7 +466,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
             ${q.folder ? sql`e.uid::float8 uid, f.uid_validity::float8 uid_validity` : sql`NULL::float8 uid, NULL::float8 uid_validity`}
           FROM mailbox_messages l ${q.folder ? sql`JOIN inbox_entries e ON e.inbox_id=l.mailbox_id AND e.message_id=l.message_id AND e.role=${q.folder} JOIN inbox_folders f USING(inbox_id,role)` : sql``}
           JOIN mail_messages m ON m.id=l.message_id AND m.workspace_id=b.workspace_id
-          WHERE l.mailbox_id=b.id ${sinceModseq !== null ? sql`AND ${q.folder ? sql`e.modseq` : sql`l.modseq`}>${sinceModseq}::bigint` : sql``} AND ${seqCol}>${q.after}::bigint ${q.flagged ? sql`AND ((l.flags&1)<>0)=${q.flagged==='true'}`:sql``} ${!q.folder ? sql`AND l.direction='inbound'`:sql``} ${!q.wait && (q.include || q.folder) ? sql`` : sql`AND l.held_reason IS NULL AND NOT ('spam'=ANY(l.labels)) AND (NOT m.spam OR 'guard-allowed'=ANY(l.labels)) AND NOT ('unverified'=ANY(l.labels))`} ${fromFilter} ${q.unread ? sql`AND l.read=${q.unread === 'false'}` : sql``} ${q.subjectContains ? sql`AND strpos(lower(m.subject),lower(${q.subjectContains}))>0` : sql``}
+          WHERE l.mailbox_id=b.id ${domainMessageFilter(v)} ${sinceModseq !== null ? sql`AND ${q.folder ? sql`e.modseq` : sql`l.modseq`}>${sinceModseq}::bigint` : sql``} AND ${seqCol}>${q.after}::bigint ${q.flagged ? sql`AND ((l.flags&1)<>0)=${q.flagged==='true'}`:sql``} ${!q.folder ? sql`AND l.direction='inbound'`:sql``} ${!q.wait && (q.include || q.folder) ? sql`` : sql`AND l.held_reason IS NULL AND NOT ('spam'=ANY(l.labels)) AND (NOT m.spam OR 'guard-allowed'=ANY(l.labels)) AND NOT ('unverified'=ANY(l.labels))`} ${fromFilter} ${q.unread ? sql`AND l.read=${q.unread === 'false'}` : sql``} ${q.subjectContains ? sql`AND strpos(lower(m.subject),lower(${q.subjectContains}))>0` : sql``}
           ORDER BY ${seqCol} LIMIT ${q.limit + 1}
         ), sized AS (
           SELECT *,
@@ -504,7 +521,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
           ${c.env.config.multiTenant ? storageBinding(v.workspaceId, sql`m.region`, sql`m.raw_bucket`) : sql`NULL`} AS binding,
           coalesce((SELECT jsonb_agg(a ORDER BY id) FROM mail_attachments a WHERE a.workspace_id=b.workspace_id AND a.message_id=m.id), '[]') AS files
         FROM mailboxes b JOIN mailbox_messages l ON l.mailbox_id=b.id JOIN mail_messages m ON m.id=l.message_id AND m.workspace_id=b.workspace_id
-        WHERE ${visible(v)} AND b.id=${id} AND m.id=${messageId}`)).rows[0];
+        WHERE ${visible(v)} AND b.id=${id} AND m.id=${messageId} ${domainMessageFilter(v)}`)).rows[0];
       if (!r) throw absent();
       const { message, text } = project(r, q.extract), first = r.files[0], scanned = (r.verdicts.virus??(r.direction==='outbound'?'PASS':null)) === 'PASS';
       if(r.files.some(f=>displayText(f.filename)!==f.filename))message.hiddenContent=true;
@@ -528,7 +545,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
   }), async c => {
     const v = access(c, 'read'), { id, messageId, attachmentId } = c.req.valid('param');
     const f = (await c.env.db.execute<FileRow & { region: string; binding: ReadyConnection | null }>(
-      sql`SELECT a.*,m.region,${c.env.config.multiTenant ? storageBinding(v.workspaceId, sql`m.region`, sql`a.bucket`) : sql`NULL`} binding FROM mailboxes b JOIN mailbox_messages l ON l.mailbox_id=b.id JOIN mail_messages m ON m.id=l.message_id AND m.workspace_id=b.workspace_id JOIN mail_attachments a ON a.message_id=m.id AND a.workspace_id=b.workspace_id WHERE ${visible(v)} AND b.id=${id} AND m.id=${messageId} AND a.id=${attachmentId} AND coalesce(m.verdicts->>'virus',CASE WHEN m.direction='outbound' THEN 'PASS' END)='PASS'`,
+      sql`SELECT a.*,m.region,${c.env.config.multiTenant ? storageBinding(v.workspaceId, sql`m.region`, sql`a.bucket`) : sql`NULL`} binding FROM mailboxes b JOIN mailbox_messages l ON l.mailbox_id=b.id JOIN mail_messages m ON m.id=l.message_id AND m.workspace_id=b.workspace_id JOIN mail_attachments a ON a.message_id=m.id AND a.workspace_id=b.workspace_id WHERE ${visible(v)} AND b.id=${id} AND m.id=${messageId} AND a.id=${attachmentId} ${domainMessageFilter(v)} AND coalesce(m.verdicts->>'virus',CASE WHEN m.direction='outbound' THEN 'PASS' END)='PASS'`,
     )).rows[0];
     if (!f) throw absent();
     return c.json(await withMailObjects(c.env, v.workspaceId, f.region, f.bucket, async (objects, s3) => {
