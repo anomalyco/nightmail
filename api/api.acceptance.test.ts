@@ -49311,26 +49311,54 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await run('email.dispatch');
       assert.deepEqual((await db.query('SELECT status,error_code FROM sending_emails WHERE id=$1', [queued.body.id])).rows, [{ status: 'canceled', error_code: 'ORIGIN_KEY_REVOKED' }]);
 
-      // Child-sender keys relay over SMTP when senders are enabled, enforcing assigned domain, no attachments, daily limit and pause.
+      // Child-sender keys relay over SMTP when senders are enabled, enforcing assigned domain, sender-scoped attachments,
+      // no sealed raw MIME, daily limit and pause (and refusing read-only child-sender keys).
       const prevSenders = runtime.config.senders;
       runtime.config.senders = true;
       try {
         const childDomain = 'child-relay.example';
         await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [childDomain, wid]);
-        const child = ok(await local('POST', '/v1/senders', { name: 'Relay child', dailyLimit: 1, domains: [childDomain] }), 201);
+        const child = ok(await local('POST', '/v1/senders', { name: 'Relay child', dailyLimit: 2, domains: [childDomain] }), 201);
+        const sibling = ok(await local('POST', '/v1/senders', { name: 'Relay sibling', dailyLimit: 2 }), 201);
         const childKey = await key({ senderId: child.id });
+        const childReadKey = await key({ senderId: child.id, permissions: ['read'] });
+        const siblingKey = await key({ senderId: sibling.id, permissions: ['read', 'send'] });
         runtime.config.senders = false;
         assert.deepEqual(await refusal(login(childKey.secret)), [403, 'PROTOCOL_DENIED']);
         runtime.config.senders = true;
         assert.equal((await login(childKey.secret)).status, 200);
-        await writesNothing(withAttachment(childKey.id, `app@${childDomain}`), [403, 'SENDER_KEY_RESTRICTED']);
+        assert.deepEqual(await refusal(login(childReadKey.secret)), [403, 'PROTOCOL_DENIED']);
         assert.deepEqual(await refusal(submit(childKey.id, `app@${childDomain}`, ['reader@example.net'], [`From: app@${childDomain}`, 'To: reader@example.net', 'Subject: Child sealed', 'MIME-Version: 1.0',
           'Content-Type: multipart/signed; protocol="application/pgp-signature"; micalg=pgp-sha256; boundary=s'], sealedBody)), [403, 'SENDER_KEY_RESTRICTED']);
         assert.deepEqual(await refusal(submit(childKey.id, 'app@relay.example', ['reader@example.net'], ['From: app@relay.example', 'To: reader@example.net', 'Subject: Wrong domain'])), [403, 'SENDER_DOMAIN_NOT_ASSIGNED']);
+        await writesNothing(withAttachment(childKey.id, 'app@relay.example'), [403, 'SENDER_DOMAIN_NOT_ASSIGNED']);
+        // admitRelayed enforces sender_id isolation on the credential path: workspace (NULL) and sibling attachments are refused.
+        const wsAtt = ok(await local('POST', '/v1/attachments', { filename: 'ws.txt', contentType: 'text/plain', content: 'd3M=' }), 201).id as string;
+        const sibAtt = ok(await request('POST', '/v1/attachments', siblingKey.secret, { filename: 'sib.txt', contentType: 'text/plain', content: 'c2li' }), 201).id as string;
+        const { admitRelayed } = await import('./src/sending/front-door.js'), { sql } = await import('drizzle-orm');
+        const childCred = sql`credential AS MATERIALIZED (SELECT id, workspace_id, id AS key_id, '["send"]'::jsonb AS permissions, domains, sender_id, expires_at, 100::int AS max_requests FROM api_keys WHERE id=${childKey.id} AND sender_id=${child.id}), budget AS (SELECT 0 AS used)`;
+        for (const foreign of [wsAtt, sibAtt]) {
+          await assert.rejects(
+            admitRelayed(runtime, [{ from: `app@${childDomain}`, to: ['reader@example.net'], cc: [], bcc: [], replyTo: [], subject: 'Foreign', text: 'Nope', attachments: [foreign], headers: [] }],
+              childCred, k => ({ keyId: k.id, workspaceId: k.workspace_id, permissions: ['send'], domains: k.domains, senderId: child.id, senderBound: true }), child.id),
+            { status: 404, code: 'ATTACHMENT_NOT_FOUND' },
+          );
+        }
+        // A child-sender SMTP attachment is stored with sender_id = child.id and stays hidden from sibling keys.
+        const childAttached = await withAttachment(childKey.id, `app@${childDomain}`);
+        assert.equal(childAttached.status, 200, JSON.stringify(childAttached.body));
+        const attachedRow = (await db.query("SELECT sender_id, snapshot->'attachments' AS attachments FROM sending_emails WHERE id=$1", [childAttached.body.id])).rows[0];
+        assert.equal(attachedRow.sender_id, child.id);
+        assert.equal(attachedRow.attachments.length, 1);
+        const childAttId = attachedRow.attachments[0] as string;
+        assert.deepEqual((await db.query('SELECT sender_id, uploaded_by FROM sending_attachments WHERE id=$1', [childAttId])).rows, [{ sender_id: child.id, uploaded_by: childKey.id }]);
+        assert.equal(ok(await request('GET', `/v1/attachments/${childAttId}`, childReadKey.secret)).id, childAttId);
+        error(await request('GET', `/v1/attachments/${childAttId}`, siblingKey.secret), 404, 'ATTACHMENT_NOT_FOUND');
         const childSent = await submit(childKey.id, `app@${childDomain}`, ['reader@example.net'], [`From: app@${childDomain}`, 'To: reader@example.net', 'Subject: Child relay']);
         assert.equal(childSent.status, 200, JSON.stringify(childSent.body));
         assert.equal((await db.query('SELECT sender_id FROM sending_emails WHERE id=$1', [childSent.body.id])).rows[0].sender_id, child.id);
         assert.deepEqual(await refusal(submit(childKey.id, `app@${childDomain}`, ['reader@example.net'], [`From: app@${childDomain}`, 'To: reader@example.net', 'Subject: Over cap'])), [429, 'SENDER_LIMIT_REACHED']);
+        await writesNothing(withAttachment(childKey.id, `app@${childDomain}`), [429, 'SENDER_LIMIT_REACHED']);
         ok(await local('PATCH', `/v1/senders/${child.id}`, { status: 'paused' }));
         assert.deepEqual(await refusal(submit(childKey.id, `app@${childDomain}`, ['reader@example.net'], [`From: app@${childDomain}`, 'To: reader@example.net', 'Subject: Paused'])), [403, 'SENDER_PAUSED']);
       } finally {

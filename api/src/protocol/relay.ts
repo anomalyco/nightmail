@@ -100,8 +100,8 @@ export async function relaySubmit(c: Ctx, p: Submitted) {
   if (!sender || !senders || !key.owned || senders.some(a => !senderDomainAllowed(key.domains, a.split('@')[1]!)))
     throw new ApiError(403, 'SENDER_NOT_OWNED', 'Send from an address this key may use.');
   const sealed = sealedMime(raw), senderId = key.sender_id ?? undefined;
-  // Child-sender keys cannot send attachments; signed or encrypted raw MIME goes out as written and can carry inline,
-  // nested or encrypted parts that bypass parsed.files, so refuse sealed passthrough for child-sender keys.
+  // Signed or encrypted raw MIME goes out as written and can carry inline, nested or encrypted parts that bypass
+  // parsed.files and structured sender-scoped attachment checks, so refuse sealed passthrough for child-sender keys.
   if (senderId && sealed)
     throw new ApiError(403, 'SENDER_KEY_RESTRICTED', `This key belongs to sender ${senderId}: it cannot send signed or encrypted raw MIME messages. Send them with a workspace key (senderId).`, 'attachments');
   // Signed or encrypted mail goes out as written, its Sender included, so for a workspace key that Sender must be on
@@ -122,21 +122,21 @@ export async function relaySubmit(c: Ctx, p: Submitted) {
     attachments, headers: submittedHeaders(m.headers.map(h => ({ name: h.originalKey, value: h.value }))), ...mime ? { mime } : {}, ...senderHeader ? { senderHeader } : {},
   }));
   const { storeAttachmentBytes } = await wrapModuleLoad(() => import('../sending/mime.js')), { admitRelayed, checkRelayed } = await wrapModuleLoad(() => import('../sending/front-door.js'));
-  const a: Actor = { keyId: p.kid, workspaceId: key.workspace_id, permissions: ['send'], domains: key.domains, ...(senderId ? { senderId } : {}) };
+  const a: Actor = { keyId: p.kid, workspaceId: key.workspace_id, permissions: ['send'], domains: key.domains, ...(senderId ? { senderId, senderBound: true as const } : {}) };
   await sendThrough(c, a, undefined, { scheduled: false, tracked: false }, parsed.files.length > 0 || files.length > 0);
   if (files.length) {
     const draft = messages([])[0]!;
     assertBuiltinInput(rt.config, [{ ...draft, attachments: files }]);
     await checkRelayed(rt, a, draft);
   }
-  // One file decoded at a time, each let go once it is stored.
+  // One file decoded at a time, each let go once it is stored (scoped to a.senderId when a.senderBound is set).
   const attachments: string[] = [];
-  for (const f of files.map(submittedFile)) attachments.push((await storeAttachmentBytes(rt, { workspaceId: key.workspace_id }, f, f.bytes(), p.kid)).id);
+  for (const f of files.map(submittedFile)) attachments.push((await storeAttachmentBytes(rt, a, f, f.bytes(), p.kid)).id);
   // The key as the statement reads it now; its budget was charged above, so the statement charges nothing.
   const senderGuard = kind === 'api_key' ? sql` AND k.sender_id IS NOT DISTINCT FROM ${key.sender_id}::text` : sql``;
   const credential = sql`credential AS MATERIALIZED (${relayKey(rt, kind, sql`k.id=${p.kid}`)}${senderGuard} AND ${owns(kind, addresses)}), budget AS (SELECT 0 AS used)`;
   const [first] = await admitRelayed(rt, messages(attachments), credential, k => {
-    const actor: Actor = { keyId: k.id, workspaceId: k.workspace_id, permissions: ['send'], domains: k.domains, ...(senderId ? { senderId } : {}) };
+    const actor: Actor = { keyId: k.id, workspaceId: k.workspace_id, permissions: ['send'], domains: k.domains, ...(senderId ? { senderId, senderBound: true as const } : {}) };
     c.set('actor', actor);
     return actor;
   }, senderId);

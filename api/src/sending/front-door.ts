@@ -206,7 +206,7 @@ type SendCall = IdempotentRequest & { runtime: Runtime; db?: DbExecutor; timings
 export const sendCall = (c: Ctx): SendCall => ({ runtime: c.env, ...idempotentRequest(c), timings: c.get('serverTimings') });
 // used is null for an uncharged duplicate of a request that still holds its key.
 export type Principal = { id:string;workspace_id:string;permissions:Actor['permissions'];domains:string[];used:number|null;max_requests:number };
-type Identity = { credential: SQL; authorize: (key: Principal) => Actor; senderId?: string; screenActor?: Actor } | { actor: Actor };
+type Identity = { credential: SQL; authorize: (key: Principal) => Actor; senderId?: string; senderBound?: true; screenActor?: Actor } | { actor: Actor };
 export type SendReceipt = { id: string; status: 'queued'; simulated: boolean; scheduledAt?: string; screen?: ScreenSummaryValue };
 const SCREEN_RETRY_AFTER_S = 30;
 const BATCH_SCREEN_CONCURRENCY = 4;
@@ -487,7 +487,7 @@ const admissionMails = (runtime: Runtime, out: Outgoing[]): AdmissionMail[] => o
   ...(isBuiltinHost(runtime.config, s.from.split('@')[1]!) ? {
     recipients: [...s.to, ...s.cc, ...s.bcc].map(e => e.toLowerCase()),
     ...(s.replyTo.length ? { replyTo: s.replyTo.map(e => e.toLowerCase()) } : {}),
-    ...(s.headers.some(h => !/^list-unsubscribe(?:-post)?$/i.test(h.Name)) ? { headers: s.headers.filter(h => !/^list-unsubscribe(?:-post)?$/i.test(h.Name)).map(h => h.Name) } : {}),
+    ...(s.headers.some(h => !/^(?:list-unsubscribe(?:-post)?|auto-submitted)$/i.test(h.Name)) ? { headers: s.headers.filter(h => !/^(?:list-unsubscribe(?:-post)?|auto-submitted)$/i.test(h.Name)).map(h => h.Name) } : {}),
   } : {}) }));
 
 /**
@@ -521,7 +521,7 @@ async function admitSends(call: SendCall, body: unknown, out: Outgoing[], identi
   // The HTTP fast path never reads a child's key (auth/keys.ts bearerActor); SMTP relay passes senderId with a matching SQL guard.
   const sender = 'actor' in identity ? identity.actor.senderId : identity.senderId;
   const assets = visibleAssets(ids, 'credential' in identity
-    ? { workspace: sql`k.workspace_id`, uploader: sql`k.id`, domains: sql`k.domains`, mailboxAccess: sql`k.permissions ? 'manage'` }
+    ? { workspace: sql`k.workspace_id`, uploader: sql`k.id`, domains: sql`k.domains`, mailboxAccess: identity.senderBound ? sql`false` : sql`k.permissions ? 'manage'`, ...(identity.senderBound ? { sender: sql`${identity.senderId ?? null}::text` } : {}) }
     : { workspace: sql`k.workspace_id`, uploader: sql`${identity.actor.tokenId ?? identity.actor.keyId}::text`, domains: sql`k.domains`, mailboxAccess: sql`${!identity.actor.senderBound && actorMailAccess(identity.actor) !== null}::boolean`, ...(identity.actor.senderBound && identity.actor.senderId ? { sender: sql`${identity.actor.senderId}::text` } : {}) });
   // A scheduled send is charged nothing now: its release admits it as a send at its time (releaseScheduled).
   // A send with an ineligible recipient writes nothing, so it must not claim its key either: send_admission's claim
@@ -714,7 +714,7 @@ export async function admitRelayed(runtime: Runtime, inputs: RelayedMessage[], c
   }
   // Always re-read `credential` (key state, sender ownership, and mailbox sendability) in the final admission statement,
   // including after front-door screening ran.
-  const receipt = await admitSends({ runtime, path: '/v1/emails/send' }, batch ? { emails: each.map(e => e.parsed) } : each[0]!.parsed, out, { credential, authorize, ...(senderId ? { senderId } : {}), ...(screenActor ? { screenActor } : {}) }, { batch });
+  const receipt = await admitSends({ runtime, path: '/v1/emails/send' }, batch ? { emails: each.map(e => e.parsed) } : each[0]!.parsed, out, { credential, authorize, ...(senderId ? { senderId, senderBound: true as const } : {}), ...(screenActor ? { screenActor } : {}) }, { batch });
   return 'data' in receipt ? receipt.data : [receipt];
 }
 // Auth middleware calls this only for ordinary bearer keys, after the request size gate. Malformed inputs, mailbox
