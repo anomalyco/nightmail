@@ -17,7 +17,7 @@ export function MailCards({ onCreate }: { onCreate?: (kind: 'smtp' | 'app') => v
   const servers = useMailServers()
   if (!servers) return null
   return <div className="mail-cards">
-    <MailCard id="smtp" icon={Send} title="Outbound SMTP" purpose={<>Send from any app or service. Any send-only <Link to="/api-keys">API key</Link> works as the password.</>}
+    <MailCard id="smtp" icon={Send} title="Outbound SMTP" purpose={<>Send from any app or service. Any <Link to="/api-keys">API key</Link> with send permission works as the password.</>}
       items={[['Host', host(servers.smtp, 'SMTP')], ['Ports', ports(smtpPorts)], ['Username', <SmtpUsername />]]}
       action={<Button disabled={!onCreate} onClick={() => onCreate?.('smtp')}>Create SMTP login</Button>} />
     <MailCard id="imap" icon={Inbox} title="Inbox IMAP & SMTP" purpose="Read and send as an inbox from a mail app."

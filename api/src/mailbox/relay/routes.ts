@@ -1,8 +1,8 @@
 // Reply through forwards: the switch on a forward and its setup test (getEndpointReplyForwarding,
 // setEndpointReplyForwarding). Turning it on sends the forward's recipient one test email; the switch goes on when
 // their reply to it arrives and passes the sender check (replies.ts completeTest), which proves, in their own mail
-// app, that a reply reaches Nightmail and can be told to be theirs. Only for a workspace an operator turned reply
-// forwarding on for: everywhere else these answer 404 REPLY_FORWARDING_UNAVAILABLE, which says so.
+// app, that a reply reaches Nightmail and can be told to be theirs. On by default for every workspace; if an operator
+// turned it off for the workspace, these answer 404 REPLY_FORWARDING_UNAVAILABLE.
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
 import { ApiError, errors, wrapModuleLoad } from '../../core/errors.js';
@@ -104,7 +104,7 @@ async function startTest(c: Ctx, tx: DbExecutor, w: string, row: Row, prescreen?
 
 export function registerReplyForwarding(app: App) {
   const meta = { security, tags: ['Endpoints'] }, path = '/v1/endpoints/{name}/reply-forwarding', params = z.object({ name: Name });
-  const gate = `Available to workspaces ${productName} has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE. What a relayed reply carries, hides and keeps: ${docsUrl}/receiving#privacy-when-replying-from-a-forwarded-address.`;
+  const gate = `Available by default; returns 404 REPLY_FORWARDING_UNAVAILABLE if turned off for the workspace by an operator. What a relayed reply carries, hides and keeps: ${docsUrl}/receiving#privacy-when-replying-from-a-forwarded-address.`;
   app.openapi(createRoute({ ...meta, method: 'get', path, operationId: 'getEndpointReplyForwarding', summary: 'Read a forward’s reply forwarding',
     description: `Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. ${gate}`,
     request: { params }, responses: { 200: response(ReplyForwarding), ...errors } }), async c => {

@@ -1159,7 +1159,7 @@ static DEBIT: Statement = Statement::write(
 static PROOF: Statement = Statement::write(
     "send_r8b_et_proof",
     TEXT_4,
-    "UPDATE mailbox_webhooks SET proof_hash = $1, expires_at = now() + interval '24 hours', \
+    "UPDATE mailbox_webhooks SET proof_hash = $1, expires_at = now() + interval '7 days', \
      requested_at = now(), request_from = $2, declined_at = NULL WHERE workspace_id = $3 AND id = $4",
 );
 
@@ -1690,7 +1690,7 @@ async fn resolve_create(
         return Err(refusal(
             StatusCode::FORBIDDEN,
             "EPHEMERAL_SEND_DISABLED",
-            "Sending is off for this inbox: it was created without send: {\"enabled\": true}. Send from an address or inbox that sends, or create one with send enabled.",
+            "Sending is off for this inbox: turn it on with PATCH /v1/inboxes/{id} and {\"send\": {\"enabled\": true}}, or send from an address or inbox that sends.",
         ));
     }
     let sender = sender_address(exec, site, &mailbox, body.compose.from.as_deref()).await?;
@@ -2290,7 +2290,7 @@ async fn resolve_reply(
         return Err(refusal(
             StatusCode::FORBIDDEN,
             "EPHEMERAL_SEND_DISABLED",
-            "Replies are off for this inbox: it was created without send: {\"enabled\": true}, and sandbox inboxes never send. Reply from an address or inbox that sends, or create one with send enabled.",
+            "Replies are off for this inbox: turn them on with PATCH /v1/inboxes/{id} and {\"send\": {\"enabled\": true}} (sandbox inboxes never send), or reply from an address or inbox that sends.",
         ));
     }
     let sender = sender_address(exec, site, &mailbox, body.compose.from.as_deref()).await?;
@@ -3557,12 +3557,12 @@ fn confirmation(from: &str, to: &str, url: &str, origin: &str) -> Confirmation {
             lines: [&asked, held],
             action_label: "Review the request",
             action_url: url,
-            why: &format!("The link works for 24 hours. {unknown}"),
+            why: &format!("The link works for 7 days. {unknown}"),
         },
         origin,
     );
     let text = format!(
-        "{asked}\n\n{held}\n\nTo allow or decline, open this link within 24 hours:\n{url}\n\n{unknown}\n"
+        "{asked}\n\n{held}\n\nTo allow or decline, open this link within 7 days:\n{url}\n\n{unknown}\n"
     );
     Confirmation {
         subject,
@@ -3584,7 +3584,7 @@ struct Asking<'a> {
 }
 
 /// `resendForwardConfirmation` then `requestConfirmation` (`api/src/webhooks/endpoints.ts:503-531,
-/// 552-559`): a new single-use, 24-hour link, which replaces the earlier one, emailed to the
+/// 552-559`): a new single-use, 7-day link, which replaces the earlier one, emailed to the
 /// forward's recipient from one of the workspace's permanent addresses. The message is sealed (the
 /// link alone confirms) and never screened under the endpoint's lock: it is held for the screen
 /// that runs after it is stored.
@@ -5076,7 +5076,7 @@ mod tests {
             words.text,
             "box@ours.example would like to forward the email it receives to bob@example.net.\n\n\
              Nothing is forwarded until you allow it. Forwarded emails arrive with their attachments, and each one has a link to stop.\n\n\
-             To allow or decline, open this link within 24 hours:\nhttps://links.example/v1/forwarding/confirm/fwd_abc\n\n\
+             To allow or decline, open this link within 7 days:\nhttps://links.example/v1/forwarding/confirm/fwd_abc\n\n\
              If you don\u{2019}t recognize this request, ignore this email or choose Decline. Declining stops box@ours.example from asking again for 30 days.\n"
         );
         assert!(
@@ -5108,9 +5108,9 @@ mod tests {
         ));
         assert!(words.html.contains(">Review the request</a>"));
         assert!(
-            words.html.contains(
-                "The link works for 24 hours. If you don\u{2019}t recognize this request"
-            )
+            words
+                .html
+                .contains("The link works for 7 days. If you don\u{2019}t recognize this request")
         );
 
         // What the notice is made from is escaped, and an origin unsafe in a style sheet loads no font.
@@ -5238,7 +5238,7 @@ mod tests {
             "<p class=\"nm-text\" style=\"margin:0 0 16px;color:#171717\">box@ours.example would like to forward the email it receives to bob@example.net.</p>",
             "<p class=\"nm-text\" style=\"margin:0 0 16px;color:#171717\">Nothing is forwarded until you allow it. Forwarded emails arrive with their attachments, and each one has a link to stop.</p>",
             "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"margin:8px 0 0\"><tr><td class=\"nm-action-cell\" bgcolor=\"#111111\" style=\"border:1px solid #3a3a3a;border-radius:8px;background-color:#111111\"><a class=\"nm-action\" href=\"https://links.example/v1/forwarding/confirm/fwd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" style=\"display:inline-block;padding:12px 20px;border-radius:8px;background-color:#111111;color:#ffffff;font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:20px;font-weight:600;text-decoration:none\">Review the request</a></td></tr></table>",
-            "<p class=\"nm-why\" style=\"margin:32px 0 0;font-size:13px;line-height:20px;color:#5d5d5d\">The link works for 24 hours. If you don\u{2019}t recognize this request, ignore this email or choose Decline. Declining stops box@ours.example from asking again for 30 days.</p>",
+            "<p class=\"nm-why\" style=\"margin:32px 0 0;font-size:13px;line-height:20px;color:#5d5d5d\">The link works for 7 days. If you don\u{2019}t recognize this request, ignore this email or choose Decline. Declining stops box@ours.example from asking again for 30 days.</p>",
             "</td></tr></table></td></tr></table></body></html>"
         );
         assert_eq!(words.html, expected_html);

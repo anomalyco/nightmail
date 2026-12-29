@@ -892,6 +892,7 @@ fn address_patch(body: &[u8]) -> Option<AddressPatch> {
             "metadata",
             "sendLimits",
             "requireDmarc",
+            "claimUnrouted",
         ],
     )?;
     let mut fields = Vec::new();
@@ -944,6 +945,9 @@ fn address_patch(body: &[u8]) -> Option<AddressPatch> {
     let require_dmarc = flag(supplied, "requireDmarc")?;
     if require_dmarc.is_some() {
         fields.push("requireDmarc");
+    }
+    if flag(supplied, "claimUnrouted")?.is_some() {
+        fields.push("claimUnrouted");
     }
     Some(AddressPatch {
         key,
@@ -1922,7 +1926,7 @@ async fn update_address(
             return Err(fielded(
                 StatusCode::CONFLICT,
                 "MANAGED_INBOX",
-                "An inbox\u{2019}s sending is set when it is created (send.enabled) and can\u{2019}t be changed here.",
+                "An inbox\u{2019}s sending is changed with PATCH /v1/inboxes/{id} (send.enabled), not sendLimits.",
                 Some("sendLimits"),
             ));
         }

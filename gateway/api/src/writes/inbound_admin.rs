@@ -695,6 +695,7 @@ pub(crate) struct NewAddress {
     metadata: String,
     send_limits: String,
     require_dmarc: bool,
+    claim_unrouted: bool,
     idempotency: Option<Idempotency>,
 }
 
@@ -852,6 +853,7 @@ fn address_input(
             "metadata",
             "sendLimits",
             "requireDmarc",
+            "claimUnrouted",
             "flow",
         ],
     )?;
@@ -926,6 +928,10 @@ fn address_input(
         None => false,
         Some(value) => value.as_bool()?,
     };
+    let claim_unrouted = match supplied.get("claimUnrouted") {
+        None => true,
+        Some(value) => value.as_bool()?,
+    };
     let idempotency = Idempotency::of(idempotency_key, raw)?;
     Some(NewAddress {
         key,
@@ -939,6 +945,7 @@ fn address_input(
         metadata,
         send_limits,
         require_dmarc,
+        claim_unrouted,
         idempotency,
     })
 }
@@ -2418,9 +2425,11 @@ async fn create_address(
     }
     // A new lease starts with an empty mailbox, and temporary addresses, made at a high rate, are not audited.
     if input.ttl_seconds.is_none() {
-        let mut addresses: Vec<&str> = vec![input.address.as_str()];
-        addresses.extend(input.aliases.iter().map(String::as_str));
-        claim_unrouted(tx, workspace, &id, &addresses, &rules).await?;
+        if input.claim_unrouted {
+            let mut addresses: Vec<&str> = vec![input.address.as_str()];
+            addresses.extend(input.aliases.iter().map(String::as_str));
+            claim_unrouted(tx, workspace, &id, &addresses, &rules).await?;
+        }
         let summary = json!({ "after": {
             "address": input.address,
             "key": input.key,
@@ -3096,6 +3105,7 @@ mod tests {
         assert_eq!(input.metadata, "{}");
         assert_eq!(input.send_limits, "{}");
         assert!(!input.require_dmarc);
+        assert!(input.claim_unrouted);
         assert!(input.idempotency.is_none());
 
         let input = address_input(

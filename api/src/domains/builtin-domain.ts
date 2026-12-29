@@ -636,7 +636,8 @@ export async function assertBuiltinRecipients(runtime: Runtime, db: DbExecutor, 
   const { rows: [row] } = await db.execute<{ members: string[] }>(sql`SELECT ARRAY(SELECT DISTINCT lower(u.email) FROM workspace_members wm JOIN nightmail_users u ON u.id=wm.user_id
     WHERE wm.workspace_id=${workspaceId} AND u.email_verified AND lower(u.email)=ANY(${sql.param(all)}::text[])) AS members`);
   const members = new Set(row?.members ?? []);
-  const found = sent.map(m => ({ index: m.index, host: m.host, notMembers: [...new Set(m.recipients.filter(r => !members.has(r.toLowerCase())))] })).filter(m => m.notMembers.length);
+  const isSimulator = (r: string) => { const low = r.toLowerCase(); return low.indexOf('@') > 0 && low.endsWith('@simulator.amazonses.com'); };
+  const found = sent.map(m => ({ index: m.index, host: m.host, notMembers: [...new Set(m.recipients.filter(r => !isSimulator(r) && !members.has(r.toLowerCase())))] })).filter(m => m.notMembers.length);
   if (!found.length) return none;
   // The one exception (off unless NIGHTMAIL_BUILTIN_REPLIES): a thread reply to the sender of the message it answers.
   const refused = reply && runtime.config.builtinReplies && !batch && mails.length === 1 ? await builtinReplyException(runtime, db, workspaceId, mails[0]!.recipients, reply, sent[0]!.host) : null;

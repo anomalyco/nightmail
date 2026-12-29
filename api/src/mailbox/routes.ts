@@ -274,8 +274,8 @@ async function patchThread(c: Ctx, mailboxId: string, threadId: string, patch: T
  * stays bounded; if more may remain, queues mailbox.claimUnrouted to drain the rest in short
  * independent background transactions without holding the address lane.
  */
-async function claimUnrouted(tx: Parameters<Parameters<Runtime['db']['transaction']>[0]>[0], scope: Scope, mailbox: typeof mailboxes.$inferSelect, addresses: string[], rules: string[]) {
-  if (mailbox.expiresAt !== null) return { claimed: 0, queued: false }; // A new lease starts with an empty mailbox, including on address reuse.
+async function claimUnrouted(tx: Parameters<Parameters<Runtime['db']['transaction']>[0]>[0], scope: Scope, mailbox: typeof mailboxes.$inferSelect, addresses: string[], rules: string[], enabled = true) {
+  if (!enabled || mailbox.expiresAt !== null) return { claimed: 0, queued: false }; // A new lease starts with an empty mailbox, including on address reuse.
   const res = await claimUnroutedBatch(tx, scope, mailbox.id, addresses, rules, CLAIM_UNROUTED_INLINE);
   if (res.picked >= CLAIM_UNROUTED_INLINE) {
     await queueClaimUnrouted(tx, scope.workspaceId, mailbox.id);
@@ -480,6 +480,7 @@ function registerAddresses(app: App) {
     }).partial().strict().optional()
       .describe(`Override the loop guards. Defaults: perRecipientPerHour ${DEFAULT_SEND_LIMITS.perRecipientPerHour}, perThreadPer10Minutes ${DEFAULT_SEND_LIMITS.perThreadPer10Minutes}. 0 blocks sending. There is no hourly or daily cap per address.`),
     requireDmarc: z.boolean().default(false).describe('Hold received mail without a DMARC pass for its From domain: it is stored with the unverified label and does not emit message.received.'),
+    claimUnrouted: z.boolean().default(true).describe('Permanent addresses only: claim earlier unrouted mail (kept 30 days) matching the address, its aliases or its rules. Set false to start without backfilling earlier unrouted mail.'),
     flow: CreateFlow.optional().describe('Where the new address’s mail goes, saved with the address in one transaction and one routing version: deliver creates the route for its own address, split adds a two-way rule on it (setInboundAddressFlow changes both later). If any part is refused, nothing is created. Needs what changing routes and rules needs.'),
   }).strict().openapi('CreateInboundAddress');
   app.openapi(createRoute({ ...meta, method: 'get', path: collection, ...addressAlias('listInboundAddresses'), summary: 'List receivable addresses', description: 'An address key sees only addresses it can access. An inbox being deleted isn\u2019t listed, as GET /v1/inboxes doesn\u2019t list it: a real inbox\u2019s address is free to use again at once (a sandbox inbox\u2019s stays reserved). Pages are also bounded by response size and may return fewer than limit addresses; pass nextCursor as cursor to continue. ' + readLimitNote(5),
@@ -583,7 +584,7 @@ function registerAddresses(app: App) {
         if (!claimed) throw new ApiError(409, 'ADDRESS_TAKEN', `${publicAddress} already belongs to a mailbox.`, 'publicAddress');
       }
       const flowed = input.flow ? await applyFlow(tx, c, scope.workspaceId, created, input.flow, await currentVersion(tx, scope.workspaceId)) : undefined;
-      const { queued: claimQueued } = await claimUnrouted(tx, scope, created, [created.address, ...input.aliases], created.rules);
+      const { queued: claimQueued } = await claimUnrouted(tx, scope, created, [created.address, ...input.aliases], created.rules, input.claimUnrouted);
       // Temporary addresses are agent working state, created at a high rate: only permanent ones are audited.
       if (input.ttlSeconds === undefined) await recordAudit(tx, c, { action: 'address.create', workspaceId: scope.workspaceId, target: { type: 'address', id: created.id }, after: { address: created.address, key: input.key ?? null, publicAddress: publicAddress ?? null, aliases: input.aliases.length, rules: created.rules.length } });
       return { row: created, runnable: await recordEvents(tx, scope.workspaceId, [{ type: 'address.created', mailboxId: created.id, data: { origin: 'api', address: created.address } }]), claimQueued, forward: flowed?.forward, domain };
@@ -602,7 +603,7 @@ function registerAddresses(app: App) {
     return c.json((await mailboxViews(c.env, [mailbox]))[0]!, 200);
   });
   const fields = MailboxInput.shape;
-  const patch = z.object({key:fields.key, displayName: fields.displayName, aliases: fields.aliases.removeDefault().optional(), rules: fields.rules.removeDefault().optional(), metadata: fields.metadata.removeDefault().optional(), sendLimits: fields.sendLimits, requireDmarc: fields.requireDmarc.removeDefault().optional() }).strict().openapi('UpdateInboundAddress');
+  const patch = z.object({key:fields.key, displayName: fields.displayName, aliases: fields.aliases.removeDefault().optional(), rules: fields.rules.removeDefault().optional(), metadata: fields.metadata.removeDefault().optional(), sendLimits: fields.sendLimits, requireDmarc: fields.requireDmarc.removeDefault().optional(), claimUnrouted: fields.claimUnrouted.removeDefault().optional().describe('Claim earlier unrouted mail (kept 30 days) matching newly added aliases or supplied rules. Defaults to true; set false to skip backfilling.') }).strict().openapi('UpdateInboundAddress');
   app.openapi(createRoute({ ...meta, method: 'patch', path: detail, ...addressAlias('updateInboundAddress'), description: 'Admin only. Only supplied fields change. The address, public sender and expiry are immutable. A persistent inbox takes the same edits except sendLimits; an expiring inbox is refused with MANAGED_INBOX.',
     request: { params, body: json(patch) }, responses: { 200: response(InboundAddressSchema), ...errors } }), async c => {
     admin(c); const { mailbox, scope } = await mailboxFor(c, c.req.valid('param').addressId); const input = c.req.valid('json');
@@ -610,7 +611,7 @@ function registerAddresses(app: App) {
     // shape it was leased with, and whether any inbox sends was decided when it was created.
     // Only for the workspace itself: an MCP approval or an agent's key manages addresses, and is refused an inbox as before.
     if(mailbox.kind==='inbox'&&!(permanentMailbox(mailbox)&&mailbox.retentionMode==='forever'&&workspaceOperator(c)))throw new ApiError(409,'MANAGED_INBOX','Use the inbox endpoint to edit a managed inbox.');
-    if(mailbox.kind==='inbox'&&input.sendLimits)throw new ApiError(409,'MANAGED_INBOX','An inbox’s sending is set when it is created (send.enabled) and can’t be changed here.','sendLimits');
+    if(mailbox.kind==='inbox'&&input.sendLimits)throw new ApiError(409,'MANAGED_INBOX','An inbox’s sending is changed with PATCH /v1/inboxes/{id} (send.enabled), not sendLimits.','sendLimits');
     // As createInboundAddress refuses one: a * makes a catch-all or wildcard. An alias saved before this rule is kept.
     const starred = (input.aliases ?? []).filter(alias => alias.split('@')[0]!.includes('*'));
     if (starred.length) {
@@ -641,7 +642,7 @@ function registerAddresses(app: App) {
           await tx.insert(mailboxAddresses).values(added.map(address => ({ ...scope, address, mailboxId: mailbox.id, kind: 'alias' as const })));
         }
       }
-      const { queued } = added.length || rules?.length ? await claimUnrouted(tx, scope, updated!, added, rules ?? []) : { queued: false };
+      const { queued } = input.claimUnrouted !== false && (added.length || rules?.length) ? await claimUnrouted(tx, scope, updated!, added, rules ?? []) : { queued: false };
       if (mailbox.expiresAt === null) await recordAudit(tx, c, { action: 'address.update', workspaceId: scope.workspaceId, target: { type: 'address', id: mailbox.id }, details: { fields: Object.keys(input) }, after: { address: mailbox.address, key: input.key, requireDmarc: input.requireDmarc } });
       return queued;
     });
@@ -765,14 +766,14 @@ export function registerMailbox(app: App) {
     // A persistent inbox starts a thread for the workspace itself, as an address does. sendFromMailbox decides again on the row it locks.
     const asWorkspace=workspaceOperator(c);
     if(replyOnlyInbox(mailbox,asWorkspace))throw replyOnlyRefusal(mailbox);
-    if(mailbox.kind==='inbox' && !mailbox.sendLimits.perDay)throw new ApiError(403,'EPHEMERAL_SEND_DISABLED','Sending is off for this inbox: it was created without send: {"enabled": true}. Send from an address or inbox that sends, or create one with send enabled.');
+    if(mailbox.kind==='inbox' && !mailbox.sendLimits.perDay)throw new ApiError(403,'EPHEMERAL_SEND_DISABLED','Sending is off for this inbox: turn it on with PATCH /v1/inboxes/{id} and {"send": {"enabled": true}}, or send from an address or inbox that sends.');
     const from=await senderAddress(c,mailbox,body.from,db);
     const { inReplyTo, references, rest } = splitThreadingHeaders(body.headers);
     return { asWorkspace, from, to: body.to, cc: body.cc, bcc: body.bcc, replyTo: body.replyTo, subject: body.subject, text: body.text, html: body.html,
       attachments: await resolveAttachments(c.env, mailbox, body.attachments,from), inReplyTo, references, autoSubmitted: body.autoSubmitted, headers: rest };
   }
   async function prepareReply(c: Ctx, db: DbExecutor, mailbox: typeof mailboxes.$inferSelect, original: MessageRow, body: z.infer<typeof ReplyInbound>) {
-    if(mailbox.kind==='inbox' && !mailbox.sendLimits.perDay)throw new ApiError(403,'EPHEMERAL_SEND_DISABLED','Replies are off for this inbox: it was created without send: {"enabled": true}, and sandbox inboxes never send. Reply from an address or inbox that sends, or create one with send enabled.');
+    if(mailbox.kind==='inbox' && !mailbox.sendLimits.perDay)throw new ApiError(403,'EPHEMERAL_SEND_DISABLED','Replies are off for this inbox: turn them on with PATCH /v1/inboxes/{id} and {"send": {"enabled": true}} (sandbox inboxes never send), or reply from an address or inbox that sends.');
     const from = await senderAddress(c, mailbox, body.from, db);
     // The chosen sender is ours too: never copy it back on a reply-all.
     const own = [...(await db.select({ address: mailboxAddresses.address }).from(mailboxAddresses).where(eq(mailboxAddresses.mailboxId, mailbox.id))).map(row => row.address), from];

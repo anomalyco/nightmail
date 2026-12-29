@@ -18,8 +18,8 @@
           "perMinute": 10
         },
         "members": {
-          "perDay": 10,
-          "perMinute": 3
+          "perDay": 50,
+          "perMinute": 10
         }
       },
       "bulkVolume": 5000,

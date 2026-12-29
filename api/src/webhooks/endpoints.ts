@@ -14,6 +14,7 @@ import { assertBuiltinRecipients, assertBuiltinStillSends } from '../domains/bui
 import { endpoints, mailAttachments, mailboxDomains, mailboxes, mailboxWebhookDeliveries, mailMessages, retainedMail, type EndpointRecord } from '../db/mailbox.js';
 import { holdReceiving, ownReceiving, recordReceivingTie, resumeNeedsUrl } from '../rituals/routes.js';
 import { recordAudit } from '../auth/audit.js';
+import { mailboxProven } from '../auth/account-policy.js';
 import { approvalField, approvalTie, approvalTies, tieAllows, tiedNextStep, type Tie } from '../mcp/approval-ties.js';
 import { assertCanRevealWebhookSecret, encrypt, decrypt, encryptWebhookHeaders, postWebhook, recordWebhookSecret, REVEALS_PER_MINUTE, sameNullableStringSet, sameStringSet, webhookHeadersChanged, webhookHeaderViews, WebhookHeaders, WebhookHeaderViews, webhookSecret, webhookUrl } from './crypto.js';
 import { inboundEventTypes, recordEvents, webhookSecretBinding } from '../mailbox/events.js';
@@ -133,7 +134,7 @@ const CreateEndpoint = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('forward'), name: Name, address: z.email().max(254).toLowerCase().describe('Recipient. They confirm with an emailed link unless preverify applies.'),
     from: z.string().max(254).optional().describe('Receiving address ID (mbx_…) or address that sends the confirmation request. Mail a route forwards for an address with no permanent inbox of its own is forwarded from it too. Defaults to the oldest permanent receiving address.'),
-    preverify: z.union([z.boolean(), z.literal('auto')]).default(false).describe('Skip the emailed confirmation. true: only for an address on a domain this workspace has verified, refused anywhere else. auto: skipped where that applies, and the recipient emailed everywhere else; confirmation in the answer says which happened.'),
+    preverify: z.union([z.boolean(), z.literal('auto')]).default('auto').describe('Skip the emailed confirmation. true: only for an address on a domain this workspace has verified, or the calling user’s own recently proven sign-in mailbox (not GitHub-only or declined); refused anywhere else. auto (default): skipped where that applies, and the recipient emailed everywhere else; false: always email a confirmation link. confirmation in the answer says which happened.'),
     createSender: z.boolean().default(false).describe('With no from and no permanent address that can send the confirmation request, create the one FORWARD_SENDER_REQUIRED would suggest (forward@ at a host that receives mail now; never one that turns receiving on) and send it from there, in the same request. createdSender names it. Refused as before when none can be offered.'),
   }).strict(),
 ]).openapi('CreateEndpoint');
@@ -292,12 +293,12 @@ export async function createEndpointRecord(tx: DbExecutor, c: Ctx, w: string, sp
     const forward = spec.type === 'forward', value = forward ? spec.address : pinnedUrl(spec.type, spec.url);
     if (forward) await checkExternal(tx, w, value);
     // auto: skipped exactly where preverify true is allowed, emailed everywhere else.
-    const own = forward && spec.preverify !== false && await ownVerifiedDomain(c.env, tx, w, value);
+    const own = forward && spec.preverify !== false && (await ownVerifiedDomain(c.env, tx, w, value) || await ownProvenMailbox(tx, c, w, value));
     if (forward && spec.preverify === true && !own)
-      throw new ApiError(422, 'PREVERIFY_NOT_ALLOWED', `preverify works only for addresses on a domain this workspace has verified. Omit it (or send auto) to email ${value} a confirmation link.`, 'preverify');
+      throw new ApiError(422, 'PREVERIFY_NOT_ALLOWED', `preverify works only for addresses on a domain this workspace has verified or your own recently proven sign-in mailbox. Omit it (or send auto) to email ${value} a confirmation link.`, 'preverify');
     const preverified = forward && own;
     await tx.execute(sql`INSERT INTO mailbox_webhooks(id,workspace_id,type,key,encrypted_target,event_types,verified,expires_at,preverified_by)
-      VALUES(${endpointId},${w},${spec.type},${spec.key},${await encrypt(c.env, value, targetBinding(w, endpointId))},'[]',${!forward || preverified},${forward && !preverified ? sql`now()+interval '24 hours'` : null},${preverified ? c.get('actor').keyId : null})`);
+      VALUES(${endpointId},${w},${spec.type},${spec.key},${await encrypt(c.env, value, targetBinding(w, endpointId))},'[]',${!forward || preverified},${forward && !preverified ? sql`now()+interval '7 days'` : null},${preverified ? c.get('actor').keyId : null})`);
     await ownReceiving(tx, c, 'endpoint', endpointId, true);
     if (forward && !preverified) createdSender = await requestConfirmation(c, tx, w, endpointId, value, spec.from, spec.createSender);
   }
@@ -425,6 +426,19 @@ async function ownVerifiedDomain(runtime: Runtime, tx: DbExecutor, w: string, ad
     : await tx.execute(sql`SELECT FROM operation_domains WHERE workspace_id=${w} AND (name=${host} OR right(${host},length(name)+1)='.'||name) LIMIT 1`);
   return !!found.rowCount;
 }
+/** The address is the calling user's own recently proven mailbox (account-policy.ts mailboxProven: emailed link/code or
+ *  Google-hosted Gmail/Workspace; never GitHub-only, unverified, another person's, or recently declined). */
+async function ownProvenMailbox(tx: DbExecutor, c: Ctx, w: string, address: string) {
+  const a = c.get('actor');
+  const userId = a.credential === 'dashboard' && a.keyId.startsWith('user_') ? a.keyId.slice(5) : a.userId;
+  if (!userId) return false;
+  const addressHash = await digest(address);
+  const found = await tx.execute(sql`SELECT 1 FROM workspace_members wm JOIN nightmail_users u ON u.id=wm.user_id
+    WHERE wm.workspace_id=${w} AND u.id=${userId} AND lower(u.email)=${address.toLowerCase()} AND ${mailboxProven(sql`u`)}
+      AND NOT EXISTS (SELECT 1 FROM mail_forward_declines d WHERE d.workspace_id=${w} AND d.address_hash=${addressHash} AND d.declined_at>now()-interval '30 days')
+    LIMIT 1`);
+  return !!found.rowCount;
+}
 /**
  * Why the confirmation request from `from` to `to` wouldn't be sent, by the send's own checks of the built-in domain
  * (assertBuiltinStillSends, assertBuiltinRecipients): it stops sending once a domain of the workspace's own is verified,
@@ -505,7 +519,7 @@ async function senderBox(runtime: Runtime, tx: DbExecutor, w: string, to: string
   const reason = suggested.address ? null : own ? 'domain_not_receiving' : refused.has('BUILTIN_DOMAIN_RECIPIENT') ? 'builtin_members_only' : 'no_receiving_domain';
   const why = from ? (!box ? `${from} isn’t one of this workspace’s addresses.`
       : !permanentMailbox(box) ? (box.kind === 'inbox' ? `${box.address} is an expiring inbox, which only replies, so it can’t send the confirmation request.` : `${box.address} expires, so it can’t send the confirmation request.`)
-      : `${box.address} is an inbox created with sending off, so it can’t send the confirmation request.`)
+      : `${box.address} is an inbox with sending off, so it can’t send the confirmation request. Turn it on with PATCH /v1/inboxes/${box.id} and {"send":{"enabled":true}}.`)
     : none ? 'Forwarding first emails the recipient a confirmation request from one of your permanent addresses, and this workspace has none yet.'
     : `Forwarding first emails the recipient a confirmation request from one of your permanent addresses, and none of them can send it to ${to}.`;
   const fix = suggested.address ? ` Create one with POST /v1/inbound/addresses and {"address":"${suggested.address}"}, then send this again with "from":"${suggested.address}".`
@@ -520,7 +534,7 @@ async function senderBox(runtime: Runtime, tx: DbExecutor, w: string, to: string
 // Forwarding's links are on the receiving address's link host (src/domains/link-domains.ts), as an unsubscribe link is.
 const forwardBase = (origin: string) => origin.replace(/\/$/, '') + '/v1/forwarding';
 /**
- * Emails the recipient a single-use, 24-hour confirmation link, as text and as HTML in the account emails' layout
+ * Emails the recipient a single-use, 7-day confirmation link, as text and as HTML in the account emails' layout
  * (auth/customer-notices.ts renderNotice). The message is sealed: the workspace's sent-mail views show it with the link
  * withheld, because the link alone confirms. It is from a name, never a bare address (automatedFromName).
  */
@@ -536,19 +550,19 @@ async function requestConfirmation(c: Ctx, tx: DbExecutor, w: string, endpointId
   // Across every workspace: one address cannot be flooded with requests by many workspaces.
   await debit(tx, 'global', 'forward-verification:' + addressHash, 5, 'day', 'FORWARD_LIMIT', 'This address has received too many confirmation requests today.');
   const token = randomSecret('fwd_');
-  await tx.execute(sql`UPDATE mailbox_webhooks SET proof_hash=${await digest(token)},expires_at=now()+interval '24 hours',requested_at=now(),request_from=${box.address},declined_at=NULL WHERE workspace_id=${w} AND id=${endpointId}`);
+  await tx.execute(sql`UPDATE mailbox_webhooks SET proof_hash=${await digest(token)},expires_at=now()+interval '7 days',requested_at=now(),request_from=${box.address},declined_at=NULL WHERE workspace_id=${w} AND id=${endpointId}`);
   const { renderNotice } = await wrapModuleLoad(() => import('../auth/customer-notices.js')), fromName = await automatedFromName(tx, w, box);
   const url = `${forwardBase(origin)}/confirm/${token}`, subject = `Confirm email forwarding from ${box.address}`;
   const asked = `${box.address} would like to forward the email it receives to ${address}.`, held = 'Nothing is forwarded until you allow it. Forwarded emails arrive with their attachments, and each one has a link to stop.';
   const unknown = `If you don’t recognize this request, ignore this email or choose Decline. Declining stops ${box.address} from asking again for 30 days.`;
   // Plain-text part carries the raw confirmation URL; HTML stays focused on the single action button.
-  const { html } = renderNotice({ subject, lines: [asked, held], action: { label: 'Review the request', url }, why: `The link works for 24 hours. ${unknown}` }, c.env.config.publicUrl);
+  const { html } = renderNotice({ subject, lines: [asked, held], action: { label: 'Review the request', url }, why: `The link works for 7 days. ${unknown}` }, c.env.config.publicUrl);
   await sendFromMailbox(c.env, tx, {
     // The workspace's own request, from a sender senderBox chose (store.ts workspaceSender).
     asWorkspace: true,
     actor: c.get('actor'), scope: { workspaceId: w }, mailbox: box, from: box.address, fromName, to: [address], cc: [], bcc: [], replyTo: [],
     subject, html,
-    text: `${asked}\n\n${held}\n\nTo allow or decline, open this link within 24 hours:\n${url}\n\n${unknown}\n`,
+    text: `${asked}\n\n${held}\n\nTo allow or decline, open this link within 7 days:\n${url}\n\n${unknown}\n`,
     inReplyTo: null, references: [], headers: [], attachments: [], autoSubmitted: 'auto-generated', sealed: true,
   });
   return made;
@@ -604,7 +618,7 @@ export function registerEndpoints(app: App) {
   });
   app.openapi(createRoute({
     ...meta, method: 'post', path: base, operationId: 'createEndpoint', summary: 'Create an endpoint',
-    description: 'Create a named Slack, Discord, webhook or forward endpoint. Slack and Discord URLs are credentials: stored encrypted, pinned to the provider host and never returned. A webhook endpoint is a route-only inbound webhook; its signing secret is returned once. A forward emails its recipient a single-use confirmation link (24 hours); it stays pending until they choose Allow. With preverify, an address on a domain this workspace has verified is ready at once (auto: wherever that applies, else emailed). A rule calls it as endpoints.<name>() and a route forwards to it as forward:<name>, also while it waits: the recipient gets each message received from the moment they allow it, whole (text, HTML and attachments), and none received before.',
+    description: 'Create a named Slack, Discord, webhook or forward endpoint. Slack and Discord URLs are credentials: stored encrypted, pinned to the provider host and never returned. A webhook endpoint is a route-only inbound webhook; its signing secret is returned once. A forward emails its recipient a single-use confirmation link (7 days); it stays pending until they choose Allow. By default (preverify: auto), an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox is ready at once, and any other address is emailed. A rule calls it as endpoints.<name>() and a route forwards to it as forward:<name>, also while it waits: the recipient gets each message received from the moment they allow it, whole (text, HTML and attachments), and none received before.',
     request: { body: json(CreateEndpoint) }, responses: { 201: response(Endpoint.extend({
       secret: z.string().optional().describe('Webhook signing secret, shown once.'),
       confirmation: z.enum(['emailed', 'skipped']).optional().describe('A forward: emailed, its recipient was asked to confirm (requestFrom names the address that asked); skipped, preverified and ready at once.'),
@@ -991,7 +1005,7 @@ export async function answerForward(runtime: Runtime, token: string, choice: 'al
   if (done === BUSY) throw new ApiError(503, 'FORWARD_BUSY', 'The choice couldn’t be recorded just now, so nothing changed. Try again.', undefined, true);
   return done;
 }
-const EXPIRED = '<p>It was already used, or it’s more than 24 hours old. Nothing is forwarded unless a new request is allowed.</p><p class="muted">If you were expecting it, ask the sender for a new request.</p>';
+const EXPIRED = '<p>It was already used, or it’s more than 7 days old. Nothing is forwarded unless a new request is allowed.</p><p class="muted">If you were expecting it, ask the sender for a new request.</p>';
 function registerForwardPages(app: App) {
   const confirm = '/v1/forwarding/confirm/:token', stop = '/v1/forwarding/stop/:token';
   app.get(confirm, async c => {

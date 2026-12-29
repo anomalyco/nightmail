@@ -206,7 +206,7 @@ type SendCall = IdempotentRequest & { runtime: Runtime; db?: DbExecutor; timings
 export const sendCall = (c: Ctx): SendCall => ({ runtime: c.env, ...idempotentRequest(c), timings: c.get('serverTimings') });
 // used is null for an uncharged duplicate of a request that still holds its key.
 export type Principal = { id:string;workspace_id:string;permissions:Actor['permissions'];domains:string[];used:number|null;max_requests:number };
-type Identity = { credential: SQL; authorize: (key: Principal) => Actor } | { actor: Actor };
+type Identity = { credential: SQL; authorize: (key: Principal) => Actor; senderId?: string } | { actor: Actor };
 export type SendReceipt = { id: string; status: 'queued'; simulated: boolean; scheduledAt?: string; screen?: ScreenSummaryValue };
 const SCREEN_RETRY_AFTER_S = 30;
 const BATCH_SCREEN_CONCURRENCY = 4;
@@ -513,9 +513,9 @@ async function admitSends(call: SendCall, body: unknown, out: Outgoing[], identi
   const ids = [...new Set(out.flatMap(m => m.snapshot.attachments))];
   const principal = 'credential' in identity ? sql`SELECT k.*,b.used FROM credential k LEFT JOIN budget b ON true` : sql`SELECT ${identity.actor.keyId}::text AS id,${identity.actor.workspaceId}::text AS workspace_id,
     ${JSON.stringify(identity.actor.permissions)}::jsonb AS permissions,${JSON.stringify(identity.actor.domains)}::jsonb AS domains,0 AS used,0 AS max_requests`;
-  // The child sender the send goes through (senders/gate.ts sendThrough), given to admission and recorded on each email. A key
-  // the statement reads itself is never a child's (auth/keys.ts bearerActor, protocol/relay.ts), so that text stays as it was.
-  const sender = 'actor' in identity ? identity.actor.senderId : undefined;
+  // The child sender the send goes through (senders/gate.ts sendThrough), given to admission and recorded on each email.
+  // The HTTP fast path never reads a child's key (auth/keys.ts bearerActor); SMTP relay passes senderId with a matching SQL guard.
+  const sender = 'actor' in identity ? identity.actor.senderId : identity.senderId;
   const assets = visibleAssets(ids, 'credential' in identity
     ? { workspace: sql`k.workspace_id`, uploader: sql`k.id`, domains: sql`k.domains`, mailboxAccess: sql`k.permissions ? 'manage'` }
     : { workspace: sql`k.workspace_id`, uploader: sql`${identity.actor.tokenId ?? identity.actor.keyId}::text`, domains: sql`k.domains`, mailboxAccess: sql`${!identity.actor.senderBound && actorMailAccess(identity.actor) !== null}::boolean`, ...(identity.actor.senderBound && identity.actor.senderId ? { sender: sql`${identity.actor.senderId}::text` } : {}) });
@@ -694,7 +694,7 @@ export async function checkRelayed(runtime: Runtime, a: Actor, input: RelayedMes
  * the key through `credential` (as a bearer key's request does) and writes the email. Its attachments were uploaded by
  * the key, as POST /v1/attachments would.
  */
-export async function admitRelayed(runtime: Runtime, inputs: RelayedMessage[], credential: SQL, authorize: (key: Principal) => Actor): Promise<SendReceipt[]> {
+export async function admitRelayed(runtime: Runtime, inputs: RelayedMessage[], credential: SQL, authorize: (key: Principal) => Actor, senderId?: string): Promise<SendReceipt[]> {
   // An envelope past SES's 50 recipients arrives in parts (protocol-relay.ts): admitted together, as a batch is.
   const each: Awaited<ReturnType<typeof relayedMessage>>[] = [];
   for (const input of inputs) each.push(await relayedMessage(runtime, input));
@@ -708,7 +708,7 @@ export async function admitRelayed(runtime: Runtime, inputs: RelayedMessage[], c
     const receipt = await admitSends({ runtime, path: '/v1/emails/send' }, batch ? { emails: each.map(e => e.parsed) } : each[0]!.parsed, out, { actor: a }, { batch });
     return 'data' in receipt ? receipt.data : [receipt];
   }
-  const receipt = await admitSends({ runtime, path: '/v1/emails/send' }, batch ? { emails: each.map(e => e.parsed) } : each[0]!.parsed, out, { credential, authorize }, { batch });
+  const receipt = await admitSends({ runtime, path: '/v1/emails/send' }, batch ? { emails: each.map(e => e.parsed) } : each[0]!.parsed, out, { credential, authorize, ...(senderId ? { senderId } : {}) }, { batch });
   return 'data' in receipt ? receipt.data : [receipt];
 }
 // Auth middleware calls this only for ordinary bearer keys, after the request size gate. Malformed inputs, mailbox

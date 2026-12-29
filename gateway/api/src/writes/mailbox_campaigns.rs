@@ -43,6 +43,12 @@ const MAX_METADATA_BYTES: usize = 16_384;
 /// down to 64 levels, so anything near that is left to TypeScript.
 const MAX_METADATA_DEPTH: usize = 32;
 
+/// Delivery-cap bounds matching `api/src/mailbox/inboxes/routes.ts`.
+const MAX_MESSAGES: i64 = 200;
+const MAX_BYTES: i64 = 25 * 1024 * 1024;
+const MAX_PERSISTENT_MESSAGES: i64 = 100_000_000;
+const MAX_PERSISTENT_BYTES: i64 = 1024 * 1024 * 1024 * 1024;
+
 /// A `campaign_templates` row as `reads::content_analytics::StoredTemplate` reads it.
 macro_rules! template_item {
     () => {
@@ -102,22 +108,53 @@ static TEMPLATE_DELETE: Statement = Statement::write(
     "DELETE FROM campaign_templates WHERE workspace_id = $1 AND id = $2",
 );
 
+/// updateInbox's pre-read when `send` or `limits` is supplied, to refuse sandbox sends and over-cap temporary limits.
+static INBOX_KIND: Statement = Statement::write(
+    "write_w4_inbox_kind",
+    &[Type::TEXT, Type::TEXT],
+    concat!(
+        "SELECT b.create_request->>'type' AS kind, b.retention_mode FROM mailboxes b WHERE ",
+        agent_inbox!(),
+    ),
+);
+
 /// updateInbox's statement without its audit CTE (`record_audit` writes that row in the same transaction):
-/// `$3` name, `$4` metadata as JavaScript's `JSON.stringify` writes it, `$5` expiresAt. A new expiry moves
-/// `delete_after` with it and the keys made with the inbox follow.
+/// `$3` name, `$4` metadata as JavaScript's `JSON.stringify` writes it, `$5` expiresAt, `$6`/`$7` send toggle,
+/// `$8`/`$9` quota_messages, `$10`/`$11` quota_bytes, `$12` whether supplied limits fit a temporary inbox.
+/// A new expiry moves `delete_after` with it and the keys made with the inbox follow.
 static INBOX_UPDATE: Statement = Statement::write(
     "write_w4_inbox_update",
-    &[Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
+    &[
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::BOOL,
+        Type::BOOL,
+        Type::BOOL,
+        Type::INT4,
+        Type::BOOL,
+        Type::INT8,
+        Type::BOOL,
+    ],
     concat!(
         "WITH before AS (SELECT b.id, b.delete_after, b.retention_mode FROM mailboxes b WHERE ",
         agent_inbox!(),
         " FOR UPDATE), changed AS (UPDATE mailboxes b SET display_name = coalesce($3::text, display_name), \
          metadata = coalesce($4::jsonb, metadata), \
          delete_after = b.delete_after - b.expires_at + coalesce($5::timestamptz, b.expires_at), \
-         expires_at = coalesce($5::timestamptz, b.expires_at) FROM before o \
+         expires_at = coalesce($5::timestamptz, b.expires_at), \
+         send_limits = CASE WHEN $6::boolean THEN jsonb_set(coalesce(b.send_limits, '{}'::jsonb), '{perDay}', \
+         to_jsonb(CASE WHEN $7::boolean THEN CASE WHEN coalesce((b.send_limits->>'perDay')::int, 0) > 0 \
+         THEN (b.send_limits->>'perDay')::int ELSE 20 END ELSE 0 END)) ELSE b.send_limits END, \
+         quota_messages = CASE WHEN $8::boolean THEN $9::int ELSE b.quota_messages END, \
+         quota_bytes = CASE WHEN $10::boolean THEN $11::bigint ELSE b.quota_bytes END FROM before o \
          WHERE b.id = o.id AND b.workspace_id = $1 \
          AND ($5::timestamptz IS NULL OR b.retention_mode = 'ephemeral') \
          AND ($5::timestamptz IS NULL OR $5::timestamptz BETWEEN now() AND b.created_at + interval '30 days') \
+         AND (NOT ($6::boolean AND $7::boolean) OR b.create_request->>'type' IS DISTINCT FROM 'sandbox') \
+         AND ($12::boolean OR b.retention_mode = 'forever') \
          RETURNING b.*), \
          keys AS (UPDATE mailbox_keys k SET expires_at = CASE WHEN k.expires_at = o.delete_after THEN b.delete_after \
          ELSE least(k.expires_at, b.delete_after) END FROM changed b JOIN before o ON o.id = b.id \
@@ -183,6 +220,7 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
         &TEMPLATE_LOCK,
         &TEMPLATE_LINKS_DELETE,
         &TEMPLATE_DELETE,
+        &INBOX_KIND,
         &INBOX_UPDATE,
         &INBOX_END,
         &FOLDER_EDIT,
@@ -209,12 +247,20 @@ impl Idempotency {
     }
 }
 
+/// updateInbox's `limits`: `None` leaves the cap unchanged, `Some(None)` clears it (persistent only).
+struct LimitsPatch {
+    messages: Option<Option<i32>>,
+    bytes: Option<Option<i64>>,
+}
+
 /// updateInbox's body: only supplied fields change.
 pub(crate) struct InboxPatch {
     name: Option<String>,
     /// `JSON.stringify(q.metadata)`.
     metadata: Option<String>,
     expires_at: Option<String>,
+    send_enabled: Option<bool>,
+    limits: Option<LimitsPatch>,
     /// `Object.keys(q)`, in the schema's order.
     fields: Vec<&'static str>,
 }
@@ -332,10 +378,10 @@ fn template_create(body: &[u8], idempotency_key: Option<&str>) -> Option<Command
 }
 
 /// updateInbox's body: `name` of at most 200 characters, `metadata` an object of at most 16 KiB as JavaScript
-/// writes it, `expiresAt` a UTC `Z` time.
+/// writes it, `expiresAt` a UTC `Z` time, optional `send` (`{ enabled }`) and `limits` (`{ messages?, bytes? }`).
 fn inbox_patch(body: &[u8]) -> Option<InboxPatch> {
     let raw = json_body(body)?;
-    let supplied = members(&raw, &["name", "metadata", "expiresAt"])?;
+    let supplied = members(&raw, &["name", "metadata", "expiresAt", "send", "limits"])?;
     let mut fields = Vec::new();
     let name = match supplied.get("name") {
         Some(value) => {
@@ -378,10 +424,51 @@ fn inbox_patch(body: &[u8]) -> Option<InboxPatch> {
         }
         None => None,
     };
+    let send_enabled = match supplied.get("send") {
+        Some(value) => {
+            let send = members(value, &["enabled"])?;
+            let enabled = send.get("enabled")?.as_bool()?;
+            fields.push("send");
+            Some(enabled)
+        }
+        None => None,
+    };
+    let limits = match supplied.get("limits") {
+        Some(value) => {
+            let caps = members(value, &["messages", "bytes"])?;
+            let messages = match caps.get("messages") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(v) => {
+                    let n = v.as_i64()?;
+                    if !(1..=MAX_PERSISTENT_MESSAGES).contains(&n) {
+                        return None;
+                    }
+                    Some(Some(i32::try_from(n).ok()?))
+                }
+            };
+            let bytes = match caps.get("bytes") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(v) => {
+                    let n = v.as_i64()?;
+                    if !(1..=MAX_PERSISTENT_BYTES).contains(&n) {
+                        return None;
+                    }
+                    Some(Some(n))
+                }
+            };
+            fields.push("limits");
+            Some(LimitsPatch { messages, bytes })
+        }
+        None => None,
+    };
     Some(InboxPatch {
         name,
         metadata,
         expires_at,
+        send_enabled,
+        limits,
         fields,
     })
 }
@@ -789,6 +876,68 @@ async fn update_inbox(
     patch: &InboxPatch,
 ) -> Result<WriteOk, Failure> {
     let workspace = key.row.workspace_id.as_str();
+    let has_send = patch.send_enabled.is_some();
+    let send_enabled = patch.send_enabled.unwrap_or(false);
+    let has_msg = patch
+        .limits
+        .as_ref()
+        .is_some_and(|caps| caps.messages.is_some());
+    let msg_limit: Option<i32> = patch
+        .limits
+        .as_ref()
+        .and_then(|caps| caps.messages.flatten());
+    let has_byte = patch
+        .limits
+        .as_ref()
+        .is_some_and(|caps| caps.bytes.is_some());
+    let byte_limit: Option<i64> = patch.limits.as_ref().and_then(|caps| caps.bytes.flatten());
+    let msg_fits_temp = !has_msg || msg_limit.is_some_and(|n| i64::from(n) <= MAX_MESSAGES);
+    let byte_fits_temp = !has_byte || byte_limit.is_some_and(|n| n <= MAX_BYTES);
+    let fits_temp = msg_fits_temp && byte_fits_temp;
+    if has_send || patch.limits.is_some() {
+        let found = tx
+            .query(&INBOX_KIND, &[&workspace, &id])
+            .await
+            .map_err(map_db_error)?;
+        let Some(current) = found.first() else {
+            return Err(absent());
+        };
+        let kind: Option<String> = column(current, "kind")?;
+        let retention_mode: String = column(current, "retention_mode")?;
+        if has_send && send_enabled && kind.as_deref() == Some("sandbox") {
+            let mut failure = Failure::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "SANDBOX_ONLY",
+                "Sandbox inboxes cannot send.",
+            );
+            failure.field = Some("send");
+            return Err(failure);
+        }
+        if patch.limits.is_some() && retention_mode != "forever" {
+            if !msg_fits_temp {
+                let mut failure = Failure::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "VALIDATION_FAILED",
+                    format!(
+                        "Temporary and sandbox inboxes allow limits.messages from 1 to {MAX_MESSAGES}."
+                    ),
+                );
+                failure.field = Some("limits.messages");
+                return Err(failure);
+            }
+            if !byte_fits_temp {
+                let mut failure = Failure::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "VALIDATION_FAILED",
+                    format!(
+                        "Temporary and sandbox inboxes allow limits.bytes from 1 to {MAX_BYTES}."
+                    ),
+                );
+                failure.field = Some("limits.bytes");
+                return Err(failure);
+            }
+        }
+    }
     let rows = tx
         .query(
             &INBOX_UPDATE,
@@ -798,6 +947,13 @@ async fn update_inbox(
                 &patch.name,
                 &patch.metadata,
                 &patch.expires_at,
+                &has_send,
+                &send_enabled,
+                &has_msg,
+                &msg_limit,
+                &has_byte,
+                &byte_limit,
+                &fits_temp,
             ],
         )
         .await
@@ -830,6 +986,22 @@ async fn update_inbox(
     }
     if let Some(expires_at) = &patch.expires_at {
         after.insert("expiresAt".to_owned(), Value::String(expires_at.clone()));
+    }
+    if let Some(enabled) = patch.send_enabled {
+        after.insert("send".to_owned(), Value::Bool(enabled));
+    }
+    if let Some(caps) = &patch.limits {
+        let mut obj = Map::new();
+        if let Some(messages) = caps.messages {
+            obj.insert(
+                "messages".to_owned(),
+                messages.map_or(Value::Null, |n| json!(n)),
+            );
+        }
+        if let Some(bytes) = caps.bytes {
+            obj.insert("bytes".to_owned(), bytes.map_or(Value::Null, |n| json!(n)));
+        }
+        after.insert("limits".to_owned(), Value::Object(obj));
     }
     let summary = json!({ "after": after, "fields": patch.fields });
     record_audit(
@@ -1033,6 +1205,18 @@ mod tests {
                 && patch.expires_at.as_deref() == Some("2026-12-18T00:00:00Z")
         }));
         assert!(inbox_patch(b"{}").is_some_and(|patch| patch.fields.is_empty()));
+        let tuned =
+            inbox_patch(br#"{"limits":{"messages":5000,"bytes":null},"send":{"enabled":true}}"#);
+        assert!(tuned.as_ref().is_some_and(|patch| {
+            patch.fields == ["send", "limits"]
+                && patch.send_enabled == Some(true)
+                && patch.limits.as_ref().is_some_and(|caps| {
+                    caps.messages == Some(Some(5000)) && caps.bytes == Some(None)
+                })
+        }));
+        assert!(inbox_patch(br#"{"send":{}}"#).is_none());
+        assert!(inbox_patch(br#"{"send":{"enabled":true,"perDay":5}}"#).is_none());
+        assert!(inbox_patch(br#"{"limits":{"messages":100000001}}"#).is_none());
         let deep = format!(
             r#"{{"metadata":{}1{}}}"#,
             r#"{"a":"#.repeat(MAX_METADATA_DEPTH + 1),

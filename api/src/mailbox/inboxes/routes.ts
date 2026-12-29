@@ -22,19 +22,27 @@ import {registerInboxPasswords} from './passwords.js';
 import { replyText } from '../store.js';
 import { productName, secretPrefixes, shownPrefix } from '../../brand.js';
 import { claimMxHost } from '../../domains/hosted.js';
+import { expectedMx } from '../dns.js';
 
 // Agent inboxes: `mailboxes` rows with kind='inbox'. One SQL function creates them; ingest and the
 // hourly sweep share the store and retention functions in migration 107.
 
 const MAX_MESSAGES = 200, MAX_BYTES = 25 * 1024 * 1024;
+const MAX_PERSISTENT_MESSAGES = 100_000_000, MAX_PERSISTENT_BYTES = 1024 ** 4;
 const metadata = z.record(z.string(), z.unknown()).refine(x => Buffer.byteLength(JSON.stringify(x)) <= 16384, 'Metadata exceeds 16 KiB')
   .describe('Your own JSON, up to 16 KiB. Returned as is.');
 const permissions = z.array(z.enum(['read', 'modify', 'send'])).min(1).max(3)
   .describe('read: list and read mail. modify: mark read, simulate, delete the inbox. send: reply (needs send.enabled).');
 const limits = z.object({
-  messages: z.number().int().min(1).max(MAX_MESSAGES).default(MAX_MESSAGES).describe('Messages delivered before new mail is held. At most 200.'),
-  bytes: z.number().int().min(1).max(MAX_BYTES).default(MAX_BYTES).describe('Stored bytes before new mail is held. At most 25 MiB.'),
+  messages: z.number().int().min(1).max(MAX_PERSISTENT_MESSAGES).nullable().optional().describe('Messages delivered before new mail is held. Persistent inboxes: 1–100,000,000, or null for no cap (omitted is uncapped on create, unchanged on update). Ephemeral and sandbox inboxes: 1–200 (default 200).'),
+  bytes: z.number().int().min(1).max(MAX_PERSISTENT_BYTES).nullable().optional().describe('Stored bytes before new mail is held. Persistent inboxes: 1–1,099,511,627,776 (1 TiB), or null for no cap (omitted is uncapped on create, unchanged on update). Ephemeral and sandbox inboxes: 1–26,214,400 (25 MiB, default 25 MiB).'),
 }).strict();
+function assertTemporaryLimits(value: z.infer<typeof limits>) {
+  if (value.messages === null || (value.messages !== undefined && value.messages > MAX_MESSAGES))
+    throw new ApiError(422, 'VALIDATION_FAILED', `Temporary and sandbox inboxes allow limits.messages from 1 to ${MAX_MESSAGES}.`, 'limits.messages');
+  if (value.bytes === null || (value.bytes !== undefined && value.bytes > MAX_BYTES))
+    throw new ApiError(422, 'VALIDATION_FAILED', `Temporary and sandbox inboxes allow limits.bytes from 1 to ${MAX_BYTES}.`, 'limits.bytes');
+}
 const type = z.enum(['ephemeral', 'sandbox', 'persistent'])
   .describe('persistent: a real address kept until explicitly deleted. ephemeral: a real address on one of your active receiving domains. sandbox: an address on a .invalid host that receives nothing from the internet; fill it with POST /v1/inboxes/{id}/simulate.');
 const create = z.object({
@@ -42,15 +50,15 @@ const create = z.object({
   ttlSeconds: z.number().int().min(60).max(2592000).default(86400).describe('Lifetime before the inbox expires: 60 seconds to 30 days. Default 24 hours.'),
   graceHours: z.number().int().min(0).max(168).default(24).describe('Hours after expiry during which new mail is still stored but held, before everything is erased. 0–168, default 24.'),
   domain: z.string().max(253).toLowerCase().optional().describe('Receiving host for the address, such as reply.acme.com. Default: the workspace’s oldest active receiving host.'),
-  localPart: z.string().max(64).regex(/^[a-z0-9](?:[a-z0-9_-]|\.(?!\.|$))*$/).nullish().describe('Admin REST only; provisioning keys and MCP must omit this. Default: 10 random characters, which nobody can guess.'),
+  localPart: z.string().trim().toLowerCase().max(64).regex(/^[a-z0-9](?:[a-z0-9_-]|\.(?!\.|$))*$/).nullish().describe('Workspace admin (or an MCP manage approval with receiving consent) only; provisioning keys and temporary agent tokens must omit this. Trimmed and lowercased. Default: 10 random characters, which nobody can guess.'),
   name: z.string().max(200).optional().describe('A label for the dashboard and lists. Replies use it as the From display name.'),
   metadata: metadata.default({}),
   clientId: z.string().min(1).max(200).optional().describe('Idempotency key. Repeating a create with the same clientId and body returns the same inbox (200, without the key secret); a different body is a 409.'),
-  limits: limits.optional().describe('Optional delivery caps. Temporary inboxes default to 200 messages and 25 MiB; persistent inboxes have no default delivery cap. Held mail is stored and readable, never dropped.'),
+  limits: limits.optional().describe('Optional delivery caps. Temporary and sandbox inboxes default to (and cap at) 200 messages and 25 MiB; persistent inboxes leave omitted fields uncapped (null) and allow up to 100,000,000 messages and 1 TiB. Held mail is stored and readable, never dropped.'),
   send: z.object({
-    enabled: z.boolean().default(false).describe('Allow replies through POST /v1/inbound/threads/{threadId}/reply.'),
+    enabled: z.boolean().optional().describe('Allow replies through POST /v1/inbound/threads/{threadId}/reply (and starting threads from a persistent inbox for a workspace admin). Defaults to true for persistent and ephemeral inboxes when the caller can send, and false for sandbox inboxes or keys without send permission.'),
     perDay: z.number().int().min(1).max(20).default(20).openapi({ deprecated: true, description: 'Deprecated and not enforced: replies have no daily cap. Accepted for compatibility.' }),
-  }).strict().default({ enabled: false, perDay: 20 }).describe('Replies only go to people who wrote to this inbox, within the loop guards and the workspace’s sending limits. Sandbox inboxes never send.'),
+  }).strict().optional().describe('Replies only go to people who wrote to this inbox, within the loop guards and the workspace’s sending limits. Sandbox inboxes never send.'),
   credential: z.object({ name: z.string().min(1).max(100), permissions }).strict().optional()
     .describe('Also create a key that can use only this inbox. Its secret is returned once and it expires with the inbox. Use it as a bearer token for this API or hosted MCP.'),
 }).strict();
@@ -71,7 +79,7 @@ const Inbox = z.object({
   deleteAfter: z.string().nullable().describe('When the inbox, its mail and its keys are erased.'),
   retention: z.object({mode:z.enum(['forever','ephemeral'])}),
   limits: z.object({messages:z.number().nullable(),bytes:z.number().nullable()}),
-  send: z.object({ enabled: z.boolean(), perDay: z.number().openapi({ deprecated: true, description: 'Deprecated and not enforced: replies have no daily cap. The value set at creation.' }), replyOnly: z.literal(true).describe('An inbox key only replies, to people who wrote to the inbox. A workspace owner or admin, or an unrestricted manage key, can also start threads from a persistent inbox created with send.enabled.') }),
+  send: z.object({ enabled: z.boolean(), perDay: z.number().openapi({ deprecated: true, description: 'Deprecated and not enforced: replies have no daily cap. The value set at creation.' }), replyOnly: z.literal(true).describe('An inbox key only replies, to people who wrote to the inbox. A workspace owner or admin, or an unrestricted manage key, can also start threads from a persistent inbox with send.enabled.') }),
   usage: z.object({
     messages: z.number().describe('Messages stored, including held ones.'), bytes: z.number().describe('Bytes stored, including held mail.'),
     held: z.number().describe('Messages stored but not delivered (over a limit or after expiry). List them with include=held.'),
@@ -125,7 +133,7 @@ const stored = sql`coalesce(${receiptOf(sql`r.committed_at`)}, m.created_at) AS 
   ${receiptOf(sql`round(extract(epoch FROM coalesce(r.committed_at, r.processed_at) - r.created_at) * 1000)::int`)} AS processing_ms`;
 const randomLocal = () => Array.from(crypto.getRandomValues(new Uint8Array(10)), b => 'abcdefghijklmnopqrstuvwxyz234567'[b & 31]).join('');
 
-type CreateResult = { error?: string; domain?: string; domainId?: string; mx?: string; replay: boolean; inbox: Box };
+type CreateResult = { error?: string; domain?: string; domainId?: string; mx?: string; replay: boolean; inbox: Box; receiving?: { domainId: string; host: string; status: 'waiting_for_mx' | 'provisioning'; region: string } };
 /** What already holds an address in the workspace, for ADDRESS_TAKEN: its mailbox, whether that is an agent inbox, and the
  *  mailbox's own address when this one is an alias or the address it replies as. */
 type Holder = { id: string; kind: 'inbox' | 'address'; address: string; how: 'primary' | 'alias' | 'public' };
@@ -202,33 +210,55 @@ function project(row: Row, extract?: string) {
     text: p.text,
   };
 }
+function resolveCreateLimits(kind: z.infer<typeof type>, raw: z.infer<typeof limits> | undefined) {
+  if (kind === 'persistent') return raw ? { messages: raw.messages ?? null, bytes: raw.bytes ?? null } : undefined;
+  if (raw) assertTemporaryLimits(raw);
+  return { messages: raw?.messages ?? MAX_MESSAGES, bytes: raw?.bytes ?? MAX_BYTES };
+}
+function prepareCreateInbox(c: Ctx, v: MailboxAccess, input: z.infer<typeof create>) {
+  const caller = c.get('actor'), grantId = caller?.grantId ?? v.grantId;
+  const manageAddress = v.admin && (!grantId || (Boolean(caller?.receivingConsent) && caller?.role !== 'member' && caller?.credential !== 'agentToken'));
+  if (input.type === 'persistent' && !v.admin) throw denied('ADMIN_REQUIRED', 'Creating a persistent inbox requires workspace management permission.', { permission: 'inboxes', level: 'write', scope: 'workspace' });
+  if (input.type === 'persistent' && (input.ttlSeconds !== 86400 || input.graceHours !== 24)) throw new ApiError(422, 'VALIDATION_FAILED', 'A persistent inbox has no lease or grace period.');
+  const resolvedLimits = resolveCreateLimits(input.type, input.limits);
+  if (input.credential && caller?.agentSetup) throw agentCredentialRefusal();
+  if (input.credential && grantId) throw new ApiError(422, 'USE_INBOX_CONNECTION', 'An MCP approval can’t create an inbox key with the inbox. Create the inbox, then call createInboxConnection for its key.');
+  if (input.localPart && !manageAddress) throw denied('PERMISSION_DENIED', 'This credential must omit localPart and use a generated address.', { permission: 'inboxes', level: 'write', scope: 'workspace', credential: 'notDelegated' }, 'localPart');
+  if (!inboxStoreReady(c.env)) throw new ApiError(503, 'INBOXES_UNAVAILABLE', 'Agent inboxes are not enabled on this deployment yet.');
+  const canSend = v.admin || v.permissions.includes('send');
+  const send = { enabled: input.send?.enabled ?? (input.type !== 'sandbox' && canSend), perDay: input.send?.perDay ?? 20 };
+  const missing = [...(send.enabled ? ['send'] as const : []), ...(input.credential?.permissions ?? [])].filter(p => !v.permissions.includes(p));
+  if (!v.admin && missing.length) throw denied('PERMISSION_DENIED', `This key cannot grant ${[...new Set(missing)].join(', ')} permission it does not have.`, missing[0] === 'send' ? { permission: 'sendEmail', level: 'on' } : { permission: 'receivedMail', level: missing[0] === 'read' ? 'read' : 'write' });
+  if (input.credential?.permissions.includes('send') && !send.enabled) throw new ApiError(422, 'VALIDATION_FAILED', 'A key with send permission needs send.enabled: true.', 'credential.permissions');
+  if (input.type === 'sandbox' && (input.domain || input.localPart || send.enabled)) throw new ApiError(422, 'SANDBOX_ONLY', 'Sandbox inboxes get a generated .invalid address and cannot send: omit domain, localPart and send.');
+  return { manageAddress, send, resolvedLimits };
+}
+async function pendingReceiving(c: Ctx, workspaceId: string, rec: CreateResult['receiving']) {
+  if (!rec) return undefined;
+  return { domainId: rec.domainId, host: rec.host, status: rec.status, dns: [expectedMx(rec.host, rec.region, await claimMxHost(c.env, workspaceId, rec.domainId))] };
+}
 export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission) => MailboxAccess) {
   registerInboxFolders(app,access);
   registerInboxPasswords(app,access);
   const created = Inbox.extend({
     credential: z.object({ id: z.string(), secret: z.string().describe('Shown once. A bearer token for this API and hosted MCP.'), permissions, expiresAt: z.string().nullable() }).optional(),
+    receiving: z.object({
+      domainId: z.string().describe('The domain the inbox is on.'),
+      host: z.string().describe('Where the inbox receives.'),
+      status: z.enum(['waiting_for_mx', 'provisioning']).describe('The host’s receiving status now; mail arrives once its MX record is active.'),
+      dns: z.array(z.object({ type: z.literal('MX'), name: z.string(), value: z.string(), priority: z.number() })).describe('The MX record to publish at the host.'),
+    }).optional().describe('Present when a persistent inbox is created on a receiving host whose MX record is not active yet.'),
   }).openapi('CreatedInbox');
   app.openapi(createRoute({
     ...meta, method: 'post', path: base, operationId: 'createInbox', summary: 'Create an agent inbox',
-    description: 'Creates an inbox with a fresh address. Set type=persistent for forever retention (no lease or default per-inbox cap; workspace manage permission). The default is an expiring inbox on one of the workspace’s active receiving domains, or a sandbox inbox that needs no DNS. Then wait for mail with GET /v1/inboxes/{id}/messages?wait=30 (or the SDK’s waitForMessage). Needs a workspace admin or a key with create permission. Limits: 60 creates per minute and 50,000 retained inboxes (including grace and pending erasure) per workspace. Errors: RECEIVING_DOMAIN_REQUIRED and RECEIVING_NOT_ACTIVE name the DNS step to take; ADDRESS_TAKEN, ADDRESS_RETIRED, EPHEMERAL_INBOX_LIMIT, INBOX_CREATE_RATE (with Retry-After) and IDEMPOTENCY_CONFLICT.',
+    description: 'Creates an inbox with a fresh address. Set type=persistent for forever retention (no lease or default per-inbox cap; workspace manage permission; may also be created while a receiving host is waiting for its MX record, returning receiving with the record to publish). The default is an expiring inbox on one of the workspace’s active receiving domains, or a sandbox inbox that needs no DNS. Then wait for mail with GET /v1/inboxes/{id}/messages?wait=30 (or the SDK’s waitForMessage). Needs a workspace admin or a key with create permission. Limits: 60 creates per minute and 50,000 retained inboxes (including grace and pending erasure) per workspace. Errors: RECEIVING_DOMAIN_REQUIRED and RECEIVING_NOT_ACTIVE name the DNS step to take; ADDRESS_TAKEN, ADDRESS_RETIRED, EPHEMERAL_INBOX_LIMIT, INBOX_CREATE_RATE (with Retry-After) and IDEMPOTENCY_CONFLICT.',
     request: { body: json(create) }, responses: { 200: response(Inbox), 201: response(created), ...errors },
   }), async c => {
     const v = access(c, 'create'), input = c.req.valid('json');
-    const grantId = c.get('actor')?.grantId ?? v.grantId;
-    const manageAddress = v.admin && !grantId;
-    if(input.type==='persistent'&&!v.admin) throw denied('ADMIN_REQUIRED','Creating a persistent inbox requires workspace management permission.',{ permission: 'inboxes', level: 'write', scope: 'workspace' });
-    if(input.type==='persistent'&&(input.ttlSeconds!==86400||input.graceHours!==24))throw new ApiError(422,'VALIDATION_FAILED','A persistent inbox has no lease or grace period.');
-    if (input.credential && c.get('actor')?.agentSetup) throw agentCredentialRefusal();
-    if(input.credential&&grantId)throw new ApiError(422,'USE_INBOX_CONNECTION','An MCP approval can’t create an inbox key with the inbox. Create the inbox, then call createInboxConnection for its key.');
-    if (input.localPart && !manageAddress) throw denied('PERMISSION_DENIED','This credential must omit localPart and use a generated address.',{ permission: 'inboxes', level: 'write', scope: 'workspace', credential: 'notDelegated' },'localPart');
-    if (!inboxStoreReady(c.env)) throw new ApiError(503, 'INBOXES_UNAVAILABLE', 'Agent inboxes are not enabled on this deployment yet.');
-    const missing = [...(input.send.enabled ? ['send'] as const : []), ...(input.credential?.permissions ?? [])].filter(p => !v.permissions.includes(p));
-    if (!v.admin && missing.length) throw denied('PERMISSION_DENIED', `This key cannot grant ${[...new Set(missing)].join(', ')} permission it does not have.`, missing[0] === 'send' ? { permission: 'sendEmail', level: 'on' } : { permission: 'receivedMail', level: missing[0] === 'read' ? 'read' : 'write' });
-    if (input.credential?.permissions.includes('send') && !input.send.enabled) throw new ApiError(422, 'VALIDATION_FAILED', 'A key with send permission needs send.enabled: true.', 'credential.permissions');
-    if (input.type === 'sandbox' && (input.domain || input.localPart || input.send.enabled)) throw new ApiError(422, 'SANDBOX_ONLY', 'Sandbox inboxes get a generated .invalid address and cannot send: omit domain, localPart and send.');
+    const { manageAddress, send, resolvedLimits } = prepareCreateInbox(c, v, input);
     const secret = input.credential ? randomSecret(secretPrefixes.addressKey) : null, credential = secret ? { id: id('mbk'), hash: await digest(secret), prefix: shownPrefix(secret) } : undefined;
     const p = {
-      wid: v.workspaceId, actor: v.keyId, admin: v.admin, manageAddress, hosted: c.env.config.multiTenant, id: id('mbx'), input:{...input,limits:input.limits??(input.type==='persistent'?undefined:{messages:MAX_MESSAGES,bytes:MAX_BYTES})}, key: credential,
+      wid: v.workspaceId, actor: v.keyId, admin: v.admin, manageAddress, hosted: c.env.config.multiTenant, id: id('mbx'), input:{...input,send,limits:resolvedLimits}, key: credential,
       mxRegion: c.env.config.mxInbound?.region,
       sandboxHost: input.type === 'sandbox' ? `${(await digest(v.workspaceId)).slice(0, 24)}.sandbox.invalid` : undefined,
       locals: input.localPart ? [input.localPart] : [randomLocal(), randomLocal(), randomLocal()],
@@ -237,7 +267,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
     const made = sql`SELECT create_managed_inbox(${JSON.stringify(p)}::jsonb) AS r`;
     const { r } = (await c.env.db.execute<{ r: CreateResult }>(input.type !== 'persistent' ? made : sql`WITH made AS MATERIALIZED (${made}),
       audit AS (${auditInsert(auditContext(c), { action: 'inbox.create', workspaceId: v.workspaceId, target: { type: 'inbox', id: sql`made.r->'inbox'->>'id'` }, after: sql`jsonb_build_object('type','persistent','address',made.r->'inbox'->>'address','name',made.r->'inbox'->>'name')`,
-        details: { inboxKey: input.credential ? { name: input.credential.name, permissions: input.credential.permissions } : undefined, send: input.send.enabled } }, { from: sql`made`, where: sql`made.r->>'error' IS NULL AND NOT coalesce((made.r->>'replay')::boolean,false)` })})
+        details: { inboxKey: input.credential ? { name: input.credential.name, permissions: input.credential.permissions } : undefined, send: send.enabled } }, { from: sql`made`, where: sql`made.r->>'error' IS NULL AND NOT coalesce((made.r->>'replay')::boolean,false)` })})
       SELECT r FROM made`)).rows[0]!;
     if (r.error) {
       if (r.error === 'INBOX_CREATE_RATE') c.header('Retry-After', String(60 - new Date().getUTCSeconds()));
@@ -247,7 +277,8 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
       throw createError(r, input, r.error === 'ADDRESS_TAKEN' && input.localPart && r.domain ? await holderOf(c.env.db, v.workspaceId, `${input.localPart}@${r.domain}`.toLowerCase()) : null);
     }
     if (r.replay) return c.json(r.inbox, 200);
-    return c.json({ ...r.inbox, ...(credential && secret ? { credential: { id: credential.id, secret, permissions: input.credential!.permissions, expiresAt: r.inbox.deleteAfter } } : {}) }, 201);
+    const receiving = await pendingReceiving(c, v.workspaceId, r.receiving);
+    return c.json({ ...r.inbox, ...(credential && secret ? { credential: { id: credential.id, secret, permissions: input.credential!.permissions, expiresAt: r.inbox.deleteAfter } } : {}), ...(receiving ? { receiving } : {}) }, 201);
   });
   const INBOX_LIST_READ = 5;
   app.openapi(createRoute({
@@ -291,20 +322,36 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
     return c.json(row.box, 200);
   });
   app.openapi(createRoute({
-    ...meta, method: 'patch', path: item, operationId: 'updateInbox', summary: 'Rename an inbox or change its expiry',
-    description: 'Only supplied fields change. expiresAt may be between now and 30 days after creation; deleteAfter moves with it, keeping the grace period.',
-    request: { params, body: json(z.object({ name: z.string().max(200).optional(), metadata: metadata.optional(), expiresAt: z.iso.datetime().optional() }).strict()) },
+    ...meta, method: 'patch', path: item, operationId: 'updateInbox', summary: 'Update an inbox',
+    description: 'Only supplied fields change. expiresAt may be between now and 30 days after creation; deleteAfter moves with it, keeping the grace period. Changing send or limits requires workspace management permission (inbox-scoped keys cannot enable sending or change their own quota).',
+    request: { params, body: json(z.object({
+      name: z.string().max(200).optional(),
+      metadata: metadata.optional(),
+      expiresAt: z.iso.datetime().optional(),
+      send: z.object({ enabled: z.boolean() }).strict().optional().describe('Workspace admin only: turn sending on or off for a persistent or ephemeral inbox. Sandbox inboxes cannot send.'),
+      limits: limits.optional().describe('Workspace admin only: update delivery caps. On persistent inboxes, pass null to clear a cap; omitted fields stay unchanged. Ephemeral and sandbox inboxes stay capped at 200 messages and 25 MiB.'),
+    }).strict()) },
     responses: { 200: response(Inbox), ...errors },
   }), async c => {
     const v = access(c, 'modify'), { id } = c.req.valid('param'), q = c.req.valid('json');
-    const row = (await c.env.db.execute<{ retention_mode: string; updated: boolean; box: Box | null }>(
-      sql`WITH before AS (SELECT b.id,b.delete_after,b.retention_mode FROM mailboxes b WHERE ${agentInbox(v)} AND b.id=${id} FOR UPDATE), changed AS (UPDATE mailboxes b SET display_name=coalesce(${q.name ?? null},display_name),metadata=coalesce(${q.metadata ? JSON.stringify(q.metadata) : null}::jsonb,metadata),delete_after=b.delete_after-b.expires_at+coalesce(${q.expiresAt ?? null}::timestamptz,b.expires_at),expires_at=coalesce(${q.expiresAt ?? null}::timestamptz,b.expires_at) FROM before o WHERE b.id=o.id AND b.workspace_id=${v.workspaceId} AND (${q.expiresAt ?? null}::timestamptz IS NULL OR b.retention_mode='ephemeral') AND (${q.expiresAt ?? null}::timestamptz IS NULL OR ${q.expiresAt ?? null}::timestamptz BETWEEN now() AND b.created_at+interval '30 days') RETURNING b.*), keys AS (UPDATE mailbox_keys k SET expires_at=CASE WHEN k.expires_at=o.delete_after THEN b.delete_after ELSE least(k.expires_at,b.delete_after) END FROM changed b JOIN before o ON o.id=b.id
+    const hasSend = q.send !== undefined, sendEnabled = q.send?.enabled ?? false;
+    const hasMsgLimit = q.limits?.messages !== undefined, hasByteLimit = q.limits?.bytes !== undefined;
+    if (hasSend && !v.admin) throw denied('ADMIN_REQUIRED', 'Changing whether an inbox can send requires workspace management permission.', { permission: 'inboxes', level: 'write', scope: 'workspace' }, 'send');
+    if (q.limits !== undefined && !v.admin) throw denied('ADMIN_REQUIRED', 'Changing inbox limits requires workspace management permission.', { permission: 'inboxes', level: 'write', scope: 'workspace' }, 'limits');
+    const msgFitsTemp = !hasMsgLimit || (q.limits!.messages !== null && q.limits!.messages! <= MAX_MESSAGES);
+    const byteFitsTemp = !hasByteLimit || (q.limits!.bytes !== null && q.limits!.bytes! <= MAX_BYTES);
+    const row = (await c.env.db.execute<{ type: string | null; retention_mode: string; updated: boolean; box: Box | null }>(
+      sql`WITH before AS (SELECT b.id,b.delete_after,b.retention_mode,b.create_request->>'type' AS type FROM mailboxes b WHERE ${agentInbox(v)} AND b.id=${id} FOR UPDATE), changed AS (UPDATE mailboxes b SET display_name=coalesce(${q.name ?? null},b.display_name),metadata=coalesce(${q.metadata ? JSON.stringify(q.metadata) : null}::jsonb,b.metadata),delete_after=b.delete_after-b.expires_at+coalesce(${q.expiresAt ?? null}::timestamptz,b.expires_at),expires_at=coalesce(${q.expiresAt ?? null}::timestamptz,b.expires_at),send_limits=CASE WHEN ${hasSend}::boolean THEN jsonb_set(coalesce(b.send_limits,'{}'::jsonb),'{perDay}',to_jsonb(CASE WHEN ${sendEnabled}::boolean THEN CASE WHEN coalesce((b.send_limits->>'perDay')::int,0)>0 THEN (b.send_limits->>'perDay')::int ELSE 20 END ELSE 0 END)) ELSE b.send_limits END,quota_messages=CASE WHEN ${hasMsgLimit}::boolean THEN ${q.limits?.messages ?? null}::int ELSE b.quota_messages END,quota_bytes=CASE WHEN ${hasByteLimit}::boolean THEN ${q.limits?.bytes ?? null}::bigint ELSE b.quota_bytes END FROM before o WHERE b.id=o.id AND b.workspace_id=${v.workspaceId} AND (${q.expiresAt ?? null}::timestamptz IS NULL OR b.retention_mode='ephemeral') AND (${q.expiresAt ?? null}::timestamptz IS NULL OR ${q.expiresAt ?? null}::timestamptz BETWEEN now() AND b.created_at+interval '30 days') AND (NOT ${hasSend && sendEnabled}::boolean OR b.create_request->>'type' IS DISTINCT FROM 'sandbox') AND (${msgFitsTemp && byteFitsTemp}::boolean OR b.retention_mode='forever') RETURNING b.*), keys AS (UPDATE mailbox_keys k SET expires_at=CASE WHEN k.expires_at=o.delete_after THEN b.delete_after ELSE least(k.expires_at,b.delete_after) END FROM changed b JOIN before o ON o.id=b.id
           WHERE k.workspace_id=b.workspace_id AND k.inbox_id=b.id AND k.expires_at IS NOT NULL AND b.delete_after IS DISTINCT FROM o.delete_after),
-        audit AS (${auditInsert(auditContext(c), { action: 'inbox.update', workspaceId: v.workspaceId, target: { type: 'inbox', id: sql`changed.id` }, details: { fields: Object.keys(q) }, after: { name: q.name, expiresAt: q.expiresAt } }, { from: sql`changed` })})
-        SELECT o.retention_mode, b.id IS NOT NULL AS updated, CASE WHEN b.id IS NULL THEN NULL ELSE inbox_view(b::mailboxes) END AS box FROM before o LEFT JOIN changed b ON b.id=o.id`,
+        audit AS (${auditInsert(auditContext(c), { action: 'inbox.update', workspaceId: v.workspaceId, target: { type: 'inbox', id: sql`changed.id` }, details: { fields: Object.keys(q) }, after: { name: q.name, expiresAt: q.expiresAt, send: q.send?.enabled, limits: q.limits } }, { from: sql`changed` })})
+        SELECT o.type, o.retention_mode, b.id IS NOT NULL AS updated, CASE WHEN b.id IS NULL THEN NULL ELSE inbox_view(b::mailboxes) END AS box FROM before o LEFT JOIN changed b ON b.id=o.id`,
     )).rows[0];
     if (!row) throw absent();
-    if (!row.updated) throw new ApiError(422, 'VALIDATION_FAILED', row.retention_mode !== 'ephemeral' ? 'Only ephemeral and sandbox inboxes have an expiry.' : 'expiresAt must be between now and 30 days after creation.', 'expiresAt');
+    if (!row.updated) {
+      if (hasSend && sendEnabled && row.type === 'sandbox') throw new ApiError(422, 'SANDBOX_ONLY', 'Sandbox inboxes cannot send.', 'send');
+      if (q.limits && row.retention_mode !== 'forever') assertTemporaryLimits(q.limits);
+      throw new ApiError(422, 'VALIDATION_FAILED', row.retention_mode !== 'ephemeral' ? 'Only ephemeral and sandbox inboxes have an expiry.' : 'expiresAt must be between now and 30 days after creation.', 'expiresAt');
+    }
     return c.json(row.box!, 200);
   });
   app.openapi(createRoute({

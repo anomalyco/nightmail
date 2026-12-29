@@ -100,7 +100,7 @@ Forward endpoints send received mail whole to an external email address. The rec
 
 ### Confirmation lifecycle
 
-1. `createEndpoint` (`type: "forward"`) sets status `pending` and emails a single-use link containing a random 256-bit `fwd_…` token (stored only as a hash, valid **24 hours**).
+1. `createEndpoint` (`type: "forward"`) defaults `preverify` to `"auto"`, skipping confirmation for addresses on a verified workspace domain or the calling user's own recently proven sign-in mailbox (not GitHub-only or declined). Otherwise it sets status `pending` and emails a single-use link containing a random 256-bit `fwd_…` token (stored only as a hash, valid **7 days**).
 2. **`preverify`:** `false` (default) always emails. `true` skips confirmation only if `address` is on a domain verified by this workspace (`422 PREVERIFY_NOT_ALLOWED` otherwise). `"auto"` skips where allowed and emails everywhere else. The response includes `confirmation: "skipped" | "emailed"`.
 3. **Sender address (`from` / `createSender`):** Defaults to the workspace's oldest permanent receiving address (preferring active receiving hosts; persistent inboxes come after permanent addresses). With `createSender: true`, if none can send, Nightmail creates `forward@<host>` (or `forward-2@…`) on an already-active receiving host in the same request — never enabling receiving on an inactive host — and returns `createdSender`.
 4. **Recipient confirmation:** No Nightmail account required. Opening the link displays the request (`GET`); a same-origin `POST` records **Allow** (`ready`) or **Decline** (`declined`), so email link scanners cannot confirm. The confirmation email is **sealed** in sent mail, threads and content APIs (the link is withheld from the workspace).
@@ -127,7 +127,7 @@ Forward endpoints send received mail whole to an external email address. The rec
 
 ## Reply forwarding
 
-In workspaces where an operator has enabled reply forwarding (otherwise `404 REPLY_FORWARDING_UNAVAILABLE`), `setEndpointReplyForwarding` lets a forward's recipient hit Reply / Reply all from their own inbox and relay the response out from the business address.
+Reply forwarding is enabled by default for every workspace (an operator can turn it off per workspace, which returns `404 REPLY_FORWARDING_UNAVAILABLE`). `setEndpointReplyForwarding` lets a forward's recipient hit Reply / Reply all from their own inbox and relay the response out from the business address.
 
 - **States:** `off` | `testing` | `on` (read with `getEndpointReplyForwarding`).
 - **Activation:** `PUT /v1/endpoints/{name}/reply-forwarding` with `{ "enabled": true }` sends one test email to the recipient (max **5/hour** per forward, `429 REPLY_TEST_LIMIT`; only a reply to the latest test counts). Only **one** forward per business address can have reply forwarding on (`409 REPLY_FORWARDING_CONFLICT`).

@@ -18,12 +18,12 @@ export function accessLabel(permissions: string[], admin: boolean) {
   return capitalize(list.format(known.length ? known : permissions))
 }
 export const domainScope = (domains: string[]) => domains.length ? domains.join(', ') : 'All domains'
-/** Whether a key signs in to SMTP with the username apikey (an SMTP login), as api/src/protocol/relay.ts sendOnlyKey
- *  decides: a workspace key that only sends, for any domains, and isn't a sender's; or a key for addresses that only
- *  sends from them. Whether it still works (revoked, expired) is its state. */
-export const smtpLogin = (key: Pick<ApiKey, 'permissions' | 'senderId' | 'access'>) => key.access.type === 'workspace'
-  ? !key.senderId && key.permissions.includes('send') && !key.permissions.some(p => p === 'read' || p === 'manage')
-  : key.access.type === 'addresses' && key.access.mail.includes('send') && !key.access.mail.some(p => p !== 'send')
+/** Whether a key signs in to SMTP with the username apikey (an SMTP login), as api/src/protocol/relay.ts relayKey
+ *  decides: a workspace key with send (including read+send, full-access and child-sender keys; not an agent-setup key),
+ *  or a key for receiving addresses with send (never an agent inbox key). Whether it still works (revoked, expired) is its state. */
+export const smtpLogin = (key: Pick<ApiKey, 'permissions' | 'access'> & Partial<Pick<ApiKey, 'agent' | 'senderId'>>) => key.access.type === 'workspace'
+  ? !key.agent && key.permissions.includes('send')
+  : key.access.type === 'addresses' && key.access.mail.includes('send') && (key.access.addressIds === null || key.access.addressIds.length > 0)
 const mailWords: Record<MailPermission, string> = { create: 'create inboxes', read: 'read', send: 'reply', modify: 'organize' }
 /** What a key limited to mail may do there: "Read", "Read and reply", "Read, reply and organize". */
 export const mailLabel = (mail: MailPermission[]) => capitalize(list.format((['create', 'read', 'send', 'modify'] as const).filter(p => mail.includes(p)).map(p => mailWords[p])))

@@ -5,7 +5,7 @@
 // message is such a reply; the mailbox.relayReply job then relays it, completes a setup test, or answers with one
 // notice saying why it was not sent. A reply is matched only against copies Nightmail itself sent
 // (mail_forward_copies), by the IDs in its In-Reply-To and References, never against mail that reached its sender
-// directly. Nothing here runs for a workspace without relay_replies_enabled (set by an operator).
+// directly. Nothing here runs for a workspace with relay_replies_enabled turned off (on by default; operator kill switch).
 import { sql } from 'drizzle-orm';
 import type { Email } from 'postal-mime';
 import { ApiError } from '../../core/errors.js';

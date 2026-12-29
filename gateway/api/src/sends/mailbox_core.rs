@@ -1392,7 +1392,7 @@ fn check_mailbox(
         return Err(Failure::known(
             StatusCode::FORBIDDEN,
             "EPHEMERAL_SEND_DISABLED",
-            "Replies are off for this inbox: it was created without send: {\"enabled\": true}, and sandbox inboxes never send. Reply from an address or inbox that sends, or create one with send enabled.",
+            "Replies are off for this inbox: turn them on with PATCH /v1/inboxes/{id} and {\"send\": {\"enabled\": true}} (sandbox inboxes never send), or reply from an address or inbox that sends.",
         ));
     }
     let authors = current.reply_authors.as_deref().unwrap_or_default();

@@ -4020,7 +4020,7 @@ export const setDecisionOptIns = <ThrowOnError extends boolean = false>(options:
 /**
  * Read a forward’s reply forwarding
  *
- * Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE. What a relayed reply carries, hides and keeps: https://nightmail.dev/docs/receiving#privacy-when-replying-from-a-forwarded-address.
+ * Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. Available by default; returns 404 REPLY_FORWARDING_UNAVAILABLE if turned off for the workspace by an operator. What a relayed reply carries, hides and keeps: https://nightmail.dev/docs/receiving#privacy-when-replying-from-a-forwarded-address.
  */
 export const getEndpointReplyForwarding = <ThrowOnError extends boolean = false>(options: Options<GetEndpointReplyForwardingData, ThrowOnError>): RequestResult<GetEndpointReplyForwardingResponses, GetEndpointReplyForwardingErrors, ThrowOnError> => (options.client ?? client).get<GetEndpointReplyForwardingResponses, GetEndpointReplyForwardingErrors, ThrowOnError>({
     security: [
@@ -4043,7 +4043,7 @@ export const getEndpointReplyForwarding = <ThrowOnError extends boolean = false>
 /**
  * Turn reply forwarding on or off
  *
- * enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 20 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE. What a relayed reply carries, hides and keeps: https://nightmail.dev/docs/receiving#privacy-when-replying-from-a-forwarded-address.
+ * enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 20 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available by default; returns 404 REPLY_FORWARDING_UNAVAILABLE if turned off for the workspace by an operator. What a relayed reply carries, hides and keeps: https://nightmail.dev/docs/receiving#privacy-when-replying-from-a-forwarded-address.
  */
 export const setEndpointReplyForwarding = <ThrowOnError extends boolean = false>(options: Options<SetEndpointReplyForwardingData, ThrowOnError>): RequestResult<SetEndpointReplyForwardingResponses, SetEndpointReplyForwardingErrors, ThrowOnError> => (options.client ?? client).put<SetEndpointReplyForwardingResponses, SetEndpointReplyForwardingErrors, ThrowOnError>({
     security: [
@@ -4091,7 +4091,7 @@ export const listEndpoints = <ThrowOnError extends boolean = false>(options?: Op
 /**
  * Create an endpoint
  *
- * Create a named Slack, Discord, webhook or forward endpoint. Slack and Discord URLs are credentials: stored encrypted, pinned to the provider host and never returned. A webhook endpoint is a route-only inbound webhook; its signing secret is returned once. A forward emails its recipient a single-use confirmation link (24 hours); it stays pending until they choose Allow. With preverify, an address on a domain this workspace has verified is ready at once (auto: wherever that applies, else emailed). A rule calls it as endpoints.<name>() and a route forwards to it as forward:<name>, also while it waits: the recipient gets each message received from the moment they allow it, whole (text, HTML and attachments), and none received before.
+ * Create a named Slack, Discord, webhook or forward endpoint. Slack and Discord URLs are credentials: stored encrypted, pinned to the provider host and never returned. A webhook endpoint is a route-only inbound webhook; its signing secret is returned once. A forward emails its recipient a single-use confirmation link (7 days); it stays pending until they choose Allow. By default (preverify: auto), an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox is ready at once, and any other address is emailed. A rule calls it as endpoints.<name>() and a route forwards to it as forward:<name>, also while it waits: the recipient gets each message received from the moment they allow it, whole (text, HTML and attachments), and none received before.
  */
 export const createEndpoint = <ThrowOnError extends boolean = false>(options: Options<CreateEndpointData, ThrowOnError>): RequestResult<CreateEndpointResponses, CreateEndpointErrors, ThrowOnError> => (options.client ?? client).post<CreateEndpointResponses, CreateEndpointErrors, ThrowOnError>({
     security: [
@@ -5035,7 +5035,7 @@ export const listInboxes = <ThrowOnError extends boolean = false>(options?: Opti
 /**
  * Create an agent inbox
  *
- * Creates an inbox with a fresh address. Set type=persistent for forever retention (no lease or default per-inbox cap; workspace manage permission). The default is an expiring inbox on one of the workspace’s active receiving domains, or a sandbox inbox that needs no DNS. Then wait for mail with GET /v1/inboxes/{id}/messages?wait=30 (or the SDK’s waitForMessage). Needs a workspace admin or a key with create permission. Limits: 60 creates per minute and 50,000 retained inboxes (including grace and pending erasure) per workspace. Errors: RECEIVING_DOMAIN_REQUIRED and RECEIVING_NOT_ACTIVE name the DNS step to take; ADDRESS_TAKEN, ADDRESS_RETIRED, EPHEMERAL_INBOX_LIMIT, INBOX_CREATE_RATE (with Retry-After) and IDEMPOTENCY_CONFLICT.
+ * Creates an inbox with a fresh address. Set type=persistent for forever retention (no lease or default per-inbox cap; workspace manage permission; may also be created while a receiving host is waiting for its MX record, returning receiving with the record to publish). The default is an expiring inbox on one of the workspace’s active receiving domains, or a sandbox inbox that needs no DNS. Then wait for mail with GET /v1/inboxes/{id}/messages?wait=30 (or the SDK’s waitForMessage). Needs a workspace admin or a key with create permission. Limits: 60 creates per minute and 50,000 retained inboxes (including grace and pending erasure) per workspace. Errors: RECEIVING_DOMAIN_REQUIRED and RECEIVING_NOT_ACTIVE name the DNS step to take; ADDRESS_TAKEN, ADDRESS_RETIRED, EPHEMERAL_INBOX_LIMIT, INBOX_CREATE_RATE (with Retry-After) and IDEMPOTENCY_CONFLICT.
  */
 export const createInbox = <ThrowOnError extends boolean = false>(options: Options<CreateInboxData, ThrowOnError>): RequestResult<CreateInboxResponses, CreateInboxErrors, ThrowOnError> => (options.client ?? client).post<CreateInboxResponses, CreateInboxErrors, ThrowOnError>({
     security: [
@@ -5106,9 +5106,9 @@ export const getInbox = <ThrowOnError extends boolean = false>(options: Options<
 });
 
 /**
- * Rename an inbox or change its expiry
+ * Update an inbox
  *
- * Only supplied fields change. expiresAt may be between now and 30 days after creation; deleteAfter moves with it, keeping the grace period.
+ * Only supplied fields change. expiresAt may be between now and 30 days after creation; deleteAfter moves with it, keeping the grace period. Changing send or limits requires workspace management permission (inbox-scoped keys cannot enable sending or change their own quota).
  */
 export const updateInbox = <ThrowOnError extends boolean = false>(options: Options<UpdateInboxData, ThrowOnError>): RequestResult<UpdateInboxResponses, UpdateInboxErrors, ThrowOnError> => (options.client ?? client).patch<UpdateInboxResponses, UpdateInboxErrors, ThrowOnError>({
     security: [

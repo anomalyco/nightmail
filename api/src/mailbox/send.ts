@@ -381,7 +381,7 @@ export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message:
   if(current.kind==='inbox'&&!message.protocolArchive){
     const replyOnly=replyOnlyInbox(current,message.asWorkspace===true);
     if(replyOnly&&!message.threadId)throw replyOnlyRefusal(current);
-    if(!current.sendLimits.perDay)throw new ApiError(403,'EPHEMERAL_SEND_DISABLED','Replies are off for this inbox: it was created without send: {"enabled": true}, and sandbox inboxes never send. Reply from an address or inbox that sends, or create one with send enabled.');
+    if(!current.sendLimits.perDay)throw new ApiError(403,'EPHEMERAL_SEND_DISABLED','Replies are off for this inbox: turn them on with PATCH /v1/inboxes/{id} and {"send": {"enabled": true}} (sandbox inboxes never send), or reply from an address or inbox that sends.');
     if(replyOnly&&!recipients.every(r=>locked.replyAuthors?.includes(r.toLowerCase())))throw new ApiError(403,'RECIPIENT_NOT_ALLOWED','Replies may go only to authors in this inbox and thread.');
   }
   await enforceLimits(tx, message);

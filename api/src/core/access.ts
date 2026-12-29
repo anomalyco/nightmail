@@ -177,8 +177,8 @@ export function actorMailAccess(actor: Actor): MailboxAccess | null {
 }
 /**
  * What mail a workspace credential reaches on a mailbox path (mailboxAuth), or why it reaches none. The MCP listing
- * asks the same question. A sender-domain credential never reaches mail; an unrestricted read API key reads inbound
- * webhook settings, not mail or delivery history.
+ * asks the same question. A sender-domain API key with read or manage reads only DOMAIN_MAIL_READS addressed to its
+ * domains (domainMailAccess); an unrestricted read API key reads inbound webhook settings, not mail or delivery history.
  */
 export function workspaceMailAccess(actor: Actor, method: string, path: string): MailboxAccess | 'UNRESTRICTED_KEY_REQUIRED' | 'ADMIN_REQUIRED' {
   if (actor.domains.length) return domainMailAccess(actor, method, path) ?? 'UNRESTRICTED_KEY_REQUIRED';

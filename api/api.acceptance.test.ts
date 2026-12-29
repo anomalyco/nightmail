@@ -8315,15 +8315,15 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
             assert.deepEqual(await quota(),{used:101,limit:102});
             const [audit]=(await pool.query(`SELECT operator_id,reason,ticket_ref,before,after FROM hosted_operator_audit WHERE workspace_id=$1 AND action='operator-set-domain-limit'`,[wid])).rows;
             assert.deepEqual(audit,{operator_id:operatorId,reason:'Agency needs more domains',ticket_ref:'T-9',before:{limit:null},after:{limit:102}});
-            // Reply forwarding (src/mailbox/relay/): off for every workspace until an operator turns it on, with a reason and an audit row; a customer can't.
+            // Reply forwarding (src/mailbox/relay/): on by default for every workspace; an operator can turn it off or back on with a reason and an audit row; a customer can't.
             const setRelay=(cookie:string,body:Json)=>local('PUT',`/v1/operator/workspaces/${wid}/relay-replies`,body,cookie),relayOn=async()=>(await pool.query('SELECT relay_replies_enabled AS on FROM workspaces WHERE id=$1',[wid])).rows[0].on;
-            assert.equal(await relayOn(),false);
-            error(await setRelay(b.cookie,{enabled:true,reason:'Turning on my own replies'}),403,'OPERATOR_REQUIRED');
-            error(await setRelay(a.cookie,{enabled:true,reason:'short'}),422,'VALIDATION_FAILED');assert.equal(await relayOn(),false);
-            assert.deepEqual(ok(await setRelay(a.cookie,{enabled:true,reason:'Owner asked to try replies',ticketRef:'T-10'})),{ok:true,relayRepliesEnabled:true});assert.equal(await relayOn(),true);
-            assert.equal(ok(await local('GET',`/v1/operator/workspaces/${wid}`,undefined,a.cookie)).relayRepliesEnabled,true);
-            assert.deepEqual((await pool.query(`SELECT operator_id,reason,ticket_ref,before,after FROM hosted_operator_audit WHERE workspace_id=$1 AND action='operator-set-relay-replies'`,[wid])).rows,[{operator_id:operatorId,reason:'Owner asked to try replies',ticket_ref:'T-10',before:{enabled:false},after:{enabled:true}}]);
-            assert.deepEqual(ok(await setRelay(a.cookie,{enabled:false,reason:'Back off after the trial'})),{ok:true,relayRepliesEnabled:false});assert.equal(await relayOn(),false);
+            assert.equal(await relayOn(),true);
+            error(await setRelay(b.cookie,{enabled:false,reason:'Turning off my own replies'}),403,'OPERATOR_REQUIRED');
+            error(await setRelay(a.cookie,{enabled:false,reason:'short'}),422,'VALIDATION_FAILED');assert.equal(await relayOn(),true);
+            assert.deepEqual(ok(await setRelay(a.cookie,{enabled:false,reason:'Paused replies during review',ticketRef:'T-10'})),{ok:true,relayRepliesEnabled:false});assert.equal(await relayOn(),false);
+            assert.equal(ok(await local('GET',`/v1/operator/workspaces/${wid}`,undefined,a.cookie)).relayRepliesEnabled,false);
+            assert.deepEqual((await pool.query(`SELECT operator_id,reason,ticket_ref,before,after FROM hosted_operator_audit WHERE workspace_id=$1 AND action='operator-set-relay-replies'`,[wid])).rows,[{operator_id:operatorId,reason:'Paused replies during review',ticket_ref:'T-10',before:{enabled:true},after:{enabled:false}}]);
+            assert.deepEqual(ok(await setRelay(a.cookie,{enabled:true,reason:'Re-enabled after review'})),{ok:true,relayRepliesEnabled:true});assert.equal(await relayOn(),true);
             // Own inbound MX for new domains: off for every workspace until an operator turns it on, with a reason and an audit row; a customer can't.
             const setOwnMx=(cookie:string,body:Json)=>local('PUT',`/v1/operator/workspaces/${wid}/own-mx`,body,cookie),ownMxOn=async()=>(await pool.query('SELECT own_mx_enabled AS on FROM workspaces WHERE id=$1',[wid])).rows[0].on;
             const ownMxAudit=async()=>(await pool.query(`SELECT operator_id,reason,ticket_ref,before,after FROM hosted_operator_audit WHERE workspace_id=$1 AND action='operator-set-own-mx' ORDER BY at`,[wid])).rows;
@@ -8350,7 +8350,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
           } finally {
             for (const id of made) await local('DELETE',`/v1/domains/${id}`,undefined,b.cookie);
             await pool.query('DELETE FROM platform_operators WHERE user_id=$1',[operatorId]);
-            await pool.query('UPDATE workspaces SET domain_limit=NULL,relay_replies_enabled=false,own_mx_enabled=false WHERE id=$1',[wid]);
+            await pool.query('UPDATE workspaces SET domain_limit=NULL,relay_replies_enabled=true,own_mx_enabled=false WHERE id=$1',[wid]);
             await pool.query('DELETE FROM domain_claims WHERE workspace_id=$1 AND name LIKE $2',[wid,prefix+'%']);
           }
         });
@@ -37296,7 +37296,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.match(error(await local('POST','/v1/emails/send',{from,to:'over@example.net',subject:'Over',text:'Over.'}),429,'BUILTIN_DOMAIN_LIMIT').message,/100 in 24 hours/);
       assert.equal((await me()).used,100,'GET /v1/me counts what the daily cap counts, for the dashboard\'s daily limit.');
       await age('24 hours');ok(await local('POST','/v1/emails/send',{from,to:'next-day@example.net',subject:'Next day',text:'Again.'}),202);
-      // The other scope: only the members' own verified addresses, 3 a minute and 10 a day.
+      // The other scope: only the members' own verified addresses (plus @simulator.amazonses.com), 10 a minute and 50 a day.
       // (Production's setting for now.) Anyone else is refused once, named, with the next step.
       runtime.config.builtinScope='members';await age('24 hours');
       const outsider=error(await local('POST','/v1/emails/send',{from,to:'stranger@example.net',subject:'No',text:'No.'}),422,'BUILTIN_DOMAIN_RECIPIENT');
@@ -37311,7 +37311,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       // A member's own address goes out: a send to it, and onboarding's first email (the dashboard's send to yourself).
       ok(await local('POST','/v1/emails/send',{from,to:AUTH_EMAIL.toUpperCase(),subject:'Mine',text:'Mine.'}),202);
       ok(await local('POST',`/v1/domains/${row.id}/test-send`,{}),202);
-      assert.match(ok(await local('GET',`/v1/domains/${row.id}`)).limits.summary,/^For now, built-in domains send only to your workspace members’ own sign-in addresses, up to 10 a day \(3 a minute\)/);
+      ok(await local('POST','/v1/emails/send',{from,to:'success@simulator.amazonses.com',subject:'Sim',text:'Sim.'}),202);
+      assert.match(ok(await local('GET',`/v1/domains/${row.id}`)).limits.summary,/^For now, built-in domains send only to your workspace members’ own sign-in addresses, up to 50 a day \(10 a minute\)/);
       assert.deepEqual((await me()).scope,'members');
       runtime.config.builtinScope='anyone';
       // Unset, the installation's built-in domains stop sending at once (the kill switch); receiving is checked below.
@@ -37322,6 +37323,10 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const inbox=(await db.query("SELECT b.id,b.address FROM mailboxes b WHERE b.workspace_id=$1 AND b.client_id=$2",[wid,`builtin:${host}`])).rows[0];
       assert.equal(inbox.address,from);
       assert.deepEqual((await db.query('SELECT match,destinations FROM mail_routes WHERE workspace_id=$1',[wid])).rows,[{match:`*@${host}`,destinations:[inbox.id]}]);
+      // Role addresses stay reserved on built-in domains, while the *@host catch-all does not block generated inboxes.
+      error(await local('POST','/v1/inboxes',{type:'persistent',domain:host,localPart:'postmaster'}),409,'ADDRESS_RESERVED');
+      const builtinProv=ok(await local('POST','/v1/api-keys',{name:'Builtin prov',access:{type:'addresses',addressIds:[],mail:['create','read']}}),201).secret;
+      const builtinGen=ok(await request('POST','/v1/inboxes',builtinProv,{domain:host}),201);ok(await local('DELETE',`/v1/inboxes/${builtinGen.id}`),202);
       const support=ok(await local('POST','/v1/inbound/addresses',{address:`support@${host}`}),201);
       const window=async()=>(await db.query('SELECT coalesce(sum(message_level),0)::float AS level FROM mail_receive_windows WHERE workspace_id=$1',[wid])).rows[0].level;
       const receive=async(recipients:string[],verdicts:{spam?:string;virus?:string}={})=>{const mid=unique('builtin-mail');
@@ -37349,7 +37354,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       await db.query('UPDATE mailbox_messages SET reply_author_verified=true WHERE workspace_id=$1 AND mailbox_id=$2',[wid,inbox.id]); // As an aligned DMARC pass marks its author.
       await db.query("UPDATE sending_emails SET created_at=created_at-interval '25 hours' WHERE workspace_id=$1",[wid]); // Yesterday's recipients no longer count.
       await db.query("UPDATE mailboxes SET send_limits='{}' WHERE id=$1",[inbox.id]);
-      assert.match(error(await local('POST',`/v1/inbound/threads/${thread}/reply`,{addressId:inbox.id,text:'Thanks, on it.'}),403,'EPHEMERAL_SEND_DISABLED').message,/^Replies are off for this inbox: it was created without send: \{"enabled": true\}/);
+      assert.match(error(await local('POST',`/v1/inbound/threads/${thread}/reply`,{addressId:inbox.id,text:'Thanks, on it.'}),403,'EPHEMERAL_SEND_DISABLED').message,/^Replies are off for this inbox: turn them on with PATCH \/v1\/inboxes\/\{id\} and \{"send": \{"enabled": true\}\}/);
       await db.query("UPDATE mailboxes SET send_limits='{\"perDay\":20}' WHERE id=$1",[inbox.id]);
       // Sending to members only, a reply to someone outside the workspace is refused the same way.
       runtime.config.builtinScope='members';
@@ -37510,7 +37515,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const forwarder=ok(await local('POST','/v1/inbound/addresses',{address:`forward@${host}`}),201);
       assert.deepEqual(error(await local('POST','/v1/endpoints',{type:'forward',name:'builtin-outsider',address:'stranger@example.net',from:forwarder.id}),422,'BUILTIN_DOMAIN_RECIPIENT').details,[{notMembers:['stranger@example.net'],sendsTo:'workspaceMembers',nextStep:{operationId:'createDomain',method:'POST',path:'/v1/domains'}}]);
       assert.equal((await db.query("SELECT count(*)::int AS n FROM mailbox_webhooks WHERE workspace_id=$1 AND key='builtin-outsider'",[wid])).rows[0].n,0,'Nothing is kept.');
-      ok(await local('POST','/v1/endpoints',{type:'forward',name:'builtin-member',address:AUTH_EMAIL,from:forwarder.id}),201);
+      ok(await local('POST','/v1/endpoints',{type:'forward',name:'builtin-member',address:AUTH_EMAIL,from:forwarder.id,preverify:false}),201);
       assert.match((await db.query("SELECT snapshot->>'text' AS text FROM sending_emails WHERE workspace_id=$1 AND subject=$2 ORDER BY created_at DESC LIMIT 1",[wid,`Confirm email forwarding from forward@${host}`])).rows[0].text,/https:\/\/links\.builtin-fixture\.example\/v1\/forwarding\/confirm\/fwd_/);
       runtime.config.linkHost=undefined;runtime.config.builtinScope='anyone';
       // The parent's own role addresses (abuse@, postmaster@, dmarc@, tls-reports@) reach the platform workspace, here this one,
@@ -38990,7 +38995,17 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.deepEqual([own.status, own.confirmation, own.requestFrom], ['ready', 'skipped', null]);
       const outside = ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'outside-auto', address: 'auto@outside.example', preverify: 'auto' }), 201);
       assert.deepEqual([outside.status, outside.confirmation, outside.requestFrom], ['pending', 'emailed', fresh.address]);
+      assert.ok(Date.parse(outside.expiresAt) - Date.now() > 6 * 86_400_000, 'forward confirmation link lives 7 days');
       assert.equal(error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'outside-true', address: 'true@outside.example', preverify: true }), 422, 'PREVERIFY_NOT_ALLOWED').field, 'preverify');
+      // The calling user's own recently proven mailbox auto-verifies by default; an unproved (e.g. GitHub-only) address does not.
+      const selfProven = ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'self-proven', address: AUTH_EMAIL }), 201);
+      assert.deepEqual([selfProven.status, selfProven.confirmation], ['ready', 'skipped']);
+      await db.query('UPDATE nightmail_users SET mailbox_proved=NULL, mailbox_proved_at=NULL WHERE id=$1', [manager!.userId]);
+      try {
+        error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'self-unproved', address: AUTH_EMAIL, preverify: true }), 422, 'PREVERIFY_NOT_ALLOWED');
+      } finally {
+        await db.query('UPDATE nightmail_users SET mailbox_proved=email, mailbox_proved_at=now() WHERE id=$1', [manager!.userId]);
+      }
 
       // An address made with its forward: the address first, and its recipient is asked by it, in one request; the route
       // names the forward at once.
@@ -39063,7 +39078,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       await db.query("UPDATE domain_claims SET sending_state='failed' WHERE workspace_id=$1 AND name=$2", [wid, name]);
       runtime.config.builtinScope = 'members';
       assert.deepEqual(error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'outsider', address: 'stranger@outside.example' }), 422, 'FORWARD_SENDER_REQUIRED').details, [{ reason: 'builtin_members_only' }]);
-      assert.deepEqual(error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'member', address: AUTH_EMAIL }), 422, 'FORWARD_SENDER_REQUIRED').details, [{ suggestedFrom: `forward@${builtin}` }]);
+      assert.deepEqual(error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'member', address: AUTH_EMAIL, preverify: false }), 422, 'FORWARD_SENDER_REQUIRED').details, [{ suggestedFrom: `forward@${builtin}` }]);
       runtime.config.builtinScope = 'anyone';
     });
   });
@@ -39095,7 +39110,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const otherBuiltinInbox = ok(await local('POST', '/v1/inboxes', { type: 'persistent', domain: builtin, localPart: 'other', send: { enabled: true } }), 201);
 
       // Confirm a forward to the workspace member while still only on the built-in domain: request_from is hello@<builtin>.
-      const fwd = ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'team', address: AUTH_EMAIL, from: helloInbox.id }), 201);
+      const fwd = ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'team', address: AUTH_EMAIL, from: helloInbox.id, preverify: false }), 201);
       assert.equal(fwd.requestFrom, helloInbox.address);
       await db.query("UPDATE mailbox_webhooks SET verified=true,confirmed_at=now()-interval '1 minute',proof_hash=NULL WHERE workspace_id=$1 AND id=$2", [wid, fwd.id]);
       const hookId = fwd.id as string;
@@ -49076,9 +49091,27 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await db.query('SELECT count(*)::int n FROM sending_emails WHERE actor_key_id=$1', [smtp.id])).rows[0].n, sentBefore);
       ok(await local('PATCH', `/v1/api-keys/${smtp.id}`, { expiresAt: null }));
       assert.equal((await login(smtp.secret)).status, 200);
+      // Any active workspace key with send (and address-scoped key with send on a receiving address) relays over SMTP, never IMAP.
       const refused = [await login(smtp.secret, 'imap'), await login(smtp.secret, 'smtp', 'alerts@relay.example'), await login(addressKey.secret, 'imap')];
-      for (const permissions of [['read', 'send'], ['send', 'manage']]) for (const domains of [['relay.example'], []]) refused.push(await login((await key({ permissions, domains })).secret));
-      refused.push(await login((await key({ access: { type: 'addresses', addressIds: [box.id], mail: ['read', 'send'] } })).secret));
+      for (const permissions of [['read', 'send'], ['send', 'manage'], ['read', 'send', 'manage']]) for (const domains of [['relay.example'], []]) {
+        const k = await key({ permissions, domains });
+        assert.equal((await login(k.secret)).status, 200, JSON.stringify({ permissions, domains }));
+        refused.push(await login(k.secret, 'imap'));
+      }
+      const readSendAddr = await key({ access: { type: 'addresses', addressIds: [box.id], mail: ['read', 'send'] } });
+      assert.equal((await login(readSendAddr.secret)).status, 200);
+      refused.push(await login(readSendAddr.secret, 'imap'));
+      // Keys without send, agent-setup keys, agent tokens, provisioning-only keys and agent-inbox keys stay refused.
+      for (const permissions of [['read'], ['manage']]) refused.push(await login((await key({ permissions, domains: [] })).secret));
+      const agentSetupKey = await key({ permissions: ['read', 'send', 'manage'], domains: [] });
+      await db.query("UPDATE api_keys SET agent_setup_id='setup_fixture' WHERE id=$1", [agentSetupKey.id]);
+      refused.push(await login(agentSetupKey.secret));
+      refused.push(await login((await key({ access: { type: 'addresses', addressIds: [], mail: ['create', 'read', 'send'] } })).secret));
+      const agentInbox = ok(await local('POST', '/v1/inboxes', { type: 'persistent', domain: 'relay.example', localPart: 'bot', credential: { name: 'bot', permissions: ['read', 'send'] } }), 201);
+      secrets.add(agentInbox.credential.secret);
+      refused.push(await login(agentInbox.credential.secret));
+      refused.push(await login((await key({ access: { type: 'inbox', inboxId: agentInbox.id, mail: ['send'] } })).secret));
+      refused.push(await login(`nm_agent_${'0'.repeat(64)}`));
       refused.push(await login(`nm_${'0'.repeat(64)}`));
       assert.deepEqual(refused.map(r => [r.status, r.body.error.code]), Array(refused.length).fill([403, 'PROTOCOL_DENIED']));
       // A key that only sends, for every domain, signs in too: the gateway leaves its senders to submission (anySender),
@@ -49191,6 +49224,30 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await writesNothing(withAttachment(kid, from), [403, 'CREDENTIAL_REVOKED']);
       await run('email.dispatch');
       assert.deepEqual((await db.query('SELECT status,error_code FROM sending_emails WHERE id=$1', [queued.body.id])).rows, [{ status: 'canceled', error_code: 'ORIGIN_KEY_REVOKED' }]);
+
+      // Child-sender keys relay over SMTP when senders are enabled, enforcing assigned domain, no attachments, daily limit and pause.
+      const prevSenders = runtime.config.senders;
+      runtime.config.senders = true;
+      try {
+        const childDomain = 'child-relay.example';
+        await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [childDomain, wid]);
+        const child = ok(await local('POST', '/v1/senders', { name: 'Relay child', dailyLimit: 1, domains: [childDomain] }), 201);
+        const childKey = await key({ senderId: child.id });
+        runtime.config.senders = false;
+        assert.deepEqual(await refusal(login(childKey.secret)), [403, 'PROTOCOL_DENIED']);
+        runtime.config.senders = true;
+        assert.equal((await login(childKey.secret)).status, 200);
+        await writesNothing(withAttachment(childKey.id, `app@${childDomain}`), [403, 'SENDER_KEY_RESTRICTED']);
+        assert.deepEqual(await refusal(submit(childKey.id, 'app@relay.example', ['reader@example.net'], ['From: app@relay.example', 'To: reader@example.net', 'Subject: Wrong domain'])), [403, 'SENDER_DOMAIN_NOT_ASSIGNED']);
+        const childSent = await submit(childKey.id, `app@${childDomain}`, ['reader@example.net'], [`From: app@${childDomain}`, 'To: reader@example.net', 'Subject: Child relay']);
+        assert.equal(childSent.status, 200, JSON.stringify(childSent.body));
+        assert.equal((await db.query('SELECT sender_id FROM sending_emails WHERE id=$1', [childSent.body.id])).rows[0].sender_id, child.id);
+        assert.deepEqual(await refusal(submit(childKey.id, `app@${childDomain}`, ['reader@example.net'], [`From: app@${childDomain}`, 'To: reader@example.net', 'Subject: Over cap'])), [429, 'SENDER_LIMIT_REACHED']);
+        ok(await local('PATCH', `/v1/senders/${child.id}`, { status: 'paused' }));
+        assert.deepEqual(await refusal(submit(childKey.id, `app@${childDomain}`, ['reader@example.net'], [`From: app@${childDomain}`, 'To: reader@example.net', 'Subject: Paused'])), [403, 'SENDER_PAUSED']);
+      } finally {
+        runtime.config.senders = prevSenders;
+      }
     });
   });
 
@@ -50063,6 +50120,15 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await queueClaimUnrouted(runtime.db, wid, mixBox.id);
       const extraJobs = (await db.query("SELECT count(*)::int n FROM jobs WHERE workspace_id=$1 AND type='mailbox.claimUnrouted' AND payload->>'mailboxId'=$2 AND status='pending'", [wid, mixBox.id])).rows[0].n;
       assert.equal(extraJobs, 1, 'separate pending claim job queued while existing job is running');
+      // 5. claimUnrouted: false skips backfilling earlier unrouted mail on POST and PATCH.
+      const skipThr = unique('thr'), skipM1 = unique('msg'), skipM2 = unique('msg'), skipAddr = 'skipclaim@' + host, skipAlias = 'skipalias@' + host;
+      await db.query('INSERT INTO mail_threads(id,workspace_id) VALUES($1,$2)', [skipThr, wid]);
+      await db.query("INSERT INTO mail_messages(id,workspace_id,thread_id,direction,received_at,size_bytes,lifecycle) VALUES($1,$3,$4,'inbound',now(),100,'default'),($2,$3,$4,'inbound',now(),100,'default')", [skipM1, skipM2, wid, skipThr]);
+      await db.query('INSERT INTO mail_unrouted(workspace_id,message_id,address) VALUES($1,$2,$4),($1,$3,$5)', [wid, skipM1, skipM2, skipAddr, skipAlias]);
+      const skipBox = ok(await local('POST', '/v1/inbound/addresses', { address: skipAddr, claimUnrouted: false }), 201);
+      ok(await local('PATCH', `/v1/inbound/addresses/${skipBox.id}`, { aliases: [skipAlias], claimUnrouted: false }));
+      assert.equal((await db.query('SELECT count(*)::int n FROM mailbox_messages WHERE mailbox_id=$1', [skipBox.id])).rows[0].n, 0, 'claimUnrouted:false skips backfill on create and patch');
+      assert.equal((await db.query('SELECT count(*)::int n FROM mail_unrouted WHERE workspace_id=$1 AND address=ANY($2::text[])', [wid, [skipAddr, skipAlias]])).rows[0].n, 2);
     });
   });
   test('inbox long-poll and from filter: modseq wake skips idle rescans, catches out-of-order inbox_seq and mutable flags, matches all email forms, and surfaces 422 READ_TOO_LARGE',async t=>{
@@ -52679,6 +52745,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         error(await charged(2,()=>create({})),409,'RECEIVING_DOMAIN_REQUIRED');
         await db.query("INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,catch_all) VALUES($1,$2,$1,$3,$4,'waiting_for_mx','store')",[domain,wid,host,REGION]);
         assert.match(error(await create({}),409,'RECEIVING_NOT_ACTIVE').message,/MX 10 inbound-smtp/);
+        const early=ok(await local('POST',root,{type:'persistent',localPart:'early'}),201);
+        assert.deepEqual([early.receiving?.status,early.receiving?.host,early.receiving?.dns?.[0]?.type],['waiting_for_mx',host,'MX']);
+        ok(await local('DELETE',`${root}/${early.id}`),202);await db.query('DELETE FROM mailboxes WHERE id=$1',[early.id]);
         await db.query("UPDATE mailbox_domains SET status='active' WHERE id=$1",[domain]);
         await db.query('INSERT INTO mailbox_regions(workspace_id,region,bucket,topic_arn) VALUES($1,$2,$3,$4)',[wid,REGION,bucket,topic]);
       });
@@ -52797,8 +52866,19 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const uploads=new Map<string,Uint8Array>();const adapter={put:async(k:string,b:Uint8Array)=>{uploads.set(k,b);},get:async()=>null,delete:async()=>{}};
         for(const msg of [defaultMsg,s3]){const file=(await db.query('SELECT id FROM mail_attachments WHERE message_id=$1',[msg.id])).rows[0];const out=await resolveAttachments({...runtime,storage:adapter},sender,[{id:file.id}],sender.address);assert.equal(out.length,1);assert.equal(Buffer.from(uploads.get(out[0].storageKey)!).toString(),'fixture');}
       });
-      await t.test('ephemeral inbox: sending is off by default, reply-only to inbound authors when on, with no daily cap',async()=>{
+      await t.test('ephemeral inbox: sending defaults on when caller can send, is admin-toggleable, and is reply-only to inbound authors with no daily cap',async()=>{
         const reply=(bid:string,thread:string,to:string,replyToMessageId?:string)=>local('POST',`/v1/inbound/threads/${thread}/reply`,{addressId:bid,text:'Test',to:[to],replyToMessageId},'live',{'idempotency-key':unique('idem')});
+        assert.equal(box.send.enabled,true,'caller with send defaults send.enabled to true');
+        const readOnlyProv=ok(await local('POST','/v1/api-keys',{name:'Provision RO',access:{type:'addresses',addressIds:[],mail:['create','read']}}),201).secret;
+        const roBox=ok(await request('POST',root,readOnlyProv,{}),201);assert.equal(roBox.send.enabled,false,'provisioning key without send defaults send.enabled to false');
+        error(await request('POST',root,readOnlyProv,{send:{enabled:true}}),403,'PERMISSION_DENIED');
+        // Inbox-scoped modify keys cannot toggle send or raise/change their own limits.
+        error(await request('PATCH',path,key,{send:{enabled:false}}),403,'ADMIN_REQUIRED');
+        error(await request('PATCH',path,key,{send:{enabled:true}}),403,'ADMIN_REQUIRED');
+        error(await request('PATCH',path,key,{limits:{messages:100}}),403,'ADMIN_REQUIRED');
+        error(await local('PATCH',path,{limits:{messages:201}}),422,'VALIDATION_FAILED');
+        error(await local('PATCH',path,{limits:{messages:null}}),422,'VALIDATION_FAILED');
+        assert.equal(ok(await local('PATCH',path,{send:{enabled:false}})).send.enabled,false);
         error(await reply(box.id,first.thread_id,'fixture@example.net'),403,'EPHEMERAL_SEND_DISABLED');error(await local('POST','/v1/inbound/threads',{addressId:box.id,to:['fixture@example.net'],subject:'Start',text:'Test'}),422,'EPHEMERAL_REPLY_ONLY');
         const sender=ok(await create({send:{enabled:true,perDay:20}}),201),mail=await deliver('sender-test',[sender.address],false,true,'sender-test',false,{dmarcVerdict:{status:'PASS'}});error(await reply(sender.id,mail.thread_id,'outsider@example.net'),403,'RECIPIENT_NOT_ALLOWED');
         const unverified=await deliver('unverified-author',[sender.address],false,true,'unverified-author',false,{dmarcVerdict:{status:'FAIL'},dkimVerdict:{status:'FAIL'},spfVerdict:{status:'PASS'}},'envelope@unrelated.invalid');
@@ -52971,7 +53051,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const idem=()=>({'idempotency-key':unique('idem')}),start=(bid:string)=>({addressId:bid,to:['new@example.net'],subject:'Start',text:'Test'});
         const p=ok(await local('POST',root,{type:'persistent',localPart:'unified',send:{enabled:true},credential:{name:'agent',permissions:['read','modify','send']}}),201),token=p.credential.secret;
         const scoped=ok(await local('POST','/v1/api-keys',{name:'Inbox agent',access:{type:'inbox',inboxId:p.id,mail:['read','send']}}),201).secret;
-        const lease=ok(await create({send:{enabled:true,perDay:20}}),201),quiet=ok(await local('POST',root,{type:'persistent',localPart:'quiet'}),201);
+        const lease=ok(await create({send:{enabled:true,perDay:20}}),201),quiet=ok(await local('POST',root,{type:'persistent',localPart:'quiet',send:{enabled:false}}),201);
         // The workspace starts a thread from it, filed in Sent.
         const first=ok(await local('POST','/v1/inbound/threads',start(p.id),'live',idem()),202);
         assert.deepEqual(ok(await local('GET',`${root}/${p.id}/messages?folder=sent`)).data.map((m:Json)=>m.id),[first.id]);
@@ -53021,12 +53101,25 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         for(const inbox of [lease,quiet])assert.notEqual((await forwardSender(runtime.db,wid,inbox.address,inbox.address)).id,inbox.id);
         const forward=(name:string,from:string)=>local('POST','/v1/endpoints',{type:'forward',name,address:'team@outside.example',from});
         assert.match(error(await forward('lease-forward',lease.address),422,'FORWARD_SENDER_REQUIRED').message,/is an expiring inbox, which only replies/);
-        assert.match(error(await forward('quiet-forward',quiet.address),422,'FORWARD_SENDER_REQUIRED').message,/created with sending off/);
+        assert.match(error(await forward('quiet-forward',quiet.address),422,'FORWARD_SENDER_REQUIRED').message,/with sending off/);
         const asked=ok(await forward('unified-forward',p.address),201);
         assert.equal((await db.query('SELECT request_from FROM mailbox_webhooks WHERE id=$1',[asked.id])).rows[0].request_from,p.address);
+        // Toggling send.enabled on a persistent inbox unlocks sending; sandbox stays refused; persistent limits leave omitted fields null.
+        assert.equal(ok(await local('PATCH',`${root}/${quiet.id}`,{send:{enabled:true}})).send.enabled,true);
+        ok(await local('POST','/v1/inbound/threads',start(quiet.id),'live',idem()),202);
+        const defaultOn=ok(await local('POST',root,{type:'persistent',localPart:'default-on',limits:{messages:5000}}),201);
+        assert.equal(defaultOn.send.enabled,true);assert.deepEqual(defaultOn.limits,{messages:5000,bytes:null});
+        assert.deepEqual(ok(await local('PATCH',`${root}/${defaultOn.id}`,{limits:{bytes:1024**4}})).limits,{messages:5000,bytes:1024**4});
+        assert.deepEqual(ok(await local('PATCH',`${root}/${defaultOn.id}`,{limits:{messages:null}})).limits,{messages:null,bytes:1024**4});
+        error(await local('POST',root,{limits:{messages:201}}),422,'VALIDATION_FAILED');
+        error(await local('POST',root,{limits:{messages:null}}),422,'VALIDATION_FAILED');
+        const sb=ok(await local('POST',root,{type:'sandbox'}),201);assert.equal(sb.send.enabled,false);
+        error(await local('PATCH',`${root}/${sb.id}`,{send:{enabled:true}}),422,'SANDBOX_ONLY');
       });      const sharedMail=await deliver('two-inboxes',[box.address,other.address]);
       await t.test('review H1: generated addresses cannot shadow existing routing; retirement is admin-releasable',async()=>{
-        error(await create({localPart:'role'}),403,'PERMISSION_DENIED');error(await local('POST',root,{localPart:'postmaster'}),409,'ADDRESS_RESERVED');
+        error(await create({localPart:'role'}),403,'PERMISSION_DENIED');
+        const role=ok(await local('POST',root,{localPart:'  PostMaster '}),201);assert.equal(role.address,'postmaster@'+host);ok(await local('DELETE',`${root}/${role.id}`),202);
+        assert.equal((await db.query('SELECT create_managed_inbox($1::jsonb) AS r',[JSON.stringify({wid,admin:false,manageAddress:false,actor:'synthetic',id:unique('mbx'),hosted:false,input:{type:'ephemeral',ttlSeconds:60,graceHours:1,metadata:{},send:{enabled:false,perDay:20}},locals:['postmaster']})])).rows[0].r.error,'ADDRESS_RESERVED');
         const team=ok(await local('POST','/v1/inbound/addresses',{address:'team@'+host,rules:['lease*@'+host]}),201);
         const pick=await db.query('SELECT create_ephemeral_inbox($1) AS r',[{wid,admin:false,manageAddress:false,actor:'synthetic',hosted:false,input:{type:'ephemeral',ttlSeconds:60,graceHours:1},locals:['leased']}]);assert.equal(pick.rows[0].r.error,'ADDRESS_TAKEN');
         // A name already taken: the refusal says what holds it and the call that frees it (an agent turning a receiving
@@ -53133,6 +53226,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         ok(await route('rout*@'+host,[desk.id]),201);
         const pick=(localPart:string)=>db.query('SELECT create_ephemeral_inbox($1) AS r',[{wid,admin:false,manageAddress:false,actor:'synthetic',id:unique('mbx'),hosted:false,input:{domain:host,type:'ephemeral',ttlSeconds:60,graceHours:1},locals:[localPart]}]);
         assert.equal((await pick('routable')).rows[0].r.error,'ADDRESS_TAKEN');
+        const catchAll=ok(await route('*@'+host,[desk.id]),201);
+        const managedPick=(localPart:string)=>db.query('SELECT create_managed_inbox($1::jsonb) AS r',[JSON.stringify({wid,admin:false,manageAddress:false,actor:'synthetic',id:unique('mbx'),hosted:false,input:{domain:host,type:'ephemeral',ttlSeconds:60,graceHours:1,metadata:{},send:{enabled:false,perDay:20}},locals:[localPart]})]);
+        assert.equal((await managedPick('routable')).rows[0].r.error,'ADDRESS_TAKEN');
+        const underCatchAll=(await managedPick('free123456')).rows[0].r;assert.equal(underCatchAll.error,undefined);ok(await local('DELETE',`${root}/${underCatchAll.inbox.id}`),202);
+        ok(await local('DELETE',path+catchAll.id));
         const first=await deliver('combined-file',[lease.address],true);assert.equal(first.lifecycle,'ephemeral');
         await expandFixtureOutbox(runtime,wid);
         const delivery=(await db.query("SELECT id FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2",[hook.id,first.id])).rows[0];assert.ok(delivery);
@@ -59922,7 +60020,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const hook=await confirmedForward('replies',owner);
         await route(biz,['forward:replies'],'replies');
         try{
-          // 1. Not opted in: the API says the feature isn't on (not that the endpoint is missing), and a forward is unchanged even with its own columns set.
+          // 1. On by default; when an operator turns it off, the API says the feature isn't on (not that the endpoint is missing), and a forward is unchanged even with its own columns set.
+          assert.equal((await call('GET','/v1/inbound/overview')).replyForwarding,true);
+          await flag(false);
           for (const off of [await local('GET',setting('replies')),await local('PUT',setting('replies'),{enabled:true})]) assert.equal(error(off,404,'REPLY_FORWARDING_UNAVAILABLE').message,"Reply forwarding isn't turned on for this workspace.");
           assert.equal((await call('GET','/v1/inbound/overview')).replyForwarding,false);
           await db.query("UPDATE mailbox_webhooks SET relay_replies_enabled=true,relay_replies_status='on' WHERE id=$1",[hook]);

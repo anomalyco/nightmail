@@ -39,7 +39,7 @@ function ApiKeys({ connectLink }: { connectLink: boolean }) {
     if (params.get('create') === 'smtp') return mailServers ? { smtp: true } : {}
     if (params.get('create') === 'app') return { app: true }
     const asked = params.get('create') === 'inbound' ? 'addresses' : params.get('create')
-    return { purpose: (['send', 'read_send', 'read', 'manage', 'addresses', 'inbox', 'create'] as Purpose[]).find(value => value === asked) ?? 'send', domain: params.get('domain') || undefined }
+    return { purpose: (['send', 'read_send', 'read', 'manage', 'addresses', 'inbox', 'create'] as Purpose[]).find(value => value === asked) ?? 'read_send', domain: params.get('domain') || undefined }
   }
   const [initial, setInitial] = useState(() => linked(params))
   const [open, setOpen] = useState(Boolean(initial))

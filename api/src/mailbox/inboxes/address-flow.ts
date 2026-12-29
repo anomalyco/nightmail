@@ -39,7 +39,7 @@ const NewEndpoints = z.array(z.object({
 const NewForward = z.object({
   name: RuleKey.describe('Endpoint name, unique in the workspace across every type.'),
   address: z.email().max(254).toLowerCase().describe('Recipient. They confirm with an emailed link, sent from the new address when it can send it (else as createEndpoint picks one), unless preverify applies.'),
-  preverify: z.union([z.boolean(), z.literal('auto')]).default(false).describe('As createEndpoint takes it: auto skips the confirmation only for an address on a domain this workspace has verified.'),
+  preverify: z.union([z.boolean(), z.literal('auto')]).default('auto').describe('As createEndpoint takes it: auto (default) skips the confirmation only for an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox.'),
 }).strict();
 /** createInboundAddress's flow: the same change for the address it creates. */
 export const CreateFlow = z.object({

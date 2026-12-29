@@ -13941,8 +13941,8 @@
                     ]
                   }
                 ],
-                "default": false,
-                "description": "Skip the emailed confirmation. true: only for an address on a domain this workspace has verified, refused anywhere else. auto: skipped where that applies, and the recipient emailed everywhere else; confirmation in the answer says which happened."
+                "default": "auto",
+                "description": "Skip the emailed confirmation. true: only for an address on a domain this workspace has verified, or the calling user’s own recently proven sign-in mailbox (not GitHub-only or declined); refused anywhere else. auto (default): skipped where that applies, and the recipient emailed everywhere else; false: always email a confirmation link. confirmation in the answer says which happened."
               },
               "createSender": {
                 "type": "boolean",
@@ -14902,7 +14902,7 @@
                 "enum": [
                   true
                 ],
-                "description": "An inbox key only replies, to people who wrote to the inbox. A workspace owner or admin, or an unrestricted manage key, can also start threads from a persistent inbox created with send.enabled."
+                "description": "An inbox key only replies, to people who wrote to the inbox. A workspace owner or admin, or an unrestricted manage key, can also start threads from a persistent inbox with send.enabled."
               }
             },
             "required": [
@@ -15009,6 +15009,64 @@
                   "permissions",
                   "expiresAt"
                 ]
+              },
+              "receiving": {
+                "type": "object",
+                "properties": {
+                  "domainId": {
+                    "type": "string",
+                    "description": "The domain the inbox is on."
+                  },
+                  "host": {
+                    "type": "string",
+                    "description": "Where the inbox receives."
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "waiting_for_mx",
+                      "provisioning"
+                    ],
+                    "description": "The host’s receiving status now; mail arrives once its MX record is active."
+                  },
+                  "dns": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "enum": [
+                            "MX"
+                          ]
+                        },
+                        "name": {
+                          "type": "string"
+                        },
+                        "value": {
+                          "type": "string"
+                        },
+                        "priority": {
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "name",
+                        "value",
+                        "priority"
+                      ]
+                    },
+                    "description": "The MX record to publish at the host."
+                  }
+                },
+                "required": [
+                  "domainId",
+                  "host",
+                  "status",
+                  "dns"
+                ],
+                "description": "Present when a persistent inbox is created on a receiving host whose MX record is not active yet."
               }
             }
           }
@@ -16621,6 +16679,11 @@
             "default": false,
             "description": "Hold received mail without a DMARC pass for its From domain: it is stored with the unverified label and does not emit message.received."
           },
+          "claimUnrouted": {
+            "type": "boolean",
+            "default": true,
+            "description": "Permanent addresses only: claim earlier unrouted mail (kept 30 days) matching the address, its aliases or its rules. Set false to start without backfilling earlier unrouted mail."
+          },
           "flow": {
             "$ref": "#/components/schemas/CreateInboundAddressFlow"
           }
@@ -16693,8 +16756,8 @@
                     ]
                   }
                 ],
-                "default": false,
-                "description": "As createEndpoint takes it: auto skips the confirmation only for an address on a domain this workspace has verified."
+                "default": "auto",
+                "description": "As createEndpoint takes it: auto (default) skips the confirmation only for an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox."
               }
             },
             "required": [
@@ -16855,6 +16918,10 @@
           },
           "requireDmarc": {
             "type": "boolean"
+          },
+          "claimUnrouted": {
+            "type": "boolean",
+            "description": "Claim earlier unrouted mail (kept 30 days) matching newly added aliases or supplied rules. Defaults to true; set false to skip backfilling."
           }
         },
         "additionalProperties": false
@@ -16978,8 +17045,8 @@
                     ]
                   }
                 ],
-                "default": false,
-                "description": "As createEndpoint takes it: auto skips the confirmation only for an address on a domain this workspace has verified."
+                "default": "auto",
+                "description": "As createEndpoint takes it: auto (default) skips the confirmation only for an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox."
               }
             },
             "required": [
@@ -51555,7 +51622,7 @@
         ],
         "operationId": "getEndpointReplyForwarding",
         "summary": "Read a forward’s reply forwarding",
-        "description": "Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE. What a relayed reply carries, hides and keeps: https://nightmail.dev/docs/receiving#privacy-when-replying-from-a-forwarded-address.",
+        "description": "Whether a forward’s recipient can answer forwarded mail from their own inbox and have the reply go out from the address the mail was sent to, the state of its setup test and, when a test reply was refused, what to fix. Available by default; returns 404 REPLY_FORWARDING_UNAVAILABLE if turned off for the workspace by an operator. What a relayed reply carries, hides and keeps: https://nightmail.dev/docs/receiving#privacy-when-replying-from-a-forwarded-address.",
         "parameters": [
           {
             "schema": {
@@ -51728,7 +51795,7 @@
         ],
         "operationId": "setEndpointReplyForwarding",
         "summary": "Turn reply forwarding on or off",
-        "description": "enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 20 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE. What a relayed reply carries, hides and keeps: https://nightmail.dev/docs/receiving#privacy-when-replying-from-a-forwarded-address.",
+        "description": "enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 20 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available by default; returns 404 REPLY_FORWARDING_UNAVAILABLE if turned off for the workspace by an operator. What a relayed reply carries, hides and keeps: https://nightmail.dev/docs/receiving#privacy-when-replying-from-a-forwarded-address.",
         "parameters": [
           {
             "schema": {
@@ -52118,7 +52185,7 @@
         ],
         "operationId": "createEndpoint",
         "summary": "Create an endpoint",
-        "description": "Create a named Slack, Discord, webhook or forward endpoint. Slack and Discord URLs are credentials: stored encrypted, pinned to the provider host and never returned. A webhook endpoint is a route-only inbound webhook; its signing secret is returned once. A forward emails its recipient a single-use confirmation link (24 hours); it stays pending until they choose Allow. With preverify, an address on a domain this workspace has verified is ready at once (auto: wherever that applies, else emailed). A rule calls it as endpoints.<name>() and a route forwards to it as forward:<name>, also while it waits: the recipient gets each message received from the moment they allow it, whole (text, HTML and attachments), and none received before.",
+        "description": "Create a named Slack, Discord, webhook or forward endpoint. Slack and Discord URLs are credentials: stored encrypted, pinned to the provider host and never returned. A webhook endpoint is a route-only inbound webhook; its signing secret is returned once. A forward emails its recipient a single-use confirmation link (7 days); it stays pending until they choose Allow. By default (preverify: auto), an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox is ready at once, and any other address is emailed. A rule calls it as endpoints.<name>() and a route forwards to it as forward:<name>, also while it waits: the recipient gets each message received from the moment they allow it, whole (text, HTML and attachments), and none received before.",
         "requestBody": {
           "required": true,
           "content": {
@@ -61238,7 +61305,7 @@
         ],
         "operationId": "createInbox",
         "summary": "Create an agent inbox",
-        "description": "Creates an inbox with a fresh address. Set type=persistent for forever retention (no lease or default per-inbox cap; workspace manage permission). The default is an expiring inbox on one of the workspace’s active receiving domains, or a sandbox inbox that needs no DNS. Then wait for mail with GET /v1/inboxes/{id}/messages?wait=30 (or the SDK’s waitForMessage). Needs a workspace admin or a key with create permission. Limits: 60 creates per minute and 50,000 retained inboxes (including grace and pending erasure) per workspace. Errors: RECEIVING_DOMAIN_REQUIRED and RECEIVING_NOT_ACTIVE name the DNS step to take; ADDRESS_TAKEN, ADDRESS_RETIRED, EPHEMERAL_INBOX_LIMIT, INBOX_CREATE_RATE (with Retry-After) and IDEMPOTENCY_CONFLICT.",
+        "description": "Creates an inbox with a fresh address. Set type=persistent for forever retention (no lease or default per-inbox cap; workspace manage permission; may also be created while a receiving host is waiting for its MX record, returning receiving with the record to publish). The default is an expiring inbox on one of the workspace’s active receiving domains, or a sandbox inbox that needs no DNS. Then wait for mail with GET /v1/inboxes/{id}/messages?wait=30 (or the SDK’s waitForMessage). Needs a workspace admin or a key with create permission. Limits: 60 creates per minute and 50,000 retained inboxes (including grace and pending erasure) per workspace. Errors: RECEIVING_DOMAIN_REQUIRED and RECEIVING_NOT_ACTIVE name the DNS step to take; ADDRESS_TAKEN, ADDRESS_RETIRED, EPHEMERAL_INBOX_LIMIT, INBOX_CREATE_RATE (with Retry-After) and IDEMPOTENCY_CONFLICT.",
         "requestBody": {
           "required": true,
           "content": {
@@ -61282,7 +61349,7 @@
                     ],
                     "maxLength": 64,
                     "pattern": "^[a-z0-9](?:[a-z0-9_-]|\\.(?!\\.|$))*$",
-                    "description": "Admin REST only; provisioning keys and MCP must omit this. Default: 10 random characters, which nobody can guess."
+                    "description": "Workspace admin (or an MCP manage approval with receiving consent) only; provisioning keys and temporary agent tokens must omit this. Trimmed and lowercased. Default: 10 random characters, which nobody can guess."
                   },
                   "name": {
                     "type": "string",
@@ -61305,30 +61372,33 @@
                     "type": "object",
                     "properties": {
                       "messages": {
-                        "type": "integer",
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
                         "minimum": 1,
-                        "maximum": 200,
-                        "default": 200,
-                        "description": "Messages delivered before new mail is held. At most 200."
+                        "maximum": 100000000,
+                        "description": "Messages delivered before new mail is held. Persistent inboxes: 1–100,000,000, or null for no cap (omitted is uncapped on create, unchanged on update). Ephemeral and sandbox inboxes: 1–200 (default 200)."
                       },
                       "bytes": {
-                        "type": "integer",
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
                         "minimum": 1,
-                        "maximum": 26214400,
-                        "default": 26214400,
-                        "description": "Stored bytes before new mail is held. At most 25 MiB."
+                        "maximum": 1099511627776,
+                        "description": "Stored bytes before new mail is held. Persistent inboxes: 1–1,099,511,627,776 (1 TiB), or null for no cap (omitted is uncapped on create, unchanged on update). Ephemeral and sandbox inboxes: 1–26,214,400 (25 MiB, default 25 MiB)."
                       }
                     },
                     "additionalProperties": false,
-                    "description": "Optional delivery caps. Temporary inboxes default to 200 messages and 25 MiB; persistent inboxes have no default delivery cap. Held mail is stored and readable, never dropped."
+                    "description": "Optional delivery caps. Temporary and sandbox inboxes default to (and cap at) 200 messages and 25 MiB; persistent inboxes leave omitted fields uncapped (null) and allow up to 100,000,000 messages and 1 TiB. Held mail is stored and readable, never dropped."
                   },
                   "send": {
                     "type": "object",
                     "properties": {
                       "enabled": {
                         "type": "boolean",
-                        "default": false,
-                        "description": "Allow replies through POST /v1/inbound/threads/{threadId}/reply."
+                        "description": "Allow replies through POST /v1/inbound/threads/{threadId}/reply (and starting threads from a persistent inbox for a workspace admin). Defaults to true for persistent and ephemeral inboxes when the caller can send, and false for sandbox inboxes or keys without send permission."
                       },
                       "perDay": {
                         "type": "integer",
@@ -61338,10 +61408,6 @@
                         "deprecated": true,
                         "description": "Deprecated and not enforced: replies have no daily cap. Accepted for compatibility."
                       }
-                    },
-                    "default": {
-                      "enabled": false,
-                      "perDay": 20
                     },
                     "additionalProperties": false,
                     "description": "Replies only go to people who wrote to this inbox, within the loop guards and the workspace’s sending limits. Sandbox inboxes never send."
@@ -61526,12 +61592,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { createInbox } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await createInbox({\n  client,\n  body: {\n    \"type\": \"ephemeral\",\n    \"ttlSeconds\": 86400,\n    \"graceHours\": 24,\n    \"metadata\": {},\n    \"send\": {\n      \"enabled\": false,\n      \"perDay\": 20\n    }\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { createInbox } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await createInbox({\n  client,\n  body: {\n    \"type\": \"ephemeral\",\n    \"ttlSeconds\": 86400,\n    \"graceHours\": 24,\n    \"metadata\": {}\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/inboxes' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"type\": \"ephemeral\",\n  \"ttlSeconds\": 86400,\n  \"graceHours\": 24,\n  \"metadata\": {},\n  \"send\": {\n    \"enabled\": false,\n    \"perDay\": 20\n  }\n}'"
+            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/inboxes' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"type\": \"ephemeral\",\n  \"ttlSeconds\": 86400,\n  \"graceHours\": 24,\n  \"metadata\": {}\n}'"
           }
         ]
       },
@@ -61947,8 +62013,8 @@
           }
         ],
         "operationId": "updateInbox",
-        "summary": "Rename an inbox or change its expiry",
-        "description": "Only supplied fields change. expiresAt may be between now and 30 days after creation; deleteAfter moves with it, keeping the grace period.",
+        "summary": "Update an inbox",
+        "description": "Only supplied fields change. expiresAt may be between now and 30 days after creation; deleteAfter moves with it, keeping the grace period. Changing send or limits requires workspace management permission (inbox-scoped keys cannot enable sending or change their own quota).",
         "parameters": [
           {
             "schema": {
@@ -61980,6 +62046,44 @@
                   "expiresAt": {
                     "type": "string",
                     "format": "date-time"
+                  },
+                  "send": {
+                    "type": "object",
+                    "properties": {
+                      "enabled": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "enabled"
+                    ],
+                    "additionalProperties": false,
+                    "description": "Workspace admin only: turn sending on or off for a persistent or ephemeral inbox. Sandbox inboxes cannot send."
+                  },
+                  "limits": {
+                    "type": "object",
+                    "properties": {
+                      "messages": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
+                        "minimum": 1,
+                        "maximum": 100000000,
+                        "description": "Messages delivered before new mail is held. Persistent inboxes: 1–100,000,000, or null for no cap (omitted is uncapped on create, unchanged on update). Ephemeral and sandbox inboxes: 1–200 (default 200)."
+                      },
+                      "bytes": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
+                        "minimum": 1,
+                        "maximum": 1099511627776,
+                        "description": "Stored bytes before new mail is held. Persistent inboxes: 1–1,099,511,627,776 (1 TiB), or null for no cap (omitted is uncapped on create, unchanged on update). Ephemeral and sandbox inboxes: 1–26,214,400 (25 MiB, default 25 MiB)."
+                      }
+                    },
+                    "additionalProperties": false,
+                    "description": "Workspace admin only: update delivery caps. On persistent inboxes, pass null to clear a cap; omitted fields stay unchanged. Ephemeral and sandbox inboxes stay capped at 200 messages and 25 MiB."
                   }
                 },
                 "additionalProperties": false
@@ -66698,12 +66802,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { createInboundAddress } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await createInboundAddress({\n  client,\n  body: {\n    \"address\": \"support@example.com\",\n    \"aliases\": [],\n    \"rules\": [],\n    \"metadata\": {},\n    \"requireDmarc\": false\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { createInboundAddress } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await createInboundAddress({\n  client,\n  body: {\n    \"address\": \"support@example.com\",\n    \"aliases\": [],\n    \"rules\": [],\n    \"metadata\": {},\n    \"requireDmarc\": false,\n    \"claimUnrouted\": true\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/inbound/addresses' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"address\": \"support@example.com\",\n  \"aliases\": [],\n  \"rules\": [],\n  \"metadata\": {},\n  \"requireDmarc\": false\n}'"
+            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/inbound/addresses' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"address\": \"support@example.com\",\n  \"aliases\": [],\n  \"rules\": [],\n  \"metadata\": {},\n  \"requireDmarc\": false,\n  \"claimUnrouted\": true\n}'"
           }
         ]
       }
