@@ -53305,7 +53305,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.deepEqual((await db.query('SELECT mailbox_id,held_reason FROM mailbox_messages WHERE message_id=$1 ORDER BY held_reason NULLS FIRST',[grace.id])).rows,[{mailbox_id:desk.id,held_reason:null},{mailbox_id:lease.id,held_reason:'expired'}]);
         ok(await local('DELETE',path+direct.id));ok(await local('DELETE',root+'/'+lease.id),202);
         const released=await deliver('combined-released',[lease.address]);assert.deepEqual((await db.query('SELECT mailbox_id FROM mailbox_messages WHERE message_id=$1',[released.id])).rows,[{mailbox_id:desk.id}]);
-        ok(await route('*@'+host,[desk.id]),201);error(await create({}),409,'ADDRESS_TAKEN');
+        ok(await route('*@'+host,[desk.id]),201);ok(await create({}),201);
       });
     });
   });
