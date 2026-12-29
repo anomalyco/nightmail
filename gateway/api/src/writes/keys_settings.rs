@@ -767,9 +767,7 @@ fn agent_token_command(body: &[u8], idempotency_key: Option<&str>) -> Option<Com
         return None;
     }
     let permissions = read_permissions(map.get("permissions")?)?;
-    if permissions.first().map(String::as_str) != Some("read")
-        || unique(&permissions).len() != permissions.len()
-    {
+    if unique(&permissions).len() != permissions.len() {
         return None;
     }
     // A whole number written with a fraction or an exponent (30.0, 3e2) is TypeScript's to read.

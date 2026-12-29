@@ -1995,14 +1995,6 @@ fn sheet(csv: &str, columns: &[Option<&str>; 5]) -> Result<Sheet, Stop> {
     let on_row = |values: &[String], number: usize| -> Result<(), Stop> {
         if number == 1 {
             let headers: Vec<&str> = values.iter().map(|header| js_trim(header)).collect();
-            let distinct: HashSet<&str> = headers.iter().copied().collect();
-            if distinct.len() != headers.len() || headers.iter().any(|header| header.is_empty()) {
-                return Err(csv_failure(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "INVALID_CSV_HEADERS",
-                    "CSV headers must be nonempty and unique.",
-                ));
-            }
             for (slot, ((column, field), path)) in indexes
                 .iter_mut()
                 .zip(columns.iter().zip(MAPPED).zip(MAPPED_FIELDS))
@@ -2010,6 +2002,15 @@ fn sheet(csv: &str, columns: &[Option<&str>; 5]) -> Result<Sheet, Stop> {
                 let Some(column) = column else {
                     continue;
                 };
+                if js_trim(column).is_empty() {
+                    let mut failure = Failure::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "INVALID_CSV_HEADERS",
+                        "Mapped CSV headers must be nonempty and unique.",
+                    );
+                    failure.field = Some(path);
+                    return Err(Stop::Refused(Box::new(failure)));
+                }
                 let Some(index) = headers.iter().position(|header| header == column) else {
                     let mut failure = Failure::new(
                         StatusCode::UNPROCESSABLE_ENTITY,
@@ -2019,6 +2020,18 @@ fn sheet(csv: &str, columns: &[Option<&str>; 5]) -> Result<Sheet, Stop> {
                     failure.field = Some(path);
                     return Err(Stop::Refused(Box::new(failure)));
                 };
+                if headers
+                    .get(index + 1..)
+                    .is_some_and(|rest| rest.iter().any(|header| header == column))
+                {
+                    let mut failure = Failure::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "INVALID_CSV_HEADERS",
+                        "Mapped CSV headers must be nonempty and unique.",
+                    );
+                    failure.field = Some(path);
+                    return Err(Stop::Refused(Box::new(failure)));
+                }
                 *slot = Some(index);
             }
             header_len = headers.len();
@@ -4624,14 +4637,23 @@ mod tests {
     #[test]
     fn a_sheet_refuses_its_header_and_leaves_zod_issues_to_typescript() {
         let email = [Some("email"), None, None, None, None];
-        let Err(Stop::Refused(failure)) = sheet("a,a\nx@example.com,y", &email) else {
+        let Err(Stop::Refused(failure)) = sheet("email,email\nx@example.com,y@example.com", &email)
+        else {
             panic!("expected a refusal");
         };
         assert_eq!(failure.code, "INVALID_CSV_HEADERS");
-        let Err(Stop::Refused(failure)) = sheet("a,,b\nx@example.com,y,z", &email) else {
+        assert_eq!(
+            failure.message,
+            "Mapped CSV headers must be nonempty and unique."
+        );
+        assert_eq!(failure.field, Some("mapping.email"));
+        let blank = [Some("   "), None, None, None, None];
+        let Err(Stop::Refused(failure)) = sheet("email\nx@example.com", &blank) else {
             panic!("expected a refusal");
         };
-        assert_eq!(failure.message, "CSV headers must be nonempty and unique.");
+        assert_eq!(failure.code, "INVALID_CSV_HEADERS");
+        assert_eq!(failure.field, Some("mapping.email"));
+        assert!(sheet("email,notes,notes,\nx@example.com,1,2,", &email).is_ok());
         let plan = [Some("email"), None, None, Some("tier"), None];
         let Err(Stop::Refused(failure)) = sheet("email,plan\nx@example.com,pro", &plan) else {
             panic!("expected a refusal");

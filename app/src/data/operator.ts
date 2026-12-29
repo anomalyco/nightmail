@@ -20,6 +20,8 @@ export interface OperatorWorkspace {
   relayRepliesEnabled: boolean
   /** Own inbound MX: whether domains this workspace adds now point at our own mail server. */
   ownMxEnabled: boolean
+  /** True when NIGHTMAIL_RECEIVING_MX is on for the whole installation, overriding ownMxEnabled. */
+  ownMxGlobal?: boolean
 }
 export interface OperatorDomainLimit { used: number; limit: number; custom: boolean }
 /** Billing as an operator sees it: whether the workspace is free (not billed), why, and each member's free account. */

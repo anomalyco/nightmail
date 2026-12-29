@@ -281,7 +281,7 @@ const slotReads = ([
   ['/v1/rules/templates'],
   ['/v1/rules/typings'],
   // R4
-  ['/v1/domains', { cursor: id200, limit: /^(?:[1-9]|10)$/, refresh: flag }],
+  ['/v1/domains', { cursor: id200, limit, refresh: flag }],
   ['/v1/domains/{id}'],
   ['/v1/campaigns', { limit, archived: flag, state: choice('draft', 'preparing', 'scheduled', 'sending', 'paused', 'done', 'failed', 'canceled'), newsletter: flag }],
   ['/v1/contact-imports/{id}'],

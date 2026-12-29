@@ -153,7 +153,7 @@ function AddressChoice({ id, open, kind, saved = [], every, chosen, onChange, di
   </fieldset>
 }
 
-/** The workspace's sending domains, 10 at a time: Load more reaches the rest. Create key loads them as it opens, and
+/** The workspace's sending domains, 100 at a time: Load more reaches the rest. Create key loads them as it opens, and
  *  the API keys page before it opens a form from a link, so a form's domain list never grows under its other fields. */
 export function useDomainOptions(enabled: boolean) {
   const api = useApi()
@@ -161,7 +161,7 @@ export function useDomainOptions(enabled: boolean) {
     queryKey: ['nightmail', 'domains', 'key-options'],
     enabled,
     initialPageParam: { page: 1 } as Pick<PageRequest, 'page' | 'cursor'>,
-    queryFn: ({ pageParam, signal }) => api.domains.list({ ...pageParam, pageSize: 10 }, signal),
+    queryFn: ({ pageParam, signal }) => api.domains.list({ ...pageParam, pageSize: 100, refresh: false }, signal),
     getNextPageParam: last => last.nextCursor ? { cursor: last.nextCursor } : undefined,
     staleTime: 60_000,
     retry: false,

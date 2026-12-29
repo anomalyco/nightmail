@@ -1,9 +1,8 @@
 /**
  * Senders' paths and operations (routes.ts, migrations 620-625): sub-tenants inside a Hosted workspace. While
  * NIGHTMAIL_SENDERS is off (config.senders) each of their paths answers exactly what a path no route answers (app.ts), MCP
- * lists none of their operations (mcp/server.ts), the published reference leaves them out (flows/gate.ts
- * unreleasedOperations) and no send is judged by them (gate.ts sendThrough, send_admission), as flows are. No imports: the
- * route guards (core/access.ts) and flows/gate.ts read these.
+ * lists none of their operations (mcp/server.ts) and no send is judged by them (gate.ts sendThrough, send_admission).
+ * No imports: the route guards (core/access.ts) read these.
  */
 export const sendersRoute = (path: string) => /^\/v1\/senders(?:\/|$)/.test(path);
 export const senderOperations = ['createSender', 'listSenders', 'getSender', 'updateSender'] as const;
@@ -21,8 +20,7 @@ export const SENDER_FIELD = 'senderId';
  * key is gone from the copy, and so is 'senderId' from the same object's `required` array when it has one (a `required`
  * left empty is removed). Nothing else differs, key order included, and the argument is never modified. Arrays and nested
  * objects are walked to any depth; a value that is not a plain object or array is returned as it is.
- * Used for the published reference and the SDK's input until senders are released (docs/openapi-docs.ts), and for MCP's
- * tools while senders are off (mcp/catalog.ts).
+ * Used for MCP's tools while senders are off (mcp/catalog.ts).
  */
 export function withoutSenderField<T>(document: T): T {
   const plain = (value: unknown): value is Record<string, unknown> => {

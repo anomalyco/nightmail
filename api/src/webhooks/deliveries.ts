@@ -29,6 +29,7 @@ const deletedSchema = z.object({ deleted: z.boolean() }).openapi('WebhookDeleted
 // approval was given (on create or rotate).
 const webhookNeedsUrl = () => new ApiError(409, 'WEBHOOK_URL_REQUIRED', 'Deliveries were held when the approval that set up or changed this webhook was removed, and its URL is write-only. Send the URL again to resume; the webhook then gets a new signing secret.', 'url');
 const REVEALS_PER_MINUTE = 10;
+const MAX_ACTIVE_WEBHOOKS = 50, MAX_TOTAL_WEBHOOKS = 100;
 /** One row in webhook_secret_audit (migration 220) for each hand-out of a signing secret. */
 const recordSecret = (db: Pick<Database, 'insert'>, a: Actor, webhookId: string, action: 'created' | 'revealed' | 'rotated') =>
   db.insert(webhookSecretAudit).values({ workspaceId: a.workspaceId, id: id('wsa'), webhookId, action, actorKeyId: a.keyId, credential: a.credential ?? 'apiKey', actorEmail: a.email ?? null });
@@ -75,7 +76,9 @@ export function registerWebhooks(app: App) {
     const values = { ...body, id: webhookId, workspaceId: a.workspaceId, url, regions: body.regions ?? null, encryptedSecret: await encrypt(c.env, secret, binding), encryptedHeaders: await encryptWebhookHeaders(c.env, headers, binding) };
     const [row] = await c.env.db.transaction(async tx => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(140913,hashtext(${a.workspaceId}))`);
-      if ((await tx.execute(sql`SELECT 1 FROM operation_webhooks WHERE workspace_id=${a.workspaceId} OFFSET 9 LIMIT 1`)).rowCount) throw new ApiError(409,'WEBHOOK_LIMIT_REACHED','A workspace can have at most 10 operation webhook endpoints (including paused endpoints).');
+      const { rows: [counts] } = await tx.execute<{ total: number; active: number }>(sql`SELECT count(*)::int AS total, count(*) FILTER (WHERE NOT paused)::int AS active FROM operation_webhooks WHERE workspace_id=${a.workspaceId}`);
+      if ((counts?.total ?? 0) >= MAX_TOTAL_WEBHOOKS) throw new ApiError(409,'WEBHOOK_LIMIT_REACHED',`A workspace can have at most ${MAX_TOTAL_WEBHOOKS} operation webhook endpoints (including paused endpoints).`);
+      if (!body.paused && (counts?.active ?? 0) >= MAX_ACTIVE_WEBHOOKS) throw new ApiError(409,'WEBHOOK_LIMIT_REACHED',`A workspace can have at most ${MAX_ACTIVE_WEBHOOKS} active operation webhook endpoints. Pause or delete one first.`);
       await ownWebhook(c, tx, a, webhookId);
       const created = await tx.insert(webhooks).values(values).returning();
       await recordSecret(tx, a, webhookId, 'created');
@@ -89,15 +92,25 @@ export function registerWebhooks(app: App) {
   app.openapi(createRoute({ method: 'get', path: '/v1/webhooks/{id}', operationId: 'getWebhook', tags: ['Webhooks'], security, request: { params: IdParams }, responses: { 200: response(webhookSchema), ...errors } }), async c => {
     const a = workspaceActor(c); return c.json(await metadata(c.env, await getWebhook(c.env, a, c.req.valid('param').id), a), 200);
   });
-  app.openapi(createRoute({ method: 'patch', path: '/v1/webhooks/{id}', operationId: 'updateWebhook', tags: ['Webhooks'], security, request: { params: IdParams, body: json(webhookPatch) }, responses: { 200: response(webhookSchema), ...errors } }), async c => {
+  app.openapi(createRoute({ method: 'patch', path: '/v1/webhooks/{id}', operationId: 'updateWebhook', tags: ['Webhooks'], security, description: 'Only supplied fields change. Sending url on a webhook held after its MCP approval was removed clears the hold, rotates its signing secret and returns the new secret in the response.', request: { params: IdParams, body: json(webhookPatch) }, responses: { 200: response(webhookSchema.extend({ secret: z.string().optional().describe('New signing secret, returned when sending url takes over a webhook held after its MCP approval was removed. Read it again with revealWebhookSecret.') }).openapi('UpdatedWebhook')), ...errors } }), async c => {
     const a = webhookManager(c), current = await getWebhook(c.env, a, c.req.valid('param').id), { headers, ...body } = c.req.valid('json'); if (body.url) body.url = webhookUrl(c.env, body.url);
     if (body.regions?.length) { const runtime = await withRegionSettings(c.env, a.workspaceId); body.regions.forEach(r => region(runtime, r)); }
-    const row = await c.env.db.transaction(async tx => {
+    const { row, rotatedSecret } = await c.env.db.transaction(async tx => {
+      // Same lock order as createWebhook (advisory lock -> ownWebhook -> webhook row) so resuming enforces the active cap without deadlocking.
+      if (body.paused === false) await tx.execute(sql`SELECT pg_advisory_xact_lock(140913,hashtext(${a.workspaceId}))`);
       await ownWebhook(c, tx, a, current.id);
-      const [locked] = await tx.select().from(webhooks).where(and(scoped(webhooks, a), eq(webhooks.id, current.id))).for('update'); if (!locked) return notFound('Webhook');
+      // Read the active count in the locked row's statement (a fresh snapshot after the advisory lock) to avoid an extra round-trip.
+      const [found] = await tx.select({ row: webhooks, active: body.paused === false ? sql<number>`(SELECT count(*)::int FROM operation_webhooks WHERE workspace_id=${a.workspaceId} AND NOT paused)` : sql<number>`0` })
+        .from(webhooks).where(and(scoped(webhooks, a), eq(webhooks.id, current.id))).for('update');
+      if (!found) return notFound('Webhook');
+      const locked = found.row;
       if (locked.reconfirm && body.paused === false && !body.url) throw webhookNeedsUrl();
-      const takeover = locked.reconfirm && body.url ? { reconfirm: false, encryptedSecret: await encrypt(c.env, webhookSecret(), secretBinding(a, current.id)) } : {};
+      if (locked.paused && body.paused === false && found.active >= MAX_ACTIVE_WEBHOOKS)
+        throw new ApiError(409,'WEBHOOK_LIMIT_REACHED',`A workspace can have at most ${MAX_ACTIVE_WEBHOOKS} active operation webhook endpoints. Pause or delete one first.`);
+      const rotatedSecret = locked.reconfirm && body.url ? webhookSecret() : undefined;
+      const takeover = rotatedSecret ? { reconfirm: false, encryptedSecret: await encrypt(c.env, rotatedSecret, secretBinding(a, current.id)) } : {};
       const [updated] = await tx.update(webhooks).set({ ...body, ...takeover, encryptedHeaders: await encryptWebhookHeaders(c.env, headers ?? (body.url && body.url !== locked.url ? [] : undefined), secretBinding(a, current.id)), updatedAt: now() }).where(and(scoped(webhooks, a), eq(webhooks.id, current.id))).returning();
+      if (rotatedSecret) await recordSecret(tx, a, current.id, 'rotated');
       // The first page resumes with the unpause; a full page hands the rest to a resume job (resumeDeliveries).
       if (locked.paused && body.paused === false && await resumeParked(tx, a.workspaceId, current.id) === RESUME_PAGE)
         await enqueue(tx, { type: 'operation.resumeDeliveries', workspaceId: a.workspaceId, payload: { webhookId: current.id } });
@@ -105,8 +118,11 @@ export function registerWebhooks(app: App) {
       await recordAudit(tx, c, { action: 'webhook.update', workspaceId: a.workspaceId, target: { type: 'webhook', id: current.id }, details: { fields: [...Object.keys(body), ...(headers ? ['headers'] : [])] },
         before: { url: body.url ? webhookUrlHint(locked.url) : undefined, eventTypes: body.eventTypes ? locked.eventTypes : undefined, regions: body.regions !== undefined ? locked.regions : undefined, paused: body.paused !== undefined ? locked.paused : undefined },
         after: { url: body.url ? webhookUrlHint(body.url) : undefined, eventTypes: body.eventTypes, regions: body.regions, paused: body.paused, headerNames: headers?.map(h => h.name) } });
-      return updated!;
-    }); return c.json(await metadata(c.env, row, a), 200);
+      return { row: updated!, rotatedSecret };
+    });
+    if (rotatedSecret) c.header('Cache-Control', 'no-store');
+    const view = await metadata(c.env, row, a);
+    return c.json(rotatedSecret ? { ...view, secret: rotatedSecret } : view, 200);
   });
   app.openapi(createRoute({ method: 'delete', path: '/v1/webhooks/{id}', operationId: 'deleteWebhook', tags: ['Webhooks'], security, request: { params: IdParams }, responses: { 200: response(deletedSchema), ...errors } }), async c => {
     const a = webhookManager(c), row = await getWebhook(c.env, a, c.req.valid('param').id);

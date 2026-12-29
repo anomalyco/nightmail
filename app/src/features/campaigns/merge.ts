@@ -10,7 +10,7 @@ import { blockHtmlToDocument, documentToBlockHtml } from './block-content'
 // fallbacks key by key.
 const groups = {
   name: ['name'], sender: ['fromName', 'fromEmail', 'regionId'], replyTo: ['replyTo'], subject: ['subject'], previewText: ['previewText'],
-  audience: ['listId', 'segmentId', 'topicId'], unsubscribePageUrl: ['unsubscribePageUrl'], requiredNotice: ['requiredNotice'],
+  audience: ['listId', 'segmentId', 'topicId'], unsubscribePageUrl: ['unsubscribePageUrl'], tracking: ['tracking'], requiredNotice: ['requiredNotice'],
 } as const satisfies Record<string, readonly (keyof CampaignInput)[]>
 export type MergeField = keyof typeof groups | 'html' | 'defaults'
 export type Merged = { input: CampaignInput; conflicts: MergeField[]; taken: Set<MergeField> }
@@ -38,8 +38,10 @@ export function mergeCampaign(base: CampaignInput, mine: CampaignInput, theirs: 
   for (const [field, keys] of Object.entries(groups) as [MergeField, readonly (keyof CampaignInput)[]][]) {
     // The region follows the sender's address (and a new draft's form never learns the one the server chose): only
     // the name and address count as this person's change.
-    const mineChanged = keys.some(key => key !== 'regionId' && !same(mine[key], base[key])), theirsChanged = keys.some(key => !same(theirs[key], base[key]))
-    if (!theirsChanged || keys.every(key => same(mine[key], theirs[key]))) continue
+    // tracking defaults to true when omitted, unlike other optional booleans.
+    const valueOf = (row: CampaignInput, key: keyof CampaignInput) => key === 'tracking' ? (row.tracking ?? true) : row[key]
+    const mineChanged = keys.some(key => key !== 'regionId' && !same(valueOf(mine, key), valueOf(base, key))), theirsChanged = keys.some(key => !same(valueOf(theirs, key), valueOf(base, key)))
+    if (!theirsChanged || keys.every(key => same(valueOf(mine, key), valueOf(theirs, key)))) continue
     if (mineChanged) conflicts.push(field)
     if (!mineChanged || prefer === 'theirs') { for (const key of keys) set[key] = theirs[key]; taken.add(field) }
   }
@@ -63,6 +65,6 @@ export function mergeCampaign(base: CampaignInput, mine: CampaignInput, theirs: 
   return { input, conflicts, taken }
 }
 
-const labels: Record<MergeField, string> = { name: 'the name', sender: 'the sender', replyTo: 'the reply-to address', subject: 'the subject', previewText: 'the inbox preview', audience: 'the recipients', unsubscribePageUrl: 'the unsubscribe page', requiredNotice: 'the campaign kind', html: 'the message', defaults: 'the fallbacks' }
+const labels: Record<MergeField, string> = { name: 'the name', sender: 'the sender', replyTo: 'the reply-to address', subject: 'the subject', previewText: 'the inbox preview', audience: 'the recipients', unsubscribePageUrl: 'the unsubscribe page', tracking: 'tracking', requiredNotice: 'the campaign kind', html: 'the message', defaults: 'the fallbacks' }
 /** "the subject and the message", for a sentence. */
 export const mergeFieldsText = (fields: MergeField[]) => { const words = fields.map(field => labels[field]); return words.length > 1 ? `${words.slice(0, -1).join(', ')} and ${words.at(-1)}` : words[0] ?? '' }

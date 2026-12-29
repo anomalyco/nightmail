@@ -2972,7 +2972,7 @@ export const getSesSettings = <ThrowOnError extends boolean = false>(options?: O
 });
 
 /**
- * MX returns persisted DNS records and background verification status without AWS calls. Self-hosted installations refresh up to ten identities unless refresh=false.
+ * MX returns persisted DNS records and background verification status without AWS calls. Self-hosted installations refresh up to the first ten identities live and return cached status for the rest, unless refresh=false.
  */
 export const listDomains = <ThrowOnError extends boolean = false>(options?: Options<ListDomainsData, ThrowOnError>): RequestResult<ListDomainsResponses, ListDomainsErrors, ThrowOnError> => (options?.client ?? client).get<ListDomainsResponses, ListDomainsErrors, ThrowOnError>({
     security: [
@@ -3282,6 +3282,9 @@ export const getWebhook = <ThrowOnError extends boolean = false>(options: Option
     ...options
 });
 
+/**
+ * Only supplied fields change. Sending url on a webhook held after its MCP approval was removed clears the hold, rotates its signing secret and returns the new secret in the response.
+ */
 export const updateWebhook = <ThrowOnError extends boolean = false>(options: Options<UpdateWebhookData, ThrowOnError>): RequestResult<UpdateWebhookResponses, UpdateWebhookErrors, ThrowOnError> => (options.client ?? client).patch<UpdateWebhookResponses, UpdateWebhookErrors, ThrowOnError>({
     security: [
         { scheme: 'bearer', type: 'http' },
@@ -4037,7 +4040,7 @@ export const getEndpointReplyForwarding = <ThrowOnError extends boolean = false>
 /**
  * Turn reply forwarding on or off
  *
- * enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 5 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE. What a relayed reply carries, hides and keeps: https://nightmail.dev/docs/receiving#privacy-when-replying-from-a-forwarded-address.
+ * enabled true emails the forward’s recipient one test message and answers status testing; the switch turns on by itself when their reply to it arrives from the recipient’s address and passes the sender check. Sending it again sends a new test (at most 20 an hour); only a reply to the latest counts. Only one forward per address can have replies on (409 REPLY_FORWARDING_CONFLICT). enabled false turns it off at once: forwards go back to coming from the workspace with Reply-To set to the sender. Available to workspaces Nightmail has turned reply forwarding on for; otherwise 404 REPLY_FORWARDING_UNAVAILABLE. What a relayed reply carries, hides and keeps: https://nightmail.dev/docs/receiving#privacy-when-replying-from-a-forwarded-address.
  */
 export const setEndpointReplyForwarding = <ThrowOnError extends boolean = false>(options: Options<SetEndpointReplyForwardingData, ThrowOnError>): RequestResult<SetEndpointReplyForwardingResponses, SetEndpointReplyForwardingErrors, ThrowOnError> => (options.client ?? client).put<SetEndpointReplyForwardingResponses, SetEndpointReplyForwardingErrors, ThrowOnError>({
     security: [
@@ -6415,7 +6418,7 @@ export const listWorkspaceMembers = <ThrowOnError extends boolean = false>(optio
 });
 
 /**
- * Deprecated: use `createWorkspaceInvitation`. Removed after 25 February 2027. Invite an email address. Membership starts only after acceptance by the verified address. Hosted, the invitee is emailed the link once the workspace has its own verified domain or has finished its evaluation (emailed says so; at most 20 invitation emails a workspace a day); otherwise share the returned URL. An invitation never grants more than the inviter's role, and an owner invitation is made only in the dashboard.
+ * Deprecated: use `createWorkspaceInvitation`. Removed after 25 February 2027. Invite an email address. Membership starts only after acceptance by the verified address. Hosted, the invitee is emailed the link (emailed says so): up to 3 a day (once per address) before the workspace has its own verified domain or has finished its evaluation, and at most 20 a day after; otherwise share the returned URL. An invitation never grants more than the inviter's role, and an owner invitation is made only in the dashboard.
  *
  * @deprecated
  */
@@ -6472,7 +6475,7 @@ export const listWorkspaceInvitations = <ThrowOnError extends boolean = false>(o
 });
 
 /**
- * Invite an email address. Membership starts only after acceptance by the verified address. Hosted, the invitee is emailed the link once the workspace has its own verified domain or has finished its evaluation (emailed says so; at most 20 invitation emails a workspace a day); otherwise share the returned URL. An invitation never grants more than the inviter's role, and an owner invitation is made only in the dashboard. Owners and admins, in the dashboard or over their own MCP sign-in; API keys and agent tokens get 403 DASHBOARD_AUTH_REQUIRED.
+ * Invite an email address. Membership starts only after acceptance by the verified address. Hosted, the invitee is emailed the link (emailed says so): up to 3 a day (once per address) before the workspace has its own verified domain or has finished its evaluation, and at most 20 a day after; otherwise share the returned URL. An invitation never grants more than the inviter's role, and an owner invitation is made only in the dashboard. Owners and admins, in the dashboard or over their own MCP sign-in; API keys and agent tokens get 403 DASHBOARD_AUTH_REQUIRED.
  */
 export const createWorkspaceInvitation = <ThrowOnError extends boolean = false>(options: Options<CreateWorkspaceInvitationData, ThrowOnError>): RequestResult<CreateWorkspaceInvitationResponses, CreateWorkspaceInvitationErrors, ThrowOnError> => (options.client ?? client).post<CreateWorkspaceInvitationResponses, CreateWorkspaceInvitationErrors, ThrowOnError>({
     security: [{

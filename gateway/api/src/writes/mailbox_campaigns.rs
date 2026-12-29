@@ -109,21 +109,23 @@ static INBOX_UPDATE: Statement = Statement::write(
     "write_w4_inbox_update",
     &[Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
     concat!(
-        "WITH before AS (SELECT b.id, b.delete_after FROM mailboxes b WHERE ",
+        "WITH before AS (SELECT b.id, b.delete_after, b.retention_mode FROM mailboxes b WHERE ",
         agent_inbox!(),
-        "), changed AS (UPDATE mailboxes b SET display_name = coalesce($3::text, display_name), \
+        " FOR UPDATE), changed AS (UPDATE mailboxes b SET display_name = coalesce($3::text, display_name), \
          metadata = coalesce($4::jsonb, metadata), \
-         delete_after = delete_after - expires_at + coalesce($5::timestamptz, expires_at), \
-         expires_at = coalesce($5::timestamptz, expires_at) WHERE ",
-        agent_inbox!(),
-        " AND ($5::timestamptz IS NULL OR b.retention_mode = 'ephemeral') \
+         delete_after = b.delete_after - b.expires_at + coalesce($5::timestamptz, b.expires_at), \
+         expires_at = coalesce($5::timestamptz, b.expires_at) FROM before o \
+         WHERE b.id = o.id AND b.workspace_id = $1 \
+         AND ($5::timestamptz IS NULL OR b.retention_mode = 'ephemeral') \
          AND ($5::timestamptz IS NULL OR $5::timestamptz BETWEEN now() AND b.created_at + interval '30 days') \
          RETURNING b.*), \
          keys AS (UPDATE mailbox_keys k SET expires_at = CASE WHEN k.expires_at = o.delete_after THEN b.delete_after \
          ELSE least(k.expires_at, b.delete_after) END FROM changed b JOIN before o ON o.id = b.id \
          WHERE k.workspace_id = b.workspace_id AND k.inbox_id = b.id AND k.expires_at IS NOT NULL \
          AND b.delete_after IS DISTINCT FROM o.delete_after) \
-         SELECT inbox_view(b::mailboxes)::text AS box FROM changed b"
+         SELECT o.retention_mode, b.id IS NOT NULL AS updated, \
+         CASE WHEN b.id IS NULL THEN NULL ELSE inbox_view(b::mailboxes)::text END AS box \
+         FROM before o LEFT JOIN changed b ON b.id = o.id"
     ),
 );
 
@@ -777,8 +779,8 @@ async fn delete_template(tx: &mut WriteTx<'_>, workspace: &str, id: &str) -> Res
     Ok(())
 }
 
-/// updateInbox: no row is no such inbox, an expiry the inbox can't take (not ephemeral, or outside now to 30
-/// days after creation) included. The audit row is `inbox.update` with `after` and the supplied `fields`.
+/// updateInbox: no row is no such inbox (404); an expiry the inbox can't take (not ephemeral, or outside now to 30
+/// days after creation) returns 422 VALIDATION_FAILED. The audit row is `inbox.update` with `after` and the supplied `fields`.
 async fn update_inbox(
     tx: &mut WriteTx<'_>,
     key: &AuthenticatedKey,
@@ -803,6 +805,21 @@ async fn update_inbox(
     let Some(row) = rows.first() else {
         return Err(absent());
     };
+    if !column::<bool>(row, "updated")? {
+        let retention_mode = column::<Option<String>>(row, "retention_mode")?;
+        let message = if retention_mode.as_deref() != Some("ephemeral") {
+            "Only ephemeral and sandbox inboxes have an expiry."
+        } else {
+            "expiresAt must be between now and 30 days after creation."
+        };
+        let mut failure = Failure::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "VALIDATION_FAILED",
+            message,
+        );
+        failure.field = Some("expiresAt");
+        return Err(failure);
+    }
     let body = match column::<Option<String>>(row, "box")? {
         Some(view) => js_json(&view).ok_or_else(Failure::internal)?,
         None => "null".to_owned(),

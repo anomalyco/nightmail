@@ -138,7 +138,7 @@ function DomainsList() {
         { ...columns[3], render: row => { const r = receivingOf(row.id); return r && r.status !== 'off' && r.status !== 'disabled' ? <Link to={`/receiving?domain=${encodeURIComponent(r.name)}`} onClick={event => event.stopPropagation()}>{r.addressCount.toLocaleString('en-US')}</Link> : <span className="muted" title={inbound.error ? 'Couldn’t load receiving status' : undefined}>—</span> } },
         ...multiTenant ? [] : [{ ...columns[4], render: (row: Domain) => row.regionId }],
       ]} />
-      {!domains.isPending && <Pagination page={page} pageSize={10} total={domains.data.total} nextCursor={domains.data.nextCursor} onPageChange={next => setPageState({ regionId, page: next })} />}
+      {!domains.isPending && <Pagination page={page} pageSize={25} total={domains.data.total} nextCursor={domains.data.nextCursor} onPageChange={next => setPageState({ regionId, page: next })} />}
     </>}
     <Dialog open={open} onOpenChange={next => { if (!create.isPending) setOpen(next) }} title="Add domain" analytics="domains/add" footer={<><Button disabled={create.isPending} onClick={() => setOpen(false)}>Cancel</Button><Button variant="primary" loading={create.isPending} type="submit" form="add-domain">Add domain</Button></>}>
       <form id="add-domain" className="stack" onSubmit={submit} noValidate>

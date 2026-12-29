@@ -1699,7 +1699,7 @@ pub(crate) const ROUTES: [Route; 109] = [
         operation_id: "listDomains",
         method: "GET",
         path: "/v1/domains",
-        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), hosted (MULTI_TENANT=true) with PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=10 and refresh (no region; self-hosted passes through for AWS SES/DNS), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), hosted (MULTI_TENANT=true) with PUBLIC_URL set, ordinary bearer API key (not sender-bound or approval-backed), optional canonical cursor, limit 1..=100 and refresh (no region; self-hosted passes through for AWS SES/DNS), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getDomain",
@@ -4361,8 +4361,8 @@ pub(crate) fn match_route(path: &str, query: Option<&str>) -> Option<Target> {
             let mut params = parse_query(query)?;
             let cursor = take_param(&mut params, "cursor").map(str::to_owned);
             let limit = match take_param(&mut params, "limit") {
-                Some(raw) => parse_limit_range(raw, 1, 10)?,
-                None => 5,
+                Some(raw) => parse_limit_range(raw, 1, 100)?,
+                None => 25,
             };
             if let Some(raw) = take_param(&mut params, "refresh") {
                 parse_bool_str(raw)?;
@@ -7380,8 +7380,15 @@ mod tests {
         assert!(match_route("/v1/endpoints/ops-alert", None).is_some());
         assert!(match_route("/v1/endpoints/Bad", None).is_none());
         assert!(match_route("/v1/endpoints/ops-alert/reply-forwarding", None).is_some());
-        assert!(match_route("/v1/domains", Some("limit=10&refresh=false")).is_some());
-        assert!(match_route("/v1/domains", Some("limit=11")).is_none());
+        assert!(match_route("/v1/domains", Some("limit=100&refresh=false")).is_some());
+        assert!(match_route("/v1/domains", Some("limit=101")).is_none());
+        assert!(matches!(
+            match_route("/v1/domains", None),
+            Some(Target::ListDomains(DomainsQuery {
+                cursor: None,
+                limit: 25,
+            }))
+        ));
         assert!(match_route("/v1/domains", Some("region=us-east-2")).is_none());
         assert!(match_route("/v1/domains/dom_1", None).is_some());
         assert!(match_route("/v1/overview/setup", None).is_some());

@@ -99,6 +99,7 @@ const WorkspaceView = z.object({ workspace: z.object({ id: z.string(), name: z.s
   topicLimit: TopicLimit,
   relayRepliesEnabled: z.boolean().describe('Reply forwarding: this workspace may turn on "replies go out from this address" on its forwards (src/mailbox/relay/).'),
   ownMxEnabled: z.boolean().describe('Own inbound MX: a domain this workspace adds on the shared pool points its MX at our own mail server (config ownMxHost), while NIGHTMAIL_RECEIVING_MX is off. Domains it holds never change.'),
+  ownMxGlobal: z.boolean().describe('Whether NIGHTMAIL_RECEIVING_MX is on for the whole installation, so every new shared-pool domain points at our own mail server regardless of ownMxEnabled.'),
   campaigns: z.array(z.object({ id: z.string(), name: z.string(), state: z.string(), pauseReason: z.unknown().nullable(), quarantines: z.number().int() })) }).openapi('OperatorWorkspace');
 
 // Timestamps leave as ISO 8601 with microseconds; a page cursor is the last row's "at|key", opaque to clients.
@@ -377,7 +378,7 @@ export function registerOperator(app: App) {
       (SELECT own_mx_enabled FROM workspaces WHERE id=${wid}) AS "ownMxEnabled",
       coalesce((SELECT json_agg(x) FROM (SELECT id,coalesce(draft->>'name',id) AS name,state,pause_reason AS "pauseReason",quarantines FROM sending_campaigns
         WHERE workspace_id=${wid} AND (quarantines>0 OR state IN ('sending','paused','scheduled')) ORDER BY updated_at DESC LIMIT 20) x),'[]') AS campaigns`);
-    return c.json({ ...row!, score, standing: score.standing }, 200);
+    return c.json({ ...row!, ownMxGlobal: Boolean(c.env.config.receivingMx), score, standing: score.standing }, 200);
   });
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'get', path: '/v1/operator/workspaces/{id}/timeline', operationId: 'operatorWorkspaceTimeline',
     request: { params: WorkspaceParam, query: z.object({ cursor: Cursor, limit: z.coerce.number().int().min(1).max(200).default(100) }) },

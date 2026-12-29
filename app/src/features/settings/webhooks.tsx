@@ -15,6 +15,7 @@ import { deliveryColumns, SettingsRouteSkeleton, WebhookBodySkeleton, webhookCol
 import { headerDraftErrors, HeaderNames, headerPayload, headersChanged, WebhookHeadersField, type HeaderDraft } from './webhook-headers'
 import { productName } from '../../../../api/src/brand'
 import { webhookEdits, type WebhookFields } from './webhook-patch'
+import { approvalLabel } from './key-labels'
 
 const events: WebhookEvent[] = ['email.sent', 'email.delivered', 'email.bounced', 'email.complained', 'email.rejected', 'email.rendering_failed', 'email.delivery_delayed', 'email.opened', 'email.clicked', 'contact.subscription_changed', 'account.standing.changed']
 // The same defaults as POST /v1/webhooks: every delivery outcome. Opens, clicks, subscription and standing changes are opt-in.
@@ -187,7 +188,7 @@ function WebhookEditor({ webhook: read, regions, refreshError, onRefresh }: { we
     if (Object.keys(nextErrors).length) return
     const changedHeaders = headerPayload(headers, currentHeaders)
     if (!dirty) return
-    try { await save.mutateAsync({ edits, headers: changedHeaders }); setEdits({}); setHeaders(null) } catch { /* Shown inline. */ }
+    try { const updated = await save.mutateAsync({ edits, headers: changedHeaders }); setEdits({}); setHeaders(null); if (updated.secret) setSecret({ value: updated.secret, rotated: true }) } catch { /* Shown inline. */ }
   }
   async function confirm() {
     if (action === 'pause' || action === 'resume') {await status.mutateAsync({ id: webhook.id, status: action === 'pause' ? 'paused' : 'active' }); setHistory(null); historyPagination.reset()}
@@ -198,6 +199,7 @@ function WebhookEditor({ webhook: read, regions, refreshError, onRefresh }: { we
   const actionDescription = action === 'rotate' ? 'The current secret stops working at once, so update your server with the new one.' : action === 'delete' ? `${productName} stops calling this URL. Its delivery history is deleted too.` : action === 'pause' ? `${productName} stops calling this URL. Events from the pause are kept and delivered when you resume.` : `Events held while it was paused are delivered.`
   return <div className="stack settings-page">
     <PageHeader title={webhook.name} backTo="/settings#webhooks" actions={<><StatusBadge status={label(webhook.status)} /><Button disabled={pending} onClick={() => setAction(webhook.status === 'active' ? 'pause' : 'resume')}>{webhook.status === 'active' ? 'Pause' : 'Resume'}</Button><Button variant="primary" form="edit-webhook" type="submit" loading={save.isPending} disabled={pending || !dirty}>Save changes</Button></>} />
+    {webhook.approval && <dl className="settings-facts"><div><dt>Agent approval</dt><dd>{approvalLabel(webhook.approval)}</dd></div></dl>}
     <form id="edit-webhook" className="stack" onSubmit={submit} noValidate><MutationError error={save.error} /><EndpointFields input={input} savedUrl={webhook.url} onChange={setInput} regions={regions} errors={errors} apiError={save.error} disabled={pending} headers={{ current: currentHeaders, draft: headers, onChange: setHeaders }} /></form>
     <section className="section stack settings-rule settings-secret"><SectionHeader title={<span className="settings-guide-title">Signing secret<SigningGuide /></span>} actions={<><Button loading={reveal.isPending} disabled={pending} onClick={async () => { try { setSecret({ value: (await reveal.mutateAsync(webhook.id)).secret, rotated: false }) } catch { /* Shown inline. */ } }}>Reveal</Button><Button disabled={pending} onClick={() => setAction('rotate')}>Rotate</Button><Button loading={test.isPending} disabled={pending || webhook.status === 'paused'} title={webhook.status === 'paused' ? 'Resume this webhook to test delivery' : 'Sends a sample email.delivered event, marked as a test'} onClick={async () => { try { await test.mutateAsync(webhook.id); setHistory(null); historyPagination.reset() } catch { /* Shown inline. */ } }}>Test webhook</Button></>} /><MutationError error={test.error ?? reveal.error} /></section>
     <section className="section stack settings-rule"><SectionHeader title="Delivery history" /><MutationError error={retry.error} />

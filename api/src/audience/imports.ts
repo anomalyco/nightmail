@@ -111,11 +111,12 @@ function previewImport(input: z.infer<typeof ImportInput>, hygiene: HygieneLists
   forEachCsvRow(input.csv, (values, rowNum) => {
     if (rowNum === 1) {
       const headers = values.map(h => h.trim());
-      if (new Set(headers).size !== headers.length || headers.some(h => !h)) throw new ApiError(422, 'INVALID_CSV_HEADERS', 'CSV headers must be nonempty and unique.');
       const columnIndex = new Map<string, number>();
       for (const [field, column] of mapping) {
+        if (!column.trim()) throw new ApiError(422, 'INVALID_CSV_HEADERS', 'Mapped CSV headers must be nonempty and unique.', `mapping.${field}`);
         const idx = headers.indexOf(column);
         if (idx < 0) throw new ApiError(422, 'INVALID_IMPORT_MAPPING', `The mapped column for ${field} was not found.`, `mapping.${field}`);
+        if (headers.indexOf(column, idx + 1) >= 0) throw new ApiError(422, 'INVALID_CSV_HEADERS', 'Mapped CSV headers must be nonempty and unique.', `mapping.${field}`);
         columnIndex.set(field, idx);
       }
       headerLen = headers.length; emailIdx = columnIndex.get('email')!; nameIdx = columnIndex.get('name');

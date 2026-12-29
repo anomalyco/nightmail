@@ -116,8 +116,17 @@ export function compileConfig(c: Config): Programs {
   const known = Object.keys(rituals).concat(c.rituals.map(r => r.key));
   // A rule turned off keeps its attachments in the config; the plan leaves them out, so it never runs.
   const off = new Set(c.rituals.filter(r => r.enabled === false).map(r => r.key)), running = c.attachments.filter(a => !off.has(a.ritual));
-  const prompts=new Set(running.flatMap(b=>Object.values(rituals[b.ritual]?.omens??{}).map(o=>o.prompt)));
-  if(prompts.size>10&&(c.evaluateDomains.length||c.evaluateRoutes.length))diagnostics.push(at('','Opted-in attachments may reference at most ten distinct decision questions in total.'));
+  if (c.evaluateDomains.length || c.evaluateRoutes.length) {
+    const byTarget = new Map<string, Set<string>>(), allPrompts = new Set<string>();
+    for (const b of running) {
+      let set = byTarget.get(b.target);
+      if (!set) { set = new Set(); byTarget.set(b.target, set); }
+      for (const o of Object.values(rituals[b.ritual]?.omens ?? {})) { set.add(o.prompt); allPrompts.add(o.prompt); }
+    }
+    for (const [target, prompts] of byTarget)
+      if (prompts.size > 10) diagnostics.push(at('', `Opted-in attachments on ${target} may reference at most ten distinct decision questions.`));
+    if (allPrompts.size > 200) diagnostics.push(at('', 'Opted-in attachments may reference at most 200 distinct decision questions in total.'));
+  }
   for (const a of c.attachments) {
     if (!known.includes(a.ritual)) { const guess = closest(a.ritual, known); diagnostics.push(at(a.ritual, `Attachment to ${a.target} names rule ${a.ritual}, which does not exist.`, guess ? `Did you mean ${guess}?` : undefined)); continue; }
     if (c.attachments.filter(x => x.target === a.target && x.ritual === a.ritual).length > 1) diagnostics.push(at(a.ritual, `${a.ritual} is attached to ${a.target} twice.`));

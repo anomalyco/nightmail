@@ -13,6 +13,7 @@ import { CAMPAIGN_ACTIVE, reviseCampaign, campaignEditable, campaignResumable, r
 import { roomName, ADMISSION_MS } from './room-protocol.js';
 import { lockSendScope } from '../sending/scope.js';
 import { CAMPAIGN_TESTS, hostedCost } from '../sending/hosted-sending.js';
+import { SEND_LIMITS } from '../sending/limits.js';
 import { campaigns, attachmentLinks, campaignReviews } from '../db/sending.js';
 import { foundLinkOrigin } from '../domains/link-domains.js';
 import { IdempotencyHeaders, idempotent, SendIdempotencyHeaders } from '../core/idempotency.js';
@@ -321,8 +322,8 @@ export function registerCampaigns(app: App) {
   app.openapi(createRoute({ method: 'post', path: '/v1/campaigns/{id}/reschedule', operationId: 'rescheduleCampaign', description: 'Move the send time of a scheduled campaign that has not started sending. The frozen audience and content stay as they are; unschedule it to edit them.', tags: ['Campaigns'], security, request: { params: IdParams, body: json(z.object({ scheduledAt: CampaignSchedule.shape.scheduledAt }).strict().openapi('CampaignRescheduleInput')) }, responses: { 200: response(Campaign), ...errors } }), async c => control(c, async (db, a, campaign) => {
     if (a.role === 'member') throw denied('PERMISSION_DENIED', 'Only workspace owners and admins can schedule campaigns.', { permission: 'sendEmail', level: 'on', person: 'admin' });
     await requiredNoticesAllowed(db, campaign.draft, a.workspaceId);
-    const at = Date.parse(c.req.valid('json').scheduledAt);
-    if (at <= Date.now() || at > Date.now() + 365 * 86400000) throw new ApiError(422, 'INVALID_SCHEDULE', 'Schedule between now and one year from now.', 'scheduledAt');
+    const at = Date.parse(c.req.valid('json').scheduledAt), nowMs = Date.now();
+    if (at < nowMs - SEND_LIMITS.schedule.skewSeconds * 1000 || at > nowMs + 365 * 86400000) throw new ApiError(422, 'INVALID_SCHEDULE', 'Schedule between now and one year from now.', 'scheduledAt');
     const ref = campaignRef(a, campaign.id);
     if (!(await db.execute(rescheduleCampaign(ref, new Date(at).toISOString()))).rows.length) throw new ApiError(409, 'CAMPAIGN_NOT_SCHEDULED', 'This campaign started sending; it can no longer be rescheduled.');
     // Requeue the run with a fresh token in this transaction: a worker that already decided to wait for the old time

@@ -10,13 +10,13 @@ export type QueryDef<T> = { key: readonly unknown[]; read: (api: Api, signal: Ab
 const def = <T>(key: readonly unknown[], read: QueryDef<T>['read']): QueryDef<T> => ({ key, read })
 
 const SENDING_DOMAINS_MAX_PAGES = 50
-/** Walks GET /v1/domains cursors with refresh=false up to a bounded cap so workspaces with >10 domains see all of them. */
+/** Walks GET /v1/domains cursors with refresh=false up to a bounded cap so workspaces with >100 domains see all of them. */
 export async function walkSendingDomains(api: Api, signal?: AbortSignal, stopWhen?: (domain: Domain) => boolean): Promise<Domain[]> {
   const items: Domain[] = []
   const seenCursors = new Set<string>()
   let cursor: string | undefined
   for (let pages = 0; pages < SENDING_DOMAINS_MAX_PAGES; pages++) {
-    const page = await api.domains.list({ pageSize: 10, cursor, refresh: false }, signal)
+    const page = await api.domains.list({ pageSize: 100, cursor, refresh: false }, signal)
     items.push(...page.items)
     if (stopWhen && page.items.some(stopWhen)) break
     if (!page.nextCursor || seenCursors.has(page.nextCursor)) break
@@ -56,7 +56,7 @@ export const queries = {
   }),
   // Overview's setup steps and next steps: domains, key, webhook and invitation counts and whether mail exists, in one request.
   overviewSetup: () => def(['overview-setup'], (api, signal) => api.overview.setup(signal)),
-  domains: (regionId: string, page: number) => def(['domains', regionId, page], (api, signal) => api.domains.list({ regionId, page, pageSize: 10 }, signal)),
+  domains: (regionId: string, page: number) => def(['domains', regionId, page], (api, signal) => api.domains.list({ regionId, page, pageSize: 25 }, signal)),
   /** Every sending domain in the workspace (refresh=false), shared across pickers, command menu and docs examples. */
   sendingDomains: () => def(['domains', 'sending'], walkSendingDomains),
   keys: (cursor: string | undefined, showRevoked: boolean) => def(['keys', cursor, showRevoked], (api, signal) => api.keys.list(signal, cursor, showRevoked)),

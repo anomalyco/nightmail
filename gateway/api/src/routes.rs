@@ -1718,7 +1718,7 @@ pub fn ledger(openapi: &Value) -> String {
         })
         .count();
     format!(
-        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations registered in Rust on their stated request shapes ({read_count}/111 GET reads: 1 existing `getEmail` + {} R1–R7 reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c + 4 R5d + 6 R6a + 4 R6b + 2 R7], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a–R7b writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b + 5 R7/R7b: 3 rules_r7 + 1 email_preview_r7 + 1 email_check_r7b]; {send_count} POST sends [2 R8a direct/batch behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated` or `NIGHTMAIL_RS_HOSTED_SENDS=shadow`/`on` + 6 R8b extended hosted sends (4 native with HTML screening, 2 refusal-only) behind `NIGHTMAIL_RS_HOSTED_SENDS=on` and `NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on`, all default off]). {ts_count}/{total} remain solely on TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
+        "{LEDGER_HEAD}Coverage: {owned_count}/{total} public OpenAPI operations registered in Rust on their stated request shapes ({read_count}/113 GET reads: 1 existing `getEmail` + {} R1–R7 reads [18 R1 + 21 R2 + 27 R3 + 19 R4 + 8 R5c + 4 R5d + 6 R6a + 4 R6b + 2 R7], of which {} — `getEmail` and {} R1–R4 reads whose columns `api/scripts/grant-origin-reads.ts` grants — are enabled in `NIGHTMAIL_ORIGIN_MODE=reads`; {write_count} R5a–R7b writes behind `!proxy.reads_only()` [35 R5a + 36 R5b + 27 R5c + 16 R5d + 16 R6a + 6 R6b + 5 R7/R7b: 3 rules_r7 + 1 email_preview_r7 + 1 email_check_r7b]; {send_count} POST sends [2 R8a direct/batch behind `NIGHTMAIL_RS_SENDS=self-hosted-simulated` or `NIGHTMAIL_RS_HOSTED_SENDS=shadow`/`on` + 6 R8b extended hosted sends (4 native with HTML screening, 2 refusal-only) behind `NIGHTMAIL_RS_HOSTED_SENDS=on` and `NIGHTMAIL_RS_HOSTED_SENDS_EXTENDED=on`, all default off]). {ts_count}/{total} remain solely on TypeScript.\n\n| Operation | Method | Path | Owner |\n| --- | --- | --- | --- |\n{rows}",
         reads::ROUTES.len(),
         reads_slot + 1,
         reads_slot,
@@ -1822,7 +1822,7 @@ never active in `reads` or `shadow` origin modes), the remaining 6 public POST s
   `unsubscribePageUrl`, built-in domain senders, sender-bound/approval-backed keys, ready BYO connections, and
   idempotency replays/in-flight duplicates pass through uncharged).
 
-Remaining public operations solely on TypeScript: 1 of 111 public GETs and 3 of 262 public OpenAPI operations (`listSuppressions`, `addSuppressions`, `removeSuppression`).
+Remaining public operations solely on TypeScript: 3 of 113 public GETs and 7 of 266 public OpenAPI operations (`listSenders`, `createSender`, `getSender`, `updateSender`, `listSuppressions`, `addSuppressions`, `removeSuppression`).
 
 ";
 

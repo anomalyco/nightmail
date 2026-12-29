@@ -870,7 +870,8 @@ export function domainReader(c: Ctx, requested?: string) {
   return a;
 }
 type DomainQuery = { limit: number; region?: string; refresh: 'true' | 'false'; cursor?: string; /** The caller counts the quota in a statement of its own (getOverviewSetup). */ countedElsewhere?: boolean };
-/** One page of domains as listDomains returns it. Hosted: one statement. Self-hosted: two with refresh=false, otherwise one plus an SES read per domain. */
+const SELF_HOSTED_REFRESH_LIMIT = 10;
+/** One page of domains as listDomains returns it. Hosted: one statement. Self-hosted: two with refresh=false, otherwise up to ten live SES reads and cached status for the rest. */
 export async function domainPage(c: Ctx, a: Actor, q: DomainQuery): Promise<z.infer<typeof DomainPage>> {
   const page = await domainRows(c, a, q);
   // Each domain's link record (src/domains/link-domains.ts), so Overview's domains are listDomains' own.
@@ -888,20 +889,22 @@ async function domainRows(c: Ctx, a: Actor, q: DomainQuery): Promise<z.infer<typ
     return {data:rows.slice(0,q.limit).map(r=>derivedReadiness({...r,...r.row,connection:{kind:r.kind,legacy:r.legacy,template_version:r.template_version??undefined}},c.env.config)),nextCursor:rows.length>q.limit?rows[q.limit-1]!.row.id:null,...quota && quota.limit !== null ? {quota:{used:quota.used,limit:quota.limit}} : {}};
   }
   const rows = await c.env.db.select({row:domains,mx:mailboxDomains.mx,status:mailboxDomains.status}).from(domains).leftJoin(mailboxDomains,and(eq(mailboxDomains.workspaceId,domains.workspaceId),eq(mailboxDomains.domainId,domains.id),isNull(mailboxDomains.parentId))).where(where).orderBy(desc(domains.id)).limit(q.limit + 1);
-  if (q.refresh === 'false') {
-    const reports = await c.env.db.select({ region: sesRegions.region, report: sesRegions.report }).from(sesRegions).where(eq(sesRegions.workspaceId, a.workspaceId));
-    const data = rows.slice(0, q.limit).map(({row,mx,status}) => {
-      const cached = reports.find(report => report.region === row.region)?.report?.domains.find(domain => domain.name === row.name);
-      const ready = cached?.verificationStatus === 'SUCCESS' && cached.sendingEnabled === true, verified = cached?.sendingEnabled === true;
-      return { ...readiness(row,null,{},undefined,mx),verificationStatus: cached?.verificationStatus ?? 'NOT_STARTED', verified, dkimStatus: ready ? 'SUCCESS' : 'NOT_STARTED', ready,sending:state(ready),receiving:state(status==='active' && mx?.state==='active' && verified),dnsUnavailableReason: 'Open the domain to refresh DNS details.' };
-    });
-    return { data, nextCursor: rows.length > q.limit ? rows[q.limit - 1]!.row.id : null };
-  }
+  const pageRows = rows.slice(0, q.limit);
+  // Keep self-hosted live SES calls (and their 1 s pacing) bounded per request even when limit > 10.
+  const refreshCount = q.refresh === 'false' ? 0 : Math.min(pageRows.length, SELF_HOSTED_REFRESH_LIMIT);
+  const reports = refreshCount < pageRows.length
+    ? await c.env.db.select({ region: sesRegions.region, report: sesRegions.report }).from(sesRegions).where(eq(sesRegions.workspaceId, a.workspaceId))
+    : [];
   const data: z.infer<typeof domainSchema>[] = [];
-  for (const {row,mx,status} of rows.slice(0, q.limit)) {
+  for (const {row,mx,status} of pageRows.slice(0, refreshCount)) {
     if (data.length) await new Promise(resolve => setTimeout(resolve, 1000));
     const identity=await sesCall(async ({ GetEmailIdentityCommand })=>(await getSes(c.env,row.region)).send(new GetEmailIdentityCommand({ EmailIdentity:row.name })),{region:row.region});
     const report=readiness(row,null,identity,undefined,mx,undefined,await localDmarc(row.name,identity.MailFromAttributes?.MailFromDomain));if(status!=='active')report.receiving='pending';data.push(report);
+  }
+  for (const {row,mx,status} of pageRows.slice(refreshCount)) {
+    const cached = reports.find(report => report.region === row.region)?.report?.domains.find(domain => domain.name === row.name);
+    const ready = cached?.verificationStatus === 'SUCCESS' && cached.sendingEnabled === true, verified = cached?.sendingEnabled === true;
+    data.push({ ...readiness(row,null,{},undefined,mx),verificationStatus: cached?.verificationStatus ?? 'NOT_STARTED', verified, dkimStatus: ready ? 'SUCCESS' : 'NOT_STARTED', ready,sending:state(ready),receiving:state(status==='active' && mx?.state==='active' && verified),dnsUnavailableReason: 'Open the domain to refresh DNS details.' });
   }
   return { data, nextCursor: rows.length > q.limit ? rows[q.limit - 1]!.row.id : null };
 }

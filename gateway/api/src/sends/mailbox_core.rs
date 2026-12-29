@@ -490,7 +490,7 @@ macro_rules! mailbox_for_send {
   CASE WHEN $3::text IS NULL THEN NULL ELSE to_jsonb(ARRAY(
     SELECT DISTINCT m.from_address FROM mailbox_messages l JOIN mail_messages m ON m.id = l.message_id AND m.workspace_id = l.workspace_id
     WHERE l.workspace_id = $2 AND l.mailbox_id = b.id AND l.thread_id = $3
-      AND l.direction = 'inbound' AND (b.kind <> 'inbox' OR l.reply_author_verified) AND l.held_reason IS NULL AND NOT m.spam AND NOT ('unverified' = ANY(l.labels))
+      AND l.direction = 'inbound' AND (b.kind <> 'inbox' OR l.reply_author_verified) AND l.held_reason IS NULL AND (NOT m.spam OR 'guard-allowed' = ANY(l.labels)) AND NOT ('unverified' = ANY(l.labels))
       AND m.from_address = ANY($4::text[]))) END AS reply_authors
 FROM mailboxes b WHERE b.id = $1 AND b.workspace_id = $2",
             $lock

@@ -25,7 +25,7 @@ import type { Prescreen } from '../../sending/front-door.js';
 /** Relayed replies one forward may send in an hour: a loop guard, as FORWARDS_PER_HOUR is for forwards. */
 const RELAYS_PER_HOUR = 200;
 /** Setup tests one forward may send in an hour. */
-const TESTS_PER_HOUR = 5;
+const TESTS_PER_HOUR = 20;
 /** Notices one forward's recipient gets: forged mail must not turn into a flood of them. */
 const NOTICES = { hour: 1, day: 3 } as const;
 /** A reply's signed Date must be this close to now: an old signed reply sent again, once its first relay is forgotten (90 days), is not relayed again. */
