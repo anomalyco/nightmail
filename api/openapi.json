@@ -45553,7 +45553,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Confirmation page, or the preference page where the workspace has topics (the topics this address gets, to clear, the ones it left, and everything); GET never changes consent (link scanners prefetch footer links).",
+            "description": "Confirmation page, or the preference page where the workspace has topics (the topics this address gets, to clear, the ones it left, and everything). A topic link that also has its own unsubscribePageUrl shows only that topic’s confirmation and continues to that page on confirm. GET never changes consent (link scanners prefetch footer links).",
             "content": {
               "text/html": {
                 "schema": {
@@ -45724,7 +45724,7 @@
             }
           },
           "303": {
-            "description": "The confirmation form of a campaign with its own unsubscribe page: the opt-out is recorded, then the browser continues to that page with unsubscribe_token. A one-click POST is never redirected (RFC 8058 section 3.1).",
+            "description": "The confirmation form of a campaign or marketing send with its own unsubscribe page: the opt-out is recorded, then the browser continues to that page with unsubscribe_token. A one-click POST is never redirected (RFC 8058 section 3.1).",
             "headers": {
               "Location": {
                 "schema": {

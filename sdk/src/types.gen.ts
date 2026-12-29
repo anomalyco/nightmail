@@ -19339,7 +19339,7 @@ export type UnsubscribeByLinkError = UnsubscribeByLinkErrors[keyof UnsubscribeBy
 
 export type UnsubscribeByLinkResponses = {
     /**
-     * Confirmation page, or the preference page where the workspace has topics (the topics this address gets, to clear, the ones it left, and everything); GET never changes consent (link scanners prefetch footer links).
+     * Confirmation page, or the preference page where the workspace has topics (the topics this address gets, to clear, the ones it left, and everything). A topic link that also has its own unsubscribePageUrl shows only that topic’s confirmation and continues to that page on confirm. GET never changes consent (link scanners prefetch footer links).
      */
     200: UnsubscribeConfirmationHtml;
 };
