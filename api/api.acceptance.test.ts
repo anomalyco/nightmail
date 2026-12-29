@@ -47850,7 +47850,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual([repeatEarly.emailed, repeatEarly.notEmailedReason], [false, 'new_workspace']);
       const plusEarly = await inviteFrom('early-0+tag@elsewhere.example');
       assert.deepEqual([plusEarly.emailed, plusEarly.notEmailedReason], [false, 'new_workspace']);
-      for (let i = 1; i < INVITATION_EMAILS.newWorkspaceDay; i++) {
+      assert.equal((await inviteFrom('early.one@gmail.com')).emailed, true);
+      assert.deepEqual((({ emailed, notEmailedReason }) => [emailed, notEmailedReason])(await inviteFrom('earlyone@gmail.com')), [false, 'new_workspace']);
+      assert.deepEqual((({ emailed, notEmailedReason }) => [emailed, notEmailedReason])(await inviteFrom('e.a.r.l.y.one+tag@googlemail.com')), [false, 'new_workspace']);
+      for (let i = 2; i < INVITATION_EMAILS.newWorkspaceDay; i++) {
         assert.equal((await inviteFrom(`early-${i}@elsewhere.example`)).emailed, true);
       }
       assert.equal((await deliver([signedUp])).length, INVITATION_EMAILS.newWorkspaceDay - 1);
