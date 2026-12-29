@@ -755,7 +755,7 @@ export default {
             catch { core.log('warn', { code: 'FEEDBACK_LEGACY_RECOVERY_PENDING', sourceQueue: item.source.queue, sourceId: item.source.id }); }
           }, completeLegacy: item => completeLegacyFeedback(runtime, item),
           archive: (source,body,error) => archiveQueueFeedback(runtime,source,body,error) });
-        const { outcomes: _, applied, freshApplied, ...counts } = settled, nowMs = Date.now();
+        const { outcomes: _, applied: _applied, freshApplied, handled, ...counts } = settled, nowMs = Date.now();
         const oldestMs = Math.max(0, ...messages.map(m => nowMs - m.timestamp.getTime()));
         // Measure lane lag from first deliveries only (attempts === 1): Cloudflare preserves the original
         // enqueue timestamp on retried messages, so one poison/unmatchable retry must never hold every campaign.
@@ -765,7 +765,7 @@ export default {
         // comes from observed deliveries and priority safety-lane holds react within ~15 s.
         const lagLane = feedbackLane === 'tagged' ? 'routine' : feedbackLane === 'priority' ? 'priority' : undefined;
         if (lagLane) {
-          const { drained, freshOldestMs } = feedbackBatchDrain({ applied, freshApplied, retiredUnmatched: counts.retiredUnmatched }, fresh);
+          const { drained, freshOldestMs } = feedbackBatchDrain({ freshApplied, handled }, fresh);
           if (drained) {
             const state = feedbackDrainState[lagLane];
             const isHigh = freshOldestMs !== null && freshOldestMs >= 60_000;

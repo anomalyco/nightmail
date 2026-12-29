@@ -66,7 +66,6 @@ export async function recordFeedbackDrain(db: DbExecutor, lane: 'routine' | 'pri
 export async function sampleFeedbackLag(db: Pick<Runtime['db'], 'transaction'>, lane: 'routine' | 'priority', depth: number): Promise<number> {
   const safeDepth = clampFeedbackLagInt(depth);
   type LagRow = {
-    depth: number;
     fresh_oldest_ms: number;
     drained_at_ms: number | null;
     fresh_at_ms: number | null;
@@ -74,7 +73,7 @@ export async function sampleFeedbackLag(db: Pick<Runtime['db'], 'transaction'>, 
     now_ms: number;
   };
   const lockRow = (tx: DbExecutor) => tx.execute<LagRow>(sql`
-    SELECT depth, fresh_oldest_ms,
+    SELECT fresh_oldest_ms,
       (extract(epoch FROM drained_at) * 1000)::float8 AS drained_at_ms,
       (extract(epoch FROM fresh_at) * 1000)::float8 AS fresh_at_ms,
       (extract(epoch FROM backlog_since) * 1000)::float8 AS backlog_since_ms,
@@ -88,19 +87,25 @@ export async function sampleFeedbackLag(db: Pick<Runtime['db'], 'transaction'>, 
         VALUES (${lane}, 0, 0, now()) ON CONFLICT (lane) DO NOTHING`);
       row = (await lockRow(tx)).rows[0]!;
     }
+    const prevBacklogMs = row.backlog_since_ms == null ? null : Number(row.backlog_since_ms);
+    const nowMs = Number(row.now_ms);
     const decision = computeFeedbackLag(safeDepth, {
-      depth: Number(row.depth),
       drainedAtMs: row.drained_at_ms == null ? null : Number(row.drained_at_ms),
       freshAtMs: row.fresh_at_ms == null ? null : Number(row.fresh_at_ms),
       freshOldestMs: Number(row.fresh_oldest_ms),
-      backlogSinceMs: row.backlog_since_ms == null ? null : Number(row.backlog_since_ms),
-    }, { nowMs: Number(row.now_ms), minDepth: FEEDBACK_LAG_MIN_DEPTH });
-    const backlogSince = decision.backlogSinceMs === null ? null : new Date(decision.backlogSinceMs).toISOString();
+      backlogSinceMs: prevBacklogMs,
+    }, { nowMs, minDepth: FEEDBACK_LAG_MIN_DEPTH });
+    // Keep exact PostgreSQL microsecond timestamps instead of round-tripping through millisecond ISO strings, so a
+    // backlog_since started in the same millisecond as a fresh drain never truncates below fresh_at.
+    const backlogSince = decision.backlogSinceMs === null ? sql`NULL`
+      : decision.backlogSinceMs === prevBacklogMs ? sql`backlog_since`
+      : decision.backlogSinceMs === nowMs ? sql`now()`
+      : sql`${new Date(decision.backlogSinceMs).toISOString()}::timestamptz`;
     await tx.execute(sql`UPDATE operation_feedback_lag
       SET depth = ${decision.depth},
           oldest_ms = ${decision.effectiveOldestMs},
           fresh_oldest_ms = ${decision.freshOldestMs},
-          backlog_since = ${backlogSince}::timestamptz,
+          backlog_since = ${backlogSince},
           updated_at = now()
       WHERE lane = ${lane}`);
     return decision.effectiveOldestMs;

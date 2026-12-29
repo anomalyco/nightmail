@@ -97,21 +97,26 @@ export function batchFirstDeliveryLag(messages: readonly { attempts: number; tim
 }
 
 export const FEEDBACK_LAG_INT4_MAX = 2_147_483_647;
-/** A consumer counts as actively draining while its last heartbeat is within this window (4x the 30 s normal write interval). */
+/** A consumer counts as actively draining fresh work while its last first-delivery heartbeat is within this window (4x the 30 s normal write interval). */
 export const FEEDBACK_DRAIN_ACTIVE_MS = 2 * 60_000;
 /**
- * Grace window before a tiny undrained backlog (`0 < depth < minDepth`) is treated as a stalled consumer.
- * Covers settleFeedbackBatch's full retry chain (30 + 60 + 120 + 240 = 450 s) plus one 60 s archive-failure retry
- * and 30 s of delivery jitter, so a handful of retrying messages never page or hold campaigns, while a genuinely
- * dead consumer still surfaces once retries would have exhausted.
+ * Window in which `drained_at` (any non-infrastructure-failure outcome: applied, retired unmatched, or message-level
+ * retry/quarantine) proves a consumer is alive while a sub-floor backlog (`0 < depth < minDepth`) works through
+ * retries. Covers the longest single retry delay (240 s) plus the 30 s heartbeat throttle and 30 s jitter.
  */
-export const FEEDBACK_RETRY_GRACE_MS = 9 * 60_000;
+export const FEEDBACK_RETRY_ALIVE_MS = 5 * 60_000;
+/**
+ * Grace window before a tiny undrained backlog (`0 < depth < minDepth`) with no live consumer progress is treated as
+ * stalled. Covers settleFeedbackBatch's full retry chain (30 + 60 + 120 + 240 = 450 s) plus two 60 s archive-failure
+ * retries and 30 s of delivery jitter, so a single failing message never pages or holds campaigns, while a genuinely
+ * dead or 100%-failing consumer still surfaces once retries would have exhausted.
+ */
+export const FEEDBACK_RETRY_GRACE_MS = 10 * 60_000;
 
 export const clampFeedbackLagInt = (value: number): number =>
   Number.isFinite(value) ? Math.min(FEEDBACK_LAG_INT4_MAX, Math.max(0, Math.round(value))) : 0;
 
 export type FeedbackLagState = {
-  depth: number;
   drainedAtMs: number | null;
   freshAtMs: number | null;
   freshOldestMs: number;
@@ -132,32 +137,48 @@ export type FeedbackLagDecision = {
 export function computeFeedbackLag(
   depth: number,
   prev: FeedbackLagState | null,
-  options: { nowMs: number; minDepth: number; activeMs?: number; retryGraceMs?: number },
+  options: { nowMs: number; minDepth: number; activeMs?: number; retryAliveMs?: number; retryGraceMs?: number },
 ): FeedbackLagDecision {
   const safeDepth = clampFeedbackLagInt(depth);
-  const { nowMs, minDepth, activeMs = FEEDBACK_DRAIN_ACTIVE_MS, retryGraceMs = FEEDBACK_RETRY_GRACE_MS } = options;
+  const {
+    nowMs,
+    minDepth,
+    activeMs = FEEDBACK_DRAIN_ACTIVE_MS,
+    retryAliveMs = FEEDBACK_RETRY_ALIVE_MS,
+    retryGraceMs = FEEDBACK_RETRY_GRACE_MS,
+  } = options;
   if (safeDepth === 0) {
     return { depth: 0, effectiveOldestMs: 0, freshOldestMs: 0, backlogSinceMs: null };
   }
   const freshOldestMs = clampFeedbackLagInt(prev?.freshOldestMs ?? 0);
+  // recordFeedbackDrain clears backlog_since on every fresh drain; also ignore any timer older than freshAtMs.
+  const prevBacklog = prev?.backlogSinceMs != null && (prev.freshAtMs == null || prev.backlogSinceMs >= prev.freshAtMs)
+    ? prev.backlogSinceMs
+    : null;
   if (prev?.freshAtMs != null && nowMs - prev.freshAtMs < activeMs) {
-    return { depth: safeDepth, effectiveOldestMs: freshOldestMs, freshOldestMs, backlogSinceMs: null };
+    // Report observed first-delivery age, but start/keep backlog_since at depth >= minDepth so a consumer that dies
+    // right after a drain does not lose the 2-minute active window. Healthy drains reset it every <= 30 s.
+    const backlogSinceMs = safeDepth >= minDepth ? (prevBacklog ?? nowMs) : prevBacklog;
+    return { depth: safeDepth, effectiveOldestMs: freshOldestMs, freshOldestMs, backlogSinceMs };
   }
-  const prevBacklog = prev?.backlogSinceMs ?? null;
   if (safeDepth < minDepth) {
-    // A recent retry-only ack proves the consumer is alive while a handful of messages finish retrying.
-    if (prev?.drainedAtMs != null && nowMs - prev.drainedAtMs < activeMs) {
+    // Distinguish a live consumer handling overlapping retries/unmatched/poison messages from a dead or 100%-failing
+    // one. Only clear an existing timer when drained_at has advanced past it, so a failing consumer oscillating
+    // 11 -> 9 -> 11 never resets backlog_since.
+    const alive = prev?.drainedAtMs != null
+      && nowMs - prev.drainedAtMs < retryAliveMs
+      && (prevBacklog === null || prev.drainedAtMs > prevBacklog);
+    if (alive) {
       return { depth: safeDepth, effectiveOldestMs: 0, freshOldestMs, backlogSinceMs: null };
     }
     const backlogSinceMs = prevBacklog ?? nowMs;
     const stallMs = clampFeedbackLagInt(nowMs - backlogSinceMs);
     return { depth: safeDepth, effectiveOldestMs: stallMs >= retryGraceMs ? stallMs : 0, freshOldestMs, backlogSinceMs };
   }
-  // Do not let a sub-floor retry-backoff timer instantly turn a fresh burst (e.g. depth 1 -> 12 sampled right before
-  // the consumer finishes its batch) into a multi-minute stall; keep it only once it was already at/above minDepth or
-  // already past the retry grace window.
-  const keepBacklog = prevBacklog !== null && ((prev?.depth ?? 0) >= minDepth || nowMs - prevBacklog >= retryGraceMs);
-  const backlogSinceMs = keepBacklog ? prevBacklog : nowMs;
+  // Never reset backlog_since on a < minDepth -> >= minDepth crossing: a live consumer with sub-floor retries already
+  // keeps backlog_since null above, whereas a dead or 100%-failing consumer oscillating 9 -> 11 -> 9 -> 11 must keep
+  // accumulating stall age.
+  const backlogSinceMs = prevBacklog ?? nowMs;
   const stallMs = clampFeedbackLagInt(nowMs - backlogSinceMs);
   // If a consumer that was already draining an old backlog stops before the queue empties, do not dip lag back to 0.
   return { depth: safeDepth, effectiveOldestMs: clampFeedbackLagInt(Math.max(stallMs, freshOldestMs)), freshOldestMs, backlogSinceMs };
@@ -165,15 +186,16 @@ export function computeFeedbackLag(
 
 /**
  * Decide whether a settled feedback batch should emit a consumer drain heartbeat.
- * Quarantined, retried and held messages do not count as a healthy drain, and `freshOldestMs` is returned only when
- * at least one first-delivery (`attempts === 1`) message was applied, so failing or retry-only batches never reset
- * `fresh_oldest_ms` or mask a stall.
+ * `handled` counts applied, retired-unmatched and cleanly handled message-level outcomes (never infrastructure
+ * failures such as FEEDBACK_PERSIST_FAILED/FEEDBACK_PROCESS_FAILED or held archive failures). `freshOldestMs` is
+ * returned strictly when at least one first-delivery (`attempts === 1`) message was applied, so failing, unmatched or
+ * retry-only batches never reset `fresh_oldest_ms` or mask a `depth >= minDepth` stall.
  */
 export function feedbackBatchDrain(
-  settled: { applied: number; freshApplied: number; retiredUnmatched: number },
+  settled: { freshApplied: number; handled: number },
   fresh: { count: number; oldestMs: number } | null,
 ): { drained: boolean; freshOldestMs: number | null } {
-  const drained = settled.applied + settled.retiredUnmatched > 0;
+  const drained = settled.handled > 0;
   const freshOldestMs = drained && settled.freshApplied > 0 && fresh !== null ? clampFeedbackLagInt(fresh.oldestMs) : null;
   return { drained, freshOldestMs };
 }
@@ -211,6 +233,11 @@ export function workWake(queue: Queue, concurrency: number): NonNullable<Runtime
 }
 
 const invalidFeedback = new Set(['SES_INVALID_EVENT', 'SES_UNSUPPORTED_EVENT', 'SES_ACCOUNT_MISMATCH', 'SNS_TOPIC_NOT_ALLOWED', 'SES_TENANT_NOT_OWNED', 'SES_ENVIRONMENT_MISMATCH', 'SIMULATED_FEEDBACK_FORBIDDEN', 'SIMULATED_FEEDBACK_UNSUPPORTED']);
+// Explicit allowlist of message-level outcomes that prove the consumer ran cleanly (fails closed on
+// FEEDBACK_PERSIST_FAILED, FEEDBACK_PROCESS_FAILED and any unexpected error code).
+const messageLevelFeedbackError = (error: string) =>
+  error === 'SES_FEEDBACK_UNMATCHED' || error === 'SES_EMAIL_NOT_FOUND' || error === 'SES_FEEDBACK_QUARANTINED' ||
+  error === 'FEEDBACK_INVALID' || invalidFeedback.has(error);
 /**
  * The tagged lane (`FEEDBACK_QUEUE`) carries what this installation
  * tagged; anything else on it is archived with platform provenance. Both native DLQs are archive-only
@@ -262,7 +289,7 @@ export async function settleFeedbackBatch(options: {
   // Classify and authenticate each message ONCE per batch (avoids re-running HMAC 2-3x per item).
   const classified = messages.map(message => classifyFeedback(secrets, lane, message.body, { timestamp: message.timestamp, cutover: options.legacyCutover }));
   const verdicts = classified.map(c => c.verdict);
-  let retiredUnmatched = 0, quarantined = 0, held = 0, promoted = 0, applied = 0, freshApplied = 0;
+  let retiredUnmatched = 0, quarantined = 0, held = 0, promoted = 0, applied = 0, freshApplied = 0, handled = 0;
   // Preserve provenance before any unrelated ingestion can throw and retry the entire batch.
   for (const [index, message] of messages.entries()) if (verdicts[index] === 'legacy') {
     let recovery: LegacyFeedbackRecovery | undefined;
@@ -287,25 +314,27 @@ export async function settleFeedbackBatch(options: {
       if (outcomes[index]?.ok && recovery) {
         try { await options.completeLegacy(message.body as LegacyFeedbackRecovery); } catch { message.retry({ delaySeconds: 60 }); held++; continue; }
       }
-      if (outcomes[index]?.ok) { message.ack(); applied++; if (message.attempts === 1) freshApplied++; continue; }
+      if (outcomes[index]?.ok) { message.ack(); applied++; handled++; if (message.attempts === 1) freshApplied++; continue; }
       const error = outcomes[index]?.error ?? 'FEEDBACK_PERSIST_FAILED';
       if (error === 'SES_FEEDBACK_UNMATCHED' && message.attempts > 1 && routineUnmatched(item!)) {
         if (recovery) { try { await options.completeLegacy(message.body as LegacyFeedbackRecovery); } catch { message.retry({ delaySeconds: 60 }); held++; continue; } }
-        message.ack(); retiredUnmatched++; continue;
+        message.ack(); retiredUnmatched++; handled++; continue;
       }
       if (message.attempts < 5 && error !== 'SES_FEEDBACK_QUARANTINED' && !invalidFeedback.has(error)) {
-        message.retry({ delaySeconds: Math.min(300, 15 * 2 ** message.attempts) }); continue;
+        message.retry({ delaySeconds: Math.min(300, 15 * 2 ** message.attempts) });
+        if (messageLevelFeedbackError(error)) handled++;
+        continue;
       }
-      try { await archive(sourceOf(message),message.body,error); quarantined++; message.ack(); }
+      try { await archive(sourceOf(message),message.body,error); quarantined++; if (messageLevelFeedbackError(error)) handled++; message.ack(); }
       catch { message.retry({ delaySeconds: 60 }); held++; }
       continue;
     }
     try {
       await archive(sourceOf(message), message.body, lane.endsWith('-dlq') ? 'FEEDBACK_DEAD_LETTER' : verdict === 'untagged' ? 'FEEDBACK_UNTAGGED' : 'FEEDBACK_UNAUTHENTICATED');
-      quarantined++;
+      quarantined++; handled++;
       message.ack();
     } catch { message.retry({ delaySeconds: 60 }); held++; }
   }
   const untagged = verdicts.filter(v => v === 'untagged').length, unauthenticated = verdicts.filter(v => v === 'refused').length;
-  return { outcomes, untagged, unauthenticated, quarantined, held, promoted, retiredUnmatched, applied, freshApplied, failed: outcomes.filter(outcome => !outcome.ok).length - retiredUnmatched - untagged - unauthenticated };
+  return { outcomes, untagged, unauthenticated, quarantined, held, promoted, retiredUnmatched, applied, freshApplied, handled, failed: outcomes.filter(outcome => !outcome.ok).length - retiredUnmatched - untagged - unauthenticated };
 }

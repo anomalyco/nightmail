@@ -56,8 +56,8 @@ the numbers. Do not pause, resume, cancel, requeue, delete or deploy: those are 
 ### queue-behind
 The oldest routine delivery report reaching 10 minutes for two ticks is a warning; 30 minutes for two ticks is
 critical. The priority lane is critical at 1 minute for two ticks. Lag comes from the consumer's own first-delivery
-age while it is draining, or how long a non-empty queue has gone without draining (after a 9-minute retry grace
-below 10 messages), never from Cloudflare Queues' best-effort `oldestMessageTimestamp`. A deep queue that drains in time is only busy and never alerts. The `work` and
+age while it is draining, or how long a non-empty queue has gone without draining (after a 10-minute retry grace
+below 10 messages with no live consumer progress), never from Cloudflare Queues' best-effort `oldestMessageTimestamp`. A deep queue that drains in time is only busy and never alerts. The `work` and
 `webhooks` queues never alert at all: they carry wake hints for the jobs table, not work, and a burst's hints
 stay queued for hours while the jobs themselves are processed (24 Nov: 40,100 hints, the oldest six hours old,
 with mailbox.ingest draining). They are on the Health page as "wake hints"; whether work waits is `jobs-behind`.
