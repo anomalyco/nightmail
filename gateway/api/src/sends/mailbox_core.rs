@@ -2887,19 +2887,15 @@ pub(crate) async fn send_from_mailbox(
             value.to_owned()
         }
     };
-    let text = match (
-        message.text.as_deref(),
-        message.html.as_deref().filter(|h| !h.is_empty()),
-    ) {
-        (Some(t), _) => Some(seal(t)),
+    // Seal before truncating the snippet so a token straddling the 200-char (or 16 KiB) cut never leaks a prefix.
+    let sealed_text = message.text.as_deref().map(seal);
+    let html_stored = message.html.as_deref().filter(|h| !h.is_empty()).map(seal);
+    let text = match (sealed_text.as_deref(), html_stored.as_deref()) {
+        (Some(t), _) => Some(t.to_owned()),
         (None, Some(h)) => Some(seal(&html_to_plain(h))),
         (None, None) => None,
     };
-    let html_stored = message.html.as_deref().filter(|h| !h.is_empty()).map(seal);
-    let snippet = seal(&snippet_of(
-        message.text.as_deref(),
-        message.html.as_deref(),
-    ));
+    let snippet = snippet_of(sealed_text.as_deref(), html_stored.as_deref());
     let addresses = |list: &[String]| -> Value {
         list.iter()
             .map(|address| json!({ "name": null, "address": address }))

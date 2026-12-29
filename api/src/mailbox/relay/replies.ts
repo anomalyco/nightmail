@@ -146,7 +146,9 @@ export async function relayIntake(runtime: Runtime, i: IntakeInput) {
 /** Whether the endpoint's current approval ties and every receiving grant recorded on the copy are still active.
  *  Checks and locks grants before mailbox_webhooks, matching revokeApproval's lock order. */
 async function relayGrantsAllowed(runtime: Runtime, db: DbExecutor, w: string, endpointId: string, copy: Copy) {
-  const grants = Array.isArray(copy.snapshot.grants) ? copy.snapshot.grants.filter((g): g is string => typeof g === 'string' && g.length > 0) : [];
+  // Missing or malformed provenance fails closed: every copy written or backfilled carries an explicit grants array.
+  if (!Array.isArray(copy.snapshot.grants) || copy.snapshot.grants.some(g => typeof g !== 'string' || !g.length)) return false;
+  const grants = copy.snapshot.grants;
   const copyOk = grants.length
     ? sql`NOT EXISTS(SELECT FROM jsonb_array_elements_text(${JSON.stringify(grants)}::jsonb) gid WHERE NOT mail_receiving_grant(${w},gid,${receivingPolicy(runtime.config)}::jsonb))`
     : sql`true`;
@@ -288,7 +290,7 @@ async function sendNotice(runtime: Runtime, tx: DbExecutor, w: string, forward: 
   return 'noticed';
 }
 /** The stop link is its recipient's alone: no form of it leaves in a relayed reply, whatever the quote looked like. */
-const STOP_LINK = new RegExp(`https?://[^\\s"'<>()]*${FORWARD_STOP_TOKEN.source}|${FORWARD_STOP_TOKEN.source}`, 'g');
+const STOP_LINK = new RegExp(`https?://[^\\s"'<>()]*(?:${FORWARD_STOP_TOKEN.source}|/v1/forwarding/stop/\\[link withheld: only the recipient can use it\\])|${FORWARD_STOP_TOKEN.source}`, 'g');
 export const withoutStopLinks = (value: string) => value.replace(STOP_LINK, '');
 const SEALED_TYPE = /^\s*(?:multipart\/(?:signed|encrypted)|application\/(?:x-)?pkcs7-mime)\b/i;
 class Refused extends Error { constructor(readonly reason: RelayRefusal) { super(reason); } }
@@ -369,7 +371,7 @@ async function completeTest(runtime: Runtime, tx: DbExecutor, w: string, forward
   if (!await relayGrantsAllowed(runtime, tx, w, forward.id, copy)) throw new StaleTest();
   if (!(await tx.execute(sql`UPDATE mailbox_webhooks SET relay_replies_enabled=true,relay_replies_status='on',relay_replies_auth_mode=${reply.auth_mode},relay_replies_signer=${reply.auth_mode === 'spf_fallback' ? reply.auth_signer : null},relay_replies_failure=NULL,relay_replies_test_copy=NULL,updated_at=now()
     WHERE workspace_id=${w} AND id=${forward.id} AND relay_replies_status='testing' AND relay_replies_test_copy=${copy.copy_id} AND verified AND declined_at IS NULL AND NOT paused AND NOT reconfirm
-      AND EXISTS(SELECT FROM workspaces ws WHERE ws.id=${w} AND ws.relay_replies_enabled) RETURNING 1`)).rowCount) throw new StaleTest();
+      AND EXISTS(SELECT FROM workspaces ws WHERE ws.id=${w} AND ws.relay_replies_enabled FOR SHARE OF ws) RETURNING 1`)).rowCount) throw new StaleTest();
   return 'test_passed';
 }
 
@@ -438,7 +440,7 @@ export const relayReplyJob: JobHandler = async (runtime, payload, job) => {
       if (!await relayGrantsAllowed(runtime, tx, w, forward.id, copy)) throw new Refused('FORWARD_OFF');
       // Taken for writing when this reply moves the forward to DKIM below: a share lock could not be raised beside another reply's.
       await tx.execute(reply.auth_mode === 'dkim' && forward.auth_mode !== 'dkim' ? sql`SELECT FROM mailbox_webhooks WHERE workspace_id=${w} AND id=${forward.id} FOR NO KEY UPDATE` : sql`SELECT FROM mailbox_webhooks WHERE workspace_id=${w} AND id=${forward.id} FOR SHARE`);
-      if (!(await tx.execute(sql`SELECT FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id WHERE h.workspace_id=${w} AND h.id=${forward.id} AND h.verified AND h.declined_at IS NULL AND NOT h.paused AND NOT h.reconfirm AND h.relay_replies_enabled AND h.relay_replies_status='on' AND ws.relay_replies_enabled`)).rowCount) throw new Refused('FORWARD_OFF');
+      if (!(await tx.execute(sql`SELECT FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id WHERE h.workspace_id=${w} AND h.id=${forward.id} AND h.verified AND h.declined_at IS NULL AND NOT h.paused AND NOT h.reconfirm AND h.relay_replies_enabled AND h.relay_replies_status='on' AND ws.relay_replies_enabled FOR SHARE OF ws`)).rowCount) throw new Refused('FORWARD_OFF');
       if (reply.auth_mode === 'dkim') {
         await tx.execute(sql`INSERT INTO mail_relay_dkim_domains(workspace_id,domain) VALUES(${w},${domainOf(reply.recipient)}) ON CONFLICT DO NOTHING`);
         await tx.execute(sql`UPDATE mailbox_webhooks SET relay_replies_auth_mode='dkim',relay_replies_signer=NULL WHERE workspace_id=${w} AND id=${forward.id} AND relay_replies_auth_mode IS DISTINCT FROM 'dkim'`);

@@ -79,10 +79,10 @@ export function attachmentRefusal(problems: AttachmentProblem[], batch: boolean)
 // DUPLICATE_ATTACHMENT is a request's shape, answered before any file is looked up, and stays as it is.
 const ATTACHMENT_REFUSALS = new Set(['ATTACHMENT_NOT_FOUND', 'ATTACHMENT_LIMIT_EXCEEDED', 'DUPLICATE_CONTENT_ID', 'ATTACHMENT_METADATA_INVALID']);
 /** Before admitted: send_admission's attachment refusal (the first problem, for one email) becomes every problem in the send. */
-export async function refusedAttachments(runtime: Runtime, a: Actor, d: Admitted | Refused, out: Outgoing[], batch: boolean) {
+export async function refusedAttachments(runtime: Runtime, a: Actor, d: Admitted | Refused, out: Outgoing[], batch: boolean, db: DbExecutor = runtime.db) {
   if (d.allowed || !ATTACHMENT_REFUSALS.has(d.code)) return;
   const lists = out.map(m => m.snapshot.attachments), ids = [...new Set(lists.flat())];
-  const rows = ids.length ? await runtime.db.select().from(attachments).where(and(scope(attachments, a), scopedAttachment(a), inArray(attachments.id, ids))) : [];
+  const rows = ids.length ? await db.select().from(attachments).where(and(scope(attachments, a), scopedAttachment(a), inArray(attachments.id, ids))) : [];
   const problems = attachmentProblems(lists, new Map(rows.map(row => [row.id, row])));
   if (problems.length) throw attachmentRefusal(problems, batch);
 }

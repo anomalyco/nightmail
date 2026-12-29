@@ -345,7 +345,6 @@ ON CONFLICT (id) DO UPDATE SET
         'addresses', coalesce((SELECT jsonb_agg(DISTINCT v) FROM jsonb_array_elements_text(coalesce(jobs.payload->'addresses','[]'::jsonb) || coalesce(excluded.payload->'addresses','[]'::jsonb)) v), '[]'::jsonb),
         'rules', coalesce((SELECT jsonb_agg(DISTINCT v) FROM jsonb_array_elements_text(coalesce(jobs.payload->'rules','[]'::jsonb) || coalesce(excluded.payload->'rules','[]'::jsonb)) v), '[]'::jsonb)
       )
-    WHEN jobs.status = 'pending' AND NOT (jobs.payload ? 'addresses') THEN jobs.payload
     ELSE excluded.payload
   END,
   attempts = CASE WHEN jobs.status = 'running' THEN jobs.attempts ELSE 0 END,

@@ -3537,6 +3537,12 @@ test('capability links: unsubscribe, forward confirm and stop, and sign-in links
   assert.match(readOnly, /\/stop\/\[redacted\]\. Sign in: https:\/\/mail\.example\/overview\?link=\[redacted\]$/);
   // A sealed copy withholds what only its recipient may use (including forward stop links); the rest of the message is as sent.
   assert.deepEqual([confirm, link, unsubscribe, stop].map(token => sealed.includes(token)), [false, false, true, false]);
+  // Sealing before snippet truncation never leaks a partial stop token straddling the 200-char boundary.
+  const { snippetOf } = await import('./src/mailbox/store.js'), { extractParsedBody } = await import('./src/mailbox/ingest/pipeline.js');
+  const straddle = `${'x'.repeat(140)} ${stopUrl}`;
+  assert.ok(!snippetOf(sealCapabilities(straddle), null).includes('con_'));
+  const parsedInbound = extractParsedBody({ text: straddle, html: `<p>${straddle}</p>`, headers: [], attachments: [] } as never, null);
+  assert.ok(!parsedInbound.text!.includes(stop) && !parsedInbound.html!.includes(stop) && !parsedInbound.snippet.includes('con_'));
   // The route gate lets exactly a well-formed emailed link through without a credential.
   const { createApp } = await import('./src/app.js'), app = createApp();
   const gate = async (path: string) => (await app.fetch(new Request(`https://api.example${path}`), fixtureWorker?.runtime ?? {} as never)).status;
@@ -12462,7 +12468,7 @@ describe('Hosted MCP OAuth and tools', () => {
     await db.query('INSERT INTO mail_threads(id,workspace_id) VALUES($1,$2)', [thread, w]);
     await db.query("INSERT INTO mail_messages(id,workspace_id,direction,thread_id,status,lifecycle) VALUES($1,$2,'inbound',$3,'received','default')", [message, w, thread]);
     await db.query('INSERT INTO mail_forward_once(workspace_id,message_id,endpoint,email_id) VALUES($1,$2,$3,$4)', [w, message, queued.hook, email]);
-    const check = async () => (await runtime.db.execute<{ ok: boolean }>(sql`SELECT ${forwardStillAllowed(runtime, sql`x`)} AS ok FROM (SELECT ${email}::text AS id,${w}::text AS workspace_id,${'forward:' + queued.hook}::text AS actor_key_id) x`)).rows[0]!.ok;
+    const check = async () => (await runtime.db.execute<{ ok: boolean }>(sql`SELECT ${forwardStillAllowed(runtime, sql`x`)} AS ok FROM (SELECT ${email}::text AS id,${w}::text AS workspace_id,${'forward:' + queued.hook}::text AS actor_key_id,'[]'::jsonb AS destinations) x`)).rows[0]!.ok;
     assert.equal(await check(), true);
     // A claim also waits for the original inbound receipt, even when both its old and new verdict permit forwarding.
     let current: Promise<boolean> | undefined;
@@ -39013,7 +39019,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       // A child or intermediate host claimed by another workspace, or a closer non-sending claim here, cannot inherit preverify.
       const otherChildWs = unique('ws');
       await db.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1)', [otherChildWs]);
-      await db.query('INSERT INTO domain_claims(name,workspace_id,ever_proven) VALUES ($1,$2,true)', [`child.${name}`, otherChildWs]);
+      // Account-scoped (BYO) claims bypass elect_domain_proof's exclusive-overlap trigger and are still matched by hostOwners.
+      await db.query("INSERT INTO domain_claims(name,workspace_id,claim_scope) VALUES ($1,$2,'account')", [`child.${name}`, otherChildWs]);
       await db.query('INSERT INTO domain_claims(name,workspace_id) VALUES ($1,$2)', [`pending.${name}`, wid]);
       try {
         for (const [k, addr] of [['child-other', `ops@child.${name}`], ['deep-other', `ops@deep.child.${name}`], ['child-pending', `ops@pending.${name}`]] as const)
@@ -39021,6 +39028,24 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       } finally {
         await db.query('DELETE FROM domain_claims WHERE (workspace_id=$1 AND name=$2) OR (workspace_id=$3 AND name=$4)', [otherChildWs, `child.${name}`, wid, `pending.${name}`]);
         await db.query('DELETE FROM workspaces WHERE id=$1', [otherChildWs]);
+      }
+      // An NS-delegated child/intermediate zone, or a failed NS lookup, fails closed (no ancestor preverify).
+      const prevDnsFetch = globalThis.fetch;
+      globalThis.fetch = async (input: RequestInfo | URL) => {
+        const u = new URL(String(input));
+        assert.equal(u.hostname, 'cloudflare-dns.com');
+        const qname = u.searchParams.get('name');
+        if (qname === `del.${name}` && u.searchParams.get('type') === 'NS')
+          return Response.json({ Status: 0, Answer: [{ name: `del.${name}.`, type: 2, data: 'ns1.other.example.' }] });
+        if (qname === `err.${name}` && u.searchParams.get('type') === 'NS')
+          return Response.json({ Status: 2 });
+        return Response.json({ Status: 3 });
+      };
+      try {
+        for (const [k, addr] of [['child-del', `ops@del.${name}`], ['deep-del', `ops@sub.del.${name}`], ['child-err', `ops@err.${name}`]] as const)
+          error(await local('POST', '/v1/endpoints', { type: 'forward', name: k, address: addr, preverify: true }), 422, 'PREVERIFY_NOT_ALLOWED');
+      } finally {
+        globalThis.fetch = prevDnsFetch;
       }
       const outside = ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'outside-auto', address: 'auto@outside.example', preverify: 'auto' }), 201);
       assert.deepEqual([outside.status, outside.confirmation, outside.requestFrom], ['pending', 'emailed', fresh.address]);
@@ -49273,6 +49298,17 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await run('email.dispatch');
       assert.deepEqual((await db.query('SELECT status,error_code FROM sending_emails WHERE id=$1', [mbkQueued.body.id])).rows, [{ status: 'canceled', error_code: 'ORIGIN_KEY_REVOKED' }]);
       ok(await local('PATCH', `/v1/inbound/addresses/${box.id}`, { sendLimits: fullLimits }));
+      // perThreadPer10Minutes=0 does not cancel an already-queued unthreaded mbk_ send (matching mailbox/send.ts enforceLimits).
+      const mbkUnthreaded = await submit(addressKey.id, 'alerts@relay.example', ['unthreaded@example.net'], ['From: alerts@relay.example', 'To: unthreaded@example.net', 'Subject: Unthreaded']);
+      assert.equal(mbkUnthreaded.status, 200, JSON.stringify(mbkUnthreaded.body));
+      ok(await local('PATCH', `/v1/inbound/addresses/${box.id}`, { sendLimits: { ...fullLimits, perThreadPer10Minutes: 0 } }));
+      await run('email.dispatch');
+      assert.equal((await db.query('SELECT status FROM sending_emails WHERE id=$1', [mbkUnthreaded.body.id])).rows[0].status, 'accepted');
+      // Address-key SMTP relay enforces perRecipientPerHour as an active loop guard across the mailbox's sends.
+      ok(await local('PATCH', `/v1/inbound/addresses/${box.id}`, { sendLimits: { ...fullLimits, perRecipientPerHour: 1 } }));
+      assert.equal((await submit(addressKey.id, 'alerts@relay.example', ['loop-smtp@example.net'], ['From: alerts@relay.example', 'To: loop-smtp@example.net', 'Subject: First'])).status, 200);
+      assert.deepEqual(await refusal(submit(addressKey.id, 'ops@relay.example', ['loop-smtp@example.net'], ['From: ops@relay.example', 'To: loop-smtp@example.net', 'Subject: Second'])), [429, 'RECIPIENT_SEND_LIMIT']);
+      ok(await local('PATCH', `/v1/inbound/addresses/${box.id}`, { sendLimits: fullLimits }));
       // Built-in-domain SMTP relay enforces assertBuiltinInput: no foreign Reply-To, custom headers, or sealed MIME.
       const prevBuiltin = runtime.config.builtinDomain, biKey = await key({ permissions: ['send'], domains: ['ws.builtin.example'] });
       runtime.config.builtinDomain = 'builtin.example';
@@ -50146,17 +50182,18 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const created=ok(await local('POST','/v1/inbound/addresses',{address:'batched@'+host,aliases:['batched-alias@'+host],rules:['batched-wild-*@'+host]}),201);
       const newId=created.id as string;
       assert.ok(created.stats.threads<=CLAIM_UNROUTED_INLINE&&created.stats.threads>0,'inline claim is bounded at 100 rows');
-      assert.equal((await db.query("SELECT status FROM jobs WHERE id=$1",['claim-unrouted:'+newId])).rows[0]?.status,'pending','overflow queued mailbox.claimUnrouted');
+      const newJob=(await db.query("SELECT status,payload FROM jobs WHERE id=$1",['claim-unrouted:'+newId])).rows[0];
+      assert.equal(newJob?.status,'pending','overflow queued mailbox.claimUnrouted');
       // Simulate mail arriving while background claim runs AND interruption after 1 small batch (maxBatches=1, batchSize=25)
       const midArrive=unique('msg'),tArrive=unique('thr');
       await db.query('INSERT INTO mail_threads(id,workspace_id,subject,message_count,last_message_at) VALUES($1,$2,$3,1,now())',[tArrive,wid,'Mid-drain arrival']);
       await db.query("INSERT INTO mail_messages(id,workspace_id,thread_id,direction,subject,from_address,snippet,received_at,size_bytes,spam,lifecycle) VALUES($1,$2,$3,'inbound','Mid-drain','ext@example.invalid','hi',now(),256,false,'default')",[midArrive,wid,tArrive]);
       await db.query('INSERT INTO mail_unrouted(workspace_id,message_id,address) VALUES($1,$2,$3)',[wid,midArrive,'batched+late@'+host]);
-      const partial=await drainClaimUnrouted(runtime,wid,newId,{batchSize:25,maxBatches:1});
+      const partial=await drainClaimUnrouted(runtime,wid,newId,{batchSize:25,maxBatches:1,jobId:'claim-unrouted:'+newId});
       assert.equal(partial.done,false,'interrupted after 1 batch leaves remaining rows');
       // Finish via the real job handler (loops across JobDeferred until complete)
       for(let step=0;step<10;step++){
-        try{await mailboxIngestJobs['mailbox.claimUnrouted']!(runtime,{mailboxId:newId},{id:'claim-unrouted:'+newId,attempts:1,workspaceId:wid});break;}
+        try{await mailboxIngestJobs['mailbox.claimUnrouted']!(runtime,newJob.payload,{id:'claim-unrouted:'+newId,attempts:1,workspaceId:wid});break;}
         catch(e){if(!(e instanceof JobDeferred))throw e;}
       }
       assert.equal((await db.query("SELECT count(*)::int n FROM mail_unrouted WHERE workspace_id=$1 AND address LIKE 'batched%'",[wid])).rows[0].n,0,'all matching unrouted rows drained');
@@ -50183,7 +50220,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await seedUnrouted('del',[{addr:'delme@'+host,n:130}]);
       const delBox=ok(await local('POST','/v1/inbound/addresses',{address:'delme@'+host}),201);
       ok(await local('DELETE',`/v1/inbound/addresses/${delBox.id}`));
-      const delRes=await drainClaimUnrouted(runtime,wid,delBox.id);
+      const delRes=await drainClaimUnrouted(runtime,wid,delBox.id,{jobId:'claim-unrouted:'+delBox.id});
       assert.deepEqual(delRes,{done:true,claimed:0,batches:1});
       assert.equal((await db.query('SELECT count(*)::int n FROM mailbox_messages WHERE mailbox_id=$1',[delBox.id])).rows[0].n,0,'no mail attached to deleted inbox');
       assert.equal((await db.query("SELECT count(*)::int n FROM mail_unrouted WHERE workspace_id=$1 AND address='delme@'||$2",[wid,host])).rows[0].n,30,'unclaimed rows preserved when inbox deleted');
@@ -50191,15 +50228,24 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await seedUnrouted('exp',[{addr:'expme@'+host,n:120}]);
       const expBox=ok(await local('POST','/v1/inbound/addresses',{address:'expme@'+host}),201);
       await db.query("UPDATE mailboxes SET expires_at=now()+interval '1 hour' WHERE id=$1",[expBox.id]);
-      const expRes=await drainClaimUnrouted(runtime,wid,expBox.id);
+      const expRes=await drainClaimUnrouted(runtime,wid,expBox.id,{jobId:'claim-unrouted:'+expBox.id});
       assert.deepEqual(expRes,{done:true,claimed:0,batches:1},'address given expiry stops draining');
 
       await seedUnrouted('al',[{addr:'keepal@'+host,n:105},{addr:'dropal@'+host,n:120}]);
       const alBox=ok(await local('POST','/v1/inbound/addresses',{address:'keepal@'+host,aliases:['dropal@'+host]}),201);
+      const staleAlPayload=(await db.query("SELECT payload FROM jobs WHERE id=$1",['claim-unrouted:'+alBox.id])).rows[0].payload;
+      // Even while the job is running with a stale in-memory payload, removing and re-adding with claimUnrouted:false stops draining dropal.
+      await db.query("UPDATE jobs SET status='running', lease_until=now()+interval '5 minutes' WHERE id=$1",['claim-unrouted:'+alBox.id]);
       ok(await local('PATCH',`/v1/inbound/addresses/${alBox.id}`,{aliases:[]}));
-      await drainClaimUnrouted(runtime,wid,alBox.id);
+      ok(await local('PATCH',`/v1/inbound/addresses/${alBox.id}`,{aliases:['dropal@'+host],claimUnrouted:false}));
+      const dropBefore=(await db.query("SELECT count(*)::int n FROM mail_unrouted WHERE workspace_id=$1 AND address='dropal@'||$2",[wid,host])).rows[0].n;
+      assert.ok(dropBefore>0,'dropal still has unrouted rows before drain');
+      for(let step=0;step<10;step++){
+        try{await mailboxIngestJobs['mailbox.claimUnrouted']!(runtime,staleAlPayload,{id:'claim-unrouted:'+alBox.id,attempts:1,workspaceId:wid});break;}
+        catch(e){if(!(e instanceof JobDeferred))throw e;}
+      }
       assert.equal((await db.query("SELECT count(*)::int n FROM mail_unrouted WHERE workspace_id=$1 AND address='keepal@'||$2",[wid,host])).rows[0].n,0,'kept address drained');
-      assert.ok((await db.query("SELECT count(*)::int n FROM mail_unrouted WHERE workspace_id=$1 AND address='dropal@'||$2",[wid,host])).rows[0].n>0,'removed alias stops claiming');
+      assert.equal((await db.query("SELECT count(*)::int n FROM mail_unrouted WHERE workspace_id=$1 AND address='dropal@'||$2",[wid,host])).rows[0].n,dropBefore,'removed-then-re-added claimUnrouted:false alias is never claimed');
 
       // 3. Condition (3): Concurrent claimers racing on overlapping wildcard rows never attach the same message to both inboxes!
       const c1=await fixtureDatabase(t),c2=await fixtureDatabase(t);
@@ -50214,9 +50260,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await c1.query("INSERT INTO mail_messages(id,workspace_id,thread_id,direction,received_at,size_bytes,lifecycle) VALUES($1,$2,$3,'inbound',now(),100,'default')",[mid,rWid,tid]);
         await c1.query("INSERT INTO mail_unrouted(workspace_id,message_id,address) VALUES($1,$2,'overlap-'||$3||'@'||$4)",[rWid,mid,i,rHost]);
       }
+      const raceMatch={addresses:[],rules:['overlap-*@'+rHost]};
       await Promise.all([
-        drainClaimUnrouted({...runtime,db:drizzle(c1)},rWid,rBox1,{batchSize:10,maxBatches:10}),
-        drainClaimUnrouted({...runtime,db:drizzle(c2)},rWid,rBox2,{batchSize:10,maxBatches:10}),
+        drainClaimUnrouted({...runtime,db:drizzle(c1)},rWid,rBox1,{batchSize:10,maxBatches:10,match:raceMatch}),
+        drainClaimUnrouted({...runtime,db:drizzle(c2)},rWid,rBox2,{batchSize:10,maxBatches:10,match:raceMatch}),
       ]);
       const totals=(await c1.query('SELECT count(*)::int total,count(DISTINCT message_id)::int uniq FROM mailbox_messages WHERE workspace_id=$1',[rWid])).rows[0];
       assert.deepEqual(totals,{total:40,uniq:40},'every unrouted message claimed by exactly one inbox with zero duplicates');
@@ -50231,9 +50278,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const mixRow = (await db.query('SELECT spam, labels FROM mailbox_threads WHERE mailbox_id=$1 AND thread_id=$2', [mixBox.id, mixThr])).rows[0];
       assert.deepEqual(mixRow, { spam: false, labels: [] }, 'thread takes spam flag from earliest message in batch');
       const { queueClaimUnrouted } = await import('./src/mailbox/store.js');
-      await queueClaimUnrouted(runtime.db, wid, mixBox.id);
+      await queueClaimUnrouted(runtime.db, wid, mixBox.id, { addresses: [mixAddr], rules: [] });
       await db.query("UPDATE jobs SET status='running', lease_until=now()+interval '5 minutes' WHERE id=$1", ['claim-unrouted:' + mixBox.id]);
-      await queueClaimUnrouted(runtime.db, wid, mixBox.id);
+      await queueClaimUnrouted(runtime.db, wid, mixBox.id, { addresses: [mixAddr], rules: [] });
       const extraJobs = (await db.query("SELECT count(*)::int n FROM jobs WHERE workspace_id=$1 AND type='mailbox.claimUnrouted' AND payload->>'mailboxId'=$2 AND status='pending'", [wid, mixBox.id])).rows[0].n;
       assert.equal(extraJobs, 1, 'separate pending claim job queued while existing job is running');
       // 5. claimUnrouted: false skips backfilling earlier unrouted mail on POST and PATCH, including across a later
@@ -50262,6 +50309,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await db.query('SELECT count(*)::int n FROM mail_unrouted WHERE workspace_id=$1 AND address=ANY($2::text[])', [wid, [bulkAlias, newRuleAddr]])).rows[0].n, 0, 'newly added opted-in alias and rule drained');
       assert.equal((await db.query('SELECT count(*)::int n FROM mail_unrouted WHERE workspace_id=$1 AND address=ANY($2::text[])', [wid, [skipAddr, skipAlias, skipRuleAddr]])).rows[0].n, 3, 'earlier claimUnrouted:false address, alias and rule stay unrouted');
       assert.equal((await db.query('SELECT count(*)::int n FROM mailbox_messages WHERE mailbox_id=$1 AND message_id=ANY($2::text[])', [skipBox.id, [skipM1, skipM2, skipM3]])).rows[0].n, 0);
+      // A legacy unscoped mailbox.claimUnrouted payload (no addresses/rules) is skipped safely without claiming anything.
+      await mailboxIngestJobs['mailbox.claimUnrouted']!(runtime, { mailboxId: skipBox.id }, { id: 'legacy-unscoped', attempts: 1, workspaceId: wid });
+      assert.equal((await db.query('SELECT count(*)::int n FROM mail_unrouted WHERE workspace_id=$1 AND address=ANY($2::text[])', [wid, [skipAddr, skipAlias, skipRuleAddr]])).rows[0].n, 3, 'legacy unscoped job is a no-op');
     });
   });
   test('inbox long-poll and from filter: modseq wake skips idle rescans, catches out-of-order inbox_seq and mutable flags, matches all email forms, and surfaces 422 READ_TOO_LARGE',async t=>{
@@ -60244,6 +60294,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           const body=['Sure, 40 each. Write to me at rae@inbox.example if urgent.','','On Thu, 3 Dec 2026, Ana Buyer <marketing@receive.example> wrote:','> Please send a quote. Copy rae@inbox.example.','>','> --',
             '> Forwarded by marketing@receive.example. Reply or Reply all goes to everyone on this email: ana@example.org, ben@example.org.',`> Stop these forwards: ${stop}`].join('\r\n');
           const answer=await take('rtf-answer',[biz],reply('rtf-answer',{irt:copyId,refs:[copy.copy_id,copyId],body}));
+          assert.doesNotMatch(answer.text,/con_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}/,'quoted stop token is withheld from stored inbound reply');
           assert.deepEqual(pick(await decided('rtf-answer')),['relay',null,null]);
           const done=await act('rtf-answer');assert.deepEqual([done.outcome,done.auth_mode],['relayed','dkim']);
           const out=await sentRow(done.email_id);
@@ -60389,15 +60440,24 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
                 await take('rtf-screened-paused',[biz],reply('rtf-screened-paused',{irt:copyId}));
                 assert.deepEqual(await receiptOf('rtf-screened-paused'),{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'});
               });
-              await db.query('UPDATE mailbox_webhooks SET paused=false,reconfirm=true WHERE id=$1',[hook]);
+              await db.query('UPDATE mailbox_webhooks SET paused=true,reconfirm=true WHERE id=$1',[hook]);
               await take('rtf-spam-reconfirm',[biz],reply('rtf-spam-reconfirm',{irt:copyId}),{scans:spam});
               assert.deepEqual([await receiptOf('rtf-spam-reconfirm'),await decided('rtf-spam-reconfirm')],[{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'},undefined]);
-            }finally{await db.query('UPDATE mailbox_webhooks SET paused=false,reconfirm=false WHERE id=$1',[hook]);}
+              await db.query("UPDATE mailbox_webhooks SET paused=false,reconfirm=false,relay_replies_enabled=false,relay_replies_status='off' WHERE id=$1",[hook]);
+              await take('rtf-spam-off',[biz],reply('rtf-spam-off',{irt:copyId}),{scans:spam});
+              assert.deepEqual([await receiptOf('rtf-spam-off'),await decided('rtf-spam-off')],[{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'},undefined]);
+              await db.query("UPDATE mailbox_webhooks SET verified=false,declined_at=now(),relay_replies_enabled=true,relay_replies_status='on' WHERE id=$1",[hook]);
+              await take('rtf-spam-stopped',[biz],reply('rtf-spam-stopped',{irt:copyId}),{scans:spam});
+              assert.deepEqual([await receiptOf('rtf-spam-stopped'),await decided('rtf-spam-stopped')],[{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'},undefined]);
+            }finally{await db.query("UPDATE mailbox_webhooks SET paused=false,reconfirm=false,verified=true,declined_at=NULL,relay_replies_enabled=true,relay_replies_status='on' WHERE id=$1",[hook]);}
             await db.query(`UPDATE mail_forward_copies SET snapshot=snapshot||'{"grants":["revoked-grant-fixture"]}'::jsonb WHERE copy_id=$1`,[copy.copy_id]);
             try{
               await take('rtf-spam-grant',[biz],reply('rtf-spam-grant',{irt:copyId}),{scans:spam});
               assert.deepEqual([await receiptOf('rtf-spam-grant'),await decided('rtf-spam-grant')],[{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'},undefined]);
-            }finally{await db.query("UPDATE mail_forward_copies SET snapshot=snapshot-'grants' WHERE copy_id=$1",[copy.copy_id]);}
+              await db.query("UPDATE mail_forward_copies SET snapshot=snapshot-'grants' WHERE copy_id=$1",[copy.copy_id]);
+              await take('rtf-spam-nogrants',[biz],reply('rtf-spam-nogrants',{irt:copyId}),{scans:spam});
+              assert.deepEqual([await receiptOf('rtf-spam-nogrants'),await decided('rtf-spam-nogrants')],[{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'},undefined]);
+            }finally{await db.query(`UPDATE mail_forward_copies SET snapshot=snapshot||'{"grants":[]}'::jsonb WHERE copy_id=$1`,[copy.copy_id]);}
             // A virus is never let through, and never reaches the reply path: no decision, so no notice.
             await take('rtf-virus',[biz],reply('rtf-virus',{irt:copyId}),{scans:{virusVerdict:{status:'FAIL'}}});
             assert.deepEqual([await receiptOf('rtf-virus'),await decided('rtf-virus')],[{status:'failed',error:'MAILBOX_VIRUS_QUARANTINED'},undefined]);
@@ -60463,7 +60523,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
             assert.deepEqual((await db.query('SELECT status,provider_id FROM sending_emails WHERE id=$1',[grantQueued.email_id])).rows[0],{status:'canceled',provider_id:null});
             await take('rtf-grant-refused',[biz],reply('rtf-grant-refused',{irt:copyId}));await freshNotices();
             assert.equal((await act('rtf-grant-refused')).outcome,'noticed:FORWARD_OFF');
-          }finally{await db.query("UPDATE mail_forward_copies SET snapshot=snapshot-'grants' WHERE copy_id=$1",[copy.copy_id]);}
+            // Missing snapshot.grants (unbackfilled legacy copy) also fails closed.
+            await db.query("UPDATE mail_forward_copies SET snapshot=snapshot-'grants' WHERE copy_id=$1",[copy.copy_id]);
+            await take('rtf-grant-missing',[biz],reply('rtf-grant-missing',{irt:copyId}));await freshNotices();
+            assert.equal((await act('rtf-grant-missing')).outcome,'noticed:FORWARD_OFF');
+          }finally{await db.query(`UPDATE mail_forward_copies SET snapshot=snapshot||'{"grants":[]}'::jsonb WHERE copy_id=$1`,[copy.copy_id]);}
           // Switched off: a relayed reply still queued is not sent, a late reply gets the notice (canceled if the
           // workspace kill switch turns off before dispatch), and the next forward is as it always was.
           await take('rtf-queued',[biz],reply('rtf-queued',{irt:copyId}));const queued=await act('rtf-queued');assert.equal(queued.outcome,'relayed');

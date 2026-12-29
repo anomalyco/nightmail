@@ -17,6 +17,7 @@ import { storageBinding } from '../ingest/input.js';
 import type { ReadyConnection } from '../../ses/byo/credentials.js';
 import { signedUrl } from '../inbound/threads.js';
 import { displayText, visibleMail } from './content.js';
+import { sealStopTokens } from '../../core/capabilities.js';
 import {registerInboxFolders,LegacyRole,isLegacyRole,Role,Location,flagNames,flagsOf,inboxVisible as visible,locations} from './folders.js';
 import {registerInboxPasswords} from './passwords.js';
 import { replyText } from '../store.js';
@@ -196,9 +197,9 @@ type Row = {
   region: string; binding: ReadyConnection | null; files: FileRow[]; candidate_count?: number;
 };
 function project(row: Row, extract?: string) {
-  const p = visibleMail(row.text, row.html, extract);
+  const p = visibleMail(row.text == null ? null : sealStopTokens(row.text), row.html == null ? null : sealStopTokens(row.html), extract);
   const clean=(s:string)=>{const out=displayText(s);if(out!==s)p.hiddenContent=true;return out;};
-  const name=row.from_name===null?null:clean(row.from_name),subject=clean(row.subject),to=row.to.map(a=>({...a,name:a.name===null?null:clean(a.name)}));
+  const name=row.from_name===null?null:clean(row.from_name),subject=sealStopTokens(clean(row.subject)),to=row.to.map(a=>({...a,name:a.name===null?null:clean(a.name)}));
   return {
     message: {
       id: row.id, threadId: row.thread_id, cursor: String(row.inbox_seq ?? 0), from: { name, address: row.from_address }, to, toCount: Math.max(to.length, row.to_count ?? 0),
@@ -515,7 +516,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
           id: f.id, filename: displayText(f.filename), contentType: f.content_type, size: f.size_bytes,
           ...(scanned ? await signedUrl(c.env, v.workspaceId, 'att', r.region, f.bucket, f.storage_key, f.filename, undefined, s3,id) : { url: null, expiresAt: null }),
         })));
-        return c.json({ ...message, text, replyText: replyText(text), html: q.includeHtml === 'true' && r.html ? safeForwardHtml(r.html) : null, attachments }, 200);
+        return c.json({ ...message, text, replyText: replyText(text), html: q.includeHtml === 'true' && r.html ? safeForwardHtml(sealStopTokens(r.html)) : null, attachments }, 200);
       } finally { s3?.destroy(); }
     }, { route: 'inboxes.getMessage', workspaceId: v.workspaceId }) as never;
   });

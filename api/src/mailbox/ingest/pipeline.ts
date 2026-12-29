@@ -24,6 +24,7 @@ import { dmarcForwardable, MX_STORE_MS, mxIdPattern, mxIdTime, type ReceivedNoti
 import { scheduleMailRecovery, stagingJobs } from './staging.js';
 import { billed } from '../../billing/gate.js';
 import { loopHeaderNames } from '../../brand.js';
+import { sealStopTokens } from '../../core/capabilities.js';
 export { acceptInboundNotification } from './receipts.js';
 
 const loadIngestS3 = lazyModule(() => import('@aws-sdk/client-s3'));
@@ -147,7 +148,8 @@ export type ParsedMailBody = {
 /** Shared parsed-body projection used by inbound receipt ingest and IMAP APPEND. */
 export function extractParsedBody(email: Email | null, raw: Uint8Array | null, skipAttachments = false): ParsedMailBody {
   const status = email ? 'received' : 'unparsed';
-  const text = cap(email?.text), html = cap(email?.html);
+  // Withhold quoted forward stop tokens before capping or building the snippet so readers never see them (or a prefix).
+  const text = cap(email?.text ? sealStopTokens(email.text) : email?.text), html = cap(email?.html ? sealStopTokens(email.html) : email?.html);
   const refs = messageIdListCounted(email?.references);
   const replyToList = capAddresses(flatten(email?.replyTo));
   // The store reads years 1 to 9999. A Date header outside them says nothing about when the mail was sent.
@@ -802,7 +804,7 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
   if (body.replyToCount > INBOUND_ADDRESS_STORE_LIMIT) verdicts.replyToCount = body.replyToCount;
   if (body.referencesCount > INBOUND_ADDRESS_STORE_LIMIT) verdicts.referencesCount = body.referencesCount;
   const message:Incoming={
-        id: messageRowId, workspaceId, direction: 'inbound', region: receipt.region, sesMessageId, messageId: normalizeMessageId(email?.messageId ?? common.messageId), inReplyTo: body.inReplyTo, references: body.references, subject: (email?.subject ?? common.subject ?? '').slice(0, 998),
+        id: messageRowId, workspaceId, direction: 'inbound', region: receipt.region, sesMessageId, messageId: normalizeMessageId(email?.messageId ?? common.messageId), inReplyTo: body.inReplyTo, references: body.references, subject: sealStopTokens(email?.subject ?? common.subject ?? '').slice(0, 998),
          fromAddress: from.address, fromName: from.name, to: toList.items, cc: ccList.items, bcc: [], replyTo: body.replyTo,
         envelopeFrom: notification.mail?.source?.toLowerCase() ?? null, envelopeTo: receipt.recipients, sentAt: body.sentAt, receivedAt: p.receivedAt,
         text: body.text, html: body.html, bodyTruncated: body.bodyTruncated, snippet: body.snippet,
@@ -1054,13 +1056,14 @@ const mailboxIngestHandler: JobHandler = Object.assign(
 const claimUnroutedJob: JobHandler = retryDatabaseFailures(async (runtime, payload, job) => {
   const mailboxId = String(payload.mailboxId ?? '');
   if (!mailboxId) return;
-  const { drainClaimUnrouted } = await import('../store.js');
-  const strings = (value: unknown) => Array.isArray(value) ? value.filter((x): x is string => typeof x === 'string') : [];
-  // Legacy in-flight jobs omit addresses/rules and keep scanning the mailbox's live assignments.
-  const match = Array.isArray(payload.addresses) || Array.isArray(payload.rules)
-    ? { addresses: strings(payload.addresses), rules: strings(payload.rules) }
-    : undefined;
-  const res = await drainClaimUnrouted(runtime, job.workspaceId, mailboxId, match ? { match } : undefined);
+  const { drainClaimUnrouted, parseClaimUnroutedMatch } = await import('../store.js');
+  const match = parseClaimUnroutedMatch(payload);
+  if (!match) {
+    // Legacy unscoped jobs predate claimUnrouted: false and must not backfill all live assignments.
+    log('warn', { code: 'CLAIM_UNROUTED_UNSCOPED_SKIPPED', workspaceId: job.workspaceId, mailboxId, jobId: job.id });
+    return;
+  }
+  const res = await drainClaimUnrouted(runtime, job.workspaceId, mailboxId, { match, jobId: job.id });
   if (!res.done) throw new JobDeferred(new Date(Date.now() + 250).toISOString());
   // If an alias or rule was added while this job was running, queueClaimUnrouted marked rescan:true.
   const { rows: [again] } = await runtime.db.execute<{ rescan: boolean }>(sql`UPDATE jobs SET payload=payload-'rescan' WHERE id=${job.id} AND payload->>'rescan'='true' RETURNING true AS rescan`);

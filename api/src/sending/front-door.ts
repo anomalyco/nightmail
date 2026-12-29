@@ -573,7 +573,7 @@ async function admitSends(call: SendCall, body: unknown, out: Outgoing[], identi
   const state = result.s!;
   // The statement's claim is idempotency_claim: the one replay rule answers a key it did not get.
   if ('previous' in state) return replay<typeof receipt>(state, hash!);
-  await refusedAttachments(runtime, a, state as Admitted | Refused, out, batch);
+  await refusedAttachments(runtime, a, state as Admitted | Refused, out, batch, call.db ?? runtime.db);
   const decided = admitted(runtime, state as Admitted | Refused, a.workspaceId, { batch, invalid: i => out[i]!.invalid, oversize: i => out[i]!.oversize });
   // Nothing was queued and the key wasn't claimed (above): a retry is judged again.
   if (result.ineligible?.length) throw recipientIneligibleError(result.ineligible, batch);
@@ -699,12 +699,13 @@ export async function checkRelayed(runtime: Runtime, a: Actor, input: RelayedMes
  * the key through `credential` (as a bearer key's request does) and writes the email. Its attachments were uploaded by
  * the key, as POST /v1/attachments would.
  */
-export async function admitRelayed(runtime: Runtime, inputs: RelayedMessage[], credential: SQL, authorize: (key: Principal) => Actor, senderId?: string): Promise<SendReceipt[]> {
+export async function admitRelayed(runtime: Runtime, inputs: RelayedMessage[], credential: SQL, authorize: (key: Principal) => Actor, senderId?: string, beforeAdmit?: (tx: DbExecutor) => Promise<void>): Promise<SendReceipt[]> {
   // An envelope past SES's 50 recipients arrives in parts (protocol-relay.ts): admitted together, as a batch is.
   const each: Awaited<ReturnType<typeof relayedMessage>>[] = [];
   for (const input of inputs) each.push(await relayedMessage(runtime, input));
   const out = each.flatMap(e => e.out), batch = out.length > 1;
-  if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime);
+  // Outside any transaction (beforeAdmit opens its own tx below, after screening).
+  if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime, { db: runtime.db });
   let screenActor: Actor | undefined;
   if (hasAnyActiveScreenOverride(runtime) || mayScreenAtAccept(runtime, out)) {
     const { rows: [keyRow] } = await runtime.db.execute<Principal>(sql`WITH ${credential} SELECT k.*, b.used FROM credential k LEFT JOIN budget b ON true`);
@@ -713,8 +714,12 @@ export async function admitRelayed(runtime: Runtime, inputs: RelayedMessage[], c
     await prepareFrontDoor(runtime, screenActor, out, batch);
   }
   // Always re-read `credential` (key state, sender ownership, and mailbox sendability) in the final admission statement,
-  // including after front-door screening ran.
-  const receipt = await admitSends({ runtime, path: '/v1/emails/send' }, batch ? { emails: each.map(e => e.parsed) } : each[0]!.parsed, out, { credential, authorize, ...(senderId ? { senderId, senderBound: true as const } : {}), ...(screenActor ? { screenActor } : {}) }, { batch });
+  // including after front-door screening ran. `beforeAdmit` (mbk_ per-recipient loop guard) runs strictly after screening.
+  const body = batch ? { emails: each.map(e => e.parsed) } : each[0]!.parsed;
+  const identity: Identity = { credential, authorize, ...(senderId ? { senderId, senderBound: true as const } : {}), ...(screenActor ? { screenActor } : {}) };
+  const receipt = beforeAdmit
+    ? await runtime.db.transaction(async db => { await beforeAdmit(db); return admitSends({ runtime, db, path: '/v1/emails/send' }, body, out, identity, { batch }); })
+    : await admitSends({ runtime, path: '/v1/emails/send' }, body, out, identity, { batch });
   return 'data' in receipt ? receipt.data : [receipt];
 }
 // Auth middleware calls this only for ordinary bearer keys, after the request size gate. Malformed inputs, mailbox

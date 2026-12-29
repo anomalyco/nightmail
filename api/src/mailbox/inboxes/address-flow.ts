@@ -15,7 +15,7 @@ import { RitualConfig, type Config } from '../../rituals/pipeline.js';
 import { ritualRecipes, type RecipeParams } from '../../ritual-schema.js';
 import { checkVersion, currentVersion, listRoutes, makeRoute, MailRoute, routeFor, RouteFields, save as saveRoutes, type Route } from '../routing.js';
 import { apply as applyRecipe, current as currentRules, freeKey, holdReceiving, RecipeInputParams, save as saveRules, targetRows } from '../../rituals/routes.js';
-import { canAsk, createEndpointRecord, Endpoint, endpointRowOf, endpointView, precheckSelfHostedDomain } from '../../webhooks/endpoints.js';
+import { canAsk, createEndpointRecord, Endpoint, endpointRowOf, endpointView, precheckForwardDomain, type ForwardDomainPrecheck } from '../../webhooks/endpoints.js';
 import { legacyWebhookFormat } from '../../brand.js';
 import { rolledBack } from '../../core/idempotency.js';
 
@@ -114,16 +114,16 @@ async function nextRules(tx: DbExecutor, c: Ctx, w: string, config: Config, box:
   return { config: await forget(await applyRecipe(moved, tx, c, w, copy, split.recipe, split.params, here.map(a => a.target), prev.enabled)), rule: copy, action: 'ritual.recipe' };
 }
 
-/** Pre-checks an inline flow forward's live self-hosted SES domain outside the write transaction. */
+/** Pre-checks an inline flow forward's external domain ownership (Hosted NS delegation or live self-hosted SES) outside the write transaction. */
 export const precheckFlowForward = (runtime: Runtime, w: string, flow?: Pick<Flow, 'forward'>) =>
-  flow?.forward ? precheckSelfHostedDomain(runtime, w, { type: 'forward', key: flow.forward.name, address: flow.forward.address, preverify: flow.forward.preverify }) : Promise.resolve(undefined);
+  flow?.forward ? precheckForwardDomain(runtime, w, { type: 'forward', key: flow.forward.name, address: flow.forward.address, preverify: flow.forward.preverify }) : Promise.resolve(undefined);
 
 /**
  * Applies one address's flow in the caller's transaction, which holds the address lane and read `version`: its route
  * through routing's write, then its rules through the rule write, both in the one version the route write took (or the
  * next one when only the rules change). A refusal from either throws, so the caller's transaction keeps nothing.
  */
-export async function applyFlow(tx: DbExecutor, c: Ctx, w: string, box: Address, flow: Flow, version: number, verifiedSelfHosted?: string | null) {
+export async function applyFlow(tx: DbExecutor, c: Ctx, w: string, box: Address, flow: Flow, version: number, verifiedSelfHosted?: ForwardDomainPrecheck) {
   await holdReceiving(tx, c);
   // New endpoints first: the rule names them, and the route takes a new webhook by its ID.
   const made = new Map<string, string>();

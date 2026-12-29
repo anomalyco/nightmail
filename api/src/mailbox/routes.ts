@@ -18,7 +18,7 @@ import { mailboxAddresses, mailboxDomains, mailboxes, mailboxKeys, mailboxThread
 import { expectedMx, checkMx, countOwnMxCheck, mxBlocksEnable } from './dns.js';
 import { eventView, inboundEventTypes, latestCursor, readEvents, recordEvents } from './events.js';
 import { queueReconcile,saveMailboxMx } from './setup.js';
-import { CLAIM_UNROUTED_INLINE, claimUnroutedBatch, checkRuleCapacity, checkTemporaryMailboxRouting, createMailbox, htmlToPlain, lockMailboxLane, permanentMailbox, queueClaimUnrouted, replyOnlyInbox, validateRule, ADDRESS, type Scope } from './store.js';
+import { CLAIM_UNROUTED_INLINE, claimUnroutedBatch, checkRuleCapacity, checkTemporaryMailboxRouting, createMailbox, htmlToPlain, lockMailboxLane, permanentMailbox, pruneClaimUnrouted, queueClaimUnrouted, replyOnlyInbox, validateRule, ADDRESS, type Scope } from './store.js';
 import { currentVersion, detachDestination, registerRouting, RoutingKey } from './routing.js';
 import { applyFlow, CreateFlow, precheckFlowForward, registerAddressFlow, releaseAddress } from './inboxes/address-flow.js';
 import { registerRituals } from '../rituals/routes.js';
@@ -283,12 +283,21 @@ async function claimUnrouted(tx: Parameters<Parameters<Runtime['db']['transactio
   }
   return { claimed: res.attached, queued: false };
 }
-/** Rules in `next` that were not already saved on `mailboxId` (read under the address lane before updating). */
-async function newlyAddedRules(tx: Parameters<Parameters<Runtime['db']['transaction']>[0]>[0], scope: Scope, mailboxId: string, next: string[] | undefined) {
-  if (!next?.length) return [];
+/** Added and removed rules relative to `mailboxId`'s saved rules (read under the address lane before updating). */
+async function diffRules(tx: Parameters<Parameters<Runtime['db']['transaction']>[0]>[0], scope: Scope, mailboxId: string, next: string[] | undefined) {
+  if (next === undefined) return { added: [] as string[], removed: [] as string[] };
   const [prev] = await tx.select({ rules: mailboxes.rules }).from(mailboxes).where(and(eq(mailboxes.id, mailboxId), eq(mailboxes.workspaceId, scope.workspaceId)));
-  const saved = new Set(Array.isArray(prev?.rules) ? prev.rules : []);
-  return next.filter(rule => !saved.has(rule));
+  const saved = Array.isArray(prev?.rules) ? prev.rules : [], savedSet = new Set(saved), nextSet = new Set(next);
+  return { added: next.filter(rule => !savedSet.has(rule)), removed: saved.filter(rule => !nextSet.has(rule)) };
+}
+/** Prunes removed or opted-out aliases/rules from queued/running claim jobs, then claims newly opted-in ones. */
+async function syncUnroutedClaims(tx: Parameters<Parameters<Runtime['db']['transaction']>[0]>[0], scope: Scope, mailbox: typeof mailboxes.$inferSelect, aliases: { added: string[]; removed: string[] }, rules: { added: string[]; removed: string[] }, enabled: boolean) {
+  await pruneClaimUnrouted(tx, scope.workspaceId, mailbox.id, {
+    addresses: enabled ? aliases.removed : [...aliases.removed, ...aliases.added],
+    rules: enabled ? rules.removed : [...rules.removed, ...rules.added],
+  });
+  if (!enabled || (!aliases.added.length && !rules.added.length)) return false;
+  return (await claimUnrouted(tx, scope, mailbox, aliases.added, rules.added)).queued;
 }
 
 function registerReceivingDomains(app: App) {
@@ -632,16 +641,16 @@ function registerAddresses(app: App) {
       const rules = input.rules ? [...new Set(input.rules.map(rule => validateRule(rule, domain)))] : undefined;
       if(rules || input.aliases)await lockMailboxLane(tx,scope.workspaceId,'address');
       if(rules?.length)await checkRuleCapacity(tx,scope.workspaceId,mailbox.domainId,mailbox.id);
-      const addedRules = await newlyAddedRules(tx, scope, mailbox.id, rules);
+      const ruleDiff = await diffRules(tx, scope, mailbox.id, rules);
       const [updated] = await tx.update(mailboxes).set({key:input.key, ...(input.displayName !== undefined ? { displayName: input.displayName } : {}), ...(rules ? { rules } : {}), ...(input.metadata ? { metadata: input.metadata } : {}), ...(input.sendLimits ? { sendLimits: { ...mailbox.sendLimits, ...input.sendLimits } } : {}), ...(input.requireDmarc !== undefined ? { requireDmarc: input.requireDmarc } : {}), updatedAt: new Date().toISOString() }).where(and(eq(mailboxes.id, mailbox.id), sql`(${mailboxes.deleteAfter} IS NULL OR ${mailboxes.deleteAfter} > statement_timestamp())`)).returning();
       // An inbox ended since it was read keeps its row until it is erased: nothing is attached to it.
       if (!updated) throw new ApiError(404, 'NOT_FOUND', 'Receiving address was not found.');
-      let added: string[] = [];
+      let added: string[] = [], removed: string[] = [];
       if (input.aliases) {
         const aliases = [...new Set(input.aliases)].filter(alias => alias !== mailbox.address);
         for (const alias of aliases) if (!alias.endsWith(`@${domain}`)) throw new ApiError(422, 'ADDRESS_DOMAIN_MISMATCH', `Aliases must end in @${domain}.`, 'aliases');
         const current = await tx.select().from(mailboxAddresses).where(and(eq(mailboxAddresses.mailboxId, mailbox.id), eq(mailboxAddresses.kind, 'alias')));
-        const removed = current.filter(row => !aliases.includes(row.address)).map(row => row.address);
+        removed = current.filter(row => !aliases.includes(row.address)).map(row => row.address);
         added = aliases.filter(alias => !current.some(row => row.address === alias));
         if (removed.length) await tx.delete(mailboxAddresses).where(and(eq(mailboxAddresses.mailboxId, mailbox.id), inArray(mailboxAddresses.address, removed)));
         if (added.length) {
@@ -651,7 +660,7 @@ function registerAddresses(app: App) {
           await tx.insert(mailboxAddresses).values(added.map(address => ({ ...scope, address, mailboxId: mailbox.id, kind: 'alias' as const })));
         }
       }
-      const { queued } = input.claimUnrouted !== false && (added.length || addedRules.length) ? await claimUnrouted(tx, scope, updated!, added, addedRules) : { queued: false };
+      const queued = await syncUnroutedClaims(tx, scope, updated!, { added, removed }, ruleDiff, input.claimUnrouted !== false);
       if (mailbox.expiresAt === null) await recordAudit(tx, c, { action: 'address.update', workspaceId: scope.workspaceId, target: { type: 'address', id: mailbox.id }, details: { fields: Object.keys(input) }, after: { address: mailbox.address, key: input.key, requireDmarc: input.requireDmarc } });
       return queued;
     });

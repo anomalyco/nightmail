@@ -410,16 +410,19 @@ const CLAIM_GROUP_SQL: &str = r##"WITH lock_cfg AS MATERIALIZED (
         AND mail_key_grant_allows(f.workspace_id,f.endpoint,'endpoint',$7::text::jsonb)
         AND NOT EXISTS(SELECT FROM jsonb_array_elements_text(f.grants) gid WHERE NOT mail_receiving_grant(f.workspace_id,gid,$7::text::jsonb))
         FOR SHARE OF f, h, m)
-      WHEN starts_with(x.actor_key_id,'relay:') THEN x.campaign_id IS NULL AND EXISTS (SELECT FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id
+      WHEN starts_with(x.actor_key_id,'relay:') THEN x.campaign_id IS NULL AND EXISTS (
+        SELECT FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id
+          JOIN mail_relay_replies rr ON rr.workspace_id=h.workspace_id AND rr.email_id=x.id
+          JOIN mail_forward_copies fc ON fc.workspace_id=rr.workspace_id AND fc.copy_id=rr.copy_id
         WHERE h.workspace_id=x.workspace_id AND h.id=substr(x.actor_key_id,7) AND h.type='forward' AND h.verified AND h.declined_at IS NULL AND NOT h.paused AND NOT h.reconfirm
           AND ws.relay_replies_enabled AND h.relay_replies_enabled AND h.relay_replies_status='on'
+          AND jsonb_typeof(fc.snapshot->'grants')='array'
           AND mail_key_grant_allows(h.workspace_id,h.id,'endpoint',$7::text::jsonb)
-          AND NOT EXISTS (SELECT FROM mail_relay_replies rr JOIN mail_forward_copies fc ON fc.workspace_id=rr.workspace_id AND fc.copy_id=rr.copy_id
-            CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(fc.snapshot->'grants')='array' THEN fc.snapshot->'grants' ELSE '[]'::jsonb END) gid
-            WHERE rr.workspace_id=x.workspace_id AND rr.email_id=x.id AND NOT mail_receiving_grant(rr.workspace_id,gid,$7::text::jsonb))
-          FOR SHARE OF h)
+          AND NOT EXISTS (SELECT FROM jsonb_array_elements(CASE WHEN jsonb_typeof(fc.snapshot->'grants')='array' THEN fc.snapshot->'grants' ELSE '[]'::jsonb END) g
+            WHERE jsonb_typeof(g)<>'string' OR g #>> '{}'='' OR NOT mail_receiving_grant(rr.workspace_id,g #>> '{}',$7::text::jsonb))
+          FOR SHARE OF h, ws, rr, fc)
       WHEN starts_with(x.actor_key_id,'relay-note:') THEN x.campaign_id IS NULL AND EXISTS (SELECT FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id
-        WHERE h.workspace_id=x.workspace_id AND h.id=substr(x.actor_key_id,12) AND h.type='forward' AND h.verified AND h.declined_at IS NULL AND ws.relay_replies_enabled FOR SHARE OF h)
+        WHERE h.workspace_id=x.workspace_id AND h.id=substr(x.actor_key_id,12) AND h.type='forward' AND h.verified AND h.declined_at IS NULL AND ws.relay_replies_enabled FOR SHARE OF h, ws)
       WHEN starts_with(x.actor_key_id, 'standing:') THEN x.campaign_id IS NULL AND x.workspace_id=$9::text
         AND EXISTS (SELECT FROM standing_events s WHERE s.id=substr(x.actor_key_id,10))
       WHEN starts_with(x.actor_key_id, 'billing:') THEN x.campaign_id IS NULL AND x.workspace_id=$9::text
@@ -443,8 +446,13 @@ const CLAIM_GROUP_SQL: &str = r##"WITH lock_cfg AS MATERIALIZED (
           AND (k.mailbox_ids IS NULL OR k.mailbox_ids ? b.mailbox_id)
           AND (mb.expires_at IS NULL OR mb.expires_at > now()) AND (mb.delete_after IS NULL OR mb.delete_after > now())
           AND coalesce((mb.send_limits->>'perHour')::numeric, 1) > 0 AND coalesce((mb.send_limits->>'perDay')::numeric, 1) > 0
-          AND coalesce((mb.send_limits->>'perRecipientPerHour')::numeric, 1) > 0 AND coalesce((mb.send_limits->>'perThreadPer10Minutes')::numeric, 1) > 0
-          FOR SHARE OF k, b FOR KEY SHARE OF mb)
+          AND coalesce((mb.send_limits->>'perRecipientPerHour')::numeric, 1) > 0
+          AND (coalesce((mb.send_limits->>'perThreadPer10Minutes')::numeric, 1) > 0 OR NOT EXISTS (
+            SELECT 1 FROM sending_emails se WHERE se.workspace_id = x.workspace_id AND se.id = x.id
+              AND (se.snapshot ? 'replyAuthors' OR se.snapshot ? 'threadId' OR EXISTS (
+                SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(se.snapshot->'headers')='array' THEN se.snapshot->'headers' ELSE '[]'::jsonb END) hdr
+                WHERE lower(hdr->>'Name') = 'in-reply-to'))))
+          FOR SHARE OF k, b, mb)
       ELSE EXISTS (SELECT 1 FROM key_state k WHERE k.workspace_id = x.workspace_id AND k.id = x.actor_key_id
         AND (k.permissions ? 'manage' OR k.permissions ? 'send') AND (k.domains = '[]'::jsonb OR EXISTS (
           SELECT 1 FROM jsonb_array_elements_text(k.domains) d WHERE split_part(x.sender, '@', 2) = lower(d.value)

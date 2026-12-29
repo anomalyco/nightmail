@@ -308,8 +308,8 @@ async function retentionDrains(runtime: Runtime): Promise<Drain[]> {
     { name: 'mail_unrouted', ...inbound, size: 1000, batches: 5, oldest: sql`SELECT min(created_at) FROM mail_unrouted WHERE created_at<${cutoff}`, statement: () => sql`SELECT mail_unrouted_prune_batch(1000) AS n` },
     // Reply through forwards (src/mailbox/relay/): a forwarded copy's record is kept two years, and 30 days more so a reply
     // to one just past them is still told it is too old; what was decided about a received reply is kept 90 days.
-    expired('mail_forward_copies', 'mail_forward_copies', at('expires_at'), sql`expires_at<now()-interval '30 days'`),
-    expired('mail_relay_replies', 'mail_relay_replies', at('created_at'), sql`created_at<now()-interval '90 days'`),
+    expired('mail_forward_copies', 'mail_forward_copies', at('expires_at'), sql`expires_at<now()-interval '30 days' AND NOT EXISTS (SELECT FROM mail_relay_replies rr JOIN sending_emails e ON e.workspace_id=rr.workspace_id AND e.id=rr.email_id WHERE rr.workspace_id=mail_forward_copies.workspace_id AND rr.copy_id=mail_forward_copies.copy_id AND e.status IN ('queued','scheduled','attempting','acceptance_unknown'))`),
+    expired('mail_relay_replies', 'mail_relay_replies', at('created_at'), sql`created_at<now()-interval '90 days' AND (email_id IS NULL OR NOT EXISTS (SELECT FROM sending_emails e WHERE e.workspace_id=mail_relay_replies.workspace_id AND e.id=mail_relay_replies.email_id AND e.status IN ('queued','scheduled','attempting','acceptance_unknown')))`),
     // Received-mail events and webhook deliveries are kept 30 days. A delivery still held for a paused endpoint after that is
     // dead-lettered with ENDPOINT_PAUSED_EXPIRED (unpause no longer resumes it) and kept 7 more days so the reason is seen.
     expired('mailbox_events', 'mailbox_events', at('created_at'), sql`created_at<${cutoff}`, inbound),

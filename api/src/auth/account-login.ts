@@ -383,7 +383,10 @@ export async function finishAccountLogin(runtime: Runtime, url: URL, binding: st
         ? await spendSupportLink(db, runtime.config, link, emailAtLogin) ?? mailbox : mailbox;
       // This sign-in proves the account's address is a mailbox its person reads now: recorded for email support, which
       // speaks for the account only within MAILBOX_PROOF_DAYS of such a proof (account-policy.ts mailboxProven).
-      if (proven) await db.execute(sql`UPDATE nightmail_users SET mailbox_proved=${proven},mailbox_proved_at=now() WHERE id=${userId} AND email_verified AND lower(email)=lower(${proven})`);
+      if (proven) {
+        const via = proven !== mailbox ? 'support_link' : claims.acr === METHOD_ACR.email ? 'email' : 'google';
+        await db.execute(sql`UPDATE nightmail_users SET mailbox_proved=${proven},mailbox_proved_at=now(),mailbox_proved_via=${via} WHERE id=${userId} AND email_verified AND lower(email)=lower(${proven})`);
+      }
       // The account's own slot when this browser already has it (signing in again replaces that session), else the
       // first slot without a live session. A sixth account is refused before anything is written.
       const { accounts } = await connectedAccounts(runtime, jar, db);

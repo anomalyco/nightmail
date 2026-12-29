@@ -1056,14 +1056,24 @@ static PROVIDER: Statement = Statement::read(
     "SELECT e.provider_id, e.region FROM sending_emails e WHERE e.id = $1 AND e.workspace_id = $2",
 );
 
-/// `lockEndpoint`: `$1` the workspace, `$2` the endpoint's name.
+/// `resendForwardConfirmation` unlocked peek under the address lane: `$1` workspace, `$2` name.
 static ENDPOINT_BY_NAME: Statement = Statement::write(
     "send_r8b_et_endpoint_by_name",
     TEXT_2,
-    "SELECT h.id, h.type FROM mailbox_webhooks h WHERE h.workspace_id = $1 AND h.key = $2 LIMIT 1",
+    "SELECT h.id, h.type, h.key, h.verified, h.encrypted_target, \
+     CASE WHEN h.declined_at > now() - interval '30 days' THEN (h.declined_at + interval '30 days')::text END AS declined_until \
+     FROM mailbox_webhooks h WHERE h.workspace_id = $1 AND h.key = $2 LIMIT 1",
 );
 
-/// The transaction's lock wait as it was, and one second from here on (`lockEndpoint`).
+/// `lockForwardRecipient`: `$1` is `forward-recipient:<workspace>:<address_hash>`. Taken after send
+/// locks and before `ENDPOINT_LOCK`, matching `sendForward` and Stop/Decline.
+static LOCK_RECIPIENT: Statement = Statement::write(
+    "send_r8b_et_lock_recipient",
+    &[Type::TEXT],
+    "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+);
+
+/// The transaction's lock wait as it was, and one second from here on (`lockEndpointRow`).
 static ENDPOINT_SHORT_WAIT: Statement = Statement::write(
     "send_r8b_et_endpoint_short_wait",
     &[],
@@ -1074,8 +1084,9 @@ static ENDPOINT_SHORT_WAIT: Statement = Statement::write(
 static ENDPOINT_LOCK: Statement = Statement::write(
     "send_r8b_et_endpoint_lock",
     TEXT_2,
-    "SELECT h.id, h.type, h.key, h.verified, h.encrypted_target FROM mailbox_webhooks h \
-     WHERE h.workspace_id = $1 AND h.id = $2 FOR UPDATE",
+    "SELECT h.id, h.type, h.key, h.verified, h.encrypted_target, \
+     CASE WHEN h.declined_at > now() - interval '30 days' THEN (h.declined_at + interval '30 days')::text END AS declined_until \
+     FROM mailbox_webhooks h WHERE h.workspace_id = $1 AND h.id = $2 FOR UPDATE",
 );
 
 /// `$1` the lock wait to put back.
@@ -1202,6 +1213,7 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
         &REPLY_TARGET,
         &PROVIDER,
         &ENDPOINT_BY_NAME,
+        &LOCK_RECIPIENT,
         &ENDPOINT_SHORT_WAIT,
         &ENDPOINT_LOCK,
         &ENDPOINT_RESTORE_WAIT,
@@ -3205,19 +3217,18 @@ async fn execute_thread(
 
 // ---------- a forward's confirmation request ----------
 
-/// The endpoint a confirmation is asked for, locked.
+/// The endpoint a confirmation is asked for (peeked unlocked, then re-read under `FOR UPDATE`).
 struct Locked {
     id: String,
     kind: String,
     key: Option<String>,
     verified: bool,
     encrypted_target: Option<String>,
+    declined_until: Option<String>,
 }
 
-/// `lockEndpoint(tx, c, w, { name }, false)` (`api/src/webhooks/endpoints.ts:226-242`): the address
-/// lane, then the row, waiting at most a second for it (409 ENDPOINT_BUSY past that) before the
-/// transaction's own lock wait applies again. Nothing when the workspace has no such endpoint.
-async fn lock_endpoint(
+/// `resendForwardConfirmation`'s unlocked peek under the address lane (`api/src/webhooks/endpoints.ts`).
+async fn peek_endpoint(
     tx: &mut WriteTx<'_>,
     workspace: &str,
     name: &str,
@@ -3229,11 +3240,27 @@ async fn lock_endpoint(
         .query(&ENDPOINT_BY_NAME, &[&workspace, &name])
         .await
         .map_err(map_db_error)?;
-    let Some(found) = found.first() else {
+    let Some(row) = found.first() else {
         return Ok(None);
     };
-    let id: String = column(found, "id")?;
-    let kind: String = column(found, "type")?;
+    Ok(Some(Locked {
+        id: column(row, "id")?,
+        kind: column(row, "type")?,
+        key: column(row, "key")?,
+        verified: column(row, "verified")?,
+        encrypted_target: column(row, "encrypted_target")?,
+        declined_until: column(row, "declined_until")?,
+    }))
+}
+
+/// `lockEndpointRow` (`api/src/webhooks/endpoints.ts`): locks the row `FOR UPDATE`, waiting at most
+/// a second (409 ENDPOINT_BUSY past that) before restoring the transaction's own lock wait.
+async fn lock_endpoint_row(
+    tx: &mut WriteTx<'_>,
+    workspace: &str,
+    id: &str,
+    kind: &str,
+) -> Result<Option<Locked>, Failure> {
     let waited = tx
         .query(&ENDPOINT_SHORT_WAIT, &[])
         .await
@@ -3272,7 +3299,37 @@ async fn lock_endpoint(
         key: column(row, "key")?,
         verified: column(row, "verified")?,
         encrypted_target: column(row, "encrypted_target")?,
+        declined_until: column(row, "declined_until")?,
     }))
+}
+
+fn declined_refusal(address: &str, until: &str) -> Result<Failure, Failure> {
+    let until = clock::iso_from_postgres(until).ok_or_else(Failure::internal)?;
+    Ok(field_refusal(
+        StatusCode::CONFLICT,
+        "FORWARD_DECLINED",
+        format!(
+            "{address} declined forwarding from this workspace. You can ask again after {until}."
+        ),
+        "address",
+    ))
+}
+
+async fn assert_not_declined(
+    tx: &mut WriteTx<'_>,
+    workspace: &str,
+    address: &str,
+    address_hash: &str,
+) -> Result<(), Failure> {
+    let declined = tx
+        .query(&DECLINED, &[&workspace, &address_hash])
+        .await
+        .map_err(map_db_error)?;
+    if let Some(row) = declined.first() {
+        let until: String = column(row, "until")?;
+        return Err(declined_refusal(address, &until)?);
+    }
+    Ok(())
 }
 
 /// A name this module reads as `shownName` and `displayNameAllowed` do: printable ASCII with no
@@ -3727,7 +3784,7 @@ async fn request_confirmation(
     precomputed: Option<PreparedVerification>,
 ) -> Result<MailboxSendResult, ConfirmStop> {
     let workspace = asking.workspace;
-    let Some(endpoint) = lock_endpoint(tx, workspace, name).await? else {
+    let Some(endpoint) = peek_endpoint(tx, workspace, name).await? else {
         return Err(missing_endpoint(name).into());
     };
     if endpoint.kind != "forward" {
@@ -3761,24 +3818,8 @@ async fn request_confirmation(
 
     let mailbox = sender_box(&mut Exec::Tx(tx), asking.settings, workspace, from).await?;
     let origin = forward_origin(tx, workspace, asking.link_host, &mailbox.address).await?;
-    let address_hash = auth::digest(&address);
-    let declined = tx
-        .query(&DECLINED, &[&workspace, &address_hash])
-        .await
-        .map_err(map_db_error)?;
-    if let Some(row) = declined.first() {
-        let until: String = column(row, "until")?;
-        let until = clock::iso_from_postgres(&until).ok_or_else(Failure::internal)?;
-        return Err(field_refusal(
-            StatusCode::CONFLICT,
-            "FORWARD_DECLINED",
-            format!(
-                "{address} declined forwarding from this workspace. You can ask again after {until}."
-            ),
-            "address",
-        )
-        .into());
-    }
+    let address_hash = auth::digest(&address.to_lowercase());
+    assert_not_declined(tx, workspace, &address, &address_hash).await?;
     let per_address = format!("forward-verification:{address_hash}");
     debit(
         tx,
@@ -3816,12 +3857,8 @@ async fn request_confirmation(
         Err(needed) => return Err(ConfirmStop::NeedsPrecompute(needed)),
     };
     let proof = auth::digest(&token);
-    tx.query(
-        &PROOF,
-        &[&proof, &mailbox.address, &workspace, &endpoint.id],
-    )
-    .await
-    .map_err(map_db_error)?;
+    let from_addr = mailbox.address.clone();
+    let to_addr = address.clone();
 
     let named = tx
         .query(&WORKSPACE_NAME, &[&workspace])
@@ -3867,8 +3904,10 @@ async fn request_confirmation(
         resolve_sender: true,
         prescreen,
     };
+    // Queue the email FIRST so locks follow the single global order shared with sendForward and
+    // Stop/Decline: send locks -> LOCK_RECIPIENT -> mailbox_webhooks FOR UPDATE.
     let mut overrides_failed = false;
-    send_from_mailbox(
+    let sent = send_from_mailbox(
         tx,
         asking.settings,
         asking.shared,
@@ -3885,7 +3924,47 @@ async fn request_confirmation(
             rejected,
             retry_html: None,
         })
-    })
+    })?;
+
+    let lock_key = format!("forward-recipient:{workspace}:{address_hash}");
+    tx.query(&LOCK_RECIPIENT, &[&lock_key])
+        .await
+        .map_err(map_db_error)?;
+    assert_not_declined(tx, workspace, &to_addr, &address_hash).await?;
+    let Some(locked) = lock_endpoint_row(tx, workspace, &endpoint.id, &endpoint.kind).await? else {
+        return Err(refusal(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "Forward endpoint was not found.",
+        )
+        .into());
+    };
+    if locked.kind != "forward" {
+        return Err(refusal(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "VERIFICATION_NOT_NEEDED",
+            format!("{} endpoints need no recipient confirmation.", locked.kind),
+        )
+        .into());
+    }
+    if locked.verified {
+        return Err(refusal(
+            StatusCode::CONFLICT,
+            "ALREADY_CONFIRMED",
+            format!(
+                "{} is already confirmed.",
+                locked.key.as_deref().unwrap_or(name)
+            ),
+        )
+        .into());
+    }
+    if let Some(until) = locked.declined_until.as_deref() {
+        return Err(declined_refusal(&to_addr, until)?.into());
+    }
+    tx.query(&PROOF, &[&proof, &from_addr, &workspace, &locked.id])
+        .await
+        .map_err(map_db_error)?;
+    Ok(sent)
 }
 
 /// The route's transaction, then `endpointView` of the endpoint as it then reads.

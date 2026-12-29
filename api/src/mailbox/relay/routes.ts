@@ -96,7 +96,7 @@ async function startTest(c: Ctx, tx: DbExecutor, w: string, row: Row, prescreen?
   const { recipient, box, from, copyId, testMsg } = await buildTestMessage(c, tx, w, row);
   const sent = box ? await sendFromMailbox(c.env, tx, { ...testMsg, mailbox: box, prescreen }) : await sendFromDomain(c.env, tx, { ...testMsg, prescreen });
   const grantId = c.get('actor').grantId;
-  const snapshot = { from, replyTo: [], to: [recipient], cc: [], bccOnly: false, messageId: null, references: [], subject: '', ...(grantId ? { grants: [grantId] } : {}) };
+  const snapshot = { from, replyTo: [], to: [recipient], cc: [], bccOnly: false, messageId: null, references: [], subject: '', grants: grantId ? [grantId] : [] };
   await tx.execute(sql`INSERT INTO mail_forward_copies(copy_id,workspace_id,endpoint_id,email_id,recipient,business_address,snapshot,is_setup_test) VALUES(${copyId},${w},${row.id},${sent.message.sendingEmailId},${recipient},${from},${JSON.stringify(snapshot)}::jsonb,true)`);
   // Only a forward still allowed and not paused: one stopped while the test was being sent keeps what the Stop left, and the test is not sent.
   if (!(await tx.execute(sql`UPDATE mailbox_webhooks SET relay_replies_enabled=false,relay_replies_status='testing',relay_replies_test_copy=${copyId},relay_replies_test_at=now(),relay_replies_failure=NULL,relay_replies_auth_mode=NULL,relay_replies_signer=NULL,

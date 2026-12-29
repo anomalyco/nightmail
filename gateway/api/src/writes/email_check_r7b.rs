@@ -397,6 +397,7 @@ macro_rules! r7b_email_row_refused {
             OR coalesce(octet_length(e.snapshot::text), 0) > 1048576
             OR jsonb_typeof(e.snapshot) <> 'object'
             OR coalesce(e.snapshot->'sealed', 'false'::jsonb) NOT IN ('false'::jsonb, 'null'::jsonb)
+            OR starts_with(e.actor_key_id, 'forward:')
             OR coalesce(e.snapshot->'deferredCampaign', 'false'::jsonb) NOT IN ('false'::jsonb, 'null'::jsonb)
             OR e.campaign_id IS NOT NULL
             OR coalesce(e.snapshot->'mailbox', 'false'::jsonb) NOT IN ('false'::jsonb, 'null'::jsonb)

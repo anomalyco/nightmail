@@ -10,7 +10,7 @@ import { inboxKeyBearer } from '../brand.js';
 import { tieAllows } from '../mcp/approval-ties.js';
 import { submittedHeaders } from '../sending/custom-headers.js';
 import { stripBlindRecipients, submissionParties } from '../mailbox/mime.js';
-import { envelopeParts } from '../mailbox/send.js';
+import { enforceRelayRecipientLimit, envelopeParts } from '../mailbox/send.js';
 import { sealedPassthrough, submittedFile, type Submitted } from './submit.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 import { parseSubmission, sealedMime } from './submission-mime.js';
@@ -124,10 +124,12 @@ export async function relaySubmit(c: Ctx, p: Submitted) {
   const { storeAttachmentBytes } = await wrapModuleLoad(() => import('../sending/mime.js')), { admitRelayed, checkRelayed } = await wrapModuleLoad(() => import('../sending/front-door.js'));
   const a: Actor = { keyId: p.kid, workspaceId: key.workspace_id, permissions: ['send'], domains: key.domains, ...(senderId ? { senderId, senderBound: true as const } : {}) };
   await sendThrough(c, a, undefined, { scheduled: false, tracked: false }, parsed.files.length > 0 || files.length > 0);
+  const allRecipients = [...to, ...cc, ...bcc];
   if (files.length) {
     const draft = messages([])[0]!;
     assertBuiltinInput(rt.config, [{ ...draft, attachments: files }]);
     await checkRelayed(rt, a, draft);
+    if (kind === 'key') await enforceRelayRecipientLimit(rt.db, key.workspace_id, sender, allRecipients, false);
   }
   // One file decoded at a time, each let go once it is stored (scoped to a.senderId when a.senderBound is set).
   const attachments: string[] = [];
@@ -139,6 +141,6 @@ export async function relaySubmit(c: Ctx, p: Submitted) {
     const actor: Actor = { keyId: k.id, workspaceId: k.workspace_id, permissions: ['send'], domains: k.domains, ...(senderId ? { senderId, senderBound: true as const } : {}) };
     c.set('actor', actor);
     return actor;
-  }, senderId);
+  }, senderId, kind === 'key' ? tx => enforceRelayRecipientLimit(tx, key.workspace_id, sender, allRecipients, true) : undefined);
   return first!;
 }
