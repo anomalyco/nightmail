@@ -231,7 +231,25 @@ function prepareCreateInbox(c: Ctx, v: MailboxAccess, input: z.infer<typeof crea
   if (!v.admin && missing.length) throw denied('PERMISSION_DENIED', `This key cannot grant ${[...new Set(missing)].join(', ')} permission it does not have.`, missing[0] === 'send' ? { permission: 'sendEmail', level: 'on' } : { permission: 'receivedMail', level: missing[0] === 'read' ? 'read' : 'write' });
   if (input.credential?.permissions.includes('send') && !send.enabled) throw new ApiError(422, 'VALIDATION_FAILED', 'A key with send permission needs send.enabled: true.', 'credential.permissions');
   if (input.type === 'sandbox' && (input.domain || input.localPart || send.enabled)) throw new ApiError(422, 'SANDBOX_ONLY', 'Sandbox inboxes get a generated .invalid address and cannot send: omit domain, localPart and send.');
-  return { manageAddress, send, resolvedLimits };
+  return { manageAddress, send, resolvedLimits, legacyInput: legacyCreateInput(input, send, resolvedLimits) };
+}
+/** Earlier createInbox defaults (send.enabled: false; 200 messages / 25 MiB on partial persistent limits) for clientId
+ *  replays of inboxes created before those defaults changed. Only fields the caller omitted are substituted; explicit
+ *  values still conflict (409 IDEMPOTENCY_CONFLICT). */
+function legacyCreateInput(input: z.infer<typeof create>, send: { enabled: boolean; perDay: number }, resolvedLimits: { messages: number | null; bytes: number | null } | undefined) {
+  if (!input.clientId) return undefined;
+  const legacySendEnabled = input.send?.enabled === undefined && !input.credential?.permissions.includes('send') ? false : send.enabled;
+  const raw = input.limits;
+  const canBeLegacyLimits = input.type === 'persistent' && raw !== undefined
+    && (raw.messages === undefined || (raw.messages !== null && raw.messages <= MAX_MESSAGES))
+    && (raw.bytes === undefined || (raw.bytes !== null && raw.bytes <= MAX_BYTES));
+  const legacyLimits = canBeLegacyLimits
+    ? { messages: raw.messages ?? MAX_MESSAGES, bytes: raw.bytes ?? MAX_BYTES }
+    : resolvedLimits;
+  const sendChanged = legacySendEnabled !== send.enabled;
+  const limitsChanged = legacyLimits?.messages !== resolvedLimits?.messages || legacyLimits?.bytes !== resolvedLimits?.bytes;
+  if (!sendChanged && !limitsChanged) return undefined;
+  return { ...input, send: { enabled: legacySendEnabled, perDay: send.perDay }, limits: legacyLimits };
 }
 async function pendingReceiving(c: Ctx, workspaceId: string, rec: CreateResult['receiving']) {
   if (!rec) return undefined;
@@ -255,10 +273,10 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
     request: { body: json(create) }, responses: { 200: response(Inbox), 201: response(created), ...errors },
   }), async c => {
     const v = access(c, 'create'), input = c.req.valid('json');
-    const { manageAddress, send, resolvedLimits } = prepareCreateInbox(c, v, input);
+    const { manageAddress, send, resolvedLimits, legacyInput } = prepareCreateInbox(c, v, input);
     const secret = input.credential ? randomSecret(secretPrefixes.addressKey) : null, credential = secret ? { id: id('mbk'), hash: await digest(secret), prefix: shownPrefix(secret) } : undefined;
     const p = {
-      wid: v.workspaceId, actor: v.keyId, admin: v.admin, manageAddress, hosted: c.env.config.multiTenant, id: id('mbx'), input:{...input,send,limits:resolvedLimits}, key: credential,
+      wid: v.workspaceId, actor: v.keyId, admin: v.admin, manageAddress, hosted: c.env.config.multiTenant, id: id('mbx'), input:{...input,send,limits:resolvedLimits}, legacyInput, key: credential,
       mxRegion: c.env.config.mxInbound?.region,
       sandboxHost: input.type === 'sandbox' ? `${(await digest(v.workspaceId)).slice(0, 24)}.sandbox.invalid` : undefined,
       locals: input.localPart ? [input.localPart] : [randomLocal(), randomLocal(), randomLocal()],

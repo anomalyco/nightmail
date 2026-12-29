@@ -17,7 +17,7 @@ Caps are controlled by the installation's `NIGHTMAIL_BUILTIN_SEND_SCOPE`:
 
 | `scope` | Who may receive mail | Rolling 24-hour cap | Per-minute cap |
 | --- | --- | ---: | ---: |
-| `members` (Hosted default) | Workspace members' own **verified** sign-in addresses and Amazon SES mailbox simulator addresses (`@simulator.amazonses.com`) | `50` recipients | `10` recipients |
+| `members` (Hosted default) | Workspace members' own **verified** sign-in addresses and Amazon SES mailbox simulator addresses (`@simulator.amazonses.com`, sent separately from real recipients) | `50` recipients | `10` recipients |
 | `anyone` | Any eligible recipient | `100` recipients | `10` recipients |
 
 All sends from a built-in domain are content-screened like a new sender's mail.

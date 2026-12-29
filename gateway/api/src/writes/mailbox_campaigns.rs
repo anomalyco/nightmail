@@ -108,16 +108,6 @@ static TEMPLATE_DELETE: Statement = Statement::write(
     "DELETE FROM campaign_templates WHERE workspace_id = $1 AND id = $2",
 );
 
-/// updateInbox's pre-read when `send` or `limits` is supplied, to refuse sandbox sends and over-cap temporary limits.
-static INBOX_KIND: Statement = Statement::write(
-    "write_w4_inbox_kind",
-    &[Type::TEXT, Type::TEXT],
-    concat!(
-        "SELECT b.create_request->>'type' AS kind, b.retention_mode FROM mailboxes b WHERE ",
-        agent_inbox!(),
-    ),
-);
-
 /// updateInbox's statement without its audit CTE (`record_audit` writes that row in the same transaction):
 /// `$3` name, `$4` metadata as JavaScript's `JSON.stringify` writes it, `$5` expiresAt, `$6`/`$7` send toggle,
 /// `$8`/`$9` quota_messages, `$10`/`$11` quota_bytes, `$12` whether supplied limits fit a temporary inbox.
@@ -139,7 +129,7 @@ static INBOX_UPDATE: Statement = Statement::write(
         Type::BOOL,
     ],
     concat!(
-        "WITH before AS (SELECT b.id, b.delete_after, b.retention_mode FROM mailboxes b WHERE ",
+        "WITH before AS (SELECT b.id, b.delete_after, b.retention_mode, b.create_request->>'type' AS kind FROM mailboxes b WHERE ",
         agent_inbox!(),
         " FOR UPDATE), changed AS (UPDATE mailboxes b SET display_name = coalesce($3::text, display_name), \
          metadata = coalesce($4::jsonb, metadata), \
@@ -160,7 +150,7 @@ static INBOX_UPDATE: Statement = Statement::write(
          ELSE least(k.expires_at, b.delete_after) END FROM changed b JOIN before o ON o.id = b.id \
          WHERE k.workspace_id = b.workspace_id AND k.inbox_id = b.id AND k.expires_at IS NOT NULL \
          AND b.delete_after IS DISTINCT FROM o.delete_after) \
-         SELECT o.retention_mode, b.id IS NOT NULL AS updated, \
+         SELECT o.kind, o.retention_mode, b.id IS NOT NULL AS updated, \
          CASE WHEN b.id IS NULL THEN NULL ELSE inbox_view(b::mailboxes)::text END AS box \
          FROM before o LEFT JOIN changed b ON b.id = o.id"
     ),
@@ -220,7 +210,6 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
         &TEMPLATE_LOCK,
         &TEMPLATE_LINKS_DELETE,
         &TEMPLATE_DELETE,
-        &INBOX_KIND,
         &INBOX_UPDATE,
         &INBOX_END,
         &FOLDER_EDIT,
@@ -894,50 +883,6 @@ async fn update_inbox(
     let msg_fits_temp = !has_msg || msg_limit.is_some_and(|n| i64::from(n) <= MAX_MESSAGES);
     let byte_fits_temp = !has_byte || byte_limit.is_some_and(|n| n <= MAX_BYTES);
     let fits_temp = msg_fits_temp && byte_fits_temp;
-    if has_send || patch.limits.is_some() {
-        let found = tx
-            .query(&INBOX_KIND, &[&workspace, &id])
-            .await
-            .map_err(map_db_error)?;
-        let Some(current) = found.first() else {
-            return Err(absent());
-        };
-        let kind: Option<String> = column(current, "kind")?;
-        let retention_mode: String = column(current, "retention_mode")?;
-        if has_send && send_enabled && kind.as_deref() == Some("sandbox") {
-            let mut failure = Failure::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "SANDBOX_ONLY",
-                "Sandbox inboxes cannot send.",
-            );
-            failure.field = Some("send");
-            return Err(failure);
-        }
-        if patch.limits.is_some() && retention_mode != "forever" {
-            if !msg_fits_temp {
-                let mut failure = Failure::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "VALIDATION_FAILED",
-                    format!(
-                        "Temporary and sandbox inboxes allow limits.messages from 1 to {MAX_MESSAGES}."
-                    ),
-                );
-                failure.field = Some("limits.messages");
-                return Err(failure);
-            }
-            if !byte_fits_temp {
-                let mut failure = Failure::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "VALIDATION_FAILED",
-                    format!(
-                        "Temporary and sandbox inboxes allow limits.bytes from 1 to {MAX_BYTES}."
-                    ),
-                );
-                failure.field = Some("limits.bytes");
-                return Err(failure);
-            }
-        }
-    }
     let rows = tx
         .query(
             &INBOX_UPDATE,
@@ -962,7 +907,41 @@ async fn update_inbox(
         return Err(absent());
     };
     if !column::<bool>(row, "updated")? {
+        let kind: Option<String> = column(row, "kind")?;
         let retention_mode = column::<Option<String>>(row, "retention_mode")?;
+        if has_send && send_enabled && kind.as_deref() == Some("sandbox") {
+            let mut failure = Failure::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "SANDBOX_ONLY",
+                "Sandbox inboxes cannot send.",
+            );
+            failure.field = Some("send");
+            return Err(failure);
+        }
+        if patch.limits.is_some() && retention_mode.as_deref() != Some("forever") {
+            if !msg_fits_temp {
+                let mut failure = Failure::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "VALIDATION_FAILED",
+                    format!(
+                        "Temporary and sandbox inboxes allow limits.messages from 1 to {MAX_MESSAGES}."
+                    ),
+                );
+                failure.field = Some("limits.messages");
+                return Err(failure);
+            }
+            if !byte_fits_temp {
+                let mut failure = Failure::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "VALIDATION_FAILED",
+                    format!(
+                        "Temporary and sandbox inboxes allow limits.bytes from 1 to {MAX_BYTES}."
+                    ),
+                );
+                failure.field = Some("limits.bytes");
+                return Err(failure);
+            }
+        }
         let message = if retention_mode.as_deref() != Some("ephemeral") {
             "Only ephemeral and sandbox inboxes have an expiry."
         } else {

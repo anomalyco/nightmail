@@ -38,7 +38,8 @@ type Kind = NonNullable<ReturnType<typeof relayKind>>;
 /** The addresses a key for receiving addresses sends from (its addresses and their aliases; never an agent inbox's,
  *  because inbox keys are reply-only to inbound thread authors), for the key row `k`. */
 const sendable = sql`SELECT lower(b.address) FROM mailbox_addresses b JOIN mailboxes m ON m.workspace_id=b.workspace_id AND m.id=b.mailbox_id
-  WHERE b.workspace_id=k.workspace_id AND (k.mailbox_ids IS NULL OR k.mailbox_ids ? b.mailbox_id) AND m.kind='address' AND (m.expires_at IS NULL OR m.expires_at>now())`;
+  WHERE b.workspace_id=k.workspace_id AND (k.mailbox_ids IS NULL OR k.mailbox_ids ? b.mailbox_id) AND m.kind='address' AND (m.expires_at IS NULL OR m.expires_at>now())
+    AND coalesce((m.send_limits->>'perHour')::numeric,1)>0 AND coalesce((m.send_limits->>'perDay')::numeric,1)>0`;
 /** An active key allowed to relay over SMTP, as a row `k` with the columns credentialCtes reads. `match` picks it by
  *  hash or ID. `permissions` is projected as `["send"]` so admission treats the SMTP session as strictly send-only.
  *  A workspace key for every domain (domains []) or a child-sender key leaves domain/sender checks to send_admission. */
@@ -52,7 +53,11 @@ function relayKey(runtime: Runtime, kind: Kind, match: SQL) {
         AND (k.expires_at IS NULL OR k.expires_at>now()) AND k.inbox_id IS NULL
         AND k.permissions ? 'send' AND EXISTS (${sendable}) AND ${tieAllows(cfg, sql`k.workspace_id`, sql`k.id`, 'key')}`;
 }
-const owns = (kind: Kind, addresses: string[]) => kind === 'key' ? sql`NOT EXISTS (SELECT FROM unnest(${sql.param(addresses)}::text[]) r WHERE r NOT IN (${sendable}))` : sql`true`;
+const owns = (kind: Kind, addresses: string[]) => kind === 'key'
+  ? sql`NOT EXISTS (SELECT FROM unnest(${sql.param(addresses)}::text[]) r WHERE r NOT IN (${sendable}))`
+  : sql`(k.domains='[]'::jsonb OR NOT EXISTS (SELECT FROM unnest(${sql.param(addresses)}::text[]) r WHERE NOT EXISTS (
+      SELECT 1 FROM jsonb_array_elements_text(k.domains) d WHERE lower(split_part(r,'@',2))=lower(d.value)
+        OR right(lower(split_part(r,'@',2)),length(d.value)+1)='.'||lower(d.value))))`;
 
 /** The gateway's principal for an SMTP sign-in with a send-only key, or null. Its senders: the key's domains, or its
  *  addresses; for a key for every domain, or past 1,000 addresses, the gateway leaves the check to submission (anySender). expiresInMs: how long the key
@@ -91,23 +96,27 @@ export async function relaySubmit(c: Ctx, p: Submitted) {
   checkBudget(c, key.used, key.max_requests);
   if (!sender || !senders || !key.owned || senders.some(a => !senderDomainAllowed(key.domains, a.split('@')[1]!)))
     throw new ApiError(403, 'SENDER_NOT_OWNED', 'Send from an address this key may use.');
-  const sealed = sealedMime(raw);
-  // A key for every domain sends from what admission allows its From. Signed or encrypted mail goes out as written, its
-  // Sender included, so that Sender must be on the From's own host: admission checks no other (a subdomain can be another
-  // sender's, senders/gate.ts).
-  if (sealed && kind === 'api_key' && !key.domains.length && m.sender?.address && m.sender.address.split('@')[1]!.toLowerCase() !== sender.split('@')[1]!.toLowerCase())
+  const sealed = sealedMime(raw), senderId = key.sender_id ?? undefined;
+  // Child-sender keys cannot send attachments; signed or encrypted raw MIME goes out as written and can carry inline,
+  // nested or encrypted parts that bypass parsed.files, so refuse sealed passthrough for child-sender keys.
+  if (senderId && sealed)
+    throw new ApiError(403, 'SENDER_KEY_RESTRICTED', `This key belongs to sender ${senderId}: it cannot send signed or encrypted raw MIME messages. Send them with a workspace key (senderId).`, 'attachments');
+  // Signed or encrypted mail goes out as written, its Sender included, so for a workspace key that Sender must be on
+  // the From's own host: admission checks no other (another domain or subdomain can be unverified or another sender's).
+  const rawSender = m.sender?.address?.toLowerCase();
+  if (sealed && kind === 'api_key' && rawSender && rawSender.split('@')[1]! !== sender.split('@')[1]!.toLowerCase())
     throw new ApiError(403, 'SENDER_NOT_OWNED', 'Send from an address this key may use.');
   const mime = sealed ? await sealedPassthrough(rt, key.workspace_id, raw, sender, m.sender?.address) : undefined, files = mime ? [] : parsed.files;
+  const senderHeader = mime && rawSender && rawSender !== sender.toLowerCase() ? rawSender : undefined;
   if (files.length > SEND_LIMITS.attachments) throw new ApiError(422, 'VALIDATION_FAILED', `At most ${SEND_LIMITS.attachments} attachments.`, 'attachments');
   const messages = (attachments: string[]) => envelopeParts({ to, cc, bcc }).map(part => ({
     from: sender, ...m.from?.name ? { fromName: m.from.name } : {}, ...part, replyTo: (m.replyTo ?? []).flatMap(a => a.address ? [a.address] : []),
     subject: m.subject || '(no subject)', ...m.text?.trim() ? { text: m.text } : m.html ? {} : { text: ' ' }, ...m.html ? { html: m.html } : {},
-    attachments, headers: submittedHeaders(m.headers.map(h => ({ name: h.originalKey, value: h.value }))), ...mime ? { mime } : {},
+    attachments, headers: submittedHeaders(m.headers.map(h => ({ name: h.originalKey, value: h.value }))), ...mime ? { mime } : {}, ...senderHeader ? { senderHeader } : {},
   }));
   const { storeAttachmentBytes } = await wrapModuleLoad(() => import('../sending/mime.js')), { admitRelayed, checkRelayed } = await wrapModuleLoad(() => import('../sending/front-door.js'));
-  const senderId = key.sender_id ?? undefined;
   const a: Actor = { keyId: p.kid, workspaceId: key.workspace_id, permissions: ['send'], domains: key.domains, ...(senderId ? { senderId } : {}) };
-  await sendThrough(c, a, undefined, { scheduled: false, tracked: false }, files.length > 0);
+  await sendThrough(c, a, undefined, { scheduled: false, tracked: false }, parsed.files.length > 0 || files.length > 0);
   if (files.length) await checkRelayed(rt, a, messages([])[0]!);
   // One file decoded at a time, each let go once it is stored.
   const attachments: string[] = [];

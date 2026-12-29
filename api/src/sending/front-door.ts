@@ -665,7 +665,7 @@ export async function admitEmails(call: SendCall, a: Actor, input: SendRequest |
   }, { batch, scheduledAt });
 }
 /** A message an app submitted over SMTP with a send-only key (protocol-relay.ts), as POST /v1/emails/send takes it. */
-export type RelayedMessage = { from: string; fromName?: string; to: string[]; cc: string[]; bcc: string[]; replyTo: string[]; subject: string; text?: string; html?: string; attachments: string[]; headers: { name: string; value: string }[]; mime?: string };
+export type RelayedMessage = { from: string; fromName?: string; to: string[]; cc: string[]; bcc: string[]; replyTo: string[]; subject: string; text?: string; html?: string; attachments: string[]; headers: { name: string; value: string }[]; mime?: string; senderHeader?: string };
 /**
  * A relayed message built as sendEmail builds one. SMTP's envelope decides who gets it, and every recipient may be Bcc
  * (a To-less message), which sendEmail's schema refuses: it checks them together as To, then the copy takes the
@@ -673,12 +673,12 @@ export type RelayedMessage = { from: string; fromName?: string; to: string[]; cc
  * message, so the bodies keep no JSON part cap.
  */
 async function relayedMessage(runtime: Runtime, input: RelayedMessage) {
-  const { mime, ...fields } = input;
+  const { mime, senderHeader, ...fields } = input;
   const parsed = ProtocolSendInput.safeParse({ ...fields, to: [...input.to, ...input.cc, ...input.bcc], cc: [], bcc: [] });
   if (!parsed.success) throw new ApiError(422, 'VALIDATION_FAILED', parsed.error.issues[0]?.message ?? 'Message fields are invalid.', parsed.error.issues.map(issue => issue.path.join('.')).filter(Boolean).join(', '));
   const out = await directMessages(runtime, [parsed.data], false), message = out[0]!;
   if (message.invalid) throw message.invalid;
-  if (mime) passThrough(message.snapshot, mime, message.marketing);
+  if (mime) { passThrough(message.snapshot, mime, message.marketing); if (senderHeader) message.snapshot.senderHeader = senderHeader.toLowerCase(); }
   Object.assign(message.snapshot, { to: input.to, cc: input.cc, bcc: input.bcc, mailApp: true });
   return { parsed: parsed.data, out };
 }

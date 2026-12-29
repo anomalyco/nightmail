@@ -413,7 +413,7 @@ export async function originDecisions(prepared: Prepared[], db: DbExecutor) {
 export async function claimGroup(runtime: Runtime, prepared: Prepared[], origins: Map<string, boolean>, db: DbExecutor) {
   const input = prepared.map(item => ({
     id: item.mail.id, workspace_id: item.mail.workspaceId, dispatch_version: item.mail.dispatchVersion, status: 'queued', campaign_id: item.mail.campaignId,
-    actor_key_id: item.mail.actorKeyId, sender: item.snapshot.from.toLowerCase(), mcp_allowed: item.mail.actorKeyId.startsWith('mcp_') && origins.get(mcpOrigin(item)) === true,
+    actor_key_id: item.mail.actorKeyId, sender: item.snapshot.from.toLowerCase(), sender_header: item.snapshot.mime && item.snapshot.senderHeader ? item.snapshot.senderHeader.toLowerCase() : null, mcp_allowed: item.mail.actorKeyId.startsWith('mcp_') && origins.get(mcpOrigin(item)) === true,
     feedback_topic: item.owner.feedbackTopic, binding:item.review?.draft.binding ?? item.mail.snapshot.binding, destinations: [...item.snapshot.to, ...item.snapshot.cc, ...item.snapshot.bcc].map(email => email.toLowerCase()),
     hosted:!!item.owner.tenantName,marketing: item.snapshot.kind === 'marketing', notice: item.review?.draft.requiredNotice === true,
     // The topic it is about (src/audience/topics.ts): a campaign's, frozen in its review, or a marketing send's own.
@@ -422,7 +422,7 @@ export async function claimGroup(runtime: Runtime, prepared: Prepared[], origins
     event_id: rowId('event'), external_id: `attempt-start:${item.mail.id}:${item.mail.dispatchVersion}`, attempt: item.mail.dispatchVersion + 1,
   }));
   const rows = sql`SELECT * FROM jsonb_to_recordset(${JSON.stringify(input)}::jsonb)
-        AS x(id text, workspace_id text, dispatch_version int, status text, campaign_id text, actor_key_id text, sender text, mcp_allowed boolean, hosted boolean, feedback_topic text, binding jsonb, destinations jsonb, marketing boolean, notice boolean, topic_id text, held_stream boolean, reply_authors jsonb, snapshot jsonb, token_hash text, token_email text, token_page text, event_id text, external_id text, attempt int)`;
+        AS x(id text, workspace_id text, dispatch_version int, status text, campaign_id text, actor_key_id text, sender text, sender_header text, mcp_allowed boolean, hosted boolean, feedback_topic text, binding jsonb, destinations jsonb, marketing boolean, notice boolean, topic_id text, held_stream boolean, reply_authors jsonb, snapshot jsonb, token_hash text, token_email text, token_page text, event_id text, external_id text, attempt int)`;
   // Every row lock the claim takes is on a row reached from `input`, so setting lock_timeout while input is read bounds
   // every wait: a claim waits at most CLAIM_LOCK_MS for another transaction (55P03), then gives its group back. The
   // previous value comes back once `claimed` has run, which only matters inside an outer transaction (tests).
@@ -528,11 +528,16 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
             SELECT 1 FROM mailbox_keys k JOIN mailbox_addresses b ON b.workspace_id = k.workspace_id AND b.address = x.sender
             WHERE k.workspace_id = x.workspace_id AND k.id = x.actor_key_id AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now()) AND k.permissions ? 'send'
               AND mail_key_grant_allows(k.workspace_id,k.id,'key',${receivingPolicy(runtime.config)}::jsonb)
-              AND (k.mailbox_ids IS NULL OR k.mailbox_ids ? b.mailbox_id) FOR SHARE OF k, b)
+              AND (k.mailbox_ids IS NULL OR k.mailbox_ids ? b.mailbox_id)
+              AND (x.sender_header IS NULL OR EXISTS (SELECT 1 FROM mailbox_addresses sb WHERE sb.workspace_id = k.workspace_id AND sb.address = x.sender_header AND (k.mailbox_ids IS NULL OR k.mailbox_ids ? sb.mailbox_id) FOR SHARE OF sb))
+              FOR SHARE OF k, b)
           ELSE EXISTS (SELECT 1 FROM key_state k WHERE k.workspace_id = x.workspace_id AND k.id = x.actor_key_id
-            AND (k.permissions ? 'manage' OR k.permissions ? 'send') AND (k.domains = '[]'::jsonb OR EXISTS (
+            AND (k.permissions ? 'manage' OR k.permissions ? 'send') AND (k.domains = '[]'::jsonb OR (EXISTS (
               SELECT 1 FROM jsonb_array_elements_text(k.domains) d WHERE split_part(x.sender, '@', 2) = lower(d.value)
-                OR right(split_part(x.sender, '@', 2), length(d.value) + 1) = '.' || lower(d.value)))) END
+                OR right(split_part(x.sender, '@', 2), length(d.value) + 1) = '.' || lower(d.value))
+              AND (x.sender_header IS NULL OR EXISTS (
+                SELECT 1 FROM jsonb_array_elements_text(k.domains) d WHERE split_part(x.sender_header, '@', 2) = lower(d.value)
+                  OR right(split_part(x.sender_header, '@', 2), length(d.value) + 1) = '.' || lower(d.value)))))) END
           AS origin_ok,
         ${runtime.config.multiTenant ? sql`CASE WHEN x.binding IS NULL THEN ${verifiedClaim(sql`x.workspace_id`, sql`${region}`, sql`split_part(x.sender, '@', 2)`)} ELSE EXISTS (
           SELECT 1 FROM pinned_routes r WHERE r.workspace_id=x.workspace_id AND r.host=split_part(x.sender,'@',2) AND r.region=${region} AND r.verified AND r.binding=x.binding

@@ -5,7 +5,8 @@
 // /v1/inbound/webhooks (webhooks, named or not) are two views of it with the same checks and caps.
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql, and, desc, eq, lt } from 'drizzle-orm';
-import { ApiError, errors, wrapModuleLoad } from '../core/errors.js';
+import { ApiError, errors, ModuleLoadError, wrapModuleLoad } from '../core/errors.js';
+import { getSes, isSimulatedSes } from '../core/ses.js';
 import { chargeBudget, digest, id, IdParams, isoTime, json, nextCursor, page as pageSchema, randomSecret, readCursor, response, security } from '../core/http.js';
 import { canViewWebhookUrlPath, lasting, receivingAdmin, WEBHOOK_CHANGE, webhookUrlHint, WebhookUrlHint } from '../core/access.js';
 import type { App, Ctx, ClaimedWebhook, DbExecutor, MailboxAccess, Runtime } from '../core/types.js';
@@ -225,7 +226,7 @@ const defaultJunk = (format: StoredFormat) => format === 'inbound' ? 'include' a
  * against revocation without tying an existing endpoint to the editing approval. `owned` runs approvalChanges, through
  * /v1/endpoints by name and /v1/inbound/webhooks by ID alike.
  */
-async function lockEndpoint(tx: DbExecutor, c: Ctx, w: string, where: { id: string } | { name: string }, hold = true, owned = false) {
+export async function lockEndpoint(tx: DbExecutor, c: Ctx, w: string, where: { id: string } | { name: string }, hold = true, owned = false) {
   await lockMailboxLane(tx, w, 'address');
   const [found] = await tx.select({ id: endpoints.id, type: endpoints.type, key: endpoints.key }).from(endpoints).where(and(eq(endpoints.workspaceId, w), 'id' in where ? eq(endpoints.id, where.id) : eq(endpoints.key, where.name)));
   if (!found) return null;
@@ -249,7 +250,7 @@ async function lockEndpoint(tx: DbExecutor, c: Ctx, w: string, where: { id: stri
  *  rotating its secret) ties it to that approval so revoking the sign-in holds it, and every change is audited.
  *  An API key created by an MCP approval stays limited to endpoints that approval created that no other owner's
  *  attached rule calls or route delivers to. */
-async function approvalChanges(tx: DbExecutor, c: Ctx, w: string, endpoint: { id: string; key: string | null }) {
+export async function approvalChanges(tx: DbExecutor, c: Ctx, w: string, endpoint: { id: string; key: string | null }) {
   const a = c.get('actor'), grant = a.grantId;
   if (!grant) return;
   if (a.credential === 'mcp' && a.receivingConsent === true && a.permissions.includes('manage') && (a.role === 'owner' || a.role === 'admin')) return;
@@ -271,7 +272,7 @@ export type NewEndpoint =
   | { type: 'slack' | 'discord'; key: string; url: string }
   | { type: 'forward'; key: string; address: string; from?: string; preverify: boolean | 'auto'; createSender?: boolean };
 /** Creates any endpoint. Returns the row and, for a webhook, its signing secret (shown once). */
-export async function createEndpointRecord(tx: DbExecutor, c: Ctx, w: string, spec: NewEndpoint, nameField = 'name') {
+export async function createEndpointRecord(tx: DbExecutor, c: Ctx, w: string, spec: NewEndpoint, nameField = 'name', verifiedSelfHosted?: string | null) {
   await lockMailboxLane(tx, w, 'address');
   if (spec.key) await assertEndpointName(tx, w, spec.key, '', nameField);
   const endpointId = newEndpointId(spec.type);
@@ -291,9 +292,9 @@ export async function createEndpointRecord(tx: DbExecutor, c: Ctx, w: string, sp
   } else {
     await assertCapacity(tx, w, 'other');
     const forward = spec.type === 'forward', value = forward ? spec.address : pinnedUrl(spec.type, spec.url);
-    if (forward) await checkExternal(tx, w, value);
+    if (forward) { await checkExternal(tx, w, value); await assertNotDeclined(tx, w, value); }
     // auto: skipped exactly where preverify true is allowed, emailed everywhere else.
-    const own = forward && spec.preverify !== false && (await ownVerifiedDomain(c.env, tx, w, value) || await ownProvenMailbox(tx, c, w, value));
+    const own = forward && spec.preverify !== false && (await ownVerifiedDomain(c.env, tx, w, value, verifiedSelfHosted) || await ownProvenMailbox(tx, c, w, value));
     if (forward && spec.preverify === true && !own)
       throw new ApiError(422, 'PREVERIFY_NOT_ALLOWED', `preverify works only for addresses on a domain this workspace has verified or your own recently proven sign-in mailbox. Omit it (or send auto) to email ${value} a confirmation link.`, 'preverify');
     const preverified = forward && own;
@@ -418,24 +419,71 @@ async function checkExternal(tx: DbExecutor, w: string, address: string) {
   if ((await tx.execute(sql`SELECT FROM mailbox_domains WHERE workspace_id=${w} AND coalesce(receiving_host,name)=split_part(${address},'@',2) LIMIT 1`)).rowCount)
     throw new ApiError(422, 'FORWARD_LOOP', 'Cannot forward to a receiving host of this workspace; mail would loop.', 'address');
 }
-/** The address is on a domain this workspace has proven it controls (a verified sending domain or a subdomain of one). */
-async function ownVerifiedDomain(runtime: Runtime, tx: DbExecutor, w: string, address: string) {
-  const host = address.split('@')[1]!;
-  const found = runtime.config.multiTenant
-    ? await tx.execute(sql`SELECT FROM domain_claims dc WHERE workspace_id=${w} AND ${claimSends()} AND (name=${host} OR right(${host},length(name)+1)='.'||name) LIMIT 1 FOR SHARE`)
-    : await tx.execute(sql`SELECT FROM operation_domains WHERE workspace_id=${w} AND (name=${host} OR right(${host},length(name)+1)='.'||name) LIMIT 1`);
-  return !!found.rowCount;
+async function assertNotDeclined(tx: DbExecutor, w: string, address: string, addressHash?: string) {
+  const hash = addressHash ?? await digest(address.toLowerCase());
+  const declined = (await tx.execute<{ until: string }>(sql`SELECT (declined_at+interval '30 days')::text AS until FROM mail_forward_declines WHERE workspace_id=${w} AND address_hash=${hash} AND declined_at>now()-interval '30 days'`)).rows[0];
+  if (declined) throw new ApiError(409, 'FORWARD_DECLINED', `${address} declined forwarding from this workspace. You can ask again after ${new Date(declined.until).toISOString()}.`, 'address');
 }
-/** The address is the calling user's own recently proven mailbox (account-policy.ts mailboxProven: emailed link/code or
- *  Google-hosted Gmail/Workspace; never GitHub-only, unverified, another person's, or recently declined). */
+/** Self-hosted live SES check for a matching operation_domains row (operation_domains itself is inserted before SES
+ *  verifies DNS and stores no status column). Returns the verified domain name, or null when unverified/unreachable. */
+async function verifySelfHostedDomain(runtime: Runtime, db: DbExecutor, w: string, address: string): Promise<string | null> {
+  const host = address.split('@')[1]!;
+  const { rows } = await db.execute<{ name: string; region: string }>(sql`SELECT name, region FROM operation_domains
+    WHERE workspace_id=${w} AND (name=${host} OR right(${host},length(name)+1)='.'||name) ORDER BY length(name) DESC LIMIT 5`);
+  if (!rows.length) return null;
+  const { withRegionSettings } = await wrapModuleLoad(() => import('../ses/region-state.js'));
+  const { GetEmailIdentityCommand } = await wrapModuleLoad(() => import('@aws-sdk/client-sesv2'));
+  const scoped = await withRegionSettings(runtime, w);
+  for (const row of rows) {
+    if (!scoped.config.regions.includes(row.region)) continue;
+    const identity = await (await getSes(scoped, row.region)).send(new GetEmailIdentityCommand({ EmailIdentity: row.name })).catch((error: unknown) => {
+      if (error instanceof ModuleLoadError) throw error;
+      return null;
+    });
+    if (identity?.VerifiedForSendingStatus === true && identity.VerificationStatus === 'SUCCESS') return row.name;
+  }
+  return null;
+}
+/** Pre-checks live self-hosted SES verification outside the endpoint write transaction so no DB lock spans an AWS call. */
+async function precheckSelfHostedDomain(runtime: Runtime, w: string, spec: NewEndpoint): Promise<string | null | undefined> {
+  if (runtime.config.multiTenant || isSimulatedSes(runtime) || spec.type !== 'forward' || spec.preverify === false) return undefined;
+  return verifySelfHostedDomain(runtime, runtime.db, w, spec.address);
+}
+/** The address is on a domain this workspace has proven it controls (a verified sending domain or a subdomain of one). */
+async function ownVerifiedDomain(runtime: Runtime, tx: DbExecutor, w: string, address: string, verifiedSelfHosted?: string | null) {
+  const host = address.split('@')[1]!;
+  if (runtime.config.multiTenant) {
+    const found = await tx.execute(sql`SELECT FROM domain_claims dc WHERE workspace_id=${w} AND ${claimSends()} AND (name=${host} OR right(${host},length(name)+1)='.'||name) LIMIT 1 FOR SHARE`);
+    return !!found.rowCount;
+  }
+  if (isSimulatedSes(runtime)) {
+    // Under simulated SES there is no live GetEmailIdentity call: require a verified entry in ses_region_discovery,
+    // never a bare operation_domains row inserted before verification.
+    const cached = await tx.execute(sql`SELECT 1 FROM operation_domains o
+      JOIN ses_region_discovery s ON s.workspace_id=o.workspace_id AND s.region=o.region
+      CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(s.report->'domains')='array' THEN s.report->'domains' ELSE '[]'::jsonb END) d
+      WHERE o.workspace_id=${w} AND (o.name=${host} OR right(${host},length(o.name)+1)='.'||o.name)
+        AND lower(d->>'name')=lower(o.name) AND d->>'verificationStatus'='SUCCESS' AND d->'sendingEnabled'='true'::jsonb
+      LIMIT 1`);
+    return !!cached.rowCount;
+  }
+  if (verifiedSelfHosted === null) return false;
+  if (verifiedSelfHosted !== undefined) {
+    const still = await tx.execute(sql`SELECT 1 FROM operation_domains WHERE workspace_id=${w} AND name=${verifiedSelfHosted} AND (name=${host} OR right(${host},length(name)+1)='.'||name) LIMIT 1`);
+    return !!still.rowCount;
+  }
+  return (await verifySelfHostedDomain(runtime, tx, w, address)) !== null;
+}
+/** The address is the calling person's own recently proven mailbox (account-policy.ts mailboxProven: emailed link/code or
+ *  Google-hosted Gmail/Workspace; never GitHub-only, unverified, another person's, a headless API key or an agent token). */
 async function ownProvenMailbox(tx: DbExecutor, c: Ctx, w: string, address: string) {
   const a = c.get('actor');
-  const userId = a.credential === 'dashboard' && a.keyId.startsWith('user_') ? a.keyId.slice(5) : a.userId;
+  const userId = a.credential === 'dashboard' && a.keyId.startsWith('user_') ? a.keyId.slice(5)
+    : a.credential === 'mcp' && a.keyId.startsWith('mcp_') ? a.userId
+    : undefined;
   if (!userId) return false;
-  const addressHash = await digest(address);
   const found = await tx.execute(sql`SELECT 1 FROM workspace_members wm JOIN nightmail_users u ON u.id=wm.user_id
     WHERE wm.workspace_id=${w} AND u.id=${userId} AND lower(u.email)=${address.toLowerCase()} AND ${mailboxProven(sql`u`)}
-      AND NOT EXISTS (SELECT 1 FROM mail_forward_declines d WHERE d.workspace_id=${w} AND d.address_hash=${addressHash} AND d.declined_at>now()-interval '30 days')
     LIMIT 1`);
   return !!found.rowCount;
 }
@@ -543,8 +591,7 @@ async function requestConfirmation(c: Ctx, tx: DbExecutor, w: string, endpointId
   const box = await senderBox(c.env, tx, w, address, from, createSender ? async sender => { const box = await createSenderAddress(c, tx, w, sender); made = { id: box.id, address: box.address }; return box; } : undefined);
   const origin = await linkOrigin(c.env, tx, w, box.address, 'forward');
   const addressHash = await digest(address);
-  const declined = (await tx.execute<{ until: string }>(sql`SELECT (declined_at+interval '30 days')::text AS until FROM mail_forward_declines WHERE workspace_id=${w} AND address_hash=${addressHash} AND declined_at>now()-interval '30 days'`)).rows[0];
-  if (declined) throw new ApiError(409, 'FORWARD_DECLINED', `${address} declined forwarding from this workspace. You can ask again after ${new Date(declined.until).toISOString()}.`, 'address');
+  await assertNotDeclined(tx, w, address, addressHash);
   await debit(tx, w, 'forward-verification', 20, 'day', 'FORWARD_LIMIT', 'At most 20 forward confirmation requests per workspace per day.');
   await debit(tx, w, 'forward-verification:' + addressHash, 3, 'day', 'FORWARD_LIMIT', 'At most 3 confirmation requests per address per day.');
   // Across every workspace: one address cannot be flooded with requests by many workspaces.
@@ -629,8 +676,9 @@ export function registerEndpoints(app: App) {
     const spec: NewEndpoint = q.type === 'webhook'
       ? { type: 'webhook', key: q.name, name: q.name, url: q.url, description: '', eventTypes: [], addressIds: null, paused: false, format: legacyWebhookFormat, headers: q.headers, timeoutSeconds: q.timeoutSeconds, retryAttempts: q.retryAttempts }
       : q.type === 'forward' ? { type: 'forward', key: q.name, address: q.address, from: q.from, preverify: q.preverify, createSender: q.createSender } : { type: q.type, key: q.name, url: q.url };
+    const verifiedSelfHosted = await precheckSelfHostedDomain(c.env, w, spec);
     const { row, secret, createdSender } = await c.env.db.transaction(async tx => {
-      const created = await createEndpointRecord(tx, c, w, spec);
+      const created = await createEndpointRecord(tx, c, w, spec, 'name', verifiedSelfHosted);
       // Slack and Discord URLs are credentials: only a forward's address is named.
       await recordAudit(tx, c, { action: 'endpoint.create', workspaceId: w, target: { type: 'endpoint', id: created.row.id }, after: { name: q.name, type: q.type,
         ...(q.type === 'webhook' ? { headerNames: q.headers?.map(h => h.name) } : q.type === 'forward' ? { address: q.address, preverified: created.row.verified } : {}) } });

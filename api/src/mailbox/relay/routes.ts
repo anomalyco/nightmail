@@ -11,7 +11,8 @@ import { isoTime, json, response, security } from '../../core/http.js';
 import type { App, Ctx, DbExecutor } from '../../core/types.js';
 import { docsUrl, productName } from '../../brand.js';
 import { decrypt } from '../../webhooks/crypto.js';
-import { resolveForwardSender, targetBinding } from '../../webhooks/endpoints.js';
+import { approvalChanges, lockEndpoint, resolveForwardSender, targetBinding } from '../../webhooks/endpoints.js';
+import { ownReceiving } from '../../rituals/routes.js';
 import { automatedFromName, prescreenDomainSend, prescreenMailboxSend, screensMailboxSend, sendFromDomain, sendFromMailbox } from '../send.js';
 import type { Prescreen } from '../../sending/front-door.js';
 import { ADDRESS, lockMailboxLane } from '../store.js';
@@ -116,6 +117,7 @@ export function registerReplyForwarding(app: App) {
     request: { params, body: json(z.object({ enabled: z.boolean() }).strict()) }, responses: { 200: response(ReplyForwarding), ...errors } }), async c => {
     const w = receivingAdmin(c, 'change reply forwarding').workspaceId, name = c.req.valid('param').name, { enabled } = c.req.valid('json');
     const current = await find(c.env.db, w, name);
+    await approvalChanges(c.env.db, c, w, current);
     let prescreen: Prescreen | undefined;
     if (enabled && current.verified && !current.declined_at && !current.paused && await screensMailboxSend(c.env, true)) {
       try {
@@ -124,13 +126,22 @@ export function registerReplyForwarding(app: App) {
       } catch { /* refused inside the transaction, or held unscreened */ }
     }
     await c.env.db.transaction(async tx => {
-      // The address lane serializes endpoint writes. The forward's own row is written last, after the test's send, in the
-      // order a forward takes its locks (sendForward): holding the row across a send could deadlock with one.
+      if (!enabled) {
+        const locked = await lockEndpoint(tx, c, w, { name }, true, true);
+        if (!locked) throw new ApiError(404, 'NOT_FOUND', `No endpoint named ${name}. List them with listEndpoints.`);
+        if (locked.type !== 'forward') throw new ApiError(422, 'NOT_A_FORWARD', 'Only a forward endpoint has reply forwarding.');
+        await tx.execute(sql`UPDATE mailbox_webhooks SET relay_replies_enabled=false,relay_replies_status='off',relay_replies_test_copy=NULL,relay_replies_failure=NULL,updated_at=now() WHERE workspace_id=${w} AND id=${locked.id}`);
+        return;
+      }
+      // Same lane, ownership check and approval hold as lockEndpoint, but the forward's own row is written last, after
+      // the test's send, in the order sendForward takes its locks (holding the row across a send could deadlock).
       await lockMailboxLane(tx, w, 'address');
       const { rows: [row] } = await tx.execute<Row>(select(w, name));
       if (!row) throw new ApiError(404, 'NOT_FOUND', `No endpoint named ${name}. List them with listEndpoints.`);
-      if (enabled) await startTest(c, tx, w, row, prescreen);
-      else await tx.execute(sql`UPDATE mailbox_webhooks SET relay_replies_enabled=false,relay_replies_status='off',relay_replies_test_copy=NULL,relay_replies_failure=NULL,updated_at=now() WHERE workspace_id=${w} AND id=${row.id}`);
+      if (row.type !== 'forward') throw new ApiError(422, 'NOT_A_FORWARD', 'Only a forward endpoint has reply forwarding.');
+      await approvalChanges(tx, c, w, row);
+      await ownReceiving(tx, c, 'endpoint', row.id);
+      await startTest(c, tx, w, row, prescreen);
     });
     if (enabled) c.get('actor').wakeJobs = 1;
     return c.json(await view(c, w, await find(c.env.db, w, name)), 200);

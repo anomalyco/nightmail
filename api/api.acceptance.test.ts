@@ -11890,9 +11890,13 @@ describe('Hosted MCP OAuth and tools', () => {
       // changes them; a person's endpoint it may neither change nor delete.
       const wid = runtime.config.workspaceId, domain = unique('held').replaceAll('_', '-') + '.example';
       await db.query('INSERT INTO operation_domains(id,name,workspace_id,region) VALUES($1,$2,$3,$4)', [unique('dom'), domain, wid, REGION]);
+      // A bare self-hosted operation_domains row (before SES verification) cannot skip forward confirmation.
+      error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'unverified-self', address: `ops@${domain}`, preverify: true }), 422, 'PREVERIFY_NOT_ALLOWED');
+      await db.query('INSERT INTO ses_region_discovery(workspace_id,region,report) VALUES($1,$2,$3::jsonb) ON CONFLICT (workspace_id,region) DO UPDATE SET report=excluded.report', [wid, REGION, JSON.stringify({ domains: [{ name: domain, verificationStatus: 'SUCCESS', sendingEnabled: true }] })]);
       for (const body of [{ type: 'webhook', name: 'helpdesk', url: 'https://example.com/hooks/helpdesk' }, { type: 'slack', name: 'alerts', url: slack }, { type: 'forward', name: 'escalate', address: `ops@${domain}`, preverify: true }])
         await tool('createEndpoint', { body });
       ok(await local('POST', '/v1/endpoints', { type: 'webhook', name: 'untouched', url: 'https://example.com/hooks/untouched' }), 201);
+      ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'untouched-fwd', address: `owner@${domain}`, preverify: true }), 201);
       // An API key created by an MCP approval stays restricted to endpoints that approval created (ENDPOINT_NOT_OWNED),
       // while the owner/admin's own MCP sign-in may test and edit workspace endpoints (matching updateApiKey).
       const grantKey = ok(await request('POST', '/mcp?codemode=true', token, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'createApiKey', arguments: { confirm: true, body: { name: 'endpoint-owner-key', permissions: ['manage'] } } } }, rpcHeaders)).result.structuredContent.secret as string;
@@ -11900,6 +11904,13 @@ describe('Hosted MCP OAuth and tools', () => {
       const refused = async (name: string, args: Json) => { const r = ok(await request('POST', '/mcp?codemode=true', grantKey, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { confirm: true, ...args } } }, rpcHeaders)).result; assert.equal(r.isError, true, name); assert.match(JSON.stringify(r), /ENDPOINT_NOT_OWNED/, name); };
       await refused('updateEndpoint', { name: 'untouched', body: { url: 'https://example.net/hooks/stolen' } });
       await refused('deleteEndpoint', { name: 'untouched' });
+      // Another owner's forward cannot have reply forwarding disabled or re-tested by a grant-tied API key.
+      await refused('setEndpointReplyForwarding', { name: 'untouched-fwd', body: { enabled: false } });
+      await refused('setEndpointReplyForwarding', { name: 'untouched-fwd', body: { enabled: true } });
+      error(await request('PUT', '/v1/endpoints/untouched-fwd/reply-forwarding', grantKey, { enabled: false }), 403, 'ENDPOINT_NOT_OWNED');
+      error(await request('PUT', '/v1/endpoints/untouched-fwd/reply-forwarding', grantKey, { enabled: true }), 403, 'ENDPOINT_NOT_OWNED');
+      // Headless grant-tied API keys cannot auto-verify a forward to the approving user's proven mailbox.
+      error(await request('POST', '/v1/endpoints', grantKey, { type: 'forward', name: 'tied-self', address: AUTH_EMAIL, preverify: true }), 422, 'PREVERIFY_NOT_ALLOWED');
       const untouched = (ok(await local('GET', '/v1/inbound/webhooks')).data as Json[]).find(h => h.key === 'untouched')!;
       await refused('updateInboundWebhook', { webhookId: untouched.id, body: { url: 'https://example.net/hooks/stolen' } });
       await refused('updateInboundWebhook', { webhookId: untouched.id, body: { description: 'Events' } });
@@ -37312,9 +37323,12 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       ok(await local('POST','/v1/emails/send',{from,to:AUTH_EMAIL.toUpperCase(),subject:'Mine',text:'Mine.'}),202);
       ok(await local('POST',`/v1/domains/${row.id}/test-send`,{}),202);
       ok(await local('POST','/v1/emails/send',{from,to:'success@simulator.amazonses.com',subject:'Sim',text:'Sim.'}),202);
+      assert.match(error(await local('POST','/v1/emails/send',{from,to:[AUTH_EMAIL,'complaint@simulator.amazonses.com'],subject:'Mixed',text:'No.'}),422,'BUILTIN_DOMAIN_RECIPIENT').message,/separate email/);
+      error(await local('POST','/v1/emails/send',{from,to:AUTH_EMAIL,bcc:['complaint@simulator.amazonses.com'],subject:'Mixed bcc',text:'No.'}),422,'BUILTIN_DOMAIN_RECIPIENT');
       assert.match(ok(await local('GET',`/v1/domains/${row.id}`)).limits.summary,/^For now, built-in domains send only to your workspace members’ own sign-in addresses, up to 50 a day \(10 a minute\)/);
       assert.deepEqual((await me()).scope,'members');
       runtime.config.builtinScope='anyone';
+      error(await local('POST','/v1/emails/send',{from,to:['friend@example.net','complaint@simulator.amazonses.com'],subject:'Mixed anyone',text:'No.'}),422,'BUILTIN_DOMAIN_RECIPIENT');
       // Unset, the installation's built-in domains stop sending at once (the kill switch); receiving is checked below.
       runtime.config.builtinDomain=undefined;error(await local('POST','/v1/emails/send',{from,to:'friend@example.net',subject:'Off',text:'Off.'}),409,'BUILTIN_DOMAIN_UNAVAILABLE');runtime.config.builtinDomain=parent;
 
@@ -39005,6 +39019,14 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'self-unproved', address: AUTH_EMAIL, preverify: true }), 422, 'PREVERIFY_NOT_ALLOWED');
       } finally {
         await db.query('UPDATE nightmail_users SET mailbox_proved=email, mailbox_proved_at=now() WHERE id=$1', [manager!.userId]);
+      }
+      // A 30-day decline/stop blocks both owned-domain and own-proven-mailbox preverification.
+      const declinedOwn = `stopped@team.${name}`;
+      for (const addr of [declinedOwn, AUTH_EMAIL.toLowerCase()]) {
+        const h = createHash('sha256').update(addr).digest('hex');
+        await db.query('INSERT INTO mail_forward_declines(workspace_id,address_hash) VALUES ($1,$2)', [wid, h]);
+        error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'declined-' + h.slice(0, 6), address: addr, preverify: true }), 409, 'FORWARD_DECLINED');
+        await db.query('DELETE FROM mail_forward_declines WHERE workspace_id=$1 AND address_hash=$2', [wid, h]);
       }
 
       // An address made with its forward: the address first, and its recipient is asked by it, in one request; the route
@@ -49213,6 +49235,29 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       }
       await db.query('DELETE FROM api_request_budgets WHERE workspace_id=$1 AND key_id=$2', [wid, smtp.id]);
 
+      // Address-key SMTP relay honors sendLimits perHour=0 and perDay=0 off-switches.
+      for (const off of [{ perDay: 0 }, { perDay: 1000, perHour: 0 }]) {
+        ok(await local('PATCH', `/v1/inbound/addresses/${box.id}`, { sendLimits: off }));
+        assert.deepEqual(await refusal(login(addressKey.secret)), [403, 'PROTOCOL_DENIED'], JSON.stringify(off));
+        assert.deepEqual(await refusal(submit(addressKey.id, 'alerts@relay.example', ['reader@example.net'], ['From: alerts@relay.example', 'To: reader@example.net', 'Subject: Off'])), [403, 'CREDENTIAL_REVOKED'], JSON.stringify(off));
+      }
+      ok(await local('PATCH', `/v1/inbound/addresses/${box.id}`, { sendLimits: { perDay: 1000, perHour: 100 } }));
+      assert.equal((await login(addressKey.secret)).status, 200);
+      // Sealed MIME with a distinct Sender header is rechecked at dispatch if the key/address scope is narrowed while queued.
+      const sealedBody = ['--s', 'Content-Type: text/plain', '', 'Signed text.', '--s',
+        'Content-Type: application/pgp-signature; name="signature.asc"', '', '-----BEGIN PGP SIGNATURE-----', 'fixture', '-----END PGP SIGNATURE-----', '--s--'].join('\r\n');
+      const sealedQueued = await submit(addressKey.id, 'alerts@relay.example', ['reader@example.net'], ['From: alerts@relay.example', 'Sender: ops@relay.example', 'To: reader@example.net', 'Subject: Sealed alias', 'MIME-Version: 1.0',
+        'Content-Type: multipart/signed; protocol="application/pgp-signature"; micalg=pgp-sha256; boundary=s'], sealedBody);
+      assert.equal(sealedQueued.status, 200, JSON.stringify(sealedQueued.body));
+      ok(await local('PATCH', `/v1/inbound/addresses/${box.id}`, { aliases: [] }));
+      await run('email.dispatch');
+      assert.deepEqual((await db.query('SELECT status,error_code FROM sending_emails WHERE id=$1', [sealedQueued.body.id])).rows, [{ status: 'canceled', error_code: 'ORIGIN_KEY_REVOKED' }]);
+      ok(await local('PATCH', `/v1/inbound/addresses/${box.id}`, { aliases: ['ops@relay.example'] }));
+      // Domain-scoped workspace keys also cannot put a different host in a sealed MIME's Sender header.
+      const twoDom = await key({ permissions: ['send'], domains: ['relay.example', 'other.example'] });
+      assert.deepEqual(await refusal(submit(twoDom.id, 'app@relay.example', ['reader@example.net'], ['From: app@relay.example', 'Sender: ops@other.example', 'To: reader@example.net', 'Subject: Cross-host', 'MIME-Version: 1.0',
+        'Content-Type: multipart/signed; protocol="application/pgp-signature"; micalg=pgp-sha256; boundary=s'], sealedBody)), [403, 'SENDER_NOT_OWNED']);
+
       // Revoked: the next sign-in and submission are refused at once, and what the key queued is not sent.
       const queued = await submit(smtp.id, 'app@relay.example', ['reader@example.net'], ['From: app@relay.example', 'To: reader@example.net', 'Subject: Queued before revoking']);
       assert.equal(queued.status, 200);
@@ -49238,6 +49283,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         runtime.config.senders = true;
         assert.equal((await login(childKey.secret)).status, 200);
         await writesNothing(withAttachment(childKey.id, `app@${childDomain}`), [403, 'SENDER_KEY_RESTRICTED']);
+        assert.deepEqual(await refusal(submit(childKey.id, `app@${childDomain}`, ['reader@example.net'], [`From: app@${childDomain}`, 'To: reader@example.net', 'Subject: Child sealed', 'MIME-Version: 1.0',
+          'Content-Type: multipart/signed; protocol="application/pgp-signature"; micalg=pgp-sha256; boundary=s'], sealedBody)), [403, 'SENDER_KEY_RESTRICTED']);
         assert.deepEqual(await refusal(submit(childKey.id, 'app@relay.example', ['reader@example.net'], ['From: app@relay.example', 'To: reader@example.net', 'Subject: Wrong domain'])), [403, 'SENDER_DOMAIN_NOT_ASSIGNED']);
         const childSent = await submit(childKey.id, `app@${childDomain}`, ['reader@example.net'], [`From: app@${childDomain}`, 'To: reader@example.net', 'Subject: Child relay']);
         assert.equal(childSent.status, 200, JSON.stringify(childSent.body));
@@ -53115,6 +53162,13 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         error(await local('POST',root,{limits:{messages:null}}),422,'VALIDATION_FAILED');
         const sb=ok(await local('POST',root,{type:'sandbox'}),201);assert.equal(sb.send.enabled,false);
         error(await local('PATCH',`${root}/${sb.id}`,{send:{enabled:true}}),422,'SANDBOX_ONLY');
+        // Legacy clientId replay: an inbox created with the earlier resolved defaults (send.enabled:false, 25 MiB on partial
+        // persistent limits) replays 200 when those fields are omitted, and still returns 409 when explicitly conflicting.
+        const legacyBox=ok(await local('POST',root,{type:'persistent',localPart:'legacy-bot',clientId:'legacy-bot',send:{enabled:false},limits:{messages:5,bytes:25*1024*1024}}),201);
+        const legacyReplay=ok(await local('POST',root,{type:'persistent',localPart:'legacy-bot',clientId:'legacy-bot',limits:{messages:5}}),200);
+        assert.equal(legacyReplay.id,legacyBox.id);assert.equal(legacyReplay.send.enabled,false);
+        error(await local('POST',root,{type:'persistent',localPart:'legacy-bot',clientId:'legacy-bot',send:{enabled:true},limits:{messages:5}}),409,'IDEMPOTENCY_CONFLICT');
+        error(await local('POST',root,{type:'persistent',localPart:'legacy-bot',clientId:'legacy-bot',limits:{messages:5,bytes:null}}),409,'IDEMPOTENCY_CONFLICT');
       });      const sharedMail=await deliver('two-inboxes',[box.address,other.address]);
       await t.test('review H1: generated addresses cannot shadow existing routing; retirement is admin-releasable',async()=>{
         error(await create({localPart:'role'}),403,'PERMISSION_DENIED');

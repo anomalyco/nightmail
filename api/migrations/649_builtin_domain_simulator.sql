@@ -2,6 +2,7 @@ SET LOCAL lock_timeout='2s';
 
 -- Allow Amazon SES mailbox simulator recipients (@simulator.amazonses.com) when sending from a built-in domain
 -- under scope='members', so new workspaces can test delivery outcomes without opening external sending.
+-- Also reject mixing @simulator.amazonses.com with real recipients in the same built-in-domain message.
 -- Built-in reputation tracking (builtinReputation) and sender-score outcomes already exclude simulator addresses.
 -- Everything else in send_admission is unchanged from 628_sender_release.sql.
 CREATE OR REPLACE FUNCTION send_admission(wid text, actor jsonb, req jsonb, assets jsonb DEFAULT '[]') RETURNS jsonb LANGUAGE plpgsql VOLATILE AS $$
@@ -135,6 +136,12 @@ BEGIN
         IF i IS NOT NULL THEN d := jsonb_build_object('code','BUILTIN_DOMAIN_UNSUPPORTED','item',i,'field','attachments','host',bd.name); EXIT decide; END IF;
         i := (SELECT min(o-1) FROM jsonb_array_elements(mails) WITH ORDINALITY e(v,o) WHERE lower(v->>'host')=bd.name AND jsonb_typeof(v->'recipients') IS DISTINCT FROM 'array');
         IF i IS NOT NULL THEN d := jsonb_build_object('code','BUILTIN_DOMAIN_UNAVAILABLE','item',i,'host',bd.name); EXIT decide; END IF;
+        -- Never mix @simulator.amazonses.com and real recipients in one built-in-domain message: SES complaint events
+        -- set the message-level complaint bit, which must not count a synthetic simulator complaint alongside real mail.
+        i := (SELECT min(o-1) FROM jsonb_array_elements(mails) WITH ORDINALITY e(v,o) WHERE lower(v->>'host')=bd.name
+          AND EXISTS (SELECT FROM jsonb_array_elements_text(v->'recipients') x(email) WHERE position('@' IN x.email)>1 AND right(lower(x.email),24)='@simulator.amazonses.com')
+          AND EXISTS (SELECT FROM jsonb_array_elements_text(v->'recipients') x(email) WHERE NOT (position('@' IN x.email)>1 AND right(lower(x.email),24)='@simulator.amazonses.com')));
+        IF i IS NOT NULL THEN d := jsonb_build_object('code','BUILTIN_DOMAIN_RECIPIENT','item',i,'host',bd.name); EXIT decide; END IF;
         IF bpol->>'scope'='members' THEN
           i := (SELECT min(o-1) FROM jsonb_array_elements(mails) WITH ORDINALITY e(v,o) WHERE lower(v->>'host')=bd.name
             AND EXISTS (SELECT FROM jsonb_array_elements_text(v->'recipients') x(email)

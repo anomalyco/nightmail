@@ -327,9 +327,10 @@ pub(crate) struct NewInbox {
     /// `JSON.stringify(metadata)`.
     metadata: String,
     client_id: Option<String>,
-    /// `limits` as supplied and resolved for `kind`: messages, bytes (`None` is uncapped on persistent).
-    limits: Option<(Option<i64>, Option<i64>)>,
+    /// `limits` as supplied and resolved for `kind`, plus whether each field was omitted (for legacy `clientId` replay).
+    limits: Option<ParsedLimits>,
     send_enabled: bool,
+    send_omitted: bool,
     send_per_day: i64,
     credential: Option<NewCredential>,
     idempotency: Option<Idempotency>,
@@ -595,9 +596,16 @@ fn metadata(value: &Value) -> Option<String> {
     (text.len() <= MAX_METADATA_BYTES).then_some(text)
 }
 
+/// createInbox's `limits` resolved for `kind`, remembering omitted fields (distinct from explicit `null`).
+struct ParsedLimits {
+    resolved: (Option<i64>, Option<i64>),
+    msg_omitted: bool,
+    byte_omitted: bool,
+}
+
 /// createInbox's `limits`: persistent inboxes allow up to 100M messages / 1 TiB or null (omitted stays null);
 /// temporary and sandbox inboxes default to and cap at 200 messages / 25 MiB (out-of-range passes through to TypeScript).
-fn limits(value: &Value, kind: &str) -> Option<(Option<i64>, Option<i64>)> {
+fn limits(value: &Value, kind: &str) -> Option<ParsedLimits> {
     let fields = members(value, &["messages", "bytes"])?;
     if kind == "persistent" {
         let cap = |name: &str, max: i64| -> Option<Option<i64>> {
@@ -606,17 +614,25 @@ fn limits(value: &Value, kind: &str) -> Option<(Option<i64>, Option<i64>)> {
                 Some(v) => Some(Some(int_in(v, 1, max)?)),
             }
         };
-        return Some((
-            cap("messages", MAX_PERSISTENT_MESSAGES)?,
-            cap("bytes", MAX_PERSISTENT_BYTES)?,
-        ));
+        return Some(ParsedLimits {
+            resolved: (
+                cap("messages", MAX_PERSISTENT_MESSAGES)?,
+                cap("bytes", MAX_PERSISTENT_BYTES)?,
+            ),
+            msg_omitted: !fields.contains_key("messages"),
+            byte_omitted: !fields.contains_key("bytes"),
+        });
     }
     let messages = optional(fields, "messages", |v| int_in(v, 1, MAX_MESSAGES))?;
     let bytes = optional(fields, "bytes", |v| int_in(v, 1, MAX_BYTES))?;
-    Some((
-        Some(messages.unwrap_or(MAX_MESSAGES)),
-        Some(bytes.unwrap_or(MAX_BYTES)),
-    ))
+    Some(ParsedLimits {
+        resolved: (
+            Some(messages.unwrap_or(MAX_MESSAGES)),
+            Some(bytes.unwrap_or(MAX_BYTES)),
+        ),
+        msg_omitted: false,
+        byte_omitted: false,
+    })
 }
 
 /// createInbox's `send`: optional enabled (defaults to true for non-sandbox admin creates) and deprecated perDay (default 20).
@@ -691,6 +707,7 @@ fn new_inbox(body: &[u8], idempotency_key: Option<&str>) -> Option<NewInbox> {
     let client_id = optional(fields, "clientId", |v| text_within(v, 1, 200))?;
     let limits = optional(fields, "limits", |v| limits(v, kind))?;
     let (asked_send, send_per_day) = optional(fields, "send", send)?.unwrap_or((None, 20));
+    let send_omitted = asked_send.is_none();
     let send_enabled = asked_send.unwrap_or(kind != "sandbox");
     let credential = optional(fields, "credential", credential)?;
     Some(NewInbox {
@@ -704,6 +721,7 @@ fn new_inbox(body: &[u8], idempotency_key: Option<&str>) -> Option<NewInbox> {
         client_id,
         limits,
         send_enabled,
+        send_omitted,
         send_per_day,
         credential,
         idempotency: Idempotency::of(idempotency_key, raw)?,
@@ -1258,16 +1276,69 @@ impl NewInbox {
         Ok(())
     }
 
+    fn resolved_limits(&self) -> Option<(Option<i64>, Option<i64>)> {
+        self.limits
+            .as_ref()
+            .map(|parsed| parsed.resolved)
+            .or((self.kind != "persistent").then_some((Some(MAX_MESSAGES), Some(MAX_BYTES))))
+    }
+
     /// `JSON.stringify({...input, limits})`: what the function stores as the inbox's `create_request` and compares
     /// a `clientId` retry with. A temporary inbox without `limits` gets the defaults; a persistent one none.
     fn request(&self) -> Result<String, Failure> {
+        self.request_with(self.send_enabled, self.resolved_limits())
+    }
+
+    /// `legacyCreateInput`: earlier defaults (`send.enabled: false`; `200` / `25 MiB` on partial persistent limits)
+    /// for `clientId` replays, substituting only fields the caller omitted.
+    fn legacy_request(&self) -> Result<Option<String>, Failure> {
+        if self.client_id.is_none() {
+            return Ok(None);
+        }
+        let cred_sends = self
+            .credential
+            .as_ref()
+            .is_some_and(|c| c.permissions.contains(&"send"));
+        let legacy_send = if self.send_omitted && !cred_sends {
+            false
+        } else {
+            self.send_enabled
+        };
+        let resolved = self.resolved_limits();
+        let legacy_limits = match &self.limits {
+            Some(parsed) if self.kind == "persistent" => {
+                let (m, b) = parsed.resolved;
+                let msg_ok = parsed.msg_omitted || m.is_some_and(|n| n <= MAX_MESSAGES);
+                let byte_ok = parsed.byte_omitted || b.is_some_and(|n| n <= MAX_BYTES);
+                if msg_ok && byte_ok {
+                    Some((
+                        Some(m.unwrap_or(MAX_MESSAGES)),
+                        Some(b.unwrap_or(MAX_BYTES)),
+                    ))
+                } else {
+                    resolved
+                }
+            }
+            _ => resolved,
+        };
+        if legacy_send == self.send_enabled && legacy_limits == resolved {
+            return Ok(None);
+        }
+        self.request_with(legacy_send, legacy_limits).map(Some)
+    }
+
+    fn request_with(
+        &self,
+        send_enabled: bool,
+        limits: Option<(Option<i64>, Option<i64>)>,
+    ) -> Result<String, Failure> {
         let mut out = format!(
             r#"{{"type":{},"ttlSeconds":{},"graceHours":{},"metadata":{},"send":{{"enabled":{},"perDay":{}}}"#,
             encoded(self.kind)?,
             self.ttl_seconds,
             self.grace_hours,
             self.metadata,
-            self.send_enabled,
+            send_enabled,
             self.send_per_day
         );
         if let Some(domain) = &self.domain {
@@ -1284,9 +1355,6 @@ impl NewInbox {
         if let Some(client_id) = &self.client_id {
             out.push_str(&format!(r#","clientId":{}"#, encoded(client_id)?));
         }
-        let limits = self
-            .limits
-            .or((self.kind != "persistent").then_some((Some(MAX_MESSAGES), Some(MAX_BYTES))));
         if let Some((messages, bytes)) = limits {
             let messages = messages.map_or_else(|| "null".to_owned(), |n| n.to_string());
             let bytes = bytes.map_or_else(|| "null".to_owned(), |n| n.to_string());
@@ -1321,6 +1389,9 @@ impl NewInbox {
             encoded(inbox_id)?,
             self.request()?
         );
+        if let Some(legacy) = self.legacy_request()? {
+            out.push_str(&format!(r#","legacyInput":{legacy}"#));
+        }
         if let Some(issued) = issued {
             out.push_str(&format!(
                 r#","key":{{"id":{},"hash":{},"prefix":{}}}"#,
@@ -2216,6 +2287,22 @@ mod tests {
                 .is_some()
         );
         assert!(inbox(r#"{"limits":{"messages":null}}"#).is_none());
+        let legacy =
+            |body: &str| inbox(body).and_then(|input| input.legacy_request().ok().flatten());
+        assert_eq!(
+            legacy(r#"{"type":"persistent","clientId":"bot","limits":{"messages":5}}"#).as_deref(),
+            Some(
+                r#"{"type":"persistent","ttlSeconds":86400,"graceHours":24,"metadata":{},"send":{"enabled":false,"perDay":20},"clientId":"bot","limits":{"messages":5,"bytes":26214400}}"#
+            )
+        );
+        assert!(
+            legacy(r#"{"type":"persistent","clientId":"bot","send":{"enabled":true}}"#).is_none()
+        );
+        assert!(
+            legacy(r#"{"type":"persistent","clientId":"bot","send":{"enabled":false},"limits":{"messages":5,"bytes":null}}"#)
+                .is_none()
+        );
+        assert!(legacy(r#"{"type":"persistent"}"#).is_none());
     }
 
     #[test]

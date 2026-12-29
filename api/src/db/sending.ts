@@ -20,6 +20,8 @@ export type EmailSnapshot = {
   /** A mail app's signed or encrypted submission, sent as these bytes (Raw content); subject, html and text are what
    *  it shows, for the screen and the log. */
   mime?: string;
+  /** Distinct outer Sender address (lowercased) preserved inside a sealed SMTP-relayed `mime`, rechecked at dispatch. */
+  senderHeader?: string;
   template?: { name: string; data: Record<string, unknown>; source: { Subject?: string; Html?: string; Text?: string }; render: 'ses' | 'simulated' };
   headers: { Name: string; Value: string }[];
   deferredCampaign?: boolean;
