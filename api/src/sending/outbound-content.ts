@@ -70,7 +70,9 @@ export const senderDisplayName = () => z.string().max(200).refine(displayNameAll
 const bareAddress = mailAddress();
 /** Accepts a bare address ("a@b.com") or "Display Name <a@b.com>" (optionally quoted), enforcing the same address and display-name rules. */
 export function parseSenderAddress(raw: string): { address: string; name?: string } | null {
-  if (bareAddress.safeParse(raw).success) return { address: raw };
+  if (/[\r\n]/.test(raw)) return null;
+  const trimmed = raw.trim();
+  if (bareAddress.safeParse(trimmed).success) return { address: trimmed };
   const match = /^(.+?)\s*<([^<>]+)>$/.exec(raw.trim());
   if (!match) return null;
   let name = match[1]!.trim();

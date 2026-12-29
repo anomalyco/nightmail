@@ -26,8 +26,18 @@ export async function visibleEmailContent(runtime: Runtime,a: Actor,row: typeof 
   const s = sentCampaignEmail(row.snapshot) ? await sentCampaignContent(runtime, a, row) : row.snapshot.deferredCampaign && !row.snapshot.attachments
     ? {...row.snapshot,subject:row.subject,attachments:(await runtime.db.execute<{ids:string[]}>(sql`SELECT draft->'attachments' AS ids FROM sending_campaign_reviews WHERE workspace_id=${a.workspaceId} AND id=${row.reviewId}`)).rows[0]?.ids??[]} : row.snapshot;
   const manage = a.permissions.includes('manage');
+  // A workspace key may send as a child sender with workspace or sibling attachments: hide those foreign IDs from a child-sender key.
+  let visibleAttachments = s.attachments;
+  if (a.senderBound && s.attachments.length) {
+    if (!a.senderId) visibleAttachments = [];
+    else {
+      const { rows } = await runtime.db.execute<{ id: string }>(sql`SELECT id FROM sending_attachments WHERE workspace_id = ${a.workspaceId} AND sender_id = ${a.senderId} AND id = ANY(${sql.param(s.attachments)}::text[])`);
+      const owned = new Set(rows.map(r => r.id));
+      visibleAttachments = s.attachments.filter(id => owned.has(id));
+    }
+  }
   // Raw MIME can hide tokens inside encodings/folding; only managers receive that opaque content, and nobody a sealed notice's.
-  return EmailContent.parse({ untrustedContent, ...await visibleParts(s, !!row.snapshot.sealed, manage), raw: manage && !row.snapshot.sealed ? s.raw ?? s.mime ?? null : null, attachments: s.attachments, render: s.template?.render ?? 'direct', templateName: s.template?.name ?? null, simulated: row.simulated });
+  return EmailContent.parse({ untrustedContent, ...await visibleParts(s, !!row.snapshot.sealed, manage), raw: manage && !row.snapshot.sealed ? s.raw ?? s.mime ?? null : null, attachments: visibleAttachments, render: s.template?.render ?? 'direct', templateName: s.template?.name ?? null, simulated: row.simulated });
 }
 /**
  * The subject, HTML and text of a stored email as a reader sees them, wherever mail is read (here, and the support

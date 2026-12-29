@@ -5,7 +5,7 @@
  * No imports: the route guards (core/access.ts) read these.
  */
 export const sendersRoute = (path: string) => /^\/v1\/senders(?:\/|$)/.test(path);
-export const senderOperations = ['createSender', 'listSenders', 'getSender', 'updateSender'] as const;
+export const senderOperations = ['createSender', 'listSenders', 'getSender', 'updateSender', 'deleteSender'] as const;
 
 /**
  * `senderId` on what is not a sender: the field a send and a key take, and that an email, a key, a key's history and an

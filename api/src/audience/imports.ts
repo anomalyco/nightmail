@@ -5,31 +5,41 @@ import { actor } from '../core/access.js';
 import { ApiError, errors, notFound } from '../core/errors.js';
 import { security, json, response, chargeBudget, id, PageQuery, page, IdParams, statementTimedOut } from '../core/http.js';
 import { imports, lists } from '../db/audience.js';
+import { rolledBack } from '../core/idempotency.js';
 import { noteEnqueued } from '../core/jobs.js';
 import { MEMORY_LIMITS, type MemoryLease, reserveMemory, runInMemoryScope } from '../core/isolate-memory.js';
 import { streamTextPartsResponse } from '../core/read-bounds.js';
+import { SEND_LIMITS } from '../sending/limits.js';
 import { type HygieneLists, noRisks, validAddress, classifyAddress, domainOf, hygieneLists, domainRisks, bouncedElsewhere } from './hygiene/lists.js';
-import { IMPORT_MAX_BYTES, IMPORT_MAX_ROWS, ImportInput, ContactInput, type ImportMeta, receiptRisk, IMPORT_OPEN_PREVIEW_CAP, IMPORT_PREVIEW_RATE_PER_MINUTE, Import, findList, importPreviewReservationBytes, IMPORT_DNS_MS, scopeValues, importMetaColumns, scope, paginate, importSummary, IMPORT_GET_RESERVATION_BYTES, importNotFound, ImportCommit, CommittedImport, IMPORT_COMMIT_RESERVATION_BYTES, CONTACT_PROPERTIES_MAX_KEYS, CONTACT_PROPERTIES_DB_MAX_BYTES, IMPORT_SAMPLE_CONTACT_IDS, isContactSizeCheckViolation } from './schemas.js';
+import { IMPORT_MAX_BYTES, IMPORT_MAX_ROWS, ImportInput, ContactInput, type ImportMeta, receiptRisk, IMPORT_OPEN_PREVIEW_CAP, IMPORT_PREVIEW_RATE_PER_MINUTE, Import, findList, importPreviewReservationBytes, importPreviewMaxJsonBytes, RESERVED_IMPORT_PROPERTY_KEYS, IMPORT_DNS_MS, scopeValues, importMetaColumns, scope, paginate, importSummary, IMPORT_GET_RESERVATION_BYTES, importNotFound, ImportCommit, CommittedImport, IMPORT_COMMIT_RESERVATION_BYTES, CONTACT_PROPERTIES_MAX_KEYS, CONTACT_PROPERTIES_MAX_BYTES, CONTACT_PROPERTIES_DB_MAX_BYTES, IMPORT_SAMPLE_CONTACT_IDS, isContactSizeCheckViolation } from './schemas.js';
 import { riskyFrom } from './counts.js';
 
-function utf8ByteLength(text: string): number {
-  let bytes = text.length;
+const MIB = 1024 * 1024;
+type TextMeasure = { utf8: number; twoByte: boolean };
+function measureText(text: string): TextMeasure {
+  let utf8 = text.length, twoByte = false;
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
     if (code < 0x80) continue;
-    if (code < 0x800) bytes += 1;
+    if (code > 0xff) twoByte = true;
+    if (code < 0x800) utf8 += 1;
     else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
       const next = text.charCodeAt(i + 1);
-      bytes += 2;
+      utf8 += 2;
       if (next >= 0xdc00 && next <= 0xdfff) i++;
-    } else bytes += 2;
+    } else utf8 += 2;
   }
-  return bytes;
+  return { utf8, twoByte };
+}
+// V8 flattens any string containing a code unit > 0xff as a two-byte string (2 bytes per UTF-16 code unit).
+function stringHeapBytes(text: string): number {
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) > 0xff) return text.length * 2;
+  return text.length;
 }
 // Streams one CSV row at a time into a reused buffer using charCodeAt scanning (no RegExp match allocations
 // and no 50,000-element string[][] in Worker memory). Rules match app/src/features/audience/csv.ts.
-function forEachCsvRow(text: string, onRow: (values: string[], rowIndex: number) => void): number {
-  if (utf8ByteLength(text) > IMPORT_MAX_BYTES) throw new ApiError(413, 'IMPORT_TOO_LARGE', 'CSV imports are limited to 5 MiB and 50,000 contact rows.');
+function forEachCsvRow(text: string, csvBytes: number, onRow: (values: string[], rowIndex: number) => void): number {
+  if (csvBytes > IMPORT_MAX_BYTES) throw new ApiError(413, 'IMPORT_TOO_LARGE', 'CSV imports are limited to 5 MiB and 50,000 contact rows.');
   const len = text.length, row: string[] = [];
   let i = len > 0 && text.charCodeAt(0) === 0xfeff ? 1 : 0, cell = '', hasCell = false, endedQuote = false, yielded = 0;
   const flushRow = () => {
@@ -89,8 +99,15 @@ class JsonArrayBuilder {
   private chunks: string[] = ['['];
   private pending: string[] = [];
   count = 0;
-  push(itemJson: string) {
+  utf8 = 2;
+  chars = 2;
+  twoByte = false;
+  heapBytes() { return this.twoByte ? this.chars * 2 : this.chars; }
+  push(itemJson: string, nextUtf8: number, nextChars: number, nextTwoByte: boolean) {
     this.pending.push((this.count++ ? ',' : '') + itemJson);
+    this.utf8 = nextUtf8;
+    this.chars = nextChars;
+    this.twoByte = nextTwoByte;
     if (this.pending.length >= 512) { this.chunks.push(this.pending.join('')); this.pending.length = 0; }
   }
   finish(): string {
@@ -101,44 +118,77 @@ class JsonArrayBuilder {
     return out;
   }
 }
-function previewImport(input: z.infer<typeof ImportInput>, hygiene: HygieneLists) {
-  const mapping = Object.entries(input.mapping);
+function previewImport(input: z.infer<typeof ImportInput>, hygiene: HygieneLists, csvMeasure: TextMeasure, ensureLease: (neededBytes: number) => void) {
+  const { properties: customProps, ...fixedMapping } = input.mapping;
+  const fixedEntries = Object.entries(fixedMapping).filter((entry): entry is [string, string] => entry[1] !== undefined);
+  const customEntries = customProps ? Object.entries(customProps) : [];
+  for (const [key] of customEntries) {
+    if (RESERVED_IMPORT_PROPERTY_KEYS.has(key)) throw new ApiError(422, 'INVALID_IMPORT_MAPPING', 'Property name is reserved.', `mapping.properties.${key}`);
+  }
+  const csvBytes = csvMeasure.utf8, csvHeap = csvMeasure.twoByte ? input.csv.length * 2 : input.csv.length;
+  const maxCombined = importPreviewMaxJsonBytes(csvBytes, customEntries.length > 0);
   let headerLen = 0, emailIdx = -1, nameIdx: number | undefined;
-  let propCols: ReadonlyArray<readonly ['firstName' | 'plan' | 'country', number]> = [];
+  let propCols: ReadonlyArray<readonly [key: string, encodedKey: string, idx: number]> = [];
   const rows = new JsonArrayBuilder(), failures = new JsonArrayBuilder(), seen = new Set<string>(), risky = { total: 0, byReason: noRisks() };
+  // One incremental budget over BOTH rows and errors (UTF-8 wire bytes and V8 flat-string heap bytes), checked
+  // and backed by the isolate memory lease BEFORE appending so neither key/column amplification nor error
+  // amplification (e.g. 50 mapped keys on one oversized cell) can outrun the 64 MiB isolate budget.
+  // Peak bound: csvHeap (<= 10 MiB) + 2 * combinedHeap (chunks + flat string, <= 32 MiB) + combinedUtf8 (pg bind, <= 16 MiB) + 1 MiB <= 59 MiB <= 60 MiB.
+  const append = (target: JsonArrayBuilder, other: JsonArrayBuilder, itemJson: string) => {
+    const sep = target.count ? 1 : 0, m = measureText(itemJson);
+    const nextUtf8 = target.utf8 + sep + m.utf8;
+    const nextChars = target.chars + sep + itemJson.length;
+    const nextTwoByte = target.twoByte || m.twoByte;
+    const nextHeap = nextTwoByte ? nextChars * 2 : nextChars;
+    const combinedUtf8 = nextUtf8 + other.utf8;
+    const combinedHeap = nextHeap + other.heapBytes();
+    if (combinedUtf8 > maxCombined || combinedHeap > maxCombined) {
+      throw new ApiError(413, 'IMPORT_TOO_LARGE', 'Expanded import preview exceeds the size limit. Split the CSV into smaller files or map fewer properties.');
+    }
+    ensureLease(csvHeap + 2 * combinedHeap + combinedUtf8 + MIB);
+    target.push(itemJson, nextUtf8, nextChars, nextTwoByte);
+  };
   // Rows whose domain the DNS check decides (nothing the address says, or a role name a dead domain outranks), by domain.
   const domains = new Map<string, { plain: number; role: number }>();
-  forEachCsvRow(input.csv, (values, rowNum) => {
+  const resolveColumn = (headers: string[], column: string, label: string, field: string) => {
+    if (!column.trim()) throw new ApiError(422, 'INVALID_CSV_HEADERS', 'Mapped CSV headers must be nonempty and unique.', field);
+    const idx = headers.indexOf(column);
+    if (idx < 0) throw new ApiError(422, 'INVALID_IMPORT_MAPPING', `The mapped column for ${label} was not found.`, field);
+    if (headers.indexOf(column, idx + 1) >= 0) throw new ApiError(422, 'INVALID_CSV_HEADERS', 'Mapped CSV headers must be nonempty and unique.', field);
+    return idx;
+  };
+  forEachCsvRow(input.csv, csvBytes, (values, rowNum) => {
     if (rowNum === 1) {
       const headers = values.map(h => h.trim());
       const columnIndex = new Map<string, number>();
-      for (const [field, column] of mapping) {
-        if (!column.trim()) throw new ApiError(422, 'INVALID_CSV_HEADERS', 'Mapped CSV headers must be nonempty and unique.', `mapping.${field}`);
-        const idx = headers.indexOf(column);
-        if (idx < 0) throw new ApiError(422, 'INVALID_IMPORT_MAPPING', `The mapped column for ${field} was not found.`, `mapping.${field}`);
-        if (headers.indexOf(column, idx + 1) >= 0) throw new ApiError(422, 'INVALID_CSV_HEADERS', 'Mapped CSV headers must be nonempty and unique.', `mapping.${field}`);
-        columnIndex.set(field, idx);
+      for (const [field, column] of fixedEntries) columnIndex.set(field, resolveColumn(headers, column, field, `mapping.${field}`));
+      const mappedProps: Array<readonly [string, string, number]> = [];
+      for (const key of ['firstName', 'plan', 'country'] as const) {
+        const idx = columnIndex.get(key);
+        if (idx !== undefined) mappedProps.push([key, JSON.stringify(key), idx]);
+      }
+      for (const [key, column] of customEntries) {
+        mappedProps.push([key, JSON.stringify(key), resolveColumn(headers, column, `properties.${key}`, `mapping.properties.${key}`)]);
       }
       headerLen = headers.length; emailIdx = columnIndex.get('email')!; nameIdx = columnIndex.get('name');
-      propCols = (['firstName', 'plan', 'country'] as const).flatMap(key => {
-        const idx = columnIndex.get(key);
-        return idx !== undefined ? [[key, idx] as const] : [];
-      });
+      propCols = mappedProps;
       return;
     }
-    if (values.length !== headerLen) { failures.push(JSON.stringify({ row: rowNum, field: 'row', message: 'The row has a different number of columns than the header.' })); return; }
+    if (values.length !== headerLen) { append(failures, rows, JSON.stringify({ row: rowNum, field: 'row', message: 'The row has a different number of columns than the header.' })); return; }
     const rawEmail = values[emailIdx]!.trim();
     const rawName = nameIdx !== undefined ? values[nameIdx]!.trim() || undefined : undefined;
     let fastOk = validAddress(rawEmail) && (rawName === undefined || rawName.length <= 200);
     let propJson = '';
     if (fastOk) {
       for (let j = 0; j < propCols.length; j++) {
-        const [key, idx] = propCols[j]!;
+        const [, encodedKey, idx] = propCols[j]!;
         const val = values[idx]!.trim();
         if (!val) continue;
         if (val.length > 2000) { fastOk = false; break; }
-        propJson += (propJson ? ',' : '') + `"${key}":${JSON.stringify(val)}`;
+        propJson += (propJson ? ',' : '') + `${encodedKey}:${JSON.stringify(val)}`;
+        if (propJson.length + 2 > CONTACT_PROPERTIES_MAX_BYTES) { fastOk = false; break; }
       }
+      if (fastOk && propJson && measureText(propJson).utf8 + 2 > CONTACT_PROPERTIES_MAX_BYTES) fastOk = false;
     }
     let email: string, rowJson: string;
     if (fastOk) {
@@ -148,32 +198,38 @@ function previewImport(input: z.infer<typeof ImportInput>, hygiene: HygieneLists
         : `{"row":${rowNum},"email":${JSON.stringify(email)},"properties":{${propJson}}}`;
     } else {
       const properties: Record<string, string> = {};
-      for (let j = 0; j < propCols.length; j++) { const [key, idx] = propCols[j]!; const val = values[idx]!.trim(); if (val) properties[key] = val; }
+      for (let j = 0; j < propCols.length; j++) {
+        const [key, , idx] = propCols[j]!;
+        const val = values[idx]!.trim();
+        if (val) Object.defineProperty(properties, key, { value: val, enumerable: true, writable: true, configurable: true });
+      }
       const parsed = ContactInput.safeParse({ email: rawEmail, name: rawName, properties });
       if (!parsed.success) {
-        for (const issue of parsed.error.issues) failures.push(JSON.stringify({ row: rowNum, field: issue.path.join('.'), message: issue.message }));
+        for (const issue of parsed.error.issues) append(failures, rows, JSON.stringify({ row: rowNum, field: issue.path.join('.'), message: issue.message }));
         return;
       }
       email = parsed.data.email;
       rowJson = JSON.stringify(parsed.data.name !== undefined ? { row: rowNum, email, name: parsed.data.name, properties: parsed.data.properties } : { row: rowNum, email, properties: parsed.data.properties });
     }
-    if (seen.has(email)) { failures.push(JSON.stringify({ row: rowNum, field: 'email', message: 'Duplicate normalized email within this import.' })); return; }
+    if (seen.has(email)) { append(failures, rows, JSON.stringify({ row: rowNum, field: 'email', message: 'Duplicate normalized email within this import.' })); return; }
     seen.add(email);
     // The row keeps what its address says (list hygiene): commit stores it on a new contact.
     const risk = classifyAddress(email, hygiene)?.risk;
-    if (risk) { risky.byReason[risk]++; risky.total++; rowJson = `${rowJson.slice(0, -1)},"risk":"${risk}"}`; }
+    if (risk) rowJson = `${rowJson.slice(0, -1)},"risk":"${risk}"}`;
+    append(rows, failures, rowJson);
+    if (risk) { risky.byReason[risk]++; risky.total++; }
     if (!risk || risk === 'role') { const d = domainOf(email), n = domains.get(d) ?? { plain: 0, role: 0 }; n[risk ? 'role' : 'plain']++; domains.set(d, n); }
-    rows.push(rowJson);
   });
   seen.clear();
-  return { rowsJson: rows.finish(), errorsJson: failures.finish(), rowCount: rows.count, risky, domains };
+  const heapBytes = rows.heapBytes() + failures.heapBytes();
+  return { rowsJson: rows.finish(), errorsJson: failures.finish(), rowCount: rows.count, heapBytes, risky, domains };
 }
 export const importStream = { idleMs: MEMORY_LIMITS.streamIdleMs, maxMs: MEMORY_LIMITS.streamMaxMs };
-const importStreamBytes = (chars: number) => Math.min(12 * 1024 * 1024, Math.max(256 * 1024, Math.ceil(chars)));
+const importStreamBytes = (heapBytes: number) => Math.min(SEND_LIMITS.isolateWorkingBytes, Math.max(256 * 1024, Math.ceil(heapBytes)));
 
 // Stream large import JSON responses one 64 KiB chunk at a time on pull(), holding a shrunk self-reclaiming memory lease.
-function streamImportResponse(c: Ctx, meta: ImportMeta, rowsJson: string, errorsJson: string, status: 200 | 201, subscribed: number | undefined, lease: MemoryLease): Response {
-  lease.shrink(importStreamBytes(rowsJson.length + errorsJson.length));
+function streamImportResponse(c: Ctx, meta: ImportMeta, rowsJson: string, errorsJson: string, status: 200 | 201, subscribed: number | undefined, lease: MemoryLease, heapBytes?: number): Response {
+  lease.shrink(importStreamBytes(heapBytes ?? (stringHeapBytes(rowsJson) + stringHeapBytes(errorsJson))));
   const parts = [
     `{"id":${JSON.stringify(meta.id)},"workspaceId":${JSON.stringify(meta.workspaceId)},"listId":${JSON.stringify(meta.listId)},"status":${JSON.stringify(meta.status)},"rows":`,
     rowsJson,
@@ -187,6 +243,9 @@ function streamImportResponse(c: Ctx, meta: ImportMeta, rowsJson: string, errors
 export function registerAudienceImports(app: App) {
   app.openapi(createRoute({ method: 'post', path: '/v1/contact-imports', operationId: 'previewContactImport', tags: ['Audience'], security, description: `Persist a preview before commit. Feature limit: 5 MiB UTF-8 CSV, 50,000 rows, 100 columns per import; preview and commit a larger file in parts of that size (the dashboard does this for files up to 1,000,000 rows and 100 MiB). Map headers explicitly. Valid rows can commit alongside a retained row-error report. Imports never lift suppression; consent changes only when the commit attests it. Each workspace keeps at most ${IMPORT_OPEN_PREVIEW_CAP} uncommitted previews (oldest evicted) and allows ${IMPORT_PREVIEW_RATE_PER_MINUTE} previews per minute.`, request: { body: json(ImportInput) }, responses: { 201: response(Import), ...errors } }), async c => {
     const input = c.req.valid('json'), identity = actor(c, input.listId ? 'manage' : 'editContent');
+    // Drop Hono's cached request body so neither raw text nor the unvalidated wrapper stays live during preview build.
+    delete c.req.bodyCache.text;
+    delete c.req.bodyCache.json;
     if (input.listId) await findList(c.env.db, identity, input.listId);
     if (!await chargeBudget(c.env, identity.workspaceId, 'imports:preview', IMPORT_PREVIEW_RATE_PER_MINUTE)) {
       c.header('Retry-After', '60');
@@ -194,24 +253,41 @@ export function registerAudienceImports(app: App) {
     }
     // Reuse the outer self-reclaiming pre-parse lease from app.ts (or acquire one if invoked directly) and shrink it
     // when handing off to streamImportResponse.
-    const reserveBytes = importPreviewReservationBytes(input.csv.length);
+    const csvMeasure = measureText(input.csv);
+    if (csvMeasure.utf8 > IMPORT_MAX_BYTES) throw new ApiError(413, 'IMPORT_TOO_LARGE', 'CSV imports are limited to 5 MiB and 50,000 contact rows.');
+    const reserveBytes = importPreviewReservationBytes(csvMeasure.utf8);
     const outerLease = c.get('importLease');
     let ownLease: MemoryLease | undefined;
     if (!outerLease) {
       try {
         ownLease = await reserveMemory(reserveBytes, { route: 'import.preview', workspaceId: identity.workspaceId, signal: c.req.raw.signal, idleMs: 15_000, maxMs: 45_000, wsBusyCode: 'IMPORT_CONCURRENCY_LIMIT', busyCode: 'IMPORT_CONCURRENCY_LIMIT' });
       } catch (error) {
+        // Only the rate-limit counter ran; no preview was written, so release any Idempotency-Key claim.
+        rolledBack(c);
         if (error instanceof DOMException && error.name === 'AbortError') return new Response(null, { status: 499 }) as never;
         if (error instanceof ApiError && (error.status === 429 || error.status === 503)) c.header('Retry-After', '1');
         throw error;
       }
     }
     const lease = outerLease ?? ownLease!;
+    let heldBytes = outerLease ? (c.get('importLeaseBytes') ?? reserveBytes) : reserveBytes;
+    const ensureLease = (needed: number) => {
+      if (needed <= heldBytes) return;
+      const target = Math.ceil(needed / MIB) * MIB;
+      if (!lease.tryResize(target)) {
+        // Runs strictly before the audience_imports transaction; release any Idempotency-Key claim for retry.
+        rolledBack(c);
+        const busy = new ApiError(503, 'IMPORT_CONCURRENCY_LIMIT', 'The server is busy; retry in a moment.', undefined, true);
+        busy.retryAfterSeconds = 1;
+        throw busy;
+      }
+      heldBytes = target;
+    };
     let transferred = false;
     try {
-      const built = await runInMemoryScope(reserveBytes, async () => {
+      const built = await runInMemoryScope(heldBytes, async () => {
         if (c.req.raw.signal?.aborted) return null;
-        const hygiene = await hygieneLists(c.env.db), { rowsJson, errorsJson, risky, domains } = previewImport(input, hygiene);
+        const hygiene = await hygieneLists(c.env.db), { rowsJson, errorsJson, heapBytes, risky, domains } = previewImport(input, hygiene, csvMeasure, ensureLease);
         // The domains' DNS verdicts (cached, else looked up for a few seconds; the rest are queued and the resolver flags
         // their contacts once imported). The summary counts them; the commit stores what is known by then.
         for (const [domain, risk] of await domainRisks(c.env, hygiene, domains.keys(), Date.now() + IMPORT_DNS_MS)) {
@@ -228,12 +304,12 @@ export function registerAudienceImports(app: App) {
             AND id IN (SELECT id FROM audience_imports WHERE workspace_id = ${identity.workspaceId} AND status = 'preview' AND id <> ${newId} ORDER BY created_at DESC, id DESC OFFSET ${IMPORT_OPEN_PREVIEW_CAP - 1})`);
           return row!;
         });
-        return { meta, rowsJson, errorsJson };
+        return { meta, rowsJson, errorsJson, heapBytes };
       }, () => lease.touch());
       if (!built) return new Response(null, { status: 499 }) as never;
       transferred = true;
       if (outerLease) c.set('importLeaseTransferred', true);
-      return streamImportResponse(c, built.meta, built.rowsJson, built.errorsJson, 201, undefined, lease) as never;
+      return streamImportResponse(c, built.meta, built.rowsJson, built.errorsJson, 201, undefined, lease, built.heapBytes) as never;
     } finally {
       if (!transferred && ownLease) ownLease.release();
     }

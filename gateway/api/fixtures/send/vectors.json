@@ -20,6 +20,8 @@
   "tooManyHeaders",
   "idempotencyKey",
   "contract:screen",
+  "contract:autoSubmitted",
+  "contract:addressShape",
   "contract:nameFrom",
   "contract:attachments",
   "contract:nul",
@@ -6762,6 +6764,50 @@
    }
   },
   {
+   "name": "excluded-auto-submitted",
+   "body": "{\"from\":\"sender@example.com\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\",\"autoSubmitted\":\"auto-generated\"}",
+   "idempotencyKey": "key-excluded-auto-submitted",
+   "typescript": {
+    "schema": "valid",
+    "excluded": "contract:autoSubmitted",
+    "canonical": "{\"attachments\":[],\"autoSubmitted\":\"auto-generated\",\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "541fe49f5c7e93b60bd8dcffeb013d198b7c497c67943fcf67054d1ad6732e40"
+   }
+  },
+  {
+   "name": "excluded-replyto-string",
+   "body": "{\"from\":\"sender@example.com\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\",\"replyTo\":\"replies@example.com\"}",
+   "idempotencyKey": "key-excluded-replyto-string",
+   "typescript": {
+    "schema": "valid",
+    "excluded": "contract:addressShape",
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"kind\":\"transactional\",\"replyTo\":[\"replies@example.com\"],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "7c457aa63165df244067d09819efcdde88a96ce110ee9500578adbe431d972bf"
+   }
+  },
+  {
+   "name": "excluded-cc-string",
+   "body": "{\"from\":\"sender@example.com\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\",\"cc\":\"copy@example.net\"}",
+   "idempotencyKey": "key-excluded-cc-string",
+   "typescript": {
+    "schema": "valid",
+    "excluded": "contract:addressShape",
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[\"copy@example.net\"],\"from\":\"sender@example.com\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "a87649127321cac60d7f1471e2c607fb9cd9042f63cdcdbc1c0afa17df491c05"
+   }
+  },
+  {
+   "name": "excluded-bcc-string",
+   "body": "{\"from\":\"sender@example.com\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\",\"bcc\":\"blind@example.net\"}",
+   "idempotencyKey": "key-excluded-bcc-string",
+   "typescript": {
+    "schema": "valid",
+    "excluded": "contract:addressShape",
+    "canonical": "{\"attachments\":[],\"bcc\":[\"blind@example.net\"],\"cc\":[],\"from\":\"sender@example.com\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "dfff2fe0bec8af657b53f524a3e586e07752e2f6cfc13e3e31e0f5d776a3e8f6"
+   }
+  },
+  {
    "name": "name-from",
    "body": "{\"from\":\"Acme <sender@example.com>\",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
    "idempotencyKey": "key-name-from",
@@ -8556,7 +8602,10 @@
    "body": "{\"from\":\"sender@example.com\",\"to\":\"a@example.net \",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
    "idempotencyKey": "key-address-trailing-space",
    "typescript": {
-    "schema": "invalid"
+    "schema": "valid",
+    "excluded": "contract:addressShape",
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"a@example.net\"}",
+    "hash": "f583a4059bc10d2cb15c07f2889825980dabe87e6f3195816ca60a7f6fd5ec88"
    }
   },
   {
@@ -8756,7 +8805,10 @@
    "body": "{\"from\":\"sender@example.com \",\"to\":\"reader@example.net\",\"subject\":\"Hello\",\"text\":\"Hi there\"}",
    "idempotencyKey": "key-address-from-trailing-space",
    "typescript": {
-    "schema": "invalid"
+    "schema": "valid",
+    "excluded": "contract:addressShape",
+    "canonical": "{\"attachments\":[],\"bcc\":[],\"cc\":[],\"from\":\"sender@example.com\",\"kind\":\"transactional\",\"replyTo\":[],\"subject\":\"Hello\",\"text\":\"Hi there\",\"to\":\"reader@example.net\"}",
+    "hash": "81aeefddb2b873232793ddb962cd6b4ce9c594c041809cbc89a797659db997d1"
    }
   }
  ]

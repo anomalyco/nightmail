@@ -136,7 +136,7 @@ export const OPERATION_PERMISSIONS: Record<string, OperationPermission> = {
   getWebhookDelivery: needs('configuration', 'read', 'workspace', admin), retryWebhookDelivery: needs('configuration', 'write', 'workspace', admin),
   // Senders (src/senders/): any credential for the whole workspace reads them; changing them is an owner's or admin's.
   listSenders: needs('configuration', 'read', 'workspace'), getSender: needs('configuration', 'read', 'workspace'),
-  createSender: needs('configuration', 'write', 'workspace', admin), updateSender: needs('configuration', 'write', 'workspace', admin),
+  createSender: needs('configuration', 'write', 'workspace', admin), updateSender: needs('configuration', 'write', 'workspace', admin), deleteSender: needs('configuration', 'write', 'workspace', admin),
   // Signed by Amazon SNS, and the recipient's own unsubscribe links.
   receiveSesSnsEvent: PUBLIC, receiveCloudFormationSnsEvent: PUBLIC, unsubscribeByLink: PUBLIC, unsubscribeOneClick: PUBLIC,
   // Metrics, standing and regions.

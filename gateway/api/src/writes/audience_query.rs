@@ -696,6 +696,7 @@ pub(crate) fn prepare(
             })?;
             let mapping = fields.get("mapping")?.as_object()?;
             let mut columns: [Option<&str>; 5] = [None; 5];
+            // mapping.properties passes through uncharged to TypeScript (dynamic field paths and expanded-JSON cap).
             known(mapping, &MAPPED)?;
             for (slot, name) in columns.iter_mut().zip(MAPPED) {
                 *slot = optional(mapping.get(name), |value| plain(value, 1, 200))?;
@@ -3021,7 +3022,7 @@ async fn segment_counts(
             " AND audience_list_members.contact_id = audience_contacts.id)"
         });
     }
-    sql.push(" LIMIT 1001) bounded");
+    sql.push(") bounded");
     let rows = tx
         .query_compiled("write_w2d_segment_counts", &sql)
         .await
@@ -3030,13 +3031,6 @@ async fn segment_counts(
     let mut body = Object::open();
     for name in ["matched", "eligible", "suppressed", "unsubscribed", "risky"] {
         let count: i32 = column(counts, name)?;
-        if name == "matched" && count > 1000 {
-            return Err(Failure::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "AUDIENCE_LIMIT_EXCEEDED",
-                "This preview supports at most 1000 matching contacts. Narrow the audience; no contacts were silently truncated.",
-            ));
-        }
         body.raw(name, &count.to_string());
     }
     Ok(answer(body.close()))

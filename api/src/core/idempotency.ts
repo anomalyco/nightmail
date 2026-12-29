@@ -228,19 +228,37 @@ function attemptedWrites(db: Ctx['env']['db'], mark: () => void): Ctx['env']['db
   } });
 }
 
+// Runs in its own frame so neither the raw request text nor the parsed body stays retained across `await next()`.
+async function hashCreateRequest(c: Ctx, principal: NonNullable<Ctx['var']['actor'] | Ctx['var']['mailboxAccess']>) {
+  let text: string | undefined = await c.req.text();
+  let parsed: unknown = text;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+      // Replace Hono's cached raw text with the parsed JSON promise so downstream validators reuse it without
+      // re-encoding/re-parsing or holding padded raw text (up to 24 MiB as a V8 two-byte string) during the handler.
+      delete c.req.bodyCache.text;
+      c.req.bodyCache.json = Promise.resolve(parsed);
+    } catch { /* hash the raw body; keep bodyCache.text so c.req.json() still reports malformed JSON */ }
+  } else {
+    parsed = null;
+  }
+  text = undefined;
+  // The request's authority is part of its identity: permissions, sender domains or an inbox
+  // key's configured scope (not the inboxes a provisioning key has since created, or its own
+  // retry would conflict), and receiving consent.
+  const inbox = c.get('mailboxAccess'), scope = inbox && (inbox.scopeIds === undefined ? inbox.mailboxIds : inbox.scopeIds);
+  const hash = await requestHash([parsed,principal.permissions,c.get('actor')?.domains??scope,'receivingConsent' in principal?principal.receivingConsent??false:false]);
+  parsed = undefined;
+  return hash;
+}
+
 function idempotentCreates(paths: RegExp[]) {
   return async (c: Ctx, next: () => Promise<void>) => {
     const principal = c.get('actor') ?? c.get('mailboxAccess');
     if (c.req.header('Idempotency-Key') === undefined || c.req.method !== 'POST' || !principal || !paths.some(p => p.test(c.req.path))) return next();
     const key = idempotencyKey(c.req.header('Idempotency-Key'))!;
-    const text = await c.req.text();
-    let parsed: unknown = text;
-    try { parsed = text ? JSON.parse(text) : null; } catch { /* hash the raw body */ }
-    // The request's authority is part of its identity: permissions, sender domains or an inbox
-    // key's configured scope (not the inboxes a provisioning key has since created, or its own
-    // retry would conflict), and receiving consent.
-    const inbox = c.get('mailboxAccess'), scope = inbox && (inbox.scopeIds === undefined ? inbox.mailboxIds : inbox.scopeIds);
-    const hash = await requestHash([parsed,principal.permissions,c.get('actor')?.domains??scope,'receivingConsent' in principal?principal.receivingConsent??false:false]);
+    const hash = await hashCreateRequest(c, principal);
     const identity = { workspaceId: principal.workspaceId, actorKeyId: c.get('actor')?.tokenId??principal.keyId, path: c.req.path, key };
     const db = c.env.db;
     const state = await claim(db, identity, hash);

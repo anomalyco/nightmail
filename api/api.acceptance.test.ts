@@ -18968,7 +18968,117 @@ describe('Contacts and explicit consent', () => {
     assert.equal(unsubscribedAudit.source, 'acceptance-fixture');
     assert.equal(ok(await http('DELETE', `/v1/contacts/${contact.id}`, key.secret)).deleted, true);
     error(await http('GET', `/v1/contacts/${contact.id}`, key.secret), 404, 'NOT_FOUND');
+    // Re-creating a soft-deleted contact restores it (same ID) with the new profile while keeping its opt-out and audit history.
+    const restored = ok(await http('POST', '/v1/contacts', key.secret, { email, name: 'Restored', properties: { plan: 'starter' } }), 201);
+    assert.deepEqual([restored.id, restored.name, restored.properties, restored.marketingConsent, restored.deletedAt], [contact.id, 'Restored', { plan: 'starter' }, 'unsubscribed', null]);
+    assert.equal(page(await http('GET', `/v1/contacts/${contact.id}/consent`, key.secret)).length, 2);
+    // Active duplicates still fail with 409 CONTACT_EXISTS.
     error(await http('POST', '/v1/contacts', key.secret, { email }), 409, 'CONTACT_EXISTS');
+  });
+
+  test('restoring soft-deleted contacts and initial consent on createContact and upsertContacts preserve suppression and opt-outs', async t => {
+    const key = await keyFixture(t), db = await fixtureDatabase(t);
+    const list = await resource(t, key.secret, '/v1/lists', { name: unique('Restore list') });
+    const topic = ok(await http('POST', '/v1/topics', key.secret, { name: unique('Restore topic') }), 201);
+    cleanup(t, async () => { await http('PATCH', `/v1/topics/${topic.id}`, key.secret, { archived: true }); });
+
+    // Initial consent on createContact: subscribed requires evidence and writes an audit event.
+    const freshEmail = address();
+    error(await http('POST', '/v1/contacts', key.secret, { email: freshEmail, consent: { status: 'subscribed' } }), 422, 'VALIDATION_FAILED');
+    const fresh = await resource(t, key.secret, '/v1/contacts', {
+      email: freshEmail, name: 'Fresh', listIds: [list.id],
+      consent: { status: 'subscribed', evidence: 'Opted in at signup', policyVersion: '2026-12', source: 'signup-form' },
+    });
+    assert.equal(fresh.marketingConsent, 'subscribed');
+    const freshAudit = page(await http('GET', `/v1/contacts/${fresh.id}/consent`, key.secret));
+    assert.equal(freshAudit.length, 1);
+    assert.deepEqual([freshAudit[0].status, freshAudit[0].evidence, freshAudit[0].policyVersion, freshAudit[0].source], ['subscribed', 'Opted in at signup', '2026-12', 'signup-form']);
+
+    // Soft-deleted suppressed + unsubscribed + topic-opted-out contact keeps all three when restored.
+    const optedEmail = address();
+    const opted = await resource(t, key.secret, '/v1/contacts', { email: optedEmail, name: 'Old', properties: { old: true } });
+    const unsubAt = '2026-06-01T12:00:00.000Z';
+    ok(await http('POST', `/v1/contacts/${opted.id}/consent`, key.secret, { status: 'unsubscribed', occurredAt: unsubAt, evidence: 'Clicked unsubscribe' }));
+    ok(await http('POST', `/v1/contacts/${opted.id}/consent`, key.secret, { status: 'unsubscribed', topicId: topic.id }));
+    const suppressedAt = '2026-06-02T08:00:00.000Z';
+    await db.query("UPDATE audience_contacts SET suppressed = true, suppression_reason = 'hard_bounce', suppressed_at = $2 WHERE id = $1", [opted.id, suppressedAt]);
+    ok(await http('DELETE', `/v1/contacts/${opted.id}`, key.secret));
+
+    // Restoring with subscribed consent without confirmResubscribe is refused and rolls back the restore.
+    assert.equal(error(await http('POST', '/v1/contacts', key.secret, { email: optedEmail, consent: { status: 'subscribed', evidence: 'Re-signup' } }), 409, 'RESUBSCRIBE_CONFIRMATION_REQUIRED').field, 'consent.confirmResubscribe');
+    error(await http('GET', `/v1/contacts/${opted.id}`, key.secret), 404, 'NOT_FOUND');
+    // Stale confirmResubscribe is also refused.
+    error(await http('POST', '/v1/contacts', key.secret, { email: optedEmail, consent: { status: 'subscribed', evidence: 'Old', occurredAt: '2026-05-01T00:00:00Z', confirmResubscribe: true } }), 409, 'STALE_CONSENT');
+    // Restoring without consent keeps unsubscribed, suppression (including suppressed_at), and topic opt-out.
+    const back = ok(await http('POST', '/v1/contacts', key.secret, { email: optedEmail, name: 'Back', properties: { tier: 'new' }, listIds: [list.id] }), 201);
+    assert.deepEqual([back.id, back.name, back.properties, back.marketingConsent, back.suppressed, back.suppressionReason], [opted.id, 'Back', { tier: 'new' }, 'unsubscribed', true, 'hard_bounce']);
+    const [rawBack] = (await db.query('SELECT suppressed_at FROM audience_contacts WHERE id = $1', [opted.id])).rows;
+    assert.equal(new Date(rawBack.suppressed_at).toISOString(), suppressedAt);
+    const backDetail = ok(await http('GET', `/v1/contacts/${opted.id}`, key.secret));
+    assert.equal(backDetail.topics.find((row: Json) => row.topicId === topic.id)?.subscribed, false);
+    assert.deepEqual(backDetail.listIds, [list.id]);
+
+    // Batch upsert restores a soft-deleted contact, never overrides unsubscribed without confirmResubscribe,
+    // never lifts suppression, and records consent audit rows for newly subscribed contacts.
+    ok(await http('DELETE', `/v1/contacts/${opted.id}`, key.secret));
+    const batchNewEmail = address();
+    error(await http('POST', '/v1/contacts/batch', key.secret, { contacts: [{ email: batchNewEmail, consent: { status: 'subscribed' } }] }), 422, 'VALIDATION_FAILED');
+    const batched = ok(await http('POST', '/v1/contacts/batch', key.secret, {
+      contacts: [
+        { email: optedEmail, name: 'Batch Back', properties: { via: 'batch' }, consent: { status: 'subscribed', evidence: 'Migration' } },
+        { email: batchNewEmail, name: 'Batch New', listIds: [list.id], consent: { status: 'subscribed', evidence: 'Checkout opt-in' } },
+      ],
+    }));
+    cleanup(t, async () => { const row = batched.data.find((r: Json) => r.email === batchNewEmail); if (row) await http('DELETE', `/v1/contacts/${row.id}`, key.secret); });
+    assert.deepEqual([batched.created, batched.updated, batched.skipped], [1, 1, 0]);
+    const [bOpted, bNew] = batched.data;
+    assert.deepEqual([bOpted.id, bOpted.name, bOpted.properties, bOpted.marketingConsent, bOpted.suppressed, bOpted.suppressionReason, bOpted.deletedAt],
+      [opted.id, 'Batch Back', { via: 'batch' }, 'unsubscribed', true, 'hard_bounce', null]);
+    assert.equal(bNew.marketingConsent, 'subscribed');
+    assert.equal(page(await http('GET', `/v1/contacts/${bNew.id}/consent`, key.secret))[0]?.evidence, 'Checkout opt-in');
+
+    // Explicit confirmResubscribe: true with a newer occurredAt resubscribes in batch (still keeping suppression).
+    error(await http('POST', '/v1/contacts/batch', key.secret, {
+      contacts: [{ email: optedEmail, consent: { status: 'subscribed', evidence: 'Stale', occurredAt: unsubAt, confirmResubscribe: true } }],
+    }), 409, 'STALE_CONSENT');
+    const resub = ok(await http('POST', '/v1/contacts/batch', key.secret, {
+      contacts: [{ email: optedEmail, consent: { status: 'subscribed', evidence: 'Renewed opt-in', occurredAt: '2026-07-01T00:00:00Z', confirmResubscribe: true } }],
+    }));
+    assert.deepEqual([resub.data[0].marketingConsent, resub.data[0].suppressed, resub.data[0].suppressionReason], ['subscribed', true, 'hard_bounce']);
+    assert.ok(page(await http('GET', `/v1/contacts/${opted.id}/consent`, key.secret)).some((row: Json) => row.evidence === 'Renewed opt-in' && row.status === 'subscribed'));
+
+    // Repeated opt-outs advance the latest decision timestamp (T1 -> T3) so a T2 (T1 < T2 < T3) confirmed opt-in is
+    // rejected with 409 STALE_CONSENT, without emitting a duplicate contact.subscription_changed event.
+    const t1 = '2026-06-01T00:00:00.000Z', t2 = '2026-06-10T00:00:00.000Z', t3 = '2026-06-20T00:00:00.000Z', t4 = '2026-06-25T00:00:00.000Z';
+    const noEventFor = async (auditId: string) => {
+      const ev = (await db.query('SELECT count(*)::int AS n FROM operation_events WHERE id = $1', [auditId])).rows[0].n;
+      const jb = (await db.query("SELECT count(*)::int AS n FROM jobs WHERE type IN ('operation.publish', 'operation.publishBatch') AND payload::text LIKE $1", [`%${auditId}%`])).rows[0].n;
+      assert.deepEqual([ev, jb], [0, 0], `Repeated opt-out ${auditId} must not emit contact.subscription_changed.`);
+    };
+    // Via upsertContacts (batch).
+    const repBatchEmail = address();
+    const repBatch = await resource(t, key.secret, '/v1/contacts', { email: repBatchEmail, consent: { status: 'unsubscribed', occurredAt: t1, evidence: 'T1' } });
+    ok(await http('POST', '/v1/contacts/batch', key.secret, { contacts: [{ email: repBatchEmail, consent: { status: 'unsubscribed', occurredAt: t3, evidence: 'T3-batch' } }] }));
+    ok(await http('POST', '/v1/contacts/batch', key.secret, { contacts: [{ email: repBatchEmail, consent: { status: 'unsubscribed', occurredAt: t3, evidence: 'T3-dup' } }] }));
+    const repBatchAudit = page(await http('GET', `/v1/contacts/${repBatch.id}/consent`, key.secret));
+    assert.equal(repBatchAudit.length, 2, 'Newer repeated opt-out is recorded once; equal-timestamp retry is not duplicated.');
+    const t3BatchRow = repBatchAudit.find((row: Json) => row.evidence === 'T3-batch');
+    assert.ok(t3BatchRow);
+    await noEventFor(t3BatchRow.id);
+    error(await http('POST', '/v1/contacts/batch', key.secret, { contacts: [{ email: repBatchEmail, consent: { status: 'subscribed', occurredAt: t2, evidence: 'T2', confirmResubscribe: true } }] }), 409, 'STALE_CONSENT');
+    assert.equal(ok(await http('POST', '/v1/contacts/batch', key.secret, { contacts: [{ email: repBatchEmail, consent: { status: 'subscribed', occurredAt: t4, evidence: 'T4', confirmResubscribe: true } }] })).data[0].marketingConsent, 'subscribed');
+    // Via createContact (restoring a soft-deleted unsubscribed contact).
+    const repCreateEmail = address();
+    const repCreate = await resource(t, key.secret, '/v1/contacts', { email: repCreateEmail, consent: { status: 'unsubscribed', occurredAt: t1, evidence: 'T1' } });
+    ok(await http('DELETE', `/v1/contacts/${repCreate.id}`, key.secret));
+    ok(await http('POST', '/v1/contacts', key.secret, { email: repCreateEmail, consent: { status: 'unsubscribed', occurredAt: t3, evidence: 'T3-create' } }), 201);
+    const repCreateAudit = page(await http('GET', `/v1/contacts/${repCreate.id}/consent`, key.secret));
+    const t3CreateRow = repCreateAudit.find((row: Json) => row.evidence === 'T3-create');
+    assert.ok(t3CreateRow);
+    await noEventFor(t3CreateRow.id);
+    ok(await http('DELETE', `/v1/contacts/${repCreate.id}`, key.secret));
+    error(await http('POST', '/v1/contacts', key.secret, { email: repCreateEmail, consent: { status: 'subscribed', occurredAt: t2, evidence: 'T2', confirmResubscribe: true } }), 409, 'STALE_CONSENT');
+    assert.equal(ok(await http('POST', '/v1/contacts', key.secret, { email: repCreateEmail, consent: { status: 'subscribed', occurredAt: t4, evidence: 'T4', confirmResubscribe: true } }), 201).marketingConsent, 'subscribed');
   });
 
   test('topics: owners and admins make and archive them, a contact\u2019s choices about them are its consent with a topic, kept in the consent history and events', async t => {
@@ -21733,6 +21843,49 @@ describe('Lists, compound segments, imports and exports', () => {
     error(await http('POST', '/v1/contact-imports', key.secret, { csv: 'Email\na@example.com', mapping: { email: 'Absent' } }), 422, 'INVALID_IMPORT_MAPPING');
     assert.equal(error(await http('POST', '/v1/contact-imports', key.secret, { csv: 'Email,Email\na@example.com,b@example.com', mapping: { email: 'Email' } }), 422, 'INVALID_CSV_HEADERS').field, 'mapping.email');
     assert.equal(ok(await http('POST', '/v1/contact-imports', key.secret, { csv: `Email,Notes,Notes,\n${address()},one,two,`, mapping: { email: 'Email' } }), 201).rows.length, 1);
+    // Custom property mappings: JSON-escapes keys, omits empty cells, rejects overlaps/missing/duplicate headers and >50 total keys, and enforces 16 KiB/row.
+    const customEmail = address();
+    const customPreview = ok(await http('POST', '/v1/contact-imports', key.secret, {
+      csv: `Email,Company,Empty,Weird\n${customEmail}, Acme Corp , ,ok\n`,
+      mapping: { email: 'Email', properties: { company: 'Company', skipped: 'Empty', 'q"k\\1': 'Weird' } },
+    }), 201);
+    assert.deepEqual(customPreview.rows[0].properties, { company: 'Acme Corp', 'q"k\\1': 'ok' });
+    assert.equal(ok(await http('POST', `/v1/contact-imports/${customPreview.id}/commit`, key.secret)).imported, 1);
+    const customContact = page(await http('GET', `/v1/contacts?email=${encodeURIComponent(customEmail)}`, key.secret))[0];
+    assert.deepEqual(customContact?.properties, { company: 'Acme Corp', 'q"k\\1': 'ok' });
+    cleanup(t, async () => { if (customContact) await http('DELETE', `/v1/contacts/${customContact.id}`, key.secret); });
+    error(await http('POST', '/v1/contact-imports', key.secret, { csv: 'Email,Plan\na@example.com,pro', mapping: { email: 'Email', plan: 'Plan', properties: { plan: 'Plan' } } }), 422, 'VALIDATION_FAILED');
+    error(await http('POST', '/v1/contact-imports', key.secret, { csv: 'Email,X\na@example.com,1', mapping: { email: 'Email', plan: 'X', properties: Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`k${i}`, 'X'])) } }), 422, 'VALIDATION_FAILED');
+    assert.equal(error(await http('POST', '/v1/contact-imports', key.secret, { csv: 'Email,X\na@example.com,1', mapping: { email: 'Email', properties: { company: 'Missing' } } }), 422, 'INVALID_IMPORT_MAPPING').field, 'mapping.properties.company');
+    assert.equal(error(await http('POST', '/v1/contact-imports', key.secret, { csv: 'Email,X,X\na@example.com,1,2', mapping: { email: 'Email', properties: { company: 'X' } } }), 422, 'INVALID_CSV_HEADERS').field, 'mapping.properties.company');
+    const bigCell = 'v'.repeat(1900);
+    const bigRowPreview = ok(await http('POST', '/v1/contact-imports', key.secret, {
+      csv: `Email,Big\n${address()},${bigCell}\n`,
+      mapping: { email: 'Email', properties: Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`p${i}`, 'Big'])) },
+    }), 201);
+    assert.equal(bigRowPreview.rows.length, 0);
+    assert.ok(bigRowPreview.errors.some((e: Json) => e.field === 'properties'));
+    // Reserved prototype keys are rejected consistently across fast and slow preview paths.
+    for (const reserved of ['__proto__', 'constructor', 'prototype']) {
+      const mapping = JSON.parse(`{"email":"Email","properties":{"${reserved}":"X"}}`);
+      error(await http('POST', '/v1/contact-imports', key.secret, { csv: 'Email,X\na@example.com,1\n', mapping }), 422, 'VALIDATION_FAILED');
+    }
+    // Small CSV amplified by 50 x 80-char custom property keys is rejected against the CSV-proportional combined cap.
+    const wideProps = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`p${String(i).padStart(2, '0')}${'x'.repeat(77)}`, 'X']));
+    const tinyAmpCsv = 'Email,X\n' + Array.from({ length: 600 }, (_, i) => `u${i}@b.co,1`).join('\n');
+    error(await http('POST', '/v1/contact-imports', key.secret, { csv: tinyAmpCsv, mapping: { email: 'Email', properties: wideProps } }), 413, 'IMPORT_TOO_LARGE');
+    // Error amplification (50 long non-Latin1 keys mapped to one oversized cell across 250 invalid rows) shares the same cap.
+    const wideCjkProps = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`k${String(i).padStart(2, '0')}${'中'.repeat(77)}`, 'Big']));
+    const errAmpRow = `a@b.co,${'x'.repeat(2001)}`;
+    const errAmpCsv = 'Email,Big\n' + Array.from({ length: 250 }, () => errAmpRow).join('\n');
+    error(await http('POST', '/v1/contact-imports', key.secret, { csv: errAmpCsv, mapping: { email: 'Email', properties: wideCjkProps } }), 413, 'IMPORT_TOO_LARGE');
+    // One large cell aliased across 50 keys short-circuits before JSON.stringify and reports per-row errors cleanly.
+    const oneHuge = ok(await http('POST', '/v1/contact-imports', key.secret, {
+      csv: `Email,X\n${address()},${'z'.repeat(200_000)}\n`,
+      mapping: { email: 'Email', properties: wideProps },
+    }), 201);
+    assert.equal(oneHuge.rows.length, 0);
+    assert.equal(oneHuge.errors.length, 51);
     const exported = await allPages('/v1/contacts', key.secret);
     const exportedExisting = exported.find(row => row.id === existing.id);
     const exportedFresh = exported.find(row => row.id === imported.id);
@@ -23156,6 +23309,32 @@ describe('Import property boundaries', () => {
       assert.equal(memoryInUse(), 0);
       const afterCount = (await db.query(`SELECT count(*)::int AS n FROM audience_imports WHERE workspace_id = $1`, [wid])).rows[0].n;
       assert.equal(afterCount, beforeCount, 'Preview aborted while queued before JSON parsing must not write to the database.');
+
+      // 5. Expanding custom-property previews grow their isolate lease via tryResize instead of outrunning the 64 MiB cap,
+      // and a retryable 503 after chargeBudget releases any Idempotency-Key claim instead of poisoning it.
+      const wideProps = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`p${String(i).padStart(2, '0')}${'x'.repeat(77)}`, 'X']));
+      const growCsv = 'Email,X\n' + Array.from({ length: 300 }, (_, i) => `g${i}@b.co,1`).join('\n');
+      const growBody = JSON.stringify({ csv: growCsv, mapping: { email: 'Email', properties: wideProps } });
+      const growKey = unique('imp-grow-idem');
+      const sendGrow = () => app.fetch(new Request('http://127.0.0.1:8793/v1/contact-imports', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(growBody)), 'idempotency-key': growKey },
+        body: growBody,
+      }), runtime);
+      const blocker3 = await reserveMemory(60 * 1024 * 1024);
+      try {
+        const growRes = await sendGrow();
+        assert.equal(growRes.status, 503);
+        assert.equal(growRes.headers.get('retry-after'), '1');
+        assert.equal(((await growRes.json()) as Json).error.code, 'IMPORT_CONCURRENCY_LIMIT');
+      } finally {
+        blocker3.release();
+      }
+      assert.equal(memoryInUse(), 0);
+      const retryRes = await sendGrow();
+      assert.equal(retryRes.status, 201);
+      assert.equal(((await retryRes.json()) as Json).rows.length, 300);
+      assert.equal(memoryInUse(), 0);
     });
   });
 
@@ -23214,12 +23393,12 @@ describe('Import property boundaries', () => {
       assert.deepEqual([smallView.sampled, smallView.sampleSize, smallView.contacts], [false, null, 3]);
       assert.ok(health.findings.some(f => f.scope === 'all contacts' && f.message.includes('estimated from a 10,000-contact sample')), 'Sampled findings must be labeled as estimates.');
 
-      // 3. A1-6: previewSegment fast small-list path + bounded >1,000 rejection on large list.
+      // 3. A1-6: previewSegment fast small-list path + exact counts above 1,000 on a large list (bounded by statement_timeout).
       const proSeg = ok(await local('POST', '/v1/segments', { name: 'Pro Seg', rule: { field: 'plan', operator: 'eq', value: 'pro' } }), 201);
       const freeSeg = ok(await local('POST', '/v1/segments', { name: 'Free Seg', rule: { field: 'plan', operator: 'eq', value: 'free' } }), 201);
       assert.deepEqual(ok(await local('POST', `/v1/segments/${proSeg.id}/preview`, { listId: smallList.id })), { matched: 2, eligible: 2, suppressed: 0, unsubscribed: 0, risky: 0 });
       assert.deepEqual(ok(await local('POST', `/v1/segments/${proSeg.id}/preview`, { listId: bigList.id })), { matched: 300, eligible: 300, suppressed: 0, unsubscribed: 0, risky: 0 });
-      error(await local('POST', `/v1/segments/${freeSeg.id}/preview`, { listId: bigList.id }), 422, 'AUDIENCE_LIMIT_EXCEEDED');
+      assert.deepEqual(ok(await local('POST', `/v1/segments/${freeSeg.id}/preview`, { listId: bigList.id })), { matched: 49705, eligible: 200, suppressed: 10, unsubscribed: 49495, risky: 0 });
 
       // 4. A1-8: AudienceQL SELECT LIMIT 1 skips full-table count(*), UPDATE LIMIT batches cleanly, and open plans cap at 25.
       const q1 = ok(await local('POST', '/v1/audience-query/query', { statement: 'SELECT email FROM contacts LIMIT 1' }));
@@ -32133,6 +32312,20 @@ describe('Hosted unsubscribe and dispatch-time consent', () => {
     ]);
     error(await http('POST', '/v1/emails/send', key.secret, { ...baseMail, from: `Acme Alerts <${baseMail.from}>`, fromName: 'Other' }), 422);
     assert.equal(error(await http('POST', '/v1/emails/send', key.secret, mail({ to: ana.email, kind: 'marketing', unsubscribe: { url: 'https://app.example.invalid/unsub' } })), 422, 'UNSUBSCRIBE_REQUIRES_TRANSACTIONAL').field, 'unsubscribe');
+    // sendEmail ergonomics: string replyTo/cc/bcc, trimmed bare addresses (CR/LF still rejected), and autoSubmitted (counted toward 15 headers).
+    const ergo = ok(await http('POST', '/v1/emails/send', key.secret, {
+      ...baseMail, from: ` ${baseMail.from} `, to: ` ${ana.email} `, cc: ` ${ben.email} `, bcc: ' blind@example.net ', replyTo: ' replies@example.com ',
+      autoSubmitted: 'auto-generated',
+    }), 202);
+    const [ergoRow] = (await db.query('SELECT from_address, to_addresses, cc_addresses, bcc_addresses, snapshot FROM sending_emails WHERE id = $1', [ergo.id])).rows;
+    assert.deepEqual([ergoRow.from_address, ergoRow.to_addresses, ergoRow.cc_addresses, ergoRow.bcc_addresses, ergoRow.snapshot.replyTo],
+      [baseMail.from, [ana.email], [ben.email], ['blind@example.net'], ['replies@example.com']]);
+    assert.deepEqual(ergoRow.snapshot.headers, [{ Name: 'Auto-Submitted', Value: 'auto-generated' }]);
+    error(await http('POST', '/v1/emails/send', key.secret, { ...baseMail, to: `${ana.email}\r\n` }), 422);
+    error(await http('POST', '/v1/emails/send', key.secret, { ...baseMail, from: `${baseMail.from}\n` }), 422);
+    error(await http('POST', '/v1/emails/send', key.secret, { ...baseMail, autoSubmitted: 'no' }), 422);
+    error(await http('POST', '/v1/emails/send', key.secret, { ...baseMail, headers: [{ name: 'Auto-Submitted', value: 'auto-generated' }] }), 422);
+    error(await http('POST', '/v1/emails/send', key.secret, { ...baseMail, autoSubmitted: 'auto-replied', headers: Array.from({ length: 15 }, (_, i) => ({ name: `X-H-${i}`, value: '1' })) }), 422, 'TOO_MANY_HEADERS');
 
     // A topic is for marketing, and one the workspace has and hasn't archived: one read for a whole batch.
     assert.equal(error(await http('POST', '/v1/emails/send', key.secret, mail({ to: ana.email, topicId: news.id })), 422, 'TOPIC_REQUIRES_MARKETING').field, 'topicId');
@@ -38038,11 +38231,11 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       try {await assert.rejects(run('byo.bind',oh),{code:'DOMAIN_CLAIMED'});} finally {await db.query("DELETE FROM domain_claims WHERE name=$1 AND workspace_id='default'",[overlap]);}
       const failed=await regionStatus(oh);assert.deepEqual(failed.pending,[]);assert.ok(failed.failedIntents.some((i:Json)=>i.domain===overlap && i.error==='DOMAIN_CLAIMED'));
       // The identities live in the customer's own SES account, so the workspace's domain total (100) doesn't apply: with
-      // 150 domains, all but the final unproven slot filled, one more is taken and the next is refused by the 10 unproven.
-      await db.query(`INSERT INTO byo_domain_intents(connection_id,region,name,importing,id) SELECT $1,$2,'cap-'||n||'.example',n>9-(SELECT count(*) FROM domain_claims WHERE workspace_id=$3 AND NOT ever_proven),'cap-'||n FROM generate_series(1,149-(SELECT count(*)::int FROM domain_claims WHERE workspace_id=$3)) n`,[v5.id,oh,wid]);
+      // 150 domains, all but the final unproven slot filled, one more is taken and the next is refused by the 100 unproven.
+      await db.query(`INSERT INTO byo_domain_intents(connection_id,region,name,importing,id) SELECT $1,$2,'cap-'||n||'.example',n>99-(SELECT count(*) FROM domain_claims WHERE workspace_id=$3 AND NOT ever_proven),'cap-'||n FROM generate_series(1,149-(SELECT count(*)::int FROM domain_claims WHERE workspace_id=$3)) n`,[v5.id,oh,wid]);
       try {
         ok(await api('POST','/v1/domains',{name:'last-slot.example'}),202);
-        const over=await api('POST','/v1/domains',{name:'overflow.example'});error(over,409,'DOMAIN_LIMIT_REACHED');assert.match(over.body.error.message,/at most 10 domains whose ownership is not yet proven/);
+        const over=await api('POST','/v1/domains',{name:'overflow.example'});error(over,409,'DOMAIN_LIMIT_REACHED');assert.match(over.body.error.message,/at most 100 domains whose ownership is not yet proven/);
       } finally {await db.query("DELETE FROM byo_domain_intents WHERE connection_id=$1 AND id LIKE 'cap-%'",[v5.id]);}
       // The reservation itself skips the total too, and listDomains shows no quota for such a workspace.
       await db.query(`INSERT INTO domain_claims(name,workspace_id,ever_proven) SELECT 'filler-'||n||'.total.test',$1,true FROM generate_series(1,150) n`,[wid]);
@@ -73037,7 +73230,7 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       const root = (await db.query('SELECT id FROM senders WHERE workspace_id=$1 AND parent_id IS NULL', [wid])).rows[0]?.id as string;
       assert.ok(root, 'The workspace got its root sender when it was made (migration 620).');
       for (const [method, path, body] of [['GET', '/v1/senders', undefined], ['POST', '/v1/senders', { name: 'Child', dailyLimit: 1 }], ['GET', `/v1/senders/${root}`, undefined],
-        ['PATCH', `/v1/senders/${root}`, { name: 'Renamed' }], ['OPTIONS', '/v1/senders', undefined]] as const) for (const credential of [key, scoped, MANAGER]) {
+        ['PATCH', `/v1/senders/${root}`, { name: 'Renamed' }], ['DELETE', `/v1/senders/${root}`, undefined], ['OPTIONS', '/v1/senders', undefined]] as const) for (const credential of [key, scoped, MANAGER]) {
         const [off, other] = [await request(method, path, credential, body), await request(method, path.replace('/v1/senders', '/v1/sendersx'), credential, body)];
         assert.equal(off.status, 404, `${method} ${path}`);
         assert.equal(JSON.stringify(seen(off)), JSON.stringify(seen(other)).replaceAll('sendersx', 'senders'), `${method} ${path}`);
@@ -73071,6 +73264,8 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
     await simulatedSesFixture(t, async ({ runtime, db, local, request, run }) => {
       runtime.config.senders = true;
       cleanup(t, async () => { runtime.config.senders = false; });
+      const files = new Map<string, { body: Uint8Array; contentType: string }>();
+      runtime.storage = { async put(k, body, contentType) { files.set(k, { body, contentType }); }, async get(k) { return files.get(k) ?? null; }, async delete(k) { files.delete(k); } };
       const wid = runtime.config.workspaceId, [a, b, unassigned] = [domainName('senders-a'), domainName('senders-b'), domainName('senders-root')];
       for (const name of [a, b, unassigned]) await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [name, wid]);
       const key = ok(await local('POST', '/v1/api-keys', { name: unique('senders-key'), permissions: ['read', 'send', 'manage'] }), 201).secret as string;
@@ -73097,13 +73292,18 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       assert.equal(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { status: 'paused' })).status, 'paused');
       error(await send(key, a, { senderId: childA.id }), 403, 'SENDER_PAUSED');
       ok(await send(key, b, { senderId: childB.id }), 202);
-      // A key made for B: it sends only as B, from B's domains, and nothing else.
+      // A key made for B: defaults to send-only, may hold send and/or read (never manage or domains), and stays strictly scoped to B.
       const bKey = ok(await request('POST', '/v1/api-keys', key, { name: unique('senders-b-key'), senderId: childB.id }), 201);
       assert.deepEqual([bKey.senderId, bKey.permissions, bKey.domains], [childB.id, ['send'], []]);
       assert.equal(page(await request('GET', '/v1/api-keys', key)).find((row: Json) => row.id === bKey.id)?.senderId, childB.id);
-      error(await request('POST', '/v1/api-keys', key, { name: unique('senders-bad-key'), senderId: childB.id, permissions: ['read', 'send'] }), 422, 'VALIDATION_FAILED');
+      error(await request('POST', '/v1/api-keys', key, { name: unique('senders-bad-key'), senderId: childB.id, permissions: ['manage'] }), 422, 'VALIDATION_FAILED');
+      error(await request('POST', '/v1/api-keys', key, { name: unique('senders-bad-dom'), senderId: childB.id, domains: [b] }), 422, 'VALIDATION_FAILED');
       error(await request('POST', '/v1/api-keys', key, { name: unique('senders-root-key'), senderId: root.id }), 422, 'SENDER_ROOT_FIXED');
-      error(await request('PATCH', `/v1/api-keys/${bKey.id}`, key, { permissions: ['send', 'read'] }), 422, 'SENDER_KEY_FIXED');
+      error(await request('PATCH', `/v1/api-keys/${bKey.id}`, key, { permissions: ['send', 'manage'] }), 422, 'SENDER_KEY_FIXED');
+      error(await request('PATCH', `/v1/api-keys/${bKey.id}`, key, { domains: [b] }), 422, 'SENDER_KEY_FIXED');
+      const bReadKey = ok(await request('POST', '/v1/api-keys', key, { name: unique('senders-b-rw'), senderId: childB.id, permissions: ['read', 'send'] }), 201);
+      const aKey = ok(await request('POST', '/v1/api-keys', key, { name: unique('senders-a-rw'), senderId: childA.id, permissions: ['send'] }), 201);
+      assert.deepEqual(ok(await request('PATCH', `/v1/api-keys/${aKey.id}`, key, { permissions: ['send', 'read'] })).permissions, ['send', 'read']);
       const fromB = ok(await send(bKey.secret, b), 202).id;
       ok(await send(bKey.secret, b, { senderId: childB.id }), 202);
       error(await send(bKey.secret, b, { senderId: root.id }), 403, 'SENDER_KEY_RESTRICTED');
@@ -73111,15 +73311,46 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       error(await send(bKey.secret, a), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
       error(await send(bKey.secret, unassigned), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
       error(await request('POST', '/v1/emails/batch', bKey.secret, { emails: [mail({ from: `hello@${b}` }), mail({ from: `hello@${unassigned}` })] }), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
-      // The workspace's attachments are not B's: its key can't name one (a key without sender domains would see them all).
-      const file = 'attachment_' + randomUUID().replaceAll('-', '');
-      await db.query("INSERT INTO sending_attachments(id,workspace_id,filename,content_type,size,disposition,storage_key,checksum,uploaded_by) VALUES ($1,$2,'private.pdf','application/pdf',4,'attachment',$1,'fixture',NULL)", [file, wid]);
-      assert.equal(error(await send(bKey.secret, b, { attachments: [file] }), 403, 'SENDER_KEY_RESTRICTED').field, 'attachments');
-      assert.equal(error(await request('POST', '/v1/emails/batch', bKey.secret, { emails: [mail({ from: `hello@${b}` }), mail({ from: `hello@${b}`, attachments: [file] })] }), 403, 'SENDER_KEY_RESTRICTED').field, 'attachments');
-      for (const [method, path, body] of [['GET', '/v1/emails', undefined], ['GET', `/v1/emails/${fromB}`, undefined], ['GET', '/v1/senders', undefined], ['POST', '/v1/senders', { name: 'Mine', dailyLimit: 1 }],
-        ['POST', '/v1/attachments', { filename: 'a.txt', contentType: 'text/plain', content: 'YQ==' }], ['GET', '/v1/me', undefined], ['POST', '/v1/api-keys', { name: 'Escalate', permissions: ['manage'] }]] as const)
-        error(await request(method, path, bKey.secret, body), 403, 'SENDER_KEY_RESTRICTED');
-      error(await request('POST', '/mcp?codemode=false', bKey.secret, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, rpcHeaders), 403, 'SENDER_KEY_RESTRICTED');
+      // Attachments are strictly isolated by sender_id: B's key sees only B's uploads, never the workspace's or A's.
+      const wsFile = ok(await request('POST', '/v1/attachments', key, { filename: 'ws.txt', contentType: 'text/plain', content: 'd3M=' }), 201).id as string;
+      const aFile = ok(await request('POST', '/v1/attachments', aKey.secret, { filename: 'a.txt', contentType: 'text/plain', content: 'YWE=' }), 201).id as string;
+      const bFile = ok(await request('POST', '/v1/attachments', bKey.secret, { filename: 'b.txt', contentType: 'text/plain', content: 'YmI=' }), 201).id as string;
+      const bTemp = ok(await request('POST', '/v1/attachments', bKey.secret, { filename: 'tmp.txt', contentType: 'text/plain', content: 'dG1w' }), 201).id as string;
+      for (const foreign of [wsFile, aFile]) {
+        error(await send(bKey.secret, b, { attachments: [foreign] }), 404, 'ATTACHMENT_NOT_FOUND');
+        error(await request('GET', `/v1/attachments/${foreign}`, bReadKey.secret), 404, 'ATTACHMENT_NOT_FOUND');
+        error(await request('GET', `/v1/attachments/${foreign}/content`, bReadKey.secret), 404, 'ATTACHMENT_NOT_FOUND');
+        error(await request('DELETE', `/v1/attachments/${foreign}`, bReadKey.secret), 404, 'ATTACHMENT_NOT_FOUND');
+      }
+      error(await request('POST', '/v1/emails/batch', bKey.secret, { emails: [mail({ from: `hello@${b}` }), mail({ from: `hello@${b}`, attachments: [wsFile] })] }), 404, 'ATTACHMENT_NOT_FOUND');
+      // A workspace key sending as B can still attach workspace/sibling files, whose IDs stay hidden from B's key.
+      const mixedEmail = ok(await send(key, b, { senderId: childB.id, attachments: [wsFile, bFile, aFile] }), 202).id;
+      assert.deepEqual(ok(await request('GET', `/v1/emails/${mixedEmail}/content`, bReadKey.secret)).attachments, [bFile]);
+      assert.deepEqual(ok(await request('GET', `/v1/emails/${mixedEmail}/content`, key)).attachments, [wsFile, bFile, aFile]);
+      ok(await send(bKey.secret, b, { attachments: [bFile] }), 202);
+      assert.equal(ok(await request('GET', `/v1/attachments/${bFile}`, bReadKey.secret)).id, bFile);
+      assert.equal(ok(await request('GET', `/v1/attachments/${bFile}/content`, bReadKey.secret)).content, 'YmI=');
+      assert.equal(ok(await request('DELETE', `/v1/attachments/${bTemp}`, bKey.secret)).deleted, true);
+      // Send-only B key cannot read; read+send B key reads only B's emails, events and content.
+      error(await request('GET', '/v1/emails', bKey.secret), 403, 'PERMISSION_DENIED');
+      error(await request('GET', `/v1/emails/${fromB}`, bKey.secret), 403, 'PERMISSION_DENIED');
+      error(await request('GET', `/v1/attachments/${bFile}`, bKey.secret), 403, 'PERMISSION_DENIED');
+      const bListed = page(await request('GET', '/v1/emails?limit=100', bReadKey.secret));
+      assert.ok(bListed.length > 0 && bListed.every((row: Json) => row.senderId === childB.id));
+      assert.equal(ok(await request('GET', `/v1/emails/${fromB}`, bReadKey.secret)).senderId, childB.id);
+      assert.ok(Array.isArray(ok(await request('GET', `/v1/emails/${fromB}/events`, bReadKey.secret)).data));
+      assert.equal(ok(await request('GET', `/v1/emails/${fromB}/content`, bReadKey.secret)).raw, null);
+      for (const otherId of [fromA, fromRoot]) {
+        error(await request('GET', `/v1/emails/${otherId}`, bReadKey.secret), 404, 'NOT_FOUND');
+        error(await request('GET', `/v1/emails/${otherId}/events`, bReadKey.secret), 404, 'NOT_FOUND');
+        error(await request('GET', `/v1/emails/${otherId}/content`, bReadKey.secret), 404, 'NOT_FOUND');
+      }
+      // Everything outside B's own sends, sent-mail reads and attachments stays refused (including mailbox routes and /detail).
+      for (const [method, path, body] of [['GET', `/v1/emails/${fromB}/detail`, undefined], ['GET', '/v1/senders', undefined], ['POST', '/v1/senders', { name: 'Mine', dailyLimit: 1 }],
+        ['GET', '/v1/me', undefined], ['POST', '/v1/api-keys', { name: 'Escalate', permissions: ['manage'] }],
+        ['GET', '/v1/inbound/webhooks', undefined], ['GET', '/v1/inbound/messages', undefined], ['GET', '/v1/inboxes', undefined]] as const)
+        error(await request(method, path, bReadKey.secret, body), 403, 'SENDER_KEY_RESTRICTED');
+      error(await request('POST', '/mcp?codemode=false', bReadKey.secret, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, rpcHeaders), 403, 'SENDER_KEY_RESTRICTED');
       // The record of each send: the child it went through (null for the root), in the list, the email and its webhook.
       const hook = ok(await local('POST', '/v1/webhooks', { url: `https://example.com/hooks/${unique('senders')}`, eventTypes: ['email.sent'] }), 201);
       const expected: Record<string, string | null> = { [fromA]: childA.id, [fromRoot]: null, [viaRootId]: null, [fromB]: childB.id };
@@ -73135,6 +73366,70 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       const payloads = new Map((await db.query("SELECT payload->'data'->>'emailId' AS email, payload->'data' AS data FROM operation_deliveries WHERE webhook_id=$1", [hook.id])).rows.map(row => [row.email, row.data]));
       for (const [id, sender] of Object.entries(expected)) assert.deepEqual([payloads.has(id), payloads.get(id)?.senderId], [true, sender], id);
       assert.deepEqual((await db.query('SELECT sender_id FROM sending_emails WHERE workspace_id=$1 AND id=ANY($2) ORDER BY id', [wid, Object.keys(expected)])).rows.map(row => row.sender_id).sort(), Object.values(expected).sort());
+      // Deleting a sender: refuses root and active queued mail without force; force=true cancels queued/scheduled mail,
+      // unassigns domains, revokes bound keys (keeping sender_id set), preserves historical sender_id, frees clientReference, and audits.
+      error(await request('DELETE', `/v1/senders/${root.id}`, key), 422, 'SENDER_ROOT_FIXED');
+      error(await request('DELETE', '/v1/senders/snd_missing', key), 404, 'NOT_FOUND');
+      const queuedForA = ok(await send(key, a, { senderId: childA.id }), 202).id;
+      const busy = error(await request('DELETE', `/v1/senders/${childA.id}`, key), 409, 'SENDER_HAS_ACTIVE_MAIL');
+      assert.equal(busy.details[0].queued, 1);
+      const deletedA = ok(await request('DELETE', `/v1/senders/${childA.id}?force=true`, key));
+      assert.deepEqual(deletedA, { id: childA.id, deleted: true, revokedKeys: 1, canceledEmails: 1 });
+      error(await request('GET', `/v1/senders/${childA.id}`, key), 404, 'NOT_FOUND');
+      error(await request('GET', '/v1/emails', aKey.secret), 401, 'KEY_REVOKED');
+      const [revokedRow] = (await db.query('SELECT sender_id, revoked_at FROM api_keys WHERE id = $1', [aKey.id])).rows;
+      assert.equal(revokedRow.sender_id, childA.id, 'Revoked sender key must never be orphaned into a workspace key.');
+      assert.ok(revokedRow.revoked_at);
+      const [canceledRow] = (await db.query('SELECT status, error_code, sender_id FROM sending_emails WHERE id = $1', [queuedForA])).rows;
+      assert.deepEqual([canceledRow.status, canceledRow.error_code, canceledRow.sender_id], ['canceled', 'SENDER_DELETED', childA.id]);
+      assert.equal((await db.query('SELECT sender_id FROM sending_emails WHERE id = $1', [fromA])).rows[0].sender_id, childA.id);
+      assert.equal((await db.query('SELECT sender_id FROM domain_claims WHERE workspace_id = $1 AND name = $2', [wid, a])).rows[0].sender_id, null);
+      const auditActions = (await db.query("SELECT action, target_id FROM audit_events WHERE workspace_id = $1 AND (target_id = $2 OR (target_id = $3 AND action = 'api_key.revoke'))", [wid, childA.id, aKey.id])).rows.map(r => r.action);
+      assert.ok(auditActions.includes('sender.delete') && auditActions.includes('api_key.revoke'));
+      // clientReference and domain are free to reuse immediately.
+      const replacement = ok(await request('POST', '/v1/senders', key, { name: 'Customer A2', clientReference: 'cust-a', dailyLimit: 50, domains: [a] }), 201);
+      // A resumable failed campaign (expanded > 0) blocks deleteSender even with force=true; an editable one (expanded = 0) does not.
+      const failedCmp = unique('cmp');
+      await db.query(`INSERT INTO sending_campaigns(id, workspace_id, draft, state, total, prepared, expanded, review_id, sender_id)
+        VALUES ($1, $2, $3, 'failed', 10, 10, 1, 'synthetic-review', $4)`, [failedCmp, wid, JSON.stringify({ name: 'Failed', from: `hello@${a}`, subject: 'Hi', region: REGION }), replacement.id]);
+      const cmpBlocked = error(await request('DELETE', `/v1/senders/${replacement.id}?force=true`, key), 409, 'SENDER_HAS_ACTIVE_MAIL');
+      assert.equal(cmpBlocked.details[0].campaigns, 1);
+      await db.query('UPDATE sending_campaigns SET expanded = 0 WHERE workspace_id = $1 AND id = $2', [wid, failedCmp]);
+      // acceptance_unknown mail blocks deleteSender even with force=true (a late provider refusal can requeue it).
+      const unknownEmail = ok(await send(key, a, { senderId: replacement.id }), 202).id;
+      await db.query("UPDATE sending_emails SET status = 'acceptance_unknown', error_code = 'INTERRUPTED_PROVIDER_ATTEMPT' WHERE workspace_id = $1 AND id = $2", [wid, unknownEmail]);
+      const unkBlocked = error(await request('DELETE', `/v1/senders/${replacement.id}?force=true`, key), 409, 'SENDER_HAS_ACTIVE_MAIL');
+      assert.equal(unkBlocked.details[0].acceptanceUnknown, 1);
+      await db.query("UPDATE sending_emails SET status = 'rejected' WHERE workspace_id = $1 AND id = $2", [wid, unknownEmail]);
+      // An agentSetup manage key cannot delete a sender with an active API key, and can delete one without any.
+      const setupSecret = 'nm_' + Buffer.from(randomBytes(32)).toString('hex');
+      secrets.add(setupSecret);
+      await db.query(`INSERT INTO api_keys(id, workspace_id, name, hash, prefix, permissions, domains, agent_setup_id)
+        VALUES ($1, $2, 'Agent setup', $3, $4, '["read","send","manage"]', '[]', 'ags_fixture')`,
+        [unique('key'), wid, createHash('sha256').update(setupSecret).digest('hex'), setupSecret.slice(0, 11)]);
+      const repKey = ok(await request('POST', '/v1/api-keys', key, { name: unique('rep-key'), senderId: replacement.id }), 201);
+      error(await request('DELETE', `/v1/senders/${replacement.id}`, setupSecret), 403, 'PERMISSION_DENIED');
+      // Attachment upload finalization rejects and refunds if the child sender is deleted while object storage I/O runs.
+      const origPut = runtime.storage.put.bind(runtime.storage);
+      let deletedDuringPut = false;
+      runtime.storage.put = async (...args) => {
+        const out = await origPut(...args);
+        if (!deletedDuringPut) {
+          deletedDuringPut = true;
+          ok(await request('DELETE', `/v1/senders/${replacement.id}`, key));
+        }
+        return out;
+      };
+      try {
+        error(await request('POST', '/v1/attachments', repKey.secret, { filename: 'late.txt', contentType: 'text/plain', content: 'bGF0ZQ==' }), 404, 'NOT_FOUND');
+      } finally {
+        runtime.storage.put = origPut;
+      }
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM sending_attachments WHERE workspace_id = $1 AND sender_id = $2', [wid, replacement.id])).rows[0].n, 0);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM sending_upload_reservations WHERE workspace_id = $1', [wid])).rows[0].n, 0);
+      // Keyless sender can be deleted by an agentSetup manage key.
+      const keyless = ok(await request('POST', '/v1/senders', key, { name: 'Customer A3', clientReference: 'cust-a', dailyLimit: 50 }), 201);
+      assert.deepEqual(ok(await request('DELETE', `/v1/senders/${keyless.id}`, setupSecret)), { id: keyless.id, deleted: true, revokedKeys: 0, canceledEmails: 0 });
     });
   });
 
@@ -73268,7 +73563,7 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
     for (const doc of [registered, published, sdk, checkedIn]) {
       for (const name of ['ApiKey', 'CreateApiKey', 'SendEmailInput', 'SendEmailBatchInput', 'Email']) assert.ok(doc.components.schemas[name].properties.senderId, name);
       assert.ok(doc.paths['/v1/senders']?.get && doc.paths['/v1/senders']?.post, 'Senders collection is published.');
-      assert.ok(doc.paths['/v1/senders/{id}']?.get && doc.paths['/v1/senders/{id}']?.patch, 'Sender item is published.');
+      assert.ok(doc.paths['/v1/senders/{id}']?.get && doc.paths['/v1/senders/{id}']?.patch && doc.paths['/v1/senders/{id}']?.delete, 'Sender item is published.');
     }
     assert.equal(published.paths['/v1/flows'], undefined, 'Flows stay unreleased.');
     assert.match(await readFile(new URL('../sdk/src/types.gen.ts', import.meta.url), 'utf8'), /^\s*senderId\??:/m, 'The SDK declares senderId.');
@@ -73589,7 +73884,7 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
 
       // 7. Security invariant: childA's key cannot escalate to childB's domain or mailbox routes, and resolveDomainSender never overrides actor.senderId.
       error(await request('POST', '/v1/emails/send', childAKey, mail({ from: `hello@${b}` })), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
-      error(await request('POST', '/v1/inbound/threads', childAKey, { addressId: box.id, to: ['outside@example.net'], subject: 'Nope', text: 'Nope.' }), 403, 'ADMIN_REQUIRED');
+      error(await request('POST', '/v1/inbound/threads', childAKey, { addressId: box.id, to: ['outside@example.net'], subject: 'Nope', text: 'Nope.' }), 403, 'SENDER_KEY_RESTRICTED');
       const { resolveDomainSender } = await import('./src/senders/gate.js');
       assert.equal(await resolveDomainSender(runtime, runtime.db, { workspaceId: wid, keyId: 'child-key', permissions: ['send'], domains: [], senderId: childA.id }, `hello@${b}`), childA.id);
       // Longest-suffix match: an unassigned subdomain claim resolves to root (undefined), not its parent childA.
@@ -73678,7 +73973,7 @@ describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'n
     if (database) try { assert.equal(await settledDeadlocks(database.url), 0, 'deadlocks among the concurrent sends'); } finally { await database.drop().catch(() => {}); }
   });
 
-  test('children carve the workspace\u2019s daily limit (409 past it, however many are made at once), and sends at once through children and the root never pass a child\u2019s limit or the workspace\u2019s', async t => {
+  test('children may overcommit the workspace\u2019s daily limit (each ceiling <= workspace cap), and concurrent sends never pass a child\u2019s limit or the workspace\u2019s', async t => {
     // The classifier: every email is clean.
     t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => { assert.ok(String(url instanceof Request ? url.url : url).startsWith('https://screen.synthetic.invalid'), String(url)); return Response.json({ model: 'fixture', answers: { harm: { noul: 0.01 } } }); });
     const api = (key: string, method: string, path: string, body?: Json) => http(method, path, key, body, {}, 20_000, PUBLIC_ORIGIN, request => Promise.resolve(app.fetch(request, runtime)));
@@ -73693,22 +73988,17 @@ describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'n
     }
     const create = (name: string, dailyLimit: number, domains: string[] = []) => api(secret, 'POST', '/v1/senders', { name, dailyLimit, domains });
     const childA = ok(await create('A', 4, [a]), 201);
-    const over = error(await create('Too big', 3), 409, 'SENDER_LIMIT_EXCEEDS_WORKSPACE');
-    assert.deepEqual(over.details, [{ workspaceDailyLimit: 6, carved: 4, available: 2 }]);
-    // Two children made at once for the last 2: one fits.
-    const raced = await Promise.all([create('B1', 2, [b]), create('B2', 2)]);
-    assert.deepEqual(raced.map(r => r.status).sort(), [201, 409]);
-    const childB = ok(raced.find(r => r.status === 201)!, 201);
-    if (childB.name !== 'B1') ok(await api(secret, 'PATCH', `/v1/senders/${childB.id}`, { domains: [b] }));
-    error(await api(secret, 'PATCH', `/v1/senders/${childA.id}`, { dailyLimit: 5 }), 409, 'SENDER_LIMIT_EXCEEDS_WORKSPACE');
-    assert.equal(ok(await api(secret, 'PATCH', `/v1/senders/${childA.id}`, { dailyLimit: 3 })).dailyLimit, 3);
+    // A single child's ceiling still cannot exceed the workspace's own daily limit.
+    const over = error(await create('Too big', 7), 409, 'SENDER_LIMIT_EXCEEDS_WORKSPACE');
+    assert.deepEqual(over.details, [{ workspaceDailyLimit: 6, requested: 7 }]);
+    // Overcommit: B (4) and C (4) fit alongside A (4) even though 4 + 4 + 4 > 6.
+    const [childB, childC] = (await Promise.all([create('B', 4, [b]), create('C', 4)])).map(r => ok(r, 201));
+    error(await api(secret, 'PATCH', `/v1/senders/${childA.id}`, { dailyLimit: 7 }), 409, 'SENDER_LIMIT_EXCEEDS_WORKSPACE');
+    assert.equal(ok(await api(secret, 'PATCH', `/v1/senders/${childA.id}`, { dailyLimit: 5 })).dailyLimit, 5);
     assert.equal(ok(await api(secret, 'PATCH', `/v1/senders/${childA.id}`, { dailyLimit: 4 })).dailyLimit, 4);
-    // A paused child's limit stays carved.
-    ok(await api(secret, 'PATCH', `/v1/senders/${childB.id}`, { status: 'paused' }));
-    error(await create('C', 1), 409, 'SENDER_LIMIT_EXCEEDS_WORKSPACE');
-    ok(await api(secret, 'PATCH', `/v1/senders/${childB.id}`, { status: 'active' }));
+    assert.equal(ok(await api(secret, 'DELETE', `/v1/senders/${childC.id}`)).deleted, true);
     const [aKey, bKey] = [ok(await api(secret, 'POST', '/v1/api-keys', { name: 'A', senderId: childA.id }), 201).secret as string, ok(await api(secret, 'POST', '/v1/api-keys', { name: 'B', senderId: childB.id }), 201).secret as string];
-    // Twenty one-recipient sends at once: eight through A (limit 4), six through B (limit 2) and six through the root.
+    // Twenty one-recipient sends at once: eight through A (limit 4), six through B (limit 4) and six through the root (workspace cap 6).
     const send = (key: string, from: string) => api(key, 'POST', '/v1/emails/send', { from: `hello@${from}`, to: `${unique('senders')}@example.net`, subject: 'Senders', text: 'Synthetic: nothing is sent.' });
     const attempts = [...Array.from({ length: 8 }, () => ['a', aKey, a] as const), ...Array.from({ length: 6 }, () => ['b', bKey, b] as const), ...Array.from({ length: 6 }, () => ['root', hostedToken('main'), 'example.com'] as const)];
     const replies = await Promise.all(attempts.map(async ([who, key, from]) => ({ who, reply: await send(key, from) })));
@@ -73718,7 +74008,7 @@ describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'n
       const code = error(reply, 429).code;
       assert.ok(code === 'SEND_LIMIT_REACHED' || (who !== 'root' && code === 'SENDER_LIMIT_REACHED'), `${who}: ${code}`);
     }
-    assert.ok(accepted.a! <= 4 && accepted.b! <= 2, JSON.stringify(accepted));
+    assert.ok(accepted.a! <= 4 && accepted.b! <= 4, JSON.stringify(accepted));
     assert.equal(accepted.a! + accepted.b! + accepted.root!, 6, JSON.stringify(accepted));
     const stored = Object.fromEntries((await q('SELECT sender_id, sum(jsonb_array_length(to_addresses))::int AS n FROM sending_emails WHERE workspace_id=$1 GROUP BY 1', [w])).map(r => [r.sender_id ?? 'root', r.n]));
     assert.deepEqual(stored, Object.fromEntries(Object.entries({ [childA.id]: accepted.a, [childB.id]: accepted.b, root: accepted.root }).filter(([, n]) => n)));
@@ -73807,6 +74097,112 @@ describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'n
     }
   });
 
+  test('deleteSender reads a fresh snapshot after acquiring its sender lock and never deadlocks on a locked scheduled email', async t => {
+    t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => { assert.ok(String(url instanceof Request ? url.url : url).startsWith('https://screen.synthetic.invalid'), String(url)); return Response.json({ model: 'fixture', answers: { harm: { noul: 0.01 } } }); });
+    const api = (key: string, method: string, path: string, body?: Json) => http(method, path, key, body, {}, 20_000, PUBLIC_ORIGIN, request => Promise.resolve(app.fetch(request, runtime)));
+    const q = async (text: string, params: unknown[] = []) => (await side.query(text, params)).rows;
+    const waitForSenderLock = async () => {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const waiting = await q("SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FROM senders%FOR UPDATE%' LIMIT 1");
+        if (waiting.length) return;
+        await new Promise(r => setTimeout(r, 15));
+      }
+      assert.fail('deleteSender did not wait on the senders FOR UPDATE lock.');
+    };
+    await q('UPDATE sender_standing SET daily_limit=NULL WHERE workspace_id=$1', [w]);
+    const domain = 'senders-del-race.example';
+    await q(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state,identity) VALUES ($1,$2,$2,'verified',jsonb_build_object('dmarc',jsonb_build_object('status','reject','checkedAt',(extract(epoch FROM now())*1000)::bigint),
+      'ses',jsonb_build_object('DkimAttributes',jsonb_build_object('SigningEnabled',true,'Status','SUCCESS'))))`, [domain, w]);
+    await q("INSERT INTO operation_domains(id,name,workspace_id,region) VALUES ($1,$2,$3,'us-east-2')", ['dom_' + createHash('md5').update(domain).digest('hex'), domain, w]);
+    const setupSecret = 'nm_' + Buffer.from(randomBytes(32)).toString('hex');
+    const setupKeyId = unique('key');
+    secrets.add(setupSecret);
+    await q("INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains,agent_setup_id) VALUES($1,$2,'Setup',$3,$4,'[\"read\",\"send\",\"manage\"]','[]','ags_race')",
+      [setupKeyId, w, createHash('sha256').update(setupSecret).digest('hex'), setupSecret.slice(0, 11)]);
+    const child = ok(await api(secret, 'POST', '/v1/senders', { name: 'DelRace', dailyLimit: 10, domains: [domain] }), 201);
+    const emailId = ok(await api(secret, 'POST', '/v1/emails/send', { from: `hello@${domain}`, to: `${unique('delrace')}@example.net`, subject: 'Race', text: 'Synthetic.', senderId: child.id }), 202).id as string;
+    const racedKeyId = unique('key'), syncThreadId = unique('thr'), syncMsgId = unique('msg');
+    try {
+      // 1. A dispatcher claiming the email to 'attempting' while deleteSender waits on senders FOR UPDATE is seen and refused.
+      const b1 = await side.connect();
+      let del1: Promise<Reply> | undefined;
+      try {
+        await b1.query('BEGIN');
+        await b1.query('SELECT 1 FROM senders WHERE workspace_id=$1 AND id=$2 FOR SHARE', [w, child.id]);
+        del1 = api(secret, 'DELETE', `/v1/senders/${child.id}?force=true`);
+        await waitForSenderLock();
+        await b1.query("UPDATE sending_emails SET status='attempting' WHERE workspace_id=$1 AND id=$2", [w, emailId]);
+        await b1.query('COMMIT');
+      } catch (err) {
+        await b1.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally { b1.release(); }
+      const err1 = error(await del1!, 409, 'SENDER_HAS_ACTIVE_MAIL');
+      assert.equal(err1.details[0].attempting, 1);
+      assert.equal((await q('SELECT count(*)::int AS n FROM senders WHERE workspace_id=$1 AND id=$2', [w, child.id]))[0].n, 1);
+
+      // 2. A locked scheduled email (simulating releaseScheduled before job_schedule) is skipped without deadlock and rolls back.
+      await q("UPDATE sending_emails SET status='scheduled', scheduled_at=now()+interval '1 hour' WHERE workspace_id=$1 AND id=$2", [w, emailId]);
+      const b2 = await side.connect();
+      try {
+        await b2.query('BEGIN');
+        await b2.query('SELECT 1 FROM sending_emails WHERE workspace_id=$1 AND id=$2 FOR UPDATE', [w, emailId]);
+        const err2 = error(await api(secret, 'DELETE', `/v1/senders/${child.id}?force=true`), 409, 'SENDER_HAS_ACTIVE_MAIL');
+        assert.equal(err2.retryable, true);
+        assert.equal(err2.details[0].scheduled, 1);
+      } finally {
+        await b2.query('ROLLBACK').catch(() => {});
+        b2.release();
+      }
+      // 2b. A mail_outbound_sync row held by an uncommitted syncOutboundMessages DELETE fails closed with retryable 503
+      // instead of blocking inside changed_outbound_sync while holding job_schedule.
+      await q('INSERT INTO mail_threads(id,workspace_id) VALUES($1,$2)', [syncThreadId, w]);
+      await q("INSERT INTO mail_messages(id,workspace_id,direction,thread_id,sending_email_id,status) VALUES($1,$2,'outbound',$3,$4,'queued')", [syncMsgId, w, syncThreadId, emailId]);
+      const bSync = await side.connect();
+      try {
+        await bSync.query('BEGIN');
+        assert.equal((await bSync.query('DELETE FROM mail_outbound_sync WHERE id=$1 RETURNING id', [syncMsgId])).rowCount, 1);
+        const syncReply = await api(secret, 'DELETE', `/v1/senders/${child.id}?force=true`);
+        const syncErr = error(syncReply, 503, 'DATABASE_CONFLICT');
+        assert.equal(syncErr.retryable, true);
+        assert.equal(syncReply.headers.get('retry-after'), '1');
+      } finally {
+        await bSync.query('ROLLBACK').catch(() => {});
+        bSync.release();
+      }
+      assert.equal((await q('SELECT status FROM sending_emails WHERE workspace_id=$1 AND id=$2', [w, emailId]))[0].status, 'scheduled');
+      await q("UPDATE sending_emails SET status='canceled' WHERE workspace_id=$1 AND id=$2", [w, emailId]);
+
+      // 3. A createApiKey committing while an agentSetup caller waits on senders FOR UPDATE is seen and refused (not revoked).
+      const b3 = await side.connect();
+      let del3: Promise<Reply> | undefined;
+      try {
+        await b3.query('BEGIN');
+        await b3.query('SELECT 1 FROM senders WHERE workspace_id=$1 AND id=$2 FOR SHARE', [w, child.id]);
+        del3 = api(setupSecret, 'DELETE', `/v1/senders/${child.id}`);
+        await waitForSenderLock();
+        const kSecret = 'nm_' + Buffer.from(randomBytes(32)).toString('hex');
+        await b3.query("INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains,sender_id) VALUES($1,$2,'Raced',$3,$4,'[\"send\"]','[]',$5)",
+          [racedKeyId, w, createHash('sha256').update(kSecret).digest('hex'), kSecret.slice(0, 11), child.id]);
+        await b3.query('COMMIT');
+      } catch (err) {
+        await b3.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally { b3.release(); }
+      error(await del3!, 403, 'PERMISSION_DENIED');
+      assert.equal((await q('SELECT revoked_at FROM api_keys WHERE id=$1', [racedKeyId]))[0].revoked_at, null);
+      assert.equal((await q('SELECT count(*)::int AS n FROM senders WHERE workspace_id=$1 AND id=$2', [w, child.id]))[0].n, 1);
+    } finally {
+      await q('DELETE FROM mail_messages WHERE workspace_id=$1 AND id=$2', [w, syncMsgId]);
+      await q('DELETE FROM mail_threads WHERE workspace_id=$1 AND id=$2', [w, syncThreadId]);
+      await q('DELETE FROM sending_emails WHERE workspace_id=$1 AND id=$2', [w, emailId]);
+      await q('DELETE FROM api_keys WHERE workspace_id=$1 AND id=ANY($2)', [w, [racedKeyId, setupKeyId]]);
+      await q('DELETE FROM senders WHERE workspace_id=$1 AND id=$2', [w, child.id]);
+      await q('DELETE FROM domain_claims WHERE workspace_id=$1 AND name=$2', [w, domain]);
+      await q('DELETE FROM operation_domains WHERE workspace_id=$1 AND name=$2', [w, domain]);
+    }
+  });
   test('a release as a child sender answers what its daily limit has left and when that resets; the workspace\u2019s own release answers neither', async t => {
     // This describe's tests share one workspace and its seed: make this child, its domain and its mail here and remove
     // them, so no other test counts this mail or sends from this domain.

@@ -21,6 +21,8 @@
   "idempotencyKey",
   "batchContent",
   "contract:screen",
+  "contract:autoSubmitted",
+  "contract:addressShape",
   "contract:nameFrom",
   "contract:attachments",
   "contract:nul",

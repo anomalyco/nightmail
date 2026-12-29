@@ -9,6 +9,7 @@ import { SuppressionEventData, type Actor, type App, type Ctx, type DbExecutor, 
 import { buildBoundedPageJson, PAGE_MAX_BYTES, withBoundedRead } from '../core/read-bounds.js';
 import { hostInDomains } from '../domains/mail.js';
 import { authenticate, chargeCredential, createdInboxes, delegatedInbox, keyExpired, longPoll, requireReceivingConsent, reservePolls } from '../auth/keys.js';
+import { senderKeyRefusal } from '../senders/gate.js';
 import { boundRequestBody } from '../core/request-body.js';
 import { auditContext, auditInsert, recordAudit } from '../auth/audit.js';
 import { domains } from '../db/operations.js';
@@ -90,6 +91,8 @@ async function mailboxAuth(c: Ctx, next: () => Promise<void>) {
     return next();
   }
   return authenticate(c, async () => {
+    // Mailbox routes authenticate after app.ts's senderKeyRoute middleware: refuse child-sender keys here too.
+    if (c.get('actor').senderId) throw senderKeyRefusal(c.get('actor').senderId!);
     const value = workspaceMailAccess(c.get('actor'), c.req.method, c.req.path);
     // An API key reading received mail is told the key that reads it, and how to make one.
     if (typeof value === 'string' && c.get('actor').credential === 'apiKey' && receivedMailRead(c.req.method, c.req.path))

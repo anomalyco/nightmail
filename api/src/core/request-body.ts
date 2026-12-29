@@ -39,5 +39,6 @@ export async function boundRequestBody(c: Ctx, max = 12 * 1024 * 1024, signal?: 
     chunks.length = 0;
     controller.close();
   } }), duplex: 'half' } as RequestInit);
+  c.set('boundedBodyBytes', bytes);
   c.set('boundedBody', true);
 }

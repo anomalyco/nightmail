@@ -1,7 +1,7 @@
 import type { z } from '@hono/zod-openapi';
 import { type SQL, sql, isNull, and, inArray, asc } from 'drizzle-orm';
 import type { Actor, DbExecutor } from '../core/types.js';
-import { ApiError, unrestrictedRequired, notFound } from '../core/errors.js';
+import { unrestrictedRequired, notFound } from '../core/errors.js';
 import type { AudienceSpec } from '../core/http.js';
 import { type SegmentRule, contacts, type PropertyRule, listMembers, lists, segments } from '../db/audience.js';
 import { skippedRisk } from './hygiene/lists.js';
@@ -136,8 +136,7 @@ export async function previewSegmentCounts(db: DbExecutor, identity: Actor, rule
       count(*) FILTER (WHERE suppressed)::int AS suppressed,
       count(*) FILTER (WHERE NOT suppressed AND marketing_consent <> 'subscribed')::int AS unsubscribed,
       count(*) FILTER (WHERE NOT suppressed AND marketing_consent = 'subscribed' AND risky)::int AS risky
-    FROM (SELECT ${contacts.suppressed} AS suppressed, ${contacts.marketingConsent} AS marketing_consent, ${skippedRisk(sql`${contacts.risk}`, sql`${contacts.riskAllowed}`)} AS risky FROM ${fromSql} LIMIT 1001) bounded`);
-  if (row!.matched > 1000) throw new ApiError(422, 'AUDIENCE_LIMIT_EXCEEDED', 'This preview supports at most 1000 matching contacts. Narrow the audience; no contacts were silently truncated.');
+    FROM (SELECT ${contacts.suppressed} AS suppressed, ${contacts.marketingConsent} AS marketing_consent, ${skippedRisk(sql`${contacts.risk}`, sql`${contacts.riskAllowed}`)} AS risky FROM ${fromSql}) bounded`);
   return row!;
 }
 // One INSERT ... SELECT captures membership, consent and only referenced personalization values.

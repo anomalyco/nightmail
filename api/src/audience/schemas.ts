@@ -36,13 +36,34 @@ export function propertiesByteLength(properties: Record<string, unknown>): numbe
   return bytes;
 }
 
+function propertiesWithinByteLimit(properties: Record<string, unknown>): boolean {
+  // Exact lower bound before JSON.stringify so one oversized CSV cell mapped to many keys never allocates a huge string.
+  let minBytes = 1;
+  for (const [key, val] of Object.entries(properties)) {
+    if (val === undefined) continue;
+    minBytes += key.length + 4 + (typeof val === 'string' ? val.length + 2 : 1);
+    if (minBytes > CONTACT_PROPERTIES_MAX_BYTES) return false;
+  }
+  return propertiesByteLength(properties) <= CONTACT_PROPERTIES_MAX_BYTES;
+}
+
 export const Email = mailAddress(z.string().trim()).transform(v => v.toLowerCase()).openapi({format:'email'});
 const Properties = z.record(z.string().min(1).max(80), z.union([z.string().max(2000), z.number().finite(), z.boolean(), z.null()])).refine(v => Object.keys(v).length <= CONTACT_PROPERTIES_MAX_KEYS, 'At most 50 properties are supported.');
-export const PropertiesInput = Properties.refine(v => propertiesByteLength(v) <= CONTACT_PROPERTIES_MAX_BYTES, 'Contact properties must total at most 16 KiB of JSON.').describe('Up to 50 key/value pairs, at most 16 KiB of JSON total.');
+export const PropertiesInput = Properties.refine(propertiesWithinByteLimit, 'Contact properties must total at most 16 KiB of JSON.').describe('Up to 50 key/value pairs, at most 16 KiB of JSON total.');
 const ContactListIds = z.array(z.string().min(1).max(120)).max(CONTACT_LIST_IDS_SINGLE_MAX).optional().describe('Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission. A contact on more than 200 lists is not replaced this way (409 CONTACT_LISTS_TOO_MANY): use addListMembers and removeListMember.');
-export const ContactInput = z.object({ email: Email, name: z.string().trim().max(200).optional(), properties: PropertiesInput.default({}), listIds: ContactListIds }).strict();
+export const ContactConsentInput = z.object({
+  status: z.enum(['subscribed', 'unsubscribed']),
+  evidence: z.string().trim().min(1).max(2000).optional().describe('How this person agreed to marketing email, for example "Opted in at checkout". Required when status is subscribed. Stored with the consent audit record.'),
+  source: z.string().trim().min(1).max(200).optional().describe('Where the decision was collected. Defaults to the caller credential kind (api, dashboard, mcp or agent-token).'),
+  policyVersion: z.string().trim().min(1).max(120).optional(),
+  occurredAt: z.string().datetime({ offset: true }).refine(v => Date.parse(v) <= Date.now() + 60000, 'Consent cannot occur in the future.').optional(),
+  confirmResubscribe: z.boolean().default(false).describe('Must be true to replace a prior opt-out (unsubscribed) with subscribed, with an occurredAt newer than the prior decision.'),
+}).strict().superRefine((v, ctx) => {
+  if (v.status === 'subscribed' && !v.evidence) ctx.addIssue({ code: 'custom', path: ['evidence'], message: 'Evidence is required when recording subscribed consent.' });
+}).openapi('ContactConsentInput');
+export const ContactInput = z.object({ email: Email, name: z.string().trim().max(200).optional(), properties: PropertiesInput.default({}), listIds: ContactListIds, consent: ContactConsentInput.optional().describe('Optional initial marketing consent decision (records a consent audit row and contact.subscription_changed event when status changes). Requires evidence when status is subscribed. Never lifts delivery suppression, and never overrides a prior unsubscribe without confirmResubscribe: true (createContact returns 409 RESUBSCRIBE_CONFIRMATION_REQUIRED; upsertContacts leaves that contact unsubscribed).') }).strict();
 export const CONTACT_BATCH_MAX = 1_000;
-export const ContactBatchInput = z.object({ contacts: z.array(ContactInput).min(1).max(CONTACT_BATCH_MAX).describe(`Up to ${CONTACT_BATCH_MAX} contacts to create or update by email. Duplicate emails in the same request keep the last entry. Never changes consent or suppression, and never restores a deleted contact.`) }).strict().openapi('BatchUpsertContactsInput');
+export const ContactBatchInput = z.object({ contacts: z.array(ContactInput).min(1).max(CONTACT_BATCH_MAX).describe(`Up to ${CONTACT_BATCH_MAX} contacts to create, update, or restore by email. Duplicate emails in the same request keep the last entry. Soft-deleted contacts are restored while preserving their existing consent, suppression, and topic opt-outs. Never lifts suppression; consent changes only when an entry supplies consent.`) }).strict().openapi('BatchUpsertContactsInput');
 export const ContactPatch = z.object({ name: z.string().trim().max(200).nullable().optional(), properties: PropertiesInput.optional(), riskAllowed: z.boolean().optional().describe('true sends campaigns and marketing to a contact flagged as risky anyway; false skips it again. Owners and admins only (manage permission). Only for a contact with a risk (409 CONTACT_NOT_RISKY otherwise).'), listIds: ContactListIds }).strict();
 export function withAudienceReadMemory(c: Ctx, work: () => Promise<Response>): Promise<Response> {
   return withBoundedRead(c, () => work(), { route: 'audience.read' });
@@ -52,7 +73,7 @@ const Dates = { createdAt: z.string(), updatedAt: z.string() };
 const ContactRisk = z.object({ reason: RiskReason, suggestion: z.string().nullable().describe('For typo_domain, the address with the provider it most likely meant.'), allowed: z.boolean().describe('Its owner allowed it: campaigns and marketing sends reach it anyway.') }).nullable()
   .describe('Why campaigns and marketing sends skip this contact, or null when nothing is wrong with the address. Flagged when the contact is created or imported, and again hourly for every contact. Transactional mail is never refused.').openapi('ContactRisk');
 export const Contact = z.object({ id: z.string(), ...Scope, email: z.string(), name: z.string().nullable(), properties: Properties, marketingConsent: z.enum(['unknown', 'subscribed', 'unsubscribed']), suppressed: z.boolean(), suppressionReason: z.string().nullable(), risk: ContactRisk, lastOpenAt: z.string().nullable(), lastClickAt: z.string().nullable(), observedSince: z.string().nullable(), openObservedSince: z.string().nullable(), clickObservedSince: z.string().nullable(), deletedAt: z.string().nullable(), ...Dates }).openapi('Contact');
-export const ContactBatchResult = z.object({ data: z.array(Contact), created: z.number().int(), updated: z.number().int(), skipped: z.number().int().describe('Contacts skipped because their address belongs to a deleted retained-consent record.') }).openapi('BatchUpsertContactsResult');
+export const ContactBatchResult = z.object({ data: z.array(Contact), created: z.number().int(), updated: z.number().int(), skipped: z.number().int().describe('Contacts skipped without creating or updating a row (0; soft-deleted contacts are restored while keeping consent and suppression).') }).openapi('BatchUpsertContactsResult');
 /** A contact row as the API shows it: its risk as reason, suggestion and allowance. */
 export function contactBody<T extends { email: string; risk: string | null; riskAllowed: boolean }>({ riskAllowed, ...row }: T) { return { ...row, risk: contactRisk({ email: row.email, risk: row.risk, riskAllowed }) }; }
 export const ListInput = z.object({ name: z.string().trim().min(1).max(200), description: z.string().max(2000).default('') }).strict();
@@ -91,7 +112,7 @@ const ImportErrorSchema = z.object({ row: z.number().int(), field: z.string(), m
 export const Import = z.object({ id: z.string(), ...Scope, listId: z.string().nullable(), status: z.enum(['preview', 'committed']), rows: z.array(ImportRowSchema), errors: z.array(ImportErrorSchema), imported: z.number().int(), rowsRetained: z.boolean().describe('false once committed row payloads are no longer kept after the retention window (rows is then [] while imported keeps the count).'), risky: RiskBreakdown.nullable().describe('Rows flagged as risky. At preview, what the addresses say; once committed, the imported contacts campaigns skip, addresses that bounced elsewhere included. null for imports from before list hygiene.'), errorsRetained: z.boolean().describe('false once per-row error details are no longer kept after the retention window (errors is then []).'), ...Dates }).openapi('AudienceImport');
 // How long a preview looks up domains it hasn't checked before (src/audience/hygiene/lists.ts domainRisks).
 export const IMPORT_DNS_MS = 3_000;
-export const IMPORT_MAX_BYTES = 5 * 1024 * 1024, IMPORT_MAX_ROWS = 50_000, IMPORT_OPEN_PREVIEW_CAP = 50, IMPORT_SAMPLE_CONTACT_IDS = 2000;
+export const IMPORT_MAX_BYTES = 5 * 1024 * 1024, IMPORT_MAX_ROWS = 50_000, IMPORT_MAX_PREVIEW_JSON_BYTES = 16 * 1024 * 1024, IMPORT_OPEN_PREVIEW_CAP = 50, IMPORT_SAMPLE_CONTACT_IDS = 2000;
 export const IMPORT_PREVIEW_RATE_PER_MINUTE = 40;
 // Measured workerd isolate peaks (idle ~29 MB, 128 MB isolate cap, 64 MiB working budget):
 // - 1 x 5 MiB non-Latin commit: ~75 MB (+46 MB) -> 48 MiB prevents 2-3 commits overlapping past 128 MB (3 x 20 MiB hit 131 MB)
@@ -102,6 +123,10 @@ export const IMPORT_PREVIEW_RATE_PER_MINUTE = 40;
 export const IMPORT_GET_RESERVATION_BYTES = 24 * 1024 * 1024;
 export const IMPORT_COMMIT_RESERVATION_BYTES = 48 * 1024 * 1024;
 export const importPreviewReservationBytes = (bytes: number) => Math.min(SEND_LIMITS.isolateWorkingBytes, Math.max(0, bytes) * 8 + 2 * 1024 * 1024);
+/** Combined rows + errors JSON cap (checked on both UTF-8 bytes and V8 flat-string heap bytes). Custom property
+ *  mappings are additionally bounded relative to CSV size so a tiny CSV cannot amplify into 16 MiB of JSON. */
+export const importPreviewMaxJsonBytes = (csvBytes: number, hasCustomProperties: boolean) =>
+  hasCustomProperties ? Math.min(IMPORT_MAX_PREVIEW_JSON_BYTES, Math.max(0, csvBytes) * 3 + 2 * 1024 * 1024) : IMPORT_MAX_PREVIEW_JSON_BYTES;
 export function importNotFound(): never { throw new ApiError(404, 'NOT_FOUND', `Import was not found. A preview that was never committed is removed once the workspace has ${IMPORT_OPEN_PREVIEW_CAP} newer ones (or after 7 days). Preview the file again.`); }
 export const importMetaColumns = { id: imports.id, workspaceId: imports.workspaceId, listId: imports.listId, status: imports.status, imported: imports.imported, rowsScrubbedAt: imports.rowsScrubbedAt, errorsScrubbedAt: imports.errorsScrubbedAt, riskSummary: imports.riskSummary, createdAt: imports.createdAt, updatedAt: imports.updatedAt };
 export type ImportMeta = { [K in keyof typeof importMetaColumns]: (typeof imports.$inferSelect)[K] };
@@ -110,7 +135,32 @@ export const receiptRisk = (stored: ImportMeta['riskSummary']) => stored ? { tot
 export const importSummary = ({ rowsScrubbedAt, errorsScrubbedAt, riskSummary, ...meta }: ImportMeta) => ({ ...meta, rowsRetained: rowsScrubbedAt === null, errorsRetained: errorsScrubbedAt === null, risky: receiptRisk(riskSummary) });
 export const ImportCommit = z.object({ consent: z.object({ status: z.literal('subscribed'), evidence: z.string().trim().min(1).max(2000).describe('How these people agreed to marketing email, for example "Opted in at checkout". Stored with each consent record.'), policyVersion: z.string().trim().min(1).max(120).optional() }).strict().optional().describe('Records that everyone in this import agreed to receive marketing email. It changes only contacts with no consent decision yet: prior opt-outs stay unsubscribed and suppressed addresses stay suppressed. Omit it to import without consent.') }).strict().openapi('CommitContactImportInput');
 export const CommittedImport = Import.extend({ subscribed: z.number().int().describe('Contacts this commit marked subscribed; 0 without consent or when the import was already committed.') }).openapi('CommittedContactImport');
-export const ImportInput = z.object({ csv: z.string().min(1).max(IMPORT_MAX_BYTES), listId: z.string().min(1).max(120).optional(), mapping: z.object({ email: z.string().min(1).max(200), name: z.string().min(1).max(200).optional(), firstName: z.string().min(1).max(200).optional(), plan: z.string().min(1).max(200).optional(), country: z.string().min(1).max(200).optional() }).strict() }).strict();
+const FIXED_IMPORT_PROPERTIES = ['firstName', 'plan', 'country'] as const;
+export const RESERVED_IMPORT_PROPERTY_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ImportPropertyRecord = z.record(
+  z.string().min(1).max(80).refine(k => !RESERVED_IMPORT_PROPERTY_KEYS.has(k), 'Property name is reserved.'),
+  z.string().min(1).max(200),
+).refine(v => Object.keys(v).length <= CONTACT_PROPERTIES_MAX_KEYS, 'At most 50 properties are supported.');
+// Zod v4's z.record silently skips __proto__ before running key refinements, so reject it in preprocess
+// to keep __proto__, constructor, and prototype consistently refused across fast and slow preview paths.
+const ImportPropertyMapping = z.preprocess((value, ctx) => {
+  if (value && typeof value === 'object' && !Array.isArray(value) && Object.hasOwn(value, '__proto__')) {
+    ctx.addIssue({ code: 'custom', path: ['__proto__'], message: 'Property name is reserved.' });
+  }
+  return value;
+}, ImportPropertyRecord).describe('Optional map of custom contact property name to CSV column header (at most 50 mapped properties total, counting firstName, plan and country). Empty cells are omitted; non-empty values are stored as trimmed strings (at most 2,000 characters each, 16 KiB of JSON per row).');
+export const ImportInput = z.object({ csv: z.string().min(1).max(IMPORT_MAX_BYTES), listId: z.string().min(1).max(120).optional(), mapping: z.object({ email: z.string().min(1).max(200), name: z.string().min(1).max(200).optional(), firstName: z.string().min(1).max(200).optional(), plan: z.string().min(1).max(200).optional(), country: z.string().min(1).max(200).optional(), properties: ImportPropertyMapping.optional() }).strict().superRefine((m, ctx) => {
+  if (!m.properties) return;
+  let fixed = 0;
+  for (const key of FIXED_IMPORT_PROPERTIES) {
+    if (m[key] === undefined) continue;
+    fixed++;
+    if (Object.hasOwn(m.properties, key)) ctx.addIssue({ code: 'custom', path: ['properties', key], message: `Map ${key} in either mapping.${key} or mapping.properties, not both.` });
+  }
+  if (fixed + Object.keys(m.properties).length > CONTACT_PROPERTIES_MAX_KEYS) {
+    ctx.addIssue({ code: 'custom', path: ['properties'], message: `At most ${CONTACT_PROPERTIES_MAX_KEYS} mapped properties are supported in total, including firstName, plan and country.` });
+  }
+}) }).strict();
 
 export function scope(table: { workspaceId: AnyPgColumn }, identity: Pick<Actor, 'workspaceId'>) { return eq(table.workspaceId, identity.workspaceId); }
 export function scopeValues(identity: Pick<Actor, 'workspaceId'>) { return { workspaceId: identity.workspaceId }; }

@@ -2,6 +2,7 @@ import { Fragment, useRef, useState, type ReactNode } from 'react'
 import { Link } from 'react-router'
 import { Button, ConfirmDialog, DataTable, Dialog, DropdownMenu, EmptyState, ErrorState, Identifier, KeyValues, PageHeader, Pagination, StatusBadge } from '../../components/ui'
 import { useApiDef, useApiMutation, useWorkspaceAccess } from '../../data/context'
+import { invalidate } from '../../data/invalidation'
 import { senderQueries, sendersApi, sendersChanged, useSendersOn, type Sender } from '../../data/senders'
 import { date, number } from '../../lib/format'
 import { useCursorPagination } from '../../lib/pagination'
@@ -47,11 +48,13 @@ function SendersList() {
   const next = query.data?.nextCursor ?? null
   const pause = useApiMutation((_api, id: string) => sendersApi.update(id, { status: 'paused' }), 'Sender paused', false, sendersChanged)
   const resume = useApiMutation((_api, id: string) => sendersApi.update(id, { status: 'active' }), 'Sender resumed', false, sendersChanged)
+  const remove = useApiMutation((_api, id: string) => sendersApi.remove(id), 'Sender deleted', false, [...sendersChanged, ...invalidate.apiKeys])
   // The details dialog follows its row by id, so a change made meanwhile shows, and a row that left the list closes it.
   const [viewing, setViewing] = useState<string | null>(null)
   const [editing, setEditing] = useState<Sender | null>(null), [forming, setForming] = useState(false)
   const [keyFor, setKeyFor] = useState<Sender | null>(null)
   const [statusFor, setStatusFor] = useState<Sender | null>(null)
+  const [deleteFor, setDeleteFor] = useState<Sender | null>(null)
   // The row a sender's details opened from, so its actions' dialogs return focus there when they close (key-table's opener).
   const opener = useRef<HTMLElement | null>(null)
   const viewed = viewing === null ? null : (rows.find(sender => sender.id === viewing) ?? null)
@@ -67,6 +70,7 @@ function SendersList() {
     { label: 'Edit', onSelect: () => { opener.current = null; edit(sender) } },
     { label: 'Create key', onSelect: () => { opener.current = null; makeKey(sender) } },
     { label: sender.status === 'active' ? 'Pause' : 'Resume', onSelect: () => { opener.current = null; changeStatus(sender) } },
+    { label: 'Delete', destructive: true, onSelect: () => { opener.current = null; setViewing(null); setDeleteFor(sender) } },
   ]
   const view = (sender: Sender) => {
     const focused = document.activeElement
@@ -102,6 +106,11 @@ function SendersList() {
       description={pausing ? 'Its sends are refused, and mail it already queued waits until you resume it. Other senders are unaffected.' : 'It can send again, and mail held while it was paused goes out.'}
       confirmLabel={pausing ? 'Pause sender' : 'Resume sender'}
       onConfirm={async () => { if (!statusFor) return; if (statusFor.status === 'active') await pause.mutateAsync(statusFor.id); else await resume.mutateAsync(statusFor.id) }} />
+    <ConfirmDialog open={deleteFor !== null} onOpenChange={open => { if (!open) setDeleteFor(null) }} returnFocus={opener} pending={remove.isPending} danger
+      title={deleteFor ? `Delete ${deleteFor.name}?` : ''}
+      description="Its domains are unassigned, its API keys are revoked, and its reference is freed. Sent email history is kept. Senders with active campaigns or queued mail cannot be deleted until that mail finishes or is canceled."
+      confirmLabel="Delete sender"
+      onConfirm={async () => { if (!deleteFor) return; await remove.mutateAsync(deleteFor.id) }} />
     <SenderDialog open={forming} onOpenChange={setForming} sender={editing} returnFocus={opener} />
     <SenderKeyDialog sender={keyFor} onClose={() => setKeyFor(null)} returnFocus={opener} />
   </div>

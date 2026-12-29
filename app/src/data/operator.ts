@@ -16,6 +16,8 @@ export interface OperatorWorkspace {
   override: { daily: number; expiresAt: string | null } | null; exempt: boolean; campaigns: OperatorCampaign[]
   /** Domains held and allowed: 100 unless an operator set another limit (custom). */
   domainLimit: OperatorDomainLimit
+  /** Active topics held and allowed: 100 unless an operator set another limit (custom). */
+  topicLimit: OperatorDomainLimit
   /** Reply forwarding: whether this workspace may turn it on for its forwards. */
   relayRepliesEnabled: boolean
   /** Own inbound MX: whether domains this workspace adds now point at our own mail server. */
@@ -227,6 +229,7 @@ export const operatorApi = {
   marketing: (workspaceId: string, input: OperatorWhy & { held: boolean }, guard: OperatorGuard) => write(`/workspaces/${id(workspaceId)}/marketing`, 'PUT', { held: input.held, ...why(input) }, guard),
   limit: (workspaceId: string, input: OperatorWhy & { daily: number | null; expiresAt: string | null }, guard: OperatorGuard) => write(`/workspaces/${id(workspaceId)}/limit`, 'PUT', { daily: input.daily, expiresAt: input.daily === null ? null : input.expiresAt, ...why(input) }, guard),
   domainLimit: (workspaceId: string, input: OperatorWhy & { limit: number | null }, guard: OperatorGuard) => request<{ ok: true; domainLimit: OperatorDomainLimit }>(`${base}/workspaces/${id(workspaceId)}/domain-limit`, { method: 'PUT', body: { limit: input.limit, ...why(input) }, idempotencyKey: guard.idempotencyKey }),
+  topicLimit: (workspaceId: string, input: OperatorWhy & { limit: number | null }, guard: OperatorGuard) => request<{ ok: true; topicLimit: OperatorDomainLimit }>(`${base}/workspaces/${id(workspaceId)}/topic-limit`, { method: 'PUT', body: { limit: input.limit, ...why(input) }, idempotencyKey: guard.idempotencyKey }),
   relayReplies: (workspaceId: string, input: OperatorWhy & { enabled: boolean }, guard: OperatorGuard) => request<{ ok: true; relayRepliesEnabled: boolean }>(`${base}/workspaces/${id(workspaceId)}/relay-replies`, { method: 'PUT', body: { enabled: input.enabled, ...why(input) }, idempotencyKey: guard.idempotencyKey }),
   ownMx: (workspaceId: string, input: OperatorWhy & { enabled: boolean }, guard: OperatorGuard) => request<{ ok: true; ownMxEnabled: boolean }>(`${base}/workspaces/${id(workspaceId)}/own-mx`, { method: 'PUT', body: { enabled: input.enabled, ...why(input) }, idempotencyKey: guard.idempotencyKey }),
   releaseCampaign: (campaignId: string, input: OperatorWhy, guard: OperatorGuard) => write(`/campaigns/${id(campaignId)}/release`, 'POST', why(input), guard),

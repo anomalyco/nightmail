@@ -4,10 +4,20 @@ import type { Actor, Ctx, DbExecutor, Runtime } from '../core/types.js';
 
 export { sendersRoute } from './paths.js';
 
-/** What a key bound to a child sender (api_keys.sender_id) reaches: sending now, as that child. app.ts refuses it the rest. */
-export const senderKeyRoute = (method: string, path: string) => method.toUpperCase() === 'POST' && (path === '/v1/emails/send' || path === '/v1/emails/batch');
+const SENDER_KEY_GET = /^\/v1\/(?:emails(?:\/[^/]+(?:\/(?:events|content))?)?|attachments\/[^/]+(?:\/content)?)$/;
+const SENDER_KEY_POST = new Set(['/v1/emails/send', '/v1/emails/batch', '/v1/attachments', '/v1/attachments/upload']);
+const SENDER_KEY_DELETE = /^\/v1\/attachments\/[^/]+$/;
+/** What a key bound to a child sender (api_keys.sender_id) reaches: sending, reading its own sent mail/events/content
+ *  (with read permission), and uploading/reading/deleting its own attachments. app.ts and mailboxAuth refuse the rest. */
+export const senderKeyRoute = (method: string, path: string) => {
+  const verb = method.toUpperCase();
+  if (verb === 'POST') return SENDER_KEY_POST.has(path);
+  if (verb === 'GET') return SENDER_KEY_GET.test(path);
+  if (verb === 'DELETE') return SENDER_KEY_DELETE.test(path);
+  return false;
+};
 export const senderKeyRefusal = (senderId: string) => new ApiError(403, 'SENDER_KEY_RESTRICTED',
-  `This key belongs to sender ${senderId}: it only sends (POST /v1/emails/send and /v1/emails/batch), as that sender and from its domains. Use a workspace key for anything else.`);
+  `This key belongs to sender ${senderId}: it only reaches that sender’s sends, sent emails, events and attachments. Use a workspace key for anything else.`);
 
 /** What a strict request schema answered for senderId before it was a field (app.ts invalidFields), while senders are off. */
 export const unknownSenderField = () => Object.assign(new ApiError(422, 'VALIDATION_FAILED', 'Request fields are invalid: senderId is not a supported field.', 'senderId'), { logField: '' });
@@ -17,21 +27,19 @@ export const unknownSenderField = () => Object.assign(new ApiError(422, 'VALIDAT
  * send_admission): a key bound to a child sends as that child, and a workspace key names one with senderId (the root's
  * ID, or none, is the root). A send through a child can be scheduled, and is released as that child at its time
  * (sending/scheduled.ts); a workspace key may also track a conversation (replyAddressId) with an explicit senderId, while
- * a child-sender key stays isolated from workspace mailboxes. A child's key sends no attachments: it can't upload
- * one, and any it named would be the workspace's (sending/front-door.ts visibleAssets reads a key without sender domains
- * as one that sees them all).
+ * a child-sender key stays isolated from workspace mailboxes. A child's key (a.senderBound) only sees and sends
+ * attachments uploaded for its own sender_id (sending/schemas.ts scopedAttachment, sending/front-door.ts visibleAssets).
  */
-export async function sendThrough(c: Ctx, a: Actor, senderId: string | undefined, later: { scheduled: boolean; tracked: boolean }, attachments: boolean) {
+export async function sendThrough(c: Ctx, a: Actor, senderId: string | undefined, later: { scheduled: boolean; tracked: boolean }, _attachments = false) {
   if (!c.env.config.senders) {
     if (senderId !== undefined) throw unknownSenderField();
-    if (a.senderId && later.tracked) throw new ApiError(422, 'SENDER_SEND_UNSUPPORTED',
+    if ((a.senderBound || a.senderId) && later.tracked) throw new ApiError(422, 'SENDER_SEND_UNSUPPORTED',
       'A tracked conversation (replyAddressId) cannot be sent with a child-sender key. Use a workspace key with senderId.', 'replyAddressId');
     return;
   }
-  const boundKey = !!a.senderId;
+  const boundKey = !!(a.senderBound || a.senderId);
   if (a.senderId) {
     if (senderId !== undefined && senderId !== a.senderId) throw new ApiError(403, 'SENDER_KEY_RESTRICTED', `This key sends only as sender ${a.senderId}.`, 'senderId');
-    if (attachments) throw new ApiError(403, 'SENDER_KEY_RESTRICTED', `This key belongs to sender ${a.senderId}: it sends without attachments. Send attachments as the sender with a workspace key (senderId).`, 'attachments');
   } else if (senderId !== undefined) {
     const { rows: [row] } = await c.env.db.execute<{ child: boolean }>(sql`SELECT parent_id IS NOT NULL AS child FROM senders WHERE workspace_id = ${a.workspaceId} AND id = ${senderId}`);
     if (!row) throw new ApiError(404, 'NOT_FOUND', 'Sender was not found.', 'senderId');

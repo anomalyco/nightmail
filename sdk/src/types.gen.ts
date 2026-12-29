@@ -375,7 +375,7 @@ export type ApiKey = {
         client: string | null;
     } | null;
     /**
-     * Only on a key made for a child sender (createApiKey senderId): it only sends, as that sender and from its domains.
+     * Only on a key made for a child sender (createApiKey senderId): scoped strictly to that sender’s sends, sent emails, events and attachments.
      */
     senderId?: string;
 };
@@ -399,7 +399,7 @@ export type CreateApiKey = {
      */
     expiresAt?: string | null;
     /**
-     * A child sender (listSenders): the key then only sends (POST /v1/emails/send and /batch), always as that sender and only from the domains assigned to it, and is refused everything else. Takes no permissions but send, no domains and no access. Only where senders are enabled.
+     * A child sender (listSenders): scopes the key strictly to that sender and its assigned domains. Accepts permissions from ["send", "read"] (defaults to ["send"]; never "manage"), and no domains or access. With send it sends and uploads/deletes its own attachments; with read it reads only that sender’s sent emails, events, content and attachments. Only where senders are enabled.
      */
     senderId?: string;
 };
@@ -738,19 +738,40 @@ export type Contact = {
     updatedAt: string;
 };
 
+/**
+ * Optional initial marketing consent decision (records a consent audit row and contact.subscription_changed event when status changes). Requires evidence when status is subscribed. Never lifts delivery suppression, and never overrides a prior unsubscribe without confirmResubscribe: true (createContact returns 409 RESUBSCRIBE_CONFIRMATION_REQUIRED; upsertContacts leaves that contact unsubscribed).
+ */
+export type ContactConsentInput = {
+    status: 'subscribed' | 'unsubscribed';
+    /**
+     * How this person agreed to marketing email, for example "Opted in at checkout". Required when status is subscribed. Stored with the consent audit record.
+     */
+    evidence?: string;
+    /**
+     * Where the decision was collected. Defaults to the caller credential kind (api, dashboard, mcp or agent-token).
+     */
+    source?: string;
+    policyVersion?: string;
+    occurredAt?: string;
+    /**
+     * Must be true to replace a prior opt-out (unsubscribed) with subscribed, with an occurredAt newer than the prior decision.
+     */
+    confirmResubscribe?: boolean;
+};
+
 export type BatchUpsertContactsResult = {
     data: Array<Contact>;
     created: number;
     updated: number;
     /**
-     * Contacts skipped because their address belongs to a deleted retained-consent record.
+     * Contacts skipped without creating or updating a row (0; soft-deleted contacts are restored while keeping consent and suppression).
      */
     skipped: number;
 };
 
 export type BatchUpsertContactsInput = {
     /**
-     * Up to 1000 contacts to create or update by email. Duplicate emails in the same request keep the last entry. Never changes consent or suppression, and never restores a deleted contact.
+     * Up to 1000 contacts to create, update, or restore by email. Duplicate emails in the same request keep the last entry. Soft-deleted contacts are restored while preserving their existing consent, suppression, and topic opt-outs. Never lifts suppression; consent changes only when an entry supplies consent.
      */
     contacts: Array<{
         email: string;
@@ -765,6 +786,7 @@ export type BatchUpsertContactsInput = {
          * Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission. A contact on more than 200 lists is not replaced this way (409 CONTACT_LISTS_TOO_MANY): use addListMembers and removeListMember.
          */
         listIds?: Array<string>;
+        consent?: ContactConsentInput;
     }>;
 };
 
@@ -2210,9 +2232,9 @@ export type SendEmailInput = {
     from: string;
     fromName?: string;
     to: string | Array<string>;
-    cc?: Array<string>;
-    bcc?: Array<string>;
-    replyTo?: Array<string>;
+    cc?: string | Array<string>;
+    bcc?: string | Array<string>;
+    replyTo?: string | Array<string>;
     /**
      * Usually omitted: hosted Nightmail sends from the region bound to the sender domain, and a different value fails with SENDER_REGION_MISMATCH. Self-hosted installations default to their default region.
      */
@@ -2242,12 +2264,16 @@ export type SendEmailInput = {
     attachments?: Array<string>;
     tracking?: boolean;
     /**
-     * Extra MIME headers, 8 KB total. The 15-header limit includes generated headers (two for marketing and any mailbox threading headers). Any name is allowed except headers Nightmail controls: From, Sender, Reply-To, Return-Path, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version, Content-*, DKIM-*, ARC-*, Authentication-Results, Received*, Resent-*, X-SES-*, List-Unsubscribe*, Auto-Submitted, and reply, receipt, trace and transport headers (Mail-Reply-To, Mail-Followup-To, Followup-To, Disposition-Notification-*, Return-Receipt-To, Errors-To, Bounces-To, Delivered-To, X-Original-To, DomainKey-*, Feedback-ID, TLS-Required, BIMI-*, Autocrypt*, OpenPGP). In-Reply-To and References must be <id@domain> Message-IDs and thread the message in the recipient's mail client.
+     * Extra MIME headers, 8 KB total. The 15-header limit includes generated headers (two for marketing or unsubscribe, one for autoSubmitted, and any mailbox threading headers). Any name is allowed except headers Nightmail controls: From, Sender, Reply-To, Return-Path, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version, Content-*, DKIM-*, ARC-*, Authentication-Results, Received*, Resent-*, X-SES-*, List-Unsubscribe*, Auto-Submitted (use autoSubmitted), and reply, receipt, trace and transport headers (Mail-Reply-To, Mail-Followup-To, Followup-To, Disposition-Notification-*, Return-Receipt-To, Errors-To, Bounces-To, Delivered-To, X-Original-To, DomainKey-*, Feedback-ID, TLS-Required, BIMI-*, Autocrypt*, OpenPGP). In-Reply-To and References must be <id@domain> Message-IDs and thread the message in the recipient's mail client.
      */
     headers?: Array<{
         name: string;
         value: string;
     }>;
+    /**
+     * Adds an RFC 3834 Auto-Submitted header so other automated systems do not reply to this message. Counts toward the 15-header limit.
+     */
+    autoSubmitted?: 'auto-generated' | 'auto-replied';
     /**
      * kind transactional only (422 UNSUBSCRIBE_REQUIRES_TRANSACTIONAL on marketing, where Nightmail manages unsubscribe headers). Writes List-Unsubscribe and List-Unsubscribe-Post: List-Unsubscribe=One-Click headers for apps managing their own notification opt-outs.
      */
@@ -2322,9 +2348,9 @@ export type BatchSendEmailItem = {
     from: string;
     fromName?: string;
     to: string | Array<string>;
-    cc?: Array<string>;
-    bcc?: Array<string>;
-    replyTo?: Array<string>;
+    cc?: string | Array<string>;
+    bcc?: string | Array<string>;
+    replyTo?: string | Array<string>;
     /**
      * Usually omitted: hosted Nightmail sends from the region bound to the sender domain, and a different value fails with SENDER_REGION_MISMATCH. Self-hosted installations default to their default region.
      */
@@ -2354,12 +2380,16 @@ export type BatchSendEmailItem = {
     attachments?: Array<string>;
     tracking?: boolean;
     /**
-     * Extra MIME headers, 8 KB total. The 15-header limit includes generated headers (two for marketing and any mailbox threading headers). Any name is allowed except headers Nightmail controls: From, Sender, Reply-To, Return-Path, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version, Content-*, DKIM-*, ARC-*, Authentication-Results, Received*, Resent-*, X-SES-*, List-Unsubscribe*, Auto-Submitted, and reply, receipt, trace and transport headers (Mail-Reply-To, Mail-Followup-To, Followup-To, Disposition-Notification-*, Return-Receipt-To, Errors-To, Bounces-To, Delivered-To, X-Original-To, DomainKey-*, Feedback-ID, TLS-Required, BIMI-*, Autocrypt*, OpenPGP). In-Reply-To and References must be <id@domain> Message-IDs and thread the message in the recipient's mail client.
+     * Extra MIME headers, 8 KB total. The 15-header limit includes generated headers (two for marketing or unsubscribe, one for autoSubmitted, and any mailbox threading headers). Any name is allowed except headers Nightmail controls: From, Sender, Reply-To, Return-Path, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version, Content-*, DKIM-*, ARC-*, Authentication-Results, Received*, Resent-*, X-SES-*, List-Unsubscribe*, Auto-Submitted (use autoSubmitted), and reply, receipt, trace and transport headers (Mail-Reply-To, Mail-Followup-To, Followup-To, Disposition-Notification-*, Return-Receipt-To, Errors-To, Bounces-To, Delivered-To, X-Original-To, DomainKey-*, Feedback-ID, TLS-Required, BIMI-*, Autocrypt*, OpenPGP). In-Reply-To and References must be <id@domain> Message-IDs and thread the message in the recipient's mail client.
      */
     headers?: Array<{
         name: string;
         value: string;
     }>;
+    /**
+     * Adds an RFC 3834 Auto-Submitted header so other automated systems do not reply to this message. Counts toward the 15-header limit.
+     */
+    autoSubmitted?: 'auto-generated' | 'auto-replied';
     /**
      * kind transactional only (422 UNSUBSCRIBE_REQUIRES_TRANSACTIONAL on marketing, where Nightmail manages unsubscribe headers). Writes List-Unsubscribe and List-Unsubscribe-Post: List-Unsubscribe=One-Click headers for apps managing their own notification opt-outs.
      */
@@ -3943,7 +3973,7 @@ export type DomainPage = {
     data: Array<DomainReadiness>;
     nextCursor: string | null;
     /**
-     * Hosted only, and only for credentials without domain restrictions. Absent when the workspace sends through its own AWS account, which has no domain total. Adding a domain past the limit fails with DOMAIN_LIMIT_REACHED; at most 10 (or 10% of the workspace domain limit, capped at 100) may be unproven at once.
+     * Hosted only, and only for credentials without domain restrictions. Absent when the workspace sends through its own AWS account, which has no domain total. Adding a domain past the limit fails with DOMAIN_LIMIT_REACHED; at most 10 (or 10% of the workspace domain limit, capped at 100; 100 on a bring-your-own AWS account) may be unproven at once.
      */
     quota?: {
         /**
@@ -7120,7 +7150,7 @@ export type CreateInboundThread = {
     attachments?: Array<InboundAttachmentInput>;
     replyTo?: Array<string>;
     /**
-     * Extra MIME headers, 8 KB total. The 15-header limit includes generated headers (two for marketing and any mailbox threading headers). Any name is allowed except headers Nightmail controls: From, Sender, Reply-To, Return-Path, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version, Content-*, DKIM-*, ARC-*, Authentication-Results, Received*, Resent-*, X-SES-*, List-Unsubscribe*, Auto-Submitted, and reply, receipt, trace and transport headers (Mail-Reply-To, Mail-Followup-To, Followup-To, Disposition-Notification-*, Return-Receipt-To, Errors-To, Bounces-To, Delivered-To, X-Original-To, DomainKey-*, Feedback-ID, TLS-Required, BIMI-*, Autocrypt*, OpenPGP). In-Reply-To and References must be <id@domain> Message-IDs and thread the message in the recipient's mail client.
+     * Extra MIME headers, 8 KB total. The 15-header limit includes generated headers (two for marketing or unsubscribe, one for autoSubmitted, and any mailbox threading headers). Any name is allowed except headers Nightmail controls: From, Sender, Reply-To, Return-Path, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version, Content-*, DKIM-*, ARC-*, Authentication-Results, Received*, Resent-*, X-SES-*, List-Unsubscribe*, Auto-Submitted (use autoSubmitted), and reply, receipt, trace and transport headers (Mail-Reply-To, Mail-Followup-To, Followup-To, Disposition-Notification-*, Return-Receipt-To, Errors-To, Bounces-To, Delivered-To, X-Original-To, DomainKey-*, Feedback-ID, TLS-Required, BIMI-*, Autocrypt*, OpenPGP). In-Reply-To and References must be <id@domain> Message-IDs and thread the message in the recipient's mail client.
      */
     headers?: Array<{
         name: string;
@@ -7169,7 +7199,7 @@ export type ReplyToInboundThread = {
     attachments?: Array<InboundAttachmentInput>;
     replyTo?: Array<string>;
     /**
-     * Extra MIME headers, 8 KB total. The 15-header limit includes generated headers (two for marketing and any mailbox threading headers). Any name is allowed except headers Nightmail controls: From, Sender, Reply-To, Return-Path, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version, Content-*, DKIM-*, ARC-*, Authentication-Results, Received*, Resent-*, X-SES-*, List-Unsubscribe*, Auto-Submitted, and reply, receipt, trace and transport headers (Mail-Reply-To, Mail-Followup-To, Followup-To, Disposition-Notification-*, Return-Receipt-To, Errors-To, Bounces-To, Delivered-To, X-Original-To, DomainKey-*, Feedback-ID, TLS-Required, BIMI-*, Autocrypt*, OpenPGP). In-Reply-To and References must be <id@domain> Message-IDs and thread the message in the recipient's mail client.
+     * Extra MIME headers, 8 KB total. The 15-header limit includes generated headers (two for marketing or unsubscribe, one for autoSubmitted, and any mailbox threading headers). Any name is allowed except headers Nightmail controls: From, Sender, Reply-To, Return-Path, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version, Content-*, DKIM-*, ARC-*, Authentication-Results, Received*, Resent-*, X-SES-*, List-Unsubscribe*, Auto-Submitted (use autoSubmitted), and reply, receipt, trace and transport headers (Mail-Reply-To, Mail-Followup-To, Followup-To, Disposition-Notification-*, Return-Receipt-To, Errors-To, Bounces-To, Delivered-To, X-Original-To, DomainKey-*, Feedback-ID, TLS-Required, BIMI-*, Autocrypt*, OpenPGP). In-Reply-To and References must be <id@domain> Message-IDs and thread the message in the recipient's mail client.
      */
     headers?: Array<{
         name: string;
@@ -8259,7 +8289,7 @@ export type CreateSender = {
      */
     clientReference?: string;
     /**
-     * Recipients it may send to in any rolling 24 hours. The children’s limits together may not exceed the workspace’s own daily limit when it has one (409 SENDER_LIMIT_EXCEEDS_WORKSPACE).
+     * Per-sender ceiling on recipients in any rolling 24 hours (at most the workspace’s own daily limit when it has one, 409 SENDER_LIMIT_EXCEEDS_WORKSPACE). Not a reservation: children’s limits may sum above the workspace’s daily limit, and the workspace’s own daily, hourly and standing limits always cap total sends across all senders.
      */
     dailyLimit: number;
     /**
@@ -8279,7 +8309,7 @@ export type UpdateSender = {
      */
     clientReference?: string | null;
     /**
-     * Recipients it may send to in any rolling 24 hours. The children’s limits together may not exceed the workspace’s own daily limit when it has one (409 SENDER_LIMIT_EXCEEDS_WORKSPACE).
+     * Per-sender ceiling on recipients in any rolling 24 hours (at most the workspace’s own daily limit when it has one, 409 SENDER_LIMIT_EXCEEDS_WORKSPACE). Not a reservation: children’s limits may sum above the workspace’s daily limit, and the workspace’s own daily, hourly and standing limits always cap total sends across all senders.
      */
     dailyLimit?: number;
     /**
@@ -8290,6 +8320,19 @@ export type UpdateSender = {
      * Domains of this workspace (domain names, as createDomain added them) assigned to it: their mail then goes only through it. Replaces what it had; a domain assigned to another child is refused (409 DOMAIN_ASSIGNED).
      */
     domains?: Array<string>;
+};
+
+export type DeletedSender = {
+    id: string;
+    deleted: true;
+    /**
+     * Active API keys bound to this sender that were revoked.
+     */
+    revokedKeys: number;
+    /**
+     * Queued or scheduled emails canceled when force=true was passed.
+     */
+    canceledEmails: number;
 };
 
 export type BindMcpConnectionData = {
@@ -9962,6 +10005,7 @@ export type CreateContactData = {
          * Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission. A contact on more than 200 lists is not replaced this way (409 CONTACT_LISTS_TOO_MANY): use addListMembers and removeListMember.
          */
         listIds?: Array<string>;
+        consent?: ContactConsentInput;
     };
     path?: never;
     query?: never;
@@ -11582,6 +11626,12 @@ export type PreviewContactImportData = {
             firstName?: string;
             plan?: string;
             country?: string;
+            /**
+             * Optional map of custom contact property name to CSV column header (at most 50 mapped properties total, counting firstName, plan and country). Empty cells are omitted; non-empty values are stored as trimmed strings (at most 2,000 characters each, 16 KiB of JSON per row).
+             */
+            properties?: {
+                [key: string]: string;
+            };
         };
     };
     path?: never;
@@ -31929,6 +31979,78 @@ export type CreateSenderResponses = {
 };
 
 export type CreateSenderResponse = CreateSenderResponses[keyof CreateSenderResponses];
+
+export type DeleteSenderData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: {
+        /**
+         * true cancels up to 5,000 queued or scheduled emails for this sender before deleting it. Active or resumable campaigns and attempting or acceptance_unknown emails are still refused.
+         */
+        force?: 'true' | 'false';
+    };
+    url: '/v1/senders/{id}';
+};
+
+export type DeleteSenderErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type DeleteSenderError = DeleteSenderErrors[keyof DeleteSenderErrors];
+
+export type DeleteSenderResponses = {
+    /**
+     * Success
+     */
+    200: DeletedSender;
+};
+
+export type DeleteSenderResponse = DeleteSenderResponses[keyof DeleteSenderResponses];
 
 export type GetSenderData = {
     body?: never;

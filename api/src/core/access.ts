@@ -170,7 +170,7 @@ export function admits(guard: () => unknown) {
 // Received mail a Nightmail credential can read: dashboard members read addressed mail; unrestricted manage credentials read
 // the whole workspace; everything else reads none. Used by mailboxAuth, the unified logs and the MCP listing.
 export function actorMailAccess(actor: Actor): MailboxAccess | null {
-  if (actor.domains.length) return null;
+  if (actor.domains.length || actor.senderBound) return null;
   if (actor.role === 'member' && actor.credential === 'dashboard') return { keyId: actor.keyId, workspaceId: actor.workspaceId, admin: false, mailboxIds: null, permissions: ['read', 'send'] };
   if (!actor.permissions.includes('manage')) return null;
   return { keyId: actor.keyId, workspaceId: actor.workspaceId, admin: true, mailboxIds: null, permissions: ['read', 'send', 'modify'] };

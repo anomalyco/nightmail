@@ -587,7 +587,7 @@ async function trackedMessage(runtime: Runtime, tx: DbExecutor, actor: Actor, ma
     resolveSender: false,
     mailbox, actor, scope, from: input.from.toLowerCase(), fromName: input.fromName, to: Array.isArray(input.to) ? input.to : [input.to], cc: input.cc, bcc: input.bcc, replyTo: input.replyTo,
     region: input.region, tracking: input.tracking, screen: input.screen, subject: input.subject, text: input.text, html: input.html,
-    attachments: files, inReplyTo, references, headers: rest,
+    attachments: files, inReplyTo, references, headers: rest, autoSubmitted: input.autoSubmitted,
   };
 }
 /** A tracked send's classifier verdicts, asked before its transaction (prescreenMailboxSend); undefined when they can't

@@ -51,6 +51,9 @@ export interface Actor {
   /** The child sender this request sends as (senders/gate.ts sendThrough): its key's (api_keys.sender_id), or the senderId a
    *  workspace key named. Unset for the root. */
   senderId?: string;
+  /** True only when the credential itself is bound to a child sender (api_keys.sender_id), never when a workspace key
+   *  passes senderId on a send: restricts attachment and email reads/writes strictly to that sender. */
+  senderBound?: true;
   // Number of emails queued per region, for a bounded post-commit wake.
   dispatchTargets?: Map<string, { count: number; priority: boolean }>;
   dispatchAccount?: { aws_account_id: string; kind: ReadyConnection['kind']; maxSendRate?: number };
@@ -315,7 +318,7 @@ export type SupportScope = { userId: string; contentWorkspaceId: string | null;
 export type AccountRequestMetrics = { discoveryCacheHit?: boolean; parRequests?: number; tokenRequests?: number };
 /** How long named steps of a request took: its log line's `timings` and its Server-Timing header (app.ts). */
 export type ServerTimings = { name: string; durationMs: number }[];
-export type AppEnv = { Bindings: Runtime; Variables: { actor: Actor; boundedBody?: boolean; importLease?: import('./isolate-memory.js').MemoryLease; importLeaseTransferred?: boolean; requestId: string; serverTimings: ServerTimings; mailboxAccess?: MailboxAccess;
+export type AppEnv = { Bindings: Runtime; Variables: { actor: Actor; boundedBody?: boolean; boundedBodyBytes?: number; importLease?: import('./isolate-memory.js').MemoryLease; importLeaseBytes?: number; importLeaseTransferred?: boolean; requestId: string; serverTimings: ServerTimings; mailboxAccess?: MailboxAccess;
   /** Elapsed time asleep between long-poll reads; queries and reauthorization are active request time. */
   pollWaitMs?: number;
   accountRequestMetrics?: AccountRequestMetrics;

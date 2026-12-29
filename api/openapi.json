@@ -949,7 +949,7 @@
           },
           "senderId": {
             "type": "string",
-            "description": "Only on a key made for a child sender (createApiKey senderId): it only sends, as that sender and from its domains."
+            "description": "Only on a key made for a child sender (createApiKey senderId): scoped strictly to that sender’s sends, sent emails, events and attachments."
           }
         },
         "required": [
@@ -1015,7 +1015,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 120,
-            "description": "A child sender (listSenders): the key then only sends (POST /v1/emails/send and /batch), always as that sender and only from the domains assigned to it, and is refused everything else. Takes no permissions but send, no domains and no access. Only where senders are enabled."
+            "description": "A child sender (listSenders): scopes the key strictly to that sender and its assigned domains. Accepts permissions from [\"send\", \"read\"] (defaults to [\"send\"]; never \"manage\"), and no domains or access. With send it sends and uploads/deletes its own attachments; with read it reads only that sender’s sent emails, events, content and attachments. Only where senders are enabled."
           }
         },
         "required": [
@@ -1958,6 +1958,49 @@
           "updatedAt"
         ]
       },
+      "ContactConsentInput": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "subscribed",
+              "unsubscribed"
+            ]
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "How this person agreed to marketing email, for example \"Opted in at checkout\". Required when status is subscribed. Stored with the consent audit record."
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Where the decision was collected. Defaults to the caller credential kind (api, dashboard, mcp or agent-token)."
+          },
+          "policyVersion": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "occurredAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "confirmResubscribe": {
+            "type": "boolean",
+            "default": false,
+            "description": "Must be true to replace a prior opt-out (unsubscribed) with subscribed, with an occurredAt newer than the prior decision."
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false,
+        "description": "Optional initial marketing consent decision (records a consent audit row and contact.subscription_changed event when status changes). Requires evidence when status is subscribed. Never lifts delivery suppression, and never overrides a prior unsubscribe without confirmResubscribe: true (createContact returns 409 RESUBSCRIBE_CONFIRMATION_REQUIRED; upsertContacts leaves that contact unsubscribed)."
+      },
       "BatchUpsertContactsResult": {
         "type": "object",
         "properties": {
@@ -1975,7 +2018,7 @@
           },
           "skipped": {
             "type": "integer",
-            "description": "Contacts skipped because their address belongs to a deleted retained-consent record."
+            "description": "Contacts skipped without creating or updating a row (0; soft-deleted contacts are restored while keeping consent and suppression)."
           }
         },
         "required": [
@@ -2034,6 +2077,9 @@
                   },
                   "maxItems": 200,
                   "description": "Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission. A contact on more than 200 lists is not replaced this way (409 CONTACT_LISTS_TOO_MANY): use addListMembers and removeListMember."
+                },
+                "consent": {
+                  "$ref": "#/components/schemas/ContactConsentInput"
                 }
               },
               "required": [
@@ -2043,7 +2089,7 @@
             },
             "minItems": 1,
             "maxItems": 1000,
-            "description": "Up to 1000 contacts to create or update by email. Duplicate emails in the same request keep the last entry. Never changes consent or suppression, and never restores a deleted contact."
+            "description": "Up to 1000 contacts to create, update, or restore by email. Duplicate emails in the same request keep the last entry. Soft-deleted contacts are restored while preserving their existing consent, suppression, and topic opt-outs. Never lifts suppression; consent changes only when an entry supplies consent."
           }
         },
         "required": [
@@ -4952,33 +4998,60 @@
             ]
           },
           "cc": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "maxLength": 254,
-              "pattern": "^[\\x21-\\x7e]+$"
-            },
-            "maxItems": 49,
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 254,
+                "pattern": "^[\\x21-\\x7e]+$"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 254,
+                  "pattern": "^[\\x21-\\x7e]+$"
+                },
+                "maxItems": 49
+              }
+            ],
             "default": []
           },
           "bcc": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "maxLength": 254,
-              "pattern": "^[\\x21-\\x7e]+$"
-            },
-            "maxItems": 49,
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 254,
+                "pattern": "^[\\x21-\\x7e]+$"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 254,
+                  "pattern": "^[\\x21-\\x7e]+$"
+                },
+                "maxItems": 49
+              }
+            ],
             "default": []
           },
           "replyTo": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "maxLength": 254,
-              "pattern": "^[\\x21-\\x7e]+$"
-            },
-            "maxItems": 10,
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 254,
+                "pattern": "^[\\x21-\\x7e]+$"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 254,
+                  "pattern": "^[\\x21-\\x7e]+$"
+                },
+                "maxItems": 10
+              }
+            ],
             "default": []
           },
           "region": {
@@ -5072,7 +5145,15 @@
               "additionalProperties": false
             },
             "maxItems": 15,
-            "description": "Extra MIME headers, 8 KB total. The 15-header limit includes generated headers (two for marketing and any mailbox threading headers). Any name is allowed except headers Nightmail controls: From, Sender, Reply-To, Return-Path, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version, Content-*, DKIM-*, ARC-*, Authentication-Results, Received*, Resent-*, X-SES-*, List-Unsubscribe*, Auto-Submitted, and reply, receipt, trace and transport headers (Mail-Reply-To, Mail-Followup-To, Followup-To, Disposition-Notification-*, Return-Receipt-To, Errors-To, Bounces-To, Delivered-To, X-Original-To, DomainKey-*, Feedback-ID, TLS-Required, BIMI-*, Autocrypt*, OpenPGP). In-Reply-To and References must be <id@domain> Message-IDs and thread the message in the recipient's mail client."
+            "description": "Extra MIME headers, 8 KB total. The 15-header limit includes generated headers (two for marketing or unsubscribe, one for autoSubmitted, and any mailbox threading headers). Any name is allowed except headers Nightmail controls: From, Sender, Reply-To, Return-Path, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version, Content-*, DKIM-*, ARC-*, Authentication-Results, Received*, Resent-*, X-SES-*, List-Unsubscribe*, Auto-Submitted (use autoSubmitted), and reply, receipt, trace and transport headers (Mail-Reply-To, Mail-Followup-To, Followup-To, Disposition-Notification-*, Return-Receipt-To, Errors-To, Bounces-To, Delivered-To, X-Original-To, DomainKey-*, Feedback-ID, TLS-Required, BIMI-*, Autocrypt*, OpenPGP). In-Reply-To and References must be <id@domain> Message-IDs and thread the message in the recipient's mail client."
+          },
+          "autoSubmitted": {
+            "type": "string",
+            "enum": [
+              "auto-generated",
+              "auto-replied"
+            ],
+            "description": "Adds an RFC 3834 Auto-Submitted header so other automated systems do not reply to this message. Counts toward the 15-header limit."
           },
           "unsubscribe": {
             "type": "object",
@@ -5239,33 +5320,60 @@
             ]
           },
           "cc": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "maxLength": 254,
-              "pattern": "^[\\x21-\\x7e]+$"
-            },
-            "maxItems": 49,
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 254,
+                "pattern": "^[\\x21-\\x7e]+$"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 254,
+                  "pattern": "^[\\x21-\\x7e]+$"
+                },
+                "maxItems": 49
+              }
+            ],
             "default": []
           },
           "bcc": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "maxLength": 254,
-              "pattern": "^[\\x21-\\x7e]+$"
-            },
-            "maxItems": 49,
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 254,
+                "pattern": "^[\\x21-\\x7e]+$"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 254,
+                  "pattern": "^[\\x21-\\x7e]+$"
+                },
+                "maxItems": 49
+              }
+            ],
             "default": []
           },
           "replyTo": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "maxLength": 254,
-              "pattern": "^[\\x21-\\x7e]+$"
-            },
-            "maxItems": 10,
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 254,
+                "pattern": "^[\\x21-\\x7e]+$"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 254,
+                  "pattern": "^[\\x21-\\x7e]+$"
+                },
+                "maxItems": 10
+              }
+            ],
             "default": []
           },
           "region": {
@@ -5359,7 +5467,15 @@
               "additionalProperties": false
             },
             "maxItems": 15,
-            "description": "Extra MIME headers, 8 KB total. The 15-header limit includes generated headers (two for marketing and any mailbox threading headers). Any name is allowed except headers Nightmail controls: From, Sender, Reply-To, Return-Path, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version, Content-*, DKIM-*, ARC-*, Authentication-Results, Received*, Resent-*, X-SES-*, List-Unsubscribe*, Auto-Submitted, and reply, receipt, trace and transport headers (Mail-Reply-To, Mail-Followup-To, Followup-To, Disposition-Notification-*, Return-Receipt-To, Errors-To, Bounces-To, Delivered-To, X-Original-To, DomainKey-*, Feedback-ID, TLS-Required, BIMI-*, Autocrypt*, OpenPGP). In-Reply-To and References must be <id@domain> Message-IDs and thread the message in the recipient's mail client."
+            "description": "Extra MIME headers, 8 KB total. The 15-header limit includes generated headers (two for marketing or unsubscribe, one for autoSubmitted, and any mailbox threading headers). Any name is allowed except headers Nightmail controls: From, Sender, Reply-To, Return-Path, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version, Content-*, DKIM-*, ARC-*, Authentication-Results, Received*, Resent-*, X-SES-*, List-Unsubscribe*, Auto-Submitted (use autoSubmitted), and reply, receipt, trace and transport headers (Mail-Reply-To, Mail-Followup-To, Followup-To, Disposition-Notification-*, Return-Receipt-To, Errors-To, Bounces-To, Delivered-To, X-Original-To, DomainKey-*, Feedback-ID, TLS-Required, BIMI-*, Autocrypt*, OpenPGP). In-Reply-To and References must be <id@domain> Message-IDs and thread the message in the recipient's mail client."
+          },
+          "autoSubmitted": {
+            "type": "string",
+            "enum": [
+              "auto-generated",
+              "auto-replied"
+            ],
+            "description": "Adds an RFC 3834 Auto-Submitted header so other automated systems do not reply to this message. Counts toward the 15-header limit."
           },
           "unsubscribe": {
             "type": "object",
@@ -9610,7 +9726,7 @@
               "used",
               "limit"
             ],
-            "description": "Hosted only, and only for credentials without domain restrictions. Absent when the workspace sends through its own AWS account, which has no domain total. Adding a domain past the limit fails with DOMAIN_LIMIT_REACHED; at most 10 (or 10% of the workspace domain limit, capped at 100) may be unproven at once."
+            "description": "Hosted only, and only for credentials without domain restrictions. Absent when the workspace sends through its own AWS account, which has no domain total. Adding a domain past the limit fails with DOMAIN_LIMIT_REACHED; at most 10 (or 10% of the workspace domain limit, capped at 100; 100 on a bring-your-own AWS account) may be unproven at once."
           }
         },
         "required": [
@@ -18753,7 +18869,7 @@
             },
             "maxItems": 15,
             "default": [],
-            "description": "Extra MIME headers, 8 KB total. The 15-header limit includes generated headers (two for marketing and any mailbox threading headers). Any name is allowed except headers Nightmail controls: From, Sender, Reply-To, Return-Path, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version, Content-*, DKIM-*, ARC-*, Authentication-Results, Received*, Resent-*, X-SES-*, List-Unsubscribe*, Auto-Submitted, and reply, receipt, trace and transport headers (Mail-Reply-To, Mail-Followup-To, Followup-To, Disposition-Notification-*, Return-Receipt-To, Errors-To, Bounces-To, Delivered-To, X-Original-To, DomainKey-*, Feedback-ID, TLS-Required, BIMI-*, Autocrypt*, OpenPGP). In-Reply-To and References must be <id@domain> Message-IDs and thread the message in the recipient's mail client."
+            "description": "Extra MIME headers, 8 KB total. The 15-header limit includes generated headers (two for marketing or unsubscribe, one for autoSubmitted, and any mailbox threading headers). Any name is allowed except headers Nightmail controls: From, Sender, Reply-To, Return-Path, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version, Content-*, DKIM-*, ARC-*, Authentication-Results, Received*, Resent-*, X-SES-*, List-Unsubscribe*, Auto-Submitted (use autoSubmitted), and reply, receipt, trace and transport headers (Mail-Reply-To, Mail-Followup-To, Followup-To, Disposition-Notification-*, Return-Receipt-To, Errors-To, Bounces-To, Delivered-To, X-Original-To, DomainKey-*, Feedback-ID, TLS-Required, BIMI-*, Autocrypt*, OpenPGP). In-Reply-To and References must be <id@domain> Message-IDs and thread the message in the recipient's mail client."
           },
           "autoSubmitted": {
             "type": "string",
@@ -18935,7 +19051,7 @@
             },
             "maxItems": 15,
             "default": [],
-            "description": "Extra MIME headers, 8 KB total. The 15-header limit includes generated headers (two for marketing and any mailbox threading headers). Any name is allowed except headers Nightmail controls: From, Sender, Reply-To, Return-Path, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version, Content-*, DKIM-*, ARC-*, Authentication-Results, Received*, Resent-*, X-SES-*, List-Unsubscribe*, Auto-Submitted, and reply, receipt, trace and transport headers (Mail-Reply-To, Mail-Followup-To, Followup-To, Disposition-Notification-*, Return-Receipt-To, Errors-To, Bounces-To, Delivered-To, X-Original-To, DomainKey-*, Feedback-ID, TLS-Required, BIMI-*, Autocrypt*, OpenPGP). In-Reply-To and References must be <id@domain> Message-IDs and thread the message in the recipient's mail client."
+            "description": "Extra MIME headers, 8 KB total. The 15-header limit includes generated headers (two for marketing or unsubscribe, one for autoSubmitted, and any mailbox threading headers). Any name is allowed except headers Nightmail controls: From, Sender, Reply-To, Return-Path, To, Cc, Bcc, Subject, Date, Message-ID, MIME-Version, Content-*, DKIM-*, ARC-*, Authentication-Results, Received*, Resent-*, X-SES-*, List-Unsubscribe*, Auto-Submitted (use autoSubmitted), and reply, receipt, trace and transport headers (Mail-Reply-To, Mail-Followup-To, Followup-To, Disposition-Notification-*, Return-Receipt-To, Errors-To, Bounces-To, Delivered-To, X-Original-To, DomainKey-*, Feedback-ID, TLS-Required, BIMI-*, Autocrypt*, OpenPGP). In-Reply-To and References must be <id@domain> Message-IDs and thread the message in the recipient's mail client."
           },
           "autoSubmitted": {
             "type": "string",
@@ -22106,7 +22222,7 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 100000000,
-            "description": "Recipients it may send to in any rolling 24 hours. The children’s limits together may not exceed the workspace’s own daily limit when it has one (409 SENDER_LIMIT_EXCEEDS_WORKSPACE)."
+            "description": "Per-sender ceiling on recipients in any rolling 24 hours (at most the workspace’s own daily limit when it has one, 409 SENDER_LIMIT_EXCEEDS_WORKSPACE). Not a reservation: children’s limits may sum above the workspace’s daily limit, and the workspace’s own daily, hourly and standing limits always cap total sends across all senders."
           },
           "parentId": {
             "type": "string",
@@ -22152,7 +22268,7 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 100000000,
-            "description": "Recipients it may send to in any rolling 24 hours. The children’s limits together may not exceed the workspace’s own daily limit when it has one (409 SENDER_LIMIT_EXCEEDS_WORKSPACE)."
+            "description": "Per-sender ceiling on recipients in any rolling 24 hours (at most the workspace’s own daily limit when it has one, 409 SENDER_LIMIT_EXCEEDS_WORKSPACE). Not a reservation: children’s limits may sum above the workspace’s daily limit, and the workspace’s own daily, hourly and standing limits always cap total sends across all senders."
           },
           "status": {
             "type": "string",
@@ -22173,6 +22289,34 @@
           }
         },
         "additionalProperties": false
+      },
+      "DeletedSender": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "deleted": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "revokedKeys": {
+            "type": "integer",
+            "description": "Active API keys bound to this sender that were revoked."
+          },
+          "canceledEmails": {
+            "type": "integer",
+            "description": "Queued or scheduled emails canceled when force=true was passed."
+          }
+        },
+        "required": [
+          "id",
+          "deleted",
+          "revokedKeys",
+          "canceledEmails"
+        ]
       }
     },
     "parameters": {}
@@ -25017,6 +25161,7 @@
             "secureDashboardSession": []
           }
         ],
+        "description": "Create a contact, or restore a soft-deleted contact with the same email while preserving its existing marketing consent, suppression, and consent/topic history. Active duplicates return 409 CONTACT_EXISTS. Optional consent records an initial decision (evidence required when subscribed; never overrides a prior unsubscribe without confirmResubscribe: true, and never lifts suppression).",
         "requestBody": {
           "required": true,
           "content": {
@@ -25065,6 +25210,9 @@
                     },
                     "maxItems": 200,
                     "description": "Optional list IDs for this contact (atomically replaces memberships on update). Non-empty on create or changing memberships on update requires manage permission. A contact on more than 200 lists is not replaced this way (409 CONTACT_LISTS_TOO_MANY): use addListMembers and removeListMember."
+                  },
+                  "consent": {
+                    "$ref": "#/components/schemas/ContactConsentInput"
                   }
                 },
                 "required": [
@@ -25235,7 +25383,7 @@
           }
         ],
         "summary": "Upsert contacts in a batch",
-        "description": "Create or update up to 1,000 contacts by email in a single request. Existing active contacts keep their consent, suppression and risk, have properties merged (at most 50 keys and 16 KiB total), and are added to any supplied listIds (manage permission required). Deleted retained-consent contacts are skipped; use imports to restore them. Unknown email domains are checked asynchronously in the background.",
+        "description": "Create, update, or restore up to 1,000 contacts by email in one request. Active contacts merge properties (at most 50 keys and 16 KiB total) and keep risk; soft-deleted contacts are restored with the new profile while preserving consent, suppression, and topic opt-outs. Optional per-contact consent records decisions (evidence required to subscribe; prior opt-outs stay unsubscribed without confirmResubscribe: true; suppression is never lifted). listIds require manage permission.",
         "requestBody": {
           "required": true,
           "content": {
@@ -29061,7 +29209,7 @@
             "secureDashboardSession": []
           }
         ],
-        "description": "Bounded to 1000 matches. Unknown observation history is never classified as inactive. Counts separate suppressed and other non-consenting contacts. Each statement stops after 15 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.",
+        "description": "Count active contacts matching a segment (optionally within one list). Unknown observation history is never classified as inactive. Counts separate suppressed and other non-consenting contacts. Each statement stops after 15 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.",
         "parameters": [
           {
             "schema": {
@@ -29321,6 +29469,15 @@
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 200
+                      },
+                      "properties": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 200
+                        },
+                        "description": "Optional map of custom contact property name to CSV column header (at most 50 mapped properties total, counting firstName, plan and country). Empty cells are omitted; non-empty values are stored as trimmed strings (at most 2,000 characters each, 16 KiB of JSON per row)."
                       }
                     },
                     "required": [
@@ -75094,7 +75251,7 @@
             "secureDashboardSession": []
           }
         ],
-        "description": "A child sender under the root: one of your own customers, say, sending from their own domains within a daily limit carved from the workspace’s. Give its domains here or with updateSender, then send as it with senderId on sendEmail and sendEmailBatch, or with a key made for it (createApiKey senderId).",
+        "description": "A child sender under the root, sending from its own domains within a per-sender daily ceiling (children may overcommit; the workspace’s own limits still cap total sends). Assign domains here or with updateSender, then send with senderId on sendEmail/sendEmailBatch or a key made for it (createApiKey senderId).",
         "requestBody": {
           "required": true,
           "content": {
@@ -75598,6 +75755,193 @@
             "lang": "Shell",
             "label": "cURL",
             "source": "curl --request PATCH \\\n  --url 'https://nightmail.dev/v1/senders/resource_123' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{}'"
+          }
+        ]
+      },
+      "delete": {
+        "operationId": "deleteSender",
+        "summary": "Delete a sender",
+        "tags": [
+          "Senders"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "dashboardSession": []
+          },
+          {
+            "secureDashboardSession": []
+          }
+        ],
+        "description": "Delete a child sender, unassign its domains, revoke its API keys, and release its clientReference. Historical emails keep their senderId. Refuses the root sender (422 SENDER_ROOT_FIXED) and any sender with active or resumable campaigns or in-flight mail (409 SENDER_HAS_ACTIVE_MAIL). Pass force=true to cancel up to 5,000 queued or scheduled emails before deleting.",
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ],
+              "default": "false",
+              "description": "true cancels up to 5,000 queued or scheduled emails for this sender before deleting it. Active or resumable campaigns and attempting or acceptance_unknown emails are still refused."
+            },
+            "required": false,
+            "description": "true cancels up to 5,000 queued or scheduled emails for this sender before deleting it. Active or resumable campaigns and attempting or acceptance_unknown emails are still refused.",
+            "name": "force",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedSender"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "x-nightmail-permission": {
+          "permission": "configuration",
+          "level": "write",
+          "scope": "workspace",
+          "person": "admin",
+          "text": "Needs Configuration: write on the whole workspace. A person needs to be an owner or admin."
+        },
+        "x-codeSamples": [
+          {
+            "lang": "TypeScript",
+            "label": "TypeScript SDK",
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { deleteSender } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await deleteSender({\n  client,\n  path: {\n    \"id\": \"resource_123\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+          },
+          {
+            "lang": "Shell",
+            "label": "cURL",
+            "source": "curl --request DELETE \\\n  --url 'https://nightmail.dev/v1/senders/resource_123' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
           }
         ]
       }
