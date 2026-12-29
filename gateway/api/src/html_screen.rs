@@ -5108,6 +5108,343 @@ fn pictures_area(
     Ok(area)
 }
 
+struct DarkSwap {
+    light: HashSet<String>,
+    dark: HashSet<String>,
+    other_shown: HashSet<String>,
+    overridden: HashSet<String>,
+}
+
+fn simple_class(sel: &str) -> Option<&str> {
+    let rest = sel.strip_prefix('.')?;
+    (!rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+    .then_some(rest)
+}
+
+fn ogs_class(sel: &str) -> Option<(bool, &str)> {
+    let prefix = sel.get(..11)?;
+    let is_c = if prefix.eq_ignore_ascii_case("[data-ogsc]") {
+        true
+    } else if prefix.eq_ignore_ascii_case("[data-ogsb]") {
+        false
+    } else {
+        return None;
+    };
+    let tail = sel.get(11..)?;
+    let trimmed = tail.trim_start_matches(jsws);
+    if trimmed.len() == tail.len() {
+        return None;
+    }
+    simple_class(trimmed).map(|cls| (is_c, cls))
+}
+
+fn is_dark_media(prelude: &str) -> bool {
+    if prelude.contains('\\') {
+        return false;
+    }
+    let mut norm = String::with_capacity(prelude.len());
+    let mut in_ws = false;
+    for ch in prelude.chars() {
+        if jsws(ch) {
+            if !in_ws && !norm.is_empty() {
+                norm.push(' ');
+            }
+            in_ws = true;
+        } else {
+            in_ws = false;
+            for lc in ch.to_lowercase() {
+                norm.push(lc);
+            }
+        }
+    }
+    let s = norm.trim_end_matches(' ');
+    let Some(after_at) = s.strip_prefix("@media") else {
+        return false;
+    };
+    let after_type = after_at
+        .strip_prefix(" only screen and ")
+        .or_else(|| after_at.strip_prefix(" only all and "))
+        .or_else(|| after_at.strip_prefix(" screen and "))
+        .or_else(|| after_at.strip_prefix(" all and "))
+        .or_else(|| after_at.strip_prefix(' '))
+        .unwrap_or(after_at);
+    let Some(inner) = after_type
+        .strip_prefix('(')
+        .and_then(|v| v.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let Some((name, value)) = inner.split_once(':') else {
+        return false;
+    };
+    name.trim_matches(' ') == "prefers-color-scheme" && value.trim_matches(' ') == "dark"
+}
+
+fn has_ogs_attr(doc: &Doc, root_id: usize) -> bool {
+    let mut stack = vec![root_id];
+    while let Some(nid) = stack.pop() {
+        let Some(node) = doc.get(nid) else {
+            continue;
+        };
+        if let NodeKind::Element {
+            name, ns, attrs, ..
+        } = &node.kind
+        {
+            if *ns != Ns::Html {
+                continue;
+            }
+            if attrs
+                .iter()
+                .any(|a| a.name == "data-ogsc" || a.name == "data-ogsb")
+            {
+                return true;
+            }
+            if name == "style" {
+                continue;
+            }
+        }
+        for &cid in &node.children {
+            stack.push(cid);
+        }
+    }
+    false
+}
+
+fn has_inline_important_display(attrs: &[Attr]) -> bool {
+    let Some(raw) = attr_of(attrs, "style") else {
+        return false;
+    };
+    if raw.is_empty() {
+        return false;
+    }
+    let cleaned = strip_comments(&unescape_css(raw));
+    parse_decls(&cleaned)
+        .iter()
+        .any(|d| (d.property == "display" || d.property == "all") && d.important)
+}
+
+/// `screened-html.ts darkSwapClasses`: identifies mutually exclusive `@media (prefers-color-scheme: dark)`
+/// light/dark class swaps so `assert_kept_images` counts `max(light, dark)` instead of `light + dark`.
+/// Strictly fail-closed (`None` falls back to summing every picture).
+fn dark_swap_classes(sheets: &[String]) -> Option<DarkSwap> {
+    if sheets.is_empty() || !check_budget_now() {
+        return None;
+    }
+    let css = strip_comments(&sheets.join("\n"));
+    if u16len(&css) > MAX_SHEET_BYTES || !css.to_ascii_lowercase().contains("prefers-color-scheme")
+    {
+        return None;
+    }
+    struct Block {
+        prelude: String,
+        is_at: bool,
+        is_dark_at: bool,
+        decls: Vec<(String, String)>,
+    }
+    let mut stack = vec![Block {
+        prelude: String::new(),
+        is_at: false,
+        is_dark_at: false,
+        decls: Vec::new(),
+    }];
+    let mut dark_hidden: HashSet<String> = HashSet::new();
+    let mut dark_shown: HashSet<String> = HashSet::new();
+    let mut other_shown: HashSet<String> = HashSet::new();
+    let mut overridden: HashSet<String> = HashSet::new();
+    let mut ogsc_shown: HashSet<String> = HashSet::new();
+    let mut ogsc_hidden: HashSet<String> = HashSet::new();
+    let mut ogsb_shown: HashSet<String> = HashSet::new();
+    let mut ogsb_hidden: HashSet<String> = HashSet::new();
+    let mut buffer = String::new();
+    let mut parens = 0usize;
+
+    let flush = |buf: &mut String, stack: &mut [Block]| {
+        let text = js_trim(buf);
+        if let Some(colon) = text.find(':')
+            && colon > 0
+            && !text.starts_with('@')
+            && let Some(top) = stack.last_mut()
+        {
+            top.decls.push((
+                property_name(&text[..colon]),
+                js_trim(&text[colon + 1..]).to_owned(),
+            ));
+        }
+        buf.clear();
+    };
+
+    let bytes = css.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !check_budget() {
+            return None;
+        }
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let end = string_end(&css, i);
+            buffer.push_str(css.get(i..end)?);
+            i = end;
+            continue;
+        }
+        if b == b'\\' {
+            let end = skip_escape(&css, i);
+            buffer.push_str(css.get(i..end)?);
+            i = end;
+            continue;
+        }
+        if b == b'(' || (b == b')' && parens > 0) {
+            parens = if b == b'(' { parens + 1 } else { parens - 1 };
+            buffer.push(b as char);
+            i += 1;
+            continue;
+        }
+        if parens > 0 {
+            let ch = css.get(i..)?.chars().next()?;
+            buffer.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        match b {
+            b'{' => {
+                let prelude = js_trim(&buffer).to_owned();
+                let is_at = prelude.starts_with('@');
+                let is_dark_at = is_at && is_dark_media(&prelude);
+                buffer.clear();
+                stack.push(Block {
+                    prelude,
+                    is_at,
+                    is_dark_at,
+                    decls: Vec::new(),
+                });
+                i += 1;
+            }
+            b'}' => {
+                flush(&mut buffer, &mut stack);
+                if stack.len() > 1 {
+                    let depth = stack.len();
+                    let parent_dark = stack.get(1).is_some_and(|blk| blk.is_dark_at);
+                    let top = stack.pop()?;
+                    let mut has_show = false;
+                    let mut has_show_important = false;
+                    let mut has_none_important = false;
+                    for (prop, raw_val) in &top.decls {
+                        if prop != "display" && prop != "all" {
+                            continue;
+                        }
+                        let val = js_trim(&unescape_css(raw_val)).to_lowercase();
+                        let important = IMPORTANT_RE.as_ref().is_some_and(|re| re.is_match(&val));
+                        let stripped = IMPORTANT_RE
+                            .as_ref()
+                            .map_or_else(|| val.clone(), |re| re.replace(&val, "").into_owned());
+                        let bare = js_trim(&stripped);
+                        if prop == "display" && bare == "none" {
+                            if important {
+                                has_none_important = true;
+                            }
+                        } else {
+                            has_show = true;
+                            if important {
+                                has_show_important = true;
+                            }
+                        }
+                    }
+                    if has_show || has_none_important {
+                        if top.is_at || top.prelude.is_empty() {
+                            if has_show {
+                                return None;
+                            }
+                        } else {
+                            let at_top = depth == 2;
+                            let in_pure_dark = depth == 3 && parent_dark;
+                            let selectors = selector_list(&top.prelude).ok()?;
+                            for (text, _) in selectors {
+                                let sel = js_trim(&text);
+                                let cls = simple_class(sel);
+                                if in_pure_dark {
+                                    if has_show {
+                                        let name = cls?;
+                                        dark_shown.insert(name.to_owned());
+                                        overridden.insert(name.to_ascii_lowercase());
+                                    } else if has_none_important && let Some(name) = cls {
+                                        dark_hidden.insert(name.to_owned());
+                                    }
+                                } else if at_top {
+                                    if let Some((is_c, name)) = ogs_class(sel) {
+                                        if has_show {
+                                            if is_c {
+                                                ogsc_shown.insert(name.to_owned());
+                                            } else {
+                                                ogsb_shown.insert(name.to_owned());
+                                            }
+                                            overridden.insert(name.to_ascii_lowercase());
+                                        } else if has_none_important {
+                                            if is_c {
+                                                ogsc_hidden.insert(name.to_owned());
+                                            } else {
+                                                ogsb_hidden.insert(name.to_owned());
+                                            }
+                                        }
+                                    } else if has_show {
+                                        if let Some(name) = cls {
+                                            let lower = name.to_ascii_lowercase();
+                                            other_shown.insert(lower.clone());
+                                            if has_show_important {
+                                                overridden.insert(lower);
+                                            }
+                                        } else if has_show_important
+                                            || sel.contains([':', '[', '\\'])
+                                        {
+                                            return None;
+                                        }
+                                    }
+                                } else if has_show {
+                                    let name = cls?;
+                                    let lower = name.to_ascii_lowercase();
+                                    other_shown.insert(lower.clone());
+                                    if has_show_important {
+                                        overridden.insert(lower);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            b';' => {
+                flush(&mut buffer, &mut stack);
+                i += 1;
+            }
+            _ => {
+                let ch = css.get(i..)?.chars().next()?;
+                buffer.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    if stack.len() != 1 {
+        return None;
+    }
+    dark_hidden.retain(|c| {
+        !overridden.contains(&c.to_ascii_lowercase())
+            && (ogsc_shown.is_empty() || ogsc_hidden.contains(c))
+            && (ogsb_shown.is_empty() || ogsb_hidden.contains(c))
+    });
+    dark_shown.retain(|c| !other_shown.contains(&c.to_ascii_lowercase()));
+    if dark_hidden.is_empty() || dark_shown.is_empty() {
+        return None;
+    }
+    Some(DarkSwap {
+        light: dark_hidden,
+        dark: dark_shown,
+        other_shown,
+        overridden,
+    })
+}
+
 fn sheet_image_area(sheets: &[String]) -> Result<f64, ()> {
     let mut area = 0.0f64;
     for sheet in sheets {
@@ -5209,6 +5546,11 @@ fn pass_document(
     } else {
         None
     };
+    let dark_swap = if kept && !has_ogs_attr(&doc, html_id) {
+        dark_swap_classes(&sheets)
+    } else {
+        None
+    };
     let mut sizing_steps = 0usize;
     let mut seen_text = false;
     let mut words = 0usize;
@@ -5217,6 +5559,8 @@ fn pass_document(
     } else {
         0.0
     };
+    let mut light_only_area = 0.0f64;
+    let mut dark_only_area = 0.0f64;
 
     // Clean document, <html>, and <head> (skipped when `kept = true` since markup is not emitted).
     if !kept {
@@ -5333,6 +5677,7 @@ fn pass_document(
             parent: usize,
             idx: usize,
             state: PaintState,
+            in_light_only: bool,
         },
         PostLi {
             li_id: usize,
@@ -5342,6 +5687,7 @@ fn pass_document(
         parent: body_id,
         idx: 0,
         state: body_state,
+        in_light_only: false,
     }];
     while let Some(frame) = frames.pop() {
         if !check_budget() {
@@ -5365,7 +5711,12 @@ fn pass_document(
                     }
                 }
             }
-            Frame::Children { parent, idx, state } => {
+            Frame::Children {
+                parent,
+                idx,
+                state,
+                in_light_only,
+            } => {
                 let Some(nid) = doc.get(parent).and_then(|p| p.children.get(idx).copied()) else {
                     continue;
                 };
@@ -5423,6 +5774,7 @@ fn pass_document(
                         parent,
                         idx: idx + 1,
                         state,
+                        in_light_only,
                     });
                     continue;
                 }
@@ -5451,7 +5803,12 @@ fn pass_document(
                     if let Some(n) = doc.nodes.get_mut(nid) {
                         n.parent = None;
                     }
-                    frames.push(Frame::Children { parent, idx, state });
+                    frames.push(Frame::Children {
+                        parent,
+                        idx,
+                        state,
+                        in_light_only,
+                    });
                     continue;
                 };
 
@@ -5541,16 +5898,41 @@ fn pass_document(
                                 parent,
                                 idx: idx + 1,
                                 state,
+                                in_light_only,
                             });
                             continue;
                         }
                     }
                 }
 
+                let class_attr = dark_swap
+                    .as_ref()
+                    .and_then(|_| attr_of(&orig_attrs, "class"));
                 if is_disp_none {
                     if let Some(sz) = sizing.as_ref() {
-                        image_area += pictures_area(&doc, nid, sz, &mut sizing_steps)
+                        let area = pictures_area(&doc, nid, sz, &mut sizing_steps)
                             .map_err(|()| screen_limit_err())?;
+                        let is_dark_only = !in_light_only
+                            && dark_swap.as_ref().is_some_and(|ds| {
+                                let Some(cls) = class_attr else {
+                                    return false;
+                                };
+                                let mut matched = false;
+                                for tok in cls.split(jsws).filter(|t| !t.is_empty()) {
+                                    if ds.other_shown.contains(&tok.to_lowercase()) {
+                                        return false;
+                                    }
+                                    if ds.dark.contains(tok) {
+                                        matched = true;
+                                    }
+                                }
+                                matched
+                            });
+                        if is_dark_only {
+                            dark_only_area += area;
+                        } else {
+                            image_area += area;
+                        }
                     }
                     if let Some(p) = doc.nodes.get_mut(parent) {
                         p.children.remove(idx);
@@ -5558,12 +5940,40 @@ fn pass_document(
                     if let Some(n) = doc.nodes.get_mut(nid) {
                         n.parent = None;
                     }
-                    frames.push(Frame::Children { parent, idx, state });
+                    frames.push(Frame::Children {
+                        parent,
+                        idx,
+                        state,
+                        in_light_only,
+                    });
                     continue;
                 }
 
+                let node_light_only = in_light_only
+                    || dark_swap.as_ref().is_some_and(|ds| {
+                        let Some(cls) = class_attr else {
+                            return false;
+                        };
+                        let mut matched = false;
+                        for tok in cls.split(jsws).filter(|t| !t.is_empty()) {
+                            if ds.dark.contains(tok) || ds.overridden.contains(&tok.to_lowercase())
+                            {
+                                return false;
+                            }
+                            if ds.light.contains(tok) {
+                                matched = true;
+                            }
+                        }
+                        matched && !has_inline_important_display(&orig_attrs)
+                    });
+
                 if kept {
-                    image_area += background_area(&orig_attrs);
+                    let bg = background_area(&orig_attrs);
+                    if node_light_only {
+                        light_only_area += bg;
+                    } else {
+                        image_area += bg;
+                    }
                 }
 
                 let Some((child_state, mut declared)) = styled_out else {
@@ -5580,7 +5990,12 @@ fn pass_document(
                     if let Some(p) = doc.nodes.get_mut(parent) {
                         p.children.splice(idx..=idx, kids);
                     }
-                    frames.push(Frame::Children { parent, idx, state });
+                    frames.push(Frame::Children {
+                        parent,
+                        idx,
+                        state,
+                        in_light_only,
+                    });
                     continue;
                 };
 
@@ -5595,7 +6010,11 @@ fn pass_document(
                             declared.get("height"),
                         )
                     });
-                    image_area += area;
+                    if node_light_only {
+                        light_only_area += area;
+                    } else {
+                        image_area += area;
+                    }
                 }
 
                 if !kept {
@@ -5618,24 +6037,39 @@ fn pass_document(
                 }
 
                 if tag == "li" {
-                    frames.push(Frame::Children { parent, idx, state });
+                    frames.push(Frame::Children {
+                        parent,
+                        idx,
+                        state,
+                        in_light_only,
+                    });
                     frames.push(Frame::PostLi { li_id: nid });
                 } else {
                     frames.push(Frame::Children {
                         parent,
                         idx: idx + 1,
                         state,
+                        in_light_only,
                     });
                 }
                 frames.push(Frame::Children {
                     parent: nid,
                     idx: 0,
                     state: child_state,
+                    in_light_only: node_light_only,
                 });
             }
         }
     }
 
+    if kept {
+        // Propagate NaN like JS Math.max so an unmeasurable dark-mode image is still refused.
+        image_area += if light_only_area.is_nan() || dark_only_area.is_nan() {
+            f64::NAN
+        } else {
+            light_only_area.max(dark_only_area)
+        };
+    }
     if too_few_words(image_area, words) {
         return Err(HtmlScreenError::ImageOnly {
             words,
@@ -5905,6 +6339,45 @@ mod tests {
             ),
             Err(HtmlScreenError::ImageOnly { .. })
         ));
+        // Mutually exclusive dark-mode swaps count max(light, dark), not light + dark, while failing closed.
+        let swap_css = "<style>.dark-img{display:none!important}.light-img{display:block}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}[data-ogsc] .dark-img{display:block!important}[data-ogsc] .light-img{display:none!important}</style>";
+        assert!(
+            assert_kept_images(&format!(
+                "<!doctype html>{swap_css}<img class=\"light-img\" src=\"https://x.example/l.png\" width=\"200\" height=\"200\"><img class=\"dark-img\" src=\"https://x.example/d.png\" width=\"200\" height=\"200\">"
+            ))
+            .is_ok()
+        );
+        // A giant dark-only image is still counted at full size.
+        assert!(matches!(
+            assert_kept_images(&format!(
+                "<!doctype html>{swap_css}<img class=\"light-img\" src=\"https://x.example/l.png\" width=\"100\" height=\"100\"><img class=\"dark-img\" src=\"https://x.example/d.png\" width=\"600\" height=\"400\"><p>hi</p>"
+            )),
+            Err(HtmlScreenError::ImageOnly { .. })
+        ));
+        // Spoofed data-ogsc attribute or inline !important display fails closed and sums both.
+        assert!(matches!(
+            assert_kept_images(&format!(
+                "<!doctype html>{swap_css}<div data-ogsc=\"1\"><img class=\"light-img\" src=\"https://x.example/l.png\" width=\"200\" height=\"200\"><img class=\"dark-img\" src=\"https://x.example/d.png\" width=\"200\" height=\"200\"></div>"
+            )),
+            Err(HtmlScreenError::ImageOnly { .. })
+        ));
+        assert!(matches!(
+            assert_kept_images(&format!(
+                "<!doctype html>{swap_css}<img class=\"light-img\" style=\"display:block!important\" src=\"https://x.example/l.png\" width=\"200\" height=\"200\"><img class=\"dark-img\" src=\"https://x.example/d.png\" width=\"200\" height=\"200\">"
+            )),
+            Err(HtmlScreenError::ImageOnly { .. })
+        ));
+        // NaN inside a dark-only image propagates through max.
+        let huge_dark = "9".repeat(320);
+        assert_eq!(
+            assert_kept_images(&format!(
+                "<!doctype html>{swap_css}<img class=\"light-img\" src=\"https://x.example/l.png\" width=\"100\" height=\"100\"><img class=\"dark-img\" src=\"https://x.example/d.png\" width=\"{huge_dark}\" height=\"0\"><p>hi</p>"
+            )),
+            Err(HtmlScreenError::ImageOnly {
+                words: 1,
+                words_needed: None,
+            })
+        );
     }
 
     #[test]

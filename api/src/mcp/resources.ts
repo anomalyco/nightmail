@@ -45,7 +45,7 @@ const resources: Record<string, { label: string; actions: Record<string, string>
   } },
   contacts: { label: 'Contacts (profile metadata does not imply consent)', actions: {
     list: 'listContacts', get: 'getContact', create: 'createContact', batch: 'upsertContacts', update: 'updateContact', delete: 'deleteContact', consent: 'updateContactConsent', consentEvents: 'listContactConsentEvents',
-    suppressions: 'listSuppressions', addSuppressions: 'addSuppressions', removeSuppression: 'removeSuppression',
+    suppressions: 'listSuppressions', addSuppressions: 'addSuppressions', removeSuppression: 'removeSuppression', liftSuppression: 'liftSuppression',
   } },
   imports: { label: 'CSV contact imports', actions: {
     preview: 'previewContactImport', list: 'listContactImports', get: 'getContactImport', commit: 'commitContactImport',

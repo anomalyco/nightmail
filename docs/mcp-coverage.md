@@ -65,6 +65,7 @@ The remaining rows are human steps: OAuth consent, a forward recipient's confirm
 | `listSuppressions` | `contacts` · `suppressions` · sending |
 | `addSuppressions` | `contacts` · `addSuppressions` · sending |
 | `removeSuppression` | `contacts` · `removeSuppression` · sending |
+| `liftSuppression` | `contacts` · `liftSuppression` · sending |
 | `identifyContact` | `flows` · `identify` · sending |
 | `trackAppEvent` | `flows` · `trackEvent` · sending |
 | `getFlowSchema` | `flows` · `schema` · sending |

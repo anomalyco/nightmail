@@ -103,7 +103,8 @@ export const receivingConsentRoute = (path: string) =>
 export const ownerRoute = (method: string, path: string) => {
   const verb = method.toUpperCase();
   return appPasswordRoute(path) || /^\/v1\/(?:domains|webhooks|agent-tokens)(?:\/|$)|^\/v1\/regions\/|^\/v1\/settings\/ses$/.test(path) || (path === '/v1/regions' && verb !== 'GET')
-    || (verb === 'POST' && /^\/v1\/campaigns\/[^/]+\/(?:send|schedule|unschedule|reschedule|pause|resume|pacing|cancel)$/.test(path));
+    || (verb === 'POST' && /^\/v1\/campaigns\/[^/]+\/(?:send|schedule|unschedule|reschedule|pause|resume|pacing|cancel)$/.test(path))
+    || (verb === 'POST' && /^\/v1\/suppressions\/[^/]+\/lift$/.test(path));
 };
 /** UNRESTRICTED_KEY_REQUIRED (app.ts): a sender-domain credential is refused these workspace-wide areas. Audience records
  *  have no sender domain, and a campaign's audience and delivery act on the workspace audience (a draft stays editable). */
@@ -127,7 +128,8 @@ export function lastingRoute(method: string, path: string) {
     || /^\/v1\/(?:inbound\/)?webhooks\/[^/]+\/(?:rotate-secret|secret)$/.test(path) || (verb !== 'GET' && /^\/v1\/inboxes\/[^/]+\/app-passwords(?:\/[^/]+)?$/.test(path))
     || (verb !== 'GET' && /^\/v1\/inbound\/domains\/[^/]+(?:\/(?:enable|disable|hosts(?:\/[^/]+)?|subdomains(?:\/[^/]+)?))?$/.test(path)) || (verb === 'POST' && /^\/v1\/domains\/[^/]+\/receiving-host$/.test(path))
     // Flows: saving one or asking for its activation (createFlow, updateFlowDraft, requestFlowActivation; flows/routes.ts, activation.ts).
-    || (verb === 'POST' && path === '/v1/flows') || (verb === 'PUT' && /^\/v1\/flows\/[^/]+\/draft$/.test(path)) || (verb === 'POST' && /^\/v1\/flows\/[^/]+\/activate$/.test(path));
+    || (verb === 'POST' && path === '/v1/flows') || (verb === 'PUT' && /^\/v1\/flows\/[^/]+\/draft$/.test(path)) || (verb === 'POST' && /^\/v1\/flows\/[^/]+\/activate$/.test(path))
+    || (verb === 'POST' && /^\/v1\/suppressions\/[^/]+\/lift$/.test(path));
 }
 /**
  * Members and invitations (listing members, and listing, creating and revoking invitations) and the workspace's

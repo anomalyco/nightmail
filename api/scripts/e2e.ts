@@ -499,6 +499,7 @@ async function batch() {
     const bounceSupp = await api('listSuppressions', { query: { email: bounce } });
     check(bounceSupp.data.length === 1 && bounceSupp.data[0]!.reason === 'hard_bounce' && !bounceSupp.data[0]!.removable, 'bounce suppression not listed as non-removable');
     await expectDenial(() => api('removeSuppression', { path: { email: bounce } }), 409, 'SUPPRESSION_NOT_REMOVABLE');
+    await expectDenial(() => api('liftSuppression', { path: { email: complaint }, body: { reason: 'E2E check that complaint suppressions cannot be lifted.' } }), 409, 'SUPPRESSION_NOT_REMOVABLE');
     // Suppression is enforced synchronously at accept time: neither a single send nor an all-or-nothing batch containing
     // the suppressed recipient enters sending_emails.
     await expectDenial(() => api('sendEmail', { body: message(bounce), headers: idKey('post-bounce') }), 422, 'RECIPIENT_INELIGIBLE');
@@ -575,6 +576,7 @@ async function audience() {
     check(replay.added === 1 && replay.alreadySuppressed === 0 && replay.total === 1, 'manual suppression idempotent replay differs');
     const again = await api('addSuppressions', { body: { emails: [suppressedEmail] } });
     check(again.added === 0 && again.alreadySuppressed === 1 && again.total === 1, 'repeat manual suppression was not counted as alreadySuppressed');
+    await expectDenial(() => api('liftSuppression', { path: { email: suppressedEmail }, body: { reason: 'E2E check that manual suppressions use removeSuppression.' } }), 409, 'SUPPRESSION_NOT_REMOVABLE');
     const cleared = await api('removeSuppression', { path: { email: suppressedEmail } });
     removed = true;
     check(cleared.email === suppressedEmail && cleared.deleted, 'manual suppression not removed');

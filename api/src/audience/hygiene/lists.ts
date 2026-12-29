@@ -180,6 +180,9 @@ export const combinedRisk = (own: Classified | null, domain: DomainRisk | undefi
 /** An address that hard-bounced in another workspace in the last year (migration 498's partial index). */
 export const bouncedElsewhere = (email: SQL, workspaceId: SQL) => sql`EXISTS (SELECT 1 FROM audience_contacts b WHERE b.email = ${email} AND b.suppressed
   AND b.suppression_reason = 'hard_bounce' AND b.workspace_id <> ${workspaceId} AND b.suppressed_at > now() - interval '365 days')`;
+/** An address with an active complaint suppression in another workspace (migration 660's partial index). */
+export const complainedElsewhere = (email: SQL, workspaceId: SQL) => sql`EXISTS (SELECT 1 FROM audience_contacts b WHERE b.email = ${email} AND b.suppressed
+  AND b.suppression_reason = 'complaint' AND b.workspace_id <> ${workspaceId})`;
 /** A new contact's stored risk when its domain isn't checked here (an unsubscribe, the sign-ups list): the address, else
  *  dead. The hourly pass and the resolver add the domain's verdict. */
 export const staticRiskSql = (email: string, workspaceId: string, lists: HygieneLists | null) => {

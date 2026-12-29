@@ -14,7 +14,7 @@ import { resolveDomainSender } from '../senders/gate.js';
 import type { ScreenResult } from '../screening/classifier.js';
 import type { SendScope } from './scope.js';
 import { type ReadyConnection, forDelivery } from '../ses/byo/credentials.js';
-import { bulkFlags, hostedCost, type ProbationReason, probationReason } from './hosted-sending.js';
+import { bulkFlags, contentProbationReason, hostedCost, type ProbationReason } from './hosted-sending.js';
 import { joinReplies } from '../mailbox/inbound/thread-view.js';
 import { assertTopics, type TopicRule, topicRule, topicAllows } from '../audience/topics.js';
 import { type CampaignDraft, type EmailSnapshot, attachments } from '../db/sending.js';
@@ -475,7 +475,7 @@ export async function prepareFrontDoor(runtime: Runtime, a: Actor, out: Outgoing
   const check = await admission(runtime, a.workspaceId, actorJson(a), { stage: 'send', locks: 'none', mails: admissionMails(runtime, out),
     ...(scheduledAt ? scheduledCharges(runtime, out, scheduledAt) : charges(runtime, out)) }, undefined, actorAssets(a, out.flatMap(m => m.snapshot.attachments)));
   const { rows: [pre] } = await timedStep(timings, 'precheck-db', () => runtime.db.execute<{ s: Admitted | Refused; probation: ProbationReason | null }>(sql`
-    SELECT ${check} AS s, ${cfg.multiTenant ? probationReason(sql`${a.workspaceId}`) : sql`NULL`} AS probation`));
+    SELECT ${check} AS s, ${cfg.multiTenant ? contentProbationReason(sql`${a.workspaceId}`) : sql`NULL`} AS probation`));
   await refusedAttachments(runtime, a, pre!.s, out, batch);
   const decided = admitted(runtime, pre!.s, a.workspaceId, { batch, invalid: i => out[i]!.invalid, oversize: i => out[i]!.oversize });
   await timedStep(timings, 'eligible-db', () => checkRecipientsEligible(runtime.db, a.workspaceId, out, batch, skipSuppression || isSystemNoticeKey(a.keyId)));
@@ -807,7 +807,7 @@ export async function queueMailboxEmail(runtime: Runtime, db: DbExecutor, held: 
   await checkRecipientsEligible(db, a.workspaceId, [message], false);
   const acceptOverrides = screenPolicyOverrides(runtime, a.workspaceId, screenSourceOf(a.keyId, snapshot));
   if (mayRunAcceptPolicy(runtime, [message], acceptOverrides)) {
-    const prob = cfg.multiTenant ? (await db.execute<{ p: ProbationReason | null }>(sql`SELECT ${probationReason(sql`${a.workspaceId}`)} AS p`)).rows[0]?.p !== null : false;
+    const prob = cfg.multiTenant ? (await db.execute<{ p: ProbationReason | null }>(sql`SELECT ${contentProbationReason(sql`${a.workspaceId}`)} AS p`)).rows[0]?.p !== null : false;
     const lockedPrescreen = prescreen ?? (held !== 'none' ? { verdicts: new Map() } : undefined);
     await screenOutgoingAtAccept(runtime, a, [message], decided, prob, false, db, lockedPrescreen);
   }

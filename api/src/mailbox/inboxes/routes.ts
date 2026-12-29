@@ -252,6 +252,15 @@ function legacyCreateInput(input: z.infer<typeof create>, send: { enabled: boole
   if (!sendChanged && !limitsChanged) return undefined;
   return { ...input, send: { enabled: legacySendEnabled, perDay: send.perDay }, limits: legacyLimits };
 }
+type InboxUpdateRow = { type: string | null; retention_mode: string; updated: boolean; release_expired: boolean; release_quota: boolean; held: number; box: Box | null };
+async function releaseHeldAfterUpdate(db: DbExecutor, workspaceId: string, id: string, updated: InboxUpdateRow | undefined) {
+  if (!updated?.updated || (!updated.release_expired && !updated.release_quota) || updated.held <= 0) return updated;
+  const released = (await db.execute<{ box: Box | null }>(
+    sql`SELECT inbox_release_held(${workspaceId}, ${id}, ${updated.release_expired}, ${updated.release_quota}) AS box`,
+  )).rows[0]?.box;
+  if (released) updated.box = released;
+  return updated;
+}
 async function pendingReceiving(c: Ctx, workspaceId: string, rec: CreateResult['receiving']) {
   if (!rec) return undefined;
   return { domainId: rec.domainId, host: rec.host, status: rec.status, dns: [expectedMx(rec.host, rec.region, await claimMxHost(c.env, workspaceId, rec.domainId))] };
@@ -342,7 +351,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
   });
   app.openapi(createRoute({
     ...meta, method: 'patch', path: item, operationId: 'updateInbox', summary: 'Update an inbox',
-    description: 'Only supplied fields change. expiresAt may be between now and 30 days after creation; deleteAfter moves with it, keeping the grace period. Changing send or limits requires workspace management permission (inbox-scoped keys cannot enable sending or change their own quota).',
+    description: 'Only supplied fields change. expiresAt may be between now and 30 days after creation; deleteAfter moves with it, keeping the grace period, and extending it into the future releases up to 200 expiry-held messages oldest first (turning any over-quota overflow into quota-held). Raising or clearing limits releases up to 500 quota-held messages oldest first that fit within the new caps (repeat to drain larger backlogs). Released messages appear in the inbox and folders without firing message.received webhooks. Changing send or limits requires workspace management permission (inbox-scoped keys cannot enable sending or change their own quota).',
     request: { params, body: json(z.object({
       name: z.string().max(200).optional(),
       metadata: metadata.optional(),
@@ -365,12 +374,20 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
     }
     const msgFitsTemp = !hasMsgLimit || (q.limits!.messages !== null && q.limits!.messages! <= MAX_MESSAGES);
     const byteFitsTemp = !hasByteLimit || (q.limits!.bytes !== null && q.limits!.bytes! <= MAX_BYTES);
-    const row = (await c.env.db.execute<{ type: string | null; retention_mode: string; updated: boolean; box: Box | null }>(
-      sql`WITH before AS (SELECT b.id,b.delete_after,b.retention_mode,b.create_request->>'type' AS type FROM mailboxes b WHERE ${agentInbox(v)} AND b.id=${id} FOR UPDATE), changed AS (UPDATE mailboxes b SET display_name=coalesce(${q.name ?? null},b.display_name),metadata=coalesce(${q.metadata ? JSON.stringify(q.metadata) : null}::jsonb,b.metadata),delete_after=b.delete_after-b.expires_at+coalesce(${q.expiresAt ?? null}::timestamptz,b.expires_at),expires_at=coalesce(${q.expiresAt ?? null}::timestamptz,b.expires_at),send_limits=CASE WHEN ${hasSend}::boolean THEN jsonb_set(coalesce(b.send_limits,'{}'::jsonb),'{perDay}',to_jsonb(CASE WHEN ${sendEnabled}::boolean THEN CASE WHEN coalesce((b.send_limits->>'perDay')::int,0)>0 THEN (b.send_limits->>'perDay')::int ELSE 20 END ELSE 0 END)) ELSE b.send_limits END,quota_messages=CASE WHEN ${hasMsgLimit}::boolean THEN ${q.limits?.messages ?? null}::int ELSE b.quota_messages END,quota_bytes=CASE WHEN ${hasByteLimit}::boolean THEN ${q.limits?.bytes ?? null}::bigint ELSE b.quota_bytes END FROM before o WHERE b.id=o.id AND b.workspace_id=${v.workspaceId} AND (${q.expiresAt ?? null}::timestamptz IS NULL OR b.retention_mode='ephemeral') AND (${q.expiresAt ?? null}::timestamptz IS NULL OR ${q.expiresAt ?? null}::timestamptz BETWEEN now() AND b.created_at+interval '30 days') AND (NOT ${hasSend && sendEnabled}::boolean OR b.create_request->>'type' IS DISTINCT FROM 'sandbox') AND (${msgFitsTemp && byteFitsTemp}::boolean OR b.retention_mode='forever') RETURNING b.*), keys AS (UPDATE mailbox_keys k SET expires_at=CASE WHEN k.expires_at=o.delete_after THEN b.delete_after ELSE least(k.expires_at,b.delete_after) END FROM changed b JOIN before o ON o.id=b.id
-          WHERE k.workspace_id=b.workspace_id AND k.inbox_id=b.id AND k.expires_at IS NOT NULL AND b.delete_after IS DISTINCT FROM o.delete_after),
-        audit AS (${auditInsert(auditContext(c), { action: 'inbox.update', workspaceId: v.workspaceId, target: { type: 'inbox', id: sql`changed.id` }, details: { fields: Object.keys(q) }, after: { name: q.name, expiresAt: q.expiresAt, send: q.send?.enabled, limits: q.limits } }, { from: sql`changed` })})
-        SELECT o.type, o.retention_mode, b.id IS NOT NULL AS updated, CASE WHEN b.id IS NULL THEN NULL ELSE inbox_view(b::mailboxes) END AS box FROM before o LEFT JOIN changed b ON b.id=o.id`,
-    )).rows[0];
+    const runUpdate = async (db: DbExecutor) => {
+      const updated = (await db.execute<InboxUpdateRow>(
+        sql`WITH before AS (SELECT b.id,b.expires_at,b.delete_after,b.quota_messages,b.quota_bytes,b.retention_mode,b.create_request->>'type' AS type FROM mailboxes b WHERE ${agentInbox(v)} AND b.id=${id} FOR UPDATE), changed AS (UPDATE mailboxes b SET display_name=coalesce(${q.name ?? null},b.display_name),metadata=coalesce(${q.metadata ? JSON.stringify(q.metadata) : null}::jsonb,b.metadata),delete_after=b.delete_after-b.expires_at+coalesce(${q.expiresAt ?? null}::timestamptz,b.expires_at),expires_at=coalesce(${q.expiresAt ?? null}::timestamptz,b.expires_at),send_limits=CASE WHEN ${hasSend}::boolean THEN jsonb_set(coalesce(b.send_limits,'{}'::jsonb),'{perDay}',to_jsonb(CASE WHEN ${sendEnabled}::boolean THEN CASE WHEN coalesce((b.send_limits->>'perDay')::int,0)>0 THEN (b.send_limits->>'perDay')::int ELSE 20 END ELSE 0 END)) ELSE b.send_limits END,quota_messages=CASE WHEN ${hasMsgLimit}::boolean THEN ${q.limits?.messages ?? null}::int ELSE b.quota_messages END,quota_bytes=CASE WHEN ${hasByteLimit}::boolean THEN ${q.limits?.bytes ?? null}::bigint ELSE b.quota_bytes END FROM before o WHERE b.id=o.id AND b.workspace_id=${v.workspaceId} AND (${q.expiresAt ?? null}::timestamptz IS NULL OR b.retention_mode='ephemeral') AND (${q.expiresAt ?? null}::timestamptz IS NULL OR ${q.expiresAt ?? null}::timestamptz BETWEEN now() AND b.created_at+interval '30 days') AND (NOT ${hasSend && sendEnabled}::boolean OR b.create_request->>'type' IS DISTINCT FROM 'sandbox') AND (${msgFitsTemp && byteFitsTemp}::boolean OR b.retention_mode='forever') RETURNING b.*), keys AS (UPDATE mailbox_keys k SET expires_at=CASE WHEN k.expires_at=o.delete_after THEN b.delete_after ELSE least(k.expires_at,b.delete_after) END FROM changed b JOIN before o ON o.id=b.id
+            WHERE k.workspace_id=b.workspace_id AND k.inbox_id=b.id AND k.expires_at IS NOT NULL AND b.delete_after IS DISTINCT FROM o.delete_after),
+          audit AS (${auditInsert(auditContext(c), { action: 'inbox.update', workspaceId: v.workspaceId, target: { type: 'inbox', id: sql`changed.id` }, details: { fields: Object.keys(q) }, after: { name: q.name, expiresAt: q.expiresAt, send: q.send?.enabled, limits: q.limits } }, { from: sql`changed` })})
+          SELECT o.type, o.retention_mode, b.id IS NOT NULL AS updated,
+            coalesce(b.id IS NOT NULL AND b.retention_mode='ephemeral' AND ${q.expiresAt ?? null}::timestamptz IS NOT NULL AND b.expires_at>now(),false) AS release_expired,
+            coalesce(b.id IS NOT NULL AND (b.expires_at IS NULL OR b.expires_at>now()) AND ((${hasMsgLimit}::boolean AND (b.quota_messages IS NULL OR b.quota_messages>=o.quota_messages)) OR (${hasByteLimit}::boolean AND (b.quota_bytes IS NULL OR b.quota_bytes>=o.quota_bytes))),false) AS release_quota,
+            coalesce((SELECT s.held FROM inbox_state s WHERE s.inbox_id=b.id AND s.workspace_id=b.workspace_id),0)::int AS held,
+            CASE WHEN b.id IS NULL THEN NULL ELSE inbox_view(b::mailboxes) END AS box FROM before o LEFT JOIN changed b ON b.id=o.id`,
+      )).rows[0];
+      return releaseHeldAfterUpdate(db, v.workspaceId, id, updated);
+    };
+    const row = (q.expiresAt !== undefined || hasMsgLimit || hasByteLimit) ? await c.env.db.transaction(runUpdate) : await runUpdate(c.env.db);
     if (!row) throw absent();
     if (!row.updated) {
       if (hasSend && sendEnabled && row.type === 'sandbox') throw new ApiError(422, 'SANDBOX_ONLY', 'Sandbox inboxes cannot send.', 'send');

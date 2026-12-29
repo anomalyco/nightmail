@@ -1822,7 +1822,7 @@ never active in `reads` or `shadow` origin modes), the remaining 6 public POST s
   `unsubscribePageUrl`, built-in domain senders, sender-bound/approval-backed keys, ready BYO connections, and
   idempotency replays/in-flight duplicates pass through uncharged).
 
-Remaining public operations solely on TypeScript: 4 of 114 public GETs and 9 of 268 public OpenAPI operations (`revealInboundWebhookSecret`, `listSenders`, `createSender`, `getSender`, `updateSender`, `deleteSender`, `listSuppressions`, `addSuppressions`, `removeSuppression`).
+Remaining public operations solely on TypeScript: 4 of 114 public GETs and 10 of 269 public OpenAPI operations (`revealInboundWebhookSecret`, `listSenders`, `createSender`, `getSender`, `updateSender`, `deleteSender`, `listSuppressions`, `addSuppressions`, `removeSuppression`, `liftSuppression`).
 
 ";
 

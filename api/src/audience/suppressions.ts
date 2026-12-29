@@ -1,16 +1,20 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
 import type { Actor, App, Ctx, DbExecutor } from '../core/types.js';
-import { actor } from '../core/access.js';
-import { ApiError, errors, notFound } from '../core/errors.js';
+import { actor, lasting } from '../core/access.js';
+import { ApiError, denied, errors, notFound, requiredOf } from '../core/errors.js';
 import { PageQuery, budgetedRead, isoTime, json, page, readLimit, readLimitNote, response, rowId, security } from '../core/http.js';
 import { IdempotencyHeaders, idempotent, idempotentRequest } from '../core/idempotency.js';
 import { recordAudit } from '../auth/audit.js';
-import { MANUAL_SUPPRESSION_REASON } from '../db/audience.js';
-import { hygieneLists, staticRiskSql } from './hygiene/lists.js';
+import { LIFTABLE_SUPPRESSION_REASONS, type LiftableSuppressionReason, MANUAL_SUPPRESSION_REASON } from '../db/audience.js';
+import { GOOD_STANDING } from '../standing-model.js';
+import { bouncedElsewhere, complainedElsewhere, hygieneLists, staticRiskSql } from './hygiene/lists.js';
 import { AUDIENCE_READ_SECONDS, CONTACT_BATCH_MAX, Email, withAudienceReadMemory } from './schemas.js';
 
 export const SUPPRESSION_BATCH_MAX = CONTACT_BATCH_MAX;
+export const SUPPRESSION_LIFTS_PER_DAY = 10;
+export const SUPPRESSION_LIFT_COOLDOWN_DAYS = 30;
+const LIFTABLE_SET = new Set<string>(LIFTABLE_SUPPRESSION_REASONS);
 
 const Suppression = z.object({
   email: z.string().openapi({ format: 'email' }),
@@ -39,13 +43,27 @@ const AddSuppressionsResult = z.object({
 }).openapi('AddSuppressionsResult');
 
 const SuppressionEmailParams = z.object({
-  email: Email.describe('Email address to remove from suppressions (URL-encode @ as %40 and + as %2B). Case-insensitive.'),
+  email: Email.describe('Suppressed email address (URL-encode @ as %40 and + as %2B). Case-insensitive.'),
 });
 
 const RemovedSuppression = z.object({
   email: z.string().openapi({ format: 'email' }),
   deleted: z.literal(true),
 }).openapi('RemovedSuppression');
+
+const LiftSuppressionInput = z.object({
+  reason: z.string().trim().min(10).max(500)
+    .refine(value => [...value].length >= 10, 'Reason must be at least 10 characters.')
+    .describe('Why this address can receive mail again (10–500 characters), recorded in the workspace audit log.')
+    .openapi({ example: 'Recipient fixed their MX record and confirmed the mailbox works.' }),
+}).strict().openapi('LiftSuppressionInput');
+
+const LiftedSuppression = z.object({
+  email: z.string().openapi({ format: 'email' }),
+  lifted: z.literal(true),
+  previousReason: z.enum(LIFTABLE_SUPPRESSION_REASONS).describe('The suppression reason that was cleared.'),
+  liftedAt: z.string().describe('When the suppression was lifted (ISO 8601, UTC).'),
+}).openapi('LiftedSuppression');
 
 type SuppressionRow = {
   id: string;
@@ -148,6 +166,152 @@ async function removeManualSuppression(tx: DbExecutor, c: Ctx, identity: Actor, 
   });
 }
 
+async function liftRecoverableSuppression(tx: DbExecutor, c: Ctx, identity: Actor, email: string, note: string) {
+  const wid = identity.workspaceId;
+  // Lock the contact row first so concurrent SES feedback or duplicate lift requests serialize cleanly.
+  const { rows: [row] } = await tx.execute<{ id: string; suppressed: boolean; suppression_reason: string | null }>(sql`
+    SELECT id, suppressed, suppression_reason
+    FROM audience_contacts
+    WHERE workspace_id = ${wid} AND email = ${email}
+    FOR UPDATE`);
+  if (!row || !row.suppressed) notFound('Suppression');
+  if (row.suppression_reason === MANUAL_SUPPRESSION_REASON) {
+    throw new ApiError(
+      409,
+      'SUPPRESSION_NOT_REMOVABLE',
+      'Manual suppressions are removed with DELETE /v1/suppressions/{email} (removeSuppression), not lifted here.',
+    );
+  }
+  if (!row.suppression_reason || !LIFTABLE_SET.has(row.suppression_reason)) {
+    throw new ApiError(
+      409,
+      'SUPPRESSION_NOT_REMOVABLE',
+      row.suppression_reason === 'complaint'
+        ? 'Complaint suppressions cannot be lifted.'
+        : `Only bounce and address-validation suppressions (${LIFTABLE_SUPPRESSION_REASONS.join(', ')}) can be lifted${row.suppression_reason ? ` (current reason: ${row.suppression_reason})` : ' (legacy suppression has no recorded reason)'}.`,
+    );
+  }
+  const previousReason = row.suppression_reason as LiftableSuppressionReason;
+
+  // Fail closed when the workspace is paused, held, warned or restricted, and require graded good standing
+  // before a Hosted shared-pool workspace may self-serve lift a hard_bounce.
+  const { rows: [state] } = await tx.execute<{
+    conn_blocked: boolean;
+    has_shared: boolean;
+    has_byo: boolean;
+    phase: string | null;
+    step: string | null;
+    score: string | null;
+    daily_limit: number | null;
+    marketing_hold: boolean | null;
+    pause_kind: string | null;
+  }>(sql`
+    SELECT
+      EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = ${wid} AND (pc.paused_at IS NOT NULL OR pc.marketing_held_at IS NOT NULL)) AS conn_blocked,
+      EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = ${wid} AND pc.kind = 'shared') AS has_shared,
+      EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = ${wid} AND pc.kind = 'byo') AS has_byo,
+      s.phase, s.step, s.score::text AS score, s.daily_limit, s.marketing_hold, s.pause_kind
+    FROM (SELECT 1) AS _
+    LEFT JOIN sender_standing s ON s.workspace_id = ${wid}`);
+  if (state?.conn_blocked || state?.marketing_hold || state?.pause_kind !== null && state?.pause_kind !== undefined
+    || (state?.step && state.step !== 'ok' && state.step !== 'notice')) {
+    throw new ApiError(
+      409,
+      'SUPPRESSION_LIFT_BLOCKED',
+      'Suppressions cannot be lifted while this workspace has an active sending warning, restriction, hold or pause.',
+    );
+  }
+  if (c.env.config.multiTenant && (state?.has_shared || !state?.has_byo) && previousReason === 'hard_bounce') {
+    const score = state?.score === null || state?.score === undefined ? null : Number(state.score);
+    if (!state || state.phase !== 'graded' || state.daily_limit !== null || score === null || score < GOOD_STANDING) {
+      throw new ApiError(
+        409,
+        'SUPPRESSION_LIFT_BLOCKED',
+        `Hard-bounce suppressions can be lifted self-serve only once the workspace is graded in good standing (score ${GOOD_STANDING}+ with no daily limit). Ask support to review it, or have the recipient send an authenticated reply.`,
+      );
+    }
+  }
+
+  // Per-address history: at most one self-serve hard_bounce lift ever, and at most one lift of any reason per 30 days.
+  const { rows: [history] } = await tx.execute<{ hard_lifted: boolean; cooldown_until: string | null }>(sql`
+    SELECT
+      coalesce(bool_or(lifted_reason = 'hard_bounce'), false) AS hard_lifted,
+      CASE WHEN max(lifted_at) > now() - make_interval(days => ${SUPPRESSION_LIFT_COOLDOWN_DAYS}::int)
+        THEN (max(lifted_at) + make_interval(days => ${SUPPRESSION_LIFT_COOLDOWN_DAYS}::int))::text
+      END AS cooldown_until
+    FROM audience_suppression_lifts
+    WHERE workspace_id = ${wid} AND email = ${email}`);
+  if (previousReason === 'hard_bounce' && history?.hard_lifted) {
+    throw new ApiError(
+      409,
+      'SUPPRESSION_LIFT_LOCKED',
+      'This address hard-bounced again after an earlier self-serve lift and is locked. Ask support to review it, or have the recipient send an authenticated reply.',
+    );
+  }
+  if (history?.cooldown_until) {
+    throw new ApiError(
+      409,
+      'SUPPRESSION_LIFT_COOLDOWN',
+      `This address was already lifted in the last ${SUPPRESSION_LIFT_COOLDOWN_DAYS} days and can be lifted again after ${isoTime(history.cooldown_until)}.`,
+    );
+  }
+
+  // Cross-workspace shared-pool guard (generic message so nothing about another workspace is disclosed).
+  // BYO-only workspaces send from their own AWS account and are not gated by other workspaces' feedback.
+  if (!(state?.has_byo && !state?.has_shared)) {
+    const { rows: [elsewhere] } = await tx.execute<{ blocked: boolean }>(sql`
+      SELECT (${bouncedElsewhere(sql`${email}::text`, sql`${wid}::text`)}
+        OR ${complainedElsewhere(sql`${email}::text`, sql`${wid}::text`)}) AS blocked`);
+    if (elsewhere?.blocked) {
+      throw new ApiError(
+        409,
+        'SUPPRESSION_LIFT_LOCKED',
+        'This address cannot be lifted automatically because of prior deliverability history. Ask support to review it, or have the recipient send an authenticated reply.',
+      );
+    }
+  }
+
+  // Workspace daily cap (charged inside the transaction so refused lifts never consume quota).
+  const { rows: [charged] } = await tx.execute<{ used: number }>(sql`
+    INSERT INTO api_request_budgets AS b(workspace_id, key_id, window_start, used)
+    VALUES (${wid}, 'suppression-lift', date_trunc('day', now()), 1)
+    ON CONFLICT (workspace_id, key_id) DO UPDATE SET
+      used = CASE WHEN b.window_start = excluded.window_start THEN b.used + 1 ELSE 1 END,
+      window_start = excluded.window_start
+    WHERE b.window_start <> excluded.window_start OR b.used < ${SUPPRESSION_LIFTS_PER_DAY}
+    RETURNING used`);
+  if (!charged) {
+    const now = new Date(), nextUtcDay = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+    c.header('Retry-After', String(Math.max(1, Math.ceil((nextUtcDay - now.getTime()) / 1000))));
+    throw new ApiError(
+      429,
+      'SUPPRESSION_LIFT_LIMIT',
+      `This workspace has reached the limit of ${SUPPRESSION_LIFTS_PER_DAY} self-serve suppression lifts per UTC day. Try again tomorrow or contact support.`,
+    );
+  }
+
+  const risk = staticRiskSql(email, wid, await hygieneLists(tx));
+  const { rows: [cleared] } = await tx.execute<{ lifted_at: string }>(sql`
+    UPDATE audience_contacts
+    SET suppressed = false, suppression_reason = NULL, suppressed_at = NULL, risk = coalesce(risk, ${risk}), updated_at = now()
+    WHERE workspace_id = ${wid} AND id = ${row.id} AND suppressed AND suppression_reason = ${previousReason}
+    RETURNING updated_at::text AS lifted_at`);
+  if (!cleared) notFound('Suppression');
+
+  await tx.execute(sql`
+    INSERT INTO audience_suppression_lifts(id, workspace_id, email, lifted_reason, note, lifted_by, lifted_at)
+    VALUES (${rowId('slf')}, ${wid}, ${email}, ${previousReason}, ${note}, ${identity.userId ?? identity.keyId}, ${cleared.lifted_at}::timestamptz)`);
+  await recordAudit(tx, c, {
+    action: 'suppression.lift',
+    workspaceId: wid,
+    target: { type: 'contact', id: row.id },
+    before: { reason: previousReason },
+    after: { suppressed: false },
+    details: { note },
+  });
+  return { email, lifted: true as const, previousReason, liftedAt: isoTime(cleared.lifted_at)! };
+}
+
 export function registerSuppressions(app: App) {
   app.openapi(createRoute({
     method: 'get',
@@ -174,7 +338,7 @@ export function registerSuppressions(app: App) {
     tags: ['Audience'],
     security,
     summary: 'Add suppressions',
-    description: `Suppress up to ${SUPPRESSION_BATCH_MAX.toLocaleString('en-US')} email addresses workspace-wide with reason manual, blocking transactional, marketing, campaign, thread and SMTP sends. Missing addresses create a contact with unknown marketing consent; existing contacts keep their consent, profile, properties and deleted state (soft-deleted contacts are not restored). Already-suppressed addresses keep their existing reason and timestamp (no separate manual hold is stored). Later SES feedback upgrades a manual suppression to the SES reason, after which it follows that SES reason\u2019s rules (not removable through this API; a bounce or validation suppression can later be cleared by an authenticated inbound reply or by support).`,
+    description: `Suppress up to ${SUPPRESSION_BATCH_MAX.toLocaleString('en-US')} email addresses workspace-wide with reason manual, blocking transactional, marketing, campaign, thread and SMTP sends. Missing addresses create a contact with unknown marketing consent; existing contacts keep their consent, profile, properties and deleted state (soft-deleted contacts are not restored). Already-suppressed addresses keep their existing reason and timestamp (no separate manual hold is stored). Later SES feedback upgrades a manual suppression to the SES reason, after which it follows that SES reason\u2019s rules (not removable with removeSuppression; a bounce or validation suppression can later be cleared with liftSuppression within its guardrails, by an authenticated inbound reply, or by support).`,
     request: { headers: IdempotencyHeaders, body: json(AddSuppressionsInput) },
     responses: { 200: response(AddSuppressionsResult), ...errors },
   }), async c => {
@@ -206,5 +370,24 @@ export function registerSuppressions(app: App) {
     const identity = actor(c, 'manage'), { email } = c.req.valid('param');
     await c.env.db.transaction(tx => removeManualSuppression(tx, c, identity, email));
     return c.json({ email, deleted: true as const }, 200);
+  });
+
+  app.openapi(createRoute({
+    method: 'post',
+    path: '/v1/suppressions/{email}/lift',
+    operationId: 'liftSuppression',
+    tags: ['Audience'],
+    security,
+    summary: 'Lift a bounce or validation suppression',
+    description: `Lift one recoverable suppression (soft_bounce, transient, email_validation or hard_bounce) with a required audit reason (10–500 characters). Requires an unrestricted workspace owner/admin or manage key (not a member or temporary agent token). Never lifts complaint, manual (use removeSuppression), operator or legacy null-reason suppressions (409 SUPPRESSION_NOT_REMOVABLE). Blocked while the workspace is warned, restricted, held or paused; on Hosted shared sending, hard_bounce also requires graded good standing (409 SUPPRESSION_LIFT_BLOCKED). Limits: ${SUPPRESSION_LIFTS_PER_DAY} lifts per workspace per UTC day (429 SUPPRESSION_LIFT_LIMIT), 1 lift per address per ${SUPPRESSION_LIFT_COOLDOWN_DAYS} days (409 SUPPRESSION_LIFT_COOLDOWN), and at most 1 self-serve hard_bounce lift ever per address (409 SUPPRESSION_LIFT_LOCKED; also returned when prior cross-workspace bounce or complaint history blocks automatic lift). Leaves marketing consent and deleted state untouched. Clears only the workspace suppression record, not Amazon SES's own tenant or account-level suppression list; if SES still lists the address, the next send is suppressed by SES and requires support (Hosted) or your AWS console (BYO/self-hosted).`,
+    request: { params: SuppressionEmailParams, body: json(LiftSuppressionInput) },
+    responses: { 200: response(LiftedSuppression), ...errors },
+  }), async c => {
+    const identity = actor(c, 'manage');
+    if (identity.role === 'member') throw denied('PERMISSION_DENIED', 'This operation requires a workspace owner or admin.', { ...requiredOf(c, 'manage'), person: 'admin' });
+    lasting(c, 'lift a suppression');
+    const { email } = c.req.valid('param'), { reason } = c.req.valid('json');
+    const result = await c.env.db.transaction(tx => liftRecoverableSuppression(tx, c, identity, email, reason));
+    return c.json(result, 200);
   });
 }

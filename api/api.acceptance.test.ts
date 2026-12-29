@@ -2890,12 +2890,13 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
   }
   for (const tool of [...plain, ...[...catalog.values()].map(op=>op.tool)]) assert.ok(tool.description && tool.description.length <= 400, tool.name);
   // Campaign delivery controls are owner/admin only; MCP listings follow REST, so a member's grant is never offered them.
-  for (const name of ['sendCampaign', 'scheduleCampaign', 'unscheduleCampaign', 'rescheduleCampaign', 'pauseCampaign', 'resumeCampaign', 'setCampaignPacing', 'cancelCampaign']) assert.equal(catalog.get(name)?.ownerOnly, true, name);
+  for (const name of ['sendCampaign', 'scheduleCampaign', 'unscheduleCampaign', 'rescheduleCampaign', 'pauseCampaign', 'resumeCampaign', 'setCampaignPacing', 'cancelCampaign', 'liftSuppression']) assert.equal(catalog.get(name)?.ownerOnly, true, name);
+  assert.equal(catalog.get('liftSuppression')?.lasting, true, 'liftSuppression lasting');
   // Low-risk writes omit confirm while keeping idempotencyKey; sending, destructive and high-impact writes require confirm.
   for (const name of ['verifyDomain', 'checkInboundDomain', 'previewContactImport', 'createCampaign', 'updateCampaign', 'createCampaignTemplate', 'updateInboxMessage', 'copyInboxMessage', 'updateInboundThread', 'createSegment', 'createFlow', 'updateFlowDraft', 'planAudienceMutation', 'sendFeedback']) {
     const op = catalog.get(name)!; assert.equal(op.confirm, false, name); assert.equal(op.tool.inputSchema.properties?.confirm, undefined, name); assert.ok(op.tool.inputSchema.properties?.idempotencyKey, `${name} keeps idempotencyKey`);
   }
-  for (const name of ['sendEmail', 'sendEmailBatch', 'sendCampaign', 'scheduleCampaign', 'testCampaign', 'createInboundThread', 'replyToInboundThread', 'createInbox', 'updateInbox', 'moveInboxMessage', 'simulateInboxMessage', 'importTemplateImage', 'createContact', 'addListMembers', 'updateSegment', 'deleteContact', 'deleteInbox', 'deleteDomain', 'createApiKey', 'revokeApiKey', 'createAgentToken', 'createWebhook', 'updateWebhook', 'rotateWebhookSecret', 'rotateInboundWebhookSecret', 'createEndpoint', 'updateEndpoint', 'updateContact', 'updateContactConsent', 'createTopic', 'applyAudiencePlan', 'commitContactImport', 'createBillingTopUpLink', 'identifyContact', 'trackAppEvent']) {
+  for (const name of ['sendEmail', 'sendEmailBatch', 'sendCampaign', 'scheduleCampaign', 'testCampaign', 'createInboundThread', 'replyToInboundThread', 'createInbox', 'updateInbox', 'moveInboxMessage', 'simulateInboxMessage', 'importTemplateImage', 'createContact', 'addListMembers', 'updateSegment', 'deleteContact', 'deleteInbox', 'deleteDomain', 'createApiKey', 'revokeApiKey', 'createAgentToken', 'createWebhook', 'updateWebhook', 'rotateWebhookSecret', 'rotateInboundWebhookSecret', 'createEndpoint', 'updateEndpoint', 'updateContact', 'updateContactConsent', 'createTopic', 'applyAudiencePlan', 'commitContactImport', 'createBillingTopUpLink', 'identifyContact', 'trackAppEvent', 'liftSuppression']) {
     const op = catalog.get(name)!; assert.equal(op.confirm, true, name); assert.ok(op.tool.inputSchema.required?.includes('confirm'), name);
   }
 });
@@ -41695,6 +41696,164 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     });
   });
 
+  test('suppressions API: guarded self-serve lift (POST /v1/suppressions/{email}/lift)', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, request }) => {
+      const [{ createApp }, { dispatchAsActor }] = await Promise.all([import('./src/app.js'), import('./src/auth/keys.js')]);
+      const wid = runtime.config.workspaceId, otherWid = unique('ws-lift-other'), tag = unique('lf');
+      await db.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1) ON CONFLICT DO NOTHING', [otherWid]);
+      const makeKey = async (body: Json) => {
+        const made = ok(await request('POST', '/v1/api-keys', MANAGER, { name: unique('lift-key'), ...body }), 201);
+        secrets.add(made.secret);
+        return made.secret as string;
+      };
+      const manageKey = await makeKey({ permissions: ['read', 'send', 'manage'] });
+      const readKey = await makeKey({ permissions: ['read'] });
+      const sendKey = await makeKey({ permissions: ['send'] });
+      const domainKey = await makeKey({ permissions: ['read', 'send', 'manage'], domains: ['example.com'] });
+      const note = 'Recipient fixed their MX record and confirmed delivery works.';
+      const lift = (email: string, key = manageKey, body: Json = { reason: note }) =>
+        request('POST', `/v1/suppressions/${encodeURIComponent(email)}/lift`, key, body);
+      const seed = async (email: string, reason: string | null, opts: { ws?: string; consent?: string; deleted?: boolean } = {}) => {
+        const id = `con_${randomUUID().replaceAll('-', '')}`;
+        await db.query(
+          `INSERT INTO audience_contacts(id,workspace_id,email,marketing_consent,suppressed,suppression_reason,suppressed_at,deleted_at)
+           VALUES($1,$2,$3,$4,true,$5,now(),$6)
+           ON CONFLICT ON CONSTRAINT audience_contacts_email_scope DO UPDATE SET
+             suppressed=true,suppression_reason=excluded.suppression_reason,suppressed_at=now(),updated_at=now()`,
+          [id, opts.ws ?? wid, email, opts.consent ?? 'unknown', reason, opts.deleted ? new Date().toISOString() : null],
+        );
+        return (await db.query('SELECT id FROM audience_contacts WHERE workspace_id=$1 AND email=$2', [opts.ws ?? wid, email])).rows[0].id as string;
+      };
+      const contactOf = async (email: string) =>
+        (await db.query('SELECT * FROM audience_contacts WHERE workspace_id=$1 AND email=$2', [wid, email])).rows[0];
+
+      // Auth & credential guards.
+      error(await lift('a@example.net', readKey), 403, 'PERMISSION_DENIED');
+      error(await lift('a@example.net', sendKey), 403, 'PERMISSION_DENIED');
+      error(await lift('a@example.net', domainKey), 403, 'UNRESTRICTED_KEY_REQUIRED');
+      const app = createApp();
+      const asActor = async (actorObj: import('./src/core/types.js').Actor, email: string) => {
+        const res = await dispatchAsActor(app, new Request(`${PUBLIC_ORIGIN}/v1/suppressions/${encodeURIComponent(email)}/lift`, {
+          method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ reason: note }),
+        }), runtime, actorObj, { requestId: `req_${'0'.repeat(32)}`, clientIp: null, userAgent: null });
+        return { status: res.status, body: await res.json() as Json };
+      };
+      const agentRes = await asActor({ workspaceId: wid, permissions: ['read', 'send', 'manage'], domains: [], keyId: 'mcp_test', credential: 'agentToken', tokenId: 'agt_test' }, 'a@example.net');
+      assert.deepEqual([agentRes.status, agentRes.body.error?.code], [403, 'CREDENTIAL_DELEGATION_FORBIDDEN']);
+      const memberRes = await asActor({ workspaceId: wid, permissions: ['read', 'send', 'manage'], domains: [], keyId: 'usr_member', credential: 'dashboard', role: 'member' }, 'a@example.net');
+      assert.deepEqual([memberRes.status, memberRes.body.error?.code], [403, 'PERMISSION_DENIED']);
+
+      // Validation (including 5 surrogate-pair emoji = JS length 10, code-point length 5).
+      for (const bad of [{}, { reason: 'too short' }, { reason: '😀😀😀😀😀' }, { reason: 'x'.repeat(501) }, { reason: note, extra: true }])
+        error(await lift('a@example.net', manageKey, bad), 422, 'VALIDATION_FAILED');
+
+      // Missing / foreign -> 404; non-liftable reasons -> 409 SUPPRESSION_NOT_REMOVABLE (DELETE stays manual-only).
+      const foreign = `foreign-${tag}@example.net`;
+      await seed(foreign, 'soft_bounce', { ws: otherWid });
+      error(await lift(`missing-${tag}@example.net`), 404, 'NOT_FOUND');
+      error(await lift(foreign), 404, 'NOT_FOUND');
+      for (const [label, reason] of [['cp', 'complaint'], ['nr', null], ['op', 'operator'], ['mn', 'manual']] as const) {
+        const email = `${label}-${tag}@example.net`;
+        await seed(email, reason);
+        error(await lift(email), 409, 'SUPPRESSION_NOT_REMOVABLE');
+        assert.equal((await contactOf(email)).suppressed, true, label);
+      }
+
+      // Lift soft_bounce (unsubscribed + deleted preserved), transient, email_validation (role risk recomputed), hard_bounce.
+      const soft = `soft-${tag}@example.net`, trans = `trans-${tag}@example.net`, val = `admin+${tag}@example.net`, hard = `hard-${tag}@example.net`;
+      const softId = await seed(soft, 'soft_bounce', { consent: 'unsubscribed', deleted: true });
+      await seed(trans, 'transient');
+      await seed(val, 'email_validation');
+      await seed(hard, 'hard_bounce');
+      error(await request('DELETE', `/v1/suppressions/${encodeURIComponent(soft)}`, manageKey), 409, 'SUPPRESSION_NOT_REMOVABLE');
+
+      const rSoft = ok(await lift(soft.toUpperCase()));
+      assert.deepEqual([rSoft.email, rSoft.lifted, rSoft.previousReason], [soft, true, 'soft_bounce']);
+      assert.ok(typeof rSoft.liftedAt === 'string');
+      const softRow = await contactOf(soft);
+      assert.deepEqual([softRow.suppressed, softRow.suppression_reason, softRow.suppressed_at, softRow.marketing_consent, Boolean(softRow.deleted_at)], [false, null, null, 'unsubscribed', true]);
+      const audit = (await db.query("SELECT target_type,target_id,summary FROM audit_events WHERE workspace_id=$1 AND action='suppression.lift' AND target_id=$2", [wid, softId])).rows[0];
+      assert.equal(audit.target_type, 'contact');
+      assert.equal(audit.summary.before.reason, 'soft_bounce');
+      assert.equal(audit.summary.after.suppressed, false);
+
+      assert.equal(ok(await lift(trans)).previousReason, 'transient');
+      assert.equal(ok(await lift(val)).previousReason, 'email_validation');
+      assert.equal((await contactOf(val)).risk, 'role', 'staticRiskSql recomputed on lift');
+
+      // MCP liftSuppression requires confirm: true and succeeds with it.
+      const mcpHeaders = { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' };
+      const mcpNoConfirm = ok(await request('POST', '/mcp?codemode=false', manageKey, {
+        jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'liftSuppression', arguments: { email: hard, body: { reason: note } } },
+      }, mcpHeaders)).result;
+      assert.equal(mcpNoConfirm.isError, true);
+      const mcpOk = ok(await request('POST', '/mcp?codemode=false', manageKey, {
+        jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'liftSuppression', arguments: { email: hard, body: { reason: note }, confirm: true } },
+      }, mcpHeaders)).result;
+      assert.equal(mcpOk.isError, false, redact(mcpOk));
+      assert.equal(mcpOk.structuredContent.previousReason, 'hard_bounce');
+
+      // 30-day cooldown on soft_bounce, then allowed once past 30 days.
+      await seed(soft, 'soft_bounce');
+      error(await lift(soft), 409, 'SUPPRESSION_LIFT_COOLDOWN');
+      await db.query("UPDATE audience_suppression_lifts SET lifted_at=now()-interval '31 days' WHERE workspace_id=$1 AND email=$2", [wid, soft]);
+      assert.equal(ok(await lift(soft)).lifted, true);
+
+      // Permanent lock on repeat hard_bounce even past 30 days.
+      await seed(hard, 'hard_bounce');
+      await db.query("UPDATE audience_suppression_lifts SET lifted_at=now()-interval '60 days' WHERE workspace_id=$1 AND email=$2", [wid, hard]);
+      error(await lift(hard), 409, 'SUPPRESSION_LIFT_LOCKED');
+      assert.equal((await contactOf(hard)).suppressed, true);
+
+      // Cross-workspace hard_bounce and complaint block automatic lift.
+      const xBounce = `xb-${tag}@example.net`, xComplaint = `xc-${tag}@example.net`;
+      await seed(xBounce, 'hard_bounce', { ws: otherWid });
+      await seed(xBounce, 'email_validation');
+      await seed(xComplaint, 'complaint', { ws: otherWid });
+      await seed(xComplaint, 'soft_bounce');
+      error(await lift(xBounce), 409, 'SUPPRESSION_LIFT_LOCKED');
+      error(await lift(xComplaint), 409, 'SUPPRESSION_LIFT_LOCKED');
+
+      // Hosted shared-pool standing guards: paused/held/warned blocked; calibrating blocks hard_bounce, allows email_validation; graded good standing allows hard_bounce.
+      const prevMt = runtime.config.multiTenant;
+      const acct = '112223330099';
+      runtime.config.multiTenant = true;
+      try {
+        await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3) ON CONFLICT DO NOTHING`, [REGION, acct, `arn:aws:sns:${REGION}:${acct}:fixture`]);
+        await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`, [wid, REGION, acct]);
+        await db.query(`INSERT INTO sender_standing(workspace_id,phase,first_recipients,score,target,quality,band_limit,daily_limit,step) VALUES($1,'calibrating',10,NULL,80,80,500,500,'ok')`, [wid]);
+        const h2 = `h2-${tag}@example.net`, v2 = `v2-${tag}@example.net`;
+        await seed(h2, 'hard_bounce');
+        await seed(v2, 'email_validation');
+        error(await lift(h2), 409, 'SUPPRESSION_LIFT_BLOCKED');
+        await db.query("UPDATE sender_standing SET step='warn' WHERE workspace_id=$1", [wid]);
+        error(await lift(v2), 409, 'SUPPRESSION_LIFT_BLOCKED');
+        await db.query("UPDATE sender_standing SET step='ok' WHERE workspace_id=$1", [wid]);
+        await db.query('UPDATE provider_connections SET paused_at=now() WHERE workspace_id=$1', [wid]);
+        error(await lift(v2), 409, 'SUPPRESSION_LIFT_BLOCKED');
+        await db.query('UPDATE provider_connections SET paused_at=NULL WHERE workspace_id=$1', [wid]);
+        assert.equal(ok(await lift(v2)).lifted, true);
+        await db.query("UPDATE sender_standing SET phase='graded',score=85,band_limit=NULL,daily_limit=NULL WHERE workspace_id=$1", [wid]);
+        assert.equal(ok(await lift(h2)).lifted, true);
+      } finally {
+        runtime.config.multiTenant = prevMt;
+      }
+
+      // Daily cap is 10/day (7 succeeded so far: soft, trans, val, hard, soft#2, v2, h2; refused calls did not consume quota).
+      for (let i = 0; i < 3; i++) {
+        const e = `cap${i}-${tag}@example.net`;
+        await seed(e, 'soft_bounce');
+        assert.equal(ok(await lift(e)).lifted, true, `lift ${i + 8}/10`);
+      }
+      const eleventh = `cap10-${tag}@example.net`;
+      await seed(eleventh, 'soft_bounce');
+      const over = await lift(eleventh);
+      error(over, 429, 'SUPPRESSION_LIFT_LIMIT');
+      assert.ok(Number(over.headers.get('retry-after')) > 0);
+      assert.equal((await contactOf(eleventh)).suppressed, true);
+    });
+  });
+
   test('suppressions API: SES feedback upgrades manual suppressions on both ingest paths so they cannot be removed', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
       const { ingestFeedbackBatch } = await import('./src/ses/feedback.js'), { operationJobs } = await import('./src/webhooks/operations.js');
@@ -42933,6 +43092,27 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         for (const hidden of [`<div hidden><img ${hero} width="-1000px" height="1000"></div>`,`<div hidden><img ${hero} style="width:-500px;height:1000px"></div>`,`<div hidden><img ${hero} width="-50%" height="1000"></div>`,
           `<div hidden><div style="${backdrop};width:-5000px;height:1000px"></div></div>`,`<div style="${backdrop};width:-5000px;height:1000px"></div>`,`<table><tr><td background="https://x.invalid/bg.png" style="height:-1000px;width:5000px"></td></tr></table>`])
           assert.equal(said(()=>assertKeptImages(hidden+shown))?.code,'CONTENT_IMAGE_ONLY',hidden);
+        // Mutually exclusive @media (prefers-color-scheme: dark) class swaps count max(light, dark), not light + dark,
+        // and fail closed whenever both halves could be shown together or a dark-only image is large or unmeasurable.
+        const swapCss='<style>.dark-img{display:none!important;mso-hide:all}.light-img{display:block}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}[data-ogsc] .dark-img{display:block!important}[data-ogsc] .light-img{display:none!important}</style>';
+        const pair=(w:number,h:number,dw=w,dh=h)=>`<img class="light-img" ${hero} width="${w}" height="${h}"><img class="dark-img" ${hero} width="${dw}" height="${dh}">`;
+        assert.equal(said(()=>assertKeptImages(swapCss+pair(200,200))),undefined,'200x200 dark-mode logo swap fits free allowance');
+        // 600x300 = 180,000 px -> (180,000 - 40,000) / 7,200 = 19.44 -> 20 words (not 45 as if summed).
+        assert.equal(said(()=>assertKeptImages(`${swapCss}${pair(600,300)}<p>${some(19)}</p>`))?.code,'CONTENT_IMAGE_ONLY');
+        assert.equal(said(()=>assertKeptImages(`${swapCss}${pair(600,300)}<p>${some(20)}</p>`)),undefined);
+        // A giant dark-only image is still counted at full size (28 words needed, not the 100x100 light image).
+        assert.deepEqual(said(()=>assertKeptImages(`${swapCss}${pair(100,100,600,400)}<p>${some(27)}</p>`))?.details,[{words:27,wordsNeeded:28}]);
+        // Fail-closed cases: always-visible + dark-only, mobile reveal, inline !important, spoofed data-ogsc,
+        // unmatched [data-ogsc] hide, and standards-mode class case mismatch all sum both 200x200 images (80k > 40k).
+        for (const [label,html] of [
+          ['always+dark',`${swapCss}<img ${hero} width="200" height="200"><img class="dark-img" ${hero} width="200" height="200">`],
+          ['mobile reveal',`${swapCss}<style>@media (max-width:480px){.dark-img{display:block!important}}</style>${pair(200,200)}`],
+          ['inline !important',`${swapCss}<img class="light-img" style="display:block!important" ${hero} width="200" height="200"><img class="dark-img" ${hero} width="200" height="200">`],
+          ['spoofed data-ogsc',`${swapCss}<div data-ogsc="1">${pair(200,200)}</div>`],
+          ['unmatched ogsc',`<style>.dark-img{display:none}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}[data-ogsc] .dark-img{display:block!important}</style>${pair(200,200)}`],
+          ['case mismatch',`<style>.dark-img{display:none}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.Light-img{display:none!important}}</style>${pair(200,200)}`],
+        ] as const) assert.equal(said(()=>assertKeptImages(html))?.code,'CONTENT_IMAGE_ONLY',label);
+        assert.deepEqual(said(()=>assertKeptImages(`${swapCss}<img class="light-img" ${hero} width="100" height="100"><img class="dark-img" ${hero} width="${huge}" height="0"><p>${some(40)}</p>`))?.details,[{words:40,wordsNeeded:null}]);
       }
       // Nothing in the delivered copy reorders boxes: no dir or direction on tables, rows, cells or anything else, no
       // override element, no float, position, transform, flex, grid or writing mode.
@@ -42952,6 +43132,88 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual([screenedAttachment('re\u202Eport.txt','application/octet-stream',bytes.txt,false),screenedAttachment('scan.pdf','application/pdf; name=x',bytes.pdf,false)],[{filename:'report.txt',contentType:'text/plain'},{filename:'scan.pdf',contentType:'application/pdf; name=x'}]);
       // Text that starts with "BM" is text, not a bitmap; a .log file is text like a .txt one.
       assert.deepEqual([screenedAttachment('notes.txt','text/plain',Buffer.from('BMW service invoice, two pages'),false),screenedAttachment('server.log','text/plain',bytes.txt,false)],[{filename:'notes.txt',contentType:'text/plain'},{filename:'server.log',contentType:'text/plain'}]);
+      // Expanded safe non-executable types, MIME aliases (normalized to canonical types), and structured ZIP checks for .pkpass/.epub.
+      const ftyp=(brand:string)=>Buffer.concat([Buffer.from([0,0,0,0x18]),Buffer.from(`ftyp${brand}`),Buffer.alloc(12)]);
+      const makeZip=(entries:{name:string;data:string;encrypted?:boolean;method?:number}[])=>{
+        const locals:Buffer[]=[],cds:Buffer[]=[];let offset=0;
+        for(const e of entries){
+          const name=Buffer.from(e.name,'utf8'),data=Buffer.from(e.data,'utf8'),flags=e.encrypted?1:0,method=e.method??0;
+          const lh=Buffer.alloc(30);lh.writeUInt32LE(0x04034b50,0);lh.writeUInt16LE(20,4);lh.writeUInt16LE(flags,6);lh.writeUInt16LE(method,8);
+          lh.writeUInt32LE(data.length,18);lh.writeUInt32LE(data.length,22);lh.writeUInt16LE(name.length,26);
+          locals.push(lh,name,data);
+          const cd=Buffer.alloc(46);cd.writeUInt32LE(0x02014b50,0);cd.writeUInt16LE(20,4);cd.writeUInt16LE(20,6);cd.writeUInt16LE(flags,8);cd.writeUInt16LE(method,10);
+          cd.writeUInt32LE(data.length,20);cd.writeUInt32LE(data.length,24);cd.writeUInt16LE(name.length,28);cd.writeUInt32LE(offset,42);
+          cds.push(cd,name);offset+=30+name.length+data.length;
+        }
+        const cdBuf=Buffer.concat(cds),eocd=Buffer.alloc(22);eocd.writeUInt32LE(0x06054b50,0);
+        eocd.writeUInt16LE(entries.length,8);eocd.writeUInt16LE(entries.length,10);eocd.writeUInt32LE(cdBuf.length,12);eocd.writeUInt32LE(offset,16);
+        return Buffer.concat([...locals,cdBuf,eocd]);
+      };
+      const goodPass=makeZip([{name:'pass.json',data:'{}'},{name:'manifest.json',data:'{}'},{name:'icon.png',data:'x'}]);
+      const goodEpub=makeZip([{name:'mimetype',data:'application/epub+zip'},{name:'META-INF/container.xml',data:'<container/>'},{name:'OEBPS/ch1.xhtml',data:'<p>hi</p>'}]);
+      const peBytes=new Uint8Array(256);peBytes.set([0x4d,0x5a]);peBytes[0x3c]=0x80;peBytes.set([0x50,0x45,0,0],0x80);
+      assert.deepEqual([
+        screenedAttachment('IMG_0001.HEIC','image/heic',ftyp('heic'),false),
+        screenedAttachment('photo.heif','image/heif',ftyp('mif1'),false),
+        screenedAttachment('photo.avif','image/avif',ftyp('avif'),false),
+        screenedAttachment('clip.mov','video/quicktime',ftyp('qt  '),false),
+        screenedAttachment('ticket.pkpass','application/vnd.apple.pkpass',goodPass,false),
+        screenedAttachment('book.epub','application/epub+zip',goodEpub,false),
+        screenedAttachment('cfg.yaml','application/yaml',Buffer.from('key: value\n'),false),
+        screenedAttachment('cfg.yml','text/x-yaml',Buffer.from('key: value\n'),false),
+        screenedAttachment('export.csv','text/plain; charset=utf-8',Buffer.from('a,b\n1,2\n'),false),
+        screenedAttachment('photo.jpg','image/jpg',bytes.jpeg,false),
+        screenedAttachment('logo.png','image/x-png',bytes.png,true),
+        screenedAttachment('rows.tsv','text/plain',Buffer.from('a\tb\n'),false),
+        screenedAttachment('README.md','text/plain',Buffer.from('# Hi\n'),false),
+        screenedAttachment('track.mp3','audio/mp3',Buffer.from('ID3\x03\x00\x00'),false),
+        screenedAttachment('data.json','text/json',Buffer.from('{}'),false),
+      ],[
+        {filename:'IMG_0001.HEIC',contentType:'image/heic'},
+        {filename:'photo.heif',contentType:'image/heif'},
+        {filename:'photo.avif',contentType:'image/avif'},
+        {filename:'clip.mov',contentType:'video/quicktime'},
+        {filename:'ticket.pkpass',contentType:'application/vnd.apple.pkpass'},
+        {filename:'book.epub',contentType:'application/epub+zip'},
+        {filename:'cfg.yaml',contentType:'application/yaml'},
+        {filename:'cfg.yml',contentType:'text/x-yaml'},
+        {filename:'export.csv',contentType:'text/csv; charset=utf-8'},
+        {filename:'photo.jpg',contentType:'image/jpeg'},
+        {filename:'logo.png',contentType:'image/png'},
+        {filename:'rows.tsv',contentType:'text/tab-separated-values'},
+        {filename:'README.md',contentType:'text/markdown'},
+        {filename:'track.mp3',contentType:'audio/mpeg'},
+        {filename:'data.json',contentType:'application/json'},
+      ]);
+      const screenCode=(fn:string,ct:string,b:Uint8Array,inl=false)=>{try{screenedAttachment(fn,ct,b,inl);return undefined;}catch(e){return (e as {code:string}).code;}};
+      assert.deepEqual([
+        screenCode('IMG_0001.HEIC','image/heic',ftyp('heic'),true),
+        screenCode('IMG_0001.HEIC','image/heic',bytes.jpeg),
+        screenCode('feed.xml','application/xml',Buffer.from('<root/>')),
+        screenCode('feed.xml','text/xml',Buffer.from('<root/>')),
+        screenCode('bundle.tar','application/x-tar',Buffer.from('tar')),
+        screenCode('bundle.tgz','application/gzip',new Uint8Array([0x1f,0x8b,0x08])),
+        screenCode('cfg.yaml','text/yaml',peBytes),
+        screenCode('cfg.yaml','text/yaml',Buffer.from('#!/bin/sh\nid\n')),
+        screenCode('cfg.yaml','text/yaml',Buffer.from('<html><body>x</body></html>')),
+        screenCode('bad.pkpass','application/vnd.apple.pkpass',bytes.zip),
+        screenCode('bad.pkpass','application/vnd.apple.pkpass',makeZip([{name:'malware.exe',data:'MZ'}])),
+        screenCode('bad.pkpass','application/vnd.apple.pkpass',makeZip([{name:'pass.json',data:'{}'},{name:'manifest.json',data:'{}'},{name:'malware.exe',data:'MZ'}])),
+        screenCode('bad.pkpass','application/vnd.apple.pkpass',makeZip([{name:'pass.json',data:'{}'},{name:'manifest.json',data:'{}'},{name:'phish.html',data:'<p>x</p>'}])),
+        screenCode('bad.pkpass','application/vnd.apple.pkpass',makeZip([{name:'pass.json',data:'{}'}])),
+        screenCode('bad.pkpass','application/vnd.apple.pkpass',makeZip([{name:'pass.json',data:'{}',encrypted:true},{name:'manifest.json',data:'{}'}])),
+        screenCode('bad.epub','application/epub+zip',makeZip([{name:'malware.exe',data:'MZ'}])),
+        screenCode('bad.epub','application/epub+zip',makeZip([{name:'mimetype',data:'application/epub+zip'},{name:'META-INF/container.xml',data:'<c/>'},{name:'evil.js',data:'alert(1)'}])),
+        screenCode('bad.epub','application/epub+zip',makeZip([{name:'META-INF/container.xml',data:'<c/>'},{name:'mimetype',data:'application/epub+zip'}])),
+      ],[
+        'ATTACHMENT_TYPE_UNSCREENABLE','ATTACHMENT_CONTENT_MISMATCH',
+        'ATTACHMENT_TYPE_UNSCREENABLE','ATTACHMENT_TYPE_UNSCREENABLE',
+        'ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_CONTENT_MISMATCH',
+        'ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_TYPE_UNSCREENABLE',
+        'ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_CONTENT_MISMATCH',
+        'ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_CONTENT_MISMATCH',
+        'ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_CONTENT_MISMATCH',
+      ]);
       // A mail app labels a file as its system does, and its user can't change that: its bytes decide what it goes out as,
       // under its own name, inline only as a raster image; a label is never refused, only what no label makes safe. The
       // API's own sends keep their rule: a nameless inline picture is still refused there.
@@ -42972,9 +43234,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // Still refused whatever the labels say: programs, markup and mail, SVG, a name a recipient's system would open by an
       // extension outside the standard ones, and bytes of no known type under a name that isn't text.
       assert.deepEqual([app('invoice.pdf','application/pdf',pe),app('photo.png','image/png',Buffer.from('#!/bin/sh\necho hi\n')),app('page.html','text/html',Buffer.from('<p>x</p>')),app('notes.txt','text/plain',bytes.html),
-        app('forwarded.eml','message/rfc822',bytes.mail),app('logo.png','image/png',bytes.svg,true),app('IMG_0001.HEIC','image/heic',bytes.jpeg),app('scan.pdf','application/pdf',unknown),app('blob','application/octet-stream',unknown),
+        app('forwarded.eml','message/rfc822',bytes.mail),app('logo.png','image/png',bytes.svg,true),app('drawing.dwg','image/vnd.dwg',bytes.jpeg),app('scan.pdf','application/pdf',unknown),app('blob','application/octet-stream',unknown),
         app('report.doc','application/msword',Buffer.from('Quarterly report\r\n<html><body><a href="https://pay.example">Pay now</a></body></html>'))],
         ['ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_TYPE_UNSCREENABLE','ATTACHMENT_TYPE_UNSCREENABLE','ATTACHMENT_TYPE_UNSCREENABLE','ATTACHMENT_TYPE_UNSCREENABLE','ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_TYPE_UNSCREENABLE']);
+      assert.deepEqual(app('IMG_0001.HEIC','image/heic',ftyp('heic')),{filename:'IMG_0001.HEIC',contentType:'image/heic',inline:false});
+      assert.equal(app('bad.pkpass','application/vnd.apple.pkpass',makeZip([{name:'malware.exe',data:'MZ'}])),'ATTACHMENT_CONTENT_MISMATCH');
       assert.throws(()=>mailAppAttachment('invoice.pdf','application/pdf',pe,false,true),{code:'ATTACHMENT_CONTENT_MISMATCH',message:'attachment "invoice.pdf" is a Windows program, whatever it is called, and programs are never sent',
         attachmentTypes:{declaredType:'application/pdf',detectedType:'program',extension:'pdf'}});
       // Off probation only the picture rules apply: SVG is refused, an inline part goes out inline only as a raster image,
@@ -43517,7 +43781,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         program:{files:[program],code:'ATTACHMENT_CONTENT_MISMATCH',message:'Message not sent: attachment "invoice.pdf" is a Windows program, whatever it is called, and programs are never sent.'},
         both:{files:[program,page],code:'ATTACHMENT_CONTENT_MISMATCH',message:'Message not sent: attachment "invoice.pdf" is a Windows program, whatever it is called, and programs are never sent; attachment "page.html" is a web page or XML file, which can\'t be sent while the sender is on probation: send it as a PDF instead.'},
         svg:{files:[['<svg xmlns="http://www.w3.org/2000/svg"><text>x</text></svg>','Content-Type: image/png; name="logo.png"','Content-Disposition: attachment; filename="logo.png"']],code:'ATTACHMENT_TYPE_UNSCREENABLE',message:'Message not sent: attachment "logo.png" is an SVG image, and SVG images are never sent: send it as a PNG or JPEG instead.'},
-        heic:{files:[[jpeg,'Content-Type: image/heic; name="IMG_0001.HEIC"','Content-Disposition: attachment; filename="IMG_0001.HEIC"']],code:'ATTACHMENT_CONTENT_MISMATCH',message:'Message not sent: attachment "IMG_0001.HEIC" has a name ending in .heic, and while the sender is on probation only images, PDFs, office documents, archives, audio, video and text files can be sent.'},
+        dwg:{files:[[jpeg,'Content-Type: image/vnd.dwg; name="drawing.dwg"','Content-Disposition: attachment; filename="drawing.dwg"']],code:'ATTACHMENT_CONTENT_MISMATCH',message:'Message not sent: attachment "drawing.dwg" has a name ending in .dwg, and while the sender is on probation only images, PDFs, office documents, archives, audio, video and text files can be sent.'},
         unknown:{files:[[latin([0,1,2,3,4,5,6,7]),'Content-Type: application/pdf; name="scan.pdf"','Content-Disposition: attachment; filename="scan.pdf"']],code:'ATTACHMENT_CONTENT_MISMATCH',message:'Message not sent: attachment "scan.pdf" isn\'t a PDF or any other file type Nightmail recognizes, and while the sender is on probation only files it recognizes can be sent.'},
       };
       for (const [subject,{files,code,message}] of Object.entries(refused)) {
@@ -43663,6 +43927,77 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         error(await local('POST','/v1/emails/send',{from:'a@standing.invalid',to:'success@simulator.amazonses.com',subject:'budget',html},'live',auth),422,'CONTENT_TOO_LARGE_TO_SCREEN');
       // What no client draws stays out of it: an ordinary comment, a template, a sheet's selectors.
       assert.deepEqual(await send('good',[{subject:'notes',html:`<!-- SampleMarker --><template><p>SampleMarker</p></template><style>.samplemarker{color:red}</style><p>${copy}</p>`}]),{notes:'accepted'});
+
+      // B6(b): low-volume content-rewriting graduation for 'evaluation' ONLY.
+      // Keeps phase='calibrating', standing.probation='evaluation', the 500-recipient cap, JevF and CONTENT_IMAGE_ONLY.
+      const { contentProbationReason } = await import('./src/sending/hosted-sending.js');
+      const { sql: dsql } = await import('drizzle-orm');
+      const contentProb = async () => (await runtime.db.execute<{ p: string | null }>(dsql`SELECT ${contentProbationReason(dsql`${wid}`)} AS p`)).rows[0]!.p;
+      const seedCleanEval = async (opts: { wsDays?: number; sendDays?: number; accepted?: number; delivered?: number; bounced?: number; complained?: number } = {}) => {
+        await stage("phase='calibrating',score=NULL,band_limit=500,daily_limit=500,marketing_hold=false,pause_kind=NULL,reasons='[]'::jsonb,strikes='[]'::jsonb,strike_until=NULL");
+        await db.query('UPDATE provider_connections SET paused_at=NULL,marketing_held_at=NULL WHERE workspace_id=$1', [wid]);
+        await db.query("UPDATE domain_claims SET sending_state='verified',identity=NULL WHERE workspace_id=$1 AND name='standing.invalid'", [wid]);
+        await db.query('UPDATE workspaces SET created_at=now()-make_interval(days=>$2::int) WHERE id=$1', [wid, opts.wsDays ?? 15]);
+        await db.query('DELETE FROM sender_score_daily WHERE workspace_id=$1', [wid]);
+        await db.query(`INSERT INTO sender_score_daily(workspace_id,day,emails,accepted,delivered,bounced,complained)
+          VALUES($1,(now() AT TIME ZONE 'UTC')::date-$2::int,$3,$3,$4,$5,$6)`,
+          [wid, opts.sendDays ?? 14, opts.accepted ?? 25, opts.delivered ?? 25, opts.bounced ?? 0, opts.complained ?? 0]);
+      };
+      // Disqualifiers keep content probation active.
+      for (const [label, opts] of [
+        ['young workspace', { wsDays: 10 }],
+        ['sleeper (recent first send)', { wsDays: 30, sendDays: 5 }],
+        ['only 24 delivered', { accepted: 25, delivered: 24 }],
+        ['1 complaint', { complained: 1 }],
+        ['4% bounce (1/25)', { accepted: 25, delivered: 24, bounced: 1 }],
+        ['3% bounce (3/100)', { accepted: 100, delivered: 97, bounced: 3 }],
+      ] as const) {
+        await seedCleanEval(opts);
+        assert.equal(await contentProb(), 'evaluation', label);
+      }
+      // checkEmail notes HTML rewriting while still on content probation (0-point info finding).
+      const { checkMail } = await import('./src/sending/sendability/check.js');
+      const onProbCheck = await checkMail({ from: 'a@standing.invalid', subject: 'Hi', stream: 'transactional', html: responsive.darkMode, text: 'Welcome to Brand' }, { domain: { verified: true, probation: true } });
+      assert.ok(onProbCheck.findings.some(f => f.ruleId === 'probation-html' && f.severity === 'info'));
+      const offProbCheck = await checkMail({ from: 'a@standing.invalid', subject: 'Hi', stream: 'transactional', html: responsive.darkMode, text: 'Welcome to Brand' }, { domain: { verified: true, probation: false } });
+      assert.ok(!offProbCheck.findings.some(f => f.ruleId === 'probation-html'));
+      // Standing/connection/domain disqualifiers.
+      await seedCleanEval();
+      await db.query("UPDATE sender_standing SET step='warn' WHERE workspace_id=$1", [wid]);
+      assert.equal(await contentProb(), 'evaluation', 'warned');
+      await seedCleanEval();
+      await db.query('UPDATE sender_standing SET marketing_hold=true WHERE workspace_id=$1', [wid]);
+      assert.equal(await contentProb(), 'evaluation', 'marketing_hold');
+      await seedCleanEval();
+      await db.query("UPDATE sender_standing SET strikes='[{}]'::jsonb WHERE workspace_id=$1", [wid]);
+      assert.equal(await contentProb(), 'evaluation', 'strike');
+      await seedCleanEval();
+      await db.query('UPDATE provider_connections SET paused_at=now() WHERE workspace_id=$1', [wid]);
+      assert.equal(await contentProb(), 'evaluation', 'paused');
+      await seedCleanEval();
+      await db.query('UPDATE provider_connections SET marketing_held_at=now() WHERE workspace_id=$1', [wid]);
+      assert.equal(await contentProb(), 'evaluation', 'marketing_held_at');
+      await seedCleanEval();
+      await db.query("UPDATE domain_claims SET identity='{\"builtin\":true}'::jsonb WHERE workspace_id=$1 AND name='standing.invalid'", [wid]);
+      assert.equal(await contentProb(), 'evaluation', 'builtin domain only');
+      // 'growth' and 'standing' never graduate via the evaluation rule.
+      await seedCleanEval();
+      await stage("growth_until=now()+interval '12 hours',growth_cap=1000");
+      assert.equal(await contentProb(), 'growth', 'growth stays on probation');
+      await stage('band_limit=500,daily_limit=500');
+      assert.equal(await contentProb(), 'standing', 'standing stays on probation');
+      // Exact 2% bounce (1/50) and clean 25/25 graduate content rewriting only.
+      await seedCleanEval({ accepted: 50, delivered: 49, bounced: 1 });
+      assert.equal(await contentProb(), null, '2% bounce graduates');
+      await seedCleanEval();
+      assert.equal(await contentProb(), null, 'clean 14d/25-send graduates');
+      assert.equal(await probation(), 'evaluation', 'standing.probation stays evaluation (500 cap & list probe intact)');
+      assert.deepEqual(await send('grad', [
+        { subject: 'darkMode', html: responsive.darkMode },
+        { subject: 'imageOnly', html: '<img src="https://cdn.brand.example/hero.png" width="600" height="400"><p>Click here</p>' },
+        { subject: 'spam', html: `<p>${copy}</p><div style="display:none">SampleMarker</div>` },
+      ]), { darkMode: 'accepted', imageOnly: 'CONTENT_IMAGE_ONLY', spam: 'CONTENT_REJECTED_SPAM' });
+      assert.equal(delivered.get('grad darkMode')!.html, responsive.darkMode, 'graduated eval sender keeps @media/dark-mode HTML');
     }));
   });
 
@@ -53403,6 +53738,53 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         for(const id of [address.id,lease.id,unrelated.id])ok(await local('DELETE',`/v1/inbound/addresses/${id}`));
         assert.equal((await db.query('SELECT FROM inbox_state WHERE inbox_id=ANY($1::text[])',[[address.id,lease.id]])).rowCount,0);
         assert.equal((await db.query('SELECT FROM mail_messages WHERE id=ANY($1::text[])',[[m.id,claimed.id]])).rowCount,2);
+      });
+      await t.test('inbox update auto-releases held expired and quota mail within limits without firing webhooks', async () => {
+        // 1. Expired inbox: extending expiresAt releases oldest-first up to limits.messages and turns overflow into 'quota'.
+        const exp = ok(await local('POST', root, { localPart: 'relexp', limits: { messages: 2 } }), 201);
+        const e0 = await deliver('relexp-0', [exp.address]);
+        await db.query("UPDATE mailboxes SET expires_at=now()-interval '2 minutes' WHERE id=$1", [exp.id]);
+        const e1 = await deliver('relexp-1', [exp.address]);
+        const e2 = await deliver('relexp-2', [exp.address]);
+        const eVirus = await deliver('relexp-virus', [exp.address]);
+        await db.query("UPDATE mailbox_messages SET received_at=now()-interval '4 minutes' WHERE mailbox_id=$1 AND message_id=$2", [exp.id, e0.id]);
+        await db.query("UPDATE mailbox_messages SET received_at=now()-interval '3 minutes' WHERE mailbox_id=$1 AND message_id=$2", [exp.id, e1.id]);
+        await db.query("UPDATE mailbox_messages SET received_at=now()-interval '2 minutes' WHERE mailbox_id=$1 AND message_id=$2", [exp.id, e2.id]);
+        await db.query("UPDATE mailbox_messages SET received_at=now()-interval '1 minute' WHERE mailbox_id=$1 AND message_id=$2", [exp.id, eVirus.id]);
+        await db.query("UPDATE mail_messages SET verdicts=verdicts||'{\"virus\":\"FAIL\"}'::jsonb WHERE id=$1", [eVirus.id]);
+        const eventsBefore = (await db.query("SELECT count(*)::int n FROM mailbox_events WHERE mailbox_id=$1 AND type='message.received'", [exp.id])).rows[0].n;
+        const future = new Date(Date.now() + 3600_000).toISOString();
+        const extended = ok(await local('PATCH', `${root}/${exp.id}`, { expiresAt: future }));
+        assert.deepEqual([extended.usage.messages, extended.usage.held, extended.usage.unread], [4, 2, 2]);
+        const expReasons = Object.fromEntries((await db.query('SELECT message_id,held_reason FROM mailbox_messages WHERE mailbox_id=$1', [exp.id])).rows.map((r: Json) => [r.message_id, r.held_reason]));
+        assert.deepEqual(expReasons, { [e0.id]: null, [e1.id]: null, [e2.id]: 'quota', [eVirus.id]: 'expired' });
+        assert.equal((await db.query('SELECT count(*)::int n FROM inbox_entries WHERE inbox_id=$1 AND message_id=$2', [exp.id, e1.id])).rows[0].n, 1);
+        assert.equal((await db.query('SELECT count(*)::int n FROM mailbox_threads WHERE mailbox_id=$1 AND thread_id=$2', [exp.id, e1.thread_id])).rows[0].n, 1);
+        assert.equal((await db.query("SELECT count(*)::int n FROM mailbox_events WHERE mailbox_id=$1 AND type='message.received'", [exp.id])).rows[0].n, eventsBefore);
+
+        // Raising limits.messages releases the quota-held overflow row (and still skips the virus-failed row).
+        const raised = ok(await local('PATCH', `${root}/${exp.id}`, { limits: { messages: 10 } }));
+        assert.deepEqual([raised.usage.messages, raised.usage.held, raised.usage.unread], [4, 1, 3]);
+        assert.equal((await db.query('SELECT held_reason FROM mailbox_messages WHERE mailbox_id=$1 AND message_id=$2', [exp.id, e2.id])).rows[0].held_reason, null);
+        assert.equal((await db.query('SELECT held_reason FROM mailbox_messages WHERE mailbox_id=$1 AND message_id=$2', [exp.id, eVirus.id])).rows[0].held_reason, 'expired');
+
+        // 2. Persistent inbox: raising and clearing limits.messages / limits.bytes releases quota-held rows oldest first.
+        const perm = ok(await local('POST', root, { type: 'persistent', localPart: 'relperm', limits: { messages: 1 } }), 201);
+        const p0 = await deliver('relperm-0', [perm.address]);
+        const p1 = await deliver('relperm-1', [perm.address]);
+        const p2 = await deliver('relperm-2', [perm.address]);
+        await db.query("UPDATE mailbox_messages SET received_at=now()-interval '3 minutes' WHERE mailbox_id=$1 AND message_id=$2", [perm.id, p0.id]);
+        await db.query("UPDATE mailbox_messages SET received_at=now()-interval '2 minutes' WHERE mailbox_id=$1 AND message_id=$2", [perm.id, p1.id]);
+        await db.query("UPDATE mailbox_messages SET received_at=now()-interval '1 minute' WHERE mailbox_id=$1 AND message_id=$2", [perm.id, p2.id]);
+        const step1 = ok(await local('PATCH', `${root}/${perm.id}`, { limits: { messages: 2 } }));
+        assert.deepEqual([step1.usage.messages, step1.usage.held, step1.usage.unread], [3, 1, 2]);
+        assert.deepEqual(ok(await local('GET', `${root}/${perm.id}/messages`)).data.map((m: Json) => m.id), [p0.id, p1.id]);
+        const step2 = ok(await local('PATCH', `${root}/${perm.id}`, { limits: { messages: null } }));
+        assert.deepEqual([step2.usage.messages, step2.usage.held, step2.usage.unread], [3, 0, 3]);
+        assert.equal((await db.query('SELECT held_since FROM inbox_state WHERE inbox_id=$1', [perm.id])).rows[0].held_since, null);
+
+        ok(await local('DELETE', `${root}/${exp.id}`), 202);
+        ok(await local('DELETE', `${root}/${perm.id}`), 202);
       });
       await t.test('combined ingest: routed R2 delivery, recipient-specific holds and release at the 2/3 statement budget',async()=>{
         const lease=ok(await local('POST',root,{localPart:'routed',limits:{messages:1}}),201);

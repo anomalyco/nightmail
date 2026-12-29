@@ -10,7 +10,7 @@ import { JobDeferred } from '../core/jobs.js';
 import { countScreened } from '../core/states.js';
 import type { CampaignScreen, ScreenResult } from '../screening/classifier.js';
 import { sendingConnections, type SendingBinding } from '../domains/claims.js';
-import { type ProbationReason, probationReason } from '../sending/hosted-sending.js';
+import { contentProbationReason, type ProbationReason, probationReason } from '../sending/hosted-sending.js';
 import { type emails, type ReviewedRecipient, type EmailSnapshot, type CampaignDraft, type attachments, campaigns, campaignReviews } from '../db/sending.js';
 import { linkOrigin } from '../domains/link-domains.js';
 import { canonical } from '../core/idempotency.js';
@@ -156,7 +156,7 @@ export async function rebuildCampaignEmail(runtime: Runtime, a: Actor, stub: Ema
   return withoutLegacyFonts(snapshot);
 }
 // The campaign row with its frozen snapshot and the cached regional limits: one read per step of the run job.
-type RunAccount = NonNullable<Actor['dispatchAccount']> & { pauseReason: string | null; generation:number; poolTier: string | null; legacyNames: boolean | null; probation: ProbationReason | null; exempt: boolean };
+type RunAccount = NonNullable<Actor['dispatchAccount']> & { pauseReason: string | null; generation:number; poolTier: string | null; legacyNames: boolean | null; probation: ProbationReason | null; contentProbation: ProbationReason | null; exempt: boolean };
 /** The campaign's launched review as a run sends it: frozen draft and rendered parts, their renderer, and its screening and capture state. */
 type CampaignReviewSnapshot = { version: number; draft: CampaignDraft; rendered: { html?: string; text?: string }; hash: string; screen: CampaignScreen | null; capturedAt: string | null; capturedCount: number | null };
 export type RunRow = typeof campaigns.$inferSelect & { review: CampaignReviewSnapshot; rate: number; max24: number; sent24: number; customer24: number; quotaCheckedAt: string | null; priorityLagMs: number | null; dbNow: string; account: RunAccount | null };
@@ -167,7 +167,7 @@ export async function readRun(runtime: Runtime, a: Actor, campaignId: string): P
     review: { version: campaignReviews.rendererVersion, draft: campaignReviews.draft, rendered: campaignReviews.rendered, hash: campaignReviews.contentHash, screen: campaignReviews.screen, capturedAt: campaignReviews.capturedAt, capturedCount: campaignReviews.capturedCount },
     autoPause: runtime.config.multiTenant ? sql<boolean>`${campaigns.autoPause} OR ${sharedConnection(a.workspaceId)}` : campaigns.autoPause,
     account: runtime.config.multiTenant ? sql<RunAccount>`(SELECT jsonb_build_object('aws_account_id', aws_account_id, 'kind', kind, 'pauseReason', pause_reason,'generation',generation,
-      'poolTier', pool_tier, 'legacyNames', legacy_names,'probation',${probationReason(sql`${a.workspaceId}::text`)},
+      'poolTier', pool_tier, 'legacyNames', legacy_names,'probation',${probationReason(sql`${a.workspaceId}::text`)},'contentProbation',${contentProbationReason(sql`${a.workspaceId}::text`)},
       'exempt',(SELECT exempt_hosted_quotas FROM workspaces WHERE id=${a.workspaceId}))
       FROM ${sendingConnections(runtime)} WHERE workspace_id=${a.workspaceId} AND region=${region})` : sql<null>`NULL`,
     rate: sql<number>`coalesce((SELECT max_send_rate FROM ${limits} WHERE workspace_id=${a.workspaceId} AND region=${region}),0)`,
@@ -188,7 +188,7 @@ export async function readRun(runtime: Runtime, a: Actor, campaignId: string): P
 }
 /** How a campaign's copies are delivered, as each message of it is (resolveHostedContentPolicy). */
 const campaignRules = (runtime: Runtime, row: RunRow) => resolveHostedContentPolicy(runtime.config, { shared: row.account?.kind === 'shared', poolTier: row.account?.poolTier,
-  legacyNames: row.account?.legacyNames, from: row.review.draft.from, probation: row.account?.probation != null, simulated: isSimulatedSes(runtime), kind: 'marketing' }, screenPolicyOverrides(runtime, row.workspaceId, 'campaign')).rules;
+  legacyNames: row.account?.legacyNames, from: row.review.draft.from, probation: row.account?.contentProbation != null, simulated: isSimulatedSes(runtime), kind: 'marketing' }, screenPolicyOverrides(runtime, row.workspaceId, 'campaign')).rules;
 /** The review's screening state, when it is for the review's content. */
 export const currentScreen = (row: RunRow) => row.review.screen?.contentHash === row.review.hash ? row.review.screen : null;
 export const staleReview = () => new ApiError(409,'SENDER_BINDING_CHANGED','The reviewed sending binding is no longer ready.');

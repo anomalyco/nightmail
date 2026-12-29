@@ -15,6 +15,8 @@ export type ImportError = { row: number; field: string; message: string };
 // to validation alone. 'manual' stays out of reversibleReasons so inbound replies and operator bounce
 // lifts never clear it.
 export const MANUAL_SUPPRESSION_REASON = 'manual';
+export const LIFTABLE_SUPPRESSION_REASONS = ['hard_bounce', 'soft_bounce', 'transient', 'email_validation'] as const;
+export type LiftableSuppressionReason = (typeof LIFTABLE_SUPPRESSION_REASONS)[number];
 export const reversibleReasons = sql`('hard_bounce','soft_bounce','transient','email_validation')`;
 export const mergeSuppression = sql`suppressed=c.suppressed OR excluded.suppressed,
   suppression_reason=CASE WHEN NOT c.suppressed THEN excluded.suppression_reason

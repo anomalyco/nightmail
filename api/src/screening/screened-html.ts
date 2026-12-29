@@ -15,6 +15,7 @@
 // and the picture checks on attachments (hostedCopy, shownAttachment) apply to them too, as the screen reads no picture.
 import { defaultTreeAdapter, html as spec, serializeOuter, type DefaultTreeAdapterMap } from 'parse5';
 import { boundedHtmlFragment } from '../sending/bounded-html.js';
+import { blockedExtension } from '../sending/outbound-content.js';
 import { ApiError } from '../core/errors.js';
 
 type Node = DefaultTreeAdapterMap['childNode'];
@@ -65,24 +66,32 @@ function imageOnly(words: number, imageArea: number) {
 // attachments must be raster images. Anything a client renders as a document of text the screen never read (markup,
 // mail) is refused whatever it is called. A mail app's files are judged by their bytes instead (mailAppAttachment).
 type Family = 'png' | 'jpeg' | 'gif' | 'webp' | 'bmp' | 'tiff' | 'pdf' | 'zip' | 'ole' | 'gzip' | '7z' | 'rar' | 'mp3' | 'mp4' | 'wav' | 'ogg' | 'webm' | 'rtf';
-const ATTACHMENT_TYPES: Record<string, { types: string[]; family?: Family }> = {
-  png: { types: ['image/png'], family: 'png' }, jpg: { types: ['image/jpeg'], family: 'jpeg' }, jpeg: { types: ['image/jpeg'], family: 'jpeg' }, gif: { types: ['image/gif'], family: 'gif' },
+// `aliases` are accepted declared MIME types normalized to `types[0]` on delivery (so `image/jpg` goes out as
+// `image/jpeg` and a `.csv` uploaded as `text/plain` goes out as `text/csv`, keeping `mailAppAttachment` canonical).
+// `.xml` stays refused (DOCUMENT_TYPES/DOCUMENT_EXTENSIONS: browsers render XML/XSLT/SVG as unscreened markup);
+// `.tar`/`.tgz` stay excluded so uninspected tar archives cannot bypass extension/script sniffing.
+const ATTACHMENT_TYPES: Record<string, { types: string[]; aliases?: string[]; family?: Family }> = {
+  png: { types: ['image/png'], aliases: ['image/x-png'], family: 'png' }, jpg: { types: ['image/jpeg'], aliases: ['image/jpg', 'image/pjpeg'], family: 'jpeg' }, jpeg: { types: ['image/jpeg'], aliases: ['image/jpg', 'image/pjpeg'], family: 'jpeg' }, gif: { types: ['image/gif'], family: 'gif' },
   webp: { types: ['image/webp'], family: 'webp' }, bmp: { types: ['image/bmp', 'image/x-ms-bmp'], family: 'bmp' }, tif: { types: ['image/tiff'], family: 'tiff' }, tiff: { types: ['image/tiff'], family: 'tiff' },
+  heic: { types: ['image/heic'], family: 'mp4' }, heif: { types: ['image/heif'], family: 'mp4' }, avif: { types: ['image/avif'], family: 'mp4' },
   pdf: { types: ['application/pdf'], family: 'pdf' }, zip: { types: ['application/zip', 'application/x-zip-compressed'], family: 'zip' }, gz: { types: ['application/gzip', 'application/x-gzip'], family: 'gzip' },
   '7z': { types: ['application/x-7z-compressed'], family: '7z' }, rar: { types: ['application/vnd.rar', 'application/x-rar-compressed'], family: 'rar' },
   docx: { types: ['application/vnd.openxmlformats-officedocument.wordprocessingml.document'], family: 'zip' }, xlsx: { types: ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'], family: 'zip' },
   pptx: { types: ['application/vnd.openxmlformats-officedocument.presentationml.presentation'], family: 'zip' }, odt: { types: ['application/vnd.oasis.opendocument.text'], family: 'zip' },
   ods: { types: ['application/vnd.oasis.opendocument.spreadsheet'], family: 'zip' }, odp: { types: ['application/vnd.oasis.opendocument.presentation'], family: 'zip' },
+  pkpass: { types: ['application/vnd.apple.pkpass'], family: 'zip' }, epub: { types: ['application/epub+zip'], family: 'zip' },
   doc: { types: ['application/msword'], family: 'ole' }, xls: { types: ['application/vnd.ms-excel'], family: 'ole' }, ppt: { types: ['application/vnd.ms-powerpoint'], family: 'ole' },
-  mp3: { types: ['audio/mpeg'], family: 'mp3' }, mp4: { types: ['video/mp4'], family: 'mp4' }, m4a: { types: ['audio/mp4', 'audio/x-m4a'], family: 'mp4' }, wav: { types: ['audio/wav', 'audio/x-wav', 'audio/wave'], family: 'wav' },
+  mp3: { types: ['audio/mpeg'], aliases: ['audio/mp3'], family: 'mp3' }, mp4: { types: ['video/mp4'], family: 'mp4' }, m4a: { types: ['audio/mp4', 'audio/x-m4a'], family: 'mp4' }, mov: { types: ['video/quicktime'], family: 'mp4' }, wav: { types: ['audio/wav', 'audio/x-wav', 'audio/wave'], family: 'wav' },
   ogg: { types: ['audio/ogg', 'video/ogg', 'application/ogg'], family: 'ogg' }, webm: { types: ['video/webm', 'audio/webm'], family: 'webm' }, rtf: { types: ['application/rtf', 'text/rtf'], family: 'rtf' },
-  txt: { types: ['text/plain'] }, log: { types: ['text/plain'] }, csv: { types: ['text/csv'] }, tsv: { types: ['text/tab-separated-values'] }, json: { types: ['application/json'] }, ics: { types: ['text/calendar'] }, vcf: { types: ['text/vcard', 'text/x-vcard'] }, md: { types: ['text/markdown'] },
+  txt: { types: ['text/plain'] }, log: { types: ['text/plain'] }, csv: { types: ['text/csv'], aliases: ['text/plain', 'application/csv', 'text/x-csv'] }, tsv: { types: ['text/tab-separated-values'], aliases: ['text/plain'] }, json: { types: ['application/json'], aliases: ['text/json'] },
+  yaml: { types: ['application/yaml', 'text/yaml', 'text/x-yaml', 'application/x-yaml'] }, yml: { types: ['application/yaml', 'text/yaml', 'text/x-yaml', 'application/x-yaml'] },
+  ics: { types: ['text/calendar'] }, vcf: { types: ['text/vcard', 'text/x-vcard'] }, md: { types: ['text/markdown'], aliases: ['text/x-markdown', 'text/plain'] },
 };
 const RASTER = new Set<Family>(['png', 'jpeg', 'gif', 'webp', 'bmp']);
 /** What a family's bytes are, for a refusal that says what a file's content looks like. */
 const FAMILY_NAMES: Record<Family, string> = { png: 'a PNG image', jpeg: 'a JPEG image', gif: 'a GIF image', webp: 'a WebP image', bmp: 'a BMP image', tiff: 'a TIFF image', pdf: 'a PDF',
-  zip: 'a ZIP archive (as DOCX, XLSX, PPTX and OpenDocument files are)', ole: 'an older Office document (DOC, XLS, PPT)', gzip: 'a gzip archive', '7z': 'a 7z archive', rar: 'a RAR archive',
-  mp3: 'an MP3', mp4: 'an MP4 or M4A', wav: 'a WAV', ogg: 'an Ogg file', webm: 'a WebM', rtf: 'an RTF document' };
+  zip: 'a ZIP archive (as DOCX, XLSX, PPTX, OpenDocument, PKPASS and EPUB files are)', ole: 'an older Office document (DOC, XLS, PPT)', gzip: 'a gzip archive', '7z': 'a 7z archive', rar: 'a RAR archive',
+  mp3: 'an MP3', mp4: 'an ISO media file (MP4, M4A, MOV, HEIC, HEIF or AVIF)', wav: 'a WAV', ogg: 'an Ogg file', webm: 'a WebM', rtf: 'an RTF document' };
 /** The type a family's bytes are sent as when nothing names one of its types; none where the bytes can't tell which
  *  (an OLE file is a Word, Excel or PowerPoint file or an installer, ISO media an MP4, M4A, MOV or HEIC file, EBML a
  *  WebM or Matroska file), so application/octet-stream. */
@@ -107,8 +116,73 @@ function reader(bytes: Uint8Array) {
   return {
     at: (offset: number, hex: string) => hex.split(' ').every((byte, i) => bytes[offset + i] === parseInt(byte, 16)),
     ascii: (offset: number, text: string) => [...text].every((c, i) => bytes[offset + i] === c.charCodeAt(0)),
+    u16: (offset: number) => (bytes[offset] ?? 0) | (bytes[offset + 1] ?? 0) << 8,
     u32: (offset: number) => ((bytes[offset] ?? 0) | (bytes[offset + 1] ?? 0) << 8 | (bytes[offset + 2] ?? 0) << 16) + (bytes[offset + 3] ?? 0) * 2 ** 24,
   };
+}
+// Extra executable, script, macro and disk-image extensions refused inside .pkpass / .epub ZIP containers beyond SES's
+// BANNED_EXTENSIONS (blockedExtension).
+const UNSAFE_PACKAGE_EXTENSIONS = new Set(['sh', 'bash', 'zsh', 'py', 'rb', 'pl', 'php', 'jar', 'class', 'dll', 'so', 'dylib',
+  'dmg', 'pkg', 'iso', 'img', 'apk', 'deb', 'rpm', 'docm', 'xlsm', 'pptm', 'dotm', 'xltm', 'potm', 'xlam', 'ppam',
+  'command', 'workflow', 'scpt', 'applescript', 'elf', 'bin', 'mjs', 'cjs', 'action']);
+const MAX_PACKAGE_ENTRIES = 4096;
+/**
+ * Validates structured ZIP-based packages (.pkpass and .epub) so an arbitrary ZIP (such as one wrapping malware.exe)
+ * cannot be disguised under a pass or e-book extension. Returns a short refusal reason, or null when valid.
+ */
+function zipPackageProblem(extension: string, bytes: Uint8Array): string | null {
+  if (extension !== 'pkpass' && extension !== 'epub') return null;
+  const label = extension === 'pkpass' ? 'Apple Wallet pass (.pkpass)' : 'EPUB (.epub)';
+  const { at, ascii, u16, u32 } = reader(bytes);
+  if (bytes.length < 22 || !at(0, '50 4b 03 04')) return `is not a valid ${label} archive`;
+  if (extension === 'epub') {
+    // EPUB OCF requires an uncompressed, unencrypted `mimetype` entry containing `application/epub+zip` first.
+    if (bytes.length < 58) return `is not a valid ${label} archive`;
+    const flags = u16(6), method = u16(8), comp = u32(18), uncomp = u32(22), nameLen = u16(26), extraLen = u16(28);
+    const dataStart = 30 + nameLen + extraLen;
+    const sizeOk = (flags & 8) !== 0 ? comp === 0 || comp === 20 : comp === 20 && uncomp === 20;
+    if ((flags & 1) !== 0 || method !== 0 || nameLen !== 8 || !ascii(30, 'mimetype') || !sizeOk
+      || dataStart + 20 > bytes.length || !ascii(dataStart, 'application/epub+zip'))
+      return `is not a valid ${label} archive (missing leading uncompressed mimetype entry)`;
+  }
+  // Locate the End of Central Directory record whose comment ends exactly at EOF.
+  let eocd = -1;
+  for (let i = bytes.length - 22, floor = Math.max(0, bytes.length - 65557); i >= floor; i--) {
+    if (at(i, '50 4b 05 06') && i + 22 + u16(i + 20) === bytes.length) { eocd = i; break; }
+  }
+  if (eocd < 0) return `is not a valid ${label} archive`;
+  const disk = u16(eocd + 4), cdDisk = u16(eocd + 6), diskEntries = u16(eocd + 8), total = u16(eocd + 10);
+  const cdSize = u32(eocd + 12), cdOffset = u32(eocd + 16);
+  if (disk !== 0 || cdDisk !== 0 || diskEntries !== total || total === 0 || total > MAX_PACKAGE_ENTRIES
+    || total === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff || cdOffset + cdSize !== eocd)
+    return `is not a valid ${label} archive`;
+  const decoder = new TextDecoder('utf-8');
+  let pos = cdOffset, hasPass = false, hasManifest = false, hasMimetype = false, hasContainer = false;
+  for (let i = 0; i < total; i++) {
+    if (pos + 46 > eocd || !at(pos, '50 4b 01 02')) return `is not a valid ${label} archive`;
+    const flags = u16(pos + 8), uncomp = u32(pos + 24), nameLen = u16(pos + 28), extraLen = u16(pos + 30), commentLen = u16(pos + 32);
+    const next = pos + 46 + nameLen + extraLen + commentLen;
+    if ((flags & 1) !== 0) return `is an encrypted ${label} archive, which cannot be inspected`;
+    if (next > eocd) return `is not a valid ${label} archive`;
+    const entry = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
+    pos = next;
+    if (!entry || entry.includes('\0') || entry.startsWith('/') || entry.startsWith('\\') || entry.split(/[\\/]/).includes('..'))
+      return `contains an unsafe path inside the ${label}`;
+    if (entry.endsWith('/') || entry.endsWith('\\')) continue;
+    const base = screenedName(entry.split(/[\\/]/).pop()!).replace(/[. ]+$/, '');
+    const dot = base.lastIndexOf('.'), ext = dot > 0 ? base.slice(dot + 1).trim().toLowerCase() : '';
+    const banned = blockedExtension(base) ?? (UNSAFE_PACKAGE_EXTENSIONS.has(ext) ? ext : null)
+      ?? (extension === 'pkpass' && DOCUMENT_EXTENSIONS.has(ext) ? ext : null);
+    if (banned) return `contains a disallowed .${banned} file inside the ${label}`;
+    if (entry === 'pass.json') hasPass = true;
+    else if (entry === 'manifest.json') hasManifest = true;
+    else if (entry === 'mimetype' && uncomp === 20) hasMimetype = true;
+    else if (entry === 'META-INF/container.xml') hasContainer = true;
+  }
+  if (pos !== eocd) return `is not a valid ${label} archive`;
+  if (extension === 'pkpass' && (!hasPass || !hasManifest)) return `is not a valid ${label} archive (missing pass.json or manifest.json)`;
+  if (extension === 'epub' && (!hasMimetype || !hasContainer)) return `is not a valid ${label} archive (missing mimetype or META-INF/container.xml)`;
+  return null;
 }
 /** The family the first bytes announce, if this reader knows it. */
 function signature(bytes: Uint8Array): Family | undefined {
@@ -189,14 +263,22 @@ export function screenedAttachment(filename: string, contentType: string, bytes:
   const expected = own(ATTACHMENT_TYPES, extension);
   if (!expected) throw mismatch(`${extension ? `.${extension} is not` : 'a name without an extension is not'} one of the standard types it delivers: ${Object.keys(ATTACHMENT_TYPES).map(e => `.${e}`).join(', ')}`);
   const says = expected.family ? FAMILY_NAMES[expected.family] : `text (${expected.types[0]})`;
-  if (type !== 'application/octet-stream' && !expected.types.includes(type)) throw mismatch(`its declared type is ${type}, but a .${extension} file is ${expected.types.join(' or ')} (or application/octet-stream, to use that)`);
+  const isAlias = !!expected.aliases?.includes(type);
+  if (type !== 'application/octet-stream' && !expected.types.includes(type) && !isAlias) throw mismatch(`its declared type is ${type}, but a .${extension} file is ${expected.types.join(' or ')} (or application/octet-stream, to use that)`);
   const found = signature(bytes);
   if (expected.family ? found !== expected.family : found !== undefined) {
     const content = contentOf(bytes);
     throw mismatch(`its content is ${content.what}, but its name (.${extension})${type === 'application/octet-stream' ? ' says' : ` and declared type (${type}) say`} ${says}${content.fix}`);
   }
+  if (!expected.family) {
+    const runs = program(bytes);
+    if (runs) throw mismatch(`its content is ${runs}, whatever it is called, and programs are never sent`);
+  }
+  const pkgProblem = zipPackageProblem(extension, bytes);
+  if (pkgProblem) throw mismatch(`its content ${pkgProblem}`);
   if (inline && !RASTER.has(expected.family!)) throw unscreenable(`it is inline (disposition inline), and inline attachments must be PNG, JPEG, GIF, WebP or BMP images; it is ${says}, so send it with disposition attachment`);
-  return { filename: screenedName(filename), contentType: type === 'application/octet-stream' ? expected.types[0]! : contentType };
+  const deliveredType = type === 'application/octet-stream' ? expected.types[0]! : isAlias ? sameType(contentType, expected.types[0]!) : contentType;
+  return { filename: screenedName(filename), contentType: deliveredType };
 }
 /** Bytes that open as SVG markup. */
 const svgBytes = (bytes: Uint8Array) => { let head = ''; for (const byte of bytes.subarray(0, 4096)) head += String.fromCharCode(byte); return /<svg[\s>/]/i.test(head); };
@@ -212,7 +294,7 @@ export function shownAttachment(filename: string, contentType: string, bytes: Ui
   if (svg) throw unscreenable(`${svg}, and SVG images are not delivered: convert it to PNG`);
   if (!inline) return;
   const expected = own(ATTACHMENT_TYPES, extension), found = signature(bytes);
-  if (!expected?.family || !RASTER.has(expected.family) || found !== expected.family || (type !== 'application/octet-stream' && !expected.types.includes(type)))
+  if (!expected?.family || !RASTER.has(expected.family) || found !== expected.family || (type !== 'application/octet-stream' && !expected.types.includes(type) && !expected.aliases?.includes(type)))
     throw unscreenable(`it is inline (disposition inline), and an inline attachment must be a PNG, JPEG, GIF, WebP or BMP image whose name, declared type and content agree; its name is .${extension || '(none)'}, its declared type ${type}, and its content ${contentOf(bytes).what}. Send it with disposition attachment, or as one of those images`);
 }
 /**
@@ -246,6 +328,10 @@ export function mailAppAttachment(filename: string, contentType: string, bytes: 
   if (!found && !unknown && named?.family && tagged(bytes))
     throw refuse('ATTACHMENT_TYPE_UNSCREENABLE', `is a web page or XML file, which can't be sent ${PROBATION}: send it as a PDF instead`);
   if (unknown && !textName) throw refuse('ATTACHMENT_CONTENT_MISMATCH', `isn't ${named?.family ? `${FAMILY_NAMES[named.family]} or any other` : 'any'} file type Nightmail recognizes, and ${PROBATION} only files it recognizes can be sent`);
+  if (found === 'zip') {
+    const pkgProblem = zipPackageProblem(extension, bytes);
+    if (pkgProblem) throw refuse('ATTACHMENT_CONTENT_MISMATCH', pkgProblem);
+  }
   const delivered = found ? familyType(found, extension, type) : unknown ? 'application/octet-stream' : textName ? named.types.includes(type) ? type : named.types[0]! : 'text/plain';
   return { filename: screenedName(filename), contentType: sameType(contentType, delivered), inline: inline && raster };
 }
@@ -728,6 +814,100 @@ function sizingRules(sheets: string[]) {
   }
   return index;
 }
+type DarkSwap = { light: Set<string>; dark: Set<string>; otherShown: Set<string>; override: Set<string> };
+const DARK_MEDIA_RE = /^@media(?: (?:only )?(?:all|screen) and | ?)\( ?prefers-color-scheme ?: ?dark ?\)$/;
+const SIMPLE_CLASS_RE = /^\.([A-Za-z0-9_-]+)$/;
+const OGSC_CLASS_RE = /^\[data-ogs([cb])\]\s+\.([A-Za-z0-9_-]+)$/i;
+/**
+ * Identifies mutually exclusive light/dark-mode swap classes for kept markup (assertKeptImages) so a standard
+ * `@media (prefers-color-scheme: dark)` logo or banner swap counts as `max(light, dark)` instead of `light + dark`.
+ * Strictly fail-closed: returns null (falling back to summing every picture) on unclosed blocks, complex/classless
+ * `display` overrides inside dark mode or other at-rules, `!important` top-level overrides, or `data-ogsc`/`data-ogsb`
+ * attributes present in the document. `light`/`dark` match case-sensitively (standards mode); `otherShown`/`override`
+ * match lowercased (quirks mode), so neither mode can show both halves while counting only one.
+ */
+function darkSwapClasses(sheets: string[]): DarkSwap | null {
+  if (!sheets.length) return null;
+  const css = stripComments(sheets.join('\n'));
+  if (css.length > MAX_SHEET_BYTES || !/prefers-color-scheme/i.test(css)) return null;
+  type Block = { prelude: string; isAt: boolean; isDarkAt: boolean; decls: [string, string][] };
+  const stack: Block[] = [{ prelude: '', isAt: false, isDarkAt: false, decls: [] }];
+  const darkHidden = new Set<string>(), darkShown = new Set<string>();
+  const otherShown = new Set<string>(), override = new Set<string>();
+  const ogsShown = { c: new Set<string>(), b: new Set<string>() }, ogsHidden = { c: new Set<string>(), b: new Set<string>() };
+  let buffer = '', parens = 0;
+  const flush = () => {
+    const text = buffer.trim(), colon = text.indexOf(':');
+    buffer = '';
+    if (colon > 0 && !text.startsWith('@')) stack.at(-1)!.decls.push([propertyName(text.slice(0, colon)), text.slice(colon + 1).trim()]);
+  };
+  const close = (top: Block, depth: number, parentDark: boolean): boolean => {
+    let hasShow = false, hasShowImportant = false, hasNoneImportant = false;
+    for (const [prop, rawVal] of top.decls) {
+      if (prop !== 'display' && prop !== 'all') continue;
+      const val = unescapeCss(rawVal).trim().toLowerCase();
+      const important = /!\s*important$/.test(val);
+      const bare = val.replace(/!\s*important$/, '').trim();
+      if (prop === 'display' && bare === 'none') { if (important) hasNoneImportant = true; }
+      else { hasShow = true; if (important) hasShowImportant = true; }
+    }
+    if (!hasShow && !hasNoneImportant) return true;
+    if (top.isAt || !top.prelude) return !hasShow;
+    const atTop = depth === 2, inPureDark = depth === 3 && parentDark;
+    for (const { text } of selectorList(top.prelude)) {
+      const sel = text.trim();
+      const cls = SIMPLE_CLASS_RE.exec(sel)?.[1];
+      if (inPureDark) {
+        if (hasShow) {
+          if (!cls) return false;
+          darkShown.add(cls); override.add(cls.toLowerCase());
+        } else if (hasNoneImportant && cls) darkHidden.add(cls);
+      } else if (atTop) {
+        const ogs = OGSC_CLASS_RE.exec(sel);
+        if (ogs) {
+          const kind = ogs[1]!.toLowerCase() as 'c' | 'b', name = ogs[2]!;
+          if (hasShow) { ogsShown[kind].add(name); override.add(name.toLowerCase()); }
+          else if (hasNoneImportant) ogsHidden[kind].add(name);
+        } else if (hasShow) {
+          if (cls) { otherShown.add(cls.toLowerCase()); if (hasShowImportant) override.add(cls.toLowerCase()); }
+          else if (hasShowImportant || /[:[\\]/.test(sel)) return false;
+        }
+      } else if (hasShow) {
+        if (!cls) return false;
+        otherShown.add(cls.toLowerCase());
+        if (hasShowImportant) override.add(cls.toLowerCase());
+      }
+    }
+    return true;
+  };
+  for (let i = 0; i < css.length; i++) {
+    const c = css[i]!;
+    if (c === '"' || c === "'") { const end = stringEnd(css, i); buffer += css.slice(i, end); i = end - 1; }
+    else if (c === '\\') { buffer += css.slice(i, i + 2); i++; }
+    else if (c === '(' || (c === ')' && parens)) { parens += c === '(' ? 1 : -1; buffer += c; }
+    else if (parens) buffer += c;
+    else if (c === '{') {
+      const prelude = buffer.trim(), isAt = prelude.startsWith('@');
+      const isDarkAt = isAt && !prelude.includes('\\') && DARK_MEDIA_RE.test(prelude.toLowerCase().replace(/\s+/g, ' '));
+      buffer = '';
+      stack.push({ prelude, isAt, isDarkAt, decls: [] });
+    } else if (c === '}') {
+      flush();
+      if (stack.length > 1) {
+        const depth = stack.length, parentDark = stack[1]!.isDarkAt, top = stack.pop()!;
+        if (!close(top, depth, parentDark)) return null;
+      }
+    } else if (c === ';') flush();
+    else buffer += c;
+  }
+  if (stack.length !== 1) return null;
+  for (const c of [...darkHidden]) {
+    if (override.has(c.toLowerCase())) { darkHidden.delete(c); continue; }
+    if ((ogsShown.c.size && !ogsHidden.c.has(c)) || (ogsShown.b.size && !ogsHidden.b.has(c))) darkHidden.delete(c);
+  }
+  for (const c of [...darkShown]) if (otherShown.has(c.toLowerCase())) darkShown.delete(c);
+  return darkHidden.size && darkShown.size ? { light: darkHidden, dark: darkShown, otherShown, override } : null;
+}
 /** A data: URL a style loads as an SVG picture, whose text no screen reads: refused in markup delivered as written, in
  *  any style sheet or style attribute, comments and escapes read either way. */
 const SVG_DATA = /data\s*:\s*image\s*\/\s*svg/i;
@@ -800,16 +980,23 @@ function pass(html: string, previewText?: string, stats?: HtmlStats, kept = fals
   const head = part('head'), body = part('body');
   if (kept) refuseSvgData(root);
   const sheets: string[] = [];
-  const collect = (parent: Parent) => { for (const node of parent.childNodes) if (isElement(node) && node.namespaceURI === HTML) { if (node.tagName === 'style') sheets.push(node.childNodes.map(child => isText(child) ? child.value : '').join('')); else collect(node); } else if (!isElement(node) && 'childNodes' in node) collect(node as unknown as Parent); };
+  let hasOgsAttr = kept && root.attrs.some(a => a.name === 'data-ogsc' || a.name === 'data-ogsb');
+  const collect = (parent: Parent) => { for (const node of parent.childNodes) if (isElement(node) && node.namespaceURI === HTML) { if (kept && !hasOgsAttr && node.attrs.some(a => a.name === 'data-ogsc' || a.name === 'data-ogsb')) hasOgsAttr = true; if (node.tagName === 'style') sheets.push(node.childNodes.map(child => isText(child) ? child.value : '').join('')); else collect(node); } else if (!isElement(node) && 'childNodes' in node) collect(node as unknown as Parent); };
   collect(root);
   const styles = inliner(sheets, survey(root), kept);
-  let seenText = false, words = 0, imageArea = 0;
+  let seenText = false, words = 0, imageArea = 0, lightOnlyArea = 0, darkOnlyArea = 0;
   // Kept markup: an element's own background image, and every picture under a node this reading leaves out.
   const attribute = (element: Element, name: string) => element.attrs.find(a => a.name === name)?.value;
   // Kept markup: a picture whose size delivered CSS could change (its own style, or a sheet rule, media queries included,
   // that could select it) counts at full size: at least a full-width 600 x 400, more if the CSS or attributes declare
   // more, times any zoom. Only a picture with no such CSS keeps the size it declares (drawnArea).
   const sizing = kept ? sizingRules(sheets) : null;
+  const darkSwap = kept && !hasOgsAttr ? darkSwapClasses(sheets) : null;
+  const classTokens = (element: Element) => (attribute(element, 'class') ?? '').split(/\s+/).filter(Boolean);
+  const hasInlineImportantDisplay = (element: Element) => {
+    const raw = attribute(element, 'style');
+    return !!raw && declarations(stripComments(unescapeCss(raw))).some(d => (d.property === 'display' || d.property === 'all') && d.important);
+  };
   let sizingSteps = 0;
   const step = () => { if (++sizingSteps > MAX_STEPS) throw tooLarge(); };
   const fullSize = (element: Element): number | undefined => {
@@ -893,7 +1080,7 @@ function pass(html: string, previewText?: string, stats?: HtmlStats, kept = fals
     if (state.fontPx < MIN_FONT_PX) { state.fontPx = MIN_FONT_PX; kept.set('font-size', `${MIN_FONT_PX}px`); }
     return { state, kept, style: [...kept].map(([property, value]) => `${property}:${value}`).join(';') };
   };
-  const clean = (parent: Parent, inherited: State) => {
+  const clean = (parent: Parent, inherited: State, inLightOnly = false) => {
     for (let i = 0; i < parent.childNodes.length;) {
       const node = parent.childNodes[i]!;
       if (isText(node)) {
@@ -918,10 +1105,20 @@ function pass(html: string, previewText?: string, stats?: HtmlStats, kept = fals
         for (const child of node.childNodes) if (isText(child)) child.value = screenedText(child.value);
         seenText = true; i++; continue;
       }
+      const tokens = darkSwap ? classTokens(node) : [];
       // Not displayed in the light scheme: left out with its content, as a client would.
-      if (node.attrs.some(a => a.name === 'hidden') || merged.find(d => d.property === 'display')?.value.trim().toLowerCase() === 'none') { if (stats) stats.hiddenWords += wordsIn(node); imageArea += pictures(node); detach(node); continue; }
+      if (node.attrs.some(a => a.name === 'hidden') || merged.find(d => d.property === 'display')?.value.trim().toLowerCase() === 'none') {
+        if (stats) stats.hiddenWords += wordsIn(node);
+        const area = pictures(node);
+        if (darkSwap && !inLightOnly && tokens.some(c => darkSwap.dark.has(c)) && !tokens.some(c => darkSwap.otherShown.has(c.toLowerCase()))) darkOnlyArea += area;
+        else imageArea += area;
+        detach(node); continue;
+      }
+      const nodeLightOnly = inLightOnly || (!!darkSwap && tokens.some(c => darkSwap.light.has(c))
+        && !tokens.some(c => darkSwap.dark.has(c) || darkSwap.override.has(c.toLowerCase())) && !hasInlineImportantDisplay(node));
       if (stats && hides(style)) stats.hiddenWords += wordsIn(node);
-      imageArea += background(node);
+      const bg = background(node);
+      if (nodeLightOnly) lightOnlyArea += bg; else imageArea += bg;
       const allowed = own(KEPT, node.tagName);
       if (!allowed) {
         // Unwrap: the children take the element's place and are read in turn.
@@ -935,12 +1132,13 @@ function pass(html: string, previewText?: string, stats?: HtmlStats, kept = fals
         // The size a client draws it at: the larger of the attribute and the style (a minimum could only enlarge it,
         // so none is kept), a full-width picture when neither is declared.
         for (const property of ['min-width', 'min-height']) declared.delete(property);
-        imageArea += full ?? drawnArea(name => node.attrs.find(a => a.name === name)?.value, name => declared.get(name));
+        const area = full ?? drawnArea(name => node.attrs.find(a => a.name === name)?.value, name => declared.get(name));
+        if (nodeLightOnly) lightOnlyArea += area; else imageArea += area;
         if (stats) stats.images++;
       }
       const applied = [...declared].map(([property, value]) => `${property}:${value}`).join(';');
       if (applied) node.attrs.push({ name: 'style', value: applied });
-      clean(node, state);
+      clean(node, state, nodeLightOnly);
       // A list item without text would draw a marker the screen never read.
       if (node.tagName === 'li' && !wordsIn(node)) { detach(node); continue; }
       i++;
@@ -964,6 +1162,8 @@ function pass(html: string, previewText?: string, stats?: HtmlStats, kept = fals
   const { state, style } = styled(body, { fontPx: 16, color: [0, 0, 0], background: [255, 255, 255] }, merged);
   if (style) body.attrs.push({ name: 'style', value: style });
   clean(body, state);
+  // Math.max propagates NaN, so an unmeasurable hidden or dark-mode image is still refused.
+  if (kept) imageArea += Math.max(lightOnlyArea, darkOnlyArea);
   if (stats) Object.assign(stats, { words, imageArea });
   else if (tooFewWords(imageArea, words)) throw imageOnly(words, imageArea);
   if (previewText) {
