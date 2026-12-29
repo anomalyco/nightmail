@@ -1,6 +1,6 @@
 import { sql, type SQL } from 'drizzle-orm';
 import { ApiError, ModuleLoadError } from '../core/errors.js';
-import { id } from '../core/http.js';
+import { digest, id } from '../core/http.js';
 import { isSimulatedSes } from '../core/ses.js';
 import { log } from '../log.js';
 import type { DbExecutor, JobHandler, Runtime } from '../core/types.js';
@@ -11,6 +11,7 @@ import { customerNotice, plainAddress, type Notice, type NoticeInput, type Score
 import { LINK_MINUTES, signinLinkUrl, supportLinkUrl } from './signups.js';
 import { builtinClaim } from '../domains/claims.js';
 import { workspacePaused } from '../core/states.js';
+import { plusBase } from '../mailbox/routing-match.js';
 
 // Sending the account emails (src/auth/customer-notices.ts writes them). Three jobs send one each, every one through deliverNotice:
 // standing.notify (standing.ts: paused, marketing on hold, warning, resumed, campaign paused), billing.notify
@@ -164,37 +165,46 @@ export const evaluationFinished = (db: DbExecutor, workspaceId: string, limited:
  * one workspace may send one address in all (pair): revoking and inviting again mails nobody a fourth time. Only that
  * address accepting an invitation starts the count again.
  */
-export const INVITATION_EMAILS = { workspaceDay: 20, addressDay: 5, pair: 3 } as const;
+export const INVITATION_EMAILS = { workspaceDay: 20, newWorkspaceDay: 3, newWorkspaceGlobalDay: 200, addressDay: 5, pair: 3, newWorkspacePair: 1 } as const;
 const budget = (db: DbExecutor, workspace: string, key: string, limit: number) => db.execute(sql`INSERT INTO api_request_budgets AS b(workspace_id,key_id,window_start,used) VALUES(${workspace},${key},date_trunc('day',now()),1)
   ON CONFLICT(workspace_id,key_id) DO UPDATE SET used=CASE WHEN b.window_start=excluded.window_start THEN b.used+1 ELSE 1 END,window_start=excluded.window_start
   WHERE b.window_start<>excluded.window_start OR b.used<${limit} RETURNING 1`).then(r => r.rows.length > 0);
-/** Why an invitation was not emailed: nothing here sends one, the workspace is paused or not yet one that may, or an allowance is used. */
+/** Why an invitation was not emailed: nothing here sends one, the workspace is paused, a new workspace used its starter allowance, or an allowance is used. */
 export type InvitationNotEmailed = 'not_available' | 'paused' | 'new_workspace' | 'allowance_used';
 /**
  * The invitation's email, queued in the transaction that made the invitation. Null when it is queued, otherwise why
  * none goes out (the inviter then shares the link): the installation has no sender for it or the inviter no verified
- * plain address to be named by; the workspace is paused (states.ts workspacePaused); the workspace has neither a
- * verified domain of its own nor finished its evaluation (an email from this installation's own address to any address
- * is not for an account that signed up a minute ago). Its built-in domain is not its own: every new Hosted workspace's
- * is verified from the start. Or an allowance is used. The order matters: a workspace that may not email spends no allowance.
+ * plain address to be named by; the workspace is paused (states.ts workspacePaused); or an allowance is used. A
+ * workspace with neither a verified domain of its own (its built-in domain is not its own) nor a finished evaluation
+ * gets a small starter cap (newWorkspaceDay/day, newWorkspacePair per address, and newWorkspaceGlobalDay across all new
+ * workspaces) so a founder can invite a teammate to help verify DNS without exposing the platform sender to abuse; the
+ * email itself carries fixed copy with no workspace name or free-form text (customer-notices.ts).
  */
-export async function inviteByEmail(runtime: Runtime, tx: DbExecutor, invitation: { id: string; workspaceId: string; email: string }, inviterId: string, addressHash: string): Promise<InvitationNotEmailed | null> {
+export async function inviteByEmail(runtime: Runtime, tx: DbExecutor, invitation: { id: string; workspaceId: string; email: string }, inviterId: string): Promise<InvitationNotEmailed | null> {
   if (!runtime.config.multiTenant || !runtime.config.notifyFrom || !runtime.config.platformDomainWorkspace) return 'not_available';
+  // Hash the plus-stripped address so user+tag@ aliases share addressDay and pair caps.
+  const addressHash = await digest(plusBase(invitation.email.toLowerCase()));
   try {
     await tx.execute(sql`SAVEPOINT invitation_email`);
     const { rows: [may] } = await tx.execute<{ inviter: string | null; paused: boolean; established: boolean }>(sql`SELECT (SELECT u.email FROM nightmail_users u WHERE u.id=${inviterId} AND u.email_verified) AS inviter,
       ${workspacePaused(invitation.workspaceId)} AS paused,
       EXISTS (SELECT FROM domain_claims dc WHERE dc.workspace_id=${invitation.workspaceId} AND dc.sending_state='verified' AND NOT ${builtinClaim(sql`dc`)})
         OR EXISTS (SELECT FROM sender_standing s WHERE s.workspace_id=${invitation.workspaceId} AND s.phase='graded') AS established`);
-    const refused = !may?.inviter || !plainAddress(may.inviter) ? 'not_available' : may.paused ? 'paused' : !may.established ? 'new_workspace' : null;
+    const refused = !may?.inviter || !plainAddress(may.inviter) ? 'not_available' : may.paused ? 'paused' : null;
     if (refused) { await tx.execute(sql`RELEASE SAVEPOINT invitation_email`); return refused; }
-    const queued = await budget(tx, invitation.workspaceId, 'invitation-email', INVITATION_EMAILS.workspaceDay) && await budget(tx, 'global', `invitation-email:${addressHash}`, INVITATION_EMAILS.addressDay)
+    const dayLimit = may.established ? INVITATION_EMAILS.workspaceDay : INVITATION_EMAILS.newWorkspaceDay;
+    const pairLimit = may.established ? INVITATION_EMAILS.pair : INVITATION_EMAILS.newWorkspacePair;
+    const workspaceOk = await budget(tx, invitation.workspaceId, 'invitation-email', dayLimit);
+    const globalOk = workspaceOk && (may.established || await budget(tx, 'global', 'invitation-email:new-workspace', INVITATION_EMAILS.newWorkspaceGlobalDay))
+      && await budget(tx, 'global', `invitation-email:${addressHash}`, INVITATION_EMAILS.addressDay);
+    const queued = globalOk
       && (await tx.execute(noticeInsert({ workspaceId: invitation.workspaceId, kind: 'invitation', dedupe: `invitation:${invitation.id}`, data: { invitationId: invitation.id, address: addressHash },
         // The address is kept as its hash; a notice that was never sent (revoked first, or failed) does not count.
         when: sql`(SELECT count(*) FROM account_notices p WHERE p.workspace_id=${invitation.workspaceId} AND p.kind='invitation' AND p.data->>'address'=${addressHash} AND p.status IN ('pending','sending','sent')
-          AND p.created_at>coalesce((SELECT max(i.created_at) FROM workspace_invitations i WHERE i.workspace_id=${invitation.workspaceId} AND i.email=${invitation.email} AND i.status='accepted'),'-infinity'))<${INVITATION_EMAILS.pair}` }))).rows.length > 0;
+          AND p.created_at>coalesce((SELECT max(i.created_at) FROM workspace_invitations i WHERE i.workspace_id=${invitation.workspaceId} AND i.email=${invitation.email} AND i.status='accepted'),'-infinity'))<${pairLimit}` }))).rows.length > 0;
     await tx.execute(queued ? sql`RELEASE SAVEPOINT invitation_email` : sql`ROLLBACK TO SAVEPOINT invitation_email`);
-    return queued ? null : 'allowance_used';
+    if (queued) return null;
+    return !may.established && (!workspaceOk || globalOk) ? 'new_workspace' : 'allowance_used';
   } catch {
     await tx.execute(sql`ROLLBACK TO SAVEPOINT invitation_email`).catch(() => {});
     log('warn', { code: 'NOTICE_NOT_QUEUED', workspaceId: invitation.workspaceId, kind: 'invitation' });

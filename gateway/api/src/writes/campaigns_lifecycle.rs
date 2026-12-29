@@ -2690,7 +2690,8 @@ async fn move_schedule(
 ) -> Result<(), Failure> {
     required_notices_allowed(tx, workspace, &campaign.draft).await?;
     let now = clock::unix_ms();
-    let scheduled = if at <= now || at > now.saturating_add(365 * 86_400_000) {
+    let scheduled = if at < now.saturating_sub(60_000) || at > now.saturating_add(365 * 86_400_000)
+    {
         None
     } else {
         clock::iso(at)

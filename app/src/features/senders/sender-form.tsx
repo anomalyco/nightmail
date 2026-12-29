@@ -23,7 +23,7 @@ function validate(draft: Draft) {
 }
 const sortedDomains = (domains: string[]) => [...new Set(domains)].sort()
 const sameDomains = (a: string[], b: string[]) => a.length === b.length && a.every(domain => b.includes(domain))
-// The workspace's sending domains, a page of 10 at a time: Load more reaches the rest. A sender's own domains stay listed
+// The workspace's sending domains, a page of 100 at a time: Load more reaches the rest. A sender's own domains stay listed
 // even while the page that holds them is not loaded.
 const domainNames = (query: ReturnType<typeof useDomainOptions>, chosen: string[]) => [...new Set([...(query.data?.pages.flatMap(page => page.items) ?? []).map(domain => domain.name.toLowerCase()), ...chosen])].sort()
 

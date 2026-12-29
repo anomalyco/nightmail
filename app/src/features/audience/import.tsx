@@ -215,10 +215,12 @@ export function ImportContactsDialog({ listId: initialListId = '', onClose }: { 
       while (!rows.next().done) count++
       if (!count) throw new Error('Choose a CSV with a header and at least one contact row.')
       if (count > MAX_ROWS) throw new Error(`This file has ${number(count)} rows. Import at most ${number(MAX_ROWS)} at a time.`)
-      if (heading.some(h => !h)) throw new Error('Every column needs a heading in the first row.')
-      if (new Set(heading).size !== heading.length) throw new Error('Give every column a different heading in the first row.')
+      const counts = new Map<string, number>()
+      for (const h of heading) if (h) counts.set(h, (counts.get(h) ?? 0) + 1)
+      if (!counts.size) throw new Error('Add column headings in the first row.')
+      if (![...counts.values()].some(n => n === 1)) throw new Error('Give at least one column a unique heading in the first row.')
       source.current = raw; setCsv(true); setRowCount(count); setHeaders(heading)
-      const detected = Object.fromEntries(targets.map(target => [target.value, heading.find(h => target.aliases.includes(h.toLowerCase().replace(/[ _-]/g, ''))) ?? '']))
+      const detected = Object.fromEntries(targets.map(target => [target.value, heading.find(h => counts.get(h) === 1 && target.aliases.includes(h.toLowerCase().replace(/[ _-]/g, ''))) ?? '']))
       if (!detected.name && (detected.firstName || detected.lastName)) detected.name = COMBINED
       setMapping(detected)
     } catch (cause) { setFileError(cause) } finally { setReading(false) }
@@ -239,6 +241,9 @@ export function ImportContactsDialog({ listId: initialListId = '', onClose }: { 
   const busy = reading || review.isPending || commit.isPending
   const locked = busy || Boolean(preview)
   const combinedAvailable = Boolean(mapping.firstName || mapping.lastName || mapping.name === COMBINED)
+  const headerCounts = new Map<string, number>()
+  for (const header of headers) if (header) headerCounts.set(header, (headerCounts.get(header) ?? 0) + 1)
+  const headerOptions = [...headerCounts.entries()].map(([header, count]) => count > 1 ? { value: header, label: `${header} (duplicate)`, disabled: true } : { value: header, label: header })
   function handleCancel() {
     abortRef.current?.abort()
     abortRef.current = new AbortController()
@@ -265,7 +270,7 @@ export function ImportContactsDialog({ listId: initialListId = '', onClose }: { 
         <Field label="Add to list" htmlFor="import-list" hint={canAdminister ? undefined : 'Only owners and admins can add contacts to a list.'}><ListPicker id="import-list" emptyLabel="No list" value={listId} disabled={locked || !canAdminister} onChange={value => { setListId(value); resetPreview() }} /></Field>
         <Field label="CSV file" htmlFor="import-file"><div className="audience-import-file"><Input type="file" id="import-file" accept=".csv,text/csv" disabled={locked} onClick={event => { event.currentTarget.value = '' }} onChange={event => void readFile(event.target.files?.[0])} /><ButtonLink variant="ghost" href={sampleHref} download="contacts-sample.csv">Sample CSV</ButtonLink></div></Field>
         {csv && <div className="form-grid">{targets.map(target => <Field key={target.value} label={target.label} htmlFor={`map-${target.value}`} error={fieldError(review.error, `mapping.${target.value}`)}>
-          <Select id={`map-${target.value}`} disabled={locked} value={mapping[target.value] ?? ''} onValueChange={value => { setMapping({ ...mapping, [target.value]: value }); resetPreview() }} options={[{ value: '', label: 'Do not import' }, ...(target.value === 'name' && combinedAvailable ? [{ value: COMBINED, label: 'First + last name' }] : []), ...headers.map(header => ({ value: header, label: header }))]} />
+          <Select id={`map-${target.value}`} disabled={locked} value={mapping[target.value] ?? ''} onValueChange={value => { setMapping({ ...mapping, [target.value]: value }); resetPreview() }} options={[{ value: '', label: 'Do not import' }, ...(target.value === 'name' && combinedAvailable ? [{ value: COMBINED, label: 'First + last name' }] : []), ...headerOptions]} />
         </Field>)}</div>}
       </div>
       {preview && <>

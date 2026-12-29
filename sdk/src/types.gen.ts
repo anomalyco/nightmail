@@ -366,6 +366,10 @@ export type ApiKey = {
          */
         client: string | null;
     } | null;
+    /**
+     * Only on a key made for a child sender (createApiKey senderId): it only sends, as that sender and from its domains.
+     */
+    senderId?: string;
 };
 
 export type CreateApiKey = {
@@ -386,6 +390,10 @@ export type CreateApiKey = {
      * When the key stops working. Omit or null for a key that never expires; an inbox key also ends with its inbox, and its expiry is at most that end.
      */
     expiresAt?: string | null;
+    /**
+     * A child sender (listSenders): the key then only sends (POST /v1/emails/send and /batch), always as that sender and only from the domains assigned to it, and is refused everything else. Takes no permissions but send, no domains and no access. Only where senders are enabled.
+     */
+    senderId?: string;
 };
 
 /**
@@ -2254,7 +2262,11 @@ export type SendEmailInput = {
      */
     screen?: boolean;
     /**
-     * Track a conversation through this receivable address. Use explicit subject and text/html. Requires unrestricted manage permission; From and Reply-To must belong to the address.
+     * Send as this sender (listSenders): its daily limit and status apply, and every From must be at a domain assigned to it. Omit, or give the root sender’s ID, to send as the workspace itself; a key made for a sender always sends as it. Only where senders are enabled.
+     */
+    senderId?: string;
+    /**
+     * Track a conversation through this receivable address. Use explicit subject and text/html. Requires unrestricted manage permission; Reply-To must belong to the address, and From may be any allowed sender address on the workspace.
      */
     replyAddressId?: string;
     /**
@@ -2289,6 +2301,10 @@ export type SendEmailBatchInput = {
      * Up to 100 messages. Their html and text together may hold 10 MiB (413 BATCH_CONTENT_TOO_LARGE).
      */
     emails: Array<BatchSendEmailItem>;
+    /**
+     * Send every message as this sender (listSenders), as sendEmail senderId does.
+     */
+    senderId?: string;
 };
 
 export type BatchSendEmailItem = {
@@ -2443,6 +2459,10 @@ export type Email = {
      */
     createdAt: string;
     updatedAt: string;
+    /**
+     * The child sender it was sent as (listSenders); null for the workspace itself. Only where senders are enabled.
+     */
+    senderId?: string | null;
 };
 
 export type EmailDetail = {
@@ -3532,6 +3552,10 @@ export type CampaignTestInput = {
     data?: {
         [key: string]: string | number | boolean | null;
     };
+    /**
+     * The sender this campaign goes through (listSenders). Optional: it goes through the sender its From domain is assigned to, and a senderId given must be that sender (403 SENDER_DOMAIN_NOT_ASSIGNED). Only where senders are enabled.
+     */
+    senderId?: string;
 };
 
 export type CampaignQueued = {
@@ -3783,6 +3807,10 @@ export type CampaignQueued = {
 };
 
 export type CampaignSendInput = {
+    /**
+     * The sender this campaign goes through (listSenders). Optional: it goes through the sender its From domain is assigned to, and a senderId given must be that sender (403 SENDER_DOMAIN_NOT_ASSIGNED). Only where senders are enabled.
+     */
+    senderId?: string;
     revision: number;
     pacing?: CampaignPacing;
     consent?: CampaignConsentConfirmation;
@@ -3802,7 +3830,7 @@ export type CampaignPacing = {
      */
     autoPause?: boolean;
     /**
-     * Maximum fraction of the SES per-second send rate this campaign may use; the rest stays free for transactional mail and other campaigns. Defaults to 0.5 for paced campaigns; campaigns sent without pacing use the full rate.
+     * Maximum fraction of the SES per-second send rate this campaign may use; the rest stays free for transactional mail and other campaigns. Defaults to 1 (the full rate, minus the installation’s transactional reserve).
      */
     rateShare?: number;
     /**
@@ -3823,6 +3851,10 @@ export type CampaignConsentConfirmation = {
 };
 
 export type CampaignScheduleInput = {
+    /**
+     * The sender this campaign goes through (listSenders). Optional: it goes through the sender its From domain is assigned to, and a senderId given must be that sender (403 SENDER_DOMAIN_NOT_ASSIGNED). Only where senders are enabled.
+     */
+    senderId?: string;
     revision: number;
     pacing?: CampaignPacing;
     consent?: CampaignConsentConfirmation;
@@ -4166,6 +4198,13 @@ export type CreateWebhook = {
         name: string;
         value: string;
     }>;
+};
+
+export type UpdatedWebhook = Webhook & {
+    /**
+     * New signing secret, returned when sending url takes over a webhook held after its MCP approval was removed. Read it again with revealWebhookSecret.
+     */
+    secret?: string;
 };
 
 export type UpdateWebhook = {
@@ -7455,7 +7494,7 @@ export type CreatedWorkspaceInvitation = WorkspaceInvitation & {
      */
     emailed: boolean;
     /**
-     * Why no email went out, null when one did. not_available: this installation sends no invitation email, or your account has no verified address to be named by. paused: this workspace is paused. new_workspace: invitations are emailed once the workspace has its own verified domain or has finished its evaluation. allowance_used: the invitation emails for today, or to this address, are used.
+     * Why no email went out, null when one did. not_available: this installation sends no invitation email, or your account has no verified address to be named by. paused: this workspace is paused. new_workspace: a workspace without its own verified domain or finished evaluation has used its starter allowance (3 a day, once per address). allowance_used: the invitation emails for today, or to this address, are used.
      */
     notEmailedReason: 'not_available' | 'paused' | 'new_workspace' | 'allowance_used' | null;
     /**
@@ -19008,7 +19047,7 @@ export type UpdateWebhookResponses = {
     /**
      * Success
      */
-    200: Webhook;
+    200: UpdatedWebhook;
 };
 
 export type UpdateWebhookResponse = UpdateWebhookResponses[keyof UpdateWebhookResponses];
@@ -23631,7 +23670,7 @@ export type TestRulesData = {
             [key: string]: number;
         };
         /**
-         * Ask the configured AI classifier to evaluate the rule’s decisions(...) questions live (zero retention on the classifier, zero emails sent or stored, zero email bodies logged). Works for both messageId and pasted mime (up to 256 KiB). Capped at 20/min and 500/day per workspace. Cannot be combined with scores.
+         * Ask the configured AI classifier to evaluate the rule’s decisions(...) questions live (zero retention on the classifier, zero emails sent or stored, zero email bodies logged). Works for both messageId and pasted mime (up to 256 KiB). Capped at 20 classifier calls/min and 500/day per workspace (up to 10 distinct questions per call). Cannot be combined with scores.
          */
         evaluateDecisions?: boolean;
     };

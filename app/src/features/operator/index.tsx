@@ -270,7 +270,7 @@ export function OperatorWorkspacePage() {
     ...(data?.score?.limit?.growth ? [{ label: 'Lift growth pace…', onSelect: () => setAction(open('growth')) }] : []),
     { label: 'Set domain limit…', onSelect: () => setAction(open('domains')) },
     data?.relayRepliesEnabled ? { label: 'Turn off reply forwarding…', onSelect: () => setAction(open('repliesOff')) } : { label: 'Turn on reply forwarding…', onSelect: () => setAction(open('repliesOn')) },
-    data?.ownMxEnabled ? { label: 'Turn off own inbound MX…', onSelect: () => setAction(open('ownMxOff')) } : { label: 'Turn on own inbound MX…', onSelect: () => setAction(open('ownMxOn')) },
+    ...(data?.ownMxGlobal ? [] : [data?.ownMxEnabled ? { label: 'Turn off own inbound MX…', onSelect: () => setAction(open('ownMxOff')) } : { label: 'Turn on own inbound MX…', onSelect: () => setAction(open('ownMxOn')) }]),
   ]
   return <>
     <PageHeader title={data?.workspace.name ?? 'Workspace'} backTo="/operator" actions={role === 'operator' ? data ? <DropdownMenu label="Workspace actions" title={data.workspace.name} trigger={<ActionsTrigger />} items={items} /> : <ActionsTrigger disabled /> : undefined} />
@@ -343,7 +343,7 @@ function WorkspaceBody({ data, canAct, onReleaseCampaign }: { data: OperatorWork
           ['Pause', connection?.paused ? `${standing?.pauseKind === 'bounce' ? 'Bounce-only' : 'Full'}${connection.pauseReason ? ` · ${connection.pauseReason}` : ''}` : 'Not paused'],
           ['SES tenants', !connection ? '—' : connection.resuming ? 'Enabling before sending resumes' : connection.tenants.length ? connection.tenants.map(t => `${t.region} ${t.applied === 'DISABLED' ? 'disabled' : t.applied === 'DISABLING' ? 'possibly disabled' : 'enabled'}`).join(' · ') : 'Enabled'],
           ['Reply forwarding', data.relayRepliesEnabled ? 'On' : 'Off'],
-          ['Inbound MX', data.ownMxEnabled ? 'On' : 'Off'],
+          ['Inbound MX', data.ownMxGlobal ? 'On (global)' : data.ownMxEnabled ? 'On' : 'Off'],
           ['Marketing', standing?.marketingRelease ? `Released at ${standing.marketingRelease.percent}% until ${when(standing.marketingRelease.until)}` : standing?.marketingHeld ? 'Held' : 'Flowing'],
           ['Self-service', !offer ? '—' : offer.available ? `${label(offer.action ?? 'none')} available` : offer.reason ? `${offer.reason}${offer.availableAt ? ` From ${when(offer.availableAt)}.` : ''}` : 'Nothing to release'],
           ['Version', standing ? `${standing.version} · sequence ${standing.sequence}` : '—'],

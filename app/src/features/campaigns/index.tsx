@@ -77,7 +77,7 @@ const campaignMessageReady = (campaign: Campaign) => Boolean(campaign.name.trim(
 const olderCampaign = (candidate: Campaign, baseline: Campaign) => (candidate.revision ?? 1) < (baseline.revision ?? 1) || ((candidate.revision ?? 1) === (baseline.revision ?? 1) && Date.parse(candidate.updatedAt) < Date.parse(baseline.updatedAt))
 const campaignInput = (campaign: Campaign): CampaignInput => ({
   id: campaign.id, revision: campaign.revision, draft: campaign.draft, attachments: campaign.attachments, regionId: campaign.regionId,
-  name: campaign.name, subject: campaign.subject, previewText: campaign.previewText, fromName: campaign.fromName, fromEmail: campaign.fromEmail, replyTo: campaign.replyTo, unsubscribePageUrl: campaign.unsubscribePageUrl, requiredNotice: campaign.requiredNotice, topicId: campaign.topicId,
+  name: campaign.name, subject: campaign.subject, previewText: campaign.previewText, fromName: campaign.fromName, fromEmail: campaign.fromEmail, replyTo: campaign.replyTo, unsubscribePageUrl: campaign.unsubscribePageUrl, tracking: campaign.tracking, requiredNotice: campaign.requiredNotice, topicId: campaign.topicId,
   listId: campaign.listId, segmentId: campaign.segmentId, html: campaign.html, defaults: Object.fromEntries(Object.entries(campaign.draft?.defaults ?? {}).map(([key, value]) => [key, String(value)])),
 })
 
@@ -855,13 +855,30 @@ function UnsubscribePageField({ campaign, disabled }: { campaign: Campaign; disa
   return <Field label="Unsubscribe page" htmlFor="campaign-unsubscribe-page" error={left ? problem : ''}><Input id="campaign-unsubscribe-page" type="url" inputMode="url" autoCapitalize="none" spellCheck={false} maxLength={1000} placeholder={`${productName}’s page`} value={value} aria-invalid={(left && Boolean(problem)) || undefined} onChange={event => { setValue(event.target.value); setLeft(false) }} onBlur={() => void save()} disabled={disabled || saving} /></Field>
 }
 
+// Open and click tracking for this campaign: saved as soon as it changes, so Checks reflects the new revision.
+function TrackingField({ campaign, disabled }: { campaign: Campaign; disabled?: boolean }) {
+  const api = useApi()
+  const toast = useToast()
+  const accept = useCampaignCache()
+  const staleRefetch = useStaleRefetch()
+  const [saving, setSaving] = useState(false)
+  async function toggle(tracking: boolean) {
+    if (saving || tracking === campaign.tracking) return
+    setSaving(true)
+    try { accept(await saveChange(api, campaign, { tracking })) }
+    catch (cause) { toast(errorText(cause), 'error'); staleRefetch(cause, campaign.id) }
+    finally { setSaving(false) }
+  }
+  return <Checkbox label="Track opens and clicks" checked={campaign.tracking} disabled={disabled || saving} onCheckedChange={value => void toggle(value)} />
+}
+
 // The Review step's recipient list and segment, and where an operator allowed it the campaign's kind: choosing one
 // saves the draft, and the counts under it follow.
 function useReviewAudienceOptions(campaign: Campaign, enabled: boolean) {
   const [cursor, setCursor] = useState<string | undefined>()
   const [segmentCursor, setSegmentCursor] = useState<string | undefined>()
   const options = useApiQuery(['campaign-audience-options', cursor ?? '', segmentCursor ?? ''], async (api, signal) => {
-    // Topics (at most 100 that aren't archived) come with the first page of lists, so the picker's fields arrive together.
+    // Active topics come with the first page of lists, so the picker's fields arrive together.
     const [listPage, segmentPage, topics] = await Promise.all([api.lists.list({ pageSize: 100, cursor, counts: false }, signal), api.segments.list({ pageSize: 100, cursor: segmentCursor }, signal), api.topics.list({}, signal)])
     return { lists: [...listPage.items].sort((a, b) => a.name.localeCompare(b.name)), segments: [...segmentPage.items].sort((a, b) => a.name.localeCompare(b.name)), topics, next: listPage.nextCursor, nextSegment: segmentPage.nextCursor }
   }, { enabled })
@@ -1151,6 +1168,7 @@ function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, 
               </dl>
               {missingFallbacks.length > 0 && <p className="review-detail review-warn">{missingFallbacks.map(key => `{{${key}}}`).join(', ')} {missingFallbacks.length === 1 ? 'needs' : 'need'} a fallback, or contacts without a value stop the send.</p>}
               {!campaign.requiredNotice && <UnsubscribePageField campaign={campaign} disabled={sendMutation.isPending} />}
+              <TrackingField campaign={campaign} disabled={sendMutation.isPending} />
               <div className="review-actions"><ButtonLink to={`${campaignRoute(campaign, 'edit')}#message`}>Edit</ButtonLink><Button disabled={!campaignMessageReady(campaign)} onClick={() => setTestOpen(true)}>Send test</Button></div>
             </div>
             <div className="review-message__preview">{seen.has('message') && <CampaignRenderedPreview campaign={campaign} transform={previewHtml} />}</div>
@@ -1204,7 +1222,7 @@ function CampaignReview({ campaign: latest, stats, settings, stale, refreshing, 
         </>}
       </section>
       <section className="campaign-fields campaign-message">
-        <dl className="ui-facts campaign-message-details">{campaign.requiredNotice && <><dt>Kind</dt><dd>Required notice</dd></>}{campaign.topicId && <><dt>Topic</dt><dd><TopicName id={campaign.topicId} /></dd></>}<dt>From</dt><dd><SenderLines name={campaign.fromName} address={campaign.fromEmail} /></dd>{campaign.replyTo.length > 0 && <><dt>Reply to</dt><dd><AddressList values={campaign.replyTo} /></dd></>}<dt>Subject</dt><dd>{campaign.subject}</dd>{campaign.previewText && <><dt>Inbox preview</dt><dd>{campaign.previewText}</dd></>}</dl>
+        <dl className="ui-facts campaign-message-details">{campaign.requiredNotice && <><dt>Kind</dt><dd>Required notice</dd></>}{campaign.topicId && <><dt>Topic</dt><dd><TopicName id={campaign.topicId} /></dd></>}<dt>From</dt><dd><SenderLines name={campaign.fromName} address={campaign.fromEmail} /></dd>{campaign.replyTo.length > 0 && <><dt>Reply to</dt><dd><AddressList values={campaign.replyTo} /></dd></>}<dt>Subject</dt><dd>{campaign.subject}</dd>{campaign.previewText && <><dt>Inbox preview</dt><dd>{campaign.previewText}</dd></>}{!campaign.tracking && <><dt>Tracking</dt><dd>Off</dd></>}</dl>
         <CampaignRenderedPreview campaign={campaign} transform={previewHtml} />
       </section>
     </div>

@@ -70,8 +70,7 @@ export function registerDashboardAuth(app: App) {
       // The flows pages exist only where flows are on (NIGHTMAIL_FLOWS); off, the answer is as it was. Left out of the
       // published schema while flows are unreleased (flows/gate.ts).
       ...c.env.config.flows ? {flows:true} : {},
-      // The senders page exists only where senders are on (NIGHTMAIL_SENDERS); off, the answer is as it was. Left out of the
-      // published schema while senders are unreleased (senders/paths.ts, unreleasedOperations in flows/gate.ts).
+      // The senders page exists only where senders are on (NIGHTMAIL_SENDERS); off, the answer is as it was.
       ...c.env.config.senders ? {senders:true} : {}},200);
   });
 }

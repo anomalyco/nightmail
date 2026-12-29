@@ -158,7 +158,7 @@ function createError(r: CreateResult, input: z.infer<typeof create>, holder: Hol
     case 'ADDRESS_TAKEN': return input.localPart
       ? new ApiError(409, r.error, takenMessage(`${input.localPart}@${where}`, holder), 'localPart')
       : new ApiError(409, r.error, 'No free random address was found. Retry the request.', undefined, true);
-    case 'ADDRESS_RETIRED': return new ApiError(409, r.error, `${input.localPart}@${where} belonged to a deleted inbox and stays reserved for 30 days. Omit localPart for a random address.`, 'localPart');
+    case 'ADDRESS_RETIRED': return new ApiError(409, r.error, `${input.localPart}@${where} belonged to a deleted inbox and stays reserved for 30 days. A workspace admin can release it with DELETE /v1/inbound/retired/${input.localPart}@${where}, or omit localPart for a random address.`, 'localPart');
     case 'EPHEMERAL_INBOX_LIMIT': return new ApiError(409, r.error, 'This workspace already has 50,000 retained inboxes (including grace and pending erasure). Delete ones you no longer need with DELETE /v1/inboxes/{id}, then retry.');
     case 'INBOX_CREATE_RATE': return new ApiError(429, r.error, 'A workspace can create 60 inboxes per minute. Retry after the Retry-After header’s seconds.', undefined, true);
     case 'IDEMPOTENCY_CONFLICT': return new ApiError(409, r.error, `clientId ${JSON.stringify(input.clientId)} was already used for a different request. Reuse a clientId only to retry the same create.`, 'clientId');
@@ -297,14 +297,15 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
     responses: { 200: response(Inbox), ...errors },
   }), async c => {
     const v = access(c, 'modify'), { id } = c.req.valid('param'), q = c.req.valid('json');
-    const row = (await c.env.db.execute<{ box: Box }>(
-      sql`WITH before AS (SELECT b.id,b.delete_after FROM mailboxes b WHERE ${agentInbox(v)} AND b.id=${id}), changed AS (UPDATE mailboxes b SET display_name=coalesce(${q.name ?? null},display_name),metadata=coalesce(${q.metadata ? JSON.stringify(q.metadata) : null}::jsonb,metadata),delete_after=delete_after-expires_at+coalesce(${q.expiresAt ?? null}::timestamptz,expires_at),expires_at=coalesce(${q.expiresAt ?? null}::timestamptz,expires_at) WHERE ${agentInbox(v)} AND b.id=${id} AND (${q.expiresAt ?? null}::timestamptz IS NULL OR b.retention_mode='ephemeral') AND (${q.expiresAt ?? null}::timestamptz IS NULL OR ${q.expiresAt ?? null}::timestamptz BETWEEN now() AND b.created_at+interval '30 days') RETURNING b.*), keys AS (UPDATE mailbox_keys k SET expires_at=CASE WHEN k.expires_at=o.delete_after THEN b.delete_after ELSE least(k.expires_at,b.delete_after) END FROM changed b JOIN before o ON o.id=b.id
+    const row = (await c.env.db.execute<{ retention_mode: string; updated: boolean; box: Box | null }>(
+      sql`WITH before AS (SELECT b.id,b.delete_after,b.retention_mode FROM mailboxes b WHERE ${agentInbox(v)} AND b.id=${id} FOR UPDATE), changed AS (UPDATE mailboxes b SET display_name=coalesce(${q.name ?? null},display_name),metadata=coalesce(${q.metadata ? JSON.stringify(q.metadata) : null}::jsonb,metadata),delete_after=b.delete_after-b.expires_at+coalesce(${q.expiresAt ?? null}::timestamptz,b.expires_at),expires_at=coalesce(${q.expiresAt ?? null}::timestamptz,b.expires_at) FROM before o WHERE b.id=o.id AND b.workspace_id=${v.workspaceId} AND (${q.expiresAt ?? null}::timestamptz IS NULL OR b.retention_mode='ephemeral') AND (${q.expiresAt ?? null}::timestamptz IS NULL OR ${q.expiresAt ?? null}::timestamptz BETWEEN now() AND b.created_at+interval '30 days') RETURNING b.*), keys AS (UPDATE mailbox_keys k SET expires_at=CASE WHEN k.expires_at=o.delete_after THEN b.delete_after ELSE least(k.expires_at,b.delete_after) END FROM changed b JOIN before o ON o.id=b.id
           WHERE k.workspace_id=b.workspace_id AND k.inbox_id=b.id AND k.expires_at IS NOT NULL AND b.delete_after IS DISTINCT FROM o.delete_after),
         audit AS (${auditInsert(auditContext(c), { action: 'inbox.update', workspaceId: v.workspaceId, target: { type: 'inbox', id: sql`changed.id` }, details: { fields: Object.keys(q) }, after: { name: q.name, expiresAt: q.expiresAt } }, { from: sql`changed` })})
-        SELECT inbox_view(b::mailboxes) box FROM changed b`,
+        SELECT o.retention_mode, b.id IS NOT NULL AS updated, CASE WHEN b.id IS NULL THEN NULL ELSE inbox_view(b::mailboxes) END AS box FROM before o LEFT JOIN changed b ON b.id=o.id`,
     )).rows[0];
     if (!row) throw absent();
-    return c.json(row.box, 200);
+    if (!row.updated) throw new ApiError(422, 'VALIDATION_FAILED', row.retention_mode !== 'ephemeral' ? 'Only ephemeral and sandbox inboxes have an expiry.' : 'expiresAt must be between now and 30 days after creation.', 'expiresAt');
+    return c.json(row.box!, 200);
   });
   app.openapi(createRoute({
     ...meta, method: 'delete', path: item, operationId: 'deleteInbox', summary: 'Delete an inbox now',

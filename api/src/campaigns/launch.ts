@@ -24,6 +24,7 @@ import { campaignCopy, placeholderKeys } from './materialize.js';
 import { distinctAttachmentIds } from '../sending/mime.js';
 import { workspacePostalAddress, requiredNoticesAllowed, campaignTopic, actorAssets, screenedAtDispatch, unavailableScreenError } from '../sending/front-door.js';
 import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
+import { SEND_LIMITS } from '../sending/limits.js';
 
 export const campaignRef = (a: Pick<Actor, 'workspaceId'>, campaignId: string) => ({ workspaceId: a.workspaceId, id: campaignId });
 export const hostedAutoPauseRequired = () => new ApiError(422, 'HOSTED_AUTO_PAUSE_REQUIRED', 'Automatic bounce and complaint pauses cannot be disabled on Hosted shared sending.', 'autoPause');
@@ -102,7 +103,7 @@ export function backgroundFailure(error: unknown) {
 export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaignId: string, input: { revision: number; scheduledAt?: string; pacing?: z.infer<typeof Pacing>; consent?: z.infer<typeof ConsentConfirmation>; confirmRequiredNotice?: true; senderId?: string }, requestId: string | undefined, c: Ctx) {
   // A campaign launch is one job that must start now; ask the response path for an uncoalesced scheduler wake.
   a.wakeJobs = Math.max(a.wakeJobs ?? 0, 12);
-  if (input.scheduledAt && (Date.parse(input.scheduledAt) <= Date.now() || Date.parse(input.scheduledAt) > Date.now() + 365 * 86400000)) throw new ApiError(422, 'INVALID_SCHEDULE', 'Schedule between now and one year from now.');
+  if (input.scheduledAt) { const at = Date.parse(input.scheduledAt), nowMs = Date.now(); if (at < nowMs - SEND_LIMITS.schedule.skewSeconds * 1000 || at > nowMs + 365 * 86400000) throw new ApiError(422, 'INVALID_SCHEDULE', 'Schedule between now and one year from now.'); }
   // Campaign mail is never dispatched for a member origin (approvedOriginUser); refuse here instead of canceling later.
   if (a.role === 'member') throw denied('PERMISSION_DENIED', 'Only workspace owners and admins can send campaigns.', { permission: 'sendEmail', level: 'on', person: 'admin' });
   const row = await findCampaign(db, a, campaignId); editable(row, input.revision);
@@ -222,7 +223,7 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
   if (ids.length) await db.insert(attachmentLinks).values(ids.map(attachmentId => ({ workspaceId: a.workspaceId, attachmentId, ownerType: 'review' as const, ownerId: reviewId }))).onConflictDoNothing();
   const ref = campaignRef(a, campaignId);
   const moved = await db.execute(launchCampaign(ref, { reviewId, resolvedRegion:route.region!==row.draft.region ? route.region : undefined, actorKeyId: a.keyId, senderId: a.senderId ?? null, simulated: isSimulatedSes(runtime), total: queued, requestId: requestId ?? null, scheduledAt: input.scheduledAt ?? null,
-    pacePerDay: input.pacing?.perDay ?? null, autoPause: input.pacing?.autoPause ?? true, rateShare: input.pacing ? input.pacing.rateShare ?? 0.5 : null,
+    pacePerDay: input.pacing?.perDay ?? null, autoPause: input.pacing?.autoPause ?? true, rateShare: input.pacing ? input.pacing.rateShare ?? 1 : null,
     pacePlan: plan, firstBatch: plan ? readiness?.plan?.firstBatch ?? null : null, rampRequiredCap: readiness?.required?.maxPerDay ?? null, consent }));
   if (!moved.rows.length) throw new ApiError(409, 'CAMPAIGN_LOCKED', 'The campaign changed while it was being sent; fetch it and try again.');
   await db.execute(queueCampaignRun(ref, requestId ? { requestId } : {}));

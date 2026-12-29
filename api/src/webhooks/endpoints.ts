@@ -647,7 +647,7 @@ export function registerEndpoints(app: App) {
     await approvalChanges(c.env.db, c, w, row);
     if (row.type === 'forward') throw new ApiError(422, 'FORWARD_TEST_UNAVAILABLE', 'Forwards send real mail. Dry-run the rule with testRules instead.');
     if (needsUrl(row)) throw resumeNeedsUrl(); // Nothing is posted to a held endpoint, a test included.
-    await debit(c.env.db, w, 'endpoint-test:' + row.id, 10, 'hour', 'ENDPOINT_TEST_LIMIT', 'At most 10 endpoint tests per hour.');
+    await debit(c.env.db, w, 'endpoint-test:' + row.id, 60, 'hour', 'ENDPOINT_TEST_LIMIT', 'At most 60 endpoint tests per hour.');
     const chat = row.type === 'webhook' ? null : {
       url: pinnedUrl(row.type, await decrypt(c.env, row.encryptedTarget!, targetBinding(w, row.id))),
       body: JSON.stringify(renderChat(row.type, { [row.type === 'slack' ? 'text' : 'content']: `Test from ${productName}: ${endpointCall(name)} is connected.` })),

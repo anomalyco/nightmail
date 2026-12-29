@@ -98,6 +98,21 @@ export class RitualConfigError extends Error {
 }
 export const formatDiagnostic = (d: Diagnostic) => `${d.ritual ? `Rule ${d.ritual}, l` : 'L'}ine ${d.line}, column ${d.column}: ${d.message}${d.hint ? ` ${d.hint}` : ''}`;
 const at = (ritual: string, message: string, hint?: string, line = 1, column = 1): Diagnostic => ({ ritual, line, column, endLine: line, endColumn: column, message, ...(hint ? { hint } : {}) });
+export const MAX_DECISIONS_PER_TARGET = 10;
+export const MAX_DECISIONS_TOTAL = 200;
+const DECISION_BATCH_SIZE = 10;
+// Matches the 2 outbound HTTP slots worker.ts poolSize() reserves beside the DB pool (6 total per Worker invocation).
+// Shared across all concurrent messages on one Runtime (per invocation on Workers, never shared across requests).
+const DECISION_BATCH_CONCURRENCY = 2;
+const decisionSlots = new WeakMap<Runtime, { active: number; waiters: (() => void)[] }>();
+async function withDecisionSlot<T>(runtime: Runtime, work: () => Promise<T>): Promise<T> {
+  let gate = decisionSlots.get(runtime);
+  if (!gate) { gate = { active: 0, waiters: [] }; decisionSlots.set(runtime, gate); }
+  if (gate.active >= DECISION_BATCH_CONCURRENCY) await new Promise<void>(resolve => gate!.waiters.push(resolve));
+  else gate.active++;
+  try { return await work(); }
+  finally { const next = gate.waiters.shift(); if (next) next(); else gate.active--; }
+}
 export function compileConfig(c: Config): Programs {
   const diagnostics: Diagnostic[] = [], rituals: Record<string, RitualIR> = Object.create(null);
   if(c.rituals.reduce((n,r)=>n+Buffer.byteLength(r.source),0)>256*1024)throw new RitualConfigError([at('','Workspace rule sources exceed 256 KiB.')]);
@@ -116,8 +131,17 @@ export function compileConfig(c: Config): Programs {
   const known = Object.keys(rituals).concat(c.rituals.map(r => r.key));
   // A rule turned off keeps its attachments in the config; the plan leaves them out, so it never runs.
   const off = new Set(c.rituals.filter(r => r.enabled === false).map(r => r.key)), running = c.attachments.filter(a => !off.has(a.ritual));
-  const prompts=new Set(running.flatMap(b=>Object.values(rituals[b.ritual]?.omens??{}).map(o=>o.prompt)));
-  if(prompts.size>10&&(c.evaluateDomains.length||c.evaluateRoutes.length))diagnostics.push(at('','Opted-in attachments may reference at most ten distinct decision questions in total.'));
+  if (c.evaluateDomains.length || c.evaluateRoutes.length) {
+    const byTarget = new Map<string, Set<string>>(), allPrompts = new Set<string>();
+    for (const b of running) {
+      let set = byTarget.get(b.target);
+      if (!set) { set = new Set(); byTarget.set(b.target, set); }
+      for (const o of Object.values(rituals[b.ritual]?.omens ?? {})) { set.add(o.prompt); allPrompts.add(o.prompt); }
+    }
+    for (const [target, prompts] of byTarget)
+      if (prompts.size > MAX_DECISIONS_PER_TARGET) diagnostics.push(at('', `Opted-in attachments on ${target} may reference at most ten distinct decision questions.`));
+    if (allPrompts.size > MAX_DECISIONS_TOTAL) diagnostics.push(at('', `Opted-in attachments may reference at most ${MAX_DECISIONS_TOTAL} distinct decision questions in total.`));
+  }
   for (const a of c.attachments) {
     if (!known.includes(a.ritual)) { const guess = closest(a.ritual, known); diagnostics.push(at(a.ritual, `Attachment to ${a.target} names rule ${a.ritual}, which does not exist.`, guess ? `Did you mean ${guess}?` : undefined)); continue; }
     if (c.attachments.filter(x => x.target === a.target && x.ritual === a.ritual).length > 1) diagnostics.push(at(a.ritual, `${a.ritual} is attached to ${a.target} twice.`));
@@ -234,23 +258,18 @@ async function evaluate(runtime: Runtime, w: string, email: Email, prompts: stri
   try {
     calls.n++;
     const ids = prompts.map((_, i) => `e${i}`),
-      raw = (await jevQuestions(
-        conf.endpoint,
-        conf.apiKey,
-        conf.model,
-        state,
-        Object.fromEntries(
-          ids.map((id, i) => [
-            id,
-            {
-              type: 'noul',
-              instructions: prompts[i],
-              criteria: { true: 'The criterion matches.', false: 'The criterion does not match.' },
-            },
-          ]),
-        ),
-        1500,
-      )) as { answers?: Record<string, { type?: unknown; noul: unknown }> };
+      questions = Object.fromEntries(
+        ids.map((id, i) => [
+          id,
+          {
+            type: 'noul',
+            instructions: prompts[i],
+            criteria: { true: 'The criterion matches.', false: 'The criterion does not match.' },
+          },
+        ]),
+      ),
+      // Acquire the per-invocation slot before calling jevQuestions so the 1.5 s timeout does not tick while queued.
+      raw = (await withDecisionSlot(runtime, () => jevQuestions(conf.endpoint, conf.apiKey, conf.model, state, questions, 1500))) as { answers?: Record<string, { type?: unknown; noul: unknown }> };
     const answers = raw?.answers;
     if (!answers || Object.keys(answers).length !== ids.length) return {};
     const values: Record<string, number> = Object.create(null);
@@ -269,11 +288,27 @@ async function evaluate(runtime: Runtime, w: string, email: Email, prompts: stri
     return {};
   }
 }
+async function evaluateAll(runtime: Runtime, w: string, email: Email, prompts: string[], calls: { n: number }, useCache = true) {
+  if (!runtime.config.screen?.jevf || !prompts.length) return {};
+  const chunks: string[][] = [];
+  for (let i = 0; i < prompts.length; i += DECISION_BATCH_SIZE) chunks.push(prompts.slice(i, i + DECISION_BATCH_SIZE));
+  const merged: Record<string, number> = Object.create(null);
+  let next = 0;
+  const runChunk = async () => {
+    while (next < chunks.length) {
+      const chunk = chunks[next++]!;
+      // evaluate returns {} on a failed/timed-out chunk, so only that chunk's prompts fall back to onError (or defer).
+      Object.assign(merged, await evaluate(runtime, w, email, chunk, calls, useCache));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(DECISION_BATCH_CONCURRENCY, chunks.length) }, runChunk));
+  return merged;
+}
 export type RitualPipelineOptions = {
   /** In preview mode, ask the configured classifier live when eligible prompts exist. */
   evaluateLive?: boolean;
-  /** Runs outside any rolled-back transaction right before a live classifier call (only when 1–10 prompts apply). */
-  beforeEvaluate?: () => Promise<void>;
+  /** Runs outside any rolled-back transaction right before live classifier calls (1–200 prompts, in batches of up to 10). */
+  beforeEvaluate?: (batches: number) => Promise<void>;
 };
 export async function ritualPipeline(
   runtime: Runtime,
@@ -351,8 +386,8 @@ export async function ritualPipeline(
         if (!opt) {
           const msg = 'AI decisions skipped: this domain or route is not opted in.';
           if (!d.warnings.includes(msg)) d.warnings.push(msg);
-        } else if (prompts.length > 10) {
-          const msg = 'AI decisions skipped: at most 10 distinct decision questions can be evaluated per message.';
+        } else if (prompts.length > MAX_DECISIONS_TOTAL) {
+          const msg = `AI decisions skipped: at most ${MAX_DECISIONS_TOTAL} distinct decision questions can be evaluated per message.`;
           if (!d.warnings.includes(msg)) d.warnings.push(msg);
         }
       }
@@ -361,11 +396,11 @@ export async function ritualPipeline(
           n = enabled && Object.hasOwn(answers, e.prompt) ? answers[e.prompt] : undefined;
         const fallback = enabled ? e.onError : e.type === 'boolean' ? false : 0;
         if (n === undefined) {
-          if (enabled && !(evaluateLive && prompts.length > 10) && !d.warnings.includes('Decision unavailable.')) d.warnings.push('Decision unavailable.');
+          if (enabled && !(evaluateLive && prompts.length > MAX_DECISIONS_TOTAL) && !d.warnings.includes('Decision unavailable.')) d.warnings.push('Decision unavailable.');
           if (fallback === 'defer') {
              if (!preview) {
                const deadline=Date.parse(receiptCreatedAt??'')+30*60000;
-               if (Date.now()<deadline && prompts.length<=10)throw new JobDeferred(new Date(Math.min(deadline,Date.now()+60000)).toISOString());
+               if (Date.now()<deadline && prompts.length<=MAX_DECISIONS_TOTAL)throw new JobDeferred(new Date(Math.min(deadline,Date.now()+60000)).toISOString());
                fail('Decision unavailable after the deferral limit.');return false;
              }
             d.warnings.push('Decision requested deferral.');
@@ -434,9 +469,9 @@ export async function ritualPipeline(
       }),
     ),
   ].sort();
-  if (!recorded && (!preview || evaluateLive) && prompts.length > 0 && prompts.length <= 10) {
-    if (evaluateLive && options?.beforeEvaluate) await options.beforeEvaluate();
-    answers = await evaluate(runtime, w, email, prompts, calls, !evaluateLive);
+  if (!recorded && (!preview || evaluateLive) && prompts.length > 0 && prompts.length <= MAX_DECISIONS_TOTAL) {
+    if (evaluateLive && options?.beforeEvaluate) await options.beforeEvaluate(Math.ceil(prompts.length / DECISION_BATCH_SIZE));
+    answers = await evaluateAll(runtime, w, email, prompts, calls, !evaluateLive);
   }
   for (const run of runs) run();
   return {

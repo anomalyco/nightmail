@@ -1437,14 +1437,16 @@ fn create_refusal(refused: &Refused, input: &NewInbox, holder: Option<&Holder>) 
                 failure
             }
         },
-        "ADDRESS_RETIRED" => conflict(
-            "ADDRESS_RETIRED",
-            format!(
-                "{}@{host} belonged to a deleted inbox and stays reserved for 30 days. Omit localPart for a random address.",
-                local.unwrap_or("undefined")
-            ),
-            Some("localPart"),
-        ),
+        "ADDRESS_RETIRED" => {
+            let name = local.unwrap_or("undefined");
+            conflict(
+                "ADDRESS_RETIRED",
+                format!(
+                    "{name}@{host} belonged to a deleted inbox and stays reserved for 30 days. A workspace admin can release it with DELETE /v1/inbound/retired/{name}@{host}, or omit localPart for a random address."
+                ),
+                Some("localPart"),
+            )
+        }
         "EPHEMERAL_INBOX_LIMIT" => conflict(
             "EPHEMERAL_INBOX_LIMIT",
             "This workspace already has 50,000 retained inboxes (including grace and pending erasure). Delete ones you no longer need with DELETE /v1/inboxes/{id}, then retry.",

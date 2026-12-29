@@ -281,7 +281,7 @@ const slotReads = ([
   ['/v1/rules/templates'],
   ['/v1/rules/typings'],
   // R4
-  ['/v1/domains', { cursor: id200, limit: /^(?:[1-9]|10)$/, refresh: flag }],
+  ['/v1/domains', { cursor: id200, limit, refresh: flag }],
   ['/v1/domains/{id}'],
   ['/v1/campaigns', { limit, archived: flag, state: choice('draft', 'preparing', 'scheduled', 'sending', 'paused', 'done', 'failed', 'canceled'), newsletter: flag }],
   ['/v1/contact-imports/{id}'],
@@ -342,6 +342,8 @@ function excludedPath(method: OriginMethod, path: string, mode: 'owned' | 'activ
   }
   // Keep topic writes on the Worker until the deployed Rust origin includes workspace_topic_limit (migration 644).
   if ((method === 'POST' && path === '/v1/topics') || (method === 'PATCH' && /^\/v1\/topics\/[^/]+$/.test(path))) return true;
+  // Keep operation webhook creates and updates on the Worker until the deployed Rust origin returns rotated reconfirm secrets and enforces the 50-active/100-total cap.
+  if ((method === 'POST' && path === '/v1/webhooks') || (method === 'PATCH' && /^\/v1\/webhooks\/[^/]+$/.test(path))) return true;
   if (previewImagePattern.test(path)) return method !== 'GET' || mode !== 'owned';
   return path === '/v1/inbound/events' || path.startsWith('/v1/events/') || excludedPattern.test(path);
 }

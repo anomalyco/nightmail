@@ -448,6 +448,8 @@ test('origin edge gates reads mode to the 70 granted reads, allows active-mode w
   assert.equal(ownedPost?.bearerKey, rawKey);
   assert.equal(ownedPost?.headers.get('idempotency-key'), 'idem-owned');
   assert.equal(forwarded('/v1/emails/send', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode excludes hosted sends');
+  assert.equal(forwarded('/v1/webhooks', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode keeps POST /v1/webhooks on the Worker until origin rollout');
+  assert.equal(forwarded('/v1/webhooks/wh_1', { method: 'PATCH', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv), undefined, 'owned mode keeps PATCH /v1/webhooks/:id on the Worker until origin rollout');
   assert.equal(forwarded('/v1/emails/check', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/emails/check`, 'owned mode routes checkEmail to origin');
   assert.equal(forwarded('/v1/emails/preview', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/emails/preview`, 'owned mode routes previewEmail to origin');
   assert.equal(forwarded('/v1/rules/test', { method: 'POST', body: jsonBody, headers: jsonHeaders(jsonBody) }, ownedEnv)?.target, `${target}/v1/rules/test`, 'owned mode routes testRules to origin');
@@ -2468,6 +2470,12 @@ test('mail gateway: receipt parser distinguishes readable forwards from unparsed
   const forward='Subject: forwarded\r\nContent-Type: message/rfc822\r\n\r\n';
   assert.ok(await parseInboundMime(Buffer.from(forward+base)));
   assert.equal(await parseInboundMime(Buffer.from(forward.repeat(6)+base)),null);
+  // Header-line cap resets per MIME part (60 parts x 5 header lines > 256) while keeping a total cap.
+  const part=(i:number)=>`--mp\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=f${i}.txt\r\nX-A: 1\r\nX-B: 2\r\nX-C: 3\r\n\r\nok\r\n`;
+  const many=await parseInboundMime(Buffer.from(`Subject: parts\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="mp"\r\n\r\n${Array.from({length:60},(_,i)=>part(i)).join('')}--mp--\r\n`));
+  assert.equal(many?.attachments.length,60);
+  const bombPart=`--mp\r\n${'X-Pad: 1\r\n'.repeat(200)}\r\nok\r\n`;
+  assert.equal(await parseInboundMime(Buffer.from(`Subject: bomb\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="mp"\r\n\r\n${bombPart.repeat(11)}--mp--\r\n`)),null);
 });
 test('review PR #84 P2: examples use the server’s canonical origin, never the page’s Host', async () => {
   // P2: the dashboard's origin comes from /v1/me or /health (PUBLIC_URL). A page served under another Host is flagged
@@ -7276,8 +7284,7 @@ describe('Public contract and authentication', () => {
     // Registered (SDK, permissions, MCP) but not yet published: the operations, and the schemas and tag only they use.
     assert.deepEqual(unreleased, new Set(unreleasedOperations));
     const theirs = ['IdentifyContactInput', 'IdentifyContactResult', 'ContactTag', 'ContactExternalId', 'TrackAppEventInput', 'AppEventName', 'AppEventReceipt',
-      'Flow', 'FlowSummary', 'FlowDraftInput', 'FlowIssue', 'FlowValidation', 'FlowSchema', 'SimulateFlowInput', 'FlowSimulation', 'FlowActivationInput', 'FlowActivationRequest', 'FlowPaused', 'FlowVersion', 'FlowTestEmailInput', 'FlowTestEmailQueued', 'FlowStats', 'FlowEnrollmentSummary', 'FlowEnrollment',
-      'Sender', 'CreateSender', 'UpdateSender'];
+      'Flow', 'FlowSummary', 'FlowDraftInput', 'FlowIssue', 'FlowValidation', 'FlowSchema', 'SimulateFlowInput', 'FlowSimulation', 'FlowActivationInput', 'FlowActivationRequest', 'FlowPaused', 'FlowVersion', 'FlowTestEmailInput', 'FlowTestEmailQueued', 'FlowStats', 'FlowEnrollmentSummary', 'FlowEnrollment'];
     for (const schema of theirs) {
       assert.ok(registeredDocument.components.schemas[schema], schema); assert.equal(published.components.schemas[schema], undefined, schema);
     }
@@ -10606,7 +10613,7 @@ describe('Hosted MCP OAuth and tools', () => {
       error(await http('GET', '/v1/me', `os_agent_${body}.${mac(body, key)}`), 401, 'AUTH_INVALID');
     }
     error(await http('POST', '/v1/agent-tokens', temporary.token, { permissions: ['read'], expiresInSeconds: 30, domains: [], purpose: 'Forbidden renewal' }), 403, 'MCP_AUTHORIZATION_REQUIRED');
-    const managed = await callTool(token, 'createAgentToken', { body: { permissions: ['read', 'manage'], expiresInSeconds: 30, domains: [], purpose: 'Synthetic managed acceptance script' }, confirm: true }, 201);
+    const managed = await callTool(token, 'createAgentToken', { body: { permissions: ['manage', 'read'], expiresInSeconds: 30, domains: [], purpose: 'Synthetic managed acceptance script' }, confirm: true }, 201);
     secrets.add(managed.token);
     const managedList = ok(await http('POST', '/v1/lists', managed.token, { name: unique('agent-managed-list') }), 201);
     ok(await http('DELETE', `/v1/lists/${managedList.id}`, managed.token));
@@ -11160,6 +11167,8 @@ describe('Hosted MCP OAuth and tools', () => {
     // Its own expiry stays when the inbox's lease moves; a key that follows its inbox moves with it.
     const follower = await create({ access: { type: 'inbox', inboxId: inbox.id } }), own = later(3_600_000);
     assert.equal(ok(await edit(agent.id, { expiresAt: own })).expiresAt, own);
+    assert.equal(error(await http('PATCH', `/v1/inboxes/${inbox.id}`, MANAGER, { expiresAt: later(31 * 86_400_000) }), 422, 'VALIDATION_FAILED').field, 'expiresAt');
+    assert.equal(error(await http('PATCH', `/v1/inboxes/${inbox.id}`, MANAGER, { expiresAt: later(-60_000) }), 422, 'VALIDATION_FAILED').field, 'expiresAt');
     const lease = ok(await http('PATCH', `/v1/inboxes/${inbox.id}`, MANAGER, { expiresAt: later(40 * 3_600_000) }));
     assert.deepEqual([(await listed(agent.id)).expiresAt, (await listed(follower.id)).expiresAt], [own, lease.deleteAfter]);
     // Past its expiry it is refused saying so, in one statement and uncharged, and a later expiry brings it back.
@@ -12989,16 +12998,22 @@ describe('Hosted MCP OAuth and tools', () => {
       assert.deepEqual(await delivery(queued), { status: 'paused', last_error: 'ENDPOINT_PAUSED' });
       assert.equal((await db.query('SELECT used FROM mailbox_manual_delivery_budget WHERE workspace_id=$1', [runtime.config.workspaceId])).rows[0]?.used ?? 0, reconfirmBudget);
       // Other changes to a held webhook still work. The URL takes it over, with the resume or before it, and brings a new secret.
-      assert.equal(ok(await local('PATCH', `/v1/webhooks/${made.id}`, { description: 'still held' })).paused, true);
-      assert.equal(ok(await local('PATCH', `/v1/webhooks/${made.id}`, { url: hook('restated').url, paused: false })).paused, false);
+      const stillHeld = ok(await local('PATCH', `/v1/webhooks/${made.id}`, { description: 'still held' }));
+      assert.equal(stillHeld.paused, true); assert.equal(stillHeld.secret, undefined);
+      const restated = ok(await local('PATCH', `/v1/webhooks/${made.id}`, { url: hook('restated').url, paused: false }));
+      assert.equal(restated.paused, false); assert.match(restated.secret, /^whsec_/); secrets.add(restated.secret);
       await run('operation.webhook');
       assert.deepEqual(posted, [hook('restated').url]);
-      assert.equal(ok(await local('PATCH', `/v1/webhooks/${read.id}`, { url: hook('read').url, paused: false })).paused, false);
+      const takenOver = ok(await local('PATCH', `/v1/webhooks/${read.id}`, { url: hook('read').url, paused: false }));
+      assert.equal(takenOver.paused, false);
       assert.deepEqual(await state(read.id), { paused: false, reconfirm: false });
       const secret = ok(await local('GET', `/v1/webhooks/${read.id}/secret`)).secret as string; secrets.add(secret);
       assert.notEqual(secret, known);
-      assert.equal(ok(await local('PATCH', `/v1/webhooks/${changed.id}`, { url: hook('changed').url })).paused, true);
-      assert.equal(ok(await local('PATCH', `/v1/webhooks/${changed.id}`, { paused: false })).paused, false);
+      assert.equal(takenOver.secret, secret, 'Reconfirming the URL returns the newly rotated signing secret.');
+      const changedUrl = ok(await local('PATCH', `/v1/webhooks/${changed.id}`, { url: hook('changed').url }));
+      assert.equal(changedUrl.paused, true); assert.match(changedUrl.secret, /^whsec_/); secrets.add(changedUrl.secret);
+      const changedResumed = ok(await local('PATCH', `/v1/webhooks/${changed.id}`, { paused: false }));
+      assert.equal(changedResumed.paused, false); assert.equal(changedResumed.secret, undefined);
       // A pause a person sets resumes by itself, as before.
       ok(await local('PATCH', `/v1/webhooks/${untouched.id}`, { paused: true }));
       assert.equal(ok(await local('PATCH', `/v1/webhooks/${untouched.id}`, { paused: false })).paused, false);
@@ -21598,6 +21613,8 @@ describe('Lists, compound segments, imports and exports', () => {
     assert.equal(page(await http('GET', `/v1/contacts/${existing.id}/consent`, key.secret)).length, 1);
     error(await http('POST', '/v1/contact-imports', key.secret, { csv: 'Email\n"unterminated', mapping: { email: 'Email' } }), 422, 'INVALID_CSV');
     error(await http('POST', '/v1/contact-imports', key.secret, { csv: 'Email\na@example.com', mapping: { email: 'Absent' } }), 422, 'INVALID_IMPORT_MAPPING');
+    assert.equal(error(await http('POST', '/v1/contact-imports', key.secret, { csv: 'Email,Email\na@example.com,b@example.com', mapping: { email: 'Email' } }), 422, 'INVALID_CSV_HEADERS').field, 'mapping.email');
+    assert.equal(ok(await http('POST', '/v1/contact-imports', key.secret, { csv: `Email,Notes,Notes,\n${address()},one,two,`, mapping: { email: 'Email' } }), 201).rows.length, 1);
     const exported = await allPages('/v1/contacts', key.secret);
     const exportedExisting = exported.find(row => row.id === existing.id);
     const exportedFresh = exported.find(row => row.id === imported.id);
@@ -27629,7 +27646,7 @@ describe('Private attachment assets and campaign revisions', () => {
     error(await http('PATCH', `/v1/campaigns/${campaign.id}`, key.secret, { revision: 1, draft }), 409, 'STALE_CAMPAIGN_REVISION');
     error(await http('POST', `/v1/campaigns/${campaign.id}/schedule`, key.secret, { revision: 1, scheduledAt: new Date(Date.now() + 60_000).toISOString() }), 409, 'STALE_CAMPAIGN_REVISION');
     error(await http('DELETE', `/v1/attachments/${attachment.id}`, key.secret), 409, 'ATTACHMENT_IN_USE');
-    error(await http('POST', `/v1/campaigns/${campaign.id}/schedule`, key.secret, { revision: 2, scheduledAt: new Date(Date.now() - 1000).toISOString() }), 422, 'INVALID_SCHEDULE');
+    error(await http('POST', `/v1/campaigns/${campaign.id}/schedule`, key.secret, { revision: 2, scheduledAt: new Date(Date.now() - 5 * 60_000).toISOString() }), 422, 'INVALID_SCHEDULE');
     const scheduledAt = new Date(Date.now() + 3_600_000).toISOString();
     const scheduled = ok(await http('POST', `/v1/campaigns/${campaign.id}/schedule`, key.secret, { revision: 2, scheduledAt }), 202);
     assert.equal(scheduled.state, 'preparing');
@@ -27661,7 +27678,7 @@ describe('Private attachment assets and campaign revisions', () => {
     error(await http('POST', `/v1/campaigns/${campaign.id}/reschedule`, key.secret, { scheduledAt: new Date(Date.now() + 3_600_000).toISOString() }), 409, 'CAMPAIGN_NOT_SCHEDULED');
     ok(await http('POST', `/v1/campaigns/${campaign.id}/schedule`, key.secret, { revision: campaign.revision, scheduledAt: new Date(Date.now() + 3_600_000).toISOString() }), 202);
     await poll(`/v1/campaigns/${campaign.id}`, key.secret, row => row.state === 'scheduled');
-    error(await http('POST', `/v1/campaigns/${campaign.id}/reschedule`, key.secret, { scheduledAt: new Date(Date.now() - 1000).toISOString() }), 422, 'INVALID_SCHEDULE');
+    error(await http('POST', `/v1/campaigns/${campaign.id}/reschedule`, key.secret, { scheduledAt: new Date(Date.now() - 5 * 60_000).toISOString() }), 422, 'INVALID_SCHEDULE');
     const later = new Date(Date.now() + 7_200_000).toISOString();
     const moved = ok(await http('POST', `/v1/campaigns/${campaign.id}/reschedule`, key.secret, { scheduledAt: later }));
     assert.equal(moved.state, 'scheduled');
@@ -47824,11 +47841,26 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query("INSERT INTO nightmail_sessions(token_hash,user_id,issuer,subject,verified_email,staff,expires_at) VALUES($1,$2,$3,$2,$4,false,now()+interval '1 hour')", [createHash('sha256').update(token).digest('hex'), user, issuer, address]);
       const inviteFrom = async (email: string) => ok(await local('POST', '/v1/workspaces/current/invitations', { email, role: 'admin' }, 'live', { cookie }), 201);
       const signedUpNotices = async () => (await db.query(`SELECT count(*)::int AS n FROM account_notices WHERE workspace_id=$1 AND kind='invitation'`, [signedUp])).rows[0].n;
+      // A new workspace gets a strict starter cap (newWorkspaceDay/day, once per address) before verifying its own domain.
+      const firstEarly = await inviteFrom('early-0@elsewhere.example');
+      assert.deepEqual([firstEarly.workspaceId, firstEarly.emailed, firstEarly.notEmailedReason], [signedUp, true, null]);
+      assert.deepEqual([await deliver([signedUp]), (await fresh()).map(r => r.to_addresses[0])], [['invitation:sent'], ['early-0@elsewhere.example']]);
+      ok(await local('DELETE', `/v1/workspaces/current/invitations?id=${firstEarly.id}`, undefined, 'live', { cookie }));
+      const repeatEarly = await inviteFrom('early-0@elsewhere.example');
+      assert.deepEqual([repeatEarly.emailed, repeatEarly.notEmailedReason], [false, 'new_workspace']);
+      const plusEarly = await inviteFrom('early-0+tag@elsewhere.example');
+      assert.deepEqual([plusEarly.emailed, plusEarly.notEmailedReason], [false, 'new_workspace']);
+      for (let i = 1; i < INVITATION_EMAILS.newWorkspaceDay; i++) {
+        assert.equal((await inviteFrom(`early-${i}@elsewhere.example`)).emailed, true);
+      }
+      assert.equal((await deliver([signedUp])).length, INVITATION_EMAILS.newWorkspaceDay - 1);
+      await fresh();
+      const beforeCap = await allowances();
       const early = await inviteFrom('early@elsewhere.example');
       assert.deepEqual([early.workspaceId, early.emailed, early.notEmailedReason], [signedUp, false, 'new_workspace']);
-      assert.match(early.nextStep, /^No email was sent: Nightmail emails invitations once this workspace has its own verified domain or has finished its evaluation\. Share acceptUrl with early@elsewhere\.example yourself/);
-      assert.deepEqual([await signedUpNotices(), await allowances(), await deliver([signedUp])], [0, 0, []]);
-      // A verified domain of its own: it does (one past its evaluation: below, where the fixture workspace's standing is set).
+      assert.match(early.nextStep, /^No email was sent: Nightmail emails up to 3 invitations a day \(once per address\) until this workspace has its own verified domain or has finished its evaluation\. Share acceptUrl with early@elsewhere\.example yourself/);
+      assert.deepEqual([await signedUpNotices(), await allowances(), await deliver([signedUp])], [INVITATION_EMAILS.newWorkspaceDay, beforeCap, []]);
+      // A verified domain of its own unlocks the full daily allowance (one past its evaluation: below, where the fixture workspace's standing is set).
       const { rows: [connection] } = await db.query('SELECT id FROM provider_connections WHERE workspace_id=$1', [signedUp]);
       await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES ('own.example',$1,$2,'verified')`, [signedUp, connection.id]);
       assert.equal((await inviteFrom('own@elsewhere.example')).emailed, true);
@@ -47841,7 +47873,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const spent = await allowances(), paused = await inviteFrom('paused@elsewhere.example');
       assert.deepEqual([paused.emailed, paused.notEmailedReason], [false, 'paused']);
       assert.match(paused.nextStep, /^No email was sent\. Share acceptUrl with paused@elsewhere\.example yourself/);
-      assert.deepEqual([await signedUpNotices(), await allowances(), await deliver([signedUp])], [2, spent, []]);
+      assert.deepEqual([await signedUpNotices(), await allowances(), await deliver([signedUp])], [INVITATION_EMAILS.newWorkspaceDay + 2, spent, []]);
 
       // The fixture workspace, with a verified domain of its own.
       await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state) VALUES ('team.example',$1,$1,'verified')`, [wid]);
@@ -47904,6 +47936,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       ok(await local('DELETE', `/v1/workspaces/current/invitations?id=${sixth}`));
       const refused = await invite('named-0@elsewhere.example');
       assert.deepEqual([refused.emailed, refused.notEmailedReason, await deliver()], [false, 'allowance_used', []]);
+      const plusRefused = await invite('named-0+tag@elsewhere.example');
+      assert.deepEqual([plusRefused.emailed, plusRefused.notEmailedReason, await deliver()], [false, 'allowance_used', []]);
       assert.match(refused.nextStep, /^No email was sent: the invitation emails for today, or to this address, are used\. Share acceptUrl with named-0@elsewhere\.example yourself/);
       await rename(name, inviter.name);
 
@@ -47969,6 +48003,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(await notices('limit_reached'), 0);
       // Invitations again: without its verified domain, the workspace emails them once it is past its evaluation.
       await db.query(`UPDATE domain_claims SET sending_state='pending' WHERE workspace_id=$1 AND name='team.example'`, [wid]);
+      await db.query(`UPDATE api_request_budgets SET used=$2 WHERE workspace_id=$1 AND key_id='invitation-email'`, [wid, INVITATION_EMAILS.newWorkspaceDay]);
       await standing("phase='calibrating'");
       assert.equal((await invite('calibrating@elsewhere.example')).notEmailedReason, 'new_workspace');
       await standing("phase='graded'");
@@ -49016,7 +49051,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
 
-  test('inbound MIME parsing enforces the 6 MiB byte cap and 30,000-line cap, storing oversized or line-heavy messages raw with SES headers', async t => {
+  test('inbound MIME parsing enforces the 6 MiB byte cap and 120,000-line cap, storing oversized or line-heavy messages raw with SES headers', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local }) => {
       const { S3Client, GetObjectCommand } = await import('@aws-sdk/client-s3');
       const { readFileSync } = await import('node:fs');
@@ -49087,27 +49122,27 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(overDetail.bodyTruncated, true);
       assert.match(overDetail.rawUrl, /\.eml/);
 
-      const lineHeader = 'From: Sender <sender@example.net>\r\nTo: caps@example.com\r\nSubject: Exact 30k lines\r\n\r\n';
-      const atLineCap = Buffer.from(lineHeader + 'x\r\n'.repeat(30_000 - 4));
-      const parsedLines = await ingest(atLineCap, 'Exact 30k lines', 'at-30k@example.net');
+      const lineHeader = 'From: Sender <sender@example.net>\r\nTo: caps@example.com\r\nSubject: Exact 120k lines\r\n\r\n';
+      const atLineCap = Buffer.from(lineHeader + 'x\r\n'.repeat(120_000 - 4));
+      const parsedLines = await ingest(atLineCap, 'Exact 120k lines', 'at-120k@example.net');
       assert.equal(parsedLines.status, 'received');
       assert.equal(parseSpy.mock.callCount(), 2);
 
-      const overLineCap = Buffer.from(lineHeader + 'x\r\n'.repeat(30_001 - 4));
-      assert.ok(overLineCap.byteLength < 200_000);
-      const unparsedLines = await ingest(overLineCap, 'Over 30k SES subject', 'over-30k@example.net');
-      assert.equal(parseSpy.mock.callCount(), 2, 'Messages over 30,000 lines must skip PostalMime.parse.');
+      const overLineCap = Buffer.from(lineHeader + 'x\r\n'.repeat(120_001 - 4));
+      assert.ok(overLineCap.byteLength < 500_000);
+      const unparsedLines = await ingest(overLineCap, 'Over 120k SES subject', 'over-120k@example.net');
+      assert.equal(parseSpy.mock.callCount(), 2, 'Messages over 120,000 lines must skip PostalMime.parse.');
       assert.equal(unparsedLines.status, 'unparsed');
       assert.equal(unparsedLines.body_truncated, true);
-      assert.equal(unparsedLines.subject, 'Over 30k SES subject');
-      assert.equal(unparsedLines.message_id, 'over-30k@example.net');
+      assert.equal(unparsedLines.subject, 'Over 120k SES subject');
+      assert.equal(unparsedLines.message_id, 'over-120k@example.net');
       assert.match(ok(await local('GET', `/v1/inbound/messages/${unparsedLines.id}?includeDelivery=true`, undefined, 'live')).rawUrl, /\.eml/);
 
       // Distinct unparsed receipts with identical From/Subject/Message-ID must not deduplicate across receipts,
       // nor collapse with an empty-body parsed receipt, while retrying the same receipt stays idempotent.
       const sharedMessageId = 'reused-unparsed@example.net';
-      const firstUnparsed = await ingest(Buffer.from(lineHeader + 'alpha\r\n'.repeat(30_001 - 4)), 'Same unparsed subject', sharedMessageId);
-      const secondUnparsed = await ingest(Buffer.from(lineHeader + 'bravo\r\n'.repeat(30_001 - 4)), 'Same unparsed subject', sharedMessageId);
+      const firstUnparsed = await ingest(Buffer.from(lineHeader + 'alpha\r\n'.repeat(120_001 - 4)), 'Same unparsed subject', sharedMessageId);
+      const secondUnparsed = await ingest(Buffer.from(lineHeader + 'bravo\r\n'.repeat(120_001 - 4)), 'Same unparsed subject', sharedMessageId);
       assert.notEqual(firstUnparsed.id, secondUnparsed.id, 'Unparsed messages on distinct receipts must remain separate stored messages.');
       const emptyParsed = await ingest(Buffer.from(`From: Sender <sender@example.net>\r\nTo: caps@example.com\r\nSubject: Same unparsed subject\r\nMessage-ID: <${sharedMessageId}>\r\n\r\n`), 'Same unparsed subject', sharedMessageId);
       assert.equal(emptyParsed.status, 'received');
@@ -49120,7 +49155,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
       const emptyFirstId = 'empty-first@example.net';
       const firstEmpty = await ingest(Buffer.from(`From: Sender <sender@example.net>\r\nTo: caps@example.com\r\nSubject: Empty then unparsed\r\nMessage-ID: <${emptyFirstId}>\r\n\r\n`), 'Empty then unparsed', emptyFirstId);
-      const laterUnparsed = await ingest(Buffer.from(lineHeader + 'charlie\r\n'.repeat(30_001 - 4)), 'Empty then unparsed', emptyFirstId);
+      const laterUnparsed = await ingest(Buffer.from(lineHeader + 'charlie\r\n'.repeat(120_001 - 4)), 'Empty then unparsed', emptyFirstId);
       assert.equal(firstEmpty.status, 'received');
       assert.equal(laterUnparsed.status, 'unparsed');
       assert.notEqual(laterUnparsed.id, firstEmpty.id, 'A later unparsed receipt must not deduplicate onto an earlier empty-body parsed message.');
@@ -49202,7 +49237,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       warnSpy.mock.restore();
 
       // Unparsed messages preserve header-based auto-reply detection from the raw header block so reply loop guards still hold.
-      const unparsedTail = 'x\r\n'.repeat(30_005);
+      const unparsedTail = 'x\r\n'.repeat(120_005);
       const autoFolded = await ingest(Buffer.from(`From: Sender <sender@example.net>\r\nTo: caps@example.com\r\nAuto-Submitted:\r\n auto-replied\r\n\r\n${unparsedTail}`), 'OOO unparsed', 'auto-folded@example.net');
       assert.equal(autoFolded.status, 'unparsed');
       assert.equal(autoFolded.automated, true);
@@ -52442,6 +52477,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await t.test('folder entries keep independent UIDs and shared flags, not shared state across inboxes',async()=>{
         const p=ok(await local('POST',root,{type:'persistent',localPart:'persistent',send:{enabled:true},credential:{name:'owner',permissions:['read','modify']}}),201);
         assert.equal(p.expiresAt,null);assert.equal(p.deleteAfter,null);assert.equal(p.retention.mode,'forever');
+        assert.equal(error(await local('PATCH',`${root}/${p.id}`,{expiresAt:new Date(Date.now()+3600_000).toISOString()}),422,'VALIDATION_FAILED').field,'expiresAt');
         const token=p.credential.secret,base=`${root}/${p.id}`,folders=()=>request('GET',base+'/folders',token),initial=ok(await folders());
         assert.deepEqual(initial.data.map((f:Json)=>f.role),['archive','inbox','junk','sent','trash']);
         assert.deepEqual(initial.additionalFolders.map((f:Json)=>f.role),['drafts']);
@@ -52967,8 +53003,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const bEvs = (await db.query("SELECT message_id, data FROM mailbox_events WHERE workspace_id=$1 AND type='message.received' AND message_id = ANY($2::text[]) ORDER BY seq", [f.wid, bIds.map(x => `msg_${x}`)])).rows;
       assert.deepEqual(bEvs.map(r => [r.message_id, r.data.dmarc, r.data.dmarcDomain]), [[`msg_${bIds[0]}`, 'PASS', 'example.org'], [`msg_${bIds[1]}`, 'FAIL', undefined]]);
 
-      // 6. Unparsed (over 30,000 lines) message: clean From keeps PASS + dmarcDomain; split From downgrades to FAIL.
-      const manyLines = 'x\r\n'.repeat(30_005);
+      // 6. Unparsed (over 120,000 lines) message: clean From keeps PASS + dmarcDomain; split From downgrades to FAIL.
+      const manyLines = 'x\r\n'.repeat(120_005);
       const bigClean = await deliverMx('Sender <sender@example.org>', { dmarcDomain: 'example.org' }, [openTo], `From: Sender <sender@example.org>\r\nTo: ${openTo}\r\nSubject: Big\r\nMessage-ID: <${randomUUID()}@example.org>\r\n\r\n${manyLines}`);
       assert.deepEqual([bigClean.m.status, bigClean.m.verdicts.dmarc, bigClean.evs[0].data.dmarcDomain], ['unparsed', 'PASS', 'example.org']);
       const split = '=?utf-8?q?x"?= attacker@attacker.example " <customer@victim.example>';
@@ -58659,7 +58695,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await t.test('rituals: opt-in unions Jev questions, replays recorded scores and lets scripts choose the action',async it=>{
         const path='/v1/rules',prior=runtime.config.screen;runtime.config.screen={ mode: 'reject', jevf: { apiKey: 'synthetic', endpoint: 'https://jev.invalid/fixture', model: 'synthetic', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } };let calls=0;
         const questions=(start:number,count:number)=>Array.from({length:count},(_,i)=>`q${start+i}:"question ${start+i}?"`).join(',');
-        const opt={attachments:[{ritual:'one',target:box.address},{ritual:'two',target:box.id}],evaluateDomains:['receive.example']};
+        const opt={attachments:[{ritual:'one',target:box.address},{ritual:'two',target:box.address}],evaluateDomains:['receive.example']};
         error(await local('PUT',path,{...opt,rituals:['one','two'].map((key,i)=>({key,source:`export default function route(email){const r=omens(email,{${questions(i*6,i?5:6)}});}` }))}),422,'RULE_INVALID');
         runtime.config.screen=undefined;await call('PUT',path,{evaluateDomains:opt.evaluateDomains,attachments:[opt.attachments[0]],rituals:[{key:'one',source:'export default function route(email){const r=omens(email,{q:{prompt:"Needs more review?",onError:"defer"}});if(r.q) block()}' }]});
         await assert.rejects(ingest('defer-deadline',[box.address]),(await import('./src/core/jobs.js')).JobDeferred);
@@ -58715,6 +58751,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const stub = it.mock.method(globalThis, 'fetch', async (_input: RequestInfo | URL, init?: RequestInit) => {
           calls++;
           const body = JSON.parse(String(init?.body)) as { questions: Record<string, { instructions: string }> };
+          assert.ok(Object.keys(body.questions).length <= 10, `batch exceeded 10 questions: ${Object.keys(body.questions).length}`);
           const answers = Object.fromEntries(
             Object.entries(body.questions).map(([id, q]) => [
               id,
@@ -58726,6 +58763,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const otherWid = unique('ws');
         let otherKeyId: string | null = null;
         let readKeyId: string | null = null;
+        let secondBoxId: string | null = null;
         const clearBudgets = async (w: string) => {
           await db.query("DELETE FROM api_request_budgets WHERE workspace_id=$1 AND key_id IN ('rule-test-ai:min','rule-test-ai:day')", [w]);
         };
@@ -58832,23 +58870,53 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0);
           assert.equal(await budgetUsed(wid, 'rule-test-ai:day'), 0);
 
-          // >10 distinct prompts in a stored plan: warns, skips classifier, does not charge budget.
+          // Two recipients with 11 distinct prompts total (6 + 5): evaluated in batches of <=10, never skipped to false.
           runtime.config.screen = screenCfg;
           const q = (start: number, count: number) => Array.from({ length: count }, (_, i) => `q${start + i}:"question ${start + i}?"`).join(',');
+          const { compileConfig, projectEmail, ritualPipeline } = await import('./src/rituals/pipeline.js');
+          const splitRules = [
+            { key: 'p1', source: `export default function route(email){const r=decisions(email,{${q(0, 6)}});if(r.q0>=0.7)label("hit-p1")}` },
+            { key: 'p2', source: `export default function route(email){const r=decisions(email,{${q(6, 5)}});if(r.q6>=0.7)label("hit-p2")}` },
+          ];
+          assert.ok(compileConfig({ rituals: splitRules, attachments: [{ ritual: 'p1', target: 'a@receive.example', continue: false }, { ritual: 'p2', target: 'b@receive.example', continue: false }], senderLists: {}, evaluateDomains: ['receive.example'], evaluateRoutes: [] }));
+          assert.throws(() => compileConfig({ rituals: splitRules, attachments: [{ ritual: 'p1', target: 'a@receive.example', continue: true }, { ritual: 'p2', target: 'a@receive.example', continue: false }], senderLists: {}, evaluateDomains: ['receive.example'], evaluateRoutes: [] }), /at most ten distinct decision questions/);
+          const secondBox = await call('POST', '/v1/inbound/addresses', { address: 'second-ai@receive.example', key: 'second-ai' }, 201);
+          secondBoxId = secondBox.id;
           await call('PUT', path, {
-            rules: [
-              { key: 'p1', source: `export default function route(email){decisions(email,{${q(0, 6)}})}` },
-              { key: 'p2', source: `export default function route(email){decisions(email,{${q(6, 5)}})}` },
-            ],
-            attachments: [{ rule: 'p1', target: box.id, continue: true }, { rule: 'p2', target: box.id }],
-            evaluateDomains: [],
+            rules: splitRules,
+            attachments: [{ rule: 'p1', target: box.id }, { rule: 'p2', target: secondBox.id }],
+            evaluateDomains: ['receive.example'],
           });
-          await db.query(`UPDATE mail_ritual_configs SET programs = jsonb_set(programs, '{evaluateDomains}', '["receive.example"]'::jsonb) WHERE workspace_id=$1`, [wid]);
+          await clearBudgets(wid);
+          scoreUrgent = 0.94;
+          const callsBeforeSplit = calls;
+          const twoMime = `From: buyer@example.net\r\nTo: ${box.address}, ${secondBox.address}\r\nSubject: Multi\r\n\r\nCheck both targets.`;
+          const twoRes = await call('POST', path + '/test', { mime: twoMime, to: [box.address, secondBox.address], evaluateDecisions: true });
+          assert.equal(calls, callsBeforeSplit + 2, '11 distinct prompts evaluate in two batches of <=10');
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 2, 'live dry-run charges one budget unit per classifier batch');
+          assert.equal(await budgetUsed(wid, 'rule-test-ai:day'), 2);
+          assert.equal(Object.keys(twoRes.decisionScores).length, 11);
+          const rec1 = twoRes.recipients.find((r: Json) => r.address === box.address);
+          const rec2 = twoRes.recipients.find((r: Json) => r.address === secondBox.address);
+          assert.ok(rec1.labels.includes('hit-p1') && !rec1.warnings.length, JSON.stringify(rec1));
+          assert.ok(rec2.labels.includes('hit-p2') && !rec2.warnings.length, JSON.stringify(rec2));
+          // Non-preview delivery path also batches and evaluates both recipients (and records omenCalls = 2).
+          const { receivingPolicy } = await import('./src/mailbox/ingest/input.js');
+          const routeInput = (await db.query('SELECT mail_route_input($1,$2::jsonb,true,$3::jsonb) AS p', [wid, JSON.stringify([box.address, secondBox.address]), receivingPolicy(runtime.config)])).rows[0].p;
+          const delivered = await ritualPipeline(runtime, wid, routeInput, projectEmail({ id: 'msg_split', workspaceId: wid, direction: 'inbound', fromAddress: 'buyer@example.net', subject: 'Multi delivery', text: 'Check both targets.', headers: [], to: [], cc: [], replyTo: [], envelopeTo: [box.address, secondBox.address], receivedAt: new Date().toISOString(), sizeBytes: 64, verdicts: {}, status: 'received' }, [], false));
+          assert.equal(delivered.omenCalls, 2);
+          assert.ok(delivered.plan.recipients.find(r => r.address === box.address)?.labels?.includes('hit-p1'));
+          assert.ok(delivered.plan.recipients.find(r => r.address === secondBox.address)?.labels?.includes('hit-p2'));
+
+          // >200 distinct prompts in a stored plan (above the workspace ceiling): warns, skips classifier, does not charge budget.
+          await clearBudgets(wid);
+          const overOmens = Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`q${i}`, { prompt: `question ${i}?`, type: 'number', threshold: 0.5, onError: 0 }]));
+          await db.query(`UPDATE mail_ritual_configs SET programs = jsonb_set(programs, '{rituals,p1,omens}', $2::jsonb) WHERE workspace_id=$1`, [wid, JSON.stringify(overOmens)]);
           const callsBeforeTooMany = calls;
           const tooMany = await call('POST', path + '/test', { mime, evaluateDecisions: true });
           assert.equal(calls, callsBeforeTooMany);
           assert.equal(await budgetUsed(wid, 'rule-test-ai:min'), 0);
-          assert.ok(tooMany.recipients[0].warnings.some((w: string) => w.includes('at most 10 distinct decision questions')));
+          assert.ok(tooMany.recipients[0].warnings.some((w: string) => w.includes('at most 200 distinct decision questions')));
 
           // Prepare a second isolated workspace to prove rate limits are strictly per-workspace.
           await db.query('INSERT INTO workspaces(id,name,slug) VALUES($1,$1,$1)', [otherWid]);
@@ -58924,6 +58992,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           await db.query('DELETE FROM api_request_budgets WHERE workspace_id=$1', [otherWid]);
           await db.query('DELETE FROM workspaces WHERE id=$1', [otherWid]).catch(() => undefined);
           await call('PUT', path, {});
+          if (secondBoxId) await local('DELETE', `/v1/inbound/addresses/${secondBoxId}?detach=true`);
         }
       });
       await t.test('rituals: chat credentials are pinned and write-only; durable posts disable mentions',async()=>{
@@ -61771,8 +61840,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         error(await local('POST', '/v1/endpoints/hook-test/test'), 503, 'KEY_ROTATION_REQUIRED');
 
         // Exhausting the hourly endpoint-test budget returns 429 ENDPOINT_TEST_LIMIT, not FORWARD_LIMIT.
-        await db.query(`INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES($1,$2,date_trunc('hour',now()),10)
-          ON CONFLICT(workspace_id,key_id) DO UPDATE SET used=10,window_start=excluded.window_start`, [w, 'endpoint-test:' + slack.id]);
+        await db.query(`INSERT INTO api_request_budgets(workspace_id,key_id,window_start,used) VALUES($1,$2,date_trunc('hour',now()),60)
+          ON CONFLICT(workspace_id,key_id) DO UPDATE SET used=60,window_start=excluded.window_start`, [w, 'endpoint-test:' + slack.id]);
         const limited = error(await local('POST', '/v1/endpoints/ops-test/test'), 429, 'ENDPOINT_TEST_LIMIT');
         assert.equal(limited.retryable, true);
       } finally { runtime.webhookFetch = transport; }
@@ -61782,8 +61851,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     await simulatedSesFixture(t,async({runtime,db,local,run})=>{
       const {processJobs}=await import('./src/core/jobs.js'),{ingestFeedbackBatch}=await import('./src/ses/feedback.js');
       await db.query('CREATE TEMP TABLE jobs (LIKE public.jobs INCLUDING ALL) ON COMMIT DROP');
-      for(let i=0;i<10;i++) ok(await local('POST','/v1/webhooks',{url:`https://example.com/h${i}`,eventTypes:['email.delivered']}),201);
-      error(await local('POST','/v1/webhooks',{url:'https://example.com/overflow'}),409,'WEBHOOK_LIMIT_REACHED');
+      const firstHook=ok(await local('POST','/v1/webhooks',{url:'https://example.com/h0',eventTypes:['email.delivered']}),201);
+      for(let i=1;i<10;i++) ok(await local('POST','/v1/webhooks',{url:`https://example.com/h${i}`,eventTypes:['email.delivered']}),201);
       const sink:import('./src/core/types.js').FeedbackItem[]=[];runtime.feedback={enqueue:async items=>{sink.push(...items);}};
       ok(await local('POST','/v1/emails/batch',{emails:Array.from({length:100},()=>mail())}),202);await run('email.dispatch');
       const deliveries=sink.filter(item=>item.messageId.endsWith(':Delivery'));assert.equal(deliveries.length,100);
@@ -61808,6 +61877,15 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const claimedTypes:string[]=[];const handlers=Object.fromEntries(['mailbox.syncOutbound','mailbox.fanout','mailbox.webhook'].map(type=>[type,async()=>{claimedTypes.push(type);}]));
       assert.equal(await processJobs(runtime,handlers,3,3,5000,'work'),1);assert.deepEqual(claimedTypes.splice(0),['mailbox.syncOutbound']);
       assert.equal(await processJobs(runtime,handlers,3,3,5000,'webhooks'),2);assert.deepEqual(claimedTypes.sort(),['mailbox.fanout','mailbox.webhook']);
+      // Operation webhooks allow 50 active and 100 total (including paused); pausing frees an active slot.
+      for(let i=10;i<50;i++) ok(await local('POST','/v1/webhooks',{url:`https://example.com/h${i}`,eventTypes:['email.delivered']}),201);
+      error(await local('POST','/v1/webhooks',{url:'https://example.com/overflow-active'}),409,'WEBHOOK_LIMIT_REACHED');
+      const pausedHook=ok(await local('POST','/v1/webhooks',{url:'https://example.com/p0',paused:true}),201);
+      error(await local('PATCH',`/v1/webhooks/${pausedHook.id}`,{paused:false}),409,'WEBHOOK_LIMIT_REACHED');
+      for(let i=1;i<50;i++) ok(await local('POST','/v1/webhooks',{url:`https://example.com/p${i}`,paused:true}),201);
+      error(await local('POST','/v1/webhooks',{url:'https://example.com/overflow-total',paused:true}),409,'WEBHOOK_LIMIT_REACHED');
+      ok(await local('PATCH',`/v1/webhooks/${firstHook.id}`,{paused:true}));
+      ok(await local('PATCH',`/v1/webhooks/${pausedHook.id}`,{paused:false}));
     });
   });
 
@@ -67355,7 +67433,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const campaign = ok(await local('POST', '/v1/campaigns', { name: unique('shared'), from: 'sender@example.com', subject: 'Synthetic shared rate', html: '<p>Synthetic rate share acceptance only.</p>', audience: { listId: list.id } }), 201);
       error(await local('POST', `/v1/campaigns/${campaign.id}/send`, { revision: campaign.revision, pacing: { rateShare: 0.01 } }), 422);
       ok(await local('POST', `/v1/campaigns/${campaign.id}/send`, { revision: campaign.revision, pacing: {} }), 202);
-      // Default share 0.5 of 20/s is 10/s; the first release is five seconds of that share.
+      // Omitting rateShare defaults to 1 (full rate); set 0.5 to verify fractional pacing (10/s, 50 rows per 5s).
+      assert.equal(ok(await local('GET', `/v1/campaigns/${campaign.id}`)).delivery.pacing.rateShare, 1);
+      ok(await local('POST', `/v1/campaigns/${campaign.id}/pacing`, { rateShare: 0.5 }));
       const before = Date.now();
       await run('campaign.run');
       let view = ok(await local('GET', `/v1/campaigns/${campaign.id}`));
@@ -72858,31 +72938,18 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
     });
   });
 
-  test('until senders are released, the published reference and the SDK’s input leave senderId out, and the registered document keeps it', async () => {
+  test('the published reference and the SDK include senders and senderId while flows stay unreleased', async () => {
     const [{ createOpenApiApp }, { createRegisteredDocument, publicDocument, sdkDocument }] = await Promise.all([import('./src/app.js'), import('./src/docs/openapi-docs.js')]);
     const registered = createRegisteredDocument(await createOpenApiApp()) as Json;
-    // Every object anywhere in a document that carries a senderId of its own: as a property, or as one something must give.
-    const carries = (document: Json) => {
-      let found = 0;
-      const walk = (value: unknown): void => {
-        if (!value || typeof value !== 'object') return;
-        if (Array.isArray(value)) { value.forEach(walk); return; }
-        const object = value as Json;
-        if (object.properties && Object.hasOwn(object.properties, 'senderId')) found++;
-        if (Array.isArray(object.required) && object.required.includes('senderId')) found++;
-        Object.values(object).forEach(walk);
-      };
-      walk(document);
-      return found;
-    };
-    for (const name of ['ApiKey', 'CreateApiKey', 'SendEmailInput', 'SendEmailBatchInput', 'Email']) assert.ok(registered.components.schemas[name].properties.senderId, name);
     const [published, sdk] = [publicDocument(registered), sdkDocument(registered)];
-    assert.equal(carries(published), 0, 'The published reference never has the field.');
-    assert.equal(carries(sdk), 0, 'The SDK generates without it until senders are released.');
-    assert.ok(sdk.paths['/v1/senders'], 'The SDK still generates the senders’ operations.');
-    assert.equal(published.paths['/v1/senders'], undefined, 'The published reference leaves them out (flows/gate.ts unreleasedOperations).');
-    assert.equal(carries(JSON.parse(await readFile(new URL('./openapi.json', import.meta.url), 'utf8'))), 0, 'api/openapi.json is the published reference, regenerated.');
-    assert.doesNotMatch(await readFile(new URL('../sdk/src/types.gen.ts', import.meta.url), 'utf8'), /^\s*senderId\??:/m, 'The SDK declares no senderId field.');
+    const checkedIn = JSON.parse(await readFile(new URL('./openapi.json', import.meta.url), 'utf8')) as Json;
+    for (const doc of [registered, published, sdk, checkedIn]) {
+      for (const name of ['ApiKey', 'CreateApiKey', 'SendEmailInput', 'SendEmailBatchInput', 'Email']) assert.ok(doc.components.schemas[name].properties.senderId, name);
+      assert.ok(doc.paths['/v1/senders']?.get && doc.paths['/v1/senders']?.post, 'Senders collection is published.');
+      assert.ok(doc.paths['/v1/senders/{id}']?.get && doc.paths['/v1/senders/{id}']?.patch, 'Sender item is published.');
+    }
+    assert.equal(published.paths['/v1/flows'], undefined, 'Flows stay unreleased.');
+    assert.match(await readFile(new URL('../sdk/src/types.gen.ts', import.meta.url), 'utf8'), /^\s*senderId\??:/m, 'The SDK declares senderId.');
   });
 
   test('a scheduled send through a child sender is released as that child at its time, held while it is paused and refused past its limit, whatever the senders switch says', async t => {

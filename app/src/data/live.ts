@@ -283,7 +283,7 @@ export async function request<T = Json>(path: string, options: { method?: string
 const mapContact = (r: Json): Contact => ({ ...r, name: r.name ?? '', country: typeof r.properties?.country === 'string' ? r.properties.country : '', status: r.suppressed ? 'suppressed' : r.marketingConsent, listIds: r.listIds ?? [], lastOpenedAt: r.lastOpenAt, suppressionReason: r.suppressionReason ?? undefined, risk: r.risk ?? null } as Contact)
 const mapList = (r: Json): AudienceList => ({ ...r, total: r.counts?.total, subscribed: r.counts?.subscribed, unsubscribed: r.counts?.unsubscribed, suppressed: r.counts?.suppressed, unknown: r.counts?.unknown } as AudienceList)
 const mapSegment = (r: Json) => r as Segment
-const mapCampaign = (r: Json): Campaign => ({ ...r, id: r.id, status: r.state, delivery: r.delivery ?? null, createdAt: r.createdAt, updatedAt: r.updatedAt, scheduledAt: r.scheduledAt, archivedAt: r.archivedAt ?? null, revision: r.revision, draft: r.draft, regionId: r.draft.region, name: r.draft.name, fromEmail: r.draft.from ?? '', fromName: r.draft.fromName ?? '', replyTo: r.draft.replyTo ?? [], unsubscribePageUrl: r.draft.unsubscribePageUrl ?? '', requiredNotice: r.draft.requiredNotice === true, topicId: r.draft.topicId ?? '', subject: r.draft.subject ?? '', previewText: r.draft.previewText ?? '', html: r.draft.html ?? '', listId: r.draft.audience?.listId ?? '', segmentId: r.draft.audience?.segmentId ?? null, attachments: r.draft.attachments ?? [], recipients: r.delivery?.total ?? r.counts?.total, delivered: r.counts?.byStatus?.delivered, bounced: r.counts?.byStatus?.bounced, complaints: r.counts?.byStatus?.complained })
+const mapCampaign = (r: Json): Campaign => ({ ...r, id: r.id, status: r.state, delivery: r.delivery ?? null, createdAt: r.createdAt, updatedAt: r.updatedAt, scheduledAt: r.scheduledAt, archivedAt: r.archivedAt ?? null, revision: r.revision, draft: r.draft, regionId: r.draft.region, name: r.draft.name, fromEmail: r.draft.from ?? '', fromName: r.draft.fromName ?? '', replyTo: r.draft.replyTo ?? [], unsubscribePageUrl: r.draft.unsubscribePageUrl ?? '', tracking: r.draft.tracking !== false, requiredNotice: r.draft.requiredNotice === true, topicId: r.draft.topicId ?? '', subject: r.draft.subject ?? '', previewText: r.draft.previewText ?? '', html: r.draft.html ?? '', listId: r.draft.audience?.listId ?? '', segmentId: r.draft.audience?.segmentId ?? null, attachments: r.draft.attachments ?? [], recipients: r.delivery?.total ?? r.counts?.total, delivered: r.counts?.byStatus?.delivered, bounced: r.counts?.byStatus?.bounced, complaints: r.counts?.byStatus?.complained })
 const mapCampaignSummary = (r: Json): Campaign => ({...mapCampaign(r), draft: undefined, attachments: undefined})
 const nonEmpty = (value: unknown) => typeof value === 'string' && value ? value : undefined
 const mapEmailEvent = (r: Json) => ({id: r.id, type: r.type, at: r.createdAt, description: r.type, diagnostic: nonEmpty(r.data?.diagnosticCode),
@@ -298,7 +298,7 @@ const mapDomain = (r: Json): Domain => {
   return { ...r, regionId: r.region, status: r.ready ? 'verified' : r.verificationStatus === 'FAILED' ? 'issue' : 'pending', dkimStatus, mailFromStatus, sending: r.sending ?? (r.ready ? 'verified' : 'pending'), receiving: r.receiving ?? 'pending', records: (r.dns ?? []).map((d: Json, i: number) => ({ ...d, id: String(i), value: d.priority === undefined ? d.value : `${d.priority} ${d.value}`, status: recordStatus(d) })) } as Domain
 }
 const mapDelivery = (r: Json): WebhookDelivery => ({ id: r.id, at: r.createdAt, regionId: r.payload.region ?? 'Workspace', event: r.payload.type, response: r.lastStatusCode, attempts: r.attemptCount, status: r.status, payload: r.payload, test: r.synthetic === true || r.payload?.data?.test === true })
-const mapWebhook = (r: Json): Webhook => ({ id: r.id, name: r.description || r.url, url: r.url, regionIds: r.regions ?? 'all', events: r.eventTypes, status: r.paused ? 'paused' : 'active', secretHint: 'Hidden. Reveal it to copy, or rotate it to replace it.', headers: r.headers ?? [], deliveries: [], updatedAt: r.updatedAt, ...typeof r.secret === 'string' ? { secret: r.secret } : {} })
+const mapWebhook = (r: Json): Webhook => ({ id: r.id, name: r.description || r.url, url: r.url, regionIds: r.regions ?? 'all', events: r.eventTypes, status: r.paused ? 'paused' : 'active', secretHint: 'Hidden. Reveal it to copy, or rotate it to replace it.', headers: r.headers ?? [], deliveries: [], updatedAt: r.updatedAt, approval: r.approval ?? null, ...typeof r.secret === 'string' ? { secret: r.secret } : {} })
 function regionCatalog(value: unknown): RegionCatalog {
   const record = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v)
   const nullableString = (v: unknown) => v === null || typeof v === 'string'
@@ -330,7 +330,7 @@ export function createLiveApi(scope?: RequestScope): Api {
   }
   const logFilters = (input: PageRequest & { direction?: LogDirection }) => ({ direction: input.direction === 'all' ? undefined : input.direction, region: input.regionId, campaignId: input.campaignId, kind: input.stream, status: input.status, search: input.search, from: input.from, to: input.to })
   async function page<T, X extends object = object>(path: string, input: PageRequest = {}, map: (r: Json) => T, filters: Json = {}, signal?: AbortSignal, extra?: (data: Json) => X): Promise<PageResult<T> & X> {
-    const limit = Math.min(path === '/domains' ? 10 : 100, input.pageSize ?? 20)
+    const limit = Math.min(100, input.pageSize ?? 20)
     const key = JSON.stringify([path, limit, filters])
     const history = cursors.get(key) ?? new Map([[1, undefined]])
     cursors.set(key, history)
@@ -438,7 +438,7 @@ export function createLiveApi(scope?: RequestScope): Api {
         if (!input.id && input.templateId) return mapCampaign(await request('/v1/campaigns', {method: 'POST', body: {templateId: input.templateId, name: input.name, region}, signal, idempotencyKey: input.idempotencyKey, scope}))
         const existing = input.draft ?? {}
         const {listId: _oldList, segmentId: _oldSegment, ...audience} = existing.audience ?? {}
-        const draft = { ...existing, name: input.name, region, from: input.fromEmail, fromName: input.fromName, replyTo: input.replyTo ?? existing.replyTo ?? [], unsubscribePageUrl: input.unsubscribePageUrl === undefined ? existing.unsubscribePageUrl : input.unsubscribePageUrl.trim() || undefined, requiredNotice: input.requiredNotice === undefined ? existing.requiredNotice : input.requiredNotice || undefined, topicId: input.topicId === undefined ? existing.topicId : input.topicId || undefined, previewText: input.previewText, subject: input.subject, html: input.html, attachments: input.attachments ?? existing.attachments ?? [], defaults: input.defaults ?? existing.defaults ?? {}, audience: {...audience, ...(input.listId ? {listId: input.listId} : {}), ...(input.segmentId ? {segmentId: input.segmentId} : {})} }
+        const draft = { ...existing, name: input.name, region, from: input.fromEmail, fromName: input.fromName, replyTo: input.replyTo ?? existing.replyTo ?? [], unsubscribePageUrl: input.unsubscribePageUrl === undefined ? existing.unsubscribePageUrl : input.unsubscribePageUrl.trim() || undefined, tracking: input.tracking === undefined ? existing.tracking : input.tracking, requiredNotice: input.requiredNotice === undefined ? existing.requiredNotice : input.requiredNotice || undefined, topicId: input.topicId === undefined ? existing.topicId : input.topicId || undefined, previewText: input.previewText, subject: input.subject, html: input.html, attachments: input.attachments ?? existing.attachments ?? [], defaults: input.defaults ?? existing.defaults ?? {}, audience: {...audience, ...(input.listId ? {listId: input.listId} : {}), ...(input.segmentId ? {segmentId: input.segmentId} : {})} }
         if (input.id && !input.revision) throw new ApiError('Reload this campaign before saving.', 'REVISION_REQUIRED')
         return mapCampaign(await request(input.id ? `/v1/campaigns/${idPath(input.id)}` : '/v1/campaigns', {method: input.id ? 'PATCH' : 'POST', body: input.id ? {revision: input.revision, draft} : {...draft, ...(input.templateId ? {templateId: input.templateId} : {})}, signal, idempotencyKey: input.id ? undefined : input.idempotencyKey, scope}))
       },
@@ -489,8 +489,26 @@ export function createLiveApi(scope?: RequestScope): Api {
     imports: { preview: (input, signal) => call<any>('/contact-imports', 'POST', input, signal), commit: (id, input, signal) => call<any>(`/contact-imports/${idPath(id)}/commit`, 'POST', input?.consent ? input : undefined, signal) },
     audienceQuery: { plan: statement => call<any>('/audience-query/plan', 'POST', {statement}), apply: input => call<any>('/audience-query/apply', 'POST', input) },
     lists: { list: (input = {}, signal) => page('/lists', input, mapList, {search: input.search, counts: input.counts === false ? 'false' : undefined}, signal), get: async (id, signal) => mapList(await call(`/lists/${idPath(id)}`, 'GET', undefined, signal)), create: async (input, signal) => mapList(await call('/lists', 'POST', input, signal)), remove: async (id, signal) => { await call(`/lists/${idPath(id)}`, 'DELETE', undefined, signal) } },
-    // A workspace has at most 100 topics that aren't archived: one page holds them all.
-    topics: { list: async (input = {}, signal) => (await call<{ data: Topic[] }>(`/topics?limit=100${input.archived ? '&archived=true' : ''}${input.counts ? '&counts=true' : ''}`, 'GET', undefined, signal)).data, create: (input, signal) => call<Topic>('/topics', 'POST', input, signal), update: (id, input, signal) => call<Topic>(`/topics/${idPath(id)}`, 'PATCH', input, signal) },
+    // Follow cursors up to the 10,000-topic ceiling (100 pages of 100) so workspaces past 100 topics keep every topic visible.
+    topics: {
+      list: async (input = {}, signal) => {
+        const all: Topic[] = [], seen = new Set<string>()
+        for (let cursor: string | null = null, pages = 0; pages < 100; pages++) {
+          const params = new URLSearchParams({ limit: '100' })
+          if (input.archived) params.set('archived', 'true')
+          if (input.counts) params.set('counts', 'true')
+          if (cursor) params.set('cursor', cursor)
+          const result: { data: Topic[]; nextCursor?: string | null } = await call(`/topics?${params}`, 'GET', undefined, signal)
+          all.push(...result.data)
+          if (!result.nextCursor || seen.has(result.nextCursor)) break
+          seen.add(result.nextCursor)
+          cursor = result.nextCursor
+        }
+        return all
+      },
+      create: (input, signal) => call<Topic>('/topics', 'POST', input, signal),
+      update: (id, input, signal) => call<Topic>(`/topics/${idPath(id)}`, 'PATCH', input, signal),
+    },
     segments: {
       list: (input = {}, signal) => page('/segments', input, mapSegment, {search: input.search}, signal), get: async (id, signal) => mapSegment(await call(`/segments/${idPath(id)}`, 'GET', undefined, signal)),
       save: async (input, signal) => mapSegment(await call(input.id ? `/segments/${idPath(input.id)}` : '/segments', input.id ? 'PATCH' : 'POST', {name: input.name, rule: input.rule}, signal)),

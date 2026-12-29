@@ -361,11 +361,11 @@ async function withRuntime<T>(env: Env, work: (runtime: Runtime) => Promise<T>, 
     return await work({ db, dbTiming: dbTiming.snapshot, storage: r2Storage(env.ATTACHMENTS), config, mailR2: env.MAIL && { bucket:env.MAIL,name:setting(env,'MAIL_BUCKET')!,write:setting(env,'MAIL_STORE')==='r2' }, jwksCacheScope: env.HYPERDRIVE,
       allowSnsCertMiss: async peer => allowLimit(env.SNS_CERT_MISSES, { key: `bane:sns-miss:${await core.digest(peer)}` }, 'SNS_RATE_LIMIT_UNAVAILABLE'),
       allowMalformedSns: async peer => allowLimit(env.ADMISSION, { key: `bane:sns-malformed:${await core.digest(peer)}` }, 'ADMISSION_RATE_LIMIT_UNAVAILABLE'),
-      // Weighted so a peer's 20 failed SNS verifications a minute spend the limiter's 6,000 (ses/sns-ingress.ts SnsFailureBudget).
-      allowSnsFailure: async peer => allowLimit(env.ADMISSION, { key: `bane:sns-invalid:${await core.digest(peer)}`, delta: 300 } as RateLimitOptions, 'ADMISSION_RATE_LIMIT_UNAVAILABLE'),
-      // 6,000 units of 16 KiB a minute per workspace in each location: about 94 MiB of preview memory, eight previews at the limit.
+      // Weighted so a peer's 20 failed SNS verifications a minute spend the limiter's 12,000 (ses/sns-ingress.ts SnsFailureBudget).
+      allowSnsFailure: async peer => allowLimit(env.ADMISSION, { key: `bane:sns-invalid:${await core.digest(peer)}`, delta: 600 } as RateLimitOptions, 'ADMISSION_RATE_LIMIT_UNAVAILABLE'),
+      // 12,000 units of 8 KiB a minute per workspace in each location: about 94 MiB of preview memory, eight previews at the limit.
       // The per-isolate budget is the memory bound, so a limiter that rejects the weight fails open.
-      allowPreview:(workspaceId,bytes)=>env.ADMISSION.limit({key:`bane:preview:${workspaceId}`,delta:Math.max(1,Math.ceil(bytes/16384))} as RateLimitOptions).then(r=>r.success,()=>{core.log('warn',{code:'PREVIEW_RATE_LIMIT_UNAVAILABLE'});return true;}),
+      allowPreview:(workspaceId,bytes)=>env.ADMISSION.limit({key:`bane:preview:${workspaceId}`,delta:Math.max(1,Math.ceil(bytes/8192))} as RateLimitOptions).then(r=>r.success,()=>{core.log('warn',{code:'PREVIEW_RATE_LIMIT_UNAVAILABLE'});return true;}),
       allowFeedbackTopic: arn => allowLimit(env.ADMISSION, { key: `feedback:${arn}` }, 'ADMISSION_RATE_LIMIT_UNAVAILABLE'),
       // Dashboard analytics (src/analytics/routes.ts): their own bucket and limiter where the config binds them. A limiter that
       // fails lets the batch through; the per-process cap still applies.

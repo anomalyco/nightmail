@@ -27,7 +27,7 @@ import { loopHeaderNames } from '../../brand.js';
 export { acceptInboundNotification } from './receipts.js';
 
 const loadIngestS3 = lazyModule(() => import('@aws-sdk/client-s3'));
-const PARSE_LINE_LIMIT = 30_000;
+const PARSE_LINE_LIMIT = 120_000; // Covers a full 6 MiB PARSE_LIMIT base64 message (64-76 chars/line) plus headers.
 const PARSE_ESCAPE_LIMIT = 131_072; // PostalMime escapeHtml expands [<>"'?&] 6x with per-match callbacks.
 const DEGRADED_PARSE_LIMIT = 256 * 1024; // Raw byte cap if postal-mime's internal hook is unavailable.
 const BODY_LIMIT = 1_000_000;
@@ -347,9 +347,9 @@ function automated(email: Email | null, raw: Uint8Array, from: string) {
   return false;
 }
 const hex = (bytes: ArrayBuffer) => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
-const HEADER_LINES = 256, MIME_DEPTH = 12, MIME_PARSE_MS = 1000;
+const HEADER_LINES = 256, TOTAL_HEADER_LINES = 2048, TOTAL_HEADER_LIMIT = 256 * 1024, MIME_DEPTH = 12, MIME_PARSE_MS = 1000;
 function withinMimeLimits(raw: Uint8Array,lineLimit=PARSE_LINE_LIMIT) {
-  let lines = 0, start = 0, headers = true, headerBytes = 0, headerLines = 0;
+  let lines = 0, start = 0, headers = true, headerBytes = 0, headerLines = 0, totalHeaderBytes = 0, totalHeaderLines = 0;
   const boundaries: string[] = [];
   const declared = new Set<string>();
   while (start < raw.length) {
@@ -368,11 +368,13 @@ function withinMimeLimits(raw: Uint8Array,lineLimit=PARSE_LINE_LIMIT) {
         if (index>=0) boundaries.length=index+(closing?0:1);
         else if (!closing && boundaries.push(key)>MIME_DEPTH) return false;
         headers=!closing; matched=true;
+        if (!closing) { headerLines = 0; headerBytes = 0; }
       }
     }
     if (!matched && headers) {
       headers = length>0;
-      if (headers && (++headerLines>HEADER_LINES || (headerBytes+=end-start+1)>HEADER_LIMIT)) return false;
+      const lineBytes = end - start + 1;
+      if (headers && (++headerLines>HEADER_LINES || (headerBytes+=lineBytes)>HEADER_LIMIT || ++totalHeaderLines>TOTAL_HEADER_LINES || (totalHeaderBytes+=lineBytes)>TOTAL_HEADER_LIMIT)) return false;
       if (headers && length<=1024 && [32,9,67,99].includes(raw[start]!)) {
         const field=String.fromCharCode(...raw.subarray(start,start+length));
         if (/^(?:content-type:|[ \t])/i.test(field)) {
@@ -419,7 +421,7 @@ function countHeaderEscaped(msg: Email, count: number) {
 }
 type InternalEntry = { type: 'text'; value: string } | { type: 'subMessage'; value: Email };
 type InternalParser = { textTypes: Set<string>; textMap: Map<unknown, { plain?: InternalEntry[]; html?: InternalEntry[] }> };
-const mimeBudget = (ms=MIME_PARSE_MS) => ({ count: 0, headerLines: 0, lines: 0, deadline: performance.now() + ms });
+const mimeBudget = (ms=MIME_PARSE_MS) => ({ count: 0, headerLines: 0, headerBytes: 0, partHeaders: new WeakMap<object, { lines: number; bytes: number }>(), lines: 0, deadline: performance.now() + ms });
 const escapeBudgetStore = new AsyncLocalStorage<ReturnType<typeof mimeBudget>>();
 const postalProto = PostalMime.prototype as unknown as {
   parse?: (this: unknown, buf: unknown) => Promise<Email>;
@@ -463,8 +465,13 @@ const escapeGuardInstalled = (() => {
     postalProto.processLine = async function (line, br, final) {
       const budget = escapeBudgetStore.getStore();
       if (budget) {
-        if (this.currentNode.state === 'header' && line.length && ++budget.headerLines > HEADER_LINES) throw new RangeError('MIME header count');
-        if (++budget.lines % 512 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+        if (this.currentNode.state === 'header' && line.length) {
+          let part = budget.partHeaders.get(this.currentNode);
+          if (!part) { part = { lines: 0, bytes: 0 }; budget.partHeaders.set(this.currentNode, part); }
+          const bytes = line.length + (br?.length ?? 0);
+          if (++part.lines > HEADER_LINES || (part.bytes += bytes) > HEADER_LIMIT || ++budget.headerLines > TOTAL_HEADER_LINES || (budget.headerBytes += bytes) > TOTAL_HEADER_LIMIT) throw new RangeError('MIME header count');
+        }
+        if (++budget.lines % 2048 === 0) await new Promise(resolve => setTimeout(resolve, 0));
         if (performance.now() >= budget.deadline) throw new RangeError('MIME parse deadline');
       }
       return origLine.call(this, line, br, final);
@@ -491,7 +498,7 @@ export async function parseInboundMime(raw: Uint8Array, mode:'receipt'|'submissi
   }
   try {
     const mail = await escapeBudgetStore.run(budget, () => PostalMime.parse(raw, {
-      attachmentEncoding: 'arraybuffer', maxHeadersSize: HEADER_LIMIT, maxNestingDepth: MIME_DEPTH,
+      attachmentEncoding: 'arraybuffer', maxHeadersSize: TOTAL_HEADER_LIMIT, maxNestingDepth: MIME_DEPTH,
       maxRfc822NestingDepth: 4, maxPartCount: 200, maxForwardedAddresses: 256,
     }));
     if(performance.now()>=budget.deadline)throw new RangeError('MIME parse deadline');

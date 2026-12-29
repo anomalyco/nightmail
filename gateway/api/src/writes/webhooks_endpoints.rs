@@ -62,11 +62,12 @@ static CREATE_LOCK: Statement = Statement::write(
     "SELECT pg_advisory_xact_lock(140913, hashtext($1::text))",
 );
 
-/// Parameter: `$1` the workspace. A row when it already has ten webhooks.
+/// Parameter: `$1` the workspace. Total and active (not paused) operation webhook counts.
 static CREATE_LIMIT: Statement = Statement::write(
     "write_w3_webhook_create_limit",
     &[Type::TEXT],
-    "SELECT 1 AS present FROM operation_webhooks WHERE workspace_id = $1 OFFSET 9 LIMIT 1",
+    "SELECT count(*)::int4 AS total, count(*) FILTER (WHERE NOT paused)::int4 AS active \
+     FROM operation_webhooks WHERE workspace_id = $1",
 );
 
 /// Parameters: `$1` the new ID, `$2` the workspace, `$3` the URL, `$4` the description, `$5` the event types, `$6`
@@ -573,14 +574,24 @@ async fn create_webhook(
         tx.query(&CREATE_LOCK, &[&workspace])
             .await
             .map_err(map_db_error)?;
-        let full = tx
+        let counts = tx
             .query(&CREATE_LIMIT, &[&workspace])
             .await
             .map_err(map_db_error)?;
-        if !full.is_empty() {
+        let counts = counts.first().ok_or_else(Failure::internal)?;
+        let total: i32 = column(counts, "total")?;
+        let active: i32 = column(counts, "active")?;
+        if total >= 100 {
             return Err(conflict(
                 "WEBHOOK_LIMIT_REACHED",
-                "A workspace can have at most 10 operation webhook endpoints (including paused endpoints)."
+                "A workspace can have at most 100 operation webhook endpoints (including paused endpoints)."
+                    .to_owned(),
+            ));
+        }
+        if !new.paused && active >= 50 {
+            return Err(conflict(
+                "WEBHOOK_LIMIT_REACHED",
+                "A workspace can have at most 50 active operation webhook endpoints. Pause or delete one first."
                     .to_owned(),
             ));
         }
@@ -760,10 +771,14 @@ async fn update_webhook(
         let now = clock::now_iso();
         // Sending the URL of a held webhook takes it over: the mark goes, and so does the secret its approval knew.
         let takeover = locked.reconfirm && url.is_some();
-        let sealed_secret = if takeover {
-            Some(keys.encrypt(&webhook_secret()?, &binding)?)
+        let rotated_secret = if takeover {
+            Some(webhook_secret()?)
         } else {
             None
+        };
+        let sealed_secret = match &rotated_secret {
+            Some(secret) => Some(keys.encrypt(secret, &binding)?),
+            None => None,
         };
         // Headers that were sent replace the list; a URL that moved drops the ones the earlier URL was given.
         let (set_headers, sealed_headers) = match (&patch.headers, url) {
@@ -795,6 +810,15 @@ async fn update_webhook(
             .await
             .map_err(map_db_error)?;
         let raw = webhook_item(&rows)?;
+        if rotated_secret.is_some() {
+            let handed_out = new_id("wsa");
+            tx.query(
+                &SECRET_AUDIT,
+                &[&workspace, &handed_out, &id, &"rotated", &key.id],
+            )
+            .await
+            .map_err(map_db_error)?;
+        }
         record_audit(
             &mut tx,
             workspace,
@@ -807,7 +831,12 @@ async fn update_webhook(
         )
         .await
         .map_err(map_db_error)?;
-        Ok(WriteOk::json(webhook_view(keys, workspace, true, raw)?))
+        let view = webhook_view(keys, workspace, true, raw)?;
+        let body = match &rotated_secret {
+            Some(secret) => with_secret(&view, secret)?,
+            None => view,
+        };
+        Ok(WriteOk::json(body))
     }
     .await;
     settled!(conn, tx, ran)

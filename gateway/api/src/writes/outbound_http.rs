@@ -216,7 +216,7 @@ static WEBHOOK_BY_ID: Statement = Statement::write(
     hook_select!("e.id = $2 AND e.type = 'webhook'"),
 );
 
-/// endpoints.ts debit(…, 'endpoint-test:<id>', 10, 'hour', …). No row when the hour is spent.
+/// endpoints.ts debit(…, 'endpoint-test:<id>', 60, 'hour', …). No row when the hour is spent.
 static ENDPOINT_TEST_DEBIT: Statement = Statement::write(
     "write_w2e_endpoint_test_debit",
     &[Type::TEXT, Type::TEXT],
@@ -225,7 +225,7 @@ static ENDPOINT_TEST_DEBIT: Statement = Statement::write(
      ON CONFLICT (workspace_id, key_id) DO UPDATE SET \
      used = CASE WHEN b.window_start = excluded.window_start THEN b.used + 1 ELSE 1 END, \
      window_start = excluded.window_start \
-     WHERE b.window_start <> excluded.window_start OR b.used < 10 RETURNING 1 AS charged",
+     WHERE b.window_start <> excluded.window_start OR b.used < 60 RETURNING 1 AS charged",
 );
 
 /// api/src/core/jobs.ts chargeManualDelivery for one post. No row when it does not fit the hour.
@@ -1405,7 +1405,7 @@ async fn test_endpoint(
         return Err(retryable(
             StatusCode::TOO_MANY_REQUESTS,
             "ENDPOINT_TEST_LIMIT",
-            "At most 10 endpoint tests per hour.",
+            "At most 60 endpoint tests per hour.",
         ));
     }
     let posted = if hook.kind == "webhook" {

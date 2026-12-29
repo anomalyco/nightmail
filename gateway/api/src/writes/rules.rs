@@ -2007,27 +2007,51 @@ fn compile_with_extra<'a>(
         .iter()
         .filter(|binding| !off.contains(binding.ritual.as_str()))
         .collect();
-    let mut prompts: HashSet<Option<&str>> = HashSet::new();
-    for binding in &running {
-        if let Some((_, ir)) = rituals
-            .iter()
-            .find(|(key, _)| *key == binding.ritual.as_str())
-        {
-            prompts.extend(ir.meta.omens.values().map(|omen| omen.prompt.as_deref()));
+    if !config.evaluate_domains.is_empty() || !config.evaluate_routes.is_empty() {
+        let mut target_order: Vec<&str> = Vec::new();
+        let mut by_target: HashMap<&str, HashSet<Option<&str>>> = HashMap::new();
+        let mut all_prompts: HashSet<Option<&str>> = HashSet::new();
+        for binding in &running {
+            let target = binding.target.as_str();
+            let set = by_target.entry(target).or_insert_with(|| {
+                target_order.push(target);
+                HashSet::new()
+            });
+            if let Some((_, ir)) = rituals
+                .iter()
+                .find(|(key, _)| *key == binding.ritual.as_str())
+            {
+                for omen in ir.meta.omens.values() {
+                    let prompt = omen.prompt.as_deref();
+                    set.insert(prompt);
+                    all_prompts.insert(prompt);
+                }
+            }
         }
-    }
-    if prompts.len() > 10
-        && (!config.evaluate_domains.is_empty() || !config.evaluate_routes.is_empty())
-    {
-        diagnostics.push(at(
-            "",
-            String::from(
-                "Opted-in attachments may reference at most ten distinct decision questions in total.",
-            ),
-            None,
-            1,
-            1,
-        ));
+        for target in target_order {
+            if by_target.get(target).is_some_and(|set| set.len() > 10) {
+                diagnostics.push(at(
+                    "",
+                    format!(
+                        "Opted-in attachments on {target} may reference at most ten distinct decision questions."
+                    ),
+                    None,
+                    1,
+                    1,
+                ));
+            }
+        }
+        if all_prompts.len() > 200 {
+            diagnostics.push(at(
+                "",
+                String::from(
+                    "Opted-in attachments may reference at most 200 distinct decision questions in total.",
+                ),
+                None,
+                1,
+                1,
+            ));
+        }
     }
     for binding in &config.attachments {
         if !known.contains(&binding.ritual.as_str()) {

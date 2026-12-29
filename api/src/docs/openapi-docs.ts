@@ -1,6 +1,5 @@
 import { dashboardReference } from './dashboard-reference.js';
 import { unreleasedOperations } from '../flows/gate.js';
-import { withoutSenderField } from '../senders/paths.js';
 import { GUIDE_INDEX } from './guide-index.js';
 import type { App } from '../core/types.js';
 import { apiKeyEnv, productName, publicOrigin, sdkPackage } from '../brand.js';
@@ -148,13 +147,13 @@ export const quickstart: { title: string; text: string; code?: string }[] = [
 ];
 // Core sending and receiving first; campaigns and rules next; dashboard, self-hosted, webhooks and deprecated last.
 const CORE_TAGS = ['Emails', 'Domains', 'Agent inboxes', 'Inbound domains', 'Inbound threads', 'Inbound events', 'Inbound webhooks', 'Webhooks', 'Attachments', 'Metrics', 'ApiKeys', 'Settings'] as const;
-const ADVANCED_TAGS = ['Campaigns', 'Templates', 'Audience', 'Consent', 'Newsletters', 'Routing', 'Rules', 'Endpoints', 'Billing', 'Feedback'] as const;
+const ADVANCED_TAGS = ['Campaigns', 'Templates', 'Audience', 'Consent', 'Newsletters', 'Routing', 'Rules', 'Endpoints', 'Senders', 'Billing', 'Feedback'] as const;
 const PLUMBING_TAGS = ['Inbound addresses', 'Regions', 'Workspaces', 'Auth', 'Events'] as const;
 const tagOrder: readonly string[] = [...CORE_TAGS, ...ADVANCED_TAGS, ...PLUMBING_TAGS];
 const tagRank = (tag: string) => { const index = tagOrder.indexOf(tag); return index === -1 ? tagOrder.length : index; };
 const TAG_TIERS: readonly { heading: string; note: string; tags: ReadonlySet<string> }[] = [
   { heading: 'Core API', note: 'Sending, domains, inboxes, receiving, webhooks, attachments, metrics and credentials.', tags: new Set(CORE_TAGS) },
-  { heading: 'Campaigns, audience & automation', note: 'Bulk campaigns, templates, contacts/lists/segments, newsletters, routing, rules, endpoints and billing.', tags: new Set(ADVANCED_TAGS) },
+  { heading: 'Campaigns, audience & automation', note: 'Bulk campaigns, templates, contacts/lists/segments, newsletters, routing, rules, endpoints, senders and billing.', tags: new Set(ADVANCED_TAGS) },
   { heading: 'Dashboard, self-hosted, webhooks & deprecated', note: 'Mostly dashboard-session administration, Amazon SNS receivers, self-hosted SES region setup and deprecated /v1/inbound/addresses aliases.', tags: new Set(PLUMBING_TAGS) },
 ];
 const START_HERE_OPS = [
@@ -214,8 +213,7 @@ function schemaRefs(roots: unknown[], schemas: Json): Set<string> {
 // Project from the enriched contract so a retained operation (including its examples) is identical
 // in both documents. Leave the original path items intact for SDK generation and route coverage.
 // Dashboard-session operations leave the reference alone. Unreleased ones (flows/gate.ts) leave it whole, with the
-// schemas and tags nothing published uses, so it reads as it did before they were registered. The senders' senderId field
-// leaves it too, until senders are released (senders/paths.ts).
+// schemas and tags nothing published uses, so it reads as it did before they were registered.
 export function publicDocument(registered: Json): Json {
   const paths: Json = {};
   const omitted = new Set<string>(), unreleased: Json[] = [], dashboardOnly: Json[] = [];
@@ -239,7 +237,7 @@ export function publicDocument(registered: Json): Json {
   }
   for (const id of dashboardReference.keys()) if (!omitted.has(id)) throw new Error(`Unknown dashboard operation: ${id}`);
   for (const id of unreleasedOperations) if (!unreleased.some(operation => operation.operationId === id)) throw new Error(`Unknown unreleased operation: ${id}`);
-  if (!unreleased.length) return withoutSenderField({ ...registered, paths });
+  if (!unreleased.length) return { ...registered, paths };
   // What an unreleased operation takes with it is only what nothing else names: published paths, webhooks, the other
   // schemas, and the dashboard-only operations, which leave the reference but whose schemas stay in it as they do today.
   const schemas: Json = registered.components?.schemas ?? {}, theirs = schemaRefs(unreleased, schemas);
@@ -248,14 +246,13 @@ export function publicDocument(registered: Json): Json {
   const tagsOf = (operation: Json | undefined): string[] => !operation ? [] : operation.tags?.length ? operation.tags : ['API'];
   const tagged = new Set(Object.values<Json>(paths).flatMap(item => METHODS.flatMap(method => tagsOf(item[method]))).concat(Object.values<Json>(registered.webhooks ?? {}).flatMap(item => Object.values<Json>(item).flatMap(operation => operation?.tags ?? []))));
   const theirTags = new Set(unreleased.flatMap(tagsOf));
-  return withoutSenderField({ ...registered, paths, components: { ...registered.components, schemas: Object.fromEntries(Object.entries(schemas).filter(([name]) => !theirs.has(name) || kept.has(name))) },
-    tags: (registered.tags ?? []).filter((tag: Json) => !theirTags.has(tag.name) || tagged.has(tag.name)) });
+  return { ...registered, paths, components: { ...registered.components, schemas: Object.fromEntries(Object.entries(schemas).filter(([name]) => !theirs.has(name) || kept.has(name))) },
+    tags: (registered.tags ?? []).filter((tag: Json) => !theirTags.has(tag.name) || tagged.has(tag.name)) };
 }
 
-// What the SDK is generated from: every registered operation, released or not, without the senders' senderId field until
-// senders are released (senders/paths.ts).
+// What the SDK is generated from: every registered operation, released or not.
 export function sdkDocument(registered: Json): Json {
-  return withoutSenderField(registered);
+  return registered;
 }
 
 export function createOpenApiDocument(app: App) {

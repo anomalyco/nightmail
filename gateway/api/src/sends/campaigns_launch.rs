@@ -90,8 +90,9 @@ const SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 /// Milliseconds in one UTC day (`api/src/sending/schemas.ts DAY_MS`).
 const DAY_MS: i64 = 86_400_000;
 
-/// `launch.ts`: a schedule is at most 365 days ahead.
+/// `launch.ts`: a schedule is at most 365 days ahead, with 60 s clock-skew tolerance (`SEND_LIMITS.schedule.skewSeconds`).
 const SCHEDULE_HORIZON_MS: i64 = 365 * DAY_MS;
+const SCHEDULE_SKEW_MS: i64 = 60_000;
 
 /// `api/src/standing-model.ts RAMP.consent`: the length of a confirmed consent source.
 const CONSENT_SOURCE_MIN: usize = 10;
@@ -1340,10 +1341,12 @@ fn raced() -> Failure {
     .retry("1")
 }
 
-/// `launch.ts`: `scheduledAt` is after now and at most a year ahead.
+/// `launch.ts`: `scheduledAt` is at most 60 s before now and at most a year ahead.
 fn schedule_refusal(scheduled_ms: Option<i64>, now_ms: i64) -> Option<Failure> {
     let at = scheduled_ms?;
-    (at <= now_ms || at > now_ms.saturating_add(SCHEDULE_HORIZON_MS)).then(|| {
+    (at < now_ms.saturating_sub(SCHEDULE_SKEW_MS)
+        || at > now_ms.saturating_add(SCHEDULE_HORIZON_MS))
+    .then(|| {
         Failure::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "INVALID_SCHEDULE",
@@ -3891,7 +3894,7 @@ async fn launch_tx(tx: &mut WriteTx<'_>, ctx: &LaunchCtx<'_>) -> Result<Value, T
     let request_id_ref = Some(request_id_str.as_str());
     let scheduled_at_ref = ctx.prepared.scheduled_at.as_deref();
     let pace_per_day = ctx.prepared.pacing.and_then(|p| p.per_day);
-    let rate_share = ctx.prepared.pacing.map(|p| p.rate_share.unwrap_or(0.5));
+    let rate_share = ctx.prepared.pacing.map(|p| p.rate_share.unwrap_or(1.0));
     let pace_plan: Option<Vec<i32>> = match plan.filter(|p| !p.is_empty()) {
         Some(batches) => Some(
             batches
@@ -4485,9 +4488,11 @@ mod tests {
     fn a_schedule_is_after_now_and_within_a_year() {
         let now = 1_900_000_000_000_i64;
         assert!(schedule_refusal(None, now).is_none());
+        assert!(schedule_refusal(Some(now - SCHEDULE_SKEW_MS), now).is_none());
+        assert!(schedule_refusal(Some(now), now).is_none());
         assert!(schedule_refusal(Some(now + 1), now).is_none());
         assert!(schedule_refusal(Some(now + SCHEDULE_HORIZON_MS), now).is_none());
-        for at in [now, now - 1, now + SCHEDULE_HORIZON_MS + 1] {
+        for at in [now - SCHEDULE_SKEW_MS - 1, now + SCHEDULE_HORIZON_MS + 1] {
             let failure = schedule_refusal(Some(at), now).unwrap();
             assert_eq!(failure.status, StatusCode::UNPROCESSABLE_ENTITY);
             assert_eq!(failure.code, "INVALID_SCHEDULE");
