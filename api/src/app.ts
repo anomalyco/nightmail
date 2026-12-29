@@ -171,6 +171,8 @@ const BODY_LIMITS: [method: string, path: RegExp, bytes: number][] = [
   ['POST', /^\/v1\/app-events$/, 64 * 1024],
   // A flow definition is at most 64 KiB of JSON (flows/routes.ts boundedDraft): no flows route, now or later, takes more than this.
   ['*', /^\/v1\/flows(?:\/|$)/, 256 * 1024],
+  // At most 1,000 email addresses (254 chars each) per suppression batch.
+  ['POST', /^\/v1\/suppressions$/, 512 * 1024],
 ];
 const bodyLimit = (c: Ctx) => BODY_LIMITS.find(([method, path]) => (method === '*' || method === c.req.method) && path.test(c.req.path))?.[2];
 const routeHint = (method: string, path: string) => { const hint = ROUTE_HINTS.find(([m, p]) => m.test(method) && p.test(path)); return hint ? ` ${hint[2]}` : ''; };

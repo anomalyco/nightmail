@@ -7,6 +7,7 @@ import { PageQuery, budgetedRead, isoTime, json, page, readLimit, readLimitNote,
 import { IdempotencyHeaders, idempotent, idempotentRequest } from '../core/idempotency.js';
 import { recordAudit } from '../auth/audit.js';
 import { MANUAL_SUPPRESSION_REASON } from '../db/audience.js';
+import { hygieneLists, staticRiskSql } from './hygiene/lists.js';
 import { AUDIENCE_READ_SECONDS, CONTACT_BATCH_MAX, Email, withAudienceReadMemory } from './schemas.js';
 
 export const SUPPRESSION_BATCH_MAX = CONTACT_BATCH_MAX;
@@ -132,15 +133,18 @@ async function removeManualSuppression(tx: DbExecutor, c: Ctx, identity: Actor, 
       `Only manual suppressions can be removed through the API${row.suppression_reason ? ` (current reason: ${row.suppression_reason})` : ''}.`,
     );
   }
+  // Classify static address risk (role, disposable, typo, bounced elsewhere) when releasing a contact that was
+  // created via addSuppressions with risk = NULL, so it cannot bypass initial hygiene checks before the next pass.
+  const risk = staticRiskSql(email, identity.workspaceId, await hygieneLists(tx));
   await tx.execute(sql`
     UPDATE audience_contacts
-    SET suppressed = false, suppression_reason = NULL, suppressed_at = NULL, updated_at = now()
+    SET suppressed = false, suppression_reason = NULL, suppressed_at = NULL, risk = coalesce(risk, ${risk}), updated_at = now()
     WHERE workspace_id = ${identity.workspaceId} AND id = ${row.id} AND suppressed AND suppression_reason = ${MANUAL_SUPPRESSION_REASON}`);
   await recordAudit(tx, c, {
     action: 'suppression.remove',
     workspaceId: identity.workspaceId,
     target: { type: 'contact', id: row.id },
-    before: { email, reason: row.suppression_reason },
+    before: { reason: row.suppression_reason },
   });
 }
 

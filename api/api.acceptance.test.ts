@@ -41234,7 +41234,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const removeAudits = (await db.query("SELECT target_type, target_id, summary, internal FROM audit_events WHERE workspace_id=$1 AND action='suppression.remove' ORDER BY id", [wid])).rows;
       assert.equal(removeAudits.length, 5);
       assert.deepEqual(removeAudits.find(r => r.target_id === active.id), {
-        target_type: 'contact', target_id: active.id, summary: { before: { email: activeEmail, reason: 'manual' } }, internal: false,
+        target_type: 'contact', target_id: active.id, summary: { before: { reason: 'manual' } }, internal: false,
       });
 
       // Exact max batch size (1,000) succeeds.
