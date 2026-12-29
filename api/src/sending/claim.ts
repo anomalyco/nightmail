@@ -65,8 +65,9 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport | 
   const mx=runtime.config.multiTenant, liveMx=mx && !isSimulatedSes(runtime);
   const filterResidual = residualOnly && liveMx;
   const residualRow = filterResidual ? sql`NOT coalesce(${sql.raw(rustRowSupportedSql('sending_emails'))}, false)` : sql``;
+  const notDeleting = (wid: SQL) => mx ? sql`AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = ${wid})` : sql``;
   const rustUnsupportedWsCte = filterResidual
-    ? sql`rust_unsupported_ws AS MATERIALIZED (SELECT DISTINCT pc.workspace_id FROM ${sendingConnections(runtime)} pc WHERE pc.region = ${region} AND pc.aws_account_id = ${accountId} AND pc.paused_at IS NULL AND NOT coalesce(${rustConnectionSupportedSql('pc', TAG_PREFIX)}, false)), `
+    ? sql`rust_unsupported_ws AS MATERIALIZED (SELECT DISTINCT pc.workspace_id FROM ${sendingConnections(runtime)} pc WHERE pc.region = ${region} AND pc.aws_account_id = ${accountId} AND pc.paused_at IS NULL ${notDeleting(sql`pc.workspace_id`)} AND NOT coalesce(${rustConnectionSupportedSql('pc', TAG_PREFIX)}, false)), `
     : sql``;
   const residualExists = filterResidual ? sql`(${residualRow} OR sending_emails.workspace_id IN (SELECT workspace_id FROM rust_unsupported_ws))` : sql``;
   const cost=sql`jsonb_array_length(e.to_addresses||e.cc_addresses||e.bcc_addresses)`;
@@ -98,16 +99,17 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport | 
     SELECT workspace_id FROM sending_emails WHERE ${queued} AND (snapshot->>'kind') = 'transactional'
       AND (scheduled_at IS NULL OR scheduled_at <= statement_timestamp()) AND ${available}
       ${deferredTx.length ? sql`AND NOT (workspace_id = ANY(${sql.param(deferredTx)}::text[]))` : sql``}
-      -- This window is the region's oldest transactional rows, so a paused sender's backlog at its
-      -- head would hide every other workspace's transactional mail from a priority-only run.
+      -- This window is the region's oldest transactional rows, so a paused sender's or pending-deletion
+      -- workspace's backlog at its head would hide every other workspace's transactional mail from a priority-only run.
       AND ${senderSends(sql`sending_emails`)}
+      ${notDeleting(sql`sending_emails.workspace_id`)}
       ${filterResidual ? sql`AND ${residualExists}` : sql`` }
     ORDER BY created_at, id LIMIT ${limit}
   ) t`;
   const seekResidual = filterResidual ? sql`AND ${available} AND ${residualExists}` : sql``;
   const seek=(after:SQL)=>sql`SELECT workspace_id FROM (
-    (SELECT workspace_id FROM sending_emails WHERE ${queued} AND scheduled_at IS NULL AND workspace_id>${after} ${seekResidual} ORDER BY workspace_id LIMIT 1) UNION ALL
-    (SELECT workspace_id FROM sending_emails WHERE ${queued} AND scheduled_at<=statement_timestamp() AND workspace_id>${after} ${seekResidual} ORDER BY workspace_id LIMIT 1)
+    (SELECT workspace_id FROM sending_emails WHERE ${queued} AND scheduled_at IS NULL AND workspace_id>${after} ${notDeleting(sql`sending_emails.workspace_id`)} ${seekResidual} ORDER BY workspace_id LIMIT 1) UNION ALL
+    (SELECT workspace_id FROM sending_emails WHERE ${queued} AND scheduled_at<=statement_timestamp() AND workspace_id>${after} ${notDeleting(sql`sending_emails.workspace_id`)} ${seekResidual} ORDER BY workspace_id LIMIT 1)
     ) heads ORDER BY workspace_id LIMIT 1`;
   const queuedOwners = priorityOnly ? sql`SELECT NULL::text AS workspace_id, 0 AS step WHERE false` : sql`SELECT n.workspace_id,1 FROM (${seek(sql`${gate.ownerCursor??''}`)}) n
       UNION ALL SELECT n.workspace_id,o.step+1 FROM queued_owners o CROSS JOIN LATERAL (${seek(sql`o.workspace_id`)}) n WHERE o.step<${limit}`;
@@ -529,7 +531,8 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
             AND EXISTS (SELECT FROM billing_notices n WHERE n.id=substr(x.actor_key_id,9))
           -- An account notice (account-notices.ts): the same, about a committed account_notices row.
           WHEN starts_with(x.actor_key_id, 'notice:') THEN x.campaign_id IS NULL AND x.workspace_id=${runtime.config.platformDomainWorkspace ?? null}::text
-            AND EXISTS (SELECT FROM account_notices n WHERE n.id=substr(x.actor_key_id,8))
+            AND EXISTS (SELECT FROM account_notices n WHERE n.id=substr(x.actor_key_id,8)
+              AND (n.kind <> 'invitation' OR NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = n.workspace_id)))
           WHEN starts_with(x.actor_key_id, 'user_') THEN EXISTS (${approvedOriginUser(runtime, sql`x.workspace_id`, sql`substr(x.actor_key_id, 6)`, sql`x.campaign_id IS NULL`)})
           -- Only the mailbox's key is locked: a mail app's next submission holds that row FOR NO KEY UPDATE. Ending the
           -- inbox revokes its passwords in the same transaction (protocol_stop_on_end); deleting an address takes FOR UPDATE.
@@ -580,8 +583,14 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
           CROSS JOIN LATERAL (SELECT ${recipientIneligibleReasonSql({ marketing: sql`x.marketing`, replyAuthors: sql`x.reply_authors`, topic: sql`x.topic_id`, notice: sql`x.notice`, risk: false })} AS reason) cause
           WHERE d.email_id=x.id AND cause.reason IS NOT NULL ORDER BY d.n LIMIT 1) AS suppression_reason
       FROM input x JOIN claim_hosts ch ON ch.workspace_id = x.workspace_id AND ch.host = split_part(x.sender, '@', 2)
-    ), budget AS MATERIALIZED (SELECT x.id,${runtime.config.multiTenant && !isSimulatedSes(runtime) ? sql`CASE WHEN x.hosted AND NOT el.busy AND el.origin_ok AND el.binding_ok AND el.sender_domain_ok AND el.campaign_allowed AND el.suppression_reason IS NULL
-        -- A paused sender's mail spends no allowance here; the election below still decides, under the sender's lock.
+    ), ${runtime.config.multiTenant ? sql`ws_deletion AS MATERIALIZED (
+      -- Share-lock each workspace (SKIP LOCKED) and recheck workspace_deletion_requests on a fresh READ COMMITTED snapshot
+      -- (migration 658) so a queued row cannot become attempting after requestWorkspaceDeletion commits.
+      SELECT w.id AS workspace_id, workspace_deletion_pending(w.id) AS pending
+      FROM (SELECT DISTINCT workspace_id AS id FROM input ORDER BY 1 OFFSET 0) w
+    ), ` : sql``}budget AS MATERIALIZED (SELECT x.id,${runtime.config.multiTenant && !isSimulatedSes(runtime) ? sql`CASE WHEN x.hosted AND NOT el.busy AND el.origin_ok AND el.binding_ok AND el.sender_domain_ok AND el.campaign_allowed AND el.suppression_reason IS NULL
+        -- A paused sender's or pending-deletion workspace's mail spends no allowance here; the election below decides.
+        AND NOT EXISTS (SELECT 1 FROM ws_deletion wd WHERE wd.workspace_id=x.workspace_id AND wd.pending)
         AND (SELECT ${senderSends(sql`se`)} FROM sending_emails se WHERE se.workspace_id=x.workspace_id AND se.id=x.id)
         THEN hosted_burst_ok(x.workspace_id,split_part(x.sender,'@',2),jsonb_array_length(x.destinations),NOT x.held_stream) ELSE true END` : sql`true`} AS allowed
       FROM input x JOIN eligibility el USING(id) ORDER BY x.workspace_id,x.sender,x.id), claimed AS (
@@ -600,7 +609,7 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
       WHERE e.workspace_id = x.workspace_id AND e.id = x.id AND e.status = x.status AND e.dispatch_version = x.dispatch_version
         ${runtime.config.multiTenant ? sql`AND EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id=x.workspace_id AND pc.paused_at IS NULL
           AND NOT (x.held_stream AND hosted_marketing_held(x.workspace_id)) FOR SHARE SKIP LOCKED)
-          AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id=x.workspace_id)
+          AND NOT EXISTS (SELECT 1 FROM ws_deletion wd WHERE wd.workspace_id=x.workspace_id AND wd.pending)
           AND NOT EXISTS (SELECT 1 FROM sponsor_state ss WHERE ss.workspace_id=x.workspace_id AND ss.paused)` : sql``}
         -- A sender paused since this row was leased leaves it queued, as a paused connection does: not updated,
         -- so not returned, and its lease runs out.

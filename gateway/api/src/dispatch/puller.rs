@@ -282,10 +282,14 @@ fn seek_sql(after: &str) -> String {
     format!(
         "SELECT heads.workspace_id FROM (
         (SELECT s.workspace_id FROM sending_emails s WHERE s.region = $1 AND s.status = 'queued' AND s.screened
-          AND {supported} AND s.scheduled_at IS NULL AND s.workspace_id > {after} ORDER BY s.workspace_id LIMIT 1)
+          AND {supported} AND s.scheduled_at IS NULL AND s.workspace_id > {after}
+          AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = s.workspace_id)
+          ORDER BY s.workspace_id LIMIT 1)
         UNION ALL
         (SELECT s.workspace_id FROM sending_emails s WHERE s.region = $1 AND s.status = 'queued' AND s.screened
-          AND {supported} AND s.scheduled_at <= statement_timestamp() AND s.workspace_id > {after} ORDER BY s.workspace_id LIMIT 1)
+          AND {supported} AND s.scheduled_at <= statement_timestamp() AND s.workspace_id > {after}
+          AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = s.workspace_id)
+          ORDER BY s.workspace_id LIMIT 1)
       ) heads ORDER BY heads.workspace_id LIMIT 1"
     )
 }
@@ -351,6 +355,7 @@ fn pull_sql(variant: PullVariant) -> String {
         WHERE s.region = $1 AND s.status = 'queued' AND s.screened AND (s.snapshot->>'kind') = 'transactional'
           AND {supported} AND (s.scheduled_at IS NULL OR s.scheduled_at <= statement_timestamp()) AND {unleased}
           AND {shard} AND {sender}
+          AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = s.workspace_id)
         ORDER BY s.created_at, s.id LIMIT $3::int
       ) t GROUP BY t.workspace_id ORDER BY min(t.created_at), min(t.id) LIMIT {owners}",
         supported = supported_sql("s"),

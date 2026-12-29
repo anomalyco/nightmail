@@ -1130,7 +1130,8 @@ static LINK_ALLOWED: Statement = Statement::write(
     "send_r8b_et_link_allowed",
     &[Type::TEXT],
     "SELECT NOT (EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = $1 AND pc.paused_at IS NOT NULL) \
-       OR EXISTS (SELECT 1 FROM sender_standing s WHERE s.workspace_id = $1 AND s.step = 'pause')) AS ok",
+       OR EXISTS (SELECT 1 FROM sender_standing s WHERE s.workspace_id = $1 AND s.step = 'pause') \
+       OR EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = $1)) AS ok",
 );
 
 /// `recordLinkUse` of a forward's link, which counts no recipients: `$1` the workspace, `$2` the

@@ -2831,7 +2831,7 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
   const {createOpenApiApp}=await import('./src/app.js'),{buildMcpCatalog,coverageMarkdown,READ_ONLY_POSTS,TOOLSETS}=await import('./src/mcp/catalog.js'),app=await createOpenApiApp();const catalog=buildMcpCatalog(app),spec=app.getOpenAPI31Document({openapi:'3.1.0',info:{title: 'Nightmail API',version:'0.1.0'}});
   assert.ok((spec.paths as Json)['/v1/emails/send']?.post?.responses?.['402'], 'OpenAPI documents 402 BALANCE_EXHAUSTED');
   assert.ok(READ_ONLY_POSTS.has('checkEmail'), 'checkEmail stays in shared READ_ONLY_POSTS');
-  // /v1/inbound/addresses stays un-deprecated until /v1/inboxes reaches full parity (B8).
+  // /v1/inbound/addresses stays un-deprecated until /v1/inboxes reaches full parity.
   for (const [p, m] of [['/v1/inbound/addresses', 'get'], ['/v1/inbound/addresses', 'post'], ['/v1/inbound/addresses/{addressId}', 'get'], ['/v1/inbound/addresses/{addressId}', 'patch'], ['/v1/inbound/addresses/{addressId}', 'delete'], ['/v1/inbound/addresses/{addressId}/flow', 'patch']] as const)
     assert.notEqual((spec.paths as Json)[p]?.[m]?.deprecated, true, `${m.toUpperCase()} ${p} must not be deprecated`);
   const markdown=coverageMarkdown(catalog,spec as Json);assert.doesNotMatch(markdown,/UNCOVERED/);assert.equal(String(await readFile(new URL('../docs/mcp-coverage.md',import.meta.url))),markdown,'Run bun run mcp:coverage');
@@ -4358,8 +4358,15 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   const extraWorkspaces: string[] = [], extraUsers: string[] = [];
   cleanup(t, async () => {
     await db.query('DELETE FROM operator_idempotency WHERE operator_id=$1', [staffUser]);
-    if (extraWorkspaces.length) await db.query('DELETE FROM workspaces WHERE id=ANY($1)', [extraWorkspaces]);
-    if (extraUsers.length) await db.query('DELETE FROM nightmail_users WHERE id=ANY($1)', [extraUsers]);
+    if (extraWorkspaces.length) {
+      await db.query('DELETE FROM billing_accounts WHERE workspace_id=ANY($1)', [extraWorkspaces]);
+      await db.query('DELETE FROM workspace_creations WHERE id=ANY($1)', [extraWorkspaces]);
+      await db.query('DELETE FROM workspaces WHERE id=ANY($1)', [extraWorkspaces]);
+    }
+    if (extraUsers.length) {
+      await db.query('DELETE FROM workspace_creations WHERE sponsor_id=ANY($1)', [extraUsers]);
+      await db.query('DELETE FROM nightmail_users WHERE id=ANY($1)', [extraUsers]);
+    }
   });
   const custId = randomUUID(), custWs1 = `ws_${randomUUID().replace(/-/g,'').slice(0,24)}`, custSub = randomUUID(), custEmail = `cust-${randomUUID()}@example.net`;
   extraUsers.push(custId); extraWorkspaces.push(custWs1); subjects.push(custSub);
@@ -4374,11 +4381,12 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   assert.match(custSessionCookie, /HttpOnly/i); assert.match(custSessionCookie, /Secure/i); assert.match(custSessionCookie, /SameSite=Lax/i); assert.match(custSessionCookie, /Path=\//i); assert.doesNotMatch(custSessionCookie, /Domain=/i);
   assert.match(staffIn.headers.getSetCookie().find(v => v.startsWith('__Host-nightmail.session_token='))!, /Max-Age=604800\b/, 'Staff user gets a 7-day session cookie');
   const custSession = sessionOf(custLogin);
-  // Sliding sessions (B12): no refresh within 24h, refresh once >24h old (without extending mailbox_proved_at),
-  // no refresh on a failed request, 90d absolute cap for regular users, 7d/14d for staff, and no refresh when expired.
+  // Sliding sessions: no refresh within 24h, refresh once >24h old (without extending mailbox_proved_at or rewriting
+  // the default account cookie), no refresh on a failed/denied request, 90d cap for regular users, 7d/14d for staff.
   const tokenHashOf = (cookie: string) => createHash('sha256').update(cookie.slice(cookie.indexOf('=') + 1)).digest('hex');
   const custHash = tokenHashOf(custSession), staffHash = tokenHashOf(staffSession);
   const sessionCookieOf = (res: Response) => res.headers.getSetCookie().find(v => v.startsWith('__Host-nightmail.session_token='));
+  const accountCookieOf = (res: Response) => res.headers.getSetCookie().find(v => v.startsWith('__Host-nightmail.account='));
   const freshMe = await request('/v1/me', 'GET', custSession);
   assert.equal(freshMe.status, 200);
   assert.equal(sessionCookieOf(freshMe), undefined, 'Fresh session is not rewritten within 24h');
@@ -4388,9 +4396,14 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   const failedReq = await request('/v1/emails/em_missing_session_probe', 'GET', custSession);
   assert.equal(failedReq.status, 404);
   assert.equal(sessionCookieOf(failedReq), undefined, 'Failed request does not refresh session cookie');
+  // operatorGate invokes authenticate with a no-op next() before denying non-operators: must not refresh.
+  const deniedOp = await request('/v1/operator/waitlist', 'GET', custSession);
+  assert.equal(deniedOp.status, 403);
+  assert.equal(sessionCookieOf(deniedOp), undefined, 'Denied operator route does not refresh session cookie');
   assert.equal((await db.query('SELECT expires_at FROM nightmail_sessions WHERE token_hash=$1', [custHash])).rows[0].expires_at.toISOString(), beforeFail);
-  const slidMe = await request('/v1/me', 'GET', custSession);
+  const slidMe = await request('/v1/me', 'GET', `${custSession}; __Host-nightmail.account=${custId}`);
   assert.equal(slidMe.status, 200);
+  assert.equal(accountCookieOf(slidMe), undefined, 'Background refresh does not rewrite the default account cookie');
   const slidCookie = sessionCookieOf(slidMe)!;
   assert.ok(slidCookie && /HttpOnly/i.test(slidCookie) && /Secure/i.test(slidCookie) && /SameSite=Lax/i.test(slidCookie) && !/Domain=/i.test(slidCookie), slidCookie);
   const slidAge = Number(/Max-Age=(\d+)/.exec(slidCookie)![1]);
@@ -4411,7 +4424,7 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   const origExec = runtime.db.execute.bind(runtime.db);
   runtime.db.execute = (async (...args: Parameters<typeof runtime.db.execute>) => {
     const q = (args[0] as { queryChunks?: unknown[] })?.queryChunks?.map(c => (c as { value?: string[] })?.value?.join('') ?? '').join('') ?? '';
-    if (q.includes('UPDATE nightmail_sessions')) throw Object.assign(new Error('cannot execute UPDATE in a read-only transaction'), { code: '25006' });
+    if (q.includes('refresh_nightmail_session')) throw Object.assign(new Error('cannot execute UPDATE in a read-only transaction'), { code: '25006' });
     return origExec(...args);
   }) as typeof runtime.db.execute;
   try {
@@ -4431,8 +4444,28 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   const staffCappedAge = Number(/Max-Age=(\d+)/.exec(sessionCookieOf(staffCapped)!)![1]);
   assert.ok(staffCappedAge >= 86300 && staffCappedAge <= 86400, `Expected ~1d staff capped Max-Age, got ${staffCappedAge}`);
   assert.equal(sessionCookieOf(await request('/v1/me', 'GET', staffSession)), undefined, 'Staff at 14d cap: no further writes');
+  // Session-bound mailbox proof expires 7 days after that session's created_at, even while the session stays live.
+  const { accountSessionUser, accountSessionMailbox } = await import('./src/auth/account-login.js');
+  await db.query("UPDATE nightmail_sessions SET verified_email=lower($2), created_at=now()-interval '8 days', expires_at=now()+interval '22 days' WHERE token_hash=$1", [custHash, custEmail]);
+  await db.query("UPDATE nightmail_users SET mailbox_proved=lower(email), mailbox_proved_at=now() WHERE id=$1", [custId]);
+  const custHeaders = new Headers({ cookie: custSession });
+  assert.equal((await accountSessionUser(runtime, custHeaders, false))?.id, custId);
+  assert.equal(await accountSessionUser(runtime, custHeaders, true), null, 'Stale session cannot satisfy requireCurrentEmail');
+  assert.equal(await accountSessionMailbox(runtime, custHeaders), null, 'Stale session does not expose verified_email');
+  await db.query("UPDATE nightmail_sessions SET created_at=now()-interval '6 days' WHERE token_hash=$1", [custHash]);
+  assert.equal((await accountSessionUser(runtime, custHeaders, true))?.id, custId);
+  assert.equal(await accountSessionMailbox(runtime, custHeaders), custEmail.toLowerCase());
+  // Operator promotion clamps existing regular sessions to 7d/14d, and activeSession enforces the 14d cap directly.
+  const { setOperatorRole } = await import('./src/operator/identity.js');
+  await db.query("UPDATE nightmail_sessions SET created_at=now()-interval '1 day', expires_at=now()+interval '29 days' WHERE token_hash=$1", [custHash]);
+  await runtime.db.execute(setOperatorRole(issuer, custSub, 'operator:read', 'Session clamp acceptance check'));
+  const clampedRem = (await db.query('SELECT extract(epoch FROM expires_at - now())::float8 AS rem FROM nightmail_sessions WHERE token_hash=$1', [custHash])).rows[0].rem;
+  assert.ok(clampedRem > 6.9 * 86400 && clampedRem <= 7 * 86400 + 5, `Expected clamped ~7d, got ${clampedRem}`);
+  await db.query("UPDATE nightmail_sessions SET created_at=now()-interval '15 days', expires_at=now()+interval '5 days' WHERE token_hash=$1", [custHash]);
+  assert.equal((await request('/v1/me', 'GET', custSession)).status, 401, 'Operator session older than 14d is rejected');
+  await runtime.db.execute(setOperatorRole(issuer, custSub, 'off', 'Session clamp acceptance cleanup'));
   // Expired session is rejected and never extended.
-  await db.query("UPDATE nightmail_sessions SET expires_at=now()-interval '1 second' WHERE token_hash=$1", [custHash]);
+  await db.query("UPDATE nightmail_sessions SET created_at=now(), verified_email=NULL, expires_at=now()-interval '1 second' WHERE token_hash=$1", [custHash]);
   const expiredMe = await request('/v1/me', 'GET', custSession);
   assert.equal(expiredMe.status, 401);
   assert.equal(sessionCookieOf(expiredMe), undefined);
@@ -4533,31 +4566,64 @@ test('OIDC dashboard callback verifies the token, consumes bound state once and 
   await expectLimit(custSession, 'Cycled fourth', 403, recentMsg);
   // Once the older workspaces are past 30 days, the freed slot can be reused, and cancelling the pending deletion is blocked while at cap.
   await db.query("UPDATE workspaces SET created_at=now()-interval '31 days' WHERE id=ANY($1)", [[custWs1, custWs2.id, custWs3]]);
+  await db.query("UPDATE workspace_creations SET created_at=now()-interval '31 days' WHERE id=ANY($1)", [[custWs1, custWs2.id, custWs3]]);
   assert.equal(await canCreate(custSession), true);
   const replacementRes = await request('/v1/workspaces', 'POST', custSession, { name: 'Replacement' });
   assert.equal(replacementRes.status, 201);
   const replacementId = (await replacementRes.json() as { id: string }).id;
   extraWorkspaces.push(replacementId);
   assert.deepEqual(await errorOf(await wsReq('/v1/workspaces/current/deletion-request', 'DELETE', custSession, custWs3)), [409, 'WORKSPACE_LIMIT']);
+  // Even a staff co-owner cannot cancel deletion when doing so would push a non-staff owner/sponsor past their cap.
+  await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), custWs3, staffUser]);
+  assert.deepEqual(await errorOf(await wsReq('/v1/workspaces/current/deletion-request', 'DELETE', staffSession, custWs3)), [409, 'WORKSPACE_LIMIT']);
+  await db.query('DELETE FROM workspace_members WHERE workspace_id=$1 AND user_id=$2', [custWs3, staffUser]);
+  // Hard-purging a workspace does not erase its workspace_creations entry inside the rolling 30-day window.
   await db.query('DELETE FROM workspaces WHERE id=$1', [replacementId]);
+  const purgedIds = [0, 1].map(() => `ws_purged_${randomUUID().replace(/-/g,'').slice(0,16)}`);
+  extraWorkspaces.push(...purgedIds);
+  for (const pid of purgedIds) await db.query('INSERT INTO workspace_creations(id,sponsor_id) VALUES($1,$2)', [pid, custId]);
+  assert.equal(await canCreate(custSession), false, 'Hard-purged creations still count toward the 30-day cap');
+  await expectLimit(custSession, 'Purged cycle', 403, recentMsg);
+  await db.query('DELETE FROM workspace_creations WHERE id=ANY($1)', [[replacementId, ...purgedIds]]);
+  // Another non-staff co-owner already at 3 active workspaces also blocks cancellation.
+  const coFillers = [0, 1, 2].map(() => `ws_${randomUUID().replace(/-/g,'').slice(0,24)}`);
+  extraWorkspaces.push(...coFillers);
+  for (const wid of coFillers) {
+    await db.query("INSERT INTO workspaces(id,name,slug,quota_sponsor) VALUES($1,'Co',$1,$2)", [wid, otherSponsor]);
+    await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), wid, otherSponsor]);
+  }
+  await db.query("INSERT INTO workspace_members(id,workspace_id,user_id,role) VALUES($1,$2,$3,'owner')", [randomUUID(), custWs3, otherSponsor]);
+  assert.deepEqual(await errorOf(await wsReq('/v1/workspaces/current/deletion-request', 'DELETE', custSession, custWs3)), [409, 'WORKSPACE_LIMIT']);
+  await db.query('DELETE FROM workspace_members WHERE workspace_id=$1 AND user_id=$2', [custWs3, otherSponsor]);
+  await db.query('DELETE FROM workspaces WHERE id=ANY($1)', [coFillers]);
   assert.equal((await wsReq('/v1/workspaces/current/deletion-request', 'DELETE', custSession, custWs3)).status, 200);
-  // Promo grants, setup attempts, fully refunded and disputed top-ups do NOT raise the cap to 10; a completed paid top-up or graded phase does.
+  // Promo grants, fully refunded, disputed (even after clearing recharge_disabled_reason) and fraud-warned top-ups do NOT
+  // raise the cap to 10; a completed undisputed paid top-up or graded phase does.
   await db.query("INSERT INTO billing_accounts(workspace_id,promo_uc) VALUES($1,2000000000) ON CONFLICT (workspace_id) DO UPDATE SET promo_uc=2000000000", [custWs1]);
   assert.equal(await canCreate(custSession), false, 'Promo credit does not unlock 10 workspaces');
-  const attemptId = `bpa_${randomUUID().replace(/-/g,'')}`;
-  cleanup(t, async () => { await db.query('DELETE FROM billing_payment_attempts WHERE id=$1', [attemptId]); await db.query('DELETE FROM billing_accounts WHERE workspace_id=$1', [custWs1]); });
-  await db.query("INSERT INTO billing_payment_attempts(id,workspace_id,kind,status,amount_uc,refunded_uc,idempotency_key,created_by) VALUES($1,$2,'checkout','succeeded',2000000000,2000000000,$3,'user:fixture')", [attemptId, custWs1, `attempt:${attemptId}`]);
+  const attemptId = `bpa_${randomUUID().replace(/-/g,'')}`, cardFp = `fp_${randomUUID().replace(/-/g,'')}`, disputeSrc = `dispute:dp_${randomUUID().replace(/-/g,'')}`;
+  cleanup(t, async () => { await db.query('DELETE FROM billing_blocked_cards WHERE fingerprint=$1', [cardFp]); await db.query('DELETE FROM billing_payment_attempts WHERE id=$1', [attemptId]); await db.query('DELETE FROM billing_accounts WHERE workspace_id=$1', [custWs1]); });
+  await db.query("INSERT INTO billing_payment_attempts(id,workspace_id,kind,status,amount_uc,refunded_uc,card_fingerprint,idempotency_key,created_by) VALUES($1,$2,'checkout','succeeded',2000000000,2000000000,$3,$4,'user:fixture')", [attemptId, custWs1, cardFp, `attempt:${attemptId}`]);
   assert.equal(await canCreate(custSession), false, 'Fully refunded top-up does not unlock 10 workspaces');
   await db.query('UPDATE billing_payment_attempts SET refunded_uc=0 WHERE id=$1', [attemptId]);
   await db.query("UPDATE billing_accounts SET recharge_disabled_reason='dispute' WHERE workspace_id=$1", [custWs1]);
   assert.equal(await canCreate(custSession), false, 'Disputed workspace does not unlock 10 workspaces');
   await db.query('UPDATE billing_accounts SET recharge_disabled_reason=NULL WHERE workspace_id=$1', [custWs1]);
+  // Durable billing_ledger dispute still blocks even when recharge_disabled_reason was cleared; reversal lifts it.
+  await db.query("SELECT billing_post($1,'dispute',$2,-100000000::bigint,0::bigint,'{}'::jsonb,'stripe')", [custWs1, disputeSrc]);
+  assert.equal(await canCreate(custSession), false, 'Unreversed ledger dispute blocks 10 workspaces');
+  await db.query("SELECT billing_post($1,'dispute_reversal',$2,100000000::bigint,0::bigint,'{}'::jsonb,'stripe')", [custWs1, disputeSrc]);
+  // Durable early_fraud_warning card block also blocks even when recharge_disabled_reason is NULL.
+  await db.query("INSERT INTO billing_blocked_cards(fingerprint,reason) VALUES($1,'early_fraud_warning')", [cardFp]);
+  assert.equal(await canCreate(custSession), false, 'Early fraud warning blocks 10 workspaces');
+  await db.query('DELETE FROM billing_blocked_cards WHERE fingerprint=$1', [cardFp]);
   assert.equal(await canCreate(custSession), true, 'Completed paid top-up raises cap to 10');
   const paidWs4 = await request('/v1/workspaces', 'POST', custSession, { name: 'Paid fourth' });
   assert.equal(paidWs4.status, 201);
   const paidWs4Id = (await paidWs4.json() as { id: string }).id;
   extraWorkspaces.push(paidWs4Id);
   await db.query('DELETE FROM workspaces WHERE id=$1', [paidWs4Id]);
+  await db.query('DELETE FROM workspace_creations WHERE id=$1', [paidWs4Id]);
   await db.query('DELETE FROM billing_payment_attempts WHERE id=$1', [attemptId]);
   assert.equal(await canCreate(custSession), false);
   await db.query("UPDATE sender_standing SET phase='graded',score=92 WHERE workspace_id=$1", [custWs1]);
@@ -9597,6 +9663,7 @@ describe('OIDC dashboard sessions and current-policy authorization', () => {
     assert.equal(requested.requested, true);
     assert.match(requested.requestedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/);
     assert.deepEqual(ok(await local('POST', path, { confirm: a.org.name }, a.cookie, select(a.org.id))), { requested: true, requestedAt: requested.requestedAt });
+    cleanup(t, async () => { await pool.query('DELETE FROM billing_accounts WHERE workspace_id=ANY($1)', [[a.org.id, b.org.id]]); });
     // Reads keep working for export, while send_admission pauses sending for this workspace (not others) and non-owners cannot cancel.
     assert.equal(ok(await http('GET', '/v1/me', key.secret, undefined, { origin, ...select(a.org.id) }, 5000, origin, r => app.fetch(r, runtime))).workspaceId, a.org.id);
     const admit = async (wid: string) => (await pool.query("SELECT send_admission($1, '{\"id\":\"k\",\"domains\":[]}'::jsonb, jsonb_build_object('stage','send','simulated',true,'multiTenant',true,'regional',false,'locks','none','cost',0,'marketing',0,'caps',jsonb_build_object('firstWeek',500),'headroom',20,'limits',jsonb_build_object('pendingFloor',100,'pendingCeiling',1000),'mails','[]'::jsonb)) AS d", [wid])).rows[0].d as { allowed: boolean; code?: string };
@@ -13145,12 +13212,17 @@ describe('Hosted MCP OAuth and tools', () => {
         assert.ok(!senderTools.includes(name), `sender: ${name}`);
       }
       for (const name of ['updateInboundThread', 'replyToInboundThread', 'listInboundAddresses', 'createInbox', 'updateInbox', 'deleteInbox', 'listInboxFolders', 'getInboxChanges', 'updateInboxMessage', 'listInboxAppPasswords']) assert.ok(!readerTools.includes(name), `reader: ${name}`);
-      // Canonical /v1/inboxes reads (A7): only inboxes on the key's domains (no other-domain or sandbox inboxes),
+      // Canonical /v1/inboxes reads: only inboxes on the key's domains (no other-domain or sandbox inboxes),
       // only non-held messages addressed to (or sent from) its domains, usage recomputed over visible messages,
-      // virus-scanned attachments only, and no folders/changes/raw/writes.
+      // virus-scanned attachments only, no folder/modseq metadata, and no folders/changes/raw/writes.
       const inboxMsgs = ok(await get(`/v1/inboxes/${a.id}/messages?limit=100`)).data as Json[];
       assert.deepEqual(inboxMsgs.map(m => m.id).sort(), [mine.id, cc.id].sort());
-      assert.equal(ok(await get(`/v1/inboxes/${a.id}/messages/${mine.id}`)).id, mine.id);
+      const firstInboxMsg = inboxMsgs.find(m => m.id === mine.id)!;
+      assert.deepEqual([firstInboxMsg.uid, firstInboxMsg.uidValidity, firstInboxMsg.folders, firstInboxMsg.additionalFolders, firstInboxMsg.modseq], [null, null, [], [], '0']);
+      error(await get(`/v1/inboxes/${a.id}/messages?folder=inbox`), 403, 'UNRESTRICTED_KEY_REQUIRED');
+      const inboxDetail = ok(await get(`/v1/inboxes/${a.id}/messages/${mine.id}`));
+      assert.equal(inboxDetail.id, mine.id);
+      assert.deepEqual([inboxDetail.uid, inboxDetail.uidValidity, inboxDetail.folders, inboxDetail.additionalFolders, inboxDetail.modseq], [null, null, [], [], '0']);
       error(await get(`/v1/inboxes/${a.id}/messages/${routed.id}`), 404, 'NOT_FOUND');
       error(await get(`/v1/inboxes/${a.id}/messages/${sentElsewhere.id}`), 404, 'NOT_FOUND');
       error(await get(`/v1/inboxes/${b.id}/messages`), 404, 'NOT_FOUND');

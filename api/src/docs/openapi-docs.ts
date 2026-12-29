@@ -147,7 +147,7 @@ export const quickstart: { title: string; text: string; code?: string }[] = [
   { title: 'Receive (optional)', text: 'Publish the domain’s receiving MX record (Hosted defaults to reply.<domain> so existing mailboxes keep working). Create an inbox via POST /v1/inboxes and read via GET /v1/inboxes/{id}/messages, or subscribe to message.received via POST /v1/inbound/webhooks.' },
   { title: 'Reply', text: 'POST /v1/inbound/threads/{threadId}/reply replies from the receiving address with In-Reply-To and References set.' },
 ];
-// Core sending and receiving first; campaigns and rules next; dashboard, self-hosted, webhooks and deprecated last.
+// Core sending and receiving first; campaigns and rules next; dashboard, self-hosted, addresses and webhooks last.
 const CORE_TAGS = ['Emails', 'Domains', 'Agent inboxes', 'Inbound domains', 'Inbound threads', 'Inbound events', 'Inbound webhooks', 'Webhooks', 'Attachments', 'Metrics', 'ApiKeys', 'Settings'] as const;
 const ADVANCED_TAGS = ['Campaigns', 'Templates', 'Audience', 'Consent', 'Newsletters', 'Routing', 'Rules', 'Endpoints', 'Senders', 'Billing', 'Feedback'] as const;
 const PLUMBING_TAGS = ['Inbound addresses', 'Regions', 'Workspaces', 'Auth', 'Events'] as const;
@@ -156,7 +156,7 @@ const tagRank = (tag: string) => { const index = tagOrder.indexOf(tag); return i
 const TAG_TIERS: readonly { heading: string; note: string; tags: ReadonlySet<string> }[] = [
   { heading: 'Core API', note: 'Sending, domains, inboxes, receiving, webhooks, attachments, metrics and credentials.', tags: new Set(CORE_TAGS) },
   { heading: 'Campaigns, audience & automation', note: 'Bulk campaigns, templates, contacts/lists/segments, newsletters, routing, rules, endpoints, senders and billing.', tags: new Set(ADVANCED_TAGS) },
-  { heading: 'Dashboard, self-hosted, webhooks & deprecated', note: 'Mostly dashboard-session administration, Amazon SNS receivers, self-hosted SES region setup and /v1/inbound/addresses (permanent receiving addresses, aliases, rules and routing options).', tags: new Set(PLUMBING_TAGS) },
+  { heading: 'Dashboard, self-hosted, addresses & webhooks', note: 'Mostly dashboard-session administration, Amazon SNS receivers, self-hosted SES region setup and /v1/inbound/addresses (permanent receiving addresses, aliases, rules and routing options).', tags: new Set(PLUMBING_TAGS) },
 ];
 const START_HERE_OPS = [
   { id: 'createDomain', role: 'Add a domain and get its DNS records' },

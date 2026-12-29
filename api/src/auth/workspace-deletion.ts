@@ -4,9 +4,9 @@
 // and workspacePaused (without setting provider_connections.paused_at, so sibling workspaces and sender_standing are
 // untouched), and the workspace no longer counts toward the owner's active workspace slot cap (subject to the rolling
 // 30-day creation cap). Keys and reads keep working so the owner can export data, and cancelling deletes the row and
-// resumes sending (refused with 409 WORKSPACE_LIMIT if restoring would exceed the account's active cap). Every
-// operation is a hosted dashboard session's, and an owner's; a request and a cancellation write their audit row in the
-// same transaction, and the operators' card is queued after it commits.
+// resumes sending (refused with 409 WORKSPACE_LIMIT if restoring would exceed any owner's or the sponsor's active
+// cap). Every operation is a hosted dashboard session's, and an owner's; a request and a cancellation write their
+// audit row in the same transaction, and the operators' card is queued after it commits.
 import { createRoute, z } from '@hono/zod-openapi';
 import { and, eq, sql } from 'drizzle-orm';
 import { recordAudit } from './audit.js';
@@ -23,7 +23,7 @@ const path = '/v1/workspaces/current/deletion-request';
 const security: Record<string, string[]>[] = [{ dashboardSession: [] }, { secureDashboardSession: [] }];
 const tags = ['Workspaces'];
 type RequestRow = { requestedAt: Date };
-type RestoreCapCheck = (db: DbExecutor, callerId: string, userIds: readonly string[]) => Promise<void>;
+type RestoreCapCheck = (db: DbExecutor, workspaceId: string, callerId: string, callerIsStaff: boolean) => Promise<void>;
 
 /** The answer all three operations give: whether a request is open, and when it was made. */
 const requestView = (requestedAt: Date | null) => ({ requested: requestedAt !== null, requestedAt: requestedAt === null ? null : new Date(requestedAt).toISOString() });
@@ -34,6 +34,18 @@ async function lockOwner(db: DbExecutor, { workspaceId, userId }: { workspaceId:
   await db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, workspaceId)).for('no key update');
   const [member] = await db.select({ role: workspaceMembers.role }).from(workspaceMembers).where(and(eq(workspaceMembers.workspaceId, workspaceId), eq(workspaceMembers.userId, userId)));
   if (member?.role !== 'owner') throw ownerOnly();
+}
+
+/** Acquires the billing account lock and per-workspace meter fence in the same order as billing_post (333) and
+ *  billing_free_sync (315) — workspaces -> billing_accounts -> advisory 31402 — then reads billing_position in a
+ *  separate statement so READ COMMITTED sees every concurrent debit, dispute or metered usage write. */
+async function lockedBillingPosition(db: DbExecutor, workspaceId: string) {
+  await db.execute(sql`INSERT INTO billing_accounts(workspace_id) VALUES (${workspaceId}) ON CONFLICT DO NOTHING`);
+  await db.execute(sql`SELECT 1 FROM billing_accounts WHERE workspace_id = ${workspaceId} FOR UPDATE`);
+  await db.execute(sql`SELECT pg_advisory_xact_lock(31402, hashtext(${workspaceId}))`);
+  const { rows: [row] } = await db.execute<{ position: { enforcement: string; mode: string; availableUc: string } | null }>(
+    sql`SELECT billing_position(${workspaceId}) AS position`);
+  return row?.position ?? null;
 }
 
 export function registerWorkspaceDeletion(app: App, assertCanRestore: RestoreCapCheck) {
@@ -59,9 +71,8 @@ export function registerWorkspaceDeletion(app: App, assertCanRestore: RestoreCap
     // or card, and never moves its time.
     const { requestedAt, changed } = await c.env.db.transaction(async db => {
       await lockOwner(db, a);
-      const { rows: [state] } = await db.execute<{ name: string; requestedAt: Date | null; position: { enforcement: string; mode: string; availableUc: string } | null }>(sql`
-        SELECT w.name, dr.requested_at AS "requestedAt",
-          CASE WHEN dr.workspace_id IS NULL THEN billing_position(w.id) END AS position
+      const { rows: [state] } = await db.execute<{ name: string; requestedAt: Date | null }>(sql`
+        SELECT w.name, dr.requested_at AS "requestedAt"
         FROM workspaces w
         LEFT JOIN workspace_deletion_requests dr ON dr.workspace_id = w.id
         WHERE w.id = ${a.workspaceId}`);
@@ -69,7 +80,7 @@ export function registerWorkspaceDeletion(app: App, assertCanRestore: RestoreCap
       // The installation's own workspace (the one that may own PUBLIC_URL's domain) is never deleted.
       if (a.workspaceId === c.env.config.platformDomainWorkspace) throw new ApiError(409, 'WORKSPACE_PROTECTED', 'This workspace cannot be deleted.');
       if (state!.requestedAt) return { requestedAt: state!.requestedAt, changed: false };
-      const pos = state!.position;
+      const pos = await lockedBillingPosition(db, a.workspaceId);
       if (pos && pos.enforcement === 'enforce' && pos.mode === 'prepaid' && BigInt(pos.availableUc) < 0n)
         throw new ApiError(409, 'BALANCE_UNSETTLED', 'This workspace has an unpaid balance. Settle it in Settings → Billing, or contact support, before requesting deletion.');
       const { rows: [created] } = await db.execute<RequestRow & { inserted: boolean }>(sql`WITH ins AS (
@@ -92,30 +103,17 @@ export function registerWorkspaceDeletion(app: App, assertCanRestore: RestoreCap
 
   app.openapi(createRoute({ method: 'delete', path, operationId: 'cancelWorkspaceDeletionRequest', tags, security,
     summary: 'Cancel the workspace deletion request',
-    description: 'Owner only. Cancels an open deletion request and resumes sending (any separate abuse or operator pause stays in place). Refused with 409 WORKSPACE_LIMIT if restoring the workspace would exceed the active workspace cap.',
+    description: 'Owner only. Cancels an open deletion request and resumes sending (any separate abuse or operator pause stays in place). Refused with 409 WORKSPACE_LIMIT if restoring the workspace would exceed any owner’s or the sponsor’s active workspace cap.',
     responses: { 200: response(WorkspaceDeletionRequest), ...errors } }), async c => {
     const a = dashboardSession(c), policy = await accountSessionPolicy(c.env, c.req.raw.headers);
     const changed = await c.env.db.transaction(async db => {
-      // Pre-check ownership before locking another user's row (the quota sponsor), then lock user rows in ID order
-      // ahead of the workspace row to match createWorkspace's lock order.
-      const { rows: [pre] } = await db.execute<{ isOwner: boolean; sponsor: string | null; locked: number }>(sql`
-        WITH owned AS MATERIALIZED (
-          SELECT w.quota_sponsor AS sponsor FROM workspaces w
-          JOIN workspace_members m ON m.workspace_id = w.id AND m.user_id = ${a.userId} AND m.role = 'owner'
-          WHERE w.id = ${a.workspaceId}
-        ), locked AS MATERIALIZED (
-          SELECT u.id FROM nightmail_users u
-          WHERE EXISTS (SELECT 1 FROM owned) AND (u.id = ${a.userId} OR u.id = (SELECT sponsor FROM owned))
-          ORDER BY u.id FOR UPDATE
-        )
-        SELECT EXISTS (SELECT 1 FROM owned) AS "isOwner", (SELECT sponsor FROM owned) AS sponsor, (SELECT count(*)::int FROM locked) AS locked`);
-      if (!pre?.isOwner) throw ownerOnly();
+      // Lock the workspace first (FOR NO KEY UPDATE), then per-account workspace-cap advisory locks inside
+      // assertCanRestore (never locking nightmail_users, avoiding deadlocks with invitation FK checks).
       await lockOwner(db, a);
       const deleted = await db.execute(sql`DELETE FROM workspace_deletion_requests WHERE workspace_id = ${a.workspaceId} RETURNING requested_at`);
       if (!deleted.rowCount) return false;
-      const lockIds = [...new Set([a.userId, ...(pre.sponsor ? [pre.sponsor] : [])])].sort();
       // Checked with the request removed in this transaction; throwing 409 rolls back the DELETE.
-      if (policy?.staff !== true) await assertCanRestore(db, a.userId, lockIds);
+      await assertCanRestore(db, a.workspaceId, a.userId, policy?.staff === true);
       await recordAudit(db, c, { action: 'workspace.deletion_cancel', workspaceId: a.workspaceId, target: { type: 'workspace', id: a.workspaceId }, before: { requested: true }, after: { requested: false } });
       return true;
     });

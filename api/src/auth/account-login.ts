@@ -7,7 +7,7 @@ import { log } from '../log.js';
 import type { AccountRequestMetrics, Actor, Ctx, DbExecutor, Runtime } from '../core/types.js';
 import { setCookie } from 'hono/cookie';
 import { onboardNewUser, pendingInvitation } from './workspaces.js';
-import { acceptedMethods, githubVerifiedAddress, isStaffSignIn, provenMailbox, PROVIDER_IDENTITY_CLAIM, providerIdentity, type ProviderIdentity } from './account-policy.js';
+import { acceptedMethods, githubVerifiedAddress, isStaffSignIn, MAILBOX_PROOF_DAYS, provenMailbox, PROVIDER_IDENTITY_CLAIM, providerIdentity, SESSION_MAX_SECONDS, SESSION_REFRESH_SECONDS, SESSION_SECONDS, STAFF_SESSION_MAX_SECONDS, STAFF_SESSION_SECONDS, type ProviderIdentity } from './account-policy.js';
 import { AUTH_STATE_SECONDS, SIGN_IN_SECONDS } from './state.js';
 import { clientIpHeader, productName, requestHeader } from '../brand.js';
 import { METHOD_ACR } from '../config.js';
@@ -150,9 +150,17 @@ async function sessionJar(runtime: Runtime, headers: Headers): Promise<Jar> {
   return { slots, selected: header === null ? null : accountId.test(header) ? header : '', preferred: preferred && accountId.test(preferred) ? preferred : null };
 }
 const hashes = (jar: Jar) => sql.param(jar.slots.map(s => s.hash));
-/** The one session a request acts as: the tab's account, else the browser's default, else the first connected slot. */
+const sessionPrivileged = (s: SQL) => sql`(${s}.staff OR EXISTS (SELECT 1 FROM platform_operators p WHERE p.user_id=${s}.user_id))`;
+const sessionTtl = (s: SQL) => sql`make_interval(secs => (CASE WHEN ${sessionPrivileged(s)} THEN ${STAFF_SESSION_SECONDS}::int ELSE ${SESSION_SECONDS}::int END)::float8)`;
+const sessionCap = (s: SQL) => sql`(${s}.created_at + make_interval(secs => (CASE WHEN ${sessionPrivileged(s)} THEN ${STAFF_SESSION_MAX_SECONDS}::int ELSE ${SESSION_MAX_SECONDS}::int END)::float8))`;
+const sessionRefreshDue = (s: SQL) => sql`(${s}.expires_at < least(now() + ${sessionTtl(s)} - make_interval(secs => ${SESSION_REFRESH_SECONDS}::float8), ${sessionCap(s)}))`;
+const sessionMailboxFresh = (s: SQL) => sql`${s}.created_at > now() - make_interval(days => ${MAILBOX_PROOF_DAYS}::int)`;
+/** The one session a request acts as: the tab's account, else the browser's default, else the first connected slot.
+ *  Enforces both expires_at and the absolute cap from created_at (14d for staff/operators, 90d for regular users) so
+ *  a newly promoted operator's older session cannot outlive the 14-day cap. */
 function activeSession(runtime: Runtime, jar: Jar) {
-  return sql`SELECT s.* FROM nightmail_sessions s WHERE s.token_hash=ANY(${hashes(jar)}::text[]) AND s.issuer=${runtime.config.accountIssuer} AND s.expires_at>now()
+  return sql`SELECT s.* FROM nightmail_sessions s WHERE s.token_hash=ANY(${hashes(jar)}::text[]) AND s.issuer=${runtime.config.accountIssuer}
+    AND s.expires_at>now() AND ${sessionCap(sql`s`)}>now()
     ${jar.selected === null ? sql`` : sql`AND s.user_id=${jar.selected}`}
     ORDER BY (s.user_id=${jar.preferred ?? ''}) DESC, array_position(${hashes(jar)}::text[], s.token_hash) LIMIT 1`;
 }
@@ -160,7 +168,8 @@ function activeSession(runtime: Runtime, jar: Jar) {
 async function connectedAccounts(runtime: Runtime, jar: Jar, db: DbExecutor = runtime.db) {
   if (!jar.slots.length) return { accounts: [] as { slot: number; hash: string; id: string; name: string; email: string | null }[], dead: [] as number[] };
   const { rows } = await db.execute<{ token_hash: string; id: string; name: string; email: string | null }>(sql`SELECT s.token_hash,u.id,u.name,u.email
-    FROM nightmail_sessions s JOIN nightmail_users u ON u.id=s.user_id WHERE s.token_hash=ANY(${hashes(jar)}::text[]) AND s.issuer=${runtime.config.accountIssuer} AND s.expires_at>now()`);
+    FROM nightmail_sessions s JOIN nightmail_users u ON u.id=s.user_id WHERE s.token_hash=ANY(${hashes(jar)}::text[]) AND s.issuer=${runtime.config.accountIssuer}
+      AND s.expires_at>now() AND ${sessionCap(sql`s`)}>now()`);
   const live = new Map(rows.map(row => [row.token_hash, row]));
   const accounts = jar.slots.flatMap(s => { const row = live.get(s.hash); return row ? [{ slot: s.slot, hash: s.hash, id: row.id, name: row.name, email: row.email }] : []; });
   return { accounts, dead: jar.slots.filter(s => !live.has(s.hash)).map(s => s.slot) };
@@ -366,6 +375,8 @@ export async function finishAccountLogin(runtime: Runtime, url: URL, binding: st
           await db.execute(sql`INSERT INTO workspace_members(id,user_id,workspace_id,role) VALUES(${crypto.randomUUID()},${userId},'default','owner')`);
         }
       }
+      // Serialize session writes/TTL choice with set_operator_role (migration 657) before touching nightmail_sessions.
+      await db.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${'operator-sessions:' + userId}, 0))`);
       // Serialize email ownership changes separately from the stable subject. A
       // conflicting address must never transfer somebody else's user or memberships. An address the provider doesn't
       // vouch for (email_verified) never replaces a verified one: support and invitations read that as the person's.
@@ -457,20 +468,7 @@ const clearCookie = (c: Ctx, name: string) => {
   setCookie(c, cookieName(c.env, name), '', cookieOptions(c.env, 0));
   if (cookieValue(c.req.raw.headers, legacyCookieName(c.env, name)) !== null) setCookie(c, legacyCookieName(c.env, name), '', cookieOptions(c.env, 0));
 };
-/** Sliding dashboard session lifetimes (seconds). Regular users: 30d sliding, 90d absolute cap from created_at.
- *  Staff and platform operators: 7d sliding, 14d absolute cap. Extended at most once per 24 hours on activity.
- *  Mailbox proof (account-policy.ts mailboxProven) stays fixed at 7 days from the proving sign-in. */
-export const SESSION_SECONDS = 30 * 86400;
-export const SESSION_MAX_SECONDS = 90 * 86400;
-export const STAFF_SESSION_SECONDS = 7 * 86400;
-export const STAFF_SESSION_MAX_SECONDS = 14 * 86400;
-export const SESSION_REFRESH_SECONDS = 86400;
-
-const sessionPrivileged = (s: SQL) => sql`(${s}.staff OR EXISTS (SELECT 1 FROM platform_operators p WHERE p.user_id=${s}.user_id))`;
-const sessionTtl = (s: SQL) => sql`make_interval(secs => (CASE WHEN ${sessionPrivileged(s)} THEN ${STAFF_SESSION_SECONDS}::int ELSE ${SESSION_SECONDS}::int END)::float8)`;
-const sessionCap = (s: SQL) => sql`(${s}.created_at + make_interval(secs => (CASE WHEN ${sessionPrivileged(s)} THEN ${STAFF_SESSION_MAX_SECONDS}::int ELSE ${SESSION_MAX_SECONDS}::int END)::float8))`;
-const sessionRefreshDue = (s: SQL) => sql`(${s}.expires_at < least(now() + ${sessionTtl(s)} - make_interval(secs => ${SESSION_REFRESH_SECONDS}::float8), ${sessionCap(s)}))`;
-
+export { SESSION_SECONDS, SESSION_MAX_SECONDS, STAFF_SESSION_SECONDS, STAFF_SESSION_MAX_SECONDS, SESSION_REFRESH_SECONDS };
 export type PendingSessionRefresh = { slot: number; token: string; hash: string; userId: string };
 
 /** Moves a browser's pre-rename bane.* session and default-account cookies to nightmail.*, once, without signing it out. */
@@ -496,7 +494,7 @@ export async function accountSessionUser(runtime: Runtime, headers: Headers, req
   const jar = await sessionJar(runtime, headers);
   if (!jar.slots.length) return null;
   const {rows:[user]} = await runtime.db.execute<{id:string;email:string}>(sql`SELECT u.id,u.email FROM (${activeSession(runtime, jar)}) s
-    JOIN nightmail_users u ON u.id=s.user_id ${requireCurrentEmail ? sql`WHERE u.email_verified AND lower(u.email)=lower(s.verified_email)` : sql``}`);
+    JOIN nightmail_users u ON u.id=s.user_id ${requireCurrentEmail ? sql`WHERE u.email_verified AND lower(u.email)=lower(s.verified_email) AND ${sessionMailboxFresh(sql`s`)}` : sql``}`);
   return user ?? null;
 }
 
@@ -504,7 +502,7 @@ export async function accountSessionUser(runtime: Runtime, headers: Headers, req
 export async function accountSessionMailbox(runtime: Runtime, headers: Headers) {
   const jar = await sessionJar(runtime, headers);
   if (!jar.slots.length) return null;
-  const { rows: [row] } = await runtime.db.execute<{ verified_email: string | null }>(sql`SELECT s.verified_email FROM (${activeSession(runtime, jar)}) s`);
+  const { rows: [row] } = await runtime.db.execute<{ verified_email: string | null }>(sql`SELECT s.verified_email FROM (${activeSession(runtime, jar)}) s WHERE ${sessionMailboxFresh(sql`s`)}`);
   return row?.verified_email ?? null;
 }
 
@@ -563,19 +561,14 @@ async function resolveAccountSessionActor(runtime: Runtime, headers: Headers, db
 export async function refreshAccountSession(c: Ctx, pending: PendingSessionRefresh): Promise<void> {
   const runtime = c.env;
   try {
-    const { rows: [updated] } = await runtime.db.execute<{ max_age: number }>(sql`
-      UPDATE nightmail_sessions s
-      SET expires_at = least(now() + ${sessionTtl(sql`s`)}, ${sessionCap(sql`s`)})
-      WHERE s.token_hash = ${pending.hash}
-        AND s.user_id = ${pending.userId}
-        AND s.issuer = ${runtime.config.accountIssuer}
-        AND s.expires_at > now()
-        AND ${sessionRefreshDue(sql`s`)}
-      RETURNING greatest(1, floor(extract(epoch FROM s.expires_at - now()))::int) AS max_age`);
-    if (!updated) return;
+    // refresh_nightmail_session (migration 657) takes the shared operator-sessions lock before updating on a fresh
+    // snapshot, so a concurrent operator promotion cannot be missed by READ COMMITTED subquery evaluation.
+    const { rows: [updated] } = await runtime.db.execute<{ max_age: number | null }>(sql`
+      SELECT refresh_nightmail_session(${pending.hash}, ${pending.userId}, ${runtime.config.accountIssuer}) AS max_age`);
+    if (!updated?.max_age) return;
+    // Re-issue only this session's own slot cookie; never rewrite the default `account` cookie on a background refresh
+    // so an in-flight request cannot overwrite a switch made in another tab (settleDefaultAccount refreshes it if gone).
     setCookie(c, cookieName(runtime, slotName(pending.slot)), pending.token, cookieOptions(runtime, updated.max_age));
-    if (readCookie(runtime, c.req.raw.headers, 'account') === pending.userId)
-      setCookie(c, cookieName(runtime, 'account'), pending.userId, cookieOptions(runtime, updated.max_age));
   } catch (error) {
     const code = transientDatabaseError(error) || databaseConflict(error) ? 'SESSION_REFRESH_SKIPPED' : 'SESSION_REFRESH_FAILED';
     logError(error, { code }, 'warn');

@@ -1,7 +1,7 @@
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql, type SQL } from 'drizzle-orm';
 import { agentCredentialRefusal, lasting } from '../../core/access.js';
-import { ApiError, denied, errors } from '../../core/errors.js';
+import { ApiError, denied, errors, receivedMailRefusal, requiredOf } from '../../core/errors.js';
 import { budgetedRead, digest, id, randomSecret, readLimit, readLimitNote, json, response } from '../../core/http.js';
 import type { App, Ctx, DbExecutor, MailboxAccess } from '../../core/types.js';
 import { buildBoundedPageJson, PAGE_MAX_BYTES, withBoundedRead } from '../../core/read-bounds.js';
@@ -98,8 +98,8 @@ const Message = z.object({
   storedAt: z.string().describe(`When the write that stored it in ${productName} committed, on the clock servedAt uses.`),
   processingMs: z.number().int().nullable().describe(`Milliseconds from the receipt reaching ${productName} to storedAt: fetching, parsing, routing and storing the message. Null for mail that came another way (simulated, sent, copied).`),
   read: z.boolean(),
-  flags:z.array(z.enum(flagNames)), labels:z.array(z.string()), folders:z.array(Location.extend({folder:LegacyRole})), additionalFolders:z.array(Location), modseq:z.string(),
-  uid:z.number().nullable(), uidValidity:z.number().nullable(),
+  flags:z.array(z.enum(flagNames)), labels:z.array(z.string()), folders:z.array(Location.extend({folder:LegacyRole})).describe('Empty for sender-domain-limited API keys, which cannot read folders.'), additionalFolders:z.array(Location).describe('Empty for sender-domain-limited API keys.'), modseq:z.string().describe('Inbox change sequence of this message ("0" for sender-domain-limited API keys, which cannot read folders or changes).'),
+  uid:z.number().nullable().describe('Folder UID when listing a folder; null otherwise (and always null for sender-domain-limited API keys).'), uidValidity:z.number().nullable().describe('Folder UIDVALIDITY when listing a folder; null otherwise (and always null for sender-domain-limited API keys).'),
   junk: z.boolean().describe('SES judged this message spam.'),
   held: z.enum(['quota', 'expired']).nullable().describe('null when delivered; quota or expired when stored but held.'),
   attachmentCount: z.number(),
@@ -206,20 +206,27 @@ const inboxViewFor = (v: MailboxAccess) => v.domains
       WHERE l.mailbox_id=b.id AND l.held_reason IS NULL AND ${addressedToDomains(v.domains, sql`m.id`)}))`
   : sql`inbox_view(b)`;
 const isDomainScoped = (v: MailboxAccess) => Boolean(v.domains);
+const locationsFor = (v: MailboxAccess) => v.domains ? sql`'[]'::jsonb` : locations;
+const needsMessageBudget = (v: MailboxAccess, q: { subjectContains?: string; from?: string; unread?: string; flagged?: string }) =>
+  Boolean(v.domains || q.subjectContains || q.from || q.unread || q.flagged);
+function assertInboxMessagesQuery(c: Ctx, v: MailboxAccess, folder: string | undefined) {
+  if (v.domains && folder !== undefined)
+    throw receivedMailRefusal('UNRESTRICTED_KEY_REQUIRED', c.get('actor'), requiredOf(c), new URL(c.env.config.publicUrl).origin);
+}
 type FileRow = { id: string; filename: string; content_type: string; size_bytes: number; bucket: string; storage_key: string };
 type Row = {
   id: string; thread_id: string; inbox_seq: string; from_name: string | null; from_address: string; to: MailAddress[]; to_count: number; subject: string; received_at: string; stored_at: string; processing_ms: number | null;
   direction:'inbound'|'outbound'; flags:number; labels:string[]; folders:z.infer<typeof Location>[]; modseq:string; uid:number|null; uid_validity:number|null; read: boolean; spam: boolean; held_reason: 'expired' | 'quota' | null; attachment_count: number; verdicts: Verdicts; html: string | null; text: string | null;
   region: string; binding: ReadyConnection | null; files: FileRow[]; candidate_count?: number;
 };
-function project(row: Row, extract?: string) {
+function project(row: Row, extract?: string, hideFolders = false) {
   const p = visibleMail(row.text == null ? null : sealStopTokens(row.text), row.html == null ? null : sealStopTokens(row.html), extract);
   const clean=(s:string)=>{const out=displayText(s);if(out!==s)p.hiddenContent=true;return out;};
   const name=row.from_name===null?null:clean(row.from_name),subject=sealStopTokens(clean(row.subject)),to=row.to.map(a=>({...a,name:a.name===null?null:clean(a.name)}));
   return {
     message: {
       id: row.id, threadId: row.thread_id, cursor: String(row.inbox_seq ?? 0), from: { name, address: row.from_address }, to, toCount: Math.max(to.length, row.to_count ?? 0),
-      uid:row.uid??null, uidValidity:row.uid_validity??null, folders:row.folders.flatMap(f=>isLegacyRole(f.folder)?[{...f,folder:f.folder}]:[]), additionalFolders:row.folders.filter(f=>!isLegacyRole(f.folder)), modseq:row.modseq, flags:flagsOf(row.flags), labels:row.labels,
+      uid:hideFolders?null:row.uid??null, uidValidity:hideFolders?null:row.uid_validity??null, folders:hideFolders?[]:row.folders.flatMap(f=>isLegacyRole(f.folder)?[{...f,folder:f.folder}]:[]), additionalFolders:hideFolders?[]:row.folders.filter(f=>!isLegacyRole(f.folder)), modseq:hideFolders?'0':row.modseq, flags:flagsOf(row.flags), labels:row.labels,
       subject, snippet: p.text.slice(0, 240), receivedAt: new Date(row.received_at).toISOString(), storedAt: new Date(row.stored_at).toISOString(), processingMs: row.processing_ms, read: row.read, junk: row.spam, held: row.held_reason,
       attachmentCount: row.attachment_count, auth: { spf: row.verdicts.spf, dkim: row.verdicts.dkim, dmarc: row.verdicts.dmarc }, simulated: row.verdicts.simulated === true,
       hiddenContent: p.hiddenContent, extract: p.extract,
@@ -431,12 +438,13 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
   const INBOX_MESSAGES_READ = 5;
   app.openapi(createRoute({
     ...meta, method: 'get', path: messages, operationId: 'listInboxMessages', summary: 'List or wait for inbox messages',
-    description: 'Oldest first, in commit order. Without after, the page starts at the first message, so mail that arrived before the call is included. With wait, the call holds until a matching message arrives or the time runs out, and answers as soon as the message is stored; pass the returned cursor as after on the next call (the query also takes it as cursor; after and cursor with different values is 422 VALIDATION_FAILED). Pages are also bounded by response size and may return fewer than limit messages while hasMore is true; to returns at most 20 addresses with the total in toCount. Junk, unverified and held mail never wake a waiter: list them with include=held. Each waited second counts as one request against the key’s per-minute budget. Filtered queries: ' + readLimitNote(INBOX_MESSAGES_READ),
+    description: 'Oldest first, in commit order. Without after, the page starts at the first message, so mail that arrived before the call is included. With wait, the call holds until a matching message arrives or the time runs out, and answers as soon as the message is stored; pass the returned cursor as after on the next call (the query also takes it as cursor; after and cursor with different values is 422 VALIDATION_FAILED). Pages are also bounded by response size and may return fewer than limit messages while hasMore is true; to returns at most 20 addresses with the total in toCount. Junk, unverified and held mail never wake a waiter: list them with include=held. Each waited second counts as one request against the key’s per-minute budget. Sender-domain-limited keys cannot pass folder (403 UNRESTRICTED_KEY_REQUIRED) and receive empty folders and modseq "0". Filtered queries and domain-limited reads: ' + readLimitNote(INBOX_MESSAGES_READ),
     request: { params, query },
     responses: { 200: response(z.object({ data: z.array(Message), cursor: z.string().describe('Pass as after on the next call; unchanged when data is empty.'), hasMore: z.boolean(),
       servedAt: z.string().describe('When this page was read, on the clock storedAt uses: servedAt minus a message’s storedAt is how long it took to reach you after it was stored.') }).openapi('InboxMessagePage')), ...errors },
   }), async c => {
     const v = access(c, 'read'), query = c.req.valid('query'), { id } = c.req.valid('param');
+    assertInboxMessagesQuery(c, v, query.folder);
     // cursor is the response's name for the value after takes, so a client may send it back by that name. It is read here,
     // not declared: MCP already names after as cursor (src/mcp/catalog.ts), and only one of the two may say where the page starts.
     const after = c.req.query('after'), cursor = c.req.query('cursor');
@@ -446,7 +454,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
     if (q.wait) await reservePolls(c, v.workspaceId, v.keyId, q.wait);
     const addrCap = INBOUND_ADDRESS_PAGE_LIMIT;
     const seqCol = q.folder ? sql`e.uid` : sql`l.inbox_seq`;
-    const filtered = Boolean(q.subjectContains || q.from || q.unread || q.flagged);
+    const filtered = needsMessageBudget(v, q);
     const fromAddr = q.from?.toLowerCase();
     // Exact from_address uses mail_messages_search GIN via plainto_tsquery as a sound candidate prefilter
     // before exact equality confirms the sender (never drops a true match, never returns body-only hits).
@@ -462,7 +470,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
             m.subject, m.received_at, ${stored}, ((m.spam AND NOT 'guard-allowed'=ANY(l.labels)) OR 'spam'=ANY(l.labels)) AS spam, m.attachment_count,
             jsonb_strip_nulls(jsonb_build_object('spf', m.verdicts->'spf', 'dkim', m.verdicts->'dkim', 'dmarc', m.verdicts->'dmarc', 'simulated', m.verdicts->'simulated')) AS verdicts,
             left(m.text, 32768) AS text, left(m.html, 32768) AS html,
-            ${seqCol} AS sort_seq, ${seqCol}::text AS inbox_seq, l.read, l.held_reason, l.modseq::text, l.flags, l.labels, ${locations} AS folders,
+            ${seqCol} AS sort_seq, ${seqCol}::text AS inbox_seq, l.read, l.held_reason, l.modseq::text, l.flags, l.labels, ${locationsFor(v)} AS folders,
             ${q.folder ? sql`e.uid::float8 uid, f.uid_validity::float8 uid_validity` : sql`NULL::float8 uid, NULL::float8 uid_validity`}
           FROM mailbox_messages l ${q.folder ? sql`JOIN inbox_entries e ON e.inbox_id=l.mailbox_id AND e.message_id=l.message_id AND e.role=${q.folder} JOIN inbox_folders f USING(inbox_id,role)` : sql``}
           JOIN mail_messages m ON m.id=l.message_id AND m.workspace_id=b.workspace_id
@@ -500,7 +508,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
     if (!rows.length) throw absent();
     const present = rows.filter(r => r.id);
     const candidateCount = present[0]?.candidate_count ?? present.length;
-    const projected = present.slice(0, q.limit).map(r => project(r, q.extract).message);
+    const projected = present.slice(0, q.limit).map(r => project(r, q.extract, isDomainScoped(v)).message);
     const fitted = fitPageByBytes(projected, candidateCount > projected.length, PAGE_MAX_BYTES, 256);
     return c.json({ data: fitted.items, cursor: fitted.items.at(-1)?.cursor ?? q.after, hasMore: fitted.hasMore, servedAt: present[0]?.read_at ?? new Date().toISOString() }, 200);
   });
@@ -517,13 +525,13 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
           ${sliceJsonbArray(sql`m."to"`, storeCap)} AS "to", ${messageFieldCount(sql`m."to"`, sql`m.verdicts`, 'toCount')} AS to_count,
           m.subject, m.received_at, ${stored}, m.attachment_count, m.text, m.html, m.region,
           jsonb_strip_nulls(jsonb_build_object('spf', m.verdicts->'spf', 'dkim', m.verdicts->'dkim', 'dmarc', m.verdicts->'dmarc', 'virus', m.verdicts->'virus', 'simulated', m.verdicts->'simulated')) AS verdicts,
-          ((m.spam AND NOT 'guard-allowed'=ANY(l.labels)) OR 'spam'=ANY(l.labels)) AS spam, l.read, l.inbox_seq::text, l.held_reason, l.modseq::text, l.flags, l.labels, ${locations} AS folders,
+          ((m.spam AND NOT 'guard-allowed'=ANY(l.labels)) OR 'spam'=ANY(l.labels)) AS spam, l.read, l.inbox_seq::text, l.held_reason, l.modseq::text, l.flags, l.labels, ${locationsFor(v)} AS folders,
           ${c.env.config.multiTenant ? storageBinding(v.workspaceId, sql`m.region`, sql`m.raw_bucket`) : sql`NULL`} AS binding,
           coalesce((SELECT jsonb_agg(a ORDER BY id) FROM mail_attachments a WHERE a.workspace_id=b.workspace_id AND a.message_id=m.id), '[]') AS files
         FROM mailboxes b JOIN mailbox_messages l ON l.mailbox_id=b.id JOIN mail_messages m ON m.id=l.message_id AND m.workspace_id=b.workspace_id
         WHERE ${visible(v)} AND b.id=${id} AND m.id=${messageId} ${domainMessageFilter(v)}`)).rows[0];
       if (!r) throw absent();
-      const { message, text } = project(r, q.extract), first = r.files[0], scanned = (r.verdicts.virus??(r.direction==='outbound'?'PASS':null)) === 'PASS';
+      const { message, text } = project(r, q.extract, isDomainScoped(v)), first = r.files[0], scanned = (r.verdicts.virus??(r.direction==='outbound'?'PASS':null)) === 'PASS';
       if(r.files.some(f=>displayText(f.filename)!==f.filename))message.hiddenContent=true;
       if (r.files.some(f => f.bucket !== first!.bucket)) throw absent();
       // One S3 client for every link; R2 links are Nightmail-signed and need no client or query.

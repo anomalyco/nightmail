@@ -355,6 +355,8 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
     // (public-stats.ts) its minute, and a linked campaign image (src/sending/linked-images.ts) its year; everything else is no-store.
     const publicDoc = c.res.headers.get('cache-control')?.startsWith('public, ') && (c.req.method === 'GET' && c.res.status === 200 && /^\/(?:openapi\.json|llms\.txt|docs\.md|docs\/(?:operations|tags)\/|v1\/public\/signups$)/.test(c.req.path)
       || ['GET', 'HEAD'].includes(c.req.method) && [200, 304].includes(c.res.status) && c.req.path.startsWith('/i/'));
+    const pendingRefresh = c.get('pendingSessionRefresh');
+    if (pendingRefresh && !publicDoc && c.req.method !== 'OPTIONS' && !c.error && c.finalized && c.res.status < 400) await pendingRefresh();
     c.header('x-request-id', requestId); if (!publicDoc && !c.res.headers.get('cache-control')?.includes('no-store')) c.header('cache-control','no-store');
     for (const [name, value] of Object.entries(SECURITY_HEADERS)) if (!c.res.headers.has(name)) c.header(name, value);
     const timings = c.get('serverTimings');

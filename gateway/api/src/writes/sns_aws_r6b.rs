@@ -142,7 +142,9 @@ static DNS_SESSION: Statement = Statement::write(
     "write_w2f_dns_session",
     &[Type::TEXT_ARRAY, Type::TEXT, Type::TEXT, Type::TEXT],
     "SELECT u.id FROM (SELECT s.* FROM nightmail_sessions s \
-       WHERE s.token_hash = ANY($1::text[]) AND s.issuer = $2 AND s.expires_at > now() AND s.user_id = $3 \
+       WHERE s.token_hash = ANY($1::text[]) AND s.issuer = $2 AND s.expires_at > now() \
+         AND s.created_at + make_interval(secs => (CASE WHEN s.staff OR EXISTS (SELECT 1 FROM platform_operators p WHERE p.user_id = s.user_id) THEN 1209600 ELSE 7776000 END)::float8) > now() \
+         AND s.user_id = $3 \
        ORDER BY (s.user_id = $4) DESC, array_position($1::text[], s.token_hash) LIMIT 1) s \
      JOIN nightmail_users u ON u.id = s.user_id",
 );

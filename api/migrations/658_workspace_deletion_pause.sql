@@ -1,5 +1,31 @@
 SET LOCAL lock_timeout='2s';
 
+-- Durable ledger of sponsored workspace creations (no FK to workspaces, and keyed by id rather than workspace_id so
+-- a hard purge within 30 days cannot reset the rolling 30-day workspace creation cap in src/auth/workspaces.ts).
+CREATE TABLE IF NOT EXISTS workspace_creations (
+  id text PRIMARY KEY,
+  sponsor_id text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS workspace_creations_sponsor_at ON workspace_creations (sponsor_id, created_at DESC);
+INSERT INTO workspace_creations (id, sponsor_id, created_at)
+  SELECT w.id, w.quota_sponsor, w.created_at FROM workspaces w
+  WHERE w.quota_sponsor IS NOT NULL AND w.created_at > now() - interval '30 days'
+  ON CONFLICT (id) DO NOTHING;
+
+-- Dispatch-claim fence against a concurrent requestWorkspaceDeletion (which holds workspaces FOR NO KEY UPDATE).
+-- Takes FOR SHARE SKIP LOCKED on the workspace row so it never blocks or deadlocks with governance/operator writes;
+-- if the row is locked or gone, returns true so the caller leaves the email queued. Otherwise checks
+-- workspace_deletion_requests in a separate statement, getting a fresh READ COMMITTED snapshot after the lock.
+CREATE OR REPLACE FUNCTION workspace_deletion_pending(wid text) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+  PERFORM 1 FROM workspaces w WHERE w.id = wid FOR SHARE SKIP LOCKED;
+  IF NOT FOUND THEN
+    RETURN true;
+  END IF;
+  RETURN EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = wid);
+END $$;
+
 -- Pause Hosted sending (direct/batch sends, scheduled releases, campaign launches and campaign releases,
 -- shared and BYO alike) while a workspace has an open workspace_deletion_requests row, without setting
 -- provider_connections.paused_at (which would hold sibling workspaces via hosted_sponsor_hold, trigger
@@ -64,6 +90,11 @@ BEGIN
     IF stage='release' THEN
       IF mx THEN
         h := (SELECT allowance FROM hosted_allowance(wid,CASE WHEN sim THEN 0 ELSE 1 END,0,(req->'caps'->>'firstWeek')::int,NULL,NULL,(req->>'headroom')::numeric));
+        -- BYO (or unconnected) workspaces get no row from hosted_allowance, so share-lock workspaces here to
+        -- serialize with requestWorkspaceDeletion's FOR NO KEY UPDATE before the fresh-snapshot check below.
+        IF h IS NULL AND req->>'locks' IS DISTINCT FROM 'none' THEN
+          PERFORM 1 FROM workspaces w WHERE w.id=wid FOR SHARE;
+        END IF;
         IF EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id=wid) THEN
           d := jsonb_build_object('code','HOSTED_SENDING_PAUSED','reason',coalesce(h->>'pauseReason',
             (SELECT pc.pause_reason FROM provider_connections pc WHERE pc.workspace_id=wid AND pc.paused_at IS NOT NULL LIMIT 1),
@@ -103,6 +134,9 @@ BEGIN
     IF s.default_region IS NULL THEN d := jsonb_build_object('code','REGION_SETTINGS_NOT_INITIALIZED'); EXIT decide; END IF;
     IF mx AND stage<>'prepare' THEN
       h := (SELECT allowance FROM hosted_allowance(wid,cost,marketing,(req->'caps'->>'firstWeek')::int,NULL,NULL,(req->>'headroom')::numeric));
+      IF h IS NULL AND req->>'locks' IS DISTINCT FROM 'none' THEN
+        PERFORM 1 FROM workspaces w WHERE w.id=wid FOR SHARE;
+      END IF;
       IF EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id=wid) THEN
         d := jsonb_build_object('code','HOSTED_SENDING_PAUSED','reason',coalesce(h->>'pauseReason',
           (SELECT pc.pause_reason FROM provider_connections pc WHERE pc.workspace_id=wid AND pc.paused_at IS NOT NULL LIMIT 1),

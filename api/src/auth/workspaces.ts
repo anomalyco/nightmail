@@ -116,6 +116,8 @@ export async function insertOwnedWorkspace(db: DbExecutor, userId: string, name:
     SELECT id, ${id('install')}, ${region}, ${JSON.stringify([region])}::jsonb FROM created
   ), owner AS (
     INSERT INTO workspace_members(id, workspace_id, user_id, role) SELECT ${id('mem')}, id, ${userId}, 'owner' FROM created
+  ), creation_log AS (
+    INSERT INTO workspace_creations(id, sponsor_id) SELECT id, ${userId} FROM created ON CONFLICT (id) DO NOTHING
   )${audit ? sql`, audit AS (${auditInsert(audit, { action: 'workspace.create', workspaceId: sql`created.id`, ...(auditEvent?.userId !== undefined ? { userId: auditEvent.userId } : {}), target: { type: 'workspace', id: sql`created.id` }, after: { name, region }, ...(auditEvent?.details ? { details: auditEvent.details } : {}) }, { from: sql`created` })})` : sql``}
   SELECT id, name, slug FROM created`);
   const row = result.rows[0];
@@ -153,14 +155,28 @@ export const hostedCreateEligibilityQuery = (userId: string | SQL) => sql`SELECT
     WHERE m.user_id = ${userId} AND m.role = 'owner' AND w.quota_sponsor = ${userId}
       AND EXISTS (SELECT 1 FROM billing_payment_attempts pa
         WHERE pa.workspace_id = w.id AND pa.status = 'succeeded'
-          AND pa.kind IN ('checkout', 'saved_card', 'recharge') AND pa.amount_uc > pa.refunded_uc)
+          AND pa.kind IN ('checkout', 'saved_card', 'recharge') AND pa.amount_uc > pa.refunded_uc
+          AND (pa.card_fingerprint IS NULL OR NOT EXISTS (
+            SELECT 1 FROM billing_blocked_cards bc WHERE bc.fingerprint = pa.card_fingerprint)))
+      -- Durable dispute and fraud-warning checks (recharge_disabled_reason alone clears when a new card is saved).
+      AND NOT EXISTS (SELECT 1 FROM billing_ledger d
+        WHERE d.workspace_id = w.id AND d.kind = 'dispute' AND d.paid_uc <> 0
+          AND NOT EXISTS (SELECT 1 FROM billing_ledger r
+            WHERE r.kind = 'dispute_reversal' AND r.source_id = d.source_id))
+      AND NOT EXISTS (SELECT 1 FROM billing_payment_attempts fp
+        JOIN billing_blocked_cards bc ON bc.fingerprint = fp.card_fingerprint AND bc.reason = 'early_fraud_warning'
+        WHERE fp.workspace_id = w.id)
       AND NOT EXISTS (SELECT 1 FROM billing_accounts ba
         WHERE ba.workspace_id = w.id AND ba.recharge_disabled_reason IN ('dispute', 'early_fraud_warning'))) AS paid,
   EXISTS (SELECT 1 FROM (${hostedCountedWorkspaces(userId)}) r
     LEFT JOIN sender_standing s ON s.workspace_id = r.id
     LEFT JOIN provider_connections pc ON pc.workspace_id = r.id AND pc.kind = 'shared'
     WHERE s.step IN ('restrict', 'pause') OR s.pause_kind IS NOT NULL OR coalesce(s.marketing_hold, false) OR pc.paused_at IS NOT NULL OR pc.marketing_held_at IS NOT NULL OR hosted_sponsor_hold(r.id) IS NOT NULL) AS held,
-  (SELECT count(*)::int FROM workspaces w WHERE w.quota_sponsor = ${userId} AND w.created_at > now() - interval '30 days') AS "recentCreated"`;
+  (SELECT count(*)::int FROM (
+    SELECT w.id FROM workspaces w WHERE w.quota_sponsor = ${userId} AND w.created_at > now() - interval '30 days'
+    UNION
+    SELECT wc.id FROM workspace_creations wc WHERE wc.sponsor_id = ${userId} AND wc.created_at > now() - interval '30 days'
+  ) rc) AS "recentCreated"`;
 
 function hostedCreateRefusal(state: HostedCreateEligibility | undefined): string | null {
   if (!state) return `You already own ${maxHostedOwnedWorkspaces} workspaces, the most one account can have.`;
@@ -176,19 +192,51 @@ function hostedCreateRefusal(state: HostedCreateEligibility | undefined): string
   return null;
 }
 
-/** Prevents cancelling a deletion request from pushing a non-staff owner or sponsor over their active workspace cap
- *  after they already created a replacement workspace. Called inside the cancel transaction after deleting the open
- *  request row (so `owned` includes the restored workspace; throwing rolls back the delete). Caller holds FOR UPDATE
- *  on each user row in userIds. */
-async function assertCanRestoreWorkspace(db: DbExecutor, callerId: string, userIds: readonly string[]) {
-  const { rows } = await db.execute<HostedCreateEligibility & { uid: string; isOperator: boolean }>(sql`SELECT target_user.id AS uid, e.*,
-    EXISTS (SELECT 1 FROM platform_operators p WHERE p.user_id = target_user.id) AS "isOperator"
-    FROM unnest(${sql.param([...userIds])}::text[]) AS target_user(id)
+/** Serializes workspace-cap checks (createWorkspace, operatorCreateWorkspaceForUser, cancelWorkspaceDeletionRequest)
+ *  without locking nightmail_users, so it never deadlocks with FK FOR KEY SHARE checks (e.g. invitation creation) or
+ *  session/dispatch locks. Ordered by lock hash (OFFSET 0 prevents evaluating pg_advisory_xact_lock before sorting). */
+export async function lockWorkspaceCaps(db: DbExecutor, userIds: readonly string[]) {
+  const unique = [...new Set(userIds)];
+  if (!unique.length) return;
+  await db.execute(sql`SELECT pg_advisory_xact_lock(h) FROM (
+    SELECT hashtextextended('workspace-cap:' || uid, 0) AS h FROM unnest(${sql.param(unique)}::text[]) AS uid ORDER BY 1 OFFSET 0
+  ) ordered`);
+}
+
+/** Prevents cancelling a deletion request from pushing any owner (including co-owners) or the quota sponsor over their
+ *  active workspace cap after a replacement workspace was created. Called inside the cancel transaction after locking
+ *  the workspace row (FOR NO KEY UPDATE) and deleting the open request row (so counts include the restored workspace;
+ *  throwing rolls back the delete). Staff exemption is evaluated per account, never inherited from a staff caller. */
+async function assertCanRestoreWorkspace(db: DbExecutor, workspaceId: string, callerId: string, callerIsStaff: boolean) {
+  // Statement 1: collect every owner plus the quota sponsor (stable under workspaces FOR NO KEY UPDATE) and acquire
+  // their workspace-cap advisory locks in hash order.
+  const { rows: affected } = await db.execute<{ uid: string }>(sql`SELECT ordered.uid, pg_advisory_xact_lock(ordered.h) AS locked FROM (
+    SELECT uid, hashtextextended('workspace-cap:' || uid, 0) AS h FROM (
+      SELECT m.user_id AS uid FROM workspace_members m WHERE m.workspace_id = ${workspaceId} AND m.role = 'owner'
+      UNION
+      SELECT w.quota_sponsor AS uid FROM workspaces w WHERE w.id = ${workspaceId} AND w.quota_sponsor IS NOT NULL
+    ) ids ORDER BY 2 OFFSET 0
+  ) ordered`);
+  const userIds = affected.map(r => r.uid);
+  if (!userIds.length) return;
+  // Statement 2: fresh READ COMMITTED snapshot taken after all advisory locks are held.
+  const { rows } = await db.execute<HostedCreateEligibility & { uid: string; isOperator: boolean; ownedOnly: number }>(sql`
+    SELECT target_user.id AS uid, e.*,
+      EXISTS (SELECT 1 FROM platform_operators p WHERE p.user_id = target_user.id) AS "isOperator",
+      (SELECT count(*)::int FROM workspace_members m
+        WHERE m.user_id = target_user.id AND m.role = 'owner'
+          AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = m.workspace_id)) AS "ownedOnly"
+    FROM unnest(${sql.param(userIds)}::text[]) AS target_user(id)
     CROSS JOIN LATERAL (${hostedCreateEligibilityQuery(sql`target_user.id`)}) e`);
   for (const state of rows) {
-    const cap = state.uid !== callerId && state.isOperator ? maxOwnedWorkspaces : hostedWorkspaceCap(state);
-    if (state.owned > cap)
-      throw new ApiError(409, 'WORKSPACE_LIMIT', `You already have ${cap} active workspaces, the most this account can have. Request deletion of another workspace before cancelling this request.`);
+    const isStaffAccount = state.uid === callerId ? callerIsStaff : state.isOperator;
+    const cap = isStaffAccount ? maxOwnedWorkspaces : hostedWorkspaceCap(state);
+    const count = isStaffAccount ? state.ownedOnly : state.owned;
+    if (count > cap) {
+      throw new ApiError(409, 'WORKSPACE_LIMIT', state.uid === callerId
+        ? `You already have ${cap} active workspaces, the most this account can have. Request deletion of another workspace before cancelling this request.`
+        : `An owner or sponsor of this workspace already has ${cap} active workspaces, the most that account can have. Request deletion of another workspace before cancelling this request.`);
+    }
   }
 }
 
@@ -277,8 +325,9 @@ export function registerWorkspaces(app: App) {
     request: { body: json(z.object({ name: z.string().trim().min(1).max(120) }).strict()) }, responses: { 201: response(Workspace), ...errors } }), async c => {
     const a = dashboardSession(c), { name } = c.req.valid('json'), policy = await accountSessionPolicy(c.env, c.req.raw.headers);
     const created = await c.env.db.transaction(async db => {
-      // Lock the user so concurrent creates (and deletion cancellations) count each other's workspaces.
-      const [user] = await db.select({id:baneUsers.id}).from(baneUsers).where(eq(baneUsers.id,a.userId)).for('update');
+      // Serialize concurrent creates and deletion cancellations via advisory lock (no nightmail_users row lock).
+      await lockWorkspaceCaps(db, [a.userId]);
+      const [user] = await db.select({id:baneUsers.id}).from(baneUsers).where(eq(baneUsers.id,a.userId));
       const hostedNonStaff = c.env.config.multiTenant && policy?.staff !== true;
       let cap = maxOwnedWorkspaces;
       if (!c.env.config.multiTenant) {

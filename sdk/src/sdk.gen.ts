@@ -5162,7 +5162,7 @@ export const simulateInboxMessage = <ThrowOnError extends boolean = false>(optio
 /**
  * List or wait for inbox messages
  *
- * Oldest first, in commit order. Without after, the page starts at the first message, so mail that arrived before the call is included. With wait, the call holds until a matching message arrives or the time runs out, and answers as soon as the message is stored; pass the returned cursor as after on the next call (the query also takes it as cursor; after and cursor with different values is 422 VALIDATION_FAILED). Pages are also bounded by response size and may return fewer than limit messages while hasMore is true; to returns at most 20 addresses with the total in toCount. Junk, unverified and held mail never wake a waiter: list them with include=held. Each waited second counts as one request against the key’s per-minute budget. Filtered queries: Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.
+ * Oldest first, in commit order. Without after, the page starts at the first message, so mail that arrived before the call is included. With wait, the call holds until a matching message arrives or the time runs out, and answers as soon as the message is stored; pass the returned cursor as after on the next call (the query also takes it as cursor; after and cursor with different values is 422 VALIDATION_FAILED). Pages are also bounded by response size and may return fewer than limit messages while hasMore is true; to returns at most 20 addresses with the total in toCount. Junk, unverified and held mail never wake a waiter: list them with include=held. Each waited second counts as one request against the key’s per-minute budget. Sender-domain-limited keys cannot pass folder (403 UNRESTRICTED_KEY_REQUIRED) and receive empty folders and modseq "0". Filtered queries and domain-limited reads: Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.
  */
 export const listInboxMessages = <ThrowOnError extends boolean = false>(options: Options<ListInboxMessagesData, ThrowOnError>): RequestResult<ListInboxMessagesResponses, ListInboxMessagesErrors, ThrowOnError> => (options.client ?? client).get<ListInboxMessagesResponses, ListInboxMessagesErrors, ThrowOnError>({
     security: [
@@ -6327,7 +6327,7 @@ export const listInboundWebhookDeliveries = <ThrowOnError extends boolean = fals
 /**
  * Cancel the workspace deletion request
  *
- * Owner only. Cancels an open deletion request and resumes sending (any separate abuse or operator pause stays in place). Refused with 409 WORKSPACE_LIMIT if restoring the workspace would exceed the active workspace cap.
+ * Owner only. Cancels an open deletion request and resumes sending (any separate abuse or operator pause stays in place). Refused with 409 WORKSPACE_LIMIT if restoring the workspace would exceed any owner’s or the sponsor’s active workspace cap.
  */
 export const cancelWorkspaceDeletionRequest = <ThrowOnError extends boolean = false>(options?: Options<CancelWorkspaceDeletionRequestData, ThrowOnError>): RequestResult<CancelWorkspaceDeletionRequestResponses, CancelWorkspaceDeletionRequestErrors, ThrowOnError> => (options?.client ?? client).delete<CancelWorkspaceDeletionRequestResponses, CancelWorkspaceDeletionRequestErrors, ThrowOnError>({
     security: [{

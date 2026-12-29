@@ -5816,6 +5816,9 @@ export type InboxMessage = {
     read: boolean;
     flags: Array<'flagged' | 'answered' | 'draft' | 'forwarded' | 'junk' | 'notJunk' | 'mdnSent'>;
     labels: Array<string>;
+    /**
+     * Empty for sender-domain-limited API keys, which cannot read folders.
+     */
     folders: Array<{
         folder: 'inbox' | 'sent' | 'junk' | 'archive' | 'trash';
         uid: number;
@@ -5823,6 +5826,9 @@ export type InboxMessage = {
         modseq: string;
         deleted: boolean;
     }>;
+    /**
+     * Empty for sender-domain-limited API keys.
+     */
     additionalFolders: Array<{
         /**
          * Stable folder locator: a built-in role or a custom folder ID.
@@ -5833,8 +5839,17 @@ export type InboxMessage = {
         modseq: string;
         deleted: boolean;
     }>;
+    /**
+     * Inbox change sequence of this message ("0" for sender-domain-limited API keys, which cannot read folders or changes).
+     */
     modseq: string;
+    /**
+     * Folder UID when listing a folder; null otherwise (and always null for sender-domain-limited API keys).
+     */
     uid: number | null;
+    /**
+     * Folder UIDVALIDITY when listing a folder; null otherwise (and always null for sender-domain-limited API keys).
+     */
     uidValidity: number | null;
     /**
      * SES judged this message spam.

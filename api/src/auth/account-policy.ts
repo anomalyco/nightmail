@@ -62,6 +62,14 @@ export function githubVerifiedAddress(acr: unknown, upstream: ProviderIdentity |
 
 /** How long a sign-in's proof of the mailbox (provenMailbox) lets email speak for the account. */
 export const MAILBOX_PROOF_DAYS = 7;
+/** Sliding dashboard session lifetimes (seconds). Regular users: 30d sliding, 90d absolute cap from created_at.
+ *  Staff and platform operators: 7d sliding, 14d absolute cap. Extended at most once per 24 hours on activity.
+ *  Mirrored in migration 657 (set_operator_role, refresh_nightmail_session) and gateway/api/src/writes/sns_aws_r6b.rs. */
+export const SESSION_SECONDS = 30 * 86400;
+export const SESSION_MAX_SECONDS = 90 * 86400;
+export const STAFF_SESSION_SECONDS = 7 * 86400;
+export const STAFF_SESSION_MAX_SECONDS = 14 * 86400;
+export const SESSION_REFRESH_SECONDS = 86400;
 /** A user's email when it is verified, else null: the only address anything sends to or vouches for as the person's. An
  *  unverified one is what a sign-in asserted without its provider vouching for it, and may be anyone's. */
 export const verifiedUserEmail = (userId: SQL) => sql`(SELECT email FROM nightmail_users WHERE id = ${userId} AND email_verified)`;
