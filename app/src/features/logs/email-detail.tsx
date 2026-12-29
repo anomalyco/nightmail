@@ -208,7 +208,7 @@ const eventCopy: Record<string, [name: string, meaning: string]> = {
   delivery_delay: ['Delayed', 'The recipient’s server put it off; SES keeps retrying.'],
   open: ['Opened', 'The recipient opened it with images on.'],
   click: ['Clicked', ''],
-  suppressed: ['Suppressed', 'Not sent: the address is suppressed after an earlier bounce or complaint.'],
+  suppressed: ['Suppressed', 'Not sent: the address is suppressed.'],
   canceled: ['Canceled', ''],
   subscription: ['Subscription', 'The recipient changed their subscription from this email.'],
 }

@@ -23546,7 +23546,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
           || (method === 'post' && createKeyRoute(concrete))) routes.set(op.operationId, concrete);
       }
       const expires = ['sendEmail', 'sendEmailBatch', 'testCampaign', 'sendDomainTestEmail', 'createInboundThread', 'replyToInboundThread'];
-      const kept = ['createAgentToken', 'createApiKey', 'updateApiKey', 'createContact', 'createContactList', 'createNewsletter', 'createSegment', 'createTopic', 'previewContactImport', 'planAudienceMutation', 'createCampaignTemplate',
+      const kept = ['createAgentToken', 'createApiKey', 'updateApiKey', 'createContact', 'createContactList', 'createNewsletter', 'createSegment', 'createTopic', 'addSuppressions', 'previewContactImport', 'planAudienceMutation', 'createCampaignTemplate',
         'uploadTemplateAsset', 'importTemplateImage', 'uploadAttachment', 'uploadAttachmentBytes', 'createCampaign', 'sendCampaign', 'scheduleCampaign', 'cancelCampaign', 'createWebhook',
         'createRoute', 'createRuleFromRecipe', 'createEndpoint', 'createInboxConnection', 'createInbox', 'createInboxFolder', 'createInboxAppPassword', 'createInboundSubdomain', 'createInboundAddress', 'createInboundWebhook',
         'createWorkspace', 'createWorkspaceInvitation', 'inviteWorkspaceMember', 'sendFeedback', 'createBillingTopUp', 'createBillingTopUpLink',
@@ -41054,6 +41054,251 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
           [{status:outcome==='Delivery'?'delivered':'bounced',error_code:null,suppression_reason:null}],label);
         assert.deepEqual((await db.query('SELECT suppression_reason FROM audience_contacts WHERE workspace_id=$1 AND email=$2',[wid,dropped.toLowerCase()])).rows,[{suppression_reason:'email_validation'}],label);
       }
+    });
+  });
+
+  test('suppressions API: batch add, idempotency, list, remove, permissions, list counts, send enforcement, isolation and audit', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, request }) => {
+      const wid = runtime.config.workspaceId, otherWid = unique('ws-supp-other'), tag = unique('s');
+      const makeKey = async (body: Json) => {
+        const made = ok(await request('POST', '/v1/api-keys', MANAGER, { name: unique('supp-key'), ...body }), 201);
+        secrets.add(made.secret);
+        return made.secret as string;
+      };
+      const manageKey = await makeKey({ permissions: ['read', 'send', 'manage'] });
+      const readKey = await makeKey({ permissions: ['read'] });
+      const sendKey = await makeKey({ permissions: ['send'] });
+      const domainKey = await makeKey({ permissions: ['read', 'send', 'manage'], domains: ['example.com'] });
+
+      // Permission and workspace-scope enforcement.
+      assert.deepEqual(ok(await request('GET', '/v1/suppressions', readKey)), { data: [], nextCursor: null });
+      error(await request('GET', '/v1/suppressions', sendKey), 403, 'PERMISSION_DENIED');
+      error(await request('GET', '/v1/suppressions', domainKey), 403, 'UNRESTRICTED_KEY_REQUIRED');
+      error(await request('POST', '/v1/suppressions', readKey, { emails: ['a@example.net'] }), 403, 'PERMISSION_DENIED');
+      error(await request('POST', '/v1/suppressions', sendKey, { emails: ['a@example.net'] }), 403, 'PERMISSION_DENIED');
+      error(await request('POST', '/v1/suppressions', domainKey, { emails: ['a@example.net'] }), 403, 'UNRESTRICTED_KEY_REQUIRED');
+      error(await request('DELETE', '/v1/suppressions/a%40example.net', readKey), 403, 'PERMISSION_DENIED');
+      error(await request('DELETE', '/v1/suppressions/a%40example.net', sendKey), 403, 'PERMISSION_DENIED');
+      error(await request('DELETE', '/v1/suppressions/a%40example.net', domainKey), 403, 'UNRESTRICTED_KEY_REQUIRED');
+
+      // Validation: empty, >1,000, malformed address, and unknown/reason field (cannot forge SES reasons).
+      error(await request('POST', '/v1/suppressions', manageKey, { emails: [] }), 422, 'VALIDATION_FAILED');
+      error(await request('POST', '/v1/suppressions', manageKey, { emails: Array.from({ length: 1001 }, (_, i) => `u${i}@example.net`) }), 422, 'VALIDATION_FAILED');
+      error(await request('POST', '/v1/suppressions', manageKey, { emails: ['not-an-email'] }), 422, 'VALIDATION_FAILED');
+      error(await request('POST', '/v1/suppressions', manageKey, { emails: ['a@example.net'], reason: 'hard_bounce' }), 422, 'VALIDATION_FAILED');
+      error(await request('DELETE', '/v1/suppressions/not-an-email', manageKey), 422, 'VALIDATION_FAILED');
+
+      // Seed active (in a list, subscribed), soft-deleted (unsubscribed), and already-suppressed contacts.
+      const activeEmail = `active-${tag}@example.net`, deletedEmail = `deleted-${tag}@example.net`;
+      const freshPlus = `fresh+tag-${tag}@example.net`, freshLiteralPlus = `lit+tag-${tag}@example.net`, freshMcpPlus = `mcp+tag-${tag}@example.net`;
+      const hardBounce = `hb-${tag}@example.net`, complaint = `cp-${tag}@example.net`, validation = `ev-${tag}@example.net`, nullReason = `nr-${tag}@example.net`;
+      const foreignEmail = `foreign-${tag}@example.net`, crossManual = `xman-${tag}@example.net`, crossBounce = `xbnc-${tag}@example.net`;
+      const fixedAt = '2026-01-15T10:00:00.000Z';
+      const conId = () => `con_${randomUUID().replaceAll('-', '')}`;
+
+      const list = ok(await local('POST', '/v1/lists', { name: unique('supp-list') }), 201);
+      const active = ok(await local('POST', '/v1/contacts', { email: activeEmail, name: 'Ada', properties: { plan: 'pro' } }), 201);
+      ok(await local('POST', `/v1/contacts/${active.id}/consent`, { status: 'subscribed' }));
+      assert.equal(ok(await local('POST', `/v1/lists/${list.id}/members`, { contactIds: [active.id] })).added, 1);
+      const checkCounts = async (expected: Partial<ListCounts>, label: string) => {
+        const shown = ok(await local('GET', `/v1/lists/${list.id}`)).counts;
+        assert.deepEqual([shown, shown], [await countedMembers(db, list.id), { ...NO_MEMBERS, ...expected }], label);
+        assert.deepEqual((await db.query('SELECT * FROM reconcile_audience_list_counts($1,$2)', [wid, list.id])).rows, [], `${label}: zero drift`);
+      };
+      await checkCounts({ total: 1, subscribed: 1 }, 'before suppression');
+
+      const softDeleted = ok(await local('POST', '/v1/contacts', { email: deletedEmail, name: 'Gone' }), 201);
+      ok(await local('POST', `/v1/contacts/${softDeleted.id}/consent`, { status: 'unsubscribed' }));
+      ok(await local('DELETE', `/v1/contacts/${softDeleted.id}`));
+
+      for (const [email, reason, at] of [
+        [hardBounce, 'hard_bounce', fixedAt],
+        [complaint, 'complaint', fixedAt],
+        [validation, 'email_validation', fixedAt],
+        [nullReason, null, null],
+      ] as const) {
+        await db.query(
+          'INSERT INTO audience_contacts(id,workspace_id,email,suppressed,suppression_reason,suppressed_at) VALUES($1,$2,$3,true,$4,$5)',
+          [conId(), wid, email, reason, at],
+        );
+      }
+      for (const [email, reason] of [[foreignEmail, 'manual'], [crossManual, 'manual'], [crossBounce, 'hard_bounce']] as const) {
+        await db.query(
+          'INSERT INTO audience_contacts(id,workspace_id,email,suppressed,suppression_reason,suppressed_at) VALUES($1,$2,$3,true,$4,now())',
+          [conId(), otherWid, email, reason],
+        );
+      }
+
+      // Batch add: trim, lowercase, dedup, plus-tag, idempotent replay, conflict, and no-op repeat.
+      const batch = [`  ${freshPlus.toUpperCase()} `, freshPlus, freshLiteralPlus, freshMcpPlus, activeEmail.toUpperCase(), deletedEmail, hardBounce, complaint, validation, nullReason];
+      const idemKey = unique('supp-idem');
+      const added = ok(await request('POST', '/v1/suppressions', manageKey, { emails: batch }, { 'Idempotency-Key': idemKey }));
+      assert.deepEqual(added, { added: 5, alreadySuppressed: 4, total: 9 });
+      const replayReply = await request('POST', '/v1/suppressions', manageKey, { emails: batch }, { 'Idempotency-Key': idemKey });
+      assert.deepEqual(ok(replayReply), { added: 5, alreadySuppressed: 4, total: 9 });
+      assert.equal(replayReply.headers.get('idempotent-replayed'), 'true');
+      error(await request('POST', '/v1/suppressions', manageKey, { emails: [freshPlus] }, { 'Idempotency-Key': idemKey }), 409, 'IDEMPOTENCY_CONFLICT');
+      assert.deepEqual(ok(await request('POST', '/v1/suppressions', manageKey, { emails: batch })), { added: 0, alreadySuppressed: 9, total: 9 });
+
+      // Audit records counts (not raw addresses) once for the change, not for the replay or no-op repeat.
+      const addAudits = (await db.query("SELECT target_type, target_id, summary, internal FROM audit_events WHERE workspace_id=$1 AND action='suppression.add' ORDER BY id", [wid])).rows;
+      assert.deepEqual(addAudits, [{ target_type: null, target_id: null, summary: { after: { added: 5, alreadySuppressed: 4, total: 9, reason: 'manual' } }, internal: false }]);
+
+      // Verify stored contact state: missing created with unknown consent, existing preserved, deleted not resurrected, SES/NULL not downgraded.
+      const contactOf = async (email: string, scope = wid) => (await db.query(
+        'SELECT id, name, properties, marketing_consent, suppressed, suppression_reason, suppressed_at, deleted_at FROM audience_contacts WHERE workspace_id=$1 AND email=$2',
+        [scope, email],
+      )).rows[0];
+      const freshRow = await contactOf(freshPlus);
+      assert.deepEqual([freshRow.marketing_consent, freshRow.suppressed, freshRow.suppression_reason, freshRow.deleted_at, Boolean(freshRow.suppressed_at)], ['unknown', true, 'manual', null, true]);
+      const activeRow = await contactOf(activeEmail);
+      assert.deepEqual([activeRow.name, activeRow.properties, activeRow.marketing_consent, activeRow.suppressed, activeRow.suppression_reason, activeRow.deleted_at], ['Ada', { plan: 'pro' }, 'subscribed', true, 'manual', null]);
+      const deletedRow = await contactOf(deletedEmail);
+      assert.deepEqual([deletedRow.marketing_consent, deletedRow.suppressed, deletedRow.suppression_reason, Boolean(deletedRow.deleted_at)], ['unsubscribed', true, 'manual', true]);
+      assert.deepEqual(ok(await local('GET', `/v1/contacts?email=${encodeURIComponent(deletedEmail)}&suppressed=true`)).data, []);
+      for (const [email, reason, at] of [[hardBounce, 'hard_bounce', fixedAt], [complaint, 'complaint', fixedAt], [validation, 'email_validation', fixedAt], [nullReason, null, null]] as const) {
+        const row = await contactOf(email);
+        assert.deepEqual([row.suppressed, row.suppression_reason, row.suppressed_at ? row.suppressed_at.toISOString() : null], [true, reason, at], email);
+      }
+      await checkCounts({ total: 1, suppressed: 1 }, 'after manual suppression');
+
+      // GET /v1/suppressions: pagination, filters, soft-deleted visibility, removable flag, workspace isolation.
+      const all: Json[] = [];
+      let cursor: string | null = null;
+      do {
+        const page: Json = ok(await request('GET', `/v1/suppressions?limit=2${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, readKey));
+        assert.ok(page.data.length <= 2);
+        all.push(...page.data);
+        cursor = page.nextCursor;
+      } while (cursor);
+      assert.equal(all.length, 9);
+      const ids = all.map(r => r.contactId as string);
+      assert.deepEqual(ids, [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
+      assert.equal(new Set(ids).size, 9);
+      assert.ok(all.every(r => r.removable === (r.reason === 'manual')));
+      assert.ok(all.every(r => r.deleted === (r.email === deletedEmail)));
+      assert.equal(all.find(r => r.email === hardBounce)!.suppressedAt, fixedAt);
+      assert.equal(all.find(r => r.email === nullReason)!.suppressedAt, null);
+      assert.deepEqual(ok(await request('GET', `/v1/suppressions?email=${encodeURIComponent(freshPlus.toUpperCase())}`, readKey)).data.map((r: Json) => r.email), [freshPlus]);
+      assert.deepEqual(ok(await request('GET', `/v1/suppressions?email=${encodeURIComponent(deletedEmail)}`, readKey)).data.map((r: Json) => [r.email, r.deleted, r.removable]), [[deletedEmail, true, true]]);
+      assert.equal(ok(await request('GET', '/v1/suppressions?reason=manual&limit=100', readKey)).data.length, 5);
+      assert.deepEqual(ok(await request('GET', '/v1/suppressions?reason=hard_bounce', readKey)).data.map((r: Json) => r.email), [hardBounce]);
+      assert.deepEqual(ok(await request('GET', '/v1/suppressions?reason=nonexistent', readKey)).data, []);
+      assert.deepEqual(ok(await request('GET', `/v1/suppressions?email=${encodeURIComponent(foreignEmail)}`, readKey)).data, []);
+
+      // No cross-tenant poisoning: a manual suppression elsewhere never marks a contact dead, unlike a hard_bounce.
+      assert.equal(ok(await local('POST', '/v1/contacts', { email: crossManual }), 201).risk, null);
+      assert.equal(ok(await local('POST', '/v1/contacts', { email: crossBounce }), 201).risk?.reason, 'dead');
+
+      // Send enforcement: transactional sends to manual-suppressed (active or soft-deleted) addresses are refused.
+      for (const to of [freshPlus, deletedEmail]) {
+        const refused = error(await local('POST', '/v1/emails/send', mail({ to })), 422, 'RECIPIENT_INELIGIBLE');
+        assert.deepEqual(refused.details, [{ email: to, reason: 'manual' }]);
+      }
+
+      // DELETE /v1/suppressions/{email}: non-manual (including NULL) -> 409; absent/unsuppressed/foreign -> 404.
+      for (const [email, reason] of [[hardBounce, 'hard_bounce'], [complaint, 'complaint'], [validation, 'email_validation'], [nullReason, null]] as const) {
+        error(await request('DELETE', `/v1/suppressions/${encodeURIComponent(email)}`, manageKey), 409, 'SUPPRESSION_NOT_REMOVABLE');
+        const row = await contactOf(email);
+        assert.deepEqual([row.suppressed, row.suppression_reason], [true, reason], email);
+      }
+      for (const email of [`missing-${tag}@example.net`, crossManual, foreignEmail]) {
+        error(await request('DELETE', `/v1/suppressions/${encodeURIComponent(email)}`, manageKey), 404, 'NOT_FOUND');
+      }
+      assert.equal((await contactOf(foreignEmail, otherWid)).suppressed, true);
+
+      // Encoded + and @, literal + and @, and MCP tool call with + and @.
+      assert.deepEqual(ok(await request('DELETE', `/v1/suppressions/${encodeURIComponent(freshPlus.toUpperCase())}`, manageKey)), { email: freshPlus, deleted: true });
+      error(await request('DELETE', `/v1/suppressions/${encodeURIComponent(freshPlus)}`, manageKey), 404, 'NOT_FOUND');
+      ok(await local('POST', '/v1/emails/send', mail({ to: freshPlus })), 202);
+      assert.deepEqual(ok(await request('DELETE', `/v1/suppressions/${freshLiteralPlus}`, manageKey)), { email: freshLiteralPlus, deleted: true });
+
+      const mcpHeaders = { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-11-25' };
+      const mcpRemoved = ok(await request('POST', '/mcp?codemode=false', manageKey, {
+        jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'removeSuppression', arguments: { email: freshMcpPlus, confirm: true } },
+      }, mcpHeaders)).result;
+      assert.equal(mcpRemoved.isError, false, redact(mcpRemoved));
+      assert.deepEqual(mcpRemoved.structuredContent, { email: freshMcpPlus, deleted: true });
+
+      // Removing preserves marketing_consent and deleted_at, and restores list counts.
+      assert.deepEqual(ok(await request('DELETE', `/v1/suppressions/${encodeURIComponent(activeEmail)}`, manageKey)), { email: activeEmail, deleted: true });
+      const activeAfter = await contactOf(activeEmail);
+      assert.deepEqual([activeAfter.marketing_consent, activeAfter.suppressed, activeAfter.suppression_reason, activeAfter.suppressed_at, activeAfter.deleted_at], ['subscribed', false, null, null, null]);
+      await checkCounts({ total: 1, subscribed: 1 }, 'after removing manual suppression');
+
+      assert.deepEqual(ok(await request('DELETE', `/v1/suppressions/${encodeURIComponent(deletedEmail)}`, manageKey)), { email: deletedEmail, deleted: true });
+      const deletedAfter = await contactOf(deletedEmail);
+      assert.deepEqual([deletedAfter.marketing_consent, deletedAfter.suppressed, deletedAfter.suppression_reason, deletedAfter.suppressed_at, Boolean(deletedAfter.deleted_at)], ['unsubscribed', false, null, null, true]);
+
+      const removeAudits = (await db.query("SELECT target_type, target_id, summary, internal FROM audit_events WHERE workspace_id=$1 AND action='suppression.remove' ORDER BY id", [wid])).rows;
+      assert.equal(removeAudits.length, 5);
+      assert.deepEqual(removeAudits.find(r => r.target_id === active.id), {
+        target_type: 'contact', target_id: active.id, summary: { before: { email: activeEmail, reason: 'manual' } }, internal: false,
+      });
+
+      // Exact max batch size (1,000) succeeds.
+      const thousand = Array.from({ length: 1000 }, (_, i) => `b${i}-${tag}@example.net`);
+      assert.deepEqual(ok(await request('POST', '/v1/suppressions', manageKey, { emails: thousand })), { added: 1000, alreadySuppressed: 0, total: 1000 });
+    });
+  });
+
+  test('suppressions API: SES feedback upgrades manual suppressions on both ingest paths so they cannot be removed', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      const { ingestFeedbackBatch } = await import('./src/ses/feedback.js'), { operationJobs } = await import('./src/webhooks/operations.js');
+      const wid = runtime.config.workspaceId, account = '111122223333', topicArn = `arn:aws:sns:${REGION}:${account}:fixture`;
+      const cases = (['batch', 'job'] as const).flatMap(path =>
+        (['hard_bounce', 'complaint', 'email_validation'] as const).map(expected => ({ path, expected, to: address() })),
+      );
+      const notSpamTo = address(), operatorTo = address();
+      const sent = new Map<string, string>();
+      for (const to of [...cases.map(c => c.to), notSpamTo, operatorTo]) {
+        sent.set(to, ok(await local('POST', '/v1/emails/send', mail({ to })), 202).id);
+      }
+
+      // Pre-suppress as manual before delayed SES feedback arrives; also seed an operator-held suppression.
+      const manualTargets = [...cases.map(c => c.to), notSpamTo];
+      assert.deepEqual(ok(await local('POST', '/v1/suppressions', { emails: manualTargets })), { added: manualTargets.length, alreadySuppressed: 0, total: manualTargets.length });
+      await db.query(
+        "INSERT INTO audience_contacts(id,workspace_id,email,suppressed,suppression_reason,suppressed_at) VALUES($1,$2,$3,true,'operator',now())",
+        [`con_${randomUUID().replaceAll('-', '')}`, wid, operatorTo],
+      );
+
+      runtime.config.multiTenant = true;
+      await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,feedback_topic_arn,sending_state) VALUES ($1,$2,$3,'ready')`, [REGION, account, topicArn]);
+      await db.query(`INSERT INTO provider_connections(id,workspace_id,region,state,kind,aws_account_id,tenant_state) VALUES ($1,$1,$2,'ready','shared',$3,'ready')`, [wid, REGION, account]);
+
+      // Use an event timestamp earlier than the manual suppression to prove upgrades do not rely on suppressed_at advancing.
+      const earlier = new Date(Date.now() - 3_600_000).toISOString();
+      const deliver = async (path: 'batch' | 'job', to: string, eventType: 'Bounce' | 'Complaint', detail: Json) => {
+        const provider = unique('fixture-provider');
+        await db.query(`UPDATE sending_emails SET status='accepted',provider_id=$2,simulated=false,feedback_topic_arn=$3 WHERE id=$1`, [sent.get(to)!, provider, topicArn]);
+        const item = { topicArn, region: REGION, messageId: unique('sns'), message: { eventType, mail: { messageId: provider, sendingAccountId: account }, [eventType.toLowerCase()]: { ...detail, timestamp: earlier } } };
+        if (path === 'batch') assert.deepEqual(await ingestFeedbackBatch(runtime, [item]), [{ ok: true }]);
+        else {
+          await db.query('INSERT INTO operation_sns_receipts(topic_arn,message_id,workspace_id) VALUES($1,$2,$3)', [topicArn, item.messageId, wid]);
+          await operationJobs['operation.ses']!(runtime, item, { id: unique('job'), attempts: 1, workspaceId: wid });
+        }
+      };
+
+      for (const { path, expected, to } of cases) {
+        if (expected === 'complaint') await deliver(path, to, 'Complaint', { complaintFeedbackType: 'abuse', complainedRecipients: [{ emailAddress: to }] });
+        else await deliver(path, to, 'Bounce', { bounceType: 'Permanent', bounceSubType: expected === 'email_validation' ? 'EmailValidationSuppressed' : 'General', bouncedRecipients: [{ emailAddress: to }] });
+        const [entry] = ok(await local('GET', `/v1/suppressions?email=${encodeURIComponent(to)}`)).data;
+        assert.deepEqual([entry?.reason, entry?.removable], [expected, false], `${expected} via ${path}`);
+        error(await local('DELETE', `/v1/suppressions/${encodeURIComponent(to)}`), 409, 'SUPPRESSION_NOT_REMOVABLE');
+      }
+
+      // not-spam is an observation only: it neither clears nor upgrades a manual suppression.
+      await deliver('batch', notSpamTo, 'Complaint', { complaintFeedbackType: 'not-spam', complainedRecipients: [{ emailAddress: notSpamTo }] });
+      const [stillManual] = ok(await local('GET', `/v1/suppressions?email=${encodeURIComponent(notSpamTo)}`)).data;
+      assert.deepEqual([stillManual?.reason, stillManual?.removable], ['manual', true]);
+      assert.deepEqual(ok(await local('DELETE', `/v1/suppressions/${encodeURIComponent(notSpamTo)}`)), { email: notSpamTo, deleted: true });
+
+      // Non-manual operator suppressions are still never downgraded to a bounce and cannot be removed via the API.
+      await deliver('batch', operatorTo, 'Bounce', { bounceType: 'Permanent', bounceSubType: 'General', bouncedRecipients: [{ emailAddress: operatorTo }] });
+      const [stillOperator] = ok(await local('GET', `/v1/suppressions?email=${encodeURIComponent(operatorTo)}`)).data;
+      assert.deepEqual([stillOperator?.reason, stillOperator?.removable], ['operator', false]);
+      error(await local('DELETE', `/v1/suppressions/${encodeURIComponent(operatorTo)}`), 409, 'SUPPRESSION_NOT_REMOVABLE');
     });
   });
 
@@ -60580,6 +60825,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           ['envelope-only',null,undefined,[],'email_validation','2026-10-01','unknown',false],
           ['complaint','PASS',undefined,[],'complaint','2026-10-01','unknown',false],
           ['manual','PASS',undefined,[],'operator','2026-10-01','unknown',false],
+          ['user-manual','PASS',undefined,[],'manual','2026-10-01','unknown',false],
           ['optout','PASS',undefined,[],'email_validation','2026-10-01','unsubscribed',false],
           ['newer','PASS',undefined,[],'hard_bounce','2026-10-15T12:01:00Z','unknown',false],
           ['equal','PASS',undefined,[],'email_validation',received,'unknown',false],
@@ -60618,7 +60864,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         error(await post(`${base}/threads/${parent.threadId}/reply`,{addressId:box.id,replyToMessageId:parent.id,text:'Fixture',bcc:[outsider]},agent),422,'RECIPIENT_INELIGIBLE');
         error(await post('/v1/emails/send',{...plain,to:author,headers:[{name:'In-Reply-To',value:'<actual-author@example.net>'}]}),422,'RECIPIENT_INELIGIBLE');
         await dispatchDue(runtime,REGION); assert.ok(outgoing.has(reply.emailId));
-        for (const [reason,consent] of [['hard_bounce','unknown'],['complaint','unknown'],['email_validation','unsubscribed']]) {
+        for (const [reason,consent] of [['hard_bounce','unknown'],['complaint','unknown'],['manual','unknown'],['email_validation','unsubscribed']]) {
           await db.query('UPDATE audience_contacts SET suppression_reason=$3,marketing_consent=$4 WHERE workspace_id=$1 AND email=$2',[scope,author,reason,consent]);
           error(await post(`${base}/threads/${parent.threadId}/reply`,{addressId:box.id,replyToMessageId:parent.id,text:'Fixture'},agent),422,'RECIPIENT_INELIGIBLE');
         }

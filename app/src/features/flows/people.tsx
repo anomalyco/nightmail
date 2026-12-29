@@ -18,7 +18,7 @@ import { own, waitText } from './words'
 /** Why a person left or a step was skipped: a tag (tag:<tag>), consent, a suppression or the time limit. */
 const stopWords: Record<string, string> = {
   unsubscribed: 'unsubscribed', consent_missing: 'no marketing consent', contact_deleted: 'contact deleted', enrollment_ended: 'left the flow', expired: 'past its time limit',
-  hard_bounce: 'address bounced', soft_bounce: 'address bounced', transient: 'address bounced', complaint: 'marked an email as spam', email_validation: 'address undeliverable', suppressed: 'address suppressed',
+  hard_bounce: 'address bounced', soft_bounce: 'address bounced', transient: 'address bounced', complaint: 'marked an email as spam', email_validation: 'address undeliverable', manual: 'address suppressed', suppressed: 'address suppressed',
 }
 function reasonWords(reason: string | null | undefined) {
   if (!reason) return 'left the flow'

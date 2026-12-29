@@ -1157,6 +1157,57 @@ export type Topic = {
     } | null;
 };
 
+export type Suppression = {
+    email: string;
+    /**
+     * Why the address is suppressed (manual, hard_bounce, complaint, email_validation, soft_bounce or transient), or null for a legacy suppression with no recorded reason.
+     */
+    reason: string | null;
+    /**
+     * When the address was suppressed (ISO 8601, UTC), or null for a suppression from before these dates were kept.
+     */
+    suppressedAt: string | null;
+    /**
+     * The contact record holding this suppression, including soft-deleted retained-suppression records.
+     */
+    contactId: string;
+    /**
+     * true when the contact profile was deleted and only its retained consent and suppression record remains.
+     */
+    deleted: boolean;
+    /**
+     * true when this suppression can be removed with removeSuppression (manual suppressions only).
+     */
+    removable: boolean;
+};
+
+export type AddSuppressionsResult = {
+    /**
+     * Unique addresses newly suppressed by this request.
+     */
+    added: number;
+    /**
+     * Unique addresses that were already suppressed; their existing reason and timestamp were kept.
+     */
+    alreadySuppressed: number;
+    /**
+     * Unique addresses in the request after trimming, lowercasing and deduplication (added + alreadySuppressed).
+     */
+    total: number;
+};
+
+export type AddSuppressionsInput = {
+    /**
+     * Up to 1,000 email addresses to suppress workspace-wide. Addresses are trimmed, lowercased and deduplicated.
+     */
+    emails: Array<string>;
+};
+
+export type RemovedSuppression = {
+    email: string;
+    deleted: true;
+};
+
 export type IdentifyContactResult = {
     contactId: string;
     /**
@@ -11908,6 +11959,226 @@ export type UpdateTopicResponses = {
 };
 
 export type UpdateTopicResponse = UpdateTopicResponses[keyof UpdateTopicResponses];
+
+export type ListSuppressionsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        cursor?: string;
+        limit?: number;
+        /**
+         * Exact, case-insensitive email match. Uses the unique email index.
+         */
+        email?: string;
+        /**
+         * Exact suppression reason, such as manual, hard_bounce, complaint, email_validation, soft_bounce or transient.
+         */
+        reason?: string;
+    };
+    url: '/v1/suppressions';
+};
+
+export type ListSuppressionsErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type ListSuppressionsError = ListSuppressionsErrors[keyof ListSuppressionsErrors];
+
+export type ListSuppressionsResponses = {
+    /**
+     * Success
+     */
+    200: {
+        data: Array<Suppression>;
+        nextCursor: string | null;
+    };
+};
+
+export type ListSuppressionsResponse = ListSuppressionsResponses[keyof ListSuppressionsResponses];
+
+export type AddSuppressionsData = {
+    body: AddSuppressionsInput;
+    headers?: {
+        /**
+         * Optional. Makes retries safe. A key is 1–200 visible ASCII characters, with no spaces. Repeating a request with the same key and the same body returns the original result without performing the write again. While the first request with a key is still running, a duplicate returns 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: retry with the same key, never a new one. Reusing a key with a different body returns 409 IDEMPOTENCY_CONFLICT. Keys are scoped to the API key and request path. This route's keys do not expire: a repeat with the same key replays the original result at any later time. Without a key, every request is processed, so a retried send can deliver twice.
+         */
+        'Idempotency-Key'?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/suppressions';
+};
+
+export type AddSuppressionsErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type AddSuppressionsError = AddSuppressionsErrors[keyof AddSuppressionsErrors];
+
+export type AddSuppressionsResponses = {
+    /**
+     * Success
+     */
+    200: AddSuppressionsResult;
+};
+
+export type AddSuppressionsResponse = AddSuppressionsResponses[keyof AddSuppressionsResponses];
+
+export type RemoveSuppressionData = {
+    body?: never;
+    path: {
+        /**
+         * Email address to remove from suppressions (URL-encode @ as %40 and + as %2B). Case-insensitive.
+         */
+        email: string;
+    };
+    query?: never;
+    url: '/v1/suppressions/{email}';
+};
+
+export type RemoveSuppressionErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type RemoveSuppressionError = RemoveSuppressionErrors[keyof RemoveSuppressionErrors];
+
+export type RemoveSuppressionResponses = {
+    /**
+     * Success
+     */
+    200: RemovedSuppression;
+};
+
+export type RemoveSuppressionResponse = RemoveSuppressionResponses[keyof RemoveSuppressionResponses];
 
 export type IdentifyContactData = {
     body: IdentifyContactInput;
