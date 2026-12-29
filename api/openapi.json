@@ -35827,12 +35827,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { sendEmail } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await sendEmail({\n  client,\n  body: {\n    \"from\": \"sender@example.com\",\n    \"to\": \"recipient@example.com\",\n    \"cc\": \"example\",\n    \"bcc\": \"example\",\n    \"replyTo\": \"recipient@example.com\",\n    \"kind\": \"transactional\",\n    \"attachments\": [],\n    \"subject\": \"Hello from Nightmail\",\n    \"text\": \"Your message is ready.\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { sendEmail } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await sendEmail({\n  client,\n  body: {\n    \"from\": \"sender@example.com\",\n    \"to\": \"recipient@example.com\",\n    \"cc\": [],\n    \"bcc\": [],\n    \"replyTo\": [],\n    \"kind\": \"transactional\",\n    \"attachments\": [],\n    \"subject\": \"Hello from Nightmail\",\n    \"text\": \"Your message is ready.\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/emails/send' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"from\": \"sender@example.com\",\n  \"to\": \"recipient@example.com\",\n  \"cc\": \"example\",\n  \"bcc\": \"example\",\n  \"replyTo\": \"recipient@example.com\",\n  \"kind\": \"transactional\",\n  \"attachments\": [],\n  \"subject\": \"Hello from Nightmail\",\n  \"text\": \"Your message is ready.\"\n}'"
+            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/emails/send' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"from\": \"sender@example.com\",\n  \"to\": \"recipient@example.com\",\n  \"cc\": [],\n  \"bcc\": [],\n  \"replyTo\": [],\n  \"kind\": \"transactional\",\n  \"attachments\": [],\n  \"subject\": \"Hello from Nightmail\",\n  \"text\": \"Your message is ready.\"\n}'"
           }
         ]
       }
@@ -36013,12 +36013,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { sendEmailBatch } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await sendEmailBatch({\n  client,\n  body: {\n    \"emails\": [\n      {\n        \"from\": \"sender@example.com\",\n        \"to\": \"recipient@example.com\",\n        \"cc\": \"example\",\n        \"bcc\": \"example\",\n        \"replyTo\": \"recipient@example.com\",\n        \"kind\": \"transactional\",\n        \"attachments\": [],\n        \"subject\": \"Hello from Nightmail\",\n        \"text\": \"Your message is ready.\"\n      }\n    ]\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { sendEmailBatch } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await sendEmailBatch({\n  client,\n  body: {\n    \"emails\": [\n      {\n        \"from\": \"sender@example.com\",\n        \"to\": \"recipient@example.com\",\n        \"cc\": [],\n        \"bcc\": [],\n        \"replyTo\": [],\n        \"kind\": \"transactional\",\n        \"attachments\": [],\n        \"subject\": \"Hello from Nightmail\",\n        \"text\": \"Your message is ready.\"\n      }\n    ]\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/emails/batch' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"emails\": [\n    {\n      \"from\": \"sender@example.com\",\n      \"to\": \"recipient@example.com\",\n      \"cc\": \"example\",\n      \"bcc\": \"example\",\n      \"replyTo\": \"recipient@example.com\",\n      \"kind\": \"transactional\",\n      \"attachments\": [],\n      \"subject\": \"Hello from Nightmail\",\n      \"text\": \"Your message is ready.\"\n    }\n  ]\n}'"
+            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/emails/batch' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"emails\": [\n    {\n      \"from\": \"sender@example.com\",\n      \"to\": \"recipient@example.com\",\n      \"cc\": [],\n      \"bcc\": [],\n      \"replyTo\": [],\n      \"kind\": \"transactional\",\n      \"attachments\": [],\n      \"subject\": \"Hello from Nightmail\",\n      \"text\": \"Your message is ready.\"\n    }\n  ]\n}'"
           }
         ]
       }
@@ -75795,10 +75795,10 @@
                 "false"
               ],
               "default": "false",
-              "description": "true cancels up to 5,000 queued or scheduled emails for this sender before deleting it. Active or resumable campaigns and currently attempting emails are still refused."
+              "description": "true cancels up to 5,000 queued or scheduled emails for this sender before deleting it. Active or resumable campaigns and attempting or acceptance_unknown emails are still refused."
             },
             "required": false,
-            "description": "true cancels up to 5,000 queued or scheduled emails for this sender before deleting it. Active or resumable campaigns and currently attempting emails are still refused.",
+            "description": "true cancels up to 5,000 queued or scheduled emails for this sender before deleting it. Active or resumable campaigns and attempting or acceptance_unknown emails are still refused.",
             "name": "force",
             "in": "query"
           }

@@ -31987,7 +31987,7 @@ export type DeleteSenderData = {
     };
     query?: {
         /**
-         * true cancels up to 5,000 queued or scheduled emails for this sender before deleting it. Active or resumable campaigns and currently attempting emails are still refused.
+         * true cancels up to 5,000 queued or scheduled emails for this sender before deleting it. Active or resumable campaigns and attempting or acceptance_unknown emails are still refused.
          */
         force?: 'true' | 'false';
     };

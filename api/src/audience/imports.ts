@@ -5,6 +5,7 @@ import { actor } from '../core/access.js';
 import { ApiError, errors, notFound } from '../core/errors.js';
 import { security, json, response, chargeBudget, id, PageQuery, page, IdParams, statementTimedOut } from '../core/http.js';
 import { imports, lists } from '../db/audience.js';
+import { rolledBack } from '../core/idempotency.js';
 import { noteEnqueued } from '../core/jobs.js';
 import { MEMORY_LIMITS, type MemoryLease, reserveMemory, runInMemoryScope } from '../core/isolate-memory.js';
 import { streamTextPartsResponse } from '../core/read-bounds.js';
@@ -242,6 +243,9 @@ function streamImportResponse(c: Ctx, meta: ImportMeta, rowsJson: string, errors
 export function registerAudienceImports(app: App) {
   app.openapi(createRoute({ method: 'post', path: '/v1/contact-imports', operationId: 'previewContactImport', tags: ['Audience'], security, description: `Persist a preview before commit. Feature limit: 5 MiB UTF-8 CSV, 50,000 rows, 100 columns per import; preview and commit a larger file in parts of that size (the dashboard does this for files up to 1,000,000 rows and 100 MiB). Map headers explicitly. Valid rows can commit alongside a retained row-error report. Imports never lift suppression; consent changes only when the commit attests it. Each workspace keeps at most ${IMPORT_OPEN_PREVIEW_CAP} uncommitted previews (oldest evicted) and allows ${IMPORT_PREVIEW_RATE_PER_MINUTE} previews per minute.`, request: { body: json(ImportInput) }, responses: { 201: response(Import), ...errors } }), async c => {
     const input = c.req.valid('json'), identity = actor(c, input.listId ? 'manage' : 'editContent');
+    // Drop Hono's cached request body so neither raw text nor the unvalidated wrapper stays live during preview build.
+    delete c.req.bodyCache.text;
+    delete c.req.bodyCache.json;
     if (input.listId) await findList(c.env.db, identity, input.listId);
     if (!await chargeBudget(c.env, identity.workspaceId, 'imports:preview', IMPORT_PREVIEW_RATE_PER_MINUTE)) {
       c.header('Retry-After', '60');
@@ -258,6 +262,8 @@ export function registerAudienceImports(app: App) {
       try {
         ownLease = await reserveMemory(reserveBytes, { route: 'import.preview', workspaceId: identity.workspaceId, signal: c.req.raw.signal, idleMs: 15_000, maxMs: 45_000, wsBusyCode: 'IMPORT_CONCURRENCY_LIMIT', busyCode: 'IMPORT_CONCURRENCY_LIMIT' });
       } catch (error) {
+        // Only the rate-limit counter ran; no preview was written, so release any Idempotency-Key claim.
+        rolledBack(c);
         if (error instanceof DOMException && error.name === 'AbortError') return new Response(null, { status: 499 }) as never;
         if (error instanceof ApiError && (error.status === 429 || error.status === 503)) c.header('Retry-After', '1');
         throw error;
@@ -269,6 +275,8 @@ export function registerAudienceImports(app: App) {
       if (needed <= heldBytes) return;
       const target = Math.ceil(needed / MIB) * MIB;
       if (!lease.tryResize(target)) {
+        // Runs strictly before the audience_imports transaction; release any Idempotency-Key claim for retry.
+        rolledBack(c);
         const busy = new ApiError(503, 'IMPORT_CONCURRENCY_LIMIT', 'The server is busy; retry in a moment.', undefined, true);
         busy.retryAfterSeconds = 1;
         throw busy;

@@ -37,7 +37,7 @@ function sampleString(name: string, schema: Json): string {
 
 function namedSampleString(name: string, schema: Json): string {
   if (/^from$/i.test(name)) return 'sender@example.com';
-  if (schema.format === 'email' || /^(?:to|email|replyTo)$/i.test(name)) return 'recipient@example.com';
+  if (schema.format === 'email' || /^(?:to|cc|bcc|email|replyTo)$/i.test(name)) return 'recipient@example.com';
   if (schema.format === 'date-time' || /(?:At|Date)$/i.test(name)) return '2026-09-18T19:00:00Z';
   if (schema.format === 'uri' || /url$/i.test(name)) return 'https://example.com/webhook';
   if (/region/i.test(name)) return 'us-east-1';
@@ -57,6 +57,8 @@ function namedSampleString(name: string, schema: Json): string {
 function sample(document: Json, input: Json | undefined, name = 'value', depth = 0): any {
   if (depth > 8) return undefined;
   const schema = resolve(document, input);
+  // Keep explicit array defaults (e.g. cc/bcc/replyTo: []) instead of expanding a string|array union's first branch.
+  if (Array.isArray(schema.default)) return schema.default;
   const union = schema.oneOf ?? schema.anyOf;
   if (Array.isArray(union) && union.length) return sample(document, union[0], name, depth + 1);
   if (Array.isArray(schema.type)) {

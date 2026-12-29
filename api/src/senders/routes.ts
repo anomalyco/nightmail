@@ -68,7 +68,7 @@ async function lockRoot(tx: DbExecutor, workspaceId: string) {
   return root!.id;
 }
 type LockedSender = { parent_id: string | null; name: string; client_reference: string | null; status: 'active' | 'paused'; daily_limit: number | null };
-type ActiveMailCounts = { queued: number; scheduled: number; attempting: number; campaigns: number };
+type ActiveMailCounts = { queued: number; scheduled: number; attempting: number; acceptance_unknown: number; campaigns: number };
 /** Locks one sender row FOR UPDATE in its own statement so subsequent statements take a fresh READ COMMITTED snapshot
  *  after any concurrent claimCtes, createApiKey, or attachment-upload finalization holding FOR SHARE has finished. */
 async function lockSender(tx: DbExecutor, workspaceId: string, senderId: string): Promise<LockedSender> {
@@ -77,15 +77,16 @@ async function lockSender(tx: DbExecutor, workspaceId: string, senderId: string)
   return row ?? notFound('Sender');
 }
 function activeMailError(counts: ActiveMailCounts, force: boolean, busy = false) {
-  const { queued, scheduled, attempting, campaigns } = counts, pending = queued + scheduled;
+  const { queued, scheduled, attempting, acceptance_unknown: acceptanceUnknown, campaigns } = counts, pending = queued + scheduled;
   const why = campaigns > 0 ? 'Cancel or wait for its active or resumable campaigns first.'
     : attempting > 0 ? 'Wait for emails currently being sent to finish, then retry.'
+    : acceptanceUnknown > 0 ? 'Wait for emails with unknown provider acceptance to resolve, then retry.'
     : busy ? 'Some queued or scheduled emails are currently being updated. Retry in a moment.'
     : pending > DELETE_CANCEL_MAX ? `It has ${pending.toLocaleString('en-US')} queued or scheduled emails, above the ${DELETE_CANCEL_MAX.toLocaleString('en-US')} force=true cancels at once.`
     : 'Wait for them to finish, cancel them, or pass force=true to cancel queued and scheduled emails.';
-  const retryable = campaigns === 0 && (attempting > 0 || (busy && force));
+  const retryable = campaigns === 0 && acceptanceUnknown === 0 && (attempting > 0 || (busy && force));
   const error = new ApiError(409, 'SENDER_HAS_ACTIVE_MAIL', `This sender still has active mail and cannot be deleted. ${why}`, undefined, retryable);
-  error.details = [{ queued, scheduled, attempting, campaigns }];
+  error.details = [{ queued, scheduled, attempting, acceptanceUnknown, campaigns }];
   return error;
 }
 function senderBusy() {
@@ -167,7 +168,7 @@ export function registerSenders(app: App) {
   });
   app.openapi(createRoute({ method: 'delete', path: '/v1/senders/{id}', operationId: 'deleteSender', summary: 'Delete a sender', tags, security,
     description: 'Delete a child sender, unassign its domains, revoke its API keys, and release its clientReference. Historical emails keep their senderId. Refuses the root sender (422 SENDER_ROOT_FIXED) and any sender with active or resumable campaigns or in-flight mail (409 SENDER_HAS_ACTIVE_MAIL). Pass force=true to cancel up to 5,000 queued or scheduled emails before deleting.',
-    request: { params: IdParams, query: z.object({ force: z.enum(['true', 'false']).default('false').describe('true cancels up to 5,000 queued or scheduled emails for this sender before deleting it. Active or resumable campaigns and currently attempting emails are still refused.') }) },
+    request: { params: IdParams, query: z.object({ force: z.enum(['true', 'false']).default('false').describe('true cancels up to 5,000 queued or scheduled emails for this sender before deleting it. Active or resumable campaigns and attempting or acceptance_unknown emails are still refused.') }) },
     responses: { 200: response(DeletedSender), ...errors } }), async c => {
     const a = actor(c, 'manage'), id = c.req.valid('param').id, force = c.req.valid('query').force === 'true', audit = auditContext(c);
     const keyRefusal = keyAdminRefusal(a), canRevokeKeys = keyRefusal === null;
@@ -191,39 +192,64 @@ export function registerSenders(app: App) {
           WHERE workspace_id = ${a.workspaceId} AND sender_id = ${id} AND revoked_at IS NULL
           ORDER BY id FOR UPDATE SKIP LOCKED
         ), mail AS (
+          -- acceptance_unknown is included: a late provider refusal can requeue it (and reopen a done campaign).
           SELECT count(*) FILTER (WHERE status = 'queued')::int AS queued,
             count(*) FILTER (WHERE status = 'scheduled')::int AS scheduled,
-            count(*) FILTER (WHERE status = 'attempting')::int AS attempting
+            count(*) FILTER (WHERE status = 'attempting')::int AS attempting,
+            count(*) FILTER (WHERE status = 'acceptance_unknown')::int AS acceptance_unknown
           FROM sending_emails
-          WHERE sender_id = ${id} AND workspace_id = ${a.workspaceId} AND status IN ('queued', 'scheduled', 'attempting')
+          WHERE sender_id = ${id} AND workspace_id = ${a.workspaceId} AND status IN ('queued', 'scheduled', 'attempting', 'acceptance_unknown')
         )
         SELECT (SELECT count(*)::int FROM api_keys WHERE workspace_id = ${a.workspaceId} AND sender_id = ${id} AND revoked_at IS NULL) AS active_keys,
           (SELECT count(*)::int FROM locked_keys) AS locked_keys,
           (SELECT count(*)::int FROM sending_campaigns
             WHERE workspace_id = ${a.workspaceId} AND sender_id = ${id}
               AND (state = ANY(${sql.param([...CAMPAIGN_ACTIVE])}::text[]) OR (state = 'failed' AND expanded > 0))) AS campaigns,
-          m.queued, m.scheduled, m.attempting
+          m.queued, m.scheduled, m.attempting, m.acceptance_unknown
         FROM mail m`);
       // Deleting a sender revokes its active API keys (keeping sender_id set so none can ever become a workspace key).
       if (counts!.active_keys > 0 && keyRefusal) throw keyRefusal;
       if (counts!.locked_keys < counts!.active_keys) throw senderBusy();
       const pending = counts!.queued + counts!.scheduled;
-      if (counts!.campaigns > 0 || counts!.attempting > 0 || (!force && pending > 0) || (force && pending > DELETE_CANCEL_MAX)) {
+      if (counts!.campaigns > 0 || counts!.attempting > 0 || counts!.acceptance_unknown > 0 || (!force && pending > 0) || (force && pending > DELETE_CANCEL_MAX)) {
         throw activeMailError(counts!, force);
       }
       let canceledEmails = 0, webhooks = 0;
       if (force && pending > 0) {
         // SKIP LOCKED prevents deadlocking with releaseScheduled (sending_emails -> job_schedule); any skipped row is
         // caught by the fresh-snapshot `remaining` check in the final statement below and rolls back the transaction.
+        // Also pre-lock tracked mail_outbound_sync (FOR UPDATE SKIP LOCKED) and mail_messages (FOR KEY SHARE SKIP LOCKED)
+        // before UPDATE fires changed_outbound_sync (migration 093), breaking the 3-way cycle with syncOutboundMessages
+        // (mail_outbound_sync -> mailbox_write_lanes 'events') and forward creation (events -> job_schedule). No
+        // uncommitted INSERT into mail_outbound_sync can exist for to_cancel: new_outbound_sync runs under job_schedule
+        // when creating the email, changed_outbound_sync holds sending_emails (locked above; scheduled->queued needs
+        // job_schedule and queued->attempting skips a locked sender), and syncOutboundMessages only deletes.
         // Kept before DELETE FROM senders so operation_events_sender still tags the email.rejected webhook events.
-        const { rows: [canceled] } = await tx.execute<{ locked: number; canceled: number; webhooks: number }>(sql`WITH to_cancel AS MATERIALIZED (
+        const { rows: [canceled] } = await tx.execute<{ locked: number; sync_busy: boolean; canceled: number; webhooks: number }>(sql`WITH to_cancel AS MATERIALIZED (
             SELECT id FROM sending_emails
             WHERE sender_id = ${id} AND workspace_id = ${a.workspaceId} AND status IN ('queued', 'scheduled')
             ORDER BY id LIMIT ${DELETE_CANCEL_MAX + 1} FOR UPDATE SKIP LOCKED
+          ), sync_msgs AS MATERIALIZED (
+            SELECT m.id FROM mail_messages m
+            WHERE m.workspace_id = ${a.workspaceId} AND m.direction = 'outbound'
+              AND m.sending_email_id IN (SELECT tc.id FROM to_cancel tc)
+            ORDER BY m.id
+          ), locked_sync AS MATERIALIZED (
+            SELECT s.id FROM mail_outbound_sync s
+            WHERE s.id IN (SELECT sm.id FROM sync_msgs sm)
+            ORDER BY s.id FOR UPDATE SKIP LOCKED
+          ), locked_msgs AS MATERIALIZED (
+            SELECT m.id FROM mail_messages m
+            WHERE m.id IN (SELECT sm.id FROM sync_msgs sm)
+            ORDER BY m.id FOR KEY SHARE SKIP LOCKED
+          ), sync_state AS MATERIALIZED (
+            SELECT (SELECT count(*)::int FROM locked_sync) < (SELECT count(*)::int FROM mail_outbound_sync s WHERE s.id IN (SELECT sm.id FROM sync_msgs sm))
+              OR (SELECT count(*)::int FROM locked_msgs) < (SELECT count(*)::int FROM sync_msgs) AS busy
           ), canceled AS (
             UPDATE sending_emails SET status = 'canceled', error_code = 'SENDER_DELETED', lease_until = NULL, updated_at = clock_timestamp()
             WHERE workspace_id = ${a.workspaceId} AND id IN (SELECT tc.id FROM to_cancel tc) AND status IN ('queued', 'scheduled')
               AND (SELECT count(*) FROM to_cancel) <= ${DELETE_CANCEL_MAX}
+              AND NOT (SELECT busy FROM sync_state)
             RETURNING ${terminalColumns}
           ), ${terminalEvents(sql`SELECT * FROM canceled`, sql`'{"providerCalled":false}'::jsonb`)},
           retired AS (
@@ -231,8 +257,9 @@ export function registerSenders(app: App) {
             WHERE id IN (SELECT 'release:' || c.id FROM canceled c) AND status = 'pending'
             RETURNING 1
           )
-          SELECT (SELECT count(*)::int FROM to_cancel) AS locked, (SELECT count(*)::int FROM canceled) AS canceled, (SELECT count(*)::int FROM webhook_jobs) AS webhooks`);
+          SELECT (SELECT count(*)::int FROM to_cancel) AS locked, (SELECT busy FROM sync_state) AS sync_busy, (SELECT count(*)::int FROM canceled) AS canceled, (SELECT count(*)::int FROM webhook_jobs) AS webhooks`);
         if ((canceled?.locked ?? 0) > DELETE_CANCEL_MAX) throw activeMailError({ ...counts!, queued: Math.max(counts!.queued, canceled!.locked) }, force);
+        if (canceled?.sync_busy) throw senderBusy();
         canceledEmails = canceled?.canceled ?? 0;
         webhooks = canceled?.webhooks ?? 0;
       }
@@ -243,11 +270,12 @@ export function registerSenders(app: App) {
           SELECT count(*) FILTER (WHERE status = 'queued')::int AS queued,
             count(*) FILTER (WHERE status = 'scheduled')::int AS scheduled,
             count(*) FILTER (WHERE status = 'attempting')::int AS attempting,
+            count(*) FILTER (WHERE status = 'acceptance_unknown')::int AS acceptance_unknown,
             (SELECT count(*)::int FROM sending_campaigns
               WHERE workspace_id = ${a.workspaceId} AND sender_id = ${id}
                 AND (state = ANY(${sql.param([...CAMPAIGN_ACTIVE])}::text[]) OR (state = 'failed' AND expanded > 0))) AS campaigns
           FROM sending_emails
-          WHERE sender_id = ${id} AND workspace_id = ${a.workspaceId} AND status IN ('queued', 'scheduled', 'attempting')
+          WHERE sender_id = ${id} AND workspace_id = ${a.workspaceId} AND status IN ('queued', 'scheduled', 'attempting', 'acceptance_unknown')
         ), locked_domains AS MATERIALIZED (
           SELECT name FROM domain_claims WHERE workspace_id = ${a.workspaceId} AND sender_id = ${id} ORDER BY name FOR UPDATE SKIP LOCKED
         ), domain_counts AS MATERIALIZED (
@@ -268,7 +296,7 @@ export function registerSenders(app: App) {
           DELETE FROM senders
           WHERE workspace_id = ${a.workspaceId} AND id = ${id}
             AND (${canRevokeKeys} OR NOT EXISTS (SELECT 1 FROM api_keys WHERE workspace_id = ${a.workspaceId} AND sender_id = ${id} AND revoked_at IS NULL))
-            AND (SELECT queued + scheduled + attempting + campaigns FROM remaining) = 0
+            AND (SELECT queued + scheduled + attempting + acceptance_unknown + campaigns FROM remaining) = 0
             AND (SELECT locked = total FROM domain_counts)
           RETURNING id
         ), summary AS (
@@ -277,15 +305,15 @@ export function registerSenders(app: App) {
             EXISTS (SELECT 1 FROM removed) AS deleted,
             (SELECT locked FROM domain_counts) AS locked_domains,
             (SELECT total FROM domain_counts) AS total_domains,
-            r.queued, r.scheduled, r.attempting, r.campaigns
+            r.queued, r.scheduled, r.attempting, r.acceptance_unknown, r.campaigns
           FROM remaining r
         ), sender_audit AS (${auditInsert(audit, { action: 'sender.delete', workspaceId: a.workspaceId, target: { type: 'sender', id },
           before: sql`jsonb_strip_nulls(jsonb_build_object('name', ${row.name}::text, 'clientReference', ${row.client_reference}::text, 'status', ${row.status}::text, 'dailyLimit', ${row.daily_limit}::int, 'domains', summary.domains))`,
           after: sql`jsonb_build_object('revokedKeys', summary.revoked, 'canceledEmails', ${canceledEmails}::int)` }, { from: sql`removed CROSS JOIN summary` })})
-        SELECT revoked, deleted, locked_domains, total_domains, queued, scheduled, attempting, campaigns FROM summary`);
+        SELECT revoked, deleted, locked_domains, total_domains, queued, scheduled, attempting, acceptance_unknown, campaigns FROM summary`);
       if (!done?.deleted) {
         if (done && done.locked_domains < done.total_domains) throw senderBusy();
-        if (done && done.queued + done.scheduled + done.attempting + done.campaigns > 0) throw activeMailError(done, force, true);
+        if (done && done.queued + done.scheduled + done.attempting + done.acceptance_unknown + done.campaigns > 0) throw activeMailError(done, force, true);
         if (keyRefusal) throw keyRefusal;
         notFound('Sender');
       }

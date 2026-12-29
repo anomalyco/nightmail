@@ -23310,23 +23310,30 @@ describe('Import property boundaries', () => {
       const afterCount = (await db.query(`SELECT count(*)::int AS n FROM audience_imports WHERE workspace_id = $1`, [wid])).rows[0].n;
       assert.equal(afterCount, beforeCount, 'Preview aborted while queued before JSON parsing must not write to the database.');
 
-      // 5. Expanding custom-property previews grow their isolate lease via tryResize instead of outrunning the 64 MiB cap.
+      // 5. Expanding custom-property previews grow their isolate lease via tryResize instead of outrunning the 64 MiB cap,
+      // and a retryable 503 after chargeBudget releases any Idempotency-Key claim instead of poisoning it.
+      const wideProps = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`p${String(i).padStart(2, '0')}${'x'.repeat(77)}`, 'X']));
+      const growCsv = 'Email,X\n' + Array.from({ length: 300 }, (_, i) => `g${i}@b.co,1`).join('\n');
+      const growBody = JSON.stringify({ csv: growCsv, mapping: { email: 'Email', properties: wideProps } });
+      const growKey = unique('imp-grow-idem');
+      const sendGrow = () => app.fetch(new Request('http://127.0.0.1:8793/v1/contact-imports', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(growBody)), 'idempotency-key': growKey },
+        body: growBody,
+      }), runtime);
       const blocker3 = await reserveMemory(60 * 1024 * 1024);
       try {
-        const wideProps = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`p${String(i).padStart(2, '0')}${'x'.repeat(77)}`, 'X']));
-        const growCsv = 'Email,X\n' + Array.from({ length: 300 }, (_, i) => `g${i}@b.co,1`).join('\n');
-        const growBody = JSON.stringify({ csv: growCsv, mapping: { email: 'Email', properties: wideProps } });
-        const growRes = await app.fetch(new Request('http://127.0.0.1:8793/v1/contact-imports', {
-          method: 'POST',
-          headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(growBody)) },
-          body: growBody,
-        }), runtime);
+        const growRes = await sendGrow();
         assert.equal(growRes.status, 503);
         assert.equal(growRes.headers.get('retry-after'), '1');
         assert.equal(((await growRes.json()) as Json).error.code, 'IMPORT_CONCURRENCY_LIMIT');
       } finally {
         blocker3.release();
       }
+      assert.equal(memoryInUse(), 0);
+      const retryRes = await sendGrow();
+      assert.equal(retryRes.status, 201);
+      assert.equal(((await retryRes.json()) as Json).rows.length, 300);
       assert.equal(memoryInUse(), 0);
     });
   });
@@ -73257,6 +73264,8 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
     await simulatedSesFixture(t, async ({ runtime, db, local, request, run }) => {
       runtime.config.senders = true;
       cleanup(t, async () => { runtime.config.senders = false; });
+      const files = new Map<string, { body: Uint8Array; contentType: string }>();
+      runtime.storage = { async put(k, body, contentType) { files.set(k, { body, contentType }); }, async get(k) { return files.get(k) ?? null; }, async delete(k) { files.delete(k); } };
       const wid = runtime.config.workspaceId, [a, b, unassigned] = [domainName('senders-a'), domainName('senders-b'), domainName('senders-root')];
       for (const name of [a, b, unassigned]) await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [name, wid]);
       const key = ok(await local('POST', '/v1/api-keys', { name: unique('senders-key'), permissions: ['read', 'send', 'manage'] }), 201).secret as string;
@@ -73386,6 +73395,12 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       const cmpBlocked = error(await request('DELETE', `/v1/senders/${replacement.id}?force=true`, key), 409, 'SENDER_HAS_ACTIVE_MAIL');
       assert.equal(cmpBlocked.details[0].campaigns, 1);
       await db.query('UPDATE sending_campaigns SET expanded = 0 WHERE workspace_id = $1 AND id = $2', [wid, failedCmp]);
+      // acceptance_unknown mail blocks deleteSender even with force=true (a late provider refusal can requeue it).
+      const unknownEmail = ok(await send(key, a, { senderId: replacement.id }), 202).id;
+      await db.query("UPDATE sending_emails SET status = 'acceptance_unknown', error_code = 'INTERRUPTED_PROVIDER_ATTEMPT' WHERE workspace_id = $1 AND id = $2", [wid, unknownEmail]);
+      const unkBlocked = error(await request('DELETE', `/v1/senders/${replacement.id}?force=true`, key), 409, 'SENDER_HAS_ACTIVE_MAIL');
+      assert.equal(unkBlocked.details[0].acceptanceUnknown, 1);
+      await db.query("UPDATE sending_emails SET status = 'rejected' WHERE workspace_id = $1 AND id = $2", [wid, unknownEmail]);
       // An agentSetup manage key cannot delete a sender with an active API key, and can delete one without any.
       const setupSecret = 'nm_' + Buffer.from(randomBytes(32)).toString('hex');
       secrets.add(setupSecret);
@@ -73869,7 +73884,7 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
 
       // 7. Security invariant: childA's key cannot escalate to childB's domain or mailbox routes, and resolveDomainSender never overrides actor.senderId.
       error(await request('POST', '/v1/emails/send', childAKey, mail({ from: `hello@${b}` })), 403, 'SENDER_DOMAIN_NOT_ASSIGNED');
-      error(await request('POST', '/v1/inbound/threads', childAKey, { addressId: box.id, to: ['outside@example.net'], subject: 'Nope', text: 'Nope.' }), 403, 'ADMIN_REQUIRED');
+      error(await request('POST', '/v1/inbound/threads', childAKey, { addressId: box.id, to: ['outside@example.net'], subject: 'Nope', text: 'Nope.' }), 403, 'SENDER_KEY_RESTRICTED');
       const { resolveDomainSender } = await import('./src/senders/gate.js');
       assert.equal(await resolveDomainSender(runtime, runtime.db, { workspaceId: wid, keyId: 'child-key', permissions: ['send'], domains: [], senderId: childA.id }, `hello@${b}`), childA.id);
       // Longest-suffix match: an unassigned subdomain claim resolves to root (undefined), not its parent childA.
@@ -74107,7 +74122,7 @@ describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'n
       [setupKeyId, w, createHash('sha256').update(setupSecret).digest('hex'), setupSecret.slice(0, 11)]);
     const child = ok(await api(secret, 'POST', '/v1/senders', { name: 'DelRace', dailyLimit: 10, domains: [domain] }), 201);
     const emailId = ok(await api(secret, 'POST', '/v1/emails/send', { from: `hello@${domain}`, to: `${unique('delrace')}@example.net`, subject: 'Race', text: 'Synthetic.', senderId: child.id }), 202).id as string;
-    const racedKeyId = unique('key');
+    const racedKeyId = unique('key'), syncThreadId = unique('thr'), syncMsgId = unique('msg');
     try {
       // 1. A dispatcher claiming the email to 'attempting' while deleteSender waits on senders FOR UPDATE is seen and refused.
       const b1 = await side.connect();
@@ -74140,6 +74155,23 @@ describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'n
         await b2.query('ROLLBACK').catch(() => {});
         b2.release();
       }
+      // 2b. A mail_outbound_sync row held by an uncommitted syncOutboundMessages DELETE fails closed with retryable 503
+      // instead of blocking inside changed_outbound_sync while holding job_schedule.
+      await q('INSERT INTO mail_threads(id,workspace_id) VALUES($1,$2)', [syncThreadId, w]);
+      await q("INSERT INTO mail_messages(id,workspace_id,direction,thread_id,sending_email_id,status) VALUES($1,$2,'outbound',$3,$4,'queued')", [syncMsgId, w, syncThreadId, emailId]);
+      const bSync = await side.connect();
+      try {
+        await bSync.query('BEGIN');
+        assert.equal((await bSync.query('DELETE FROM mail_outbound_sync WHERE id=$1 RETURNING id', [syncMsgId])).rowCount, 1);
+        const syncReply = await api(secret, 'DELETE', `/v1/senders/${child.id}?force=true`);
+        const syncErr = error(syncReply, 503, 'DATABASE_CONFLICT');
+        assert.equal(syncErr.retryable, true);
+        assert.equal(syncReply.headers.get('retry-after'), '1');
+      } finally {
+        await bSync.query('ROLLBACK').catch(() => {});
+        bSync.release();
+      }
+      assert.equal((await q('SELECT status FROM sending_emails WHERE workspace_id=$1 AND id=$2', [w, emailId]))[0].status, 'scheduled');
       await q("UPDATE sending_emails SET status='canceled' WHERE workspace_id=$1 AND id=$2", [w, emailId]);
 
       // 3. A createApiKey committing while an agentSetup caller waits on senders FOR UPDATE is seen and refused (not revoked).
@@ -74162,6 +74194,8 @@ describe('Senders: sends at once on Hosted', { skip: !FIXTURE_DATABASE_URL && 'n
       assert.equal((await q('SELECT revoked_at FROM api_keys WHERE id=$1', [racedKeyId]))[0].revoked_at, null);
       assert.equal((await q('SELECT count(*)::int AS n FROM senders WHERE workspace_id=$1 AND id=$2', [w, child.id]))[0].n, 1);
     } finally {
+      await q('DELETE FROM mail_messages WHERE workspace_id=$1 AND id=$2', [w, syncMsgId]);
+      await q('DELETE FROM mail_threads WHERE workspace_id=$1 AND id=$2', [w, syncThreadId]);
       await q('DELETE FROM sending_emails WHERE workspace_id=$1 AND id=$2', [w, emailId]);
       await q('DELETE FROM api_keys WHERE workspace_id=$1 AND id=ANY($2)', [w, [racedKeyId, setupKeyId]]);
       await q('DELETE FROM senders WHERE workspace_id=$1 AND id=$2', [w, child.id]);
