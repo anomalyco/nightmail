@@ -3957,7 +3957,7 @@ async fn verify(
     let row = rows.first().ok_or_else(|| missing_endpoint(name))?;
     let endpoint: Value = column(row, "endpoint")?;
     let raw: RawEndpoint = serde_json::from_value(endpoint).map_err(|_| Failure::internal())?;
-    let body = endpoint_view(asking.keys, asking.workspace, &raw, clock::unix_ms())?;
+    let body = endpoint_view(asking.keys, asking.workspace, &raw, clock::unix_ms(), false)?;
     Ok((result, body))
 }
 

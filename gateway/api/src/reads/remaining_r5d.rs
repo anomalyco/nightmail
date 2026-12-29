@@ -26,7 +26,7 @@ use crate::emails::Read;
 use crate::reads::audience_campaigns::{Object, js_json};
 use crate::reads::display_text::display_text;
 use crate::reads::inbound_domains::{RawMailbox, mailbox_view};
-use crate::reads::webhook_crypto::{WebhookKeys, webhook_url_hint};
+use crate::reads::webhook_crypto::{WebhookKeys, webhook_url_hint_for};
 use crate::reads::webhooks_endpoints::{RawEndpoint, endpoint_view};
 use crate::reads::workspace_identity::region_settings_missing;
 use crate::reads::{
@@ -452,8 +452,11 @@ fn endpoint_target(id: &str, shown: &Shown, via: Option<&str>) -> Target {
 }
 
 /// overview.ts hookTarget.
-fn hook_target(hook: &Hook) -> Result<Target, Failure> {
-    let hint = webhook_url_hint(hook.url.as_deref().ok_or_else(Failure::internal)?);
+fn hook_target(hook: &Hook, show_path: bool) -> Result<Target, Failure> {
+    let hint = webhook_url_hint_for(
+        hook.url.as_deref().ok_or_else(Failure::internal)?,
+        show_path,
+    );
     let name = [hook.description.as_deref(), hook.name.as_deref()]
         .into_iter()
         .flatten()
@@ -547,6 +550,7 @@ struct Wiring {
     attachments: Vec<Attachment>,
     /// Each compiled rule's refs (`programs[key].refs`).
     refs: HashMap<String, Vec<String>>,
+    show_path: bool,
 }
 
 impl Wiring {
@@ -563,7 +567,10 @@ impl Wiring {
         if let Some(shown) = self.shown.get(id) {
             return Ok(Some(endpoint_target(id, shown, None)));
         }
-        self.hooks.get(id).map(hook_target).transpose()
+        self.hooks
+            .get(id)
+            .map(|hook| hook_target(hook, self.show_path))
+            .transpose()
     }
 
     /// overview.ts routed: where an explicit route sends mail.
@@ -633,7 +640,7 @@ impl Wiring {
     fn subscriber_target(&self, hook: &Hook) -> Result<Target, Failure> {
         match self.shown.get(&hook.id) {
             Some(shown) => Ok(endpoint_target(&hook.id, shown, None)),
-            None => hook_target(hook),
+            None => hook_target(hook, self.show_path),
         }
     }
 
@@ -944,6 +951,7 @@ fn overview(
     workspace: &str,
     row: &Row,
     query: &InboundOverviewQuery,
+    show_path: bool,
 ) -> Result<String, Failure> {
     let json = |name: &str| -> Result<Value, Failure> {
         column::<Option<Value>>(row, name)?.ok_or_else(Failure::internal)
@@ -1002,8 +1010,9 @@ fn overview(
             continue;
         }
         let raw: RawEndpoint = read_as(item)?;
-        let view: Shown = serde_json::from_str(&endpoint_view(keys, workspace, &raw, now_ms)?)
-            .map_err(|_| Failure::internal())?;
+        let view: Shown =
+            serde_json::from_str(&endpoint_view(keys, workspace, &raw, now_ms, show_path)?)
+                .map_err(|_| Failure::internal())?;
         named.insert(view.name.clone(), id.to_owned());
         shown.insert(id.to_owned(), view);
     }
@@ -1064,6 +1073,7 @@ fn overview(
         subscribers: read_as(&json("subscribers")?)?,
         attachments,
         refs,
+        show_path,
     };
 
     // The page: `limit` rows, and the cursor of the last when the statement read one more.
@@ -1110,6 +1120,7 @@ fn overview(
             item.clone(),
             &calls,
             now_ms,
+            show_path,
         )?);
     }
 
@@ -1207,7 +1218,13 @@ pub(crate) async fn get_inbound_overview(
         )?;
         // withRegionSettings: a workspace without its region settings is refused.
         match column::<Option<bool>>(row, "settings_found")? {
-            Some(true) => overview(keys, &key.workspace_id, row, query),
+            Some(true) => overview(
+                keys,
+                &key.workspace_id,
+                row,
+                query,
+                key.manages() && !key.agent_setup,
+            ),
             Some(false) => Err(region_settings_missing()),
             None => Err(Failure::internal()),
         }

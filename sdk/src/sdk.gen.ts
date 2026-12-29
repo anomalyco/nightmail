@@ -47,7 +47,7 @@ export const bindMcpConnection = <ThrowOnError extends boolean = false>(options:
 /**
  * List agents
  *
- * List connected agents and their agent tokens. Agent tokens are how agents use Nightmail: an agent signs in over MCP as you, and can make short-lived tokens for scripts (createAgentToken). Each connected agent is listed once with its access, last use and the tokens it made in this workspace. Owners and admins also see other members' agents that made tokens here. Dashboard session only.
+ * List connected agents and their agent tokens. Agent tokens are how agents use Nightmail: an agent signs in over MCP as you, and can make short-lived tokens for scripts (createAgentToken). Each connected agent is listed once with its access, last use and the tokens it made in this workspace. Expired but unrevoked sign-ins that still have live tied resources stay in the default list (status: expired) so they can be revoked. Owners and admins also see other members' agents with tokens or live tied resources here. Dashboard session only.
  */
 export const listAgents = <ThrowOnError extends boolean = false>(options?: Options<ListAgentsData, ThrowOnError>): RequestResult<ListAgentsResponses, ListAgentsErrors, ThrowOnError> => (options?.client ?? client).get<ListAgentsResponses, ListAgentsErrors, ThrowOnError>({
     security: [
@@ -3308,7 +3308,7 @@ export const updateWebhook = <ThrowOnError extends boolean = false>(options: Opt
 });
 
 /**
- * Read the endpoint's signing secret back. Only a dashboard session or an API key you created can: MCP approvals and the API keys they create get 403 CREDENTIAL_DELEGATION_FORBIDDEN (they can rotate it instead); temporary agent tokens get 403 CREDENTIAL_DELEGATION_FORBIDDEN and cannot rotate it either. At most 10 reads a minute per workspace (429 REVEAL_RATE_LIMITED); each read is recorded with the credential and time.
+ * Read the endpoint's signing secret back. Only a dashboard session or an API key you created can: MCP approvals, the API keys they create and agent setup keys get 403 CREDENTIAL_DELEGATION_FORBIDDEN (they can rotate it instead); temporary agent tokens get 403 CREDENTIAL_DELEGATION_FORBIDDEN and cannot rotate it either. At most 10 reads a minute per workspace (429 REVEAL_RATE_LIMITED); each read is recorded with the credential and time.
  */
 export const revealWebhookSecret = <ThrowOnError extends boolean = false>(options: Options<RevealWebhookSecretData, ThrowOnError>): RequestResult<RevealWebhookSecretResponses, RevealWebhookSecretErrors, ThrowOnError> => (options.client ?? client).get<RevealWebhookSecretResponses, RevealWebhookSecretErrors, ThrowOnError>({
     security: [
@@ -4161,7 +4161,7 @@ export const getEndpoint = <ThrowOnError extends boolean = false>(options: Optio
 /**
  * Edit an endpoint
  *
- * Edit an endpoint: its name, type, URL, pause state, rate or retry policy. Send only what changes. URLs and headers are write-only: an omitted url keeps the current one, and none is ever returned. Moving an inbound-format webhook to a new URL rotates its signing secret and returns secret and verificationToken once. A forward’s address is fixed (its recipient confirmed it); create a new forward instead. An owner or admin’s own MCP sign-in may edit any endpoint (changing url, type or headers ties it to that approval); an API key created by an MCP approval edits only endpoints that approval created that no other owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).
+ * Edit an endpoint: its name, type, URL, pause state, rate or retry policy. Send only what changes. URLs and headers are write-only: an omitted url keeps the current one, and none is ever returned. Moving an inbound-format webhook to a new URL rotates its signing secret and returns secret and verificationToken once. A forward’s address is fixed (its recipient confirmed it); create a new forward instead. An owner or admin’s own MCP sign-in may edit any endpoint (any non-descriptive delivery change ties it to that approval); an API key created by an MCP approval edits only endpoints that approval created that no other owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).
  */
 export const updateEndpoint = <ThrowOnError extends boolean = false>(options: Options<UpdateEndpointData, ThrowOnError>): RequestResult<UpdateEndpointResponses, UpdateEndpointErrors, ThrowOnError> => (options.client ?? client).patch<UpdateEndpointResponses, UpdateEndpointErrors, ThrowOnError>({
     security: [
@@ -5132,7 +5132,7 @@ export const updateInbox = <ThrowOnError extends boolean = false>(options: Optio
 /**
  * Deliver test mail to a sandbox inbox
  *
- * Sandbox inboxes only (created with type: sandbox): any other inbox, ephemeral or persistent, answers 404 SANDBOX_NOT_FOUND, so send real mail to those instead. Builds a message from the fields and stores it through the same path as received mail, marked simulated: true with no sender authentication. Nothing is sent or received over the internet. Limits: 50 per inbox and 1,000 per workspace per UTC day (429 SIMULATION_LIMIT).
+ * Sandbox inboxes only (created with type: sandbox): any other inbox, ephemeral or persistent, answers 404 SANDBOX_NOT_FOUND, so send real mail to those instead. Builds a message from the fields and stores it through the same path as received mail, marked simulated: true with no sender authentication. No email is sent or received over SMTP, though configured inbound webhooks and event subscriptions may still fire. Limits: 50 per inbox and 1,000 per workspace per UTC day (429 SIMULATION_LIMIT).
  */
 export const simulateInboxMessage = <ThrowOnError extends boolean = false>(options: Options<SimulateInboxMessageData, ThrowOnError>): RequestResult<SimulateInboxMessageResponses, SimulateInboxMessageErrors, ThrowOnError> => (options.client ?? client).post<SimulateInboxMessageResponses, SimulateInboxMessageErrors, ThrowOnError>({
     security: [
@@ -6168,7 +6168,7 @@ export const getInboundWebhook = <ThrowOnError extends boolean = false>(options:
 });
 
 /**
- * Only supplied fields change. Changing format resets junk to that format's default unless junk is supplied too. Moving an inbound-format webhook to a new URL, or switching a webhook to or from inbound format, rotates its signing secret and returns secret (and verificationToken while inbound) once. An owner or admin’s own MCP sign-in may change any webhook (changing url, headers or format ties it to that approval); an API key created by an MCP approval changes only webhooks that approval created that no other owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).
+ * Only supplied fields change. Changing format resets junk to that format's default unless junk is supplied too. Moving an inbound-format webhook to a new URL, or switching a webhook to or from inbound format, rotates its signing secret and returns secret (and verificationToken while inbound) once. An owner or admin’s own MCP sign-in may change any webhook (any change beyond name and description ties it to that approval); an API key created by an MCP approval changes only webhooks that approval created that no other owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).
  */
 export const updateInboundWebhook = <ThrowOnError extends boolean = false>(options: Options<UpdateInboundWebhookData, ThrowOnError>): RequestResult<UpdateInboundWebhookResponses, UpdateInboundWebhookErrors, ThrowOnError> => (options.client ?? client).patch<UpdateInboundWebhookResponses, UpdateInboundWebhookErrors, ThrowOnError>({
     security: [
@@ -6249,7 +6249,7 @@ export const redeliverInboundMessage = <ThrowOnError extends boolean = false>(op
 /**
  * Reveal inbound webhook signing secret
  *
- * Read the inbound webhook's signing secret back (and verificationToken for inbound format). Only a dashboard session or an API key you created can: MCP approvals and the API keys they create get 403 CREDENTIAL_DELEGATION_FORBIDDEN (they can rotate it instead); temporary agent tokens get 403 CREDENTIAL_DELEGATION_FORBIDDEN and cannot rotate it either. Shares the workspace limit of 10 signing-secret reads a minute (429 REVEAL_RATE_LIMITED); each read is recorded with the credential and time.
+ * Read the inbound webhook's signing secret back (and verificationToken for inbound format). Only a dashboard session or an API key you created can: MCP approvals, the API keys they create and agent setup keys get 403 CREDENTIAL_DELEGATION_FORBIDDEN (they can rotate it instead); temporary agent tokens get 403 CREDENTIAL_DELEGATION_FORBIDDEN and cannot rotate it either. Shares the workspace limit of 10 signing-secret reads a minute (429 REVEAL_RATE_LIMITED); each read is recorded with the credential and time.
  */
 export const revealInboundWebhookSecret = <ThrowOnError extends boolean = false>(options: Options<RevealInboundWebhookSecretData, ThrowOnError>): RequestResult<RevealInboundWebhookSecretResponses, RevealInboundWebhookSecretErrors, ThrowOnError> => (options.client ?? client).get<RevealInboundWebhookSecretResponses, RevealInboundWebhookSecretErrors, ThrowOnError>({
     security: [

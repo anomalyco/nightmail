@@ -49,7 +49,8 @@ type ResolvedAttachment = typeof sendingAttachments.$inferSelect;
 type MailboxRow = typeof mailboxes.$inferSelect;
 type MessageRow = typeof mailMessages.$inferSelect;
 /** Resolve to immutable sending uploads before admission, never inside a message transaction. */
-export async function resolveAttachments(runtime:Runtime, mailbox:Pick<MailboxRow,'id'|'workspaceId'|'domainId'>, items:AttachmentInput[],from:string,caller?:Pick<Actor,'domains'|'senderId'>):Promise<ResolvedAttachment[]> {
+const uniformAttachmentNotFound = () => new ApiError(404, 'ATTACHMENT_NOT_FOUND', 'One or more attachments were not found in this workspace.');
+export async function resolveAttachments(runtime:Runtime, mailbox:Pick<MailboxRow,'id'|'workspaceId'|'domainId'>, items:AttachmentInput[],from:string,caller?:Actor,scopeAttachments=false):Promise<ResolvedAttachment[]> {
   const scope={workspaceId:mailbox.workspaceId}, out:ResolvedAttachment[]=[];
   // Before any attachment is written outside PostgreSQL: the send admission decision, checking only, on the sender
   // in the mailbox domain's region. The send itself is decided again in its transaction.
@@ -79,8 +80,11 @@ export async function resolveAttachments(runtime:Runtime, mailbox:Pick<MailboxRo
       out.push(await withMemory(await mailCopyReservation(runtime,scope.workspaceId,file.file),async()=>storeAttachmentBytes(runtime,scope,{filename:file.file.filename,contentType:file.file.contentType,disposition:file.file.disposition,contentId:file.file.contentId??undefined},
         await mailAttachmentBytes(runtime,scope.workspaceId,file.region!,file.file))));
     } else {
-      const [source]=await runtime.db.select().from(sendingAttachments).where(and(eq(sendingAttachments.workspaceId,scope.workspaceId),eq(sendingAttachments.id,item.id)));
-      if(!source || !ownsUploadKey(scope.workspaceId,source))throw new ApiError(404,'ATTACHMENT_NOT_FOUND','The upload was not found.','attachments');
+      // Filter caller visibility in the query before size accounting, and match admission's 404 message so missing
+      // and inaccessible attachment IDs are indistinguishable for send-only and domain-scoped callers.
+      const visibility = scopeAttachments && caller ? (await wrapModuleLoad(() => import('../sending/schemas.js'))).scopedAttachment(caller, false) : undefined;
+      const [source]=await runtime.db.select().from(sendingAttachments).where(and(eq(sendingAttachments.workspaceId,scope.workspaceId),eq(sendingAttachments.id,item.id),visibility));
+      if(!source || !ownsUploadKey(scope.workspaceId,source))throw scopeAttachments ? uniformAttachmentNotFound() : new ApiError(404,'ATTACHMENT_NOT_FOUND','The upload was not found.','attachments');
       out.push(source);
     }
     if(out.reduce((sum,file)=>sum+file.size,0)>MAX_TOTAL_ATTACHMENT_BYTES)throw new ApiError(413,'ATTACHMENT_LIMIT_EXCEEDED',`Attachments may not exceed ${mib(MAX_TOTAL_ATTACHMENT_BYTES)} combined.`,'attachments');
@@ -554,8 +558,9 @@ export async function trackedAttachments(runtime:Runtime,actor:Actor,mailboxId:s
   const [mailbox]=await runtime.db.select().from(mailboxes).where(and(eq(mailboxes.id,mailboxId),eq(mailboxes.workspaceId,actor.workspaceId)));
   if(!mailbox || !trackedMailboxVisible(actor, mailbox))throw new ApiError(404,'NOT_FOUND','Receivable address was not found.');
   // A send-only or domain-scoped key may attach only its own visible uploads, never copy inbound mailbox attachments (matt_).
-  if(!unrestrictedManage(actor) && input.attachments.some(id=>id.startsWith('matt_')))throw new ApiError(404,'ATTACHMENT_NOT_FOUND','The attachment was not found in this mailbox.','attachments');
-  return resolveAttachments(runtime,mailbox,input.attachments.map(id=>({id})),input.from,actor);
+  const scoped = !unrestrictedManage(actor);
+  if(scoped && input.attachments.some(id=>id.startsWith('matt_')))throw uniformAttachmentNotFound();
+  return resolveAttachments(runtime,mailbox,input.attachments.map(id=>({id})),input.from,actor,scoped);
 }
 /** A tracked send's message from its address (sendEmail with replyAddressId), the receiving domain held (`lock`) as the
  *  send reads it, or read without a lock for its prescreen. */

@@ -214,35 +214,69 @@ export function senderDomainAllowed(allowed: readonly string[], candidate: strin
   const domain = candidate.toLowerCase();
   return !allowed.length || allowed.some(value => { const parent = value.toLowerCase(); return domain === parent || domain.endsWith(`.${parent}`); });
 }
+/**
+ * Whether a caller may see a webhook URL's non-secret pathname (and read back signing secrets): a non-delegated
+ * manage credential only — a dashboard owner/admin or an API key a person created. Read-only callers, members, MCP
+ * approvals, API keys created by an approval, temporary agent tokens and agent setup keys see only a masked path.
+ */
+export function canViewWebhookUrlPath(a: Actor | undefined): boolean {
+  return !!a && a.permissions.includes('manage') && a.role !== 'member'
+    && !a.grantId && !a.agentSetup && a.credential !== 'mcp' && a.credential !== 'agentToken';
+}
 const URL_MASK = '••••';
 const ENCODED_URL_MASK = '%E2%80%A2%E2%80%A2%E2%80%A2%E2%80%A2';
+const MASKED_HOST_PLACEHOLDER = 'nm-masked-host.';
 const CAPABILITY_URL_HOSTS = new Set([
   'hooks.slack.com', 'hooks.slack-gov.com',
   'discord.com', 'discordapp.com', 'ptb.discord.com', 'canary.discord.com',
   'hooks.zapier.com', 'maker.ifttt.com', 'chat.googleapis.com', 'api.telegram.org',
   'webhook.site', 'play.svix.com', 'smee.io',
 ]);
-const CAPABILITY_URL_SUFFIXES = ['.make.com', '.integromat.com', '.webhook.office.com', '.logic.azure.com', '.m.pipedream.net'];
+// Suffixes whose subdomain labels identify a tenant, tunnel or capability endpoint (both subdomain and path are masked).
+const CAPABILITY_URL_SUFFIXES = [
+  '.m.pipedream.net', '.on.aws',
+  '.ngrok-free.app', '.ngrok.io', '.ngrok.app', '.trycloudflare.com',
+  '.webhook.office.com', '.logic.azure.com', '.make.com', '.integromat.com',
+];
+const SAFE_PATH_EXTENSIONS = ['.json', '.php', '.xml', '.html', '.htm', '.txt', '.ashx', '.aspx', '.jsp', '.cgi'];
+function capabilityHostSuffix(host: string): string | undefined {
+  return CAPABILITY_URL_SUFFIXES.find(suffix => host.endsWith(suffix) && host.length > suffix.length);
+}
 function isCapabilityWebhook(host: string, pathname: string): boolean {
-  if (CAPABILITY_URL_HOSTS.has(host) || CAPABILITY_URL_SUFFIXES.some(suffix => host.endsWith(suffix))) return true;
+  if (CAPABILITY_URL_HOSTS.has(host) || capabilityHostSuffix(host) !== undefined) return true;
   const parts = pathname.split('/').filter(Boolean);
   if (parts[0] === 'services' && parts.length >= 4 && parts[1]!.startsWith('T') && parts[2]!.startsWith('B')) return true;
   if (parts[0] === 'api' && parts[1] === 'webhooks' && parts.length >= 4 && /^\d+$/.test(parts[2]!)) return true;
   return !!parts[0] && /^bot\d+:/.test(parts[0]);
 }
 function isSecretPathSegment(segment: string): boolean {
+  if (/[=+:%]/.test(segment)) return true;
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(segment)) return true;
-  if (segment.length >= 20 && /^[0-9a-f]+$/i.test(segment)) return true;
-  if (segment.length >= 24 && /^[A-Za-z0-9_~-]+$/.test(segment)) {
-    let digits = 0, letters = 0;
-    for (let i = 0; i < segment.length; i++) {
-      const ch = segment.charCodeAt(i);
-      if (ch >= 48 && ch <= 57) digits++;
-      else if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)) letters++;
+  let stem = segment;
+  if (segment.includes('.')) {
+    const dotParts = segment.split('.');
+    if (dotParts.length >= 3 && dotParts.every(Boolean)) return true;
+    const lower = segment.toLowerCase();
+    const ext = SAFE_PATH_EXTENSIONS.find(e => lower.endsWith(e) && lower.length > e.length);
+    if (!ext) {
+      if (segment.length >= 16) return true;
+    } else {
+      stem = segment.slice(0, segment.length - ext.length);
+      if (stem.includes('.')) return true;
     }
-    if (digits >= 4 && letters >= 4) return true;
   }
-  return false;
+  if (stem.length >= 16 && /^[0-9a-f]+$/i.test(stem)) return true;
+  if (stem.length >= 20 && /^[A-Za-z0-9_~-]+$/.test(stem)) {
+    let hasLower = false, hasUpper = false, hasDigit = false;
+    for (let i = 0; i < stem.length; i++) {
+      const ch = stem.charCodeAt(i);
+      if (ch >= 48 && ch <= 57) hasDigit = true;
+      else if (ch >= 65 && ch <= 90) hasUpper = true;
+      else if (ch >= 97 && ch <= 122) hasLower = true;
+    }
+    if (hasDigit || (hasLower && hasUpper)) return true;
+  }
+  return stem.length >= 32 && !/^[a-z]+(?:-[a-z]+)+$/.test(stem);
 }
 function maskedTail(segment: string): string {
   if (segment.startsWith(ENCODED_URL_MASK)) return segment.slice(ENCODED_URL_MASK.length).slice(-4);
@@ -250,22 +284,29 @@ function maskedTail(segment: string): string {
 }
 /**
  * Redacted display form of a webhook URL (idempotent so audit and idempotency re-masking leave it unchanged).
- * Strips userinfo and fragments, and replaces any non-empty query string with `?••••`.
- * Known capability-URL hosts/paths (Slack, Discord, Zapier, Make, Teams, etc.) and `showPath = false`
- * (read-only callers, support views and audit summaries) mask the whole path to `/••••` plus the last 4
- * characters of the final segment when it is longer than 8 characters. Otherwise the pathname is shown,
- * with UUID and long opaque token-like segments masked the same way.
+ * Strips userinfo and fragments, replaces any non-empty query string with `?••••`, and masks subdomain labels on
+ * capability-bearing host suffixes (e.g. `https://••••.m.pipedream.net/••••`). Known capability-URL hosts/paths and
+ * `showPath = false` (read-only, delegated/agent callers, support views and audit summaries) mask the whole path to
+ * `/••••` plus the last 4 characters of the final segment when it is longer than 8 characters. Otherwise the pathname
+ * is shown with UUID, encoded, JWT-like and opaque token-like segments masked the same way.
  */
 export function webhookUrlHint(url: string, showPath = true): string {
   if (url.startsWith(URL_MASK)) return url.length <= 8 ? url : URL_MASK + url.slice(-4);
+  // Replace a leading masked subdomain label with ASCII before parsing so JS and Rust never depend on IDNA for U+2022.
+  const hadMaskedHost = /^https?:\/\/••••\./i.test(url);
+  const candidate = hadMaskedHost ? url.replace(/^(https?:\/\/)••••\./i, `$1${MASKED_HOST_PLACEHOLDER}`) : url;
   let parsed: URL;
-  try { parsed = new URL(url); } catch { return URL_MASK + url.slice(-4); }
+  try { parsed = new URL(candidate); } catch { return URL_MASK + url.slice(-4); }
   if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || !parsed.hostname) return URL_MASK + url.slice(-4);
-  const origin = `${parsed.protocol}//${parsed.host}`;
+  const host = parsed.hostname.toLowerCase();
+  const suffix = capabilityHostSuffix(host);
+  const shownHost = suffix ? `${URL_MASK}${suffix}`
+    : hadMaskedHost && host.startsWith(MASKED_HOST_PLACEHOLDER) ? `${URL_MASK}.${host.slice(MASKED_HOST_PLACEHOLDER.length)}`
+    : host;
+  const origin = `${parsed.protocol}//${shownHost}${parsed.port ? `:${parsed.port}` : ''}`;
   const query = parsed.search ? `?${URL_MASK}` : '';
   const pathname = parsed.pathname;
   if (pathname === '/' || pathname === '') return `${origin}/${query}`;
-  const host = parsed.hostname.toLowerCase();
   if (!showPath || isCapabilityWebhook(host, pathname)) {
     const last = pathname.split('/').filter(Boolean).at(-1) ?? '';
     return `${origin}/${URL_MASK}${maskedTail(last)}${query}`;
@@ -277,4 +318,4 @@ export function webhookUrlHint(url: string, showPath = true): string {
   }).join('/');
   return `${origin}${maskedPath}${query}`;
 }
-export const WebhookUrlHint = z.string().describe('Masked HTTPS endpoint URL. Managers see the origin and path with query strings, fragments, userinfo, known capability-URL paths (such as Slack, Discord and Zapier) and token-like path segments masked; read-only callers see the origin and a masked path. Omit url on update to keep the saved URL.');
+export const WebhookUrlHint = z.string().describe('Masked HTTPS endpoint URL. Non-delegated managers see the origin and path with query strings, fragments, userinfo, capability-bearing subdomains/paths (such as Slack, Discord, Zapier, Pipedream and tunnel hosts) and token-like path segments masked; read-only and delegated/agent callers see only the (masked) origin and a masked path. Omit url on update to keep the saved URL.');

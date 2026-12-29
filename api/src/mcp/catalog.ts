@@ -91,19 +91,21 @@ export const READ_ONLY_POSTS = new Set(['testRouting', 'testRules', 'checkRule',
 const NO_CONFIRM = new Set([
   // Plans, previews, DNS/MX checks and feedback.
   'planAudienceMutation', 'sendFeedback', 'verifyDomain', 'checkInboundDomain', 'previewContactImport',
-  // Drafts, templates and uploads (publishing, sending, scheduling, testing and deleting keep confirm).
+  // Drafts, templates and direct uploads (importTemplateImage fetches externally, so it keeps confirm;
+  // publishing, sending, scheduling, testing and deleting also keep confirm).
   'createCampaign', 'updateCampaign', 'setCampaignArchived',
   'createCampaignTemplate', 'updateCampaignTemplate', 'setCampaignTemplateArchived',
-  'uploadTemplateAsset', 'importTemplateImage', 'uploadAttachment',
+  'uploadTemplateAsset', 'uploadAttachment',
   'createFlow', 'updateFlowDraft',
-  // Reversible inbox/thread triage, folders and inbox/sandbox setup (deletes, expunge and credentials keep confirm).
-  'updateInboxMessage', 'moveInboxMessage', 'copyInboxMessage',
+  // Reversible inbox/thread triage and folders (createInbox, updateInbox, moveInboxMessage, simulateInboxMessage,
+  // deletes, expunge and credentials keep confirm).
+  'updateInboxMessage', 'copyInboxMessage',
   'createInboxFolder', 'updateInboxFolder', 'updateInboundThread',
-  'simulateInboxMessage', 'createInbox', 'updateInbox',
   // Single-record, non-consent, non-destructive audience creates and metadata edits.
-  // updateContact keeps confirm because it can set riskAllowed; topics keep confirm because subscribedByDefault is immutable.
-  'createContact', 'createContactList', 'updateContactList', 'addListMembers',
-  'createSegment', 'updateSegment', 'createNewsletter', 'updateNewsletter',
+  // updateContact (riskAllowed), addListMembers/updateSegment (deferred campaign capture) and topics
+  // (immutable subscribedByDefault) keep confirm.
+  'createContact', 'createContactList', 'updateContactList',
+  'createSegment', 'createNewsletter', 'updateNewsletter',
 ]);
 const EMAIL_SEND_TOOLS = new Set(['sendEmail', 'sendEmailBatch', 'testCampaign', 'sendFlowTestEmail', 'sendCampaign', 'scheduleCampaign']);
 export const EMAIL_SEND_ROUTING = 'Use sendEmail for one-off sends to 50 or fewer people total across the requested send. Use campaigns for shared announcements or outreach to more than 50 people; do not split the audience into transactional batches or repeated sends to bypass this rule. Individual receipts, password resets and other event-triggered emails remain transactional regardless of total volume.';

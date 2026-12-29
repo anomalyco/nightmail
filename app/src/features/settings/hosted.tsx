@@ -250,8 +250,8 @@ function AccountRows() {
     {/* An agent signs in to the account service, which lists and disconnects it everywhere. Nightmail lists each connected
         agent here: its default workspace, and Revoke, which ends its access here and everything it set up. */}
     {Boolean(accountApps || apps?.length || agents.error || revoke.error) && <SettingsCard title="Connected apps" actions={accountApps && <a className="settings-card__link" href={accountApps}>Manage at Anomaly account<ArrowUpRight size={14} aria-hidden="true" /></a>}>
-      {apps?.map(app=>app.status==='expired'||app.status==='revoked'?<Row key={app.id} title={connectionTitle(app)}>{app.status==='expired'?'Expired · reconnect the client':'Revoked · reconnect the client'}</Row>
-        :<McpApproval key={`${app.id}:${app.workspaceId}`} app={app} workspaces={session.identity?.workspaces??[]} onRevoke={()=>revoke.mutate(app.id)} />)}
+      {apps?.map(app=>app.status==='revoked'||(app.status==='expired'&&app.revocable===false)?<Row key={app.id} title={connectionTitle(app)}>{app.status==='expired'?'Expired · reconnect the client':'Revoked · reconnect the client'}</Row>
+        :<McpApproval key={`${app.id}:${app.workspaceId}:${app.status}`} app={app} workspaces={session.identity?.workspaces??[]} onRevoke={()=>revoke.mutate(app.id)} />)}
       {accountApps && agents.isPending && <Row title="Agents"><SkeletonText width={160} /></Row>}
       {accountApps && !apps?.length && !agents.isPending && <Row title="Agents"><span className="muted">None connected</span></Row>}
       {agents.error && <ErrorState error={agents.error} onRetry={() => void agents.refetch()} />}
@@ -273,13 +273,17 @@ export function McpApproval({ app, workspaces, onRevoke, linked = true }: { app:
   const label = <span title={app.clientId}>{name}</span>
   return <Row title={linked ? <Link to={`/settings/mcp/${encodeURIComponent(app.id)}`}>{label}</Link> : label}>
     <span className="settings-mcp">
-      <Select aria-label={`Default workspace for ${name}`} className="settings-mcp__workspace" value={workspaceId} placeholder="Last used" disabled={bind.isPending}
-        options={workspaces.map(workspace => ({ value: workspace.id, label: workspace.name }))} onValueChange={setWorkspaceId} />
-      <Button variant="primary" loading={bind.isPending} data-hidden={!changed || undefined} tabIndex={changed ? undefined : -1} aria-hidden={!changed || undefined} onClick={() => { bind.mutate(workspaceId) }}>Save</Button>
+      {app.status === 'expired'
+        ? <span className="muted">{app.hasTiedResources ? 'Expired · tied resources active' : 'Expired · reconnect the client'}</span>
+        : <>
+          <Select aria-label={`Default workspace for ${name}`} className="settings-mcp__workspace" value={workspaceId} placeholder="Last used" disabled={bind.isPending}
+            options={workspaces.map(workspace => ({ value: workspace.id, label: workspace.name }))} onValueChange={setWorkspaceId} />
+          <Button variant="primary" loading={bind.isPending} data-hidden={!changed || undefined} tabIndex={changed ? undefined : -1} aria-hidden={!changed || undefined} onClick={() => { bind.mutate(workspaceId) }}>Save</Button>
+        </>}
       <Button variant="danger" aria-label={`Revoke ${name}`} onClick={() => setRevoking(true)}>Revoke</Button>
       {bind.error ? <div className="settings-name-error"><MutationError error={bind.error} /></div> : null}
     </span>
-    <ConfirmDialog open={revoking} onOpenChange={setRevoking} title={`Revoke ${name}?`} description="Its access ends at once. Reconnect the client to use it again." confirmLabel="Revoke" danger onConfirm={onRevoke} />
+    <ConfirmDialog open={revoking} onOpenChange={setRevoking} title={`Revoke ${name}?`} description="Its access and any keys, webhooks, endpoints, routes, rules or app passwords tied to it stop working at once. Reconnect the client to use it again." confirmLabel="Revoke" danger onConfirm={onRevoke} />
   </Row>
 }
 // Members and invitations appear together once both are known, so the second table never pushes down. Gated on the

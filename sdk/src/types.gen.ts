@@ -93,10 +93,18 @@ export type Agent = {
      */
     userEmail: string;
     /**
-     * Your own sign-in. Otherwise another member's agent that made agent tokens in this workspace (owners and admins see these).
+     * Your own sign-in. Otherwise another member's agent that made agent tokens or still has tied resources in this workspace (owners and admins see these).
      */
     own: boolean;
     status: 'active' | 'revoked' | 'expired';
+    /**
+     * Whether live keys, webhooks, endpoints, routes, rules or app passwords are still tied to this unrevoked approval (so revoking it stops them).
+     */
+    hasTiedResources: boolean;
+    /**
+     * Whether you can revoke this sign-in in Nightmail (true for your own unrevoked approvals; false for revoked, legacy retired, or another member's approvals).
+     */
+    revocable: boolean;
     /**
      * What the sign-in was approved for, before your role in each workspace narrows it.
      */
@@ -286,7 +294,7 @@ export type ApprovalTie = {
      */
     endsAt: string;
     /**
-     * Each approval that owns it, by ID. A key has one; a webhook has one for each approval that created it, changed its destination/headers, or rotated its secret.
+     * Each approval that owns it, by ID. A key has one; a webhook has one for each approval that created it, changed any delivery setting (beyond name/description), or rotated its secret.
      */
     owners: Array<ApprovalOwner>;
 } | null;
@@ -4154,7 +4162,7 @@ export type WebhookPage = {
 export type Webhook = {
     id: string;
     /**
-     * Masked HTTPS endpoint URL. Managers see the origin and path with query strings, fragments, userinfo, known capability-URL paths (such as Slack, Discord and Zapier) and token-like path segments masked; read-only callers see the origin and a masked path. Omit url on update to keep the saved URL.
+     * Masked HTTPS endpoint URL. Non-delegated managers see the origin and path with query strings, fragments, userinfo, capability-bearing subdomains/paths (such as Slack, Discord, Zapier, Pipedream and tunnel hosts) and token-like path segments masked; read-only and delegated/agent callers see only the (masked) origin and a masked path. Omit url on update to keep the saved URL.
      */
     url: string;
     description: string;
@@ -7265,7 +7273,7 @@ export type InboundWebhookSecret = InboundWebhook & {
 export type InboundWebhook = {
     id: string;
     /**
-     * Masked HTTPS endpoint URL. Managers see the origin and path with query strings, fragments, userinfo, known capability-URL paths (such as Slack, Discord and Zapier) and token-like path segments masked; read-only callers see the origin and a masked path. Omit url on update to keep the saved URL.
+     * Masked HTTPS endpoint URL. Non-delegated managers see the origin and path with query strings, fragments, userinfo, capability-bearing subdomains/paths (such as Slack, Discord, Zapier, Pipedream and tunnel hosts) and token-like path segments masked; read-only and delegated/agent callers see only the (masked) origin and a masked path. Omit url on update to keep the saved URL.
      */
     url: string;
     description: string;
@@ -8360,7 +8368,7 @@ export type ListAgentsData = {
     path?: never;
     query?: {
         /**
-         * Also list revoked and expired sign-ins and tokens.
+         * Also list revoked sign-ins, expired sign-ins without live tied resources, and inactive tokens.
          */
         includeInactive?: 'true' | 'false';
     };

@@ -141,6 +141,45 @@ function chatEndpoint(url: string): { kind: 'slack' | 'discord'; url: string } |
   return discord ? { kind: 'discord', url: `https://discord.com/api/webhooks/${discord[1]}/${discord[2]}` } : null
 }
 const mask = (secret: string) => secret.length > 12 ? `${secret.slice(0, secret.indexOf('_') + 1)}••••${secret.slice(-4)}` : '••••'
+const URL_MASK = '••••'
+/** Matches a candidate webhook URL against Nightmail's masked endpoint target (current URL hint or legacy ••••last4). */
+export function matchesWebhookHint(url: string, target: string): boolean {
+  let stored = url.trim()
+  let parsed: URL | null = null
+  try { parsed = new URL(stored); stored = parsed.toString() } catch { /* not a URL: only legacy suffix could match */ }
+  const hint = target.replace(/^(?:Slack incoming webhook|Discord webhook) /, '')
+  if (hint.startsWith(URL_MASK)) return stored.length >= 4 && hint === URL_MASK + stored.slice(-4)
+  if (!parsed || (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')) return false
+  const match = /^(https?:)\/\/([^/?#]+)(\/[^?#]*)?(\?••••)?$/i.exec(hint)
+  if (!match) return false
+  const [, scheme, hintHost, rawPath, hintQuery] = match
+  if (scheme!.toLowerCase() !== parsed.protocol) return false
+  if (Boolean(hintQuery) !== Boolean(parsed.search)) return false
+  if (hintHost!.startsWith(`${URL_MASK}.`)) {
+    const colon = hintHost!.lastIndexOf(':')
+    const hintName = (colon > 0 ? hintHost!.slice(0, colon) : hintHost!).toLowerCase()
+    const hintPort = colon > 0 ? hintHost!.slice(colon + 1) : ''
+    const suffix = hintName.slice(URL_MASK.length)
+    const actualHost = parsed.hostname.toLowerCase()
+    if (hintPort !== parsed.port || !actualHost.endsWith(suffix) || actualHost.length <= suffix.length) return false
+  } else if (hintHost!.toLowerCase() !== parsed.host.toLowerCase()) {
+    return false
+  }
+  const segMatches = (actual: string, shown: string) => {
+    if (!shown.startsWith(URL_MASK)) return actual === shown
+    const tail = shown.slice(URL_MASK.length)
+    return tail === '' ? actual.length <= 8 : actual.length > 8 && actual.endsWith(tail)
+  }
+  const hintPath = rawPath ?? '/'
+  if (hintPath === '/') return parsed.pathname === '/' || parsed.pathname === ''
+  // Whole-path mask (capability hosts/paths or showPath = false): /•••• or /••••<last4>.
+  if (/^\/••••[^/]{0,4}$/.test(hintPath)) {
+    const last = parsed.pathname.split('/').filter(Boolean).at(-1) ?? ''
+    return last.length > 0 && segMatches(last, hintPath.slice(1))
+  }
+  const actualSegs = parsed.pathname.split('/'), hintSegs = hintPath.split('/')
+  return actualSegs.length === hintSegs.length && actualSegs.every((seg, i) => segMatches(seg, hintSegs[i]!))
+}
 const shellQuote = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`
 const chatName = (kind: 'slack' | 'discord') => kind === 'slack' ? 'Slack' : 'Discord'
 /** Steps that wait on DNS or on an earlier step: they finish when the command runs again. */
@@ -299,12 +338,10 @@ export async function migrateInbound(argv: string[]): Promise<number> {
     }
     endpointSteps.set(name, step(item))
   }
-  // Nightmail stores a webhook URL as new URL(url).toString() (a bare origin gains a /) and shows its last four characters.
-  const endsLike = (url: string) => {
-    let stored = url.trim()
-    try { stored = new URL(stored).toString() } catch { /* not a URL: matches nothing below */ }
-    return (target: string) => stored.length >= 4 && target.endsWith(stored.slice(-4))
-  }
+  // Nightmail stores a webhook URL as new URL(url).toString() (a bare origin gains a /) and returns either a masked
+  // URL hint (origin + path with •••• for masked subdomains, paths, token segments and ?•••• queries) or the legacy
+  // ••••last4 hint (with an optional Slack/Discord label prefix).
+  const endsLike = (url: string) => (target: string) => matchesWebhookHint(url, target)
   const endpointsById = new Map(source.endpoints.map(endpoint => [String(endpoint.id), endpoint]))
   function destinationsFor(endpoint: Json): Destination[] {
     const id = String(endpoint.id)

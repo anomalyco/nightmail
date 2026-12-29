@@ -651,7 +651,7 @@ async fn create_webhook(
         )
         .await
         .map_err(map_db_error)?;
-        let view = webhook_view(keys, workspace, true, raw)?;
+        let view = webhook_view(keys, workspace, true, !key.row.agent_setup, raw)?;
         let body = with_secret(&view, &secret)?;
         if let Some(scope) = &scope {
             // The answer carries the secret, so the receipt withholds it: a replay is 409 IDEMPOTENT_SECRET_WITHHELD.
@@ -831,7 +831,7 @@ async fn update_webhook(
         )
         .await
         .map_err(map_db_error)?;
-        let view = webhook_view(keys, workspace, true, raw)?;
+        let view = webhook_view(keys, workspace, true, !key.row.agent_setup, raw)?;
         let body = match &rotated_secret {
             Some(secret) => with_secret(&view, secret)?,
             None => view,

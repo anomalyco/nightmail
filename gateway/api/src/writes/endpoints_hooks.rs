@@ -2061,7 +2061,7 @@ async fn create_inbound_webhook(
         let raw: RawInboundWebhook =
             serde_json::from_value(created.hook).map_err(|_| Failure::internal())?;
         // The key passed mailboxAuth's admin check, so its header views carry hints.
-        let view = inbound_webhook_view(keys, workspace, true, raw)?;
+        let view = inbound_webhook_view(keys, workspace, true, !key.row.agent_setup, raw)?;
         // api/src/mailbox/inbound/webhook.ts verificationToken, for the inbound format.
         let token = if new.spec.format == "inbound" {
             Some(hmac_sha256_b64(
@@ -2194,7 +2194,7 @@ async fn update_inbound_webhook(
         .map_err(map_db_error)?;
         let raw: RawInboundWebhook =
             serde_json::from_value(changed.hook).map_err(|_| Failure::internal())?;
-        let view = inbound_webhook_view(keys, workspace, true, raw)?;
+        let view = inbound_webhook_view(keys, workspace, true, !key.row.agent_setup, raw)?;
         Ok(WriteOk::json(with_disclosed(
             &view,
             changed.secret.as_deref(),
@@ -2277,7 +2277,13 @@ async fn create_endpoint(
         .await
         .map_err(map_db_error)?;
         let raw: RawEndpoint = serde_json::from_value(endpoint).map_err(|_| Failure::internal())?;
-        let view = endpoint_view(keys, workspace, &raw, clock::unix_ms())?;
+        let view = endpoint_view(
+            keys,
+            workspace,
+            &raw,
+            clock::unix_ms(),
+            !key.row.agent_setup,
+        )?;
         let body = with_disclosed(&view, secret.as_deref(), None)?;
         if let Some(scope) = &scope {
             // A webhook's answer carries its secret, so its receipt withholds it; Slack's and Discord's is stored.
@@ -2394,7 +2400,13 @@ async fn update_endpoint(
         .map_err(map_db_error)?;
         let raw: RawEndpoint =
             serde_json::from_value(changed.endpoint).map_err(|_| Failure::internal())?;
-        let view = endpoint_view(keys, workspace, &raw, clock::unix_ms())?;
+        let view = endpoint_view(
+            keys,
+            workspace,
+            &raw,
+            clock::unix_ms(),
+            !key.row.agent_setup,
+        )?;
         Ok(WriteOk::json(with_disclosed(
             &view,
             changed.secret.as_deref(),

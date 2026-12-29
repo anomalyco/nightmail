@@ -366,11 +366,14 @@ export async function save(
   }
   const who = c.get('actor');
   if (who.grantId && rows.length) {
-    // Tie newly created routes and edits that change where mail matches or goes; metadata-only edits (note, key, enabled) only hold the approval.
-    const tied = diff.flatMap(d => d.after && (!d.before || d.before.match !== d.after.match || d.before.subaddresses !== d.after.subaddresses || JSON.stringify(d.before.to) !== JSON.stringify(d.after.to)) ? [d.after.id] : []);
+    // Exempt only strictly descriptive `note` edits (and unchanged fields). Created routes record created = true;
+    // edits changing match, subaddresses, to, enabled or key record a revocation tie with created = false.
+    const created = diff.flatMap(d => d.after && !d.before ? [d.after.id] : []);
+    const edited = diff.flatMap(d => d.after && d.before && (d.before.match !== d.after.match || d.before.subaddresses !== d.after.subaddresses || d.before.enabled !== d.after.enabled || d.before.key !== d.after.key || JSON.stringify(d.before.to) !== JSON.stringify(d.after.to)) ? [d.after.id] : []);
     const rituals = await import('../rituals/routes.js');
-    if (tied.length) await rituals.ownReceiving(tx, c, 'route', tied);
-    else await rituals.holdReceiving(tx, c);
+    await rituals.holdReceiving(tx, c);
+    if (created.length) await rituals.recordReceivingTie(tx, c, 'route', created, true);
+    if (edited.length) await rituals.recordReceivingTie(tx, c, 'route', edited, false);
   }
   await tx.execute(sql`INSERT INTO mail_routing_versions(workspace_id,version,route_ids,changed_ids,actor_type,actor_id,note)
     VALUES(${w},${next},ARRAY(SELECT id FROM mail_routes WHERE workspace_id=${w} ORDER BY id),${sql.param([...changedIds].sort())}::text[],${who.credential??'apiKey'},${who.keyId},${note||null})`);

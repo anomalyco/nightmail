@@ -183,7 +183,7 @@ export interface ApiKeyUpdate { name?: string; expiresAt?: ISODate | null; permi
 export interface AgentTokenSummary { id: string; grantId: string; permissions: KeyPermission[]; domains: string[]; purpose: string; expiresAt: ISODate; createdAt: ISODate; lastUsedAt: ISODate | null; revokedAt: ISODate | null }
 /** A connected agent (GET /v1/agents): an MCP sign-in and the short-lived agent tokens it made in this workspace. `own`
  *  false is another member's agent that made tokens here (owners and admins see these). */
-export interface Agent { id: string; clientId: string; name: string | null; profile: string | null; userEmail: string; own: boolean; status: 'active' | 'revoked' | 'expired'; permissions: KeyPermission[]; workspaceId: string | null; createdAt: ISODate; lastUsedAt: ISODate | null; tokens: AgentTokenSummary[] }
+export interface Agent { id: string; clientId: string; name: string | null; profile: string | null; userEmail: string; own: boolean; status: 'active' | 'revoked' | 'expired'; hasTiedResources?: boolean; revocable?: boolean; permissions: KeyPermission[]; workspaceId: string | null; createdAt: ISODate; lastUsedAt: ISODate | null; tokens: AgentTokenSummary[] }
 export type AppPasswordProtocol = 'imap' | 'smtp'
 export interface AppPassword { id: string; name: string; protocols: AppPasswordProtocol[]; createdAt: ISODate; inboxId: string; inboxAddress: string }
 export interface AppPasswordInput { inboxId: string; name: string; protocols: AppPasswordProtocol[] }

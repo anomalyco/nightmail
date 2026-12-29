@@ -13,7 +13,7 @@ import { createRoute, z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
 import { ApiError, denied, errors } from '../../core/errors.js';
 import { response } from '../../core/http.js';
-import { webhookUrlHint } from '../../core/access.js';
+import { canViewWebhookUrlPath, webhookUrlHint } from '../../core/access.js';
 import type { App, Ctx, MailboxAccess } from '../../core/types.js';
 import type { mailboxes } from '../../db/mailbox.js';
 import { domains } from '../../db/operations.js';
@@ -81,15 +81,20 @@ type Hook = { id: string; name: string | null; description: string; url: string;
 type Subscribers = { list: Hook[]; total: number; active: number };
 type RoutesResult = { version: number; counts: Record<string, number>; page: PageRow[]; boxes: { row: MailboxRow; addresses: { address: string; kind: string }[]; stat: { threads: number; unread: number; last: string | null } | null }[]; dest_boxes: Slim[]; dest_endpoints: EndpointRow[]; dest_hooks: Hook[]; subscribers: Record<string, Subscribers> };
 type ListedEndpoint = EndpointRow & { routes: number };
+const overviewHookTarget = (h: Hook, showPath: boolean): z.infer<typeof Target> => {
+  const hint = webhookUrlHint(h.url, showPath);
+  return { type: 'webhook', id: h.id, name: h.description || h.name || hint, detail: hint, via: null, status: h.paused ? 'paused' : null };
+};
 /** One endpoint as the overview and listInboundEndpoints show it: a named endpoint of any type, or a webhook without a name. */
-async function endpointEntry(env: Ctx['env'], w: string, row: ListedEndpoint, calls: (name: string) => string[]): Promise<z.infer<typeof OverviewEndpoint>> {
+async function endpointEntry(env: Ctx['env'], w: string, row: ListedEndpoint, calls: (name: string) => string[], showPath: boolean): Promise<z.infer<typeof OverviewEndpoint>> {
   if (row.key !== null) {
-    const e = await endpointView(env, w, row);
+    const e = await endpointView(env, w, row, showPath);
     const rules = calls(e.name);
     return { id: row.id, source: 'endpoint', name: e.name, type: e.type, status: e.status, target: e.target, call: e.call, eventTypes: row.event_types, routes: row.routes, rules, rituals: rules };
   }
-  return { id: row.id, source: 'inbound_webhook', name: row.description || row.name || webhookUrlHint(row.url!), type: 'webhook', status: row.paused ? 'paused' : 'ready',
-    target: webhookUrlHint(row.url!), call: null, eventTypes: row.event_types, routes: row.routes, rules: [], rituals: [] };
+  const hint = webhookUrlHint(row.url!, showPath);
+  return { id: row.id, source: 'inbound_webhook', name: row.description || row.name || hint, type: 'webhook', status: row.paused ? 'paused' : 'ready',
+    target: hint, call: null, eventTypes: row.event_types, routes: row.routes, rules: [], rituals: [] };
 }
 /** Every rule with the endpoints and inboxes it can call. The plan holds every rule's compiled form while any rule runs; with none attached or all off, compile here. */
 function ritualCalls(config: Partial<Config> | null, programs: Programs | null) {
@@ -294,8 +299,8 @@ export function registerInboundOverview(app: App, deps: Deps) {
     const programs = ws.programs?.rituals ?? {};
     const attachments = ws.config?.attachments ?? [];
     const endpointRows = [...routes.dest_endpoints, ...ws.endpoints];
-    const endpointViews = new Map<string, { view: z.infer<typeof Endpoint>; hook: string }>();
-    for (const row of endpointRows) if (!endpointViews.has(row.id)) endpointViews.set(row.id, { view: await endpointView(c.env, w, row), hook: row.id });
+    const showPath = canViewWebhookUrlPath(c.get('actor')), endpointViews = new Map<string, { view: z.infer<typeof Endpoint>; hook: string }>();
+    for (const row of endpointRows) if (!endpointViews.has(row.id)) endpointViews.set(row.id, { view: await endpointView(c.env, w, row, showPath), hook: row.id });
     const endpointByName = new Map([...endpointViews.values()].map(e => [e.view.name, e]));
     const hookById = new Map([...routes.dest_hooks, ...ws.hooks].map(h => [h.id, h]));
     const boxByKey = new Map(ws.keyed.map(b => [b.key, b]));
@@ -303,7 +308,7 @@ export function registerInboundOverview(app: App, deps: Deps) {
     type T = z.infer<typeof Target>;
     const inboxTarget = (v: { id: string; address: string; displayName?: string | null }, via: string | null = null): T => ({ type: 'inbox', id: v.id, name: v.displayName || v.address, detail: v.address, via, status: null });
     const endpointTarget = (e: { view: z.infer<typeof Endpoint>; hook: string }, via: string | null = null): T => ({ type: e.view.type, id: e.hook, name: e.view.name, detail: e.view.target, via, status: e.view.status });
-    const hookTarget = (h: Hook): T => ({ type: 'webhook', id: h.id, name: h.description || h.name || webhookUrlHint(h.url), detail: webhookUrlHint(h.url), via: null, status: h.paused ? 'paused' : null });
+    const hookTarget = (h: Hook): T => overviewHookTarget(h, showPath);
     const resolve = (id: string): T | null => {
       const v = (views.get(id) as Slim | undefined) ?? slim.get(id); if (v) return inboxTarget(v);
       const e = endpointViews.get(id); if (e) return endpointTarget(e);
@@ -357,8 +362,8 @@ export function registerInboundOverview(app: App, deps: Deps) {
     const callers = (name: string) => rules.filter(r => r.calls.includes(name)).map(r => r.key);
     const listed = ws.endpoints.filter(e => e.listed).sort((a, b) => a.key! < b.key! ? -1 : 1).slice(0, OVERVIEW_ENDPOINTS);
     const endpoints = [
-      ...await Promise.all(listed.map(row => endpointEntry(c.env, w, row, callers))),
-      ...await Promise.all(ws.hooks.slice(0, OVERVIEW_ENDPOINTS).map(h => endpointEntry(c.env, w, { ...h, key: null, routes: h.routes ?? 0 } as ListedEndpoint, callers))),
+      ...await Promise.all(listed.map(row => endpointEntry(c.env, w, row, callers, showPath))),
+      ...await Promise.all(ws.hooks.slice(0, OVERVIEW_ENDPOINTS).map(h => endpointEntry(c.env, w, { ...h, key: null, routes: h.routes ?? 0 } as ListedEndpoint, callers, showPath))),
     ];
     // rituals (deprecated) is the same list under the names from before the rename.
     const rituals = rules.map(({ decisions, ...r }) => ({ ...r, omens: decisions }));
@@ -391,6 +396,7 @@ export function registerInboundOverview(app: App, deps: Deps) {
       FROM (SELECT 1) one LEFT JOIN mail_ritual_configs c ON c.workspace_id=${w}`)).rows[0]!;
     const calls = ritualCalls(result.config, result.programs), callers = (name: string) => calls.filter(r => r.calls.includes(name)).map(r => r.ritual.key);
     const rows = result.rows.slice(0, q.limit);
-    return c.json({ data: await Promise.all(rows.map(row => endpointEntry(c.env, w, row, callers))), nextCursor: result.rows.length > q.limit ? encodeEndpoint(rows.at(-1)!) : null }, 200);
+    const showPath = canViewWebhookUrlPath(c.get('actor'));
+    return c.json({ data: await Promise.all(rows.map(row => endpointEntry(c.env, w, row, callers, showPath))), nextCursor: result.rows.length > q.limit ? encodeEndpoint(rows.at(-1)!) : null }, 200);
   });
 }

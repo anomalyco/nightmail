@@ -46,7 +46,7 @@ export function McpApprovalPage() {
       <SectionHeader title="Default workspace" />
       {connection.isError ? <ErrorState error={connection.error} onRetry={() => void connection.refetch()} />
         : !connection.data ? <div className="settings-rows"><div className="settings-row"><Skeleton width={200} height={20} /></div></div>
-        : connection.data.status === 'active' ? <div className="settings-rows"><McpApproval key={`${connection.data.id}:${connection.data.workspaceId}`} app={connection.data} workspaces={self.workspaces ?? []} linked={false} onRevoke={() => revoke.mutate(connection.data!.id)} /></div>
+        : connection.data.status === 'active' || (connection.data.status === 'expired' && connection.data.revocable !== false) ? <div className="settings-rows"><McpApproval key={`${connection.data.id}:${connection.data.workspaceId}:${connection.data.status}`} app={connection.data} workspaces={self.workspaces ?? []} linked={false} onRevoke={() => revoke.mutate(connection.data!.id)} /></div>
         : <div className="settings-rows"><Row title={connectionTitle(connection.data)}>{connection.data.status === 'expired' ? 'Expired · reconnect the client' : 'Revoked · reconnect the client'}</Row></div>}
     </>}
   </div></SettingsSubPage>

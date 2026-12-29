@@ -243,7 +243,7 @@
           },
           "own": {
             "type": "boolean",
-            "description": "Your own sign-in. Otherwise another member's agent that made agent tokens in this workspace (owners and admins see these)."
+            "description": "Your own sign-in. Otherwise another member's agent that made agent tokens or still has tied resources in this workspace (owners and admins see these)."
           },
           "status": {
             "type": "string",
@@ -252,6 +252,14 @@
               "revoked",
               "expired"
             ]
+          },
+          "hasTiedResources": {
+            "type": "boolean",
+            "description": "Whether live keys, webhooks, endpoints, routes, rules or app passwords are still tied to this unrevoked approval (so revoking it stops them)."
+          },
+          "revocable": {
+            "type": "boolean",
+            "description": "Whether you can revoke this sign-in in Nightmail (true for your own unrevoked approvals; false for revoked, legacy retired, or another member's approvals)."
           },
           "permissions": {
             "type": "array",
@@ -298,6 +306,8 @@
           "userEmail",
           "own",
           "status",
+          "hasTiedResources",
+          "revocable",
           "permissions",
           "workspaceId",
           "createdAt",
@@ -755,7 +765,7 @@
               "$ref": "#/components/schemas/ApprovalOwner"
             },
             "minItems": 1,
-            "description": "Each approval that owns it, by ID. A key has one; a webhook has one for each approval that created it, changed its destination/headers, or rotated its secret."
+            "description": "Each approval that owns it, by ID. A key has one; a webhook has one for each approval that created it, changed any delivery setting (beyond name/description), or rotated its secret."
           }
         },
         "required": [
@@ -10211,7 +10221,7 @@
           },
           "url": {
             "type": "string",
-            "description": "Masked HTTPS endpoint URL. Managers see the origin and path with query strings, fragments, userinfo, known capability-URL paths (such as Slack, Discord and Zapier) and token-like path segments masked; read-only callers see the origin and a masked path. Omit url on update to keep the saved URL."
+            "description": "Masked HTTPS endpoint URL. Non-delegated managers see the origin and path with query strings, fragments, userinfo, capability-bearing subdomains/paths (such as Slack, Discord, Zapier, Pipedream and tunnel hosts) and token-like path segments masked; read-only and delegated/agent callers see only the (masked) origin and a masked path. Omit url on update to keep the saved URL."
           },
           "description": {
             "type": "string"
@@ -19206,7 +19216,7 @@
           },
           "url": {
             "type": "string",
-            "description": "Masked HTTPS endpoint URL. Managers see the origin and path with query strings, fragments, userinfo, known capability-URL paths (such as Slack, Discord and Zapier) and token-like path segments masked; read-only callers see the origin and a masked path. Omit url on update to keep the saved URL."
+            "description": "Masked HTTPS endpoint URL. Non-delegated managers see the origin and path with query strings, fragments, userinfo, capability-bearing subdomains/paths (such as Slack, Discord, Zapier, Pipedream and tunnel hosts) and token-like path segments masked; read-only and delegated/agent callers see only the (masked) origin and a masked path. Omit url on update to keep the saved URL."
           },
           "description": {
             "type": "string"
@@ -45079,7 +45089,7 @@
             "secureDashboardSession": []
           }
         ],
-        "description": "Read the endpoint's signing secret back. Only a dashboard session or an API key you created can: MCP approvals and the API keys they create get 403 CREDENTIAL_DELEGATION_FORBIDDEN (they can rotate it instead); temporary agent tokens get 403 CREDENTIAL_DELEGATION_FORBIDDEN and cannot rotate it either. At most 10 reads a minute per workspace (429 REVEAL_RATE_LIMITED); each read is recorded with the credential and time.",
+        "description": "Read the endpoint's signing secret back. Only a dashboard session or an API key you created can: MCP approvals, the API keys they create and agent setup keys get 403 CREDENTIAL_DELEGATION_FORBIDDEN (they can rotate it instead); temporary agent tokens get 403 CREDENTIAL_DELEGATION_FORBIDDEN and cannot rotate it either. At most 10 reads a minute per workspace (429 REVEAL_RATE_LIMITED); each read is recorded with the credential and time.",
         "parameters": [
           {
             "schema": {
@@ -52297,7 +52307,7 @@
         ],
         "operationId": "updateEndpoint",
         "summary": "Edit an endpoint",
-        "description": "Edit an endpoint: its name, type, URL, pause state, rate or retry policy. Send only what changes. URLs and headers are write-only: an omitted url keeps the current one, and none is ever returned. Moving an inbound-format webhook to a new URL rotates its signing secret and returns secret and verificationToken once. A forward’s address is fixed (its recipient confirmed it); create a new forward instead. An owner or admin’s own MCP sign-in may edit any endpoint (changing url, type or headers ties it to that approval); an API key created by an MCP approval edits only endpoints that approval created that no other owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).",
+        "description": "Edit an endpoint: its name, type, URL, pause state, rate or retry policy. Send only what changes. URLs and headers are write-only: an omitted url keeps the current one, and none is ever returned. Moving an inbound-format webhook to a new URL rotates its signing secret and returns secret and verificationToken once. A forward’s address is fixed (its recipient confirmed it); create a new forward instead. An owner or admin’s own MCP sign-in may edit any endpoint (any non-descriptive delivery change ties it to that approval); an API key created by an MCP approval edits only endpoints that approval created that no other owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).",
         "parameters": [
           {
             "schema": {
@@ -62174,7 +62184,7 @@
         ],
         "operationId": "simulateInboxMessage",
         "summary": "Deliver test mail to a sandbox inbox",
-        "description": "Sandbox inboxes only (created with type: sandbox): any other inbox, ephemeral or persistent, answers 404 SANDBOX_NOT_FOUND, so send real mail to those instead. Builds a message from the fields and stores it through the same path as received mail, marked simulated: true with no sender authentication. Nothing is sent or received over the internet. Limits: 50 per inbox and 1,000 per workspace per UTC day (429 SIMULATION_LIMIT).",
+        "description": "Sandbox inboxes only (created with type: sandbox): any other inbox, ephemeral or persistent, answers 404 SANDBOX_NOT_FOUND, so send real mail to those instead. Builds a message from the fields and stores it through the same path as received mail, marked simulated: true with no sender authentication. No email is sent or received over SMTP, though configured inbound webhooks and event subscriptions may still fire. Limits: 50 per inbox and 1,000 per workspace per UTC day (429 SIMULATION_LIMIT).",
         "parameters": [
           {
             "schema": {
@@ -70737,7 +70747,7 @@
         "tags": [
           "Inbound webhooks"
         ],
-        "description": "Only supplied fields change. Changing format resets junk to that format's default unless junk is supplied too. Moving an inbound-format webhook to a new URL, or switching a webhook to or from inbound format, rotates its signing secret and returns secret (and verificationToken while inbound) once. An owner or admin’s own MCP sign-in may change any webhook (changing url, headers or format ties it to that approval); an API key created by an MCP approval changes only webhooks that approval created that no other owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).",
+        "description": "Only supplied fields change. Changing format resets junk to that format's default unless junk is supplied too. Moving an inbound-format webhook to a new URL, or switching a webhook to or from inbound format, rotates its signing secret and returns secret (and verificationToken while inbound) once. An owner or admin’s own MCP sign-in may change any webhook (any change beyond name and description ties it to that approval); an API key created by an MCP approval changes only webhooks that approval created that no other owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).",
         "parameters": [
           {
             "schema": {
@@ -71476,7 +71486,7 @@
           "Inbound webhooks"
         ],
         "summary": "Reveal inbound webhook signing secret",
-        "description": "Read the inbound webhook's signing secret back (and verificationToken for inbound format). Only a dashboard session or an API key you created can: MCP approvals and the API keys they create get 403 CREDENTIAL_DELEGATION_FORBIDDEN (they can rotate it instead); temporary agent tokens get 403 CREDENTIAL_DELEGATION_FORBIDDEN and cannot rotate it either. Shares the workspace limit of 10 signing-secret reads a minute (429 REVEAL_RATE_LIMITED); each read is recorded with the credential and time.",
+        "description": "Read the inbound webhook's signing secret back (and verificationToken for inbound format). Only a dashboard session or an API key you created can: MCP approvals, the API keys they create and agent setup keys get 403 CREDENTIAL_DELEGATION_FORBIDDEN (they can rotate it instead); temporary agent tokens get 403 CREDENTIAL_DELEGATION_FORBIDDEN and cannot rotate it either. Shares the workspace limit of 10 signing-secret reads a minute (429 REVEAL_RATE_LIMITED); each read is recorded with the credential and time.",
         "parameters": [
           {
             "schema": {

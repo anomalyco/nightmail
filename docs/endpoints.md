@@ -44,7 +44,7 @@ Applies to Hosted Nightmail (on top of provider at-rest encryption):
 | Forward destination address | Yes (on the endpoint row) | Yes (shown to workspace admins); also stored in plain text on sent-mail and reply-forwarding records |
 | Webhook signing secret | Yes | Shown **once** on create or rotation |
 | Webhook custom header values | Yes | Write-only; readers see header names, managers also see masked hints and `updatedAt` |
-| Webhook URL | **No** (plain text in database) | Managers: origin + path (query strings, capability paths and token-like segments masked); readers/audit: origin + masked path |
+| Webhook URL | **No** (plain text in database) | Non-delegated managers: origin + path (query strings, capability-bearing subdomains/paths and token-like segments masked); readers, delegated/agent callers, support and audit: (masked) origin + masked path |
 
 See [/docs/receiving.md#storage-and-encryption](/docs/receiving.md#storage-and-encryption) for transport TLS and mail storage details.
 
@@ -141,7 +141,7 @@ In workspaces where an operator has enabled reply forwarding (otherwise `404 REP
 - **Switching types:** `updateEndpoint` can switch `slack` ↔ `discord` if a new `url` is supplied (`422 ENDPOINT_URL_REQUIRED`) and no attached rule calls the endpoint (`409 ENDPOINT_IN_USE`). `webhook` and `forward` types cannot be changed.
 - **Renaming:** Refused while an attached rule calls `endpoints.<name>` (`409 ENDPOINT_IN_USE`).
 - **MCP approval ties:** Endpoints created or modified under an MCP approval stop delivering and enter `paused` when that approval is revoked (`reconfirm: true`). Because URLs are write-only, resuming a Slack, Discord or webhook endpoint held this way requires resending its URL: `{ "url": "…", "paused": false }` (`ENDPOINT_URL_REQUIRED` otherwise, including on tests unless `overrideUrl` is passed to `testInboundWebhook`). A held forward resumes with `{ "paused": false }`.
-- **Ownership:** An owner or admin's own MCP sign-in (with `manage`) can edit, test, rotate the secret of, or delete any endpoint in the workspace (changing `url`, `type`, `headers` or `format`, or rotating the secret, ties it to that approval; metadata-only edits do not). An API key created by an MCP approval can edit, test, rotate or delete only endpoints **that approval created** and that no other owner's rule or route uses (`403 ENDPOINT_NOT_OWNED`). Temporary agent tokens cannot create, edit, delete or test webhooks.
+- **Ownership:** An owner or admin's own MCP sign-in (with `manage`) can edit, test, rotate the secret of, or delete any endpoint in the workspace (any actual change beyond `name` and `description`, or rotating the secret, ties it to that approval as an editor without granting creator ownership to derived keys). An API key created by an MCP approval can edit, test, rotate or delete only endpoints **that approval created** and that no other owner's rule or route uses (`403 ENDPOINT_NOT_OWNED`). Temporary agent tokens cannot create, edit, delete or test webhooks.
 - **Deletion:**
   - `deleteEndpoint` (`DELETE /v1/endpoints/{name}`) refuses if any attached rule **or** route references the endpoint (`409 ENDPOINT_IN_USE`).
   - `deleteInboundWebhook` (`DELETE /v1/inbound/webhooks/{id}`) refuses if any route references it (`409 REFERENCED`) unless `?detach=true` is passed, which removes it from all routes in one routing version. Delegated MCP credentials cannot pass `?detach=true` (`403 ADMIN_REQUIRED`). Deletion still fails with `409 ENDPOINT_IN_USE` if an attached rule calls the webhook.

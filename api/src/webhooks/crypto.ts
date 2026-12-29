@@ -3,8 +3,8 @@ import { z } from '@hono/zod-openapi';
 import { eq, sql, isNull, lt, desc, and } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import { isIP } from 'node:net';
-import { actor, lasting, WEBHOOK_CHANGE, webhookUrlHint } from '../core/access.js';
-import { unrestrictedRequired, restrictedArea, requiredOf, wrapModuleLoad, ApiError, transientDatabaseError, databaseConflict } from '../core/errors.js';
+import { actor, canViewWebhookUrlPath, lasting, WEBHOOK_CHANGE, webhookUrlHint } from '../core/access.js';
+import { denied, unrestrictedRequired, restrictedArea, requiredOf, wrapModuleLoad, ApiError, transientDatabaseError, databaseConflict } from '../core/errors.js';
 import { digest, id, rowId } from '../core/http.js';
 import { log } from '../log.js';
 import { type Actor, type Ctx, type Permission, type DbExecutor, type Runtime, type Config, type Database, withoutVerdict } from '../core/types.js';
@@ -40,29 +40,45 @@ export function webhookManager(c: Ctx) {
 }
 /** Shared per-workspace cap on reading back webhook signing secrets (sending and inbound alike). */
 export const REVEALS_PER_MINUTE = 10;
+/** Refuses delegated and agent-setup credentials from reading back a webhook signing secret (sending or inbound). */
+export function assertCanRevealWebhookSecret(a: Actor) {
+  if (a.credential === 'mcp' || a.credential === 'agentToken' || a.grantId || a.agentSetup)
+    throw denied('CREDENTIAL_DELEGATION_FORBIDDEN', 'Read a signing secret back from the dashboard or with an API key you created. MCP approvals, the API keys they create and agent setup keys can rotate it instead.', { permission: 'configuration', level: 'write', credential: 'notDelegated' });
+}
+export const sameStringSet = (a: readonly string[], b: readonly string[]) => {
+  const sa = new Set(a), sb = new Set(b);
+  return sa.size === sb.size && [...sa].every(v => sb.has(v));
+};
+export const sameNullableStringSet = (a: readonly string[] | null, b: readonly string[] | null) =>
+  a === null || b === null ? a === b : sameStringSet(a, b);
 /** One row in webhook_secret_audit (migration 220) for each hand-out of a signing secret. */
 export const recordWebhookSecret = (db: Pick<Database, 'insert'>, a: Actor, webhookId: string, action: 'created' | 'revealed' | 'rotated') =>
   db.insert(webhookSecretAudit).values({ workspaceId: a.workspaceId, id: id('wsa'), webhookId, action, actorKeyId: a.keyId, credential: a.credential ?? 'apiKey', actorEmail: a.email ?? null });
 // Reads and holds (shared lock) the MCP approval behind a webhook write until the transaction commits, before locking
-// the webhook row (the order a revocation takes them in). Metadata-only edits hold without adding a tie.
+// the webhook row (the order a revocation takes them in). Strictly descriptive edits hold without adding a tie.
 export async function holdWebhook(c: Ctx, tx: DbExecutor, a: Actor) {
   if (!a.grantId) return;
   const { getMcpGrantActor, approvalUse } = await wrapModuleLoad(() => import('../mcp/auth.js'));
   const grant = await getMcpGrantActor(c.env, 'mcp_' + a.grantId, a.workspaceId, tx, approvalUse(a));
   if (grant?.workspaceId !== a.workspaceId || !grant.permissions.includes('manage')) throw new ApiError(401, 'AUTH_INVALID', 'The MCP approval behind this request was revoked while it ran. Nothing was changed.');
 }
-// A webhook that an approval creates, repoints (url/headers) or rotates the signing secret of is tied to the approval,
-// like the keys it creates: it is posted to only while the approval is active (webhookJob) and is held when the approval
-// is revoked (migration 198).
-export async function ownWebhook(c: Ctx, tx: DbExecutor, a: Actor, webhookId: string) {
+/** Records a revocation tie for an approval the caller already locked with holdWebhook. */
+export async function recordWebhookTie(tx: DbExecutor, a: Actor, webhookId: string, created = true) {
+  if (!a.grantId) return;
+  await tx.execute(sql`INSERT INTO mail_grant_objects(grant_id,workspace_id,kind,resource,created) VALUES(${a.grantId},${a.workspaceId},'webhook',${webhookId},${created}) ON CONFLICT DO NOTHING`);
+}
+// A webhook that an approval creates, changes any delivery setting of, or rotates the signing secret of is tied to the
+// approval, like the keys it creates: it is posted to only while the approval is active (webhookJob) and is held when
+// the approval is revoked (migration 198).
+export async function ownWebhook(c: Ctx, tx: DbExecutor, a: Actor, webhookId: string, created = true) {
   if (!a.grantId) return;
   await holdWebhook(c, tx, a);
-  await tx.execute(sql`INSERT INTO mail_grant_objects VALUES(${a.grantId},${a.workspaceId},'webhook',${webhookId}) ON CONFLICT DO NOTHING`);
+  await recordWebhookTie(tx, a, webhookId, created);
 }
 export async function metadata(runtime: Runtime, row: typeof webhooks.$inferSelect, a: Actor, approval?: Tie | null) {
   const { encryptedSecret: _, encryptedHeaders, workspaceId: _w, reconfirm: _r, ...value } = row;
   const manage = a.permissions.includes('manage');
-  return { ...value, url: webhookUrlHint(value.url, manage), headers: await webhookHeaderViews(runtime, encryptedHeaders, secretBinding(row, row.id), manage),
+  return { ...value, url: webhookUrlHint(value.url, canViewWebhookUrlPath(a)), headers: await webhookHeaderViews(runtime, encryptedHeaders, secretBinding(row, row.id), manage),
     approval: approval === undefined ? await approvalTie(runtime, row.workspaceId, ['webhook'], row.id) : approval };
 }
 

@@ -319,7 +319,7 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
   });
   app.openapi(createRoute({
     ...meta, method: 'post', path: `${item}/simulate`, operationId: 'simulateInboxMessage', summary: 'Deliver test mail to a sandbox inbox',
-    description: 'Sandbox inboxes only (created with type: sandbox): any other inbox, ephemeral or persistent, answers 404 SANDBOX_NOT_FOUND, so send real mail to those instead. Builds a message from the fields and stores it through the same path as received mail, marked simulated: true with no sender authentication. Nothing is sent or received over the internet. Limits: 50 per inbox and 1,000 per workspace per UTC day (429 SIMULATION_LIMIT).',
+    description: 'Sandbox inboxes only (created with type: sandbox): any other inbox, ephemeral or persistent, answers 404 SANDBOX_NOT_FOUND, so send real mail to those instead. Builds a message from the fields and stores it through the same path as received mail, marked simulated: true with no sender authentication. No email is sent or received over SMTP, though configured inbound webhooks and event subscriptions may still fire. Limits: 50 per inbox and 1,000 per workspace per UTC day (429 SIMULATION_LIMIT).',
     request: { params, body: json(z.object({ from: z.email().max(254), subject: z.string().max(200).regex(/^[^\r\n]*$/), text: z.string().max(65536), html: z.string().max(65536).optional() }).strict()) },
     responses: { 202: response(z.object({ messageId: z.string(), simulated: z.literal(true) })), ...errors },
   }), async c => {

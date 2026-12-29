@@ -12,6 +12,7 @@ import { ApiError } from '../../core/errors.js';
 import { FORWARD_STOP_TOKEN } from '../../core/capabilities.js';
 import { digest } from '../../core/http.js';
 import { JobDeferred } from '../../core/jobs.js';
+import { tieAllows } from '../../mcp/approval-ties.js';
 import type { DbExecutor, JobHandler, Runtime } from '../../core/types.js';
 import { loopHeader, productName } from '../../brand.js';
 import { mailMessages } from '../../db/mailbox.js';
@@ -338,7 +339,8 @@ async function completeTest(runtime: Runtime, tx: DbExecutor, w: string, forward
   const { send, msg } = await buildCompleteTestDraft(runtime, tx, w, forward, reply, copy);
   await send({ ...msg, prescreen });
   // The forward's row last, after the send's own locks, in the order a forward takes them (sendForward).
-  // Only while it is still this test that waits: one switched off, replaced or stopped meanwhile stays as it was left.
+  // Only while every current approval tie is active (locked before mailbox_webhooks) and this test still waits.
+  if (!(await tx.execute<{ ok: boolean }>(sql`SELECT ${tieAllows(runtime.config, w, forward.id, 'endpoint')} AS ok`)).rows[0]?.ok) throw new StaleTest();
   if (!(await tx.execute(sql`UPDATE mailbox_webhooks SET relay_replies_enabled=true,relay_replies_status='on',relay_replies_auth_mode=${reply.auth_mode},relay_replies_signer=${reply.auth_mode === 'spf_fallback' ? reply.auth_signer : null},relay_replies_failure=NULL,relay_replies_test_copy=NULL,updated_at=now()
     WHERE workspace_id=${w} AND id=${forward.id} AND relay_replies_status='testing' AND relay_replies_test_copy=${copy.copy_id} AND verified AND declined_at IS NULL AND NOT paused
       AND EXISTS(SELECT FROM workspaces ws WHERE ws.id=${w} AND ws.relay_replies_enabled) RETURNING 1`)).rowCount) throw new StaleTest();
@@ -406,6 +408,8 @@ export const relayReplyJob: JobHandler = async (runtime, payload, job) => {
       if (!m) throw new Refused('REFUSED');
       const emailId = await relay(runtime, tx, w, forward, reply, copy, m, files, prescreen);
       // Last, once the reply is queued: still on, under the lock a Stop, a pause or switching it off waits for (as sendForward ends).
+      // Check and lock current endpoint approval ties before mailbox_webhooks (matching revokeApproval's lock order).
+      if (!(await tx.execute<{ ok: boolean }>(sql`SELECT ${tieAllows(runtime.config, w, forward.id, 'endpoint')} AS ok`)).rows[0]?.ok) throw new Refused('FORWARD_OFF');
       // Taken for writing when this reply moves the forward to DKIM below: a share lock could not be raised beside another reply's.
       await tx.execute(reply.auth_mode === 'dkim' && forward.auth_mode !== 'dkim' ? sql`SELECT FROM mailbox_webhooks WHERE workspace_id=${w} AND id=${forward.id} FOR NO KEY UPDATE` : sql`SELECT FROM mailbox_webhooks WHERE workspace_id=${w} AND id=${forward.id} FOR SHARE`);
       if (!(await tx.execute(sql`SELECT FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id WHERE h.workspace_id=${w} AND h.id=${forward.id} AND h.verified AND h.declined_at IS NULL AND NOT h.paused AND h.relay_replies_enabled AND ws.relay_replies_enabled`)).rowCount) throw new Refused('FORWARD_OFF');

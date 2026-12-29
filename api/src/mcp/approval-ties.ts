@@ -27,7 +27,7 @@ const Owner = z.object({
 export const ApprovalTie = z.object({
   active: z.boolean().describe('Every approval that owns it is active (not revoked, with manage, and its person an owner or admin here), so a key is accepted and a webhook is delivered to. False: a key is refused and a webhook is not delivered to until all of them are active again.'),
   endsAt: z.string().describe('The earliest MCP sign-in expiry among its owners (30 days idle, 90 days max). Tied resources keep working past this time until an owning approval is revoked or loses owner/admin manage access.'),
-  owners: z.array(Owner).min(1).describe('Each approval that owns it, by ID. A key has one; a webhook has one for each approval that created it, changed its destination/headers, or rotated its secret.'),
+  owners: z.array(Owner).min(1).describe('Each approval that owns it, by ID. A key has one; a webhook has one for each approval that created it, changed any delivery setting (beyond name/description), or rotated its secret.'),
 }).openapi('ApprovalTie');
 export const approvalField = ApprovalTie.nullable().describe('Set when this is tied to MCP approvals: created, or for a webhook repointed or re-keyed, over MCP with a person’s sign-in or with a key that is tied. It keeps working past the sign-in’s 30/90-day expiry and stops only when an owning approval is revoked or its person loses owner/admin manage access. Null: not tied to any approval.');
 export type Tie = z.infer<typeof ApprovalTie>;
