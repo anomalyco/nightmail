@@ -340,14 +340,6 @@ function excludedPath(method: OriginMethod, path: string, mode: 'owned' | 'activ
     if (directSendPaths.has(path)) return sends === 'off' || (sends === 'shadow' && mode !== 'owned');
     if (extendedSendPattern.test(path)) return sends !== 'on';
   }
-  // Keep topic writes on the Worker until the deployed Rust origin includes workspace_topic_limit (migration 644).
-  if ((method === 'POST' && path === '/v1/topics') || (method === 'PATCH' && /^\/v1\/topics\/[^/]+$/.test(path))) return true;
-  // Keep operation webhook creates and updates on the Worker until the deployed Rust origin returns rotated reconfirm secrets and enforces the 50-active/100-total cap.
-  if ((method === 'POST' && path === '/v1/webhooks') || (method === 'PATCH' && /^\/v1\/webhooks\/[^/]+$/.test(path))) return true;
-  // Keep operation webhook secret reveals on the Worker until the deployed Rust origin refuses agent setup keys.
-  if (method === 'GET' && /^\/v1\/webhooks\/[^/]+\/secret$/.test(path)) return true;
-  // Keep API key updates on the Worker until the deployed Rust origin raises the sender-domain cap to 500.
-  if (method === 'PATCH' && /^\/v1\/api-keys\/[^/]+$/.test(path)) return true;
   if (previewImagePattern.test(path)) return method !== 'GET' || mode !== 'owned';
   return path === '/v1/inbound/events' || path.startsWith('/v1/events/') || excludedPattern.test(path);
 }
