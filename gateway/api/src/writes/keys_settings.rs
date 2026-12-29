@@ -593,14 +593,14 @@ fn read_permissions(value: &Value) -> Option<Vec<String>> {
 /// letter outside ASCII is TypeScript's to judge (its toLowerCase folds some to ASCII).
 fn read_domains(value: &Value, min: usize) -> Option<Vec<String>> {
     let items = value.as_array()?;
-    if !(min..=50).contains(&items.len()) {
+    if !(min..=500).contains(&items.len()) {
         return None;
     }
     items
         .iter()
         .map(|item| {
             let domain = trim_js(item.as_str()?).to_ascii_lowercase();
-            is_sender_domain(&domain).then_some(domain)
+            (domain.len() <= 253 && is_sender_domain(&domain)).then_some(domain)
         })
         .collect()
 }
@@ -1370,10 +1370,10 @@ fn next_domains(current: &[String], cmd: &UpdateKey) -> Result<Vec<String>, Fail
             "removeDomains",
         ));
     }
-    if next.len() > 50 {
+    if next.len() > 500 {
         return Err(refusal(
             "VALIDATION_FAILED",
-            "A key is limited to at most 50 domains. Use a key for all domains instead.",
+            "A key is limited to at most 500 domains. Use a key for all domains instead.",
             "addDomains",
         ));
     }

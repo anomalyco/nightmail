@@ -11143,6 +11143,12 @@ describe('Hosted MCP OAuth and tools', () => {
     error(await http('GET', '/v1/emails', key.secret), 403, 'PERMISSION_DENIED');
     assert.deepEqual(ok(await edit(key.id, { permissions: ['read', 'send'] })).permissions, ['read', 'send']);
     ok(await http('GET', '/v1/emails', key.secret));
+    // Up to 500 sender domains (matching addressIds), including via addDomains and on filtered reads.
+    const wideKey = await create({ permissions: ['read', 'send'], domains: ['more.example.com'] });
+    const extra = Array.from({ length: 499 }, (_, i) => `d${i}.example.com`);
+    assert.equal(ok(await edit(wideKey.id, { addDomains: extra })).domains.length, 500);
+    assert.equal(error(await edit(wideKey.id, { addDomains: ['d500.example.com'] }), 422, 'VALIDATION_FAILED').field, 'addDomains');
+    ok(await http('GET', '/v1/emails', wideKey.secret));
 
     // Its expiry: a time to come, refused once past with when it ended (by REST and MCP), and given a later one or none,
     // it works again with the same secret.

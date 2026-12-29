@@ -997,7 +997,7 @@
               "type": "string",
               "pattern": "^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,}$"
             },
-            "maxItems": 50,
+            "maxItems": 500,
             "description": "Workspace keys: sender domains it is limited to, including their subdomains. Defaults to all."
           },
           "access": {
@@ -1335,7 +1335,7 @@
               "type": "string",
               "pattern": "^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,}$"
             },
-            "maxItems": 50,
+            "maxItems": 500,
             "description": "Workspace keys: replaces the sender domains it is limited to. [] for all domains."
           },
           "addDomains": {
@@ -1345,7 +1345,7 @@
               "pattern": "^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,}$"
             },
             "minItems": 1,
-            "maxItems": 50,
+            "maxItems": 500,
             "description": "Workspace keys: adds these sender domains and keeps the others. A key for all domains already has them."
           },
           "removeDomains": {
@@ -1355,7 +1355,7 @@
               "pattern": "^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,}$"
             },
             "minItems": 1,
-            "maxItems": 50,
+            "maxItems": 500,
             "description": "Workspace keys: removes these sender domains. Removing the last one is refused, since [] means all domains: set domains instead."
           },
           "expiresAt": {
@@ -22786,7 +22786,7 @@
                       "type": "string",
                       "pattern": "^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,}$"
                     },
-                    "maxItems": 50,
+                    "maxItems": 500,
                     "default": []
                   },
                   "purpose": {

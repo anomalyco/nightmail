@@ -32,7 +32,7 @@ Key names must be **1–100 characters** after trimming and need not be unique. 
 
 #### Workspace keys (`access: { "type": "workspace" }`, default)
 
-Uses `permissions` (subset of `["read", "send", "manage"]`, default `["send"]`) and optional `domains` (up to **50** lowercase hostnames, matching subdomains too; `[]` = all domains):
+Uses `permissions` (subset of `["read", "send", "manage"]`, default `["send"]`) and optional `domains` (up to **500** lowercase hostnames, matching subdomains too; `[]` = all domains):
 
 - `read` — sent mail, logs, events, and settings. An unrestricted `read` key can also `GET /v1/inbound/webhooks` (not message contents).
 - `send` — send email (`POST /v1/emails/send`, `POST /v1/emails/batch`).
@@ -110,7 +110,7 @@ An **agent token** covers two related objects under [Auth operations](/docs/tags
    - `POST /v1/agent-tokens` (`createAgentToken`):
      - `permissions`: non-empty unique array of `read`, `send`, `manage` — **must start with `read`**, and cannot exceed the originating MCP approval's scopes.
      - `expiresInSeconds`: **30 to 86,400** (30 seconds to 24 hours).
-     - `domains`: optional array of up to **50** sender domains (default `[]`).
+     - `domains`: optional array of up to **500** sender domains (default `[]`).
      - `purpose`: required trimmed string, **1–200 characters**.
    - `GET /v1/agent-tokens` (`listAgentTokens`, optional `includeInactive=true|false`).
    - `POST /v1/agent-tokens/{id}/revoke` (`revokeAgentToken`).

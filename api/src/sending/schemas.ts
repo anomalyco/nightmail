@@ -408,6 +408,8 @@ export function senderDomainWhere(column: AnyPgColumn | SQL, allowed: readonly s
   const domain = sql`(reverse(lower(split_part(${column}, '@', 2))) || '.') COLLATE "C"`;
   if (allowed instanceof SQL) return sql`EXISTS (SELECT FROM jsonb_array_elements_text(${allowed}) d(name)
     WHERE ${domain} >= reverse(lower(d.name)) || '.' AND ${domain} < reverse(lower(d.name)) || '/')`;
+  if (allowed.length > 50) return sql`EXISTS (SELECT FROM unnest(${sql.param([...allowed])}::text[]) d(name)
+    WHERE ${domain} >= reverse(lower(d.name)) || '.' AND ${domain} < reverse(lower(d.name)) || '/')`;
   return or(...allowed.map(value => { const prefix = [...value.toLowerCase()].reverse().join(''); return sql`(${domain} >= ${prefix+'.'} AND ${domain} < ${prefix+'/'})`; }));
 }
 // Tests are transactional for dispatch and have no campaign_id. Require an explicit JSON null:
