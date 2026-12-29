@@ -170,7 +170,7 @@ export function registerSuppressions(app: App) {
     tags: ['Audience'],
     security,
     summary: 'Add suppressions',
-    description: `Suppress up to ${SUPPRESSION_BATCH_MAX.toLocaleString('en-US')} email addresses workspace-wide with reason manual, blocking transactional, marketing, campaign, thread and SMTP sends. Missing addresses create a contact with unknown marketing consent; existing contacts keep their consent, profile, properties and deleted state (soft-deleted contacts are not restored). Already-suppressed addresses keep their existing reason and timestamp. Later SES feedback upgrades a manual suppression to the SES reason.`,
+    description: `Suppress up to ${SUPPRESSION_BATCH_MAX.toLocaleString('en-US')} email addresses workspace-wide with reason manual, blocking transactional, marketing, campaign, thread and SMTP sends. Missing addresses create a contact with unknown marketing consent; existing contacts keep their consent, profile, properties and deleted state (soft-deleted contacts are not restored). Already-suppressed addresses keep their existing reason and timestamp (no separate manual hold is stored). Later SES feedback upgrades a manual suppression to the SES reason, after which it follows that SES reason\u2019s rules (not removable through this API; a bounce or validation suppression can later be cleared by an authenticated inbound reply or by support).`,
     request: { headers: IdempotencyHeaders, body: json(AddSuppressionsInput) },
     responses: { 200: response(AddSuppressionsResult), ...errors },
   }), async c => {

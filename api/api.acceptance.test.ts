@@ -10432,8 +10432,9 @@ describe('Hosted MCP OAuth and tools', () => {
     // Every workspace tool takes the workspace it acts in; the account service's token names a person, not a workspace.
     assert.ok(defaults.every((tool:Json)=>tool.name==='describe_tool' || tool.inputSchema.properties.workspace?.type==='string'));
     assert.ok(catalog.tools.every((tool:Json)=>tool.name==='workspaces' || tool.inputSchema.properties.workspace?.type==='string'));
-    // listContacts' email filter is an option describe_tool shows, not a listed argument.
-    assert.equal(defaults.find((tool:Json)=>tool.name==='contacts').inputSchema.properties.email, undefined);
+    // removeSuppression requires email, so contacts lists it; listContacts' optional suppressed filter stays in describe_tool.
+    assert.deepEqual(defaults.find((tool:Json)=>tool.name==='contacts').inputSchema.properties.email, { type: 'string' });
+    assert.equal(defaults.find((tool:Json)=>tool.name==='contacts').inputSchema.properties.suppressed, undefined);
     const tools = new Map<string, Json>(catalog.tools.map((tool: Json) => [tool.name, tool]));
     for (const name of ['search_tools', 'describe_tool']) assert.ok(!tools.has(name), name);
     // Receiving follows the role: the person owns the workspace and approved bane:manage, so the receiving tools are listed.

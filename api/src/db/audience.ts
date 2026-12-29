@@ -18,7 +18,7 @@ export const MANUAL_SUPPRESSION_REASON = 'manual';
 export const reversibleReasons = sql`('hard_bounce','soft_bounce','transient','email_validation')`;
 export const mergeSuppression = sql`suppressed=c.suppressed OR excluded.suppressed,
   suppression_reason=CASE WHEN NOT c.suppressed THEN excluded.suppression_reason
-    WHEN excluded.suppression_reason IS NULL OR c.suppression_reason IS NULL THEN c.suppression_reason
+    WHEN excluded.suppression_reason IS NULL OR excluded.suppression_reason='manual' OR c.suppression_reason IS NULL THEN c.suppression_reason
     WHEN c.suppression_reason='manual' THEN excluded.suppression_reason
     WHEN c.suppression_reason NOT IN ${reversibleReasons} THEN c.suppression_reason
     WHEN excluded.suppression_reason='email_validation' THEN c.suppression_reason ELSE excluded.suppression_reason END,

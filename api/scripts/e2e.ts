@@ -560,14 +560,17 @@ async function audience() {
     const suppressedEmail = simulator('success', '-suppress');
     let removed = false;
     const added = await api('addSuppressions', { body: { emails: [`  ${suppressedEmail.toUpperCase()} `, suppressedEmail] }, headers: idKey('suppress') });
+    let contactId: string | undefined;
+    defer(`delete suppressed simulator contact ${suppressedEmail}`, async () => {
+      if (!removed) await api('removeSuppression', { path: { email: suppressedEmail } }).catch(() => {});
+      const id = contactId ?? (await api('listContacts', { query: { email: suppressedEmail } })).data[0]?.id;
+      if (id) check((await api('deleteContact', { path: { id } })).deleted, 'suppressed contact not deleted');
+    });
     check(added.added === 1 && added.alreadySuppressed === 0 && added.total === 1, 'manual suppression counts differ');
     const found = await api('listSuppressions', { query: { email: suppressedEmail.toUpperCase(), reason: 'manual' } });
     const entry = found.data[0];
+    contactId = entry?.contactId;
     check(found.data.length === 1 && !!entry && entry.email === suppressedEmail && entry.reason === 'manual' && entry.removable && !entry.deleted, 'manual suppression not listed');
-    defer(`delete suppressed simulator contact ${entry!.contactId}`, async () => {
-      if (!removed) await api('removeSuppression', { path: { email: suppressedEmail } });
-      check((await api('deleteContact', { path: { id: entry!.contactId } })).deleted, 'suppressed contact not deleted');
-    });
     const replay = await api('addSuppressions', { body: { emails: [`  ${suppressedEmail.toUpperCase()} `, suppressedEmail] }, headers: idKey('suppress') });
     check(replay.added === 1 && replay.alreadySuppressed === 0 && replay.total === 1, 'manual suppression idempotent replay differs');
     const again = await api('addSuppressions', { body: { emails: [suppressedEmail] } });
