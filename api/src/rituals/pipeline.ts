@@ -109,9 +109,9 @@ async function withDecisionSlot<T>(runtime: Runtime, work: () => Promise<T>): Pr
   let gate = decisionSlots.get(runtime);
   if (!gate) { gate = { active: 0, waiters: [] }; decisionSlots.set(runtime, gate); }
   if (gate.active >= DECISION_BATCH_CONCURRENCY) await new Promise<void>(resolve => gate!.waiters.push(resolve));
-  gate.active++;
+  else gate.active++;
   try { return await work(); }
-  finally { gate.active--; gate.waiters.shift()?.(); }
+  finally { const next = gate.waiters.shift(); if (next) next(); else gate.active--; }
 }
 export function compileConfig(c: Config): Programs {
   const diagnostics: Diagnostic[] = [], rituals: Record<string, RitualIR> = Object.create(null);
