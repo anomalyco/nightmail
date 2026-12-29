@@ -32318,7 +32318,11 @@ describe('Hosted unsubscribe and dispatch-time consent', () => {
     const form = { 'content-type': 'application/x-www-form-urlencoded' };
     const own = 'https://prefs.example/u/shop?sig=1';
     const topic = ok(await http('POST', '/v1/topics', key.secret, { name: unique('DirectPageTopic'), description: 'Synthetic topic' }), 201);
-    cleanup(t, async () => { ok(await http('PATCH', `/v1/topics/${topic.id}`, key.secret, { archived: true })); });
+    const otherTopic = ok(await http('POST', '/v1/topics', key.secret, { name: unique('OtherPageTopic'), description: 'Unrelated topic' }), 201);
+    cleanup(t, async () => {
+      ok(await http('PATCH', `/v1/topics/${topic.id}`, key.secret, { archived: true }));
+      ok(await http('PATCH', `/v1/topics/${otherTopic.id}`, key.secret, { archived: true }));
+    });
     const [ana, ben, cai, dee] = await Promise.all([0, 1, 2, 3].map(async () => {
       const c = await resource(t, key.secret, '/v1/contacts', { email: address() });
       ok(await consent(key.secret, c.id, 'subscribed'));
@@ -32365,6 +32369,13 @@ describe('Hosted unsubscribe and dispatch-time consent', () => {
     assert.deepEqual(await tokenRow(anaToken), { page_url: own, topic_id: topic.id });
     assert.ok(!JSON.stringify(ok(await http('GET', `/v1/emails/${single.id}/content`, reader.secret))).includes(anaToken), 'Readers without manage get the token redacted from the page link.');
 
+    // Opened in a browser, a topic link with its own unsubscribePageUrl confirms only that topic (no other topics or
+    // workspace-wide "Unsubscribe from all") and never changes consent on GET.
+    const prompt = ok(await http('GET', `/unsubscribe/${anaToken}`));
+    assert.ok(prompt.includes('Unsubscribe from these emails?') && prompt.includes(`Unsubscribe from ${topic.name}`) && prompt.includes('continue to prefs.example'));
+    assert.ok(!prompt.includes(otherTopic.name) && !prompt.includes('Your topics') && !prompt.includes('Unsubscribe from all') && !prompt.includes('name="preferences"'));
+    assert.equal(ok(await http('GET', `/v1/contacts/${ana.id}`, key.secret)).topics.find((row: Json) => row.topicId === topic.id)?.subscribed, true);
+
     // RFC 8058 one-click POST opts out of topicId only and never redirects; browser confirm=footer redirects 303 to own page.
     const oneClick = await http('POST', `/unsubscribe/${anaToken}`, undefined, 'List-Unsubscribe=One-Click', form);
     assert.match(ok(oneClick), /unsubscribed/i);
@@ -32372,6 +32383,10 @@ describe('Hosted unsubscribe and dispatch-time consent', () => {
     const anaAfter = ok(await http('GET', `/v1/contacts/${ana.id}`, key.secret));
     assert.equal(anaAfter.marketingConsent, 'subscribed', 'Topic opt-out leaves workspace marketingConsent subscribed.');
     assert.equal(anaAfter.topics.find((row: Json) => row.topicId === topic.id)?.subscribed, false);
+    assert.equal(anaAfter.topics.find((row: Json) => row.topicId === otherTopic.id)?.subscribed, true);
+    const afterPrompt = ok(await http('GET', `/unsubscribe/${anaToken}`));
+    assert.ok(afterPrompt.includes(`You’ve unsubscribed from ${topic.name} emails`) && afterPrompt.includes('Continue to prefs.example'));
+    assert.ok(!afterPrompt.includes(otherTopic.name) && !afterPrompt.includes('Unsubscribe from all'));
     const confirmed = await http('POST', `/unsubscribe/${anaToken}`, undefined, 'confirm=footer', form);
     ok(confirmed, 303);
     assert.equal(confirmed.headers.get('location'), expectedLink);

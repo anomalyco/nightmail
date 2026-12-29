@@ -410,7 +410,11 @@ pub(crate) async fn unsubscribe_by_link(
         timing,
         link_headers(policy),
         None,
-        link_page(&link, &destination),
+        link_page(
+            &link,
+            &destination,
+            page.as_ref().map(|page| page.host.as_str()),
+        ),
     )
 }
 
@@ -768,13 +772,13 @@ fn button(label: &str, secondary: bool) -> String {
 
 /// The page a GET answers with for a link that is served: the plain confirmation for a workspace without topics on a
 /// link without one, else the preference page. `destination` is the sentence about the campaign's own page, or empty.
-fn link_page(link: &Link, destination: &str) -> String {
-    let (title, body) = link_view(link, destination);
+fn link_page(link: &Link, destination: &str, page_host: Option<&str>) -> String {
+    let (title, body) = link_view(link, destination, page_host);
     unsubscribe_page(title, &body)
 }
 
 /// `link_page`'s title and body.
-fn link_view(link: &Link, destination: &str) -> (&'static str, String) {
+fn link_view(link: &Link, destination: &str, page_host: Option<&str>) -> (&'static str, String) {
     // `linkPreferences`: the link's own topic, archived or not, and the topics that aren't archived.
     let linked = link
         .topic_id
@@ -787,6 +791,29 @@ fn link_view(link: &Link, destination: &str) -> (&'static str, String) {
             button("Unsubscribe", false)
         );
         return ("Unsubscribe from marketing emails?", body);
+    }
+    // A topic link with its own unsubscribePageUrl confirms only that topic here and hands broader preferences to that page.
+    if let (Some(host), Some(linked)) = (page_host, linked) {
+        if link.consent.as_deref() == Some("unsubscribed") {
+            return (
+                "You’re unsubscribed",
+                "<p>You’re unsubscribed from all marketing emails from this sender, so you don’t get any of these. To get them again, ask the sender.</p>".to_owned(),
+            );
+        }
+        let named = escape_text(&linked.name);
+        if linked.subscribed {
+            let body = format!(
+                "<p>Stop receiving {named} emails from this sender. Their other emails don’t change.{destination}</p><form method=\"post\"><input type=\"hidden\" name=\"confirm\" value=\"footer\">{}</form>",
+                button(&format!("Unsubscribe from {named}"), false)
+            );
+            return ("Unsubscribe from these emails?", body);
+        }
+        let host = escape_text(host);
+        let body = format!(
+            "<p>You’ve unsubscribed from {named} emails. To get them again, ask the sender.</p><form method=\"post\"><input type=\"hidden\" name=\"confirm\" value=\"footer\">{}</form>",
+            button(&format!("Continue to {host}"), true)
+        );
+        return ("You’re unsubscribed", body);
     }
     (
         "Email preferences",
@@ -1800,6 +1827,7 @@ mod tests {
         let (title, body) = link_view(
             &link(Some("subscribed"), "[]", None),
             " After unsubscribing, you’ll continue to example.com.",
+            Some("example.com"),
         );
         assert_eq!(title, "Unsubscribe from marketing emails?");
         assert_eq!(
@@ -1902,10 +1930,46 @@ mod tests {
     #[test]
     fn the_preference_page_is_typescripts() {
         for (name, consent, topics, topic_id, destination, expected) in PREFERENCES {
-            let (title, body) = link_view(&link(consent, topics, topic_id), destination);
+            let (title, body) = link_view(&link(consent, topics, topic_id), destination, None);
             assert_eq!(title, "Email preferences", "{name}");
             assert_eq!(body, expected, "{name}");
         }
+    }
+
+    #[test]
+    fn a_topic_link_with_own_page_confirms_only_that_topic() {
+        let topics = r##"[{"id":"top_1","name":"News & <Updates>","description":"","subscribed":true,"chosen":true,"archived":false},{"id":"top_2","name":"Offers","description":"","subscribed":false,"chosen":true,"archived":false}]"##;
+        let dest = " After unsubscribing, you’ll continue to example.com.";
+        let (title, body) = link_view(
+            &link(Some("subscribed"), topics, Some("top_1")),
+            dest,
+            Some("example.com"),
+        );
+        assert_eq!(title, "Unsubscribe from these emails?");
+        assert_eq!(
+            body,
+            r##"<p>Stop receiving News &#38; &#60;Updates&#62; emails from this sender. Their other emails don’t change. After unsubscribing, you’ll continue to example.com.</p><form method="post"><input type="hidden" name="confirm" value="footer"><button type="submit">Unsubscribe from News &#38; &#60;Updates&#62;</button></form>"##
+        );
+        let (title, body) = link_view(
+            &link(Some("subscribed"), topics, Some("top_2")),
+            dest,
+            Some("example.com"),
+        );
+        assert_eq!(title, "You’re unsubscribed");
+        assert_eq!(
+            body,
+            r##"<p>You’ve unsubscribed from Offers emails. To get them again, ask the sender.</p><form method="post"><input type="hidden" name="confirm" value="footer"><button type="submit" class="secondary">Continue to example.com</button></form>"##
+        );
+        let (title, body) = link_view(
+            &link(Some("unsubscribed"), topics, Some("top_1")),
+            dest,
+            Some("example.com"),
+        );
+        assert_eq!(title, "You’re unsubscribed");
+        assert_eq!(
+            body,
+            "<p>You’re unsubscribed from all marketing emails from this sender, so you don’t get any of these. To get them again, ask the sender.</p>"
+        );
     }
 
     #[test]
