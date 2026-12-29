@@ -180,9 +180,19 @@ export const combinedRisk = (own: Classified | null, domain: DomainRisk | undefi
 /** An address that hard-bounced in another workspace in the last year (migration 498's partial index). */
 export const bouncedElsewhere = (email: SQL, workspaceId: SQL) => sql`EXISTS (SELECT 1 FROM audience_contacts b WHERE b.email = ${email} AND b.suppressed
   AND b.suppression_reason = 'hard_bounce' AND b.workspace_id <> ${workspaceId} AND b.suppressed_at > now() - interval '365 days')`;
-/** An address with an active complaint suppression in another workspace (migration 660's partial index). */
+// Shared-pool-only foreign workspace predicate for liftSuppression: excludes BYO workspaces (whose SNS feedback is
+// customer-controlled and could otherwise poison another workspace's lift) and suppressions recorded before the
+// workspace's current shared connection was created (blocking BYO -> disconnect -> shared switching).
+const sharedOrigin = sql`EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = b.workspace_id AND pc.kind = 'shared'
+    AND b.suppressed_at IS NOT NULL AND b.suppressed_at >= pc.created_at)
+  AND NOT EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = b.workspace_id AND pc.kind = 'byo')`;
+/** An address that hard-bounced in another shared-pool workspace in the last year (migration 498's partial index). */
+export const sharedBouncedElsewhere = (email: SQL, workspaceId: SQL) => sql`EXISTS (SELECT 1 FROM audience_contacts b WHERE b.email = ${email} AND b.suppressed
+  AND b.suppression_reason = 'hard_bounce' AND b.workspace_id <> ${workspaceId} AND b.suppressed_at > now() - interval '365 days'
+  AND ${sharedOrigin})`;
+/** An address with an active complaint suppression in another shared-pool workspace (migration 660's partial index). */
 export const complainedElsewhere = (email: SQL, workspaceId: SQL) => sql`EXISTS (SELECT 1 FROM audience_contacts b WHERE b.email = ${email} AND b.suppressed
-  AND b.suppression_reason = 'complaint' AND b.workspace_id <> ${workspaceId})`;
+  AND b.suppression_reason = 'complaint' AND b.workspace_id <> ${workspaceId} AND ${sharedOrigin})`;
 /** A new contact's stored risk when its domain isn't checked here (an unsubscribe, the sign-ups list): the address, else
  *  dead. The hourly pass and the resolver add the domain's verdict. */
 export const staticRiskSql = (email: string, workspaceId: string, lists: HygieneLists | null) => {

@@ -15,7 +15,7 @@
 // and the picture checks on attachments (hostedCopy, shownAttachment) apply to them too, as the screen reads no picture.
 import { defaultTreeAdapter, html as spec, serializeOuter, type DefaultTreeAdapterMap } from 'parse5';
 import { boundedHtmlFragment } from '../sending/bounded-html.js';
-import { blockedExtension } from '../sending/outbound-content.js';
+import { blockedExtension, trimTrailingDotsSpaces } from '../sending/outbound-content.js';
 import { ApiError } from '../core/errors.js';
 
 type Node = DefaultTreeAdapterMap['childNode'];
@@ -120,68 +120,138 @@ function reader(bytes: Uint8Array) {
     u32: (offset: number) => ((bytes[offset] ?? 0) | (bytes[offset + 1] ?? 0) << 8 | (bytes[offset + 2] ?? 0) << 16) + (bytes[offset + 3] ?? 0) * 2 ** 24,
   };
 }
-// Extra executable, script, macro and disk-image extensions refused inside .pkpass / .epub ZIP containers beyond SES's
-// BANNED_EXTENSIONS (blockedExtension).
+// Extra executable, script, macro, disk-image and nested-archive extensions refused inside .pkpass / .epub ZIP
+// containers beyond SES's BANNED_EXTENSIONS (blockedExtension).
 const UNSAFE_PACKAGE_EXTENSIONS = new Set(['sh', 'bash', 'zsh', 'py', 'rb', 'pl', 'php', 'jar', 'class', 'dll', 'so', 'dylib',
   'dmg', 'pkg', 'iso', 'img', 'apk', 'deb', 'rpm', 'docm', 'xlsm', 'pptm', 'dotm', 'xltm', 'potm', 'xlam', 'ppam',
-  'command', 'workflow', 'scpt', 'applescript', 'elf', 'bin', 'mjs', 'cjs', 'action']);
+  'command', 'workflow', 'scpt', 'applescript', 'elf', 'bin', 'mjs', 'cjs', 'action',
+  'zip', 'pkpass', 'epub', '7z', 'rar', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'tbz2', 'txz', 'cab', 'zst', 'lzma']);
+const PACKAGE_MIME_TO_EXT: Record<string, 'pkpass' | 'epub'> = {
+  'application/vnd.apple.pkpass': 'pkpass',
+  'application/epub+zip': 'epub',
+};
 const MAX_PACKAGE_ENTRIES = 4096;
+const MAX_PACKAGE_NAME_BYTES = 512;
+const sig4 = (bytes: Uint8Array, i: number, b0: number, b1: number, b2: number, b3: number) =>
+  bytes[i] === b0 && bytes[i + 1] === b1 && bytes[i + 2] === b2 && bytes[i + 3] === b3;
+/** Rejects malformed ZIP extra fields, ZIP64 (0x0001), and Info-ZIP Unicode Path (0x7075) / Comment (0x6375)
+ *  overrides that let an extractor pick a different filename than the one inspected. */
+function hasForbiddenZipExtra(bytes: Uint8Array, start: number, len: number): boolean {
+  const end = start + len;
+  let p = start;
+  while (p < end) {
+    if (p + 4 > end) return true;
+    const id = bytes[p]! | (bytes[p + 1]! << 8), size = bytes[p + 2]! | (bytes[p + 3]! << 8);
+    if (p + 4 + size > end) return true;
+    if (id === 0x7075 || id === 0x6375 || id === 0x0001) return true;
+    p += 4 + size;
+  }
+  return p !== end;
+}
 /**
- * Validates structured ZIP-based packages (.pkpass and .epub) so an arbitrary ZIP (such as one wrapping malware.exe)
- * cannot be disguised under a pass or e-book extension. Returns a short refusal reason, or null when valid.
+ * Validates structured ZIP-based packages (.pkpass and .epub) when either the extension or declared MIME type names
+ * one, so an arbitrary ZIP (such as one wrapping malware.exe) or a parser-differential polyglot cannot be disguised
+ * under a pass or e-book extension or MIME type. Returns a short refusal reason, or null when valid.
  */
-function zipPackageProblem(extension: string, bytes: Uint8Array): string | null {
-  if (extension !== 'pkpass' && extension !== 'epub') return null;
-  const label = extension === 'pkpass' ? 'Apple Wallet pass (.pkpass)' : 'EPUB (.epub)';
-  const { at, ascii, u16, u32 } = reader(bytes);
-  if (bytes.length < 22 || !at(0, '50 4b 03 04')) return `is not a valid ${label} archive`;
-  if (extension === 'epub') {
-    // EPUB OCF requires an uncompressed, unencrypted `mimetype` entry containing `application/epub+zip` first.
-    if (bytes.length < 58) return `is not a valid ${label} archive`;
-    const flags = u16(6), method = u16(8), comp = u32(18), uncomp = u32(22), nameLen = u16(26), extraLen = u16(28);
-    const dataStart = 30 + nameLen + extraLen;
-    const sizeOk = (flags & 8) !== 0 ? comp === 0 || comp === 20 : comp === 20 && uncomp === 20;
-    if ((flags & 1) !== 0 || method !== 0 || nameLen !== 8 || !ascii(30, 'mimetype') || !sizeOk
-      || dataStart + 20 > bytes.length || !ascii(dataStart, 'application/epub+zip'))
-      return `is not a valid ${label} archive (missing leading uncompressed mimetype entry)`;
-  }
-  // Locate the End of Central Directory record whose comment ends exactly at EOF.
-  let eocd = -1;
-  for (let i = bytes.length - 22, floor = Math.max(0, bytes.length - 65557); i >= floor; i--) {
-    if (at(i, '50 4b 05 06') && i + 22 + u16(i + 20) === bytes.length) { eocd = i; break; }
-  }
-  if (eocd < 0) return `is not a valid ${label} archive`;
+function zipPackageProblem(extension: string, type: string, bytes: Uint8Array): string | null {
+  const mimeKind = own(PACKAGE_MIME_TO_EXT, type);
+  const extKind = extension === 'pkpass' || extension === 'epub' ? extension : undefined;
+  const kind = extKind ?? mimeKind;
+  if (!kind) return null;
+  if (mimeKind && extKind !== mimeKind)
+    return `has declared type ${type}, which requires a .${mimeKind} filename`;
+  const label = kind === 'pkpass' ? 'Apple Wallet pass (.pkpass)' : 'EPUB (.epub)';
+  const { ascii, u16, u32 } = reader(bytes);
+  // Must start at offset 0 with a local file header (no prepended polyglot bytes) and end directly with a
+  // comment-free EOCD (no trailing bytes or comment-smuggled second EOCD).
+  if (bytes.length < 98 || !sig4(bytes, 0, 0x50, 0x4b, 0x03, 0x04)) return `is not a valid ${label} archive`;
+  const eocd = bytes.length - 22;
+  if (!sig4(bytes, eocd, 0x50, 0x4b, 0x05, 0x06) || u16(eocd + 20) !== 0) return `is not a valid ${label} archive`;
   const disk = u16(eocd + 4), cdDisk = u16(eocd + 6), diskEntries = u16(eocd + 8), total = u16(eocd + 10);
   const cdSize = u32(eocd + 12), cdOffset = u32(eocd + 16);
   if (disk !== 0 || cdDisk !== 0 || diskEntries !== total || total === 0 || total > MAX_PACKAGE_ENTRIES
-    || total === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff || cdOffset + cdSize !== eocd)
+    || total === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff || cdOffset < 30 || cdOffset + cdSize !== eocd)
     return `is not a valid ${label} archive`;
-  const decoder = new TextDecoder('utf-8');
+  if (kind === 'epub') {
+    // EPUB OCF requires an uncompressed, unencrypted `mimetype` entry containing `application/epub+zip` first.
+    const flags = u16(6), method = u16(8), comp = u32(18), uncomp = u32(22), nameLen = u16(26), extraLen = u16(28);
+    const dataStart = 30 + nameLen + extraLen;
+    const sizeOk = (flags & 8) !== 0 ? comp === 0 || comp === 20 : comp === 20 && uncomp === 20;
+    if ((flags & 0x41) !== 0 || method !== 0 || nameLen !== 8 || !ascii(30, 'mimetype') || !sizeOk
+      || dataStart + 20 > cdOffset || !ascii(dataStart, 'application/epub+zip'))
+      return `is not a valid ${label} archive (missing leading uncompressed mimetype entry)`;
+  }
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const seen = new Set<string>();
+  const spans: { start: number; end: number; hasDd: boolean }[] = [];
   let pos = cdOffset, hasPass = false, hasManifest = false, hasMimetype = false, hasContainer = false;
   for (let i = 0; i < total; i++) {
-    if (pos + 46 > eocd || !at(pos, '50 4b 01 02')) return `is not a valid ${label} archive`;
-    const flags = u16(pos + 8), uncomp = u32(pos + 24), nameLen = u16(pos + 28), extraLen = u16(pos + 30), commentLen = u16(pos + 32);
+    if (pos + 46 > eocd || !sig4(bytes, pos, 0x50, 0x4b, 0x01, 0x02)) return `is not a valid ${label} archive`;
+    const flags = u16(pos + 8), method = u16(pos + 10), comp = u32(pos + 20), uncomp = u32(pos + 24);
+    const nameLen = u16(pos + 28), extraLen = u16(pos + 30), commentLen = u16(pos + 32);
+    const diskStart = u16(pos + 34), extAttr = u32(pos + 38), lhOffset = u32(pos + 42);
     const next = pos + 46 + nameLen + extraLen + commentLen;
-    if ((flags & 1) !== 0) return `is an encrypted ${label} archive, which cannot be inspected`;
-    if (next > eocd) return `is not a valid ${label} archive`;
-    const entry = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
+    if ((flags & 0x41) !== 0) return `is an encrypted ${label} archive, which cannot be inspected`;
+    if (method !== 0 && method !== 8) return `is not a valid ${label} archive`;
+    if (diskStart !== 0 || comp === 0xffffffff || uncomp === 0xffffffff || lhOffset === 0xffffffff)
+      return `is not a valid ${label} archive`;
+    if (nameLen === 0 || nameLen > MAX_PACKAGE_NAME_BYTES || next > eocd) return `is not a valid ${label} archive`;
+    if (((extAttr >>> 16) & 0xf000) === 0xa000) return `contains a symbolic link inside the ${label}`;
+    if (hasForbiddenZipExtra(bytes, pos + 46 + nameLen, extraLen)) return `is not a valid ${label} archive`;
+    // Match the local file header exactly so streaming and central-directory extractors see the same entry.
+    if (lhOffset + 30 > cdOffset || !sig4(bytes, lhOffset, 0x50, 0x4b, 0x03, 0x04)) return `is not a valid ${label} archive`;
+    const lhFlags = u16(lhOffset + 6), lhMethod = u16(lhOffset + 8), lhComp = u32(lhOffset + 18), lhUncomp = u32(lhOffset + 22);
+    const lhNameLen = u16(lhOffset + 26), lhExtraLen = u16(lhOffset + 28), hasDd = (flags & 8) !== 0;
+    const lhDataStart = lhOffset + 30 + lhNameLen + lhExtraLen;
+    if (lhFlags !== flags || lhMethod !== method || lhNameLen !== nameLen || (!hasDd && (lhComp !== comp || lhUncomp !== uncomp)))
+      return `is not a valid ${label} archive`;
+    if (lhDataStart > cdOffset || lhDataStart + comp > cdOffset) return `is not a valid ${label} archive`;
+    for (let k = 0; k < nameLen; k++) if (bytes[pos + 46 + k] !== bytes[lhOffset + 30 + k]) return `is not a valid ${label} archive`;
+    if (hasForbiddenZipExtra(bytes, lhOffset + 30 + lhNameLen, lhExtraLen)) return `is not a valid ${label} archive`;
+    spans.push({ start: lhOffset, end: lhDataStart + comp, hasDd });
+    let entry: string;
+    try { entry = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen)); }
+    catch { return `contains an invalid filename inside the ${label}`; }
     pos = next;
-    if (!entry || entry.includes('\0') || entry.startsWith('/') || entry.startsWith('\\') || entry.split(/[\\/]/).includes('..'))
+    if (/[\x00-\x1f\x7f\\]/.test(entry) || screenedName(entry) !== entry || entry.startsWith('/') || /^[A-Za-z]:/.test(entry))
       return `contains an unsafe path inside the ${label}`;
-    if (entry.endsWith('/') || entry.endsWith('\\')) continue;
-    const base = screenedName(entry.split(/[\\/]/).pop()!).replace(/[. ]+$/, '');
-    const dot = base.lastIndexOf('.'), ext = dot > 0 ? base.slice(dot + 1).trim().toLowerCase() : '';
-    const banned = blockedExtension(base) ?? (UNSAFE_PACKAGE_EXTENSIONS.has(ext) ? ext : null)
-      ?? (extension === 'pkpass' && DOCUMENT_EXTENSIONS.has(ext) ? ext : null);
+    const isDir = entry.endsWith('/');
+    const trimmed = isDir ? entry.slice(0, -1) : entry;
+    if (!trimmed || trimmed.split('/').some(seg => !seg || seg === '.' || seg === '..'))
+      return `contains an unsafe path inside the ${label}`;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return `contains duplicate filenames inside the ${label}`;
+    seen.add(key);
+    if (isDir) continue;
+    const base = trimTrailingDotsSpaces(screenedName(entry.slice(entry.lastIndexOf('/') + 1)));
+    if (!base) return `contains an unsafe path inside the ${label}`;
+    const dot = base.lastIndexOf('.'), ext = dot >= 0 ? base.slice(dot + 1).trim().toLowerCase() : '';
+    const banned = blockedExtension(dot === 0 ? `x${base}` : base) ?? (UNSAFE_PACKAGE_EXTENSIONS.has(ext) ? ext : null)
+      ?? (kind === 'pkpass' && DOCUMENT_EXTENSIONS.has(ext) ? ext : null);
     if (banned) return `contains a disallowed .${banned} file inside the ${label}`;
     if (entry === 'pass.json') hasPass = true;
     else if (entry === 'manifest.json') hasManifest = true;
-    else if (entry === 'mimetype' && uncomp === 20) hasMimetype = true;
+    else if (entry === 'mimetype' && lhOffset === 0 && method === 0 && comp === 20 && uncomp === 20) hasMimetype = true;
     else if (entry === 'META-INF/container.xml') hasContainer = true;
   }
   if (pos !== eocd) return `is not a valid ${label} archive`;
-  if (extension === 'pkpass' && (!hasPass || !hasManifest)) return `is not a valid ${label} archive (missing pass.json or manifest.json)`;
-  if (extension === 'epub' && (!hasMimetype || !hasContainer)) return `is not a valid ${label} archive (missing mimetype or META-INF/container.xml)`;
+  // Local entries must tile [0, cdOffset) contiguously: no overlaps and no hidden unreferenced local headers.
+  spans.sort((a, b) => a.start - b.start);
+  let cursor = 0;
+  for (let i = 0; i < spans.length; i++) {
+    const span = spans[i]!;
+    if (span.start !== cursor) return `is not a valid ${label} archive`;
+    const nextStart = i + 1 < spans.length ? spans[i + 1]!.start : cdOffset;
+    if (span.hasDd) {
+      const gap = nextStart - span.end;
+      if (gap === 16 && sig4(bytes, span.end, 0x50, 0x4b, 0x07, 0x08)) cursor = span.end + 16;
+      else if (gap === 12) cursor = span.end + 12;
+      else return `is not a valid ${label} archive`;
+    } else cursor = span.end;
+  }
+  if (cursor !== cdOffset) return `is not a valid ${label} archive`;
+  if (kind === 'pkpass' && (!hasPass || !hasManifest)) return `is not a valid ${label} archive (missing pass.json or manifest.json)`;
+  if (kind === 'epub' && (!hasMimetype || !hasContainer)) return `is not a valid ${label} archive (missing mimetype or META-INF/container.xml)`;
   return null;
 }
 /** The family the first bytes announce, if this reader knows it. */
@@ -242,7 +312,7 @@ function attachmentTypes(type: string, extension: string, bytes: Uint8Array) {
 /** A file's name with format characters removed, the extension a system opens it by (after trailing dots and spaces,
  *  which Windows ignores), and its declared type without parameters. */
 function labels(filename: string, contentType: string) {
-  const name = screenedName(filename).replace(/[. ]+$/, '');
+  const name = trimTrailingDotsSpaces(screenedName(filename));
   return { name, shown: JSON.stringify(name), extension: name.includes('.') ? name.split('.').pop()!.toLowerCase() : '', type: contentType.split(';')[0]!.trim().toLowerCase() };
 }
 /** An attachment refusal that the request log can describe by its types (attachmentTypes). */
@@ -274,7 +344,7 @@ export function screenedAttachment(filename: string, contentType: string, bytes:
     const runs = program(bytes);
     if (runs) throw mismatch(`its content is ${runs}, whatever it is called, and programs are never sent`);
   }
-  const pkgProblem = zipPackageProblem(extension, bytes);
+  const pkgProblem = zipPackageProblem(extension, type, bytes);
   if (pkgProblem) throw mismatch(`its content ${pkgProblem}`);
   if (inline && !RASTER.has(expected.family!)) throw unscreenable(`it is inline (disposition inline), and inline attachments must be PNG, JPEG, GIF, WebP or BMP images; it is ${says}, so send it with disposition attachment`);
   const deliveredType = type === 'application/octet-stream' ? expected.types[0]! : isAlias ? sameType(contentType, expected.types[0]!) : contentType;
@@ -328,10 +398,8 @@ export function mailAppAttachment(filename: string, contentType: string, bytes: 
   if (!found && !unknown && named?.family && tagged(bytes))
     throw refuse('ATTACHMENT_TYPE_UNSCREENABLE', `is a web page or XML file, which can't be sent ${PROBATION}: send it as a PDF instead`);
   if (unknown && !textName) throw refuse('ATTACHMENT_CONTENT_MISMATCH', `isn't ${named?.family ? `${FAMILY_NAMES[named.family]} or any other` : 'any'} file type Nightmail recognizes, and ${PROBATION} only files it recognizes can be sent`);
-  if (found === 'zip') {
-    const pkgProblem = zipPackageProblem(extension, bytes);
-    if (pkgProblem) throw refuse('ATTACHMENT_CONTENT_MISMATCH', pkgProblem);
-  }
+  const pkgProblem = zipPackageProblem(extension, type, bytes);
+  if (pkgProblem) throw refuse('ATTACHMENT_CONTENT_MISMATCH', pkgProblem);
   const delivered = found ? familyType(found, extension, type) : unknown ? 'application/octet-stream' : textName ? named.types.includes(type) ? type : named.types[0]! : 'text/plain';
   return { filename: screenedName(filename), contentType: sameType(contentType, delivered), inline: inline && raster };
 }
@@ -347,7 +415,8 @@ function tagged(bytes: Uint8Array) {
 /** The type a family's bytes go out as: the declared one when it is one of the family's types, else the one the name's
  *  extension gives the family, else the family's own (FAMILY_TYPES). */
 function familyType(found: Family, extension: string, type: string) {
-  if (Object.values(ATTACHMENT_TYPES).some(t => t.family === found && t.types.includes(type))) return type;
+  const pkgExt = own(PACKAGE_MIME_TO_EXT, type);
+  if ((!pkgExt || pkgExt === extension) && Object.values(ATTACHMENT_TYPES).some(t => t.family === found && t.types.includes(type))) return type;
   const named = own(ATTACHMENT_TYPES, extension);
   return named?.family === found ? named.types[0]! : FAMILY_TYPES[found] ?? 'application/octet-stream';
 }
@@ -815,97 +884,202 @@ function sizingRules(sheets: string[]) {
   return index;
 }
 type DarkSwap = { light: Set<string>; dark: Set<string>; otherShown: Set<string>; override: Set<string> };
+const STRICT_CSS_ASCII_RE = /^[\t\n\f\r\x20-\x7e]*$/;
 const DARK_MEDIA_RE = /^@media(?: (?:only )?(?:all|screen) and | ?)\( ?prefers-color-scheme ?: ?dark ?\)$/;
-const SIMPLE_CLASS_RE = /^\.([A-Za-z0-9_-]+)$/;
-const OGSC_CLASS_RE = /^\[data-ogs([cb])\]\s+\.([A-Za-z0-9_-]+)$/i;
+const SIMPLE_CLASS_RE = /^\.(-?[A-Za-z_][A-Za-z0-9_-]*)$/;
+const OGSC_CLASS_RE = /^\[data-ogs([cb])\][\t\n\f\r ]+\.(-?[A-Za-z_][A-Za-z0-9_-]*)$/i;
+const ASCII_IMPORTANT_RE = /![\t\n\f\r ]*important$/;
+const isAsciiCssWs = (code: number) => code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d || code === 0x20;
+function asciiTrim(value: string): string {
+  let start = 0, end = value.length;
+  while (start < end && isAsciiCssWs(value.charCodeAt(start))) start++;
+  while (end > start && isAsciiCssWs(value.charCodeAt(end - 1))) end--;
+  return start === 0 && end === value.length ? value : value.slice(start, end);
+}
+const asciiLowerCss = (value: string) => value.replace(/[A-Z]/g, c => String.fromCharCode(c.charCodeAt(0) + 32));
+const asciiCollapseWs = (value: string) => asciiTrim(value).replace(/[\t\n\f\r ]+/g, ' ');
+/** Strips CSS comments from one strict-ASCII sheet; returns null on unclosed comments/strings, line breaks inside
+ *  strings, or CDO/CDC (`<!--` / `-->`) tokens so sheets cannot bleed into one another or diverge from Rust. */
+function stripCssCommentsStrict(sheet: string): string | null {
+  if (!STRICT_CSS_ASCII_RE.test(sheet)) return null;
+  let out = '', quote = '';
+  for (let i = 0; i < sheet.length; i++) {
+    const c = sheet[i]!;
+    if (quote) {
+      if (c === '\n' || c === '\r' || c === '\f') return null;
+      out += c;
+      if (c === '\\') {
+        if (i + 1 >= sheet.length) return null;
+        const next = sheet[++i]!;
+        if (next === '\n' || next === '\r' || next === '\f') return null;
+        out += next;
+      } else if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '"' || c === "'") { quote = c; out += c; continue; }
+    if (c === '/' && sheet[i + 1] === '*') {
+      const end = sheet.indexOf('*/', i + 2);
+      if (end < 0) return null;
+      out += ' '; i = end + 1; continue;
+    }
+    if ((c === '<' && sheet.startsWith('<!--', i)) || (c === '-' && sheet.startsWith('-->', i))) return null;
+    out += c;
+  }
+  return quote ? null : out;
+}
+/** Strict inline-style `display` reader: rejects non-ASCII, escapes, comments, braces, quotes and parens (fail closed). */
+function inlineDisplayState(raw: string | undefined): { valid: boolean; onlyNone: boolean; important: boolean } {
+  if (!raw) return { valid: true, onlyNone: false, important: false };
+  if (!STRICT_CSS_ASCII_RE.test(raw) || /[\\{}"'()]/.test(raw) || raw.includes('/*') || raw.includes('*/'))
+    return { valid: false, onlyNone: false, important: true };
+  let sawNone = false, sawOther = false, important = false;
+  for (const item of raw.split(';')) {
+    const text = asciiTrim(item);
+    if (!text) continue;
+    const colon = text.indexOf(':');
+    if (colon < 1) return { valid: false, onlyNone: false, important: true };
+    const prop = asciiLowerCss(asciiTrim(text.slice(0, colon)));
+    if (prop !== 'display' && prop !== 'all') continue;
+    const val = asciiLowerCss(asciiTrim(text.slice(colon + 1)));
+    const imp = ASCII_IMPORTANT_RE.test(val);
+    if (imp) important = true;
+    const bare = imp ? asciiTrim(val.replace(ASCII_IMPORTANT_RE, '')) : val;
+    if (prop === 'display' && bare === 'none') sawNone = true;
+    else sawOther = true;
+  }
+  return { valid: true, onlyNone: sawNone && !sawOther, important };
+}
 /**
  * Identifies mutually exclusive light/dark-mode swap classes for kept markup (assertKeptImages) so a standard
  * `@media (prefers-color-scheme: dark)` logo or banner swap counts as `max(light, dark)` instead of `light + dark`.
- * Strictly fail-closed: returns null (falling back to summing every picture) on unclosed blocks, complex/classless
- * `display` overrides inside dark mode or other at-rules, `!important` top-level overrides, or `data-ogsc`/`data-ogsb`
- * attributes present in the document. `light`/`dark` match case-sensitively (standards mode); `otherShown`/`override`
- * match lowercased (quirks mode), so neither mode can show both halves while counting only one.
+ * Strictly fail-closed (returns null, summing every picture) on non-ASCII bytes, unclosed comments/strings/blocks,
+ * stray `}` or `)`, strings or escapes in any selector/prelude, invalid/non-simple selectors in any dark-mode or
+ * `[data-ogs*]` `display` selector list, `@import`, or complex/`!important` overrides. `light`/`dark` match
+ * case-sensitively on ASCII-whitespace-split class tokens; `otherShown`/`override` match ASCII-lowercased so quirks
+ * mode cannot show both halves either.
  */
 function darkSwapClasses(sheets: string[]): DarkSwap | null {
   if (!sheets.length) return null;
-  const css = stripComments(sheets.join('\n'));
-  if (css.length > MAX_SHEET_BYTES || !/prefers-color-scheme/i.test(css)) return null;
+  let totalLen = 0, hasPrefers = false;
+  for (const sheet of sheets) {
+    totalLen += sheet.length + 1;
+    if (totalLen - 1 > MAX_SHEET_BYTES || !STRICT_CSS_ASCII_RE.test(sheet)) return null;
+    if (!hasPrefers && asciiLowerCss(sheet).includes('prefers-color-scheme')) hasPrefers = true;
+  }
+  if (!hasPrefers) return null;
   type Block = { prelude: string; isAt: boolean; isDarkAt: boolean; decls: [string, string][] };
-  const stack: Block[] = [{ prelude: '', isAt: false, isDarkAt: false, decls: [] }];
   const darkHidden = new Set<string>(), darkShown = new Set<string>();
   const otherShown = new Set<string>(), override = new Set<string>();
   const ogsShown = { c: new Set<string>(), b: new Set<string>() }, ogsHidden = { c: new Set<string>(), b: new Set<string>() };
-  let buffer = '', parens = 0;
-  const flush = () => {
-    const text = buffer.trim(), colon = text.indexOf(':');
-    buffer = '';
-    if (colon > 0 && !text.startsWith('@')) stack.at(-1)!.decls.push([propertyName(text.slice(0, colon)), text.slice(colon + 1).trim()]);
-  };
   const close = (top: Block, depth: number, parentDark: boolean): boolean => {
-    let hasShow = false, hasShowImportant = false, hasNoneImportant = false;
-    for (const [prop, rawVal] of top.decls) {
+    let hasDisplayOrAll = false, hasShow = false, hasShowImportant = false, hasNoneImportant = false;
+    for (const [rawProp, rawVal] of top.decls) {
+      if (rawProp.includes('\\')) return false;
+      const prop = asciiLowerCss(rawProp);
       if (prop !== 'display' && prop !== 'all') continue;
-      const val = unescapeCss(rawVal).trim().toLowerCase();
-      const important = /!\s*important$/.test(val);
-      const bare = val.replace(/!\s*important$/, '').trim();
+      if (rawVal.includes('\\')) return false;
+      hasDisplayOrAll = true;
+      const val = asciiLowerCss(asciiTrim(rawVal));
+      const important = ASCII_IMPORTANT_RE.test(val);
+      const bare = important ? asciiTrim(val.replace(ASCII_IMPORTANT_RE, '')) : val;
       if (prop === 'display' && bare === 'none') { if (important) hasNoneImportant = true; }
       else { hasShow = true; if (important) hasShowImportant = true; }
     }
-    if (!hasShow && !hasNoneImportant) return true;
+    if (!hasDisplayOrAll) return true;
     if (top.isAt || !top.prelude) return !hasShow;
     const atTop = depth === 2, inPureDark = depth === 3 && parentDark;
-    for (const { text } of selectorList(top.prelude)) {
-      const sel = text.trim();
-      const cls = SIMPLE_CLASS_RE.exec(sel)?.[1];
-      if (inPureDark) {
-        if (hasShow) {
-          if (!cls) return false;
-          darkShown.add(cls); override.add(cls.toLowerCase());
-        } else if (hasNoneImportant && cls) darkHidden.add(cls);
-      } else if (atTop) {
+    const sels = selectorList(top.prelude).map(s => asciiTrim(s.text));
+    if (inPureDark) {
+      // Every selector in the comma list must be a valid simple class; one invalid selector drops the whole rule in CSS.
+      const names: string[] = [];
+      for (const sel of sels) {
+        const cls = SIMPLE_CLASS_RE.exec(sel)?.[1];
+        if (!cls) return false;
+        names.push(cls);
+      }
+      for (const cls of names) {
+        if (hasShow) { darkShown.add(cls); override.add(asciiLowerCss(cls)); }
+        else if (hasNoneImportant) darkHidden.add(cls);
+      }
+      return true;
+    }
+    if (atTop) {
+      const hasOgs = sels.some(sel => OGSC_CLASS_RE.test(sel));
+      if (hasOgs && !sels.every(sel => OGSC_CLASS_RE.test(sel) || SIMPLE_CLASS_RE.test(sel))) return false;
+      for (const sel of sels) {
         const ogs = OGSC_CLASS_RE.exec(sel);
         if (ogs) {
-          const kind = ogs[1]!.toLowerCase() as 'c' | 'b', name = ogs[2]!;
-          if (hasShow) { ogsShown[kind].add(name); override.add(name.toLowerCase()); }
+          const kind = asciiLowerCss(ogs[1]!) as 'c' | 'b', name = ogs[2]!;
+          if (hasShow) { ogsShown[kind].add(name); override.add(asciiLowerCss(name)); }
           else if (hasNoneImportant) ogsHidden[kind].add(name);
         } else if (hasShow) {
-          if (cls) { otherShown.add(cls.toLowerCase()); if (hasShowImportant) override.add(cls.toLowerCase()); }
+          const cls = SIMPLE_CLASS_RE.exec(sel)?.[1];
+          if (cls) { const low = asciiLowerCss(cls); otherShown.add(low); if (hasShowImportant) override.add(low); }
           else if (hasShowImportant || /[:[\\]/.test(sel)) return false;
         }
-      } else if (hasShow) {
+      }
+      return true;
+    }
+    if (hasShow) {
+      for (const sel of sels) {
+        const cls = SIMPLE_CLASS_RE.exec(sel)?.[1];
         if (!cls) return false;
-        otherShown.add(cls.toLowerCase());
-        if (hasShowImportant) override.add(cls.toLowerCase());
+        const low = asciiLowerCss(cls);
+        otherShown.add(low);
+        if (hasShowImportant) override.add(low);
       }
     }
     return true;
   };
-  for (let i = 0; i < css.length; i++) {
-    const c = css[i]!;
-    if (c === '"' || c === "'") { const end = stringEnd(css, i); buffer += css.slice(i, end); i = end - 1; }
-    else if (c === '\\') { buffer += css.slice(i, i + 2); i++; }
-    else if (c === '(' || (c === ')' && parens)) { parens += c === '(' ? 1 : -1; buffer += c; }
-    else if (parens) buffer += c;
-    else if (c === '{') {
-      const prelude = buffer.trim(), isAt = prelude.startsWith('@');
-      const isDarkAt = isAt && !prelude.includes('\\') && DARK_MEDIA_RE.test(prelude.toLowerCase().replace(/\s+/g, ' '));
+  for (const rawSheet of sheets) {
+    const css = stripCssCommentsStrict(rawSheet);
+    if (css === null) return null;
+    const stack: Block[] = [{ prelude: '', isAt: false, isDarkAt: false, decls: [] }];
+    let buffer = '', parens = 0;
+    const flush = (): boolean => {
+      const text = asciiTrim(buffer);
       buffer = '';
-      stack.push({ prelude, isAt, isDarkAt, decls: [] });
-    } else if (c === '}') {
-      flush();
-      if (stack.length > 1) {
+      if (!text) return true;
+      if (stack.length === 1) {
+        if (!text.startsWith('@') || /^@import\b/i.test(text)) return false;
+        return true;
+      }
+      if (text.startsWith('@')) return !/^@import\b/i.test(text);
+      const colon = text.indexOf(':');
+      if (colon < 1) return false;
+      stack.at(-1)!.decls.push([asciiTrim(text.slice(0, colon)), asciiTrim(text.slice(colon + 1))]);
+      return true;
+    };
+    for (let i = 0; i < css.length; i++) {
+      const c = css[i]!;
+      if (c === '"' || c === "'") { const end = stringEnd(css, i); buffer += css.slice(i, end); i = end - 1; }
+      else if (c === '\\') { if (i + 1 >= css.length) return null; buffer += css.slice(i, i + 2); i++; }
+      else if (c === '(') { parens++; buffer += c; }
+      else if (c === ')') { if (!parens) return null; parens--; buffer += c; }
+      else if (parens) buffer += c;
+      else if (c === '{') {
+        const prelude = asciiTrim(buffer);
+        if (!prelude || /["'\\]/.test(prelude)) return null;
+        const isAt = prelude.startsWith('@');
+        const isDarkAt = isAt && DARK_MEDIA_RE.test(asciiCollapseWs(asciiLowerCss(prelude)));
+        buffer = '';
+        stack.push({ prelude, isAt, isDarkAt, decls: [] });
+      } else if (c === '}') {
+        if (stack.length <= 1) return null;
+        if (!flush()) return null;
         const depth = stack.length, parentDark = stack[1]!.isDarkAt, top = stack.pop()!;
         if (!close(top, depth, parentDark)) return null;
-      }
-    } else if (c === ';') flush();
-    else buffer += c;
+      } else if (c === ';') {
+        if (!flush()) return null;
+      } else buffer += c;
+    }
+    if (stack.length !== 1 || parens !== 0 || asciiTrim(buffer) !== '') return null;
   }
-  if (stack.length !== 1) return null;
   for (const c of [...darkHidden]) {
-    if (override.has(c.toLowerCase())) { darkHidden.delete(c); continue; }
+    if (override.has(asciiLowerCss(c))) { darkHidden.delete(c); continue; }
     if ((ogsShown.c.size && !ogsHidden.c.has(c)) || (ogsShown.b.size && !ogsHidden.b.has(c))) darkHidden.delete(c);
   }
-  for (const c of [...darkShown]) if (otherShown.has(c.toLowerCase())) darkShown.delete(c);
+  for (const c of [...darkShown]) if (otherShown.has(asciiLowerCss(c))) darkShown.delete(c);
   return darkHidden.size && darkShown.size ? { light: darkHidden, dark: darkShown, otherShown, override } : null;
 }
 /** A data: URL a style loads as an SVG picture, whose text no screen reads: refused in markup delivered as written, in
@@ -980,8 +1154,43 @@ function pass(html: string, previewText?: string, stats?: HtmlStats, kept = fals
   const head = part('head'), body = part('body');
   if (kept) refuseSvgData(root);
   const sheets: string[] = [];
-  let hasOgsAttr = kept && root.attrs.some(a => a.name === 'data-ogsc' || a.name === 'data-ogsb');
-  const collect = (parent: Parent) => { for (const node of parent.childNodes) if (isElement(node) && node.namespaceURI === HTML) { if (kept && !hasOgsAttr && node.attrs.some(a => a.name === 'data-ogsc' || a.name === 'data-ogsb')) hasOgsAttr = true; if (node.tagName === 'style') sheets.push(node.childNodes.map(child => isText(child) ? child.value : '').join('')); else collect(node); } else if (!isElement(node) && 'childNodes' in node) collect(node as unknown as Parent); };
+  let darkSwapUnsafe = kept && root.attrs.some(a => a.name === 'data-ogsc' || a.name === 'data-ogsb');
+  const styleUnsafe = (el: Element, conditional: boolean) => {
+    if (conditional || el.namespaceURI !== HTML) return true;
+    for (const a of el.attrs) {
+      if (a.name === 'media' || a.name === 'disabled') return true;
+      if (a.name === 'type') {
+        const t = asciiLowerCss(asciiTrim(a.value));
+        if (t !== '' && t !== 'text/css') return true;
+      }
+    }
+    return false;
+  };
+  const scanForeign = (parent: Parent) => {
+    for (const node of parent.childNodes) {
+      if (darkSwapUnsafe) return;
+      if (isElement(node)) {
+        if (node.tagName === 'style' || node.attrs.some(a => a.name === 'data-ogsc' || a.name === 'data-ogsb')) { darkSwapUnsafe = true; return; }
+        scanForeign(node);
+      } else if ('childNodes' in node) scanForeign(node as unknown as Parent);
+    }
+  };
+  const collect = (parent: Parent, conditional = false) => {
+    for (const node of parent.childNodes) {
+      if (isElement(node)) {
+        if (kept && !darkSwapUnsafe && node.attrs.some(a => a.name === 'data-ogsc' || a.name === 'data-ogsb')) darkSwapUnsafe = true;
+        if (node.namespaceURI === HTML) {
+          if (node.tagName === 'style') {
+            if (kept && !darkSwapUnsafe && styleUnsafe(node, conditional)) darkSwapUnsafe = true;
+            sheets.push(node.childNodes.map(child => isText(child) ? child.value : '').join(''));
+          } else collect(node, conditional || node.tagName === 'noscript' || node.tagName === 'template');
+        } else if (kept && !darkSwapUnsafe) {
+          if (node.tagName === 'style') darkSwapUnsafe = true;
+          else scanForeign(node);
+        }
+      } else if ('childNodes' in node) collect(node as unknown as Parent, true);
+    }
+  };
   collect(root);
   const styles = inliner(sheets, survey(root), kept);
   let seenText = false, words = 0, imageArea = 0, lightOnlyArea = 0, darkOnlyArea = 0;
@@ -991,12 +1200,8 @@ function pass(html: string, previewText?: string, stats?: HtmlStats, kept = fals
   // that could select it) counts at full size: at least a full-width 600 x 400, more if the CSS or attributes declare
   // more, times any zoom. Only a picture with no such CSS keeps the size it declares (drawnArea).
   const sizing = kept ? sizingRules(sheets) : null;
-  const darkSwap = kept && !hasOgsAttr ? darkSwapClasses(sheets) : null;
-  const classTokens = (element: Element) => (attribute(element, 'class') ?? '').split(/\s+/).filter(Boolean);
-  const hasInlineImportantDisplay = (element: Element) => {
-    const raw = attribute(element, 'style');
-    return !!raw && declarations(stripComments(unescapeCss(raw))).some(d => (d.property === 'display' || d.property === 'all') && d.important);
-  };
+  const darkSwap = kept && !darkSwapUnsafe ? darkSwapClasses(sheets) : null;
+  const classTokens = (element: Element) => (attribute(element, 'class') ?? '').split(/[\t\n\f\r ]+/).filter(Boolean);
   let sizingSteps = 0;
   const step = () => { if (++sizingSteps > MAX_STEPS) throw tooLarge(); };
   const fullSize = (element: Element): number | undefined => {
@@ -1110,12 +1315,13 @@ function pass(html: string, previewText?: string, stats?: HtmlStats, kept = fals
       if (node.attrs.some(a => a.name === 'hidden') || merged.find(d => d.property === 'display')?.value.trim().toLowerCase() === 'none') {
         if (stats) stats.hiddenWords += wordsIn(node);
         const area = pictures(node);
-        if (darkSwap && !inLightOnly && tokens.some(c => darkSwap.dark.has(c)) && !tokens.some(c => darkSwap.otherShown.has(c.toLowerCase()))) darkOnlyArea += area;
+        if (darkSwap && !inLightOnly && inlineDisplayState(attribute(node, 'style')).onlyNone
+          && tokens.some(c => darkSwap.dark.has(c)) && !tokens.some(c => darkSwap.otherShown.has(asciiLowerCss(c)))) darkOnlyArea += area;
         else imageArea += area;
         detach(node); continue;
       }
       const nodeLightOnly = inLightOnly || (!!darkSwap && tokens.some(c => darkSwap.light.has(c))
-        && !tokens.some(c => darkSwap.dark.has(c) || darkSwap.override.has(c.toLowerCase())) && !hasInlineImportantDisplay(node));
+        && !tokens.some(c => darkSwap.dark.has(c) || darkSwap.override.has(asciiLowerCss(c))) && !inlineDisplayState(attribute(node, 'style')).important);
       if (stats && hides(style)) stats.hiddenWords += wordsIn(node);
       const bg = background(node);
       if (nodeLightOnly) lightOnlyArea += bg; else imageArea += bg;

@@ -29,8 +29,8 @@ use crate::respond::{
 use crate::writes::{
     AuditMeta, AuthenticatedKey, ClaimOutcome, IdempotencyScope, MailboxCampaignsTarget, WriteOk,
     begin_tx, canonical_json, claim_idempotency, complete_create_idempotency,
-    create_middleware_hash, is_iso_datetime_z, js_len, js_trim, map_db_error, new_id, record_audit,
-    unwrap_create_replay, value_has_nul,
+    create_middleware_hash, is_iso_datetime_z, js_len, js_trim, lock_mailbox_lane, map_db_error,
+    new_id, record_audit, unwrap_create_replay, value_has_nul,
 };
 
 /// `restrictedArea` of every `/v1/inboxes` path.
@@ -131,7 +131,7 @@ static INBOX_UPDATE: Statement = Statement::write(
     concat!(
         "WITH before AS (SELECT b.id, b.expires_at, b.delete_after, b.quota_messages, b.quota_bytes, b.retention_mode, b.create_request->>'type' AS kind FROM mailboxes b WHERE ",
         agent_inbox!(),
-        " FOR UPDATE), changed AS (UPDATE mailboxes b SET display_name = coalesce($3::text, display_name), \
+        " FOR NO KEY UPDATE), changed AS (UPDATE mailboxes b SET display_name = coalesce($3::text, display_name), \
          metadata = coalesce($4::jsonb, metadata), \
          delete_after = b.delete_after - b.expires_at + coalesce($5::timestamptz, b.expires_at), \
          expires_at = coalesce($5::timestamptz, b.expires_at), \
@@ -153,14 +153,13 @@ static INBOX_UPDATE: Statement = Statement::write(
          SELECT o.kind, o.retention_mode, b.id IS NOT NULL AS updated, \
          coalesce(b.id IS NOT NULL AND b.retention_mode = 'ephemeral' AND $5::timestamptz IS NOT NULL AND b.expires_at > now(), false) AS release_expired, \
          coalesce(b.id IS NOT NULL AND (b.expires_at IS NULL OR b.expires_at > now()) AND (($8::boolean AND (b.quota_messages IS NULL OR b.quota_messages >= o.quota_messages)) OR ($10::boolean AND (b.quota_bytes IS NULL OR b.quota_bytes >= o.quota_bytes))), false) AS release_quota, \
-         coalesce((SELECT s.held FROM inbox_state s WHERE s.inbox_id = b.id AND s.workspace_id = b.workspace_id), 0)::int AS held, \
          CASE WHEN b.id IS NULL THEN NULL ELSE inbox_view(b::mailboxes)::text END AS box \
          FROM before o LEFT JOIN changed b ON b.id = o.id"
     ),
 );
 
-/// updateInbox's follow-up in the same transaction when `expiresAt` was extended or `limits` were raised/cleared
-/// and `inbox_state.held > 0`: releases bounded held mail and returns the refreshed `inbox_view(b)`.
+/// updateInbox's follow-up in the same transaction when `expiresAt` was extended or `limits` were raised/cleared:
+/// locks `inbox_state FOR UPDATE`, releases bounded held mail (no-op when `held = 0`), and returns `inbox_view(b)`.
 static INBOX_RELEASE_HELD: Statement = Statement::write(
     "write_w4_inbox_release_held",
     &[Type::TEXT, Type::TEXT, Type::BOOL, Type::BOOL],
@@ -895,6 +894,12 @@ async fn update_inbox(
     let msg_fits_temp = !has_msg || msg_limit.is_some_and(|n| i64::from(n) <= MAX_MESSAGES);
     let byte_fits_temp = !has_byte || byte_limit.is_some_and(|n| n <= MAX_BYTES);
     let fits_temp = msg_fits_temp && byte_fits_temp;
+    // Match inbox_end / mail_store_incoming lock order (ingest lane -> mailboxes FOR NO KEY UPDATE -> inbox_state FOR UPDATE).
+    if patch.expires_at.is_some() || has_msg || has_byte {
+        lock_mailbox_lane(tx, workspace, "ingest")
+            .await
+            .map_err(map_db_error)?;
+    }
     let rows = tx
         .query(
             &INBOX_UPDATE,
@@ -969,9 +974,10 @@ async fn update_inbox(
     }
     let release_expired: bool = column(row, "release_expired")?;
     let release_quota: bool = column(row, "release_quota")?;
-    let held: i32 = column(row, "held")?;
     let mut box_view: Option<String> = column(row, "box")?;
-    if (release_expired || release_quota) && held > 0 {
+    // Always invoke inbox_release_held on qualifying updates instead of gating on a pre-lock held
+    // snapshot; it locks inbox_state FOR UPDATE and returns immediately when held = 0.
+    if release_expired || release_quota {
         let rel_rows = tx
             .query(
                 &INBOX_RELEASE_HELD,

@@ -62,10 +62,10 @@ BEGIN
   IF NOT FOUND THEN RETURN NULL; END IF;
 
   IF coalesce(release_quota, false) THEN
-    reasons := reasons || 'quota';
+    reasons := array_append(reasons, 'quota'::text);
   END IF;
   IF coalesce(release_expired, false) AND b.retention_mode = 'ephemeral' THEN
-    reasons := reasons || 'expired';
+    reasons := array_append(reasons, 'expired'::text);
   END IF;
 
   IF s.held <= 0 OR array_length(reasons, 1) IS NULL OR (b.expires_at IS NOT NULL AND b.expires_at <= now()) THEN
@@ -93,7 +93,7 @@ BEGIN
       JOIN mail_messages m ON m.id = l.message_id
       WHERE l.mailbox_id = bid AND l.workspace_id = wid AND l.held_reason = reason
         AND m.status <> 'quarantined'
-        AND coalesce(m.verdicts->>'virus', 'PASS') = 'PASS'
+        AND (m.verdicts->>'virus' = 'PASS' OR (m.verdicts->>'simulated' = 'true' AND m.verdicts->>'virus' IS NULL))
         AND NOT ('quarantined' = ANY(l.labels))
       ORDER BY l.received_at ASC, l.message_id ASC
       LIMIT batch_cap
@@ -116,7 +116,7 @@ BEGIN
       UPDATE mailbox_messages
       SET held_reason = NULL,
           modseq = stamp,
-          inbox_seq = coalesce(inbox_seq, nextval(pg_get_serial_sequence('mailbox_events', 'seq')))
+          inbox_seq = nextval(pg_get_serial_sequence('mailbox_events', 'seq'))
       WHERE mailbox_id = bid AND message_id = r.message_id AND held_reason = reason;
       IF NOT FOUND THEN
         stamp := stamp - 1;
@@ -141,7 +141,7 @@ BEGIN
                 CASE WHEN r.direction = 'inbound' THEN r.received_at END, dest = 'junk', r.labels)
         ON CONFLICT (mailbox_id, thread_id) DO NOTHING;
         IF NOT r.thread_id = ANY(threads) THEN
-          threads := threads || r.thread_id;
+          threads := array_append(threads, r.thread_id);
         END IF;
       END IF;
 

@@ -5115,13 +5115,43 @@ struct DarkSwap {
     overridden: HashSet<String>,
 }
 
+#[inline]
+fn is_ascii_css_ws(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ')
+}
+
+#[inline]
+fn is_strict_css_ascii(s: &str) -> bool {
+    s.bytes()
+        .all(|b| matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | 0x20..=0x7e))
+}
+
+fn ascii_trim(s: &str) -> &str {
+    s.trim_matches(is_ascii_css_ws)
+}
+
+/// Strips a trailing `![\t\n\f\r ]*important` (ASCII-lowercased input, already ASCII-trimmed).
+fn strip_ascii_important(val: &str) -> Option<&str> {
+    let before = val.strip_suffix("important")?;
+    let before_ws = before.trim_end_matches(is_ascii_css_ws);
+    let bare = before_ws.strip_suffix('!')?;
+    Some(ascii_trim(bare))
+}
+
+/// Matches `^\.-?[A-Za-z_][A-Za-z0-9_-]*$` and returns the class name without the leading dot.
 fn simple_class(sel: &str) -> Option<&str> {
     let rest = sel.strip_prefix('.')?;
-    (!rest.is_empty()
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
-    .then_some(rest)
+    let bytes = rest.as_bytes();
+    let first_idx = if bytes.first() == Some(&b'-') { 1 } else { 0 };
+    let &first = bytes.get(first_idx)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    bytes
+        .get(first_idx + 1..)?
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        .then_some(rest)
 }
 
 fn ogs_class(sel: &str) -> Option<(bool, &str)> {
@@ -5134,7 +5164,7 @@ fn ogs_class(sel: &str) -> Option<(bool, &str)> {
         return None;
     };
     let tail = sel.get(11..)?;
-    let trimmed = tail.trim_start_matches(jsws);
+    let trimmed = tail.trim_start_matches(is_ascii_css_ws);
     if trimmed.len() == tail.len() {
         return None;
     }
@@ -5142,22 +5172,20 @@ fn ogs_class(sel: &str) -> Option<(bool, &str)> {
 }
 
 fn is_dark_media(prelude: &str) -> bool {
-    if prelude.contains('\\') {
+    if !is_strict_css_ascii(prelude) || prelude.contains('\\') {
         return false;
     }
     let mut norm = String::with_capacity(prelude.len());
     let mut in_ws = false;
     for ch in prelude.chars() {
-        if jsws(ch) {
+        if is_ascii_css_ws(ch) {
             if !in_ws && !norm.is_empty() {
                 norm.push(' ');
             }
             in_ws = true;
         } else {
             in_ws = false;
-            for lc in ch.to_lowercase() {
-                norm.push(lc);
-            }
+            norm.push(ch.to_ascii_lowercase());
         }
     }
     let s = norm.trim_end_matches(' ');
@@ -5183,47 +5211,178 @@ fn is_dark_media(prelude: &str) -> bool {
     name.trim_matches(' ') == "prefers-color-scheme" && value.trim_matches(' ') == "dark"
 }
 
-fn has_ogs_attr(doc: &Doc, root_id: usize) -> bool {
-    let mut stack = vec![root_id];
-    while let Some(nid) = stack.pop() {
+fn is_at_import(text: &str) -> bool {
+    let Some(head) = text.get(..7) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case("@import") {
+        return false;
+    }
+    match text.as_bytes().get(7) {
+        None => true,
+        Some(&b) => !(b.is_ascii_alphanumeric() || b == b'_'),
+    }
+}
+
+/// Strips CSS comments from one strict-ASCII sheet; returns `None` on non-ASCII bytes, unclosed
+/// comments/strings, line breaks inside strings, or CDO/CDC (`<!--` / `-->`) tokens.
+fn strip_css_comments_strict(sheet: &str) -> Option<String> {
+    if !is_strict_css_ascii(sheet) {
+        return None;
+    }
+    let bytes = sheet.as_bytes();
+    let mut out = String::with_capacity(sheet.len());
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !check_budget() {
+            return None;
+        }
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if matches!(b, b'\n' | b'\r' | 0x0c) {
+                return None;
+            }
+            out.push(b as char);
+            if b == b'\\' {
+                let &next = bytes.get(i + 1)?;
+                if matches!(next, b'\n' | b'\r' | 0x0c) {
+                    return None;
+                }
+                out.push(next as char);
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let rel = sheet.get(i + 2..)?.find("*/")?;
+            out.push(' ');
+            i = i + 4 + rel;
+            continue;
+        }
+        if (b == b'<' && bytes.get(i..i + 4) == Some(b"<!--".as_slice()))
+            || (b == b'-' && bytes.get(i..i + 3) == Some(b"-->".as_slice()))
+        {
+            return None;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    quote.is_none().then_some(out)
+}
+
+/// Disables the dark-swap discount if any element carries `data-ogsc`/`data-ogsb`, or if any
+/// `<style>` is foreign (e.g. `<svg><style>`), inside a conditional comment / `<noscript>` /
+/// `<template>`, or has `media`, `disabled`, or a `type` other than empty / `text/css`.
+fn dark_swap_dom_unsafe(doc: &Doc, root_id: usize) -> bool {
+    let mut stack = vec![(root_id, false)];
+    while let Some((nid, conditional)) = stack.pop() {
         let Some(node) = doc.get(nid) else {
             continue;
         };
-        if let NodeKind::Element {
-            name, ns, attrs, ..
-        } = &node.kind
-        {
-            if *ns != Ns::Html {
-                continue;
+        match &node.kind {
+            NodeKind::Element {
+                name, ns, attrs, ..
+            } => {
+                if attrs
+                    .iter()
+                    .any(|a| a.name == "data-ogsc" || a.name == "data-ogsb")
+                {
+                    return true;
+                }
+                if name == "style" {
+                    if *ns != Ns::Html || conditional {
+                        return true;
+                    }
+                    for a in attrs {
+                        if a.name == "media" || a.name == "disabled" {
+                            return true;
+                        }
+                        if a.name == "type" {
+                            let t = ascii_trim(&a.value);
+                            if !t.is_empty() && !t.eq_ignore_ascii_case("text/css") {
+                                return true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let child_cond =
+                    conditional || *ns != Ns::Html || name == "noscript" || name == "template";
+                for &cid in &node.children {
+                    stack.push((cid, child_cond));
+                }
             }
-            if attrs
-                .iter()
-                .any(|a| a.name == "data-ogsc" || a.name == "data-ogsb")
-            {
-                return true;
+            _ => {
+                for &cid in &node.children {
+                    stack.push((cid, true));
+                }
             }
-            if name == "style" {
-                continue;
-            }
-        }
-        for &cid in &node.children {
-            stack.push(cid);
         }
     }
     false
 }
 
-fn has_inline_important_display(attrs: &[Attr]) -> bool {
+/// Strict inline-style `display` reader matching `screened-html.ts inlineDisplayState`: returns
+/// `(only_none, important)`, failing closed to `(false, true)` on non-ASCII, escapes, comments,
+/// braces, quotes, parens, or malformed declarations.
+fn inline_display_state(attrs: &[Attr]) -> (bool, bool) {
     let Some(raw) = attr_of(attrs, "style") else {
-        return false;
+        return (false, false);
     };
     if raw.is_empty() {
-        return false;
+        return (false, false);
     }
-    let cleaned = strip_comments(&unescape_css(raw));
-    parse_decls(&cleaned)
-        .iter()
-        .any(|d| (d.property == "display" || d.property == "all") && d.important)
+    if !is_strict_css_ascii(raw)
+        || raw.contains(['\\', '{', '}', '"', '\'', '(', ')'])
+        || raw.contains("/*")
+        || raw.contains("*/")
+    {
+        return (false, true);
+    }
+    let mut saw_none = false;
+    let mut saw_other = false;
+    let mut important = false;
+    for item in raw.split(';') {
+        let text = ascii_trim(item);
+        if text.is_empty() {
+            continue;
+        }
+        let Some(colon) = text.find(':') else {
+            return (false, true);
+        };
+        if colon < 1 {
+            return (false, true);
+        }
+        let prop = ascii_trim(&text[..colon]).to_ascii_lowercase();
+        if prop != "display" && prop != "all" {
+            continue;
+        }
+        let val = ascii_trim(&text[colon + 1..]).to_ascii_lowercase();
+        let bare = if let Some(stripped) = strip_ascii_important(&val) {
+            important = true;
+            stripped
+        } else {
+            val.as_str()
+        };
+        if prop == "display" && bare == "none" {
+            saw_none = true;
+        } else {
+            saw_other = true;
+        }
+    }
+    (saw_none && !saw_other, important)
 }
 
 /// `screened-html.ts darkSwapClasses`: identifies mutually exclusive `@media (prefers-color-scheme: dark)`
@@ -5233,9 +5392,18 @@ fn dark_swap_classes(sheets: &[String]) -> Option<DarkSwap> {
     if sheets.is_empty() || !check_budget_now() {
         return None;
     }
-    let css = strip_comments(&sheets.join("\n"));
-    if u16len(&css) > MAX_SHEET_BYTES || !css.to_ascii_lowercase().contains("prefers-color-scheme")
-    {
+    let mut total_len = 0usize;
+    let mut has_prefers = false;
+    for sheet in sheets {
+        total_len = total_len.saturating_add(sheet.len()).saturating_add(1);
+        if total_len.saturating_sub(1) > MAX_SHEET_BYTES || !is_strict_css_ascii(sheet) {
+            return None;
+        }
+        if !has_prefers && sheet.to_ascii_lowercase().contains("prefers-color-scheme") {
+            has_prefers = true;
+        }
+    }
+    if !has_prefers {
         return None;
     }
     struct Block {
@@ -5244,12 +5412,6 @@ fn dark_swap_classes(sheets: &[String]) -> Option<DarkSwap> {
         is_dark_at: bool,
         decls: Vec<(String, String)>,
     }
-    let mut stack = vec![Block {
-        prelude: String::new(),
-        is_at: false,
-        is_dark_at: false,
-        decls: Vec::new(),
-    }];
     let mut dark_hidden: HashSet<String> = HashSet::new();
     let mut dark_shown: HashSet<String> = HashSet::new();
     let mut other_shown: HashSet<String> = HashSet::new();
@@ -5258,88 +5420,140 @@ fn dark_swap_classes(sheets: &[String]) -> Option<DarkSwap> {
     let mut ogsc_hidden: HashSet<String> = HashSet::new();
     let mut ogsb_shown: HashSet<String> = HashSet::new();
     let mut ogsb_hidden: HashSet<String> = HashSet::new();
-    let mut buffer = String::new();
-    let mut parens = 0usize;
 
-    let flush = |buf: &mut String, stack: &mut [Block]| {
-        let text = js_trim(buf);
-        if let Some(colon) = text.find(':')
-            && colon > 0
-            && !text.starts_with('@')
-            && let Some(top) = stack.last_mut()
-        {
-            top.decls.push((
-                property_name(&text[..colon]),
-                js_trim(&text[colon + 1..]).to_owned(),
-            ));
+    let flush = |buf: &mut String, stack: &mut [Block]| -> bool {
+        let text = ascii_trim(buf);
+        if text.is_empty() {
+            buf.clear();
+            return true;
         }
+        if stack.len() == 1 {
+            let ok = text.starts_with('@') && !is_at_import(text);
+            buf.clear();
+            return ok;
+        }
+        if text.starts_with('@') {
+            let ok = !is_at_import(text);
+            buf.clear();
+            return ok;
+        }
+        let Some(colon) = text.find(':') else {
+            buf.clear();
+            return false;
+        };
+        if colon < 1 {
+            buf.clear();
+            return false;
+        }
+        let prop = ascii_trim(&text[..colon]).to_owned();
+        let val = ascii_trim(&text[colon + 1..]).to_owned();
         buf.clear();
+        if let Some(top) = stack.last_mut() {
+            top.decls.push((prop, val));
+            true
+        } else {
+            false
+        }
     };
 
-    let bytes = css.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if !check_budget() {
-            return None;
-        }
-        let b = bytes[i];
-        if b == b'"' || b == b'\'' {
-            let end = string_end(&css, i);
-            buffer.push_str(css.get(i..end)?);
-            i = end;
-            continue;
-        }
-        if b == b'\\' {
-            let end = skip_escape(&css, i);
-            buffer.push_str(css.get(i..end)?);
-            i = end;
-            continue;
-        }
-        if b == b'(' || (b == b')' && parens > 0) {
-            parens = if b == b'(' { parens + 1 } else { parens - 1 };
-            buffer.push(b as char);
-            i += 1;
-            continue;
-        }
-        if parens > 0 {
-            let ch = css.get(i..)?.chars().next()?;
-            buffer.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        match b {
-            b'{' => {
-                let prelude = js_trim(&buffer).to_owned();
-                let is_at = prelude.starts_with('@');
-                let is_dark_at = is_at && is_dark_media(&prelude);
-                buffer.clear();
-                stack.push(Block {
-                    prelude,
-                    is_at,
-                    is_dark_at,
-                    decls: Vec::new(),
-                });
-                i += 1;
+    for raw_sheet in sheets {
+        let css = strip_css_comments_strict(raw_sheet)?;
+        let mut stack = vec![Block {
+            prelude: String::new(),
+            is_at: false,
+            is_dark_at: false,
+            decls: Vec::new(),
+        }];
+        let mut buffer = String::new();
+        let mut parens = 0usize;
+        let bytes = css.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if !check_budget() {
+                return None;
             }
-            b'}' => {
-                flush(&mut buffer, &mut stack);
-                if stack.len() > 1 {
+            let b = bytes[i];
+            if b == b'"' || b == b'\'' {
+                let end = string_end(&css, i);
+                buffer.push_str(css.get(i..end)?);
+                i = end;
+                continue;
+            }
+            if b == b'\\' {
+                let &next = bytes.get(i + 1)?;
+                buffer.push('\\');
+                buffer.push(next as char);
+                i += 2;
+                continue;
+            }
+            if b == b'(' {
+                parens += 1;
+                buffer.push('(');
+                i += 1;
+                continue;
+            }
+            if b == b')' {
+                if parens == 0 {
+                    return None;
+                }
+                parens -= 1;
+                buffer.push(')');
+                i += 1;
+                continue;
+            }
+            if parens > 0 {
+                buffer.push(b as char);
+                i += 1;
+                continue;
+            }
+            match b {
+                b'{' => {
+                    let prelude = ascii_trim(&buffer).to_owned();
+                    if prelude.is_empty() || prelude.contains(['"', '\'', '\\']) {
+                        return None;
+                    }
+                    let is_at = prelude.starts_with('@');
+                    let is_dark_at = is_at && is_dark_media(&prelude);
+                    buffer.clear();
+                    stack.push(Block {
+                        prelude,
+                        is_at,
+                        is_dark_at,
+                        decls: Vec::new(),
+                    });
+                    i += 1;
+                }
+                b'}' => {
+                    if stack.len() <= 1 {
+                        return None;
+                    }
+                    if !flush(&mut buffer, &mut stack) {
+                        return None;
+                    }
                     let depth = stack.len();
                     let parent_dark = stack.get(1).is_some_and(|blk| blk.is_dark_at);
                     let top = stack.pop()?;
+                    let mut has_display_or_all = false;
                     let mut has_show = false;
                     let mut has_show_important = false;
                     let mut has_none_important = false;
-                    for (prop, raw_val) in &top.decls {
+                    for (raw_prop, raw_val) in &top.decls {
+                        if raw_prop.contains('\\') {
+                            return None;
+                        }
+                        let prop = raw_prop.to_ascii_lowercase();
                         if prop != "display" && prop != "all" {
                             continue;
                         }
-                        let val = js_trim(&unescape_css(raw_val)).to_lowercase();
-                        let important = IMPORTANT_RE.as_ref().is_some_and(|re| re.is_match(&val));
-                        let stripped = IMPORTANT_RE
-                            .as_ref()
-                            .map_or_else(|| val.clone(), |re| re.replace(&val, "").into_owned());
-                        let bare = js_trim(&stripped);
+                        if raw_val.contains('\\') {
+                            return None;
+                        }
+                        has_display_or_all = true;
+                        let val = ascii_trim(raw_val).to_ascii_lowercase();
+                        let (bare, important) = match strip_ascii_important(&val) {
+                            Some(stripped) => (stripped, true),
+                            None => (val.as_str(), false),
+                        };
                         if prop == "display" && bare == "none" {
                             if important {
                                 has_none_important = true;
@@ -5351,7 +5565,7 @@ fn dark_swap_classes(sheets: &[String]) -> Option<DarkSwap> {
                             }
                         }
                     }
-                    if has_show || has_none_important {
+                    if has_display_or_all {
                         if top.is_at || top.prelude.is_empty() {
                             if has_show {
                                 return None;
@@ -5359,19 +5573,32 @@ fn dark_swap_classes(sheets: &[String]) -> Option<DarkSwap> {
                         } else {
                             let at_top = depth == 2;
                             let in_pure_dark = depth == 3 && parent_dark;
-                            let selectors = selector_list(&top.prelude).ok()?;
-                            for (text, _) in selectors {
-                                let sel = js_trim(&text);
-                                let cls = simple_class(sel);
-                                if in_pure_dark {
+                            let raw_sels = selector_list(&top.prelude).ok()?;
+                            let sels: Vec<&str> =
+                                raw_sels.iter().map(|(t, _)| ascii_trim(t)).collect();
+                            if in_pure_dark {
+                                let mut names = Vec::with_capacity(sels.len());
+                                for &sel in &sels {
+                                    names.push(simple_class(sel)?);
+                                }
+                                for name in names {
                                     if has_show {
-                                        let name = cls?;
                                         dark_shown.insert(name.to_owned());
                                         overridden.insert(name.to_ascii_lowercase());
-                                    } else if has_none_important && let Some(name) = cls {
+                                    } else if has_none_important {
                                         dark_hidden.insert(name.to_owned());
                                     }
-                                } else if at_top {
+                                }
+                            } else if at_top {
+                                let has_ogs = sels.iter().any(|&s| ogs_class(s).is_some());
+                                if has_ogs
+                                    && !sels.iter().all(|&s| {
+                                        ogs_class(s).is_some() || simple_class(s).is_some()
+                                    })
+                                {
+                                    return None;
+                                }
+                                for &sel in &sels {
                                     if let Some((is_c, name)) = ogs_class(sel) {
                                         if has_show {
                                             if is_c {
@@ -5388,7 +5615,7 @@ fn dark_swap_classes(sheets: &[String]) -> Option<DarkSwap> {
                                             }
                                         }
                                     } else if has_show {
-                                        if let Some(name) = cls {
+                                        if let Some(name) = simple_class(sel) {
                                             let lower = name.to_ascii_lowercase();
                                             other_shown.insert(lower.clone());
                                             if has_show_important {
@@ -5400,8 +5627,10 @@ fn dark_swap_classes(sheets: &[String]) -> Option<DarkSwap> {
                                             return None;
                                         }
                                     }
-                                } else if has_show {
-                                    let name = cls?;
+                                }
+                            } else if has_show {
+                                for &sel in &sels {
+                                    let name = simple_class(sel)?;
                                     let lower = name.to_ascii_lowercase();
                                     other_shown.insert(lower.clone());
                                     if has_show_important {
@@ -5411,22 +5640,23 @@ fn dark_swap_classes(sheets: &[String]) -> Option<DarkSwap> {
                             }
                         }
                     }
+                    i += 1;
                 }
-                i += 1;
-            }
-            b';' => {
-                flush(&mut buffer, &mut stack);
-                i += 1;
-            }
-            _ => {
-                let ch = css.get(i..)?.chars().next()?;
-                buffer.push(ch);
-                i += ch.len_utf8();
+                b';' => {
+                    if !flush(&mut buffer, &mut stack) {
+                        return None;
+                    }
+                    i += 1;
+                }
+                _ => {
+                    buffer.push(b as char);
+                    i += 1;
+                }
             }
         }
-    }
-    if stack.len() != 1 {
-        return None;
+        if stack.len() != 1 || parens != 0 || !ascii_trim(&buffer).is_empty() {
+            return None;
+        }
     }
     dark_hidden.retain(|c| {
         !overridden.contains(&c.to_ascii_lowercase())
@@ -5444,7 +5674,6 @@ fn dark_swap_classes(sheets: &[String]) -> Option<DarkSwap> {
         overridden,
     })
 }
-
 fn sheet_image_area(sheets: &[String]) -> Result<f64, ()> {
     let mut area = 0.0f64;
     for sheet in sheets {
@@ -5546,7 +5775,7 @@ fn pass_document(
     } else {
         None
     };
-    let dark_swap = if kept && !has_ogs_attr(&doc, html_id) {
+    let dark_swap = if kept && !dark_swap_dom_unsafe(&doc, html_id) {
         dark_swap_classes(&sheets)
     } else {
         None
@@ -5914,12 +6143,15 @@ fn pass_document(
                             .map_err(|()| screen_limit_err())?;
                         let is_dark_only = !in_light_only
                             && dark_swap.as_ref().is_some_and(|ds| {
+                                if !inline_display_state(&orig_attrs).0 {
+                                    return false;
+                                }
                                 let Some(cls) = class_attr else {
                                     return false;
                                 };
                                 let mut matched = false;
-                                for tok in cls.split(jsws).filter(|t| !t.is_empty()) {
-                                    if ds.other_shown.contains(&tok.to_lowercase()) {
+                                for tok in cls.split(is_ascii_css_ws).filter(|t| !t.is_empty()) {
+                                    if ds.other_shown.contains(&tok.to_ascii_lowercase()) {
                                         return false;
                                     }
                                     if ds.dark.contains(tok) {
@@ -5955,8 +6187,9 @@ fn pass_document(
                             return false;
                         };
                         let mut matched = false;
-                        for tok in cls.split(jsws).filter(|t| !t.is_empty()) {
-                            if ds.dark.contains(tok) || ds.overridden.contains(&tok.to_lowercase())
+                        for tok in cls.split(is_ascii_css_ws).filter(|t| !t.is_empty()) {
+                            if ds.dark.contains(tok)
+                                || ds.overridden.contains(&tok.to_ascii_lowercase())
                             {
                                 return false;
                             }
@@ -5964,7 +6197,7 @@ fn pass_document(
                                 matched = true;
                             }
                         }
-                        matched && !has_inline_important_display(&orig_attrs)
+                        matched && !inline_display_state(&orig_attrs).1
                     });
 
                 if kept {
@@ -6340,38 +6573,71 @@ mod tests {
             Err(HtmlScreenError::ImageOnly { .. })
         ));
         // Mutually exclusive dark-mode swaps count max(light, dark), not light + dark, while failing closed.
-        let swap_css = "<style>.dark-img{display:none!important}.light-img{display:block}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}[data-ogsc] .dark-img{display:block!important}[data-ogsc] .light-img{display:none!important}</style>";
-        assert!(
-            assert_kept_images(&format!(
-                "<!doctype html>{swap_css}<img class=\"light-img\" src=\"https://x.example/l.png\" width=\"200\" height=\"200\"><img class=\"dark-img\" src=\"https://x.example/d.png\" width=\"200\" height=\"200\">"
-            ))
-            .is_ok()
-        );
+        let swap_css = "<style>.dark-img{display:none;mso-hide:all}.light-img{display:block}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}[data-ogsc] .dark-img{display:block!important}[data-ogsc] .light-img{display:none!important}</style>";
+        let pair = "<img class=\"light-img\" src=\"https://x.example/l.png\" width=\"200\" height=\"200\"><img class=\"dark-img\" style=\"display:none\" src=\"https://x.example/d.png\" width=\"200\" height=\"200\">";
+        assert!(assert_kept_images(&format!("<!doctype html>{swap_css}{pair}")).is_ok());
         // A giant dark-only image is still counted at full size.
         assert!(matches!(
             assert_kept_images(&format!(
-                "<!doctype html>{swap_css}<img class=\"light-img\" src=\"https://x.example/l.png\" width=\"100\" height=\"100\"><img class=\"dark-img\" src=\"https://x.example/d.png\" width=\"600\" height=\"400\"><p>hi</p>"
+                "<!doctype html>{swap_css}<img class=\"light-img\" src=\"https://x.example/l.png\" width=\"100\" height=\"100\"><img class=\"dark-img\" style=\"display:none\" src=\"https://x.example/d.png\" width=\"600\" height=\"400\"><p>hi</p>"
             )),
             Err(HtmlScreenError::ImageOnly { .. })
         ));
-        // Spoofed data-ogsc attribute or inline !important display fails closed and sums both.
-        assert!(matches!(
-            assert_kept_images(&format!(
-                "<!doctype html>{swap_css}<div data-ogsc=\"1\"><img class=\"light-img\" src=\"https://x.example/l.png\" width=\"200\" height=\"200\"><img class=\"dark-img\" src=\"https://x.example/d.png\" width=\"200\" height=\"200\"></div>"
-            )),
-            Err(HtmlScreenError::ImageOnly { .. })
-        ));
-        assert!(matches!(
-            assert_kept_images(&format!(
-                "<!doctype html>{swap_css}<img class=\"light-img\" style=\"display:block!important\" src=\"https://x.example/l.png\" width=\"200\" height=\"200\"><img class=\"dark-img\" src=\"https://x.example/d.png\" width=\"200\" height=\"200\">"
-            )),
-            Err(HtmlScreenError::ImageOnly { .. })
-        ));
+        // Fail-closed bypass cases all sum both 200x200 images (80k > 40k).
+        let bad_swaps = [
+            format!("<!doctype html>{swap_css}<div data-ogsc=\"1\">{pair}</div>"),
+            format!(
+                "<!doctype html>{swap_css}<img class=\"light-img\" style=\"display:block!important\" src=\"https://x.example/l.png\" width=\"200\" height=\"200\"><img class=\"dark-img\" style=\"display:none\" src=\"https://x.example/d.png\" width=\"200\" height=\"200\">"
+            ),
+            // Sheet-only display:none (no inline style).
+            format!(
+                "<!doctype html>{swap_css}<img class=\"light-img\" src=\"https://x.example/l.png\" width=\"200\" height=\"200\"><img class=\"dark-img\" src=\"https://x.example/d.png\" width=\"200\" height=\"200\">"
+            ),
+            // HTML hidden attribute + img{display:block}.
+            "<!doctype html><style>img{display:block}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}</style><img class=\"light-img\" src=\"https://x.example/l.png\" width=\"200\" height=\"200\"><img class=\"dark-img\" hidden src=\"https://x.example/d.png\" width=\"200\" height=\"200\">".to_owned(),
+            // <style media="not all">, <style type="text/plain">, <style disabled>.
+            format!(
+                "<!doctype html><style media=\"not all\">@media (prefers-color-scheme: dark){{.light-img{{display:none!important}}}}</style><style>@media (prefers-color-scheme: dark){{.dark-img{{display:block!important}}}}</style>{pair}"
+            ),
+            format!(
+                "<!doctype html><style type=\"text/plain\">@media (prefers-color-scheme: dark){{.light-img{{display:none!important}}}}</style><style>@media (prefers-color-scheme: dark){{.dark-img{{display:block!important}}}}</style>{pair}"
+            ),
+            format!(
+                "<!doctype html><style disabled>@media (prefers-color-scheme: dark){{.light-img{{display:none!important}}}}</style><style>@media (prefers-color-scheme: dark){{.dark-img{{display:block!important}}}}</style>{pair}"
+            ),
+            // Invalid selector in comma list (.light-img,.9).
+            format!(
+                "<!doctype html><style>@media (prefers-color-scheme: dark){{.dark-img{{display:block!important}}.light-img,.9{{display:none!important}}}}</style>{pair}"
+            ),
+            // Non-ASCII: NBSP, Kelvin sign, BOM.
+            format!(
+                "<!doctype html><style>@media (prefers-color-scheme: dark){{.dark-img{{display:block!important}}.light-img{{display:none!\u{00a0}important}}}}</style>{pair}"
+            ),
+            format!(
+                "<!doctype html><style>@media (prefers-color-scheme: dar\u{212a}){{.dark-img{{display:block!important}}.light-img{{display:none!important}}}}</style>{pair}"
+            ),
+            format!(
+                "<!doctype html><style>\u{feff}@media (prefers-color-scheme: dark){{.dark-img{{display:block!important}}.light-img{{display:none!important}}}}</style>{pair}"
+            ),
+            // Stray closing brace at depth 0.
+            format!(
+                "<!doctype html><style>}}@media (prefers-color-scheme: dark){{.dark-img{{display:block!important}}.light-img{{display:none!important}}}}</style>{pair}"
+            ),
+        ];
+        for bad in &bad_swaps {
+            assert!(
+                matches!(
+                    assert_kept_images(bad),
+                    Err(HtmlScreenError::ImageOnly { .. })
+                ),
+                "{bad}"
+            );
+        }
         // NaN inside a dark-only image propagates through max.
         let huge_dark = "9".repeat(320);
         assert_eq!(
             assert_kept_images(&format!(
-                "<!doctype html>{swap_css}<img class=\"light-img\" src=\"https://x.example/l.png\" width=\"100\" height=\"100\"><img class=\"dark-img\" src=\"https://x.example/d.png\" width=\"{huge_dark}\" height=\"0\"><p>hi</p>"
+                "<!doctype html>{swap_css}<img class=\"light-img\" src=\"https://x.example/l.png\" width=\"100\" height=\"100\"><img class=\"dark-img\" style=\"display:none\" src=\"https://x.example/d.png\" width=\"{huge_dark}\" height=\"0\"><p>hi</p>"
             )),
             Err(HtmlScreenError::ImageOnly {
                 words: 1,

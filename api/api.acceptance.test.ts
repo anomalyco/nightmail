@@ -41760,7 +41760,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       }
 
       // Lift soft_bounce (unsubscribed + deleted preserved), transient, email_validation (role risk recomputed), hard_bounce.
-      const soft = `soft-${tag}@example.net`, trans = `trans-${tag}@example.net`, val = `admin+${tag}@example.net`, hard = `hard-${tag}@example.net`;
+      const soft = `soft-${tag}@example.net`, trans = `trans-${tag}@example.net`, val = `postmaster+${tag}@example.net`, hard = `hard-${tag}@example.net`;
       const softId = await seed(soft, 'soft_bounce', { consent: 'unsubscribed', deleted: true });
       await seed(trans, 'transient');
       await seed(val, 'email_validation');
@@ -41805,52 +41805,69 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       error(await lift(hard), 409, 'SUPPRESSION_LIFT_LOCKED');
       assert.equal((await contactOf(hard)).suppressed, true);
 
-      // Cross-workspace hard_bounce and complaint block automatic lift.
-      const xBounce = `xb-${tag}@example.net`, xComplaint = `xc-${tag}@example.net`;
-      await seed(xBounce, 'hard_bounce', { ws: otherWid });
-      await seed(xBounce, 'email_validation');
-      await seed(xComplaint, 'complaint', { ws: otherWid });
-      await seed(xComplaint, 'soft_bounce');
-      error(await lift(xBounce), 409, 'SUPPRESSION_LIFT_LOCKED');
-      error(await lift(xComplaint), 409, 'SUPPRESSION_LIFT_LOCKED');
-
-      // Hosted shared-pool standing guards: paused/held/warned blocked; calibrating blocks hard_bounce, allows email_validation; graded good standing allows hard_bounce.
+      // Hosted guards apply to ALL Hosted workspaces (including BYO awaiting_role): standing, sponsor hold,
+      // shared-pool-only cross-workspace history (BYO workspaces cannot poison), and budget-charged probes.
       const prevMt = runtime.config.multiTenant;
-      const acct = '112223330099';
+      const acct = '112223330099', byoWid = unique('ws-lift-byo'), sibWid = unique('ws-lift-sib');
       runtime.config.multiTenant = true;
       try {
+        await db.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1),($2,$2,$2) ON CONFLICT DO NOTHING', [byoWid, sibWid]);
         await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,feedback_topic_arn) VALUES($1,$2,'ready',$3) ON CONFLICT DO NOTHING`, [REGION, acct, `arn:aws:sns:${REGION}:${acct}:fixture`]);
-        await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`, [wid, REGION, acct]);
-        await db.query(`INSERT INTO sender_standing(workspace_id,phase,first_recipients,score,target,quality,band_limit,daily_limit,step) VALUES($1,'calibrating',10,NULL,80,80,500,500,'ok')`, [wid]);
+        await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state,created_at) VALUES($1,$1,'shared','ready',$2,$3,'ready',now()-interval '1 day')`, [otherWid, REGION, acct]);
+        await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,tenant_state,external_id,platform_principal_arn,template_version) VALUES($1,$1,'byo','awaiting_role',$2,'ready',gen_random_uuid(),'arn:aws:iam::112223330099:root','v4')`, [byoWid, REGION]);
+        // Start caller on BYO awaiting_role: still cannot bypass Hosted hard_bounce graded requirement.
+        await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,tenant_state,external_id,platform_principal_arn,template_version) VALUES($1,$1,'byo','awaiting_role',$2,'ready',gen_random_uuid(),'arn:aws:iam::112223330099:root','v4')`, [wid, REGION]);
         const h2 = `h2-${tag}@example.net`, v2 = `v2-${tag}@example.net`;
         await seed(h2, 'hard_bounce');
         await seed(v2, 'email_validation');
         error(await lift(h2), 409, 'SUPPRESSION_LIFT_BLOCKED');
+
+        // Switch caller to shared calibrating and test warn, pause, and sibling hosted_sponsor_hold (none consume quota).
+        await db.query('DELETE FROM provider_connections WHERE workspace_id=$1', [wid]);
+        await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state) VALUES($1,$1,'shared','ready',$2,$3,'ready')`, [wid, REGION, acct]);
+        await db.query(`INSERT INTO sender_standing(workspace_id,phase,first_recipients,score,target,quality,band_limit,daily_limit,step) VALUES($1,'calibrating',10,NULL,80,80,500,500,'ok')`, [wid]);
+        error(await lift(h2), 409, 'SUPPRESSION_LIFT_BLOCKED');
         await db.query("UPDATE sender_standing SET step='warn' WHERE workspace_id=$1", [wid]);
         error(await lift(v2), 409, 'SUPPRESSION_LIFT_BLOCKED');
         await db.query("UPDATE sender_standing SET step='ok' WHERE workspace_id=$1", [wid]);
-        await db.query('UPDATE provider_connections SET paused_at=now() WHERE workspace_id=$1', [wid]);
+        await db.query("UPDATE provider_connections SET paused_at=now(),pause_reason='fixture' WHERE workspace_id=$1", [wid]);
         error(await lift(v2), 409, 'SUPPRESSION_LIFT_BLOCKED');
-        await db.query('UPDATE provider_connections SET paused_at=NULL WHERE workspace_id=$1', [wid]);
+        await db.query('UPDATE provider_connections SET paused_at=NULL,pause_reason=NULL WHERE workspace_id=$1', [wid]);
+        await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state,paused_at,pause_reason) VALUES($1,$1,'shared','ready',$2,$3,'ready',now(),'fixture')`, [sibWid, REGION, acct]);
+        await db.query('UPDATE workspaces SET quota_sponsor=$1 WHERE id=ANY($2::text[])', [sibWid, [wid, sibWid]]);
+        error(await lift(v2), 409, 'SUPPRESSION_LIFT_BLOCKED');
+        await db.query('UPDATE workspaces SET quota_sponsor=NULL WHERE id=ANY($1::text[])', [[wid, sibWid]]);
+
+        // Cross-workspace shared-pool hard_bounce and complaint block lift AND commit 1/day budget each (6 & 7 of 10).
+        const xBounce = `xb-${tag}@example.net`, xComplaint = `xc-${tag}@example.net`, xByo = `xbyo-${tag}@example.net`;
+        await seed(xBounce, 'hard_bounce', { ws: otherWid });
+        await seed(xBounce, 'email_validation');
+        await seed(xComplaint, 'complaint', { ws: otherWid });
+        await seed(xComplaint, 'soft_bounce');
+        error(await lift(xBounce), 409, 'SUPPRESSION_LIFT_LOCKED');
+        error(await lift(xComplaint), 409, 'SUPPRESSION_LIFT_LOCKED');
+
+        // A BYO workspace's complaint cannot poison another workspace's lift (8 of 10).
+        await seed(xByo, 'complaint', { ws: byoWid });
+        await seed(xByo, 'soft_bounce');
+        assert.equal(ok(await lift(xByo)).lifted, true);
+
+        // Calibrating allows email_validation (9 of 10); graded good standing allows hard_bounce (10 of 10).
         assert.equal(ok(await lift(v2)).lifted, true);
         await db.query("UPDATE sender_standing SET phase='graded',score=85,band_limit=NULL,daily_limit=NULL WHERE workspace_id=$1", [wid]);
         assert.equal(ok(await lift(h2)).lifted, true);
+
+        // 11th attempt (including a cross-workspace probe!) hits 429 BEFORE checking foreign workspaces.
+        const probeOver = await lift(xComplaint);
+        error(probeOver, 429, 'SUPPRESSION_LIFT_LIMIT');
+        assert.ok(Number(probeOver.headers.get('retry-after')) > 0);
+        const eleventh = `cap10-${tag}@example.net`;
+        await seed(eleventh, 'soft_bounce');
+        error(await lift(eleventh), 429, 'SUPPRESSION_LIFT_LIMIT');
+        assert.equal((await contactOf(eleventh)).suppressed, true);
       } finally {
         runtime.config.multiTenant = prevMt;
       }
-
-      // Daily cap is 10/day (7 succeeded so far: soft, trans, val, hard, soft#2, v2, h2; refused calls did not consume quota).
-      for (let i = 0; i < 3; i++) {
-        const e = `cap${i}-${tag}@example.net`;
-        await seed(e, 'soft_bounce');
-        assert.equal(ok(await lift(e)).lifted, true, `lift ${i + 8}/10`);
-      }
-      const eleventh = `cap10-${tag}@example.net`;
-      await seed(eleventh, 'soft_bounce');
-      const over = await lift(eleventh);
-      error(over, 429, 'SUPPRESSION_LIFT_LIMIT');
-      assert.ok(Number(over.headers.get('retry-after')) > 0);
-      assert.equal((await contactOf(eleventh)).suppressed, true);
     });
   });
 
@@ -43094,25 +43111,38 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.equal(said(()=>assertKeptImages(hidden+shown))?.code,'CONTENT_IMAGE_ONLY',hidden);
         // Mutually exclusive @media (prefers-color-scheme: dark) class swaps count max(light, dark), not light + dark,
         // and fail closed whenever both halves could be shown together or a dark-only image is large or unmeasurable.
-        const swapCss='<style>.dark-img{display:none!important;mso-hide:all}.light-img{display:block}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}[data-ogsc] .dark-img{display:block!important}[data-ogsc] .light-img{display:none!important}</style>';
-        const pair=(w:number,h:number,dw=w,dh=h)=>`<img class="light-img" ${hero} width="${w}" height="${h}"><img class="dark-img" ${hero} width="${dw}" height="${dh}">`;
+        const swapCss='<style>.dark-img{display:none;mso-hide:all}.light-img{display:block}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}[data-ogsc] .dark-img{display:block!important}[data-ogsc] .light-img{display:none!important}</style>';
+        const pair=(w:number,h:number,dw=w,dh=h)=>`<img class="light-img" ${hero} width="${w}" height="${h}"><img class="dark-img" style="display:none;mso-hide:all" ${hero} width="${dw}" height="${dh}">`;
         assert.equal(said(()=>assertKeptImages(swapCss+pair(200,200))),undefined,'200x200 dark-mode logo swap fits free allowance');
         // 600x300 = 180,000 px -> (180,000 - 40,000) / 7,200 = 19.44 -> 20 words (not 45 as if summed).
         assert.equal(said(()=>assertKeptImages(`${swapCss}${pair(600,300)}<p>${some(19)}</p>`))?.code,'CONTENT_IMAGE_ONLY');
         assert.equal(said(()=>assertKeptImages(`${swapCss}${pair(600,300)}<p>${some(20)}</p>`)),undefined);
         // A giant dark-only image is still counted at full size (28 words needed, not the 100x100 light image).
         assert.deepEqual(said(()=>assertKeptImages(`${swapCss}${pair(100,100,600,400)}<p>${some(27)}</p>`))?.details,[{words:27,wordsNeeded:28}]);
-        // Fail-closed cases: always-visible + dark-only, mobile reveal, inline !important, spoofed data-ogsc,
-        // unmatched [data-ogsc] hide, and standards-mode class case mismatch all sum both 200x200 images (80k > 40k).
+        // Fail-closed cases: all sum both 200x200 images (80k > 40k).
         for (const [label,html] of [
-          ['always+dark',`${swapCss}<img ${hero} width="200" height="200"><img class="dark-img" ${hero} width="200" height="200">`],
+          ['always+dark',`${swapCss}<img ${hero} width="200" height="200"><img class="dark-img" style="display:none" ${hero} width="200" height="200">`],
           ['mobile reveal',`${swapCss}<style>@media (max-width:480px){.dark-img{display:block!important}}</style>${pair(200,200)}`],
-          ['inline !important',`${swapCss}<img class="light-img" style="display:block!important" ${hero} width="200" height="200"><img class="dark-img" ${hero} width="200" height="200">`],
+          ['inline !important',`${swapCss}<img class="light-img" style="display:block!important" ${hero} width="200" height="200"><img class="dark-img" style="display:none" ${hero} width="200" height="200">`],
           ['spoofed data-ogsc',`${swapCss}<div data-ogsc="1">${pair(200,200)}</div>`],
-          ['unmatched ogsc',`<style>.dark-img{display:none}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}[data-ogsc] .dark-img{display:block!important}</style>${pair(200,200)}`],
-          ['case mismatch',`<style>.dark-img{display:none}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.Light-img{display:none!important}}</style>${pair(200,200)}`],
+          ['unmatched ogsc',`<style>@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}[data-ogsc] .dark-img{display:block!important}</style>${pair(200,200)}`],
+          ['case mismatch',`<style>@media (prefers-color-scheme: dark){.dark-img{display:block!important}.Light-img{display:none!important}}</style>${pair(200,200)}`],
+          ['sheet-only hide',`<style>.dark-img{display:none!important}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}</style><img class="light-img" ${hero} width="200" height="200"><img class="dark-img" ${hero} width="200" height="200">`],
+          ['hidden attr + img block',`<style>img{display:block}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}</style><img class="light-img" ${hero} width="200" height="200"><img class="dark-img" hidden ${hero} width="200" height="200">`],
+          ['style media=not all',`<style media="not all">@media (prefers-color-scheme: dark){.light-img{display:none!important}}</style><style>@media (prefers-color-scheme: dark){.dark-img{display:block!important}}</style>${pair(200,200)}`],
+          ['style type=text/plain',`<style type="text/plain">@media (prefers-color-scheme: dark){.light-img{display:none!important}}</style><style>@media (prefers-color-scheme: dark){.dark-img{display:block!important}}</style>${pair(200,200)}`],
+          ['style disabled',`<style disabled>@media (prefers-color-scheme: dark){.light-img{display:none!important}}</style><style>@media (prefers-color-scheme: dark){.dark-img{display:block!important}}</style>${pair(200,200)}`],
+          ['invalid selector .l,.9',`<style>@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img,.9{display:none!important}}</style>${pair(200,200)}`],
+          ['NBSP in sheet',`<style>@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!\u00a0important}}</style>${pair(200,200)}`],
+          ['Kelvin sign in sheet',`<style>@media (prefers-color-scheme: dar\u212a){.dark-img{display:block!important}.light-img{display:none!important}}</style>${pair(200,200)}`],
+          ['BOM in sheet',`<style>\uFEFF@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}</style>${pair(200,200)}`],
+          ['NBSP in class attr',`${swapCss}<img class="light-img\u00a0x" ${hero} width="200" height="200"><img class="dark-img" style="display:none" ${hero} width="200" height="200">`],
+          ['stray closing brace',`<style>}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}</style>${pair(200,200)}`],
+          ['escape in prelude',`<style>@media (prefers-color-scheme: dark){.dark-img{display:block!important}.\\6cight-img{display:none!important}}</style>${pair(200,200)}`],
+          ['string in prelude',`<style>a[href="x"]{color:red}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}</style>${pair(200,200)}`],
+          ['mso conditional style',`<!--[if mso]><style>@media (prefers-color-scheme: dark){.light-img{display:none!important}}</style><![endif]--><style>@media (prefers-color-scheme: dark){.dark-img{display:block!important}}</style>${pair(200,200)}`],
         ] as const) assert.equal(said(()=>assertKeptImages(html))?.code,'CONTENT_IMAGE_ONLY',label);
-        assert.deepEqual(said(()=>assertKeptImages(`${swapCss}<img class="light-img" ${hero} width="100" height="100"><img class="dark-img" ${hero} width="${huge}" height="0"><p>${some(40)}</p>`))?.details,[{words:40,wordsNeeded:null}]);
+        assert.deepEqual(said(()=>assertKeptImages(`${swapCss}<img class="light-img" ${hero} width="100" height="100"><img class="dark-img" style="display:none" ${hero} width="${huge}" height="0"><p>${some(40)}</p>`))?.details,[{words:40,wordsNeeded:null}]);
       }
       // Nothing in the delivered copy reorders boxes: no dir or direction on tables, rows, cells or anything else, no
       // override element, no float, position, transform, flex, grid or writing mode.
@@ -43239,6 +43269,25 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         ['ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_TYPE_UNSCREENABLE','ATTACHMENT_TYPE_UNSCREENABLE','ATTACHMENT_TYPE_UNSCREENABLE','ATTACHMENT_TYPE_UNSCREENABLE','ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_CONTENT_MISMATCH','ATTACHMENT_TYPE_UNSCREENABLE']);
       assert.deepEqual(app('IMG_0001.HEIC','image/heic',ftyp('heic')),{filename:'IMG_0001.HEIC',contentType:'image/heic',inline:false});
       assert.equal(app('bad.pkpass','application/vnd.apple.pkpass',makeZip([{name:'malware.exe',data:'MZ'}])),'ATTACHMENT_CONTENT_MISMATCH');
+      // MIME-vs-filename mismatch: never retain pkpass/epub MIME on a .zip or mismatched filename.
+      assert.equal(app('evil.zip','application/vnd.apple.pkpass',goodPass),'ATTACHMENT_CONTENT_MISMATCH');
+      assert.equal(app('evil.zip','application/epub+zip',goodEpub),'ATTACHMENT_CONTENT_MISMATCH');
+      assert.equal(app('ticket.pkpass','application/epub+zip',goodPass),'ATTACHMENT_CONTENT_MISMATCH');
+      assert.equal(app('ticket.pkpass','application/vnd.apple.pkpass',bytes.txt),'ATTACHMENT_CONTENT_MISMATCH');
+      // ZIP parser differentials: nested archive, backslash, duplicate case-insensitive name, trailing bytes, >512B name, LFH mismatch, 0x7075 extra, symlink.
+      assert.equal(screenCode('nested.pkpass','application/vnd.apple.pkpass',makeZip([{name:'pass.json',data:'{}'},{name:'manifest.json',data:'{}'},{name:'inner.zip',data:'x'}])),'ATTACHMENT_CONTENT_MISMATCH');
+      assert.equal(screenCode('bs.pkpass','application/vnd.apple.pkpass',makeZip([{name:'pass.json',data:'{}'},{name:'manifest.json',data:'{}'},{name:'a\\b.png',data:'x'}])),'ATTACHMENT_CONTENT_MISMATCH');
+      assert.equal(screenCode('dup.pkpass','application/vnd.apple.pkpass',makeZip([{name:'pass.json',data:'{}'},{name:'manifest.json',data:'{}'},{name:'PASS.JSON',data:'{}'}])),'ATTACHMENT_CONTENT_MISMATCH');
+      assert.equal(screenCode('long.pkpass','application/vnd.apple.pkpass',makeZip([{name:'pass.json',data:'{}'},{name:'manifest.json',data:'{}'},{name:'a'.repeat(513)+'.png',data:'x'}])),'ATTACHMENT_CONTENT_MISMATCH');
+      assert.equal(screenCode('trail.pkpass','application/vnd.apple.pkpass',Buffer.concat([goodPass,Buffer.from('junk')])),'ATTACHMENT_CONTENT_MISMATCH');
+      const lfhMismatch=Buffer.from(goodPass);lfhMismatch[30]=0x50; // 'Pass.json' in LFH vs 'pass.json' in CD
+      assert.equal(screenCode('lfh.pkpass','application/vnd.apple.pkpass',lfhMismatch),'ATTACHMENT_CONTENT_MISMATCH');
+      const symlinkPass=Buffer.from(goodPass);const cd0=symlinkPass.readUInt32LE(symlinkPass.length-6);symlinkPass.writeUInt32LE(0xa1ff0000,cd0+38);
+      assert.equal(screenCode('sym.pkpass','application/vnd.apple.pkpass',symlinkPass),'ATTACHMENT_CONTENT_MISMATCH');
+      // 65k-dot trailing trim is linear (no ReDoS).
+      const dotStart=performance.now();
+      assert.equal(screenCode('a'+'.'.repeat(65000)+'x','text/plain',bytes.txt),'ATTACHMENT_CONTENT_MISMATCH');
+      assert.ok(performance.now()-dotStart<500,'65k-dot filename check stays linear');
       assert.throws(()=>mailAppAttachment('invoice.pdf','application/pdf',pe,false,true),{code:'ATTACHMENT_CONTENT_MISMATCH',message:'attachment "invoice.pdf" is a Windows program, whatever it is called, and programs are never sent',
         attachmentTypes:{declaredType:'application/pdf',detectedType:'program',extension:'pdf'}});
       // Off probation only the picture rules apply: SVG is refused, an inline part goes out inline only as a raster image,
@@ -43935,7 +43984,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const contentProb = async () => (await runtime.db.execute<{ p: string | null }>(dsql`SELECT ${contentProbationReason(dsql`${wid}`)} AS p`)).rows[0]!.p;
       const seedCleanEval = async (opts: { wsDays?: number; sendDays?: number; accepted?: number; delivered?: number; bounced?: number; complained?: number } = {}) => {
         await stage("phase='calibrating',score=NULL,band_limit=500,daily_limit=500,marketing_hold=false,pause_kind=NULL,reasons='[]'::jsonb,strikes='[]'::jsonb,strike_until=NULL");
-        await db.query('UPDATE provider_connections SET paused_at=NULL,marketing_held_at=NULL WHERE workspace_id=$1', [wid]);
+        await db.query('UPDATE provider_connections SET paused_at=NULL,pause_reason=NULL,marketing_held_at=NULL,marketing_hold_reason=NULL WHERE workspace_id=$1', [wid]);
         await db.query("UPDATE domain_claims SET sending_state='verified',identity=NULL WHERE workspace_id=$1 AND name='standing.invalid'", [wid]);
         await db.query('UPDATE workspaces SET created_at=now()-make_interval(days=>$2::int) WHERE id=$1', [wid, opts.wsDays ?? 15]);
         await db.query('DELETE FROM sender_score_daily WHERE workspace_id=$1', [wid]);
@@ -43972,7 +44021,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query("UPDATE sender_standing SET strikes='[{}]'::jsonb WHERE workspace_id=$1", [wid]);
       assert.equal(await contentProb(), 'evaluation', 'strike');
       await seedCleanEval();
-      await db.query('UPDATE provider_connections SET paused_at=now() WHERE workspace_id=$1', [wid]);
+      await db.query("UPDATE provider_connections SET paused_at=now(),pause_reason='fixture' WHERE workspace_id=$1", [wid]);
       assert.equal(await contentProb(), 'evaluation', 'paused');
       await seedCleanEval();
       await db.query('UPDATE provider_connections SET marketing_held_at=now() WHERE workspace_id=$1', [wid]);
@@ -43980,6 +44029,24 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await seedCleanEval();
       await db.query("UPDATE domain_claims SET identity='{\"builtin\":true}'::jsonb WHERE workspace_id=$1 AND name='standing.invalid'", [wid]);
       assert.equal(await contentProb(), 'evaluation', 'builtin domain only');
+      // Late complaint in audience_contacts (past 7-day sender_score_daily recount), simulator complaint ignored,
+      // recipient-level hosted_health_hourly bounce/complaint, and sibling hosted_sponsor_hold.
+      await seedCleanEval();
+      await db.query("INSERT INTO audience_contacts(id,workspace_id,email,suppressed,suppression_reason,suppressed_at) VALUES($1,$2,'complaint+sim@simulator.amazonses.com',true,'complaint',now())", [unique('con'), wid]);
+      assert.equal(await contentProb(), null, 'simulator complaint does not block graduation');
+      const lateId = unique('con');
+      await db.query("INSERT INTO audience_contacts(id,workspace_id,email,suppressed,suppression_reason,suppressed_at) VALUES($1,$2,'late@example.net',true,'complaint',now())", [lateId, wid]);
+      assert.equal(await contentProb(), 'evaluation', 'late real complaint blocks graduation');
+      await db.query('DELETE FROM audience_contacts WHERE id=$1', [lateId]);
+      await db.query("INSERT INTO hosted_health_hourly(workspace_id,epoch,hour,accepted,bounces,complaints) VALUES($1,'-infinity',date_trunc('hour',now(),'UTC'),50,2,0)", [wid]);
+      assert.equal(await contentProb(), 'evaluation', 'recipient-level >2% bounce in hosted_health_hourly blocks');
+      await db.query('DELETE FROM hosted_health_hourly WHERE workspace_id=$1', [wid]);
+      const gradSib = unique('ws-grad-sib');
+      await db.query('INSERT INTO workspaces(id,name,slug,quota_sponsor) VALUES($1,$1,$1,$1)', [gradSib]);
+      await db.query(`INSERT INTO provider_connections(id,workspace_id,kind,state,region,aws_account_id,tenant_state,paused_at,pause_reason) VALUES($1,$1,'shared','ready',$2,$3,'ready',now(),'fixture')`, [gradSib, REGION, acct]);
+      await db.query('UPDATE workspaces SET quota_sponsor=$1 WHERE id=$2', [gradSib, wid]);
+      assert.equal(await contentProb(), 'evaluation', 'sibling hosted_sponsor_hold blocks graduation');
+      await db.query('UPDATE workspaces SET quota_sponsor=NULL WHERE id=$1', [wid]);
       // 'growth' and 'standing' never graduate via the evaluation rule.
       await seedCleanEval();
       await stage("growth_until=now()+interval '12 hours',growth_cap=1000");
@@ -53752,10 +53819,14 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await db.query("UPDATE mailbox_messages SET received_at=now()-interval '2 minutes' WHERE mailbox_id=$1 AND message_id=$2", [exp.id, e2.id]);
         await db.query("UPDATE mailbox_messages SET received_at=now()-interval '1 minute' WHERE mailbox_id=$1 AND message_id=$2", [exp.id, eVirus.id]);
         await db.query("UPDATE mail_messages SET verdicts=verdicts||'{\"virus\":\"FAIL\"}'::jsonb WHERE id=$1", [eVirus.id]);
+        const e1SeqBefore = BigInt((await db.query('SELECT inbox_seq::text s FROM mailbox_messages WHERE mailbox_id=$1 AND message_id=$2', [exp.id, e1.id])).rows[0].s);
         const eventsBefore = (await db.query("SELECT count(*)::int n FROM mailbox_events WHERE mailbox_id=$1 AND type='message.received'", [exp.id])).rows[0].n;
         const future = new Date(Date.now() + 3600_000).toISOString();
         const extended = ok(await local('PATCH', `${root}/${exp.id}`, { expiresAt: future }));
         assert.deepEqual([extended.usage.messages, extended.usage.held, extended.usage.unread], [4, 2, 2]);
+        const e1SeqAfter = BigInt((await db.query('SELECT inbox_seq::text s FROM mailbox_messages WHERE mailbox_id=$1 AND message_id=$2', [exp.id, e1.id])).rows[0].s);
+        assert.ok(e1SeqAfter > e1SeqBefore, 'released message gets a fresh inbox_seq');
+        assert.deepEqual(ok(await local('GET', `${root}/${exp.id}/messages?after=${e1SeqBefore}`)).data.map((m: Json) => m.id), [e1.id]);
         const expReasons = Object.fromEntries((await db.query('SELECT message_id,held_reason FROM mailbox_messages WHERE mailbox_id=$1', [exp.id])).rows.map((r: Json) => [r.message_id, r.held_reason]));
         assert.deepEqual(expReasons, { [e0.id]: null, [e1.id]: null, [e2.id]: 'quota', [eVirus.id]: 'expired' });
         assert.equal((await db.query('SELECT count(*)::int n FROM inbox_entries WHERE inbox_id=$1 AND message_id=$2', [exp.id, e1.id])).rows[0].n, 1);

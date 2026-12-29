@@ -185,10 +185,20 @@ export function decodeBase64(content: string, field = 'content'): Uint8Array {
   return bytes;
 }
 
+/** Strips trailing ASCII dots and spaces (which Windows ignores on filenames) in O(n) without regex backtracking. */
+export function trimTrailingDotsSpaces(value: string): string {
+  let end = value.length;
+  while (end > 0) {
+    const ch = value.charCodeAt(end - 1);
+    if (ch !== 0x2e && ch !== 0x20) break;
+    end--;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
 /** Size caps and the SES banned-extension list are the only content rules; type, charset and file signatures are the caller's business. */
 export function blockedExtension(filename: string) {
   // Windows ignores trailing dots and spaces when it opens a file, so "payload.exe. " is still an executable.
-  const name = filename.replace(/[. ]+$/, ''), dot = name.lastIndexOf('.'), extension = dot > 0 ? name.slice(dot + 1).trim().toLowerCase() : '';
+  const name = trimTrailingDotsSpaces(filename), dot = name.lastIndexOf('.'), extension = dot > 0 ? name.slice(dot + 1).trim().toLowerCase() : '';
   return BANNED_EXTENSIONS.has(extension) ? extension : null;
 }
 /** One file over the per-file limit (or empty): its size, the limit its route has, and the way to send it instead. */

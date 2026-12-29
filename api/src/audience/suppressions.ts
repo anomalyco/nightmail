@@ -8,7 +8,7 @@ import { IdempotencyHeaders, idempotent, idempotentRequest } from '../core/idemp
 import { recordAudit } from '../auth/audit.js';
 import { LIFTABLE_SUPPRESSION_REASONS, type LiftableSuppressionReason, MANUAL_SUPPRESSION_REASON } from '../db/audience.js';
 import { GOOD_STANDING } from '../standing-model.js';
-import { bouncedElsewhere, complainedElsewhere, hygieneLists, staticRiskSql } from './hygiene/lists.js';
+import { complainedElsewhere, hygieneLists, sharedBouncedElsewhere, staticRiskSql } from './hygiene/lists.js';
 import { AUDIENCE_READ_SECONDS, CONTACT_BATCH_MAX, Email, withAudienceReadMemory } from './schemas.js';
 
 export const SUPPRESSION_BATCH_MAX = CONTACT_BATCH_MAX;
@@ -193,42 +193,43 @@ async function liftRecoverableSuppression(tx: DbExecutor, c: Ctx, identity: Acto
   }
   const previousReason = row.suppression_reason as LiftableSuppressionReason;
 
-  // Fail closed when the workspace is paused, held, warned or restricted, and require graded good standing
-  // before a Hosted shared-pool workspace may self-serve lift a hard_bounce.
-  const { rows: [state] } = await tx.execute<{
-    conn_blocked: boolean;
-    has_shared: boolean;
-    has_byo: boolean;
-    phase: string | null;
-    step: string | null;
-    score: string | null;
-    daily_limit: number | null;
-    marketing_hold: boolean | null;
-    pause_kind: string | null;
-  }>(sql`
-    SELECT
-      EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = ${wid} AND (pc.paused_at IS NOT NULL OR pc.marketing_held_at IS NOT NULL)) AS conn_blocked,
-      EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = ${wid} AND pc.kind = 'shared') AS has_shared,
-      EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = ${wid} AND pc.kind = 'byo') AS has_byo,
-      s.phase, s.step, s.score::text AS score, s.daily_limit, s.marketing_hold, s.pause_kind
-    FROM (SELECT 1) AS _
-    LEFT JOIN sender_standing s ON s.workspace_id = ${wid}`);
-  if (state?.conn_blocked || state?.marketing_hold || state?.pause_kind !== null && state?.pause_kind !== undefined
-    || (state?.step && state.step !== 'ok' && state.step !== 'notice')) {
-    throw new ApiError(
-      409,
-      'SUPPRESSION_LIFT_BLOCKED',
-      'Suppressions cannot be lifted while this workspace has an active sending warning, restriction, hold or pause.',
-    );
-  }
-  if (c.env.config.multiTenant && (state?.has_shared || !state?.has_byo) && previousReason === 'hard_bounce') {
-    const score = state?.score === null || state?.score === undefined ? null : Number(state.score);
-    if (!state || state.phase !== 'graded' || state.daily_limit !== null || score === null || score < GOOD_STANDING) {
+  // Hosted standing guards apply to ALL Hosted workspaces (including BYO / awaiting_role, since suppressions are
+  // workspace-wide and an owner can switch connections between BYO and shared). Self-hosted (!multiTenant) skips them.
+  if (c.env.config.multiTenant) {
+    const { rows: [state] } = await tx.execute<{
+      conn_blocked: boolean;
+      sponsor_hold: string | null;
+      phase: string | null;
+      step: string | null;
+      score: string | null;
+      daily_limit: number | null;
+      marketing_hold: boolean | null;
+      pause_kind: string | null;
+    }>(sql`
+      SELECT
+        EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = ${wid} AND (pc.paused_at IS NOT NULL OR pc.marketing_held_at IS NOT NULL)) AS conn_blocked,
+        hosted_sponsor_hold(${wid}) AS sponsor_hold,
+        s.phase, s.step, s.score::text AS score, s.daily_limit, s.marketing_hold, s.pause_kind
+      FROM (SELECT 1) AS _
+      LEFT JOIN sender_standing s ON s.workspace_id = ${wid}`);
+    if (state?.conn_blocked || state?.sponsor_hold || state?.marketing_hold
+      || (state?.pause_kind !== null && state?.pause_kind !== undefined)
+      || (state?.step && state.step !== 'ok' && state.step !== 'notice')) {
       throw new ApiError(
         409,
         'SUPPRESSION_LIFT_BLOCKED',
-        `Hard-bounce suppressions can be lifted self-serve only once the workspace is graded in good standing (score ${GOOD_STANDING}+ with no daily limit). Ask support to review it, or have the recipient send an authenticated reply.`,
+        'Suppressions cannot be lifted while this workspace has an active sending warning, restriction, hold or pause.',
       );
+    }
+    if (previousReason === 'hard_bounce') {
+      const score = state?.score === null || state?.score === undefined ? null : Number(state.score);
+      if (!state || state.phase !== 'graded' || state.daily_limit !== null || score === null || score < GOOD_STANDING) {
+        throw new ApiError(
+          409,
+          'SUPPRESSION_LIFT_BLOCKED',
+          `Hard-bounce suppressions can be lifted self-serve only once the workspace is graded in good standing (score ${GOOD_STANDING}+ with no daily limit). Ask support to review it, or have the recipient send an authenticated reply.`,
+        );
+      }
     }
   }
 
@@ -256,22 +257,9 @@ async function liftRecoverableSuppression(tx: DbExecutor, c: Ctx, identity: Acto
     );
   }
 
-  // Cross-workspace shared-pool guard (generic message so nothing about another workspace is disclosed).
-  // BYO-only workspaces send from their own AWS account and are not gated by other workspaces' feedback.
-  if (!(state?.has_byo && !state?.has_shared)) {
-    const { rows: [elsewhere] } = await tx.execute<{ blocked: boolean }>(sql`
-      SELECT (${bouncedElsewhere(sql`${email}::text`, sql`${wid}::text`)}
-        OR ${complainedElsewhere(sql`${email}::text`, sql`${wid}::text`)}) AS blocked`);
-    if (elsewhere?.blocked) {
-      throw new ApiError(
-        409,
-        'SUPPRESSION_LIFT_LOCKED',
-        'This address cannot be lifted automatically because of prior deliverability history. Ask support to review it, or have the recipient send an authenticated reply.',
-      );
-    }
-  }
-
-  // Workspace daily cap (charged inside the transaction so refused lifts never consume quota).
+  // Charge the workspace daily cap BEFORE the cross-workspace check, and commit the charge even when the
+  // cross-workspace check refuses with SUPPRESSION_LIFT_LOCKED (returning { locked: true } instead of throwing),
+  // so callers cannot probe foreign-workspace suppression history for free or past the daily cap.
   const { rows: [charged] } = await tx.execute<{ used: number }>(sql`
     INSERT INTO api_request_budgets AS b(workspace_id, key_id, window_start, used)
     VALUES (${wid}, 'suppression-lift', date_trunc('day', now()), 1)
@@ -288,6 +276,14 @@ async function liftRecoverableSuppression(tx: DbExecutor, c: Ctx, identity: Acto
       'SUPPRESSION_LIFT_LIMIT',
       `This workspace has reached the limit of ${SUPPRESSION_LIFTS_PER_DAY} self-serve suppression lifts per UTC day. Try again tomorrow or contact support.`,
     );
+  }
+
+  // Cross-workspace shared-pool guard (all Hosted workspaces; generic message discloses nothing about other workspaces).
+  if (c.env.config.multiTenant) {
+    const { rows: [elsewhere] } = await tx.execute<{ blocked: boolean }>(sql`
+      SELECT (${sharedBouncedElsewhere(sql`${email}::text`, sql`${wid}::text`)}
+        OR ${complainedElsewhere(sql`${email}::text`, sql`${wid}::text`)}) AS blocked`);
+    if (elsewhere?.blocked) return { locked: true as const };
   }
 
   const risk = staticRiskSql(email, wid, await hygieneLists(tx));
@@ -379,7 +375,7 @@ export function registerSuppressions(app: App) {
     tags: ['Audience'],
     security,
     summary: 'Lift a bounce or validation suppression',
-    description: `Lift one recoverable suppression (soft_bounce, transient, email_validation or hard_bounce) with a required audit reason (10–500 characters). Requires an unrestricted workspace owner/admin or manage key (not a member or temporary agent token). Never lifts complaint, manual (use removeSuppression), operator or legacy null-reason suppressions (409 SUPPRESSION_NOT_REMOVABLE). Blocked while the workspace is warned, restricted, held or paused; on Hosted shared sending, hard_bounce also requires graded good standing (409 SUPPRESSION_LIFT_BLOCKED). Limits: ${SUPPRESSION_LIFTS_PER_DAY} lifts per workspace per UTC day (429 SUPPRESSION_LIFT_LIMIT), 1 lift per address per ${SUPPRESSION_LIFT_COOLDOWN_DAYS} days (409 SUPPRESSION_LIFT_COOLDOWN), and at most 1 self-serve hard_bounce lift ever per address (409 SUPPRESSION_LIFT_LOCKED; also returned when prior cross-workspace bounce or complaint history blocks automatic lift). Leaves marketing consent and deleted state untouched. Clears only the workspace suppression record, not Amazon SES's own tenant or account-level suppression list; if SES still lists the address, the next send is suppressed by SES and requires support (Hosted) or your AWS console (BYO/self-hosted).`,
+    description: `Lift one recoverable suppression (soft_bounce, transient, email_validation or hard_bounce) with a required audit reason (10–500 characters). Requires an unrestricted workspace owner/admin or manage key (not a member or temporary agent token). Never lifts complaint, manual (use removeSuppression), operator or legacy null-reason suppressions (409 SUPPRESSION_NOT_REMOVABLE). Blocked while the workspace is warned, restricted, held or paused; on Hosted (including BYO workspaces), hard_bounce also requires graded good standing (409 SUPPRESSION_LIFT_BLOCKED). Limits: ${SUPPRESSION_LIFTS_PER_DAY} lift attempts reaching the deliverability check per workspace per UTC day (429 SUPPRESSION_LIFT_LIMIT), 1 lift per address per ${SUPPRESSION_LIFT_COOLDOWN_DAYS} days (409 SUPPRESSION_LIFT_COOLDOWN), and at most 1 self-serve hard_bounce lift ever per address (409 SUPPRESSION_LIFT_LOCKED; also returned when prior cross-workspace bounce or complaint history blocks automatic lift). Leaves marketing consent and deleted state untouched. Clears only the workspace suppression record, not Amazon SES's own tenant or account-level suppression list; if SES still lists the address, the next send is suppressed by SES and requires support (Hosted) or your AWS console (BYO/self-hosted).`,
     request: { params: SuppressionEmailParams, body: json(LiftSuppressionInput) },
     responses: { 200: response(LiftedSuppression), ...errors },
   }), async c => {
@@ -388,6 +384,13 @@ export function registerSuppressions(app: App) {
     lasting(c, 'lift a suppression');
     const { email } = c.req.valid('param'), { reason } = c.req.valid('json');
     const result = await c.env.db.transaction(tx => liftRecoverableSuppression(tx, c, identity, email, reason));
+    if ('locked' in result) {
+      throw new ApiError(
+        409,
+        'SUPPRESSION_LIFT_LOCKED',
+        'This address cannot be lifted automatically because of prior deliverability history. Ask support to review it, or have the recipient send an authenticated reply.',
+      );
+    }
     return c.json(result, 200);
   });
 }
