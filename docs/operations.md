@@ -55,8 +55,9 @@ the numbers. Do not pause, resume, cancel, requeue, delete or deploy: those are 
 
 ### queue-behind
 The oldest routine delivery report reaching 10 minutes for two ticks is a warning; 30 minutes for two ticks is
-critical. The priority lane is critical at 1 minute for two ticks. Oldest measures time since enqueue, including
-retry backoff; one old message alone does not mean consumers have stopped. A deep queue that drains in time is only busy and never alerts. The `work` and
+critical. The priority lane is critical at 1 minute for two ticks. Lag comes from the consumer's own first-delivery
+age while it is draining, or how long a non-empty queue has gone without draining (after a 9-minute retry grace
+below 10 messages), never from Cloudflare Queues' best-effort `oldestMessageTimestamp`. A deep queue that drains in time is only busy and never alerts. The `work` and
 `webhooks` queues never alert at all: they carry wake hints for the jobs table, not work, and a burst's hints
 stay queued for hours while the jobs themselves are processed (24 Nov: 40,100 hints, the oldest six hours old,
 with mailbox.ingest draining). They are on the Health page as "wake hints"; whether work waits is `jobs-behind`.
@@ -460,8 +461,9 @@ November open nothing: `jobs-failed` counts the last hour's failures only.
 
 ## What is not covered yet
 
-- Feedback lag is the age of the oldest queued message and the oldest due feedback job. #619's
-  `operation_feedback_lag` measures event time to applied; when it lands, `feedbackLagSeconds` should read it.
+- Feedback lag is the older of the feedback lanes' observed lag (`operation_feedback_lag`: first-delivery queue
+  age while draining, or undrained backlog duration) and the oldest due feedback job; it does not yet measure
+  upstream SES event time to applied.
 - A campaign's accepted, delivered and bounced counts are its stored counts (`sending_campaigns.stats`), which a
   background job refreshes. #594's tallies make them current to the minute; until then `acceptedRate` and
   `campaign-bounces` lag by that job's interval. The release rate is exact either way.

@@ -63168,6 +63168,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const lane = { ...quiet(), queues: [{ name: 'feedback-priority', depth: 40, oldestMs: 90_000 }] };
     const laneFirst = lines(lane), laneSecond = tick(lane);
     assert.deepEqual([laneFirst, laneSecond.findings.map(finding => finding.key + ' ' + finding.severity + ' ' + finding.value), laneSecond.rollup.feedbackLagSeconds], [[], ['queue-behind:feedback-priority critical 90'], 90]);
+    // An empty queue never reports non-zero age or alerts even if a caller passes a non-zero oldestMs.
+    memory = emptyMemory();
+    const emptyPhantom = tick({ ...quiet(), queues: [{ name: 'feedback', depth: 0, oldestMs: 5 * 3_600_000 }, { name: 'feedback-priority', depth: 0, oldestMs: 9_722 }] });
+    assert.deepEqual([emptyPhantom.findings, emptyPhantom.rollup.feedbackLagSeconds, emptyPhantom.rollup.queues.map(q => q.oldestSeconds)], [[], 0, [0, 0]]);
     // 24 November: the work queue held 40,100 wake hints, the oldest six hours old, while the jobs were being processed.
     // A wake queue's depth and age are hints, not work: shown as such and never an alert, for as many ticks as it lasts.
     // Whether work waits is the jobs table's to say: the same queues with jobs late are jobs-behind, by type.
@@ -66918,15 +66922,51 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   });
 
   test('feedback throughput: priority routing, cross-queue duplicates, concurrent out-of-order safety, exact tallies and priority-only lag hold', async t => {
-    const { feedbackSink, isPriorityFeedback, settleFeedbackBatch, feedbackMac, batchFirstDeliveryLag, metricsEffectiveLagMs } = await import('./src/adapters/feedback-queue.js');
-    const { ingestRoutineSesEvents, recordFeedbackLag, FEEDBACK_LAG_HOLD_MS, FEEDBACK_LAG_MIN_DEPTH } = await import('./src/sending/events.js');
-    // B6: retried messages (attempts > 1) and tiny metric backlogs (< FEEDBACK_LAG_MIN_DEPTH) never trigger lag holds.
+    const { feedbackSink, isPriorityFeedback, settleFeedbackBatch, feedbackMac, batchFirstDeliveryLag, computeFeedbackLag, feedbackBatchDrain, FEEDBACK_DRAIN_ACTIVE_MS, FEEDBACK_RETRY_GRACE_MS, FEEDBACK_LAG_INT4_MAX } = await import('./src/adapters/feedback-queue.js');
+    const { ingestRoutineSesEvents, recordFeedbackLag, recordFeedbackDrain, sampleFeedbackLag, FEEDBACK_LAG_HOLD_MS, FEEDBACK_LAG_MIN_DEPTH } = await import('./src/sending/events.js');
+    // B6: retried messages (attempts > 1) and tiny metric backlogs (< FEEDBACK_LAG_MIN_DEPTH) within the retry grace
+    // window never trigger lag holds; Cloudflare's best-effort oldestMessageTimestamp is never an input.
     const t0 = Date.now();
     assert.equal(batchFirstDeliveryLag([{ attempts: 5, timestamp: new Date(t0 - 450_000) }], t0), null, 'Retry-only batch returns null lag');
     assert.deepEqual(batchFirstDeliveryLag([{ attempts: 5, timestamp: new Date(t0 - 450_000) }, { attempts: 1, timestamp: new Date(t0 - 2_000) }], t0), { count: 1, oldestMs: 2_000 }, 'First-delivery lag ignores 450s retry');
     assert.deepEqual(batchFirstDeliveryLag([{ attempts: 1, timestamp: new Date(t0 - 360_000) }], t0), { count: 1, oldestMs: 360_000 }, 'Genuine delayed first delivery reports 360s lag');
-    assert.equal(metricsEffectiveLagMs(FEEDBACK_LAG_MIN_DEPTH - 1, new Date(t0 - 450_000), FEEDBACK_LAG_MIN_DEPTH, t0), 0, 'Metrics depth below floor reports 0 lag');
-    assert.equal(metricsEffectiveLagMs(FEEDBACK_LAG_MIN_DEPTH, new Date(t0 - 450_000), FEEDBACK_LAG_MIN_DEPTH, t0), 450_000, 'Metrics depth at/above floor reports real lag');
+    const minDepth = FEEDBACK_LAG_MIN_DEPTH;
+    // 1. Healthy recent drain at depth 1 and depth 15 uses observed fresh_oldest_ms (never a phantom 5h queue timestamp).
+    const healthy = { depth: 0, drainedAtMs: t0 - 10_000, freshAtMs: t0 - 10_000, freshOldestMs: 500, backlogSinceMs: null };
+    assert.deepEqual(computeFeedbackLag(1, healthy, { nowMs: t0, minDepth }), { depth: 1, effectiveOldestMs: 500, freshOldestMs: 500, backlogSinceMs: null });
+    assert.deepEqual(computeFeedbackLag(15, healthy, { nowMs: t0, minDepth }), { depth: 15, effectiveOldestMs: 500, freshOldestMs: 500, backlogSinceMs: null });
+    // 2. Real slow consumer reports its observed first-delivery age, and does not dip to 0 if it then stops draining.
+    const slow = { depth: 500, drainedAtMs: t0 - 10_000, freshAtMs: t0 - 10_000, freshOldestMs: 2_000_000, backlogSinceMs: null };
+    assert.equal(computeFeedbackLag(500, slow, { nowMs: t0, minDepth }).effectiveOldestMs, 2_000_000);
+    assert.equal(computeFeedbackLag(500, slow, { nowMs: t0 + FEEDBACK_DRAIN_ACTIVE_MS, minDepth }).effectiveOldestMs, 2_000_000);
+    // 3. Real dead consumer (stale > 2m, depth >= minDepth) advances stall age from backlog_since, then resets on drain or depth 0.
+    const stale = { depth: 0, drainedAtMs: t0 - FEEDBACK_DRAIN_ACTIVE_MS - 1_000, freshAtMs: t0 - FEEDBACK_DRAIN_ACTIVE_MS - 1_000, freshOldestMs: 0, backlogSinceMs: null };
+    const d0 = computeFeedbackLag(15, stale, { nowMs: t0, minDepth });
+    assert.deepEqual([d0.effectiveOldestMs, d0.backlogSinceMs], [0, t0]);
+    const d1 = computeFeedbackLag(15, { ...stale, depth: d0.depth, backlogSinceMs: d0.backlogSinceMs }, { nowMs: t0 + 60_000, minDepth });
+    assert.deepEqual([d1.effectiveOldestMs, d1.backlogSinceMs], [60_000, t0]);
+    const d31 = computeFeedbackLag(15, { ...stale, depth: d1.depth, backlogSinceMs: d1.backlogSinceMs }, { nowMs: t0 + 31 * 60_000, minDepth });
+    assert.equal(d31.effectiveOldestMs, 31 * 60_000);
+    assert.deepEqual(computeFeedbackLag(15, { depth: 15, drainedAtMs: t0 + 31 * 60_000, freshAtMs: t0 + 31 * 60_000, freshOldestMs: 400, backlogSinceMs: null }, { nowMs: t0 + 31 * 60_000, minDepth }).effectiveOldestMs, 400);
+    assert.deepEqual(computeFeedbackLag(0, { ...stale, depth: 15, freshOldestMs: 2_000_000, backlogSinceMs: t0 }, { nowMs: t0 + 32 * 60_000, minDepth }), { depth: 0, effectiveOldestMs: 0, freshOldestMs: 0, backlogSinceMs: null });
+    // 4. Sub-floor backlog (1..9) waits out the retry grace window, does not poison a sudden burst (1 -> 12), and still
+    //    surfaces a truly dead consumer once past the grace window.
+    const sub450 = computeFeedbackLag(minDepth - 1, { ...stale, depth: minDepth - 1, backlogSinceMs: t0 }, { nowMs: t0 + 450_000, minDepth });
+    assert.equal(sub450.effectiveOldestMs, 0, 'Sub-floor backlog within retry window reports 0 lag');
+    const burst = computeFeedbackLag(12, { ...stale, depth: 1, backlogSinceMs: t0 }, { nowMs: t0 + 300_000, minDepth });
+    assert.deepEqual([burst.effectiveOldestMs, burst.backlogSinceMs], [0, t0 + 300_000], 'Burst after sub-floor retry starts a fresh stall timer');
+    const subDead = computeFeedbackLag(1, { ...stale, depth: 1, backlogSinceMs: t0 }, { nowMs: t0 + FEEDBACK_RETRY_GRACE_MS, minDepth });
+    assert.equal(subDead.effectiveOldestMs, FEEDBACK_RETRY_GRACE_MS, 'Sub-floor backlog past retry grace reports stall age');
+    // 5. Retry-only acks (drainedAt recent, freshAt stale) do not mask a depth >= minDepth stall, and int4 is clamped.
+    const retryOnly = computeFeedbackLag(15, { depth: 15, drainedAtMs: t0 + 170_000, freshAtMs: t0 - FEEDBACK_DRAIN_ACTIVE_MS, freshOldestMs: 500, backlogSinceMs: t0 }, { nowMs: t0 + 180_000, minDepth });
+    assert.equal(retryOnly.effectiveOldestMs, 180_000, 'Retry-only drains cannot mask a stalled backlog');
+    assert.equal(computeFeedbackLag(15, { ...stale, depth: 15, backlogSinceMs: t0 - 40 * 86_400_000 }, { nowMs: t0, minDepth }).effectiveOldestMs, FEEDBACK_LAG_INT4_MAX, 'Stall age clamps to int4 max');
+    // 6. feedbackBatchDrain ignores 100%-failing/quarantined/held batches and keeps freshOldestMs null on retry-only or failing-fresh batches.
+    assert.deepEqual(feedbackBatchDrain({ applied: 0, freshApplied: 0, retiredUnmatched: 0 }, { count: 5, oldestMs: 500 }), { drained: false, freshOldestMs: null });
+    assert.deepEqual(feedbackBatchDrain({ applied: 1, freshApplied: 0, retiredUnmatched: 0 }, null), { drained: true, freshOldestMs: null });
+    assert.deepEqual(feedbackBatchDrain({ applied: 1, freshApplied: 0, retiredUnmatched: 0 }, { count: 4, oldestMs: 500 }), { drained: true, freshOldestMs: null });
+    assert.deepEqual(feedbackBatchDrain({ applied: 0, freshApplied: 0, retiredUnmatched: 1 }, null), { drained: true, freshOldestMs: null });
+    assert.deepEqual(feedbackBatchDrain({ applied: 2, freshApplied: 1, retiredUnmatched: 0 }, { count: 1, oldestMs: 750 }), { drained: true, freshOldestMs: 750 });
     const secret = '0'.repeat(64);
     const routineSent: unknown[] = [], prioritySent: unknown[] = [];
     const mkQ = (out: unknown[]) => ({ sendBatch: async (batch: { body: unknown }[]) => { out.push(...batch.map(b => b.body)); } }) as unknown as Queue<import('./src/core/types.js').FeedbackItem>;
@@ -66961,7 +67001,18 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       promoteLegacy: async () => {}, completeLegacy: async () => {},
       archive: async () => { archived++; },
     });
-    assert.deepEqual([acked, archived, settled.unauthenticated], [2, 1, 1]);
+    assert.deepEqual([acked, archived, settled.unauthenticated, settled.applied, settled.freshApplied], [2, 1, 1, 1, 1]);
+    // 100%-failing (retried), 100%-quarantined (attempt 5) and 100%-held (archive throws) batches report no healthy drain.
+    for (const [attempts, failArchive] of [[1, false], [5, false], [5, true]] as const) {
+      const bad = await settleFeedbackBatch({
+        secrets: { authSecret: secret }, lane: 'tagged', sourceQueue: 'fixture-tagged',
+        messages: [{ id: `bad-${attempts}-${failArchive}`, attempts, timestamp: new Date(t0 - 1_000), body: goodItem, ack: () => {}, retry: () => {} }],
+        ingest: async () => [{ ok: false, error: 'FEEDBACK_PERSIST_FAILED' }],
+        promoteLegacy: async () => {}, completeLegacy: async () => {},
+        archive: async () => { if (failArchive) throw new Error('archive down'); },
+      });
+      assert.deepEqual(feedbackBatchDrain(bad, batchFirstDeliveryLag([{ attempts, timestamp: new Date(t0 - 1_000) }], t0)), { drained: false, freshOldestMs: null });
+    }
 
     await simulatedSesFixture(t, async ({ runtime, local, run, db }) => {
       const ws = runtime.config.workspaceId;
@@ -67050,8 +67101,36 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         }
       }
 
+      // DB-backed drain heartbeat + sampleFeedbackLag: clears a pre-existing phantom oldest_ms, ignores retry-only
+      // drains when preserving fresh_oldest_ms or advancing a stall, and resets cleanly on fresh drain or depth 0.
+      try {
+        await recordFeedbackLag(runtime.db, 'priority', 10, 5 * 3_600_000);
+        assert.equal(await sampleFeedbackLag(runtime.db, 'priority', 10), 0, 'Pre-deploy phantom oldest_ms is replaced without a fresh heartbeat');
+        await recordFeedbackDrain(runtime.db, 'priority', 500);
+        assert.equal(await sampleFeedbackLag(runtime.db, 'priority', 1), 500);
+        assert.equal(await sampleFeedbackLag(runtime.db, 'priority', 15), 500);
+        await recordFeedbackDrain(runtime.db, 'routine', 2_000_000);
+        await recordFeedbackDrain(runtime.db, 'routine', null);
+        assert.equal(await sampleFeedbackLag(runtime.db, 'routine', 500), 2_000_000, 'Retry-only drain preserves fresh_oldest_ms');
+        await db.query("UPDATE operation_feedback_lag SET drained_at = now() - interval '3 minutes', fresh_at = now() - interval '3 minutes', fresh_oldest_ms = 0, backlog_since = NULL WHERE lane = 'priority'");
+        assert.equal(await sampleFeedbackLag(runtime.db, 'priority', 15), 0);
+        await db.query("UPDATE operation_feedback_lag SET backlog_since = now() - interval '2 minutes' WHERE lane = 'priority'");
+        await recordFeedbackDrain(runtime.db, 'priority', null);
+        const stalledMs = await sampleFeedbackLag(runtime.db, 'priority', 15);
+        assert.ok(stalledMs >= 119_000 && stalledMs <= 180_000, `Expected ~120s stall, got ${stalledMs}`);
+        await recordFeedbackDrain(runtime.db, 'priority', 400);
+        assert.equal(await sampleFeedbackLag(runtime.db, 'priority', 15), 400, 'Fresh drain clears backlog_since');
+        assert.equal(await sampleFeedbackLag(runtime.db, 'priority', 0), 0, 'Empty queue resets lag to 0');
+      } finally {
+        await db.query('DELETE FROM operation_feedback_lag');
+      }
+
       const camp2 = ok(await local('POST', '/v1/campaigns', { name: unique('fb-lag'), from: 'sender@example.com', subject: 'Lag', html: '<p>Hi</p>', audience: { listId: list.id } }), 201);
       ok(await local('POST', `/v1/campaigns/${camp2.id}/send`, { revision: camp2.revision }), 202);
+      // Healthy priority drain at depth 15 never triggers a campaign feedbackLag banner or hold.
+      await recordFeedbackDrain(runtime.db, 'priority', 500);
+      assert.equal(await sampleFeedbackLag(runtime.db, 'priority', 15), 500);
+      assert.equal(ok(await local('GET', `/v1/campaigns/${camp2.id}`)).delivery.feedbackLag, null);
       await recordFeedbackLag(runtime.db, 'routine', 150000, 20 * 60_000);
       const viewRoutine = ok(await local('GET', `/v1/campaigns/${camp2.id}`));
       assert.deepEqual(viewRoutine.delivery.feedbackLag, { lane: 'routine', oldestMs: 20 * 60_000 });

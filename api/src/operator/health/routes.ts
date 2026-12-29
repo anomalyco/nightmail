@@ -223,10 +223,10 @@ export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes:
   };
 
   const queues = sample.queues.map(q => {
-    const name = safe(q.name), dlq = name.endsWith('-dlq'), rule = QUEUES[name], oldestSeconds = Math.round(q.oldestMs / 1000), key = `${dlq ? 'dead-letters' : 'queue-behind'}:${name}`;
+    const name = safe(q.name), dlq = name.endsWith('-dlq'), rule = QUEUES[name], oldestSeconds = q.depth > 0 ? Math.max(0, Math.round(q.oldestMs / 1000)) : 0, key = `${dlq ? 'dead-letters' : 'queue-behind'}:${name}`;
     if (dlq) { if (held(key, q.depth >= DLQ.depth, DLQ.sustain)) find('dead-letters', name, q.depth, `${id(name)}: ${count(q.depth)}.`, DLQ.remindMinutes); }
     else if (rule) {
-      const severity = ageSeverity(key, q.depth > 0 ? oldestSeconds : 0, rule, QUEUE.sustain);
+      const severity = ageSeverity(key, oldestSeconds, rule, QUEUE.sustain);
       if (severity) find('queue-behind', name, oldestSeconds, `${id(name)}: oldest ${span(oldestSeconds)}, ${count(q.depth)} waiting.`, QUEUE.remindMinutes, severity);
     }
     // A queue without a rule is shown and never alerts: the wake hints (WAKE_QUEUES), which the jobs below answer for.
@@ -275,7 +275,7 @@ export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes:
     directMail = { due, oldestSeconds, ...(workspaces === undefined ? {} : { workspaces }), behind: behind.has('mail-behind') };
   } else if (sample.directMail === null) blind.add('mail');
 
-  const feedbackQueue = sample.queues.filter(q => q.name === 'feedback' || q.name === 'feedback-priority').map(q => Math.round(q.oldestMs / 1000));
+  const feedbackQueue = queues.filter(q => q.name === 'feedback' || q.name === 'feedback-priority').map(q => q.oldestSeconds);
   const feedbackJobs = sample.late?.filter(late => late.class === 'feedback').map(late => late.oldestSeconds) ?? [];
   const feedbackLagSeconds = feedbackQueue.length || sample.late ? Math.max(0, ...feedbackQueue, ...feedbackJobs) : null;
 

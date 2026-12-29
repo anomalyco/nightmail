@@ -15,20 +15,96 @@ import type { EmailStatus, emailEvents, EmailSnapshot, attachments } from '../db
 import { withRedactedReply } from '../standing/deliverability.js';
 import { now } from './schemas.js';
 import { validateAttachmentRows, distinctAttachmentIds } from './mime.js';
+import { clampFeedbackLagInt, computeFeedbackLag } from '../adapters/feedback-queue.js';
 
 export const FEEDBACK_LAG_HOLD_MS = 5 * 60_000;
 export const FEEDBACK_LAG_FRESH_MS = 5 * 60_000;
 export const FEEDBACK_LAG_DISPLAY_MS = 2 * 60_000;
-/** Minimum queue backlogCount required before queue-level metrics() oldestMessageTimestamp counts as lane lag,
- *  so a handful of poison/unmatchable messages sitting in Cloudflare retry backoff never trip an installation-wide hold. */
+/** Minimum queue backlogCount before an undrained lane's stall timer counts immediately instead of waiting out the
+ *  retry grace window, so a handful of retrying messages never trip a page or an installation-wide hold. */
 export const FEEDBACK_LAG_MIN_DEPTH = 10;
+/** Fallback depth for emitting QUEUE_BACKLOG_ALERT when operation_feedback_lag cannot be read or written. */
+export const FEEDBACK_LAG_DB_DOWN_ALERT_DEPTH = 100;
 export type FeedbackLag = { oldestMs: number; lane: 'routine' | 'priority' };
 
-/** Persist the latest feedback queue lag sample (single-row upsert, called from minute cron and throttled on backlog). */
+/** Persist an explicit feedback queue lag sample (single-row upsert, clamped to PostgreSQL int4). */
 export async function recordFeedbackLag(db: DbExecutor, lane: 'routine' | 'priority', depth: number, oldestMs: number) {
-  const safeDepth = Math.max(0, Math.round(depth)), safeOldest = Math.max(0, Math.round(oldestMs));
+  const safeDepth = clampFeedbackLagInt(depth), safeOldest = clampFeedbackLagInt(oldestMs);
   await db.execute(sql`INSERT INTO operation_feedback_lag(lane, depth, oldest_ms, updated_at) VALUES (${lane}, ${safeDepth}, ${safeOldest}, now())
     ON CONFLICT (lane) DO UPDATE SET depth = excluded.depth, oldest_ms = excluded.oldest_ms, updated_at = now()`);
+}
+
+/**
+ * Record a throttled consumer drain heartbeat for a feedback lane.
+ * Pass `freshOldestMs` only when at least one first-delivery (`attempts === 1`) message was applied; pass `null` on
+ * retry-only drains so `fresh_oldest_ms`, `fresh_at` and `backlog_since` are preserved. Leaves `depth` untouched
+ * because only the minute cron observes queue-wide `backlogCount`.
+ */
+export async function recordFeedbackDrain(db: DbExecutor, lane: 'routine' | 'priority', freshOldestMs: number | null) {
+  if (freshOldestMs === null) {
+    await db.execute(sql`INSERT INTO operation_feedback_lag(lane, depth, oldest_ms, updated_at, drained_at)
+      VALUES (${lane}, 0, 0, now(), now())
+      ON CONFLICT (lane) DO UPDATE SET drained_at = now()`);
+    return;
+  }
+  const safeFresh = clampFeedbackLagInt(freshOldestMs);
+  await db.execute(sql`INSERT INTO operation_feedback_lag(lane, depth, oldest_ms, updated_at, drained_at, fresh_oldest_ms, fresh_at, backlog_since)
+    VALUES (${lane}, 0, ${safeFresh}, now(), now(), ${safeFresh}, now(), NULL)
+    ON CONFLICT (lane) DO UPDATE SET
+      drained_at = now(),
+      fresh_oldest_ms = excluded.fresh_oldest_ms,
+      fresh_at = now(),
+      backlog_since = NULL,
+      oldest_ms = excluded.fresh_oldest_ms,
+      updated_at = now()`);
+}
+
+/**
+ * Atomically evaluate a feedback lane's queue depth against its persisted consumer drain heartbeat using the database
+ * clock, update `operation_feedback_lag`, and return the authoritative `effectiveOldestMs`.
+ */
+export async function sampleFeedbackLag(db: Pick<Runtime['db'], 'transaction'>, lane: 'routine' | 'priority', depth: number): Promise<number> {
+  const safeDepth = clampFeedbackLagInt(depth);
+  type LagRow = {
+    depth: number;
+    fresh_oldest_ms: number;
+    drained_at_ms: number | null;
+    fresh_at_ms: number | null;
+    backlog_since_ms: number | null;
+    now_ms: number;
+  };
+  const lockRow = (tx: DbExecutor) => tx.execute<LagRow>(sql`
+    SELECT depth, fresh_oldest_ms,
+      (extract(epoch FROM drained_at) * 1000)::float8 AS drained_at_ms,
+      (extract(epoch FROM fresh_at) * 1000)::float8 AS fresh_at_ms,
+      (extract(epoch FROM backlog_since) * 1000)::float8 AS backlog_since_ms,
+      (extract(epoch FROM now()) * 1000)::float8 AS now_ms
+    FROM operation_feedback_lag WHERE lane = ${lane} FOR UPDATE`);
+  return db.transaction(async tx => {
+    await tx.execute(sql`SELECT set_config('lock_timeout','1000',true),set_config('statement_timeout','3000',true)`);
+    let row = (await lockRow(tx)).rows[0];
+    if (!row) {
+      await tx.execute(sql`INSERT INTO operation_feedback_lag(lane, depth, oldest_ms, updated_at)
+        VALUES (${lane}, 0, 0, now()) ON CONFLICT (lane) DO NOTHING`);
+      row = (await lockRow(tx)).rows[0]!;
+    }
+    const decision = computeFeedbackLag(safeDepth, {
+      depth: Number(row.depth),
+      drainedAtMs: row.drained_at_ms == null ? null : Number(row.drained_at_ms),
+      freshAtMs: row.fresh_at_ms == null ? null : Number(row.fresh_at_ms),
+      freshOldestMs: Number(row.fresh_oldest_ms),
+      backlogSinceMs: row.backlog_since_ms == null ? null : Number(row.backlog_since_ms),
+    }, { nowMs: Number(row.now_ms), minDepth: FEEDBACK_LAG_MIN_DEPTH });
+    const backlogSince = decision.backlogSinceMs === null ? null : new Date(decision.backlogSinceMs).toISOString();
+    await tx.execute(sql`UPDATE operation_feedback_lag
+      SET depth = ${decision.depth},
+          oldest_ms = ${decision.effectiveOldestMs},
+          fresh_oldest_ms = ${decision.freshOldestMs},
+          backlog_since = ${backlogSince}::timestamptz,
+          updated_at = now()
+      WHERE lane = ${lane}`);
+    return decision.effectiveOldestMs;
+  });
 }
 export async function activeFeedbackLag(db: DbExecutor): Promise<FeedbackLag | null> {
   const { rows: [row] } = await db.execute<{ lane: 'routine' | 'priority'; oldest_ms: number }>(sql`

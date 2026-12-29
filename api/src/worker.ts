@@ -73,8 +73,8 @@ function initRuntimeDeps() {
     import('./config.js'), import('./adapters/storage.js'),
     import('./core/jobs.js'), import('./core/errors.js'), import('./core/http.js'), import('./log.js'),
     import('./adapters/browser-rendering.js'), import('./adapters/public-image.js'), import('./adapters/feedback-queue.js'),
-  ]).then(([{ Pool }, { pooledDb }, { sql }, { CONFIG_KEYS, loadConfig }, { r2Storage }, { followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY }, errors, http, logging, { browserImageRenderer }, { publicImageImporter }, { feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs }]) => ({
-    Pool, pooledDb, sql, CONFIG_KEYS, loadConfig, r2Storage, followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY, core: { ...errors, ...http, ...logging }, browserImageRenderer, publicImageImporter, feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, metricsEffectiveLagMs,
+  ]).then(([{ Pool }, { pooledDb }, { sql }, { CONFIG_KEYS, loadConfig }, { r2Storage }, { followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY }, errors, http, logging, { browserImageRenderer }, { publicImageImporter }, { feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, feedbackBatchDrain }]) => ({
+    Pool, pooledDb, sql, CONFIG_KEYS, loadConfig, r2Storage, followDueJobs, jobConcurrency, WAKE_SCHEDULE_KEY, core: { ...errors, ...http, ...logging }, browserImageRenderer, publicImageImporter, feedbackSink, settleFeedbackBatch, legacyFeedbackCutover, workWake, batchFirstDeliveryLag, feedbackBatchDrain,
   }));
 }
 async function toModuleLoadError(error: unknown): Promise<never> {
@@ -95,7 +95,10 @@ function loadHttpDeps() {
 
 // Derive mail-room shard count from the SES account's MaxSendRate (TARGET_SHARD_RATE = 25/s per shard), cached 60 s per isolate.
 let nextShard: number | undefined;
-let lastPriorityLagWrite = 0, lastPriorityLagHigh = false;
+const feedbackDrainState: Record<'routine' | 'priority', { at: number; freshAt: number; high: boolean }> = {
+  routine: { at: 0, freshAt: 0, high: false },
+  priority: { at: 0, freshAt: 0, high: false },
+};
 const rateCache = new Map<string, { rate: number; until: number }>();
 const RATE_CACHE_MS = 60_000;
 async function lookupDispatchRate(db: Runtime['db'], sql: Awaited<ReturnType<typeof loadRuntimeDeps>>['sql'], region: string, accountId?: string) {
@@ -726,7 +729,7 @@ export default {
   },
   // Queue/scheduled continuations preserve worker chains and retry due times.
   async queue(batch, env, ctx) {
-    const { jobConcurrency, followDueJobs, core, settleFeedbackBatch, legacyFeedbackCutover, batchFirstDeliveryLag } = await loadRuntimeDeps();
+    const { jobConcurrency, followDueJobs, core, settleFeedbackBatch, legacyFeedbackCutover, batchFirstDeliveryLag, feedbackBatchDrain } = await loadRuntimeDeps();
     stampLogs(env, core);
     const concurrency = jobConcurrency('JOB_CONCURRENCY' in env ? env.JOB_CONCURRENCY : undefined, 6);
     // Queue names differ per installation (wrangler config); an unrecognized queue is retried, never acknowledged as a wake.
@@ -752,21 +755,31 @@ export default {
             catch { core.log('warn', { code: 'FEEDBACK_LEGACY_RECOVERY_PENDING', sourceQueue: item.source.queue, sourceId: item.source.id }); }
           }, completeLegacy: item => completeLegacyFeedback(runtime, item),
           archive: (source,body,error) => archiveQueueFeedback(runtime,source,body,error) });
-        const { outcomes: _, ...counts } = settled, nowMs = Date.now();
+        const { outcomes: _, applied, freshApplied, ...counts } = settled, nowMs = Date.now();
         const oldestMs = Math.max(0, ...messages.map(m => nowMs - m.timestamp.getTime()));
-        // Measure priority lane lag from first deliveries only (attempts === 1): Cloudflare preserves the original
+        // Measure lane lag from first deliveries only (attempts === 1): Cloudflare preserves the original
         // enqueue timestamp on retried messages, so one poison/unmatchable retry must never hold every campaign.
         const fresh = batchFirstDeliveryLag(messages, nowMs);
         core.log(counts.failed || counts.untagged || counts.unauthenticated || counts.held || oldestMs>60000?'warn':'info', { code: 'FEEDBACK_BATCH', lane: feedbackLane, size: messages.length, ...counts, oldestMs, ...(fresh !== null && fresh.oldestMs !== oldestMs ? { freshOldestMs: fresh.oldestMs } : {}) });
-        // Keep priority safety-lane lag fresh within ~15 s during spikes or recovery so releaseStep reacts quickly.
-        if (feedbackLane === 'priority' && fresh !== null && (fresh.oldestMs >= 60_000 || lastPriorityLagHigh)) {
-          if (nowMs - lastPriorityLagWrite >= 15_000) {
-            lastPriorityLagWrite = nowMs;
-            lastPriorityLagHigh = fresh.oldestMs >= 60_000;
-            try {
-              const { recordFeedbackLag } = await import('./sending/events.js');
-              await recordFeedbackLag(runtime.db, 'priority', fresh.count, fresh.oldestMs);
-            } catch { /* Minute cron refreshes lag independently. */ }
+        // Throttled drain heartbeat per isolate and lane (30 s normally, 15 s during spikes or recovery) so lane lag
+        // comes from observed deliveries and priority safety-lane holds react within ~15 s.
+        const lagLane = feedbackLane === 'tagged' ? 'routine' : feedbackLane === 'priority' ? 'priority' : undefined;
+        if (lagLane) {
+          const { drained, freshOldestMs } = feedbackBatchDrain({ applied, freshApplied, retiredUnmatched: counts.retiredUnmatched }, fresh);
+          if (drained) {
+            const state = feedbackDrainState[lagLane];
+            const isHigh = freshOldestMs !== null && freshOldestMs >= 60_000;
+            const minGap = isHigh || state.high ? 15_000 : 30_000;
+            const lastAt = freshOldestMs !== null ? state.freshAt : state.at;
+            if (nowMs - lastAt >= minGap) {
+              state.at = nowMs;
+              if (freshOldestMs !== null) state.freshAt = nowMs;
+              try {
+                const { recordFeedbackDrain } = await import('./sending/events.js');
+                await recordFeedbackDrain(runtime.db, lagLane, freshOldestMs);
+                if (freshOldestMs !== null) state.high = isHigh;
+              } catch { /* Minute cron refreshes lag independently. */ }
+            }
           }
         }
       });
@@ -797,9 +810,9 @@ export default {
     await flushDueCounters(env, ctx);
   },
   async scheduled(controller, env, ctx) {
-    const { jobConcurrency, followDueJobs, core, metricsEffectiveLagMs } = await loadRuntimeDeps();
+    const { jobConcurrency, followDueJobs, core } = await loadRuntimeDeps();
     stampLogs(env, core);
-    const [{ dispatchPartitions, drainJobs }, { reconcileSharedConnections }, { syncOutboundMessages }, { publicStatsTick }, { DLQ, QUEUES }, { FEEDBACK_LAG_MIN_DEPTH, recordFeedbackLag }] = await core.wrapModuleLoad(() => Promise.all([
+    const [{ dispatchPartitions, drainJobs }, { reconcileSharedConnections }, { syncOutboundMessages }, { publicStatsTick }, { DLQ, QUEUES }, { FEEDBACK_LAG_DB_DOWN_ALERT_DEPTH, sampleFeedbackLag }] = await core.wrapModuleLoad(() => Promise.all([
       import('./dispatch.js'), import('./ses/byo/connections.js'), import('./mailbox/send.js'), import('./analytics/public-stats.js'),
       import('./operator/health/thresholds.js'), import('./sending/events.js'),
     ]));
@@ -832,29 +845,42 @@ export default {
       // Independent of PostgreSQL: even a total DB outage must not hide DLQ growth.
       // A queue added here is on the Health page at once; its "falling behind" line is in src/operator/health/thresholds.ts (QUEUES).
       const queues: import('./operator/health/routes.js').QueueSample[] = [];
-      const lagSamples: { lane: 'routine' | 'priority'; depth: number; oldestMessageTimestamp?: Date }[] = [];
+      const lagSamples: { name: 'feedback' | 'feedback-priority'; lane: 'routine' | 'priority'; depth: number; cfOldestMs?: number }[] = [];
       await Promise.all([['feedback',env.FEEDBACK_QUEUE],...(env.FEEDBACK_PRIORITY_QUEUE?[['feedback-priority',env.FEEDBACK_PRIORITY_QUEUE]]:[]),['feedback-dlq',env.FEEDBACK_DLQ],['legacy-feedback-dlq',env.LEGACY_FEEDBACK_DLQ],['work',env.WAKE_QUEUE],['webhooks',env.WEBHOOK_QUEUE]].map(async pair=>{
         const [name,q]=pair as [string,Queue]; if(!q?.metrics)return;
-        try{const m=await q.metrics(),oldestMs=m.oldestMessageTimestamp?Math.max(0,Date.now()-m.oldestMessageTimestamp.getTime()):0;
-          const dlq = name.endsWith('-dlq'), rule = QUEUES[name], limitSec = rule?.critical ?? rule?.warning;
-          const effectiveOldestMs = metricsEffectiveLagMs(m.backlogCount, m.oldestMessageTimestamp, FEEDBACK_LAG_MIN_DEPTH);
-          const alarm = (dlq && m.backlogCount >= DLQ.depth) || (limitSec !== undefined && effectiveOldestMs >= limitSec * 1000);
+        try{
+          const m=await q.metrics(),cfOldestMs=m.oldestMessageTimestamp?Math.max(0,Date.now()-m.oldestMessageTimestamp.getTime()):undefined;
+          // Cloudflare Queues' oldestMessageTimestamp is best-effort and can report phantom multi-hour ages on healthy
+          // queues. Feedback lanes derive lag from consumer drain heartbeats and sustained depth below.
+          if (name === 'feedback' || name === 'feedback-priority') {
+            lagSamples.push({ name, lane: name === 'feedback' ? 'routine' : 'priority', depth: m.backlogCount, cfOldestMs });
+            return;
+          }
+          const dlq = name.endsWith('-dlq'), oldestMs = m.backlogCount > 0 ? (cfOldestMs ?? 0) : 0;
+          const alarm = dlq && m.backlogCount >= DLQ.depth;
           core.log(alarm?'error':'info',{code:alarm?'QUEUE_BACKLOG_ALERT':'QUEUE_BACKLOG',queue:name,depth:m.backlogCount,oldestMs});
           queues.push({name,depth:m.backlogCount,oldestMs});
-          if (name === 'feedback') lagSamples.push({ lane: 'routine', depth: m.backlogCount, oldestMessageTimestamp: m.oldestMessageTimestamp });
-          if (name === 'feedback-priority') lagSamples.push({ lane: 'priority', depth: m.backlogCount, oldestMessageTimestamp: m.oldestMessageTimestamp });
         }catch{core.log('warn',{code:'QUEUE_METRICS_UNAVAILABLE',queue:name});}
       }));
       try {
-      if (lagSamples.length) {
+      // Single source of truth for feedback lane lag across QUEUE_BACKLOG_ALERT, operation_feedback_lag and Health.
+      for (const sample of lagSamples) {
+        const rule = QUEUES[sample.name], limitSec = rule?.critical ?? rule?.warning;
         try {
-          // Apply a depth floor on queue-level metrics(): a few poison/unmatchable messages sitting in Cloudflare retry
-          // backoff carry their original enqueue timestamp but do not represent a stalled consumer backlog.
-          for (const sample of lagSamples) {
-            const effectiveOldestMs = metricsEffectiveLagMs(sample.depth, sample.oldestMessageTimestamp, FEEDBACK_LAG_MIN_DEPTH);
-            await recordFeedbackLag(runtime.db, sample.lane, sample.depth, effectiveOldestMs);
-          }
-        } catch { core.log('warn', { code: 'FEEDBACK_LAG_RECORD_FAILED' }); }
+          const effectiveOldestMs = await sampleFeedbackLag(runtime.db, sample.lane, sample.depth);
+          const alarm = limitSec !== undefined && effectiveOldestMs >= limitSec * 1000;
+          core.log(alarm ? 'error' : 'info', {
+            code: alarm ? 'QUEUE_BACKLOG_ALERT' : 'QUEUE_BACKLOG',
+            queue: sample.name, depth: sample.depth, oldestMs: effectiveOldestMs,
+            ...(!alarm && sample.cfOldestMs !== undefined ? { cfOldestMs: sample.cfOldestMs } : {}),
+          });
+          queues.push({ name: sample.name, depth: sample.depth, oldestMs: effectiveOldestMs });
+        } catch {
+          core.log('warn', { code: 'FEEDBACK_LAG_RECORD_FAILED', queue: sample.name, depth: sample.depth });
+          // Never fall back to Cloudflare's best-effort oldestMessageTimestamp; database-refusing pages on DB outages.
+          if (sample.depth === 0) queues.push({ name: sample.name, depth: 0, oldestMs: 0 });
+          else if (sample.depth >= FEEDBACK_LAG_DB_DOWN_ALERT_DEPTH) core.log('error', { code: 'QUEUE_BACKLOG_ALERT', queue: sample.name, depth: sample.depth, lagUnknown: true });
+        }
       }
       try { const { drainFeedbackRecovery } = await import('./ses/feedback.js'); await drainFeedbackRecovery(runtime); }
       catch { core.log('error',{code:'FEEDBACK_RECOVERY_DRAIN_FAILED'}); }
