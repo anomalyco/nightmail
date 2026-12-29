@@ -2716,6 +2716,11 @@ async fn cannot_ask(
         return Ok(None);
     }
     let recipient = to.to_lowercase();
+    if recipient.find('@').is_some_and(|at| at > 0)
+        && recipient.ends_with("@simulator.amazonses.com")
+    {
+        return Ok(None);
+    }
     let recipients = vec![recipient.clone()];
     let rows = db
         .query(&BUILTIN_MEMBERS, &[&workspace, &recipients])

@@ -317,10 +317,10 @@ export async function finishAccountLogin(runtime: Runtime, url: URL, binding: st
   // existing user. The account service gives an account one subject whichever of its linked methods (GitHub, Google)
   // signs in, so a person who uses both stays one user here; an account it keeps apart is another user.
   const staff = isStaffSignIn(runtime.config, claims.acr, upstream);
-  // What is bound to an address (an invitation; the session's verified_email, which accepting one and claiming an emailed
-  // support request read) needs a sign-in that proves its mailbox now: hosted, an emailed link or code, or Google for a
-  // Google-hosted mailbox (provenMailbox).
-  const mailbox = runtime.config.multiTenant ? provenMailbox(claims.acr, upstream, emailAtLogin) : emailAtLogin;
+  // What is bound to an address (an invitation, forward auto-preverification via mailbox_proved, and the session's
+  // verified_email) needs a sign-in that proves its mailbox now on hosted and self-hosted alike: an emailed link or code,
+  // or Google for a Google-hosted mailbox (provenMailbox), never email_verified alone from GitHub or a password.
+  const mailbox = provenMailbox(claims.acr, upstream, emailAtLogin);
   const session = oidc.generateRandomState();
   let admitted = 'signed_in', slot = 0, userId = '', signedUp = false, created: string | null = null;
   try {
@@ -383,7 +383,10 @@ export async function finishAccountLogin(runtime: Runtime, url: URL, binding: st
         ? await spendSupportLink(db, runtime.config, link, emailAtLogin) ?? mailbox : mailbox;
       // This sign-in proves the account's address is a mailbox its person reads now: recorded for email support, which
       // speaks for the account only within MAILBOX_PROOF_DAYS of such a proof (account-policy.ts mailboxProven).
-      if (proven) await db.execute(sql`UPDATE nightmail_users SET mailbox_proved=${proven},mailbox_proved_at=now() WHERE id=${userId} AND email_verified AND lower(email)=lower(${proven})`);
+      if (proven) {
+        const via = proven !== mailbox ? 'support_link' : claims.acr === METHOD_ACR.email ? 'email' : 'google';
+        await db.execute(sql`UPDATE nightmail_users SET mailbox_proved=${proven},mailbox_proved_at=now(),mailbox_proved_via=${via} WHERE id=${userId} AND email_verified AND lower(email)=lower(${proven})`);
+      }
       // The account's own slot when this browser already has it (signing in again replaces that session), else the
       // first slot without a live session. A sixth account is refused before anything is written.
       const { accounts } = await connectedAccounts(runtime, jar, db);

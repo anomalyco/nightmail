@@ -1256,6 +1256,7 @@ static GET_EMAIL_CONTENT: Statement = read_statement_gated!(
       AND (
         coalesce(octet_length(e.snapshot::text), 0) > 65536
         OR coalesce(e.snapshot->'sealed', 'false'::jsonb) NOT IN ('false'::jsonb, 'null'::jsonb)
+        OR starts_with(e.actor_key_id, 'forward:')
         OR coalesce(e.snapshot->'deferredCampaign', 'false'::jsonb) NOT IN ('false'::jsonb, 'null'::jsonb)
         OR coalesce(jsonb_typeof(e.snapshot->'subject'), '') <> 'string'
         OR coalesce(jsonb_typeof(e.snapshot->'html'), 'null') NOT IN ('string', 'null')

@@ -356,10 +356,12 @@ const processSesReceipt: JobHandler = async (runtime, payload, job) => {
   const envelope = new Set([...email.to,...email.cc,...email.bcc].map(v => v.toLowerCase()));
   const recipients = [...new Set(candidates.filter((v): v is string => typeof v === 'string').map(v => v.toLowerCase()).filter(v => envelope.has(v)))];
   // One SNS notification can identify up to 50 recipients. Scope hashes to this message so they
-  // deduplicate overlapping reports without linking recipients across mail. [] means no real matched recipient;
-  // absent recipient evidence counts as one, just like legacy feedback rows.
-  const recipientHashes = input.hostedFeedback && !email.simulated && (classification === 'bounce' || classification === 'complaint') && candidates.length
-    ? await Promise.all(recipients.filter(realDestination).map(v => digest(`${email.id}\0${v}`))) : undefined;
+  // deduplicate overlapping reports without linking recipients across mail. [] means every reported recipient was
+  // the SES mailbox simulator; absent or unmatched non-simulator evidence stays NULL and counts as one.
+  const realMatched = recipients.filter(realDestination);
+  const allSimulator = candidates.length > 0 && candidates.every(v => typeof v === 'string' && !realDestination(v));
+  const recipientHashes = input.hostedFeedback && !email.simulated && (classification === 'bounce' || classification === 'complaint') && (realMatched.length > 0 || allSimulator)
+    ? await Promise.all(realMatched.map(v => digest(`${email.id}\0${v}`))) : undefined;
   await recordEmailEvent(runtime, { workspaceId: job.workspaceId, emailId: email.id, providerId, type: classification,
     ...(validationSuppressed ? { errorCode: 'EMAIL_VALIDATION_SUPPRESSED' } : {}), externalId: `${payload.topicArn}:${payload.messageId}`, data: normalized.data, createdAt: eventTime, recipientHashes,
     ...(routine ? { receipt: { topicArn: String(payload.topicArn), messageId: String(payload.messageId) } } : {}),

@@ -1,6 +1,7 @@
 import { z } from '@hono/zod-openapi';
 import { and, eq, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import { ApiError, redactCapabilityText } from '../../core/errors.js';
+import { sealStopTokens } from '../../core/capabilities.js';
 import { isoTime } from '../../core/http.js';
 import type { DbExecutor, MailboxAccess } from '../../core/types.js';
 import { mailboxMessages as links, mailMessages as messages, retainedMail } from '../../db/mailbox.js';
@@ -127,8 +128,9 @@ export type RawThread = { id: string; count: number; messages: RawMessage[] };
 export function threadView(raw: RawThread | null, manage: boolean): z.infer<typeof EmailThread> | null {
   if (!raw) return null;
   return { id: raw.id, count: raw.count, messages: raw.messages.map(m => {
-    const snippet = m.reply ? m.sealed ? '' : snippetOf(m.text, m.html) : m.snippet ?? '';
-    return { id: m.id, emailId: m.emailId, direction: m.direction, from: { name: m.fromName, address: m.fromAddress }, snippet: m.reply && !manage ? redactCapabilityText(snippet) : snippet,
+    const scrub = (v: string | null | undefined) => v == null ? v : manage ? sealStopTokens(v) : redactCapabilityText(v);
+    const snippet = m.reply ? m.sealed ? '' : snippetOf(scrub(m.text), scrub(m.html)) : sealStopTokens(m.snippet ?? '');
+    return { id: m.id, emailId: m.emailId, direction: m.direction, from: { name: m.fromName, address: m.fromAddress }, snippet,
       at: isoTime(m.at)!, status: m.status, attachmentCount: m.attachmentCount };
   }) };
 }

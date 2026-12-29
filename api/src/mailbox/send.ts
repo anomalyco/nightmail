@@ -28,7 +28,8 @@ import { decodeBase64, displayNameAllowed, MAX_JSON_ATTACHMENT_BYTES, mib, valid
 import { SEND_LIMITS } from '../sending/limits.js';
 import { withMemory } from '../core/isolate-memory.js';
 import { productName } from '../brand.js';
-import { capabilityPattern, FORWARD_CONFIRM_TOKEN, SIGNIN_LINK_TOKEN } from '../core/capabilities.js';
+import { sealCapabilities } from '../core/capabilities.js';
+export { sealCapabilities };
 import { builtinRefusal, isBuiltinHost } from '../domains/builtin-domain.js';
 import { ownsUploadKey } from '../core/storage-keys.js';
 
@@ -226,9 +227,15 @@ export type OutgoingMessage = {
    *  issuing a live classifier fetch inside the transaction. */
   prescreen?: Prescreen;
 };
-/** Withholds single-use capabilities (a forward confirmation; a sign-in link, signups.ts signinLinkUrl) from stored, workspace-visible copies of sealed mail. */
-const SEALED = capabilityPattern(FORWARD_CONFIRM_TOKEN, SIGNIN_LINK_TOKEN);
-export const sealCapabilities = (value: string) => value.replace(SEALED, '[link withheld: only the recipient can use it]');
+/** Builds the workspace-visible stored body and snippet, sealing capabilities BEFORE snippet truncation so a token
+ *  straddling the 200-char (or 16 KiB) boundary is never left as a partial prefix. */
+function storedBody(message: Pick<OutgoingMessage, 'text' | 'html' | 'sealed'>) {
+  const seal = (v: string) => message.sealed ? sealCapabilities(v) : v;
+  const sealedText = message.text === undefined ? undefined : seal(message.text);
+  const sealedHtml = message.html ? seal(message.html) : undefined;
+  const text = sealedText ?? (sealedHtml ? seal(htmlToPlain(sealedHtml)) : null);
+  return { text, html: sealedHtml ?? null, snippet: snippetOf(sealedText, sealedHtml) };
+}
 
 /** Enforces the loop guards. There is no hourly or daily cap per address: the send admission applies the workspace's
  * limits. Caller holds the mailbox row lock. */
@@ -256,6 +263,51 @@ async function enforceLimits(tx: DbExecutor, message: OutgoingMessage) {
     if (sent >= limits.perRecipientPerHour) throw new ApiError(429, 'RECIPIENT_SEND_LIMIT', `This mailbox already sent ${sent} messages to ${recipient} in the last hour. This guards against reply loops.`, undefined, true);
   }
   if (message.threadId && counts!.thread >= limits.perThreadPer10Minutes) throw new ApiError(429, 'THREAD_LOOP_SUSPECTED', `This mailbox sent ${counts!.thread} messages in this conversation in the last 10 minutes. Wait before replying again.`, undefined, true);
+}
+
+/**
+ * Enforces a receiving address's perRecipientPerHour loop guard for address-key (mbk_) SMTP relay submissions, which
+ * write to sending_emails rather than mail_messages. Counts both non-forward mail_messages and mbk_ sending_emails from
+ * any of the mailbox's addresses in the last hour (deduplicated by sending_email_id). With `lock = true`, takes
+ * FOR NO KEY UPDATE on the mailbox row before send_admission's locks, matching sendFromMailbox's lock order.
+ */
+export async function enforceRelayRecipientLimit(db: DbExecutor, workspaceId: string, from: string, recipients: string[], lock = true) {
+  const unique = [...new Set(recipients.map(r => r.toLowerCase()))];
+  if (!unique.length) return;
+  const { rows: [box] } = await db.execute<{ id: string; send_limits: Partial<SendLimits> | null }>(sql`
+    SELECT m.id, m.send_limits FROM mailbox_addresses b
+    JOIN mailboxes m ON m.workspace_id = b.workspace_id AND m.id = b.mailbox_id
+    WHERE b.workspace_id = ${workspaceId} AND b.address = ${from.toLowerCase()}
+    ${lock ? sql`FOR NO KEY UPDATE OF m` : sql``}`);
+  if (!box) return;
+  const limit = { ...DEFAULT_SEND_LIMITS, ...(box.send_limits ?? {}) }.perRecipientPerHour;
+  const { rows } = await db.execute<{ address: string; sent: number }>(sql`
+    WITH addrs AS (
+      SELECT lower(address) AS address, ((reverse(lower(split_part(address,'@',2)))||'.') COLLATE "C") AS rev_host
+      FROM mailbox_addresses WHERE workspace_id = ${workspaceId} AND mailbox_id = ${box.id}
+    ), sent AS (
+      SELECT coalesce(m.sending_email_id, m.id) AS key, lower(e->>'address') AS address
+      FROM mail_messages m
+      CROSS JOIN LATERAL jsonb_array_elements(m."to" || m.cc || m.bcc) e
+      WHERE m.workspace_id = ${workspaceId} AND m.sender_mailbox_id = ${box.id} AND m.direction = 'outbound'
+        AND m.created_at > now() - interval '1 hour'
+        AND NOT EXISTS (SELECT 1 FROM mail_forward_once f WHERE f.workspace_id = m.workspace_id AND f.email_id = m.sending_email_id)
+      UNION
+      SELECT se.id AS key, lower(addr) AS address
+      FROM addrs a
+      JOIN sending_emails se ON se.workspace_id = ${workspaceId}
+        AND ((reverse(lower(split_part(se.from_address,'@',2)))||'.') COLLATE "C") = a.rev_host
+        AND se.created_at > now() - interval '1 hour'
+        AND starts_with(se.actor_key_id, 'mbk_')
+        AND lower(se.from_address) = a.address
+      CROSS JOIN LATERAL jsonb_array_elements_text(se.to_addresses || se.cc_addresses || se.bcc_addresses) addr
+    )
+    SELECT address, count(*)::int AS sent FROM sent WHERE address = ANY(${sql.param(unique)}::text[]) GROUP BY address`);
+  const recent = new Map(rows.map(r => [r.address, r.sent]));
+  for (const recipient of recipients) {
+    const sent = recent.get(recipient.toLowerCase()) ?? 0;
+    if (sent >= limit) throw new ApiError(429, 'RECIPIENT_SEND_LIMIT', `This mailbox already sent ${sent} messages to ${recipient} in the last hour. This guards against reply loops.`, undefined, true);
+  }
 }
 
 /** A message's recipients in SES-sized parts of 50: To, then Cc, then Bcc. */
@@ -381,7 +433,7 @@ export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message:
   if(current.kind==='inbox'&&!message.protocolArchive){
     const replyOnly=replyOnlyInbox(current,message.asWorkspace===true);
     if(replyOnly&&!message.threadId)throw replyOnlyRefusal(current);
-    if(!current.sendLimits.perDay)throw new ApiError(403,'EPHEMERAL_SEND_DISABLED','Replies are off for this inbox: it was created without send: {"enabled": true}, and sandbox inboxes never send. Reply from an address or inbox that sends, or create one with send enabled.');
+    if(!current.sendLimits.perDay)throw new ApiError(403,'EPHEMERAL_SEND_DISABLED','Replies are off for this inbox: turn them on with PATCH /v1/inboxes/{id} and {"send": {"enabled": true}} (sandbox inboxes never send), or reply from an address or inbox that sends.');
     if(replyOnly&&!recipients.every(r=>locked.replyAuthors?.includes(r.toLowerCase())))throw new ApiError(403,'RECIPIENT_NOT_ALLOWED','Replies may go only to authors in this inbox and thread.');
   }
   await enforceLimits(tx, message);
@@ -423,7 +475,7 @@ export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message:
     id: messageRowId, ...message.scope, direction: 'outbound', threadId, region: domain.region, domainId: domain.id, sendingEmailId: emailId, senderMailboxId: message.mailbox.id,
     inReplyTo: message.inReplyTo, references: message.references, subject: message.subject, fromAddress: message.from, fromName,
     to: message.to.map(address), cc: message.cc.map(address), bcc: message.bcc.map(address), replyTo: message.replyTo.map(address), envelopeFrom: message.from, envelopeTo: recipients,
-    sentAt: now, receivedAt: now, ...(() => { const seal = (v: string) => message.sealed ? sealCapabilities(v) : v; const text = message.text ?? (message.html ? htmlToPlain(message.html) : null); return { text: text === null ? null : seal(text), html: message.html ? seal(message.html) : null, snippet: seal(snippetOf(message.text, message.html)) }; })(),
+    sentAt: now, receivedAt: now, ...storedBody(message),
     headers: headers.map(header => ({ name: header.Name, value: header.Value })), attachmentCount: files.length, status: 'queued', automated: !!message.autoSubmitted,
   }).returning();
   if(files.length){
@@ -535,7 +587,7 @@ export async function sendFromDomain(runtime: Runtime, tx: DbExecutor, message: 
     id: id('msg'), ...message.scope, direction: 'outbound', threadId, region: resolvedRegion ?? null, domainId: null, sendingEmailId: emailId, senderMailboxId: null,
     inReplyTo: message.inReplyTo, references: message.references, subject: message.subject, fromAddress: message.from, fromName,
     to: message.to.map(address), cc: message.cc.map(address), bcc: message.bcc.map(address), replyTo: message.replyTo.map(address), envelopeFrom: message.from, envelopeTo: recipients,
-    sentAt: now, receivedAt: now, ...(() => { const seal = (v: string) => message.sealed ? sealCapabilities(v) : v; const text = message.text ?? (message.html ? htmlToPlain(message.html) : null); return { text: text === null ? null : seal(text), html: message.html ? seal(message.html) : null, snippet: seal(snippetOf(message.text, message.html)) }; })(),
+    sentAt: now, receivedAt: now, ...storedBody(message),
     headers: headers.map(header => ({ name: header.Name, value: header.Value })), attachmentCount: message.attachments.length, status: 'queued', automated: !!message.autoSubmitted,
   }).returning();
   return { message: row!, runnable: 0 };

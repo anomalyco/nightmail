@@ -156,6 +156,7 @@ export const API_FIELD_NAMES: readonly string[] = [
   "checklist",
   "checkoutUrl",
   "chosen",
+  "claimUnrouted",
   "cleanup",
   "click",
   "clickObservedSince",

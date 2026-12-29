@@ -58,7 +58,7 @@ export function issueFor(host: string, mx: MxReport, suggestion: string | null, 
 }
 
 /** The names from `host` up to, but not including, the claim's own name: a.b.example.com → a.b.example.com, b.example.com. */
-const namesUnder = (host: string, domain: string) => {
+export const namesUnder = (host: string, domain: string) => {
   const names: string[] = [];
   for (let name = host; name !== domain && name.endsWith(`.${domain}`); name = name.slice(name.indexOf('.') + 1)) names.push(name);
   return names;

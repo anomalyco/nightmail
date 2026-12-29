@@ -413,7 +413,7 @@ export async function originDecisions(prepared: Prepared[], db: DbExecutor) {
 export async function claimGroup(runtime: Runtime, prepared: Prepared[], origins: Map<string, boolean>, db: DbExecutor) {
   const input = prepared.map(item => ({
     id: item.mail.id, workspace_id: item.mail.workspaceId, dispatch_version: item.mail.dispatchVersion, status: 'queued', campaign_id: item.mail.campaignId,
-    actor_key_id: item.mail.actorKeyId, sender: item.snapshot.from.toLowerCase(), mcp_allowed: item.mail.actorKeyId.startsWith('mcp_') && origins.get(mcpOrigin(item)) === true,
+    actor_key_id: item.mail.actorKeyId, sender: item.snapshot.from.toLowerCase(), sender_header: item.snapshot.mime && item.snapshot.senderHeader ? item.snapshot.senderHeader.toLowerCase() : null, mcp_allowed: item.mail.actorKeyId.startsWith('mcp_') && origins.get(mcpOrigin(item)) === true,
     feedback_topic: item.owner.feedbackTopic, binding:item.review?.draft.binding ?? item.mail.snapshot.binding, destinations: [...item.snapshot.to, ...item.snapshot.cc, ...item.snapshot.bcc].map(email => email.toLowerCase()),
     hosted:!!item.owner.tenantName,marketing: item.snapshot.kind === 'marketing', notice: item.review?.draft.requiredNotice === true,
     // The topic it is about (src/audience/topics.ts): a campaign's, frozen in its review, or a marketing send's own.
@@ -422,7 +422,7 @@ export async function claimGroup(runtime: Runtime, prepared: Prepared[], origins
     event_id: rowId('event'), external_id: `attempt-start:${item.mail.id}:${item.mail.dispatchVersion}`, attempt: item.mail.dispatchVersion + 1,
   }));
   const rows = sql`SELECT * FROM jsonb_to_recordset(${JSON.stringify(input)}::jsonb)
-        AS x(id text, workspace_id text, dispatch_version int, status text, campaign_id text, actor_key_id text, sender text, mcp_allowed boolean, hosted boolean, feedback_topic text, binding jsonb, destinations jsonb, marketing boolean, notice boolean, topic_id text, held_stream boolean, reply_authors jsonb, snapshot jsonb, token_hash text, token_email text, token_page text, event_id text, external_id text, attempt int)`;
+        AS x(id text, workspace_id text, dispatch_version int, status text, campaign_id text, actor_key_id text, sender text, sender_header text, mcp_allowed boolean, hosted boolean, feedback_topic text, binding jsonb, destinations jsonb, marketing boolean, notice boolean, topic_id text, held_stream boolean, reply_authors jsonb, snapshot jsonb, token_hash text, token_email text, token_page text, event_id text, external_id text, attempt int)`;
   // Every row lock the claim takes is on a row reached from `input`, so setting lock_timeout while input is read bounds
   // every wait: a claim waits at most CLAIM_LOCK_MS for another transaction (55P03), then gives its group back. The
   // previous value comes back once `claimed` has run, which only matters inside an outer transaction (tests).
@@ -447,6 +447,10 @@ export function forwardStillAllowed(runtime: Pick<Runtime, 'config'>, x: SQL) {
     WHERE f.email_id=${x}.id AND f.workspace_id=${x}.workspace_id AND ${x}.actor_key_id='forward:'||f.endpoint AND h.type='forward'
     AND ${dmarcForwardableSql(sql`m.verdicts->>'dmarc'`, sql`m.ses_message_id`)}
     AND h.verified AND h.declined_at IS NULL AND NOT h.paused AND NOT h.reconfirm
+    AND NOT EXISTS(SELECT FROM jsonb_array_elements_text(${x}.destinations) dest_addr
+      JOIN mail_forward_declines fd ON fd.workspace_id=f.workspace_id
+        AND fd.address_hash=encode(sha256(convert_to(lower(dest_addr),'UTF8')),'hex')
+      WHERE fd.declined_at > now() - interval '30 days')
     AND mail_key_grant_allows(f.workspace_id,f.endpoint,'endpoint',${receivingPolicy(runtime.config)}::jsonb)
     AND NOT EXISTS(SELECT FROM jsonb_array_elements_text(f.grants) gid WHERE NOT mail_receiving_grant(f.workspace_id,gid,${receivingPolicy(runtime.config)}::jsonb))
     FOR SHARE OF f, h, m)`;
@@ -503,12 +507,19 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
           -- Reply through forwards (mailbox/relay/). A relayed reply goes out only while the workspace's switch and the
           -- forward's own are still on and the forward is one its recipient allows and nobody paused: turning either off
           -- stops what is queued too. A setup test or a notice to the forward's recipient needs only the forward itself.
-          WHEN starts_with(x.actor_key_id,'relay:') THEN x.campaign_id IS NULL AND EXISTS (SELECT FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id
-            WHERE h.workspace_id=x.workspace_id AND h.id=substr(x.actor_key_id,7) AND h.type='forward' AND h.verified AND h.declined_at IS NULL AND NOT h.paused
+          WHEN starts_with(x.actor_key_id,'relay:') THEN x.campaign_id IS NULL AND EXISTS (
+            SELECT FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id
+              JOIN mail_relay_replies rr ON rr.workspace_id=h.workspace_id AND rr.email_id=x.id
+              JOIN mail_forward_copies fc ON fc.workspace_id=rr.workspace_id AND fc.copy_id=rr.copy_id
+            WHERE h.workspace_id=x.workspace_id AND h.id=substr(x.actor_key_id,7) AND h.type='forward' AND h.verified AND h.declined_at IS NULL AND NOT h.paused AND NOT h.reconfirm
               AND ws.relay_replies_enabled AND h.relay_replies_enabled AND h.relay_replies_status='on'
-              AND mail_key_grant_allows(h.workspace_id,h.id,'endpoint',${receivingPolicy(runtime.config)}::jsonb) FOR SHARE OF h)
-          WHEN starts_with(x.actor_key_id,'relay-note:') THEN x.campaign_id IS NULL AND EXISTS (SELECT FROM mailbox_webhooks h
-            WHERE h.workspace_id=x.workspace_id AND h.id=substr(x.actor_key_id,12) AND h.type='forward' AND h.verified AND h.declined_at IS NULL FOR SHARE OF h)
+              AND jsonb_typeof(fc.snapshot->'grants')='array'
+              AND mail_key_grant_allows(h.workspace_id,h.id,'endpoint',${receivingPolicy(runtime.config)}::jsonb)
+              AND NOT EXISTS (SELECT FROM jsonb_array_elements(CASE WHEN jsonb_typeof(fc.snapshot->'grants')='array' THEN fc.snapshot->'grants' ELSE '[]'::jsonb END) g
+                WHERE jsonb_typeof(g)<>'string' OR g #>> '{}'='' OR NOT mail_receiving_grant(rr.workspace_id,g #>> '{}',${receivingPolicy(runtime.config)}::jsonb))
+              FOR SHARE OF h, ws, rr, fc)
+          WHEN starts_with(x.actor_key_id,'relay-note:') THEN x.campaign_id IS NULL AND EXISTS (SELECT FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id
+            WHERE h.workspace_id=x.workspace_id AND h.id=substr(x.actor_key_id,12) AND h.type='forward' AND h.verified AND h.declined_at IS NULL AND ws.relay_replies_enabled FOR SHARE OF h, ws)
           -- An owner notice (sendSystemEmail): only from the configured platform workspace, about a committed standing event.
           WHEN starts_with(x.actor_key_id, 'standing:') THEN x.campaign_id IS NULL AND x.workspace_id=${runtime.config.platformDomainWorkspace ?? null}::text
             AND EXISTS (SELECT FROM standing_events s WHERE s.id=substr(x.actor_key_id,10))
@@ -526,13 +537,33 @@ function claimCtes(runtime: Runtime, region: string, input: SQL) {
             JOIN mailbox_addresses addr ON addr.workspace_id=a.w AND addr.mailbox_id=a.b AND addr.address=x.sender FOR SHARE OF addr)
           WHEN starts_with(x.actor_key_id, 'mbk_') THEN EXISTS (
             SELECT 1 FROM mailbox_keys k JOIN mailbox_addresses b ON b.workspace_id = k.workspace_id AND b.address = x.sender
+              JOIN mailboxes mb ON mb.workspace_id = b.workspace_id AND mb.id = b.mailbox_id
             WHERE k.workspace_id = x.workspace_id AND k.id = x.actor_key_id AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now()) AND k.permissions ? 'send'
               AND mail_key_grant_allows(k.workspace_id,k.id,'key',${receivingPolicy(runtime.config)}::jsonb)
-              AND (k.mailbox_ids IS NULL OR k.mailbox_ids ? b.mailbox_id) FOR SHARE OF k, b)
+              AND (k.mailbox_ids IS NULL OR k.mailbox_ids ? b.mailbox_id)
+              AND (mb.expires_at IS NULL OR mb.expires_at > now()) AND (mb.delete_after IS NULL OR mb.delete_after > now())
+              AND coalesce((mb.send_limits->>'perHour')::numeric, 1) > 0 AND coalesce((mb.send_limits->>'perDay')::numeric, 1) > 0
+              AND coalesce((mb.send_limits->>'perRecipientPerHour')::numeric, 1) > 0
+              AND (coalesce((mb.send_limits->>'perThreadPer10Minutes')::numeric, 1) > 0 OR NOT EXISTS (
+                SELECT 1 FROM sending_emails se WHERE se.workspace_id = x.workspace_id AND se.id = x.id
+                  AND (se.snapshot ? 'replyAuthors' OR se.snapshot ? 'threadId' OR EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(se.snapshot->'headers')='array' THEN se.snapshot->'headers' ELSE '[]'::jsonb END) hdr
+                    WHERE lower(hdr->>'Name') = 'in-reply-to'))))
+              AND (x.sender_header IS NULL OR EXISTS (SELECT 1 FROM mailbox_addresses sb
+                JOIN mailboxes smb ON smb.workspace_id = sb.workspace_id AND smb.id = sb.mailbox_id
+                WHERE sb.workspace_id = k.workspace_id AND sb.address = x.sender_header AND (k.mailbox_ids IS NULL OR k.mailbox_ids ? sb.mailbox_id)
+                  AND (smb.expires_at IS NULL OR smb.expires_at > now()) AND (smb.delete_after IS NULL OR smb.delete_after > now())
+                  AND coalesce((smb.send_limits->>'perHour')::numeric, 1) > 0 AND coalesce((smb.send_limits->>'perDay')::numeric, 1) > 0
+                  AND coalesce((smb.send_limits->>'perRecipientPerHour')::numeric, 1) > 0
+                FOR SHARE OF sb, smb))
+              FOR SHARE OF k, b, mb)
           ELSE EXISTS (SELECT 1 FROM key_state k WHERE k.workspace_id = x.workspace_id AND k.id = x.actor_key_id
-            AND (k.permissions ? 'manage' OR k.permissions ? 'send') AND (k.domains = '[]'::jsonb OR EXISTS (
+            AND (k.permissions ? 'manage' OR k.permissions ? 'send') AND (k.domains = '[]'::jsonb OR (EXISTS (
               SELECT 1 FROM jsonb_array_elements_text(k.domains) d WHERE split_part(x.sender, '@', 2) = lower(d.value)
-                OR right(split_part(x.sender, '@', 2), length(d.value) + 1) = '.' || lower(d.value)))) END
+                OR right(split_part(x.sender, '@', 2), length(d.value) + 1) = '.' || lower(d.value))
+              AND (x.sender_header IS NULL OR EXISTS (
+                SELECT 1 FROM jsonb_array_elements_text(k.domains) d WHERE split_part(x.sender_header, '@', 2) = lower(d.value)
+                  OR right(split_part(x.sender_header, '@', 2), length(d.value) + 1) = '.' || lower(d.value)))))) END
           AS origin_ok,
         ${runtime.config.multiTenant ? sql`CASE WHEN x.binding IS NULL THEN ${verifiedClaim(sql`x.workspace_id`, sql`${region}`, sql`split_part(x.sender, '@', 2)`)} ELSE EXISTS (
           SELECT 1 FROM pinned_routes r WHERE r.workspace_id=x.workspace_id AND r.host=split_part(x.sender,'@',2) AND r.region=${region} AND r.verified AND r.binding=x.binding

@@ -265,7 +265,7 @@ function ByHand({ from, lead, onCreated }: { from: string | null; lead: boolean;
     <div className="onb-key">
       <div className="onboarding-slot onb-key__slot">
         <span data-active={!secret || undefined} aria-hidden={secret ? true : undefined}>
-          <Button variant={lead ? 'primary' : undefined} loading={create.isPending} tabIndex={secret ? -1 : undefined} data-analytics="onboarding/start/key" onClick={() => create.mutate({ name: 'First API key', permissions: ['send'], domains: [] }, { onSuccess: onCreated })}>Create API key</Button>
+          <Button variant={lead ? 'primary' : undefined} loading={create.isPending} tabIndex={secret ? -1 : undefined} data-analytics="onboarding/start/key" onClick={() => create.mutate({ name: 'First API key', permissions: ['read', 'send'], domains: [] }, { onSuccess: onCreated })}>Create API key</Button>
         </span>
         <span className="ui-secret onb-key__secret" data-active={secret ? true : undefined} aria-hidden={secret ? undefined : true}>
           <SecretCode>{secret ?? ''}</SecretCode>{secret && <CopyButton value={secret} label="Copy API key" />}

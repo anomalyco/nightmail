@@ -128,7 +128,7 @@ export const guides: Guide[] = [
       </Section>
       {/* Keep aligned with docs/receiving.md; OpenAPI links to #privacy-when-replying-from-a-forwarded-address. */}
       <Section title="Privacy when replying from a forwarded address">
-        <p>With reply forwarding on (<Link to="/docs/api/setEndpointReplyForwarding">setEndpointReplyForwarding</Link>, operator-enabled workspaces), replies relay from the business address. Strict hiding of your personal address is not guaranteed.</p>
+        <p>With reply forwarding on (<Link to="/docs/api/setEndpointReplyForwarding">setEndpointReplyForwarding</Link>), replies relay from the business address. Strict hiding of your personal address is not guaranteed.</p>
         <Table head={['Part', 'Relayed reply']} rows={[
           ['From', <>Business address; mailbox display name or local part (<code>support</code>).</>],
           ['Headers', <>Rebuilt (original <code>In-Reply-To</code> / <code>References</code>, SES <code>Message-ID</code>). No mail-app headers copied.</>],

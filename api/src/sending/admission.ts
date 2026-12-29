@@ -28,8 +28,9 @@ import { RAMP } from '../standing-model.js';
 export type Stage = 'send' | 'launch' | 'reserve' | 'release' | 'prepare';
 /** One message as admission sees it. `invalid` and `oversize` are TypeScript's own findings, reported after every rule. */
 export type AdmissionMail = { host: string; region?: string; kind: 'transactional' | 'marketing'; attachments: string[]; bodyBytes: number; duplicate?: boolean; invalid?: boolean; oversize?: boolean;
-  /** A built-in domain's mail (builtin-domain.ts): every recipient, lowercased, for its send scope and caps. */
-  recipients?: string[] };
+  /** A built-in domain's mail (builtin-domain.ts): every recipient, lowercased, for its send scope and caps, plus
+   *  optional Reply-To addresses and caller-supplied custom header names for send_admission's backstop. */
+  recipients?: string[]; replyTo?: string[]; headers?: string[] };
 export type AdmittedAsset = { id: string; size: number; contentId: string | null; contentType: string };
 export type Admitted = { allowed: true; mails: { region: string; binding: SendingBinding | null; connection: ReadyConnection | null }[]; billing: BillingGate | null; assets: AdmittedAsset[]; shared: boolean };
 export type Released = { allowed: true; hostedLeft: number | null; nextChangeAt: string | null; billing: { enforced: boolean; freeSentLeft: number; affordable: number; availableUc: string } | null;

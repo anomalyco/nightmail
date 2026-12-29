@@ -60,7 +60,7 @@ export function NewInboxDialog({ open, onOpenChange }: { open: boolean; onOpenCh
   useEffect(() => { if (open) setType(noHost ? 'sandbox' : 'ephemeral') }, [open, noHost])
   async function submit(event: FormEvent) {
     event.preventDefault()
-    try { await create.mutateAsync({ type, ...(type === 'ephemeral' ? { domain: host || hosts[0] } : {}), ...(name.trim() ? { name: name.trim() } : {}), ttlSeconds: Number(lifetime), ...(type === 'ephemeral' && replies ? { send: { enabled: true } } : {}), ...(withKey ? { credential: { name: `${name.trim() || 'Agent inbox'} key`.slice(0, 100), permissions: ['read', ...(organize ? ['modify' as const] : []), ...(replies && type === 'ephemeral' ? ['send' as const] : [])] } } : {}) }) } catch { /* Shown in the form. */ }
+    try { await create.mutateAsync({ type, ...(type === 'ephemeral' ? { domain: host || hosts[0] } : {}), ...(name.trim() ? { name: name.trim() } : {}), ttlSeconds: Number(lifetime), ...(type === 'ephemeral' ? { send: { enabled: replies } } : {}), ...(withKey ? { credential: { name: `${name.trim() || 'Agent inbox'} key`.slice(0, 100), permissions: ['read', ...(organize ? ['modify' as const] : []), ...(replies && type === 'ephemeral' ? ['send' as const] : [])] } } : {}) }) } catch { /* Shown in the form. */ }
   }
   const close = () => onOpenChange(false)
   // Created: the address, its key (shown once) already set up for each MCP client, so nothing more has to be minted.

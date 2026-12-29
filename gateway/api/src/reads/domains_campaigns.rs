@@ -1407,9 +1407,9 @@ fn builtin_json(
     let mut dns = Vec::new();
     link_record(&mut dns, domain, settings, links)?;
     let members = settings.builtin_scope == "members";
-    let (per_day, per_minute) = if members { (10, 3) } else { (100, 10) };
+    let (per_day, per_minute) = if members { (50, 10) } else { (100, 10) };
     let summary = if members {
-        "For now, built-in domains send only to your workspace members’ own sign-in addresses, up to 10 a day (3 a minute), and only plain transactional mail: no Reply-To elsewhere, custom headers, attachments, stored templates, scheduling, marketing or campaigns. Add your own domain to email anyone and to use them."
+        "For now, built-in domains send only to your workspace members’ own sign-in addresses, up to 50 a day (10 a minute), and only plain transactional mail: no Reply-To elsewhere, custom headers, attachments, stored templates, scheduling, marketing or campaigns. Add your own domain to email anyone and to use them."
     } else {
         "Built-in domains send plain transactional mail: no Reply-To elsewhere, custom headers, attachments, stored templates, scheduling, marketing or campaigns, up to 100 recipients a day (10 a minute). Add your own domain to use them."
     };

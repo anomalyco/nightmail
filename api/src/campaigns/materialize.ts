@@ -3,6 +3,7 @@ import { Buffer } from 'node:buffer';
 import { digest } from '../core/http.js';
 import type { Runtime, Actor, DbExecutor } from '../core/types.js';
 import { redactCapabilityText, ApiError } from '../core/errors.js';
+import { sealCapabilities, sealStopTokens } from '../core/capabilities.js';
 import { isSimulatedSes } from '../core/ses.js';
 import { log } from '../log.js';
 import { JobDeferred } from '../core/jobs.js';
@@ -36,19 +37,24 @@ export async function visibleEmailContent(runtime: Runtime,a: Actor,row: typeof 
       visibleAttachments = s.attachments.filter(id => owned.has(id));
     }
   }
-  // Raw MIME can hide tokens inside encodings/folding; only managers receive that opaque content, and nobody a sealed notice's.
-  return EmailContent.parse({ untrustedContent, ...await visibleParts(s, !!row.snapshot.sealed, manage), raw: manage && !row.snapshot.sealed ? s.raw ?? s.mime ?? null : null, attachments: visibleAttachments, render: s.template?.render ?? 'direct', templateName: s.template?.name ?? null, simulated: row.simulated });
+  const sealed = !!row.snapshot.sealed || row.actorKeyId.startsWith('forward:');
+  // Raw MIME can hide tokens inside encodings/folding; only managers receive that opaque content, and nobody a sealed message's.
+  return EmailContent.parse({ untrustedContent, ...await visibleParts(s, sealed, manage), raw: manage && !sealed ? s.raw ?? s.mime ?? null : null, attachments: visibleAttachments, render: s.template?.render ?? 'direct', templateName: s.template?.name ?? null, simulated: row.simulated });
 }
 /**
  * The subject, HTML and text of a stored email as a reader sees them, wherever mail is read (here, and the support
- * platform's reads, src/support/routes.ts). Sealed notices (forward confirmations, sign-in links) carry a capability meant
- * only for the recipient: withheld from every reader. App-owned capabilities (src/core/capabilities.ts) are redacted for a
- * reader without manage; this is not a general sanitizer for transactional bearer links.
+ * platform's reads, src/support/routes.ts). Sealed mail (forward confirmations and stop links, sign-in links) carries a capability meant
+ * only for the recipient: withheld from every reader, and forward stop tokens are always withheld (including on older
+ * unsealed forwards). App-owned capabilities (src/core/capabilities.ts) are redacted for a reader without manage; this
+ * is not a general sanitizer for transactional bearer links.
  */
 export async function visibleParts(parts: { subject?: string | null; html?: string | null; text?: string | null }, sealed: boolean, manage: boolean) {
-  const seal = sealed ? (await import('../mailbox/send.js')).sealCapabilities : (value: string) => value;
-  const visible = (value: string | null | undefined) => value == null ? null : manage ? value : redactCapabilityText(value);
-  return { subject: visible(parts.subject), html: visible(parts.html == null ? null : seal(parts.html)), text: visible(parts.text == null ? null : seal(parts.text)) };
+  const show = (value: string | null | undefined, isBody: boolean) => {
+    if (value == null) return null;
+    if (sealed && isBody) return manage ? sealCapabilities(value) : redactCapabilityText(sealCapabilities(value));
+    return manage ? sealStopTokens(value) : redactCapabilityText(value);
+  };
+  return { subject: show(parts.subject, false), html: show(parts.html, true), text: show(parts.text, true) };
 }
 export async function recipientChunk(db: DbExecutor, reviewId: string, cursor: number, limit = CAMPAIGN_PREPARE_ROWS) {
   const result = await db.execute<{ ordinal: number; recipient: ReviewedRecipient; content_hash: string | null; subject: string | null; snapshot_bytes: number | null; recipient_bytes: number; screen_rejected: boolean }>(sql`

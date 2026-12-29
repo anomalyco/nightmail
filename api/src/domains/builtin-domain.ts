@@ -215,7 +215,11 @@ async function builtinReputation(db: DbExecutor, parent: string): Promise<Worksp
       SELECT greatest(now()-make_interval(hours=>${BUILTIN_BREAKER.windowHours}),coalesce(reset_at,'-infinity')) AS since FROM builtin_parent WHERE name=${parent}
     ), mail AS MATERIALIZED (
       SELECT b.workspace_id,b.revoked_at IS NOT NULL AS revoked,e.id,e.recipients,e.complained
-      FROM p CROSS JOIN builtin_domains b CROSS JOIN LATERAL (SELECT e.id,(e.status='complained' OR e.event_outcomes & 8 <> 0) AS complained,
+      FROM p CROSS JOIN builtin_domains b CROSS JOIN LATERAL (SELECT e.id,((e.status='complained' OR e.event_outcomes & 8 <> 0) AND (
+            NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(e.to_addresses||e.cc_addresses||e.bcc_addresses) x WHERE lower(x) LIKE '%@simulator.amazonses.com')
+            OR NOT EXISTS (SELECT 1 FROM sending_email_events v WHERE v.workspace_id=e.workspace_id AND v.email_id=e.id AND v.type='complaint' AND NOT v.simulated)
+            OR EXISTS (SELECT 1 FROM sending_email_events v WHERE v.workspace_id=e.workspace_id AND v.email_id=e.id AND v.type='complaint' AND NOT v.simulated AND (v.recipient_hashes IS NULL OR cardinality(v.recipient_hashes)>0))
+          )) AS complained,
           (SELECT count(*) FROM jsonb_array_elements_text(e.to_addresses||e.cc_addresses||e.bcc_addresses) x WHERE lower(x) NOT LIKE '%@simulator.amazonses.com')::int AS recipients
         FROM sending_emails e WHERE e.workspace_id=b.workspace_id AND ((reverse(lower(split_part(e.from_address,'@',2)))||'.') COLLATE "C")=((reverse(b.name)||'.') COLLATE "C")
           AND e.created_at>p.since AND NOT e.simulated AND (e.provider_id IS NOT NULL OR e.event_outcomes & 1 <> 0)) e
@@ -627,16 +631,27 @@ export async function assertBuiltinStillSends(runtime: Runtime, db: DbExecutor, 
  * verified sign-in addresses, naming each such recipient (error.details[].notMembers; a batch: with its index) and the next
  * step. Nothing is read for a send from any other domain, or while the built-in domain sends to anyone.
  */
+const isSimulatorAddress = (r: string) => { const low = r.toLowerCase(); return low.indexOf('@') > 0 && low.endsWith('@simulator.amazonses.com'); };
 export async function assertBuiltinRecipients(runtime: Runtime, db: DbExecutor, workspaceId: string, mails: { from: string; recipients: string[] }[], batch = false, reply?: BuiltinReply): Promise<{ replyGranted: boolean }> {
   const none = { replyGranted: false };
-  if (runtime.config.builtinScope !== 'members') return none;
   const sent = mails.map((m, index) => ({ index, host: m.from.split('@')[1]!.toLowerCase(), recipients: m.recipients })).filter(m => isBuiltinHost(runtime.config, m.host));
   if (!sent.length) return none;
+  // Simulator tests must stay in their own message (send_admission enforces this too) so a synthetic simulator
+  // complaint cannot share a message-level complaint outcome with a real recipient on the shared built-in parent.
+  const mixed = sent.map(m => ({ index: m.index, host: m.host, simulators: [...new Set(m.recipients.filter(isSimulatorAddress))], hasReal: m.recipients.some(r => !isSimulatorAddress(r)) }))
+    .filter(m => m.simulators.length > 0 && m.hasReal);
+  if (mixed.length) {
+    const first = mixed[0]!;
+    const error = new ApiError(422, 'BUILTIN_DOMAIN_RECIPIENT', `${first.host} can’t send one email to both Amazon SES mailbox simulator addresses (@simulator.amazonses.com) and real recipients. Send simulator tests in a separate email.`, batch ? `emails.${first.index}.to` : 'to');
+    error.details = mixed.map(m => ({ ...(batch ? { index: m.index } : {}), notMembers: m.simulators, ...BUILTIN_RECIPIENT_HINT }));
+    throw error;
+  }
+  if (runtime.config.builtinScope !== 'members') return none;
   const all = [...new Set(sent.flatMap(m => m.recipients.map(r => r.toLowerCase())))];
   const { rows: [row] } = await db.execute<{ members: string[] }>(sql`SELECT ARRAY(SELECT DISTINCT lower(u.email) FROM workspace_members wm JOIN nightmail_users u ON u.id=wm.user_id
     WHERE wm.workspace_id=${workspaceId} AND u.email_verified AND lower(u.email)=ANY(${sql.param(all)}::text[])) AS members`);
   const members = new Set(row?.members ?? []);
-  const found = sent.map(m => ({ index: m.index, host: m.host, notMembers: [...new Set(m.recipients.filter(r => !members.has(r.toLowerCase())))] })).filter(m => m.notMembers.length);
+  const found = sent.map(m => ({ index: m.index, host: m.host, notMembers: [...new Set(m.recipients.filter(r => !isSimulatorAddress(r) && !members.has(r.toLowerCase())))] })).filter(m => m.notMembers.length);
   if (!found.length) return none;
   // The one exception (off unless NIGHTMAIL_BUILTIN_REPLIES): a thread reply to the sender of the message it answers.
   const refused = reply && runtime.config.builtinReplies && !batch && mails.length === 1 ? await builtinReplyException(runtime, db, workspaceId, mails[0]!.recipients, reply, sent[0]!.host) : null;

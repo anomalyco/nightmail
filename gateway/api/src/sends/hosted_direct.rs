@@ -2016,7 +2016,7 @@ fn builtin(code: &str, d: &Map<String, Value>, site: &RefusalSite<'_>) -> Option
     let host = words(d, "host").unwrap_or("This workspace\u{2019}s built-in domain");
     // SEND_LIMITS.builtin[config.builtinScope].
     let anyone = site.builtin_scope != "members";
-    let (per_minute, per_day) = if anyone { (10, 100) } else { (3, 10) };
+    let (per_minute, per_day) = if anyone { (10, 100) } else { (10, 50) };
     Some(match code {
         "BUILTIN_DOMAIN_RECIPIENT" => {
             let others: Vec<String> = match d.get("notMembers") {

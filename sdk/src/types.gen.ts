@@ -5346,7 +5346,7 @@ export type CreateEndpoint = {
      */
     from?: string;
     /**
-     * Skip the emailed confirmation. true: only for an address on a domain this workspace has verified, refused anywhere else. auto: skipped where that applies, and the recipient emailed everywhere else; confirmation in the answer says which happened.
+     * Skip the emailed confirmation. true: only for an address on a domain this workspace has verified, or the calling user’s own recently proven sign-in mailbox (not GitHub-only or declined); refused anywhere else. auto (default): skipped where that applies, and the recipient emailed everywhere else; false: always email a confirmation link. confirmation in the answer says which happened.
      */
     preverify?: boolean | 'auto';
     /**
@@ -5693,7 +5693,7 @@ export type Inbox = {
          */
         perDay: number;
         /**
-         * An inbox key only replies, to people who wrote to the inbox. A workspace owner or admin, or an unrestricted manage key, can also start threads from a persistent inbox created with send.enabled.
+         * An inbox key only replies, to people who wrote to the inbox. A workspace owner or admin, or an unrestricted manage key, can also start threads from a persistent inbox with send.enabled.
          */
         replyOnly: true;
     };
@@ -5727,6 +5727,32 @@ export type CreatedInbox = Inbox & {
          */
         permissions: Array<'read' | 'modify' | 'send'>;
         expiresAt: string | null;
+    };
+    /**
+     * Present when a persistent inbox is created on a receiving host whose MX record is not active yet.
+     */
+    receiving?: {
+        /**
+         * The domain the inbox is on.
+         */
+        domainId: string;
+        /**
+         * Where the inbox receives.
+         */
+        host: string;
+        /**
+         * The host’s receiving status now; mail arrives once its MX record is active.
+         */
+        status: 'waiting_for_mx' | 'provisioning';
+        /**
+         * The MX record to publish at the host.
+         */
+        dns: Array<{
+            type: 'MX';
+            name: string;
+            value: string;
+            priority: number;
+        }>;
     };
 };
 
@@ -6310,6 +6336,10 @@ export type CreateInboundAddress = {
      * Hold received mail without a DMARC pass for its From domain: it is stored with the unverified label and does not emit message.received.
      */
     requireDmarc?: boolean;
+    /**
+     * Permanent addresses only: claim earlier unrouted mail (kept 30 days) matching the address, its aliases or its rules. Set false to start without backfilling earlier unrouted mail.
+     */
+    claimUnrouted?: boolean;
     flow?: CreateInboundAddressFlow;
 };
 
@@ -6344,7 +6374,7 @@ export type CreateInboundAddressFlow = {
          */
         address: string;
         /**
-         * As createEndpoint takes it: auto skips the confirmation only for an address on a domain this workspace has verified.
+         * As createEndpoint takes it: auto (default) skips the confirmation only for an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox.
          */
         preverify?: boolean | 'auto';
     };
@@ -6402,6 +6432,10 @@ export type UpdateInboundAddress = {
         perThreadPer10Minutes?: number;
     };
     requireDmarc?: boolean;
+    /**
+     * Claim earlier unrouted mail (kept 30 days) matching newly added aliases or rules. Defaults to true; set false to skip backfilling.
+     */
+    claimUnrouted?: boolean;
 };
 
 export type InboundAddressFlow = {
@@ -6456,7 +6490,7 @@ export type SetInboundAddressFlow = {
          */
         address: string;
         /**
-         * As createEndpoint takes it: auto skips the confirmation only for an address on a domain this workspace has verified.
+         * As createEndpoint takes it: auto (default) skips the confirmation only for an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox.
          */
         preverify?: boolean | 'auto';
     };
@@ -25115,7 +25149,7 @@ export type CreateInboxData = {
          */
         domain?: string;
         /**
-         * Admin REST only; provisioning keys and MCP must omit this. Default: 10 random characters, which nobody can guess.
+         * Workspace admin (or an MCP manage approval with receiving consent) only; provisioning keys and temporary agent tokens must omit this. Trimmed and lowercased. Default: 10 random characters, which nobody can guess.
          */
         localPart?: string | null;
         /**
@@ -25133,24 +25167,24 @@ export type CreateInboxData = {
          */
         clientId?: string;
         /**
-         * Optional delivery caps. Temporary inboxes default to 200 messages and 25 MiB; persistent inboxes have no default delivery cap. Held mail is stored and readable, never dropped.
+         * Optional delivery caps. Temporary and sandbox inboxes default to (and cap at) 200 messages and 25 MiB; persistent inboxes leave omitted fields uncapped (null) and allow up to 100,000,000 messages and 1 TiB. Held mail is stored and readable, never dropped.
          */
         limits?: {
             /**
-             * Messages delivered before new mail is held. At most 200.
+             * Messages delivered before new mail is held. Persistent inboxes: 1–100,000,000, or null for no cap (omitted is uncapped on create, unchanged on update). Ephemeral and sandbox inboxes: 1–200 (default 200).
              */
-            messages?: number;
+            messages?: number | null;
             /**
-             * Stored bytes before new mail is held. At most 25 MiB.
+             * Stored bytes before new mail is held. Persistent inboxes: 1–1,099,511,627,776 (1 TiB), or null for no cap (omitted is uncapped on create, unchanged on update). Ephemeral and sandbox inboxes: 1–26,214,400 (25 MiB, default 25 MiB).
              */
-            bytes?: number;
+            bytes?: number | null;
         };
         /**
          * Replies only go to people who wrote to this inbox, within the loop guards and the workspace’s sending limits. Sandbox inboxes never send.
          */
         send?: {
             /**
-             * Allow replies through POST /v1/inbound/threads/{threadId}/reply.
+             * Allow replies through POST /v1/inbound/threads/{threadId}/reply (and starting threads from a persistent inbox for a workspace admin). Defaults to true for persistent and ephemeral inboxes when the caller can send, and false for sandbox inboxes or keys without send permission.
              */
             enabled?: boolean;
             /**
@@ -25386,6 +25420,25 @@ export type UpdateInboxData = {
             [key: string]: unknown;
         };
         expiresAt?: string;
+        /**
+         * Workspace admin only (not temporary agent tokens): turn REST and MCP sending on or off for a persistent or ephemeral inbox. Sandbox inboxes cannot send. Does not disable SMTP app passwords on a persistent inbox; revoke the app password to stop mail-client sending.
+         */
+        send?: {
+            enabled: boolean;
+        };
+        /**
+         * Workspace admin only (not temporary agent tokens): update delivery caps. On persistent inboxes, pass null to clear a cap; omitted fields stay unchanged. Ephemeral and sandbox inboxes stay capped at 200 messages and 25 MiB.
+         */
+        limits?: {
+            /**
+             * Messages delivered before new mail is held. Persistent inboxes: 1–100,000,000, or null for no cap (omitted is uncapped on create, unchanged on update). Ephemeral and sandbox inboxes: 1–200 (default 200).
+             */
+            messages?: number | null;
+            /**
+             * Stored bytes before new mail is held. Persistent inboxes: 1–1,099,511,627,776 (1 TiB), or null for no cap (omitted is uncapped on create, unchanged on update). Ephemeral and sandbox inboxes: 1–26,214,400 (25 MiB, default 25 MiB).
+             */
+            bytes?: number | null;
+        };
     };
     path: {
         id: string;

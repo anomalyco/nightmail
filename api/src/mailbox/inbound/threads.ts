@@ -19,6 +19,7 @@ import { oneOf } from '../../domains/mail.js';
 import { accessibleMessages, EmailThread, liveBox, threadBlock, threadView, visibleLinks, type Filter, type RawThread } from './thread-view.js';
 import { replyText } from '../store.js';
 import { displayText, safeMailText } from '../inboxes/content.js';
+import { sealStopTokens } from '../../core/capabilities.js';
 import { boundedHtmlFragment } from '../../sending/bounded-html.js';
 import { archiveMailboxFiles, sendFromMailbox, finishMailboxArchive, prescreenMailboxSend, screensMailboxSend, type OutgoingMessage } from '../send.js';
 import type { Prescreen } from '../../sending/front-door.js';
@@ -225,7 +226,7 @@ async function threadPage(db: DbExecutor, value: MailboxAccess, filter: Filter, 
         JOIN mail_messages m ON m.id=detail.latest_id ORDER BY threads.last_at DESC, threads.id DESC`);
   }
   const last = rows.rows[options.limit - 1];
-  return { data: rows.rows.slice(0, options.limit).map(row => ({ id: row.id, subject: displayText(row.subject), snippet: displayText(row.snippet), from: { name: row.from_name === null ? null : displayText(row.from_name), address: row.from_address }, lastMessageAt: timestamp(row.at), addressIds: row.address_ids, messageCount: row.message_count })),
+  return { data: rows.rows.slice(0, options.limit).map(row => ({ id: row.id, subject: sealStopTokens(displayText(row.subject)), snippet: sealStopTokens(displayText(row.snippet)), from: { name: row.from_name === null ? null : displayText(row.from_name), address: row.from_address }, lastMessageAt: timestamp(row.at), addressIds: row.address_ids, messageCount: row.message_count })),
     nextCursor: rows.rows.length > options.limit && last ? encodeCursor(last.at, last.id) : null };
 }
 
@@ -248,19 +249,20 @@ function publicVerdicts(verdicts: Verdicts): Record<string, string | boolean> {
   return out;
 }
 function messageView(row: Pick<typeof messages.$inferSelect, Exclude<keyof typeof messageFields,'simulated'>> & {simulated?:boolean;verdicts?:Verdicts} & MessageCounts, addressIds: string[], read = true) {
-  const body = safeMailText(row.text, row.html);
+  // Withhold forward stop tokens (including in older stored rows and quoted replies) before extracting text or snippets.
+  const body = safeMailText(row.text == null ? null : sealStopTokens(row.text), row.html == null ? null : sealStopTokens(row.html));
   let hiddenContent = body.hiddenContent;
   const clean = (s: string) => { const out = displayText(s); if (out !== s) hiddenContent = true; return out; };
   const cleanAddress = <T extends { name: string | null; address: string }>(a: T) => ({ ...a, name: a.name === null ? null : clean(a.name) });
   const reply = replyText(body.text);
   // Recompute snippet from safe body text for HTML-only rows so rows stored before safeMailText never leak hidden HTML.
-  const snippet = row.text == null && row.html != null ? reply.replace(/\s+/g, ' ').trim().slice(0, 200) : clean(row.snippet);
+  const snippet = row.text == null && row.html != null ? reply.replace(/\s+/g, ' ').trim().slice(0, 200) : sealStopTokens(clean(row.snippet));
   const toCount = Math.max(row.to.length, row.toCount ?? row.verdicts?.toCount ?? 0);
   const ccCount = Math.max(row.cc.length, row.ccCount ?? row.verdicts?.ccCount ?? 0);
   const replyToCount = Math.max(row.replyTo.length, row.replyToCount ?? row.verdicts?.replyToCount ?? 0);
   const referencesCount = Math.max(row.references.length, row.referencesCount ?? row.verdicts?.referencesCount ?? 0);
   return { simulated:row.simulated??row.verdicts?.simulated??false,id: row.id, threadId: row.threadId, addressIds, direction: row.direction, status: row.status, read, errorCode:row.errorCode, suppressionReason:row.suppressionReason,
-    from: { name: row.fromName === null ? null : clean(row.fromName), address: row.fromAddress }, to: row.to.map(cleanAddress), toCount, cc: row.cc.map(cleanAddress), ccCount, replyTo: row.replyTo.map(cleanAddress), replyToCount, subject: clean(row.subject), snippet,
+    from: { name: row.fromName === null ? null : clean(row.fromName), address: row.fromAddress }, to: row.to.map(cleanAddress), toCount, cc: row.cc.map(cleanAddress), ccCount, replyTo: row.replyTo.map(cleanAddress), replyToCount, subject: sealStopTokens(clean(row.subject)), snippet,
     text: body.text, replyText: reply, receivedAt: timestamp(row.receivedAt), bodyTruncated: row.bodyTruncated, hiddenContent, attachmentCount: row.attachmentCount,
     emailId: row.sendingEmailId, messageId: row.messageId, inReplyTo: row.inReplyTo, references: row.references, referencesCount };
 }
@@ -475,7 +477,7 @@ export function registerInboundThreadReads(app: App, access: (c: Ctx, permission
         at: r.at,
         item: {
           simulated: r.simulated, id: r.id, threadId: r.thread_id, direction: r.direction, status: r.status, suppressionReason: r.suppression_reason,
-          subject: displayText(r.subject), snippet: displayText(r.snippet), receivedAt: timestamp(r.at), attachmentCount: r.attachment_count,
+          subject: sealStopTokens(displayText(r.subject)), snippet: sealStopTokens(displayText(r.snippet)), receivedAt: timestamp(r.at), attachmentCount: r.attachment_count,
           from: { name: r.from_name === null ? null : displayText(r.from_name), address: r.from_address }, addressIds: r.address_ids,
           ...(withDel ? { region: r.region ?? null, spam: r.spam ?? false, to: (r.to ?? []).map(a => ({ ...a, name: a.name === null ? null : displayText(a.name) })), toCount: r.to_count ?? 0, envelopeTo: r.envelope_to ?? [], envelopeToCount: r.envelope_to_count ?? 0, addresses: r.addresses ?? [] } : {}),
         },
@@ -492,7 +494,7 @@ export function registerInboundThreadReads(app: App, access: (c: Ctx, permission
     request: { params: z.object({ messageId: Id }), query: AddressFilter.extend({includeDelivery,includeAuthentication,includeHtml:z.enum(['true','false']).default('false'),includeThread}) }, responses: { 200: response(Message.extend({...DeliveryDetail.shape,thread:EmailThread.nullable().optional().describe('With includeThread=true: its conversation, as getEmailDetail shows it.'),authentication:Authentication.optional().describe('With includeAuthentication=true.'),automated:z.boolean().optional().describe('With includeAuthentication=true: an auto-reply, bounce, delivery report, or bulk or list mail. Never answer it automatically.'),html:z.string().nullable(),htmlTooComplex:z.boolean().describe(`With includeHtml=true: the HTML has more elements or deeper nesting than ${productName} parses (20,000 nodes, 256 levels deep). It is returned as stored; prefer text to rendering it.`),attachments:z.array(Attachment)}).openapi('InboundMessageDetail')), ...errors } }), async c => {
     const q=c.req.valid('query'),v=messageScope(c,q.includeDelivery),id=c.req.valid('param').messageId;
     // The same bounded parse every other reader of stored HTML uses; the body itself is returned as stored.
-    const body=(html:string|null)=>q.includeHtml==='true'&&html?{html,htmlTooComplex:!boundedHtmlFragment(html,'document')}:{html:null,htmlTooComplex:false};
+    const body=(html:string|null)=>q.includeHtml==='true'&&html?{html:sealStopTokens(html),htmlTooComplex:!boundedHtmlFragment(html,'document')}:{html:null,htmlTooComplex:false};
     const auth=(row:{verdicts:Verdicts|null;automated:boolean})=>q.includeAuthentication==='true'?authenticationView(row):{};
     // Its conversation, in the same statement. The emails that joined it by replying are ordinary sends: a workspace
     // credential reads them, an address or inbox key doesn't.

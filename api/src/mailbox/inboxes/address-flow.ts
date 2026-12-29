@@ -7,7 +7,7 @@ import { sql } from 'drizzle-orm';
 import { ApiError, errors } from '../../core/errors.js';
 import { json, response, security } from '../../core/http.js';
 import { receivingAdmin } from '../../core/access.js';
-import type { App, Ctx, DbExecutor } from '../../core/types.js';
+import type { App, Ctx, DbExecutor, Runtime } from '../../core/types.js';
 import { recordAudit } from '../../auth/audit.js';
 import { lockMailboxLane } from '../store.js';
 import { InboundAddressId } from '../inbound/threads.js';
@@ -15,7 +15,7 @@ import { RitualConfig, type Config } from '../../rituals/pipeline.js';
 import { ritualRecipes, type RecipeParams } from '../../ritual-schema.js';
 import { checkVersion, currentVersion, listRoutes, makeRoute, MailRoute, routeFor, RouteFields, save as saveRoutes, type Route } from '../routing.js';
 import { apply as applyRecipe, current as currentRules, freeKey, holdReceiving, RecipeInputParams, save as saveRules, targetRows } from '../../rituals/routes.js';
-import { canAsk, createEndpointRecord, Endpoint, endpointRowOf, endpointView } from '../../webhooks/endpoints.js';
+import { canAsk, createEndpointRecord, Endpoint, endpointRowOf, endpointView, precheckForwardDomain, type ForwardDomainPrecheck } from '../../webhooks/endpoints.js';
 import { legacyWebhookFormat } from '../../brand.js';
 import { rolledBack } from '../../core/idempotency.js';
 
@@ -39,7 +39,7 @@ const NewEndpoints = z.array(z.object({
 const NewForward = z.object({
   name: RuleKey.describe('Endpoint name, unique in the workspace across every type.'),
   address: z.email().max(254).toLowerCase().describe('Recipient. They confirm with an emailed link, sent from the new address when it can send it (else as createEndpoint picks one), unless preverify applies.'),
-  preverify: z.union([z.boolean(), z.literal('auto')]).default(false).describe('As createEndpoint takes it: auto skips the confirmation only for an address on a domain this workspace has verified.'),
+  preverify: z.union([z.boolean(), z.literal('auto')]).default('auto').describe('As createEndpoint takes it: auto (default) skips the confirmation only for an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox.'),
 }).strict();
 /** createInboundAddress's flow: the same change for the address it creates. */
 export const CreateFlow = z.object({
@@ -114,12 +114,16 @@ async function nextRules(tx: DbExecutor, c: Ctx, w: string, config: Config, box:
   return { config: await forget(await applyRecipe(moved, tx, c, w, copy, split.recipe, split.params, here.map(a => a.target), prev.enabled)), rule: copy, action: 'ritual.recipe' };
 }
 
+/** Pre-checks an inline flow forward's external domain ownership (Hosted NS delegation or live self-hosted SES) outside the write transaction. */
+export const precheckFlowForward = (runtime: Runtime, w: string, flow?: Pick<Flow, 'forward'>) =>
+  flow?.forward ? precheckForwardDomain(runtime, w, { type: 'forward', key: flow.forward.name, address: flow.forward.address, preverify: flow.forward.preverify }) : Promise.resolve(undefined);
+
 /**
  * Applies one address's flow in the caller's transaction, which holds the address lane and read `version`: its route
  * through routing's write, then its rules through the rule write, both in the one version the route write took (or the
  * next one when only the rules change). A refusal from either throws, so the caller's transaction keeps nothing.
  */
-export async function applyFlow(tx: DbExecutor, c: Ctx, w: string, box: Address, flow: Flow, version: number) {
+export async function applyFlow(tx: DbExecutor, c: Ctx, w: string, box: Address, flow: Flow, version: number, verifiedSelfHosted?: ForwardDomainPrecheck) {
   await holdReceiving(tx, c);
   // New endpoints first: the rule names them, and the route takes a new webhook by its ID.
   const made = new Map<string, string>();
@@ -135,7 +139,7 @@ export async function applyFlow(tx: DbExecutor, c: Ctx, w: string, box: Address,
   let forward: Awaited<ReturnType<typeof createEndpointRecord>>['row'] | undefined;
   if (flow.forward) {
     const f = flow.forward, from = await canAsk(c.env, tx, w, box.address, f.address) ? box.id : undefined;
-    ({ row: forward } = await createEndpointRecord(tx, c, w, { type: 'forward', key: f.name, address: f.address, from, preverify: f.preverify }, 'forward.name'));
+    ({ row: forward } = await createEndpointRecord(tx, c, w, { type: 'forward', key: f.name, address: f.address, from, preverify: f.preverify }, 'forward.name', verifiedSelfHosted));
     await recordAudit(tx, c, { action: 'endpoint.create', workspaceId: w, target: { type: 'endpoint', id: forward.id }, after: { name: f.name, type: 'forward', address: f.address, preverified: forward.verified } });
   }
   if (Array.isArray(flow.deliver)) flow = { ...flow, deliver: flow.deliver.map(ref => made.get(ref) ?? ref) };
@@ -193,14 +197,15 @@ export function registerAddressFlow(app: App) {
     },
     responses: { 200: response(FlowResult), ...errors },
   }), async c => {
-    const w = receivingAdmin(c, 'change routes and rules').workspaceId, { addressId } = c.req.valid('param');
+    const w = receivingAdmin(c, 'change routes and rules').workspaceId, { addressId } = c.req.valid('param'), input = c.req.valid('json');
+    const verifiedSelfHosted = await precheckFlowForward(c.env, w, input);
     const result = await c.env.db.transaction(async tx => { try {
       await lockMailboxLane(tx, w, 'address');
       const version = await currentVersion(tx, w);
       checkVersion(c, version);
       const box = (await tx.execute<Address>(sql`SELECT id,address FROM mailboxes WHERE workspace_id=${w} AND id=${addressId} AND (delete_after IS NULL OR delete_after>now())`)).rows[0];
       if (!box) throw new ApiError(404, 'NOT_FOUND', 'Receiving address was not found.');
-      return await applyFlow(tx, c, w, box, c.req.valid('json'), version);
+      return await applyFlow(tx, c, w, box, input, version, verifiedSelfHosted);
     } catch (e) { rolledBack(c); throw e; } });
     c.header('ETag', `"${result.version}"`);
     const { forward, ...flow } = result;

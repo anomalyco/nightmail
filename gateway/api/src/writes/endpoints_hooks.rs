@@ -2463,19 +2463,18 @@ async fn stop_reply_forwarding(
     let (mut conn, deadline) = begin_tx(db).await?;
     let mut tx = conn.transaction(deadline).await?;
     let ran: Result<(), Failure> = async {
-        // The address lane serializes endpoint writes; the row found under it is switched off whatever its type.
-        lock_mailbox_lane(&mut tx, workspace, "address")
-            .await
-            .map_err(map_db_error)?;
-        let found = tx
-            .query(&ENDPOINT_BY_NAME, &[&workspace, &name])
-            .await
-            .map_err(map_db_error)?;
-        let Some(found) = found.first() else {
+        // Same lane and short row lock as lockEndpoint (approval-backed keys pass through unowned in writes::authenticate).
+        let Some(locked) = lock_endpoint(&mut tx, workspace, Wanted::Name(name)).await? else {
             return Err(missing_endpoint(name));
         };
-        let id: String = column(found, "id")?;
-        tx.query(&FORWARDING_OFF, &[&workspace, &id])
+        if locked.kind != "forward" {
+            return Err(Failure::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "NOT_A_FORWARD",
+                "Only a forward endpoint has reply forwarding.",
+            ));
+        }
+        tx.query(&FORWARDING_OFF, &[&workspace, &locked.id])
             .await
             .map_err(map_db_error)?;
         Ok(())

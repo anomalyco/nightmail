@@ -20,15 +20,15 @@ export type Purpose = 'manage' | 'send' | 'read_send' | 'read' | 'addresses' | '
 type WorkspacePurpose = Extract<Purpose, 'manage' | 'send' | 'read_send' | 'read'>
 const workspacePermissions: Record<WorkspacePurpose, KeyPermission[]> = { manage: ['read', 'send', 'manage'], send: ['send'], read_send: ['read', 'send'], read: ['read'] }
 const isWorkspace = (purpose: Purpose | 'current'): purpose is WorkspacePurpose => purpose in workspacePermissions
-// Create key offers the three common choices first; the rest open under More.
-const common = new Set<Purpose | 'current'>(['manage', 'send', 'read'])
+// Create key offers the workspace choices first (Send and read as the default); mail-scoped keys open under More.
+const common = new Set<Purpose | 'current'>(['read_send', 'send', 'read', 'manage'])
 // Each choice is named for what it reaches; what it can and can't do is in "What this key can do", which opens under
 // the form and follows the choices.
 const purposes: { value: Purpose; label: string; does: string }[] = [
-  { value: 'manage', label: 'Full access', does: 'Sends, reads, and manages domains, keys and settings.' },
-  { value: 'send', label: 'Sending only', does: 'Sends email from your app. Can’t read logs or change settings.' },
   { value: 'read_send', label: 'Send and read', does: 'Sends email and reads logs and events. Can’t change settings.' },
+  { value: 'send', label: 'Sending only', does: 'Sends email from your app. Can’t read logs or change settings.' },
   { value: 'read', label: 'Read only', does: 'Reads logs, events and settings. Can’t send.' },
+  { value: 'manage', label: 'Full access', does: 'Sends, reads, and manages domains, keys and settings.' },
   { value: 'addresses', label: 'Mail at chosen addresses', does: 'Reads mail at the receiving addresses you choose. Nothing else.' },
   { value: 'inbox', label: 'One agent inbox', does: 'Reads one agent inbox. Stops working when the inbox is deleted.' },
   { value: 'create', label: 'Creates agent inboxes', does: 'Creates agent inboxes and reads only the ones it created.' },
@@ -213,7 +213,7 @@ function ApiKeyForm({ open, onOpenChange, onPending, onCreated, initial, editing
   const write = editing ? update : create
   const was = editing?.access
   const [name, setName] = useState(editing?.name ?? '')
-  const [purpose, setPurpose] = useState<FormPurpose>(editing ? purposeOf(editing) : initial?.purpose ?? 'send')
+  const [purpose, setPurpose] = useState<FormPurpose>(editing ? purposeOf(editing) : initial?.purpose ?? 'read_send')
   const startDomains = editing?.domains ?? (initial?.domain ? [initial.domain.toLowerCase()] : [])
   const [allDomains, setAllDomains] = useState(editing ? !editing.domains.length : !initial?.domain)
   const [selectedDomains, setSelectedDomains] = useState<string[]>(startDomains)
@@ -326,10 +326,11 @@ function ApiKeyForm({ open, onOpenChange, onPending, onCreated, initial, editing
   const placeholder = workspace ? 'Order notifications' : purpose === 'create' ? 'End-to-end tests' : purpose === 'inbox' ? 'Sign-up test' : 'Support agent'
   const where = purpose === 'inbox' ? 'this inbox' : 'these addresses'
   const reads = mail.includes('read'), replies = mail.includes('send'), organizes = mail.includes('modify')
+  const domainReads = purpose === 'read' || purpose === 'read_send' || purpose === 'manage' || (purpose === 'current' && Boolean(editing?.permissions.some(p => p === 'read' || p === 'manage')))
   // What the choices above add up to, in plain lines: the detail behind "What this key can do".
   const can = [
     choices.find(item => item.value === purpose)!.does,
-    ...workspace && !allDomains ? [`Sends and email logs are limited to the chosen domains and their subdomains${example ? `: ${example} also covers mail from news.${example}` : ''}.`, 'It can’t launch campaigns or reach contacts, lists, settings, webhooks or received mail.', ...purpose === 'manage' ? ['Limited to domains, it can’t manage keys or receiving.'] : []] : [],
+    ...workspace && !allDomains ? [`Sends and email logs are limited to the chosen domains and their subdomains${example ? `: ${example} also covers mail from news.${example}` : ''}.`, ...domainReads ? ['It can read received mail addressed to those domains (messages, threads and events), including agent inboxes on those domains via /v1/inbound/*.', 'It can’t launch campaigns or reach contacts, lists, settings or webhooks.'] : ['It can’t launch campaigns or reach contacts, lists, settings, webhooks or received mail.'], ...purpose === 'manage' ? ['Limited to domains, it can’t manage keys or receiving.'] : []] : [],
     ...purpose === 'addresses' || purpose === 'inbox' ? [...reads ? ['Lists and reads mail, events and attachments.'] : [], ...replies ? [`Replies and starts conversations, from ${where} only.${purpose === 'inbox' ? ' Needs replies on for the inbox.' : ''}`] : [], ...organizes ? [`Marks read, archives, stars and labels${purpose === 'inbox' ? ', and can delete the inbox' : allAddresses ? ', and can delete agent inboxes' : ''}.`] : [], ...mail.includes('create') ? ['Creates agent inboxes and reaches the ones it created.'] : []] : [],
     ...expires ? [`Stops working at ${expiry.replace('T', ' ')} UTC${purpose === 'inbox' ? ', or when its inbox ends' : ''}.`] : purpose === 'inbox' ? ['Stops working when its inbox ends.'] : [],
   ]

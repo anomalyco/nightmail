@@ -15,3 +15,11 @@ export const SIGNIN_LINK_TOKEN = /[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{43}/;
 export function capabilityPattern(...tokens: RegExp[]) {
   return new RegExp(tokens.map(token => token === SIGNIN_LINK_TOKEN ? `(?<=\\blink=)${token.source}` : token.source).join('|'), 'g');
 }
+
+export const CAPABILITY_WITHHELD = '[link withheld: only the recipient can use it]';
+const SEALED = capabilityPattern(FORWARD_CONFIRM_TOKEN, FORWARD_STOP_TOKEN, SIGNIN_LINK_TOKEN);
+const STOP_ONLY = capabilityPattern(FORWARD_STOP_TOKEN);
+/** Withholds recipient-only capabilities (a forward confirmation or stop link; a sign-in link) from workspace-visible copies of sealed mail. */
+export const sealCapabilities = (value: string) => value.replace(SEALED, CAPABILITY_WITHHELD);
+/** Withholds forward stop tokens from stored or displayed mail (including quoted inbound replies and older unsealed forwards). */
+export const sealStopTokens = (value: string) => value.replace(STOP_ONLY, CAPABILITY_WITHHELD);

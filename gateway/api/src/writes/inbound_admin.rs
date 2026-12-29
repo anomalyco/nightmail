@@ -322,15 +322,31 @@ static FILE_DELIVERIES: Statement = Statement::write(
     "SELECT inbox_file_delivery($1, mid, NULL) FROM unnest($2::text[]) WITH ORDINALITY t(mid, n) ORDER BY n",
 );
 
-/// api/src/mailbox/store.ts queueClaimUnrouted: `$1` the job (`claim-unrouted:<mailbox>`), `$3` the mailbox.
+/// api/src/mailbox/store.ts queueClaimUnrouted: `$1` the job (`claim-unrouted:<mailbox>`), `$3` the mailbox,
+/// `$4` its opted-in addresses, `$5` its opted-in rules (so later `claimUnrouted: false` edits are never backfilled).
 static CLAIM_JOB: Statement = Statement::write(
     "write_w3d_claim_job",
-    &[Type::TEXT, Type::TEXT, Type::TEXT],
+    &[
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT_ARRAY,
+        Type::TEXT_ARRAY,
+    ],
     r#"INSERT INTO jobs(id, type, workspace_id, payload)
-VALUES ($1, 'mailbox.claimUnrouted', $2, jsonb_build_object('mailboxId', $3::text))
+VALUES ($1, 'mailbox.claimUnrouted', $2, jsonb_build_object('mailboxId', $3::text, 'addresses', to_jsonb($4::text[]), 'rules', to_jsonb($5::text[])))
 ON CONFLICT (id) DO UPDATE SET
   status = CASE WHEN jobs.status = 'running' THEN 'running' ELSE 'pending' END,
-  payload = CASE WHEN jobs.status = 'running' THEN jobs.payload || '{"rescan":true}'::jsonb ELSE excluded.payload END,
+  payload = CASE
+    WHEN jobs.status = 'running' THEN jobs.payload || '{"rescan":true}'::jsonb
+    WHEN jobs.status = 'pending' AND jobs.payload ? 'addresses' AND excluded.payload ? 'addresses' THEN
+      jsonb_build_object(
+        'mailboxId', $3::text,
+        'addresses', coalesce((SELECT jsonb_agg(DISTINCT v) FROM jsonb_array_elements_text(coalesce(jobs.payload->'addresses','[]'::jsonb) || coalesce(excluded.payload->'addresses','[]'::jsonb)) v), '[]'::jsonb),
+        'rules', coalesce((SELECT jsonb_agg(DISTINCT v) FROM jsonb_array_elements_text(coalesce(jobs.payload->'rules','[]'::jsonb) || coalesce(excluded.payload->'rules','[]'::jsonb)) v), '[]'::jsonb)
+      )
+    ELSE excluded.payload
+  END,
   attempts = CASE WHEN jobs.status = 'running' THEN jobs.attempts ELSE 0 END,
   available_at = now(),
   lease_until = CASE WHEN jobs.status = 'running' THEN jobs.lease_until ELSE NULL END,
@@ -341,9 +357,10 @@ RETURNING status"#,
 /// queueClaimUnrouted: a job of its own beside one that is running.
 static CLAIM_JOB_EXTRA: Statement = Statement::write(
     "write_w3d_claim_job_extra",
-    &[Type::TEXT, Type::TEXT],
+    &[Type::TEXT, Type::TEXT, Type::TEXT_ARRAY, Type::TEXT_ARRAY],
     "INSERT INTO jobs(id, type, workspace_id, payload) \
-     VALUES (public.row_id('job'), 'mailbox.claimUnrouted', $1, jsonb_build_object('mailboxId', $2::text))",
+     VALUES (public.row_id('job'), 'mailbox.claimUnrouted', $1, \
+     jsonb_build_object('mailboxId', $2::text, 'addresses', to_jsonb($3::text[]), 'rules', to_jsonb($4::text[])))",
 );
 
 /// api/src/mailbox/events.ts recordEvents for one event of an address: `$2` its type, `$3` the address, `$4` its
@@ -695,6 +712,7 @@ pub(crate) struct NewAddress {
     metadata: String,
     send_limits: String,
     require_dmarc: bool,
+    claim_unrouted: bool,
     idempotency: Option<Idempotency>,
 }
 
@@ -852,6 +870,7 @@ fn address_input(
             "metadata",
             "sendLimits",
             "requireDmarc",
+            "claimUnrouted",
             "flow",
         ],
     )?;
@@ -926,6 +945,10 @@ fn address_input(
         None => false,
         Some(value) => value.as_bool()?,
     };
+    let claim_unrouted = match supplied.get("claimUnrouted") {
+        None => true,
+        Some(value) => value.as_bool()?,
+    };
     let idempotency = Idempotency::of(idempotency_key, raw)?;
     Some(NewAddress {
         key,
@@ -939,6 +962,7 @@ fn address_input(
         metadata,
         send_limits,
         require_dmarc,
+        claim_unrouted,
         idempotency,
     })
 }
@@ -2211,7 +2235,10 @@ async fn claim_unrouted(
     if picked >= CLAIM_INLINE {
         let job = format!("claim-unrouted:{mailbox}");
         let queued = tx
-            .query(&CLAIM_JOB, &[&job, &workspace, &mailbox])
+            .query(
+                &CLAIM_JOB,
+                &[&job, &workspace, &mailbox, &addresses, &rules],
+            )
             .await
             .map_err(map_db_error)?;
         let running = match queued.first() {
@@ -2219,9 +2246,12 @@ async fn claim_unrouted(
             None => false,
         };
         if running {
-            tx.query(&CLAIM_JOB_EXTRA, &[&workspace, &mailbox])
-                .await
-                .map_err(map_db_error)?;
+            tx.query(
+                &CLAIM_JOB_EXTRA,
+                &[&workspace, &mailbox, &addresses, &rules],
+            )
+            .await
+            .map_err(map_db_error)?;
         }
     }
     Ok(())
@@ -2418,9 +2448,11 @@ async fn create_address(
     }
     // A new lease starts with an empty mailbox, and temporary addresses, made at a high rate, are not audited.
     if input.ttl_seconds.is_none() {
-        let mut addresses: Vec<&str> = vec![input.address.as_str()];
-        addresses.extend(input.aliases.iter().map(String::as_str));
-        claim_unrouted(tx, workspace, &id, &addresses, &rules).await?;
+        if input.claim_unrouted {
+            let mut addresses: Vec<&str> = vec![input.address.as_str()];
+            addresses.extend(input.aliases.iter().map(String::as_str));
+            claim_unrouted(tx, workspace, &id, &addresses, &rules).await?;
+        }
         let summary = json!({ "after": {
             "address": input.address,
             "key": input.key,
@@ -3096,6 +3128,7 @@ mod tests {
         assert_eq!(input.metadata, "{}");
         assert_eq!(input.send_limits, "{}");
         assert!(!input.require_dmarc);
+        assert!(input.claim_unrouted);
         assert!(input.idempotency.is_none());
 
         let input = address_input(

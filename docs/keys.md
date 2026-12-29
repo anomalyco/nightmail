@@ -63,7 +63,7 @@ Equivalent shortcuts:
 
 #### Child-sender keys (`senderId`)
 
-Only on installations with child senders enabled. Send-only (`POST /v1/emails/send` and `/batch`) as that sender and from its assigned domains. Rejects any permission other than `send`, and rejects `domains` or `access`. Cannot sign in over SMTP. On `PATCH /v1/api-keys/{id}`, only `name` and `expiresAt` can change (`422 SENDER_KEY_FIXED` otherwise).
+Only on installations with child senders enabled. Scoped strictly to that sender and its assigned domains. Accepts `permissions` from `["send", "read"]` (defaults to `["send"]`; never `manage`), and rejects `domains` or `access`. With `send`, it sends (`POST /v1/emails/send`, `/batch`, and outbound SMTP relay as `apikey`, with attachments scoped to that sender; signed/encrypted raw MIME is refused) and uploads/deletes its own attachments; with `read`, it reads only that sender's sent emails, events, content and attachments. On `PATCH /v1/api-keys/{id}`, only `name`, `expiresAt` and `send`/`read` `permissions` can change (`422 SENDER_KEY_FIXED` otherwise).
 
 #### Agent-setup keys
 
@@ -133,11 +133,11 @@ Apps that send over SMTP authenticate directly against the installation's SMTP g
 | **Host** | `smtp.<gateway-domain>` (hosted: `smtp.nightmail.dev`) |
 | **Ports** | `465` (implicit TLS) or `587` (STARTTLS) |
 | **Username** | `apikey` (case-insensitive) |
-| **Password** | A qualifying send-only API key (`nm_…` or `nm_mbx_…`) |
+| **Password** | A qualifying API key with `send` permission (`nm_…` or `nm_mbx_…`) |
 
 **Qualifying keys:**
-- **Workspace key (`nm_…`):** `permissions` must be **only** `["send"]` (no `read`, no `manage`), `domains` may be specific domains or `[]` (every domain the workspace may send from — its verified domains on Hosted, or the operator's SES account on self-hosted), and `senderId` must be `null` (child-sender keys cannot relay).
-- **Address-scoped key (`nm_mbx_…`):** `inboxId` must be `null` (not a single-inbox key), and `access.mail` must be **only** `["send"]` (no `read`, `modify`, or `create`). Sends only from its assigned receiving addresses and their aliases (never agent inboxes).
+- **Workspace key (`nm_…`):** `permissions` must include `"send"` (e.g. `["send"]`, `["read", "send"]`, or `["read", "send", "manage"]`; the SMTP session itself is always send-only, and **Create SMTP login** still creates a least-privilege `["send"]` key). `domains` may be specific domains or `[]` (every domain the workspace may send from — its verified domains on Hosted, or the operator's SES account on self-hosted). Child-sender keys (`senderId` set) may relay when senders are enabled, scoped to their assigned domains, active/paused state, and daily limit (attachments are stored and scoped to that sender; signed/encrypted raw MIME is refused). Agent-setup keys and temporary `nm_agent_` tokens cannot relay.
+- **Address-scoped key (`nm_mbx_…`):** `inboxId` must be `null` (not a single-inbox key), `access.mail` must include `"send"`, and it must reach at least one active receiving address (`kind = "address"`). Sends only from its assigned receiving addresses and their aliases (never agent inboxes, whose keys are reply-only).
 - Any tied MCP approval must be active.
 
 **Submission behavior:**

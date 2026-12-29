@@ -279,7 +279,10 @@ export async function ingestRoutineSesEvents(runtime: Runtime, inputs: RoutineIn
          -- SES's event time, except accepted mail (not simulated): the database's clock, as the abuse sample's mark relies on.
          CASE WHEN x.type='accepted' AND NOT x.simulated THEN clock_timestamp() ELSE x.event_time END,
          ${mx && effects ? sql`CASE WHEN x.type IN ('bounce','complaint') AND jsonb_typeof(x.effects->'reported')='array'
-           AND EXISTS(SELECT FROM provider_feedback_history WHERE topic_arn=x.topic_arn AND kind='shared') THEN ARRAY(
+           AND EXISTS(SELECT FROM provider_feedback_history WHERE topic_arn=x.topic_arn AND kind='shared')
+           AND (EXISTS(SELECT FROM recipients r WHERE r.event_id=x.event_id AND r.address NOT LIKE '%@simulator.amazonses.com')
+             OR (jsonb_array_length(x.effects->'reported')>0 AND NOT EXISTS(SELECT FROM jsonb_array_elements_text(x.effects->'reported') rep(addr) WHERE rep.addr IS NULL OR lower(rep.addr) NOT LIKE '%@simulator.amazonses.com')))
+           THEN ARRAY(
            SELECT encode(sha256(convert_to(x.email_id,'UTF8') || decode('00','hex') || convert_to(r.address,'UTF8')),'hex')
            FROM recipients r WHERE r.event_id=x.event_id AND r.address NOT LIKE '%@simulator.amazonses.com' ORDER BY r.address) END` : sql`NULL`}
        FROM matched x WHERE (SELECT count(*) FROM shared_locks) >= 0 ORDER BY x.workspace_id,x.email_id,x.ordinal

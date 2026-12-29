@@ -1056,14 +1056,24 @@ static PROVIDER: Statement = Statement::read(
     "SELECT e.provider_id, e.region FROM sending_emails e WHERE e.id = $1 AND e.workspace_id = $2",
 );
 
-/// `lockEndpoint`: `$1` the workspace, `$2` the endpoint's name.
+/// `resendForwardConfirmation` unlocked peek under the address lane: `$1` workspace, `$2` name.
 static ENDPOINT_BY_NAME: Statement = Statement::write(
     "send_r8b_et_endpoint_by_name",
     TEXT_2,
-    "SELECT h.id, h.type FROM mailbox_webhooks h WHERE h.workspace_id = $1 AND h.key = $2 LIMIT 1",
+    "SELECT h.id, h.type, h.key, h.verified, h.encrypted_target, \
+     CASE WHEN h.declined_at > now() - interval '30 days' THEN (h.declined_at + interval '30 days')::text END AS declined_until \
+     FROM mailbox_webhooks h WHERE h.workspace_id = $1 AND h.key = $2 LIMIT 1",
 );
 
-/// The transaction's lock wait as it was, and one second from here on (`lockEndpoint`).
+/// `lockForwardRecipient`: `$1` is `forward-recipient:<workspace>:<address_hash>`. Taken after send
+/// locks and before `ENDPOINT_LOCK`, matching `sendForward` and Stop/Decline.
+static LOCK_RECIPIENT: Statement = Statement::write(
+    "send_r8b_et_lock_recipient",
+    &[Type::TEXT],
+    "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+);
+
+/// The transaction's lock wait as it was, and one second from here on (`lockEndpointRow`).
 static ENDPOINT_SHORT_WAIT: Statement = Statement::write(
     "send_r8b_et_endpoint_short_wait",
     &[],
@@ -1074,8 +1084,9 @@ static ENDPOINT_SHORT_WAIT: Statement = Statement::write(
 static ENDPOINT_LOCK: Statement = Statement::write(
     "send_r8b_et_endpoint_lock",
     TEXT_2,
-    "SELECT h.id, h.type, h.key, h.verified, h.encrypted_target FROM mailbox_webhooks h \
-     WHERE h.workspace_id = $1 AND h.id = $2 FOR UPDATE",
+    "SELECT h.id, h.type, h.key, h.verified, h.encrypted_target, \
+     CASE WHEN h.declined_at > now() - interval '30 days' THEN (h.declined_at + interval '30 days')::text END AS declined_until \
+     FROM mailbox_webhooks h WHERE h.workspace_id = $1 AND h.id = $2 FOR UPDATE",
 );
 
 /// `$1` the lock wait to put back.
@@ -1159,7 +1170,7 @@ static DEBIT: Statement = Statement::write(
 static PROOF: Statement = Statement::write(
     "send_r8b_et_proof",
     TEXT_4,
-    "UPDATE mailbox_webhooks SET proof_hash = $1, expires_at = now() + interval '24 hours', \
+    "UPDATE mailbox_webhooks SET proof_hash = $1, expires_at = now() + interval '7 days', \
      requested_at = now(), request_from = $2, declined_at = NULL WHERE workspace_id = $3 AND id = $4",
 );
 
@@ -1202,6 +1213,7 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
         &REPLY_TARGET,
         &PROVIDER,
         &ENDPOINT_BY_NAME,
+        &LOCK_RECIPIENT,
         &ENDPOINT_SHORT_WAIT,
         &ENDPOINT_LOCK,
         &ENDPOINT_RESTORE_WAIT,
@@ -1690,7 +1702,7 @@ async fn resolve_create(
         return Err(refusal(
             StatusCode::FORBIDDEN,
             "EPHEMERAL_SEND_DISABLED",
-            "Sending is off for this inbox: it was created without send: {\"enabled\": true}. Send from an address or inbox that sends, or create one with send enabled.",
+            "Sending is off for this inbox: turn it on with PATCH /v1/inboxes/{id} and {\"send\": {\"enabled\": true}}, or send from an address or inbox that sends.",
         ));
     }
     let sender = sender_address(exec, site, &mailbox, body.compose.from.as_deref()).await?;
@@ -2290,7 +2302,7 @@ async fn resolve_reply(
         return Err(refusal(
             StatusCode::FORBIDDEN,
             "EPHEMERAL_SEND_DISABLED",
-            "Replies are off for this inbox: it was created without send: {\"enabled\": true}, and sandbox inboxes never send. Reply from an address or inbox that sends, or create one with send enabled.",
+            "Replies are off for this inbox: turn them on with PATCH /v1/inboxes/{id} and {\"send\": {\"enabled\": true}} (sandbox inboxes never send), or reply from an address or inbox that sends.",
         ));
     }
     let sender = sender_address(exec, site, &mailbox, body.compose.from.as_deref()).await?;
@@ -3205,19 +3217,18 @@ async fn execute_thread(
 
 // ---------- a forward's confirmation request ----------
 
-/// The endpoint a confirmation is asked for, locked.
+/// The endpoint a confirmation is asked for (peeked unlocked, then re-read under `FOR UPDATE`).
 struct Locked {
     id: String,
     kind: String,
     key: Option<String>,
     verified: bool,
     encrypted_target: Option<String>,
+    declined_until: Option<String>,
 }
 
-/// `lockEndpoint(tx, c, w, { name }, false)` (`api/src/webhooks/endpoints.ts:226-242`): the address
-/// lane, then the row, waiting at most a second for it (409 ENDPOINT_BUSY past that) before the
-/// transaction's own lock wait applies again. Nothing when the workspace has no such endpoint.
-async fn lock_endpoint(
+/// `resendForwardConfirmation`'s unlocked peek under the address lane (`api/src/webhooks/endpoints.ts`).
+async fn peek_endpoint(
     tx: &mut WriteTx<'_>,
     workspace: &str,
     name: &str,
@@ -3229,11 +3240,27 @@ async fn lock_endpoint(
         .query(&ENDPOINT_BY_NAME, &[&workspace, &name])
         .await
         .map_err(map_db_error)?;
-    let Some(found) = found.first() else {
+    let Some(row) = found.first() else {
         return Ok(None);
     };
-    let id: String = column(found, "id")?;
-    let kind: String = column(found, "type")?;
+    Ok(Some(Locked {
+        id: column(row, "id")?,
+        kind: column(row, "type")?,
+        key: column(row, "key")?,
+        verified: column(row, "verified")?,
+        encrypted_target: column(row, "encrypted_target")?,
+        declined_until: column(row, "declined_until")?,
+    }))
+}
+
+/// `lockEndpointRow` (`api/src/webhooks/endpoints.ts`): locks the row `FOR UPDATE`, waiting at most
+/// a second (409 ENDPOINT_BUSY past that) before restoring the transaction's own lock wait.
+async fn lock_endpoint_row(
+    tx: &mut WriteTx<'_>,
+    workspace: &str,
+    id: &str,
+    kind: &str,
+) -> Result<Option<Locked>, Failure> {
     let waited = tx
         .query(&ENDPOINT_SHORT_WAIT, &[])
         .await
@@ -3272,7 +3299,37 @@ async fn lock_endpoint(
         key: column(row, "key")?,
         verified: column(row, "verified")?,
         encrypted_target: column(row, "encrypted_target")?,
+        declined_until: column(row, "declined_until")?,
     }))
+}
+
+fn declined_refusal(address: &str, until: &str) -> Result<Failure, Failure> {
+    let until = clock::iso_from_postgres(until).ok_or_else(Failure::internal)?;
+    Ok(field_refusal(
+        StatusCode::CONFLICT,
+        "FORWARD_DECLINED",
+        format!(
+            "{address} declined forwarding from this workspace. You can ask again after {until}."
+        ),
+        "address",
+    ))
+}
+
+async fn assert_not_declined(
+    tx: &mut WriteTx<'_>,
+    workspace: &str,
+    address: &str,
+    address_hash: &str,
+) -> Result<(), Failure> {
+    let declined = tx
+        .query(&DECLINED, &[&workspace, &address_hash])
+        .await
+        .map_err(map_db_error)?;
+    if let Some(row) = declined.first() {
+        let until: String = column(row, "until")?;
+        return Err(declined_refusal(address, &until)?);
+    }
+    Ok(())
 }
 
 /// A name this module reads as `shownName` and `displayNameAllowed` do: printable ASCII with no
@@ -3557,12 +3614,12 @@ fn confirmation(from: &str, to: &str, url: &str, origin: &str) -> Confirmation {
             lines: [&asked, held],
             action_label: "Review the request",
             action_url: url,
-            why: &format!("The link works for 24 hours. {unknown}"),
+            why: &format!("The link works for 7 days. {unknown}"),
         },
         origin,
     );
     let text = format!(
-        "{asked}\n\n{held}\n\nTo allow or decline, open this link within 24 hours:\n{url}\n\n{unknown}\n"
+        "{asked}\n\n{held}\n\nTo allow or decline, open this link within 7 days:\n{url}\n\n{unknown}\n"
     );
     Confirmation {
         subject,
@@ -3584,7 +3641,7 @@ struct Asking<'a> {
 }
 
 /// `resendForwardConfirmation` then `requestConfirmation` (`api/src/webhooks/endpoints.ts:503-531,
-/// 552-559`): a new single-use, 24-hour link, which replaces the earlier one, emailed to the
+/// 552-559`): a new single-use, 7-day link, which replaces the earlier one, emailed to the
 /// forward's recipient from one of the workspace's permanent addresses. The message is sealed (the
 /// link alone confirms) and never screened under the endpoint's lock: it is held for the screen
 /// that runs after it is stored.
@@ -3727,7 +3784,7 @@ async fn request_confirmation(
     precomputed: Option<PreparedVerification>,
 ) -> Result<MailboxSendResult, ConfirmStop> {
     let workspace = asking.workspace;
-    let Some(endpoint) = lock_endpoint(tx, workspace, name).await? else {
+    let Some(endpoint) = peek_endpoint(tx, workspace, name).await? else {
         return Err(missing_endpoint(name).into());
     };
     if endpoint.kind != "forward" {
@@ -3761,24 +3818,8 @@ async fn request_confirmation(
 
     let mailbox = sender_box(&mut Exec::Tx(tx), asking.settings, workspace, from).await?;
     let origin = forward_origin(tx, workspace, asking.link_host, &mailbox.address).await?;
-    let address_hash = auth::digest(&address);
-    let declined = tx
-        .query(&DECLINED, &[&workspace, &address_hash])
-        .await
-        .map_err(map_db_error)?;
-    if let Some(row) = declined.first() {
-        let until: String = column(row, "until")?;
-        let until = clock::iso_from_postgres(&until).ok_or_else(Failure::internal)?;
-        return Err(field_refusal(
-            StatusCode::CONFLICT,
-            "FORWARD_DECLINED",
-            format!(
-                "{address} declined forwarding from this workspace. You can ask again after {until}."
-            ),
-            "address",
-        )
-        .into());
-    }
+    let address_hash = auth::digest(&address.to_lowercase());
+    assert_not_declined(tx, workspace, &address, &address_hash).await?;
     let per_address = format!("forward-verification:{address_hash}");
     debit(
         tx,
@@ -3816,12 +3857,8 @@ async fn request_confirmation(
         Err(needed) => return Err(ConfirmStop::NeedsPrecompute(needed)),
     };
     let proof = auth::digest(&token);
-    tx.query(
-        &PROOF,
-        &[&proof, &mailbox.address, &workspace, &endpoint.id],
-    )
-    .await
-    .map_err(map_db_error)?;
+    let from_addr = mailbox.address.clone();
+    let to_addr = address.clone();
 
     let named = tx
         .query(&WORKSPACE_NAME, &[&workspace])
@@ -3867,8 +3904,10 @@ async fn request_confirmation(
         resolve_sender: true,
         prescreen,
     };
+    // Queue the email FIRST so locks follow the single global order shared with sendForward and
+    // Stop/Decline: send locks -> LOCK_RECIPIENT -> mailbox_webhooks FOR UPDATE.
     let mut overrides_failed = false;
-    send_from_mailbox(
+    let sent = send_from_mailbox(
         tx,
         asking.settings,
         asking.shared,
@@ -3885,7 +3924,47 @@ async fn request_confirmation(
             rejected,
             retry_html: None,
         })
-    })
+    })?;
+
+    let lock_key = format!("forward-recipient:{workspace}:{address_hash}");
+    tx.query(&LOCK_RECIPIENT, &[&lock_key])
+        .await
+        .map_err(map_db_error)?;
+    assert_not_declined(tx, workspace, &to_addr, &address_hash).await?;
+    let Some(locked) = lock_endpoint_row(tx, workspace, &endpoint.id, &endpoint.kind).await? else {
+        return Err(refusal(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "Forward endpoint was not found.",
+        )
+        .into());
+    };
+    if locked.kind != "forward" {
+        return Err(refusal(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "VERIFICATION_NOT_NEEDED",
+            format!("{} endpoints need no recipient confirmation.", locked.kind),
+        )
+        .into());
+    }
+    if locked.verified {
+        return Err(refusal(
+            StatusCode::CONFLICT,
+            "ALREADY_CONFIRMED",
+            format!(
+                "{} is already confirmed.",
+                locked.key.as_deref().unwrap_or(name)
+            ),
+        )
+        .into());
+    }
+    if let Some(until) = locked.declined_until.as_deref() {
+        return Err(declined_refusal(&to_addr, until)?.into());
+    }
+    tx.query(&PROOF, &[&proof, &from_addr, &workspace, &locked.id])
+        .await
+        .map_err(map_db_error)?;
+    Ok(sent)
 }
 
 /// The route's transaction, then `endpointView` of the endpoint as it then reads.
@@ -5076,7 +5155,7 @@ mod tests {
             words.text,
             "box@ours.example would like to forward the email it receives to bob@example.net.\n\n\
              Nothing is forwarded until you allow it. Forwarded emails arrive with their attachments, and each one has a link to stop.\n\n\
-             To allow or decline, open this link within 24 hours:\nhttps://links.example/v1/forwarding/confirm/fwd_abc\n\n\
+             To allow or decline, open this link within 7 days:\nhttps://links.example/v1/forwarding/confirm/fwd_abc\n\n\
              If you don\u{2019}t recognize this request, ignore this email or choose Decline. Declining stops box@ours.example from asking again for 30 days.\n"
         );
         assert!(
@@ -5108,9 +5187,9 @@ mod tests {
         ));
         assert!(words.html.contains(">Review the request</a>"));
         assert!(
-            words.html.contains(
-                "The link works for 24 hours. If you don\u{2019}t recognize this request"
-            )
+            words
+                .html
+                .contains("The link works for 7 days. If you don\u{2019}t recognize this request")
         );
 
         // What the notice is made from is escaped, and an origin unsafe in a style sheet loads no font.
@@ -5134,12 +5213,12 @@ mod tests {
     #[test]
     fn statements_carry_the_modules_prefix_once_each() {
         let all = statements();
-        assert_eq!(all.len(), 28);
+        assert_eq!(all.len(), 29);
         let mut names: Vec<&str> = all.iter().map(|statement| statement.name).collect();
         assert!(names.iter().all(|name| name.starts_with("send_r8b_et_")));
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 28);
+        assert_eq!(names.len(), 29);
 
         // Each key's statement takes the three key parameters and its own.
         assert_eq!(GATE_CREATE.params.len(), 5);
@@ -5238,7 +5317,7 @@ mod tests {
             "<p class=\"nm-text\" style=\"margin:0 0 16px;color:#171717\">box@ours.example would like to forward the email it receives to bob@example.net.</p>",
             "<p class=\"nm-text\" style=\"margin:0 0 16px;color:#171717\">Nothing is forwarded until you allow it. Forwarded emails arrive with their attachments, and each one has a link to stop.</p>",
             "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"margin:8px 0 0\"><tr><td class=\"nm-action-cell\" bgcolor=\"#111111\" style=\"border:1px solid #3a3a3a;border-radius:8px;background-color:#111111\"><a class=\"nm-action\" href=\"https://links.example/v1/forwarding/confirm/fwd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" style=\"display:inline-block;padding:12px 20px;border-radius:8px;background-color:#111111;color:#ffffff;font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:20px;font-weight:600;text-decoration:none\">Review the request</a></td></tr></table>",
-            "<p class=\"nm-why\" style=\"margin:32px 0 0;font-size:13px;line-height:20px;color:#5d5d5d\">The link works for 24 hours. If you don\u{2019}t recognize this request, ignore this email or choose Decline. Declining stops box@ours.example from asking again for 30 days.</p>",
+            "<p class=\"nm-why\" style=\"margin:32px 0 0;font-size:13px;line-height:20px;color:#5d5d5d\">The link works for 7 days. If you don\u{2019}t recognize this request, ignore this email or choose Decline. Declining stops box@ours.example from asking again for 30 days.</p>",
             "</td></tr></table></td></tr></table></body></html>"
         );
         assert_eq!(words.html, expected_html);

@@ -261,15 +261,37 @@ export async function claimUnroutedBatch(
   return { picked: batch?.picked ?? 0, attached: attached.length };
 }
 
-/** Enqueues or refreshes the durable background job that drains remaining unrouted mail for a mailbox. */
-export async function queueClaimUnrouted(tx: DbExecutor, workspaceId: string, mailboxId: string) {
+/** The explicitly opted-in addresses and rules a mailbox.claimUnrouted continuation may backfill. */
+export type ClaimUnroutedMatch = { addresses: string[]; rules: string[] };
+
+/** Parses a scoped mailbox.claimUnrouted payload; returns null for legacy unscoped payloads. */
+export function parseClaimUnroutedMatch(payload: Record<string, unknown> | null | undefined): ClaimUnroutedMatch | null {
+  if (!payload || (!Array.isArray(payload.addresses) && !Array.isArray(payload.rules))) return null;
+  const strings = (value: unknown) => Array.isArray(value) ? value.filter((x): x is string => typeof x === 'string') : [];
+  return { addresses: strings(payload.addresses), rules: strings(payload.rules) };
+}
+
+/** Enqueues or refreshes the durable background job that drains remaining unrouted mail for a mailbox.
+ *  Only the explicitly opted-in `match` addresses and rules are persisted (merged with an existing pending
+ *  scoped job; replacing any legacy unscoped pending payload) so claimUnrouted: false edits are never backfilled. */
+export async function queueClaimUnrouted(tx: DbExecutor, workspaceId: string, mailboxId: string, match: ClaimUnroutedMatch) {
   const jobId = `claim-unrouted:${mailboxId}`;
+  const payload = JSON.stringify({ mailboxId, addresses: [...new Set(match.addresses)], rules: [...new Set(match.rules)] });
   const queued = await tx.execute<{ status: string }>(sql`
     INSERT INTO jobs(id, type, workspace_id, payload)
-    VALUES (${jobId}, 'mailbox.claimUnrouted', ${workspaceId}, jsonb_build_object('mailboxId', ${mailboxId}::text))
+    VALUES (${jobId}, 'mailbox.claimUnrouted', ${workspaceId}, ${payload}::jsonb)
     ON CONFLICT (id) DO UPDATE SET
       status = CASE WHEN jobs.status = 'running' THEN 'running' ELSE 'pending' END,
-      payload = CASE WHEN jobs.status = 'running' THEN jobs.payload || '{"rescan":true}'::jsonb ELSE excluded.payload END,
+      payload = CASE
+        WHEN jobs.status = 'running' THEN jobs.payload || '{"rescan":true}'::jsonb
+        WHEN jobs.status = 'pending' AND jobs.payload ? 'addresses' AND excluded.payload ? 'addresses' THEN
+          jsonb_build_object(
+            'mailboxId', ${mailboxId}::text,
+            'addresses', coalesce((SELECT jsonb_agg(DISTINCT v) FROM jsonb_array_elements_text(coalesce(jobs.payload->'addresses','[]'::jsonb) || coalesce(excluded.payload->'addresses','[]'::jsonb)) v), '[]'::jsonb),
+            'rules', coalesce((SELECT jsonb_agg(DISTINCT v) FROM jsonb_array_elements_text(coalesce(jobs.payload->'rules','[]'::jsonb) || coalesce(excluded.payload->'rules','[]'::jsonb)) v), '[]'::jsonb)
+          )
+        ELSE excluded.payload
+      END,
       attempts = CASE WHEN jobs.status = 'running' THEN jobs.attempts ELSE 0 END,
       available_at = now(),
       lease_until = CASE WHEN jobs.status = 'running' THEN jobs.lease_until ELSE NULL END,
@@ -277,25 +299,55 @@ export async function queueClaimUnrouted(tx: DbExecutor, workspaceId: string, ma
     RETURNING status
   `);
   if (queued.rows[0]?.status === 'running') {
-    await tx.execute(sql`INSERT INTO jobs(id, type, workspace_id, payload) VALUES (public.row_id('job'), 'mailbox.claimUnrouted', ${workspaceId}, jsonb_build_object('mailboxId', ${mailboxId}::text))`);
+    await tx.execute(sql`INSERT INTO jobs(id, type, workspace_id, payload) VALUES (public.row_id('job'), 'mailbox.claimUnrouted', ${workspaceId}, ${payload}::jsonb)`);
   }
+}
+
+/**
+ * Strips removed or `claimUnrouted: false`-added aliases and rules from every pending or running
+ * mailbox.claimUnrouted job for a mailbox. Caller holds the mailbox row locked (FOR NO KEY UPDATE),
+ * which serializes with drainClaimUnrouted's per-batch FOR SHARE + fresh payload re-read so a
+ * remove-then-re-add-with-claimUnrouted:false never gets backfilled by an in-flight job.
+ */
+export async function pruneClaimUnrouted(tx: DbExecutor, workspaceId: string, mailboxId: string, drop: ClaimUnroutedMatch) {
+  const dropAddrs = [...new Set(drop.addresses.map(a => a.toLowerCase()))];
+  const dropRules = [...new Set(drop.rules)];
+  if (!dropAddrs.length && !dropRules.length) return;
+  await tx.execute(sql`
+    UPDATE jobs
+    SET payload = jsonb_set(
+      jsonb_set(
+        payload,
+        '{addresses}',
+        coalesce((SELECT jsonb_agg(v) FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(payload->'addresses')='array' THEN payload->'addresses' ELSE '[]'::jsonb END) v WHERE lower(v) <> ALL(${sql.param(dropAddrs)}::text[])), '[]'::jsonb)
+      ),
+      '{rules}',
+      coalesce((SELECT jsonb_agg(v) FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(payload->'rules')='array' THEN payload->'rules' ELSE '[]'::jsonb END) v WHERE v <> ALL(${sql.param(dropRules)}::text[])), '[]'::jsonb)
+    )
+    WHERE workspace_id = ${workspaceId}
+      AND type = 'mailbox.claimUnrouted'
+      AND status IN ('pending', 'running')
+      AND payload->>'mailboxId' = ${mailboxId}
+  `);
 }
 
 /**
  * Drains remaining unrouted mail for a mailbox in short independent transactions WITHOUT holding
  * the workspace's address write lane. Each batch locks the mailbox FOR SHARE and inbox_state
- * FOR UPDATE, then reads the mailbox's live addresses/rules on a fresh snapshot so deletions,
- * expiry changes, and alias/rule edits are respected immediately.
+ * FOR UPDATE, then reads the job's current scoped payload (when `jobId` is given) and the mailbox's
+ * live addresses/rules on a fresh snapshot so deletions, expiry changes, and remove-then-re-add
+ * `claimUnrouted: false` edits are respected immediately.
  */
 export async function drainClaimUnrouted(
   runtime: Runtime,
   workspaceId: string,
   mailboxId: string,
-  options?: { batchSize?: number; maxBatches?: number; budgetMs?: number },
+  options: { batchSize?: number; maxBatches?: number; budgetMs?: number; match?: ClaimUnroutedMatch; jobId?: string },
 ): Promise<{ done: boolean; claimed: number; batches: number }> {
-  const batchSize = options?.batchSize ?? CLAIM_UNROUTED_BATCH;
-  const maxBatches = options?.maxBatches ?? CLAIM_UNROUTED_MAX_BATCHES;
-  const deadline = Date.now() + (options?.budgetMs ?? CLAIM_UNROUTED_BUDGET_MS);
+  const batchSize = options.batchSize ?? CLAIM_UNROUTED_BATCH;
+  const maxBatches = options.maxBatches ?? CLAIM_UNROUTED_MAX_BATCHES;
+  const deadline = Date.now() + (options.budgetMs ?? CLAIM_UNROUTED_BUDGET_MS);
+  if (!options.match && !options.jobId) return { done: true, claimed: 0, batches: 0 };
   let claimed = 0, batches = 0;
   while (batches < maxBatches && Date.now() < deadline) {
     const step = await runtime.db.transaction(async tx => {
@@ -306,11 +358,22 @@ export async function drainClaimUnrouted(
         WHERE workspace_id = ${workspaceId} AND id = ${mailboxId}
         FOR SHARE`);
       if (!box || box.expires_at !== null || box.delete_after !== null) return { done: true, attached: 0 };
+      let match = options.match ?? null;
+      if (options.jobId) {
+        // Re-read after locking mailboxes FOR SHARE so any pruneClaimUnrouted committed before this batch is visible.
+        const { rows: [jobRow] } = await tx.execute<{ payload: Record<string, unknown> }>(sql`
+          SELECT payload FROM jobs WHERE id = ${options.jobId} AND workspace_id = ${workspaceId}`);
+        match = parseClaimUnroutedMatch(jobRow?.payload);
+      }
+      if (!match) return { done: true, attached: 0 };
+      const allowedAddresses = new Set(match.addresses.map(a => a.toLowerCase()));
+      const allowedRules = new Set(match.rules);
       const addrRows = await tx.execute<{ address: string }>(sql`
         SELECT address FROM mailbox_addresses
         WHERE workspace_id = ${workspaceId} AND mailbox_id = ${mailboxId} AND kind <> 'public'`);
-      const addresses = addrRows.rows.map(r => r.address);
-      const rules = Array.isArray(box.rules) ? box.rules : [];
+      const addresses = addrRows.rows.map(r => r.address).filter(a => allowedAddresses.has(a.toLowerCase()));
+      const rules = (Array.isArray(box.rules) ? box.rules : []).filter(r => allowedRules.has(r));
+      if (!addresses.length && !rules.length) return { done: true, attached: 0 };
       const res = await claimUnroutedBatch(tx, { workspaceId }, mailboxId, addresses, rules, batchSize);
       return { done: res.picked < batchSize, attached: res.attached };
     });
