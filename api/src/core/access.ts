@@ -235,7 +235,7 @@ const CAPABILITY_URL_HOSTS = new Set([
 // Suffixes whose subdomain labels identify a tenant, tunnel or capability endpoint (both subdomain and path are masked).
 const CAPABILITY_URL_SUFFIXES = [
   '.m.pipedream.net', '.on.aws',
-  '.ngrok-free.app', '.ngrok.io', '.ngrok.app', '.trycloudflare.com',
+  '.ngrok-free.app', '.ngrok-free.dev', '.ngrok.dev', '.ngrok.io', '.ngrok.app', '.trycloudflare.com',
   '.webhook.office.com', '.logic.azure.com', '.make.com', '.integromat.com',
 ];
 const SAFE_PATH_EXTENSIONS = ['.json', '.php', '.xml', '.html', '.htm', '.txt', '.ashx', '.aspx', '.jsp', '.cgi'];

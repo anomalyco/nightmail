@@ -1082,7 +1082,7 @@ pub(crate) fn redact_summary_entry(key: &str, value: &Value, depth: usize) -> Va
             Value::String("[content]".to_owned())
         }
     } else if let Some(s) = value.as_str()
-        && (is_url_audit_key(key) || is_url_target_key(key, s))
+        && (is_url_audit_key(key) || (is_maybe_url_audit_key(key) && looks_like_url(s)))
     {
         Value::String(webhook_url_hint_for(s, false))
     } else {
@@ -1090,10 +1090,17 @@ pub(crate) fn redact_summary_entry(key: &str, value: &Value, depth: usize) -> Va
     }
 }
 
-fn is_url_target_key(key: &str, value: &str) -> bool {
-    if !key.eq_ignore_ascii_case("target") {
-        return false;
-    }
+fn has_key_suffix(lower: &str, suffix: &str) -> bool {
+    lower.strip_suffix(suffix).is_some_and(|prefix| {
+        prefix.is_empty()
+            || prefix
+                .as_bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_lowercase() || *b == b'_')
+    })
+}
+
+fn looks_like_url(value: &str) -> bool {
     if value.starts_with("••••") {
         return true;
     }
@@ -1103,20 +1110,16 @@ fn is_url_target_key(key: &str, value: &str) -> bool {
     scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
 }
 
+/// `endpoint` and `target` often hold bare names or IDs (e.g. `endpoint: "team"`, `target: "mbx_1"`):
+/// mask them only when the value looks like a URL or an existing masked hint.
+fn is_maybe_url_audit_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower == "target" || has_key_suffix(&lower, "endpoint")
+}
+
 fn is_url_audit_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    for suffix in ["url", "uri", "endpoint"] {
-        if let Some(prefix) = lower.strip_suffix(suffix)
-            && (prefix.is_empty()
-                || prefix
-                    .as_bytes()
-                    .last()
-                    .is_some_and(|b| b.is_ascii_lowercase() || *b == b'_'))
-        {
-            return true;
-        }
-    }
-    false
+    has_key_suffix(&lower, "url") || has_key_suffix(&lower, "uri")
 }
 
 /// `api/src/auth/audit.ts ipNetwork`: IPv4 `/24` or IPv6 `/48`, never the full client address.
@@ -5843,6 +5846,15 @@ mod tests {
         assert_eq!(redacted["headerNames"], json!(["X-Foo"]));
         assert_eq!(redacted["headers"], "[redacted]");
         assert_eq!(redacted["url"], "https://example.com/••••");
+        assert_eq!(redact_summary_entry("endpoint", &json!("team"), 0), "team");
+        assert_eq!(
+            redact_summary_entry(
+                "endpoint",
+                &json!("https://example.com/hooks/secretpath"),
+                0
+            ),
+            "https://example.com/••••path"
+        );
         assert_eq!(redacted["hasSecret"], true);
         assert_eq!(redacted["apiKey"], "[redacted]");
         assert_eq!(redacted["html"], "[content]");

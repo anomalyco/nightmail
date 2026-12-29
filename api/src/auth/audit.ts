@@ -51,12 +51,14 @@ export const RETENTION = { standard: '1 year', billing: '7 years', access: '90 d
 
 const SECRET_KEY = /secret|password|passwd|token|api[_-]?key|private|credential|authorization|cookie|signature|hash|^dkim|^headers?$/i;
 const CONTENT_KEY = /^(?:html|text|body|bodies|content|raw|mime|snippet|preview|source|attachments?)$/i;
-const URL_KEY = /(?:^|[a-z_])(?:url|uri|endpoint)$/i;
-const isUrlTarget = (key: string, entry: string) => key.toLowerCase() === 'target' && /^(?:https?:\/\/|••••)/i.test(entry);
+const URL_KEY = /(?:^|[a-z_])(?:url|uri)$/i;
+// `endpoint` and `target` often hold bare names or IDs (e.g. `endpoint: 'team'`, `target: 'mbx_1'`): mask only URL values.
+const MAYBE_URL_KEY = /(?:^|[a-z_])endpoint$|^target$/i;
+const looksLikeUrl = (entry: string) => /^(?:https?:\/\/|••••)/i.test(entry);
 function redactEntry(key: string, entry: unknown, depth: number): unknown {
   if (SECRET_KEY.test(key) && !/^(?:has|hasSecret|secretSet|tokenId|tokenPrefix|keyId|hashPrefix)$/.test(key)) return entry === null ? null : '[redacted]';
   if (CONTENT_KEY.test(key)) return entry === null ? null : '[content]';
-  if (typeof entry === 'string' && (URL_KEY.test(key) || isUrlTarget(key, entry))) return webhookUrlHint(entry, false);
+  if (typeof entry === 'string' && (URL_KEY.test(key) || (MAYBE_URL_KEY.test(key) && looksLikeUrl(entry)))) return webhookUrlHint(entry, false);
   return redactSummary(entry, depth);
 }
 /** Removes secrets, message content and full URLs; bounds depth, strings and arrays. Names, IDs, roles and scopes stay. */

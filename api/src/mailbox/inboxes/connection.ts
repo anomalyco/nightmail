@@ -24,7 +24,7 @@ export function registerInboxConnection(app:App){
    // Named for what it opens and who uses it, so several connections stay told apart: "Support triage · OpenCode".
    const what=found.rows.length===1?found.rows[0]!.label:`${found.rows.length} inboxes`;
    await tx.insert(mailboxKeys).values({id:kid,workspaceId:w,name:`${what} · ${mcpClientNames[q.client]}`.slice(0,100),hash:await digest(key),prefix:shownPrefix(key),expiresAt:found.rows[0]!.expires,mailboxIds:ids,permissions:q.reply?['read','send']:['read']});
-   await ownReceiving(tx,c,'key',kid);
+   await ownReceiving(tx,c,'key',kid,true);
    await recordAudit(tx,c,{action:'inbox_connection.create',workspaceId:w,target:{type:'inbox_key',id:kid},after:{client:q.client,auth:q.auth,inboxIds:ids,permissions:q.reply?['read','send']:['read']}});
   });
   const config=mcpClientConfig(q.client,url,{bearer:key});

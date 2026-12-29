@@ -15,7 +15,7 @@ import { endpoints, mailAttachments, mailboxDomains, mailboxes, mailboxWebhookDe
 import { holdReceiving, ownReceiving, recordReceivingTie, resumeNeedsUrl } from '../rituals/routes.js';
 import { recordAudit } from '../auth/audit.js';
 import { approvalField, approvalTie, approvalTies, tieAllows, tiedNextStep, type Tie } from '../mcp/approval-ties.js';
-import { assertCanRevealWebhookSecret, encrypt, decrypt, encryptWebhookHeaders, postWebhook, recordWebhookSecret, REVEALS_PER_MINUTE, sameNullableStringSet, sameStringSet, webhookHeaderViews, WebhookHeaders, WebhookHeaderViews, webhookSecret, webhookUrl } from './crypto.js';
+import { assertCanRevealWebhookSecret, encrypt, decrypt, encryptWebhookHeaders, postWebhook, recordWebhookSecret, REVEALS_PER_MINUTE, sameNullableStringSet, sameStringSet, webhookHeadersChanged, webhookHeaderViews, WebhookHeaders, WebhookHeaderViews, webhookSecret, webhookUrl } from './crypto.js';
 import { inboundEventTypes, recordEvents, webhookSecretBinding } from '../mailbox/events.js';
 import { InboundAddressId } from '../mailbox/inbound/threads.js';
 import { createMailbox, htmlToPlain, lockMailboxLane, permanentMailbox, sendsForWorkspace, workspaceSender } from '../mailbox/store.js';
@@ -286,7 +286,7 @@ export async function createEndpointRecord(tx: DbExecutor, c: Ctx, w: string, sp
     await tx.insert(endpoints).values({ id: endpointId, workspaceId: w, type: 'webhook', key: spec.key, name: spec.name, url, description: spec.description, eventTypes, mailboxIds: spec.addressIds,
       paused: spec.paused, format: spec.format, junk, include: spec.include, timeoutSeconds: spec.timeoutSeconds, retryAttempts: spec.retryAttempts ?? (spec.format === 'inbound' ? 3 : 9),
       encryptedSecret: await encrypt(c.env, secret, binding), encryptedHeaders: await encryptWebhookHeaders(c.env, spec.headers, binding) });
-    await ownReceiving(tx, c, 'endpoint', endpointId);
+    await ownReceiving(tx, c, 'endpoint', endpointId, true);
   } else {
     await assertCapacity(tx, w, 'other');
     const forward = spec.type === 'forward', value = forward ? spec.address : pinnedUrl(spec.type, spec.url);
@@ -298,7 +298,7 @@ export async function createEndpointRecord(tx: DbExecutor, c: Ctx, w: string, sp
     const preverified = forward && own;
     await tx.execute(sql`INSERT INTO mailbox_webhooks(id,workspace_id,type,key,encrypted_target,event_types,verified,expires_at,preverified_by)
       VALUES(${endpointId},${w},${spec.type},${spec.key},${await encrypt(c.env, value, targetBinding(w, endpointId))},'[]',${!forward || preverified},${forward && !preverified ? sql`now()+interval '24 hours'` : null},${preverified ? c.get('actor').keyId : null})`);
-    await ownReceiving(tx, c, 'endpoint', endpointId);
+    await ownReceiving(tx, c, 'endpoint', endpointId, true);
     if (forward && !preverified) createdSender = await requestConfirmation(c, tx, w, endpointId, value, spec.from, spec.createSender);
   }
   const [row] = await tx.select().from(endpoints).where(and(eq(endpoints.workspaceId, w), eq(endpoints.id, endpointId)));
@@ -356,13 +356,14 @@ export async function changeEndpointRecord(tx: DbExecutor, c: Ctx, row: Endpoint
     const headers = q.headers ?? (moved ? [] : undefined), binding = webhookSecretBinding(w, row.id);
     const rotatedSecret = (moved && (format === 'inbound' || row.format === 'inbound')) || (format === 'inbound') !== (row.format === 'inbound') ? webhookSecret() : undefined;
     if (rotatedSecret) Object.assign(disclosed, { secret: rotatedSecret }, await inboundToken(format, rotatedSecret));
-    if (moved || (url !== undefined && row.reconfirm) || q.headers !== undefined || rotatedSecret !== undefined
+    if (moved || (url !== undefined && row.reconfirm) || rotatedSecret !== undefined
       || (eventTypes !== undefined && !sameStringSet(events, row.eventTypes))
       || (q.addressIds !== undefined && !sameNullableStringSet(q.addressIds, row.mailboxIds))
       || format !== row.format || junk !== row.junk
       || (q.include !== undefined && !sameStringSet(q.include, row.include))
       || (q.timeoutSeconds !== undefined && q.timeoutSeconds !== row.timeoutSeconds)
-      || (q.retryAttempts !== undefined && q.retryAttempts !== row.retryAttempts)) deliveryChanged = true;
+      || (q.retryAttempts !== undefined && q.retryAttempts !== row.retryAttempts)
+      || await webhookHeadersChanged(c.env, row.encryptedHeaders, binding, q.headers)) deliveryChanged = true;
     Object.assign(set, { name: q.name, description: q.description, eventTypes, mailboxIds: q.addressIds, format: q.format && format, junk: q.junk !== undefined || format !== row.format ? junk : undefined,
       include: q.include, timeoutSeconds: q.timeoutSeconds, retryAttempts: q.retryAttempts, url, encryptedHeaders: await encryptWebhookHeaders(c.env, headers, binding),
       encryptedSecret: rotatedSecret ? await encrypt(c.env, rotatedSecret, binding) : undefined });

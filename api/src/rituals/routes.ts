@@ -128,11 +128,11 @@ export async function holdReceiving(tx:DbExecutor,c:Ctx){
 /** Records a revocation tie for an approval the caller already locked with holdReceiving. `created = false` marks a
  *  later delivery-affecting edit: ON CONFLICT DO NOTHING keeps an original creator's `created = true` intact and never
  *  promotes an editor to creator (so a derived API key cannot claim creator ownership). */
-export async function recordReceivingTie(tx:DbExecutor,c:Ctx,kind:'endpoint'|'key'|'route',resource:string|string[],created=true){
+export async function recordReceivingTie(tx:DbExecutor,c:Ctx,kind:'endpoint'|'key'|'route',resource:string|string[],created=false){
   const a=c.get('actor');if(!a.grantId)return;
   for(const r of Array.isArray(resource)?resource:[resource])await tx.execute(sql`INSERT INTO mail_grant_objects(grant_id,workspace_id,kind,resource,created) VALUES(${a.grantId},${a.workspaceId},${kind},${r},${created}) ON CONFLICT DO NOTHING`);
 }
-export async function ownReceiving(tx:DbExecutor,c:Ctx,kind:'endpoint'|'key'|'route',resource:string|string[],created=true){
+export async function ownReceiving(tx:DbExecutor,c:Ctx,kind:'endpoint'|'key'|'route',resource:string|string[],created=false){
   const a=c.get('actor');if(!a.grantId)return;
   await holdReceiving(tx,c);
   await recordReceivingTie(tx,c,kind,resource,created);

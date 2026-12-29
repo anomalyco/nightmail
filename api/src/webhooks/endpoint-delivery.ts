@@ -8,7 +8,7 @@ import type { EndpointType } from '../ritual-schema.js';
 export { ActionRetry } from '../rituals/retry.js';
 
 type Sent = { status: number; retryAfter?: string | null; parked?: true };
-type Gate = { type: EndpointType; per_minute: number | null; retry_on_timeout: boolean | null; idempotent: boolean | null; paused: boolean; current: boolean; allowed: boolean };
+type Gate = { type: EndpointType; per_minute: number | null; retry_on_timeout: boolean | null; idempotent: boolean | null; paused: boolean; current: boolean; stale: boolean; allowed: boolean };
 /**
  * The fence every delivery passes before it may send, in one statement: it first checks and locks
  * the endpoint's (and, when routed, the route's) CURRENT mail_grant_objects ties via
@@ -29,6 +29,12 @@ const gate = async (runtime: Runtime, db: DbExecutor, w: string, h: ClaimedWebho
     g AS MATERIALIZED (
       SELECT h.type,h.per_minute,h.retry_on_timeout,h.idempotent,(h.paused OR h.reconfirm) AS paused,(q.status='pending' AND q.generation=${h.generation}
         AND (${claim?.leaseFence ?? null}::text IS NULL OR EXISTS(SELECT FROM jobs j WHERE j.id=${claim?.id ?? ''} AND j.attempts=${claim?.attempts ?? 0} AND j.status='running' AND j.lease_until=${claim?.leaseFence ?? null}::timestamptz))) AS current,
+        ((${h.updated_at ?? null}::text IS NOT NULL AND h.updated_at IS DISTINCT FROM ${h.updated_at ?? null}::timestamptz)
+          OR (${h.url !== undefined}::boolean AND (h.url IS DISTINCT FROM ${h.url ?? null}::text OR h.encrypted_secret IS DISTINCT FROM ${h.encrypted_secret ?? null}::text OR h.encrypted_headers IS DISTINCT FROM ${h.encrypted_headers ?? null}::text))
+          OR (${h.include !== undefined}::boolean AND h.include IS DISTINCT FROM ${h.include !== undefined ? JSON.stringify(h.include) : null}::jsonb)
+          OR (${h.timeout_seconds !== undefined}::boolean AND h.timeout_seconds IS DISTINCT FROM ${h.timeout_seconds ?? null}::smallint)
+          OR (${h.type !== undefined}::boolean AND h.type IS DISTINCT FROM ${h.type ?? null}::text)
+          OR (${h.name !== undefined}::boolean AND h.name IS DISTINCT FROM ${h.name ?? null}::text)) AS stale,
         t.allowed
       FROM ties t, mailbox_webhooks h JOIN mailbox_webhook_deliveries q ON q.workspace_id=h.workspace_id AND q.id=${h.delivery_id} AND q.webhook_id=h.id
       WHERE h.workspace_id=${w} AND h.id=${h.webhook_id} FOR SHARE OF h,q),
@@ -81,6 +87,8 @@ export async function deliverEndpoint(runtime: Runtime, w: string, h: ClaimedWeb
     const row = await gate(runtime, runtime.db, w, h, claim);
     if (!row?.current || row.paused) return { status: 0, parked: true };
     if (!row.allowed) throw new ApiError(403, 'GRANT_REVOKED', 'The receiving grant is no longer active.');
+    // Endpoint changed since claim: defer without spending an attempt so reclaim reads fresh URL/headers/secret and ties.
+    if (row.stale) throw new JobDeferred(new Date().toISOString(), undefined, true);
     try { return await send(); } catch (e) { throw keepAttempts(e); }
   }
   const fence = await runtime.db.transaction(async tx => {
@@ -90,6 +98,7 @@ export async function deliverEndpoint(runtime: Runtime, w: string, h: ClaimedWeb
     // Paused (the gate parked it), or the claim went stale: the delivery is no longer this runner's to attempt.
     if (!row.current || row.paused) return { policy, done: true, parked: true as const };
     if (!row.allowed) throw new ApiError(403, 'GRANT_REVOKED', 'The receiving grant is no longer active.');
+    if (row.stale) throw new JobDeferred(new Date().toISOString(), undefined, true);
     // The action ID (the delivery ID) is stable across retries: it fences replays here and is the Idempotency-Key a webhook receives.
     const inserted = await tx.execute(sql`INSERT INTO mail_action_attempts VALUES(${w},${h.delivery_id},'sending') ON CONFLICT(delivery_id,workspace_id) DO NOTHING RETURNING state`);
     const prior = inserted.rowCount ? null : (await tx.execute<{ state: string }>(sql`SELECT state FROM mail_action_attempts WHERE workspace_id=${w} AND delivery_id=${h.delivery_id} FOR UPDATE`)).rows[0]!.state;

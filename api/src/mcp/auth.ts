@@ -127,12 +127,12 @@ export function registerMcpAuth(app:App) {
         ${all?sql`UNION ALL SELECT e.id,e.user_id,e.client_id,e.name,NULL,ARRAY(SELECT substr(s,length(p)+1) FROM unnest(e.scopes) s,unnest(${sql.param(scopePrefixes)}::text[]) p WHERE left(s,length(p))=p),NULL,e.created_at,NULL,'expired',true,false,false FROM nightmail_expired_approvals e WHERE e.user_id=${user}`:sql``}
         UNION ALL SELECT g.id,g.user_id,g.client_id,g.client_id,g.profile,g.permissions,NULL,g.created_at,g.last_used_at,${status},false,${wsTies},false
           FROM nightmail_resource_grants g WHERE ${admin} AND g.user_id<>${user} AND (${all?sql`EXISTS(SELECT FROM agent_tokens t WHERE t.workspace_id=${w} AND t.grant_id=g.id) OR ${wsTies}`:sql`((${connected}) AND EXISTS(SELECT FROM agent_tokens t WHERE t.workspace_id=${w} AND t.grant_id=g.id ${live})) OR ${wsTies}`})
-        ORDER BY 11 DESC,8 DESC LIMIT 200)
+        ORDER BY 12 DESC,10 ASC,11 DESC,8 DESC LIMIT 200)
       SELECT a.id,a.client_id,a.name,a.profile,a.permissions,a.workspace_id,a.created_at::text,a.status,a.own,a.has_ties,a.revocable,u.email,
         greatest(a.last_used_at,(SELECT max(t.last_used_at) FROM agent_tokens t WHERE t.workspace_id=${w} AND t.grant_id=a.id))::text AS last_used_at,
         coalesce((SELECT jsonb_agg(t ORDER BY t.created_at DESC) FROM (SELECT t.id,t.grant_id,t.permissions,t.domains,t.purpose,t.expires_at,t.created_at,t.last_used_at,t.revoked_at FROM agent_tokens t
           WHERE t.workspace_id=${w} AND t.grant_id=a.id ${live} ORDER BY t.created_at DESC LIMIT 20) t),'[]') AS tokens
-      FROM agents a JOIN nightmail_users u ON u.id=a.user_id ORDER BY a.own DESC,a.created_at DESC`);
+      FROM agents a JOIN nightmail_users u ON u.id=a.user_id ORDER BY a.own DESC,a.has_ties DESC,a.created_at DESC`);
     const known=['read','send','manage'] as const;
     return c.json({data:rows.map(r=>({id:r.id,clientId:r.client_id,name:clientLabel(r.name)||null,profile:r.profile,userEmail:r.email,own:r.own,status:r.status,
       hasTiedResources:r.has_ties,revocable:r.revocable,

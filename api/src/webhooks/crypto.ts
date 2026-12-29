@@ -2,6 +2,7 @@ import { approvalTie, type Tie } from '../mcp/approval-ties.js';
 import { z } from '@hono/zod-openapi';
 import { eq, sql, isNull, lt, desc, and } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
+import { timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { actor, canViewWebhookUrlPath, lasting, WEBHOOK_CHANGE, webhookUrlHint } from '../core/access.js';
 import { denied, unrestrictedRequired, restrictedArea, requiredOf, wrapModuleLoad, ApiError, transientDatabaseError, databaseConflict } from '../core/errors.js';
@@ -63,14 +64,14 @@ export async function holdWebhook(c: Ctx, tx: DbExecutor, a: Actor) {
   if (grant?.workspaceId !== a.workspaceId || !grant.permissions.includes('manage')) throw new ApiError(401, 'AUTH_INVALID', 'The MCP approval behind this request was revoked while it ran. Nothing was changed.');
 }
 /** Records a revocation tie for an approval the caller already locked with holdWebhook. */
-export async function recordWebhookTie(tx: DbExecutor, a: Actor, webhookId: string, created = true) {
+export async function recordWebhookTie(tx: DbExecutor, a: Actor, webhookId: string, created = false) {
   if (!a.grantId) return;
   await tx.execute(sql`INSERT INTO mail_grant_objects(grant_id,workspace_id,kind,resource,created) VALUES(${a.grantId},${a.workspaceId},'webhook',${webhookId},${created}) ON CONFLICT DO NOTHING`);
 }
 // A webhook that an approval creates, changes any delivery setting of, or rotates the signing secret of is tied to the
 // approval, like the keys it creates: it is posted to only while the approval is active (webhookJob) and is held when
 // the approval is revoked (migration 198).
-export async function ownWebhook(c: Ctx, tx: DbExecutor, a: Actor, webhookId: string, created = true) {
+export async function ownWebhook(c: Ctx, tx: DbExecutor, a: Actor, webhookId: string, created = false) {
   if (!a.grantId) return;
   await holdWebhook(c, tx, a);
   await recordWebhookTie(tx, a, webhookId, created);
@@ -210,6 +211,22 @@ export async function encryptWebhookHeaders(runtime: Runtime, headers: HeaderLis
 }
 async function readWebhookHeaders(runtime: Runtime, ciphertext: string | null, binding: string): Promise<{ headers: HeaderList; updatedAt: string }> {
   return ciphertext === null ? { headers: [], updatedAt: '' } : JSON.parse(await decrypt(runtime, ciphertext, `${binding}:headers`));
+}
+/** Whether a supplied header list differs from the stored encrypted headers. Fails closed (true) on decrypt errors. */
+export async function webhookHeadersChanged(runtime: Runtime, ciphertext: string | null, binding: string, next: HeaderList | undefined): Promise<boolean> {
+  if (next === undefined) return false;
+  let current: HeaderList;
+  try { current = (await readWebhookHeaders(runtime, ciphertext, binding)).headers; }
+  catch { return true; }
+  if (current.length !== next.length) return true;
+  const byName = new Map(current.map(h => [h.name.toLowerCase(), h.value]));
+  for (const h of next) {
+    const existing = byName.get(h.name.toLowerCase());
+    if (existing === undefined) return true;
+    const a = Buffer.from(existing, 'utf8'), b = Buffer.from(h.value, 'utf8');
+    if (a.length !== b.length || !timingSafeEqual(a, b)) return true;
+  }
+  return false;
 }
 export async function webhookHeaderViews(runtime: Runtime, ciphertext: string | null, binding: string, manage: boolean) {
   const { headers, updatedAt } = await readWebhookHeaders(runtime, ciphertext, binding);

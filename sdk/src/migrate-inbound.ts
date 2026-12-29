@@ -142,28 +142,39 @@ function chatEndpoint(url: string): { kind: 'slack' | 'discord'; url: string } |
 }
 const mask = (secret: string) => secret.length > 12 ? `${secret.slice(0, secret.indexOf('_') + 1)}••••${secret.slice(-4)}` : '••••'
 const URL_MASK = '••••'
-/** Matches a candidate webhook URL against Nightmail's masked endpoint target (current URL hint or legacy ••••last4). */
-export function matchesWebhookHint(url: string, target: string): boolean {
+export type WebhookHintMatch = 'exact' | 'masked' | 'mismatch'
+function normalizeWebhookUrl(url: string): string | null {
+  try {
+    const parsed = new URL(url.trim())
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null
+    return parsed.toString()
+  } catch { return null }
+}
+/** Compares a candidate webhook URL against Nightmail's endpoint target:
+ *  - 'exact': unmasked target (no ••••) equal to the full normalized URL (no query, userinfo or fragment).
+ *  - 'masked': target contains •••• and is consistent with the URL, so equality is NOT proven by the hint alone.
+ *  - 'mismatch': target cannot be this URL. */
+export function compareWebhookHint(url: string, target: string): WebhookHintMatch {
   let stored = url.trim()
   let parsed: URL | null = null
   try { parsed = new URL(stored); stored = parsed.toString() } catch { /* not a URL: only legacy suffix could match */ }
   const hint = target.replace(/^(?:Slack incoming webhook|Discord webhook) /, '')
-  if (hint.startsWith(URL_MASK)) return stored.length >= 4 && hint === URL_MASK + stored.slice(-4)
-  if (!parsed || (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')) return false
+  if (hint.startsWith(URL_MASK)) return stored.length >= 4 && hint === URL_MASK + stored.slice(-4) ? 'masked' : 'mismatch'
+  if (!parsed || (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')) return 'mismatch'
   const match = /^(https?:)\/\/([^/?#]+)(\/[^?#]*)?(\?••••)?$/i.exec(hint)
-  if (!match) return false
+  if (!match) return 'mismatch'
   const [, scheme, hintHost, rawPath, hintQuery] = match
-  if (scheme!.toLowerCase() !== parsed.protocol) return false
-  if (Boolean(hintQuery) !== Boolean(parsed.search)) return false
+  if (scheme!.toLowerCase() !== parsed.protocol) return 'mismatch'
+  if (Boolean(hintQuery) !== Boolean(parsed.search)) return 'mismatch'
   if (hintHost!.startsWith(`${URL_MASK}.`)) {
     const colon = hintHost!.lastIndexOf(':')
     const hintName = (colon > 0 ? hintHost!.slice(0, colon) : hintHost!).toLowerCase()
     const hintPort = colon > 0 ? hintHost!.slice(colon + 1) : ''
     const suffix = hintName.slice(URL_MASK.length)
     const actualHost = parsed.hostname.toLowerCase()
-    if (hintPort !== parsed.port || !actualHost.endsWith(suffix) || actualHost.length <= suffix.length) return false
+    if (hintPort !== parsed.port || !actualHost.endsWith(suffix) || actualHost.length <= suffix.length) return 'mismatch'
   } else if (hintHost!.toLowerCase() !== parsed.host.toLowerCase()) {
-    return false
+    return 'mismatch'
   }
   const segMatches = (actual: string, shown: string) => {
     if (!shown.startsWith(URL_MASK)) return actual === shown
@@ -171,14 +182,20 @@ export function matchesWebhookHint(url: string, target: string): boolean {
     return tail === '' ? actual.length <= 8 : actual.length > 8 && actual.endsWith(tail)
   }
   const hintPath = rawPath ?? '/'
-  if (hintPath === '/') return parsed.pathname === '/' || parsed.pathname === ''
+  let pathOk: boolean
+  if (hintPath === '/') pathOk = parsed.pathname === '/' || parsed.pathname === ''
   // Whole-path mask (capability hosts/paths or showPath = false): /•••• or /••••<last4>.
-  if (/^\/••••[^/]{0,4}$/.test(hintPath)) {
+  else if (/^\/••••[^/]{0,4}$/.test(hintPath)) {
     const last = parsed.pathname.split('/').filter(Boolean).at(-1) ?? ''
-    return last.length > 0 && segMatches(last, hintPath.slice(1))
+    pathOk = last.length > 0 && segMatches(last, hintPath.slice(1))
+  } else {
+    const actualSegs = parsed.pathname.split('/'), hintSegs = hintPath.split('/')
+    pathOk = actualSegs.length === hintSegs.length && actualSegs.every((seg, i) => segMatches(seg, hintSegs[i]!))
   }
-  const actualSegs = parsed.pathname.split('/'), hintSegs = hintPath.split('/')
-  return actualSegs.length === hintSegs.length && actualSegs.every((seg, i) => segMatches(seg, hintSegs[i]!))
+  if (!pathOk) return 'mismatch'
+  if (hint.includes(URL_MASK)) return 'masked'
+  // An unmasked hint never includes userinfo, query or fragment; refuse to call those exact.
+  return !parsed.username && !parsed.password && !parsed.search && !parsed.hash ? 'exact' : 'mismatch'
 }
 const shellQuote = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`
 const chatName = (kind: 'slack' | 'discord') => kind === 'slack' ? 'Slack' : 'Discord'
@@ -190,7 +207,7 @@ const errnoOf = (error: unknown) => (error as NodeJS.ErrnoException).code ?? (er
 const tempBeside = (path: string) => join(dirname(resolve(path)), `.${basename(path)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`)
 /** Reads --secrets-out and proves it can be replaced, before anything is created: a secret is shown once, so the run must not
  *  make one it can't keep. Only a missing file is fine; an unreadable or foreign one is never overwritten. */
-async function prepareSecretsFile(path: string): Promise<Json> {
+async function prepareSecretsFile(path: string, checkWritable = true): Promise<Json> {
   if (/[\\/]$/.test(path)) throw new Error(`${path} names a folder. Nothing was created: pass a file path to --secrets-out.`)
   let text: string | null = null
   try { text = await readFile(path, 'utf8') } catch (error) {
@@ -204,6 +221,7 @@ async function prepareSecretsFile(path: string): Promise<Json> {
       throw new Error(`${path} isn't a secrets file this command wrote (a JSON object of webhooks and appPasswords). It was left unchanged and nothing was created: move it aside or choose another --secrets-out.`)
     previous = parsed
   }
+  if (!checkWritable) return previous
   // Each save writes a temporary file beside it and renames it over: prove that works here now.
   const probe = tempBeside(path)
   try { await writeFile(probe, '', { flag: 'wx', mode: 0o600 }) } catch (error) {
@@ -229,7 +247,7 @@ export async function migrateInbound(argv: string[]): Promise<number> {
   const inboundKey = process.env.INBOUND_API_KEY, nightmailKey = envNames('API_KEY').map(key => process.env[key]).find(Boolean)
   if (!inboundKey || !nightmailKey) { console.error(`Set INBOUND_API_KEY and NIGHTMAIL_API_KEY.\n\n${migrateInboundUsage}`); return 2 }
   let previousSecrets: Json = {}
-  if (options.apply && options.secretsOut) try { previousSecrets = await prepareSecretsFile(options.secretsOut) } catch (error) { console.error((error as Error).message); return 2 }
+  if (options.secretsOut) try { previousSecrets = await prepareSecretsFile(options.secretsOut, options.apply) } catch (error) { console.error((error as Error).message); return 2 }
   const inbound = client(`${options.inboundBase}/api/e2`, inboundKey, body => ({ code: String(body.code ?? body.error ?? 'ERROR'), message: String(body.message ?? '') }))
   const nightmail = client(options.nightmailBase, nightmailKey, (body, status) => ({ code: String(body.error?.code ?? status), message: String(body.error?.message ?? '') }))
   const log = (line = '') => { if (!options.json) console.log(line) }
@@ -328,20 +346,27 @@ export async function migrateInbound(argv: string[]): Promise<number> {
   // One already there under the name counts only if it delivers where inbound.new does and can deliver (a forward still
   // waiting for its recipient can: mail is forwarded from the moment they allow it). Anything else is flagged, never reused.
   const blocked: Record<string, string> = { declined: 'its recipient declined or stopped forwards', expired: 'its confirmation link expired: resend it from Nightmail', paused: 'it is paused, so deliveries are held: resume it in Nightmail' }
-  function endpointStep(kind: string, name: string, detail: string, delivers: (target: string) => boolean, run: Step['run']) {
+  function endpointStep(kind: string, name: string, detail: string, delivers: (target: string, existing: Json) => WebhookHintMatch, run: Step['run']) {
     const existing = have.endpoints.get(name), item: Step = { kind, name, detail, state: existing ? 'exists' : 'create', run }
     if (existing) {
-      const target = String(existing.target ?? ''), status = String(existing.status ?? 'ready')
-      if (!delivers(target)) Object.assign(item, { state: 'failed', run: undefined, error: `It exists in Nightmail but delivers to ${target}, not where inbound.new does. Rename or remove it there, then run this again.` })
+      const target = String(existing.target ?? ''), status = String(existing.status ?? 'ready'), verdict = delivers(target, existing)
+      if (verdict === 'mismatch') Object.assign(item, { state: 'failed', run: undefined, error: `It exists in Nightmail but delivers to ${target}, not the source destination. Rename or remove it there, then run this again.` })
+      else if (verdict === 'masked') Object.assign(item, { state: 'failed', run: undefined, error: `It exists in Nightmail with a masked target (${target}), so its exact destination cannot be verified automatically. Pass the --secrets-out file from the run that created it, or verify and rename or remove it in Nightmail, then run this again.` })
       else if (blocked[status]) Object.assign(item, { state: 'failed', run: undefined, error: `It exists in Nightmail, but ${blocked[status]}. Then run this again.` })
       else if (status === 'pending') item.detail += ' · waiting for the recipient to choose Allow'
     }
     endpointSteps.set(name, step(item))
   }
-  // Nightmail stores a webhook URL as new URL(url).toString() (a bare origin gains a /) and returns either a masked
-  // URL hint (origin + path with •••• for masked subdomains, paths, token segments and ?•••• queries) or the legacy
-  // ••••last4 hint (with an optional Slack/Discord label prefix).
-  const endsLike = (url: string) => (target: string) => matchesWebhookHint(url, target)
+  // Reuse an existing webhook only on an exact unmasked URL match, or when a consistent masked hint is confirmed by
+  // the exact endpoint ID and URL recorded in --secrets-out from an earlier run (never on a masked hint alone).
+  const endsLike = (name: string, url: string) => (target: string, existing: Json): WebhookHintMatch => {
+    const match = compareWebhookHint(url, target)
+    if (match !== 'masked') return match
+    const saved = isRecord(previousSecrets.webhooks) ? previousSecrets.webhooks[name] : undefined
+    const want = normalizeWebhookUrl(url)
+    if (want && isRecord(saved) && saved.id === existing.id && typeof saved.url === 'string' && normalizeWebhookUrl(saved.url) === want) return 'exact'
+    return 'masked'
+  }
   const endpointsById = new Map(source.endpoints.map(endpoint => [String(endpoint.id), endpoint]))
   function destinationsFor(endpoint: Json): Destination[] {
     const id = String(endpoint.id)
@@ -358,12 +383,12 @@ export async function migrateInbound(argv: string[]): Promise<number> {
       const url = String(config.url ?? ''), chat = chatEndpoint(url)
       if (chat) {
         const name = nameFor(slug(String(endpoint.name)), chat.kind)
-        endpointStep(chat.kind, name, `${chatName(chat.kind)} incoming webhook`, endsLike(chat.url), async () => { await nightmail('POST', '/v1/endpoints', { type: chat.kind, name, url: chat.url }) })
+        endpointStep(chat.kind, name, `${chatName(chat.kind)} incoming webhook`, endsLike(name, chat.url), async () => { await nightmail('POST', '/v1/endpoints', { type: chat.kind, name, url: chat.url }) })
         out.push({ ref: name, kind: chat.kind })
       } else {
         const name = nameFor(slug(String(endpoint.name)), 'webhook')
         const headers = Object.entries((config.headers ?? {}) as Record<string, unknown>).map(([header, value]) => ({ name: header, value: String(value) }))
-        endpointStep('webhook', name, `${url} (30 s timeout${headers.length ? `, ${headers.length} custom header${headers.length > 1 ? 's' : ''}` : ''})`, endsLike(url), async () => {
+        endpointStep('webhook', name, `${url} (30 s timeout${headers.length ? `, ${headers.length} custom header${headers.length > 1 ? 's' : ''}` : ''})`, endsLike(name, url), async () => {
           const hook = await nightmail('POST', '/v1/inbound/webhooks', { key: name, name: String(endpoint.name).slice(0, 120), url, format: 'inbound', eventTypes: [], timeoutSeconds: 30, ...(headers.length ? { headers } : {}) })
           await keepSecret('webhooks', name, { id: hook.id, url, secret: hook.secret, verificationToken: hook.verificationToken }, `Get a new one with POST /v1/inbound/webhooks/${hook.id}/rotate-secret.`)
           const show = (value: unknown) => options.showSecrets ? String(value) : mask(String(value))
@@ -376,7 +401,7 @@ export async function migrateInbound(argv: string[]): Promise<number> {
       if (config.subjectPrefix || config.fromAddress || config.senderName) notMigrated.push(`${endpoint.name}: a forward's subject prefix and custom From don't transfer. Nightmail forwards from the receiving address, with the sender's name.`)
       recipients.forEach((address, index) => {
         const name = nameFor(recipients.length > 1 ? `${slug(String(endpoint.name)).slice(0, 58)}-${index + 1}` : slug(String(endpoint.name)), 'forward')
-        endpointStep('forward', name, `to ${address}`, target => target.toLowerCase() === address.toLowerCase(), async () => {
+        endpointStep('forward', name, `to ${address}`, target => target.toLowerCase() === address.toLowerCase() ? 'exact' : 'mismatch', async () => {
           const created = await nightmail('POST', '/v1/endpoints', { type: 'forward', name, address, preverify: 'auto', createSender: true })
           return created.confirmation === 'emailed' ? `${address} must choose Allow in the email it was sent` : 'ready'
         })

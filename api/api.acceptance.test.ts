@@ -2895,10 +2895,10 @@ test('MCP: every API operation is a tool or a documented human step, and docs/mc
   // Campaign delivery controls are owner/admin only; MCP listings follow REST, so a member's grant is never offered them.
   for (const name of ['sendCampaign', 'scheduleCampaign', 'unscheduleCampaign', 'rescheduleCampaign', 'pauseCampaign', 'resumeCampaign', 'setCampaignPacing', 'cancelCampaign']) assert.equal(catalog.get(name)?.ownerOnly, true, name);
   // Low-risk writes omit confirm while keeping idempotencyKey; sending, destructive and high-impact writes require confirm.
-  for (const name of ['verifyDomain', 'checkInboundDomain', 'previewContactImport', 'createCampaign', 'updateCampaign', 'createCampaignTemplate', 'updateInboxMessage', 'copyInboxMessage', 'updateInboundThread', 'createContact', 'createSegment', 'createFlow', 'updateFlowDraft', 'planAudienceMutation', 'sendFeedback']) {
+  for (const name of ['verifyDomain', 'checkInboundDomain', 'previewContactImport', 'createCampaign', 'updateCampaign', 'createCampaignTemplate', 'updateInboxMessage', 'copyInboxMessage', 'updateInboundThread', 'createSegment', 'createFlow', 'updateFlowDraft', 'planAudienceMutation', 'sendFeedback']) {
     const op = catalog.get(name)!; assert.equal(op.confirm, false, name); assert.equal(op.tool.inputSchema.properties?.confirm, undefined, name); assert.ok(op.tool.inputSchema.properties?.idempotencyKey, `${name} keeps idempotencyKey`);
   }
-  for (const name of ['sendEmail', 'sendEmailBatch', 'sendCampaign', 'scheduleCampaign', 'testCampaign', 'createInboundThread', 'replyToInboundThread', 'createInbox', 'updateInbox', 'moveInboxMessage', 'simulateInboxMessage', 'importTemplateImage', 'addListMembers', 'updateSegment', 'deleteContact', 'deleteInbox', 'deleteDomain', 'createApiKey', 'revokeApiKey', 'createAgentToken', 'createWebhook', 'updateWebhook', 'rotateWebhookSecret', 'rotateInboundWebhookSecret', 'createEndpoint', 'updateEndpoint', 'updateContact', 'updateContactConsent', 'createTopic', 'applyAudiencePlan', 'commitContactImport', 'createBillingTopUpLink', 'identifyContact', 'trackAppEvent']) {
+  for (const name of ['sendEmail', 'sendEmailBatch', 'sendCampaign', 'scheduleCampaign', 'testCampaign', 'createInboundThread', 'replyToInboundThread', 'createInbox', 'updateInbox', 'moveInboxMessage', 'simulateInboxMessage', 'importTemplateImage', 'createContact', 'addListMembers', 'updateSegment', 'deleteContact', 'deleteInbox', 'deleteDomain', 'createApiKey', 'revokeApiKey', 'createAgentToken', 'createWebhook', 'updateWebhook', 'rotateWebhookSecret', 'rotateInboundWebhookSecret', 'createEndpoint', 'updateEndpoint', 'updateContact', 'updateContactConsent', 'createTopic', 'applyAudiencePlan', 'commitContactImport', 'createBillingTopUpLink', 'identifyContact', 'trackAppEvent']) {
     const op = catalog.get(name)!; assert.equal(op.confirm, true, name); assert.ok(op.tool.inputSchema.required?.includes('confirm'), name);
   }
 });
@@ -6079,7 +6079,7 @@ test('MCP cutover expires legacy approvals and tokens but keeps the objects they
     for(const table of ['oauth_access_token','oauth_refresh_token']) await db.query(`INSERT INTO ${table}(id,token,user_id,client_id,scopes,created_at,expires_at) VALUES('id','fixture',$1,'legacy-client','{bane:read}',now(),now()+interval '1 day')`,[manager.userId]);
     await db.query("INSERT INTO agent_tokens(id,workspace_id,grant_id,permissions,domains,purpose,expires_at) VALUES('agent','default','mcp_consent','[\"read\"]','[]','fixture',now()+interval '1 day')");
     await db.query("INSERT INTO api_keys(id,workspace_id,name,hash,prefix,permissions,domains) SELECT k,'default',k,k,k,'[\"read\"]','[]' FROM unnest(ARRAY['derived','independent']) k");
-    await db.query("INSERT INTO mail_grant_objects VALUES('consent','default','api_key','derived')");
+    await db.query("INSERT INTO mail_grant_objects(grant_id,workspace_id,kind,resource,created) VALUES('consent','default','api_key','derived',true)");
     const migrate=await readFile(new URL('./migrations/276_expire_mcp_legacy.sql',import.meta.url),'utf8');
     await db.query(migrate);await db.query(migrate);
     assert.equal((await db.query('SELECT FROM oauth_client WHERE NOT disabled')).rowCount,0);
@@ -11914,7 +11914,7 @@ describe('Hosted MCP OAuth and tools', () => {
       assert.equal(mcpEndpoint.structuredContent.target, 'https://example.com/••••ched');
       // The owner's own MCP sign-in may edit strictly descriptive fields (or submit unchanged values) without tying,
       // while any delivery-affecting change ties with created = false (never granting creator ownership to a derived key).
-      await tool('updateInboundWebhook', { webhookId: hook.id, body: { name: 'Events hook', description: 'Events', paused: false, format: 'nightmail', url: 'https://example.com/hooks/events' } });
+      await tool('updateInboundWebhook', { webhookId: hook.id, body: { name: 'Events hook', description: 'Events', paused: false, format: 'nightmail', url: 'https://example.com/hooks/events', headers: [] } });
       assert.equal((await db.query("SELECT FROM mail_grant_objects WHERE kind='endpoint' AND resource=$1", [hook.id])).rowCount, 0, 'Descriptive and unchanged edits do not tie an existing webhook.');
       await tool('updateEndpoint', { name: 'untouched', body: { type: 'webhook', paused: false } });
       assert.equal((await db.query("SELECT FROM mail_grant_objects WHERE kind='endpoint' AND resource=$1", [untouched.id])).rowCount, 0, 'Unchanged type/paused does not tie an existing endpoint.');
@@ -12035,7 +12035,7 @@ describe('Hosted MCP OAuth and tools', () => {
       } as typeof pg.Client.prototype.query);
       try { error(await request('PATCH', `/v1/inbound/webhooks/${keyHook.id}`, key, { url: 'https://example.net/hooks/elsewhere', paused: false }), 401, 'AUTH_INVALID'); } finally { late.mock.restore(); }
       assert.equal(reads, 2);
-      assert.equal(ok(await local('GET', `/v1/inbound/webhooks/${keyHook.id}`)).url, '\u2022\u2022\u2022\u2022ents');
+      assert.equal(ok(await local('GET', `/v1/inbound/webhooks/${keyHook.id}`)).url, 'https://example.com/hooks/key-events');
       ok(await local('POST', '/v1/agents/mcp_' + third.consentId + '/revoke'));
       assert.deepEqual((await db.query('SELECT paused,reconfirm FROM mailbox_webhooks WHERE id=$1', [keyHook.id])).rows, [{ paused: true, reconfirm: true }]);
       assert.equal(ok(await local('PATCH', `/v1/inbound/webhooks/${keyHook.id}`, { url: 'https://example.com/hooks/key-events', paused: false })).paused, false);
@@ -12705,7 +12705,7 @@ describe('Hosted MCP OAuth and tools', () => {
       const all = (await db.query('SELECT id,key FROM mailbox_webhooks WHERE workspace_id=$1 ORDER BY key IS NULL, coalesce(key,\'\'), id', [w])).rows;
       assert.deepEqual(seen.map(e => e.id), all.map(r => r.id));
       assert.deepEqual(seen.filter(e => e.source === 'endpoint').map(e => e.name), ['crm', 'last', 'ops', 'spare']);
-      assert.deepEqual(seen.find(e => e.id === crm.id), { id: crm.id, source: 'endpoint', name: 'crm', type: 'webhook', status: 'ready', target: '\u2022\u2022\u2022\u2022/crm', call: 'endpoints.crm', eventTypes: ['message.received'], routes: 0, rules: [], rituals: [] });
+      assert.deepEqual(seen.find(e => e.id === crm.id), { id: crm.id, source: 'endpoint', name: 'crm', type: 'webhook', status: 'ready', target: 'https://example.com/hooks/crm', call: 'endpoints.crm', eventTypes: ['message.received'], routes: 0, rules: [], rituals: [] });
       // An address's filter keeps the webhooks that get its received mail: crm subscribes for every address.
       assert.deepEqual(ok(await local('GET', '/v1/inbound/endpoints?addressId=mbx_any')).data.map((e: Json) => e.id), [crm.id]);
       error(await local('GET', '/v1/inbound/endpoints?cursor=forged'), 422, 'INVALID_CURSOR');
@@ -12764,7 +12764,7 @@ describe('Hosted MCP OAuth and tools', () => {
     assert.deepEqual((await db.query('SELECT paused,reconfirm FROM mailbox_webhooks WHERE id=$1', [hook.id])).rows, [{ paused: true, reconfirm: true }]);
     error(await request('PATCH', `/v1/inbound/webhooks/${hook.id}`, MANAGER, { paused: false }, live), 409, 'ENDPOINT_URL_REQUIRED');
     const resumed = ok(await request('PATCH', `/v1/inbound/webhooks/${hook.id}`, MANAGER, { url: 'https://example.com/hooks/race-events', paused: false }, live));
-    assert.deepEqual([resumed.paused, resumed.url], [false, '\u2022\u2022\u2022\u2022ents']);
+    assert.deepEqual([resumed.paused, resumed.url], [false, 'https://example.com/hooks/race-events']);
   });
 
   test('R2: disabled OAuth client cancels queued sends from descendant keys, not independent keys',async t=>{
@@ -13047,7 +13047,7 @@ describe('Hosted MCP OAuth and tools', () => {
       const byKey = ok(await request('POST', '/v1/webhooks', key, hook('by-key')), 201);
       const [changed, described, read, untouched] = [ok(await local('POST', '/v1/webhooks', hook('changed')), 201), ok(await local('POST', '/v1/webhooks', hook('described')), 201), ok(await local('POST', '/v1/webhooks', hook('read')), 201), ok(await local('POST', '/v1/webhooks', hook('untouched')), 201)];
       await tool('updateWebhook', { confirm: true, webhookId: changed.id, body: { url: hook('changed-repointed').url } });
-      await tool('updateWebhook', { confirm: true, webhookId: described.id, body: { description: 'metadata only', url: hook('described').url, eventTypes: ['email.delivered'] } });
+      await tool('updateWebhook', { confirm: true, webhookId: described.id, body: { description: 'metadata only', url: hook('described').url, eventTypes: ['email.delivered'], headers: [] } });
       const scoped = ok(await local('POST', '/v1/webhooks', hook('scoped')), 201);
       await tool('updateWebhook', { confirm: true, webhookId: scoped.id, body: { eventTypes: ['email.delivered', 'email.bounced'] } });
       const known = (await tool('rotateWebhookSecret', { confirm: true, webhookId: read.id })).secret as string; secrets.add(known);
@@ -13515,7 +13515,10 @@ describe('Hosted MCP OAuth and tools', () => {
       const { auditSummary } = await import('./src/auth/audit.js');
       assert.deepEqual(auditSummary({ url: 'https://example.com/hooks/secretpath', target: 'https://example.com/hooks/otherpath', webhook_url: 'https://eo1.m.pipedream.net/x', note: 'ok' }, true),
         { url: 'https://example.com/••••path', target: 'https://example.com/••••path', webhook_url: 'https://••••.m.pipedream.net/••••', note: 'ok' });
-      assert.deepEqual(auditSummary({ target: 'mbx_123' }, true), { target: 'mbx_123' });
+      assert.deepEqual(auditSummary({ target: 'mbx_123', endpoint: 'team', webhookEndpoint: 'https://example.com/hooks/secretpath' }, true),
+        { target: 'mbx_123', endpoint: 'team', webhookEndpoint: 'https://example.com/••••path' });
+      assert.equal(webhookUrlHint('https://abc123.ngrok-free.dev/hook'), 'https://••••.ngrok-free.dev/••••');
+      assert.equal(webhookUrlHint('https://abc123.ngrok.dev/hook'), 'https://••••.ngrok.dev/••••');
       assert.equal(ipNetwork('203.0.113.77'), '203.0.113.0/24'); assert.equal(ipNetwork('2001:db8:abcd:12::1'), '2001:db8:abcd::/48'); assert.equal(ipNetwork('unknown'), null);
       assert.equal(userAgentFamily('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'), 'Chrome 131 on macOS');
 
@@ -34483,7 +34486,7 @@ describe('Operational configuration and public event boundaries', () => {
         const queued = ok(await local('POST', `/v1/webhooks/${endpoint.id}/test`), 202);
         const wire = t.mock.method(db, 'query');
         await drainJobs(runtime,1,1);
-        assert.equal(wire.mock.callCount(),2,'Claim plus atomic attempt/delivery/job settlement, including a retry.');
+        assert.equal(wire.mock.callCount(),3,'Claim, unconditional pre-post delivery fence, and atomic attempt/delivery/job settlement.');
         wire.mock.restore();
         const delivery = ok(await local('GET', `/v1/webhooks/${endpoint.id}/deliveries/${queued.id}`));
         assert.equal(delivery.status, 'failed', 'A 302 redirect fails immediately without scheduling retries.');
@@ -34880,14 +34883,16 @@ test('Brand: internal names are nightmail_* tables, NIGHTMAIL_* settings and nig
   assert.ok(!hasTags([{Key:'opensend:owner',Value:'bane'},{Key:'bane:domain-claim',Value:'token'}],want));
 });
 test('migrate-inbound: a rerun compares destination IDs, leaving conflicting routes alone', async t => {
-  const { migrateInbound, matchesWebhookHint }: { migrateInbound(args: string[]): Promise<number>; matchesWebhookHint(url: string, target: string): boolean } = await import(new URL('../sdk/src/migrate-inbound.ts', import.meta.url).href);
-  assert.equal(matchesWebhookHint('https://example.org/mail?k=secret', 'https://example.org/mail?••••'), true);
-  assert.equal(matchesWebhookHint('https://example.org/mail', 'https://example.org/mail?••••'), false);
-  assert.equal(matchesWebhookHint('https://example.org/mail', '••••mail'), true);
-  assert.equal(matchesWebhookHint('https://example.org/mail', 'https://example.org/••••'), true);
-  assert.equal(matchesWebhookHint('https://eo123.m.pipedream.net/abc', 'https://••••.m.pipedream.net/••••'), true);
-  assert.equal(matchesWebhookHint('https://hooks.slack.com/services/T0/B0/editfixtureslack0001', 'Slack incoming webhook https://hooks.slack.com/••••0001'), true);
-  assert.equal(matchesWebhookHint('https://other.org/mail', 'https://example.org/mail'), false);
+  const { migrateInbound, compareWebhookHint }: { migrateInbound(args: string[]): Promise<number>; compareWebhookHint(url: string, target: string): 'exact' | 'masked' | 'mismatch' } = await import(new URL('../sdk/src/migrate-inbound.ts', import.meta.url).href);
+  assert.equal(compareWebhookHint('https://example.org/mail', 'https://example.org/mail'), 'exact');
+  assert.equal(compareWebhookHint('https://example.org', 'https://example.org/'), 'exact');
+  assert.equal(compareWebhookHint('https://example.org/mail?k=secret', 'https://example.org/mail?••••'), 'masked');
+  assert.equal(compareWebhookHint('https://example.org/mail', 'https://example.org/mail?••••'), 'mismatch');
+  assert.equal(compareWebhookHint('https://example.org/mail', '••••mail'), 'masked');
+  assert.equal(compareWebhookHint('https://example.org/mail', 'https://example.org/••••'), 'masked');
+  assert.equal(compareWebhookHint('https://eo123.m.pipedream.net/abc', 'https://••••.m.pipedream.net/••••'), 'masked');
+  assert.equal(compareWebhookHint('https://hooks.slack.com/services/T0/B0/editfixtureslack0001', 'Slack incoming webhook https://hooks.slack.com/••••0001'), 'masked');
+  assert.equal(compareWebhookHint('https://other.org/mail', 'https://example.org/mail'), 'mismatch');
   const keys = ['INBOUND_API_KEY', 'NIGHTMAIL_API_KEY'];
   for (const key of keys) {
     const previous = process.env[key];
@@ -34902,7 +34907,7 @@ test('migrate-inbound: a rerun compares destination IDs, leaving conflicting rou
     '/api/e2/endpoints': [{ id: 'hook', type: 'webhook', name: 'receiver', config: { url: 'https://example.org/mail' } }],
     '/v1/domains': [{ id: 'dom_one', name: 'example.org' }],
     '/v1/inbound/addresses': [{ id: 'mbx_team', kind: 'inbox', address }],
-    '/v1/endpoints': [{ id: 'mwh_target', name: 'receiver', type: 'webhook', target: '••••mail' }],
+    '/v1/endpoints': [{ id: 'mwh_target', name: 'receiver', type: 'webhook', target: 'https://example.org/mail' }],
     '/v1/routing/routes': [route],
   };
   const writes: string[] = [];
@@ -34922,6 +34927,33 @@ test('migrate-inbound: a rerun compares destination IDs, leaving conflicting rou
     }
   }
   assert.equal(writes.some(path => path.startsWith('/v1/routing/routes')), false);
+  // A masked target is never treated as proof of destination equality without a matching --secrets-out record.
+  pages['/v1/routing/routes'] = [];
+  for (const [srcUrl, maskedTarget] of [
+    ['https://example.org/mail', '••••mail'],
+    ['https://example.org/mail?k=one', 'https://example.org/mail?••••'],
+    ['https://eo-one.m.pipedream.net/', 'https://••••.m.pipedream.net/'],
+  ] as const) {
+    pages['/api/e2/endpoints'] = [{ id: 'hook', type: 'webhook', name: 'receiver', config: { url: srcUrl } }];
+    pages['/v1/endpoints'] = [{ id: 'mwh_target', name: 'receiver', type: 'webhook', target: maskedTarget }];
+    assert.equal(await migrateInbound(['--apply', '--json']), 1, maskedTarget);
+    assert.equal(plan.steps.find((s: Json) => s.kind === 'webhook').state, 'failed', maskedTarget);
+    assert.match(plan.steps.find((s: Json) => s.kind === 'webhook').error, /masked target/, maskedTarget);
+    assert.equal(writes.some(path => path.startsWith('/v1/routing/routes')), false, maskedTarget);
+  }
+  const { mkdtemp, writeFile: writeTmp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os'), { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'nm-mig-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const secretsFile = join(dir, 'secrets.json');
+  pages['/api/e2/endpoints'] = [{ id: 'hook', type: 'webhook', name: 'receiver', config: { url: 'https://example.org/mail?k=one' } }];
+  pages['/v1/endpoints'] = [{ id: 'mwh_target', name: 'receiver', type: 'webhook', target: 'https://example.org/mail?••••' }];
+  pages['/v1/routing/routes'] = [{ match: address, enabled: true, to: ['mwh_target', 'mbx_team'] }];
+  await writeTmp(secretsFile, JSON.stringify({ webhooks: { receiver: { id: 'mwh_target', url: 'https://example.org/mail?k=two' } } }));
+  assert.equal(await migrateInbound(['--apply', '--json', '--secrets-out', secretsFile]), 1, 'different saved query URL stays refused');
+  await writeTmp(secretsFile, JSON.stringify({ webhooks: { receiver: { id: 'mwh_target', url: 'https://example.org/mail?k=one' } } }));
+  assert.equal(await migrateInbound(['--json', '--secrets-out', secretsFile]), 0, 'matching --secrets-out confirms masked target on dry run');
+  assert.equal(await migrateInbound(['--apply', '--json', '--secrets-out', secretsFile]), 0, 'matching --secrets-out confirms masked target on apply');
 });
 
 test('SDK: an Idempotency-Key and every other header are sent whether passed as Headers, [name, value] pairs or an object, beside the generated Content-Type', async () => {
@@ -51043,6 +51075,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       // A reset after connecting may follow a sent request: still unknown, and this endpoint does not replay unknown outcomes.
       await assert.rejects(attempt('mwd_unreachable_reset', () => Promise.reject(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }))), { code: 'ACTION_UNKNOWN' });
       assert.equal(await fence('mwd_unreachable_reset'), 'unknown');
+      // A claimed snapshot whose URL changed before the fence defers without posting or recording an attempt.
+      const { JobDeferred } = await import('./src/core/jobs.js');
+      await db.query("INSERT INTO mailbox_webhook_deliveries(id,workspace_id,webhook_id,payload,routed) VALUES('mwd_stale_cfg',$1,$2,$3,true)", [wid, hook.id, { id: 'mev_stale', type: 'message.received' }]);
+      let stalePosts = 0;
+      await assert.rejects(deliverEndpoint(runtime, wid, { delivery_id: 'mwd_stale_cfg', generation: 0, routed: true, webhook_id: hook.id, url: 'https://stale.example.org/old', encrypted_secret: 'old', encrypted_headers: null, payload: { id: 'mev_stale', type: 'message.received' } } as unknown as import('./src/core/types.js').ClaimedWebhook, async () => { stalePosts++; return { status: 200 }; }), (e: unknown) => e instanceof JobDeferred && e.keepAttempts === true);
+      assert.deepEqual([stalePosts, await fence('mwd_stale_cfg')], [0, undefined]);
     });
   });
   test('receive route: a held-envelope replay and a reopen of one of its messages do not deadlock',async t=>{
@@ -58300,7 +58338,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.deepEqual(overview.rituals.find((r: Json) => r.key === 'ovtriage'), { ...listed, omens: [], questions: [] });
         const endpoint = overview.endpoints.find((e: Json) => e.id === hook.id);
         assert.deepEqual([endpoint.source, endpoint.name, endpoint.rules, endpoint.rituals], ['endpoint', 'support-hook', ['ovtriage'], ['ovtriage']]); assert.ok(endpoint.routes >= 1);
-        assert.ok(!JSON.stringify(overview).includes('hooks.example.org'), 'webhook URLs stay write-only');
+        assert.equal(endpoint.target, 'https://hooks.example.org/support', 'non-delegated managers see origin and non-secret path');
         assert.equal((await call('GET', '/v1/inbound/overview?q=ov-alias')).routes.data[0].address.id, box2.id, 'search reaches aliases');
         const first = await call('GET', '/v1/inbound/overview?q=ov&kind=route&limit=1'), second = await call('GET', '/v1/inbound/overview?q=ov&kind=route&limit=1&cursor=' + first.routes.nextCursor);
         assert.deepEqual([first.routes.data[0].match, second.routes.data[0].match, second.routes.nextCursor], ['ov-drop@receive.example', 'ov-route@receive.example', null]);
@@ -59167,7 +59205,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           runtime.webhookFetch=timeout;await assert.rejects(attempt(first,2),{code:'ACTION_UNKNOWN',retryable:false});assert.equal(await state(first),'unknown');
           // A read that fails before the post (here the endpoint's own row) sent nothing: retried as such, never an unknown outcome that fails this non-replaying endpoint for good.
           {const unsent=await deliveryFor('chat-unsent'),{PgDialect}=await import('drizzle-orm/pg-core'),dialect=new PgDialect(),execute=runtime.db.execute,before=runtime.webhookFetch;let posts=0,failed=0;
-            runtime.db.execute=(async function(this:typeof runtime.db,statement:Parameters<typeof execute>[0]){if(!failed&&/SELECT type,encrypted_target,request_from\b/.test(dialect.sqlToQuery((statement as {getSQL():import('drizzle-orm').SQL}).getSQL()).sql)){failed++;throw Object.assign(new Error('terminating connection'),{code:'57P01'})}return execute.call(this,statement)}) as typeof execute;
+            runtime.db.execute=(async function(this:typeof runtime.db,statement:Parameters<typeof execute>[0]){if(!failed&&/SELECT h\.type,h\.encrypted_target,h\.request_from\b/.test(dialect.sqlToQuery((statement as {getSQL():import('drizzle-orm').SQL}).getSQL()).sql)){failed++;throw Object.assign(new Error('terminating connection'),{code:'57P01'})}return execute.call(this,statement)}) as typeof execute;
             try{runtime.webhookFetch=async()=>{posts++;return {status:200}};
               await assert.rejects(attempt(unsent,1),{code:'WEBHOOK_NETWORK_ERROR',retryable:true});assert.deepEqual([failed,posts,await state(unsent)],[1,0,'retry']);
               await attempt(unsent,2);assert.deepEqual([posts,await state(unsent)],[1,'delivered']);

@@ -102,9 +102,9 @@ const NO_CONFIRM = new Set([
   'updateInboxMessage', 'copyInboxMessage',
   'createInboxFolder', 'updateInboxFolder', 'updateInboundThread',
   // Single-record, non-consent, non-destructive audience creates and metadata edits.
-  // updateContact (riskAllowed), addListMembers/updateSegment (deferred campaign capture) and topics
-  // (immutable subscribedByDefault) keep confirm.
-  'createContact', 'createContactList', 'updateContactList',
+  // createContact (optional listIds), addListMembers/updateSegment (deferred campaign capture),
+  // updateContact (riskAllowed) and topics (immutable subscribedByDefault) keep confirm.
+  'createContactList', 'updateContactList',
   'createSegment', 'createNewsletter', 'updateNewsletter',
 ]);
 const EMAIL_SEND_TOOLS = new Set(['sendEmail', 'sendEmailBatch', 'testCampaign', 'sendFlowTestEmail', 'sendCampaign', 'scheduleCampaign']);

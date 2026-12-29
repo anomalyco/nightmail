@@ -588,6 +588,8 @@ const CAPABILITY_URL_SUFFIXES: &[&str] = &[
     ".m.pipedream.net",
     ".on.aws",
     ".ngrok-free.app",
+    ".ngrok-free.dev",
+    ".ngrok.dev",
     ".ngrok.io",
     ".ngrok.app",
     ".trycloudflare.com",
@@ -1005,6 +1007,14 @@ mod tests {
         assert_eq!(
             webhook_url_hint("https://example.com/hooks/webhook-handler.json"),
             "https://example.com/hooks/webhook-handler.json"
+        );
+        assert_eq!(
+            webhook_url_hint("https://abc123.ngrok-free.dev/hook"),
+            "https://••••.ngrok-free.dev/••••"
+        );
+        assert_eq!(
+            webhook_url_hint("https://abc123.ngrok.dev/hook"),
+            "https://••••.ngrok.dev/••••"
         );
         assert_eq!(webhook_url_hint("••••hook"), "••••hook");
         assert_eq!(webhook_url_hint("ab"), "••••ab");

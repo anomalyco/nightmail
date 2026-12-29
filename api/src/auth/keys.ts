@@ -634,7 +634,7 @@ export function registerAuth(app: App) {
       await holdKeyAdmin(tx, c, false);
       const rows = await tx.insert(apiKeys).values({ id: id('key'), workspaceId: auth.workspaceId, name: input.name, permissions, domains, expiresAt, hash: await digest(secret), prefix: shownPrefix(secret), senderId: input.senderId ?? null }).returning();
       // A key created by an MCP agent lives only as long as the approval that created it.
-      if (auth.grantId) await tx.execute(sql`INSERT INTO mail_grant_objects VALUES(${auth.grantId},${auth.workspaceId},'api_key',${rows[0]!.id})`);
+      if (auth.grantId) await tx.execute(sql`INSERT INTO mail_grant_objects(grant_id,workspace_id,kind,resource,created) VALUES(${auth.grantId},${auth.workspaceId},'api_key',${rows[0]!.id},true)`);
       await recordAudit(tx, c, { action: 'api_key.create', workspaceId: auth.workspaceId, target: { type: 'api_key', id: rows[0]!.id },
         after: { name: input.name, permissions, domains, expiresAt: expiresAt ?? undefined, prefix: rows[0]!.prefix.slice(0, 9), mcpGrant: auth.grantId ?? undefined, senderId: input.senderId } });
       return rows;

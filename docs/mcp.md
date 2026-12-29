@@ -115,7 +115,7 @@ A connected agent is an **agent token**, one of Nightmail's four credentials (wi
 
 ## Arguments and results
 
-The plain listing shows required arguments and common options. For all fields, validation rules and the output schema of one action, call `describe_tool({"resource":"contacts","action":"list"})`. You can skip this lookup if you know the arguments: optional filters still go at the top level and nested fields stay in `body`. The server validates the full schema either way. Code Mode lists complete schemas directly. Sending, destructive and high-impact writes require `confirm: true` (26 low-risk checks, previews, drafts, direct uploads, folders and read/star/label triage writes omit it); `idempotencyKey` is required for thread sends and optional for other writes.
+The plain listing shows required arguments and common options. For all fields, validation rules and the output schema of one action, call `describe_tool({"resource":"contacts","action":"list"})`. You can skip this lookup if you know the arguments: optional filters still go at the top level and nested fields stay in `body`. The server validates the full schema either way. Code Mode lists complete schemas directly. Sending, destructive and high-impact writes require `confirm: true` (25 low-risk checks, previews, drafts, direct uploads, folders and read/star/label triage writes omit it); `idempotencyKey` is required for thread sends and optional for other writes.
 
 For example, `contacts({"action":"get","contactId":"ct_…"})` and `getContact({"contactId":"ct_…"})` return the same contact. To list contacts instead, use action `list` or `listContacts`. Pass the returned `nextCursor` as `cursor` to continue.
 
