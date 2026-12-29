@@ -75775,7 +75775,7 @@
             "secureDashboardSession": []
           }
         ],
-        "description": "Delete a child sender, unassign its domains, revoke its API keys, and release its clientReference. Historical emails keep their senderId. Refuses the root sender (422 SENDER_ROOT_FIXED) and any sender with active campaigns or in-flight mail (409 SENDER_HAS_ACTIVE_MAIL). Pass force=true to cancel up to 5,000 queued or scheduled emails before deleting.",
+        "description": "Delete a child sender, unassign its domains, revoke its API keys, and release its clientReference. Historical emails keep their senderId. Refuses the root sender (422 SENDER_ROOT_FIXED) and any sender with active or resumable campaigns or in-flight mail (409 SENDER_HAS_ACTIVE_MAIL). Pass force=true to cancel up to 5,000 queued or scheduled emails before deleting.",
         "parameters": [
           {
             "schema": {
@@ -75795,10 +75795,10 @@
                 "false"
               ],
               "default": "false",
-              "description": "true cancels up to 5,000 queued or scheduled emails for this sender before deleting it. Active campaigns and currently attempting emails are still refused."
+              "description": "true cancels up to 5,000 queued or scheduled emails for this sender before deleting it. Active or resumable campaigns and currently attempting emails are still refused."
             },
             "required": false,
-            "description": "true cancels up to 5,000 queued or scheduled emails for this sender before deleting it. Active campaigns and currently attempting emails are still refused.",
+            "description": "true cancels up to 5,000 queued or scheduled emails for this sender before deleting it. Active or resumable campaigns and currently attempting emails are still refused.",
             "name": "force",
             "in": "query"
           }

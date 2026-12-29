@@ -318,7 +318,7 @@ export type SupportScope = { userId: string; contentWorkspaceId: string | null;
 export type AccountRequestMetrics = { discoveryCacheHit?: boolean; parRequests?: number; tokenRequests?: number };
 /** How long named steps of a request took: its log line's `timings` and its Server-Timing header (app.ts). */
 export type ServerTimings = { name: string; durationMs: number }[];
-export type AppEnv = { Bindings: Runtime; Variables: { actor: Actor; boundedBody?: boolean; importLease?: import('./isolate-memory.js').MemoryLease; importLeaseTransferred?: boolean; requestId: string; serverTimings: ServerTimings; mailboxAccess?: MailboxAccess;
+export type AppEnv = { Bindings: Runtime; Variables: { actor: Actor; boundedBody?: boolean; boundedBodyBytes?: number; importLease?: import('./isolate-memory.js').MemoryLease; importLeaseBytes?: number; importLeaseTransferred?: boolean; requestId: string; serverTimings: ServerTimings; mailboxAccess?: MailboxAccess;
   /** Elapsed time asleep between long-poll reads; queries and reauthorization are active request time. */
   pollWaitMs?: number;
   accountRequestMetrics?: AccountRequestMetrics;

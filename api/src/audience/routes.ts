@@ -86,7 +86,9 @@ async function upsertContactsBatch(runtime: Runtime, identity: Actor, items: z.i
       const decisions: Array<{ contact_id: string; status: 'subscribed' | 'unsubscribed'; source: string; policy_version: string | null; evidence: string | null; occurred_at: string; confirm_resubscribe: boolean; existing: boolean }> = [];
       for (const row of rows) {
         const consent = byEmail.get(row.email)?.item.consent;
-        if (!consent || row.marketing_consent === consent.status) continue;
+        if (!consent) continue;
+        const repeatUnsub = row.marketing_consent === 'unsubscribed' && consent.status === 'unsubscribed';
+        if (row.marketing_consent === consent.status && !repeatUnsub) continue;
         if (row.marketing_consent === 'unsubscribed' && consent.status === 'subscribed' && !consent.confirmResubscribe) continue;
         decisions.push({
           contact_id: row.id,
@@ -128,6 +130,23 @@ async function upsertContactsBatch(runtime: Runtime, identity: Actor, items: z.i
               AND c.marketing_consent <> d.status
               AND (c.marketing_consent <> 'unsubscribed' OR d.status <> 'subscribed' OR d.confirm_resubscribe)
             RETURNING c.id, c.email, c.marketing_consent, c.updated_at::text AS updated_at, d.source, d.policy_version, d.evidence, d.occurred_at
+          ), repeat_unsub AS (
+            -- Repeated opt-outs with a newer occurredAt advance the latest decision timestamp for STALE_CONSENT
+            -- without emitting contact.subscription_changed (only actual transitions in changed are published).
+            SELECT c.id, c.email, 'unsubscribed'::text AS marketing_consent, d.source, d.policy_version, d.evidence, d.occurred_at
+            FROM decisions d
+            JOIN audience_contacts c ON c.workspace_id = ${identity.workspaceId} AND c.id = d.contact_id
+            WHERE d.status = 'unsubscribed' AND c.marketing_consent = 'unsubscribed'
+              AND NOT EXISTS (
+                SELECT 1 FROM audience_consent_audit a
+                WHERE a.workspace_id = ${identity.workspaceId} AND a.contact_id = c.id AND a.topic_id IS NULL
+                  AND a.occurred_at >= d.occurred_at
+              )
+          ), repeat_audited AS (
+            INSERT INTO audience_consent_audit (id, workspace_id, contact_id, email, status, source, policy_version, evidence, actor_key_id, occurred_at)
+            SELECT 'cns_' || ${tsHex}::text || '7' || substr(replace(gen_random_uuid()::text, '-', ''), 14),
+              ${identity.workspaceId}, id, email, marketing_consent, source, policy_version, evidence, ${identity.keyId}, occurred_at
+            FROM repeat_unsub
           ), audited AS (
             INSERT INTO audience_consent_audit (id, workspace_id, contact_id, email, status, source, policy_version, evidence, actor_key_id, occurred_at)
             SELECT 'cns_' || ${tsHex}::text || '7' || substr(replace(gen_random_uuid()::text, '-', ''), 14),
@@ -244,12 +263,18 @@ export function registerAudience(app: App) {
               if (created.marketingConsent === 'unsubscribed' && consent.status === 'subscribed' && !consent.confirmResubscribe) {
                 throw new ApiError(409, 'RESUBSCRIBE_CONFIRMATION_REQUIRED', 'Explicitly confirm renewed verifiable consent to replace a prior opt-out.', 'consent.confirmResubscribe');
               }
-              if (created.marketingConsent !== consent.status) {
-                if (consent.status === 'subscribed') {
-                  const [latest] = await tx.select().from(consentAudit).where(and(scope(consentAudit, identity), eq(consentAudit.contactId, created.id), isNull(consentAudit.topicId))).orderBy(sql`${consentAudit.occurredAt} DESC`).limit(1);
-                  if (latest && Date.parse(occurredAt) <= Date.parse(latest.occurredAt)) throw new ApiError(409, 'STALE_CONSENT', 'Renewed consent must be newer than the prior consent decision.');
+              // Record a repeated opt-out when its occurredAt is newer than the latest decision so an older
+              // confirmResubscribe opt-in cannot slip past STALE_CONSENT (recordConsent emits no event on same status).
+              const repeatUnsub = created.marketingConsent === 'unsubscribed' && consent.status === 'unsubscribed';
+              if (created.marketingConsent !== consent.status || repeatUnsub) {
+                const [latest] = consent.status === 'subscribed' || repeatUnsub
+                  ? await tx.select({ newer: sql<boolean>`${occurredAt}::timestamptz > ${consentAudit.occurredAt}` }).from(consentAudit).where(and(scope(consentAudit, identity), eq(consentAudit.contactId, created.id), isNull(consentAudit.topicId))).orderBy(sql`${consentAudit.occurredAt} DESC`).limit(1)
+                  : [];
+                const isNewer = !latest || latest.newer;
+                if (consent.status === 'subscribed' && !isNewer) throw new ApiError(409, 'STALE_CONSENT', 'Renewed consent must be newer than the prior consent decision.');
+                if (!repeatUnsub || isNewer) {
+                  created = await recordConsent(tx, identity, created, { status: consent.status, source, policyVersion: consent.policyVersion, evidence: consent.evidence, occurredAt, actorKeyId: identity.keyId }, now);
                 }
-                created = await recordConsent(tx, identity, created, { status: consent.status, source, policyVersion: consent.policyVersion, evidence: consent.evidence, occurredAt, actorKeyId: identity.keyId }, now);
               }
             }
             if (desiredLists.length) await tx.insert(listMembers).values(desiredLists.map(listId => ({ ...scopeValues(identity), listId, contactId: created.id }))).onConflictDoNothing();

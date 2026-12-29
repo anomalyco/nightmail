@@ -438,8 +438,8 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
         c.header('Retry-After', '60');
         throw new ApiError(429, 'IMPORT_PREVIEW_RATE_LIMITED', `This workspace allows ${IMPORT_PREVIEW_RATE_PER_MINUTE} contact import previews per minute. Retry after the window resets.`, undefined, true);
       }
-      const len = Number(c.req.raw.headers.get('content-length'));
-      const bytes = importPreviewReservationBytes(Number.isFinite(len) && len > 0 ? len : 5 * 1024 * 1024);
+      const actual = c.get('boundedBodyBytes'), headerLen = Number(c.req.raw.headers.get('content-length'));
+      const bytes = importPreviewReservationBytes(actual !== undefined ? actual : Number.isFinite(headerLen) && headerLen > 0 ? headerLen : 5 * 1024 * 1024);
       let lease: MemoryLease;
       try {
         lease = await reserveMemory(bytes, { route: 'import.preview', workspaceId: identity.workspaceId, signal: c.req.raw.signal, idleMs: 15_000, maxMs: 45_000, wsBusyCode: 'IMPORT_CONCURRENCY_LIMIT', busyCode: 'IMPORT_CONCURRENCY_LIMIT' });
@@ -449,6 +449,7 @@ function createShell(loadDocs: () => Promise<{ doc: Record<string, any>; createL
         throw err;
       }
       c.set('importLease', lease);
+      c.set('importLeaseBytes', bytes);
       try {
         await runInMemoryScope(bytes, async () => {
           if (c.req.raw.signal?.aborted) { c.res = new Response(null, { status: 499 }); return; }

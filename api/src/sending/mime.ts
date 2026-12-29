@@ -1,4 +1,4 @@
-import { and, inArray, asc } from 'drizzle-orm';
+import { and, inArray, asc, sql } from 'drizzle-orm';
 import { Buffer } from 'node:buffer';
 import type { DefaultTreeAdapterMap } from 'parse5';
 import { id } from '../core/http.js';
@@ -454,6 +454,12 @@ function attachmentUpload(runtime:Runtime,a:Pick<Actor,'workspaceId'>,input:Retu
   return {
     put:upload.put,
     async finish(db:DbExecutor){
+      // Share-lock the child sender before claiming the reservation so a concurrent deleteSender blocks or
+      // rejects this upload cleanly (leaving published=false so upload.refund() cleans up the stored object).
+      if (senderId) {
+        const { rows: [sender] } = await db.execute(sql`SELECT 1 FROM senders WHERE workspace_id = ${a.workspaceId} AND id = ${senderId} AND parent_id IS NOT NULL FOR SHARE`);
+        if (!sender) throw new ApiError(404, 'NOT_FOUND', 'Sender was not found.', 'senderId');
+      }
       await upload.claim(db);
       const [row]=await db.insert(attachments).values({id:attachmentId,workspaceId:a.workspaceId,uploadedBy,...(senderId ? { senderId } : {}),...input,storageKey,checksum,size:bytes.length}).returning();return row!;
     },

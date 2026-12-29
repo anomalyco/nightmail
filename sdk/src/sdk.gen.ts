@@ -7160,7 +7160,7 @@ export const createSender = <ThrowOnError extends boolean = false>(options: Opti
 /**
  * Delete a sender
  *
- * Delete a child sender, unassign its domains, revoke its API keys, and release its clientReference. Historical emails keep their senderId. Refuses the root sender (422 SENDER_ROOT_FIXED) and any sender with active campaigns or in-flight mail (409 SENDER_HAS_ACTIVE_MAIL). Pass force=true to cancel up to 5,000 queued or scheduled emails before deleting.
+ * Delete a child sender, unassign its domains, revoke its API keys, and release its clientReference. Historical emails keep their senderId. Refuses the root sender (422 SENDER_ROOT_FIXED) and any sender with active or resumable campaigns or in-flight mail (409 SENDER_HAS_ACTIVE_MAIL). Pass force=true to cancel up to 5,000 queued or scheduled emails before deleting.
  */
 export const deleteSender = <ThrowOnError extends boolean = false>(options: Options<DeleteSenderData, ThrowOnError>): RequestResult<DeleteSenderResponses, DeleteSenderErrors, ThrowOnError> => (options.client ?? client).delete<DeleteSenderResponses, DeleteSenderErrors, ThrowOnError>({
     security: [
