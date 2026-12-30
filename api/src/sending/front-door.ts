@@ -235,17 +235,20 @@ async function countScreenedApart(runtime: Runtime, query: SQL) {
   if (runtime.deferNudge) runtime.deferNudge(async rt => { await rt.db.execute(query).catch(() => {}); });
   else await runtime.db.execute(query).catch(() => {});
 }
-export function mayScreenAtAccept(runtime: Runtime, items: readonly (Pick<EmailSnapshot, 'screen' | 'kind'> | { snapshot: Pick<EmailSnapshot, 'screen' | 'kind'> })[], overrides?: ScreenPolicyOverrides, source?: string) {
+type AcceptContent = Pick<EmailSnapshot, 'screen' | 'kind' | 'raw' | 'mime'>;
+export function mayScreenAtAccept(runtime: Runtime, items: readonly (AcceptContent | { snapshot: AcceptContent })[], overrides?: ScreenPolicyOverrides, source?: string) {
   if (isSimulatedSes(runtime)) return false;
-  const mode = classifierModeFor(source, (overrides ?? screenPolicyOverrides(runtime)).classifierMode);
+  const mode = classifierModeFor(source, (overrides ?? screenPolicyOverrides(runtime, undefined, source)).classifierMode);
   if (mode === 'bypass_all') return false;
   if (mode !== 'bypass_hosted' && runtime.config.multiTenant && runtime.config.hostedScreen) return true;
   return items.some(item => { const m = 'snapshot' in item ? item.snapshot : item; return m.screen && m.kind === 'transactional'; });
 }
-/** Whether an accept must still enter screenOutgoingAtAccept for external screening, local contentRules, or stamping an audited bypass verdict. */
-export function mayRunAcceptPolicy(runtime: Runtime, items: readonly (Pick<EmailSnapshot, 'screen' | 'kind'> | { snapshot: Pick<EmailSnapshot, 'screen' | 'kind'> })[], overrides?: ScreenPolicyOverrides, source?: string) {
+/** Whether an accept needs a format check, screening, local rules or an audited bypass verdict. */
+export function mayRunAcceptPolicy(runtime: Runtime, items: readonly (AcceptContent | { snapshot: AcceptContent })[], overrides?: ScreenPolicyOverrides, source?: string) {
   if (isSimulatedSes(runtime)) return false;
-  const o = overrides ?? screenPolicyOverrides(runtime);
+  // A forward skips body screening, but sharedFormatRefusal still has to see any opaque content.
+  if (source === 'forward' && items.some(item => { const m = 'snapshot' in item ? item.snapshot : item; return m.raw || m.mime; })) return true;
+  const o = overrides ?? screenPolicyOverrides(runtime, undefined, source);
   if (mayScreenAtAccept(runtime, items, o, source)) return true;
   if ((o.classifierMode === 'bypass_hosted' || o.classifierMode === 'bypass_all') && mayScreenAtAccept(runtime, items, {}, source)) return true;
   return !!runtime.config.multiTenant && (o.contentRules === 'enforce' || o.contentRules === 'standard_only');

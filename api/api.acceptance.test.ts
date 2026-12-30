@@ -44280,6 +44280,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     const forward = { ...fresh, source: 'forward', probation: true };
     const skipped = { shared: true, hosted: true, trusted: false, rules: null, screened: false, required: false };
     assert.deepEqual(policy(config, forward), skipped);
+    assert.equal(sharedFormatRefusal({ raw: 'opaque' }, policy(config, forward))?.code, 'SHARED_RAW_UNSUPPORTED');
+    assert.equal(sharedFormatRefusal({ mime: 'opaque' }, policy(config, forward))?.code, 'SEALED_MAIL_UNAVAILABLE');
     assert.deepEqual(policy(config, { ...forward, screen: true }), skipped, 'older queued forward');
     assert.deepEqual(policy(config, { ...forward, screen: true }, { classifierMode: 'bypass_hosted' }), skipped);
     assert.deepEqual(policy(config, { ...trusted, source: 'forward', from: 'a@ws.built.invalid' }), skipped);
@@ -45505,20 +45507,50 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('hosted screen: a forward uses its inbound checks unless an operator opts the copy into outbound screening', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => t.test('classifier', async t => {
       const acct = '112223330046', { wid, delivered, screened } = await hostedScreenFixture(t, runtime, db, acct, 'forward.invalid');
-      const { lockSendScope } = await import('./src/sending/scope.js'), { queueMailboxEmail } = await import('./src/sending/front-door.js');
+      const { lockSendScope } = await import('./src/sending/scope.js'), { mayRunAcceptPolicy, queueMailboxEmail } = await import('./src/sending/front-door.js');
       const { screenHeldMail } = await import('./src/sending/held-screen.js'), { runDispatcher } = await import('./src/sending/dispatcher.js'), { initialGate } = await import('./src/sending/quota.js');
       const { screensMailboxSend } = await import('./src/mailbox/send.js');
-      const { loadRuntimeOverrides, setRuntimeOverride } = await import('./src/operator/overrides.js');
+      const { loadRuntimeOverrides, screenPolicyOverrides, seedRuntimeOverrides, setRuntimeOverride } = await import('./src/operator/overrides.js');
       const actor = { workspaceId: wid, keyId: 'forward:fixture', permissions: ['send' as const], domains: [] };
-      const pass = async (text: string, keyId = actor.keyId, html?: string) => {
+      const pass = async (text: string, keyId = actor.keyId, html?: string, mime?: string) => {
         const send = (held: Parameters<typeof queueMailboxEmail>[2], prescreen?: Parameters<typeof queueMailboxEmail>[6]) => queueMailboxEmail(runtime, runtime.db, held, { ...actor, keyId }, {
           from: 'forwarder@forward.invalid', fromName: 'Sender via forwarder', to: ['reader@example.net'], cc: [], bcc: [], replyTo: [], region: REGION,
-          subject: 'Fwd: Receipt', text, html, attachments: [], headers: [{ Name: 'X-Nightmail-Loop', Value: 'v1.1.fixture' }],
+          subject: 'Fwd: Receipt', text, html, mime, attachments: [], headers: [{ Name: 'X-Nightmail-Loop', Value: 'v1.1.fixture' }],
         }, null, prescreen);
         const verdicts = new Map();
         if (await screensMailboxSend(runtime, false, { ...actor, keyId })) await send('none', { verdicts, collect: true });
         return send(await lockSendScope(runtime.db, wid), { verdicts });
       };
+      const base = { expiresAtMs: Date.now() + 300_000, version: 1 };
+      const broad: import('./src/operator/overrides.js').CachedOverride[] = [
+        { ...base, id: 'global', key: 'screen.classifier', value: 'flag', scope: null },
+        { ...base, id: 'standard', key: 'screen.content_rules', value: 'standard_only', scope: null },
+        { ...base, id: 'workspace', key: 'screen.classifier', value: 'enforce', scope: { workspaceId: wid } },
+        { ...base, id: 'rules', key: 'screen.content_rules', value: 'enforce', scope: { workspaceId: wid } },
+      ];
+      const policy = (source: string) => screenPolicyOverrides(runtime, wid, source);
+      for (const count of [2, 4]) {
+        seedRuntimeOverrides(runtime, broad.slice(0, count));
+        assert.deepEqual(policy('forward'), {});
+        assert.equal(await screensMailboxSend(runtime, false, actor), false);
+        assert.equal(mayRunAcceptPolicy(runtime, [{ kind: 'transactional' }], undefined, 'forward'), false);
+      }
+      seedRuntimeOverrides(runtime, [...broad,
+        { ...base, id: 'forward', key: 'screen.classifier', value: 'flag', scope: { source: 'forward' } },
+        { ...base, id: 'forward_rules', key: 'screen.content_rules', value: 'standard_only', scope: { source: 'forward' } },
+      ]);
+      assert.deepEqual(policy('forward'), { classifierMode: 'flag', classifierOverrideId: 'forward', contentRules: 'standard_only' });
+      assert.deepEqual(policy('api'), { classifierMode: 'enforce', classifierOverrideId: 'workspace', contentRules: 'enforce' });
+      seedRuntimeOverrides(runtime, [
+        { ...base, id: 'bypass', key: 'screen.classifier', value: 'bypass_all', scope: null },
+        { ...base, id: 'off', key: 'screen.content_rules', value: 'off', scope: { workspaceId: wid } },
+      ]);
+      assert.deepEqual(policy('forward'), { classifierMode: 'bypass_all', classifierOverrideId: 'bypass', contentRules: 'off' });
+
+      // A forward is structured today. Even without screening, an opaque snapshot must reach sharedFormatRefusal.
+      seedRuntimeOverrides(runtime, broad);
+      assert.equal(mayRunAcceptPolicy(runtime, [{ snapshot: { kind: 'transactional', raw: 'opaque' } }], policy('forward'), 'forward'), true);
+      await assert.rejects(pass('Signed message', actor.keyId, undefined, 'opaque'), { code: 'SEALED_MAIL_UNAVAILABLE' });
       const image = '<img src="cid:report" width="600" height="400">';
       const screen = runtime.config.screen; runtime.config.screen = undefined;
       assert.equal(await screensMailboxSend(runtime, false, actor), false);

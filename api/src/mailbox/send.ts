@@ -388,7 +388,7 @@ export async function screensMailboxSend(runtime: Runtime, screen?: boolean, act
   const [{ mayScreenAtAccept }, { loadRuntimeOverrides, screenPolicyOverrides }, { screenSourceOf }] = await wrapModuleLoad(() => Promise.all([import('../sending/front-door.js'), import('../operator/overrides.js'), import('../sending/mime.js')]));
   if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime);
   const source = screenSourceOf(actor?.keyId);
-  const overrides = source === 'forward' ? screenPolicyOverrides(runtime, actor?.workspaceId, source) : undefined;
+  const overrides = source === 'forward' ? screenPolicyOverrides(runtime, actor?.workspaceId, source) : screenPolicyOverrides(runtime);
   return mayScreenAtAccept(runtime, [{ kind: 'transactional', screen: !!screen }], overrides, source);
 }
 /**
