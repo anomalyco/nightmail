@@ -122,7 +122,7 @@ export async function liftSuppression(db: Client, args: string[], ses: Suppressi
         'SELECT suppression_reason, suppressed_at::text FROM audience_contacts WHERE workspace_id = $1 AND id = $2 AND suppressed', [wid, contact.id]);
       if (changed(row)) throw new Superseded(row?.suppression_reason === 'complaint' ? 'A complaint was recorded in Nightmail for this address while it was being lifted.' : 'The address was suppressed again while it was being lifted.');
       const { rows: [done] } = await db.query<{ details: Record<string, unknown> }>(`WITH lifted AS (
-          UPDATE audience_contacts SET suppressed = false, suppression_reason = NULL, suppressed_at = NULL, updated_at = now()
+          UPDATE audience_contacts SET suppressed = false, suppression_reason = NULL, suppression_source = NULL, suppressed_at = NULL, updated_at = now()
           WHERE workspace_id = $1 AND id = $2 AND suppressed RETURNING id
         ) INSERT INTO hosted_operator_audit(workspace_id, action, details) SELECT $1, 'lift-suppression', $3::jsonb FROM lifted RETURNING details`,
         [wid, contact.id, JSON.stringify({ ...base, removed, status: 'lifted' })]);

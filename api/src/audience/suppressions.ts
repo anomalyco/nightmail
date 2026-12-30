@@ -51,9 +51,12 @@ const RemovedSuppression = z.object({
   deleted: z.literal(true),
 }).openapi('RemovedSuppression');
 
-const LiftSuppressionInput = z.object({
+const LIFT_REASON_CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+export const LiftSuppressionInput = z.object({
   reason: z.string().trim().min(10).max(500)
     .refine(value => [...value].length >= 10, 'Reason must be at least 10 characters.')
+    .refine(value => !LIFT_REASON_CONTROL.test(value) && !LONE_SURROGATE.test(value), 'Reason cannot contain control characters or invalid Unicode.')
     .describe('Why this address can receive mail again (10–500 characters), recorded in the workspace audit log.')
     .openapi({ example: 'Recipient fixed their MX record and confirmed the mailbox works.' }),
 }).strict().openapi('LiftSuppressionInput');
@@ -110,13 +113,14 @@ async function addManualSuppressions(tx: DbExecutor, c: Ctx, identity: Actor, un
   // overwritten or downgraded, and existing consent, profile fields and deleted_at are left untouched.
   const { rows } = await tx.execute<{ added: number }>(sql`
     WITH changed AS (
-      INSERT INTO audience_contacts AS c (id, workspace_id, email, marketing_consent, suppressed, suppression_reason, suppressed_at)
-      SELECT r.id, ${identity.workspaceId}, r.email, 'unknown', true, ${MANUAL_SUPPRESSION_REASON}, now()
+      INSERT INTO audience_contacts AS c (id, workspace_id, email, marketing_consent, suppressed, suppression_reason, suppression_source, suppressed_at)
+      SELECT r.id, ${identity.workspaceId}, r.email, 'unknown', true, ${MANUAL_SUPPRESSION_REASON}, ${MANUAL_SUPPRESSION_REASON}, now()
       FROM unnest(${sql.param(ids)}::text[], ${sql.param(unique)}::text[]) AS r(id, email)
       ORDER BY r.email
       ON CONFLICT ON CONSTRAINT audience_contacts_email_scope DO UPDATE SET
         suppressed = true,
         suppression_reason = ${MANUAL_SUPPRESSION_REASON},
+        suppression_source = ${MANUAL_SUPPRESSION_REASON},
         suppressed_at = now(),
         updated_at = now()
       WHERE NOT c.suppressed
@@ -156,7 +160,7 @@ async function removeManualSuppression(tx: DbExecutor, c: Ctx, identity: Actor, 
   const risk = staticRiskSql(email, identity.workspaceId, await hygieneLists(tx));
   await tx.execute(sql`
     UPDATE audience_contacts
-    SET suppressed = false, suppression_reason = NULL, suppressed_at = NULL, risk = coalesce(risk, ${risk}), updated_at = now()
+    SET suppressed = false, suppression_reason = NULL, suppression_source = NULL, suppressed_at = NULL, risk = coalesce(risk, ${risk}), updated_at = now()
     WHERE workspace_id = ${identity.workspaceId} AND id = ${row.id} AND suppressed AND suppression_reason = ${MANUAL_SUPPRESSION_REASON}`);
   await recordAudit(tx, c, {
     action: 'suppression.remove',
@@ -166,14 +170,13 @@ async function removeManualSuppression(tx: DbExecutor, c: Ctx, identity: Actor, 
   });
 }
 
-async function liftRecoverableSuppression(tx: DbExecutor, c: Ctx, identity: Actor, email: string, note: string) {
-  const wid = identity.workspaceId;
-  // Lock the contact row first so concurrent SES feedback or duplicate lift requests serialize cleanly.
-  const { rows: [row] } = await tx.execute<{ id: string; suppressed: boolean; suppression_reason: string | null }>(sql`
+async function checkLocalLiftEligibility(db: DbExecutor, multiTenant: boolean, wid: string, email: string, lock: boolean) {
+  // When `lock` is true, lock the contact row so concurrent SES feedback or duplicate lift requests serialize cleanly.
+  const { rows: [row] } = await db.execute<{ id: string; suppressed: boolean; suppression_reason: string | null }>(sql`
     SELECT id, suppressed, suppression_reason
     FROM audience_contacts
     WHERE workspace_id = ${wid} AND email = ${email}
-    FOR UPDATE`);
+    ${lock ? sql`FOR UPDATE` : sql``}`);
   if (!row || !row.suppressed) notFound('Suppression');
   if (row.suppression_reason === MANUAL_SUPPRESSION_REASON) {
     throw new ApiError(
@@ -195,8 +198,8 @@ async function liftRecoverableSuppression(tx: DbExecutor, c: Ctx, identity: Acto
 
   // Hosted standing guards apply to ALL Hosted workspaces (including BYO / awaiting_role, since suppressions are
   // workspace-wide and an owner can switch connections between BYO and shared). Self-hosted (!multiTenant) skips them.
-  if (c.env.config.multiTenant) {
-    const { rows: [state] } = await tx.execute<{
+  if (multiTenant) {
+    const { rows: [state] } = await db.execute<{
       conn_blocked: boolean;
       sponsor_hold: string | null;
       phase: string | null;
@@ -234,7 +237,7 @@ async function liftRecoverableSuppression(tx: DbExecutor, c: Ctx, identity: Acto
   }
 
   // Per-address history: at most one self-serve hard_bounce lift ever, and at most one lift of any reason per 30 days.
-  const { rows: [history] } = await tx.execute<{ hard_lifted: boolean; cooldown_until: string | null }>(sql`
+  const { rows: [history] } = await db.execute<{ hard_lifted: boolean; cooldown_until: string | null }>(sql`
     SELECT
       coalesce(bool_or(lifted_reason = 'hard_bounce'), false) AS hard_lifted,
       CASE WHEN max(lifted_at) > now() - make_interval(days => ${SUPPRESSION_LIFT_COOLDOWN_DAYS}::int)
@@ -257,10 +260,17 @@ async function liftRecoverableSuppression(tx: DbExecutor, c: Ctx, identity: Acto
     );
   }
 
-  // Charge the workspace daily cap BEFORE the cross-workspace check, and commit the charge even when the
-  // cross-workspace check refuses with SUPPRESSION_LIFT_LOCKED (returning { locked: true } instead of throwing),
-  // so callers cannot probe foreign-workspace suppression history for free or past the daily cap.
-  const { rows: [charged] } = await tx.execute<{ used: number }>(sql`
+  return { row, previousReason };
+}
+
+async function performSuppressionLift(c: Ctx, identity: Actor, email: string, note: string) {
+  const wid = identity.workspaceId, multiTenant = c.env.config.multiTenant;
+  // 1. Check workspace-local eligibility first so 404/409 local refusals do not consume the daily budget.
+  await checkLocalLiftEligibility(c.env.db, multiTenant, wid, email, false);
+
+  // 2. Commit the workspace daily cap in its own statement BEFORE opening the cross-workspace lookup + lift
+  //    transaction, so no later refusal or database error can roll back the charge and allow free negative probes.
+  const { rows: [charged] } = await c.env.db.execute<{ used: number }>(sql`
     INSERT INTO api_request_budgets AS b(workspace_id, key_id, window_start, used)
     VALUES (${wid}, 'suppression-lift', date_trunc('day', now()), 1)
     ON CONFLICT (workspace_id, key_id) DO UPDATE SET
@@ -270,42 +280,52 @@ async function liftRecoverableSuppression(tx: DbExecutor, c: Ctx, identity: Acto
     RETURNING used`);
   if (!charged) {
     const now = new Date(), nextUtcDay = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
-    c.header('Retry-After', String(Math.max(1, Math.ceil((nextUtcDay - now.getTime()) / 1000))));
-    throw new ApiError(
+    const err = new ApiError(
       429,
       'SUPPRESSION_LIFT_LIMIT',
       `This workspace has reached the limit of ${SUPPRESSION_LIFTS_PER_DAY} self-serve suppression lifts per UTC day. Try again tomorrow or contact support.`,
     );
+    err.retryAfterSeconds = Math.max(1, Math.ceil((nextUtcDay - now.getTime()) / 1000));
+    throw err;
   }
 
-  // Cross-workspace shared-pool guard (all Hosted workspaces; generic message discloses nothing about other workspaces).
-  if (c.env.config.multiTenant) {
-    const { rows: [elsewhere] } = await tx.execute<{ blocked: boolean }>(sql`
-      SELECT (${sharedBouncedElsewhere(sql`${email}::text`, sql`${wid}::text`)}
-        OR ${complainedElsewhere(sql`${email}::text`, sql`${wid}::text`)}) AS blocked`);
-    if (elsewhere?.blocked) return { locked: true as const };
-  }
+  // 3. Re-verify under FOR UPDATE, run the cross-workspace shared-pool guard, and apply the lift atomically.
+  return c.env.db.transaction(async tx => {
+    const { row, previousReason } = await checkLocalLiftEligibility(tx, multiTenant, wid, email, true);
+    if (multiTenant) {
+      const { rows: [elsewhere] } = await tx.execute<{ blocked: boolean }>(sql`
+        SELECT (${sharedBouncedElsewhere(sql`${email}::text`, sql`${wid}::text`)}
+          OR ${complainedElsewhere(sql`${email}::text`, sql`${wid}::text`)}) AS blocked`);
+      if (elsewhere?.blocked) {
+        throw new ApiError(
+          409,
+          'SUPPRESSION_LIFT_LOCKED',
+          'This address cannot be lifted automatically because of prior deliverability history. Ask support to review it, or have the recipient send an authenticated reply.',
+        );
+      }
+    }
 
-  const risk = staticRiskSql(email, wid, await hygieneLists(tx));
-  const { rows: [cleared] } = await tx.execute<{ lifted_at: string }>(sql`
-    UPDATE audience_contacts
-    SET suppressed = false, suppression_reason = NULL, suppressed_at = NULL, risk = coalesce(risk, ${risk}), updated_at = now()
-    WHERE workspace_id = ${wid} AND id = ${row.id} AND suppressed AND suppression_reason = ${previousReason}
-    RETURNING updated_at::text AS lifted_at`);
-  if (!cleared) notFound('Suppression');
+    const risk = staticRiskSql(email, wid, await hygieneLists(tx));
+    const { rows: [cleared] } = await tx.execute<{ lifted_at: string }>(sql`
+      UPDATE audience_contacts
+      SET suppressed = false, suppression_reason = NULL, suppression_source = NULL, suppressed_at = NULL, risk = coalesce(risk, ${risk}), updated_at = now()
+      WHERE workspace_id = ${wid} AND id = ${row.id} AND suppressed AND suppression_reason = ${previousReason}
+      RETURNING updated_at::text AS lifted_at`);
+    if (!cleared) notFound('Suppression');
 
-  await tx.execute(sql`
-    INSERT INTO audience_suppression_lifts(id, workspace_id, email, lifted_reason, note, lifted_by, lifted_at)
-    VALUES (${rowId('slf')}, ${wid}, ${email}, ${previousReason}, ${note}, ${identity.userId ?? identity.keyId}, ${cleared.lifted_at}::timestamptz)`);
-  await recordAudit(tx, c, {
-    action: 'suppression.lift',
-    workspaceId: wid,
-    target: { type: 'contact', id: row.id },
-    before: { reason: previousReason },
-    after: { suppressed: false },
-    details: { note },
+    await tx.execute(sql`
+      INSERT INTO audience_suppression_lifts(id, workspace_id, email, lifted_reason, note, lifted_by, lifted_at)
+      VALUES (${rowId('slf')}, ${wid}, ${email}, ${previousReason}, ${note}, ${identity.userId ?? identity.keyId}, ${cleared.lifted_at}::timestamptz)`);
+    await recordAudit(tx, c, {
+      action: 'suppression.lift',
+      workspaceId: wid,
+      target: { type: 'contact', id: row.id },
+      before: { reason: previousReason },
+      after: { suppressed: false },
+      details: { note },
+    });
+    return { email, lifted: true as const, previousReason, liftedAt: isoTime(cleared.lifted_at)! };
   });
-  return { email, lifted: true as const, previousReason, liftedAt: isoTime(cleared.lifted_at)! };
 }
 
 export function registerSuppressions(app: App) {
@@ -383,14 +403,6 @@ export function registerSuppressions(app: App) {
     if (identity.role === 'member') throw denied('PERMISSION_DENIED', 'This operation requires a workspace owner or admin.', { ...requiredOf(c, 'manage'), person: 'admin' });
     lasting(c, 'lift a suppression');
     const { email } = c.req.valid('param'), { reason } = c.req.valid('json');
-    const result = await c.env.db.transaction(tx => liftRecoverableSuppression(tx, c, identity, email, reason));
-    if ('locked' in result) {
-      throw new ApiError(
-        409,
-        'SUPPRESSION_LIFT_LOCKED',
-        'This address cannot be lifted automatically because of prior deliverability history. Ask support to review it, or have the recipient send an authenticated reply.',
-      );
-    }
-    return c.json(result, 200);
+    return c.json(await performSuppressionLift(c, identity, email, reason), 200);
   });
 }

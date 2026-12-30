@@ -41698,7 +41698,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
 
   test('suppressions API: guarded self-serve lift (POST /v1/suppressions/{email}/lift)', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, request }) => {
-      const [{ createApp }, { dispatchAsActor }] = await Promise.all([import('./src/app.js'), import('./src/auth/keys.js')]);
+      const [{ createApp }, { dispatchAsActor, dispatchAsBearer }] = await Promise.all([import('./src/app.js'), import('./src/auth/keys.js')]);
       const wid = runtime.config.workspaceId, otherWid = unique('ws-lift-other'), tag = unique('lf');
       await db.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1) ON CONFLICT DO NOTHING', [otherWid]);
       const makeKey = async (body: Json) => {
@@ -41713,14 +41713,14 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const note = 'Recipient fixed their MX record and confirmed delivery works.';
       const lift = (email: string, key = manageKey, body: Json = { reason: note }) =>
         request('POST', `/v1/suppressions/${encodeURIComponent(email)}/lift`, key, body);
-      const seed = async (email: string, reason: string | null, opts: { ws?: string; consent?: string; deleted?: boolean } = {}) => {
+      const seed = async (email: string, reason: string | null, opts: { ws?: string; consent?: string; deleted?: boolean; source?: 'shared' | 'byo' | 'manual' | null; at?: string } = {}) => {
         const id = `con_${randomUUID().replaceAll('-', '')}`;
         await db.query(
-          `INSERT INTO audience_contacts(id,workspace_id,email,marketing_consent,suppressed,suppression_reason,suppressed_at,deleted_at)
-           VALUES($1,$2,$3,$4,true,$5,now(),$6)
+          `INSERT INTO audience_contacts(id,workspace_id,email,marketing_consent,suppressed,suppression_reason,suppression_source,suppressed_at,deleted_at)
+           VALUES($1,$2,$3,$4,true,$5,$6,coalesce($7::timestamptz,now()),$8)
            ON CONFLICT ON CONSTRAINT audience_contacts_email_scope DO UPDATE SET
-             suppressed=true,suppression_reason=excluded.suppression_reason,suppressed_at=now(),updated_at=now()`,
-          [id, opts.ws ?? wid, email, opts.consent ?? 'unknown', reason, opts.deleted ? new Date().toISOString() : null],
+             suppressed=true,suppression_reason=excluded.suppression_reason,suppression_source=excluded.suppression_source,suppressed_at=excluded.suppressed_at,updated_at=now()`,
+          [id, opts.ws ?? wid, email, opts.consent ?? 'unknown', reason, opts.source ?? null, opts.at ?? null, opts.deleted ? new Date().toISOString() : null],
         );
         return (await db.query('SELECT id FROM audience_contacts WHERE workspace_id=$1 AND email=$2', [opts.ws ?? wid, email])).rows[0].id as string;
       };
@@ -41732,19 +41732,19 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       error(await lift('a@example.net', sendKey), 403, 'PERMISSION_DENIED');
       error(await lift('a@example.net', domainKey), 403, 'UNRESTRICTED_KEY_REQUIRED');
       const app = createApp();
-      const asActor = async (actorObj: import('./src/core/types.js').Actor, email: string) => {
-        const res = await dispatchAsActor(app, new Request(`${PUBLIC_ORIGIN}/v1/suppressions/${encodeURIComponent(email)}/lift`, {
-          method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ reason: note }),
-        }), runtime, actorObj, { requestId: `req_${'0'.repeat(32)}`, clientIp: null, userAgent: null });
-        return { status: res.status, body: await res.json() as Json };
-      };
-      const agentRes = await asActor({ workspaceId: wid, permissions: ['read', 'send', 'manage'], domains: [], keyId: 'mcp_test', credential: 'agentToken', tokenId: 'agt_test' }, 'a@example.net');
-      assert.deepEqual([agentRes.status, agentRes.body.error?.code], [403, 'CREDENTIAL_DELEGATION_FORBIDDEN']);
-      const memberRes = await asActor({ workspaceId: wid, permissions: ['read', 'send', 'manage'], domains: [], keyId: 'usr_member', credential: 'dashboard', role: 'member' }, 'a@example.net');
-      assert.deepEqual([memberRes.status, memberRes.body.error?.code], [403, 'PERMISSION_DENIED']);
+      const liftReq = (email: string) => new Request(`${PUBLIC_ORIGIN}/v1/suppressions/${encodeURIComponent(email)}/lift`, {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ reason: note }),
+      });
+      const reqOrigin = { requestId: `req_${'0'.repeat(32)}`, clientIp: null, userAgent: null };
+      const agentRaw = await dispatchAsBearer(app, liftReq('a@example.net'), runtime,
+        { workspaceId: wid, permissions: ['read', 'send', 'manage'], domains: [], keyId: 'mcp_test', credential: 'agentToken', tokenId: 'agt_test' }, reqOrigin);
+      assert.deepEqual([agentRaw.status, (await agentRaw.json() as Json).error?.code], [403, 'CREDENTIAL_DELEGATION_FORBIDDEN']);
+      const memberRaw = await dispatchAsActor(app, liftReq('a@example.net'), runtime,
+        { workspaceId: wid, permissions: ['read', 'send', 'manage'], domains: [], keyId: 'mcp_member', credential: 'mcp', role: 'member' }, reqOrigin);
+      assert.deepEqual([memberRaw.status, (await memberRaw.json() as Json).error?.code], [403, 'PERMISSION_DENIED']);
 
-      // Validation (including 5 surrogate-pair emoji = JS length 10, code-point length 5).
-      for (const bad of [{}, { reason: 'too short' }, { reason: '😀😀😀😀😀' }, { reason: 'x'.repeat(501) }, { reason: note, extra: true }])
+      // Validation (including 5 surrogate-pair emoji = JS length 10 / 5 code points, embedded NUL, and control chars).
+      for (const bad of [{}, { reason: 'too short' }, { reason: '😀😀😀😀😀' }, { reason: 'Valid text\0with nul' }, { reason: 'Valid text\x07with bell' }, { reason: 'x'.repeat(501) }, { reason: note, extra: true }])
         error(await lift('a@example.net', manageKey, bad), 422, 'VALIDATION_FAILED');
 
       // Missing / foreign -> 404; non-liftable reasons -> 409 SUPPRESSION_NOT_REMOVABLE (DELETE stays manual-only).
@@ -41840,15 +41840,15 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
 
         // Cross-workspace shared-pool hard_bounce and complaint block lift AND commit 1/day budget each (6 & 7 of 10).
         const xBounce = `xb-${tag}@example.net`, xComplaint = `xc-${tag}@example.net`, xByo = `xbyo-${tag}@example.net`;
-        await seed(xBounce, 'hard_bounce', { ws: otherWid });
+        await seed(xBounce, 'hard_bounce', { ws: otherWid, source: 'shared' });
         await seed(xBounce, 'email_validation');
-        await seed(xComplaint, 'complaint', { ws: otherWid });
+        await seed(xComplaint, 'complaint', { ws: otherWid, source: 'shared' });
         await seed(xComplaint, 'soft_bounce');
         error(await lift(xBounce), 409, 'SUPPRESSION_LIFT_LOCKED');
         error(await lift(xComplaint), 409, 'SUPPRESSION_LIFT_LOCKED');
 
         // A BYO workspace's complaint cannot poison another workspace's lift (8 of 10).
-        await seed(xByo, 'complaint', { ws: byoWid });
+        await seed(xByo, 'complaint', { ws: byoWid, source: 'byo' });
         await seed(xByo, 'soft_bounce');
         assert.equal(ok(await lift(xByo)).lifted, true);
 
@@ -41865,6 +41865,33 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         await seed(eleventh, 'soft_bounce');
         error(await lift(eleventh), 429, 'SUPPRESSION_LIFT_LIMIT');
         assert.equal((await contactOf(eleventh)).suppressed, true);
+
+        // Future-dated BYO-sourced and future-dated legacy NULL suppressions on a now-shared workspace cannot poison.
+        await db.query("DELETE FROM api_request_budgets WHERE workspace_id=$1 AND key_id='suppression-lift'", [wid]);
+        const futureAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
+        const xByoSwitched = `xbyosw-${tag}@example.net`, xLegacyFuture = `xlegf-${tag}@example.net`;
+        await seed(xByoSwitched, 'complaint', { ws: otherWid, source: 'byo', at: futureAt });
+        await seed(xByoSwitched, 'soft_bounce');
+        await seed(xLegacyFuture, 'complaint', { ws: otherWid, source: null, at: futureAt });
+        await seed(xLegacyFuture, 'soft_bounce');
+        assert.equal(ok(await lift(xByoSwitched)).lifted, true);
+        assert.equal(ok(await lift(xLegacyFuture)).lifted, true);
+
+        // mergeSuppression: BYO cannot downgrade shared or launder a complaint via shared email_validation; shared upgrades BYO.
+        const [{ mergeSuppression }, { sql: dsql }] = await Promise.all([import('./src/db/audience.js'), import('drizzle-orm')]);
+        const merge = (email: string, reason: string, source: 'shared' | 'byo') => runtime.db.execute(dsql`
+          INSERT INTO audience_contacts AS c(id,workspace_id,email,suppressed,suppression_reason,suppression_source,suppressed_at)
+          VALUES (${unique('con')},${otherWid},${email},true,${reason},${source},now())
+          ON CONFLICT ON CONSTRAINT audience_contacts_email_scope DO UPDATE SET ${mergeSuppression},updated_at=now()`);
+        const srcOf = async (email: string) => (await db.query('SELECT suppression_reason,suppression_source FROM audience_contacts WHERE workspace_id=$1 AND email=$2', [otherWid, email])).rows[0];
+        const m1 = `m1-${tag}@example.net`, m2 = `m2-${tag}@example.net`;
+        await merge(m1, 'complaint', 'byo');
+        await merge(m1, 'complaint', 'shared');
+        await merge(m1, 'complaint', 'byo');
+        assert.deepEqual(await srcOf(m1), { suppression_reason: 'complaint', suppression_source: 'shared' });
+        await merge(m2, 'email_validation', 'shared');
+        await merge(m2, 'complaint', 'byo');
+        assert.deepEqual(await srcOf(m2), { suppression_reason: 'complaint', suppression_source: 'byo' });
       } finally {
         runtime.config.multiTenant = prevMt;
       }
@@ -43141,6 +43168,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           ['escape in prelude',`<style>@media (prefers-color-scheme: dark){.dark-img{display:block!important}.\\6cight-img{display:none!important}}</style>${pair(200,200)}`],
           ['string in prelude',`<style>a[href="x"]{color:red}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}</style>${pair(200,200)}`],
           ['mso conditional style',`<!--[if mso]><style>@media (prefers-color-scheme: dark){.light-img{display:none!important}}</style><![endif]--><style>@media (prefers-color-scheme: dark){.dark-img{display:block!important}}</style>${pair(200,200)}`],
+          ['inline custom-prop bracket',`${swapCss}<img class="light-img" ${hero} width="200" height="200"><img class="dark-img" style="--x:[;display:none;--y:]" ${hero} width="200" height="200">`],
+          ['sheet custom-prop bracket',`<style>@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{--x:[;display:none!important;--y:]}}</style>${pair(200,200)}`],
+          ['unmatched bracket',`<style>]@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}</style>${pair(200,200)}`],
+          ['open bracket at EOF',`<style>@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}[data-ogsc</style>${pair(200,200)}`],
+          ['brace inside parens',`<style>.q{color:({)}@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}</style>${pair(200,200)}`],
+          ['@namespace',`<style>@namespace "http://www.w3.org/1999/xhtml";@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}</style>${pair(200,200)}`],
+          ['@layer statement',`<style>@layer a, b;@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{display:none!important}}</style>${pair(200,200)}`],
+          ['style title attr',`<style title="alt">@media (prefers-color-scheme: dark){.light-img{display:none!important}}</style><style>@media (prefers-color-scheme: dark){.dark-img{display:block!important}}</style>${pair(200,200)}`],
+          ['stray decl in @media',`<style>@media (prefers-color-scheme: dark){a:b;.dark-img{display:block!important}.light-img{display:none!important}}</style>${pair(200,200)}`],
+          ['CSS nesting in style rule',`<style>@media (prefers-color-scheme: dark){.dark-img{display:block!important}.light-img{x{}display:none!important}}</style>${pair(200,200)}`],
         ] as const) assert.equal(said(()=>assertKeptImages(html))?.code,'CONTENT_IMAGE_ONLY',label);
         assert.deepEqual(said(()=>assertKeptImages(`${swapCss}<img class="light-img" ${hero} width="100" height="100"><img class="dark-img" style="display:none" ${hero} width="${huge}" height="0"><p>${some(40)}</p>`))?.details,[{words:40,wordsNeeded:null}]);
       }
@@ -43284,6 +43321,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(screenCode('lfh.pkpass','application/vnd.apple.pkpass',lfhMismatch),'ATTACHMENT_CONTENT_MISMATCH');
       const symlinkPass=Buffer.from(goodPass);const cd0=symlinkPass.readUInt32LE(symlinkPass.length-6);symlinkPass.writeUInt32LE(0xa1ff0000,cd0+38);
       assert.equal(screenCode('sym.pkpass','application/vnd.apple.pkpass',symlinkPass),'ATTACHMENT_CONTENT_MISMATCH');
+      // Data-descriptor flag (0x0008), stored (method=0) size mismatch, and hidden dotfiles are rejected.
+      const ddPass=Buffer.from(goodPass);ddPass.writeUInt16LE(0x0008,6);ddPass.writeUInt16LE(0x0008,cd0+8);
+      assert.equal(screenCode('dd.pkpass','application/vnd.apple.pkpass',ddPass),'ATTACHMENT_CONTENT_MISMATCH');
+      const sizeMismatchPass=Buffer.from(goodPass);sizeMismatchPass.writeUInt32LE(99,22);sizeMismatchPass.writeUInt32LE(99,cd0+24);
+      assert.equal(screenCode('sz.pkpass','application/vnd.apple.pkpass',sizeMismatchPass),'ATTACHMENT_CONTENT_MISMATCH');
+      assert.equal(screenCode('dot.pkpass','application/vnd.apple.pkpass',makeZip([{name:'pass.json',data:'{}'},{name:'manifest.json',data:'{}'},{name:'.DS_Store',data:'x'}])),'ATTACHMENT_CONTENT_MISMATCH');
       // 65k-dot trailing trim is linear (no ReDoS).
       const dotStart=performance.now();
       assert.equal(screenCode('a'+'.'.repeat(65000)+'x','text/plain',bytes.txt),'ATTACHMENT_CONTENT_MISMATCH');

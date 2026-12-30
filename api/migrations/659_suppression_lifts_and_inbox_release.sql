@@ -1,5 +1,9 @@
 SET LOCAL lock_timeout='2s';
 
+-- Provenance of the active suppression ('shared', 'byo', or 'manual'; NULL for pre-migration, self-hosted or
+-- operator rows). Nullable without a default: metadata-only, no rewrite of audience_contacts.
+ALTER TABLE audience_contacts ADD COLUMN IF NOT EXISTS suppression_source text;
+
 -- Self-serve suppression lift ledger (POST /v1/suppressions/{email}/lift).
 -- Matches other audience_* tables: workspace_id is scoped text without a workspaces FK so self-hosted installs work.
 -- Enforces a 30-day per-address cooldown in the route and at most one self-serve hard_bounce lift ever per address.

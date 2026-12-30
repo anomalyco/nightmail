@@ -180,12 +180,21 @@ export const combinedRisk = (own: Classified | null, domain: DomainRisk | undefi
 /** An address that hard-bounced in another workspace in the last year (migration 498's partial index). */
 export const bouncedElsewhere = (email: SQL, workspaceId: SQL) => sql`EXISTS (SELECT 1 FROM audience_contacts b WHERE b.email = ${email} AND b.suppressed
   AND b.suppression_reason = 'hard_bounce' AND b.workspace_id <> ${workspaceId} AND b.suppressed_at > now() - interval '365 days')`;
-// Shared-pool-only foreign workspace predicate for liftSuppression: excludes BYO workspaces (whose SNS feedback is
-// customer-controlled and could otherwise poison another workspace's lift) and suppressions recorded before the
-// workspace's current shared connection was created (blocking BYO -> disconnect -> shared switching).
-const sharedOrigin = sql`EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = b.workspace_id AND pc.kind = 'shared'
-    AND b.suppressed_at IS NOT NULL AND b.suppressed_at >= pc.created_at)
-  AND NOT EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = b.workspace_id AND pc.kind = 'byo')`;
+// Shared-pool-only foreign workspace predicate for liftSuppression: new Hosted SES feedback records
+// suppression_source ('shared' vs 'byo') from provider_feedback_history so future-dated or delayed BYO SNS events
+// can never poison another workspace even after switching to shared. Pre-migration NULL rows additionally require
+// a non-future suppressed_at and server-clock updated_at at or after the current shared connection's created_at.
+const sharedOrigin = sql`(
+  b.suppression_source = 'shared'
+  OR (
+    b.suppression_source IS NULL
+    AND b.suppressed_at IS NOT NULL
+    AND b.suppressed_at <= now()
+    AND EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = b.workspace_id AND pc.kind = 'shared'
+      AND b.suppressed_at >= pc.created_at AND b.updated_at >= pc.created_at)
+    AND NOT EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = b.workspace_id AND pc.kind = 'byo')
+  )
+)`;
 /** An address that hard-bounced in another shared-pool workspace in the last year (migration 498's partial index). */
 export const sharedBouncedElsewhere = (email: SQL, workspaceId: SQL) => sql`EXISTS (SELECT 1 FROM audience_contacts b WHERE b.email = ${email} AND b.suppressed
   AND b.suppression_reason = 'hard_bounce' AND b.workspace_id <> ${workspaceId} AND b.suppressed_at > now() - interval '365 days'

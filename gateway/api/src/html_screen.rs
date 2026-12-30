@@ -5211,17 +5211,46 @@ fn is_dark_media(prelude: &str) -> bool {
     name.trim_matches(' ') == "prefers-color-scheme" && value.trim_matches(' ') == "dark"
 }
 
-fn is_at_import(text: &str) -> bool {
-    let Some(head) = text.get(..7) else {
+fn is_at_charset(text: &str) -> bool {
+    let Some(head) = text.get(..8) else {
         return false;
     };
-    if !head.eq_ignore_ascii_case("@import") {
+    if !head.eq_ignore_ascii_case("@charset") {
         return false;
     }
-    match text.as_bytes().get(7) {
+    match text.as_bytes().get(8) {
         None => true,
-        Some(&b) => !(b.is_ascii_alphanumeric() || b == b'_'),
+        Some(&b) => !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
     }
+}
+
+fn is_strict_inline_style(s: &str) -> bool {
+    s.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'_' | b':'
+                    | b';'
+                    | b'.'
+                    | b','
+                    | b'#'
+                    | b'%'
+                    | b'+'
+                    | b'-'
+                    | b'!'
+                    | b' '
+                    | b'\t'
+                    | b'\n'
+                    | 0x0c
+                    | b'\r'
+            )
+    })
+}
+
+fn is_simple_css_prop(prop: &str) -> bool {
+    !prop.is_empty()
+        && !prop.starts_with("--")
+        && prop.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
 }
 
 /// Strips CSS comments from one strict-ASCII sheet; returns `None` on non-ASCII bytes, unclosed
@@ -5306,7 +5335,7 @@ fn dark_swap_dom_unsafe(doc: &Doc, root_id: usize) -> bool {
                         return true;
                     }
                     for a in attrs {
-                        if a.name == "media" || a.name == "disabled" {
+                        if a.name == "media" || a.name == "disabled" || a.name == "title" {
                             return true;
                         }
                         if a.name == "type" {
@@ -5334,9 +5363,10 @@ fn dark_swap_dom_unsafe(doc: &Doc, root_id: usize) -> bool {
     false
 }
 
-/// Strict inline-style `display` reader matching `screened-html.ts inlineDisplayState`: returns
-/// `(only_none, important)`, failing closed to `(false, true)` on non-ASCII, escapes, comments,
-/// braces, quotes, parens, or malformed declarations.
+/// Strict inline-style `display` reader matching `screened-html.ts inlineDisplayState`: allowlists
+/// plain ASCII tokens only and returns `(only_none, important)`, failing closed to `(false, true)`
+/// on brackets, parens, braces, quotes, escapes, comments, `@`, `--` custom properties, or
+/// malformed declarations (e.g. `--x:[;display:none;--y:]`).
 fn inline_display_state(attrs: &[Attr]) -> (bool, bool) {
     let Some(raw) = attr_of(attrs, "style") else {
         return (false, false);
@@ -5344,11 +5374,7 @@ fn inline_display_state(attrs: &[Attr]) -> (bool, bool) {
     if raw.is_empty() {
         return (false, false);
     }
-    if !is_strict_css_ascii(raw)
-        || raw.contains(['\\', '{', '}', '"', '\'', '(', ')'])
-        || raw.contains("/*")
-        || raw.contains("*/")
-    {
+    if !is_strict_inline_style(raw) {
         return (false, true);
     }
     let mut saw_none = false;
@@ -5366,10 +5392,16 @@ fn inline_display_state(attrs: &[Attr]) -> (bool, bool) {
             return (false, true);
         }
         let prop = ascii_trim(&text[..colon]).to_ascii_lowercase();
+        if !is_simple_css_prop(&prop) {
+            return (false, true);
+        }
+        let val = ascii_trim(&text[colon + 1..]).to_ascii_lowercase();
+        if val.is_empty() || val.contains(':') {
+            return (false, true);
+        }
         if prop != "display" && prop != "all" {
             continue;
         }
-        let val = ascii_trim(&text[colon + 1..]).to_ascii_lowercase();
         let bare = if let Some(stripped) = strip_ascii_important(&val) {
             important = true;
             stripped
@@ -5427,15 +5459,20 @@ fn dark_swap_classes(sheets: &[String]) -> Option<DarkSwap> {
             buf.clear();
             return true;
         }
+        // Top-level statement at-rules: only @charset is allowed (reject @import, @namespace, @layer, and stray text).
         if stack.len() == 1 {
-            let ok = text.starts_with('@') && !is_at_import(text);
+            let ok = is_at_charset(text);
             buf.clear();
             return ok;
         }
-        if text.starts_with('@') {
-            let ok = !is_at_import(text);
+        let Some(top) = stack.last_mut() else {
             buf.clear();
-            return ok;
+            return false;
+        };
+        // Reject stray declarations/statements directly inside at-rule blocks and nested statement at-rules.
+        if top.is_at || text.starts_with('@') {
+            buf.clear();
+            return false;
         }
         let Some(colon) = text.find(':') else {
             buf.clear();
@@ -5445,15 +5482,14 @@ fn dark_swap_classes(sheets: &[String]) -> Option<DarkSwap> {
             buf.clear();
             return false;
         }
-        let prop = ascii_trim(&text[..colon]).to_owned();
+        let prop = ascii_trim(&text[..colon]).to_ascii_lowercase();
         let val = ascii_trim(&text[colon + 1..]).to_owned();
         buf.clear();
-        if let Some(top) = stack.last_mut() {
-            top.decls.push((prop, val));
-            true
-        } else {
-            false
+        if !is_simple_css_prop(&prop) || val.is_empty() || val.contains(['[', ']']) {
+            return false;
         }
+        top.decls.push((prop, val));
+        true
     };
 
     for raw_sheet in sheets {
@@ -5466,6 +5502,7 @@ fn dark_swap_classes(sheets: &[String]) -> Option<DarkSwap> {
         }];
         let mut buffer = String::new();
         let mut parens = 0usize;
+        let mut brackets = 0usize;
         let bytes = css.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
@@ -5486,6 +5523,32 @@ fn dark_swap_classes(sheets: &[String]) -> Option<DarkSwap> {
                 i += 2;
                 continue;
             }
+            if parens > 0 {
+                if matches!(b, b'{' | b'}' | b'[' | b']') {
+                    return None;
+                }
+                if b == b'(' {
+                    parens += 1;
+                } else if b == b')' {
+                    parens -= 1;
+                }
+                buffer.push(b as char);
+                i += 1;
+                continue;
+            }
+            if brackets > 0 {
+                if matches!(b, b'{' | b'}' | b';' | b'(' | b')') {
+                    return None;
+                }
+                if b == b'[' {
+                    brackets += 1;
+                } else if b == b']' {
+                    brackets -= 1;
+                }
+                buffer.push(b as char);
+                i += 1;
+                continue;
+            }
             if b == b'(' {
                 parens += 1;
                 buffer.push('(');
@@ -5493,21 +5556,23 @@ fn dark_swap_classes(sheets: &[String]) -> Option<DarkSwap> {
                 continue;
             }
             if b == b')' {
-                if parens == 0 {
-                    return None;
-                }
-                parens -= 1;
-                buffer.push(')');
+                return None;
+            }
+            if b == b'[' {
+                brackets += 1;
+                buffer.push('[');
                 i += 1;
                 continue;
             }
-            if parens > 0 {
-                buffer.push(b as char);
-                i += 1;
-                continue;
+            if b == b']' {
+                return None;
             }
             match b {
                 b'{' => {
+                    // Reject CSS nesting inside a non-at (style) rule.
+                    if stack.len() > 1 && stack.last().is_some_and(|blk| !blk.is_at) {
+                        return None;
+                    }
                     let prelude = ascii_trim(&buffer).to_owned();
                     if prelude.is_empty() || prelude.contains(['"', '\'', '\\']) {
                         return None;
@@ -5654,7 +5719,7 @@ fn dark_swap_classes(sheets: &[String]) -> Option<DarkSwap> {
                 }
             }
         }
-        if stack.len() != 1 || parens != 0 || !ascii_trim(&buffer).is_empty() {
+        if stack.len() != 1 || parens != 0 || brackets != 0 || !ascii_trim(&buffer).is_empty() {
             return None;
         }
     }
@@ -6622,6 +6687,41 @@ mod tests {
             // Stray closing brace at depth 0.
             format!(
                 "<!doctype html><style>}}@media (prefers-color-scheme: dark){{.dark-img{{display:block!important}}.light-img{{display:none!important}}}}</style>{pair}"
+            ),
+            // Inline and stylesheet custom-property bracket bypasses.
+            format!(
+                "<!doctype html>{swap_css}<img class=\"light-img\" src=\"https://x.example/l.png\" width=\"200\" height=\"200\"><img class=\"dark-img\" style=\"--x:[;display:none;--y:]\" src=\"https://x.example/d.png\" width=\"200\" height=\"200\">"
+            ),
+            format!(
+                "<!doctype html><style>@media (prefers-color-scheme: dark){{.dark-img{{display:block!important}}.light-img{{--x:[;display:none!important;--y:]}}}}</style>{pair}"
+            ),
+            // Unmatched bracket, open bracket at EOF, and brace/bracket inside parens.
+            format!(
+                "<!doctype html><style>]@media (prefers-color-scheme: dark){{.dark-img{{display:block!important}}.light-img{{display:none!important}}}}</style>{pair}"
+            ),
+            format!(
+                "<!doctype html><style>@media (prefers-color-scheme: dark){{.dark-img{{display:block!important}}.light-img{{display:none!important}}}}[data-ogsc</style>{pair}"
+            ),
+            format!(
+                "<!doctype html><style>.q{{color:({{)}}@media (prefers-color-scheme: dark){{.dark-img{{display:block!important}}.light-img{{display:none!important}}}}</style>{pair}"
+            ),
+            // Top-level statement at-rules other than @charset.
+            format!(
+                "<!doctype html><style>@namespace \"http://www.w3.org/1999/xhtml\";@media (prefers-color-scheme: dark){{.dark-img{{display:block!important}}.light-img{{display:none!important}}}}</style>{pair}"
+            ),
+            format!(
+                "<!doctype html><style>@layer a, b;@media (prefers-color-scheme: dark){{.dark-img{{display:block!important}}.light-img{{display:none!important}}}}</style>{pair}"
+            ),
+            // Alternate stylesheet (<style title>).
+            format!(
+                "<!doctype html><style title=\"alt\">@media (prefers-color-scheme: dark){{.light-img{{display:none!important}}}}</style><style>@media (prefers-color-scheme: dark){{.dark-img{{display:block!important}}}}</style>{pair}"
+            ),
+            // Stray declaration directly inside an at-rule block and CSS nesting inside a style rule.
+            format!(
+                "<!doctype html><style>@media (prefers-color-scheme: dark){{a:b;.dark-img{{display:block!important}}.light-img{{display:none!important}}}}</style>{pair}"
+            ),
+            format!(
+                "<!doctype html><style>@media (prefers-color-scheme: dark){{.dark-img{{display:block!important}}.light-img{{x{{}}display:none!important}}}}</style>{pair}"
             ),
         ];
         for bad in &bad_swaps {

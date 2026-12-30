@@ -176,23 +176,26 @@ function zipPackageProblem(extension: string, type: string, bytes: Uint8Array): 
     // EPUB OCF requires an uncompressed, unencrypted `mimetype` entry containing `application/epub+zip` first.
     const flags = u16(6), method = u16(8), comp = u32(18), uncomp = u32(22), nameLen = u16(26), extraLen = u16(28);
     const dataStart = 30 + nameLen + extraLen;
-    const sizeOk = (flags & 8) !== 0 ? comp === 0 || comp === 20 : comp === 20 && uncomp === 20;
-    if ((flags & 0x41) !== 0 || method !== 0 || nameLen !== 8 || !ascii(30, 'mimetype') || !sizeOk
+    if ((flags & ~0x0800) !== 0 || method !== 0 || nameLen !== 8 || !ascii(30, 'mimetype') || comp !== 20 || uncomp !== 20
       || dataStart + 20 > cdOffset || !ascii(dataStart, 'application/epub+zip'))
       return `is not a valid ${label} archive (missing leading uncompressed mimetype entry)`;
   }
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const seen = new Set<string>();
-  const spans: { start: number; end: number; hasDd: boolean }[] = [];
+  const spans: { start: number; end: number }[] = [];
   let pos = cdOffset, hasPass = false, hasManifest = false, hasMimetype = false, hasContainer = false;
   for (let i = 0; i < total; i++) {
     if (pos + 46 > eocd || !sig4(bytes, pos, 0x50, 0x4b, 0x01, 0x02)) return `is not a valid ${label} archive`;
-    const flags = u16(pos + 8), method = u16(pos + 10), comp = u32(pos + 20), uncomp = u32(pos + 24);
+    const flags = u16(pos + 8), method = u16(pos + 10), crc = u32(pos + 16), comp = u32(pos + 20), uncomp = u32(pos + 24);
     const nameLen = u16(pos + 28), extraLen = u16(pos + 30), commentLen = u16(pos + 32);
     const diskStart = u16(pos + 34), extAttr = u32(pos + 38), lhOffset = u32(pos + 42);
     const next = pos + 46 + nameLen + extraLen + commentLen;
     if ((flags & 0x41) !== 0) return `is an encrypted ${label} archive, which cannot be inspected`;
+    // Allow only UTF-8 (0x0800) and DEFLATE level bits (0x0006); reject data-descriptor mode (0x0008) so a DEFLATE
+    // stream cannot terminate early and hide an unlisted local entry from central-directory inspection.
+    if ((flags & ~0x0806) !== 0) return `is not a valid ${label} archive`;
     if (method !== 0 && method !== 8) return `is not a valid ${label} archive`;
+    if (method === 0 && comp !== uncomp) return `is not a valid ${label} archive`;
     if (diskStart !== 0 || comp === 0xffffffff || uncomp === 0xffffffff || lhOffset === 0xffffffff)
       return `is not a valid ${label} archive`;
     if (nameLen === 0 || nameLen > MAX_PACKAGE_NAME_BYTES || next > eocd) return `is not a valid ${label} archive`;
@@ -200,15 +203,16 @@ function zipPackageProblem(extension: string, type: string, bytes: Uint8Array): 
     if (hasForbiddenZipExtra(bytes, pos + 46 + nameLen, extraLen)) return `is not a valid ${label} archive`;
     // Match the local file header exactly so streaming and central-directory extractors see the same entry.
     if (lhOffset + 30 > cdOffset || !sig4(bytes, lhOffset, 0x50, 0x4b, 0x03, 0x04)) return `is not a valid ${label} archive`;
-    const lhFlags = u16(lhOffset + 6), lhMethod = u16(lhOffset + 8), lhComp = u32(lhOffset + 18), lhUncomp = u32(lhOffset + 22);
-    const lhNameLen = u16(lhOffset + 26), lhExtraLen = u16(lhOffset + 28), hasDd = (flags & 8) !== 0;
+    const lhFlags = u16(lhOffset + 6), lhMethod = u16(lhOffset + 8), lhCrc = u32(lhOffset + 14);
+    const lhComp = u32(lhOffset + 18), lhUncomp = u32(lhOffset + 22);
+    const lhNameLen = u16(lhOffset + 26), lhExtraLen = u16(lhOffset + 28);
     const lhDataStart = lhOffset + 30 + lhNameLen + lhExtraLen;
-    if (lhFlags !== flags || lhMethod !== method || lhNameLen !== nameLen || (!hasDd && (lhComp !== comp || lhUncomp !== uncomp)))
+    if (lhFlags !== flags || lhMethod !== method || lhCrc !== crc || lhNameLen !== nameLen || lhComp !== comp || lhUncomp !== uncomp)
       return `is not a valid ${label} archive`;
     if (lhDataStart > cdOffset || lhDataStart + comp > cdOffset) return `is not a valid ${label} archive`;
     for (let k = 0; k < nameLen; k++) if (bytes[pos + 46 + k] !== bytes[lhOffset + 30 + k]) return `is not a valid ${label} archive`;
     if (hasForbiddenZipExtra(bytes, lhOffset + 30 + lhNameLen, lhExtraLen)) return `is not a valid ${label} archive`;
-    spans.push({ start: lhOffset, end: lhDataStart + comp, hasDd });
+    spans.push({ start: lhOffset, end: lhDataStart + comp });
     let entry: string;
     try { entry = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen)); }
     catch { return `contains an invalid filename inside the ${label}`; }
@@ -217,7 +221,7 @@ function zipPackageProblem(extension: string, type: string, bytes: Uint8Array): 
       return `contains an unsafe path inside the ${label}`;
     const isDir = entry.endsWith('/');
     const trimmed = isDir ? entry.slice(0, -1) : entry;
-    if (!trimmed || trimmed.split('/').some(seg => !seg || seg === '.' || seg === '..'))
+    if (!trimmed || trimmed.split('/').some(seg => !seg || seg.startsWith('.')))
       return `contains an unsafe path inside the ${label}`;
     const key = trimmed.toLowerCase();
     if (seen.has(key)) return `contains duplicate filenames inside the ${label}`;
@@ -238,16 +242,9 @@ function zipPackageProblem(extension: string, type: string, bytes: Uint8Array): 
   // Local entries must tile [0, cdOffset) contiguously: no overlaps and no hidden unreferenced local headers.
   spans.sort((a, b) => a.start - b.start);
   let cursor = 0;
-  for (let i = 0; i < spans.length; i++) {
-    const span = spans[i]!;
+  for (const span of spans) {
     if (span.start !== cursor) return `is not a valid ${label} archive`;
-    const nextStart = i + 1 < spans.length ? spans[i + 1]!.start : cdOffset;
-    if (span.hasDd) {
-      const gap = nextStart - span.end;
-      if (gap === 16 && sig4(bytes, span.end, 0x50, 0x4b, 0x07, 0x08)) cursor = span.end + 16;
-      else if (gap === 12) cursor = span.end + 12;
-      else return `is not a valid ${label} archive`;
-    } else cursor = span.end;
+    cursor = span.end;
   }
   if (cursor !== cdOffset) return `is not a valid ${label} archive`;
   if (kind === 'pkpass' && (!hasPass || !hasManifest)) return `is not a valid ${label} archive (missing pass.json or manifest.json)`;
@@ -927,10 +924,14 @@ function stripCssCommentsStrict(sheet: string): string | null {
   }
   return quote ? null : out;
 }
-/** Strict inline-style `display` reader: rejects non-ASCII, escapes, comments, braces, quotes and parens (fail closed). */
+const STRICT_INLINE_STYLE_RE = /^[A-Za-z0-9_:;.,#%+\-! \t\n\f\r]*$/;
+const SIMPLE_CSS_PROP_RE = /^[a-z-]+$/;
+const isSimpleCssProp = (prop: string) => !prop.startsWith('--') && SIMPLE_CSS_PROP_RE.test(prop);
+/** Strict inline-style `display` reader: allowlists plain ASCII tokens only and rejects brackets, parens, braces,
+ *  quotes, escapes, comments, `@`, and `--` custom properties (fail closed, e.g. `--x:[;display:none;--y:]`). */
 function inlineDisplayState(raw: string | undefined): { valid: boolean; onlyNone: boolean; important: boolean } {
   if (!raw) return { valid: true, onlyNone: false, important: false };
-  if (!STRICT_CSS_ASCII_RE.test(raw) || /[\\{}"'()]/.test(raw) || raw.includes('/*') || raw.includes('*/'))
+  if (!STRICT_INLINE_STYLE_RE.test(raw))
     return { valid: false, onlyNone: false, important: true };
   let sawNone = false, sawOther = false, important = false;
   for (const item of raw.split(';')) {
@@ -939,8 +940,10 @@ function inlineDisplayState(raw: string | undefined): { valid: boolean; onlyNone
     const colon = text.indexOf(':');
     if (colon < 1) return { valid: false, onlyNone: false, important: true };
     const prop = asciiLowerCss(asciiTrim(text.slice(0, colon)));
-    if (prop !== 'display' && prop !== 'all') continue;
+    if (!isSimpleCssProp(prop)) return { valid: false, onlyNone: false, important: true };
     const val = asciiLowerCss(asciiTrim(text.slice(colon + 1)));
+    if (!val || val.includes(':')) return { valid: false, onlyNone: false, important: true };
+    if (prop !== 'display' && prop !== 'all') continue;
     const imp = ASCII_IMPORTANT_RE.test(val);
     if (imp) important = true;
     const bare = imp ? asciiTrim(val.replace(ASCII_IMPORTANT_RE, '')) : val;
@@ -1035,29 +1038,45 @@ function darkSwapClasses(sheets: string[]): DarkSwap | null {
     const css = stripCssCommentsStrict(rawSheet);
     if (css === null) return null;
     const stack: Block[] = [{ prelude: '', isAt: false, isDarkAt: false, decls: [] }];
-    let buffer = '', parens = 0;
+    let buffer = '', parens = 0, brackets = 0;
     const flush = (): boolean => {
       const text = asciiTrim(buffer);
       buffer = '';
       if (!text) return true;
-      if (stack.length === 1) {
-        if (!text.startsWith('@') || /^@import\b/i.test(text)) return false;
-        return true;
-      }
-      if (text.startsWith('@')) return !/^@import\b/i.test(text);
+      // Top-level statement at-rules: only @charset is allowed (reject @import, @namespace, @layer, and stray text).
+      if (stack.length === 1) return /^@charset(?![A-Za-z0-9_-])/i.test(text);
+      const top = stack.at(-1)!;
+      // Reject stray declarations/statements directly inside at-rule blocks and nested statement at-rules.
+      if (top.isAt || text.startsWith('@')) return false;
       const colon = text.indexOf(':');
       if (colon < 1) return false;
-      stack.at(-1)!.decls.push([asciiTrim(text.slice(0, colon)), asciiTrim(text.slice(colon + 1))]);
+      const prop = asciiLowerCss(asciiTrim(text.slice(0, colon)));
+      const val = asciiTrim(text.slice(colon + 1));
+      if (!isSimpleCssProp(prop) || !val || val.includes('[') || val.includes(']')) return false;
+      top.decls.push([prop, val]);
       return true;
     };
     for (let i = 0; i < css.length; i++) {
       const c = css[i]!;
       if (c === '"' || c === "'") { const end = stringEnd(css, i); buffer += css.slice(i, end); i = end - 1; }
       else if (c === '\\') { if (i + 1 >= css.length) return null; buffer += css.slice(i, i + 2); i++; }
-      else if (c === '(') { parens++; buffer += c; }
-      else if (c === ')') { if (!parens) return null; parens--; buffer += c; }
-      else if (parens) buffer += c;
+      else if (parens) {
+        if (c === '{' || c === '}' || c === '[' || c === ']') return null;
+        if (c === '(') parens++;
+        else if (c === ')') parens--;
+        buffer += c;
+      } else if (brackets) {
+        if (c === '{' || c === '}' || c === ';' || c === '(' || c === ')') return null;
+        if (c === '[') brackets++;
+        else if (c === ']') brackets--;
+        buffer += c;
+      } else if (c === '(') { parens++; buffer += c; }
+      else if (c === ')') return null;
+      else if (c === '[') { brackets++; buffer += c; }
+      else if (c === ']') return null;
       else if (c === '{') {
+        // Reject CSS nesting inside a non-at (style) rule.
+        if (stack.length > 1 && !stack.at(-1)!.isAt) return null;
         const prelude = asciiTrim(buffer);
         if (!prelude || /["'\\]/.test(prelude)) return null;
         const isAt = prelude.startsWith('@');
@@ -1073,7 +1092,7 @@ function darkSwapClasses(sheets: string[]): DarkSwap | null {
         if (!flush()) return null;
       } else buffer += c;
     }
-    if (stack.length !== 1 || parens !== 0 || asciiTrim(buffer) !== '') return null;
+    if (stack.length !== 1 || parens !== 0 || brackets !== 0 || asciiTrim(buffer) !== '') return null;
   }
   for (const c of [...darkHidden]) {
     if (override.has(asciiLowerCss(c))) { darkHidden.delete(c); continue; }
@@ -1158,7 +1177,7 @@ function pass(html: string, previewText?: string, stats?: HtmlStats, kept = fals
   const styleUnsafe = (el: Element, conditional: boolean) => {
     if (conditional || el.namespaceURI !== HTML) return true;
     for (const a of el.attrs) {
-      if (a.name === 'media' || a.name === 'disabled') return true;
+      if (a.name === 'media' || a.name === 'disabled' || a.name === 'title') return true;
       if (a.name === 'type') {
         const t = asciiLowerCss(asciiTrim(a.value));
         if (t !== '' && t !== 'text/css') return true;

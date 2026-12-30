@@ -232,14 +232,16 @@ export async function ingestRoutineSesEvents(runtime: Runtime, inputs: RoutineIn
       -- job that stored the event and died before its suppression left the receipt open for us.
       -- The merges below are idempotent, so overlapping with that job's own retry is harmless.
       SELECT x.workspace_id,r.address,x.ordinal,x.event_time,x.effects->>'suppress' AS reason,x.effects->>'observe' AS observe,
+        ${mx ? sql`CASE WHEN x.effects->>'suppress' IS NULL THEN NULL WHEN NOT x.simulated AND EXISTS(SELECT 1 FROM provider_feedback_history h WHERE h.topic_arn=x.topic_arn AND h.kind='shared') THEN 'shared' ELSE 'byo' END` : sql`NULL::text`} AS source,
         min(x.ordinal) FILTER (WHERE x.effects->>'suppress' IS NOT NULL) OVER (PARTITION BY x.workspace_id,r.address) AS first_suppression
       FROM matched x JOIN recipients r USING(event_id)
     ), contact_changes AS (
       -- One write per address. A missing contact starts existing at its first suppression;
       -- an earlier open must not create it or retroactively contribute engagement.
-      INSERT INTO audience_contacts AS c(id,workspace_id,email,suppressed,suppression_reason,suppressed_at,last_open_at,last_click_at,open_observed_since,click_observed_since,observed_since)
+      INSERT INTO audience_contacts AS c(id,workspace_id,email,suppressed,suppression_reason,suppression_source,suppressed_at,last_open_at,last_click_at,open_observed_since,click_observed_since,observed_since)
       SELECT 'con_'||replace(gen_random_uuid()::text,'-',''),v.workspace_id,v.address,bool_or(reason IS NOT NULL),
         (array_agg(reason ORDER BY (reason='complaint') DESC,(reason='hard_bounce') DESC,ordinal DESC) FILTER (WHERE reason IS NOT NULL))[1],
+        (array_agg(v.source ORDER BY (reason='complaint') DESC,(reason='hard_bounce') DESC,(v.source='shared') DESC NULLS LAST,ordinal DESC) FILTER (WHERE reason IS NOT NULL))[1],
         max(event_time) FILTER (WHERE reason IS NOT NULL),
         max(event_time) FILTER (WHERE observe='open'),max(event_time) FILTER (WHERE observe='click'),
         min(event_time) FILTER (WHERE observe='open'),min(event_time) FILTER (WHERE observe='click'),min(event_time) FILTER (WHERE observe IS NOT NULL)
@@ -252,6 +254,7 @@ export async function ingestRoutineSesEvents(runtime: Runtime, inputs: RoutineIn
         observed_since=least(c.observed_since,excluded.observed_since),updated_at=now()
       WHERE (excluded.suppressed AND (NOT c.suppressed OR (c.suppression_reason = 'manual' AND excluded.suppression_reason IS NOT NULL AND excluded.suppression_reason <> 'manual') OR (excluded.suppression_reason = 'complaint' AND c.suppression_reason IS DISTINCT FROM 'complaint') OR (excluded.suppression_reason = 'hard_bounce' AND c.suppression_reason IS DISTINCT FROM 'complaint' AND c.suppression_reason IS DISTINCT FROM 'hard_bounce')))
         OR (excluded.suppressed AND c.suppressed AND (c.suppressed_at IS NULL OR excluded.suppressed_at > c.suppressed_at))
+        OR (excluded.suppressed AND c.suppressed AND excluded.suppression_source = 'shared' AND c.suppression_source IS DISTINCT FROM 'shared' AND excluded.suppression_reason = c.suppression_reason)
         OR (excluded.last_open_at IS NOT NULL AND (c.last_open_at IS NULL OR excluded.last_open_at > c.last_open_at))
         OR (excluded.last_click_at IS NOT NULL AND (c.last_click_at IS NULL OR excluded.last_click_at > c.last_click_at))
         OR (excluded.open_observed_since IS NOT NULL AND (c.open_observed_since IS NULL OR excluded.open_observed_since < c.open_observed_since))
