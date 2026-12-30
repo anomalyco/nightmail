@@ -669,7 +669,21 @@ static HYDRATE_SNAPSHOTS: Statement = Statement::read(
     FROM sending_campaign_reviews r WHERE r.workspace_id=e.workspace_id AND r.campaign_id=e.campaign_id AND r.id=e.review_id AND r.draft IS NOT NULL AND r.rendered IS NOT NULL
       AND EXISTS (SELECT FROM sending_review_recipients q WHERE q.review_id=e.review_id AND q.ordinal=e.review_ordinal AND NOT q.screen_rejected)) END AS review,
   CASE WHEN pc.workspace_id IS NOT NULL THEN to_jsonb(pc) END AS connection,
-  nullif(coalesce((SELECT CASE WHEN s.phase<>'graded' THEN 'evaluation'
+  nullif(coalesce((SELECT CASE
+    WHEN s.phase<>'graded' THEN CASE WHEN s.step='ok' AND NOT s.marketing_hold AND s.pause_kind IS NULL
+      AND s.reasons='[]'::jsonb AND s.strikes='[]'::jsonb AND (s.strike_until IS NULL OR s.strike_until<=now())
+      AND hosted_sponsor_hold(s.workspace_id) IS NULL
+      AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id=s.workspace_id AND w.created_at<=now()-interval '14 days')
+      AND NOT EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id=s.workspace_id AND (pc.paused_at IS NOT NULL OR pc.marketing_held_at IS NOT NULL))
+      AND EXISTS (SELECT 1 FROM domain_claims dc WHERE dc.workspace_id=s.workspace_id AND dc.sending_state='verified' AND NOT coalesce(dc.identity ? 'builtin',false))
+      AND NOT EXISTS (SELECT 1 FROM audience_contacts ac WHERE ac.workspace_id=s.workspace_id AND ac.suppressed AND ac.suppression_reason='complaint' AND ac.email NOT LIKE '%@simulator.amazonses.com')
+      AND NOT EXISTS (SELECT 1 FROM hosted_health_hourly h WHERE h.workspace_id=s.workspace_id
+        HAVING coalesce(sum(h.complaints),0)>0 OR coalesce(sum(h.bounces),0)>coalesce(sum(h.accepted),0)*0.02)
+      AND EXISTS (SELECT 1 FROM sender_score_daily d WHERE d.workspace_id=s.workspace_id
+        HAVING min(d.day) FILTER (WHERE d.accepted>0)<=(now() AT TIME ZONE 'UTC')::date-14
+          AND coalesce(sum(d.accepted),0)>=25 AND coalesce(sum(d.delivered),0)>=25
+          AND coalesce(sum(d.complained),0)=0 AND coalesce(sum(d.bounced),0)<=coalesce(sum(d.accepted),0)*0.02)
+      THEN '' ELSE 'evaluation' END
     WHEN s.growth_until>now() THEN 'growth' WHEN s.daily_limit IS NOT NULL OR s.step NOT IN ('ok','notice') THEN 'standing' ELSE '' END
     FROM sender_standing s WHERE s.workspace_id=e.workspace_id),'evaluation'),'') IS NOT NULL AS probation,
   coalesce(pc.kind='shared' AND NOT w.exempt_hosted_quotas,false) AS customer

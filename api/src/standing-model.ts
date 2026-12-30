@@ -37,6 +37,17 @@ const LOWEST_BAND = LIMIT_BANDS[LIMIT_BANDS.length - 1]!.limit!;
  * mail. The one definition: config's hostedSendCaps, the job and the API's and dashboard's copy read it from here.
  */
 export const EVALUATION = { recipients: 500, limit: 500, resolved: 0.9, waitMinutes: 60 } as const;
+/**
+ * Early graduation from content-rewriting probation ONLY, for low-volume workspaces still in evaluation. Does not
+ * change `phase`, the 500-recipient evaluation cap, `GROWTH`, `RAMP`, `AUTO_PAUSE`, the campaign list probe, or JevF
+ * content screening; never applies to `growth` or `standing` probation, built-in domains, or paid top-ups alone.
+ * Requires a verified own (non-built-in) sending domain, workspace and first real accepted send at least `days` old,
+ * at least `delivered` accepted and delivered real (non-simulator) emails in `sender_score_daily`, zero complaints
+ * (in `sender_score_daily`, `hosted_health_hourly`, and active non-simulator `audience_contacts` complaint suppressions),
+ * hard-bounce rate at most `maxBounceRate` (both email-level in `sender_score_daily` and recipient-level in 32-day
+ * `hosted_health_hourly`), and clean `ok` standing with no pause, hold, sponsor hold, warning, restriction or strike.
+ */
+export const CONTENT_GRADUATION = { days: 14, delivered: 25, maxBounceRate: 0.02 } as const;
 /** prior: the score with nothing measured at all (no real mail in 180 days). */
 export const SCORE = { prior: 60, halfLifeDays: 30, hysteresis: 2, historyDays: 180 };
 /**

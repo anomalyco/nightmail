@@ -135,6 +135,8 @@ export async function checkMail(mail:CheckMail, ctx:CheckContext={}): Promise<Ch
     let measured=signals.content, basis='submitted';
     if (html && ctx.domain?.probation) try {
       const rewritten=screenedHtml(html,mail.previewText); measured=screenTextSignals((await readHtml(rewritten)).text,mail.text).content; basis='probation copy';
+      if (rewritten!==html && (/<style\b|@media\b|<!--|display\s*:\s*none|background-image\s*:/i.test(html)))
+        category('rendering')('probation-html','info',0,'HTML is rewritten while on probation','Hosted sending delivers this message as the copy the content screen read: style sheets are inlined, and @media, dark-mode, comment and hidden-block rules are removed until the workspace leaves content probation.','Keep the main layout readable in the light desktop view, or wait until the workspace leaves probation.',undefined,'sending');
     } catch (e) { if (!(e instanceof ApiError && e.code==='CONTENT_IMAGE_ONLY')) throw e; }
     const limit=ctx.screenLimitBytes??24*1024, screenedBytes=Buffer.byteLength(measured), left=limit-screenedBytes, near=left<limit*0.1;
     size('screen-bytes',left<0?'error':near?'warning':'info',left<0?100:near?20:0,'Hosted screened-text budget',`${screenedBytes} of ${limit} UTF-8 bytes (${Math.abs(left)} bytes ${left<0?'over':'remaining'}; ${basis}).`,left<0?'Shorten the email.':'Keep room for personalization and the final footer.',{screenedBytes,limitBytes:limit,remainingBytes:left});

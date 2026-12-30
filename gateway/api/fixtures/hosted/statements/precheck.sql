@@ -5,6 +5,20 @@
 -- $3 ::jsonb: the policy: policy-<stage>.json's policy with stage "send", locks "none", and the request's mails, cost, marketing, billable (from configuration and request)
 -- $4 (no cast: sent as text): workspace id again (the probation reason's sender_standing lookup) (from credential result: workspace_id)
 
-    SELECT send_admission($1, $2::jsonb, $3::jsonb, '[]'::jsonb) AS s, nullif(coalesce((SELECT CASE WHEN s.phase<>'graded' THEN 'evaluation'
+    SELECT send_admission($1, $2::jsonb, $3::jsonb, '[]'::jsonb) AS s, nullif(coalesce((SELECT CASE
+  WHEN s.phase<>'graded' THEN CASE WHEN s.step='ok' AND NOT s.marketing_hold AND s.pause_kind IS NULL
+    AND s.reasons='[]'::jsonb AND s.strikes='[]'::jsonb AND (s.strike_until IS NULL OR s.strike_until<=now())
+    AND hosted_sponsor_hold(s.workspace_id) IS NULL
+    AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id=s.workspace_id AND w.created_at<=now()-interval '14 days')
+    AND NOT EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id=s.workspace_id AND (pc.paused_at IS NOT NULL OR pc.marketing_held_at IS NOT NULL))
+    AND EXISTS (SELECT 1 FROM domain_claims dc WHERE dc.workspace_id=s.workspace_id AND dc.sending_state='verified' AND NOT coalesce(dc.identity ? 'builtin',false))
+    AND NOT EXISTS (SELECT 1 FROM audience_contacts ac WHERE ac.workspace_id=s.workspace_id AND ac.suppressed AND ac.suppression_reason='complaint' AND ac.email NOT LIKE '%@simulator.amazonses.com')
+    AND NOT EXISTS (SELECT 1 FROM hosted_health_hourly h WHERE h.workspace_id=s.workspace_id
+      HAVING coalesce(sum(h.complaints),0)>0 OR coalesce(sum(h.bounces),0)>coalesce(sum(h.accepted),0)*0.02)
+    AND EXISTS (SELECT 1 FROM sender_score_daily d WHERE d.workspace_id=s.workspace_id
+      HAVING min(d.day) FILTER (WHERE d.accepted>0)<=(now() AT TIME ZONE 'UTC')::date-14
+        AND coalesce(sum(d.accepted),0)>=25 AND coalesce(sum(d.delivered),0)>=25
+        AND coalesce(sum(d.complained),0)=0 AND coalesce(sum(d.bounced),0)<=coalesce(sum(d.accepted),0)*0.02)
+    THEN '' ELSE 'evaluation' END
   WHEN s.growth_until>now() THEN 'growth' WHEN s.daily_limit IS NOT NULL OR s.step NOT IN ('ok','notice') THEN 'standing' ELSE '' END
   FROM sender_standing s WHERE s.workspace_id=$4),'evaluation'),'') AS probation

@@ -3817,6 +3817,57 @@
           "deleted"
         ]
       },
+      "LiftedSuppression": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email"
+          },
+          "lifted": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "previousReason": {
+            "type": "string",
+            "enum": [
+              "hard_bounce",
+              "soft_bounce",
+              "transient",
+              "email_validation"
+            ],
+            "description": "The suppression reason that was cleared."
+          },
+          "liftedAt": {
+            "type": "string",
+            "description": "When the suppression was lifted (ISO 8601, UTC)."
+          }
+        },
+        "required": [
+          "email",
+          "lifted",
+          "previousReason",
+          "liftedAt"
+        ]
+      },
+      "LiftSuppressionInput": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "minLength": 10,
+            "maxLength": 500,
+            "description": "Why this address can receive mail again (10–500 characters), recorded in the workspace audit log.",
+            "example": "Recipient fixed their MX record and confirmed the mailbox works."
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "additionalProperties": false
+      },
       "AudienceQueryResult": {
         "type": "object",
         "properties": {
@@ -11850,7 +11901,7 @@
               "standing",
               null
             ],
-            "description": "Why Nightmail still checks this workspace as a new sender; null in good standing, which it reaches by itself. evaluation: its first 500 real recipients; growth: the growth pace after them; standing: a daily limit set by the score, a freeze or a strike, or a step from warn up. Until then a campaign over 500 recipients sends a list probe first, and mail is delivered as the copy the content screen read (style sheets inlined, @media and dark-mode rules left out) with the attachment allowlist, except from domains Nightmail placed on its trusted tier. The image-to-text rule applies in good standing too."
+            "description": "Why Nightmail still checks this workspace as a new sender; null in good standing, which it reaches by itself. evaluation: its first 500 real recipients; growth: the growth pace after them; standing: a daily limit set by the score, a freeze or a strike, or a step from warn up. Until then a campaign over 500 recipients sends a list probe first, and mail is delivered as the copy the content screen read (style sheets inlined, @media and dark-mode rules left out) with the attachment allowlist, except from domains Nightmail placed on its trusted tier (or a clean low-volume workspace in evaluation that has a verified own domain, is at least 14 days past creation and its first real accepted send, has at least 25 accepted and delivered real emails, 0 complaints, at most 2% hard bounces, and is at ok with no pause, hold, sponsor hold or strike). The image-to-text rule applies in good standing too."
           }
         },
         "required": [
@@ -31172,7 +31223,7 @@
           }
         ],
         "summary": "Add suppressions",
-        "description": "Suppress up to 1,000 email addresses workspace-wide with reason manual, blocking transactional, marketing, campaign, thread and SMTP sends. Missing addresses create a contact with unknown marketing consent; existing contacts keep their consent, profile, properties and deleted state (soft-deleted contacts are not restored). Already-suppressed addresses keep their existing reason and timestamp (no separate manual hold is stored). Later SES feedback upgrades a manual suppression to the SES reason, after which it follows that SES reason’s rules (not removable through this API; a bounce or validation suppression can later be cleared by an authenticated inbound reply or by support).",
+        "description": "Suppress up to 1,000 email addresses workspace-wide with reason manual, blocking transactional, marketing, campaign, thread and SMTP sends. Missing addresses create a contact with unknown marketing consent; existing contacts keep their consent, profile, properties and deleted state (soft-deleted contacts are not restored). Already-suppressed addresses keep their existing reason and timestamp (no separate manual hold is stored). Later SES feedback upgrades a manual suppression to the SES reason, after which it follows that SES reason’s rules (not removable with removeSuppression; a bounce or validation suppression can later be cleared with liftSuppression within its guardrails, by an authenticated inbound reply, or by support).",
         "parameters": [
           {
             "schema": {
@@ -31368,10 +31419,10 @@
               "maxLength": 254,
               "format": "email",
               "pattern": "^[\\x21-\\x7e]+$",
-              "description": "Email address to remove from suppressions (URL-encode @ as %40 and + as %2B). Case-insensitive."
+              "description": "Suppressed email address (URL-encode @ as %40 and + as %2B). Case-insensitive."
             },
             "required": true,
-            "description": "Email address to remove from suppressions (URL-encode @ as %40 and + as %2B). Case-insensitive.",
+            "description": "Suppressed email address (URL-encode @ as %40 and + as %2B). Case-insensitive.",
             "name": "email",
             "in": "path"
           }
@@ -31515,6 +31566,194 @@
             "lang": "Shell",
             "label": "cURL",
             "source": "curl --request DELETE \\\n  --url 'https://nightmail.dev/v1/suppressions/recipient%40example.com' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\""
+          }
+        ]
+      }
+    },
+    "/v1/suppressions/{email}/lift": {
+      "post": {
+        "operationId": "liftSuppression",
+        "tags": [
+          "Audience"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "dashboardSession": []
+          },
+          {
+            "secureDashboardSession": []
+          }
+        ],
+        "summary": "Lift a bounce or validation suppression",
+        "description": "Lift one recoverable suppression (soft_bounce, transient, email_validation or hard_bounce) with a required audit reason (10–500 characters). Requires an unrestricted workspace owner/admin or manage key (not a member or temporary agent token). Never lifts complaint, manual (use removeSuppression), operator or legacy null-reason suppressions (409 SUPPRESSION_NOT_REMOVABLE). Blocked while the workspace is warned, restricted, held or paused; on Hosted (including BYO workspaces), hard_bounce also requires graded good standing (409 SUPPRESSION_LIFT_BLOCKED). Limits: 10 lift attempts reaching the deliverability check per workspace per UTC day (429 SUPPRESSION_LIFT_LIMIT), 1 lift per address per 30 days (409 SUPPRESSION_LIFT_COOLDOWN), and at most 1 self-serve hard_bounce lift ever per address (409 SUPPRESSION_LIFT_LOCKED; also returned when prior cross-workspace bounce or complaint history blocks automatic lift). Leaves marketing consent and deleted state untouched. Clears only the workspace suppression record, not Amazon SES's own tenant or account-level suppression list; if SES still lists the address, the next send is suppressed by SES and requires support (Hosted) or your AWS console (BYO/self-hosted).",
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "maxLength": 254,
+              "format": "email",
+              "pattern": "^[\\x21-\\x7e]+$",
+              "description": "Suppressed email address (URL-encode @ as %40 and + as %2B). Case-insensitive."
+            },
+            "required": true,
+            "description": "Suppressed email address (URL-encode @ as %40 and + as %2B). Case-insensitive.",
+            "name": "email",
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LiftSuppressionInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiftedSuppression"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Request failed; use error.code and requestId to diagnose.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "x-nightmail-permission": {
+          "permission": "audience",
+          "level": "write",
+          "scope": "workspace",
+          "person": "admin",
+          "credential": "lasting",
+          "text": "Needs Audience & content: write on the whole workspace. A person needs to be an owner or admin. Not a temporary agent token."
+        },
+        "x-codeSamples": [
+          {
+            "lang": "TypeScript",
+            "label": "TypeScript SDK",
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { liftSuppression } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await liftSuppression({\n  client,\n  path: {\n    \"email\": \"recipient@example.com\"\n  },\n  body: {\n    \"reason\": \"Recipient fixed their MX record and confirmed the mailbox works.\"\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+          },
+          {
+            "lang": "Shell",
+            "label": "cURL",
+            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/suppressions/recipient%40example.com/lift' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"reason\": \"Recipient fixed their MX record and confirmed the mailbox works.\"\n}'"
           }
         ]
       }
@@ -62014,7 +62253,7 @@
         ],
         "operationId": "updateInbox",
         "summary": "Update an inbox",
-        "description": "Only supplied fields change. expiresAt may be between now and 30 days after creation; deleteAfter moves with it, keeping the grace period. Changing send or limits requires workspace management permission (inbox-scoped keys cannot enable sending or change their own quota).",
+        "description": "Only supplied fields change. expiresAt may be between now and 30 days after creation; deleteAfter moves with it, keeping the grace period, and extending it into the future releases up to 200 expiry-held messages oldest first (turning any over-quota overflow into quota-held). Raising or clearing limits releases up to 500 quota-held messages oldest first that fit within the new caps (repeat to drain larger backlogs). Released messages appear in the inbox and folders without firing message.received webhooks. Changing send or limits requires workspace management permission (inbox-scoped keys cannot enable sending or change their own quota).",
         "parameters": [
           {
             "schema": {

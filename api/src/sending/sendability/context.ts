@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
 import type { Actor, Runtime } from '../../core/types.js';
-import { hostedAllowance, probationReason, type HostedAllowance } from '../hosted-sending.js';
+import { contentProbationReason, hostedAllowance, type HostedAllowance } from '../hosted-sending.js';
 import type { IdentityFacts } from '../../core/states.js';
 import { dmarcView } from '../../domains/dmarc.js';
 import { cachedDashboardRead } from '../../auth/dashboard-cache.js';
@@ -21,7 +21,7 @@ export async function checkContext(runtime: Runtime, a: Actor, fromDomain: strin
     (s.signals->>'ageDays')::int + floor(extract(epoch FROM now()-s.started_at)/86400)::int AS age,
     CASE WHEN s.started_at>now()-interval '48 hours' THEN (s.signals #>> '{exact,spf}')::boolean END AS from_spf,
     CASE WHEN pc.kind='shared' THEN coalesce(p.pool_tier,'probation') END AS pool,
-    CASE WHEN pc.kind='shared' THEN coalesce(p.pool_tier,'probation')='probation' AND ${probationReason(sql`c.workspace_id`)} IS NOT NULL END AS probation
+    CASE WHEN pc.kind='shared' THEN coalesce(p.pool_tier,'probation')='probation' AND ${contentProbationReason(sql`c.workspace_id`)} IS NOT NULL END AS probation
     FROM domain_claims c LEFT JOIN domain_sending_bindings b ON (b.workspace_id,b.name)=(c.workspace_id,c.name)
     LEFT JOIN domain_placement_shadow s ON s.domain_id=b.domain_id LEFT JOIN provider_connections pc ON pc.id=c.connection_id
     LEFT JOIN provider_pool_regions p ON p.region=b.region WHERE c.workspace_id=${a.workspaceId} AND c.name=${fromDomain}`;

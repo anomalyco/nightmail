@@ -1246,6 +1246,26 @@ export type RemovedSuppression = {
     deleted: true;
 };
 
+export type LiftedSuppression = {
+    email: string;
+    lifted: true;
+    /**
+     * The suppression reason that was cleared.
+     */
+    previousReason: 'hard_bounce' | 'soft_bounce' | 'transient' | 'email_validation';
+    /**
+     * When the suppression was lifted (ISO 8601, UTC).
+     */
+    liftedAt: string;
+};
+
+export type LiftSuppressionInput = {
+    /**
+     * Why this address can receive mail again (10–500 characters), recorded in the workspace audit log.
+     */
+    reason: string;
+};
+
 export type IdentifyContactResult = {
     contactId: string;
     /**
@@ -4671,7 +4691,7 @@ export type SenderStanding = {
     version: number;
     sequence: number;
     /**
-     * Why Nightmail still checks this workspace as a new sender; null in good standing, which it reaches by itself. evaluation: its first 500 real recipients; growth: the growth pace after them; standing: a daily limit set by the score, a freeze or a strike, or a step from warn up. Until then a campaign over 500 recipients sends a list probe first, and mail is delivered as the copy the content screen read (style sheets inlined, @media and dark-mode rules left out) with the attachment allowlist, except from domains Nightmail placed on its trusted tier. The image-to-text rule applies in good standing too.
+     * Why Nightmail still checks this workspace as a new sender; null in good standing, which it reaches by itself. evaluation: its first 500 real recipients; growth: the growth pace after them; standing: a daily limit set by the score, a freeze or a strike, or a step from warn up. Until then a campaign over 500 recipients sends a list probe first, and mail is delivered as the copy the content screen read (style sheets inlined, @media and dark-mode rules left out) with the attachment allowlist, except from domains Nightmail placed on its trusted tier (or a clean low-volume workspace in evaluation that has a verified own domain, is at least 14 days past creation and its first real accepted send, has at least 25 accepted and delivered real emails, 0 complaints, at most 2% hard bounces, and is at ok with no pause, hold, sponsor hold or strike). The image-to-text rule applies in good standing too.
      */
     probation: 'evaluation' | 'growth' | 'standing' | null;
 } | null;
@@ -12253,7 +12273,7 @@ export type RemoveSuppressionData = {
     body?: never;
     path: {
         /**
-         * Email address to remove from suppressions (URL-encode @ as %40 and + as %2B). Case-insensitive.
+         * Suppressed email address (URL-encode @ as %40 and + as %2B). Case-insensitive.
          */
         email: string;
     };
@@ -12318,6 +12338,76 @@ export type RemoveSuppressionResponses = {
 };
 
 export type RemoveSuppressionResponse = RemoveSuppressionResponses[keyof RemoveSuppressionResponses];
+
+export type LiftSuppressionData = {
+    body: LiftSuppressionInput;
+    path: {
+        /**
+         * Suppressed email address (URL-encode @ as %40 and + as %2B). Case-insensitive.
+         */
+        email: string;
+    };
+    query?: never;
+    url: '/v1/suppressions/{email}/lift';
+};
+
+export type LiftSuppressionErrors = {
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    400: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    401: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    402: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    403: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    404: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    409: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    413: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    422: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    429: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    500: ApiError;
+    /**
+     * Request failed; use error.code and requestId to diagnose.
+     */
+    503: ApiError;
+};
+
+export type LiftSuppressionError = LiftSuppressionErrors[keyof LiftSuppressionErrors];
+
+export type LiftSuppressionResponses = {
+    /**
+     * Success
+     */
+    200: LiftedSuppression;
+};
+
+export type LiftSuppressionResponse = LiftSuppressionResponses[keyof LiftSuppressionResponses];
 
 export type IdentifyContactData = {
     body: IdentifyContactInput;

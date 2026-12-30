@@ -15,6 +15,8 @@ export type ImportError = { row: number; field: string; message: string };
 // to validation alone. 'manual' stays out of reversibleReasons so inbound replies and operator bounce
 // lifts never clear it.
 export const MANUAL_SUPPRESSION_REASON = 'manual';
+export const LIFTABLE_SUPPRESSION_REASONS = ['hard_bounce', 'soft_bounce', 'transient', 'email_validation'] as const;
+export type LiftableSuppressionReason = (typeof LIFTABLE_SUPPRESSION_REASONS)[number];
 export const reversibleReasons = sql`('hard_bounce','soft_bounce','transient','email_validation')`;
 export const mergeSuppression = sql`suppressed=c.suppressed OR excluded.suppressed,
   suppression_reason=CASE WHEN NOT c.suppressed THEN excluded.suppression_reason
@@ -22,6 +24,16 @@ export const mergeSuppression = sql`suppressed=c.suppressed OR excluded.suppress
     WHEN c.suppression_reason='manual' THEN excluded.suppression_reason
     WHEN c.suppression_reason NOT IN ${reversibleReasons} THEN c.suppression_reason
     WHEN excluded.suppression_reason='email_validation' THEN c.suppression_reason ELSE excluded.suppression_reason END,
+  suppression_source=CASE WHEN NOT c.suppressed THEN excluded.suppression_source
+    WHEN NOT excluded.suppressed OR excluded.suppression_reason IS NULL OR excluded.suppression_reason='manual' THEN c.suppression_source
+    WHEN c.suppression_reason='manual' THEN excluded.suppression_source
+    WHEN c.suppression_reason IS NULL OR c.suppression_reason NOT IN ${reversibleReasons} THEN
+      CASE WHEN c.suppression_reason=excluded.suppression_reason AND excluded.suppression_source='shared' THEN 'shared' ELSE c.suppression_source END
+    WHEN excluded.suppression_reason='email_validation' THEN
+      CASE WHEN c.suppression_reason='email_validation' AND excluded.suppression_source='shared' THEN 'shared' ELSE c.suppression_source END
+    WHEN c.suppression_reason=excluded.suppression_reason THEN
+      CASE WHEN c.suppression_source='shared' OR excluded.suppression_source='shared' THEN 'shared' ELSE coalesce(excluded.suppression_source,c.suppression_source) END
+    ELSE excluded.suppression_source END,
   suppressed_at=greatest(CASE WHEN c.suppressed THEN coalesce(c.suppressed_at,c.updated_at) END,excluded.suppressed_at)`;
 export type AudienceOperation = { kind: 'update_contacts'; targets: { id: string; email: string; updatedAt: string; consent: 'unknown' | 'subscribed' | 'unsubscribed' }[]; set: { name?: string | null; consent?: 'subscribed' | 'unsubscribed'; properties?: Record<string, string | number | boolean | null> } } | { kind: 'add_to_list' | 'remove_from_list'; targetIds: string[]; listId: string };
 const scope = () => ({ workspaceId: text('workspace_id').notNull() });

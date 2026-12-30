@@ -2,6 +2,7 @@ import { sql, type SQL } from 'drizzle-orm';
 import { ApiError } from '../core/errors.js';
 import type { Config } from '../core/types.js';
 import { productName } from '../brand.js';
+import { CONTENT_GRADUATION } from '../standing-model.js';
 
 // Simulator feedback is not reputation evidence. Admission and dispatch,
 // however, consume capacity for every destination, including the simulator.
@@ -30,6 +31,34 @@ export function hostedAllowance(config: Config, wid: string, incoming: number, m
  */
 export type ProbationReason = 'evaluation' | 'growth' | 'standing';
 export const probationReason = (wid: SQL) => sql<ProbationReason | null>`nullif(coalesce((SELECT CASE WHEN s.phase<>'graded' THEN 'evaluation'
+  WHEN s.growth_until>now() THEN 'growth' WHEN s.daily_limit IS NOT NULL OR s.step NOT IN ('ok','notice') THEN 'standing' ELSE '' END
+  FROM sender_standing s WHERE s.workspace_id=${wid}),'evaluation'),'')`;
+const gradDays = sql.raw(String(CONTENT_GRADUATION.days));
+const gradDelivered = sql.raw(String(CONTENT_GRADUATION.delivered));
+const gradBounceRate = sql.raw(String(CONTENT_GRADUATION.maxBounceRate));
+/**
+ * Why a Hosted workspace's outgoing mail still gets content-rewriting probation (probationCopy and the probation
+ * attachment allowlist in src/screening/screened-html.ts). Identical to probationReason except a clean, low-volume
+ * workspace still in 'evaluation' graduates early under CONTENT_GRADUATION (src/standing-model.ts). 'growth' and
+ * 'standing' never graduate here, `phase` / the 500-recipient evaluation cap / campaign list probe stay on
+ * probationReason, and built-in From domains stay on probation in resolveHostedContentPolicy. References `wid` once so
+ * precheck.sql keeps a single workspace placeholder ($4) for the Rust gateway.
+ */
+export const contentProbationReason = (wid: SQL) => sql<ProbationReason | null>`nullif(coalesce((SELECT CASE
+  WHEN s.phase<>'graded' THEN CASE WHEN s.step='ok' AND NOT s.marketing_hold AND s.pause_kind IS NULL
+    AND s.reasons='[]'::jsonb AND s.strikes='[]'::jsonb AND (s.strike_until IS NULL OR s.strike_until<=now())
+    AND hosted_sponsor_hold(s.workspace_id) IS NULL
+    AND EXISTS (SELECT 1 FROM workspaces w WHERE w.id=s.workspace_id AND w.created_at<=now()-interval '${gradDays} days')
+    AND NOT EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id=s.workspace_id AND (pc.paused_at IS NOT NULL OR pc.marketing_held_at IS NOT NULL))
+    AND EXISTS (SELECT 1 FROM domain_claims dc WHERE dc.workspace_id=s.workspace_id AND dc.sending_state='verified' AND NOT coalesce(dc.identity ? 'builtin',false))
+    AND NOT EXISTS (SELECT 1 FROM audience_contacts ac WHERE ac.workspace_id=s.workspace_id AND ac.suppressed AND ac.suppression_reason='complaint' AND ac.email NOT LIKE '%@simulator.amazonses.com')
+    AND NOT EXISTS (SELECT 1 FROM hosted_health_hourly h WHERE h.workspace_id=s.workspace_id
+      HAVING coalesce(sum(h.complaints),0)>0 OR coalesce(sum(h.bounces),0)>coalesce(sum(h.accepted),0)*${gradBounceRate})
+    AND EXISTS (SELECT 1 FROM sender_score_daily d WHERE d.workspace_id=s.workspace_id
+      HAVING min(d.day) FILTER (WHERE d.accepted>0)<=(now() AT TIME ZONE 'UTC')::date-${gradDays}
+        AND coalesce(sum(d.accepted),0)>=${gradDelivered} AND coalesce(sum(d.delivered),0)>=${gradDelivered}
+        AND coalesce(sum(d.complained),0)=0 AND coalesce(sum(d.bounced),0)<=coalesce(sum(d.accepted),0)*${gradBounceRate})
+    THEN '' ELSE 'evaluation' END
   WHEN s.growth_until>now() THEN 'growth' WHEN s.daily_limit IS NOT NULL OR s.step NOT IN ('ok','notice') THEN 'standing' ELSE '' END
   FROM sender_standing s WHERE s.workspace_id=${wid}),'evaluation'),'')`;
 /**

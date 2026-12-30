@@ -378,8 +378,9 @@ const processSesReceipt: JobHandler = async (runtime, payload, job) => {
       const contactWhere = and(scoped(contacts, job), eq(contacts.email, address));
       if (suppress) {
         const suppressionReason = kind === 'Complaint' ? 'complaint' : validationSuppressed ? 'email_validation' : 'hard_bounce';
-        await tx.execute(sql`INSERT INTO audience_contacts AS c(id,workspace_id,email,suppressed,suppression_reason,suppressed_at)
-          VALUES (${id('con')},${job.workspaceId},${address},true,${suppressionReason},${eventTime}) ON CONFLICT ON CONSTRAINT audience_contacts_email_scope
+        const suppressionSource = runtime.config.multiTenant ? (input.hostedFeedback && !email.simulated ? 'shared' : 'byo') : null;
+        await tx.execute(sql`INSERT INTO audience_contacts AS c(id,workspace_id,email,suppressed,suppression_reason,suppression_source,suppressed_at)
+          VALUES (${id('con')},${job.workspaceId},${address},true,${suppressionReason},${suppressionSource},${eventTime}) ON CONFLICT ON CONSTRAINT audience_contacts_email_scope
           DO UPDATE SET ${mergeSuppression},updated_at=now()`);
       } else if (observeEngagement) {
         const column = kind === 'Open' ? contacts.lastOpenAt : contacts.lastClickAt;

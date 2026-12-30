@@ -9,7 +9,7 @@ import { productName } from '../brand.js';
 import type { CampaignScreen } from '../screening/classifier.js';
 import { sendingConnections } from '../domains/claims.js';
 import type { ReadyConnection } from '../ses/byo/credentials.js';
-import { probationReason } from './hosted-sending.js';
+import { contentProbationReason } from './hosted-sending.js';
 import type { EmailStatus, EmailSnapshot, CampaignDraft, ReviewedRecipient, emails } from '../db/sending.js';
 import { idempotencyKey } from '../core/idempotency.js';
 import { loadScreen, BatchInput } from './schemas.js';
@@ -249,7 +249,7 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
         leased.dispatch_version, leased.lease_until::text, leased.account_pause_started_at::text, leased.event_outcomes,
         leased.created_at::text, leased.updated_at::text,
         ${mx ? sql`to_jsonb(pc)` : sql`NULL`} AS connection,
-        ${mx ? sql`${probationReason(sql`leased.workspace_id`)} IS NOT NULL` : sql`false`} AS on_probation,
+        ${mx ? sql`${contentProbationReason(sql`leased.workspace_id`)} IS NOT NULL` : sql`false`} AS on_probation,
         ${mx ? sql`(SELECT l.max_send_rate FROM provider_account_limits l WHERE l.aws_account_id = pc.aws_account_id AND l.region = leased.region AND l.max_send_rate > 0)` : sql`(SELECT l.max_send_rate FROM sending_region_limits l WHERE l.workspace_id = leased.workspace_id AND l.region = leased.region AND l.max_send_rate > 0)`} AS max_send_rate,
         r.renderer_version AS review_version, r.draft AS review_draft, r.rendered AS review_rendered, r.screen_budget AS review_budget, r.screen AS review_screen, r.content_hash AS review_hash,
         CASE WHEN leased.review_id IS NOT NULL THEN (SELECT x.content_hash FROM sending_review_recipients x WHERE x.review_id = leased.review_id AND x.ordinal = leased.review_ordinal) END AS review_content_hash,

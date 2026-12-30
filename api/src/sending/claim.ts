@@ -19,7 +19,7 @@ import { principal } from '../protocol/gateway.js';
 import { sendingConnections, regionalSender, verifiedClaim } from '../domains/claims.js';
 import { senderSends } from '../senders/gate.js';
 import { claimsOnly } from './scope.js';
-import { heldStream, probationReason } from './hosted-sending.js';
+import { contentProbationReason, heldStream } from './hosted-sending.js';
 import { credentialFingerprint, discoveryTarget } from '../ses/region-state.js';
 import { setupResources, POOL_INSTALLATION, mxResourceName } from '../ses/setup.js';
 import { TAG_PREFIX } from '../core/resource-tags.js';
@@ -163,7 +163,7 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport | 
       UPDATE sending_emails e SET lease_until = clock_timestamp() + interval '2 minutes' FROM due WHERE e.workspace_id = due.workspace_id AND e.id = due.id RETURNING e.*
     ), settings AS MATERIALIZED (
       SELECT p.*, s.installation_id, s.default_region, s.enabled_regions, ${mx ? sql`to_jsonb(pc)` : sql`NULL`} AS connection,
-        ${liveMx ? sql`${probationReason(sql`p.workspace_id`)} IS NOT NULL` : sql`false`} AS probation,
+        ${liveMx ? sql`${contentProbationReason(sql`p.workspace_id`)} IS NOT NULL` : sql`false`} AS probation,
         (SELECT o.customer FROM owners o WHERE o.workspace_id=p.workspace_id) AS customer,
         ${readQuota ? sql`(SELECT jsonb_build_object('rate',max_send_rate,'max',max_24_hour_send,'sent',sent_last_24_hours,'customer',${accountId ? sql`customer_sent_24_hours` : sql`0`},'checked',checked_at::text,
           'age_ms',extract(epoch FROM clock_timestamp()-checked_at)*1000)
