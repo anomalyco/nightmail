@@ -10095,6 +10095,10 @@ export type CreateContactData = {
          */
         listIds?: Array<string>;
         consent?: ContactConsentInput;
+        /**
+         * When false, leave a soft-deleted contact with the same email untouched and return 409 CONTACT_DELETED instead of restoring it. Defaults to true.
+         */
+        restoreDeleted?: boolean;
     };
     path?: never;
     query?: never;

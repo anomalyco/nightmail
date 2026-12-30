@@ -9,7 +9,7 @@ import { contacts, listMembers, lists, consentAudit, segments } from '../db/audi
 import { contactTopicStates, recordTopicChoices } from './topics.js';
 import { buildBoundedPageJson } from '../core/read-bounds.js';
 import { bouncedElsewhere, classifyAddress, combinedRisk, domainOf, domainRisks, hygieneLists, riskFor, type Risk } from './hygiene/lists.js';
-import { AUDIENCE_READ_SECONDS, CONTACT_PROPERTIES_DB_MAX_BYTES, CONTACT_PROPERTIES_MAX_KEYS, ContactBatchInput, ContactBatchResult, ContactQuery, ContactRead, withAudienceReadMemory, findList, CONTACT_LIST_IDS_PAGE_MAX, AUDIENCE_READ_MAX_BYTES, ContactInput, Contact, scopeValues, lockLists, isContactSizeCheckViolation, contactBody, ContactDetail, findContact, CONTACT_LIST_IDS_SINGLE_MAX, ContactPatch, scope, Deleted, ConsentInput, Audit, paginate, ListQuery, ListRead, listColumns, ListInput, List, SearchQuery, Segment, SegmentInput, findSegment, Counts } from './schemas.js';
+import { AUDIENCE_READ_SECONDS, CONTACT_PROPERTIES_DB_MAX_BYTES, CONTACT_PROPERTIES_MAX_KEYS, ContactBatchInput, ContactBatchResult, ContactQuery, ContactRead, withAudienceReadMemory, findList, CONTACT_LIST_IDS_PAGE_MAX, AUDIENCE_READ_MAX_BYTES, ContactInput, CreateContactInput, Contact, scopeValues, lockLists, isContactSizeCheckViolation, contactBody, ContactDetail, findContact, CONTACT_LIST_IDS_SINGLE_MAX, ContactPatch, scope, Deleted, ConsentInput, Audit, paginate, ListQuery, ListRead, listColumns, ListInput, List, SearchQuery, Segment, SegmentInput, findSegment, Counts } from './schemas.js';
 import { boundedContactPage, readContacts, recordConsent, searchText, readLists, lockContacts } from './consent.js';
 import { PREVIEW_READ_SECONDS, previewSegmentCounts } from './segments.js';
 import { registerAudienceImports } from './imports.js';
@@ -233,25 +233,47 @@ export function registerAudience(app: App) {
       return new Response(body, { status: 200, headers: { 'content-type': 'application/json; charset=UTF-8' } });
     }) as never;
   });
-  app.openapi(createRoute({ method: 'post', path: '/v1/contacts', operationId: 'createContact', tags: ['Audience'], security, description: 'Create a contact, or restore a soft-deleted contact with the same email while preserving its existing marketing consent, suppression, and consent/topic history. Active duplicates return 409 CONTACT_EXISTS. Optional consent records an initial decision (evidence required when subscribed; never overrides a prior unsubscribe without confirmResubscribe: true, and never lifts suppression).', request: { body: json(ContactInput) }, responses: { 201: response(Contact), ...errors } }), async c => {
-    const identity = actor(c, 'editContent'), { listIds, consent, ...input } = c.req.valid('json');
+  app.openapi(createRoute({ method: 'post', path: '/v1/contacts', operationId: 'createContact', tags: ['Audience'], security, description: 'Create a contact, or restore a soft-deleted contact with the same email while preserving its existing marketing consent, suppression, and consent/topic history. Pass restoreDeleted: false to leave a soft-deleted contact untouched and return 409 CONTACT_DELETED instead. Active duplicates return 409 CONTACT_EXISTS. Optional consent records an initial decision (evidence required when subscribed; never overrides a prior unsubscribe without confirmResubscribe: true, and never lifts suppression).', request: { body: json(CreateContactInput) }, responses: { 201: response(Contact), ...errors } }), async c => {
+    const identity = actor(c, 'editContent'), { listIds, consent, restoreDeleted, ...input } = c.req.valid('json');
     const desiredLists = listIds ? [...new Set(listIds)].sort() : [];
     if (desiredLists.length) actor(c, 'manage');
     const risk = await riskFor(c.env, input.email, identity.workspaceId) as unknown as Risk;
     const now = new Date().toISOString();
     let contact: typeof contacts.$inferSelect | undefined;
     try {
-      // Restore a soft-deleted row with the new profile while leaving marketing_consent, suppressed,
-      // suppression_reason, suppressed_at, and consent/topic history untouched. Active rows return nothing (409).
-      const createRow = async (db: DbExecutor) => {
-        const [created] = await db.insert(contacts).values({ id: rowId('con'), ...scopeValues(identity), ...input, risk })
-          .onConflictDoUpdate({
-            target: [contacts.workspaceId, contacts.email],
-            set: { name: sql`excluded.name`, properties: sql`excluded.properties`, deletedAt: null, updatedAt: now, risk: sql`excluded.risk`, riskAllowed: false },
-            setWhere: isNotNull(contacts.deletedAt),
-          }).returning();
-        if (!created) throw new ApiError(409, 'CONTACT_EXISTS', 'This address already has a contact in this workspace.');
-        return created;
+      // Single round trip: restore a soft-deleted row (when restoreDeleted is true) with the new profile while
+      // leaving marketing_consent, suppressed, suppression_reason, suppressed_at, and consent/topic history untouched.
+      // When nothing is written, read the conflicting row's deleted_at to distinguish CONTACT_DELETED from CONTACT_EXISTS.
+      const createRow = async (db: DbExecutor): Promise<typeof contacts.$inferSelect> => {
+        const { rows: [row] } = await db.execute<typeof contacts.$inferSelect & { _created: boolean }>(sql`
+          WITH ins AS (
+            INSERT INTO audience_contacts (id, workspace_id, email, name, properties, risk)
+            VALUES (${rowId('con')}, ${identity.workspaceId}, ${input.email}, ${input.name ?? null}, ${JSON.stringify(input.properties)}::jsonb, ${risk ?? null})
+            ON CONFLICT (workspace_id, email) DO UPDATE
+              SET name = excluded.name, properties = excluded.properties, deleted_at = NULL, updated_at = ${now}::timestamptz, risk = excluded.risk, risk_allowed = false
+              WHERE ${restoreDeleted}::boolean AND audience_contacts.deleted_at IS NOT NULL
+            RETURNING *
+          )
+          SELECT true AS _created, id, workspace_id AS "workspaceId", email, name, properties,
+            marketing_consent AS "marketingConsent", suppressed, suppression_reason AS "suppressionReason",
+            last_open_at::text AS "lastOpenAt", last_click_at::text AS "lastClickAt",
+            observed_since::text AS "observedSince", open_observed_since::text AS "openObservedSince",
+            click_observed_since::text AS "clickObservedSince", deleted_at::text AS "deletedAt",
+            created_at::text AS "createdAt", updated_at::text AS "updatedAt", risk, risk_allowed AS "riskAllowed"
+          FROM ins
+          UNION ALL
+          SELECT false AS _created, id, workspace_id AS "workspaceId", email, name, properties,
+            marketing_consent AS "marketingConsent", suppressed, suppression_reason AS "suppressionReason",
+            last_open_at::text AS "lastOpenAt", last_click_at::text AS "lastClickAt",
+            observed_since::text AS "observedSince", open_observed_since::text AS "openObservedSince",
+            click_observed_since::text AS "clickObservedSince", deleted_at::text AS "deletedAt",
+            created_at::text AS "createdAt", updated_at::text AS "updatedAt", risk, risk_allowed AS "riskAllowed"
+          FROM audience_contacts
+          WHERE NOT EXISTS (SELECT 1 FROM ins) AND workspace_id = ${identity.workspaceId} AND email = ${input.email}
+          LIMIT 1`);
+        if (row?._created) { const { _created: _, ...created } = row; return created; }
+        if (!restoreDeleted && row?.deletedAt) throw new ApiError(409, 'CONTACT_DELETED', 'This address belongs to a deleted contact. Omit restoreDeleted or set it to true to restore it.', 'email');
+        throw new ApiError(409, 'CONTACT_EXISTS', 'This address already has a contact in this workspace.');
       };
       contact = desiredLists.length || consent
         ? await c.env.db.transaction(async tx => {

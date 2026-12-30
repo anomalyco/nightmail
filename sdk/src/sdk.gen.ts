@@ -472,7 +472,7 @@ export const listContacts = <ThrowOnError extends boolean = false>(options?: Opt
 });
 
 /**
- * Create a contact, or restore a soft-deleted contact with the same email while preserving its existing marketing consent, suppression, and consent/topic history. Active duplicates return 409 CONTACT_EXISTS. Optional consent records an initial decision (evidence required when subscribed; never overrides a prior unsubscribe without confirmResubscribe: true, and never lifts suppression).
+ * Create a contact, or restore a soft-deleted contact with the same email while preserving its existing marketing consent, suppression, and consent/topic history. Pass restoreDeleted: false to leave a soft-deleted contact untouched and return 409 CONTACT_DELETED instead. Active duplicates return 409 CONTACT_EXISTS. Optional consent records an initial decision (evidence required when subscribed; never overrides a prior unsubscribe without confirmResubscribe: true, and never lifts suppression).
  */
 export const createContact = <ThrowOnError extends boolean = false>(options: Options<CreateContactData, ThrowOnError>): RequestResult<CreateContactResponses, CreateContactErrors, ThrowOnError> => (options.client ?? client).post<CreateContactResponses, CreateContactErrors, ThrowOnError>({
     security: [

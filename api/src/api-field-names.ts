@@ -748,6 +748,7 @@ export const API_FIELD_NAMES: readonly string[] = [
   "resourceId",
   "resources",
   "restore",
+  "restoreDeleted",
   "result",
   "resumeVersion",
   "retain",
