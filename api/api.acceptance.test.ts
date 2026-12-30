@@ -3726,6 +3726,31 @@ test('rules: compiler diagnostics, linear regex, plain scores and atomic step/ou
   const dts=ritualTypings({endpoints:[{name:'billing',type:'slack',status:'ready'},{name:'support-hook',type:'webhook',status:'ready'}],inboxes:['support'],lists:['vip']});assert.match(dts,/billing\(message: \{ text: string \}\): void/);assert.match(dts,/"support-hook"\(payload\?: Record<string, unknown>\): void/);assert.match(dts,/deliver\(key: "support"\)/);assert.match(dts,/has\(list: "vip", value: string\)/);assert.match(dts,/declare function decisions</);assert.match(dts,/@deprecated The earlier name for decisions\(\)[^\n]*\ndeclare function omens</);
   for(const r of [runRitual(ir,{subject:'news',text:'x'.repeat(65537)},{},{}),runRitual(ir,{subject:'news',text:'hi'},{},{},{},2)]){assert.ok(r.error);assert.deepEqual(r.intents,[])}
 });
+test('forward eligibility: check every loop, reply and bounce marker, independently of the automated flag', async () => {
+  const { forwardEligibility } = await import('./src/mailbox/ingest/pipeline.js');
+  const mail = { status: 'received', spam: false, automated: true, fromAddress: 'reports@example.org', verdicts: { virus: 'PASS', dmarc: 'PASS' } };
+  const notification = { key: 'auto-submitted', value: '(report) Auto-Generated; owner=sender' };
+  assert.equal(forwardEligibility(mail, [notification, { key: 'x-auto-response-suppress', value: 'All' }]), true);
+  for (const [key, value] of [
+    ['x-nightmail-loop', ''], ['x-bane-loop', 'other'], ['x-opensend-loop', 'legacy'],
+    ['x-autoreply', 'yes'], ['x-autorespond', 'yes'], ['auto-submitted', 'auto-replied (vacation)'],
+    ['auto-submitted', '=?UTF-8?B?YXV0by1yZXBsaWVk?='], ['auto-submitted', 'unknown'],
+    ['precedence', 'auto_reply'], ['precedence', 'Auto-Reply; param=value'], ['precedence', 'junk'],
+    ['content-type', 'multipart/report; report-type="delivery-status"; boundary=dsn'],
+    ['content-type', 'multipart/report; report-type=disposition-notification (receipt)'],
+    ['content-type', 'multipart/report; report-type=global-delivery-status'],
+    ['content-type', 'multipart/report; report-type=global-disposition-notification'],
+  ] as const) assert.equal(forwardEligibility(mail, [notification, { key, value }]), false, `${key}: ${value}`);
+  for (const fromAddress of ['MAILER-DAEMON@example.org', 'postmaster@example.org'])
+    assert.equal(forwardEligibility({ ...mail, fromAddress }, [notification]), false, fromAddress);
+  for (const patch of [{ status: 'unparsed' }, { spam: true }, { verdicts: {} }, { verdicts: { virus: 'FAIL' } }])
+    assert.equal(forwardEligibility({ ...mail, ...patch }, [notification]), false);
+  for (const [key, max] of [['received', 24], ['x-test', 199]] as const) {
+    const headers = Array(max).fill({ key, value: 'example' });
+    assert.equal(forwardEligibility(mail, headers), true);
+    assert.equal(forwardEligibility(mail, [...headers, headers[0]]), false);
+  }
+});
 test('forwards and the DMARC preset: by default an unevaluated DMARC check stops only our own MX from forwarding, and the shared preset junks only a failure',async()=>{
   // Forwarding is decided at ingest for mail from either source, from these verdicts, and again when a forward is sent.
   // GRAY (no policy, or one that asks for nothing), no verdict at all and an SES check that wasn't evaluated are
@@ -3734,7 +3759,7 @@ test('forwards and the DMARC preset: by default an unevaluated DMARC check stops
   const ses='0100018c4f2b7a1e-1f2e3d4c-5b6a-7980-a1b2-c3d4e5f60718-000000',mx='mx-01JD7Z3K4M5N6P7Q8R9S0T1V2W';
   const clean={status:'received',automated:false,spam:false,verdicts:{spf:'PASS',dkim:'PASS',dmarc:'PASS',spam:'PASS',virus:'PASS'}};
   for(const [receipt,processingFailed] of [[ses,true],[mx,false]] as const){
-    const forwards=(dmarc:string|undefined)=>forwardEligibility({...clean,sesMessageId:receipt,verdicts:{...clean.verdicts,dmarc}},['from','subject']);
+    const forwards=(dmarc:string|undefined)=>forwardEligibility({...clean,sesMessageId:receipt,verdicts:{...clean.verdicts,dmarc}},[]);
     assert.deepEqual(['PASS','GRAY','NONE',undefined,'FAIL','PROCESSING_FAILED'].map(forwards),[true,true,true,true,false,processingFailed],receipt);
   }
   // The one switch: our own mail server's mail only (the default), or all receiving. The source is the receipt's ID.
@@ -40288,10 +40313,10 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.deepEqual(over.delivery, { status: 'pending', last_error: 'FORWARD_LIMIT' });
       assert.equal((await db.query('SELECT count(*)::int AS n FROM mail_forward_once WHERE workspace_id=$1 AND message_id=$2', [wid, over.mid])).rows[0].n, 0);
 
-      // 5. Loop headers (X-Nightmail-Loop / Auto-Submitted) are still never forwarded.
-      const clean = { spam: false, status: 'received', automated: false, verdicts: { virus: 'PASS', dmarc: 'PASS' }, sesMessageId: 'ses-ok' };
-      assert.equal(forwardEligibility(clean, ['from', 'subject', 'x-nightmail-loop']), false);
-      assert.equal(forwardEligibility({ ...clean, automated: true }, ['from', 'subject', 'auto-submitted']), false);
+      // 5. The loop token and automatic replies are still refused.
+      const clean = { spam: false, status: 'received', verdicts: { virus: 'PASS', dmarc: 'PASS' }, sesMessageId: 'ses-ok' };
+      assert.equal(forwardEligibility(clean, [{ key: 'x-nightmail-loop', value: 'v1.1.fixture' }]), false);
+      assert.equal(forwardEligibility(clean, [{ key: 'auto-submitted', value: 'auto-replied' }]), false);
       const blocked = await deliver(boxHook, ops.address, 'loop-blocked', false);
       assert.deepEqual(blocked.delivery, { status: 'failed', last_error: 'FORWARD_BLOCKED' });
     });
@@ -53609,14 +53634,18 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       for (const [id, direction, status, automated, spam, verdicts, hs] of shapes)
         await admin.query(`INSERT INTO mail_messages(id,workspace_id,thread_id,direction,status,automated,spam,subject,verdicts,headers) VALUES($1,'contract-332','thr',$2,$3,$4,$5,'shape',$6::jsonb,$7::jsonb)`,
           [id, direction, status, automated, spam, JSON.stringify(verdicts), JSON.stringify(hs)]);
-      // The read #347 shipped (sendToEndpoint, then storedForwardEligibility for a message without forwardEligible), on
-      // each stored row: its answer, or that it threw.
-      const { forwardEligibility } = await import('./src/mailbox/ingest/pipeline.js');
+      // Freeze the historical read here: migration 332 predates value-aware forwarding.
+      const blocked = new Set(['x-nightmail-loop', 'x-bane-loop', 'x-opensend-loop', 'auto-submitted', 'x-autoreply', 'x-autorespond', 'list-id', 'precedence']);
       type Stored = { id: string; direction: string; status: string; automated: boolean; spam: boolean; verdicts: any; headers: any };
       const shipped = (m: Stored): { value: unknown } | 'threw' => {
         try {
           let eligible = m.verdicts.forwardEligible;
-          if (eligible === undefined) eligible = m.verdicts.forwardSafe !== false && forwardEligibility(m, m.headers.map((h: { name: string }) => h.name.toLowerCase()));
+          if (eligible === undefined) {
+            if (m.verdicts.forwardSafe === false) return { value: false };
+            const names: string[] = m.headers.map((h: { name: string }) => h.name.toLowerCase());
+            eligible = m.status === 'received' && !m.automated && !m.spam && m.verdicts.virus === 'PASS' && m.verdicts.dmarc !== 'FAIL'
+              && names.length < 200 && !names.some(name => blocked.has(name)) && names.filter(name => name === 'received').length < 25;
+          }
           return { value: eligible };
         } catch { return 'threw'; }
       };
@@ -61207,10 +61236,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const {mailboxEventJobs}=await import('./src/mailbox/events.js');
         const hookId=(await db.query("SELECT id AS hook_id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='team' AND type='forward' AND verified",[wid])).rows[0].hook_id;
         const hops=(n:number)=>'Received: from relay.example.org by mx.example.org\r\n'.repeat(n);
-        // [message, extra headers, forwardable]: the strictest of the three earlier checks (ingest, the stored-column
-        // fallback and the send transaction), so nothing is forwarded that one of them refused.
-        const cases=[['fwd-old','',true],['fwd-old-loop','X-Bane-Loop: v1.1.synthetic\r\n',false],['fwd-new-loop','X-Nightmail-Loop: v1.1.synthetic\r\n',false],
-          ['fwd-list','List-Id: <spring.example.net>\r\n',false],['fwd-precedence','Precedence: first-class\r\n',false],['fwd-hops-24',hops(24),true],['fwd-hops-25',hops(25),false],['fwd-was-refused','',true]] as const;
+        // [message, extra headers, eligible at ingest today, eligible after the historical backfill below]
+        const cases=[
+          ['fwd-old','',true,true],['fwd-old-loop','X-Bane-Loop: v1.1.synthetic\r\n',false,false],['fwd-new-loop','X-Nightmail-Loop: v1.1.synthetic\r\n',false,false],
+          ['fwd-list','List-Id: <spring.example.net>\r\n',true,false],['fwd-precedence','Precedence: first-class\r\n',true,false],
+          ['fwd-hops-24',hops(24),true,true],['fwd-hops-25',hops(25),false,false],['fwd-was-refused','',true,false]
+        ] as const;
         const verdicts=async():Promise<Record<string,Json>>=>(await db.query('SELECT ses_message_id AS mid,verdicts FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=ANY($2)',[wid,cases.map(c=>c[0])])).rows
           .reduce((all:Record<string,Json>,row:Json)=>({...all,[row.mid]:row.verdicts}),{});
         for(const [mid,extra] of cases){raw.set(mid,Buffer.from(`From: Agent <a@example.org>\r\n${extra}Subject: Test ${mid}\r\nMessage-ID: <${mid}@example.org>\r\n\r\nHello`));await submit(mid,['late@receive.example'],'Mail');await run('mailbox.ingest',{sesMessageId:mid});await expandFixtureOutbox(runtime,wid);}
@@ -61226,7 +61257,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const before=await verdicts(),page=await readFile(new URL('./migrations/332_forward_eligible_only.sql',import.meta.url),'utf8');
         const migrate=async()=>{let cursor='';for(;;){const next=(await db.query(page,[cursor])).rows[0].cursor;if(next===null)return;assert.notEqual(next,cursor);cursor=next;}};
         await migrate();const once=await verdicts();await migrate();assert.deepEqual(await verdicts(),once);
-        assert.deepEqual(Object.fromEntries(Object.entries(once).map(([mid,v])=>[mid,v.forwardEligible])),Object.fromEntries(cases.map(([mid,,ok])=>[mid,ok&&mid!=='fwd-was-refused'])));
+        assert.deepEqual(Object.fromEntries(Object.entries(once).map(([mid,v])=>[mid,v.forwardEligible])),Object.fromEntries(cases.map(([mid,,,ok])=>[mid,ok])));
         const others=(v:Json)=>Object.fromEntries(Object.entries(v).filter(([key])=>key!=='forwardSafe'&&key!=='forwardEligible'));
         for(const [mid,v] of Object.entries(once)) assert.deepEqual(others(v),others(before[mid]),mid);
         assert.ok(Object.values(once).every(v=>!('forwardSafe' in v)),'No forwardSafe is left.');
@@ -61234,8 +61265,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await db.query("UPDATE mail_messages SET verdicts=verdicts-'forwardEligible' WHERE workspace_id=$1 AND ses_message_id='fwd-old'",[wid]);
         await call('PUT','/v1/rules',{rituals:[{key:'forward',source:'export default function route(email,ctx){endpoints.team() }'}],attachments:[{ritual:'forward',target:box.id}]});
         try{
-          for(const [mid,,ok] of cases){
-            const [status,error]=ok&&mid!=='fwd-was-refused'&&mid!=='fwd-old'?['delivered',null]:['failed','FORWARD_BLOCKED'];
+          for(const [mid,,,ok] of cases){
+            const [status,error]=ok&&mid!=='fwd-old'?['delivered',null]:['failed','FORWARD_BLOCKED'];
             await submit(mid,['late@receive.example',box.address],'Mail');await run('mailbox.ingest',{sesMessageId:mid});await expandFixtureOutbox(runtime,wid);
             const m=(await db.query('SELECT id FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];
             const d=(await db.query("SELECT id FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2",[hookId,m.id])).rows[0];
@@ -61457,6 +61488,22 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           await call('PUT','/v1/rules',{rituals:[{key:'forward-ruled',source:'export default function route(email,ctx){endpoints.ruled() }'}],attachments:[{ritual:'forward-ruled',target:box.id}]});
           assert.match(error(await local('PUT','/v1/rules',{rituals:[{key:'forward-nope',source:'export default function route(email,ctx){endpoints.nope() }'}],attachments:[{ritual:'forward-nope',target:box.id}]}),422).message,/declined or stopped/);
         }finally{await call('PUT','/v1/rules',{});}
+      });
+      await t.test('forwards: newsletters and notifications reach a confirmed recipient without changing the automated flag',async()=>{
+        const hookId=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='whole'",[wid])).rows[0].id as string;
+        for(const [mid,extra,automated,eligible] of [
+          ['fwd-news','List-Id: <news.example.org>\r\nPrecedence: bulk',true,true],
+          ['fwd-digest','Precedence: list',true,true],
+          ['fwd-human','Auto-Submitted: (human) NO; owner=me',false,true],
+          ['fwd-report','Auto-Submitted:\r\n Auto-Generated; owner=sender',true,true],
+          ['fwd-notice','Auto-Submitted: auto-notified',true,true],
+          ['fwd-vacation','Auto-Submitted: no\r\nAuto-Submitted: auto-replied',false,false],
+          ['fwd-return','Precedence: bulk\r\nX-OpenSend-Loop: v1.1.other',true,false],
+        ] as const){
+          const m=await receive(mid,['whole@receive.example'],`From: Agent <a@example.org>\r\n${extra}\r\nSubject: ${mid}\r\nMessage-ID: <${mid}@example.org>\r\n\r\nHello`);
+          assert.deepEqual([m.automated,m.verdicts.forwardEligible],[automated,eligible],mid);
+          assert.deepEqual(await forwardDelivery(hookId,m.id),{status:eligible?'delivered':'failed',last_error:eligible?null:'FORWARD_BLOCKED',routed:true},mid);
+        }
       });
       await t.test('forwards: a forward that comes back (A forwards to B, B forwards to A) is never forwarded again',async()=>{
         assert.ok(forwarded.mime,'The whole-message forward ran first.');

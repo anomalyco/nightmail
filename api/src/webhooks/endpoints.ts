@@ -1227,7 +1227,7 @@ const FORWARD_FILES = SEND_LIMITS.attachments, FORWARD_BODY = 500_000;
 const FORWARDS_PER_HOUR = 1000;
 const ReplyAddress = mailAddress();
 type Received = typeof mailMessages.$inferSelect;
-const forwardBlocked = () => new ApiError(422, 'FORWARD_BLOCKED', 'Automated, junk, unparsed, looped or unscanned mail is never forwarded.');
+const forwardBlocked = () => new ApiError(422, 'FORWARD_BLOCKED', 'This message did not pass forwarding checks for junk, viruses, DMARC, parsing, loops, bounces or auto-replies.');
 /**
  * The received attachments a forward carries, copied into sending uploads in order, as many as one sent message may
  * (SEND_LIMITS.attachments files, 25 MiB decoded together). The rest (over those limits, a type SES does not deliver, or past the workspace's
@@ -1510,8 +1510,8 @@ export async function warnForwardSenders(runtime: Runtime, db: DbExecutor, w: st
  * address (SES signs it with that domain's DKIM, so SPF and DKIM align with From), with the original sender in the
  * display name, and Reply-To is the original Reply-To or From, so a reply reaches the sender. Resent-* fields would
  * leave the original From in place, which fails DMARC (and a p=reject domain is refused) once SES signs for another
- * domain. Each forward carries Auto-Submitted and a loop token, and any message carrying either is never forwarded
- * (forwardEligibility), so a forward that comes back, through another forwarder or another installation, stops there.
+ * domain. Auto-Submitted: auto-generated discourages automatic replies. The loop header stops a returning copy:
+ * forwardEligibility refuses it under any of our header names, including tokens from other installations.
  *
  * Reply through forwards (src/mailbox/relay/, only for a workspace an operator turned it on for and a forward whose
  * own switch is on): the copy is From the exact address the mail was sent to, also for a pattern or catch-all, with the

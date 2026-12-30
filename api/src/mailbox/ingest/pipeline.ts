@@ -173,17 +173,22 @@ export function extractParsedBody(email: Email | null, raw: Uint8Array | null, s
     sentAt,
   };
 }
-// Loop markers (ours, under every name, and other installations'), auto-replies and list mail.
-const FORWARD_BLOCKING_HEADERS = new Set([...loopHeaderNames, 'auto-submitted', 'x-autoreply', 'x-autorespond', 'list-id', 'precedence']);
-/**
- * Whether a received message may ever be forwarded: parsed, not automated, not spam, virus scan passed, DMARC verdict
- * forwardable (dmarcForwardable: not FAIL, and not PROCESSING_FAILED where that rule applies), fewer than 200 top-level headers, none of FORWARD_BLOCKING_HEADERS and fewer than 25 Received hops.
- * Decided once at ingest from the complete parsed header names (lower case) and stored as verdicts.forwardEligible;
- * a forward reads that (sendToEndpoint).
- */
-export function forwardEligibility(message: { status?: string; automated?: boolean; spam?: boolean; verdicts?: Verdicts; sesMessageId?: string | null }, headerNames: readonly string[]) {
-  return message.status === 'received' && !message.automated && !message.spam && message.verdicts?.virus === 'PASS' && dmarcForwardable(message.verdicts.dmarc, message.sesMessageId)
-    && headerNames.length < 200 && !headerNames.some(name => FORWARD_BLOCKING_HEADERS.has(name)) && headerNames.filter(name => name === 'received').length < 25;
+// The automated flag also covers newsletters and notifications. A forward only needs to stop loops and replies.
+function forwardLoopOrAutoReply(key: string, value: string) {
+  if (loopHeaderNames.includes(key)) return true;
+  if (key === 'x-autoreply' || key === 'x-autorespond') return trimWsp(value) !== '';
+  if (key === 'auto-submitted') return !['', 'no', 'auto-generated', 'auto-notified'].includes(parseStructuredField(value).value);
+  if (key === 'precedence') return /^(?:auto[-_]reply|junk)$/.test(parseStructuredField(value).value);
+  if (key !== 'content-type') return false;
+  const type = parseStructuredField(value);
+  return type.value === 'multipart/report' && /^(?:global-)?(?:delivery-status|disposition-notification)$/.test(type.params.get('report-type') ?? '');
+}
+/** Ingest records verdicts.forwardEligible from every top-level field (including duplicates), before headers are
+ * cropped for storage. A forward reads that decision and rechecks DMARC. */
+export function forwardEligibility(message: Pick<Incoming, 'status' | 'spam' | 'verdicts' | 'sesMessageId' | 'fromAddress'>, headers: readonly { key: string; value: string }[]) {
+  return message.status === 'received' && !message.spam && message.verdicts?.virus === 'PASS' && dmarcForwardable(message.verdicts.dmarc, message.sesMessageId)
+    && !/^(?:mailer-daemon|postmaster)@/i.test(message.fromAddress ?? '') && headers.length < 200
+    && !headers.some(h => forwardLoopOrAutoReply(h.key, h.value)) && headers.filter(h => h.key === 'received').length < 25;
 }
 export function headersOf(email: Email | null): MailHeader[] {
   const out: MailHeader[] = []; let size = 0;
@@ -1033,7 +1038,7 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead,attem
   // A forward can be queued later than this first store (a reopened receipt, another receipt of the same email,
   // rules saved meanwhile) and reads these verdicts from the stored message. Forward eligibility is recorded for
   // every message; the author check by any workspace that routes, not only one whose rules already run.
-  verdicts.forwardEligible=forwardEligibility(message,email?.headers.map(h=>h.key)??[]);
+  verdicts.forwardEligible = forwardEligibility(message, email?.headers ?? []);
   // Reply through forwards: decided here, before the store, from the complete header fields (a message too large to parse
   // is read by its header block, and is then answered with a notice instead of relayed). The job it queues acts once the message is stored.
   if(receipt.relay){
