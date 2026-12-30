@@ -1227,7 +1227,7 @@ const FORWARD_FILES = SEND_LIMITS.attachments, FORWARD_BODY = 500_000;
 const FORWARDS_PER_HOUR = 1000;
 const ReplyAddress = mailAddress();
 type Received = typeof mailMessages.$inferSelect;
-const forwardBlocked = () => new ApiError(422, 'FORWARD_BLOCKED', 'Automated, junk, unparsed, looped or unscanned mail is never forwarded.');
+const forwardBlocked = () => new ApiError(422, 'FORWARD_BLOCKED', 'This message did not pass forwarding checks for junk, viruses, DMARC, parsing, loops, bounces or auto-replies.');
 /**
  * The received attachments a forward carries, copied into sending uploads in order, as many as one sent message may
  * (SEND_LIMITS.attachments files, 25 MiB decoded together). The rest (over those limits, a type SES does not deliver, or past the workspace's
@@ -1510,8 +1510,10 @@ export async function warnForwardSenders(runtime: Runtime, db: DbExecutor, w: st
  * address (SES signs it with that domain's DKIM, so SPF and DKIM align with From), with the original sender in the
  * display name, and Reply-To is the original Reply-To or From, so a reply reaches the sender. Resent-* fields would
  * leave the original From in place, which fails DMARC (and a p=reject domain is refused) once SES signs for another
- * domain. Each forward carries Auto-Submitted and a loop token, and any message carrying either is never forwarded
- * (forwardEligibility), so a forward that comes back, through another forwarder or another installation, stops there.
+ * domain. Auto-Submitted: auto-generated discourages replies but is eligible for forwarding. The loop header stops
+ * returning copies under any of our header names, including tokens from other installations. If another forwarder
+ * strips it, FORWARDS_PER_HOUR bounds each endpoint and forwardEligibility requires fewer than 25 Received fields
+ * when the intervening servers preserve the trace.
  *
  * Reply through forwards (src/mailbox/relay/, only for a workspace an operator turned it on for and a forward whose
  * own switch is on): the copy is From the exact address the mail was sent to, also for a pattern or catch-all, with the
@@ -1634,8 +1636,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
     if (!draft) return;
     // One forward per message and endpoint, decided in the same transaction as the send.
     if (!(await tx.execute(sql`INSERT INTO mail_forward_once(workspace_id,message_id,endpoint,grants) VALUES(${w},${m.id},${endpointId},${JSON.stringify(grants)}::jsonb) ON CONFLICT DO NOTHING RETURNING 1`)).rowCount) return;
-    // A forward is a send: the send admission applies the workspace's sending limits. Per endpoint, an hourly bound
-    // stops a runaway alias (a loop through a forwarder that strips the loop header) without capping a busy one.
+    // Bound a loop even if a forwarder strips both the token and the Received trace. Workspace limits also apply.
     await debit(tx, w, 'forward-hourly:' + endpointId, FORWARDS_PER_HOUR, 'hour', 'FORWARD_LIMIT', `At most ${FORWARDS_PER_HOUR.toLocaleString('en-US')} forwards per endpoint per hour.`);
     const sent = await (draft.box
       ? sendFromMailbox(runtime, tx, { ...draft.msg, mailbox: draft.box, prescreen })

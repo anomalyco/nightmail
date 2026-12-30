@@ -173,17 +173,43 @@ export function extractParsedBody(email: Email | null, raw: Uint8Array | null, s
     sentAt,
   };
 }
-// Loop markers (ours, under every name, and other installations'), auto-replies and list mail.
-const FORWARD_BLOCKING_HEADERS = new Set([...loopHeaderNames, 'auto-submitted', 'x-autoreply', 'x-autorespond', 'list-id', 'precedence']);
-/**
- * Whether a received message may ever be forwarded: parsed, not automated, not spam, virus scan passed, DMARC verdict
- * forwardable (dmarcForwardable: not FAIL, and not PROCESSING_FAILED where that rule applies), fewer than 200 top-level headers, none of FORWARD_BLOCKING_HEADERS and fewer than 25 Received hops.
- * Decided once at ingest from the complete parsed header names (lower case) and stored as verdicts.forwardEligible;
- * a forward reads that (sendToEndpoint).
- */
-export function forwardEligibility(message: { status?: string; automated?: boolean; spam?: boolean; verdicts?: Verdicts; sesMessageId?: string | null }, headerNames: readonly string[]) {
-  return message.status === 'received' && !message.automated && !message.spam && message.verdicts?.virus === 'PASS' && dmarcForwardable(message.verdicts.dmarc, message.sesMessageId)
-    && headerNames.length < 200 && !headerNames.some(name => FORWARD_BLOCKING_HEADERS.has(name)) && headerNames.filter(name => name === 'received').length < 25;
+// Forward only if each Auto-Submitted field has an allowed keyword and well-formed parameters (RFC 3834).
+// A quoted or encoded keyword, an unfinished comment or a malformed parameter cannot establish eligibility.
+function forwardableAutoSubmitted(raw: string) {
+  if (/[\x00-\x08\x0a-\x1f\x7f]/.test(raw)) return false;
+  const [keyword = '', ...params] = splitStructuredField(stripHeaderComments(raw, true));
+  if (!/^(?:no|auto-generated|auto-notified)$/i.test(trimWsp(keyword))) return false;
+  const token = /^[a-z0-9!#$%&'*+.^_`{|}~-]+$/i;
+  return params.every(param => {
+    const eq = param.indexOf('=');
+    if (eq < 1 || !token.test(trimWsp(param.slice(0, eq)))) return false;
+    const value = trimWsp(param.slice(eq + 1));
+    return token.test(value) || /^"(?:[^"\\]|\\.)*"$/.test(value);
+  });
+}
+const deliveryReport = /^(?:global-)?(?:delivery-status|disposition-notification)$/i;
+function forwardLoopOrAutoReply(key: string, value: string) {
+  if (loopHeaderNames.includes(key) || key === 'x-autoreply' || key === 'x-autorespond' || key === 'x-failed-recipients') return true;
+  if (key === 'return-path') return /^<[ \t]*>$/.test(trimWsp(stripHeaderComments(value)));
+  if (key === 'auto-submitted') return !forwardableAutoSubmitted(value);
+  if (key === 'precedence') return /^(?:auto[-_]reply|junk)$/.test(parseStructuredField(value).value);
+  if (key !== 'content-type') return false;
+  const type = parseStructuredField(value);
+  if (type.value.startsWith('message/')) return deliveryReport.test(type.value.slice('message/'.length));
+  return type.value === 'multipart/report' && type.params.getAll('report-type').some(report => deliveryReport.test(report));
+}
+/** Ingest records verdicts.forwardEligible from every top-level field (including duplicates), before headers are
+ * cropped for storage. A forward reads that decision and rechecks DMARC. */
+export function forwardEligibility(message: Pick<Incoming, 'status' | 'spam' | 'verdicts' | 'sesMessageId' | 'fromAddress'>, headers: readonly { key: string; value: string }[]) {
+  if (message.status !== 'received' || message.spam || message.verdicts?.virus !== 'PASS' || !dmarcForwardable(message.verdicts.dmarc, message.sesMessageId)
+    || /^(?:mailer-daemon|postmaster)(?:@|$)/i.test(message.fromAddress ?? '') || headers.length >= 200) return false;
+  let hops = 0;
+  for (const h of headers) {
+    const key = h.key.toLowerCase();
+    if (key === 'received' && ++hops >= 25) return false;
+    if (forwardLoopOrAutoReply(key, h.value)) return false;
+  }
+  return true;
 }
 export function headersOf(email: Email | null): MailHeader[] {
   const out: MailHeader[] = []; let size = 0;
@@ -220,7 +246,7 @@ function unfoldHeaderValue(s: string): string {
   if (copyFrom < s.length) parts.push(s.slice(copyFrom));
   return trimWsp(parts.join(''));
 }
-function stripHeaderComments(input: string): string {
+function stripHeaderComments(input: string, strict = false): string {
   let out = '', depth = 0, commentStart = 0, quote = false, esc = false;
   for (let i = 0; i < input.length; i++) {
     const ch = input[i]!;
@@ -228,19 +254,24 @@ function stripHeaderComments(input: string): string {
     if (ch === '\\' && (quote || depth > 0)) { esc = true; if (depth === 0) out += ch; continue; }
     if (depth === 0 && ch === '"') { quote = !quote; out += ch; continue; }
     if (!quote) {
-      if (ch === '(') { if (depth === 0) commentStart = i; depth++; continue; }
+      if (ch === '(') {
+        // A comment separates tokens: n(comment)o is not the keyword "no".
+        if (depth === 0) { commentStart = i; if (strict) out += ' '; }
+        depth++;
+        continue;
+      }
       if (ch === ')' && depth > 0) { depth--; continue; }
     }
     if (depth === 0) out += ch;
   }
+  if (strict && (depth || quote)) return '';
   return depth === 0 || input.indexOf(';', commentStart) < 0 ? out : input;
 }
 function unquoteMimeToken(s: string): string {
   const t = trimWsp(s);
   return t.length >= 2 && t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1).replace(/\\([\s\S])/g, '$1') : t;
 }
-function parseStructuredField(raw: string): { value: string; params: Map<string, string> } {
-  const cleaned = stripHeaderComments(raw);
+function splitStructuredField(cleaned: string) {
   const parts: string[] = [];
   let cur = '', quote = false, esc = false;
   for (let i = 0; i < cleaned.length; i++) {
@@ -252,15 +283,20 @@ function parseStructuredField(raw: string): { value: string; params: Map<string,
     cur += ch;
   }
   parts.push(cur);
+  return parts;
+}
+function parseStructuredField(raw: string) {
+  const parts = splitStructuredField(stripHeaderComments(raw));
   const decodedHead = trimWsp(decodeWords(unquoteMimeToken(parts[0] ?? '')));
   const semi = decodedHead.indexOf(';');
   const value = (semi < 0 ? decodedHead : trimWsp(decodedHead.slice(0, semi))).toLowerCase();
-  const params = new Map<string, string>();
+  // get() keeps automated()'s first-value semantics; forwarding checks every report-type with getAll().
+  const params = new URLSearchParams();
   for (let i = 1; i < parts.length; i++) {
     const p = parts[i]!, eq = p.indexOf('=');
     if (eq < 0) continue;
     const k = trimWsp(p.slice(0, eq)).toLowerCase();
-    if (k && !params.has(k)) params.set(k, trimWsp(decodeWords(unquoteMimeToken(p.slice(eq + 1)))).toLowerCase());
+    if (k) params.append(k, trimWsp(decodeWords(unquoteMimeToken(p.slice(eq + 1)))).toLowerCase());
   }
   return { value, params };
 }
@@ -1033,7 +1069,7 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead,attem
   // A forward can be queued later than this first store (a reopened receipt, another receipt of the same email,
   // rules saved meanwhile) and reads these verdicts from the stored message. Forward eligibility is recorded for
   // every message; the author check by any workspace that routes, not only one whose rules already run.
-  verdicts.forwardEligible=forwardEligibility(message,email?.headers.map(h=>h.key)??[]);
+  verdicts.forwardEligible = forwardEligibility(message, email?.headers ?? []);
   // Reply through forwards: decided here, before the store, from the complete header fields (a message too large to parse
   // is read by its header block, and is then answered with a notice instead of relayed). The job it queues acts once the message is stored.
   if(receipt.relay){
