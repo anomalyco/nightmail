@@ -12,7 +12,7 @@ import { receivingPolicy } from './ingest/input.js';
 import { PARSE_LIMIT } from './mime.js';
 import { withMemory } from '../core/isolate-memory.js';
 import { ADDRESS, lockMailboxLane } from './store.js';
-import { matchRouting, ROUTE_TIERS, type RoutingInput } from './routing-match.js';
+import { isSpamVerdict, matchRouting, ROUTE_TIERS, type RoutingInput } from './routing-match.js';
 
 export const RoutingKey = z
   .string()
@@ -818,7 +818,7 @@ export function registerRouting(app: App) {
         routing = await read(c.env.db);
         version = routing.version;
       }
-      const result = matchRouting(routing, to, spam !== 'PASS', dmarc, received);
+      const result = matchRouting(routing, to, isSpamVerdict(spam), dmarc, received);
       const { warnForwardSenders } = await import('../webhooks/endpoints.js');
       await warnForwardSenders(c.env, c.env.db, w, result.recipients);
       return c.json({ version, unsaved: !!input.config, verdicts: { spam, dmarc }, message, recipients: result.recipients }, 200);

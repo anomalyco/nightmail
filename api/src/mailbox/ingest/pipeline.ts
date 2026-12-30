@@ -5,7 +5,7 @@ import {wirePreview} from '../../protocol/preview.js';
 import { headWorkspaceRaw, MailRangeError, readWorkspaceRawRange, transferWorkspaceRaw, PARSE_LIMIT, RAW_MESSAGE_LIMIT, type RawObjectHead } from '../mime.js';
 import { canLiftLargeMime, decodeLiftedStream, LARGE_MIME_BASE_BYTES, LiftedIntegrityError, matchLiftedAttachments, MAX_MIME_ATTACHMENTS, scanLargeMime, type LiftedPart } from '../mime-lift.js';
 import { reserveMemory, runInMemoryScope, type MemoryLease } from '../../core/isolate-memory.js';
-import { matchRouting, plusBase } from '../routing-match.js';
+import { isSpamVerdict, matchRouting, plusBase } from '../routing-match.js';
 import { storeNotice, wakeTargets } from '../inboxes/wake.js';
 import { storeIncoming, storeIncomingBatch, type Incoming, type IncomingBatchEntry } from './store.js';
 import { mailJson } from '../text.js';
@@ -695,19 +695,19 @@ const SCREEN_READ_BYTES = 256 * 1024;
 /** The longest the classifier may hold an ingest: past it the message is stored as SES judged it. */
 const SCREEN_INGEST_MS = 2000;
 /**
- * Hosted only: whether the content classifier finds a message SES passed as clean (spam and virus) harmful enough to treat
- * as spam, read from its first SCREEN_READ_BYTES. Before the message is copied or anything is written, so it is
+ * Hosted only, with an explicit inbound override: whether the outbound classifier finds a received message harmful
+ * enough to treat as spam, read from its first SCREEN_READ_BYTES. Before the message is copied or anything is written, so it is
  * quarantined or routed to Spam exactly as a spam verdict from SES is. A reply through forwards that would be let past a
  * spam quarantine (relayExempt) is not flagged. Fails open: a read, parse or classifier failure leaves SES's verdict.
  * Its log lines carry IDs, the score and the threshold only, never the message, its subject or addresses.
  */
 async function contentScreened(runtime:Runtime,workspaceId:string,receipt:IngestInput,notification:ReceivedNotification,verdicts:Verdicts,sesMessageId:string,sourceKey:string,notAfter:Date|undefined,pool:ReturnType<typeof s3Pool>){
   const settings=runtime.config.screen;
-  if(!settings || !runtime.config.hostedScreen || verdicts.spam!=='PASS' || verdicts.virus!=='PASS')return false;
+  if(!settings || !runtime.config.hostedScreen || isSpamVerdict(verdicts.spam) || verdicts.virus!=='PASS')return false;
   const { loadRuntimeOverrides, screenPolicyOverrides } = await import('../../operator/overrides.js');
   await loadRuntimeOverrides(runtime);
-  const classifierMode = screenPolicyOverrides(runtime, workspaceId, 'inbound').classifierMode ?? 'enforce';
-  if (classifierMode === 'bypass_hosted' || classifierMode === 'bypass_all') return false;
+  const classifierMode = screenPolicyOverrides(runtime, workspaceId, 'inbound').classifierMode ?? 'bypass_all';
+  if (classifierMode !== 'flag' && classifierMode !== 'enforce') return false;
   const ownMx=mxIdPattern.test(sesMessageId);
   try {
     const {GetObjectCommand}=await loadIngestS3();
@@ -749,7 +749,7 @@ async function planIngest(runtime:Runtime,job:JobContext,sesMessageId:string,poo
   const verdicts: Verdicts = { spf: verdict(notification.receipt?.spfVerdict), dkim: verdict(notification.receipt?.dkimVerdict), dmarc: verdict(notification.receipt?.dmarcVerdict), spam: verdict(notification.receipt?.spamVerdict), virus: verdict(notification.receipt?.virusVerdict) };
   const screened=await contentScreened(runtime,workspaceId,receipt,notification,verdicts,sesMessageId,sourceKey,notAfter,pool);
   if(screened)verdicts.spam='FAIL';
-  const spam=verdicts.spam!=='PASS';
+  const spam=isSpamVerdict(verdicts.spam);
   let quarantine=verdicts.virus!=='PASS'?'MAILBOX_VIRUS_QUARANTINED':spam && receipt.spamPolicy==='quarantine'?'MAILBOX_SPAM_QUARANTINED':null;
   // Reply through forwards: a reply to one of this workspace's forwarded copies, proven from that copy's recipient, is not
   // quarantined as spam, so it reaches the reply path, which relays it or tells its sender why not. A short reply reads

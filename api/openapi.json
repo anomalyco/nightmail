@@ -63756,7 +63756,7 @@
             "secureDashboardSession": []
           }
         ],
-        "description": "Non-PASS virus scans are always quarantined. Store non-PASS spam scans without normal receipt notifications, or quarantine them privately.",
+        "description": "Non-PASS virus scans are always quarantined. Spam verdicts of PASS or GRAY allow normal delivery. For any other or missing spam verdict, store the message without normal receipt notifications or quarantine it privately.",
         "requestBody": {
           "required": true,
           "content": {

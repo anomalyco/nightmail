@@ -5274,7 +5274,7 @@ export const getInboundScanPolicy = <ThrowOnError extends boolean = false>(optio
 });
 
 /**
- * Non-PASS virus scans are always quarantined. Store non-PASS spam scans without normal receipt notifications, or quarantine them privately.
+ * Non-PASS virus scans are always quarantined. Spam verdicts of PASS or GRAY allow normal delivery. For any other or missing spam verdict, store the message without normal receipt notifications or quarantine it privately.
  */
 export const updateInboundScanPolicy = <ThrowOnError extends boolean = false>(options: Options<UpdateInboundScanPolicyData, ThrowOnError>): RequestResult<UpdateInboundScanPolicyResponses, UpdateInboundScanPolicyErrors, ThrowOnError> => (options.client ?? client).patch<UpdateInboundScanPolicyResponses, UpdateInboundScanPolicyErrors, ThrowOnError>({
     security: [

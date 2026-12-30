@@ -435,7 +435,11 @@ export function screenPolicyOverrides(runtime: OverrideRuntime, workspaceId?: st
   const rows = peekRuntimeOverrides(runtime);
   if (!rows.length) return {};
   const ctx = { workspaceId, source };
-  const classifier = matchOverride(rows, 'screen.classifier', ctx);
+  // Only a source-specific override can opt inbound mail in. Filter before a workspace-wide setting can win.
+  const classifierRows = source === 'inbound' ? rows.filter(row =>
+    row.value === 'bypass_all' || row.value === 'bypass_hosted' || (row.scope && 'source' in row.scope && row.scope.source === source)
+  ) : rows;
+  const classifier = matchOverride(classifierRows, 'screen.classifier', ctx);
   const contentRules = matchOverride(rows, 'screen.content_rules', ctx);
   return {
     ...(classifier ? { classifierMode: classifier.value as ClassifierMode, classifierOverrideId: classifier.id } : {}),

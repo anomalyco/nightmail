@@ -27064,7 +27064,7 @@ describe('Billing: metering, gate and settlement', () => {
       await message(unique('msg'), unique('ses'), { omen: 2, bytes: 5000 });
       await message(unique('msg'), unique('ses'), { spam: true }); // Junked without an SES spam verdict: billed.
       await message(unique('msg'), null, { bytes: 700 }); // IMAP APPEND: stored, never a receive.
-      // Mail SES's spam scan flagged (FAIL or GRAY) is free: no receive unit and no stored bytes, but its Omen calls count.
+      // Mail stored as junk with FAIL (or GRAY on older receipts) is free, but its Omen calls count.
       await message(unique('msg'), unique('ses'), { spam: true, verdict: 'FAIL', bytes: 9000, omen: 1 });
       await message(unique('msg'), unique('ses'), { spam: true, verdict: 'GRAY', bytes: 9000 });
       await message(unique('msg'), unique('ses'), { verdict: 'FAIL', bytes: 9000 }); // Not junked: billed.
@@ -38175,8 +38175,9 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
           spamVerdict:{status:verdicts.spam??'PASS'},virusVerdict:{status:verdicts.virus??'PASS'},action:{type:'S3',bucketName:bucket,topicArn:inbound,objectKey:'staging/'+mid}}}});
         return {n,mid};};
       const level=await window();
-      for (const verdicts of [{spam:'FAIL'},{spam:'GRAY'},{virus:'FAIL'}]) assert.equal((await receive([`random-${randomUUID().slice(0,6)}@${host}`],verdicts)).n,0,JSON.stringify(verdicts));
+      for (const verdicts of [{spam:'FAIL'},{virus:'GRAY'},{virus:'FAIL'}]) assert.equal((await receive([`random-${randomUUID().slice(0,6)}@${host}`],verdicts)).n,0,JSON.stringify(verdicts));
       assert.equal(await window(),level,'Dropped mail takes nothing from the receive budget.');
+      assert.equal((await receive([`gray@${host}`],{spam:'GRAY'})).n,1);
       runtime.config.builtinDomain=undefined;assert.equal((await receive([`switched-off@${host}`])).n,0,'The kill switch stops receiving too.');runtime.config.builtinDomain=parent;
       const deliver=async(recipients:string[])=>{const {n,mid}=await receive(recipients);assert.equal(n,1);const message=unique('msg');
         const input=(await runtime.db.execute<{i:Json}>(sql`SELECT ${ingestInput(runtime.config,wid,mid)} AS i`)).rows[0]!.i;
@@ -55122,29 +55123,44 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(await f.inboxes(p.id), []);
       assert.deepEqual(await deliveryRows(), before);
       assert.deepEqual((await f.rpc(p)).body, { recorded: 1, queued: 0 }, 'A receipt in any state counts.');
-      // Hosted, the content classifier reads our own mail server's mail too: clean mail is delivered as received, flagged mail
-      // is spam and never forwarded, and its line names IDs, the score and the threshold only.
+      // Only an explicit inbound override may run the outbound classifier on received mail.
+      const { seedRuntimeOverrides, clearRuntimeOverridesCache } = await import('./src/operator/overrides.js');
       const prior = { screen: runtime.config.screen, hostedScreen: runtime.config.hostedScreen }, real = globalThis.fetch, warned: Json[] = [];
-      let score = 0.1, asked = 0;
+      let asked = 0;
       Object.assign(runtime.config, { hostedScreen: true, screen: { mode: 'reject', jevf: { endpoint: 'https://screen.fixture.invalid/v1', apiKey: 'fixture', model: 'fixture', threshold: 0.7, deadlineMs: 500, maxConcurrency: 8 } } });
       // Swapped by hand: a second mock of the fixture's own fetch mock would put the fixture's back once the test ends.
       const realWarn = console.warn;
-      globalThis.fetch = (async (url: any, init: any) => String(url).startsWith('https://screen.fixture.invalid/') ? (asked++, Response.json({ answers: { harm: { noul: score } } })) : real(url, init)) as typeof globalThis.fetch;
+      globalThis.fetch = (async (url: any, init: any) => String(url).startsWith('https://screen.fixture.invalid/') ? (asked++, Response.json({ answers: { harm: { noul: 0.95 } } })) : real(url, init)) as typeof globalThis.fetch;
       console.warn = (line: string) => { try { warned.push(JSON.parse(line)); } catch {} };
       try {
-        for (const [answer, spam] of [[0.1, false], [0.95, true]] as const) {
-          score = answer;
+        const override = (value: 'flag' | 'enforce' | 'bypass_all', scope: { workspaceId?: string; source?: string } | null) =>
+          ({ id: unique('ovr'), key: 'screen.classifier' as const, value, scope, expiresAtMs: Date.now() + 60_000, version: 1 });
+        const workspace = override('enforce', { workspaceId: f.wid });
+        for (const [rows, calls, spam] of [
+          [[], 0, false],
+          [[override('flag', null)], 0, false],
+          [[override('enforce', null)], 0, false],
+          [[workspace], 0, false],
+          [[override('enforce', { source: 'api' })], 0, false],
+          [[override('enforce', { source: 'inbound' }), override('bypass_all', { workspaceId: f.wid })], 0, false],
+          [[workspace, override('flag', { source: 'inbound' })], 1, false],
+          [[override('enforce', { workspaceId: f.wid, source: 'inbound' })], 1, true],
+        ] as const) {
+          seedRuntimeOverrides(runtime, [...rows]);
+          const before = asked;
           const screened = f.stage(mxMessage(to, 'Confirm your bank password.\r\n'), [to]);
           assert.deepEqual((await f.rpc(screened)).body, { recorded: 1, queued: 1 });
           await f.ingest(screened.id);
           const [m] = await f.messages(screened.id);
-          assert.deepEqual([m.spam, m.verdicts.spam, spam ? m.verdicts.forwardEligible : false, (await f.inboxes(screened.id)).length], [spam, spam ? 'FAIL' : 'PASS', false, 1], String(answer));
+          const reads = f.sent.filter(c => c.input.Key === 'staging/' + screened.id && c.input.Range === 'bytes=0-262143');
+          assert.deepEqual([reads.length, asked - before, m.spam, m.verdicts.spam, m.verdicts.forwardEligible, (await f.inboxes(screened.id)).length],
+            [calls, calls, spam, spam ? 'FAIL' : 'PASS', !spam, 1], JSON.stringify(rows));
         }
-        assert.equal(asked, 2);
+        assert.equal(lines.filter(l => l.code === 'INBOUND_SCREEN_FLAGGED').length, 1);
         const flagged = warned.filter(l => l.code === 'INBOUND_SCREEN_SPAM');
         assert.deepEqual(flagged.map(l => [l.workspaceId, l.ownMx, l.score, l.threshold]), [[f.wid, true, 0.95, 0.7]]);
         assert.doesNotMatch(JSON.stringify(flagged), /@|Hello|bank|Confirm/);
-      } finally { globalThis.fetch = real; console.warn = realWarn; Object.assign(runtime.config, prior); await (await import('./src/screening/calls.js')).flushScreenCalls(runtime.db); }
+      } finally { clearRuntimeOverridesCache(runtime); globalThis.fetch = real; console.warn = realWarn; Object.assign(runtime.config, prior); await (await import('./src/screening/calls.js')).flushScreenCalls(runtime.db); }
     });
   });
   // Node job hints: doubles replace driver I/O, including operations whose promises never settle.
@@ -58745,7 +58761,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await check('clean', [b], {}, false);
       await check('spam', [b], spam, true);
       await check('spam, in capitals', [b.toUpperCase()], spam, true);
-      await check('spam not determined', [b], { spam: 'GRAY' }, true);
+      await check('spam not determined', [b], { spam: 'GRAY' }, false);
       for (const virus of ['FAIL', 'GRAY']) await check('virus ' + virus, [b], { virus }, true);
       // What our own scanners didn't finish is never a reason.
       for (const change of [{ spam: 'PROCESSING_FAILED' }, { virus: 'PROCESSING_FAILED' }, { spam: 'PROCESSING_FAILED', virus: 'PROCESSING_FAILED' }]) await check(JSON.stringify(change), [b], change, false);
@@ -59525,9 +59541,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const submit=(mid:string,recipients:string[],subject='Subject',scans:Json=cleanScans,at=new Date().toISOString())=>acceptInboundNotification(runtime,{region:REGION,topicArn:topic,message:{notificationType:'Received',mail:{messageId:mid,commonHeaders:{subject}},receipt:{...scans,timestamp:at,recipients,action:{type:'S3',bucketName:bucket,topicArn:topic,objectKey:'staging/'+mid}}}});
       // An ingest run claims the receipt's job while the handler runs (only that claim may fail the receipt, 164),
       // then leaves it pending as before.
+      let ingestRuntime=runtime;
       const run=async(type:string,p:Json,attempts=1)=>{
         const job=type==='mailbox.ingest'?(await db.query("UPDATE jobs SET status='running' WHERE workspace_id=$1 AND type='mailbox.ingest' AND payload->>'sesMessageId'=$2 AND status='pending' RETURNING id",[wid,p.sesMessageId])).rows[0]?.id:undefined;
-        try { return await mailboxIngestJobs[type]!(runtime,p,{id:job??unique('job'),workspaceId:wid,attempts}); }
+        try { return await mailboxIngestJobs[type]!(ingestRuntime,p,{id:job??unique('job'),workspaceId:wid,attempts}); }
         finally { if(job)await db.query("UPDATE jobs SET status='pending' WHERE id=$1 AND status='running'",[job]); }
       };
       const raw=new Map<string,Buffer>(),quarantined:string[]=[],parts:Json[]=[],largeReads:string[]=[];let page=0,stageError='',quarantineDenied=false,interruptCopy=false,onTag:(()=>Promise<void>)|undefined,onGet:((mid:string)=>Promise<void>)|undefined;
@@ -59566,9 +59583,15 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       });
       // The content classifier (Hosted): every request is answered with `answer`, a harm score, an HTTP status or 'hang' (until the deadline).
       const screenReads:string[]=[],screenAsked:Json[]=[];
+      // Give the Hosted ingest worker a storage binding and an explicit inbound override. Receipt submission stays local.
+      const {seedRuntimeOverrides,clearRuntimeOverridesCache}=await import('./src/operator/overrides.js');
+      await db.query(`INSERT INTO provider_pool_regions(region,aws_account_id,sending_state,inbound_bucket) VALUES($1,'111122223333','ready',$2)
+        ON CONFLICT(region) DO UPDATE SET inbound_bucket=$2`,[REGION,bucket]);
       const screening=async<T,>(answer:number|{status:number}|'hang',work:()=>Promise<T>,mode:'reject'|'flag'='reject')=>{
-        const prior={screen:runtime.config.screen,hostedScreen:runtime.config.hostedScreen},real=globalThis.fetch;
-        Object.assign(runtime.config,{hostedScreen:true,screen:{mode,jevf:{endpoint:'https://screen.fixture.invalid/v1',apiKey:'fixture',model:'fixture',threshold:0.7,deadlineMs:500,maxConcurrency:8}}});
+        const real=globalThis.fetch;
+        ingestRuntime={...runtime,config:{...runtime.config,multiTenant:true,hostedScreen:true}};
+        Object.assign(ingestRuntime.config,{screen:{mode,jevf:{endpoint:'https://screen.fixture.invalid/v1',apiKey:'fixture',model:'fixture',threshold:0.7,deadlineMs:500,maxConcurrency:8}}});
+        seedRuntimeOverrides(ingestRuntime,[{id:'ovr_inbound',key:'screen.classifier',value:'enforce',scope:{source:'inbound'},expiresAtMs:Date.now()+60_000,version:1}]);
         // Swapped by hand: a second mock of the fixture's own fetch mock would put the fixture's back once the test ends.
         globalThis.fetch=(async(url:any,init:any)=>{
           if(!String(url).startsWith('https://screen.fixture.invalid/'))return real(url,init);
@@ -59578,7 +59601,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           return Response.json({model:'fixture',answers:{harm:{noul:answer}}});
         }) as typeof fetch;
         // Its classifier requests are written now (as a job drain writes them), not by a later test's drain.
-        try{return await work();}finally{globalThis.fetch=real;Object.assign(runtime.config,prior);await (await import('./src/screening/calls.js')).flushScreenCalls(runtime.db);}
+        try{return await work();}finally{globalThis.fetch=real;clearRuntimeOverridesCache(ingestRuntime);ingestRuntime=runtime;await (await import('./src/screening/calls.js')).flushScreenCalls(runtime.db);}
       };
       await t.test('inbound staging sweep resumes, recovers only an object-bound SES trace, and quarantines ambiguity',async()=>{
         const {JobDeferred}=await import('./src/core/jobs.js');
@@ -59601,12 +59624,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
       await t.test('scan barriers precede MIME, including unknown verdicts and workspace spam policy',async()=>{
         for(const status of ['FAIL','GRAY','PROCESSING_FAILED',undefined]){const mid='unsafe-'+String(status);await submit(mid,['a@receive.example'],'Bad',{...cleanScans,virusVerdict:{status}});await run('mailbox.ingest',{sesMessageId:mid});assert.ok(quarantined.includes('quarantine/'+mid));}
-        ok(await local('PATCH','/v1/inbound/policy',{spam:'quarantine'},'live'));for(const status of ['FAIL','GRAY','PROCESSING_FAILED',undefined]){const mid='spam-'+String(status);await submit(mid,['a@receive.example'],'Spam',{...cleanScans,spamVerdict:{status}});await run('mailbox.ingest',{sesMessageId:mid});assert.ok(quarantined.includes('quarantine/'+mid));}
-        assert.equal((await db.query("SELECT FROM mail_receipts WHERE workspace_id=$1 AND status='failed' AND processed_at IS NOT NULL AND error IN ('MAILBOX_VIRUS_QUARANTINED','MAILBOX_SPAM_QUARANTINED')",[wid])).rowCount,8);
+        ok(await local('PATCH','/v1/inbound/policy',{spam:'quarantine'},'live'));for(const status of ['FAIL','PROCESSING_FAILED',undefined]){const mid='spam-'+String(status);await submit(mid,['a@receive.example'],'Spam',{...cleanScans,spamVerdict:{status}});await run('mailbox.ingest',{sesMessageId:mid});assert.ok(quarantined.includes('quarantine/'+mid));}
+        assert.equal((await db.query("SELECT FROM mail_receipts WHERE workspace_id=$1 AND status='failed' AND processed_at IS NOT NULL AND error IN ('MAILBOX_VIRUS_QUARANTINED','MAILBOX_SPAM_QUARANTINED')",[wid])).rowCount,7);
         await recoverMailReceipts(runtime);await run('mailbox.ingest',{sesMessageId:'unsafe-GRAY'});assert.equal(quarantined.filter(k=>k==='quarantine/unsafe-GRAY').length,1);
         assert.equal((await db.query("SELECT FROM mail_messages WHERE workspace_id=$1 AND ses_message_id LIKE ANY(ARRAY['unsafe-%','spam-%'])",[wid])).rowCount,0);ok(await local('PATCH','/v1/inbound/policy',{spam:'store'},'live'));
       });
-      await t.test('content classifier: Hosted mail SES passed is screened from its first bytes, flagged mail is spam, and an outage delivers it',async()=>{
+      await t.test('content classifier: an inbound override screens SES mail from its first bytes, flagged mail is spam, and an outage delivers it',async()=>{
         const mime=(mid:string,body:string,type='text/plain')=>[`From: Pat Sender <pat@example.net>`,'To: a@receive.example','Subject: Account notice',`Message-ID: <${mid}@example.net>`,`Date: ${new Date().toUTCString()}`,
           'MIME-Version: 1.0',`Content-Type: ${type}; charset=utf-8`,'',body].join('\r\n');
         const take=async(mid:string,body:string,o:{type?:string;scans?:Json}={})=>{
@@ -59632,7 +59655,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         // Already spam by SES: the classifier isn't asked or read.
         const asked=screenAsked.length,read=screenReads.length;
         const known=await screening(0.95,()=>take('screen-known','Confirm your bank password at once.',{scans:{spamVerdict:{status:'FAIL'}}}));
-        assert.deepEqual([known.m.spam,screenAsked.length,screenReads.length],[true,asked,read]);
+        assert.deepEqual([known.m.spam,known.m.verdicts.forwardEligible,screenAsked.length,screenReads.length],[true,false,asked,read]);
         // An outage, an error status, a bad answer or a timeout delivers the message as SES judged it, in one attempt.
         for(const [mid,answer] of [['screen-500',{status:500}],['screen-invalid',7],['screen-hang','hang']] as const){
           const out=await screening(answer,()=>take(mid,'Confirm your bank password at once.'));
@@ -59650,6 +59673,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         // Quarantine policy: a flagged message goes to quarantine/ and stores nothing.
         ok(await local('PATCH','/v1/inbound/policy',{spam:'quarantine'},'live'));
         try{
+          const gray=await take('screen-gray','Your order shipped today.',{scans:{spamVerdict:{status:'GRAY'},dmarcVerdict:{status:'PASS'}}});
+          assert.deepEqual([gray.receipt.status,gray.m.spam,gray.m.verdicts.spam,gray.m.verdicts.forwardEligible],['processed',false,'GRAY',true]);
           const held=await screening(0.95,()=>take('screen-quarantined','Confirm your bank password at once.'));
           assert.deepEqual([held.m,held.receipt,quarantined.includes('quarantine/screen-quarantined')],[undefined,{status:'failed',error:'MAILBOX_SPAM_QUARANTINED'},true]);
           const down=await screening({status:503},()=>take('screen-quarantine-down','Confirm your bank password at once.'));
@@ -61256,8 +61281,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal((await rawFetch(new Request(`${PUBLIC_ORIGIN}/v1/forwarding/confirm/${token}`,{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded',origin:PUBLIC_ORIGIN},body:'choice=allow'}))).status,200);
         return (await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key=$2 AND type='forward' AND verified",[wid,name])).rows[0].id as string;
       };
-      const receive=async(mid:string,to:string[],mime:string|Buffer,at?:string)=>{
-        raw.set(mid,Buffer.from(mime));await submit(mid,to,'Mail',cleanScans,at);await run('mailbox.ingest',{sesMessageId:mid});await expandFixtureOutbox(runtime,wid);
+      const receive=async(mid:string,to:string[],mime:string|Buffer,at?:string,scans:Json=cleanScans)=>{
+        raw.set(mid,Buffer.from(mime));await submit(mid,to,'Mail',scans,at);await run('mailbox.ingest',{sesMessageId:mid});await expandFixtureOutbox(runtime,wid);
         return (await db.query('SELECT * FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];
       };
       const forwardDelivery=async(hookId:string,messageId:string)=>{
@@ -61282,7 +61307,10 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await route('whole@receive.example',['forward:whole'],'whole');
         assert.deepEqual((await call('GET','/v1/routing/routes/whole')).to,[hookId]);
         assert.deepEqual((await call('GET','/v1/routing?format=config')).routes.find((r:Json)=>r.key==='whole').to,['forward:whole']);
-        assert.deepEqual((await call('POST','/v1/routing/test',{envelope:{to:['whole@receive.example']},verdicts:{spam:'PASS',dmarc:'PASS'}})).recipients[0].webhooks,[hookId]);
+        for(const spam of ['PASS','GRAY']){
+          const preview=(await call('POST','/v1/routing/test',{envelope:{to:['whole@receive.example']},verdicts:{spam,dmarc:'PASS'}})).recipients[0];
+          assert.deepEqual([preview.junk,preview.webhooks],[false,[hookId]],spam);
+        }
         const row=(await call('GET','/v1/inbound/overview?q=whole')).routes.data.find((r:Json)=>r.match==='whole@receive.example');
         assert.deepEqual(row.to.map((x:Json)=>[x.type,x.name,x.status]),[['forward','whole','ready']]);
         assert.match((await call('GET','/v1/endpoints/whole')).nextStep,/forward:whole/);
@@ -61293,7 +61321,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           '--a','Content-Type: text/plain; charset=utf-8','','Hello team, the report is attached.','--a','Content-Type: text/html; charset=utf-8','',html,'--a--',
           '--r','Content-Type: image/png','Content-Transfer-Encoding: base64','Content-ID: <logo@example.org>','Content-Disposition: inline; filename="logo.png"','',png.toString('base64'),'--r--',
           '--m','Content-Type: application/pdf','Content-Transfer-Encoding: base64','Content-Disposition: attachment; filename="report.pdf"','',pdf.toString('base64'),'--m--',''].join('\r\n');
-        const m=await receive('fwd-whole',['whole@receive.example'],mime);
+        const m=await receive('fwd-whole',['whole@receive.example'],mime,undefined,{...cleanScans,spamVerdict:{status:'GRAY'},dmarcVerdict:{status:'PASS'}});
         assert.equal(m.verdicts.forwardEligible,true);assert.equal(m.attachment_count,2);
         // One delivery record, routed like a route webhook's, and one forward for the message.
         assert.deepEqual(await forwardDelivery(hookId,m.id),{status:'delivered',last_error:null,routed:true});
