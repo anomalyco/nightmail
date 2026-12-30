@@ -1,0 +1,157 @@
+/// Wave 3: Staff Support inbox (`/support`, `/support/:id`) and Agent feedback (`/operator/feedback`).
+namespace nm.ui
+
+pub fn draw_support_inbox_v3(s: State, feedback: bool, mut v: web.View<Msg>) {
+    let base = if feedback { "/operator/feedback" } else { "/support" }
+    page_header(mut v, if feedback { "Agent feedback" } else { "Support" }) { v =>
+        seg_tabs(mut v, "View", s.w3.sup_view, [("needs_you", "Needs you"), ("all", "All")]) { vw => .W3(.SupView(vw.clone())) }
+    }
+    v.div(class: "ui-search") { v =>
+        v.attr("style", "max-width:320px;margin-bottom:12px")
+        ic(mut v, "search", "sm")
+        v.field("sup-q", "Search conversations", s.w3.sup_q, kind: .Search, class: "ui-input", placeholder: "Search conversations") { move q => .W3(.SupQuery(move q)) }
+    }
+    if s.support_st is .Loading && s.support_convs.is_empty() {
+        table_skeleton(mut v, [("Conversation", ""), ("Status", "110px"), ("Channel", "120px"), ("Updated", "140px")], 5u64)
+        return
+    }
+    if s.support_st is .Failed {
+        alert_box(mut v, "warn", "Support inbox unavailable", s.support_err)
+        return
+    }
+    if s.support_convs.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, if feedback { "No feedback reports" } else { "No conversations" }) }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table ui-table--two-line") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Conversation") }
+                    v.el("th") { v => v.attr("style", "width:110px"); v.text("Status") }
+                    v.el("th") { v => v.attr("style", "width:120px"); v.text("Channel") }
+                    v.el("th") { v => v.attr("style", "width:140px"); v.text("Updated") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.support_convs.len() {
+                    let c = s.support_convs[i]
+                    let href = "${base}/${url_encode(c.id)}"
+                    v.el("tr", key: c.id, class: "is-link") { v =>
+                        v.on_click(.Go(href.clone()))
+                        v.el("td") { v =>
+                            v.attr("data-slot", "title")
+                            v.div(class: "cell-stack") { v =>
+                                v.link(href, class: "cell-link") { v => v.text(c.subject) }
+                                if !c.requester.is_empty() {
+                                    v.span(class: "cell-sub") { v => private_addr(mut v, c.requester, s.privacy) }
+                                }
+                            }
+                        }
+                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, c.status) }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_label(c.channel)) }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "value"); v.text(fmt_datetime(c.updated_at)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_support_detail(s: State, id: str, feedback: bool, mut v: web.View<Msg>) {
+    back_link(mut v, if feedback { "/operator/feedback" } else { "/support" }, if feedback { "Feedback" } else { "Support" })
+    if s.w3.sup_detail_st is .Loading {
+        page_header_plain(mut v, "Loading conversation…")
+        return
+    }
+    if s.w3.sup_detail_st is .Failed { error_state(mut v, "Could not load conversation."); return }
+    let d = s.w3.sup_detail
+    let paused = d.agent_state == "paused"
+    page_header(mut v, d.subject) { v =>
+        status_badge(mut v, d.status)
+        btn(mut v, "sp-ag", if paused { "Resume agent" } else { "Pause agent" }, .W3(.SupAct(id.clone(), if paused { "resume" } else { "pause" })))
+        btn(mut v, "sp-wk", "Wake", .W3(.SupAct(id.clone(), "wake")), "ui-btn--ghost")
+        btn(mut v, "sp-res", "Resolve", .W3(.SupAct(id.clone(), "resolve")))
+        btn(mut v, "sp-done", "Mark done", .W3(.SupAct(id.clone(), "done")), "ui-btn--primary")
+    }
+
+    v.div(class: "detail-grid") { v =>
+        v.div(class: "stack stack--md") { v =>
+            if !d.brief.is_empty() { alert_box(mut v, "info", "Summary", d.brief) }
+            for i in 0..d.messages.len() {
+                let m = d.messages[i]
+                let is_note = m.kind == "note" || m.author == "note"
+                let is_held = !m.held_reason.is_empty() && m.draft_outcome.is_empty()
+                let mid = m.id.clone()
+                v.div(class: "ui-card") { v =>
+                    if is_note { v.attr("style", "background:var(--color-note-bg)") }
+                    v.div(class: "cluster cluster--between") { v =>
+                        v.div(class: "cluster cluster--xs") { v =>
+                            v.span(class: "fw-med") { v =>
+                                v.text(if !m.staff_name.is_empty() { m.staff_name } else { fmt_label(m.author) })
+                            }
+                            if is_note { badge(mut v, "Internal note", "warn") }
+                            if is_held { badge(mut v, "Held draft", "warn") }
+                        }
+                        v.span(class: "faint mono") { v => v.text(fmt_datetime(m.at)) }
+                    }
+                    v.p(class: "break") { v => v.attr("style", "white-space:pre-wrap"); v.text(m.text) }
+                    if is_held {
+                        v.div(class: "cluster") { v =>
+                            btn(mut v, "ds-${mid}", "Send draft", .W3(.SupDraft(id.clone(), mid.clone(), true)), "ui-btn--primary ui-btn--sm")
+                            btn(mut v, "dd-${mid}", "Discard", .W3(.SupDraft(id.clone(), mid.clone(), false)), "ui-btn--sm")
+                        }
+                    }
+                }
+            }
+
+            // Reply / internal note composer
+            v.div(class: "ui-card ui-card--lg") { v =>
+                if s.w3.sup_note_mode { v.attr("style", "background:var(--color-note-bg)") }
+                seg_tabs(mut v, "Composer mode", if s.w3.sup_note_mode { "note" } else { "reply" }, [
+                    ("reply", "Reply"),
+                    ("note", "Internal note"),
+                ]) { m => .W3(.SupNoteMode(m == "note")) }
+                v.field("sup-rep", "Message", s.w3.sup_reply, kind: .Area, class: "ui-textarea",
+                    placeholder: if s.w3.sup_note_mode { "Internal note (staff only)…" } else { "Reply to customer…" }) { move x => .W3(.SupReplyText(move x)) }
+                v.div(class: "cluster cluster--between") { v =>
+                    v.span(class: "faint") { v =>
+                        v.text(if s.w3.sup_note_mode { "Never shown to the customer or agent." } else { "Replying pauses the support agent." })
+                    }
+                    btn(mut v, "sup-send", if s.w3.sup_note_mode { "Add note" } else { "Send reply" }, .W3(.SupSend(id.clone())), "ui-btn--primary")
+                }
+            }
+        }
+
+        v.aside(class: "stack stack--md") { v =>
+            v.div(class: "ui-card") { v =>
+                v.el("dl", class: "ui-dl") { v =>
+                    v.el("dt") { v => v.text("Channel") }
+                    v.el("dd") { v => v.text(fmt_label(d.channel)) }
+                    v.el("dt") { v => v.text("Agent") }
+                    v.el("dd") { v => status_badge(mut v, d.agent_state) }
+                    if !d.customer_email.is_empty() {
+                        v.el("dt") { v => v.text("Customer") }
+                        v.el("dd") { v => private_addr(mut v, d.customer_email, s.privacy, true) }
+                    }
+                    if !d.workspace_id.is_empty() {
+                        v.el("dt") { v => v.text("Workspace") }
+                        v.el("dd") { v =>
+                            v.link("/operator/workspaces/${url_encode(d.workspace_id)}", class: "link-u") { v =>
+                                v.text(if d.workspace_name.is_empty() { d.workspace_id } else { d.workspace_name })
+                            }
+                        }
+                    }
+                    if !d.ticket_id.is_empty() {
+                        v.el("dt") { v => v.text("Ticket") }
+                        v.el("dd", class: "mono") { v => v.text(d.ticket_id) }
+                    }
+                }
+            }
+            v.div(class: "cluster") { v =>
+                btn(mut v, "sp-unr", "Mark unread", .W3(.SupAct(id.clone(), "unread")), "ui-btn--sm")
+                btn(mut v, "sp-und", "Undo done", .W3(.SupAct(id.clone(), "undo_done")), "ui-btn--sm")
+            }
+        }
+    }
+}

@@ -1,0 +1,413 @@
+/// Tier 0/1 Documentation generator (0 B WASM):
+///   - `/docs.html` (Tier 1): quickstart tabs, 12 guides, tag-group `Tap.Tab` filter across all 269 ops
+///   - `/docs/<guide>.html` (Tier 0, 0 B JS!) + `/docs/<guide>.md` for all 12 `GUIDE_INDEX` guides
+///   - `/docs/api/<operationId>.html` (Tier 1, 0 B WASM) for every OpenAPI operation with params,
+///     `$ref`-resolved request body fields, responses, and copyable cURL example.
+namespace nm.site
+
+priv struct OpParam {
+    pub name: str
+    pub where_: str
+    pub ptype: str
+    pub required: bool
+    pub desc: str
+}
+
+priv struct OpField {
+    pub name: str
+    pub ftype: str
+    pub desc: str
+}
+
+priv struct OpResp {
+    pub code: str
+    pub desc: str
+}
+
+priv struct ApiOp {
+    pub method: str
+    pub path: str
+    pub id: str
+    pub summary: str
+    pub desc: str
+    pub group: str
+    pub params: Vec<OpParam>
+    pub body_fields: Vec<OpField>
+    pub responses: Vec<OpResp>
+}
+
+priv fn op_group(path: str) -> str {
+    if path.starts_with("/v1/emails") || path.starts_with("/v1/attachments") || path.starts_with("/v1/senders") { "sending" }
+    else if path.starts_with("/v1/inbound") || path.starts_with("/v1/inboxes") || path.starts_with("/v1/rules") || path.starts_with("/v1/routing") || path.starts_with("/v1/endpoints") { "receiving" }
+    else if path.starts_with("/v1/contacts") || path.starts_with("/v1/lists") || path.starts_with("/v1/segments") || path.starts_with("/v1/topics") || path.starts_with("/v1/suppressions") || path.starts_with("/v1/contact-imports") || path.starts_with("/v1/audience") { "audience" }
+    else if path.starts_with("/v1/campaigns") || path.starts_with("/v1/templates") || path.starts_with("/v1/template-assets") || path.starts_with("/v1/newsletters") { "campaigns" }
+    else if path.starts_with("/v1/domains") || path.starts_with("/v1/api-keys") || path.starts_with("/v1/agent") || path.starts_with("/v1/app-passwords") || path.starts_with("/v1/webhooks") { "infra" }
+    else { "workspace" }
+}
+
+priv fn schema_type_str(sc: std.json.Cursor) -> str {
+    let t = sc.str_or("type", "") ?? ""
+    if !t.is_empty() { return t }
+    let rf = sc.str_or("$$ref", "") ?? ""
+    if !rf.is_empty() {
+        let parts = rf.split("/")
+        if !parts.is_empty() { return parts[parts.len() - 1u64].clone() }
+    }
+    "value"
+}
+
+priv fn extract_props(sc: std.json.Cursor, schemas_opt: Option<std.json.Cursor>) -> Vec<OpField> {
+    let out: Vec<OpField> = []
+    let target = sc
+    let rf = sc.str_or("$$ref", "") ?? ""
+    if !rf.is_empty() {
+        let parts = rf.split("/")
+        if !parts.is_empty() {
+            let name = parts[parts.len() - 1u64].clone()
+            if schemas_opt is .Some(sm) {
+                if (sm.opt_field(name) ?? .None) is .Some(resolved) { target = resolved }
+            }
+        }
+    }
+    let .Some(props) = (target.opt_field("properties") ?? .None) else { return out }
+    let cur = props
+    while out.len() < 32u64 {
+        let .Some(f) = (cur.next_field() ?? .None) else { break }
+        let k = f.key_str() ?? ""
+        if k.is_empty() { continue }
+        out.push(OpField {
+            name: k,
+            ftype: schema_type_str(f.value),
+            desc: f.value.str_or("description", "") ?? "",
+        })
+    }
+    out
+}
+
+priv fn parse_openapi_ops(bytes: [u8]) -> Vec<ApiOp> {
+    let out: Vec<ApiOp> = []
+    let root = std.json.Cursor.new(bytes)
+    let schemas_opt: Option<std.json.Cursor> = if (root.opt_field("components") ?? .None) is .Some(comp) {
+        comp.opt_field("schemas") ?? .None
+    } else { .None }
+    let .Some(paths) = (root.opt_field("paths") ?? .None) else { return out }
+    let cur = paths
+    let methods: [str; 5] = ["get", "post", "put", "patch", "delete"]
+    let upper: [str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"]
+    while true {
+        let .Some(pf) = (cur.next_field() ?? .None) else { break }
+        let p = pf.key_str() ?? ""
+        if p.is_empty() { continue }
+        for m in 0..5u64 {
+            let .Some(op) = (pf.value.opt_field(methods[m]) ?? .None) else { continue }
+            let params: Vec<OpParam> = []
+            if (op.opt_field("parameters") ?? .None) is .Some(pa) {
+                let pc = pa
+                while true {
+                    let .Some(el) = (pc.next_elem() ?? .None) else { break }
+                    let pt = if (el.opt_field("schema") ?? .None) is .Some(sc) { schema_type_str(sc) } else { "string" }
+                    params.push(OpParam {
+                        name: el.str_or("name", "") ?? "",
+                        where_: el.str_or("in", "query") ?? "query",
+                        ptype: pt,
+                        required: el.bool_or("required", false) ?? false,
+                        desc: el.str_or("description", "") ?? "",
+                    })
+                }
+            }
+            let body_fields: Vec<OpField> = []
+            if (op.opt_field("requestBody") ?? .None) is .Some(rb) {
+                if (rb.opt_field("content") ?? .None) is .Some(ct) {
+                    if (ct.opt_field("application/json") ?? .None) is .Some(aj) {
+                        if (aj.opt_field("schema") ?? .None) is .Some(sc) {
+                            body_fields = extract_props(sc, schemas_opt)
+                        }
+                    }
+                }
+            }
+            let responses: Vec<OpResp> = []
+            if (op.opt_field("responses") ?? .None) is .Some(rs) {
+                let rc = rs
+                while true {
+                    let .Some(rf) = (rc.next_field() ?? .None) else { break }
+                    let code = rf.key_str() ?? ""
+                    if !code.is_empty() {
+                        responses.push(OpResp { code, desc: rf.value.str_or("description", "") ?? "" })
+                    }
+                }
+            }
+            out.push(ApiOp {
+                method: upper[m].clone(),
+                path: p.clone(),
+                id: op.str_or("operationId", "") ?? "",
+                summary: op.str_or("summary", "") ?? "",
+                desc: op.str_or("description", "") ?? "",
+                group: op_group(p),
+                params: move params,
+                body_fields: move body_fields,
+                responses: move responses,
+            })
+        }
+    }
+    out
+}
+
+priv fn draw_op_list(mut v: web.View<()>, ops: [ApiOp], filter: str) {
+    v.div(class: "ui-table-wrap") { v =>
+        for i in 0..ops.len() {
+            let op = ops[i]
+            if filter != "all" && op.group != filter { continue }
+            let href = if op.id.is_empty() { "#reference" } else { "/docs/api/${op.id}" }
+            let mcls = "op-method op-method--${op.method}"
+            v.link(href, class: "op-row") { v =>
+                v.span(class: mcls) { v => v.text(op.method) }
+                v.code(class: "break") { v => v.text(op.path) }
+                v.span(class: "muted trunc") { v => v.text(if op.summary.is_empty() { op.id } else { op.summary }) }
+            }
+        }
+    }
+}
+
+pub fn add_docs_pages(mut site: web.build.Site, css_url: str, repo_root: str) needs { std.sys.Fs } {
+    let guides: [(str, str, str); 12] = [
+        ("receiving", "Receiving", "Addresses, routes, rules and endpoints for incoming mail."),
+        ("rules", "Rules and AI decisions", "Post, forward, junk and label mail with scripts or AI decisions."),
+        ("topics", "Topics and unsubscribes", "Let recipients opt out of one marketing topic and keep the rest."),
+        ("endpoints", "Endpoints and routes", "Slack, Discord, webhook and forward targets; routes vs rules."),
+        ("inboxes", "Agent inboxes", "Expiring, sandbox or persistent addresses for agents and tests."),
+        ("mcp", "Connect an agent (MCP)", "Hosted MCP server for OpenCode, Claude Code, Codex, Cursor and ChatGPT."),
+        ("keys", "Keys and tokens", "API keys, SMTP logins, agent tokens and app passwords."),
+        ("agent-setup", "Give a coding agent its own key", "Request a workspace API key via prompt token or device code."),
+        ("built-in-domain", "Send from the built-in domain", "Limits, allowed recipients and refusals on the starter domain."),
+        ("webhook-signatures", "Verify webhook signatures", "Standard Webhooks headers, signing secret and verification."),
+        ("email-events", "Email events and suppressions", "Webhook event payloads, send matching and suppressions."),
+        ("migrate-from-inbound", "Migrate from inbound.new", "Move domains, addresses, webhooks, forwards and IMAP mail."),
+    ]
+
+    // 1. 12 Guide pages (Tier 0: 0 B JS, 0 B WASM!) + .md twins
+    for i in 0..12u64 {
+        let (slug, title, summary) = guides[i]
+        let md = std.sys.Fs.read_text("${repo_root}/docs/${slug}.md") ?? "# ${title}\n\n${summary}\n"
+        site.add_raw("docs/${slug}.md", md)
+        let html = md_to_html(md)
+        let ft = "${title} · Docs · nightmail"
+        let h = pub_head(ft, summary, css_url)
+        site.add_page("/docs/${slug}.html", h) { v =>
+            pub_chrome(mut v, "docs", true) { v =>
+                v.div(class: "stack stack--md") { v =>
+                    v.div(class: "cluster cluster--between") { v =>
+                        v.link("/docs", class: "ui-back") { v => v.text("← Docs") }
+                        v.link("/docs/${slug}.md", class: "faint mono") { v => v.text("Markdown ↗") }
+                    }
+                    v.el("article", class: "prose") { v => v.html(web.Html.trusted(html)) }
+                }
+            }
+        }
+    }
+
+    // 2. Parse OpenAPI and emit 269 per-operation pages (Tier 1: blood-tap only, 0 B WASM)
+    let raw = std.sys.Fs.read("${repo_root}/api/openapi.json") ?? []
+    let ops = parse_openapi_ops(raw)
+    for i in 0..ops.len() {
+        let op = ops[i]
+        if op.id.is_empty() { continue }
+        let ft = "${op.id} · API · nightmail"
+        let fd = if !op.summary.is_empty() { op.summary.clone() } else { "${op.method} ${op.path}" }
+        let h = pub_head(ft, fd, css_url)
+        let curl = if op.method == "GET" || op.method == "DELETE" {
+            "curl -X ${op.method} \"https://nightmail.dev${op.path}\" \\\n  -H \"Authorization: Bearer nm_...\""
+        } else {
+            "curl -X ${op.method} \"https://nightmail.dev${op.path}\" \\\n  -H \"Authorization: Bearer nm_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{}'"
+        }
+        site.add_page("/docs/api/${op.id}.html", h) { v =>
+            pub_chrome(mut v, "docs", true) { v =>
+                v.div(class: "stack stack--lg") { v =>
+                    v.link("/docs#reference", class: "ui-back") { v => v.text("← API reference") }
+                    v.div(class: "stack stack--sm") { v =>
+                        v.div(class: "cluster") { v =>
+                            let mcls = "op-method op-method--${op.method}"
+                            v.span(class: mcls) { v => v.text(op.method) }
+                            v.code(class: "break") { v => v.text(op.path) }
+                        }
+                        v.h1(class: "pub-h1") { v => v.text(if op.summary.is_empty() { op.id } else { op.summary }) }
+                        if !op.summary.is_empty() { v.span(class: "faint mono") { v => v.text(op.id) } }
+                        if !op.desc.is_empty() {
+                            if op.desc.len() > 360u64 {
+                                let cut = op.desc.find_from(". ", 80u64) ?? 0u64
+                                let lead_end = if cut > 0u64 && cut < 340u64 { cut + 1u64 } else { 0u64 }
+                                if lead_end > 0u64 && op.desc.is_char_boundary(lead_end) {
+                                    let lead = op.desc[0u64..lead_end].clone()
+                                    let rest = op.desc[lead_end..op.desc.len()].trim()
+                                    v.p(class: "muted") { v => v.text(lead) }
+                                    if !rest.is_empty() {
+                                        v.el("details", class: "stack stack--xs") { v =>
+                                            v.el("summary", class: "muted link-u") { v => v.attr("style", "cursor:pointer;width:fit-content"); v.text("Full behavior and limits") }
+                                            v.p(class: "muted") { v => v.attr("style", "line-height:1.6;margin-top:8px"); v.text(rest) }
+                                        }
+                                    }
+                                } else {
+                                    v.el("details", class: "stack stack--xs") { v =>
+                                        v.el("summary", class: "muted link-u") { v => v.attr("style", "cursor:pointer;width:fit-content"); v.text("Behavior and limits") }
+                                        v.p(class: "muted") { v => v.attr("style", "line-height:1.6;margin-top:8px"); v.text(op.desc) }
+                                    }
+                                }
+                            } else {
+                                v.p(class: "muted") { v => v.text(op.desc) }
+                            }
+                        }
+                    }
+                    v.div(class: "stack stack--xs") { v =>
+                        v.pre(class: "ui-pre") { v => v.text(curl) }
+                        v.div { v => pub_copy_btn(mut v, curl, "Copy cURL") }
+                    }
+                    if !op.params.is_empty() {
+                        v.section(class: "stack stack--sm") { v =>
+                            v.h2(class: "ui-section-header__title") { v => v.text("Parameters") }
+                            v.div(class: "ui-table-wrap") { v =>
+                                v.el("table", class: "ui-table") { v =>
+                                    v.el("thead") { v => v.el("tr") { v =>
+                                        v.el("th") { v => v.attr("style", "width:160px"); v.text("Name") }
+                                        v.el("th") { v => v.attr("style", "width:100px"); v.text("In / Type") }
+                                        v.el("th") { v => v.text("Description") }
+                                    } }
+                                    v.el("tbody") { v =>
+                                        for p in 0..op.params.len() {
+                                            let pm = op.params[p]
+                                            v.el("tr") { v =>
+                                                v.el("td", class: "mono") { v => v.text(if pm.required { "${pm.name} *" } else { pm.name }) }
+                                                v.el("td", class: "muted") { v => v.text("${pm.where_} · ${pm.ptype}") }
+                                                v.el("td", class: "cell-wrap muted") { v => v.text(pm.desc) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !op.body_fields.is_empty() {
+                        v.section(class: "stack stack--sm") { v =>
+                            v.h2(class: "ui-section-header__title") { v => v.text("Request body (JSON)") }
+                            v.div(class: "ui-table-wrap") { v =>
+                                v.el("table", class: "ui-table") { v =>
+                                    v.el("thead") { v => v.el("tr") { v =>
+                                        v.el("th") { v => v.attr("style", "width:170px"); v.text("Field") }
+                                        v.el("th") { v => v.attr("style", "width:110px"); v.text("Type") }
+                                        v.el("th") { v => v.text("Description") }
+                                    } }
+                                    v.el("tbody") { v =>
+                                        for f in 0..op.body_fields.len() {
+                                            let fl = op.body_fields[f]
+                                            v.el("tr") { v =>
+                                                v.el("td", class: "mono") { v => v.text(fl.name) }
+                                                v.el("td", class: "mono muted") { v => v.text(fl.ftype) }
+                                                v.el("td", class: "cell-wrap muted") { v => v.text(fl.desc) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !op.responses.is_empty() {
+                        v.section(class: "stack stack--sm") { v =>
+                            v.h2(class: "ui-section-header__title") { v => v.text("Responses") }
+                            v.div(class: "ui-table-wrap") { v =>
+                                for r in 0..op.responses.len() {
+                                    let rp = op.responses[r]
+                                    v.div(class: "op-row") { v =>
+                                        v.code { v => v.text(rp.code) }
+                                        v.span(class: "muted") { v => v.text(rp.desc) }
+                                        v.span { _v => }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. /docs.html index (Tier 1: quickstart tabs + 12 guides + tag-group filter tabs, 0 B WASM)
+    let h = pub_head("Docs · nightmail", "Nightmail API quickstart, guides, MCP setup, and full endpoint reference.", css_url)
+    let curl_snip = "curl -X POST https://nightmail.dev/v1/emails/send \\\n  -H \"Authorization: Bearer nm_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"from\":\"hello@example.com\",\"to\":\"you@example.com\",\"subject\":\"Hello\",\"text\":\"Sent from Nightmail.\"}'"
+    let ts_snip = "import { Nightmail } from '@nightmail/sdk'\n\nconst nm = new Nightmail({ apiKey: process.env.NIGHTMAIL_API_KEY })\nawait nm.emails.send({\n  from: 'hello@example.com',\n  to: 'you@example.com',\n  subject: 'Hello',\n  text: 'Sent from Nightmail.',\n})"
+    let mcp_snip = "{\n  \"mcp\": {\n    \"nightmail\": { \"type\": \"remote\", \"url\": \"https://nightmail.dev/mcp\" }\n  }\n}"
+    let smtp_snip = "SMTP_HOST=smtp.nightmail.dev\nSMTP_PORT=465\nSMTP_USER=apikey\nSMTP_PASS=nm_..."
+
+    site.add_page("/docs.html", h) { v =>
+        pub_chrome(mut v, "docs", false) { v =>
+            v.div(class: "docs-grid") { v =>
+                v.nav(class: "docs-toc", label: "On this page") { v =>
+                    v.link("#quickstart") { v => v.text("Quickstart") }
+                    v.link("#guides") { v => v.text("Guides (12)") }
+                    v.link("#reference") { v => v.text("API reference (${ops.len()})") }
+                    v.link("/openapi.json") { v => v.text("openapi.json ↗") }
+                    v.link("/docs.md") { v => v.text("docs.md ↗") }
+                }
+                v.div(class: "stack stack--xl") { v =>
+                    v.section(id: "quickstart", class: "stack stack--md") { v =>
+                        v.h1(class: "pub-h1") { v => v.text("Documentation") }
+                        v.p(class: "pub-lead") { v => v.text("Send and receive email over HTTP, SMTP/IMAP, or MCP.") }
+                        v.div(class: "ui-tabs", role: "tablist", label: "Language") { v =>
+                            let langs: [(str, str, bool); 4] = [("curl", "cURL", true), ("ts", "TypeScript", false), ("mcp", "MCP", false), ("smtp", "SMTP", false)]
+                            for i in 0..4u64 {
+                                let (id, lbl, sel) = langs[i]
+                                v.el("button", class: "ui-tab") { v =>
+                                    v.attr("type", "button")
+                                    v.tap(.Tab { group: "qs", panel: id.clone(), selected: sel })
+                                    v.text(lbl)
+                                }
+                            }
+                        }
+                        code_panel(mut v, "qs", "curl", true, curl_snip)
+                        code_panel(mut v, "qs", "ts", false, ts_snip)
+                        code_panel(mut v, "qs", "mcp", false, mcp_snip)
+                        code_panel(mut v, "qs", "smtp", false, smtp_snip)
+                    }
+
+                    v.section(id: "guides", class: "stack stack--md") { v =>
+                        v.h2(class: "ui-page-header__title") { v => v.text("Guides") }
+                        v.div(class: "grid-3") { v =>
+                            for i in 0..12u64 {
+                                let (slug, title, summary) = guides[i]
+                                v.link("/docs/${slug}", class: "ui-card") { v =>
+                                    v.span(class: "fw-med") { v => v.text(title) }
+                                    v.span(class: "muted") { v => v.text(summary) }
+                                }
+                            }
+                        }
+                    }
+
+                    v.section(id: "reference", class: "stack stack--md") { v =>
+                        v.h2(class: "ui-page-header__title") { v => v.text("API reference (${ops.len()} operations)") }
+                        let grps: [(str, str, bool); 7] = [
+                            ("all", "All", true), ("sending", "Sending", false), ("receiving", "Receiving", false),
+                            ("audience", "Audience", false), ("campaigns", "Campaigns", false),
+                            ("infra", "Domains & keys", false), ("workspace", "Workspace", false),
+                        ]
+                        v.div(class: "ui-tabs", role: "tablist", label: "Filter endpoints") { v =>
+                            v.attr("style", "flex-wrap:wrap;height:auto")
+                            for i in 0..7u64 {
+                                let (id, lbl, sel) = grps[i]
+                                v.el("button", class: "ui-tab") { v =>
+                                    v.attr("type", "button")
+                                    v.tap(.Tab { group: "opg", panel: id.clone(), selected: sel })
+                                    v.text(lbl)
+                                }
+                            }
+                        }
+                        for i in 0..7u64 {
+                            let (id, _lbl, sel) = grps[i]
+                            v.div(role: "tabpanel", hidden: !sel) { v =>
+                                v.attr("data-bw-panel-group", "opg")
+                                v.attr("data-bw-panel-id", id)
+                                draw_op_list(mut v, ops, id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

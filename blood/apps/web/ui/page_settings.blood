@@ -1,19 +1,23 @@
-/// Wave 2: Settings — Console's 640px centered column with 180px SubNav hanging to the left.
-/// Sections: General, Members, Webhooks (+ detail/deliveries), Activity, Billing, Account.
+/// Wave 2+3: Settings — Console's 640px centered column with 180px SubNav hanging to the left.
+/// General (+ deletion request/cancel), Members (+ role/remove), Sending (connection/BYO-AWS/regions),
+/// Webhooks (+ pause/reveal/rotate/test/retry), Activity, Billing (+ top-up/auto-recharge/ledger/payments),
+/// Account (+ connected MCP agents, create workspace), and `/settings/mcp/:id`.
 namespace nm.ui
 
 pub fn draw_settings(s: State, sec: str, mut v: web.View<Msg>) {
     v.div(class: "settings-layout") { v =>
         v.nav(class: "subnav", label: "Settings sections") { v =>
             sub_link(mut v, "/settings", "General", sec == "general" || sec.is_empty(), 0u64)
-            sub_link(mut v, "/settings?section=members", "Members", sec == "members", 0u64)
-            sub_link(mut v, "/settings?section=webhooks", "Webhooks", sec == "webhooks", 0u64)
-            sub_link(mut v, "/settings?section=activity", "Activity", sec == "activity", 0u64)
-            sub_link(mut v, "/settings?section=billing", "Billing", sec == "billing", 0u64)
-            sub_link(mut v, "/settings?section=account", "Account", sec == "account", 0u64)
+            sub_link(mut v, "/settings/members", "Members", sec == "members", 0u64)
+            sub_link(mut v, "/settings/sending", "Sending", sec == "sending", 0u64)
+            sub_link(mut v, "/settings/webhooks", "Webhooks", sec == "webhooks", 0u64)
+            sub_link(mut v, "/settings/activity", "Activity", sec == "activity", 0u64)
+            sub_link(mut v, "/settings/billing", "Billing", sec == "billing", 0u64)
+            sub_link(mut v, "/settings/account", "Account", sec == "account", 0u64)
         }
         v.div(class: "settings-col stack stack--lg") { v =>
             if sec == "members" { draw_members(s, mut v) }
+            else if sec == "sending" { draw_sending(s, mut v) }
             else if sec == "webhooks" { draw_webhooks(s, mut v) }
             else if sec == "activity" { draw_activity(s, mut v) }
             else if sec == "billing" { draw_billing(s, mut v) }
@@ -29,9 +33,7 @@ priv fn draw_general(s: State, mut v: web.View<Msg>) {
         field_input(mut v, "ws-nm", "Workspace name", s.ws_name_draft, "Northwind", .Text, "") { move x => .WsName(move x) }
         field_input(mut v, "ws-pa", "Postal address", s.ws_postal_draft, "120 Harbor St, Portland, OR 97209", .Area,
             "Included in the footer of every marketing campaign.") { move x => .WsPostal(move x) }
-        v.div { v =>
-            btn(mut v, "ws-save", "Save changes", .SaveWsSettings, "ui-btn--primary")
-        }
+        v.div { v => btn(mut v, "ws-save", "Save changes", .SaveWsSettings, "ui-btn--primary") }
     }
     v.div(class: "ui-card") { v =>
         v.el("dl", class: "ui-dl") { v =>
@@ -41,24 +43,121 @@ priv fn draw_general(s: State, mut v: web.View<Msg>) {
             v.el("dd") { v => v.text(if s.me.conn_kind.is_empty() { "—" } else { "${fmt_label(s.me.conn_kind)} · ${s.me.conn_region}" }) }
         }
     }
+    if s.me.multi_tenant && s.me.role == "owner" {
+        v.section(class: "ui-card ui-card--danger") { v =>
+            section_header(mut v, "Delete workspace", false) { _v => }
+            if s.w3.deletion.requested {
+                v.p(class: "muted") { v =>
+                    v.text("Deletion requested ${fmt_date(s.w3.deletion.requested_at)}. Cancel to keep this workspace and its data.")
+                }
+                v.div { v => btn(mut v, "ws-del-c", "Cancel deletion request", .W3(.CancelDeletion)) }
+            } else {
+                v.p(class: "muted") { v =>
+                    v.text("Type ${s.me.workspace_name()} to request permanent deletion of this workspace and its mail.")
+                }
+                v.div(class: "cluster cluster--nowrap") { v =>
+                    let ph = s.me.workspace_name()
+                    v.field("ws-del-in", "Confirm workspace name", s.w3.del_confirm, class: "ui-input", placeholder: ph) { move x => .W3(.DelConfirm(move x)) }
+                    btn(mut v, "ws-del-go", "Request deletion", .W3(.RequestDeletion), "ui-btn--danger")
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_sending(s: State, mut v: web.View<Msg>) {
+    page_header_plain(mut v, "Sending")
+    let cn = s.w3.conn
+    v.div(class: "ui-card ui-card--lg") { v =>
+        section_header(mut v, "Connection", false) { v =>
+            if cn.present { status_badge(mut v, cn.state) }
+        }
+        if cn.present {
+            v.el("dl", class: "ui-dl") { v =>
+                v.el("dt") { v => v.text("Mode") }
+                v.el("dd") { v => v.text(if cn.kind == "byo" { "Bring your own AWS SES" } else { "Hosted mail (shared)" }) }
+                v.el("dt") { v => v.text("Region") }
+                v.el("dd", class: "mono") { v => v.text(if cn.aws_region.is_empty() { "—" } else { cn.aws_region }) }
+                v.el("dt") { v => v.text("Tenant") }
+                v.el("dd") { v => status_badge(mut v, if cn.tenant.is_empty() { "ready" } else { cn.tenant }) }
+                if !cn.aws_account_id.is_empty() {
+                    v.el("dt") { v => v.text("AWS account") }
+                    v.el("dd", class: "mono") { v => v.text(cn.aws_account_id) }
+                }
+                if !cn.role_arn.is_empty() {
+                    v.el("dt") { v => v.text("Role ARN") }
+                    v.el("dd", class: "mono break") { v => v.text(cn.role_arn) }
+                }
+            }
+            if cn.kind == "byo" {
+                if !cn.quick_create_url.is_empty() {
+                    v.link(cn.quick_create_url, class: "ui-btn") { v =>
+                        v.attr("target", "_blank"); v.attr("rel", "noopener"); v.text("Open CloudFormation stack ↗")
+                    }
+                }
+                if cn.state == "awaiting_role" || cn.state == "failed" {
+                    v.div(class: "cluster cluster--nowrap") { v =>
+                        v.field("aws-id", "AWS account ID", s.w3.aws_acct_draft, class: "ui-input", placeholder: "123456789012") { move x => .W3(.AwsAcct(move x)) }
+                        btn(mut v, "aws-ver", "Verify role", .W3(.VerifyConnection), "ui-btn--primary")
+                    }
+                }
+                v.div { v => btn(mut v, "aws-disc", "Disconnect AWS", .W3(.DisconnectConnection), "ui-btn--danger ui-btn--sm") }
+            }
+        } else {
+            v.p(class: "muted") { v => v.text("No sending connection configured yet.") }
+        }
+    }
+
+    if !s.w3.regions.is_empty() {
+        v.section(class: "stack stack--sm") { v =>
+            section_header(mut v, "SES regions", false) { _v => }
+            v.div(class: "ui-table-wrap") { v =>
+                v.el("table", class: "ui-table") { v =>
+                    v.el("thead") { v => v.el("tr") { v =>
+                        v.el("th") { v => v.text("Region") }
+                        v.el("th") { v => v.attr("style", "width:160px"); v.text("Status") }
+                        v.el("th", class: "right") { v => v.attr("style", "width:110px") }
+                    } }
+                    v.el("tbody") { v =>
+                        for i in 0..s.w3.regions.len() {
+                            let r = s.w3.regions[i]
+                            let rnm = r.name.clone()
+                            v.el("tr", key: rnm) { v =>
+                                v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.text(rnm) }
+                                v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, if r.enabled { r.discovery_status } else { "off" }) }
+                                v.el("td", class: "right") { v =>
+                                    v.attr("data-slot", "value")
+                                    if r.enabled {
+                                        btn(mut v, "pr-${rnm}", "Provision", .W3(.ProvisionRegion(rnm.clone())), "ui-btn--sm")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 priv fn draw_members(s: State, mut v: web.View<Msg>) {
+    let can = s.me.can_admin()
     page_header(mut v, "Members") { v =>
-        btn(mut v, "inv-btn", "Invite member", .OpenModal(.InviteMember), "ui-btn--primary")
+        if can { btn(mut v, "inv-btn", "Invite member", .OpenModal(.InviteMember), "ui-btn--primary") }
     }
     v.div(class: "ui-table-wrap") { v =>
         v.el("table", class: "ui-table ui-table--two-line") { v =>
-            v.el("thead") { v =>
-                v.el("tr") { v =>
-                    v.el("th") { v => v.text("Member") }
-                    v.el("th", class: "right") { v => v.attr("style", "width:100px"); v.text("Role") }
-                }
-            }
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th") { v => v.text("Member") }
+                v.el("th") { v => v.attr("style", "width:120px"); v.text("Role") }
+                v.el("th") { v => v.attr("style", "width:44px") }
+            } }
             v.el("tbody") { v =>
                 for i in 0..s.members.len() {
                     let m = s.members[i]
-                    v.el("tr", key: m.id) { v =>
+                    let mid = m.id.clone()
+                    let is_self = m.email == s.me.email
+                    v.el("tr", key: mid) { v =>
                         v.el("td") { v =>
                             v.attr("data-slot", "title")
                             v.div(class: "cell-stack") { v =>
@@ -66,7 +165,25 @@ priv fn draw_members(s: State, mut v: web.View<Msg>) {
                                 v.span(class: "cell-sub") { v => private_addr(mut v, m.email, s.privacy) }
                             }
                         }
-                        v.el("td", class: "right") { v => v.attr("data-slot", "badge"); badge(mut v, fmt_label(m.role)) }
+                        v.el("td") { v =>
+                            v.attr("data-slot", "badge")
+                            if can && !is_self {
+                                let rk = "mr-${mid}"
+                                select_box(mut v, rk, "Role", m.role, [
+                                    ("member", "Member"), ("admin", "Admin"), ("owner", "Owner"),
+                                ], "104px") { rl => .W3(.SetMemberRole(mid.clone(), rl.clone())) }
+                            } else {
+                                badge(mut v, fmt_label(m.role))
+                            }
+                        }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            if can && !is_self {
+                                row_menu(mut v, s.open_menu, "mb:${mid}", "Member actions") { v =>
+                                    menu_item(mut v, "mbr-${mid}", "trash", "Remove", .W3(.RemoveMember(mid.clone())), true)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -105,17 +222,15 @@ priv fn draw_webhooks(s: State, mut v: web.View<Msg>) {
     }
     v.div(class: "ui-table-wrap") { v =>
         v.el("table", class: "ui-table ui-table--two-line") { v =>
-            v.el("thead") { v =>
-                v.el("tr") { v =>
-                    v.el("th") { v => v.text("Endpoint") }
-                    v.el("th") { v => v.attr("style", "width:100px"); v.text("Status") }
-                    v.el("th") { v => v.attr("style", "width:44px") }
-                }
-            }
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th") { v => v.text("Endpoint") }
+                v.el("th") { v => v.attr("style", "width:100px"); v.text("Status") }
+                v.el("th") { v => v.attr("style", "width:44px") }
+            } }
             v.el("tbody") { v =>
                 for i in 0..s.webhooks.len() {
                     let w = s.webhooks[i]
-                    let wid = w.id.clone(); let wurl = w.url.clone()
+                    let wid = w.id.clone(); let wurl = w.url.clone(); let paused = w.paused
                     let href = "/settings/webhooks/${url_encode(wid)}"
                     v.el("tr", key: wid, class: "is-link") { v =>
                         v.on_click(.Go(href.clone()))
@@ -126,12 +241,14 @@ priv fn draw_webhooks(s: State, mut v: web.View<Msg>) {
                                 v.span(class: "cell-sub") { v => v.text(if w.description.is_empty() { "${w.event_types.len()} events" } else { w.description }) }
                             }
                         }
-                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, if w.paused { "paused" } else { "active" }) }
+                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, if paused { "paused" } else { "active" }) }
                         v.el("td", class: "cell-actions") { v =>
                             v.attr("data-slot", "actions")
                             row_menu(mut v, s.open_menu, "wh:${wid}", "Webhook actions") { v =>
                                 menu_item(mut v, "wht-${wid}", "send", "Send test", .TestWebhook(wid.clone()))
+                                menu_item(mut v, "whs-${wid}", "eye", "Reveal secret", .W3(.RevealWhSecret(wid.clone())))
                                 menu_item(mut v, "whr-${wid}", "refresh-cw", "Rotate secret", .RotateWebhook(wid.clone()))
+                                menu_item(mut v, "whp-${wid}", if paused { "play" } else { "pause" }, if paused { "Resume" } else { "Pause" }, .W3(.ToggleWhPause(wid.clone(), !paused)))
                                 menu_item(mut v, "whd-${wid}", "trash", "Delete", .OpenModal(.ConfirmDelete("webhook", wid.clone(), wurl.clone())), true)
                             }
                         }
@@ -143,10 +260,11 @@ priv fn draw_webhooks(s: State, mut v: web.View<Msg>) {
 }
 
 pub fn draw_webhook_detail(s: State, id: str, mut v: web.View<Msg>) {
-    back_link(mut v, "/settings?section=webhooks", "Webhooks")
-    page_header(mut v, "Webhook deliveries") { v =>
-        btn(mut v, "whd-test", "Send test", .TestWebhook(id.clone()))
+    back_link(mut v, "/settings/webhooks", "Webhooks")
+    page_header(mut v, "Webhook") { v =>
+        btn(mut v, "whd-sec", "Reveal secret", .W3(.RevealWhSecret(id.clone())))
         btn(mut v, "whd-rot", "Rotate secret", .RotateWebhook(id.clone()))
+        btn(mut v, "whd-test", "Send test", .TestWebhook(id.clone()), "ui-btn--primary")
     }
     if s.wh_deliveries.is_empty() {
         v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No deliveries yet") }
@@ -154,22 +272,26 @@ pub fn draw_webhook_detail(s: State, id: str, mut v: web.View<Msg>) {
     }
     v.div(class: "ui-table-wrap") { v =>
         v.el("table", class: "ui-table") { v =>
-            v.el("thead") { v =>
-                v.el("tr") { v =>
-                    v.el("th") { v => v.text("Event") }
-                    v.el("th") { v => v.attr("style", "width:100px"); v.text("Status") }
-                    v.el("th") { v => v.attr("style", "width:80px"); v.text("HTTP") }
-                    v.el("th") { v => v.attr("style", "width:150px"); v.text("Time") }
-                }
-            }
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th") { v => v.text("Event") }
+                v.el("th") { v => v.attr("style", "width:100px"); v.text("Status") }
+                v.el("th") { v => v.attr("style", "width:80px"); v.text("HTTP") }
+                v.el("th") { v => v.attr("style", "width:150px"); v.text("Time") }
+                v.el("th", class: "right") { v => v.attr("style", "width:80px") }
+            } }
             v.el("tbody") { v =>
                 for i in 0..s.wh_deliveries.len() {
                     let d = s.wh_deliveries[i]
-                    v.el("tr", key: d.id) { v =>
+                    let did = d.id.clone()
+                    v.el("tr", key: did) { v =>
                         v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.text(d.event_type) }
                         v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, d.status) }
                         v.el("td", class: "mono") { v => v.attr("data-slot", "value"); v.text(if d.response_code > 0u64 { "${d.response_code}" } else { "—" }) }
                         v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_datetime(d.created_at)) }
+                        v.el("td", class: "right") { v =>
+                            v.attr("data-slot", "actions")
+                            btn(mut v, "whrt-${did}", "Retry", .W3(.RetryWhDelivery(id.clone(), did.clone())), "ui-btn--sm")
+                        }
                     }
                 }
             }
@@ -179,18 +301,13 @@ pub fn draw_webhook_detail(s: State, id: str, mut v: web.View<Msg>) {
 
 priv fn draw_activity(s: State, mut v: web.View<Msg>) {
     page_header_plain(mut v, "Activity")
-    if s.activity.is_empty() {
-        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No activity yet") }
-        return
-    }
+    if s.activity.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No activity yet") }; return }
     v.div(class: "ui-table-wrap") { v =>
         v.el("table", class: "ui-table ui-table--two-line") { v =>
-            v.el("thead") { v =>
-                v.el("tr") { v =>
-                    v.el("th") { v => v.text("Action") }
-                    v.el("th") { v => v.attr("style", "width:160px"); v.text("Time") }
-                }
-            }
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th") { v => v.text("Action") }
+                v.el("th") { v => v.attr("style", "width:160px"); v.text("Time") }
+            } }
             v.el("tbody") { v =>
                 for i in 0..s.activity.len() {
                     let a = s.activity[i]
@@ -211,7 +328,71 @@ priv fn draw_activity(s: State, mut v: web.View<Msg>) {
 }
 
 priv fn draw_billing(s: State, mut v: web.View<Msg>) {
-    page_header_plain(mut v, "Billing")
+    page_header(mut v, "Billing") { v =>
+        seg_tabs(mut v, "Billing view", s.w3.billing_tab, [
+            ("overview", "Overview"), ("ledger", "Ledger"), ("payments", "Payments"),
+        ]) { t => .W3(.BillingTab(t.clone())) }
+    }
+    if s.w3.billing_tab == "ledger" {
+        if s.w3.ledger.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No ledger entries") }; return }
+        v.div(class: "ui-table-wrap") { v =>
+            v.el("table", class: "ui-table ui-table--two-line") { v =>
+                v.el("thead") { v => v.el("tr") { v =>
+                    v.el("th") { v => v.text("Entry") }
+                    v.el("th", class: "right") { v => v.attr("style", "width:100px"); v.text("Amount") }
+                    v.el("th", class: "right") { v => v.attr("style", "width:100px"); v.text("Balance") }
+                } }
+                v.el("tbody") { v =>
+                    for i in 0..s.w3.ledger.len() {
+                        let e = s.w3.ledger[i]
+                        v.el("tr", key: e.id) { v =>
+                            v.el("td") { v =>
+                                v.attr("data-slot", "title")
+                                v.div(class: "cell-stack") { v =>
+                                    v.span { v => v.text(if e.description.is_empty() { fmt_label(e.kind) } else { e.description }) }
+                                    v.span(class: "cell-sub") { v => v.text(fmt_datetime(e.at)) }
+                                }
+                            }
+                            v.el("td", class: "right tnum") { v => v.attr("data-slot", "value"); v.text(fmt_uc_usd(e.amount_uc)) }
+                            v.el("td", class: "right tnum muted") { v => v.attr("data-slot", "meta"); v.text(fmt_uc_usd(e.balance_after_uc)) }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+    if s.w3.billing_tab == "payments" {
+        if s.w3.payments.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No payments yet") }; return }
+        v.div(class: "ui-table-wrap") { v =>
+            v.el("table", class: "ui-table") { v =>
+                v.el("thead") { v => v.el("tr") { v =>
+                    v.el("th") { v => v.text("Date") }
+                    v.el("th") { v => v.attr("style", "width:110px"); v.text("Status") }
+                    v.el("th", class: "right") { v => v.attr("style", "width:100px"); v.text("Amount") }
+                    v.el("th", class: "right") { v => v.attr("style", "width:90px"); v.text("Receipt") }
+                } }
+                v.el("tbody") { v =>
+                    for i in 0..s.w3.payments.len() {
+                        let p = s.w3.payments[i]
+                        let link = if !p.receipt_url.is_empty() { p.receipt_url.clone() } else { p.invoice_url.clone() }
+                        v.el("tr", key: p.id) { v =>
+                            v.el("td") { v => v.attr("data-slot", "title"); v.text(fmt_date(p.at)) }
+                            v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, p.status) }
+                            v.el("td", class: "right tnum") { v => v.attr("data-slot", "value"); v.text(fmt_cents(p.amount_cents)) }
+                            v.el("td", class: "right") { v =>
+                                v.attr("data-slot", "meta")
+                                if !link.is_empty() { v.link(link, class: "link-u") { v => v.attr("target", "_blank"); v.text("View ↗") } }
+                                else { v.span(class: "faint") { v => v.text("—") } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
     let b = s.billing
     v.div(class: "grid-2") { v =>
         stat_card(mut v, "Available balance", if s.billing_st is .Ready { fmt_uc_usd(b.available_uc) } else { "—" })
@@ -224,54 +405,73 @@ priv fn draw_billing(s: State, mut v: web.View<Msg>) {
             rate_lbl.push(" / 1,000 after")
             v.span(class: "muted") { v => v.text(rate_lbl) }
         }
-        v.div(class: "stack stack--xs") { v =>
-            v.div(class: "cluster cluster--between") { v =>
-                v.span { v => v.text("Sent") }
-                v.span(class: "muted tnum") { v => v.text("${fmt_u64(b.free_sent_used)} / ${fmt_u64(b.free_sent_limit)}") }
-            }
-            meter(mut v, b.free_sent_used, b.free_sent_limit, "")
-        }
-        v.div(class: "stack stack--xs") { v =>
-            v.div(class: "cluster cluster--between") { v =>
-                v.span { v => v.text("Received") }
-                v.span(class: "muted tnum") { v => v.text("${fmt_u64(b.free_recv_used)} / ${fmt_u64(b.free_recv_limit)}") }
-            }
-            meter(mut v, b.free_recv_used, b.free_recv_limit, "ok")
-        }
-        v.div(class: "stack stack--xs") { v =>
-            v.div(class: "cluster cluster--between") { v =>
-                v.span { v => v.text("Storage") }
-                v.span(class: "muted tnum") { v => v.text("${fmt_bytes(b.storage_used)} / ${fmt_bytes(b.storage_limit)}") }
-            }
-            meter(mut v, b.storage_used, b.storage_limit, "")
+        allowance_row(mut v, "Sent", "${fmt_u64(b.free_sent_used)} / ${fmt_u64(b.free_sent_limit)}", b.free_sent_used, b.free_sent_limit, "")
+        allowance_row(mut v, "Received", "${fmt_u64(b.free_recv_used)} / ${fmt_u64(b.free_recv_limit)}", b.free_recv_used, b.free_recv_limit, "ok")
+        allowance_row(mut v, "Storage", "${fmt_bytes(b.storage_used)} / ${fmt_bytes(b.storage_limit)}", b.storage_used, b.storage_limit, "")
+    }
+    // Add credit (Stripe checkout or shareable link)
+    v.div(class: "ui-card") { v =>
+        section_header(mut v, "Add credit (USD)", false) { v => v.span(class: "faint") { v => v.text("$20–$10,000") } }
+        v.div(class: "cluster cluster--nowrap") { v =>
+            v.field("tu-amt", "Amount in USD", s.w3.topup_dollars, kind: .Number, class: "ui-input", placeholder: "25") { move x => .W3(.TopUpDollars(move x)) }
+            btn(mut v, "tu-go", "Top up", .W3(.StartTopUp("checkout")), "ui-btn--primary")
+            btn(mut v, "tu-lnk", "Create link", .W3(.StartTopUp("link")))
         }
     }
-    v.div(class: "ui-card") { v =>
-        v.el("dl", class: "ui-dl") { v =>
-            v.el("dt") { v => v.text("Payment method") }
-            v.el("dd") { v =>
-                if b.card_last4.is_empty() { v.text("None saved") }
-                else { v.text("${fmt_label(b.card_brand)} •••• ${b.card_last4} (${b.card_exp})") }
+    // Payment method & auto-recharge
+    v.div(class: "ui-card ui-card--lg") { v =>
+        v.div(class: "cluster cluster--between") { v =>
+            v.div(class: "cell-stack") { v =>
+                v.span(class: "fw-med") { v => v.text("Payment method") }
+                v.span(class: "cell-sub") { v =>
+                    if b.card_last4.is_empty() { v.text("None saved") }
+                    else { v.text("${fmt_label(b.card_brand)} •••• ${b.card_last4} (${b.card_exp})") }
+                }
             }
-            v.el("dt") { v => v.text("Auto-recharge") }
-            v.el("dd") { v =>
-                if b.auto_enabled { v.text("Add ${fmt_cents(b.auto_amount_cents)} below ${fmt_cents(b.auto_threshold_cents)}") }
-                else { v.text("Off") }
+            v.div(class: "cluster cluster--xs") { v =>
+                btn(mut v, "pm-set", if b.card_last4.is_empty() { "Add card" } else { "Replace" }, .W3(.SetupCard), "ui-btn--sm")
+                if !b.card_last4.is_empty() { btn(mut v, "pm-rm", "Remove", .W3(.RemoveCard), "ui-btn--ghost ui-btn--sm") }
             }
         }
+        v.div(class: "onb-rule") { _v => }
+        v.div(class: "cluster cluster--between") { v =>
+            v.span(class: "fw-med") { v => v.text("Auto-recharge") }
+            switch_btn(mut v, "ar-sw", "Auto-recharge", s.w3.ar_enabled, .W3(.ArEnabled(!s.w3.ar_enabled)))
+        }
+        v.div(class: "grid-3") { v =>
+            field_input(mut v, "ar-th", "Below ($)", s.w3.ar_threshold, "10", .Number, "") { move x => .W3(.ArThreshold(move x)) }
+            field_input(mut v, "ar-am", "Add ($)", s.w3.ar_amount, "25", .Number, "") { move x => .W3(.ArAmount(move x)) }
+            field_input(mut v, "ar-cp", "Monthly cap ($)", s.w3.ar_cap, "500", .Number, "") { move x => .W3(.ArCap(move x)) }
+        }
+        v.div { v => btn(mut v, "ar-save", "Save auto-recharge", .W3(.SaveAutoRecharge)) }
+    }
+}
+
+priv fn allowance_row(mut v: web.View<Msg>, label: str, text: str, used: u64, lim: u64, tone: str) {
+    v.div(class: "stack stack--xs") { v =>
+        v.div(class: "cluster cluster--between") { v =>
+            v.span { v => v.text(label) }
+            v.span(class: "muted tnum") { v => v.attr("style", "min-width:120px;text-align:right"); v.text(text) }
+        }
+        meter(mut v, used, lim, tone)
     }
 }
 
 priv fn draw_account(s: State, mut v: web.View<Msg>) {
-    page_header_plain(mut v, "Account")
+    page_header(mut v, "Account") { v =>
+        btn(mut v, "acc-out", "Sign out", .SignOut)
+    }
     v.div(class: "ui-card ui-card--lg") { v =>
         v.el("dl", class: "ui-dl") { v =>
             v.el("dt") { v => v.text("Name") }
             v.el("dd") { v => v.text(if s.me.name.is_empty() { "—" } else { s.me.name }) }
             v.el("dt") { v => v.text("Email") }
-            v.el("dd") { v => private_addr(mut v, s.me.email, s.privacy, true) }
+            v.el("dd") { v =>
+                if s.me.email.is_empty() { v.text("—") }
+                else { private_addr(mut v, s.me.email, s.privacy, true) }
+            }
             v.el("dt") { v => v.text("Role") }
-            v.el("dd") { v => v.text(fmt_label(s.me.role)) }
+            v.el("dd") { v => v.text(if s.me.role.is_empty() { "—" } else { fmt_label(s.me.role) }) }
         }
     }
     v.div(class: "ui-card") { v =>
@@ -283,5 +483,81 @@ priv fn draw_account(s: State, mut v: web.View<Msg>) {
             switch_btn(mut v, "acc-priv", "Privacy mode", s.privacy, .TogglePrivacy)
         }
     }
-    v.div { v => btn(mut v, "acc-out", "Sign out", .SignOut) }
+    let agents_done = (s.w3.agent_st is .Ready) || (s.w3.agent_st is .Failed)
+    v.section(class: "stack stack--sm") { v =>
+        section_header(mut v, "Connected agents (MCP)", false) { v =>
+            btn_link(mut v, "/connect", "Approve code", "ui-btn--sm")
+        }
+        if !agents_done && s.w3.agents.is_empty() {
+            v.div(class: "ui-card") { v =>
+                v.div(class: "cell-stack") { v =>
+                    skel(mut v, 140u64, 14u64)
+                    skel(mut v, 200u64, 12u64)
+                }
+            }
+        } else if s.w3.agents.is_empty() {
+            v.div(class: "ui-card") { v => v.p(class: "muted") { v => v.text("No connected MCP agents.") } }
+        } else {
+            for i in 0..s.w3.agents.len() {
+                let a = s.w3.agents[i]
+                let aid = a.id.clone()
+                v.div(class: "ui-card") { v =>
+                    v.div(class: "cluster cluster--between") { v =>
+                        v.div(class: "cell-stack") { v =>
+                            v.link("/settings/mcp/${url_encode(aid)}", class: "fw-med link-u") { v =>
+                                v.text(if a.label.is_empty() { a.name.clone() } else { "${a.name} · ${a.label}" })
+                            }
+                            v.span(class: "cell-sub") { v => v.text("${fmt_permissions(a.permissions)} · ${fmt_label(a.status)}") }
+                        }
+                        if a.status == "active" {
+                            btn(mut v, "ag-rev-${aid}", "Revoke", .W3(.RevokeAgent(aid.clone())), "ui-btn--sm")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if agents_done && s.me.can_create_workspace {
+        v.div(class: "ui-card") { v =>
+            section_header(mut v, "New workspace", false) { _v => }
+            v.div(class: "cluster cluster--nowrap") { v =>
+                v.field("nws", "Workspace name", s.w3.new_ws_name, class: "ui-input", placeholder: "Acme Labs") { move x => .W3(.NewWsName(move x)) }
+                btn(mut v, "nws-go", "Create", .W3(.CreateWorkspace))
+            }
+        }
+    }
+}
+
+pub fn draw_mcp_approval(s: State, id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/settings/account", "Account")
+    let found: Option<ConnectedAgent> = .None
+    for i in 0..s.w3.agents.len() {
+        if s.w3.agents[i].id == id { found = .Some(s.w3.agents[i].clone()); break }
+    }
+    let a = match found { .Some(x) => x, .None => s.w3.agent_detail.clone() }
+    page_header(mut v, if a.name.is_empty() { "Connected agent" } else { a.name }) { v =>
+        status_badge(mut v, a.status)
+        if a.status == "active" {
+            btn(mut v, "mcp-rev", "Revoke", .W3(.RevokeAgent(id.clone())), "ui-btn--danger")
+        }
+    }
+    v.div(class: "ui-card ui-card--lg") { v =>
+        v.attr("style", "max-width:640px")
+        v.el("dl", class: "ui-dl") { v =>
+            v.el("dt") { v => v.text("ID") }
+            v.el("dd", class: "mono") { v => v.text(id) }
+            v.el("dt") { v => v.text("Access") }
+            v.el("dd") { v => v.text(fmt_permissions(a.permissions)) }
+            v.el("dt") { v => v.text("Account") }
+            v.el("dd") { v => private_addr(mut v, if a.owner_email.is_empty() { s.me.email } else { a.owner_email }, s.privacy, true) }
+        }
+        if !s.me.workspaces.is_empty() && a.status == "active" {
+            let opts: Vec<(str, str)> = []
+            for i in 0..s.me.workspaces.len() { opts.push((s.me.workspaces[i].id.clone(), s.me.workspaces[i].name.clone())) }
+            v.div(class: "ui-field") { v =>
+                v.span(class: "ui-field__label") { v => v.text("Default workspace") }
+                select_box(mut v, "mcp-ws", "Default workspace", if a.workspace_id.is_empty() { s.me.workspace_id } else { a.workspace_id }, opts, "") { ws => .W3(.SetAgentWs(id.clone(), ws.clone())) }
+            }
+        }
+    }
 }

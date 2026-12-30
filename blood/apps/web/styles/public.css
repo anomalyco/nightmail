@@ -30,6 +30,7 @@
 .prose ul, .prose ol { padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
 .prose a { text-decoration: underline; text-underline-offset: 3px; }
 .prose code { padding: 1px 5px; border-radius: 3px; background: var(--color-layer-2); }
+.prose pre code { padding: 0; background: transparent; }
 .prose table { width: 100%; border-collapse: collapse; margin: var(--space-8) 0; font-size: 13px; }
 .prose th, .prose td { padding: var(--space-8) var(--space-10, 10px); border: 1px solid var(--color-border); text-align: left; vertical-align: top; }
 .prose th { background: var(--color-layer-1); font-weight: var(--font-weight-medium); }

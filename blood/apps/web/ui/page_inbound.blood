@@ -11,7 +11,8 @@ pub fn draw_receiving(s: State, tab: str, mut v: web.View<Msg>) {
         if tab == "inboxes" { btn(mut v, "add-inb", "Create inbox", .OpenModal(.CreateInbox), "ui-btn--primary") }
         else if tab == "destinations" { btn(mut v, "add-ep", "Add destination", .OpenModal(.CreateEndpoint), "ui-btn--primary") }
         else if tab == "routes" { btn(mut v, "add-rt", "Add route", .OpenModal(.CreateRoute), "ui-btn--primary") }
-        else if tab != "rules" { btn(mut v, "add-addr", "Add address", .OpenModal(.CreateAddress), "ui-btn--primary") }
+        else if tab == "rules" { btn_link(mut v, "/receiving/rules/new", "New rule", "ui-btn--primary") }
+        else if tab != "threads" && tab != "trace" { btn(mut v, "add-addr", "Add address", .OpenModal(.CreateAddress), "ui-btn--primary") }
     }
 
     v.div(class: "split-nav") { v =>
@@ -20,7 +21,9 @@ pub fn draw_receiving(s: State, tab: str, mut v: web.View<Msg>) {
             sub_link(mut v, "/receiving?tab=inboxes", "Inboxes", tab == "inboxes", s.inboxes.len())
             sub_link(mut v, "/receiving?tab=rules", "Rules", tab == "rules", s.rules.len())
             sub_link(mut v, "/receiving?tab=destinations", "Destinations", tab == "destinations", s.endpoints.len() + s.inbound_webhooks.len())
+            sub_link(mut v, "/receiving?tab=threads", "Threads", tab == "threads", s.w3.threads.len())
             sub_link(mut v, "/receiving?tab=routes", "Routes", tab == "routes", s.mail_routes.len())
+            sub_link(mut v, "/receiving?tab=trace", "Trace", tab == "trace", 0u64)
         }
         v.div(class: "stack") { v =>
             if s.inbound_st is .Loading && s.addresses.is_empty() && s.rules.is_empty() {
@@ -28,6 +31,8 @@ pub fn draw_receiving(s: State, tab: str, mut v: web.View<Msg>) {
             } else if tab == "inboxes" { draw_inboxes_tab(s, mut v) }
             else if tab == "rules" { draw_rules_tab(s, mut v) }
             else if tab == "destinations" { draw_destinations_tab(s, mut v) }
+            else if tab == "threads" { draw_threads_tab(s, mut v) }
+            else if tab == "trace" { draw_trace_tab(s, mut v) }
             else if tab == "routes" { draw_routes_tab(s, mut v) }
             else { draw_addresses_tab(s, mut v) }
         }
@@ -197,6 +202,8 @@ priv fn draw_destinations_tab(s: State, mut v: web.View<Msg>) {
                                 v.el("td", class: "cell-actions") { v =>
                                     v.attr("data-slot", "actions")
                                     row_menu(mut v, s.open_menu, "ep:${enm}", "Endpoint actions") { v =>
+                                        menu_item(mut v, "ept-${enm}", "send", "Send test", .W3(.TestEndpoint(enm.clone())))
+                                        menu_item(mut v, "epv-${enm}", "check", "Resend verification", .W3(.VerifyEndpoint(enm.clone())))
                                         menu_item(mut v, "epd-${enm}", "trash", "Delete", .OpenModal(.ConfirmDelete("endpoint", enm.clone(), enm.clone())), true)
                                     }
                                 }
@@ -222,8 +229,10 @@ priv fn draw_destinations_tab(s: State, mut v: web.View<Msg>) {
                     v.el("tbody") { v =>
                         for i in 0..s.inbound_webhooks.len() {
                             let w = s.inbound_webhooks[i]
-                            v.el("tr", key: w.id) { v =>
-                                v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.text(w.url) }
+                            let whref = "/receiving/webhooks/${url_encode(w.id)}"
+                            v.el("tr", key: w.id, class: "is-link") { v =>
+                                v.on_click(.Go(whref.clone()))
+                                v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.link(whref, class: "cell-link") { v => v.text(w.url) } }
                                 v.el("td", class: "muted") { v => v.attr("data-slot", "sub"); v.text(if w.description.is_empty() { "—" } else { w.description }) }
                                 v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, if w.paused { "paused" } else { "active" }) }
                             }
@@ -262,6 +271,7 @@ priv fn draw_routes_tab(s: State, mut v: web.View<Msg>) {
                         v.el("td", class: "cell-actions") { v =>
                             v.attr("data-slot", "actions")
                             row_menu(mut v, s.open_menu, "rt:${rid}", "Route actions") { v =>
+                                menu_item(mut v, "rtt-${rid}", if r.enabled { "pause" } else { "play" }, if r.enabled { "Disable" } else { "Enable" }, .W3(.ToggleRoute(rid.clone(), !r.enabled)))
                                 menu_item(mut v, "rtd-${rid}", "trash", "Delete", .OpenModal(.ConfirmDelete("route", rid.clone(), pat.clone())), true)
                             }
                         }

@@ -55,7 +55,7 @@ pub fn from_iso(s: State, range: str) -> str {
 
 pub fn fetch_overview(mut s: State, mut c: web.Cmds<Msg>) {
     let from = url_encode(from_iso(s, s.ov_range))
-    let gran = if s.ov_range == "24h" { "10m" } else if s.ov_range == "7d" { "hour" } else { "day" }
+    let gran = if s.ov_range == "24h" { "10m" } else { "hour" }
     let murl = "/v1/metrics?from=${from}&granularity=${gran}&include=previous"
     if !s.ov_stream.is_empty() {
         murl.push("&stream=")
@@ -148,9 +148,19 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
             api_get(mut s, mut c, "/v1/senders", .Senders)
             if s.domains.is_empty() { api_get(mut s, mut c, "/v1/domains?limit=50&refresh=false", .Domains) }
         },
-        .Flows | .FlowDetail(_) => {
+        .Flows => {
             if s.flows.is_empty() { s.flows_st = .Loading }
-            api_get(mut s, mut c, "/v1/flows", .Flows)
+            api_get(mut s, mut c, "/v1/flows?limit=50", .Flows)
+        },
+        .FlowDetail(id) => {
+            s.w3.flow_st = .Loading; s.w3.flow_validated = false; s.w3.flow_trace = []
+            api_get(mut s, mut c, "/v1/flows/${url_encode(id)}", .W3(.FlowDetail(id.clone())))
+            api_get(mut s, mut c, "/v1/flows/${url_encode(id)}/stats", .W3(.FlowStats))
+            api_get(mut s, mut c, "/v1/flows/${url_encode(id)}/enrollments?limit=50", .W3(.FlowEnrollments))
+        },
+        .FlowReview(fid, rid) => {
+            s.w3.flow_review_st = .Loading; s.w3.flow_email_html = ""; s.w3.flow_email_text = ""
+            api_get(mut s, mut c, "/v1/flows/${url_encode(fid)}/approvals/${url_encode(rid)}", .W3(.FlowReview))
         },
         .Receiving(_) | .AddressDetail(_) => {
             if s.addresses.is_empty() { s.inbound_st = .Loading }
@@ -160,6 +170,7 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
             api_get(mut s, mut c, "/v1/endpoints", .Endpoints)
             api_get(mut s, mut c, "/v1/inbound/webhooks", .InboundWebhooks)
             api_get(mut s, mut c, "/v1/routing/routes", .MailRoutes)
+            api_get(mut s, mut c, "/v1/inbound/threads?limit=50", .W3(.Threads))
             if s.domains.is_empty() { api_get(mut s, mut c, "/v1/domains?limit=50&refresh=false", .Domains) }
         },
         .InboxDetail(id) => {
@@ -167,10 +178,18 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
             if s.inboxes.is_empty() { api_get(mut s, mut c, "/v1/inboxes?limit=50", .Inboxes) }
             api_get(mut s, mut c, "/v1/inboxes/${url_encode(id)}/messages?limit=50", .InboxMessages(id))
         },
+        .RuleNew => { api_get(mut s, mut c, "/v1/rules/recipes", .W3(.Recipes)) },
         .RuleDetail(key) => {
-            s.rule_key = key.clone()
-            s.rule_st = .Loading
+            s.rule_key = key.clone(); s.rule_st = .Loading; s.w3.rule_check_msg = ""
             api_get(mut s, mut c, "/v1/rules", .RuleSource(key))
+            api_get(mut s, mut c, "/v1/rules/history", .W3(.RuleHistory))
+        },
+        .ThreadDetail(id) => {
+            s.w3.thread_st = .Loading
+            api_get(mut s, mut c, "/v1/inbound/threads/${url_encode(id)}", .W3(.ThreadDetail(id)))
+        },
+        .InboundWebhookDetail(id) => {
+            api_get(mut s, mut c, "/v1/inbound/webhooks/${url_encode(id)}/deliveries?limit=25", .W3(.InbWhDeliveries))
         },
         .Audience(tab) => {
             s.aud_st = .Loading
@@ -188,11 +207,23 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
                 if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=50", .Lists) }
             }
         },
-        .ContactDetail(_) => {
-            if s.contacts.is_empty() {
-                s.aud_st = .Loading
-                api_get(mut s, mut c, "/v1/contacts?limit=100", .Contacts)
-            }
+        .ContactDetail(id) => {
+            s.w3.contact_name_draft = ""
+            if s.contacts.is_empty() { s.aud_st = .Loading; api_get(mut s, mut c, "/v1/contacts?limit=100", .Contacts) }
+            api_get(mut s, mut c, "/v1/contacts/${url_encode(id)}/consent", .W3(.ConsentEvents))
+            if s.topics.is_empty() { api_get(mut s, mut c, "/v1/topics", .Topics) }
+            if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=50", .Lists) }
+        },
+        .ListDetail(id) => {
+            s.w3.list_detail_st = .Loading
+            if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=100", .Lists) }
+            api_get(mut s, mut c, "/v1/lists/${url_encode(id)}/members?limit=100", .W3(.ListMembers))
+        },
+        .SegmentDetail(id) => {
+            s.w3.seg_preview = ""
+            for i in 0..s.segments.len() { if s.segments[i].id == id { s.w3.seg_name = s.segments[i].name.clone() } }
+            if s.segments.is_empty() { api_get(mut s, mut c, "/v1/segments?limit=100", .Segments) }
+            api_post_json(mut s, mut c, "/v1/segments/${url_encode(id)}/preview", "{}", .W3(.SegmentPreview))
         },
         .Campaigns => {
             if s.campaigns.is_empty() { s.camp_st = .Loading }
@@ -208,9 +239,16 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
             if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=50", .Lists) }
         },
         .CampaignEdit(id) | .CampaignReview(id) => {
-            s.camp_detail_st = .Loading
-            api_get(mut s, mut c, "/v1/campaigns/${url_encode(id)}", .CampaignDetail(id))
+            s.camp_detail_st = .Loading; s.w3.camp_confirm_send = false; s.w3.camp_audience_count = ""
+            api_get(mut s, mut c, "/v1/campaigns/${url_encode(id)}", .CampaignDetail(id.clone()))
+            api_get(mut s, mut c, "/v1/campaigns/${url_encode(id)}/stats", .W3(.CampStats))
             if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=50", .Lists) }
+            if s.segments.is_empty() { api_get(mut s, mut c, "/v1/segments?limit=50", .Segments) }
+            if s.topics.is_empty() { api_get(mut s, mut c, "/v1/topics", .Topics) }
+        },
+        .TemplateEdit(id) => {
+            s.w3.tpl_st = .Loading; s.w3.tpl_tab = "edit"
+            api_get(mut s, mut c, "/v1/templates/${url_encode(id)}", .W3(.TplDetail))
         },
         .Templates => {
             s.camp_st = .Loading
@@ -228,34 +266,64 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
                 api_get(mut s, mut c, "/v1/webhooks", .Webhooks)
             } else if sec == "activity" {
                 api_get(mut s, mut c, "/v1/activity?limit=50", .Activity)
+            } else if sec == "sending" {
+                api_get(mut s, mut c, "/v1/connection", .W3(.ConnectionGet))
+                api_get(mut s, mut c, "/v1/regions", .W3(.Regions))
             } else if sec == "billing" {
                 s.billing_st = .Loading
                 api_get(mut s, mut c, "/v1/billing", .Billing)
+                api_get(mut s, mut c, "/v1/billing/ledger?limit=20", .W3(.Ledger))
+                api_get(mut s, mut c, "/v1/billing/payments?limit=20", .W3(.Payments))
+            } else if sec == "account" {
+                s.w3.agent_st = .Loading
+                api_get(mut s, mut c, "/v1/agents?includeInactive=false", .W3(.Agents))
             } else if sec == "general" {
                 s.ws_st = .Loading
                 api_get(mut s, mut c, "/v1/settings/workspace", .WsSettings)
+                api_get(mut s, mut c, "/v1/workspaces/current/deletion-request", .W3(.DeletionGet))
             }
         },
         .WebhookDetail(id) => {
             api_get(mut s, mut c, "/v1/webhooks", .Webhooks)
             api_get(mut s, mut c, "/v1/webhooks/${url_encode(id)}/deliveries?limit=25", .WebhookDeliveries(id))
         },
-        .Support => {
-            s.support_st = .Loading
-            s.support_err = ""
-            api_get(mut s, mut c, "/v1/operator/support-inbox?limit=50", .SupportInbox)
+        .McpApproval(id) => {
+            s.w3.agent_st = .Loading
+            api_get(mut s, mut c, "/v1/agents?includeInactive=true", .W3(.Agents))
+            let _ = id
+        },
+        .Support => fetch_support_list(mut s, mut c, false),
+        .Feedback => fetch_support_list(mut s, mut c, true),
+        .SupportDetail(id) | .FeedbackDetail(id) => {
+            s.w3.sup_detail_st = .Loading
+            api_get(mut s, mut c, "/v1/operator/support-inbox/${url_encode(id)}", .W3(.SupDetail))
         },
         .Operator(view) => {
             s.op_st = .Loading
-            if view == "health" {
-                api_get(mut s, mut c, "/v1/operator/health", .OpHealth)
-            } else {
-                api_get(mut s, mut c, "/v1/operator/workspaces?limit=100", .OpWorkspaces)
-            }
+            if view == "health" { api_get(mut s, mut c, "/v1/operator/health", .W3(.OpHealth)) }
+            else if view == "signups" {
+                api_get(mut s, mut c, "/v1/operator/signups", .W3(.OpSignups))
+                api_get(mut s, mut c, "/v1/operator/waitlist?limit=100", .W3(.OpWaitlist))
+            } else if view == "abuse" {
+                api_get(mut s, mut c, "/v1/operator/abuse/clusters?limit=50", .W3(.OpAbuse))
+                api_get(mut s, mut c, "/v1/operator/abuse/alerts?limit=50", .W3(.OpAbuseAlerts))
+            } else if view == "actions" { api_get(mut s, mut c, "/v1/operator/actions?limit=50", .W3(.OpActions)) }
+            else { fetch_op_queue(mut s, mut c) }
+        },
+        .OpWorkspace(id) => {
+            s.w3.op_ws_st = .Loading; s.w3.op_reason = ""
+            api_get(mut s, mut c, "/v1/operator/workspaces/${url_encode(id)}", .W3(.OpWsDetail(id.clone())))
+            api_get(mut s, mut c, "/v1/operator/billing/${url_encode(id)}", .W3(.OpWsBilling))
+            api_get(mut s, mut c, "/v1/operator/workspaces/${url_encode(id)}/timeline?limit=30", .W3(.OpWsTimeline))
+        },
+        .OpCluster(id) => {
+            s.w3.op_cluster_raw = ""
+            api_get(mut s, mut c, "/v1/operator/abuse/clusters/${url_encode(id)}", .W3(.OpAbuseCluster))
         },
         .Glass => {
             s.glass_st = .Loading
             api_get(mut s, mut c, "/v1/operator/glass", .Glass)
+            api_get(mut s, mut c, "/v1/operator/glass/activity", .W3(.GlassActivity))
         },
         .DesignSheet | .NotFound(_) => {},
     }

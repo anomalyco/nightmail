@@ -1,0 +1,210 @@
+/// Wave 3 Inbound sub-views: Threads & reply, Rule recipes / new rule, Rule editor
+/// (check, dry-run test, version history & restore), Trace tester, and Inbound webhook detail.
+namespace nm.ui
+
+pub fn draw_threads_tab(s: State, mut v: web.View<Msg>) {
+    if s.w3.threads.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No threads yet") }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table ui-table--two-line") { v =>
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th") { v => v.text("Thread") }
+                v.el("th", class: "right") { v => v.attr("style", "width:90px"); v.text("Messages") }
+                v.el("th") { v => v.attr("style", "width:150px"); v.text("Last activity") }
+            } }
+            v.el("tbody") { v =>
+                for i in 0..s.w3.threads.len() {
+                    let t = s.w3.threads[i]
+                    let href = "/receiving/threads/${url_encode(t.id)}"
+                    v.el("tr", key: t.id, class: "is-link") { v =>
+                        v.on_click(.Go(href.clone()))
+                        v.el("td") { v =>
+                            v.attr("data-slot", "title")
+                            v.div(class: "cell-stack") { v =>
+                                v.div(class: "cluster cluster--xs") { v =>
+                                    if t.unread { dot(mut v, "info") }
+                                    v.link(href, class: if t.unread { "cell-link fw-med" } else { "cell-link" }) { v => v.text(t.subject) }
+                                }
+                                if !t.snippet.is_empty() { v.span(class: "cell-sub") { v => v.text(t.snippet) } }
+                            }
+                        }
+                        v.el("td", class: "right tnum") { v => v.attr("data-slot", "value"); v.text("${t.message_count}") }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_datetime(t.last_at)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_thread_detail(s: State, id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/receiving?tab=threads", "Threads")
+    if s.w3.thread_st is .Loading { page_header_plain(mut v, "Loading thread…"); return }
+    if s.w3.thread_st is .Failed { error_state(mut v, "Could not load thread."); return }
+    page_header(mut v, s.w3.thread_subject) { v =>
+        btn(mut v, "th-rd", "Mark read", .W3(.MarkThreadRead(id.clone(), true)))
+        btn(mut v, "th-ar", "Archive", .W3(.ArchiveThread(id.clone(), true)))
+    }
+    v.div(class: "stack stack--md") { v =>
+        v.attr("style", "max-width:780px")
+        for i in 0..s.w3.thread_msgs.len() {
+            let m = s.w3.thread_msgs[i]
+            let mid = m.id.clone()
+            v.div(class: "ui-card") { v =>
+                v.div(class: "cluster cluster--between") { v =>
+                    v.div(class: "cluster cluster--xs") { v =>
+                        if !m.from_name.is_empty() { v.span(class: "fw-med") { v => v.text(m.from_name) } }
+                        private_addr(mut v, m.from_addr, s.privacy, true)
+                        badge(mut v, if m.direction == "outbound" { "Sent" } else { "In" })
+                    }
+                    v.div(class: "cluster cluster--xs") { v =>
+                        v.span(class: "faint mono") { v => v.text(fmt_datetime(m.at)) }
+                        if m.direction != "outbound" {
+                            btn(mut v, "rd-${mid}", "Redeliver", .W3(.RedeliverMsg(mid.clone())), "ui-btn--ghost ui-btn--sm")
+                        }
+                    }
+                }
+                v.p(class: "break") { v => v.attr("style", "white-space:pre-wrap"); v.text(m.text) }
+            }
+        }
+        v.div(class: "ui-card ui-card--lg") { v =>
+            field_input(mut v, "th-rep", "Reply", s.w3.thread_reply, "Write a reply…", .Area, "") { move x => .W3(.ThreadReplyText(move x)) }
+            v.div(class: "cluster cluster--end") { v =>
+                btn(mut v, "th-send", "Send reply", .W3(.SendThreadReply(id.clone())), "ui-btn--primary")
+            }
+        }
+    }
+}
+
+pub fn draw_new_rule(s: State, mut v: web.View<Msg>) {
+    back_link(mut v, "/receiving?tab=rules", "Rules")
+    page_header_plain(mut v, "New rule")
+    v.div(class: "stack stack--lg") { v =>
+        v.div(class: "ui-card ui-card--lg") { v =>
+            v.attr("style", "max-width:560px")
+            section_header(mut v, "Blank script", false) { _v => }
+            v.div(class: "cluster cluster--nowrap") { v =>
+                v.field("nr-key", "Rule key", s.w3.rule_new_key, class: "ui-input", placeholder: "route-invoices") { move x => .W3(.RuleNewKey(move x)) }
+                btn(mut v, "nr-go", "Create script", .W3(.CreateNewRule), "ui-btn--primary")
+            }
+        }
+        if !s.w3.recipes.is_empty() {
+            v.section(class: "stack stack--sm") { v =>
+                section_header(mut v, "Recipes", false) { _v => }
+                v.div(class: "grid-3") { v =>
+                    for i in 0..s.w3.recipes.len() {
+                        let rc = s.w3.recipes[i]
+                        let rid = rc.id.clone()
+                        v.div(class: "ui-card") { v =>
+                            v.span(class: "fw-med") { v => v.text(rc.name) }
+                            v.p(class: "muted grow") { v => v.text(rc.description) }
+                            v.div { v => btn(mut v, "rc-${rid}", "Use recipe", .W3(.UseRecipe(rid.clone())), "ui-btn--sm") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_rule_detail_v3(s: State, key: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/receiving?tab=rules", "Rules")
+    page_header(mut v, key) { v =>
+        btn(mut v, "rl-chk", "Check", .W3(.CheckRule(key.clone())))
+        btn(mut v, "rl-del", "Delete", .W3(.DeleteRule(key.clone())), "ui-btn--danger")
+        btn(mut v, "rl-save", "Save rule", .SaveRule(key.clone()), "ui-btn--primary")
+    }
+    v.div(class: "detail-grid") { v =>
+        v.div(class: "stack stack--md") { v =>
+            if !s.w3.rule_check_msg.is_empty() {
+                alert_box(mut v, if s.w3.rule_check_ok { "ok" } else { "danger" }, s.w3.rule_check_msg)
+            }
+            v.field("rl-src", "Rule script", s.rule_source, kind: .Area, class: "ui-textarea ui-textarea--code", placeholder: "// Rule script") { move x => .RuleSource(move x) }
+            v.div(class: "ui-card") { v =>
+                section_header(mut v, "Dry-run test", false) { _v => }
+                v.div(class: "cluster cluster--nowrap") { v =>
+                    v.field("rl-mid", "Message ID", s.w3.trace_msg_id, class: "ui-input", placeholder: "msg_…") { move x => .W3(.TraceMsgId(move x)) }
+                    btn(mut v, "rl-test", "Run test", .W3(.TestRule(key.clone())))
+                }
+                if !s.w3.trace_out.is_empty() {
+                    v.pre(class: "ui-pre") { v => v.attr("style", "max-height:240px"); v.text(s.w3.trace_out) }
+                }
+            }
+        }
+        v.aside(class: "ui-card") { v =>
+            section_header(mut v, "Version history", true) { _v => }
+            if s.w3.rule_versions.is_empty() {
+                v.p(class: "faint") { v => v.text("No prior versions.") }
+            } else {
+                for i in 0..s.w3.rule_versions.len() {
+                    let rv = s.w3.rule_versions[i]
+                    let ver = rv.version
+                    v.div(class: "cluster cluster--between") { v =>
+                        v.div(class: "cell-stack") { v =>
+                            v.span(class: "mono") { v => v.text("v${ver}") }
+                            v.span(class: "cell-sub") { v => v.text(fmt_datetime(rv.at)) }
+                        }
+                        btn(mut v, "rv-${ver}", "Restore", .W3(.RestoreRule(ver, key.clone())), "ui-btn--ghost ui-btn--sm")
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_trace_tab(s: State, mut v: web.View<Msg>) {
+    v.div(class: "ui-card ui-card--lg") { v =>
+        section_header(mut v, "Trace an inbound message", false) { _v => }
+        v.div(class: "grid-2") { v =>
+            field_input(mut v, "tr-mid", "Message ID", s.w3.trace_msg_id, "msg_…", .Text, "Replays a stored inbound message without delivering.") { move x => .W3(.TraceMsgId(move x)) }
+            field_input(mut v, "tr-to", "Override recipient (optional)", s.w3.trace_to, "support@example.com", .Email, "") { move x => .W3(.TraceTo(move x)) }
+        }
+        v.div { v => btn(mut v, "tr-go", "Run trace", .W3(.RunTrace), "ui-btn--primary") }
+        if !s.w3.trace_out.is_empty() {
+            v.pre(class: "ui-pre") { v => v.text(s.w3.trace_out) }
+        }
+    }
+}
+
+pub fn draw_inbound_webhook_detail(s: State, id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/receiving?tab=destinations", "Destinations")
+    page_header(mut v, "Inbound webhook") { v =>
+        btn(mut v, "iwh-sec", "Reveal secret", .W3(.InbWhAction(id.clone(), "secret")))
+        btn(mut v, "iwh-rot", "Rotate secret", .W3(.InbWhAction(id.clone(), "rotate")))
+        btn(mut v, "iwh-tst", "Send test", .W3(.InbWhAction(id.clone(), "test")), "ui-btn--primary")
+        btn(mut v, "iwh-del", "Delete", .W3(.InbWhAction(id.clone(), "delete")), "ui-btn--danger")
+    }
+    if s.w3.inb_wh_deliveries.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No deliveries yet") }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th") { v => v.text("Event") }
+                v.el("th") { v => v.attr("style", "width:100px"); v.text("Status") }
+                v.el("th") { v => v.attr("style", "width:80px"); v.text("HTTP") }
+                v.el("th") { v => v.attr("style", "width:150px"); v.text("Time") }
+                v.el("th", class: "right") { v => v.attr("style", "width:80px") }
+            } }
+            v.el("tbody") { v =>
+                for i in 0..s.w3.inb_wh_deliveries.len() {
+                    let d = s.w3.inb_wh_deliveries[i]
+                    let did = d.id.clone()
+                    v.el("tr", key: did) { v =>
+                        v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.text(d.event_type) }
+                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, d.status) }
+                        v.el("td", class: "mono") { v => v.attr("data-slot", "value"); v.text(if d.response_code > 0u64 { "${d.response_code}" } else { "—" }) }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_datetime(d.created_at)) }
+                        v.el("td", class: "right") { v =>
+                            v.attr("data-slot", "actions")
+                            btn(mut v, "iwrt-${did}", "Retry", .W3(.InbWhRetry(id.clone(), did.clone())), "ui-btn--sm")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

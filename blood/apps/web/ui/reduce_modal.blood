@@ -321,7 +321,7 @@ pub fn run_confirm_delete(mut s: State, mut c: web.Cmds<Msg>) {
     else if kind == "suppression" { api_delete(mut s, mut c, "/v1/suppressions/${url_encode(id)}", .RemoveSuppression) }
     else if kind == "template" { api_delete(mut s, mut c, "/v1/templates/${url_encode(id)}", .DeleteTemplate) }
     else if kind == "newsletter" { api_delete(mut s, mut c, "/v1/newsletters/${url_encode(id)}", .DeleteNewsletter) }
-    else if kind == "invitation" { api_delete(mut s, mut c, "/v1/workspaces/current/invitations/${url_encode(id)}", .RevokeInvitation) }
+    else if kind == "invitation" { api_delete(mut s, mut c, "/v1/workspaces/current/invitations?id=${url_encode(id)}", .RevokeInvitation) }
     else if kind == "webhook" { api_delete(mut s, mut c, "/v1/webhooks/${url_encode(id)}", .DeleteWebhook) }
 }
 

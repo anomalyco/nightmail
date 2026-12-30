@@ -101,6 +101,8 @@ pub struct ChartPoint {
 
 @derive(Eq, Show, Default)
 pub struct Metrics {
+    pub from: str = ""
+    pub to: str = ""
     pub totals: MetricTotals = MetricTotals {}
     pub has_prev: bool = false
     pub prev_emails: u64 = 0u64
@@ -544,6 +546,7 @@ pub struct Billing {
     pub auto_enabled: bool = false
     pub auto_threshold_cents: u64 = 0u64
     pub auto_amount_cents: u64 = 0u64
+    pub auto_cap_cents: u64 = 50000u64
     pub card_brand: str = ""
     pub card_last4: str = ""
     pub card_exp: str = ""

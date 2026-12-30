@@ -100,9 +100,10 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fai
     let build_id = "1"
 
     // Tier 0 & Tier 1 public pages (0 B WASM)
+    add_home_page(mut site, pub_css)
     add_legal_pages(mut site, pub_css, "${repo_root}/app/src/features/legal/content")
-    add_pricing_page(mut site, pub_css)
-    add_docs_page(mut site, pub_css, "${repo_root}/api/openapi.json")
+    add_pricing_and_compare_pages(mut site, pub_css, "site/data/pricing.json")
+    add_docs_pages(mut site, pub_css, repo_root)
     add_404_page(mut site, pub_css)
 
     // Tier 2 dashboard: fallback index.html + per-route SSR shells (exact 0-CLS hydration)
@@ -130,7 +131,9 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fai
         let (out_r, path, title) = shells[i]
         add_spa_shell(mut site, out_r, path, title, app_css, wasm_url, tap_url, build_id)
     }
-    add_spa_shell(mut site, "/home.html", "/", "nightmail", app_css, wasm_url, tap_url, build_id)
+    add_spa_shell(mut site, "/settings/sending.html", "/settings/sending", "Sending", app_css, wasm_url, tap_url, build_id)
+    add_spa_shell(mut site, "/receiving/rules/new.html", "/receiving/rules/new", "New rule", app_css, wasm_url, tap_url, build_id)
+    add_spa_shell(mut site, "/operator/feedback.html", "/operator/feedback", "Feedback", app_css, wasm_url, tap_url, build_id)
     add_spa_shell(mut site, "/glass.html", "/glass", "Glass", app_css, wasm_url, tap_url, build_id)
     add_spa_shell(mut site, "/settings/billing.html", "/settings/billing", "Billing", app_css, wasm_url, tap_url, build_id)
     add_spa_shell(mut site, "/settings/members.html", "/settings/members", "Members", app_css, wasm_url, tap_url, build_id)

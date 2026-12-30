@@ -5,9 +5,9 @@ A pure-Blood rewrite of Nightmail's web dashboard and public pages built on [`an
 - **Zero user-written JS/TS.** Every route, API client, JSON decoder, SVG chart, modal, and static page is written in Blood. Only `blood-web`'s verbatim dependency-free runtime bundles live in `vendor/blood-web/`.
 - **Zero-import WASM.** `nm.wasm` compiles to a freestanding `wasm32-unknown-unknown` module exporting `bw_call` with `0` host imports, using `web.host.dispatch_prod` (no HMR snapshot bloat, no `web.Wire` required on `State`).
 - **Automatic runtime tiers** (`web.build.Site`):
-  - **Tier 0 (0 B JS, 0 B WASM):** `/legal`, `/legal/terms`, `/legal/privacy`, `/legal/acceptable-use`, `/legal/subprocessors`, `/404.html` (rendered from `app/src/features/legal/content/*.md`).
-  - **Tier 1 (`blood-tap` only, ~517 B br-11, 0 B WASM):** `/pricing` (interactive volume estimator), `/docs` (quickstart language tabs + copy + all 269 operations parsed from `api/openapi.json`).
-  - **Tier 2 (SSR-hydrated SPA):** `index.html` + 18 per-route SSR shells (`/overview.html`, `/logs.html`, `/domains.html`, `/api-keys.html`, `/smtp-imap.html`, `/onboarding.html`, …) so every cold load paints its exact skeleton immediately and hydrates in place.
+  - **Tier 0 (53 pages — 0 B JS, 0 B WASM):** `/legal` + 4 legal docs, `/compare` + all 34 `/compare/<vendor>` (sourced from `app/src/features/pricing/compare/`), all 12 `/docs/<guide>` (+ `.md` twins from `docs/*.md`), and `/404.html`.
+  - **Tier 1 (272 pages — `blood-tap` only, 517 B br-11, 0 B WASM):** `/` (`home.html`), `/pricing` (7-volume calculator + sorted sourced competitor table), `/docs` (quickstart tabs, 12 guides, tag-group filter), and all 269 `/docs/api/<operationId>` pages (with `$ref`-resolved request body schemas).
+  - **Tier 2 (27 SSR shells — SSR-hydrated SPA):** empty fallback `index.html` + 26 per-route SSR shells (`/overview.html`, `/logs.html`, `/domains.html`, `/api-keys.html`, `/smtp-imap.html`, `/onboarding.html`, `/settings/*.html`, …) so every cold load paints its exact skeleton immediately and hydrates in place.
 - **Exact OpenCode Console design system:** `styles/tokens.css` is copied verbatim from `app/src/styles/tokens.css`, paired with `styles/theme-auto.css` (zero-JS `prefers-color-scheme: dark` on frame 0, overridden by `Tap.DocAttr` `data-theme`), `styles/icons.css` (exact Lucide glyphs via CSS `mask-image` + `currentColor`), `public/fonts/`, and `public/brand/`.
 
 ## Layout

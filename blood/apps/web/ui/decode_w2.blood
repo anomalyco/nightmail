@@ -524,6 +524,8 @@ pub fn decode_billing(bytes: [u8]) -> Billing {
         b.auto_enabled = j_bool(ar, "enabled")
         b.auto_threshold_cents = j_u64(ar, "thresholdCents")
         b.auto_amount_cents = j_u64(ar, "amountCents")
+        let mc = j_u64(ar, "monthlyCapCents")
+        if mc > 0u64 { b.auto_cap_cents = mc }
     }
     if j_obj(c, "paymentMethod") is .Some(pm) {
         b.card_brand = j_str(pm, "brand")
@@ -634,7 +636,7 @@ pub fn decode_support_inbox(bytes: [u8]) -> Vec<SupportConv> {
                 id: j_str(el, "id"),
                 subject: j_str_or(el, "subject", j_str_or(el, "title", "Conversation")),
                 status: j_str_or(el, "status", "open"),
-                requester: j_str_or(el, "requesterEmail", j_str(el, "workspaceName")),
+                requester: if j_obj(el, "customer") is .Some(cu) { j_str_or(cu, "email", j_str(cu, "name")) } else { j_str_or(el, "sender", j_str(el, "requesterEmail")) },
                 updated_at: j_str_or(el, "updatedAt", j_str(el, "lastMessageAt")),
                 channel: j_str_or(el, "channel", "chat"),
             })

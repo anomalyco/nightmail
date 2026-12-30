@@ -1,5 +1,6 @@
-/// Wave 2: Campaigns (list, composer w/ live sandboxed preview, review/stats/schedule/actions),
-/// Templates, and Newsletters.
+/// Wave 2+3: Campaigns (list, block/HTML composer + audience picker + live sandboxed preview,
+/// review/stats/test/send/schedule/reschedule/unschedule/pacing/pause/resume/cancel/archive/delete),
+/// Templates (list + full editor `/campaigns/templates/:id`), and Newsletters.
 namespace nm.ui
 
 pub fn draw_campaigns(s: State, mut v: web.View<Msg>) {
@@ -9,10 +10,7 @@ pub fn draw_campaigns(s: State, mut v: web.View<Msg>) {
     v.div(class: "cluster cluster--between") { v =>
         v.attr("style", "margin-bottom:12px")
         seg_tabs(mut v, "Filter", s.camp_filter, [
-            ("all", "All"),
-            ("draft", "Drafts"),
-            ("scheduled", "Scheduled"),
-            ("sent", "Sent"),
+            ("all", "All"), ("draft", "Drafts"), ("scheduled", "Scheduled"), ("sent", "Sent"),
         ]) { f => .CampFilter(f.clone()) }
         btn_link(mut v, "/campaigns/templates", "Templates", "ui-btn--ghost")
     }
@@ -31,15 +29,13 @@ pub fn draw_campaigns(s: State, mut v: web.View<Msg>) {
     }
     v.div(class: "ui-table-wrap") { v =>
         v.el("table", class: "ui-table ui-table--two-line") { v =>
-            v.el("thead") { v =>
-                v.el("tr") { v =>
-                    v.el("th") { v => v.text("Campaign") }
-                    v.el("th") { v => v.attr("style", "width:120px"); v.text("State") }
-                    v.el("th", class: "right") { v => v.attr("style", "width:110px"); v.text("Recipients") }
-                    v.el("th") { v => v.attr("style", "width:130px"); v.text("Updated") }
-                    v.el("th") { v => v.attr("style", "width:44px") }
-                }
-            }
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th") { v => v.text("Campaign") }
+                v.el("th") { v => v.attr("style", "width:120px"); v.text("State") }
+                v.el("th", class: "right") { v => v.attr("style", "width:110px"); v.text("Recipients") }
+                v.el("th") { v => v.attr("style", "width:130px"); v.text("Updated") }
+                v.el("th") { v => v.attr("style", "width:44px") }
+            } }
             v.el("tbody") { v =>
                 for i in 0..shown.len() {
                     let cp = shown[i]
@@ -63,6 +59,9 @@ pub fn draw_campaigns(s: State, mut v: web.View<Msg>) {
                                 menu_item(mut v, "cpr-${cid}", "eye", "Review & stats", .Go("/campaigns/${url_encode(cid)}/review"))
                                 menu_item(mut v, "cpe-${cid}", "pencil", "Edit", .Go("/campaigns/${url_encode(cid)}/edit"))
                                 menu_item(mut v, "cpa-${cid}", "archive", "Archive", .CampaignAction(cid.clone(), "archive"))
+                                if cp.state == "draft" {
+                                    menu_item(mut v, "cpd-${cid}", "trash", "Delete", .W3(.DeleteCampaign(cid.clone())), true)
+                                }
                             }
                         }
                     }
@@ -81,68 +80,127 @@ pub fn draw_campaign_editor(s: State, id: str, mut v: web.View<Msg>) {
         btn(mut v, "cp-save", if s.draft.busy { "Saving…" } else { "Save draft" }, .SaveCampaign(id.clone()), "ui-btn--primary", s.draft.busy)
     }
     if !s.draft.error.is_empty() { alert_box(mut v, "danger", s.draft.error) }
-    if s.camp_tab == "preview" {
-        email_frame(mut v, s.draft.d)
-        return
-    }
+    if s.camp_tab == "preview" { email_frame(mut v, s.draft.d); return }
+
     v.div(class: "stack stack--md") { v =>
-        v.attr("style", "max-width:760px")
+        v.attr("style", "max-width:820px")
         v.div(class: "grid-2") { v =>
             field_input(mut v, "cp-name", "Name", s.draft.a, "January update", .Text, "") { move x => .DraftA(move x) }
-            field_input(mut v, "cp-from", "From", s.draft.b, "news@example.com", .Email, "") { move x => .DraftB(move x) }
+            field_input(mut v, "cp-from", "From address", s.draft.b, "news@example.com", .Email, "") { move x => .DraftB(move x) }
+        }
+        v.div(class: "grid-2") { v =>
+            field_input(mut v, "cp-fn", "From name", s.w3.camp_from_name, "Northwind", .Text, "") { move x => .W3(.CampFromName(move x)) }
+            field_input(mut v, "cp-pt", "Preview text", s.w3.camp_preview_text, "Short inbox preheader", .Text, "") { move x => .W3(.CampPreviewText(move x)) }
         }
         field_input(mut v, "cp-subj", "Subject", s.draft.c, "What shipped this month", .Text, "") { move x => .DraftC(move x) }
-        v.div(class: "ui-field") { v =>
-            v.span(class: "ui-field__label") { v => v.text("HTML body") }
-            v.field("cp-html", "HTML body", s.draft.d, kind: .Area, class: "ui-textarea ui-textarea--code", placeholder: "<p>Hello</p>") { move x => .DraftD(move x) }
-            v.span(class: "ui-field__hint") { v => v.text("Pure-Blood HTML editor with sandboxed preview. Rich block editing (@react-email/editor) and live presence are tracked in PARITY.md.") }
+
+        // Audience picker (List / Segment / Topic)
+        let lopts: Vec<(str, str)> = [("", "All subscribed contacts")]
+        for i in 0..s.lists.len() { lopts.push((s.lists[i].id.clone(), s.lists[i].name.clone())) }
+        let sopts: Vec<(str, str)> = [("", "No segment filter")]
+        for i in 0..s.segments.len() { sopts.push((s.segments[i].id.clone(), s.segments[i].name.clone())) }
+        let topts: Vec<(str, str)> = [("", "No topic")]
+        for i in 0..s.topics.len() { topts.push((s.topics[i].id.clone(), s.topics[i].name.clone())) }
+        v.div(class: "grid-3") { v =>
+            v.div(class: "ui-field") { v =>
+                v.span(class: "ui-field__label") { v => v.text("List") }
+                select_box(mut v, "cp-list", "List", s.w3.camp_list_id, lopts, "") { x => .W3(.CampList(x.clone())) }
+            }
+            v.div(class: "ui-field") { v =>
+                v.span(class: "ui-field__label") { v => v.text("Segment") }
+                select_box(mut v, "cp-seg", "Segment", s.w3.camp_seg_id, sopts, "") { x => .W3(.CampSeg(x.clone())) }
+            }
+            v.div(class: "ui-field") { v =>
+                v.span(class: "ui-field__label") { v => v.text("Topic") }
+                select_box(mut v, "cp-top", "Topic", s.w3.camp_topic_id, topts, "") { x => .W3(.CampTopic(x.clone())) }
+            }
         }
-        field_input(mut v, "cp-text", "Plain text", s.draft.e, "Hello", .Area, "") { move x => .DraftE(move x) }
+
+        // Pure-Blood block insert toolbar + HTML editor
+        v.div(class: "ui-field") { v =>
+            v.div(class: "cluster cluster--between") { v =>
+                v.span(class: "ui-field__label") { v => v.text("Content (HTML / blocks)") }
+                v.div(class: "cluster cluster--xs") { v =>
+                    btn(mut v, "bk-h2", "+ Heading", .W3(.InsertBlock("h2")), "ui-btn--sm")
+                    btn(mut v, "bk-p", "+ Text", .W3(.InsertBlock("p")), "ui-btn--sm")
+                    btn(mut v, "bk-btn", "+ Button", .W3(.InsertBlock("btn")), "ui-btn--sm")
+                    btn(mut v, "bk-note", "+ Callout", .W3(.InsertBlock("note")), "ui-btn--sm")
+                    btn(mut v, "bk-hr", "+ Divider", .W3(.InsertBlock("hr")), "ui-btn--sm")
+                    btn(mut v, "bk-nm", "{{name}}", .W3(.InsertBlock("var")), "ui-btn--sm")
+                }
+            }
+            v.field("cp-html", "HTML body", s.draft.d, kind: .Area, class: "ui-textarea ui-textarea--code", placeholder: "<p>Hello {{name}},</p>") { move x => .DraftD(move x) }
+        }
     }
 }
 
 pub fn draw_campaign_review(s: State, id: str, mut v: web.View<Msg>) {
     back_link(mut v, "/campaigns", "Campaigns")
-    if s.camp_detail_st is .Loading {
-        page_header_plain(mut v, "Loading campaign…")
-        return
-    }
+    if s.camp_detail_st is .Loading { page_header_plain(mut v, "Loading campaign…"); return }
     let cp = s.camp_detail
     page_header(mut v, cp.name) { v =>
         status_badge(mut v, cp.state)
         btn_link(mut v, "/campaigns/${url_encode(id)}/edit", "Edit")
-        btn(mut v, "cp-test", "Send test", .CampaignAction(id.clone(), "test"))
         if cp.state == "sending" {
             btn(mut v, "cp-pause", "Pause", .CampaignAction(id.clone(), "pause"))
+            btn(mut v, "cp-can", "Cancel", .CampaignAction(id.clone(), "cancel"), "ui-btn--danger")
         } else if cp.state == "paused" {
             btn(mut v, "cp-res", "Resume", .CampaignAction(id.clone(), "resume"), "ui-btn--primary")
+            btn(mut v, "cp-can2", "Cancel", .CampaignAction(id.clone(), "cancel"), "ui-btn--danger")
         } else if cp.state == "scheduled" {
-            btn(mut v, "cp-can", "Cancel", .CampaignAction(id.clone(), "cancel"), "ui-btn--danger")
+            btn(mut v, "cp-un", "Unschedule", .CampaignAction(id.clone(), "unschedule"))
+            btn(mut v, "cp-can3", "Cancel", .CampaignAction(id.clone(), "cancel"), "ui-btn--danger")
+        } else if cp.state == "draft" {
+            if s.w3.camp_confirm_send {
+                btn(mut v, "cp-sno", "Cancel", .W3(.CampConfirmSend(false)))
+                btn(mut v, "cp-syes", "Confirm send now", .W3(.SendCampaignNow(id.clone())), "ui-btn--primary")
+            } else {
+                btn(mut v, "cp-send", "Send now", .W3(.CampConfirmSend(true)), "ui-btn--primary")
+            }
         }
     }
     v.div(class: "stack stack--lg") { v =>
         v.div(class: "grid-4") { v =>
-            stat_card(mut v, "Recipients", fmt_u64(cp.total))
+            stat_card(mut v, "Recipients", if cp.total > 0u64 { fmt_u64(cp.total) } else if !s.w3.camp_audience_count.is_empty() { s.w3.camp_audience_count.clone() } else { "0" })
             stat_card(mut v, "Delivered", fmt_u64(cp.delivered))
             stat_card(mut v, "Bounced", fmt_u64(cp.bounced))
-            stat_card(mut v, "Revision", "r${cp.revision}")
+            stat_card(mut v, "Opened", fmt_u64(cp.opened))
         }
-        v.div(class: "ui-card ui-card--lg") { v =>
-            v.el("dl", class: "ui-dl") { v =>
-                v.el("dt") { v => v.text("From") }
-                v.el("dd") { v => private_addr(mut v, cp.from_addr, s.privacy, true) }
-                v.el("dt") { v => v.text("Subject") }
-                v.el("dd") { v => v.text(if cp.subject.is_empty() { "—" } else { cp.subject }) }
-                if !cp.scheduled_at.is_empty() {
-                    v.el("dt") { v => v.text("Scheduled") }
-                    v.el("dd", class: "mono") { v => v.text(fmt_datetime(cp.scheduled_at)) }
+        v.div(class: "grid-2") { v =>
+            v.div(class: "ui-card ui-card--lg") { v =>
+                section_header(mut v, "Details & test", false) { _v => }
+                v.el("dl", class: "ui-dl") { v =>
+                    v.el("dt") { v => v.text("From") }
+                    v.el("dd") { v => private_addr(mut v, cp.from_addr, s.privacy, true) }
+                    v.el("dt") { v => v.text("Subject") }
+                    v.el("dd") { v => v.text(if cp.subject.is_empty() { "—" } else { cp.subject }) }
+                    v.el("dt") { v => v.text("Revision") }
+                    v.el("dd", class: "mono") { v => v.text("r${cp.revision}") }
+                    if !cp.scheduled_at.is_empty() {
+                        v.el("dt") { v => v.text("Scheduled") }
+                        v.el("dd", class: "mono") { v => v.text(fmt_datetime(cp.scheduled_at)) }
+                    }
+                }
+                v.div(class: "cluster cluster--nowrap") { v =>
+                    let tto = if s.w3.camp_test_to.is_empty() { s.me.email.clone() } else { s.w3.camp_test_to.clone() }
+                    v.field("cp-tto", "Test recipient", tto, kind: .Email, class: "ui-input", placeholder: "you@example.com") { move x => .W3(.CampTestTo(move x)) }
+                    btn(mut v, "cp-test", "Send test", .CampaignAction(id.clone(), "test"))
                 }
             }
-            if cp.state == "draft" {
-                v.div(class: "cluster") { v =>
-                    v.field("cp-sched", "Schedule UTC ISO", s.draft.e, class: "ui-input", placeholder: "2027-01-05T15:00:00Z") { move x => .DraftE(move x) }
-                    btn(mut v, "cp-sched-go", "Schedule", .CampaignAction(id.clone(), "schedule"), "ui-btn--primary")
+            v.div(class: "ui-card ui-card--lg") { v =>
+                section_header(mut v, "Schedule & pacing", false) { _v => }
+                if cp.state == "draft" || cp.state == "scheduled" {
+                    v.div(class: "cluster cluster--nowrap") { v =>
+                        v.field("cp-sched", "Schedule UTC ISO", s.w3.camp_sched_at, class: "ui-input", placeholder: "2027-01-05T15:00:00Z") { move x => .W3(.CampSchedAt(move x)) }
+                        let act = if cp.state == "scheduled" { "reschedule" } else { "schedule" }
+                        btn(mut v, "cp-sched-go", if cp.state == "scheduled" { "Reschedule" } else { "Schedule" }, .CampaignAction(id.clone(), act))
+                    }
                 }
+                v.div(class: "cluster cluster--nowrap") { v =>
+                    v.field("cp-pace", "Max per day", s.w3.camp_pace_per_day, kind: .Number, class: "ui-input", placeholder: "Unlimited (min 100)") { move x => .W3(.CampPace(move x)) }
+                    btn(mut v, "cp-pace-s", "Set pacing", .W3(.SavePacing(id.clone())))
+                }
+                check_row(mut v, "cp-ap", "Auto-pause on high bounce/complaint rate", s.w3.camp_pace_autopause) { b => .W3(.CampAutoPause(b)) }
             }
         }
         if !cp.html.is_empty() { email_frame(mut v, cp.html) }
@@ -164,30 +222,27 @@ pub fn draw_templates(s: State, mut v: web.View<Msg>) {
         table_skeleton(mut v, [("Template", ""), ("Status", "120px"), ("Revision", "90px"), ("Updated", "130px"), ("", "44px")], 4u64, true)
         return
     }
-    if s.templates.is_empty() {
-        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No templates yet") }
-        return
-    }
+    if s.templates.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No templates yet") }; return }
     v.div(class: "ui-table-wrap") { v =>
         v.el("table", class: "ui-table ui-table--two-line") { v =>
-            v.el("thead") { v =>
-                v.el("tr") { v =>
-                    v.el("th") { v => v.text("Template") }
-                    v.el("th") { v => v.attr("style", "width:120px"); v.text("Status") }
-                    v.el("th") { v => v.attr("style", "width:90px"); v.text("Revision") }
-                    v.el("th") { v => v.attr("style", "width:130px"); v.text("Updated") }
-                    v.el("th") { v => v.attr("style", "width:44px") }
-                }
-            }
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th") { v => v.text("Template") }
+                v.el("th") { v => v.attr("style", "width:120px"); v.text("Status") }
+                v.el("th") { v => v.attr("style", "width:90px"); v.text("Revision") }
+                v.el("th") { v => v.attr("style", "width:130px"); v.text("Updated") }
+                v.el("th") { v => v.attr("style", "width:44px") }
+            } }
             v.el("tbody") { v =>
                 for i in 0..s.templates.len() {
                     let t = s.templates[i]
                     let tid = t.id.clone(); let tnm = t.name.clone()
-                    v.el("tr", key: tid) { v =>
+                    let href = "/campaigns/templates/${url_encode(tid)}"
+                    v.el("tr", key: tid, class: "is-link") { v =>
+                        v.on_click(.Go(href.clone()))
                         v.el("td") { v =>
                             v.attr("data-slot", "title")
                             v.div(class: "cell-stack") { v =>
-                                v.span { v => v.text(tnm) }
+                                v.link(href, class: "cell-link") { v => v.text(tnm) }
                                 if !t.subject.is_empty() { v.span(class: "cell-sub") { v => v.text(t.subject) } }
                             }
                         }
@@ -198,12 +253,38 @@ pub fn draw_templates(s: State, mut v: web.View<Msg>) {
                             v.attr("data-slot", "actions")
                             row_menu(mut v, s.open_menu, "tp:${tid}", "Template actions") { v =>
                                 menu_item(mut v, "tpp-${tid}", "check", "Publish", .PublishTemplate(tid.clone()))
+                                menu_item(mut v, "tpa-${tid}", "archive", "Archive", .W3(.ArchiveTemplate(tid.clone())))
                                 menu_item(mut v, "tpd-${tid}", "trash", "Delete", .OpenModal(.ConfirmDelete("template", tid.clone(), tnm.clone())), true)
                             }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+pub fn draw_template_editor(s: State, id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/campaigns/templates", "Templates")
+    if s.w3.tpl_st is .Loading { page_header_plain(mut v, "Loading template…"); return }
+    let t = s.w3.tpl_detail
+    page_header(mut v, if t.name.is_empty() { "Template" } else { t.name }) { v =>
+        seg_tabs(mut v, "Mode", s.w3.tpl_tab, [("edit", "Edit"), ("preview", "Preview")]) { m => .W3(.TplTab(m.clone())) }
+        btn(mut v, "tpl-pub", "Publish", .PublishTemplate(id.clone()))
+        btn(mut v, "tpl-save", "Save", .W3(.SaveTemplate(id.clone())), "ui-btn--primary")
+    }
+    if s.w3.tpl_tab == "preview" { email_frame(mut v, t.html); return }
+    v.div(class: "stack stack--md") { v =>
+        v.attr("style", "max-width:820px")
+        v.div(class: "grid-2") { v =>
+            field_input(mut v, "te-n", "Name", t.name, "", .Text, "") { move x => .W3(.TplField("name", move x)) }
+            field_input(mut v, "te-f", "From name", t.from_name, "", .Text, "") { move x => .W3(.TplField("from", move x)) }
+        }
+        field_input(mut v, "te-s", "Subject", t.subject, "", .Text, "") { move x => .W3(.TplField("subj", move x)) }
+        field_input(mut v, "te-p", "Preview text", t.preview_text, "", .Text, "") { move x => .W3(.TplField("prev", move x)) }
+        v.div(class: "ui-field") { v =>
+            v.span(class: "ui-field__label") { v => v.text("HTML") }
+            v.field("te-h", "HTML", t.html, kind: .Area, class: "ui-textarea ui-textarea--code", placeholder: "<p>Hello</p>") { move x => .W3(.TplField("html", move x)) }
         }
     }
 }
@@ -222,14 +303,12 @@ pub fn draw_newsletters(s: State, mut v: web.View<Msg>) {
     }
     v.div(class: "ui-table-wrap") { v =>
         v.el("table", class: "ui-table") { v =>
-            v.el("thead") { v =>
-                v.el("tr") { v =>
-                    v.el("th") { v => v.text("Newsletter") }
-                    v.el("th") { v => v.text("From") }
-                    v.el("th", class: "right") { v => v.attr("style", "width:120px"); v.text("Subscribers") }
-                    v.el("th") { v => v.attr("style", "width:44px") }
-                }
-            }
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th") { v => v.text("Newsletter") }
+                v.el("th") { v => v.text("From") }
+                v.el("th", class: "right") { v => v.attr("style", "width:120px"); v.text("Subscribers") }
+                v.el("th") { v => v.attr("style", "width:44px") }
+            } }
             v.el("tbody") { v =>
                 for i in 0..s.newsletters.len() {
                     let n = s.newsletters[i]

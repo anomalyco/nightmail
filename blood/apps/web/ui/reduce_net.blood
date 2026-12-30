@@ -242,7 +242,14 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
             s.draft.busy = false; s.modal = .None; s.push_toast("Lists updated.", false)
             api_get(mut s, mut c, "/v1/lists?limit=100", .Lists)
         },
-        .Segments => { s.segments = decode_segments(body); s.aud_st = .Ready },
+        .Segments => {
+            s.segments = decode_segments(body); s.aud_st = .Ready
+            if s.route is .SegmentDetail(sid) {
+                if s.w3.seg_name.is_empty() {
+                    for i in 0..s.segments.len() { if s.segments[i].id == sid { s.w3.seg_name = s.segments[i].name.clone() } }
+                }
+            }
+        },
         .CreateSegment | .DeleteSegment => {
             s.draft.busy = false; s.modal = .None; s.push_toast("Segments updated.", false)
             api_get(mut s, mut c, "/v1/segments?limit=100", .Segments)
@@ -259,12 +266,32 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
         },
         .Campaigns => { s.campaigns = decode_campaigns(body); s.camp_st = .Ready },
         .CampaignDetail(_) => {
-            let cp = decode_campaign_obj(std.json.Cursor.new(body))
+            let cur = std.json.Cursor.new(body)
+            let cp = decode_campaign_obj(cur)
+            let cid = cp.id.clone()
             s.draft.a = cp.name.clone()
             s.draft.b = cp.from_addr.clone()
             s.draft.c = cp.subject.clone()
             s.draft.d = cp.html.clone()
             s.draft.e = cp.text.clone()
+            s.w3.camp_sched_at = cp.scheduled_at.clone()
+            s.w3.camp_from_name = ""
+            s.w3.camp_preview_text = ""
+            s.w3.camp_list_id = ""
+            s.w3.camp_seg_id = ""
+            s.w3.camp_topic_id = ""
+            if j_obj(cur, "draft") is .Some(dr) {
+                s.w3.camp_from_name = j_str(dr, "fromName")
+                s.w3.camp_preview_text = j_str(dr, "previewText")
+                s.w3.camp_topic_id = j_str(dr, "topicId")
+                if j_obj(dr, "audience") is .Some(au) {
+                    s.w3.camp_list_id = j_str(au, "listId")
+                    s.w3.camp_seg_id = j_str(au, "segmentId")
+                }
+            }
+            if !s.w3.camp_list_id.is_empty() && !cid.is_empty() {
+                api_get(mut s, mut c, "/v1/campaigns/${url_encode(cid)}/audience", .W3(.CampAudience))
+            }
             s.camp_detail = move cp
             s.camp_detail_st = .Ready
         },
@@ -350,7 +377,13 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
             s.push_toast("Webhook deleted.", false)
             api_get(mut s, mut c, "/v1/webhooks", .Webhooks)
         },
-        .Billing => { s.billing = decode_billing(body); s.billing_st = .Ready },
+        .Billing => {
+            s.billing = decode_billing(body); s.billing_st = .Ready
+            s.w3.ar_enabled = s.billing.auto_enabled
+            s.w3.ar_threshold = "${s.billing.auto_threshold_cents / 100u64}"
+            s.w3.ar_amount = "${s.billing.auto_amount_cents / 100u64}"
+            s.w3.ar_cap = "${s.billing.auto_cap_cents / 100u64}"
+        },
         .Activity => { s.activity = decode_activity(body) },
         .OpWorkspaces => { s.op_workspaces = decode_op_workspaces(body); s.op_st = .Ready },
         .OpHealth => { s.op_health_raw = std.text.from_utf8_lossy(body); s.op_st = .Ready },
@@ -358,6 +391,7 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
         .SupportInbox => { s.support_convs = decode_support_inbox(body); s.support_st = .Ready },
         .DeviceLookup => { s.device_req = decode_device_req(body); s.device_st = .Ready },
         .DeviceDecide(verb) => { s.device_done = if verb == "approve" { "approved" } else { "denied" } },
+        .W3(wk) => handle_w3_ok(mut s, move wk, body, mut c),
     }
 }
 
@@ -405,6 +439,7 @@ priv fn handle_err(mut s: State, move kind: ReqKind, err: web.NetError) {
             s.draft.busy = false
             if s.modal is .None { s.push_toast(msg, true) } else { s.draft.error = msg }
         },
+        .W3(wk) => { if !is_401 { handle_w3_err(mut s, move wk, msg) } },
         _ => { if !is_401 { s.push_toast(msg, true) } },
     }
 }

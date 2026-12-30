@@ -88,7 +88,7 @@ priv fn decode_points(arr: std.json.Cursor) -> Vec<ChartPoint> {
 
 pub fn decode_metrics(bytes: [u8]) -> Metrics {
     let c = std.json.Cursor.new(bytes)
-    let m = Metrics {}
+    let m = Metrics { from: j_str(c, "from"), to: j_str(c, "to") }
     if j_obj(c, "totals") is .Some(t) {
         m.totals = MetricTotals {
             emails: j_u64(t, "emails"),

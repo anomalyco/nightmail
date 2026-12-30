@@ -365,3 +365,26 @@ pub fn fmt_permissions(perms: [str]) -> str {
     else if has_r { "Read only" }
     else { "Custom" }
 }
+/// Parses a UTC ISO-8601 timestamp ("YYYY-MM-DDTHH:MM:SS...") into epoch milliseconds (0 on failure).
+pub fn parse_iso_ms(ts: str) -> i64 {
+    if ts.len() < 16u64 || !ts.is_char_boundary(16u64) { return 0i64 }
+    let yr = (std.num.parse_i64(ts[0u64..4u64]) ?? 1970i64).to_i32()
+    let mo = (std.num.parse_u64(ts[5u64..7u64]) ?? 1u64).to_u8()
+    let dy = (std.num.parse_u64(ts[8u64..10u64]) ?? 1u64).to_u8()
+    let hh = std.num.parse_i64(ts[11u64..13u64]) ?? 0i64
+    let mm = std.num.parse_i64(ts[14u64..16u64]) ?? 0i64
+    let ss = if ts.len() >= 19u64 && ts.is_char_boundary(19u64) { std.num.parse_i64(ts[17u64..19u64]) ?? 0i64 } else { 0i64 }
+    if mo < 1u8 || mo > 12u8 || dy < 1u8 || dy > 31u8 { return 0i64 }
+    let d_opt: Option<std.time.Date> = try std.time.date(yr, mo, dy)
+    let .Some(d) = d_opt else { return 0i64 }
+    let days = std.time.days_from_civil(d)
+    (days * 86400i64 + hh * 3600i64 + mm * 60i64 + ss) * 1000i64
+}
+
+/// Fast sqrt for non-negative f64 (used by Fritsch-Carlson monotone spline clamping).
+pub fn f64_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let g = if x > 1.0 { x * 0.5 } else { 1.0 }
+    for _i in 0..10u64 { g = 0.5 * (g + x / g) }
+    g
+}

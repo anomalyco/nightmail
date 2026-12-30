@@ -97,11 +97,13 @@ pub fn draw_flows(s: State, mut v: web.View<Msg>) {
             v.el("tbody") { v =>
                 for i in 0..s.flows.len() {
                     let f = s.flows[i]
-                    v.el("tr", key: f.id) { v =>
+                    let href = "/flows/${url_encode(f.id)}"
+                    v.el("tr", key: f.id, class: "is-link") { v =>
+                        v.on_click(.Go(href.clone()))
                         v.el("td") { v =>
                             v.attr("data-slot", "title")
                             v.div(class: "cluster cluster--xs") { v =>
-                                v.text(f.name)
+                                v.link(href, class: "cell-link") { v => v.text(f.name) }
                                 if f.has_review { badge(mut v, "Review pending", "warn") }
                             }
                         }

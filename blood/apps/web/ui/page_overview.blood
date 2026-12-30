@@ -63,42 +63,61 @@ priv fn draw_gauge(mut v: web.View<Msg>, num: u64, den: u64, cap_bp: u64) {
 
 /// Builds a crisp, smooth SVG activity chart (rendered via `Html.trusted` only after data loads,
 /// working around `blood-core.js` `createElement` lacking `createElementNS` for dynamic SVG).
-/// Renders the activity chart with crisp HTML Y/X axis labels (never squished on narrow phones)
-/// and a non-scaling-stroke SVG spline plot (mounted via Html.trusted only once data is ready).
-priv fn draw_activity_chart(mut v: web.View<Msg>, pts: [ChartPoint], range: str) {
-    let raw_n = pts.len()
-    let target: u64 = if raw_n > 48u64 { 48u64 } else { raw_n }
-    let ys: Vec<u64> = []
-    let bs: Vec<u64> = []
-    let cs: Vec<u64> = []
-    let labels: Vec<str> = []
-    let max_v: u64 = 0u64
-    for i in 0..target {
-        let lo = (i * raw_n) / target
-        let hi_r = ((i + 1u64) * raw_n) / target
-        let hi = if hi_r <= lo { lo + 1u64 } else { hi_r }
-        let sc: u64 = 0u64; let sb: u64 = 0u64; let sp: u64 = 0u64
-        let j = lo
-        while j < hi && j < raw_n {
-            sc += pts[j].count; sb += pts[j].bounced; sp += pts[j].complained
-            j += 1u64
+/// React's exact `niceMax`: three whole-number steps with ~10% headroom above the peak.
+priv fn nice_max(value: u64) -> u64 {
+    let v = if value == 0u64 { 1u64 } else { value }
+    let raw = (v.to_f64() * 1.1) / 3.0
+    let base: f64 = 1.0
+    while base * 10.0 <= raw { base = base * 10.0 }
+    let mults: [f64; 11] = [1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0]
+    for i in 0..11u64 {
+        let cand = mults[i] * base
+        let rounded = (cand + 0.5).to_u64()
+        let diff = if cand > rounded.to_f64() { cand - rounded.to_f64() } else { rounded.to_f64() - cand }
+        if cand >= raw && diff < 0.001 {
+            return rounded * 3u64
         }
-        if sc > max_v { max_v = sc }
-        ys.push(sc); bs.push(sb); cs.push(sp)
-        labels.push(if lo < raw_n { pts[lo].date.clone() } else { "" })
     }
-    let top: u64 = if max_v == 0u64 { 3u64 }
-        else if max_v <= 6u64 { 6u64 }
-        else if max_v <= 15u64 { 15u64 }
-        else if max_v <= 30u64 { 30u64 }
-        else if max_v <= 45u64 { 45u64 }
-        else if max_v <= 90u64 { 90u64 }
-        else if max_v <= 150u64 { 150u64 }
-        else if max_v <= 300u64 { 300u64 }
-        else if max_v <= 600u64 { 600u64 }
-        else { ((max_v + 299u64) / 300u64) * 300u64 }
+    let ceil_r = (raw + 0.999999).to_u64()
+    (if ceil_r == 0u64 { 1u64 } else { ceil_r }) * 3u64
+}
+
+/// Renders the activity chart matching React's exact zero-filled UTC round buckets
+/// (24h -> 30m, 7d -> 3h, 30d -> 12h), `niceMax` 3-step Y axis, and Fritsch–Carlson
+/// monotone cubic interpolation (zero overshoot, zero dip below baseline), with crisp HTML axes.
+priv fn draw_activity_chart(mut v: web.View<Msg>, m: Metrics, range: str, now_ms: i64) {
+    let step_ms: i64 = if range == "24h" { 1_800_000i64 }
+        else if range == "7d" { 10_800_000i64 }
+        else { 43_200_000i64 }
+    let end_raw = parse_iso_ms(m.to)
+    let end_ms = if end_raw > 0i64 { end_raw } else { now_ms }
+    let start_raw = parse_iso_ms(m.from)
+    let start_ms = if start_raw > 0i64 { start_raw } else { end_ms - range_days(range) * 86_400_000i64 }
+    let b0 = (start_ms / step_ms) * step_ms
+    let count_i = if end_ms > b0 { (end_ms - b0 + step_ms - 1i64) / step_ms } else { 1i64 }
+    let n: u64 = if count_i < 2i64 { 2u64 } else if count_i > 64i64 { 64u64 } else { count_i.to_u64() }
+
+    let ys = Vec.filled<u64>(n, 0u64)
+    let bs = Vec.filled<u64>(n, 0u64)
+    let cs = Vec.filled<u64>(n, 0u64)
+    for i in 0..m.points.len() {
+        let p = m.points[i]
+        let t = parse_iso_ms(p.date)
+        if t < b0 { continue }
+        let idx_i = (t - b0) / step_ms
+        if idx_i >= 0i64 && idx_i.to_u64() < n {
+            let idx = idx_i.to_u64()
+            ys[idx] += p.count
+            bs[idx] += p.bounced
+            cs[idx] += p.complained
+        }
+    }
+    let max_v: u64 = 0u64
+    for i in 0..n { if ys[i] > max_v { max_v = ys[i] } }
+    let top = nice_max(max_v)
     let top_f = top.to_f64()
 
+    // Y-axis (HTML, exact 3 whole-number steps)
     v.div(class: "ov-chart-y tnum", decorative: true) { v =>
         v.span { v => v.text(fmt_u64(top)) }
         v.span { v => v.text(fmt_u64((top * 2u64) / 3u64)) }
@@ -106,64 +125,99 @@ priv fn draw_activity_chart(mut v: web.View<Msg>, pts: [ChartPoint], range: str)
         v.span { v => v.text("0") }
     }
 
+    // Fritsch–Carlson monotone cubic SVG plot (0..600 x 0..112)
     let pw: f64 = 600.0
     let pt: f64 = 6.0
-    let ph: f64 = 124.0
-    let out = std.bytes.Bytes.with_capacity(3072u64)
-    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 600 136\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"Email activity chart\">")
+    let ph: f64 = 100.0
+    let min_y: f64 = pt
+    let max_y: f64 = pt + ph
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 600 112\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"Email activity chart\">")
     for g in 0..4u64 {
         let gy = fmt_f1(pt + ph - (ph * g.to_f64()) / 3.0)
         out.push_str("<line x1=\"0\" y1=\"${gy}\" x2=\"600\" y2=\"${gy}\" stroke=\"var(--color-gridline)\" stroke-width=\"1\" vector-effect=\"non-scaling-stroke\"/>")
     }
-    let n = ys.len()
-    if n >= 2u64 {
-        let denom = (n - 1u64).to_f64()
-        let path = std.bytes.Bytes.with_capacity(1024u64)
-        for i in 0..n {
-            let x = (pw * i.to_f64()) / denom
-            let y = pt + ph - (ph * ys[i].to_f64()) / top_f
-            if i == 0u64 { path.push_str("M${fmt_f1(x)},${fmt_f1(y)}") }
-            else {
-                let px = (pw * (i - 1u64).to_f64()) / denom
-                let py = pt + ph - (ph * ys[i - 1u64].to_f64()) / top_f
-                let mx = (px + x) * 0.5
-                path.push_str(" C${fmt_f1(mx)},${fmt_f1(py)} ${fmt_f1(mx)},${fmt_f1(y)} ${fmt_f1(x)},${fmt_f1(y)}")
-            }
+
+    let denom = (n - 1u64).to_f64()
+    let xs: Vec<f64> = []
+    let py: Vec<f64> = []
+    for i in 0..n {
+        xs.push((pw * i.to_f64()) / denom)
+        py.push(max_y - (ph * ys[i].to_f64()) / top_f)
+    }
+    let segs = n - 1u64
+    let dx = pw / denom
+    let slopes: Vec<f64> = []
+    for i in 0..segs { slopes.push((py[i + 1u64] - py[i]) / dx) }
+    let tang: Vec<f64> = []
+    for i in 0..n {
+        if i == 0u64 { tang.push(slopes[0]) }
+        else if i == segs { tang.push(slopes[segs - 1u64]) }
+        else {
+            let s0 = slopes[i - 1u64]; let s1 = slopes[i]
+            if s0 * s1 <= 0.0 { tang.push(0.0) }
+            else { tang.push((2.0 * s0 * s1) / (s0 + s1)) }
+        }
+    }
+    for i in 0..segs {
+        let sl = slopes[i]
+        if sl == 0.0 { tang[i] = 0.0; tang[i + 1u64] = 0.0; continue }
+        let a = tang[i] / sl
+        let b = tang[i + 1u64] / sl
+        let mag = f64_sqrt(a * a + b * b)
+        if mag > 3.0 {
+            let k = 3.0 / mag
+            tang[i] = k * a * sl
+            tang[i + 1u64] = k * b * sl
+        }
+    }
+    if max_v > 0u64 {
+        let path = std.bytes.Bytes.with_capacity(2048u64)
+        path.push_str("M${fmt_f1(xs[0])},${fmt_f1(py[0])}")
+        let third = dx / 3.0
+        for i in 0..segs {
+            let c1y_r = py[i] + tang[i] * third
+            let c2y_r = py[i + 1u64] - tang[i + 1u64] * third
+            let c1y = if c1y_r < min_y { min_y } else if c1y_r > max_y { max_y } else { c1y_r }
+            let c2y = if c2y_r < min_y { min_y } else if c2y_r > max_y { max_y } else { c2y_r }
+            path.push_str(" C${fmt_f1(xs[i] + third)},${fmt_f1(c1y)} ${fmt_f1(xs[i + 1u64] - third)},${fmt_f1(c2y)} ${fmt_f1(xs[i + 1u64])},${fmt_f1(py[i + 1u64])}")
         }
         let d = std.text.from_utf8_lossy(path.view_of())
         out.push_str("<path d=\"${d}\" fill=\"none\" stroke=\"var(--color-series-sent)\" stroke-width=\"1.6\" vector-effect=\"non-scaling-stroke\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>")
-        for i in 0..n {
-            let x = (pw * i.to_f64()) / denom
-            if bs[i] > 0u64 {
-                let by = pt + ph - (ph * bs[i].to_f64()) / top_f
-                out.push_str("<circle cx=\"${fmt_f1(x)}\" cy=\"${fmt_f1(by)}\" r=\"3\" fill=\"var(--color-warning-marker)\"/>")
-            }
-            if cs[i] > 0u64 {
-                let cy = pt + ph - (ph * cs[i].to_f64()) / top_f
-                out.push_str("<circle cx=\"${fmt_f1(x)}\" cy=\"${fmt_f1(cy)}\" r=\"3\" fill=\"var(--color-danger-marker)\"/>")
-            }
+    }
+    for i in 0..n {
+        if bs[i] > 0u64 {
+            out.push_str("<circle cx=\"${fmt_f1(xs[i])}\" cy=\"${fmt_f1(max_y)}\" r=\"2.6\" fill=\"var(--color-warning-marker)\"/>")
+        }
+        if cs[i] > 0u64 {
+            out.push_str("<circle cx=\"${fmt_f1(xs[i])}\" cy=\"${fmt_f1(max_y)}\" r=\"2.8\" fill=\"var(--color-danger-marker)\"/>")
         }
     }
     out.push_str("</svg>")
     let svg = std.text.from_utf8_lossy(out.view_of())
     v.div(class: "ov-chart-plot") { v => v.html(web.Html.trusted(svg)) }
 
+    // Endpoint value label (HTML)
     v.div(class: "ov-chart-end tnum", decorative: true) { v =>
-        if n >= 1u64 {
-            let lv = ys[n - 1u64]
-            let top_pct = 94u64 - (lv * 88u64) / (if top == 0u64 { 1u64 } else { top })
-            v.span { v => v.attr("style", "top:${top_pct}%"); v.text("${lv}") }
-        }
+        let lv = ys[n - 1u64]
+        let top_pct = 94u64 - (lv * 88u64) / (if top == 0u64 { 1u64 } else { top })
+        v.span { v => v.attr("style", "top:${top_pct}%"); v.text("${lv}") }
     }
 
+    // Round UTC X-axis ticks ending in "Now"
     v.div(class: "ov-chart-x tnum", decorative: true) { v =>
-        if n >= 2u64 {
-            let ticks: u64 = 5u64
-            for t in 0..ticks {
-                let idx = (t * (n - 1u64)) / (ticks - 1u64)
-                v.span { v => v.text(fmt_axis_tick(labels[idx], range)) }
-            }
+        let tick_step: i64 = if range == "24h" { 4i64 * 3_600_000i64 }
+            else if range == "7d" { 86_400_000i64 }
+            else { 7i64 * 86_400_000i64 }
+        let t = ((start_ms + tick_step - 1i64) / tick_step) * tick_step
+        let shown: u64 = 0u64
+        while t < end_ms - tick_step / 3i64 && shown < 5u64 {
+            let iso = iso_minute_from_ms(t)
+            v.span { v => v.text(fmt_axis_tick(iso, range)) }
+            t += tick_step
+            shown += 1u64
         }
+        v.span { v => v.text("Now") }
     }
 }
 priv fn draw_kpis(s: State, mut v: web.View<Msg>) {
@@ -447,7 +501,7 @@ pub fn draw_overview(s: State, mut v: web.View<Msg>) {
                 }
                 v.div(class: "ov-chart-box") { v =>
                     if s.metrics_st is .Ready {
-                        draw_activity_chart(mut v, s.metrics.points, s.ov_range)
+                        draw_activity_chart(mut v, s.metrics, s.ov_range, s.now_ms)
                     } else if s.metrics_st is .Failed {
                         alert_box(mut v, "danger", "Couldn't load metrics", s.metrics_err)
                     } else {

@@ -165,6 +165,7 @@ pub enum ReqKind {
     SupportInbox
     DeviceLookup
     DeviceDecide(str)
+    W3(W3Req)
 }
 
 @derive(Eq, Show)
@@ -356,6 +357,7 @@ pub struct State {
 
     // Active modal / form draft
     pub draft: FormDraft = FormDraft {}
+    pub w3: W3State = W3State {}
 }
 
 pub enum Msg {
@@ -471,6 +473,7 @@ pub enum Msg {
     DraftFlag2(bool)
     SubmitModal
     ConfirmDelete
+    W3(W3Msg)
 }
 
 pub fn State.is_group_open(s: State, key: str) -> bool {

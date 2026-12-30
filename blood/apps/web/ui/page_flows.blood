@@ -1,0 +1,301 @@
+/// Wave 3: Flows — list, detail with pure-Blood SVG `FlowGraph` DAG (trigger, send/wait/exit,
+/// skipIf bypass curve, loop/open end markers, detached steps, per-step counts), validate,
+/// enrollments & trace inspector, pause, and activation review with sandboxed email preview.
+namespace nm.ui
+
+priv fn step_counts_of(st: FlowStats, node: str) -> (u64, u64) {
+    for i in 0..st.step_counts.len() {
+        if st.step_counts[i].0 == node { return (st.step_counts[i].1, st.step_counts[i].2) }
+    }
+    (0u64, 0u64)
+}
+
+/// Builds a crisp, flat SVG DAG matching `app/src/features/flows/FlowGraph.tsx`.
+/// Mounted via `Html.trusted` only when `flow_st is .Ready` (avoids `blood-web#76` & `#77`).
+priv fn build_flow_svg(f: FlowDetail, st: FlowStats) -> str {
+    let n = f.path.len()
+    let has_end_badge = f.end_kind != "done"
+    let rows = 1u64 + n + (if has_end_badge { 1u64 } else { 0u64 })
+    let box_w: u64 = 320u64
+    let box_h: u64 = 56u64
+    let gap: u64 = 34u64
+    let x0: u64 = 40u64
+    let cx: u64 = x0 + box_w / 2u64
+    let total_h: u64 = 24u64 + rows * (box_h + gap)
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 540 ${total_h}\" width=\"540\" height=\"${total_h}\" role=\"img\" aria-label=\"Flow graph\" style=\"max-width:100%;height:auto;display:block\">")
+
+    // Trigger node
+    let y: u64 = 12u64
+    let trig = if f.trigger_name.is_empty() { "No trigger set" } else { f.trigger_name.clone() }
+    out.push_str("<rect x=\"${x0}\" y=\"${y}\" width=\"${box_w}\" height=\"${box_h}\" rx=\"6\" fill=\"var(--color-card)\" stroke=\"var(--color-border-strong)\" stroke-width=\"1\"/>")
+    out.push_str("<text x=\"${x0 + 14u64}\" y=\"${y + 22u64}\" fill=\"var(--color-muted)\" font-size=\"11\" font-family=\"Inter,sans-serif\">Trigger · event</text>")
+    out.push_str("<text x=\"${x0 + 14u64}\" y=\"${y + 40u64}\" fill=\"var(--color-text)\" font-size=\"13\" font-weight=\"530\" font-family=\"OpenTUI Mono,monospace\">${web.escape_html(trig)}</text>")
+
+    let prev_bot = y + box_h
+    for i in 0..n {
+        let sp = f.path[i]
+        let ny = prev_bot + gap
+        // Vertical edge + arrowhead
+        out.push_str("<line x1=\"${cx}\" y1=\"${prev_bot}\" x2=\"${cx}\" y2=\"${ny - 4u64}\" stroke=\"var(--color-border-strong)\" stroke-width=\"1.25\"/>")
+        out.push_str("<path d=\"M${cx - 4u64},${ny - 7u64} L${cx},${ny - 1u64} L${cx + 4u64},${ny - 7u64}\" fill=\"none\" stroke=\"var(--color-border-strong)\" stroke-width=\"1.25\"/>")
+
+        let dot_col = if sp.kind == "send" { "var(--color-series-sent)" }
+            else if sp.kind == "wait" { "var(--color-warning-marker)" }
+            else if sp.kind == "exit" { "var(--color-success-marker)" }
+            else { "var(--color-danger-marker)" }
+        let sub = if sp.kind == "send" {
+            if sp.template_id.is_empty() { "Send email (no template)" } else { "Send · ${sp.template_id}" }
+        } else if sp.kind == "wait" {
+            "Wait · ${if sp.duration.is_empty() { "?" } else { sp.duration }}"
+        } else if sp.kind == "exit" { "Exit flow" }
+        else { "Unknown step" }
+
+        out.push_str("<rect x=\"${x0}\" y=\"${ny}\" width=\"${box_w}\" height=\"${box_h}\" rx=\"6\" fill=\"var(--color-surface)\" stroke=\"var(--color-border)\" stroke-width=\"1\"/>")
+        out.push_str("<circle cx=\"${x0 + 18u64}\" cy=\"${ny + 20u64}\" r=\"3.5\" fill=\"${dot_col}\"/>")
+        out.push_str("<text x=\"${x0 + 28u64}\" y=\"${ny + 24u64}\" fill=\"var(--color-text)\" font-size=\"13\" font-weight=\"530\" font-family=\"Inter,sans-serif\">${web.escape_html(sp.node)}</text>")
+        out.push_str("<text x=\"${x0 + 14u64}\" y=\"${ny + 42u64}\" fill=\"var(--color-muted)\" font-size=\"11\" font-family=\"OpenTUI Mono,monospace\">${web.escape_html(sub)}</text>")
+
+        let (ent, wt) = step_counts_of(st, sp.node)
+        if ent > 0u64 || wt > 0u64 {
+            let clbl = if wt > 0u64 { "${ent} in · ${wt} waiting" } else { "${ent} entered" }
+            out.push_str("<text x=\"${x0 + box_w - 12u64}\" y=\"${ny + 24u64}\" text-anchor=\"end\" fill=\"var(--color-faint)\" font-size=\"11\" font-family=\"Inter,sans-serif\">${clbl}</text>")
+        }
+
+        // skipIf bypass curve on the right
+        if !sp.skip_tag.is_empty() {
+            let rx = x0 + box_w
+            let y_top = prev_bot + gap / 2u64
+            let y_bot = ny + box_h + gap / 2u64
+            let bx = rx + 26u64
+            let cr = 8u64
+            out.push_str("<path d=\"M${cx},${y_top} L${bx - cr},${y_top} Q${bx},${y_top} ${bx},${y_top + cr} L${bx},${y_bot - cr} Q${bx},${y_bot} ${bx - cr},${y_bot} L${cx},${y_bot}\" fill=\"none\" stroke=\"var(--color-faint)\" stroke-width=\"1\" stroke-dasharray=\"3 3\"/>")
+            out.push_str("<text x=\"${bx + 10u64}\" y=\"${ny + 32u64}\" fill=\"var(--color-muted)\" font-size=\"11\" font-family=\"Inter,sans-serif\">skip if ${web.escape_html(sp.skip_tag)}</text>")
+        }
+        prev_bot = ny + box_h
+    }
+
+    if has_end_badge {
+        let ny = prev_bot + gap
+        let msg = if f.end_kind == "loop" { "Loops back to ${f.end_note}" }
+            else if f.end_kind == "empty" { "No steps yet" }
+            else if !f.end_note.is_empty() { "Missing step: ${f.end_note}" }
+            else { "Open end (no exit step)" }
+        out.push_str("<line x1=\"${cx}\" y1=\"${prev_bot}\" x2=\"${cx}\" y2=\"${ny}\" stroke=\"var(--color-warning-marker)\" stroke-width=\"1.25\" stroke-dasharray=\"4 3\"/>")
+        out.push_str("<rect x=\"${x0}\" y=\"${ny}\" width=\"${box_w}\" height=\"40\" rx=\"6\" fill=\"var(--color-warning-tint)\" stroke=\"var(--color-warning-line)\" stroke-width=\"1\"/>")
+        out.push_str("<text x=\"${cx}\" y=\"${ny + 24u64}\" text-anchor=\"middle\" fill=\"var(--color-warning)\" font-size=\"12\" font-family=\"Inter,sans-serif\">${web.escape_html(msg)}</text>")
+    }
+    out.push_str("</svg>")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn draw_flow_detail(s: State, id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/flows", "Flows")
+    if s.w3.flow_st is .Loading {
+        page_header_plain(mut v, "Loading flow…")
+        v.div(class: "ui-card") { v => v.attr("style", "height:320px"); skel(mut v, 220u64, 16u64) }
+        return
+    }
+    if s.w3.flow_st is .Failed { error_state(mut v, "Could not load flow."); return }
+    let f = s.w3.flow
+    let st = s.w3.flow_stats
+    page_header(mut v, f.name) { v =>
+        status_badge(mut v, f.state)
+        btn(mut v, "fl-val", "Validate", .W3(.ValidateFlow))
+        if !f.review_id.is_empty() {
+            btn_link(mut v, "/flows/${url_encode(id)}/review/${url_encode(f.review_id)}", "Review ${f.review_kind}", "ui-btn--primary")
+        }
+        if f.state == "active" {
+            btn(mut v, "fl-pause", "Pause", .W3(.PauseFlow(id.clone())), "ui-btn--danger")
+        }
+    }
+
+    v.div(class: "stack stack--lg") { v =>
+        if s.w3.flow_validated {
+            if s.w3.flow_valid && s.w3.flow_issues.is_empty() {
+                alert_box(mut v, "ok", "Definition is valid")
+            } else {
+                for i in 0..s.w3.flow_issues.len() {
+                    let iss = s.w3.flow_issues[i]
+                    let t = if iss.node.is_empty() { iss.code.clone() } else { "${iss.node} · ${iss.code}" }
+                    alert_box(mut v, "danger", t, iss.message)
+                }
+            }
+        }
+
+        v.div(class: "grid-4") { v =>
+            stat_card(mut v, "Active", fmt_u64(st.active))
+            stat_card(mut v, "Completed", fmt_u64(st.completed))
+            stat_card(mut v, "Exited", fmt_u64(st.exited))
+            stat_card(mut v, "Revision", if f.live_version > 0u64 { "v${f.live_version} · r${f.revision}" } else { "r${f.revision}" })
+        }
+
+        seg_tabs(mut v, "Flow view", s.w3.flow_tab, [
+            ("graph", "Graph"),
+            ("people", "People"),
+            ("definition", "Definition"),
+        ]) { t => .W3(.FlowTab(t.clone())) }
+
+        if s.w3.flow_tab == "people" {
+            draw_flow_people(s, id, mut v)
+        } else if s.w3.flow_tab == "definition" {
+            let pretty = std.json.format_pretty(f.def_raw) ?? f.def_raw.clone()
+            v.pre(class: "ui-pre") { v => v.text(pretty) }
+        } else {
+            v.div(class: "detail-grid") { v =>
+                v.div(class: "ui-card ui-card--lg") { v =>
+                    v.html(web.Html.trusted(build_flow_svg(f, st)))
+                    if !f.detached.is_empty() {
+                        v.div(class: "stack stack--xs") { v =>
+                            v.span(class: "muted fw-med") { v => v.text("Unreachable steps (${f.detached.len()})") }
+                            v.div(class: "cluster") { v =>
+                                for i in 0..f.detached.len() { badge(mut v, f.detached[i].node, "warn") }
+                            }
+                        }
+                    }
+                }
+                v.aside(class: "stack stack--md") { v =>
+                    v.div(class: "ui-card") { v =>
+                        v.el("dl", class: "ui-dl") { v =>
+                            v.el("dt") { v => v.text("From") }
+                            v.el("dd") { v =>
+                                if f.from_addr.is_empty() { v.text("—") }
+                                else { private_addr(mut v, f.from_addr, s.privacy, true) }
+                            }
+                            v.el("dt") { v => v.text("Trigger") }
+                            v.el("dd", class: "mono") { v => v.text(if f.trigger_name.is_empty() { "—" } else { f.trigger_name }) }
+                            v.el("dt") { v => v.text("Updated") }
+                            v.el("dd") { v => v.text(fmt_date(f.updated_at)) }
+                        }
+                    }
+                    if st.quota_active_cap > 0u64 {
+                        v.div(class: "ui-card") { v =>
+                            v.div(class: "cluster cluster--between") { v =>
+                                v.span(class: "muted") { v => v.text("Active quota") }
+                                v.span(class: "tnum") { v => v.text("${fmt_u64(st.quota_active_used)} / ${fmt_u64(st.quota_active_cap)}") }
+                            }
+                            meter(mut v, st.quota_active_used, st.quota_active_cap, "")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_flow_people(s: State, fid: str, mut v: web.View<Msg>) {
+    if s.w3.flow_enrollments.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No enrollments yet") }
+        return
+    }
+    v.div(class: "detail-grid") { v =>
+        v.div(class: "ui-table-wrap") { v =>
+            v.el("table", class: "ui-table") { v =>
+                v.el("thead") { v =>
+                    v.el("tr") { v =>
+                        v.el("th") { v => v.text("Contact") }
+                        v.el("th") { v => v.attr("style", "width:110px"); v.text("State") }
+                        v.el("th") { v => v.attr("style", "width:140px"); v.text("Started") }
+                    }
+                }
+                v.el("tbody") { v =>
+                    for i in 0..s.w3.flow_enrollments.len() {
+                        let e = s.w3.flow_enrollments[i]
+                        let eid = e.id.clone()
+                        v.el("tr", key: eid, class: "is-link") { v =>
+                            v.on_click(.W3(.InspectEnrollment(fid.clone(), eid.clone())))
+                            v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.text(e.contact_id) }
+                            v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, e.state) }
+                            v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_datetime(e.started_at)) }
+                        }
+                    }
+                }
+            }
+        }
+        v.aside(class: "ui-card") { v =>
+            section_header(mut v, "Step trace", true) { _v => }
+            if s.w3.flow_trace.is_empty() {
+                v.p(class: "faint") { v => v.text("Select a person to inspect their run.") }
+            } else {
+                v.div(class: "timeline") { v =>
+                    for i in 0..s.w3.flow_trace.len() {
+                        let t = s.w3.flow_trace[i]
+                        v.div(class: "timeline__row") { v =>
+                            dot(mut v, status_tone(t.state))
+                            v.div(class: "cell-stack") { v =>
+                                v.span { v => v.text("${t.node} · ${fmt_label(t.state)}") }
+                                if !t.reason.is_empty() { v.span(class: "cell-sub") { v => v.text(t.reason) } }
+                            }
+                            v.span(class: "faint mono") { v => v.text(fmt_datetime(t.at)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_flow_review(s: State, fid: str, rid: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/flows/${url_encode(fid)}", "Flow")
+    if s.w3.flow_review_st is .Loading {
+        page_header_plain(mut v, "Loading review…")
+        return
+    }
+    if s.w3.flow_review_st is .Failed { error_state(mut v, "Could not load activation review."); return }
+    let r = s.w3.flow_review
+    let is_open = r.state == "open"
+    page_header(mut v, if r.flow_name.is_empty() { "Flow review" } else { "Review · ${r.flow_name}" }) { v =>
+        badge(mut v, fmt_label(r.state), if is_open { "warn" } else { "muted" })
+        if is_open {
+            btn(mut v, "fr-ok", "Confirm ${r.kind}", .W3(.ConfirmFlowReview(fid.clone(), rid.clone())), "ui-btn--primary")
+        }
+    }
+    v.div(class: "stack stack--lg") { v =>
+        if !is_open {
+            alert_box(mut v, "warn", "This review is ${r.state}", "Ask your agent to request a new activation if you still want to launch it.")
+        }
+        v.div(class: "ui-card ui-card--lg") { v =>
+            v.el("dl", class: "ui-dl") { v =>
+                v.el("dt") { v => v.text("Requested by") }
+                v.el("dd") { v => v.text(if r.requested_by.is_empty() { "—" } else { r.requested_by }) }
+                v.el("dt") { v => v.text("Trigger") }
+                v.el("dd", class: "mono") { v => v.text(if r.trigger_name.is_empty() { "—" } else { r.trigger_name }) }
+                v.el("dt") { v => v.text("From") }
+                v.el("dd") { v => if r.from_addr.is_empty() { v.text("—") } else { private_addr(mut v, r.from_addr, s.privacy, true) } }
+                v.el("dt") { v => v.text("24h caps") }
+                v.el("dd") { v => v.text("${r.cap_contact_24h}/contact · ${r.cap_flow_24h}/flow") }
+                v.el("dt") { v => v.text("Expires") }
+                v.el("dd") { v => v.text(fmt_datetime(r.expires_at)) }
+            }
+        }
+        if !r.steps.is_empty() {
+            v.section(class: "stack stack--sm") { v =>
+                section_header(mut v, "Steps", false) { _v => }
+                for i in 0..r.steps.len() {
+                    let sp = r.steps[i]
+                    let nd = sp.node.clone()
+                    v.div(class: "ui-card") { v =>
+                        v.div(class: "cluster cluster--between") { v =>
+                            v.div(class: "cell-stack") { v =>
+                                v.span(class: "fw-med") { v => v.text("${nd} · ${fmt_label(sp.kind)}") }
+                                if !sp.subject.is_empty() { v.span(class: "cell-sub") { v => v.text(sp.subject) } }
+                                if !sp.duration.is_empty() { v.span(class: "cell-sub") { v => v.text("Wait ${sp.duration}") } }
+                            }
+                            if sp.kind == "send" && is_open {
+                                btn(mut v, "frp-${nd}", "Preview email", .W3(.PreviewFlowEmail(fid.clone(), rid.clone(), nd.clone())), "ui-btn--sm")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !s.w3.flow_email_html.is_empty() {
+            v.section(class: "stack stack--sm") { v =>
+                section_header(mut v, "Preview · ${s.w3.flow_email_subject}", false) { _v => }
+                email_frame(mut v, s.w3.flow_email_html)
+            }
+        } else if !s.w3.flow_email_text.is_empty() {
+            v.pre(class: "ui-pre") { v => v.text(s.w3.flow_email_text) }
+        }
+    }
+}

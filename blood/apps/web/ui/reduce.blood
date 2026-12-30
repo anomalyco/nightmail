@@ -438,7 +438,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .AudSubmitSearch => fetch_route(mut s, mut c),
         .SetConsent(id, consent) => {
             let w = std.json.Writer.new()
-            w.begin_object(); w.key("marketingConsent"); w.str(consent); w.key("source"); w.str("dashboard"); w.end_object()
+            w.begin_object(); w.key("status"); w.str(consent); w.key("source"); w.str("dashboard"); w.end_object()
             api_post_json(mut s, mut c, "/v1/contacts/${url_encode(id)}/consent", w.finish(), .UpdateConsent(id))
         },
         .CommitCsvImport => {
@@ -457,11 +457,21 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.draft.error = ""
             let w = std.json.Writer.new()
             w.begin_object()
+            if !id.is_empty() { w.key("revision"); w.u64(s.camp_detail.revision); w.key("draft"); w.begin_object() }
             w.key("name"); w.str(name)
             w.key("from"); w.str(s.draft.b.trim())
+            if !s.w3.camp_from_name.trim().is_empty() { w.key("fromName"); w.str(s.w3.camp_from_name.trim()) }
+            if !s.w3.camp_preview_text.trim().is_empty() { w.key("previewText"); w.str(s.w3.camp_preview_text.trim()) }
             w.key("subject"); w.str(s.draft.c.trim())
             w.key("html"); w.str(s.draft.d)
-            w.key("text"); w.str(s.draft.e)
+            if !s.w3.camp_list_id.is_empty() || !s.w3.camp_seg_id.is_empty() {
+                w.key("audience"); w.begin_object()
+                if !s.w3.camp_list_id.is_empty() { w.key("listId"); w.str(s.w3.camp_list_id) }
+                if !s.w3.camp_seg_id.is_empty() { w.key("segmentId"); w.str(s.w3.camp_seg_id) }
+                w.end_object()
+            }
+            if !s.w3.camp_topic_id.is_empty() { w.key("topicId"); w.str(s.w3.camp_topic_id) }
+            if !id.is_empty() { w.end_object() }
             w.end_object()
             if id.is_empty() {
                 api_post_json(mut s, mut c, "/v1/campaigns", w.finish(), .CreateCampaign)
@@ -475,10 +485,17 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                 api_patch_json(mut s, mut c, "/v1/campaigns/${url_encode(id)}/archive", "{\"archived\":true}", .CampaignAction(act))
             } else if act == "test" {
                 let w = std.json.Writer.new()
-                w.begin_object(); w.key("to"); w.begin_array(); w.str(s.me.email); w.end_array(); w.end_object()
+                let tto = if s.w3.camp_test_to.trim().is_empty() { s.me.email.clone() } else { s.w3.camp_test_to.trim() }
+                w.begin_object(); w.key("to"); w.str(tto); w.end_object()
                 api_post_json(mut s, mut c, "/v1/campaigns/${url_encode(id)}/test", w.finish(), .CampaignAction(act))
+            } else if act == "reschedule" {
+                let at = s.w3.camp_sched_at.trim()
+                if at.is_empty() { s.push_toast("Enter an ISO-8601 UTC send time.", true); return }
+                let w = std.json.Writer.new()
+                w.begin_object(); w.key("scheduledAt"); w.str(at); w.end_object()
+                api_post_json(mut s, mut c, "/v1/campaigns/${url_encode(id)}/reschedule", w.finish(), .CampaignAction(act))
             } else if act == "schedule" {
-                let at = s.draft.e.trim()
+                let at = s.w3.camp_sched_at.trim()
                 if at.is_empty() { s.push_toast("Enter an ISO-8601 UTC send time.", true); return }
                 let w = std.json.Writer.new()
                 w.begin_object()
@@ -542,5 +559,6 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .DraftFlag2(b) => { s.draft.flag2 = b },
         .SubmitModal => submit_modal(mut s, mut c),
         .ConfirmDelete => run_confirm_delete(mut s, mut c),
+        .W3(wm) => on_w3(mut s, move wm, mut c),
     }
 }

@@ -1,0 +1,434 @@
+/// Wave 3: Operator console (queue, structured health, sign-ups & waitlist, abuse clusters/alerts,
+/// audit actions, workspace detail with overrides incl. topicLimit) and Glass (live + activity + deliverability).
+namespace nm.ui
+
+pub fn draw_operator_v3(s: State, view: str, mut v: web.View<Msg>) {
+    let title = if view == "health" { "Health" }
+        else if view == "signups" { "Sign-ups" }
+        else if view == "abuse" { "Abuse" }
+        else if view == "actions" { "Actions" }
+        else { "Operator" }
+    page_header_plain(mut v, title)
+
+    v.div(class: "split-nav") { v =>
+        v.nav(class: "subnav", label: "Operator sections") { v =>
+            sub_link(mut v, "/operator", "Review queue", view == "queue" || view.is_empty(), s.op_workspaces.len())
+            sub_link(mut v, "/operator?view=health", "Health", view == "health", s.w3.op_health.alerts.len())
+            sub_link(mut v, "/operator?view=signups", "Sign-ups", view == "signups", 0u64)
+            sub_link(mut v, "/operator?view=abuse", "Abuse", view == "abuse", s.w3.op_abuse.len())
+            sub_link(mut v, "/operator?view=actions", "Actions", view == "actions", 0u64)
+            sub_link(mut v, "/operator/feedback", "Feedback", false, 0u64)
+        }
+        v.div(class: "stack stack--md") { v =>
+            if view == "health" { draw_op_health(s, mut v) }
+            else if view == "signups" { draw_op_signups(s, mut v) }
+            else if view == "abuse" { draw_op_abuse(s, mut v) }
+            else if view == "actions" { draw_op_actions(s, mut v) }
+            else { draw_op_queue(s, mut v) }
+        }
+    }
+}
+
+priv fn draw_op_queue(s: State, mut v: web.View<Msg>) {
+    v.div(class: "cluster") { v =>
+        v.div(class: "ui-search") { v =>
+            v.attr("style", "width:260px")
+            ic(mut v, "search", "sm")
+            v.field("op-q", "Search workspaces", s.w3.op_q, kind: .Search, class: "ui-input", placeholder: "Search workspaces") { move q => .W3(.OpQuery(move q)) }
+        }
+        select_box(mut v, "op-step", "Standing", s.w3.op_step, [
+            ("", "All standings"), ("notice", "Notice"), ("warn", "Warn"), ("restrict", "Restrict"), ("pause", "Paused"),
+        ], "150px") { st => .W3(.OpStep(st.clone())) }
+    }
+    if s.op_st is .Loading && s.op_workspaces.is_empty() {
+        table_skeleton(mut v, [("Workspace", "180px"), ("Standing", "110px"), ("Score", "80px"), ("Limit", "100px"), ("Reason", "")], 4u64)
+        return
+    }
+    if s.op_workspaces.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "Queue is clear") }; return }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.attr("style", "width:180px"); v.text("Workspace") }
+                    v.el("th") { v => v.attr("style", "width:110px"); v.text("Standing") }
+                    v.el("th") { v => v.attr("style", "width:80px"); v.text("Score") }
+                    v.el("th") { v => v.attr("style", "width:100px"); v.text("Limit") }
+                    v.el("th") { v => v.text("Reason") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.op_workspaces.len() {
+                    let w = s.op_workspaces[i]
+                    let href = "/operator/workspaces/${url_encode(w.id)}"
+                    v.el("tr", key: w.id, class: "is-link") { v =>
+                        v.on_click(.Go(href.clone()))
+                        v.el("td") { v => v.attr("data-slot", "title"); v.link(href, class: "cell-link") { v => v.text(w.name) } }
+                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, if w.paused { "paused" } else { w.step }) }
+                        v.el("td", class: "tnum") { v => v.attr("data-slot", "value"); v.text(match w.score { .Some(sc) => fmt_f1(sc), .None => "—" }) }
+                        v.el("td", class: "tnum") { v => v.attr("data-slot", "meta"); v.text(match w.daily_limit { .Some(l) => fmt_u64(l), .None => "—" }) }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "sub"); v.text(w.reason) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_op_health(s: State, mut v: web.View<Msg>) {
+    let h = s.w3.op_health
+    v.div(class: "grid-3") { v =>
+        stat_card(mut v, "Open alerts", fmt_u64(h.alerts.len()))
+        stat_card(mut v, "Requests", fmt_u64(h.req_count))
+        stat_card(mut v, "Errors", fmt_u64(h.req_errors))
+    }
+    if h.alerts.is_empty() {
+        alert_box(mut v, "ok", "No open alerts", if h.generated_at.is_empty() { "" } else { "Measured ${fmt_datetime(h.generated_at)} UTC" })
+    } else {
+        for i in 0..h.alerts.len() {
+            let a = h.alerts[i]
+            alert_box(mut v, if a.severity == "critical" { "danger" } else { "warn" }, a.label, a.words)
+        }
+    }
+    if !h.queues.is_empty() {
+        section_header(mut v, "Queues", false) { _v => }
+        v.div(class: "ui-table-wrap") { v =>
+            v.el("table", class: "ui-table") { v =>
+                v.el("thead") { v => v.el("tr") { v =>
+                    v.el("th") { v => v.text("Queue") }
+                    v.el("th", class: "right") { v => v.attr("style", "width:100px"); v.text("Depth") }
+                    v.el("th", class: "right") { v => v.attr("style", "width:120px"); v.text("Oldest") }
+                    v.el("th") { v => v.attr("style", "width:100px"); v.text("Status") }
+                } }
+                v.el("tbody") { v =>
+                    for i in 0..h.queues.len() {
+                        let q = h.queues[i]
+                        v.el("tr", key: q.name) { v =>
+                            v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.text(q.name) }
+                            v.el("td", class: "right tnum") { v => v.attr("data-slot", "value"); v.text(fmt_u64(q.depth)) }
+                            v.el("td", class: "right tnum") { v => v.attr("data-slot", "meta"); v.text("${q.oldest_s}s") }
+                            v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, if q.behind { "warn" } else { "ok" }) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !h.jobs.is_empty() {
+        section_header(mut v, "Jobs", false) { _v => }
+        v.div(class: "ui-table-wrap") { v =>
+            v.el("table", class: "ui-table") { v =>
+                v.el("thead") { v => v.el("tr") { v =>
+                    v.el("th") { v => v.text("Job") }
+                    v.el("th", class: "right") { v => v.attr("style", "width:100px"); v.text("Pending") }
+                    v.el("th", class: "right") { v => v.attr("style", "width:100px"); v.text("Failed 1h") }
+                } }
+                v.el("tbody") { v =>
+                    for i in 0..h.jobs.len() {
+                        let j = h.jobs[i]
+                        v.el("tr", key: j.jtype) { v =>
+                            v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.text(j.jtype) }
+                            v.el("td", class: "right tnum") { v => v.attr("data-slot", "value"); v.text(fmt_u64(j.pending)) }
+                            v.el("td", class: "right tnum") { v => v.attr("data-slot", "meta"); v.text(fmt_u64(j.failed_1h)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_op_signups(s: State, mut v: web.View<Msg>) {
+    let sp = s.w3.op_signups
+    v.div(class: "grid-4") { v =>
+        stat_card(mut v, "Limit", fmt_u64(sp.limit))
+        stat_card(mut v, "Signed up", fmt_u64(sp.signed_up))
+        stat_card(mut v, "Held", fmt_u64(sp.held))
+        stat_card(mut v, "Waiting", fmt_u64(sp.waiting))
+    }
+    v.div(class: "ui-card") { v =>
+        v.div(class: "cluster") { v =>
+            v.span(class: "fw-med") { v => v.text("Sign-up limit") }
+            v.field("op-sl", "Sign-up limit", s.w3.op_signup_limit_draft, kind: .Number, class: "ui-input", placeholder: "100") { move x => .W3(.OpSignupLimit(move x)) }
+            btn(mut v, "op-sl-go", "Save limit", .W3(.OpSaveSignups), "ui-btn--primary")
+        }
+    }
+    section_header(mut v, "Waitlist", false) { _v => }
+    if s.w3.op_waitlist.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "Waitlist is empty") }
+    } else {
+        v.div(class: "ui-table-wrap") { v =>
+            v.el("table", class: "ui-table") { v =>
+                v.el("thead") { v => v.el("tr") { v =>
+                    v.el("th") { v => v.text("Email") }
+                    v.el("th", class: "right") { v => v.attr("style", "width:90px"); v.text("Attempts") }
+                    v.el("th") { v => v.attr("style", "width:140px"); v.text("Last seen") }
+                } }
+                v.el("tbody") { v =>
+                    for i in 0..s.w3.op_waitlist.len() {
+                        let w = s.w3.op_waitlist[i]
+                        v.el("tr", key: w.email) { v =>
+                            v.el("td") { v => v.attr("data-slot", "title"); private_addr(mut v, w.email, s.privacy, true) }
+                            v.el("td", class: "right tnum") { v => v.attr("data-slot", "value"); v.text("${w.attempts}") }
+                            v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_date(w.last_at)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_op_abuse(s: State, mut v: web.View<Msg>) {
+    section_header(mut v, "Clusters", false) { _v => }
+    if s.w3.op_abuse.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No abuse clusters") }
+    } else {
+        v.div(class: "ui-table-wrap") { v =>
+            v.el("table", class: "ui-table") { v =>
+                v.el("thead") { v => v.el("tr") { v =>
+                    v.el("th") { v => v.text("Cluster") }
+                    v.el("th") { v => v.attr("style", "width:90px"); v.text("Band") }
+                    v.el("th", class: "right") { v => v.attr("style", "width:80px"); v.text("Score") }
+                    v.el("th", class: "right") { v => v.attr("style", "width:100px"); v.text("Workspaces") }
+                    v.el("th") { v => v.text("Signals") }
+                } }
+                v.el("tbody") { v =>
+                    for i in 0..s.w3.op_abuse.len() {
+                        let cl = s.w3.op_abuse[i]
+                        let href = "/operator/abuse/${url_encode(cl.id)}"
+                        let tone = if cl.band == "high" { "danger" } else if cl.band == "review" || cl.band == "watch" { "warn" } else { "muted" }
+                        v.el("tr", key: cl.id, class: "is-link") { v =>
+                            v.on_click(.Go(href.clone()))
+                            v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.link(href, class: "cell-link") { v => v.text(cl.id) } }
+                            v.el("td") { v => v.attr("data-slot", "badge"); badge(mut v, fmt_label(cl.band), tone) }
+                            v.el("td", class: "right tnum") { v => v.attr("data-slot", "value"); v.text("${cl.score}") }
+                            v.el("td", class: "right tnum") { v => v.attr("data-slot", "meta"); v.text("${cl.workspaces}") }
+                            v.el("td", class: "muted") { v => v.attr("data-slot", "sub"); v.text(cl.reasons) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !s.w3.op_abuse_alerts.is_empty() {
+        section_header(mut v, "Alerts", false) { _v => }
+        for i in 0..s.w3.op_abuse_alerts.len() {
+            let a = s.w3.op_abuse_alerts[i]
+            let aid = a.id.clone()
+            v.div(class: "ui-card") { v =>
+                v.div(class: "cluster cluster--between") { v =>
+                    v.div(class: "cluster") { v =>
+                        badge(mut v, a.band, if a.band == "high" { "danger" } else { "warn" })
+                        v.code { v => v.text(a.cluster_id) }
+                        v.span(class: "muted") { v => v.text("${a.kind} · score ${a.score}") }
+                    }
+                    if a.reviewed.is_empty() {
+                        v.div(class: "cluster cluster--xs") { v =>
+                            btn(mut v, "aw-${aid}", "Watch", .W3(.OpAbuseReview(aid.clone(), "watch")), "ui-btn--sm")
+                            btn(mut v, "ad-${aid}", "Dismiss", .W3(.OpAbuseReview(aid.clone(), "dismiss")), "ui-btn--sm")
+                        }
+                    } else {
+                        badge(mut v, fmt_label(a.reviewed))
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_op_cluster(s: State, id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/operator?view=abuse", "Abuse")
+    page_header_plain(mut v, "Cluster ${id}")
+    v.pre(class: "ui-pre") { v => v.text(if s.w3.op_cluster_raw.is_empty() { "Loading…" } else { s.w3.op_cluster_raw }) }
+}
+
+priv fn draw_op_actions(s: State, mut v: web.View<Msg>) {
+    if s.w3.op_actions.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No operator actions recorded") }; return }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table ui-table--two-line") { v =>
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th") { v => v.text("Action") }
+                v.el("th") { v => v.attr("style", "width:140px"); v.text("Workspace") }
+                v.el("th") { v => v.attr("style", "width:150px"); v.text("Time") }
+            } }
+            v.el("tbody") { v =>
+                for i in 0..s.w3.op_actions.len() {
+                    let a = s.w3.op_actions[i]
+                    let ak = "oa-${i}"
+                    v.el("tr", key: ak) { v =>
+                        v.el("td") { v =>
+                            v.attr("data-slot", "title")
+                            v.div(class: "cell-stack") { v =>
+                                v.span(class: "mono") { v => v.text(a.action) }
+                                v.span(class: "cell-sub") { v => v.text("${a.actor} — ${a.reason}") }
+                            }
+                        }
+                        v.el("td", class: "mono muted") { v => v.attr("data-slot", "sub"); v.text(a.workspace_id) }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_datetime(a.at)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_op_workspace(s: State, id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/operator", "Operator")
+    if s.w3.op_ws_st is .Loading { page_header_plain(mut v, "Loading workspace…"); return }
+    if s.w3.op_ws_st is .Failed { error_state(mut v, "Could not load workspace."); return }
+    let d = s.w3.op_ws
+    page_header(mut v, d.name) { v =>
+        status_badge(mut v, if d.paused { "paused" } else { d.step })
+        if d.free { badge(mut v, "Free (exempt)", "info") }
+    }
+
+    v.div(class: "stack stack--lg") { v =>
+        v.div(class: "grid-4") { v =>
+            stat_card(mut v, "Score", match d.score { .Some(sc) => "${fmt_f1(sc)} (${d.grade})", .None => "—" })
+            stat_card(mut v, "Daily override", match d.override_daily { .Some(x) => fmt_u64(x), .None => "Default" })
+            stat_card(mut v, "Domains", "${d.domain_limit.used} / ${d.domain_limit.limit}")
+            stat_card(mut v, "Topics", "${d.topic_limit.used} / ${d.topic_limit.limit}")
+        }
+
+        // Audited overrides & limits (including topicLimit!)
+        v.section(class: "ui-card ui-card--lg") { v =>
+            section_header(mut v, "Standing & overrides", false) { _v => }
+            field_input(mut v, "op-why", "Audit reason (required, 10+ chars)", s.w3.op_reason, "Reviewed ticket / verified sender…", .Text, "") { move x => .W3(.OpReason(move x)) }
+            v.div(class: "cluster") { v =>
+                if d.paused {
+                    btn(mut v, "op-r50", "Resume (50%)", .W3(.OpWsAct(id.clone(), "resume50")))
+                    btn(mut v, "op-r100", "Resume (100%)", .W3(.OpWsAct(id.clone(), "resume100")), "ui-btn--primary")
+                } else {
+                    btn(mut v, "op-ps", "Pause sending", .W3(.OpWsAct(id.clone(), "pause")), "ui-btn--danger")
+                }
+                btn(mut v, "op-mk", if d.marketing_held { "Release marketing" } else { "Hold marketing" },
+                    .W3(.OpWsAct(id.clone(), if d.marketing_held { "rel_mkt" } else { "hold_mkt" })))
+                btn(mut v, "op-rl", if d.relay_replies { "Disable relay replies" } else { "Enable relay replies" },
+                    .W3(.OpWsAct(id.clone(), if d.relay_replies { "relay_off" } else { "relay_on" })))
+                btn(mut v, "op-mx", if d.own_mx { "Disable own MX" } else { "Enable own MX" },
+                    .W3(.OpWsAct(id.clone(), if d.own_mx { "mx_off" } else { "mx_on" })))
+                btn(mut v, "op-fr", if d.free { "Remove free plan" } else { "Grant free plan" },
+                    .W3(.OpWsAct(id.clone(), if d.free { "free_off" } else { "free_on" })))
+            }
+            v.div(class: "grid-3") { v =>
+                v.div(class: "ui-field") { v =>
+                    v.span(class: "ui-field__label") { v => v.text("Daily send limit (blank = clear)") }
+                    v.div(class: "cluster cluster--nowrap") { v =>
+                        v.field("op-dl", "Daily limit", s.w3.op_daily_draft, kind: .Number, class: "ui-input", placeholder: "Default") { move x => .W3(.OpDaily(move x)) }
+                        btn(mut v, "op-dl-s", "Set", .W3(.OpWsAct(id.clone(), "daily")))
+                    }
+                }
+                v.div(class: "ui-field") { v =>
+                    v.span(class: "ui-field__label") { v => v.text("Domain limit") }
+                    v.div(class: "cluster cluster--nowrap") { v =>
+                        v.field("op-dm", "Domain limit", s.w3.op_dom_limit_draft, kind: .Number, class: "ui-input", placeholder: "100") { move x => .W3(.OpDomLimit(move x)) }
+                        btn(mut v, "op-dm-s", "Set", .W3(.OpWsAct(id.clone(), "dom_limit")))
+                    }
+                }
+                v.div(class: "ui-field") { v =>
+                    v.span(class: "ui-field__label") { v => v.text("Topic limit") }
+                    v.div(class: "cluster cluster--nowrap") { v =>
+                        v.field("op-tl", "Topic limit", s.w3.op_topic_limit_draft, kind: .Number, class: "ui-input", placeholder: "100") { move x => .W3(.OpTopicLimit(move x)) }
+                        btn(mut v, "op-tl-s", "Set", .W3(.OpWsAct(id.clone(), "topic_limit")))
+                    }
+                }
+            }
+        }
+
+        v.div(class: "grid-2") { v =>
+            v.div(class: "ui-card") { v =>
+                section_header(mut v, "Domains (${d.domains.len()})", false) { _v => }
+                for i in 0..d.domains.len() {
+                    let (nm, dm, dk) = d.domains[i]
+                    v.div(class: "cluster cluster--between") { v =>
+                        v.code { v => v.text(nm) }
+                        v.span(class: "muted") { v => v.text("DKIM ${if dk { "ok" } else { "no" }} · DMARC ${dm}") }
+                    }
+                }
+            }
+            v.div(class: "ui-card") { v =>
+                section_header(mut v, "Members (${d.members.len()})", false) { _v => }
+                for i in 0..d.members.len() {
+                    let (em, rl) = d.members[i]
+                    v.div(class: "cluster cluster--between") { v =>
+                        private_addr(mut v, em, s.privacy, true)
+                        badge(mut v, fmt_label(rl))
+                    }
+                }
+            }
+        }
+
+        if !s.w3.op_timeline.is_empty() {
+            v.div(class: "ui-card") { v =>
+                section_header(mut v, "Timeline", false) { _v => }
+                v.div(class: "timeline") { v =>
+                    for i in 0..s.w3.op_timeline.len() {
+                        let (at, kd, ttl) = s.w3.op_timeline[i]
+                        v.div(class: "timeline__row") { v =>
+                            dot(mut v, status_tone(kd))
+                            v.span { v => v.text(ttl) }
+                            v.span(class: "faint mono") { v => v.text(fmt_datetime(at)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_glass_v3(s: State, mut v: web.View<Msg>) {
+    page_header(mut v, "Glass") { v =>
+        seg_tabs(mut v, "Glass view", s.w3.glass_tab, [("live", "Live"), ("deliverability", "Deliverability")]) { t => .W3(.GlassTab(t.clone())) }
+    }
+    if s.w3.glass_tab == "deliverability" {
+        v.pre(class: "ui-pre") { v => v.text(if s.w3.glass_deliv_raw.is_empty() { "Loading 7d deliverability…" } else { s.w3.glass_deliv_raw }) }
+        return
+    }
+    let g = s.glass
+    v.div(class: "stack stack--lg") { v =>
+        v.div(class: "grid-4") { v =>
+            stat_card(mut v, "Signed up", "${fmt_u64(g.signed_up)} / ${fmt_u64(g.places_limit)}")
+            stat_card(mut v, "This week", fmt_u64(g.week_signups))
+            stat_card(mut v, "Held", fmt_u64(g.held))
+            stat_card(mut v, "Waitlist", fmt_u64(g.waiting))
+        }
+        v.div(class: "grid-2") { v =>
+            v.div(class: "ui-card ui-card--lg") { v =>
+                section_header(mut v, "30-day activation funnel", false) { _v => }
+                let base = if g.funnel_signed_up == 0u64 { 1u64 } else { g.funnel_signed_up }
+                glass_funnel(mut v, "Signed up", g.funnel_signed_up, base)
+                glass_funnel(mut v, "Domain added", g.funnel_domain, base)
+                glass_funnel(mut v, "Domain verified", g.funnel_verified, base)
+                glass_funnel(mut v, "Key created", g.funnel_key, base)
+                glass_funnel(mut v, "First send", g.funnel_send, base)
+            }
+            v.div(class: "ui-card ui-card--lg") { v =>
+                section_header(mut v, "Recent activity", false) { _v => }
+                if s.w3.glass_events.is_empty() {
+                    v.p(class: "faint") { v => v.text("No recent events.") }
+                } else {
+                    v.div(class: "timeline") { v =>
+                        let cap = if s.w3.glass_events.len() > 12u64 { 12u64 } else { s.w3.glass_events.len() }
+                        for i in 0..cap {
+                            let ev = s.w3.glass_events[i]
+                            v.div(class: "timeline__row") { v =>
+                                dot(mut v, status_tone(ev.tone))
+                                v.span(class: "trunc") { v => v.text("${fmt_label(ev.kind)} · ${if !ev.workspace.is_empty() { ev.workspace } else { ev.subject }}") }
+                                v.span(class: "faint mono") { v => v.text(fmt_datetime(ev.at)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn glass_funnel(mut v: web.View<Msg>, label: str, val: u64, base: u64) {
+    v.div(class: "score-factor") { v =>
+        v.span { v => v.text(label) }
+        meter(mut v, val, base, "")
+        v.span(class: "right tnum") { v => v.text(fmt_u64(val)) }
+        v.span(class: "right faint tnum") { v => v.text(fmt_rate(val, base)) }
+    }
+}
