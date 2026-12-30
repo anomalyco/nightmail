@@ -5326,7 +5326,7 @@ pub(crate) const ROUTES: [Route; 141] = [
         operation_id: "createContact",
         method: "POST",
         path: "/v1/contacts",
-        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_HYGIENE_DNS (or unset/off), ordinary bearer API key (not sender-bound or approval-backed), hygiene_lists 'built' row present (passes through uncharged otherwise), no query, optional Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid ContactInput JSON without consent (bodies with consent pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
+        shape: "reverse-proxy mode only (not NIGHTMAIL_ORIGIN_MODE=reads), valid NIGHTMAIL_HYGIENE_DNS (or unset/off), ordinary bearer API key (not sender-bound or approval-backed), hygiene_lists 'built' row present (passes through uncharged otherwise), no query, optional Idempotency-Key, Content-Type application/json (or charset=utf-8), Content-Length 1..=65536, valid CreateContactInput JSON without consent or restoreDeleted (bodies with either pass through uncharged), no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes",
     },
     Route {
         operation_id: "upsertContacts",
