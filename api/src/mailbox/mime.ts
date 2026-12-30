@@ -1,4 +1,4 @@
-import type { S3Client } from '@aws-sdk/client-s3';
+import type { GetObjectCommandOutput, S3Client } from '@aws-sdk/client-s3';
 import type { MailObjects } from './objects.js';
 import {mailKindTag} from '../core/resource-tags.js';
 import { ApiError, lazyModule } from '../core/errors.js';
@@ -7,6 +7,7 @@ const loadS3Commands = lazyModule(() => import('@aws-sdk/client-s3'));
 
 const MiB=1024*1024, PREFIX=2*MiB, FIRST_PART=5.25*MiB;
 export const PARSE_LIMIT=6*MiB;
+export const RAW_MESSAGE_LIMIT=40*MiB;
 
 // One top-level header field, with its folds: the first 12 characters of its name in lower case, and its text (latin1) on demand.
 type HeaderField = { name: string; size: number; firstLine: () => string; text: () => string };
@@ -82,9 +83,147 @@ export async function headWorkspaceRaw(client: S3Client, bucket: string, source:
   const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: source }));
   if (head.ContentLength === undefined || !head.ETag) throw new Error('Raw message metadata unavailable');
   if (etag && head.ETag !== etag) throw new ApiError(409, 'MAILBOX_STAGING_CHANGED', 'The recovered message no longer matches the inspected object.');
-  if (head.ContentLength > 40 * MiB) throw new ApiError(413, 'RAW_MESSAGE_TOO_LARGE', 'The raw message exceeds 40 MiB.');
+  if (head.ContentLength > RAW_MESSAGE_LIMIT) throw new ApiError(413, 'RAW_MESSAGE_TOO_LARGE', 'The raw message exceeds 40 MiB.');
   if (notAfter && !(head.LastModified && head.LastModified <= notAfter)) throw new ApiError(404, 'RAW_MESSAGE_MISSING', 'The staging object is missing.');
   return { size: head.ContentLength, etag: head.ETag, ...(notAfter && { notAfter }) };
+}
+
+const RANGE_IDLE_MS = 15_000, RANGE_TOTAL_MS = 60_000;
+
+/** Invalid, missing or truncated byte-range response from mail object storage. */
+export class MailRangeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MailRangeError';
+  }
+}
+
+async function cancelS3Body(body: unknown) {
+  if (!body || typeof body !== 'object') return;
+  const b = body as { cancel?: () => Promise<void>; destroy?: () => void; transformToWebStream?: () => ReadableStream<Uint8Array> };
+  try {
+    if (typeof b.cancel === 'function') await b.cancel();
+    else if (typeof b.destroy === 'function') b.destroy();
+    else if (typeof b.transformToWebStream === 'function') await b.transformToWebStream().cancel();
+  } catch { /* best-effort release of rejected response body */ }
+}
+
+/** Stream a bounded byte range of an already-inspected staging object, pinned to its ETag with identity encoding,
+ *  cancelling the body on an invalid Content-Range and enforcing idle/total read timeouts after headers arrive. */
+export async function readWorkspaceRawRange(
+  client: S3Client, bucket: string, source: string, head: RawObjectHead, start: number, length: number,
+  options?: { idleMs?: number; totalMs?: number; signal?: AbortSignal },
+): Promise<ReadableStream<Uint8Array>> {
+  const end = start + length;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(length) || start < 0 || length <= 0 || end > head.size) {
+    throw new MailRangeError('Invalid S3 range');
+  }
+  const external = options?.signal;
+  const abortReason = () => external?.reason ?? new DOMException('Aborted', 'AbortError');
+  if (external?.aborted) throw abortReason();
+  const { GetObjectCommand } = await loadS3Commands();
+  const ac = new AbortController();
+  const onSendAbort = () => ac.abort(abortReason());
+  external?.addEventListener('abort', onSendAbort, { once: true });
+  let object: GetObjectCommandOutput;
+  try {
+    object = await client.send(new GetObjectCommand({
+      Bucket: bucket, Key: source, IfMatch: head.etag,
+      ...(head.notAfter && { IfUnmodifiedSince: head.notAfter }),
+      ResponseContentEncoding: 'identity',
+      Range: `bytes=${start}-${end - 1}`,
+    }), { abortSignal: ac.signal });
+  } finally {
+    external?.removeEventListener('abort', onSendAbort);
+  }
+  if (external?.aborted) {
+    await cancelS3Body(object.Body);
+    ac.abort(abortReason());
+    throw abortReason();
+  }
+  if (!object.Body || object.ContentRange !== `bytes ${start}-${end - 1}/${head.size}`) {
+    await cancelS3Body(object.Body);
+    ac.abort();
+    throw new MailRangeError('Expected a bounded S3 range response');
+  }
+  const reader = (object.Body.transformToWebStream() as ReadableStream<Uint8Array>).getReader();
+  const idleMs = options?.idleMs ?? RANGE_IDLE_MS, totalMs = options?.totalMs ?? RANGE_TOTAL_MS;
+  const deadline = Date.now() + totalMs;
+  let closed = false;
+  let totalTimer: ReturnType<typeof setTimeout> | undefined;
+  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const timeoutError = () => Object.assign(new Error('S3 range read timed out'), { name: 'TimeoutError' });
+  const onStreamAbort = () => failStream(abortReason());
+  const clearLifetime = () => {
+    if (totalTimer !== undefined) { clearTimeout(totalTimer); totalTimer = undefined; }
+    external?.removeEventListener('abort', onStreamAbort);
+  };
+  const stop = async (reason?: unknown) => {
+    if (closed) return;
+    closed = true;
+    clearLifetime();
+    ac.abort(reason);
+    await reader.cancel(reason).catch(() => {});
+    try { reader.releaseLock(); } catch { /* already released */ }
+  };
+  const failStream = (err: unknown) => {
+    if (closed) return;
+    const c = controller;
+    void stop(err);
+    if (c) { try { c.error(err); } catch { /* stream already closed or errored */ } }
+  };
+  return new ReadableStream<Uint8Array>({
+    start(ctl) {
+      controller = ctl;
+      // Persistent total-lifetime timer (never reset/cleared between pulls) so downstream backpressure cannot keep
+      // the S3 response body open past totalMs.
+      totalTimer = setTimeout(() => failStream(timeoutError()), Math.max(0, totalMs));
+      (totalTimer as unknown as { unref?: () => void }).unref?.();
+      if (external) {
+        if (external.aborted) failStream(abortReason());
+        else external.addEventListener('abort', onStreamAbort, { once: true });
+      }
+    },
+    async pull(ctl) {
+      if (closed) return;
+      const waitMs = Math.min(idleMs, deadline - Date.now());
+      if (waitMs <= 0) {
+        const err = timeoutError();
+        await stop(err);
+        try { ctl.error(err); } catch { /* stream already cancelled */ }
+        return;
+      }
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      const readPromise = reader.read();
+      // Avoid an unhandled rejection if a timeout/abort wins and reader.cancel() rejects the pending read.
+      readPromise.catch(() => {});
+      try {
+        const result = await Promise.race([
+          readPromise,
+          new Promise<never>((_, reject) => {
+            idleTimer = setTimeout(() => reject(timeoutError()), waitMs);
+            (idleTimer as unknown as { unref?: () => void }).unref?.();
+          }),
+        ]);
+        if (closed) return;
+        if (result.done) {
+          closed = true;
+          clearLifetime();
+          try { reader.releaseLock(); } catch { /* already released */ }
+          ctl.close();
+        } else {
+          ctl.enqueue(result.value);
+        }
+      } catch (err) {
+        const wasClosed = closed;
+        await stop(err);
+        if (!wasClosed) { try { ctl.error(err); } catch { /* stream already cancelled */ } }
+      } finally {
+        if (idleTimer !== undefined) clearTimeout(idleTimer);
+      }
+    },
+    cancel: reason => stop(reason),
+  }, { highWaterMark: 1 });
 }
 
 /** Read, scrub blind headers, and store an already-inspected and byte-reserved staging object. */

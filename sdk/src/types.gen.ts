@@ -1381,7 +1381,8 @@ export type FlowSchema = {
         runMaxMs: number;
         flowsPerWorkspace: number;
         activeFlowsPerEvent: number;
-        pilotEnrollments: number;
+        activeEnrollments: number;
+        enrollmentsPerDay: number;
     };
     /**
      * What flows do not do here yet: tell the person you build the flow for.
@@ -1610,9 +1611,16 @@ export type FlowActivationRequest = {
     }>;
     limits: {
         /**
-         * The pilot: people a workspace may enroll in all its flows, for life.
+         * Open enrollments across all of this workspace’s flows right now, and the cap.
          */
-        enrollments: {
+        activeEnrollments: {
+            cap: number;
+            used: number;
+        };
+        /**
+         * Enrollments started across all of this workspace’s flows today (UTC), and the cap.
+         */
+        dailyEnrollments: {
             cap: number;
             used: number;
         };
@@ -1621,7 +1629,7 @@ export type FlowActivationRequest = {
          */
         sendsPerEnrollment: number;
         /**
-         * The most emails this flow can send in the pilot.
+         * The most emails one full UTC day of enrollments can trigger across their runs.
          */
         maxSends: number;
         /**
@@ -1795,11 +1803,23 @@ export type FlowStats = {
      */
     version: number | null;
     /**
-     * People this workspace has enrolled in all its flows, for life, and the most it may.
+     * Workspace-wide flow enrollment usage against its active and daily caps.
      */
-    pilot: {
-        used: number;
-        cap: number;
+    usage: {
+        /**
+         * Open enrollments across all of this workspace’s flows right now, and the cap.
+         */
+        active: {
+            used: number;
+            cap: number;
+        };
+        /**
+         * Enrollments started across all of this workspace’s flows today (UTC), and the cap. Deleting a contact does not refund today’s count.
+         */
+        daily: {
+            used: number;
+            cap: number;
+        };
     };
     /**
      * The whole flow’s enrollments, on every version.
@@ -13270,9 +13290,16 @@ export type GetFlowActivationReviewResponses = {
         }>;
         limits?: {
             /**
-             * The pilot: people a workspace may enroll in all its flows, for life.
+             * Open enrollments across all of this workspace’s flows right now, and the cap.
              */
-            enrollments: {
+            activeEnrollments: {
+                cap: number;
+                used: number;
+            };
+            /**
+             * Enrollments started across all of this workspace’s flows today (UTC), and the cap.
+             */
+            dailyEnrollments: {
                 cap: number;
                 used: number;
             };
@@ -13281,7 +13308,7 @@ export type GetFlowActivationReviewResponses = {
              */
             sendsPerEnrollment: number;
             /**
-             * The most emails this flow can send in the pilot.
+             * The most emails one full UTC day of enrollments can trigger across their runs.
              */
             maxSends: number;
             /**
@@ -13290,6 +13317,10 @@ export type GetFlowActivationReviewResponses = {
             maxSpend: string;
         };
         enrolledNow?: number;
+        /**
+         * What flows do not do here yet, even once confirmed.
+         */
+        note?: string;
     };
 };
 

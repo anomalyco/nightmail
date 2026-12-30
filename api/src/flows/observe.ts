@@ -5,8 +5,8 @@
  * accepted), sent, rejected or unknown too. While flows do not send (flowsSend) a person who reaches a send step waits
  * there, decided again every hour (parked). Nothing here counts or names an email yet, and no email is read. Nothing here
  * returns an address, a property or event value or content: a step's decision shows only its reason, or that it is
- * parked. A deleted contact's enrollments are erased with it (erase.ts), so they leave every answer here; the pilot
- * count keeps them.
+ * parked. A deleted contact's enrollments are erased with it (erase.ts), so they leave every answer here and free an
+ * active slot; today's daily enrollment count keeps them.
  */
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
@@ -33,7 +33,10 @@ const StepCounts = z.object({
 });
 const FlowStats = z.object({
   flowId: z.string(), asOf: z.string(), version: z.number().int().nullable().describe('The version whose steps are counted: the live one, or the one asked for; null before the first activation.'),
-  pilot: z.object({ used: z.number().int(), cap: z.number().int() }).describe('People this workspace has enrolled in all its flows, for life, and the most it may.'),
+  usage: z.object({
+    active: z.object({ used: z.number().int(), cap: z.number().int() }).describe('Open enrollments across all of this workspace’s flows right now, and the cap.'),
+    daily: z.object({ used: z.number().int(), cap: z.number().int() }).describe('Enrollments started across all of this workspace’s flows today (UTC), and the cap. Deleting a contact does not refund today’s count.'),
+  }).describe('Workspace-wide flow enrollment usage against its active and daily caps.'),
   enrollments: z.object({ active: z.number().int(), completed: z.number().int(), exited: z.number().int(), failed: z.number().int(), unknown: z.number().int() }).describe('The whole flow’s enrollments, on every version.'),
   steps: z.array(StepCounts).describe('That version’s steps in the order a person meets them, counting only the enrollments on it: a step of the same name in another version may be another email.'),
 }).openapi('FlowStats');
@@ -70,13 +73,13 @@ const enrollmentView = (row: EnrollmentRow) => ({ id: row.id, contactId: row.con
 
 export function registerFlowObserve(app: App) {
   app.openapi(createRoute({ method: 'get', path: '/v1/flows/{id}/stats', operationId: 'getFlowStats', tags, security, summary: 'Get flow stats',
-    description: `Per step of one version (the live one, or version): how many of the enrollments on that version reached it, are still at it, skipped it, by reason, and while flows do not send are parked at it (the people a send step would email wait there). The enrollment totals cover the whole flow, and the pilot count (at most ${FLOW_LIMITS.pilotEnrollments}) the workspace. An event that enrolled nobody (such as already_entered) says why in its own response and is not counted.`,
+    description: `Per step of one version (the live one, or version): how many of the enrollments on that version reached it, are still at it, skipped it, by reason, and while flows do not send are parked at it (the people a send step would email wait there). The enrollment totals cover the whole flow, and usage covers the workspace (at most ${FLOW_LIMITS.activeEnrollments.toLocaleString('en-US')} active and ${FLOW_LIMITS.enrollmentsPerDay.toLocaleString('en-US')} a UTC day). An event that enrolled nobody (such as already_entered) says why in its own response and is not counted.`,
     request: { params: IdParams, query: StatsQuery }, responses: { 200: response(FlowStats), ...errors } }), async c => {
     const a = actor(c), w = a.workspaceId, flowId = c.req.valid('param').id, { version } = c.req.valid('query'), parks = !flowsSend(c.env.config);
     // One statement, so one snapshot: the flow, the version's definition, the totals and every step are read as of one
     // instant, and an entry, a decision, an activation or a deletion beside it is wholly in the answer or wholly out. So
     // parked <= waiting <= entered on each step, and the people waiting at a version's steps are its active enrollments.
-    const { rows: [row] } = await c.env.db.execute<{ as_of: string; shown: number | null; definition: FlowDefinition | null; used: number; active: number; completed: number; exited: number; failed: number; unknown: number; steps: Record<string, { entered: number; waiting: number; parked: number; skipped: Record<string, number> }> }>(sql`WITH f AS (
+    const { rows: [row] } = await c.env.db.execute<{ as_of: string; shown: number | null; definition: FlowDefinition | null; active_used: number; daily_used: number; active: number; completed: number; exited: number; failed: number; unknown: number; steps: Record<string, { entered: number; waiting: number; parked: number; skipped: Record<string, number> }> }>(sql`WITH f AS (
         SELECT coalesce(${version ?? null}::int, live_version) AS shown FROM flows WHERE workspace_id = ${w} AND id = ${flowId}),
       people AS MATERIALIZED (SELECT e.id, e.version, e.state FROM flow_enrollments e WHERE e.workspace_id = ${w} AND e.flow_id = ${flowId}),
       runs AS MATERIALIZED (
@@ -88,12 +91,15 @@ export function registerFlowObserve(app: App) {
         FROM runs r LEFT JOIN skips k ON k.node = r.node GROUP BY r.node, k.skipped),
       totals AS (SELECT count(*) FILTER (WHERE state = 'active')::int AS active, count(*) FILTER (WHERE state = 'completed')::int AS completed,
         count(*) FILTER (WHERE state = 'exited')::int AS exited, count(*) FILTER (WHERE state = 'failed')::int AS failed, count(*) FILTER (WHERE state = 'unknown')::int AS unknown FROM people)
-      SELECT statement_timestamp()::text AS as_of, f.shown, v.definition, coalesce((SELECT pilot_enrollments FROM flow_workspace_usage WHERE workspace_id = ${w}), 0)::int AS used,
+      SELECT statement_timestamp()::text AS as_of, f.shown, v.definition,
+        (SELECT count(*)::int FROM flow_enrollments WHERE workspace_id = ${w} AND ended_at IS NULL) AS active_used,
+        coalesce((SELECT CASE WHEN day = (statement_timestamp() AT TIME ZONE 'UTC')::date THEN daily_enrollments ELSE 0 END FROM flow_workspace_usage WHERE workspace_id = ${w}), 0)::int AS daily_used,
         t.active, t.completed, t.exited, t.failed, t.unknown, coalesce((SELECT jsonb_object_agg(node, counts) FROM steps), '{}'::jsonb) AS steps
       FROM f CROSS JOIN totals t LEFT JOIN flow_versions v ON v.workspace_id = ${w} AND v.flow_id = ${flowId} AND v.version = f.shown`);
     if (!row) return notFound('Flow');
     if (row.shown !== null && !row.definition) return notFound('Flow version');
-    return c.json({ flowId, asOf: isoTime(row.as_of)!, version: row.shown, pilot: { used: row.used, cap: FLOW_LIMITS.pilotEnrollments },
+    return c.json({ flowId, asOf: isoTime(row.as_of)!, version: row.shown,
+      usage: { active: { used: row.active_used, cap: FLOW_LIMITS.activeEnrollments }, daily: { used: row.daily_used, cap: FLOW_LIMITS.enrollmentsPerDay } },
       enrollments: { active: row.active, completed: row.completed, exited: row.exited, failed: row.failed, unknown: row.unknown },
       steps: (row.definition ? pathOf(row.definition) : []).map(({ node, type }) => {
         const counts = Object.hasOwn(row.steps, node) ? row.steps[node] : undefined;

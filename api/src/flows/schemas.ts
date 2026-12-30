@@ -105,7 +105,7 @@ export const SimulationResult = z.object({
 export const FlowSchemaResult = z.object({
   schemaVersion: z.literal(1), definition: z.record(z.string(), z.unknown()).describe('The JSON Schema (2020-12) of exactly what this release accepts.'),
   limits: z.object({ definitionBytes: z.number().int(), steps: z.number().int(), sends: z.number().int(), waitMinMs: z.number().int(), waitMaxMs: z.number().int(), runMaxMs: z.number().int(),
-    flowsPerWorkspace: z.number().int(), activeFlowsPerEvent: z.number().int(), pilotEnrollments: z.number().int() }),
+    flowsPerWorkspace: z.number().int(), activeFlowsPerEvent: z.number().int(), activeEnrollments: z.number().int(), enrollmentsPerDay: z.number().int() }),
   note: z.string().optional().describe('What flows do not do here yet: tell the person you build the flow for.'),
   example: z.record(z.string(), z.unknown()).describe('The welcome flow: three emails, the second skipped for a person tagged upgraded.'),
 }).openapi('FlowSchema');

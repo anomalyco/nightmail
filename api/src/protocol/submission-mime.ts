@@ -1,5 +1,6 @@
 import type { Attachment, Email } from 'postal-mime';
 import { mimeIndex, type MimePart } from '../mailbox/mime-index.js';
+import { base64Bytes, isLiftableLeaf, LIFTED, mimeEncodingOf, mimeFieldOf, mimeValueOf, qpBytes } from '../mailbox/mime-lift.js';
 import { parseInboundMime, SUBMISSION_PARSE_LIMIT } from '../mailbox/ingest/pipeline.js';
 
 /**
@@ -10,8 +11,6 @@ import { parseInboundMime, SUBMISSION_PARSE_LIMIT } from '../mailbox/ingest/pipe
  * stored (file.bytes()), one at a time. The decoders follow the parser's, so a lifted file has the bytes the parser
  * would have given it.
  */
-const LIFTED = 64 * 1024;
-
 export type SubmittedFile = {
   filename: string | null; mimeType: string; disposition: string | null; contentId?: string;
   /** The decoded size, or a bound on it for a lifted part. */
@@ -21,70 +20,22 @@ export type SubmittedFile = {
 export type Submission = { mail: Email; files: SubmittedFile[] };
 type Lifted = { part: MimePart; ended: boolean };
 
-const fieldOf = (header: string, name: string) => new RegExp(`^${name}[ \\t]*:(.*)$`, 'im').exec(header.replace(/\r?\n[ \t]+/g, ' '))?.[1];
-const field = (raw: Uint8Array, part: MimePart, name: string) => fieldOf(Buffer.from(raw.buffer, raw.byteOffset + part.offset, part.headerLength).toString('latin1'), name);
-const valueOf = (text: string | undefined) => text?.split(';', 1)[0]!.trim().toLowerCase() || null;
-// The transfer encoding as the parser reads it: comments removed, trimmed, lower case.
-const encodingOf = (raw: Uint8Array, part: MimePart) => (field(raw, part, 'content-transfer-encoding') ?? '').replace(/\([^)]*\)/g, '').trim().toLowerCase();
+const field = (raw: Uint8Array, part: MimePart, name: string) => mimeFieldOf(Buffer.from(raw.buffer, raw.byteOffset + part.offset, part.headerLength).toString('latin1'), name);
+const encodingOf = (raw: Uint8Array, part: MimePart) => mimeEncodingOf(field(raw, part, 'content-transfer-encoding'));
 
 /** Leaves the parser files as attachments, past LIFTED bytes. An attached message/rfc822, which it files whole, is
  *  lifted whole, never its insides. `ended`: a boundary ends the part (a multipart's child), not the end of its
  *  message (the root, or the root of a message/rfc822 the parser reads inline). */
 function liftable(raw: Uint8Array, part: MimePart, ended: boolean, out: Lifted[]) {
-  const disposition = valueOf(field(raw, part, 'content-disposition'));
+  const disposition = mimeValueOf(field(raw, part, 'content-disposition'));
   if (part.parts && !(part.type === 'message/rfc822' && disposition === 'attachment')) {
     for (const child of part.parts) liftable(raw, child, part.type.startsWith('multipart/'), out);
     return;
   }
-  if (part.length - part.headerLength < LIFTED || part.type.startsWith('multipart/')) return;
-  if ((part.type === 'text/plain' || part.type === 'text/html') && disposition !== 'attachment') return;
-  if (part.type === 'text/calendar' || part.type === 'application/ics') return;
+  if (part.length - part.headerLength < LIFTED || !isLiftableLeaf(part.type, disposition)) return;
   out.push({ part, ended });
 }
 
-const BASE64 = new Int8Array(256).fill(-1);
-'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'.split('').forEach((c, i) => { BASE64[c.charCodeAt(0)] = i; });
-/** Base64 as the parser decodes it: other bytes are skipped, and each '=' ends a unit, whose trailing single character
- *  carries no byte. */
-function base64Bytes(src: Uint8Array) {
-  const out = new Uint8Array(Math.floor(src.length * 3 / 4) + 3);
-  let n = 0, k = 0, a = 0, b = 0, c = 0;
-  const flush = () => { if (k >= 2) out[n++] = (a << 2) | (b >> 4); if (k === 3) out[n++] = ((b & 15) << 4) | (c >> 2); k = 0; };
-  for (const byte of src) {
-    const v = BASE64[byte]!;
-    if (v < 0) { if (byte === 61) flush(); continue; }
-    if (k === 3) { out[n++] = (a << 2) | (b >> 4); out[n++] = ((b & 15) << 4) | (c >> 2); out[n++] = ((c & 3) << 6) | v; k = 0; continue; }
-    if (k === 0) a = v; else if (k === 1) b = v; else c = v;
-    k++;
-  }
-  flush();
-  return out.subarray(0, n);
-}
-const hex = (byte: number) => byte >= 48 && byte <= 57 ? byte - 48 : byte >= 65 && byte <= 70 ? byte - 55 : byte >= 97 && byte <= 102 ? byte - 87 : -1;
-/** Quoted-printable as the parser decodes it: trailing white space is dropped, a final '=' is a soft line break, an
- *  invalid escape stays literal, and every other line keeps the break it came with, except a final one a boundary owns. */
-function qpBytes(src: Uint8Array, ended: boolean) {
-  const out = new Uint8Array(src.length + 1);
-  let n = 0, start = 0, pending: Uint8Array | null = null;
-  while (start < src.length) {
-    const lf = src.indexOf(10, start), stop = lf < 0 ? src.length : lf + 1;
-    let end = stop;
-    while (end > start && (src[end - 1] === 10 || src[end - 1] === 13)) end--;
-    if (pending) { out.set(pending, n); n += pending.length; }
-    let len = end;
-    while (len > start && (src[len - 1] === 32 || src[len - 1] === 9)) len--;
-    const soft = len > start && src[len - 1] === 61;
-    if (soft) len--;
-    for (let i = start; i < len; i++) {
-      const high = src[i] === 61 && i + 2 < len ? hex(src[i + 1]!) : -1, low = high < 0 ? -1 : hex(src[i + 2]!);
-      if (high >= 0 && low >= 0) { out[n++] = (high << 4) | low; i += 2; } else out[n++] = src[i]!;
-    }
-    pending = soft ? null : lf < 0 ? Uint8Array.of(10) : src.subarray(end, stop);
-    start = stop;
-  }
-  if (!ended && pending) { out.set(pending, n); n += pending.length; }
-  return out.subarray(0, n);
-}
 function decoded(raw: Uint8Array, { part, ended }: Lifted) {
   const body = raw.subarray(part.offset + part.headerLength, part.offset + part.length), encoding = encodingOf(raw, part);
   if (encoding === 'base64') return base64Bytes(body);
@@ -137,5 +88,5 @@ export async function parseSubmission(raw: Uint8Array): Promise<Submission | nul
  *  Content-Type counts, so a signed message forwarded as an attachment is an ordinary attachment. */
 export function sealedMime(raw: Uint8Array) {
   const head = Buffer.from(raw.buffer, raw.byteOffset, Math.min(raw.length, 65536)).toString('latin1'), end = head.search(/\r?\n\r?\n/);
-  return /^(?:multipart\/(?:signed|encrypted)|application\/(?:x-)?(?:pkcs7|pgp))/.test(valueOf(fieldOf(end < 0 ? head : head.slice(0, end), 'content-type')) ?? '');
+  return /^(?:multipart\/(?:signed|encrypted)|application\/(?:x-)?(?:pkcs7|pgp))/.test(mimeValueOf(mimeFieldOf(end < 0 ? head : head.slice(0, end), 'content-type')) ?? '');
 }

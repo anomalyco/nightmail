@@ -888,7 +888,7 @@ async function flows(fx, dana, people) {
   await dana.api('POST', `/v1/flows/${paused.id}/approvals/${asked.reviewId}/confirm`, { digest: asked.digest }, 200);
   await dana.api('POST', `/v1/flows/${paused.id}/pause`, undefined, 200);
   await enroll(paused.id, [[people[0], 'active', null, [['welcome', 'pending', ...parked]], 5], [people[1], 'active', null, [['welcome', 'pending', ...parked]], 2], [people[2], 'exited', 'unsubscribed', [['welcome', 'cancelled', 2, { reason: 'unsubscribed' }]], 3]]);
-  await db.query("INSERT INTO flow_workspace_usage(workspace_id,pilot_enrollments) VALUES ('ws_northwind',$1) ON CONFLICT (workspace_id) DO UPDATE SET pilot_enrollments=EXCLUDED.pilot_enrollments", [enrolled.length]);
+  await db.query("INSERT INTO flow_workspace_usage(workspace_id,day,daily_enrollments) VALUES ('ws_northwind',(now() AT TIME ZONE 'UTC')::date,$1) ON CONFLICT (workspace_id) DO UPDATE SET day=EXCLUDED.day,daily_enrollments=EXCLUDED.daily_enrollments", [enrolled.length]);
   // A paused flow whose resume waits for a review: the review shows the version it would resume.
   const resumed = await dana.api('POST', '/v1/flows', { definition: definition('Re-engage', 'user.went_quiet') }, 201);
   const resumedAsk = await dana.api('POST', `/v1/flows/${resumed.id}/activate`, { revision: 1 }, 202);

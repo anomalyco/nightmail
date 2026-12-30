@@ -15,8 +15,14 @@ import type { ReadyConnection } from '../ses/byo/credentials.js';
  * - anything else: an S3 bucket with `workspaces/<wid>/{raw,att}/` keys (SES pool, BYO, self-hosted).
  * S3 bucket names cannot contain `:`, so the prefixes never collide.
  */
+export type MailStreamBody = {
+  stream: ReadableStream<Uint8Array>;
+  length: number;
+  /** Lower-case hex SHA-256 of the streamed bytes when known up front (R2 integrity check and S3 streaming PutObject). */
+  sha256?: string;
+};
 export interface MailObjects {
-  put(key: string, body: Uint8Array | { stream: ReadableStream<Uint8Array>; length: number }, contentType: string): Promise<void>;
+  put(key: string, body: Uint8Array | MailStreamBody, contentType: string): Promise<void>;
   get(key: string, range?: { offset: number; length: number }): Promise<ReadableStream<Uint8Array> | null>;
   head(key: string): Promise<number | null>;
   delete(keys: string[]): Promise<void>;
@@ -58,17 +64,31 @@ export const boundMailBucket = (runtime: Runtime) => runtime.mailR2 ? `${R2}${ru
 /** Hosted agent inboxes ship with the R2 store; self-hosted installs use their configured S3 bucket. */
 export const inboxStoreReady = (runtime: Runtime) => !runtime.config.multiTenant || !!runtime.mailR2?.write;
 
+async function cancelUnreadStream(body: Uint8Array | MailStreamBody, reason: unknown) {
+  if (!(body instanceof Uint8Array) && !body.stream.locked) await body.stream.cancel(reason).catch(() => {});
+}
+
 export function r2MailObjects(wid: string, bucket: R2Bucket): MailObjects {
   return {
     async put(key, body, contentType) {
-      assertMailKey(wid, key);
-      const httpMetadata = { contentType };
-      // FixedLengthStream exists only in workerd; elsewhere (an R2-shaped binding on Node) a stream is read into one first.
-      if (!(body instanceof Uint8Array) && typeof FixedLengthStream === 'undefined') body = await readMailBytes(body.stream, body.length, body.length);
-      if (body instanceof Uint8Array) await bucket.put(key, body, { httpMetadata, sha256: await crypto.subtle.digest('SHA-256', body as BufferSource) });
-      else {
-        const fixed = new FixedLengthStream(body.length);
-        await Promise.all([bucket.put(key, fixed.readable, { httpMetadata }), body.stream.pipeTo(fixed.writable)]);
+      try {
+        assertMailKey(wid, key);
+        const httpMetadata = { contentType };
+        // FixedLengthStream exists only in workerd; elsewhere (an R2-shaped binding on Node) a stream is read into one first.
+        if (!(body instanceof Uint8Array) && typeof FixedLengthStream === 'undefined') body = await readMailBytes(body.stream, body.length, body.length);
+        if (body instanceof Uint8Array) await bucket.put(key, body, { httpMetadata, sha256: await crypto.subtle.digest('SHA-256', body as BufferSource) });
+        else {
+          const fixed = new FixedLengthStream(body.length), ac = new AbortController();
+          const sha256 = body.sha256 ? new Uint8Array(Buffer.from(body.sha256, 'hex')) : undefined;
+          const stream = body.stream;
+          await Promise.all([
+            Promise.resolve().then(() => bucket.put(key, fixed.readable, { httpMetadata, ...(sha256 && { sha256 }) })).catch(e => { ac.abort(e); throw e; }),
+            stream.pipeTo(fixed.writable, { signal: ac.signal }),
+          ]);
+        }
+      } catch (e) {
+        await cancelUnreadStream(body, e);
+        throw e;
       }
     },
     async get(key, range) { assertMailKey(wid, key); return (await bucket.get(key, { range }))?.body ?? null; },
@@ -85,9 +105,31 @@ export function s3MailObjects(wid: string, client: S3Client, bucket: string): Ma
   const absent = (e: unknown, ...names: string[]) => e instanceof Error && names.includes(e.name);
   return {
     async put(key, body, contentType) {
-      const s3 = await loadS3();
-      await client.send(new s3.PutObjectCommand({ ...loc(key), Body: body instanceof Uint8Array ? body : body.stream, ContentLength: body.length, ContentType: contentType,
-        ...(key.startsWith(`${workspacePrefix(wid,'raw')}kept/`)?{Tagging:`${mailKindTag(bucket)}=kept`}:{}) }));
+      try {
+        const s3 = await loadS3();
+        const base = { ...loc(key), ContentLength: body.length, ContentType: contentType,
+          ...(key.startsWith(`${workspacePrefix(wid,'raw')}kept/`)?{Tagging:`${mailKindTag(bucket)}=kept`}:{}) };
+        if (body instanceof Uint8Array) {
+          await client.send(new s3.PutObjectCommand({ ...base, Body: body }));
+          return;
+        }
+        // Providing ChecksumSHA256 lets AWS SDK v3 sign a flowing ReadableStream (UNSIGNED-PAYLOAD) instead of failing to
+        // hash it in memory; on workerd, FixedLengthStream makes fetch send Content-Length instead of chunked encoding (S3 501).
+        const input = { ...base, ...(body.sha256 ? { ChecksumSHA256: Buffer.from(body.sha256, 'hex').toString('base64') } : {}) };
+        const opts = body.length > 5 * 1024 * 1024 ? { requestTimeout: 60_000 } : undefined;
+        if (typeof FixedLengthStream !== 'undefined') {
+          const fixed = new FixedLengthStream(body.length), ac = new AbortController();
+          await Promise.all([
+            Promise.resolve().then(() => client.send(new s3.PutObjectCommand({ ...input, Body: fixed.readable }), opts)).catch(e => { ac.abort(e); throw e; }),
+            body.stream.pipeTo(fixed.writable, { signal: ac.signal }),
+          ]);
+        } else {
+          await client.send(new s3.PutObjectCommand({ ...input, Body: body.stream }), opts);
+        }
+      } catch (e) {
+        await cancelUnreadStream(body, e);
+        throw e;
+      }
     },
     async get(key, range) {
       const s3 = await loadS3();

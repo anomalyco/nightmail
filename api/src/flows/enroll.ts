@@ -26,10 +26,12 @@ export type Entry = { enrollments: { flowId: string; enrollmentId: string }[]; s
  * (one statement would join the flow's new row to the version its snapshot saw, and drop the flow without a word). A flow
  * is skipped, with the first reason that applies: the event happened before the live version was activated; the contact
  * may not enter (entryRefusal); the event keeps more than the enrollment may hold of it; the contact entered this flow
- * before, under any version, even if since deleted and restored (flow_people, once ever); the workspace has used its
- * pilot enrollments (flow_workspace_usage, never given back). Otherwise the contact is enrolled on the live version, its
- * first step due as enter() says, and the workspace's tick is armed for it.
- * Lock order: contact (the caller's), flow, the new rows, the usage row, the tick's job row.
+ * before, under any version, even if since deleted and restored (flow_people, once ever); the workspace is at its
+ * active-enrollment cap (flow_enrollments_open); or the workspace has used its UTC-day enrollment cap
+ * (flow_workspace_usage, never refunded on contact deletion). Otherwise the contact is enrolled on the live version,
+ * its first step due as enter() says, and the workspace's tick is armed for it.
+ * Lock order: contact (the caller's), flow, the workspace's flow-enroll advisory lock (taken in its own statement so
+ * each entry below sees a fresh READ COMMITTED snapshot of flow_enrollments), the new rows, the usage row, the tick's job row.
  */
 export async function enrollContact(tx: DbExecutor, workspaceId: string, contact: Contact, event: AppEvent): Promise<Entry> {
   const { rows: locked } = await tx.execute<{ id: string; live_version: number }>(sql`SELECT f.id, f.live_version FROM flows f
@@ -44,6 +46,12 @@ export async function enrollContact(tx: DbExecutor, workspaceId: string, contact
     ORDER BY l.id`);
   const { rows: tagged } = await tx.execute<{ tag: string }>(sql`SELECT tag FROM audience_contact_tags WHERE workspace_id = ${workspaceId} AND contact_id = ${contact.id}`);
   const refusal = entryRefusal(contactFacts(contact, tagged.map(row => row.tag))), received = new Date(event.receivedAt);
+  // Serialize workspace enrollment admission after locking flows FOR SHARE (only enrollContact takes this lock, so it
+  // cannot cycle with runner, pause or erase). A separate statement ensures the active count's snapshot includes every
+  // enrollment committed while waiting, preventing READ COMMITTED overshoot past activeEnrollments.
+  if (!refusal && matched.some(flow => !flow.before)) {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`flow-enroll:${workspaceId}`}, 0))`);
+  }
   let earliest: Date | undefined;
   for (const flow of matched) {
     const skip = (reason: string) => { entry.skipped.push({ flowId: flow.id, reason }); };
@@ -58,21 +66,29 @@ export async function enrollContact(tx: DbExecutor, workspaceId: string, contact
     const wide = propertiesByteLength(context.properties) - utf8Bytes(JSON.stringify(context.properties));
     if (utf8Bytes(JSON.stringify(context)) + wide > FLOW_LIMITS.triggerContextBytes) { skip('event_too_large'); continue; }
     const enrollmentId = rowId('enr'), start = flow.definition.start, { dueAt } = enter(flow.definition, start, received);
-    // Once ever, then a pilot enrollment, then the run and its first step: one statement. A refused pilot count leaves the
-    // person row it saw inserted, which the next statement removes (a statement cannot delete what it inserted).
-    const { rows: [made] } = await tx.execute<{ entered: boolean; counted: boolean }>(sql`WITH person AS (
+    // Once ever, then active and UTC-day enrollment caps, then the run and its first step: one statement. A refused cap
+    // leaves the person row it saw inserted, which the next statement removes (a statement cannot delete what it inserted).
+    const { rows: [made] } = await tx.execute<{ entered: boolean; active_ok: boolean; counted: boolean }>(sql`WITH at AS (
+        SELECT (clock_timestamp() AT TIME ZONE 'UTC')::date AS today),
+      person AS (
         INSERT INTO flow_people(workspace_id, flow_id, contact_id) VALUES (${workspaceId}, ${flow.id}, ${contact.id}) ON CONFLICT DO NOTHING RETURNING 1),
-      counted AS (INSERT INTO flow_workspace_usage AS u (workspace_id, pilot_enrollments) SELECT ${workspaceId}, 1 FROM person
-        ON CONFLICT (workspace_id) DO UPDATE SET pilot_enrollments = u.pilot_enrollments + 1 WHERE u.pilot_enrollments < ${FLOW_LIMITS.pilotEnrollments} RETURNING 1),
+      room AS (
+        SELECT (SELECT count(*) FROM (SELECT 1 FROM flow_enrollments WHERE workspace_id = ${workspaceId} AND ended_at IS NULL LIMIT ${FLOW_LIMITS.activeEnrollments}) o) < ${FLOW_LIMITS.activeEnrollments} AS active_ok
+        FROM person),
+      counted AS (INSERT INTO flow_workspace_usage AS u (workspace_id, day, daily_enrollments)
+        SELECT ${workspaceId}, at.today, 1 FROM room CROSS JOIN at WHERE room.active_ok
+        ON CONFLICT (workspace_id) DO UPDATE SET day = EXCLUDED.day,
+          daily_enrollments = CASE WHEN u.day = EXCLUDED.day THEN u.daily_enrollments + 1 ELSE 1 END
+        WHERE u.day <> EXCLUDED.day OR u.daily_enrollments < ${FLOW_LIMITS.enrollmentsPerDay} RETURNING 1),
       enrolled AS (INSERT INTO flow_enrollments(workspace_id, id, flow_id, version, contact_id, entry_key, trigger_context, started_at)
         SELECT ${workspaceId}, ${enrollmentId}, ${flow.id}, ${flow.version}, ${contact.id}, ${`event:${event.id}`}, ${JSON.stringify(context)}::jsonb, clock_timestamp() FROM counted RETURNING id),
       first AS (INSERT INTO flow_step_runs(workspace_id, enrollment_id, node, flow_id, contact_id, due_at)
         SELECT ${workspaceId}, id, ${start}, ${flow.id}, ${contact.id}, ${dueAt.toISOString()}::timestamptz FROM enrolled RETURNING 1)
-      SELECT EXISTS (SELECT FROM person) AS entered, EXISTS (SELECT FROM first) AS counted`);
+      SELECT EXISTS (SELECT FROM person) AS entered, coalesce((SELECT active_ok FROM room), false) AS active_ok, EXISTS (SELECT FROM first) AS counted`);
     if (!made!.entered) { skip('already_entered'); continue; }
     if (!made!.counted) {
       await tx.execute(sql`DELETE FROM flow_people WHERE workspace_id = ${workspaceId} AND flow_id = ${flow.id} AND contact_id = ${contact.id}`);
-      skip('pilot_limit'); continue;
+      skip(made!.active_ok ? 'daily_limit' : 'active_limit'); continue;
     }
     entry.enrollments.push({ flowId: flow.id, enrollmentId });
     if (!earliest || dueAt < earliest) earliest = dueAt;

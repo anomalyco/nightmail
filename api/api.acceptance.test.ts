@@ -2462,6 +2462,455 @@ test('mail gateway: a submission parses as it would whole, its large files lifte
   assert.equal(sealedMime(cases.mixed!),false);
   assert.equal(sealedMime(Buffer.from('Subject: x\r\n\r\nContent-Type: multipart/signed\r\n')),false,'A body line is not a header.');
 });
+test('inbound MIME: streaming attachment lifter parses > 6 MiB mail with PostalMime parity and bounded fallbacks', async () => {
+  const [
+    { canLiftLargeMime, createMimeLiftScanner, createPartDecoder, decodeLiftedStream, encodeLiftMarker, LiftedIntegrityError, matchLiftedAttachments, scanLargeMime },
+    { extractParsedBody, parseInboundMime, parseLargeInboundMime },
+    { mimeIndex },
+    { MailRangeError, readWorkspaceRawRange },
+    { memoryInUse, reclaimExpiredMemory, reserveMemory },
+    { s3MailObjects },
+    { S3Client },
+  ] = await Promise.all([
+    import('./src/mailbox/mime-lift.js'),
+    import('./src/mailbox/ingest/pipeline.js'),
+    import('./src/mailbox/mime-index.js'),
+    import('./src/mailbox/mime.js'),
+    import('./src/core/isolate-memory.js'),
+    import('./src/mailbox/objects.js'),
+    import('@aws-sdk/client-s3'),
+  ]);
+  const bytes = (n: number, seed: number) => { const b = Buffer.alloc(n); for (let i = 0; i < n; i++) b[i] = (i * 31 + seed * 7 + (i >> 8)) & 255; return b; };
+  const b64 = (b: Uint8Array, width = 76) => Buffer.from(b).toString('base64').replace(new RegExp(`.{${width}}`, 'g'), (m: string) => m + '\r\n');
+  const streamOf = (buf: Uint8Array, chunkSize: number) => new ReadableStream<Uint8Array>({
+    start(ctl) { for (let i = 0; i < buf.length; i += chunkSize) ctl.enqueue(buf.subarray(i, Math.min(buf.length, i + chunkSize))); ctl.close(); },
+  });
+  const drain = async (s: ReadableStream<Uint8Array>) => {
+    const r = s.getReader(), out: Uint8Array[] = [];
+    for (;;) { const { done, value } = await r.read(); if (done) break; out.push(value); }
+    return Buffer.concat(out);
+  };
+  const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+  const part = (type: string, headers: string[], body: string) => [`Content-Type: ${type}`, ...headers, '', body];
+  const message = (headers: string[], body: string[], crlf = '\r\n') => Buffer.from([...headers, '', ...body].join('\r\n').replace(/\r\n/g, crlf), 'latin1');
+  const mixed = (boundary: string, parts: string[][]) => [...parts.flatMap(p => ['--' + boundary, ...p]), '--' + boundary + '--', ''];
+  const top = ['From: sender@example.invalid', 'To: a@example.invalid', 'Cc: b@example.invalid', 'Subject: Large', 'MIME-Version: 1.0'];
+
+  // 1. Byte-for-byte parity with PostalMime across chunk boundaries (including 17-byte splits).
+  const units = [bytes(70001, 2), bytes(40000, 3), bytes(5, 4)].map(b => b64(b)).join('\r\n!!\r\n\r\n');
+  const qp = Array.from({ length: 3000 }, (_, i) => `row ${i} caf=C3=A9 a=3Db =ZZ =2 ==41 \t=  \r\ncontinued ${i}   `).join('\r\n');
+  const text = Array.from({ length: 3000 }, (_, i) => `plain line ${i}`).join('\r\n') + '\n' + 'mixed LF line\n'.repeat(2000) + 'no final break';
+  const nested = message(['Subject: Inner', 'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary=in'], mixed('in', [
+    part('text/plain', [], 'Inner text.'),
+    part('image/png; name="inner.png"', ['Content-Transfer-Encoding: base64', 'Content-Disposition: attachment; filename="inner.png"'], b64(bytes(90000, 5))),
+  ])).toString('latin1');
+  const parityCases: Record<string, Buffer> = {
+    mixed: message([...top, 'Content-Type: multipart/mixed; boundary="b"'], mixed('b', [
+      part('multipart/alternative; boundary=a', [], mixed('a', [part('text/plain; charset=utf-8', [], 'Hello'), part('text/html; charset=utf-8', [], '<p>Hello</p>')]).join('\r\n')),
+      part('application/octet-stream; name="units.bin"', ['Content-Transfer-Encoding: base64 (several units)', 'Content-Disposition: attachment; filename="units.bin"'], units),
+      part('application/octet-stream; name="qp.bin"', ['Content-Transfer-Encoding: quoted-printable', 'Content-Disposition: attachment; filename="qp.bin"'], qp),
+      part('application/x-log', ['Content-Disposition: attachment; filename="log.txt"'], text),
+      part('text/plain; name="notes.txt"', ['Content-Disposition: attachment; filename="notes.txt"', 'Content-Transfer-Encoding: 8bit'], text.replace(/plain/g, 'pl\xe4in')),
+      part('message/rfc822', ['Content-Disposition: attachment; filename="forwarded.eml"'], nested),
+      part('message/rfc822', [], nested),
+      part('multipart/related; boundary=r', [], mixed('r', [part('text/html', [], '<img src="cid:logo">'), part('image/gif', ['Content-ID: <logo>', 'Content-Disposition: inline', 'Content-Transfer-Encoding: base64'], b64(bytes(80000, 6), 64))]).join('\r\n')),
+      part('text/calendar; method=REQUEST', [], 'BEGIN:VCALENDAR\r\n' + 'X-FIXTURE:value\r\n'.repeat(5000) + 'END:VCALENDAR'),
+    ])),
+    lf: message([...top, 'Content-Type: multipart/mixed; boundary=b'], mixed('b', [part('text/plain', [], 'Hello'), part('application/pdf', ['Content-Transfer-Encoding: base64', 'Content-Disposition: attachment; filename="lf.pdf"'], b64(bytes(100000, 7)))]), '\n'),
+    'no-trailing-eol': Buffer.from([...top, 'Content-Type: multipart/mixed; boundary=b', '', '--b', 'Content-Type: text/plain', '', 'Hi', '--b', 'Content-Type: application/pdf', 'Content-Transfer-Encoding: base64', '', b64(bytes(80000, 11)), '--b--'].join('\r\n'), 'latin1'),
+    'root base64': message([...top, 'Content-Type: application/pdf; name="root.pdf"', 'Content-Transfer-Encoding: base64', 'Content-Disposition: attachment; filename="root.pdf"'], [b64(bytes(100000, 8))]),
+    'root 7bit': message([...top, 'Content-Type: application/octet-stream'], [text]),
+    'root qp': message([...top, 'Content-Type: application/octet-stream', 'Content-Transfer-Encoding: quoted-printable'], [qp + '\r\n']),
+  };
+  for (const [name, raw] of Object.entries(parityCases)) {
+    const whole = (await parseInboundMime(raw))!;
+    assert.ok(whole, name);
+    for (const chunkSize of [17, 4096, 65536]) {
+      const scanner = createMimeLiftScanner({ hashLifted: true, requireLiftableRoot: true });
+      for (let i = 0; i < raw.length; i += chunkSize) assert.equal(scanner.push(raw.subarray(i, Math.min(raw.length, i + chunkSize))), true, `${name}@${chunkSize}`);
+      const scanned = scanner.finish()!;
+      assert.ok(scanned && scanned.lifted.length > 0, `${name}@${chunkSize}`);
+      if (name !== 'mixed') assert.deepEqual(scanned.index, mimeIndex(raw), `${name}@${chunkSize} index`);
+      else assert.equal(scanned.index.headerLength, mimeIndex(raw)!.headerLength);
+      const mail = (await parseInboundMime(scanned.skeleton))!;
+      const matched = matchLiftedAttachments(mail, scanned.lifted, scanned.nonce)!;
+      assert.ok(mail && matched, `${name}@${chunkSize} matched`);
+      assert.deepEqual([mail.text, mail.html, mail.subject], [whole.text, whole.html, whole.subject], `${name}@${chunkSize} body`);
+      assert.equal(mail.attachments.length, whole.attachments.length, `${name}@${chunkSize} count`);
+      for (let i = 0; i < mail.attachments.length; i++) {
+        const expected = Buffer.from(whole.attachments[i]!.content as ArrayBuffer);
+        const lp = matched[i];
+        const actual = lp ? await drain(decodeLiftedStream(streamOf(raw.subarray(lp.bodyStart, lp.bodyEnd), chunkSize === 17 ? 19 : 8192), lp)) : Buffer.from(mail.attachments[i]!.content as ArrayBuffer);
+        assert.equal(sha(actual), sha(expected), `${name}@${chunkSize} att[${i}]`);
+        if (lp) { assert.equal(lp.decodedSize, expected.length); assert.equal(lp.sha256, sha(expected)); }
+      }
+    }
+  }
+
+  // 2. > 6 MiB multipart (8 MiB PDF -> ~10.9 MiB wire) + small inline file + stop-token sealing + integrity checks.
+  const pdf = bytes(8 * 1024 * 1024, 13), small = Buffer.from('tiny-note');
+  const stopToken = `con_${'a'.repeat(32)}.${'B'.repeat(43)}`;
+  const big = Buffer.concat([
+    Buffer.from([...top, 'Content-Type: multipart/mixed; boundary="big"', '', '--big', 'Content-Type: text/plain; charset=utf-8', '', `${'x'.repeat(180)} ${stopToken}`, '--big', 'Content-Type: text/plain', 'Content-Disposition: attachment; filename="note.txt"', '', small.toString(), '--big', 'Content-Type: application/pdf', 'Content-Transfer-Encoding: base64', 'Content-Disposition: attachment; filename="deck.pdf"', '', ''].join('\r\n')),
+    Buffer.from(b64(pdf), 'latin1'),
+    Buffer.from('\r\n--big--\r\n', 'latin1'),
+  ]);
+  assert.ok(big.length > 10 * 1024 * 1024);
+  const readFrom = (buf: Uint8Array, onRead?: () => void) => async (offset: number, length: number) => {
+    onRead?.();
+    return streamOf(buf.subarray(offset, offset + length), 64 * 1024);
+  };
+  const parsed = (await parseLargeInboundMime({ prefix: big.slice(0, 2 * 1024 * 1024), sizeBytes: big.length, readRange: readFrom(big), workspaceId: 'ws_lift' }))!;
+  assert.ok(parsed);
+  assert.equal(memoryInUse(), 0);
+  assert.deepEqual(parsed.mail.to?.map(a => a.address), ['a@example.invalid']);
+  assert.deepEqual(parsed.mail.cc?.map(a => a.address), ['b@example.invalid']);
+  assert.equal(parsed.lifted[0], null);
+  const liftedPdf = parsed.lifted[1]!;
+  assert.equal(liftedPdf.decodedSize, pdf.length);
+  assert.equal(liftedPdf.sha256, sha(pdf));
+  const projected = extractParsedBody(parsed.mail, null, false, parsed.index);
+  assert.equal(projected.status, 'received');
+  assert.ok(!projected.text?.includes('con_aaaa') && !projected.snippet.includes('con_aaaa'), 'stop token must be sealed before snippet truncation');
+  assert.ok(projected.mime && projected.mime.length === big.length);
+  assert.equal(sha(await drain(decodeLiftedStream(streamOf(big.subarray(liftedPdf.bodyStart, liftedPdf.bodyEnd), 65536), liftedPdf))), sha(pdf));
+  // BYO range-read tampering: truncated, overlong, and flipped byte all reject.
+  await assert.rejects(drain(decodeLiftedStream(streamOf(big.subarray(liftedPdf.bodyStart, liftedPdf.bodyEnd - 4), 65536), liftedPdf)), /Incomplete/);
+  await assert.rejects(drain(decodeLiftedStream(streamOf(big.subarray(liftedPdf.bodyStart, liftedPdf.bodyEnd + 1), 65536), liftedPdf)), /length changed/);
+  const flipped = Buffer.from(big.subarray(liftedPdf.bodyStart, liftedPdf.bodyEnd));
+  flipped[0] = flipped[0] === 65 ? 66 : 65;
+  await assert.rejects(drain(decodeLiftedStream(streamOf(flipped, 65536), liftedPdf)), /integrity mismatch/);
+
+  // 3. s3MailObjects.put forwards ChecksumSHA256 + ContentLength for streamed lifted attachments.
+  let capturedCmd: any = null;
+  const fakeS3 = { send: async (cmd: Json) => { capturedCmd = cmd; await drain(cmd.input.Body); return {}; } } as unknown as InstanceType<typeof S3Client>;
+  await s3MailObjects('ws_lift', fakeS3, 'fixture-bucket').put('workspaces/ws_lift/att/msg_1/b/matt_1', {
+    stream: decodeLiftedStream(streamOf(big.subarray(liftedPdf.bodyStart, liftedPdf.bodyEnd), 65536), liftedPdf),
+    length: liftedPdf.decodedSize,
+    sha256: liftedPdf.sha256,
+  }, 'application/pdf');
+  assert.equal(capturedCmd.input.ContentLength, pdf.length);
+  assert.equal(capturedCmd.input.ChecksumSHA256, Buffer.from(liftedPdf.sha256, 'hex').toString('base64'));
+
+  // 4. Single-line 7 MiB base64 (no newlines) still lifts cleanly.
+  const oneLineRaw = bytes(5 * 1024 * 1024, 17);
+  const oneLine = Buffer.concat([
+    Buffer.from([...top, 'Content-Type: multipart/mixed; boundary=ol', '', '--ol', 'Content-Type: application/octet-stream', 'Content-Transfer-Encoding: base64', 'Content-Disposition: attachment; filename="ol.bin"', '', ''].join('\r\n')),
+    Buffer.from(oneLineRaw.toString('base64'), 'latin1'),
+    Buffer.from('\r\n--ol--\r\n'),
+  ]);
+  const oneLineParsed = (await parseLargeInboundMime({ prefix: oneLine.slice(0, 64 * 1024), sizeBytes: oneLine.length, readRange: readFrom(oneLine) }))!;
+  assert.equal(oneLineParsed.lifted[0]!.sha256, sha(oneLineRaw));
+
+  // 5. Un-liftable / malformed / over-limit / memory-pressure inputs return null (unparsed).
+  let reads = 0;
+  for (const ct of [
+    'text/plain', 'text/html', 'text/calendar', 'multipart/mixed',
+    "multipart/mixed; boundary=a; boundary*=utf-8''b",
+    'multipart/mixed; boundary="b "',
+    'multipart/mixed; boundary=" b"',
+    'multipart/mixed; boundary="b\t"',
+    'multipart/mixed; boundary="b\x01"',
+    'multipart/mixed; boundary="ab\xe9cd"',
+    'multipart/mixed; boundary; boundary="b"',
+    'multipart/mixed; boundary="a"; boundary="b"',
+    'multipart/mixed; boundary="b" (comment)',
+    'multipart/mixed; boundary="b"x',
+    'multipart/mixed; boundary="b',
+    'multipart/mixed; a"; boundary=X; x"=y; boundary=B',
+    'multipart/mixed; "a"=1; boundary=B',
+    'multipart/mixed; a=1"2; boundary=B',
+    'multipart/mixed; a="1" "2"; boundary=B',
+    'multipart/mixed; a=; boundary=B',
+    'multipart/mixed; foo; boundary=B',
+    'multipart/mixed; boundary=B;;',
+    'multipart/mixed;; boundary=B',
+    'multipart/mixed; (c) boundary=B',
+    'multipart/mixed; boundary=B; x="caf\xe9"',
+    'multipart/mixed; boundary=B; x="a\x01b"',
+    'multipart/mixed; boundary*0="B"',
+    'multipart/bad/sub; boundary=B',
+    'multipart /mixed; boundary=B',
+    '',
+  ]) {
+    const hdr = Buffer.from(`From: a@example.invalid\r\nContent-Type: ${ct}\r\n\r\n` + 'x'.repeat(1024), 'latin1');
+    assert.equal(canLiftLargeMime(hdr), null, ct);
+    assert.equal(await parseLargeInboundMime({ prefix: hdr, sizeBytes: 7 * 1024 * 1024, readRange: readFrom(hdr, () => reads++) }), null, ct);
+  }
+  assert.equal(reads, 0, 'un-liftable roots must perform zero extra storage reads');
+  // Valid RFC 2045 Content-Type edge cases: single trailing ';' and quoted boundary containing '='.
+  assert.ok(canLiftLargeMime(Buffer.from('Content-Type: multipart/mixed; boundary="----=_Part_1";\r\n\r\n')) !== null);
+  // Quoted-param-name trick inside a nested part header and malformed Content-Disposition also fail closed.
+  for (const badHdr of [
+    'Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: application/pdf; a"; x"=y\r\n\r\nhi\r\n--B--\r\n',
+    'Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\nContent-Disposition: "attachment"\r\n\r\nhi\r\n--B--\r\n',
+    'Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\nContent-Disposition:\r\n\r\nhi\r\n--B--\r\n',
+  ]) {
+    const b = Buffer.from(badHdr, 'latin1');
+    assert.equal(await parseLargeInboundMime({ prefix: b, sizeBytes: b.length, readRange: readFrom(b) }), null, badHdr);
+  }
+  const hugeHtml = Buffer.concat([Buffer.from('From: a@example.invalid\r\nContent-Type: multipart/mixed; boundary=h\r\n\r\n--h\r\nContent-Type: text/html\r\n\r\n'), Buffer.alloc(7 * 1024 * 1024, 0x61), Buffer.from('\r\n--h--\r\n')]);
+  assert.equal(await parseLargeInboundMime({ prefix: hugeHtml.slice(0, 64 * 1024), sizeBytes: hugeHtml.length, readRange: readFrom(hugeHtml) }), null);
+  const unclosed = Buffer.concat([Buffer.from('From: a@example.invalid\r\nContent-Type: multipart/mixed; boundary=u\r\n\r\n--u\r\nContent-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n'), Buffer.alloc(7 * 1024 * 1024, 65)]);
+  assert.equal(await parseLargeInboundMime({ prefix: unclosed.slice(0, 64 * 1024), sizeBytes: unclosed.length, readRange: readFrom(unclosed) }), null);
+  const unclosedInner = Buffer.from('Content-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\nContent-Type: multipart/mixed; boundary=i\r\n\r\n--i\r\nContent-Type: text/plain\r\n\r\nhi\r\n--o--\r\n');
+  assert.equal(await parseLargeInboundMime({ prefix: unclosedInner, sizeBytes: unclosedInner.length, readRange: readFrom(unclosedInner) }), null);
+  let deep = 'Content-Type: text/plain\r\n\r\nhi';
+  for (let i = 0; i < 13; i++) deep = `Content-Type: multipart/mixed; boundary="d${i}"\r\n\r\n--d${i}\r\n${deep}\r\n--d${i}--\r\n`;
+  const deepBuf = Buffer.from(deep);
+  assert.equal(await parseLargeInboundMime({ prefix: deepBuf, sizeBytes: deepBuf.length, readRange: readFrom(deepBuf) }), null);
+  const dupBoundary = Buffer.from('Content-Type: multipart/mixed; boundary=s\r\n\r\n--s\r\nContent-Type: multipart/mixed; boundary=s\r\n\r\n--s--\r\n');
+  assert.equal(await parseLargeInboundMime({ prefix: dupBoundary, sizeBytes: dupBoundary.length, readRange: readFrom(dupBoundary) }), null);
+  const dupCte = Buffer.from('Content-Type: multipart/mixed; boundary=c\r\n\r\n--c\r\nContent-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\nContent-Transfer-Encoding: 7bit\r\n\r\nAAAA\r\n--c--\r\n');
+  assert.equal(await parseLargeInboundMime({ prefix: dupCte, sizeBytes: dupCte.length, readRange: readFrom(dupCte) }), null);
+  const qpWsp = Buffer.concat([Buffer.from('Content-Type: multipart/mixed; boundary=q\r\n\r\n--q\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n'), Buffer.alloc(70 * 1024, 32), Buffer.from('\r\n--q--\r\n')]);
+  assert.equal(await parseLargeInboundMime({ prefix: qpWsp, sizeBytes: qpWsp.length, readRange: readFrom(qpWsp) }), null);
+  const attChunk = Buffer.from(`--m\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\n${'A'.repeat(66 * 1024)}\r\n`);
+  const many101 = Buffer.concat([Buffer.from('Content-Type: multipart/mixed; boundary=m\r\n\r\n'), ...Array.from({ length: 101 }, () => attChunk), Buffer.from('--m--\r\n')]);
+  assert.equal(await parseLargeInboundMime({ prefix: many101.slice(0, 64 * 1024), sizeBytes: many101.length, readRange: readFrom(many101) }), null);
+  assert.equal(await parseLargeInboundMime({ prefix: big.slice(0, 1024), sizeBytes: 40 * 1024 * 1024 + 1, readRange: readFrom(big) }), null);
+  // Memory pressure: hold 56 MiB of the 64 MiB isolate budget so a 2 MiB HTML skeleton (needs 16 MiB to parse) falls back to null.
+  const midSkel = Buffer.concat([Buffer.from('Content-Type: multipart/mixed; boundary=p\r\n\r\n--p\r\nContent-Type: text/html\r\n\r\n'), Buffer.alloc(2 * 1024 * 1024, 0x61), Buffer.from('\r\n--p--\r\n')]);
+  const blocker = await reserveMemory(56 * 1024 * 1024, { route: 'test.blocker', workspaceId: 'ws_other' });
+  try {
+    assert.equal(await parseLargeInboundMime({ prefix: midSkel.slice(0, 64 * 1024), sizeBytes: midSkel.length, readRange: readFrom(midSkel), workspaceId: 'ws_lift' }), null);
+  } finally {
+    blocker.release();
+  }
+
+  // 6. Boundary CR differentials, header-block CR/whitespace, and ambiguous framing fail closed to null.
+  const liftedPad = 'A'.repeat(70 * 1024);
+  const badFraming: Record<string, Buffer> = {
+    'double-cr boundary hiding part': Buffer.from(`From: a@example.invalid\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\n${liftedPad}\r\n--B\r\r\nContent-Type: application/x-msdownload\r\nContent-Disposition: attachment; filename="evil.exe"\r\n\r\nMZ\r\n--B--\r\n`),
+    'double-cr closing boundary': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\r\n`),
+    'wsp double-cr boundary': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B  \r\r\nContent-Type: text/plain\r\n\r\n2\r\n--B--\r\n`),
+    'bare-cr after boundary': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\n--B\rx\r\n--B--\r\n`),
+    'bare-cr closing at eof': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r`),
+    'double-cr before boundary': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: application/octet-stream\r\n\r\n${liftedPad}\r\r\n--B--\r\n`),
+    'excess trailing wsp on boundary': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: application/octet-stream\r\n\r\n--B${' '.repeat(250)}X\r\n--B--\r\n`),
+    'double-cr root header end': Buffer.from(`From: a@example.invalid\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n`),
+    'double-cr part header end': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\r\nhi\r\n--B--\r\n`),
+    'bare-cr in part header': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nX-A: 1\r2\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n`),
+    'space before colon in CTE': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding : quoted-printable\r\n\r\n${liftedPad}\r\n--B--\r\n`),
+    'space before colon in root CT': Buffer.from(`Content-Type : multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n`),
+    'tab before colon': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type\t: text/plain\r\n\r\nhi\r\n--B--\r\n`),
+    'leading wsp first header line': Buffer.from(` From: a@example.invalid\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n`),
+    'non-field header line': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nnot-a-header\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n`),
+    'empty field name': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n: val\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n`),
+    'mbox From line': Buffer.from(`From sender@example.invalid Mon Jan 1 00:00:00 2026\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n`),
+    'disposition trailing token': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\nContent-Disposition: attachment garbage\r\n\r\nhi\r\n--B--\r\n`),
+    'terminator-colliding boundary': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: multipart/mixed; boundary="B--"\r\n\r\n--B----\r\n--B--\r\n`),
+    'raw root trailing bare cr': Buffer.from(`Content-Type: application/octet-stream\r\n\r\n${liftedPad}\r`),
+  };
+  for (const [label, buf] of Object.entries(badFraming)) {
+    assert.equal(await parseLargeInboundMime({ prefix: buf.subarray(0, Math.min(buf.length, 1024)), sizeBytes: buf.length, readRange: readFrom(buf) }), null, label);
+    // Also verify 1-byte chunk splits on the short framing cases (and 3-byte splits around --B\r\r\n).
+    if (buf.length < 512) {
+      const sc = createMimeLiftScanner({ hashLifted: true, requireLiftableRoot: true });
+      for (let i = 0; i < buf.length && !sc.aborted; i++) sc.push(buf.subarray(i, i + 1));
+      assert.equal(sc.finish(), null, `${label} (1-byte)`);
+    }
+  }
+  // A line starting with --B + modest trailing WSP + 'X' is NOT a boundary and still parses cleanly.
+  const nearBoundary = Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: application/octet-stream\r\n\r\n--B${' '.repeat(100)}X\r\n${liftedPad}\r\n--B--\r\n`);
+  const nearParsed = await parseLargeInboundMime({ prefix: nearBoundary.subarray(0, 128), sizeBytes: nearBoundary.length, readRange: readFrom(nearBoundary) });
+  assert.ok(nearParsed && nearParsed.lifted[0]!.decodedSize === 3 + 100 + 1 + 2 + liftedPad.length);
+
+  // 7. Full 3x3 encoding-distinct marker matrix: only matching encodings pass matchLiftedAttachments.
+  const encs = ['base64', 'quoted-printable', 'raw'] as const;
+  const cteHeader = { base64: 'base64', 'quoted-printable': 'quoted-printable', raw: '7bit' } as const;
+  const testNonce = '0123456789abcdef0123456789abcdef';
+  for (const ours of encs) {
+    const { marker, wireMarker } = encodeLiftMarker(ours, testNonce, 0);
+    const fakePart = { marker, bodyStart: 0, bodyEnd: 1, encoding: ours, ended: true, decodedSize: 0, sha256: '' };
+    for (const theirs of encs) {
+      const skel = Buffer.from(`Content-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: ${cteHeader[theirs]}\r\n\r\n${wireMarker}\r\n--M--\r\n`, 'latin1');
+      const m = (await parseInboundMime(skel))!;
+      const res = matchLiftedAttachments(m, [fakePart], testNonce);
+      assert.equal(res !== null, ours === theirs, `marker ours=${ours} theirs=${theirs}`);
+    }
+  }
+
+  // APPEND mode (hashLifted: false) also rejects a lifted non-boundary-ended raw leaf ending in bare CR at EOF.
+  {
+    const rawCr = Buffer.from(`Content-Type: application/octet-stream\r\n\r\n${liftedPad}\r`);
+    const sc = createMimeLiftScanner({ hashLifted: false, requireLiftableRoot: true });
+    assert.equal(sc.push(rawCr), true);
+    assert.equal(sc.finish(), null);
+  }
+
+  // 8. Scan deadline (deterministic clock) and deterministic work budgets (frozen clock, as in workerd) cancel and return null.
+  {
+    const origNow = Date.now;
+    let fakeNow = 1_000_000;
+    Date.now = () => fakeNow;
+    try {
+      let deadlineCancelled = false;
+      const dlRes = await scanLargeMime({
+        prefix: nearBoundary.subarray(0, 64),
+        sizeBytes: nearBoundary.length,
+        options: { maxScanMs: 100 },
+        readRange: async (off, len) => {
+          fakeNow += 200;
+          return new ReadableStream<Uint8Array>({
+            start(ctl) { ctl.enqueue(nearBoundary.subarray(off, off + len)); },
+            cancel() { deadlineCancelled = true; },
+          });
+        },
+      });
+      assert.equal(dlRes, null);
+      assert.equal(deadlineCancelled, true);
+
+      // Frozen clock: '--\n' candidate bomb, '-\n' line bomb, and boundarySteps bomb all abort deterministically.
+      const bombHdr = Buffer.from('Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: application/octet-stream\r\n\r\n');
+      const runBomb = (unit: string, opts: Parameters<typeof createMimeLiftScanner>[0] = {}) => {
+        const sc = createMimeLiftScanner({ hashLifted: false, requireLiftableRoot: true, ...opts });
+        sc.push(bombHdr);
+        const blk = Buffer.from(unit.repeat(Math.floor(65536 / unit.length)), 'latin1');
+        for (let i = 0; i < 160 && !sc.aborted; i++) sc.push(blk);
+        return sc.aborted && sc.finish() === null;
+      };
+      assert.equal(runBomb('--\n'), true, 'boundary candidate budget');
+      assert.equal(runBomb('-\n'), true, 'line budget');
+      assert.equal(runBomb(`--B${' '.repeat(120)}X\r\n`, { maxBoundarySteps: 50_000 }), true, 'boundary step budget');
+    } finally {
+      Date.now = origNow;
+    }
+  }
+
+  let reclaimCancelled = false;
+  const reclaimRes = await parseLargeInboundMime({
+    prefix: nearBoundary.subarray(0, 64),
+    sizeBytes: nearBoundary.length,
+    workspaceId: 'ws_reclaim',
+    readRange: async (off, len) => new ReadableStream<Uint8Array>({
+      start(ctl) {
+        reclaimExpiredMemory(Date.now() + 200_000);
+        ctl.enqueue(nearBoundary.subarray(off, off + 64));
+        ctl.enqueue(nearBoundary.subarray(off + 64, off + len));
+        ctl.close();
+      },
+      cancel() { reclaimCancelled = true; },
+    }),
+  });
+  assert.equal(reclaimRes, null);
+  assert.equal(reclaimCancelled, true);
+
+  // Reclaimed after the last chunk is pushed, right before PostalMime parses the skeleton.
+  const reclaimBeforeParse = await parseLargeInboundMime({
+    prefix: nearBoundary.subarray(0, 64),
+    sizeBytes: nearBoundary.length,
+    workspaceId: 'ws_reclaim',
+    readRange: async (off, len) => {
+      let sent = false;
+      return new ReadableStream<Uint8Array>({
+        pull(ctl) {
+          if (!sent) { sent = true; ctl.enqueue(nearBoundary.subarray(off, off + len)); return; }
+          reclaimExpiredMemory(Date.now() + 200_000);
+          ctl.close();
+        },
+      });
+    },
+  });
+  assert.equal(reclaimBeforeParse, null);
+
+  // 9. readWorkspaceRawRange cancels body on invalid Content-Range and times out on a stalled body; s3MailObjects.put cancels unread stream.
+  for (const kind of ['cancel', 'web'] as const) {
+    let bodyCancelled = false, aborted = false;
+    const badS3 = {
+      send: async (_cmd: any, opts?: { abortSignal?: AbortSignal }) => {
+        opts?.abortSignal?.addEventListener('abort', () => { aborted = true; });
+        return {
+          ContentRange: 'bytes 0-99/100',
+          Body: kind === 'cancel'
+            ? { cancel: async () => { bodyCancelled = true; } }
+            : { transformToWebStream: () => new ReadableStream({ cancel() { bodyCancelled = true; } }) },
+        };
+      },
+    } as unknown as InstanceType<typeof S3Client>;
+    await assert.rejects(readWorkspaceRawRange(badS3, 'b', 'k', { size: 100, etag: '"e"' }, 0, 10), MailRangeError);
+    assert.equal(bodyCancelled, true, `body cancelled (${kind})`);
+    assert.equal(aborted, true, `signal aborted (${kind})`);
+  }
+  {
+    let stalledCancelled = false, stalledAborted = false;
+    const stalledS3 = {
+      send: async (_cmd: any, opts?: { abortSignal?: AbortSignal }) => {
+        opts?.abortSignal?.addEventListener('abort', () => { stalledAborted = true; });
+        return {
+          ContentRange: 'bytes 0-9/100',
+          Body: { transformToWebStream: () => new ReadableStream<Uint8Array>({ pull() { return new Promise(() => {}); }, cancel() { stalledCancelled = true; } }) },
+        };
+      },
+    } as unknown as InstanceType<typeof S3Client>;
+    const stalled = await readWorkspaceRawRange(stalledS3, 'b', 'k', { size: 100, etag: '"e"' }, 0, 10, { idleMs: 30, totalMs: 200 });
+    await assert.rejects(drain(stalled), { name: 'TimeoutError' });
+    assert.equal(stalledCancelled, true);
+    assert.equal(stalledAborted, true);
+  }
+  // Persistent totalMs timer closes the S3 body even under downstream backpressure (no active pull()).
+  {
+    let bpCancelled = false, bpAborted = false, pulls = 0;
+    const bpS3 = {
+      send: async (_cmd: any, opts?: { abortSignal?: AbortSignal }) => {
+        opts?.abortSignal?.addEventListener('abort', () => { bpAborted = true; });
+        return {
+          ContentRange: 'bytes 0-99/100',
+          Body: { transformToWebStream: () => new ReadableStream<Uint8Array>({
+            pull(ctl) { pulls++; ctl.enqueue(new Uint8Array(10)); },
+            cancel() { bpCancelled = true; },
+          }, { highWaterMark: 1 }) },
+        };
+      },
+    } as unknown as InstanceType<typeof S3Client>;
+    const bp = await readWorkspaceRawRange(bpS3, 'b', 'k', { size: 100, etag: '"e"' }, 0, 100, { idleMs: 5_000, totalMs: 40 });
+    // Wait until the persistent lifetime timer fires without pulling from bp.
+    const waitStart = Date.now();
+    while ((!bpCancelled || !bpAborted) && Date.now() - waitStart < 2_000) await new Promise(r => setTimeout(r, 15));
+    assert.equal(bpCancelled, true, 'upstream cancelled under backpressure');
+    assert.equal(bpAborted, true, 'abortSignal fired under backpressure');
+    assert.ok(pulls >= 1 && pulls <= 3);
+    await assert.rejects(drain(bp), { name: 'TimeoutError' });
+  }
+  // decodeLiftedStream aborts when signal fires or onProgress throws (lease reclaim).
+  {
+    const ac = new AbortController();
+    let srcCancelled = false;
+    const slowSrc = new ReadableStream<Uint8Array>({ pull() { return new Promise(() => {}); }, cancel() { srcCancelled = true; } });
+    const dec = decodeLiftedStream(slowSrc, liftedPdf, { signal: ac.signal });
+    const reason = new Error('lease reclaimed');
+    ac.abort(reason);
+    await assert.rejects(drain(dec), /lease reclaimed/);
+    assert.equal(srcCancelled, true);
+    let captured: Error | null = null;
+    await assert.rejects(drain(decodeLiftedStream(streamOf(big.subarray(liftedPdf.bodyStart, liftedPdf.bodyEnd), 65536), liftedPdf, {
+      onProgress: () => { throw new Error('reclaimed mid-chunk'); },
+      onError: e => { captured = e; },
+    })), /reclaimed mid-chunk/);
+    assert.match(captured!.message, /reclaimed mid-chunk/);
+  }
+  {
+    let putCancelled = false;
+    const failingS3 = { send: async () => { throw new Error('boom before read'); } } as unknown as InstanceType<typeof S3Client>;
+    const unread = new ReadableStream<Uint8Array>({ cancel() { putCancelled = true; } });
+    await assert.rejects(s3MailObjects('ws_lift', failingS3, 'fixture-bucket').put('workspaces/ws_lift/att/msg_1/b/matt_2', { stream: unread, length: 4 }, 'application/octet-stream'), /boom before read/);
+    assert.equal(putCancelled, true);
+  }
+  // decodeLiftedStream emits typed errors + hooks; raw decoder (reuse=false) copies Node Buffer rather than returning a view.
+  {
+    let hookErr: Error | null = null, progress = 0;
+    await assert.rejects(drain(decodeLiftedStream(streamOf(flipped, 65536), liftedPdf, { onProgress: () => { progress++; }, onError: e => { hookErr = e; } })), LiftedIntegrityError);
+    assert.ok(hookErr! instanceof LiftedIntegrityError && progress > 0);
+    const bigNodeBuf = Buffer.alloc(128 * 1024, 0x5a);
+    const emitted: Uint8Array[] = [];
+    const rawDec = createPartDecoder('raw', true, c => emitted.push(c), false);
+    rawDec.push(bigNodeBuf.subarray(0, 100));
+    rawDec.finish();
+    assert.notEqual(emitted[0]!.buffer, bigNodeBuf.buffer);
+    assert.equal(emitted[0]!.buffer.byteLength, 100);
+  }
+  assert.equal(memoryInUse(), 0);
+});
 test('mail gateway: receipt parser distinguishes readable forwards from unparsed mail',async()=>{
   const {parseInboundMime}=await import('./src/mailbox/ingest/pipeline.js');
   const base='Subject: fixture\r\nContent-Type: text/plain\r\n\r\nHello\r\n';
@@ -3067,8 +3516,10 @@ test('flows core: each issue names its code and points at the problem', async ()
     ['unreachable', d => { d.steps.extra = { type: 'wait', duration: 'P1D', next: 'done' }; }, ['UNREACHABLE_STEP /steps/extra']],
     ['cycle', d => { d.steps.tip.next = 'welcome'; }, ['CYCLE /steps/tip/next', 'UNREACHABLE_STEP /steps/done']],
     ['no exit', d => { delete d.steps.tip.next; }, ['SCHEMA_INVALID /steps/tip/next', 'NO_EXIT /steps/tip', 'UNREACHABLE_STEP /steps/done']],
-    ['too many steps', d => { for (const n of ['a', 'b', 'c']) d.steps[n] = { type: 'exit', reason: 'completed' }; }, ['TOO_MANY_STEPS /steps', 'UNREACHABLE_STEP /steps/a', 'UNREACHABLE_STEP /steps/b', 'UNREACHABLE_STEP /steps/c']],
-    ['too many sends', d => { d.steps.extra = { type: 'send', kind: 'marketing', template: { id: 'tpl_extra', revision: 1 }, variables: {}, next: 'done' }; d.steps.tip.next = 'extra'; }, ['TOO_MANY_SENDS /steps']],
+    ['too many steps', d => { let prev = 'tip'; for (let i = 0; i < 20; i++) { const n = `w${i}`; d.steps[n] = { type: 'wait', duration: 'PT1M', next: 'done' }; d.steps[prev].next = n; prev = n; } }, ['TOO_MANY_STEPS /steps']],
+    ['exactly 25 steps is allowed', d => { let prev = 'tip'; for (let i = 0; i < 19; i++) { const n = `w${i}`; d.steps[n] = { type: 'wait', duration: 'PT1M', next: 'done' }; d.steps[prev].next = n; prev = n; } }, []],
+    ['too many sends', d => { let prev = 'tip'; for (let i = 0; i < 8; i++) { const n = `extra${i}`; d.steps[n] = { type: 'send', kind: 'marketing', template: { id: `tpl_extra${i}`, revision: 1 }, variables: {}, next: 'done' }; d.steps[prev].next = n; prev = n; } }, ['TOO_MANY_SENDS /steps']],
+    ['exactly 10 sends is allowed', d => { let prev = 'tip'; for (let i = 0; i < 7; i++) { const n = `extra${i}`; d.steps[n] = { type: 'send', kind: 'marketing', template: { id: `tpl_extra${i}`, revision: 1 }, variables: {}, next: 'done' }; d.steps[prev].next = n; prev = n; } }, []],
     ['wait range', d => { d.steps.waitTwo.duration = 'P31D'; }, ['WAIT_OUT_OF_RANGE /steps/waitTwo/duration']],
     ['run too long', d => { d.steps.waitTwo.duration = 'P30D'; d.steps.waitThree.duration = 'P30D'; d.steps.tip = { type: 'wait', duration: 'P30D', next: 'last' }; d.steps.last = { type: 'wait', duration: 'PT1M', next: 'done' }; }, ['RUN_TOO_LONG /steps/last/duration']],
     ['exactly 90 days is allowed', d => { d.steps.waitTwo.duration = 'P30D'; d.steps.waitThree.duration = 'P30D'; d.steps.tip = { type: 'wait', duration: 'P30D', next: 'done' }; }, []],
@@ -7033,6 +7484,35 @@ test('mail gateway: APPEND parses text, html, snippet and search per ingest rule
   assert.deepEqual([hugeRow.text, hugeRow.html, hugeRow.snippet, hugeRow.body_truncated, hugeRow.status], [null, null, '', true, 'unparsed']);
   assert.equal(hugeRow.verdicts.fields, true);
   assert.deepEqual((await rpc({ op: 'search', kid, folder: 'inbox', field: 'subject', term: 'huge attachment' })).body, [hugeUid]);
+
+  // 4. Oversized multipart message (> 6 MiB) with a small text body + large base64 attachment -> lifted and parsed.
+  const liftedPdf = Buffer.alloc(5 * 1024 * 1024, 0x42).toString('base64').replace(/.{76}/g, '$&\r\n');
+  const liftedRaw = Buffer.from([
+    'From: Deck <deck@example.invalid>',
+    'To: reader@example.invalid',
+    'Cc: copy@example.invalid',
+    'Subject: Big Deck',
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/mixed; boundary="appb"',
+    '',
+    '--appb',
+    'Content-Type: text/plain; charset=utf-8',
+    '',
+    'Attached quarterly deck.',
+    '--appb',
+    'Content-Type: application/pdf',
+    'Content-Transfer-Encoding: base64',
+    'Content-Disposition: attachment; filename="deck.pdf"',
+    '',
+    liftedPdf,
+    '--appb--',
+    '',
+  ].join('\r\n'), 'latin1');
+  assert.ok(liftedRaw.byteLength > 6 * 1024 * 1024);
+  const liftedUid = await append(liftedRaw);
+  const liftedRow = await msgByUid(liftedUid);
+  assert.deepEqual([liftedRow.status, liftedRow.body_truncated, liftedRow.text?.trim(), liftedRow.verdicts.body], ['received', false, 'Attached quarterly deck.', { parsed: true }]);
+  assert.ok(liftedRow.mime?.headerLength > 0);
 });
 // Staff-only operator action: synchronously re-parse empty IMAP APPEND rows for one workspace (cursor-paged, audited).
 test('operator: reparse-appended-mail fills one workspace, pages by cursor, leaves unreadable rows untouched, and refuses non-staff', async t => {
@@ -19870,6 +20350,9 @@ describe('Flows inputs', () => {
     assert.equal(loadConfig({ ...base, NIGHTMAIL_FLOWS: 'on' }).flows, false, 'self-hosted: off');
     assert.equal(loadConfig({ ...base, MULTI_TENANT: 'true' }).flows, false, 'default: off');
     assert.equal(loadConfig({ ...base, MULTI_TENANT: 'true', NIGHTMAIL_FLOWS: 'yes' }).flows, false, 'a bad value: off');
+    const ts = (await import('typescript')).default;
+    const stage = async (name: string) => ts.parseConfigFileTextToJson(name, await readFile(new URL(`./${name}`, import.meta.url), 'utf8')).config.vars.NIGHTMAIL_FLOWS;
+    assert.deepEqual([await stage('wrangler.dev.jsonc'), await stage('wrangler.prod.jsonc')], ['on', 'off'], 'dev-only until launch');
   });
 
   test('the claim fence is on only with NIGHTMAIL_CLAIM_FENCE=on, and a bad value turns it off without failing', async () => {
@@ -20411,7 +20894,7 @@ describe('Flows inputs', () => {
     assert.equal(answers.filter(answer => answer.enrollments.length === 1 && answer.enrollments[0].flowId === flowId).length, 1);
     assert.equal(answers.filter(answer => JSON.stringify(answer.skipped) === JSON.stringify([{ flowId, reason: 'already_entered' }])).length, 19);
     assert.deepEqual((await f.db.query(`SELECT (SELECT count(*) FROM flow_enrollments WHERE workspace_id=$1)::int AS e, (SELECT count(*) FROM flow_people WHERE workspace_id=$1)::int AS p,
-      (SELECT count(*) FROM flow_step_runs WHERE workspace_id=$1)::int AS r, (SELECT pilot_enrollments FROM flow_workspace_usage WHERE workspace_id=$1) AS used`, [w])).rows[0], { e: 1, p: 1, r: 1, used: 1 });
+      (SELECT count(*) FROM flow_step_runs WHERE workspace_id=$1)::int AS r, (SELECT daily_enrollments FROM flow_workspace_usage WHERE workspace_id=$1) AS used`, [w])).rows[0], { e: 1, p: 1, r: 1, used: 1 });
   });
 
   for (const sends of [false, true]) test(`flows: events, tag changes, deletions, pauses and the runner${sends ? ', its three stages at each email,' : ''} on a few contacts all at once never deadlock, and a deleted contact keeps only the record that it entered`, async t => {
@@ -20443,7 +20926,7 @@ describe('Flows inputs', () => {
     for (let round = 0; round < 120; round++) {
       // Each round starts with the flow active, the pilot count and the request budgets free.
       await f.db.query("UPDATE flows SET state='active' WHERE workspace_id=$1 AND id=$2", [w, flowId]);
-      await f.db.query('UPDATE flow_workspace_usage SET pilot_enrollments=0 WHERE workspace_id=$1', [w]);
+      await f.db.query('UPDATE flow_workspace_usage SET daily_enrollments=0 WHERE workspace_id=$1', [w]);
       await f.db.query('DELETE FROM api_request_budgets WHERE workspace_id=$1', [w]);
       // This round's person enters while the last round's, whose first step is due again now, changes tags and is deleted.
       const fresh = { email: address(), id: '' }, gone = previous;
@@ -20471,21 +20954,34 @@ describe('Flows inputs', () => {
     t.diagnostic(`answers over 120 rounds: ${JSON.stringify(Object.fromEntries(answers))}; decisions: ${JSON.stringify(Object.fromEntries(moved))}`);
   });
 
-  test('flows: people entering at once on many connections never pass the pilot limit, and a deleted contact gives none back', async t => {
+  test('flows: people entering at once on many connections never pass the daily or active limit, and a deleted contact does not refund today', async t => {
+    const { FLOW_LIMITS } = await import('./src/flows/limits.js');
     const f = await committedFlows(t), [w] = f.workspaces, [secret] = f.keys, flowId = await enrollingFlow(t, f);
-    await f.db.query('INSERT INTO flow_workspace_usage(workspace_id, pilot_enrollments) VALUES ($1, 25)', [w]);
+    await f.db.query("INSERT INTO flow_workspace_usage(workspace_id, day, daily_enrollments) VALUES ($1, (clock_timestamp() AT TIME ZONE 'UTC')::date, $2)", [w, FLOW_LIMITS.enrollmentsPerDay - 5]);
     const emails = Array.from({ length: 12 }, () => address()), ids: string[] = [];
     for (const email of emails) ids.push(await subscribedContact(f, email));
-    const answers = (await Promise.all(emails.map(email => f.call(secret, 'POST', '/v1/app-events', { name: 'user.signed_up', contact: { email } }, { 'Idempotency-Key': unique('flows-pilot') })))).map(reply => ok(reply, 202));
-    const used = async () => (await f.db.query('SELECT pilot_enrollments AS n FROM flow_workspace_usage WHERE workspace_id=$1', [w])).rows[0].n;
+    const answers = (await Promise.all(emails.map(email => f.call(secret, 'POST', '/v1/app-events', { name: 'user.signed_up', contact: { email } }, { 'Idempotency-Key': unique('flows-daily') })))).map(reply => ok(reply, 202));
+    const used = async () => (await f.db.query('SELECT daily_enrollments AS n FROM flow_workspace_usage WHERE workspace_id=$1', [w])).rows[0].n;
     const entered = answers.flatMap((answer, i) => answer.enrollments.length ? [i] : []);
-    assert.deepEqual([entered.length, answers.filter(answer => JSON.stringify(answer.skipped) === JSON.stringify([{ flowId, reason: 'pilot_limit' }])).length, await used()], [5, 7, 30]);
+    assert.deepEqual([entered.length, answers.filter(answer => JSON.stringify(answer.skipped) === JSON.stringify([{ flowId, reason: 'daily_limit' }])).length, await used()], [5, 7, FLOW_LIMITS.enrollmentsPerDay]);
     assert.equal((await f.db.query('SELECT count(*)::int AS n FROM flow_enrollments WHERE workspace_id=$1', [w])).rows[0].n, 5);
-    // Deleting one of them gives nothing back: the next person is still refused.
+    // Deleting one of them does not refund today's daily count: the next person is still refused today.
     ok(await f.call(secret, 'DELETE', `/v1/contacts/${ids[entered[0]!]}`));
     const later = address(); await subscribedContact(f, later);
-    assert.deepEqual(ok(await f.call(secret, 'POST', '/v1/app-events', { name: 'user.signed_up', contact: { email: later } }, { 'Idempotency-Key': unique('flows-pilot') }), 202).skipped, [{ flowId, reason: 'pilot_limit' }]);
-    assert.equal(await used(), 30);
+    assert.deepEqual(ok(await f.call(secret, 'POST', '/v1/app-events', { name: 'user.signed_up', contact: { email: later } }, { 'Idempotency-Key': unique('flows-daily') }), 202).skipped, [{ flowId, reason: 'daily_limit' }]);
+    assert.equal(await used(), FLOW_LIMITS.enrollmentsPerDay);
+    // A new UTC day resets the daily counter; concurrent entries still cannot overshoot activeEnrollments.
+    await f.db.query("UPDATE flow_workspace_usage SET day = (clock_timestamp() AT TIME ZONE 'UTC')::date - 1 WHERE workspace_id=$1", [w]);
+    const existing = (await f.db.query('SELECT count(*)::int AS n FROM flow_enrollments WHERE workspace_id=$1 AND ended_at IS NULL', [w])).rows[0].n as number;
+    await f.db.query(`INSERT INTO flow_enrollments(workspace_id, id, flow_id, version, contact_id, entry_key, trigger_context)
+      SELECT $1, 'enr_fill_' || g, $2, 1, 'cnt_fill_' || g, 'fill:' || g, '{}' FROM generate_series(1, $3) g`, [w, flowId, FLOW_LIMITS.activeEnrollments - existing - 2]);
+    const burst = Array.from({ length: 6 }, () => address());
+    for (const email of burst) await subscribedContact(f, email);
+    const burstAnswers = (await Promise.all(burst.map(email => f.call(secret, 'POST', '/v1/app-events', { name: 'user.signed_up', contact: { email } }, { 'Idempotency-Key': unique('flows-active') })))).map(reply => ok(reply, 202));
+    assert.equal(burstAnswers.filter(a => a.enrollments.length === 1).length, 2);
+    assert.equal(burstAnswers.filter(a => JSON.stringify(a.skipped) === JSON.stringify([{ flowId, reason: 'active_limit' }])).length, 4);
+    assert.equal(await used(), 2, 'active_limit refusals must not consume daily enrollments');
+    assert.equal((await f.db.query('SELECT count(*)::int AS n FROM flow_enrollments WHERE workspace_id=$1 AND ended_at IS NULL', [w])).rows[0].n, FLOW_LIMITS.activeEnrollments);
   });
 
   test('flows: two runs of one workspace deciding the same due step at once, on two connections, move it once', async t => {
@@ -20597,15 +21093,15 @@ describe('Flows inputs', () => {
   test('flows: stats are read as of one instant: an entry or a deletion in the middle of the read is wholly in or wholly out, and the people waiting at the steps are the active enrollments', async t => {
     const f = await committedFlows(t), [secret] = f.keys, flowId = await enrollingFlow(t, f), path = `/v1/flows/${flowId}/stats`;
     const enter = async () => { const email = address(), id = await subscribedContact(f, email); ok(await f.call(secret, 'POST', '/v1/app-events', { name: 'user.signed_up', contact: { email } }, { 'Idempotency-Key': unique('flows-torn') }), 202); return id; };
-    const sums = (stats: Json) => ({ active: stats.enrollments.active, pilot: stats.pilot.used, entered: stats.steps[0].entered, waiting: stats.steps.reduce((n: number, s: Json) => n + s.waiting, 0),
+    const sums = (stats: Json) => ({ active: stats.enrollments.active, wsActive: stats.usage.active.used, daily: stats.usage.daily.used, entered: stats.steps[0].entered, waiting: stats.steps.reduce((n: number, s: Json) => n + s.waiting, 0),
       ordered: stats.steps.every((s: Json) => (s.parked ?? 0) <= s.waiting && s.waiting <= s.entered) });
     let person = '';
     const entering = await interleaved(t, f, path, async () => { person = await enter(); });
-    assert.deepEqual([sums(entering.reply.body), entering.statements], [{ active: 0, pilot: 0, entered: 0, waiting: 0, ordered: true }, 1]);
-    assert.deepEqual(sums(ok(await f.call(secret, 'GET', path))), { active: 1, pilot: 1, entered: 1, waiting: 1, ordered: true });
+    assert.deepEqual([sums(entering.reply.body), entering.statements], [{ active: 0, wsActive: 0, daily: 0, entered: 0, waiting: 0, ordered: true }, 1]);
+    assert.deepEqual(sums(ok(await f.call(secret, 'GET', path))), { active: 1, wsActive: 1, daily: 1, entered: 1, waiting: 1, ordered: true });
     const leaving = await interleaved(t, f, path, async () => { ok(await f.call(secret, 'DELETE', `/v1/contacts/${person}`)); });
-    assert.deepEqual(sums(leaving.reply.body), { active: 1, pilot: 1, entered: 1, waiting: 1, ordered: true });
-    assert.deepEqual(sums(ok(await f.call(secret, 'GET', path))), { active: 0, pilot: 1, entered: 0, waiting: 0, ordered: true });
+    assert.deepEqual(sums(leaving.reply.body), { active: 1, wsActive: 1, daily: 1, entered: 1, waiting: 1, ordered: true });
+    assert.deepEqual(sums(ok(await f.call(secret, 'GET', path))), { active: 0, wsActive: 0, daily: 1, entered: 0, waiting: 0, ordered: true });
   });
 
   test('flows: a trace says parked only for a step whose stored decision says it is parked at a send', async t => {
@@ -20780,7 +21276,8 @@ describe('Flows definitions', () => {
       const { flowExample, flowJsonSchema } = await import('./src/flows/definition.js'), { FLOW_LIMITS } = await import('./src/flows/limits.js');
       const schema = ok(await local('GET', '/v1/flows/schema'));
       assert.deepEqual([schema.schemaVersion, schema.definition, schema.example], [1, flowJsonSchema(), flowExample()]);
-      assert.deepEqual([schema.limits.steps, schema.limits.sends, schema.limits.flowsPerWorkspace, schema.limits.definitionBytes], [FLOW_LIMITS.steps, FLOW_LIMITS.sends, FLOW_LIMITS.flowsPerWorkspace, FLOW_LIMITS.definitionBytes]);
+      assert.deepEqual([schema.limits.steps, schema.limits.sends, schema.limits.flowsPerWorkspace, schema.limits.definitionBytes, schema.limits.activeEnrollments, schema.limits.enrollmentsPerDay],
+        [FLOW_LIMITS.steps, FLOW_LIMITS.sends, FLOW_LIMITS.flowsPerWorkspace, FLOW_LIMITS.definitionBytes, FLOW_LIMITS.activeEnrollments, FLOW_LIMITS.enrollmentsPerDay]);
       // As published it names example ids and example.com: structurally sound, and refused only for what this workspace lacks.
       const raw = ok(await local('POST', '/v1/flows/validate', { definition: schema.example }));
       assert.deepEqual([raw.valid, raw.estimatedMaxSends, raw.issues.map((i: Json) => `${i.code} ${i.pointer}`).sort()],
@@ -20840,14 +21337,16 @@ describe('Flows definitions', () => {
       const key = { 'Idempotency-Key': unique('flows-create') }, once = ok(await local('POST', '/v1/flows', { definition: { name: 'Keyed' } }, undefined, key), 201);
       const twice = await local('POST', '/v1/flows', { definition: { name: 'Keyed' } }, undefined, key);
       assert.deepEqual([ok(twice, 201).id, twice.headers.get('idempotent-replayed')], [once.id, 'true']);
-      // 20 a workspace: the 21st is refused, and nothing is kept for it.
+      // 100 a workspace: the 101st is refused, and nothing is kept for it.
       const count = async () => Number((await db.query('SELECT count(*) FROM flows WHERE workspace_id=$1', [wid])).rows[0].count);
-      while (await count() < 20) ok(await local('POST', '/v1/flows', { definition: { name: 'Filler' } }), 201);
+      const have = await count();
+      await db.query(`INSERT INTO flows(workspace_id, id, name, draft, created_by) SELECT $1, 'flw_fill_' || lpad(g::text, 3, '0'), 'Filler', '{"name":"Filler"}', 'fixture' FROM generate_series(1, $2) g`, [wid, 99 - have]);
+      ok(await local('POST', '/v1/flows', { definition: { name: 'Hundredth' } }), 201);
       error(await local('POST', '/v1/flows', { definition: { name: 'One too many' } }), 409, 'FLOW_LIMIT_REACHED');
-      assert.equal(await count(), 20);
+      assert.equal(await count(), 100);
       // Pages by ID, every flow once.
-      const first = ok(await local('GET', '/v1/flows?limit=15')), rest = ok(await local('GET', `/v1/flows?limit=15&cursor=${first.nextCursor}`));
-      assert.deepEqual([first.data.length, rest.data.length, rest.nextCursor, new Set([...first.data, ...rest.data].map((f: Json) => f.id)).size], [15, 5, null, 20]);
+      const first = ok(await local('GET', '/v1/flows?limit=50')), rest = ok(await local('GET', `/v1/flows?limit=50&cursor=${first.nextCursor}`));
+      assert.deepEqual([first.data.length, rest.data.length, rest.nextCursor, new Set([...first.data, ...rest.data].map((f: Json) => f.id)).size], [50, 50, null, 100]);
     });
   });
 
@@ -20983,7 +21482,8 @@ describe('Flows definitions', () => {
       for (const ifMatch of ['*', '"01"', '"1.0"', '" 1"', '2']) error(await put(ifMatch), 409, 'VERSION_CONFLICT');
       assert.equal(ok(await put('W/"1"')).revision, 2);
       const count = async () => Number((await db.query('SELECT count(*) FROM flows WHERE workspace_id=$1', [wid])).rows[0].count);
-      while (await count() < 19) ok(await local('POST', '/v1/flows', { definition: { name: 'Filler' } }), 201);
+      const have = await count();
+      await db.query(`INSERT INTO flows(workspace_id, id, name, draft, created_by) SELECT $1, 'flw_match_' || lpad(g::text, 3, '0'), 'Filler', '{"name":"Filler"}', 'fixture' FROM generate_series(1, $2) g`, [wid, 99 - have]);
       const key = { 'Idempotency-Key': unique('flows-last') }, last = ok(await local('POST', '/v1/flows', { definition: { name: 'Last' } }, undefined, key), 201);
       const replay = await local('POST', '/v1/flows', { definition: { name: 'Last' } }, undefined, key);
       assert.deepEqual([ok(replay, 201).id, replay.headers.get('idempotent-replayed')], [last.id, 'true']);
@@ -21112,7 +21612,7 @@ describe('Flows activation', () => {
       const asked = ok(await ask({ revision: 1, digest: simulated.digest }), 202);
       assert.deepEqual({ ...asked, reviewId: undefined, expiresAt: undefined }, { reviewId: undefined, expiresAt: undefined, reviewUrl: `${PUBLIC_ORIGIN}/flows/${flow.id}/review/${asked.reviewId}`, digest: simulated.digest,
         firstSubjects: [{ node: 'welcome', subject: 'Welcome, there' }, { node: 'upgrade', subject: 'Ready to upgrade?' }, { node: 'tip', subject: 'One useful shortcut' }],
-        limits: { enrollments: { cap: 30, used: 0 }, sendsPerEnrollment: 3, maxSends: 90, maxSpend: '0.018' }, caps: { perContact24h: 1, perFlow24h: 30 }, estimatedReach: null, note: 'In this release a send step does not send yet: people who reach it wait there, and the flow emails nobody.' });
+        limits: { activeEnrollments: { cap: 10_000, used: 0 }, dailyEnrollments: { cap: 1_000, used: 0 }, sendsPerEnrollment: 3, maxSends: 3_000, maxSpend: '0.60' }, caps: { perContact24h: 1, perFlow24h: 30 }, estimatedReach: null, note: 'In this release a send step does not send yet: people who reach it wait there, and the flow emails nobody.' });
       assert.ok(Math.abs(Date.parse(asked.expiresAt) - Date.now() - 86_400_000) < 60_000);
       assert.deepEqual(await facts(), { state: 'draft', live_version: null, revision: 1, trigger_key: null, versions: 0, open: [asked.reviewId] });
       assert.deepEqual(ok(await local('GET', `/v1/flows/${flow.id}`)).pendingReview, { id: asked.reviewId, kind: 'activate', expiresAt: asked.expiresAt, reviewUrl: asked.reviewUrl });
@@ -21329,7 +21829,7 @@ describe('Flows activation', () => {
       ok(await local('PUT', `/v1/flows/${flow.id}/draft`, { definition: d }, undefined, { 'if-match': '1' }));
       const asked = ok(await ask({ revision: 2 }), 202), shown = ok(await review(flow.id, asked.reviewId));
       assert.deepEqual([shown.state, shown.from, shown.postalAddress, shown.trigger, shown.enrolledNow, shown.limits.maxSends],
-        ['open', 'team@flows.invalid', FIXTURE_POSTAL_ADDRESS, { type: 'event', name: 'user.signed_up' }, 0, 90]);
+        ['open', 'team@flows.invalid', FIXTURE_POSTAL_ADDRESS, { type: 'event', name: 'user.signed_up' }, 0, 3_000]);
       // A sender name and reply-to are each email's own (below), never one for the whole flow.
       assert.deepEqual(['fromName', 'replyTo'].filter(key => key in shown), []);
       assert.deepEqual(shown.steps, [
@@ -50399,14 +50899,23 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query(`INSERT INTO mailbox_regions(workspace_id,region,bucket,topic_arn) VALUES($1,$2,'fixture-inbox',$3)`, [scope, REGION, topic]);
       await db.query(`INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,catch_all) VALUES($1,$2,$3,'example.com',$4,'active','store')`, [unique('mdom'), scope, domainId, REGION]);
       const box = ok(await local('POST', '/v1/inbound/addresses', { address: 'caps@example.com' }, 'live'), 201);
-      const raw = new Map<string, Uint8Array>();
+      const raw = new Map<string, Uint8Array>(), uploaded = new Map<string, { size: number; sha256: string; checksum?: string }>();
+      let tamperAttachmentRead = false;
       t.mock.method(S3Client.prototype, 'send', async (cmd: any) => {
         if (cmd.constructor.name === 'HeadObjectCommand') return { ContentLength: raw.get(cmd.input.Key!)!.byteLength, ETag: '"fixture"' };
-        if (cmd.constructor.name === 'CopyObjectCommand' || cmd.constructor.name === 'PutObjectCommand') return {};
+        if (cmd.constructor.name === 'CopyObjectCommand') return {};
+        if (cmd.constructor.name === 'PutObjectCommand') {
+          const h = createHash('sha256'); let size = 0;
+          if (cmd.input.Body instanceof Uint8Array) { h.update(cmd.input.Body); size = cmd.input.Body.byteLength; }
+          else { const r = (cmd.input.Body as ReadableStream<Uint8Array>).getReader(); for (;;) { const { done, value } = await r.read(); if (done) break; h.update(value); size += value.byteLength; } }
+          uploaded.set(cmd.input.Key!, { size, sha256: h.digest('hex'), checksum: cmd.input.ChecksumSHA256 });
+          return {};
+        }
         assert.ok(cmd instanceof GetObjectCommand);
         const bytes = raw.get(cmd.input.Key!)!;
-        if(cmd.input.Range){const [,start,end]=/^bytes=(\d+)-(\d+)$/.exec(cmd.input.Range)!;return {ContentRange:`bytes ${start}-${end}/${bytes.length}`,Body:{transformToByteArray:async()=>bytes.subarray(+start!,+end!+1)}};}
-        return { Body: { transformToByteArray: async () => bytes } };
+        const bodyOf = (slice: Uint8Array) => ({ transformToByteArray: async () => slice, transformToWebStream: () => new ReadableStream<Uint8Array>({ start(ctl) { for (let i = 0; i < slice.length; i += 65536) ctl.enqueue(slice.subarray(i, Math.min(slice.length, i + 65536))); ctl.close(); } }) });
+        if(cmd.input.Range){const [,start,end]=/^bytes=(\d+)-(\d+)$/.exec(cmd.input.Range)!;let slice=bytes.subarray(+start!,+end!+1);if(tamperAttachmentRead&&+start!>0&&+end!+1<bytes.length){const copy=new Uint8Array(slice);copy[0]=copy[0]===65?66:65;slice=copy;}return {ContentRange:`bytes ${start}-${end}/${bytes.length}`,Body:bodyOf(slice)};}
+        return { Body: bodyOf(bytes) };
       });
       const parseSpy = t.mock.method(PostalMime, 'parse');
       assert.equal(await parseInboundMime(Buffer.from('Subject: '+'a'.repeat(65536)+'\r\n\r\nbody')),null);
@@ -50449,16 +50958,48 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(overDetail.bodyTruncated, true);
       assert.match(overDetail.rawUrl, /\.eml/);
 
+      // A > 6 MiB multipart message with a small body and an 8 MiB base64 PDF is lifted, parsed and streamed to storage.
+      const pdfBytes = Buffer.alloc(8 * 1024 * 1024); for (let i = 0; i < pdfBytes.length; i++) pdfBytes[i] = (i * 19 + (i >> 8)) & 255;
+      const pdfSha = createHash('sha256').update(pdfBytes).digest('hex');
+      const largeMultipart = Buffer.concat([
+        Buffer.from('From: Sender <sender@example.net>\r\nTo: caps@example.com\r\nCc: peer@example.net\r\nSubject: Large PDF\r\nMessage-ID: <large-pdf@example.net>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="lpdf"\r\n\r\n--lpdf\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHere is the PDF.\r\n--lpdf\r\nContent-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename="report.pdf"\r\n\r\n'),
+        Buffer.from(pdfBytes.toString('base64').replace(/.{76}/g, '$&\r\n'), 'latin1'),
+        Buffer.from('\r\n--lpdf--\r\n'),
+      ]);
+      assert.ok(largeMultipart.byteLength > 10 * 1024 * 1024);
+      const parsedLarge = await ingest(largeMultipart, 'Large PDF', 'large-pdf@example.net');
+      assert.equal(parsedLarge.status, 'received');
+      assert.equal(parsedLarge.body_truncated, false);
+      assert.equal(parseSpy.mock.callCount(), 2);
+      const largeDetail = ok(await local('GET', `/v1/inbound/messages/${parsedLarge.id}?includeDelivery=true`, undefined, 'live'));
+      assert.equal(largeDetail.text?.trim(), 'Here is the PDF.');
+      assert.deepEqual(largeDetail.cc.map((a: Json) => a.address), ['peer@example.net']);
+      assert.equal(largeDetail.attachments.length, 1);
+      assert.equal(largeDetail.attachments[0].filename, 'report.pdf');
+      assert.equal(largeDetail.attachments[0].size, pdfBytes.length);
+      const { rows: [attRow] } = await db.query('SELECT storage_key, size_bytes, sha256 FROM mail_attachments WHERE workspace_id=$1 AND message_id=$2', [scope, parsedLarge.id]);
+      assert.deepEqual([attRow.size_bytes, attRow.sha256], [pdfBytes.length, pdfSha]);
+      assert.deepEqual(uploaded.get(attRow.storage_key), { size: pdfBytes.length, sha256: pdfSha, checksum: Buffer.from(pdfSha, 'hex').toString('base64') });
+      assert.ok(ok(await local('GET', `/v1/inbound/messages/${parsedLarge.id}/attachments/${largeDetail.attachments[0].id}`, undefined, 'live')).url);
+
+      // Deterministic integrity mismatch on a lifted attachment's second-pass range read falls back to unparsed (no 503 loop).
+      tamperAttachmentRead = true;
+      const tampered = await ingest(largeMultipart, 'Tampered PDF', 'tampered-pdf@example.net');
+      tamperAttachmentRead = false;
+      assert.equal(tampered.status, 'unparsed');
+      assert.equal(tampered.body_truncated, true);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM mail_attachments WHERE workspace_id=$1 AND message_id=$2', [scope, tampered.id])).rows[0].n, 0);
+
       const lineHeader = 'From: Sender <sender@example.net>\r\nTo: caps@example.com\r\nSubject: Exact 120k lines\r\n\r\n';
       const atLineCap = Buffer.from(lineHeader + 'x\r\n'.repeat(120_000 - 4));
       const parsedLines = await ingest(atLineCap, 'Exact 120k lines', 'at-120k@example.net');
       assert.equal(parsedLines.status, 'received');
-      assert.equal(parseSpy.mock.callCount(), 2);
+      assert.equal(parseSpy.mock.callCount(), 4);
 
       const overLineCap = Buffer.from(lineHeader + 'x\r\n'.repeat(120_001 - 4));
       assert.ok(overLineCap.byteLength < 500_000);
       const unparsedLines = await ingest(overLineCap, 'Over 120k SES subject', 'over-120k@example.net');
-      assert.equal(parseSpy.mock.callCount(), 2, 'Messages over 120,000 lines must skip PostalMime.parse.');
+      assert.equal(parseSpy.mock.callCount(), 4, 'Messages over 120,000 lines must skip PostalMime.parse.');
       assert.equal(unparsedLines.status, 'unparsed');
       assert.equal(unparsedLines.body_truncated, true);
       assert.equal(unparsedLines.subject, 'Over 120k SES subject');
@@ -70562,7 +71103,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         step: async (email, node, flow = flowId) => (await db.query(`SELECT r.state, r.decision, r.email_id, r.due_at, r.admitted_at ${runs} AND r.node=$4`, [wid, email, flow, node])).rows[0],
         due: async (email, flow = flowId) => (await db.query(`SELECT r.workspace_id AS "workspaceId", r.enrollment_id AS "enrollmentId", r.node, r.contact_id AS "contactId", r.flow_id AS "flowId"
           ${runs} AND r.state IN ('pending', 'sending', 'awaiting')`, [wid, email, flow])).rows[0],
-        pilot: async () => (await db.query(`SELECT coalesce((SELECT pilot_enrollments FROM flow_workspace_usage WHERE workspace_id=$1), 0)::int AS n`, [wid])).rows[0].n,
+        pilot: async () => (await db.query(`SELECT coalesce((SELECT CASE WHEN day = (clock_timestamp() AT TIME ZONE 'UTC')::date THEN daily_enrollments ELSE 0 END FROM flow_workspace_usage WHERE workspace_id=$1), 0)::int AS n`, [wid])).rows[0].n,
         // What a send would leave behind: an email, or an idempotency key on a flows path.
         sent: async () => (await db.query(`SELECT (SELECT count(*) FROM sending_emails WHERE workspace_id=$1)::int AS emails, (SELECT count(*) FROM sending_idempotency WHERE workspace_id=$1 AND path LIKE '/v1/flows%')::int AS keys`, [wid])).rows[0] });
     });
@@ -70590,31 +71131,51 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     });
   });
 
-  test('flows: a workspace enrolls at most 30 people for life, across its flows, a pause, a clone and a deleted contact', async t => {
+  test('flows: a workspace enforces daily (UTC) and active enrollment caps across its flows, a pause, a clone and a deleted contact', async t => {
     await flowsEnrolling(t, async ({ db, wid, local, flowId, definition, activate, person, track, pilot }) => {
+      const { FLOW_LIMITS } = await import('./src/flows/limits.js');
       const second = definition(); second.name = 'Second welcome'; const secondId = await activate(second);
-      await db.query('INSERT INTO flow_workspace_usage(workspace_id, pilot_enrollments) VALUES ($1, 28)', [wid]);
+      await db.query("INSERT INTO flow_workspace_usage(workspace_id, day, daily_enrollments) VALUES ($1, (clock_timestamp() AT TIME ZONE 'UTC')::date, $2)", [wid, FLOW_LIMITS.enrollmentsPerDay - 2]);
       const p1 = await person('p1@example.com');
       assert.deepEqual(ok(await track('p1@example.com'), 202).enrollments.map((e: Json) => e.flowId).sort(), [flowId, secondId].sort());
       await person('p2@example.com');
-      const limited = async (...flows: string[]) => assert.deepEqual(ok(await track('p2@example.com'), 202).skipped.map((s: Json) => `${s.flowId} ${s.reason}`).sort(), flows.map(f => `${f} pilot_limit`).sort());
-      await limited(flowId, secondId);
-      assert.equal(await pilot(), 30);
-      // What a review shows: the workspace's count and this flow's enrollments under way (a changed draft: the live one is active).
+      const limited = async (reason: string, ...flows: string[]) => assert.deepEqual(ok(await track('p2@example.com'), 202).skipped.map((s: Json) => `${s.flowId} ${s.reason}`).sort(), flows.map(f => `${f} ${reason}`).sort());
+      await limited('daily_limit', flowId, secondId);
+      assert.equal(await pilot(), FLOW_LIMITS.enrollmentsPerDay);
+      // What a review shows: the workspace's active and daily counts and this flow's enrollments under way.
       const edited = definition(); edited.name = 'Welcome, reviewed';
       ok(await local('PUT', `/v1/flows/${flowId}/draft`, { definition: edited }, undefined, { 'if-match': '1' }));
       const asked = ok(await local('POST', `/v1/flows/${flowId}/activate`, { revision: 2 }), 202);
-      assert.deepEqual(asked.limits.enrollments, { cap: 30, used: 30 });
-      assert.equal(ok(await local('GET', `/v1/flows/${flowId}/approvals/${asked.reviewId}`)).enrolledNow, 1);
-      // Deleting an enrolled contact gives nothing back; the refused person was never entered, so is refused for the limit again.
+      assert.deepEqual(asked.limits.dailyEnrollments, { cap: FLOW_LIMITS.enrollmentsPerDay, used: FLOW_LIMITS.enrollmentsPerDay });
+      assert.deepEqual(asked.limits.activeEnrollments, { cap: FLOW_LIMITS.activeEnrollments, used: 2 });
+      const shown = ok(await local('GET', `/v1/flows/${flowId}/approvals/${asked.reviewId}`));
+      assert.equal(shown.enrolledNow, 1);
+      assert.equal(typeof shown.note, 'string');
+      // Deleting an enrolled contact frees its active slots without refunding today's daily count.
       ok(await local('DELETE', `/v1/contacts/${p1}`));
-      assert.equal(await pilot(), 30);
-      await limited(flowId, secondId);
+      assert.equal(await pilot(), FLOW_LIMITS.enrollmentsPerDay);
+      await limited('daily_limit', flowId, secondId);
       // Paused, and a copy of it activated: the limit is the workspace's.
       ok(await local('POST', `/v1/flows/${secondId}/pause`));
       const cloneId = await activate({ ...second, name: 'Second welcome, again' });
-      await limited(flowId, cloneId);
-      assert.equal(await pilot(), 30);
+      await limited('daily_limit', flowId, cloneId);
+      assert.equal(await pilot(), FLOW_LIMITS.enrollmentsPerDay);
+      // Next UTC day resets the daily count; the previously refused person can now enter.
+      await db.query("UPDATE flow_workspace_usage SET day = (clock_timestamp() AT TIME ZONE 'UTC')::date - 1 WHERE workspace_id=$1", [wid]);
+      assert.deepEqual(ok(await track('p2@example.com'), 202).enrollments.map((e: Json) => e.flowId).sort(), [flowId, cloneId].sort());
+      assert.equal(await pilot(), 2);
+      // Active cap blocks new entries without incrementing daily_enrollments; ending one run frees a slot.
+      await db.query(`INSERT INTO flow_enrollments(workspace_id, id, flow_id, version, contact_id, entry_key, trigger_context)
+        SELECT $1, 'enr_cap_' || g, $2, 1, 'cnt_cap_' || g, 'cap:' || g, '{}' FROM generate_series(1, $3) g`, [wid, flowId, FLOW_LIMITS.activeEnrollments - 2]);
+      await person('p3@example.com');
+      assert.deepEqual(ok(await track('p3@example.com'), 202).skipped.map((s: Json) => `${s.flowId} ${s.reason}`).sort(), [flowId, cloneId].map(f => `${f} active_limit`).sort());
+      assert.equal(await pilot(), 2);
+      await db.query("UPDATE flow_enrollments SET state='completed', ended_at=clock_timestamp() WHERE workspace_id=$1 AND id='enr_cap_1'", [wid]);
+      const reopened = ok(await track('p3@example.com'), 202);
+      assert.equal(reopened.enrollments.length, 1);
+      assert.equal(reopened.skipped.length, 1);
+      assert.equal(reopened.skipped[0].reason, 'active_limit');
+      assert.equal(await pilot(), 3);
     });
   });
 
@@ -70733,6 +71294,54 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const tables = ['flow_people', 'flow_enrollments', 'flow_step_runs', 'flow_send_tally', 'flow_workspace_usage', 'flows', 'flow_versions', 'flow_events'];
       assert.deepEqual(Object.fromEntries(await Promise.all(tables.map(async table => [table, (await db.query(`SELECT count(*)::int AS n FROM ${table} WHERE workspace_id=$1`, [wid])).rows[0].n]))),
         Object.fromEntries(tables.map(table => [table, 0])));
+      // Migration 661 rollback safety: pilot_enrollments stays present with default 0 alongside day/daily_enrollments.
+      await db.query('INSERT INTO flow_workspace_usage(workspace_id, day, daily_enrollments) VALUES ($1, $2, 3)', [wid, '2026-12-29']);
+      assert.deepEqual((await db.query('SELECT pilot_enrollments, daily_enrollments FROM flow_workspace_usage WHERE workspace_id=$1', [wid])).rows[0], { pilot_enrollments: 0, daily_enrollments: 3 });
+      await db.query('DELETE FROM flow_workspace_usage WHERE workspace_id=$1', [wid]);
+      await db.query('INSERT INTO flow_workspace_usage(workspace_id, pilot_enrollments) VALUES ($1, 7)', [wid]);
+      assert.deepEqual((await db.query('SELECT pilot_enrollments, day::text, daily_enrollments FROM flow_workspace_usage WHERE workspace_id=$1', [wid])).rows[0], { pilot_enrollments: 7, day: '1970-01-01', daily_enrollments: 0 });
+    });
+  });
+
+  test('flows: erasing a contact with many sending steps deletes and hashes them in bounded batches and closes every key', async t => {
+    await flowsEnrolling(t, async ({ db, wid, person }) => {
+      const [{ drizzle }, { eraseContactFlowData }, { CLOSED_KEY, flowStepKey }, { FLOW_STEP_PATH }, { requestHash }] = await Promise.all([
+        import('drizzle-orm/node-postgres'), import('./src/flows/erase.js'), import('./src/flows/keys.js'), import('./src/flows/limits.js'), import('./src/core/idempotency.js'),
+      ]);
+      const cid = await person('batch-erase@example.com');
+      const total = 14;
+      for (let i = 0; i < total; i++) {
+        const fid = `flw_be_${String(i).padStart(2, '0')}`, eid = `enr_be_${String(i).padStart(2, '0')}`;
+        await db.query(`INSERT INTO flows(workspace_id, id, name, state, draft, created_by) VALUES ($1, $2, 'B', 'active', '{}', 'fixture')`, [wid, fid]);
+        await db.query(`INSERT INTO flow_enrollments(workspace_id, id, flow_id, version, contact_id, entry_key, trigger_context) VALUES ($1, $2, $3, 1, $4, $5, '{}')`, [wid, eid, fid, cid, `e:${i}`]);
+        const req = { to: 'batch-erase@example.com', subject: `S${i}`, html: i < 2 ? 'x'.repeat(2_500_000) : 'small' };
+        await db.query(`INSERT INTO flow_step_runs(workspace_id, enrollment_id, node, flow_id, contact_id, state, due_at, decision) VALUES ($1, $2, 'welcome', $3, $4, 'sending', now(), $5::jsonb)`,
+          [wid, eid, fid, cid, JSON.stringify({ request: req, actorKeyId: 'key_be' })]);
+        if (i === 0) {
+          // One already-admitted email: must be tallied (matching requestHash, not FLOW_STEP_KEY_UNEXPECTED).
+          await db.query(`INSERT INTO sending_idempotency(workspace_id, actor_key_id, path, request_key, request_hash, result) VALUES ($1, 'key_be', $2, $3, $4, '{"id":"eml_be_0"}'::jsonb)`,
+            [wid, FLOW_STEP_PATH, flowStepKey(eid, 'welcome'), await requestHash(req)]);
+        }
+      }
+      // Also one non-sending step to verify it is deleted without entering the sending batch loop.
+      await db.query(`INSERT INTO flow_step_runs(workspace_id, enrollment_id, node, flow_id, contact_id, state, due_at) VALUES ($1, 'enr_be_00', 'wait', 'flw_be_00', $2, 'pending', now())`, [wid, cid]);
+      const batchSizes: number[] = [];
+      const origQuery = db.query.bind(db);
+      t.mock.method(db, 'query', async (...args: any[]) => {
+        const res = await (origQuery as any)(...args);
+        const text = typeof args[0] === 'string' ? args[0] : args[0]?.text ?? '';
+        if (text.includes('DELETE FROM flow_step_runs') && text.includes('RETURNING enrollment_id, node, flow_id, decision')) batchSizes.push(res.rowCount ?? 0);
+        return res;
+      });
+      await eraseContactFlowData(drizzle(db), wid, cid);
+      // Two 2.5 MB steps cannot share a 4 MiB batch -> [1, 1+smalls..., rest], and every batch is <= 10 rows.
+      assert.equal(batchSizes[0], 1, 'two 2.5 MB sending steps must not be loaded in the same batch');
+      assert.ok(batchSizes.every(n => n >= 1 && n <= 10), JSON.stringify(batchSizes));
+      assert.equal(batchSizes.reduce((a, b) => a + b, 0), total);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM flow_step_runs WHERE workspace_id=$1 AND contact_id=$2', [wid, cid])).rows[0].n, 0);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM flow_enrollments WHERE workspace_id=$1 AND contact_id=$2', [wid, cid])).rows[0].n, 0);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM sending_idempotency WHERE workspace_id=$1 AND path=$2 AND request_hash=$3', [wid, FLOW_STEP_PATH, CLOSED_KEY])).rows[0].n, total - 1);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM flow_send_tally WHERE workspace_id=$1 AND flow_id=$2', [wid, 'flw_be_00'])).rows[0].n, 1);
     });
   });
 
@@ -70987,20 +71596,20 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
   test('flows: stats on a draft that was never activated answer version null, no steps and nobody', async t => {
     await flowsEnrolling(t, async ({ local, definition }) => {
       const draft = ok(await local('POST', '/v1/flows', { definition: definition() }), 201), stats = ok(await local('GET', `/v1/flows/${draft.id}/stats`));
-      assert.deepEqual({ ...stats, asOf: undefined }, { flowId: draft.id, asOf: undefined, version: null, pilot: { used: 0, cap: 30 }, enrollments: { active: 0, completed: 0, exited: 0, failed: 0, unknown: 0 }, steps: [] });
+      assert.deepEqual({ ...stats, asOf: undefined }, { flowId: draft.id, asOf: undefined, version: null, usage: { active: { used: 0, cap: 10_000 }, daily: { used: 0, cap: 1_000 } }, enrollments: { active: 0, completed: 0, exited: 0, failed: 0, unknown: 0 }, steps: [] });
       error(await local('GET', `/v1/flows/${draft.id}/stats?version=1`), 404, 'NOT_FOUND');
     });
   });
 
-  test('flows: stats total the whole flow\'s enrollments by how they ended, and the workspace\'s pilot places', async t => {
+  test('flows: stats total the whole flow\'s enrollments by how they ended, and the workspace\'s active and daily usage', async t => {
     await flowJourney(t, async ({ stats, tick, elapse }) => {
       const before = await stats();
-      assert.deepEqual([before.enrollments, before.pilot], [{ active: 3, completed: 1, exited: 1, failed: 0, unknown: 0 }, { used: 5, cap: 30 }]);
+      assert.deepEqual([before.enrollments, before.usage], [{ active: 3, completed: 1, exited: 1, failed: 0, unknown: 0 }, { active: { used: 3, cap: 10_000 }, daily: { used: 5, cap: 1_000 } }]);
       // Ninety days on, the people still waiting at a send step fail (expired), and nobody is waiting or parked.
       await elapse(91 * FLOW_DAY); await tick();
       const after = await stats();
-      assert.deepEqual([after.enrollments, after.pilot, after.steps.map((step: Json) => [step.waiting, step.parked ?? 0])],
-        [{ active: 0, completed: 1, exited: 1, failed: 3, unknown: 0 }, { used: 5, cap: 30 }, Array(6).fill([0, 0])]);
+      assert.deepEqual([after.enrollments, after.usage, after.steps.map((step: Json) => [step.waiting, step.parked ?? 0])],
+        [{ active: 0, completed: 1, exited: 1, failed: 3, unknown: 0 }, { active: { used: 0, cap: 10_000 }, daily: { used: 5, cap: 1_000 } }, Array(6).fill([0, 0])]);
     });
   });
 
@@ -71012,7 +71621,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await activate(next, flowId);
       await person('vb@example.com'); await person('vc@example.com'); ok(await track('vb@example.com'), 202); ok(await track('vc@example.com'), 202); await tick();
       const stats = async (query = '') => ok(await local('GET', `/v1/flows/${flowId}/stats${query}`));
-      const seen = (answer: Json) => { const step = answer.steps.find((row: Json) => row.node === 'welcome'); return [answer.version, step.entered, step.waiting, step.parked, answer.enrollments.active, answer.pilot.used]; };
+      const seen = (answer: Json) => { const step = answer.steps.find((row: Json) => row.node === 'welcome'); return [answer.version, step.entered, step.waiting, step.parked, answer.enrollments.active, answer.usage.daily.used]; };
       assert.deepEqual([seen(await stats()), seen(await stats('?version=1')), seen(await stats('?version=2'))], [[2, 2, 2, 2, 3, 3], [1, 1, 1, 1, 3, 3], [2, 2, 2, 2, 3, 3]]);
       assert.deepEqual(ok(await local('GET', `/v1/flows/${flowId}/enrollments`)).data.map((e: Json) => e.version), [1, 2, 2]);
     });
@@ -71094,8 +71703,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const lees = await runOf(people.lee);
       ok(await local('DELETE', `/v1/contacts/${people.lee}`));
       const left = ok(await local('GET', `/v1/flows/${journeyId}/enrollments`)).data.map((e: Json) => e.contactId), after = await stats();
-      assert.deepEqual([left, (await local('GET', `/v1/flows/${journeyId}/enrollments/${lees}`)).status, after.enrollments, after.pilot.used, after.steps[0]],
-        [[people.max, people.kit, people.una, people.ivy], 404, { active: 2, completed: 1, exited: 1, failed: 0, unknown: 0 }, 5, { node: 'welcome', type: 'send', entered: 4, waiting: 1, parked: 0, skipped: { 'tag:vip': 2 } }]);
+      assert.deepEqual([left, (await local('GET', `/v1/flows/${journeyId}/enrollments/${lees}`)).status, after.enrollments, after.usage.active.used, after.usage.daily.used, after.steps[0]],
+        [[people.max, people.kit, people.una, people.ivy], 404, { active: 2, completed: 1, exited: 1, failed: 0, unknown: 0 }, 2, 5, { node: 'welcome', type: 'send', entered: 4, waiting: 1, parked: 0, skipped: { 'tag:vip': 2 } }]);
     });
   });
 

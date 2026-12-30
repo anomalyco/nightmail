@@ -9,6 +9,8 @@ import type { Ctx } from '../core/types.js';
 import { principal } from './gateway.js';
 import { boundMailBucket, mailKey, withMailObjects, readMailBytes } from '../mailbox/objects.js';
 import { PARSE_LIMIT } from '../mailbox/mime.js';
+import { createMimeLiftScanner, LARGE_MIME_BASE_BYTES, matchLiftedAttachments } from '../mailbox/mime-lift.js';
+import type { MimePart } from '../mailbox/mime-index.js';
 import { INBOUND_ADDRESS_ADDR_LIMIT, INBOUND_ADDRESS_NAME_LIMIT, INBOUND_ADDRESS_STORE_LIMIT } from '../mailbox/inbound/bounds.js';
 import { capAddresses, extractParsedBody, flatten, HEADER_LIMIT, parseInboundMime, type ParsedMailBody } from '../mailbox/ingest/pipeline.js';
 import { mailJson, mailText } from '../mailbox/text.js';
@@ -78,18 +80,36 @@ export async function streamedAppend(c: Ctx, encoded: string, digest: string) {
   // flags and expunge also take) or a pooled connection. The UID is published only by the short transaction below.
   try {
     const canBufferFull = p.size <= PARSE_LIMIT;
-    lease =
-      canBufferFull && p.size > HEADER_LIMIT
-        ? tryReserveMemory(p.size * 3 + 1024 * 1024, {
-            route: 'protocol.append',
-            workspaceId: who.w,
-            idleMs: MEMORY_LIMITS.streamIdleMs,
-            maxMs: MEMORY_LIMITS.streamMaxMs,
-            routeCap: APPEND_MEMORY_CAP,
-          })
-        : null;
+    const leaseOpts = {
+      route: 'protocol.append',
+      workspaceId: who.w,
+      idleMs: MEMORY_LIMITS.streamIdleMs,
+      maxMs: MEMORY_LIMITS.streamMaxMs,
+      routeCap: APPEND_MEMORY_CAP,
+    };
+    let held = canBufferFull ? p.size * 3 + 1024 * 1024 : LARGE_MIME_BASE_BYTES;
+    lease = p.size > HEADER_LIMIT ? tryReserveMemory(held, leaseOpts) : null;
     const fullBuffer = canBufferFull && (p.size <= HEADER_LIMIT || lease !== null) ? new Uint8Array(p.size) : null;
     deferredBody = canBufferFull && fullBuffer === null;
+    // Past PARSE_LIMIT, lift attachment bodies on the fly while streaming straight to storage (zero extra reads).
+    const scanner =
+      !canBufferFull && lease !== null
+        ? createMimeLiftScanner({
+            hashLifted: false,
+            requireLiftableRoot: true,
+            // Client uploads may span up to streamMaxMs of network I/O; active scan time stays capped at 5s.
+            maxScanMs: MEMORY_LIMITS.streamMaxMs,
+            maxActiveMs: 5_000,
+            onSkeletonGrow: (skeletonBytes) => {
+              if (!lease || lease.released) return false;
+              const need = Math.max(LARGE_MIME_BASE_BYTES, skeletonBytes * 2 + 2 * 1024 * 1024);
+              if (need <= held) return true;
+              if (!lease.tryResize(need)) return false;
+              held = need;
+              return true;
+            },
+          })
+        : null;
     const capture = fullBuffer ?? new Uint8Array(Math.min(p.size, HEADER_LIMIT));
     const hash = createHash('sha256');
     let bytes = 0;
@@ -99,6 +119,11 @@ export async function streamedAppend(c: Ctx, encoded: string, digest: string) {
         transform(chunk, ctl) {
           if (bytes + chunk.length > p.size) throw new ApiError(413, 'TOO_LARGE', 'Size exceeded.');
           if (bytes < capture.length) capture.set(chunk.subarray(0, capture.length - bytes), bytes);
+          if (scanner && !scanner.aborted && (!lease || lease.released || !scanner.push(chunk))) {
+            scanner.abort();
+            lease?.release();
+            lease = null;
+          }
           bytes += chunk.length;
           lease?.touch();
           hash.update(chunk);
@@ -126,8 +151,28 @@ export async function streamedAppend(c: Ctx, encoded: string, digest: string) {
       headerMail = fullMail !== null ? (header !== null ? fullMail : null) : (header !== null ? await parseInboundMime(fullBuffer.subarray(0, header)) : null);
       body = extractParsedBody(fullMail, fullBuffer);
     } else {
-      headerMail = header !== null ? await parseInboundMime(capture.subarray(0, header)) : null;
-      body = deferredBody ? null : extractParsedBody(null, null);
+      let largeMail: Email | null = null;
+      let largeIndex: MimePart | null = null;
+      if (scanner && !scanner.aborted && lease && !lease.released) {
+        const scanned = scanner.finish();
+        if (scanned && !lease.released) {
+          const parseNeed = Math.max(LARGE_MIME_BASE_BYTES, scanned.skeleton.byteLength * 6 + 2 * 1024 * 1024);
+          if ((parseNeed <= held || lease.tryResize(parseNeed)) && !lease.released) {
+            const skeleton = scanned.skeleton;
+            scanned.skeleton = new Uint8Array(0);
+            const mail = await parseInboundMime(skeleton);
+            if (mail && matchLiftedAttachments(mail, scanned.lifted, scanned.nonce)) {
+              largeMail = mail;
+              largeIndex = scanned.index;
+            }
+          }
+        }
+      } else {
+        scanner?.abort();
+      }
+      bodyParsed = largeMail !== null;
+      headerMail = largeMail !== null ? (header !== null ? largeMail : null) : (header !== null ? await parseInboundMime(capture.subarray(0, header)) : null);
+      body = deferredBody ? null : extractParsedBody(largeMail, null, false, largeIndex);
     }
   } catch (e) {
     if (uploaded) await discard();
