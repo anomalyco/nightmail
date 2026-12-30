@@ -29,6 +29,8 @@ Every verified bug, missing API, and ergonomics/perf issue encountered while rew
 | 16 | `blood` | **Minor** | Inline string interpolation `"${x}"` passed to a `view str` named arg (`Attrs.key`, `Attrs.class`, `Head.title`) fails `view_escapes` | — |
 | 17 | `blood` | **Perf** | `wasm32-unknown-unknown` emits SIMD (`v128`) by default (requires `--enable-simd` / `--all-features` in `wasm-opt`); full 9.2K-LOC SPA is 900 KB raw / 767 KB `wasm-opt -Oz` / 215 KB br-11 | — |
 | 18 | `blood-web` | **Minor** | No code-splitting / lazy sub-island loader API for multi-section SPAs | — |
+| 19 | `blood-web` | **Minor** | No declarative Tier 1 `Tap.Filter` for 0-WASM static search/filtering | — |
+| 20 | `blood` | **Minor** | `"${expr}"` silently escapes `$` with no lint warning on field access | — |
 
 ---
 
@@ -196,3 +198,20 @@ Every verified bug, missing API, and ergonomics/perf issue encountered while rew
 
 ### 18. `blood-web` · Minor — No lazy sub-island / route-level WASM code splitting
 - For very large apps (e.g. adding a pure-Blood rich email editor, syntax-highlighted rule editor, and staff-only Operator/Glass consoles), loading one WASM module means every user downloads staff-only and editor code. Supporting dynamically mounted child `data-bw-island` modules (or `blood-boot` watching for newly inserted `data-bw-island` nodes via `MutationObserver` / an explicit `OP_MOUNT_ISLAND`) would let heavy features split cleanly.
+- **Wave 3 measurement (14.0K LOC, 17/21 features `done`):** adding staff-only Operator/Glass/Support inbox, Flows DAG, and full editors grew the single `nightmail.wasm` from `766,937 B` raw (`210.2 KB` br-11) to `1,110,355 B` raw (`287.8 KB` br-11 after `wasm-opt -Oz`; `1,303,989 B` raw / `285.8 KB` br-11 before `wasm-opt`). Splitting staff-only consoles into a second island would keep customer-facing cold loads near ~200 KB br-11.
+
+### 19. `blood-web` · Minor — No declarative Tier 1 `Tap.Filter` for 0-WASM static search/filtering
+- **Location:** `pkg/web/types.blood` (`Tap`), `js/blood-tap.js`
+- **Symptom:** `blood-tap.js` supports `Tab`, `Copy`, `Toggle`, and `DocAttr`, which handle preset-volume pricing calculators and category tabs cleanly with 0 B WASM, but cannot filter a static list (e.g. 269 OpenAPI operations on `/docs`) by a typed `<input type="search">` substring without upgrading the page to a Tier 2 WASM island.
+- **Suggested fix:** Optional `Tap.Filter { group: str }` matching `data-bw-filter-text` on `input` events (~15 lines in `blood-tap.js`, keeping static docs at 0 B WASM).
+
+### 20. `blood` · Minor — `"$${expr}"` silently escapes `$$` into a literal `$` with no lint warning on field expressions
+- **Version:** Blood `0.0.28` (`#43475fb3`)
+- **Symptom:** Writing currency formatting like `"$${b.per_thousand} / 1,000"` parses `$$` as a single literal `$` followed by literal text `{b.per_thousand}`, silently rendering `${b.per_thousand}` in the UI with no compiler error or lint warning (for a local `"$${d}"`, only `unused_local` happened to fire).
+- **Minimal repro:**
+  ```blood
+  pub struct Price { pub rate: str }
+  pub fn label(p: Price) -> str { "$${p.rate} / 1,000" } // returns "${p.rate} / 1,000" with 0 warnings
+  ```
+- **Workaround:** Build with `let s = "$"; s.push(p.rate)` (or `"$$${p.rate}"`).
+- **Suggested fix:** Add a `blood lint` warning when `$${` appears in a string literal and looks like an unintended escaped interpolation (suggesting `$$${...}`).
