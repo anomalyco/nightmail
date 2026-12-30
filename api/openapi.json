@@ -75601,6 +75601,23 @@
           }
         ],
         "description": "A child sender under the root, sending from its own domains within a per-sender daily ceiling (children may overcommit; the workspace’s own limits still cap total sends). Assign domains here or with updateSender, then send with senderId on sendEmail/sendEmailBatch or a key made for it (createApiKey senderId).",
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ],
+              "default": "false",
+              "description": "Changing a domain’s sender while it has queued or scheduled mail or an active campaign returns 409 DOMAIN_HAS_ACTIVE_MAIL. Pass true to proceed: pending mail can be canceled or rejected and campaigns can fail."
+            },
+            "required": false,
+            "description": "Changing a domain’s sender while it has queued or scheduled mail or an active campaign returns 409 DOMAIN_HAS_ACTIVE_MAIL. Pass true to proceed: pending mail can be canceled or rejected and campaigns can fail.",
+            "name": "force",
+            "in": "query"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -75953,6 +75970,21 @@
             "required": true,
             "name": "id",
             "in": "path"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ],
+              "default": "false",
+              "description": "Changing a domain’s sender while it has queued or scheduled mail or an active campaign returns 409 DOMAIN_HAS_ACTIVE_MAIL. Pass true to proceed: pending mail can be canceled or rejected and campaigns can fail."
+            },
+            "required": false,
+            "description": "Changing a domain’s sender while it has queued or scheduled mail or an active campaign returns 409 DOMAIN_HAS_ACTIVE_MAIL. Pass true to proceed: pending mail can be canceled or rejected and campaigns can fail.",
+            "name": "force",
+            "in": "query"
           }
         ],
         "requestBody": {

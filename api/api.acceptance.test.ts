@@ -75619,6 +75619,7 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       assert.equal(await senderOf(elsewhere.id), null, 'A domain assigned to nobody goes through the workspace itself.');
       ok(await local('POST', `/v1/campaigns/${scheduled.id}/schedule`, { revision: scheduled.revision, scheduledAt: new Date(Date.now() + 86_400_000).toISOString() }), 202);
       assert.equal(await senderOf(scheduled.id), childA.id, 'So does a scheduled one.');
+      error(await request('PATCH', `/v1/senders/${childB.id}`, key, { domains: [b, unassigned] }), 409, 'DOMAIN_HAS_ACTIVE_MAIL');
       for (const c of [byDomain, byId, elsewhere, scheduled]) ok(await local('POST', `/v1/campaigns/${c.id}/cancel`));
       // C2: launched as A, while A is paused its run releases nobody and looks again in five minutes; resumed, it releases A's
       // limit and waits for the rest. A launch while it is paused is refused before anything is captured.
@@ -75649,7 +75650,7 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       // C3: the domain taken from A after the launch refuses the next release, and the campaign fails.
       const lost = await draft();
       ok(await local('POST', `/v1/campaigns/${lost.id}/send`, { revision: lost.revision }), 202);
-      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { domains: [] })).domains, []);
+      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childA.id}?force=true`, key, { domains: [] })).domains, []);
       await runs(6);
       const failed = await view(lost.id);
       assert.deepEqual([failed.state, failed.delivery.error?.code], ['failed', 'SENDER_DOMAIN_NOT_ASSIGNED']);
@@ -75864,7 +75865,32 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
     });
   });
 
-  test('moving or removing a domain while an email is queued cancels it at dispatch with SENDER_DOMAIN_NOT_ASSIGNED instead of sending or looping', async t => {
+  test('a sender change protects queued and scheduled mail on its closest domain and rolls back the whole change', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, run }) => {
+      runtime.config.senders = true;
+      cleanup(t, async () => { runtime.config.senders = false; });
+      const parent = domainName('senders-parent'), child = `news.${parent}`, other = domainName('senders-other');
+      for (const name of [parent, child, other]) await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [name, runtime.config.workspaceId]);
+      const create = { name: 'First', dailyLimit: 10, clientReference: 'first', domains: [child] };
+      const queued = ok(await local('POST', '/v1/emails/send', mail({ from: `hi@sub.${child}` })), 202);
+      assert.equal(error(await local('POST', '/v1/senders', create), 409, 'DOMAIN_HAS_ACTIVE_MAIL').field, 'domains');
+      // Changing the parent leaves the separately claimed subdomain with the root.
+      const sender = ok(await local('POST', '/v1/senders', { ...create, domains: [parent] }), 201);
+      await run('email.dispatch');
+      assert.equal(ok(await local('GET', `/v1/emails/${queued.id}`)).status, 'accepted');
+      const path = `/v1/senders/${sender.id}`;
+      ok(await local('PATCH', path, { domains: [parent, child] }));
+      const later = ok(await local('POST', '/v1/emails/send', mail({ from: `hi@${child}`, senderId: sender.id, scheduledAt: new Date(Date.now() + 3_600_000).toISOString() })), 202);
+      ok(await local('PATCH', path, { domains: [parent, child, other], status: 'paused' }));
+      error(await local('PATCH', path, { domains: [parent], status: 'active' }), 409, 'DOMAIN_HAS_ACTIVE_MAIL');
+      const unchanged = ok(await local('GET', path));
+      assert.deepEqual([unchanged.status, unchanged.domains], ['paused', [parent, child, other].sort()]);
+      assert.equal(ok(await local('GET', `/v1/emails/${later.id}`)).scheduled, true);
+      error(await local('POST', '/v1/senders?force=true', { ...create, clientReference: 'second' }), 409, 'DOMAIN_ASSIGNED');
+    });
+  });
+
+  test('explicitly moving or removing a domain with force=true cancels queued mail at dispatch with SENDER_DOMAIN_NOT_ASSIGNED instead of sending or looping', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request, run }) => {
       runtime.config.senders = true;
       cleanup(t, async () => { runtime.config.senders = false; });
@@ -75880,8 +75906,10 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       const emailB = (await send(`hello@${b}`, { senderId: childB.id })).id as string;
 
       // Move a from childA to childB, and assign rootDom to childB; b stays with childB.
-      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { domains: [] })).domains, []);
-      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childB.id}`, key, { domains: [a, b, rootDom] })).domains.sort(), [a, b, rootDom].sort());
+      error(await request('PATCH', `/v1/senders/${childA.id}`, key, { domains: [] }), 409, 'DOMAIN_HAS_ACTIVE_MAIL');
+      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childA.id}?force=true`, key, { domains: [] })).domains, []);
+      error(await request('PATCH', `/v1/senders/${childB.id}`, key, { domains: [a, b, rootDom] }), 409, 'DOMAIN_HAS_ACTIVE_MAIL');
+      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childB.id}?force=true`, key, { domains: [a, b, rootDom] })).domains.sort(), [a, b, rootDom].sort());
 
       await run('email.dispatch');
       await run('email.dispatch');
@@ -75893,7 +75921,7 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
 
       // Removing a domain back to root cancels queued child mail even if NIGHTMAIL_SENDERS is switched off.
       const emailB2 = (await send(`hello@${b}`, { senderId: childB.id })).id as string;
-      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childB.id}`, key, { domains: [a, rootDom] })).domains.sort(), [a, rootDom].sort());
+      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childB.id}?force=true`, key, { domains: [a, rootDom] })).domains.sort(), [a, rootDom].sort());
       runtime.config.senders = false;
       try { await run('email.dispatch'); } finally { runtime.config.senders = true; }
       assert.deepEqual((await db.query('SELECT status, error_code, dispatch_version FROM sending_emails WHERE id=$1', [emailB2])).rows,
