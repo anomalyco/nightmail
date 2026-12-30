@@ -1,0 +1,287 @@
+/// Wave 2: Settings — Console's 640px centered column with 180px SubNav hanging to the left.
+/// Sections: General, Members, Webhooks (+ detail/deliveries), Activity, Billing, Account.
+namespace nm.ui
+
+pub fn draw_settings(s: State, sec: str, mut v: web.View<Msg>) {
+    v.div(class: "settings-layout") { v =>
+        v.nav(class: "subnav", label: "Settings sections") { v =>
+            sub_link(mut v, "/settings", "General", sec == "general" || sec.is_empty(), 0u64)
+            sub_link(mut v, "/settings?section=members", "Members", sec == "members", 0u64)
+            sub_link(mut v, "/settings?section=webhooks", "Webhooks", sec == "webhooks", 0u64)
+            sub_link(mut v, "/settings?section=activity", "Activity", sec == "activity", 0u64)
+            sub_link(mut v, "/settings?section=billing", "Billing", sec == "billing", 0u64)
+            sub_link(mut v, "/settings?section=account", "Account", sec == "account", 0u64)
+        }
+        v.div(class: "settings-col stack stack--lg") { v =>
+            if sec == "members" { draw_members(s, mut v) }
+            else if sec == "webhooks" { draw_webhooks(s, mut v) }
+            else if sec == "activity" { draw_activity(s, mut v) }
+            else if sec == "billing" { draw_billing(s, mut v) }
+            else if sec == "account" { draw_account(s, mut v) }
+            else { draw_general(s, mut v) }
+        }
+    }
+}
+
+priv fn draw_general(s: State, mut v: web.View<Msg>) {
+    page_header_plain(mut v, "General")
+    v.div(class: "stack stack--md") { v =>
+        field_input(mut v, "ws-nm", "Workspace name", s.ws_name_draft, "Northwind", .Text, "") { move x => .WsName(move x) }
+        field_input(mut v, "ws-pa", "Postal address", s.ws_postal_draft, "120 Harbor St, Portland, OR 97209", .Area,
+            "Included in the footer of every marketing campaign.") { move x => .WsPostal(move x) }
+        v.div { v =>
+            btn(mut v, "ws-save", "Save changes", .SaveWsSettings, "ui-btn--primary")
+        }
+    }
+    v.div(class: "ui-card") { v =>
+        v.el("dl", class: "ui-dl") { v =>
+            v.el("dt") { v => v.text("Workspace ID") }
+            v.el("dd", class: "mono") { v => v.text(s.me.workspace_id) }
+            v.el("dt") { v => v.text("Connection") }
+            v.el("dd") { v => v.text(if s.me.conn_kind.is_empty() { "—" } else { "${fmt_label(s.me.conn_kind)} · ${s.me.conn_region}" }) }
+        }
+    }
+}
+
+priv fn draw_members(s: State, mut v: web.View<Msg>) {
+    page_header(mut v, "Members") { v =>
+        btn(mut v, "inv-btn", "Invite member", .OpenModal(.InviteMember), "ui-btn--primary")
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table ui-table--two-line") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Member") }
+                    v.el("th", class: "right") { v => v.attr("style", "width:100px"); v.text("Role") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.members.len() {
+                    let m = s.members[i]
+                    v.el("tr", key: m.id) { v =>
+                        v.el("td") { v =>
+                            v.attr("data-slot", "title")
+                            v.div(class: "cell-stack") { v =>
+                                v.span { v => v.text(if m.name.is_empty() { m.email.clone() } else { m.name.clone() }) }
+                                v.span(class: "cell-sub") { v => private_addr(mut v, m.email, s.privacy) }
+                            }
+                        }
+                        v.el("td", class: "right") { v => v.attr("data-slot", "badge"); badge(mut v, fmt_label(m.role)) }
+                    }
+                }
+            }
+        }
+    }
+    if !s.invitations.is_empty() {
+        v.section(class: "stack stack--sm") { v =>
+            section_header(mut v, "Pending invitations", false) { _v => }
+            for i in 0..s.invitations.len() {
+                let inv = s.invitations[i]
+                let iid = inv.id.clone(); let iem = inv.email.clone()
+                v.div(class: "ui-card") { v =>
+                    v.div(class: "cluster cluster--between") { v =>
+                        v.div(class: "cell-stack") { v =>
+                            private_addr(mut v, iem, s.privacy)
+                            v.span(class: "cell-sub") { v => v.text("${fmt_label(inv.role)} · expires ${fmt_date(inv.expires_at)}") }
+                        }
+                        v.div(class: "cluster cluster--xs") { v =>
+                            if !inv.accept_url.is_empty() { copy_btn(mut v, inv.accept_url, "Copy link") }
+                            btn(mut v, "ir-${iid}", "Revoke", .OpenModal(.ConfirmDelete("invitation", iid.clone(), iem.clone())), "ui-btn--ghost ui-btn--sm")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_webhooks(s: State, mut v: web.View<Msg>) {
+    page_header(mut v, "Webhooks") { v =>
+        btn(mut v, "wh-add", "Add webhook", .OpenModal(.CreateWebhook), "ui-btn--primary")
+    }
+    if s.webhooks.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No webhooks yet", "Receive signed HTTP events for deliveries, bounces, and complaints.") }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table ui-table--two-line") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Endpoint") }
+                    v.el("th") { v => v.attr("style", "width:100px"); v.text("Status") }
+                    v.el("th") { v => v.attr("style", "width:44px") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.webhooks.len() {
+                    let w = s.webhooks[i]
+                    let wid = w.id.clone(); let wurl = w.url.clone()
+                    let href = "/settings/webhooks/${url_encode(wid)}"
+                    v.el("tr", key: wid, class: "is-link") { v =>
+                        v.on_click(.Go(href.clone()))
+                        v.el("td") { v =>
+                            v.attr("data-slot", "title")
+                            v.div(class: "cell-stack") { v =>
+                                v.link(href, class: "cell-link mono") { v => v.text(wurl) }
+                                v.span(class: "cell-sub") { v => v.text(if w.description.is_empty() { "${w.event_types.len()} events" } else { w.description }) }
+                            }
+                        }
+                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, if w.paused { "paused" } else { "active" }) }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            row_menu(mut v, s.open_menu, "wh:${wid}", "Webhook actions") { v =>
+                                menu_item(mut v, "wht-${wid}", "send", "Send test", .TestWebhook(wid.clone()))
+                                menu_item(mut v, "whr-${wid}", "refresh-cw", "Rotate secret", .RotateWebhook(wid.clone()))
+                                menu_item(mut v, "whd-${wid}", "trash", "Delete", .OpenModal(.ConfirmDelete("webhook", wid.clone(), wurl.clone())), true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_webhook_detail(s: State, id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/settings?section=webhooks", "Webhooks")
+    page_header(mut v, "Webhook deliveries") { v =>
+        btn(mut v, "whd-test", "Send test", .TestWebhook(id.clone()))
+        btn(mut v, "whd-rot", "Rotate secret", .RotateWebhook(id.clone()))
+    }
+    if s.wh_deliveries.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No deliveries yet") }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Event") }
+                    v.el("th") { v => v.attr("style", "width:100px"); v.text("Status") }
+                    v.el("th") { v => v.attr("style", "width:80px"); v.text("HTTP") }
+                    v.el("th") { v => v.attr("style", "width:150px"); v.text("Time") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.wh_deliveries.len() {
+                    let d = s.wh_deliveries[i]
+                    v.el("tr", key: d.id) { v =>
+                        v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.text(d.event_type) }
+                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, d.status) }
+                        v.el("td", class: "mono") { v => v.attr("data-slot", "value"); v.text(if d.response_code > 0u64 { "${d.response_code}" } else { "—" }) }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_datetime(d.created_at)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_activity(s: State, mut v: web.View<Msg>) {
+    page_header_plain(mut v, "Activity")
+    if s.activity.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No activity yet") }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table ui-table--two-line") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Action") }
+                    v.el("th") { v => v.attr("style", "width:160px"); v.text("Time") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.activity.len() {
+                    let a = s.activity[i]
+                    v.el("tr", key: a.id) { v =>
+                        v.el("td") { v =>
+                            v.attr("data-slot", "title")
+                            v.div(class: "cell-stack") { v =>
+                                v.span(class: "mono") { v => v.text(a.action) }
+                                v.span(class: "cell-sub") { v => v.text("${a.actor} · ${a.via}") }
+                            }
+                        }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_datetime(a.at)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_billing(s: State, mut v: web.View<Msg>) {
+    page_header_plain(mut v, "Billing")
+    let b = s.billing
+    v.div(class: "grid-2") { v =>
+        stat_card(mut v, "Available balance", if s.billing_st is .Ready { fmt_uc_usd(b.available_uc) } else { "—" })
+        stat_card(mut v, "Month to date", if s.billing_st is .Ready { fmt_uc_usd(b.mtd_uc) } else { "—" })
+    }
+    v.div(class: "ui-card ui-card--lg") { v =>
+        section_header(mut v, "Monthly free allowance", false) { v =>
+            let rate_lbl = "$"
+            rate_lbl.push(b.per_thousand)
+            rate_lbl.push(" / 1,000 after")
+            v.span(class: "muted") { v => v.text(rate_lbl) }
+        }
+        v.div(class: "stack stack--xs") { v =>
+            v.div(class: "cluster cluster--between") { v =>
+                v.span { v => v.text("Sent") }
+                v.span(class: "muted tnum") { v => v.text("${fmt_u64(b.free_sent_used)} / ${fmt_u64(b.free_sent_limit)}") }
+            }
+            meter(mut v, b.free_sent_used, b.free_sent_limit, "")
+        }
+        v.div(class: "stack stack--xs") { v =>
+            v.div(class: "cluster cluster--between") { v =>
+                v.span { v => v.text("Received") }
+                v.span(class: "muted tnum") { v => v.text("${fmt_u64(b.free_recv_used)} / ${fmt_u64(b.free_recv_limit)}") }
+            }
+            meter(mut v, b.free_recv_used, b.free_recv_limit, "ok")
+        }
+        v.div(class: "stack stack--xs") { v =>
+            v.div(class: "cluster cluster--between") { v =>
+                v.span { v => v.text("Storage") }
+                v.span(class: "muted tnum") { v => v.text("${fmt_bytes(b.storage_used)} / ${fmt_bytes(b.storage_limit)}") }
+            }
+            meter(mut v, b.storage_used, b.storage_limit, "")
+        }
+    }
+    v.div(class: "ui-card") { v =>
+        v.el("dl", class: "ui-dl") { v =>
+            v.el("dt") { v => v.text("Payment method") }
+            v.el("dd") { v =>
+                if b.card_last4.is_empty() { v.text("None saved") }
+                else { v.text("${fmt_label(b.card_brand)} •••• ${b.card_last4} (${b.card_exp})") }
+            }
+            v.el("dt") { v => v.text("Auto-recharge") }
+            v.el("dd") { v =>
+                if b.auto_enabled { v.text("Add ${fmt_cents(b.auto_amount_cents)} below ${fmt_cents(b.auto_threshold_cents)}") }
+                else { v.text("Off") }
+            }
+        }
+    }
+}
+
+priv fn draw_account(s: State, mut v: web.View<Msg>) {
+    page_header_plain(mut v, "Account")
+    v.div(class: "ui-card ui-card--lg") { v =>
+        v.el("dl", class: "ui-dl") { v =>
+            v.el("dt") { v => v.text("Name") }
+            v.el("dd") { v => v.text(if s.me.name.is_empty() { "—" } else { s.me.name }) }
+            v.el("dt") { v => v.text("Email") }
+            v.el("dd") { v => private_addr(mut v, s.me.email, s.privacy, true) }
+            v.el("dt") { v => v.text("Role") }
+            v.el("dd") { v => v.text(fmt_label(s.me.role)) }
+        }
+    }
+    v.div(class: "ui-card") { v =>
+        v.div(class: "cluster cluster--between") { v =>
+            v.div(class: "cell-stack") { v =>
+                v.span(class: "fw-med") { v => v.text("Privacy mode") }
+                v.span(class: "cell-sub") { v => v.text("Mask mailbox addresses after the first two characters (Shift+P).") }
+            }
+            switch_btn(mut v, "acc-priv", "Privacy mode", s.privacy, .TogglePrivacy)
+        }
+    }
+    v.div { v => btn(mut v, "acc-out", "Sign out", .SignOut) }
+}

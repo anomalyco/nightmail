@@ -1,0 +1,17 @@
+/// Nightmail dashboard UI: pure, zero-cap blood-web v4 App shared by SSR and wasm32.
+Package {
+    name: "nm.ui"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep {
+            name: "web"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood-web.git"
+                rev: "8c56cafee160479ff97fb72e04dc73f2e72e4ba1"
+                path: "pkg/web"
+            }
+        }
+    ]
+}

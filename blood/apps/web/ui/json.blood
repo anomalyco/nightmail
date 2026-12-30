@@ -1,0 +1,72 @@
+/// Resilient, zero-DOM-allocation wrappers over `std.json.Cursor` for Nightmail's `/v1/*` API.
+namespace nm.ui
+
+pub fn j_str(c: std.json.Cursor, key: str) -> str {
+    c.str_or(key, "") ?? ""
+}
+
+pub fn j_str_or(c: std.json.Cursor, key: str, fb: str) -> str {
+    c.str_or(key, fb) ?? fb.clone()
+}
+
+pub fn j_bool(c: std.json.Cursor, key: str) -> bool {
+    c.bool_or(key, false) ?? false
+}
+
+pub fn j_u64(c: std.json.Cursor, key: str) -> u64 {
+    c.u64_or(key, 0u64) ?? 0u64
+}
+
+pub fn j_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    c.opt_u64(key) ?? .None
+}
+
+pub fn j_f64(c: std.json.Cursor, key: str) -> f64 {
+    c.f64_or(key, 0.0) ?? 0.0
+}
+
+pub fn j_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    c.opt_f64(key) ?? .None
+}
+
+pub fn j_obj(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    c.opt_field(key) ?? .None
+}
+
+pub fn j_strs(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(arr) = j_obj(c, key) else { return out }
+    let cur = arr
+    while true {
+        let next = cur.next_elem() ?? .None
+        let .Some(el) = next else { break }
+        let s = el.as_str() ?? ""
+        if !s.is_empty() { out.push(s) }
+    }
+    out
+}
+
+/// Extracts a readable error message from a Nightmail API error response JSON body.
+pub fn api_error_text(err: web.NetError) -> str {
+    match err {
+        .Status(code, body) => {
+            let c = std.json.Cursor.new(std.bytes.of_str(body))
+            if j_obj(c, "error") is .Some(e) {
+                let msg = j_str(e, "message")
+                if !msg.is_empty() { return msg }
+            }
+            let top = j_str(c, "message")
+            if !top.is_empty() { return top }
+            if code == 401u16 { "Sign in to continue." }
+            else if code == 403u16 { "You don't have permission for this action." }
+            else if code == 404u16 { "Not found." }
+            else { "Request failed (${code})." }
+        },
+        .Offline => "Could not reach the server.",
+        .Timeout => "The request timed out.",
+        .Aborted => "Request cancelled.",
+        .TooLarge => "Response was too large.",
+        .NoContent => "No content.",
+        .Decode(why) => "Could not read server response: ${why}",
+    }
+}

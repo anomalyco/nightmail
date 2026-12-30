@@ -1,0 +1,367 @@
+/// Pure formatting, timestamp, URL-encoding, privacy-masking, and label helpers (caps: []).
+namespace nm.ui
+
+pub const PRIVATE_TITLE: str = "Hidden for privacy. Press Shift+P to reveal addresses."
+
+/// Formats an unsigned integer with ASCII comma grouping (e.g. 10022 -> "10,022").
+pub fn fmt_u64(n: u64) -> str {
+    let raw = "${n}"
+    let len = raw.len()
+    if len <= 3u64 { return raw }
+    let out = std.bytes.Bytes.with_capacity(len + len / 3u64)
+    let rem = len % 3u64
+    for i in 0..len {
+        if i > 0u64 && (i % 3u64) == rem {
+            out.push_byte(',')
+        }
+        out.push_byte(raw.byte(i))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Formats `num / den` as a percentage with 1 decimal (or "0%" / "100%" when exact).
+pub fn fmt_rate(num: u64, den: u64) -> str {
+    if den == 0u64 || num == 0u64 { return "0%" }
+    // Tenths of a percent, rounded half-up.
+    let tenths = (num * 1000u64 + den / 2u64) / den
+    if tenths == 0u64 {
+        return "<0.1%"
+    }
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    if frac == 0u64 { "${whole}%" } else { "${whole}.${frac}%" }
+}
+
+/// Formats a float in `[0, 1000]` to 1 decimal place (e.g. 86.4 -> "86.4").
+pub fn fmt_f1(x: f64) -> str {
+    let neg = x < 0.0
+    let ax = if neg { 0.0 - x } else { x }
+    let tenths = (ax * 10.0 + 0.5).to_u64()
+    let w = tenths / 10u64
+    let f = tenths % 10u64
+    if neg { "-${w}.${f}" } else { "${w}.${f}" }
+}
+
+/// Formats a float rounded to the nearest whole number (e.g. 86.4 -> "86").
+pub fn fmt_f0(x: f64) -> str {
+    let ax = if x < 0.0 { 0.0 } else { x }
+    let w = (ax + 0.5).to_u64()
+    "${w}"
+}
+
+/// Formats a ratio `0..1` as a percentage with 2 decimals (for bounce/complaint factor rates).
+pub fn fmt_ratio_pct(r: f64) -> str {
+    let ax = if r < 0.0 { 0.0 } else { r }
+    let bp = (ax * 10000.0 + 0.5).to_u64()
+    let w = bp / 100u64
+    let f = bp % 100u64
+    if f < 10u64 { "${w}.0${f}%" } else { "${w}.${f}%" }
+}
+
+/// Formats delta between `cur` and `prev` (e.g. "-6%", "+12%", "").
+pub fn fmt_delta(cur: u64, prev: u64) -> str {
+    if prev == 0u64 {
+        if cur == 0u64 { return "" }
+        return "+100%"
+    }
+    if cur >= prev {
+        let pct = ((cur - prev) * 100u64 + prev / 2u64) / prev
+        if pct == 0u64 { "0%" } else { "+${pct}%" }
+    } else {
+        let pct = ((prev - cur) * 100u64 + prev / 2u64) / prev
+        if pct == 0u64 { "0%" } else { "-${pct}%" }
+    }
+}
+
+/// Formats Nightmail billing micro-cents string (1 cent = 1,000,000 uc; $1 = 100,000,000 uc).
+pub fn fmt_uc_usd(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() { return "$0.00" }
+    let neg = s.byte(0u64) == '-'
+    let digits = if neg { s[1u64..s.len()].clone() } else { s }
+    let uc = std.num.parse_u64(digits) ?? 0u64
+    let cents = (uc + 500_000u64) / 1_000_000u64
+    let dollars = cents / 100u64
+    let rem = cents % 100u64
+    let d = fmt_u64(dollars)
+    let c = if rem < 10u64 { "0${rem}" } else { "${rem}" }
+    let out = if neg { "-$" } else { "$" }
+    out.push(d); out.push("."); out.push(c)
+    out
+}
+
+/// Formats whole cents as USD (e.g. 2500 -> "$25.00").
+pub fn fmt_cents(cents: u64) -> str {
+    let d = fmt_u64(cents / 100u64)
+    let r = cents % 100u64
+    let out = "$"
+    out.push(d)
+    if r > 0u64 { out.push("."); if r < 10u64 { out.push("0") }; out.push("${r}") }
+    out
+}
+
+/// Formats byte counts cleanly (e.g. 214000000 -> "214 MB").
+pub fn fmt_bytes(b: u64) -> str {
+    if b >= 1_000_000_000u64 {
+        let t = (b / 100_000_000u64)
+        "${t / 10u64}.${t % 10u64} GB"
+    } else if b >= 1_000_000u64 {
+        "${b / 1_000_000u64} MB"
+    } else if b >= 1_000u64 {
+        "${b / 1_000u64} KB"
+    } else {
+        "${b} B"
+    }
+}
+
+priv fn pad2(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+priv fn month_short(m: u64) -> str {
+    match m {
+        1u64 => "Jan",
+        2u64 => "Feb",
+        3u64 => "Mar",
+        4u64 => "Apr",
+        5u64 => "May",
+        6u64 => "Jun",
+        7u64 => "Jul",
+        8u64 => "Aug",
+        9u64 => "Sep",
+        10u64 => "Oct",
+        11u64 => "Nov",
+        12u64 => "Dec",
+        _ => "",
+    }
+}
+
+/// Converts epoch milliseconds (UTC) into RFC 3339 `YYYY-MM-DDTHH:MM:00.000Z` (minute-aligned).
+pub fn iso_minute_from_ms(ms: i64) -> str {
+    let safe_ms = if ms < 0i64 { 0i64 } else { ms }
+    let secs = safe_ms / 1000i64
+    let days = secs / 86400i64
+    let rem = (secs % 86400i64).to_u64()
+    let hh = rem / 3600u64
+    let mm = (rem % 3600u64) / 60u64
+    let d = std.time.civil_from_days(days)
+    let mo: u8 = d.month
+    let dy: u8 = d.day
+    "${d.year}-${pad2(mo.to_u64())}-${pad2(dy.to_u64())}T${pad2(hh)}:${pad2(mm)}:00.000Z"
+}
+
+/// Extracts `(date_part, time_part)` from an ISO-8601 or Postgres timestamp
+/// (`2026-12-30T18:38:49.338Z` or `2026-12-30 12:38:05.574-05`) -> `("Dec 30", "18:38:49")`.
+pub fn fmt_ts_parts(ts: str) -> (str, str) {
+    if ts.len() < 10u64 { return (ts.clone(), "") }
+    if !ts.is_char_boundary(10u64) { return (ts.clone(), "") }
+    let mo = std.num.parse_u64(ts[5u64..7u64]) ?? 0u64
+    let dy = std.num.parse_u64(ts[8u64..10u64]) ?? 0u64
+    let mname = month_short(mo)
+    let dpart = if mname.is_empty() { ts[0u64..10u64].clone() } else { "${mname} ${dy}" }
+    let tpart = if ts.len() >= 19u64 && ts.is_char_boundary(11u64) && ts.is_char_boundary(19u64) {
+        ts[11u64..19u64].clone()
+    } else {
+        ""
+    }
+    (dpart, tpart)
+}
+
+/// Formats `2026-12-30T...` as `Dec 30, 2026`.
+pub fn fmt_date(ts: str) -> str {
+    if ts.is_empty() { return "—" }
+    if ts.len() < 10u64 || !ts.is_char_boundary(10u64) { return ts.clone() }
+    let yr = ts[0u64..4u64].clone()
+    let mo = std.num.parse_u64(ts[5u64..7u64]) ?? 0u64
+    let dy = std.num.parse_u64(ts[8u64..10u64]) ?? 0u64
+    let mname = month_short(mo)
+    if mname.is_empty() { ts[0u64..10u64].clone() } else { "${mname} ${dy}, ${yr}" }
+}
+
+/// Formats `2026-12-30T18:38:49Z` as `Dec 30, 18:38 UTC`.
+pub fn fmt_datetime(ts: str) -> str {
+    if ts.is_empty() { return "—" }
+    let (d, t) = fmt_ts_parts(ts)
+    if t.len() >= 5u64 {
+        "${d}, ${t[0u64..5u64]}"
+    } else {
+        d
+    }
+}
+
+/// Short axis tick label for a chart bucket timestamp.
+pub fn fmt_axis_tick(ts: str, range: str) -> str {
+    let (d, t) = fmt_ts_parts(ts)
+    if range == "24h" && t.len() >= 5u64 {
+        let hm = t[0u64..5u64].clone()
+        if hm == "00:00" { d } else { hm }
+    } else {
+        d
+    }
+}
+
+/// Turns `snake_case` / `kebab-case` / `UPPER` into sentence case (`delivery_delayed` -> `Delivery delayed`).
+pub fn fmt_label(raw: str) -> str {
+    if raw.is_empty() { return "—" }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '_' || b == '-' {
+            out.push_byte(' ')
+        } else if i == 0u64 && b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else if i > 0u64 && b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Maps a status string to a visual tone: `"ok"`, `"warn"`, `"danger"`, `"info"`, or `"muted"`.
+pub fn status_tone(st: str) -> str {
+    let s = std.text.ascii_lower_str(st)
+    match s {
+        "delivered" | "delivery" | "received" | "verified" | "success" | "ready" | "active" | "ok"
+        | "sent" | "published" | "subscribed" | "approved" | "completed" | "live" | "a" | "b" => "ok",
+        "bounced" | "delayed" | "delivery_delayed" | "scheduled" | "pending" | "paused"
+        | "notice" | "warn" | "warning" | "low" | "grace" | "queued" | "sending"
+        | "quarantine" | "starting" | "c" | "unknown" | "draft" => "warn",
+        "complained" | "complaint" | "rejected" | "failed" | "error" | "revoked"
+        | "suppressed" | "restrict" | "restricted" | "held" | "denied" | "spam"
+        | "expired" | "unsubscribed" | "d" | "f" => "danger",
+        "accepted" | "dispatch_attempt" | "opened" | "clicked" | "processing" => "info",
+        _ => "muted",
+    }
+}
+
+/// Human-friendly label for email/log/domain statuses.
+pub fn status_label(st: str) -> str {
+    let s = std.text.ascii_lower_str(st)
+    match s {
+        "delivery_delayed" => "Delayed",
+        "dispatch_attempt" => "Dispatch attempt",
+        "delivery" => "Delivered",
+        "not_started" => "Pending",
+        "off" => "Off",
+        _ => fmt_label(st),
+    }
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+/// RFC 3986 percent-encoding for URL path segments and query parameter values.
+pub fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper(b >> 4u8))
+            out.push_byte(hex_upper(b & 15u8))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Returns true if `value` is a mailbox address (non-wildcard chars before `@`).
+pub fn is_mailbox(value: str) -> bool {
+    let at: u64 = value.len()
+    for i in 0..value.len() {
+        if value.byte(i) == '@' { at = i }
+    }
+    if at == 0u64 || at >= value.len() { return false }
+    for i in 0..at {
+        if value.byte(i) != '*' { return true }
+    }
+    false
+}
+
+/// Returns the first 2 Unicode scalar values of `value` when it is a mailbox address.
+/// The remainder is deliberately NOT returned or placed in the DOM while masked.
+pub fn masked_prefix(value: str) -> Option<str> {
+    if !is_mailbox(value) { return .None }
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while pos < value.len() && count < 2u64 {
+        let dec = std.text.decode_char(value, pos)
+        if dec.len == 0u64 { break }
+        pos += dec.len
+        count += 1u64
+    }
+    .Some(value[0u64..pos].clone())
+}
+
+/// Returns the first uppercase ASCII character for a workspace avatar badge.
+pub fn initial_of(name: str) -> str {
+    let s = name.trim()
+    if s.is_empty() { return "N" }
+    let b = s.byte(0u64)
+    if b >= 'a' && b <= 'z' {
+        let out = std.bytes.Bytes.with_capacity(1u64)
+        out.push_byte(b - 32u8)
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    let dec = std.text.decode_char(s, 0u64)
+    if dec.len > 0u64 { s[0u64..dec.len].clone() } else { "N" }
+}
+
+/// Escapes a CSV cell (RFC 4180).
+pub fn csv_cell(s: str) -> str {
+    let needs = s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")
+    if !needs { return s.clone() }
+    let inner = s.replace("\"", "\"\"")
+    "\"${inner}\""
+}
+
+/// Case-insensitive ASCII substring check.
+pub fn contains_ci(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    std.text.ascii_lower_str(hay).contains(std.text.ascii_lower_str(needle))
+}
+
+/// Returns the number of days for a range token ("24h", "7d", "30d").
+pub fn range_days(r: str) -> i64 {
+    match r {
+        "24h" => 1i64,
+        "7d" => 7i64,
+        _ => 30i64,
+    }
+}
+
+/// Splits a comma-separated list into trimmed non-empty entries.
+pub fn split_csv_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let t = parts[i].trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+/// Formats a `permissions` list into Nightmail's human label.
+pub fn fmt_permissions(perms: [str]) -> str {
+    let has_m = false
+    let has_s = false
+    let has_r = false
+    for i in 0..perms.len() {
+        if perms[i] == "manage" { has_m = true }
+        else if perms[i] == "send" { has_s = true }
+        else if perms[i] == "read" { has_r = true }
+    }
+    if has_m { "Full access" }
+    else if has_r && has_s { "Read and send" }
+    else if has_s { "Send only" }
+    else if has_r { "Read only" }
+    else { "Custom" }
+}

@@ -1,0 +1,262 @@
+/// Typed HTTP request helpers for Nightmail's `/v1/*` API, with workspace-header scoping
+/// and epoch-tagged in-flight tracking (stale responses after a workspace switch are dropped).
+namespace nm.ui
+
+pub fn send_req(mut s: State, mut c: web.Cmds<Msg>, move req: web.Request, move kind: ReqKind) {
+    let r = req.with_header("Accept", "application/json")
+    if !s.selected_ws.is_empty() {
+        r = r.with_header("X-Nightmail-Workspace", s.selected_ws)
+    }
+    let id = c.fetch(move r)
+    s.pending.push(PendingReq { id: id.raw(), epoch: s.epoch, kind: move kind })
+}
+
+pub fn api_get(mut s: State, mut c: web.Cmds<Msg>, url: str, move kind: ReqKind) {
+    send_req(mut s, mut c, web.Request.get(url), move kind)
+}
+
+pub fn api_post_json(mut s: State, mut c: web.Cmds<Msg>, url: str, move json: str, move kind: ReqKind) {
+    send_req(mut s, mut c, web.Request.post(url, .Json(move json)), move kind)
+}
+
+pub fn api_post_empty(mut s: State, mut c: web.Cmds<Msg>, url: str, move kind: ReqKind) {
+    send_req(mut s, mut c, web.Request.post(url, .None), move kind)
+}
+
+pub fn api_patch_json(mut s: State, mut c: web.Cmds<Msg>, url: str, move json: str, move kind: ReqKind) {
+    let req = web.Request { method: .Patch, url: url.clone(), body: .Json(move json) }
+    send_req(mut s, mut c, move req, move kind)
+}
+
+pub fn api_put_json(mut s: State, mut c: web.Cmds<Msg>, url: str, move json: str, move kind: ReqKind) {
+    let req = web.Request { method: .Put, url: url.clone(), body: .Json(move json) }
+    send_req(mut s, mut c, move req, move kind)
+}
+
+pub fn api_delete(mut s: State, mut c: web.Cmds<Msg>, url: str, move kind: ReqKind) {
+    send_req(mut s, mut c, web.Request.delete(url), move kind)
+}
+
+pub fn take_pending(mut s: State, raw_id: u64) -> Option<ReqKind> {
+    for i in 0..s.pending.len() {
+        if s.pending[i].id == raw_id {
+            let item = s.pending.swap_remove(i) ?? PendingReq { id: 0u64, epoch: 0u64, kind: .Me }
+            if item.epoch != s.epoch { return .None }
+            return .Some(move item.kind)
+        }
+    }
+    .None
+}
+
+pub fn from_iso(s: State, range: str) -> str {
+    let days = range_days(range)
+    iso_minute_from_ms(s.now_ms - days * 86_400_000i64)
+}
+
+pub fn fetch_overview(mut s: State, mut c: web.Cmds<Msg>) {
+    let from = url_encode(from_iso(s, s.ov_range))
+    let gran = if s.ov_range == "24h" { "10m" } else if s.ov_range == "7d" { "hour" } else { "day" }
+    let murl = "/v1/metrics?from=${from}&granularity=${gran}&include=previous"
+    if !s.ov_stream.is_empty() {
+        murl.push("&stream=")
+        murl.push(url_encode(s.ov_stream))
+    }
+    if s.metrics_st is .Idle || s.metrics_st is .Failed { s.metrics_st = .Loading }
+    api_get(mut s, mut c, murl, .Metrics)
+
+    let lurl = if s.ov_stream.is_empty() {
+        "/v1/logs?limit=25"
+    } else {
+        "/v1/logs?limit=25&direction=sent&kind=${url_encode(s.ov_stream)}"
+    }
+    if s.ov_logs_st is .Idle || s.ov_logs_st is .Failed { s.ov_logs_st = .Loading }
+    api_get(mut s, mut c, lurl, .OverviewLogs)
+    api_get(mut s, mut c, "/v1/overview/setup", .OverviewSetup)
+    api_get(mut s, mut c, "/v1/campaigns?limit=4&archived=false", .OverviewCampaigns)
+}
+
+pub fn fetch_logs(mut s: State, mut c: web.Cmds<Msg>, cursor: str) {
+    let from = url_encode(from_iso(s, s.logs_range))
+    let url = "/v1/logs?limit=15&from=${from}"
+    if !s.logs_dir.is_empty() { url.push("&direction="); url.push(url_encode(s.logs_dir)) }
+    if !s.logs_status.is_empty() { url.push("&status="); url.push(url_encode(s.logs_status)) }
+    if !s.logs_stream.is_empty() { url.push("&kind="); url.push(url_encode(s.logs_stream)) }
+    if !s.logs_search.trim().is_empty() { url.push("&search="); url.push(url_encode(s.logs_search.trim())) }
+    if !cursor.is_empty() { url.push("&cursor="); url.push(url_encode(cursor)) }
+    s.logs_st = .Loading
+    api_get(mut s, mut c, url, .Logs)
+    let furl = "/v1/logs/facets?mode=refresh&range=${url_encode(s.logs_range)}&from=${from}"
+    api_get(mut s, mut c, furl, .LogFacets)
+}
+
+pub fn fetch_keys(mut s: State, mut c: web.Cmds<Msg>) {
+    if s.api_keys.is_empty() { s.keys_st = .Loading }
+    api_get(mut s, mut c, "/v1/api-keys", .ApiKeys)
+    api_get(mut s, mut c, "/v1/agent-tokens", .AgentTokens)
+    api_get(mut s, mut c, "/v1/app-passwords", .AppPasswords)
+    if s.inboxes.is_empty() {
+        api_get(mut s, mut c, "/v1/inboxes?limit=50", .Inboxes)
+    }
+    if s.domains.is_empty() {
+        api_get(mut s, mut c, "/v1/domains?limit=50&refresh=false", .Domains)
+    }
+}
+
+pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
+    let r = s.route.clone()
+    match r {
+        .Home => {},
+        .Onboarding => {
+            api_get(mut s, mut c, "/v1/domains?limit=10&refresh=false", .Domains)
+        },
+        .Connect(code) => {
+            if !code.is_empty() {
+                s.device_code = code.clone()
+                s.device_st = .Loading
+                let w = std.json.Writer.new()
+                w.begin_object(); w.key("userCode"); w.str(code); w.end_object()
+                api_post_json(mut s, mut c, "/v1/agent/device/lookup", w.finish(), .DeviceLookup)
+            }
+        },
+        .Overview => fetch_overview(mut s, mut c),
+        .Logs => fetch_logs(mut s, mut c, ""),
+        .LogDetail(id) => {
+            s.detail_st = .Loading
+            s.detail_err = ""
+            s.detail_tab = "preview"
+            if id.starts_with("msg_") {
+                api_get(mut s, mut c, "/v1/inbound/messages/${url_encode(id)}", .EmailDetail(id))
+            } else {
+                api_get(mut s, mut c, "/v1/emails/${url_encode(id)}/detail", .EmailDetail(id))
+            }
+        },
+        .Domains => {
+            if s.domains.is_empty() { s.domains_st = .Loading }
+            api_get(mut s, mut c, "/v1/domains?limit=100&refresh=false", .Domains)
+            api_get(mut s, mut c, "/v1/inbound/domains", .InboundDomains)
+        },
+        .DomainDetail(id) => {
+            s.dom_detail_st = .Loading
+            s.dom_hosts = []
+            api_get(mut s, mut c, "/v1/domains/${url_encode(id)}", .DomainDetail(id.clone()))
+            api_get(mut s, mut c, "/v1/inbound/domains", .InboundDomains)
+            api_get(mut s, mut c, "/v1/inbound/domains/${url_encode(id)}/hosts", .ReceivingHosts(id))
+        },
+        .ApiKeys | .SmtpImap => fetch_keys(mut s, mut c),
+        .Senders => {
+            if s.senders.is_empty() { s.senders_st = .Loading }
+            api_get(mut s, mut c, "/v1/senders", .Senders)
+            if s.domains.is_empty() { api_get(mut s, mut c, "/v1/domains?limit=50&refresh=false", .Domains) }
+        },
+        .Flows | .FlowDetail(_) => {
+            if s.flows.is_empty() { s.flows_st = .Loading }
+            api_get(mut s, mut c, "/v1/flows", .Flows)
+        },
+        .Receiving(_) | .AddressDetail(_) => {
+            if s.addresses.is_empty() { s.inbound_st = .Loading }
+            api_get(mut s, mut c, "/v1/inbound/addresses?limit=100", .InboundAddresses)
+            api_get(mut s, mut c, "/v1/inbound/overview?limit=50", .InboundOverview)
+            api_get(mut s, mut c, "/v1/inboxes?limit=50", .Inboxes)
+            api_get(mut s, mut c, "/v1/endpoints", .Endpoints)
+            api_get(mut s, mut c, "/v1/inbound/webhooks", .InboundWebhooks)
+            api_get(mut s, mut c, "/v1/routing/routes", .MailRoutes)
+            if s.domains.is_empty() { api_get(mut s, mut c, "/v1/domains?limit=50&refresh=false", .Domains) }
+        },
+        .InboxDetail(id) => {
+            s.inbox_msgs_st = .Loading
+            if s.inboxes.is_empty() { api_get(mut s, mut c, "/v1/inboxes?limit=50", .Inboxes) }
+            api_get(mut s, mut c, "/v1/inboxes/${url_encode(id)}/messages?limit=50", .InboxMessages(id))
+        },
+        .RuleDetail(key) => {
+            s.rule_key = key.clone()
+            s.rule_st = .Loading
+            api_get(mut s, mut c, "/v1/rules", .RuleSource(key))
+        },
+        .Audience(tab) => {
+            s.aud_st = .Loading
+            if tab == "lists" { api_get(mut s, mut c, "/v1/lists?limit=100", .Lists) }
+            else if tab == "segments" { api_get(mut s, mut c, "/v1/segments?limit=100", .Segments) }
+            else if tab == "topics" { api_get(mut s, mut c, "/v1/topics", .Topics) }
+            else if tab == "suppressions" { api_get(mut s, mut c, "/v1/suppressions?limit=100", .Suppressions) }
+            else {
+                let u = if s.aud_search.trim().is_empty() {
+                    "/v1/contacts?limit=50"
+                } else {
+                    "/v1/contacts?limit=50&search=${url_encode(s.aud_search.trim())}"
+                }
+                api_get(mut s, mut c, u, .Contacts)
+                if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=50", .Lists) }
+            }
+        },
+        .ContactDetail(_) => {
+            if s.contacts.is_empty() {
+                s.aud_st = .Loading
+                api_get(mut s, mut c, "/v1/contacts?limit=100", .Contacts)
+            }
+        },
+        .Campaigns => {
+            if s.campaigns.is_empty() { s.camp_st = .Loading }
+            api_get(mut s, mut c, "/v1/campaigns?limit=50&archived=false", .Campaigns)
+        },
+        .CampaignNew => {
+            s.draft = FormDraft {
+                d: "<p>Hello,</p>\n<p>Write your message here.</p>",
+                e: "Hello,\n\nWrite your message here.",
+            }
+            s.camp_tab = "edit"
+            if s.domains.is_empty() { api_get(mut s, mut c, "/v1/domains?limit=50&refresh=false", .Domains) }
+            if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=50", .Lists) }
+        },
+        .CampaignEdit(id) | .CampaignReview(id) => {
+            s.camp_detail_st = .Loading
+            api_get(mut s, mut c, "/v1/campaigns/${url_encode(id)}", .CampaignDetail(id))
+            if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=50", .Lists) }
+        },
+        .Templates => {
+            s.camp_st = .Loading
+            api_get(mut s, mut c, "/v1/templates?limit=50", .Templates)
+        },
+        .Newsletters | .NewsletterDetail(_) => {
+            s.camp_st = .Loading
+            api_get(mut s, mut c, "/v1/newsletters", .Newsletters)
+        },
+        .Settings(sec) => {
+            if sec == "members" {
+                api_get(mut s, mut c, "/v1/workspaces/current/members", .Members)
+                api_get(mut s, mut c, "/v1/workspaces/current/invitations", .Invitations)
+            } else if sec == "webhooks" {
+                api_get(mut s, mut c, "/v1/webhooks", .Webhooks)
+            } else if sec == "activity" {
+                api_get(mut s, mut c, "/v1/activity?limit=50", .Activity)
+            } else if sec == "billing" {
+                s.billing_st = .Loading
+                api_get(mut s, mut c, "/v1/billing", .Billing)
+            } else if sec == "general" {
+                s.ws_st = .Loading
+                api_get(mut s, mut c, "/v1/settings/workspace", .WsSettings)
+            }
+        },
+        .WebhookDetail(id) => {
+            api_get(mut s, mut c, "/v1/webhooks", .Webhooks)
+            api_get(mut s, mut c, "/v1/webhooks/${url_encode(id)}/deliveries?limit=25", .WebhookDeliveries(id))
+        },
+        .Support => {
+            s.support_st = .Loading
+            s.support_err = ""
+            api_get(mut s, mut c, "/v1/operator/support-inbox?limit=50", .SupportInbox)
+        },
+        .Operator(view) => {
+            s.op_st = .Loading
+            if view == "health" {
+                api_get(mut s, mut c, "/v1/operator/health", .OpHealth)
+            } else {
+                api_get(mut s, mut c, "/v1/operator/workspaces?limit=100", .OpWorkspaces)
+            }
+        },
+        .Glass => {
+            s.glass_st = .Loading
+            api_get(mut s, mut c, "/v1/operator/glass", .Glass)
+        },
+        .DesignSheet | .NotFound(_) => {},
+    }
+}

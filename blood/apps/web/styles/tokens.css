@@ -1,0 +1,785 @@
+@font-face {
+  font-family: 'OpenTUI Mono';
+  src: url('/fonts/opentui-regular.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'OpenTUI Mono';
+  src: url('/fonts/opentui-bold.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}
+/* Inter in two files per style: Latin (preloaded, ~110 KB) and every other script Inter covers, fetched only for text
+   that uses it. The full inter-variable*.woff2 files stay for the API's hosted pages (operations.ts) and for mail sent before
+   campaigns stopped linking web fonts. */
+@font-face {
+  font-family: 'Inter';
+  src: url('/fonts/inter-latin.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0000-017F, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0300-0304, U+0308, U+0329, U+2000-206F, U+20A0-20CF, U+2100-214F, U+2190-23FF, U+25A0-25FF, U+2713-2717, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Inter';
+  src: url('/fonts/inter-ext.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0180-02BA, U+02BD-02C5, U+02C7-02D9, U+02DB, U+02DD-02FF, U+0306-0307, U+0309-0328, U+032C-052F, U+0E3F, U+1D00-1FFE, U+2070-209C, U+20DB-20F0, U+2150-2189, U+2423-2468, U+24B6-24EA, U+2600-26A0, U+2756-2788, U+27EF-27FA, U+2913, U+2A38, U+2B06-2B24, U+2C7C-2C7F, U+2DFF-2E18, U+A69F, U+A7FF, U+A92E, U+E000-E163, U+E1C3-E2DC, U+EE01-EEE1, U+F6C3, U+1F12F-1F16B, U+1F850-1F852;
+}
+@font-face {
+  font-family: 'Inter';
+  src: url('/fonts/inter-italic-latin.woff2') format('woff2');
+  font-style: italic;
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0000-017F, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0300-0304, U+0308, U+0329, U+2000-206F, U+20A0-20CF, U+2100-214F, U+2190-23FF, U+25A0-25FF, U+2713-2717, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Inter';
+  src: url('/fonts/inter-italic-ext.woff2') format('woff2');
+  font-style: italic;
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0180-02BA, U+02BD-02C5, U+02C7-02D9, U+02DB, U+02DD-02FF, U+0306-0307, U+0309-0328, U+032C-052F, U+0E3F, U+1D00-1FFE, U+2070-209C, U+20DB-20F0, U+2150-2189, U+2423-2468, U+24B6-24EA, U+2600-26A0, U+2756-2788, U+27EF-27FA, U+2913, U+2A38, U+2B06-2B24, U+2C7C-2C7F, U+2DFF-2E18, U+A69F, U+A7FF, U+A92E, U+E000-E163, U+E1C3-E2DC, U+EE01-EEE1, U+F6C3, U+1F12F-1F16B, U+1F850-1F852;
+}
+/* Local fallbacks sized to Inter and OpenTUI Mono, so text keeps its width and lines if a web font swaps in late.
+   Liberation Sans has Arial's metrics and DejaVu Sans Mono has Menlo's, so Linux (CI, and readers without Arial)
+   gets the same sizes; without them Chrome used plain sans-serif there and text grew 7% when Inter arrived.
+   The interface is set at two weights, 440 and 530 (below), and Inter is wider the heavier it is, so each range of
+   weights has a face of its own, measured at 13px against Arial: 107.58% up to 499, 108.5% from 500 to 599 (Arial's
+   regular, nearer a medium's stroke than its bold), and Arial Bold at 100.3% above that. Each keeps Inter's ascent
+   (96.875%) and descent (24.12%) of its em. */
+@font-face {
+  font-family: 'Inter Fallback';
+  src: local('Arial'), local('ArialMT'), local('Liberation Sans'), local('LiberationSans'), local('Helvetica');
+  font-weight: 100 499;
+  size-adjust: 107.58%;
+  ascent-override: 90.05%;
+  descent-override: 22.42%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: 'Inter Fallback';
+  src: local('Arial'), local('ArialMT'), local('Liberation Sans'), local('LiberationSans'), local('Helvetica');
+  font-weight: 500 599;
+  size-adjust: 108.5%;
+  ascent-override: 89.29%;
+  descent-override: 22.23%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: 'Inter Fallback';
+  src: local('Arial Bold'), local('Arial-BoldMT'), local('Liberation Sans Bold'), local('LiberationSans-Bold'), local('Helvetica Bold');
+  font-weight: 600 900;
+  size-adjust: 100.3%;
+  ascent-override: 96.6%;
+  descent-override: 24.1%;
+  line-gap-override: 0%;
+}
+/* Inter's tabular figures (body sets tabular-nums) are 115.9% as wide as Arial's at every weight, wider than the
+   letters: the digits get their own fallback faces (declared last, so they win for 0–9). */
+@font-face {
+  font-family: 'Inter Fallback';
+  src: local('Arial'), local('ArialMT'), local('Liberation Sans'), local('LiberationSans'), local('Helvetica');
+  font-weight: 100 599;
+  unicode-range: U+0030-0039;
+  size-adjust: 115.9%;
+  ascent-override: 83.59%;
+  descent-override: 20.81%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: 'Inter Fallback';
+  src: local('Arial Bold'), local('Arial-BoldMT'), local('Liberation Sans Bold'), local('LiberationSans-Bold'), local('Helvetica Bold');
+  font-weight: 600 900;
+  unicode-range: U+0030-0039;
+  size-adjust: 115.9%;
+  ascent-override: 83.59%;
+  descent-override: 20.81%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: 'OpenTUI Mono Fallback';
+  src: local('Menlo'), local('DejaVu Sans Mono'), local('DejaVuSansMono'), local('Courier New');
+  size-adjust: 100%;
+  ascent-override: 96%;
+  descent-override: 22%;
+  line-gap-override: 10%;
+}
+/* ── The system ──
+   The dashboard wears the OpenCode Console's visual system: its neutral greys and alpha borders, Inter at 13px in two
+   weights, 6px controls and cards, and its shell (a top bar and one row of tabs on a deep frame, the app in one rounded
+   panel). Light and dark are the Console's light and dark. Everything on a page is flat: an area is a card (a faint
+   border and one step of fill), a control a 28px box with a hairline; nothing carries a gradient, a glow or a
+   decorative shadow. Only what floats over the page (menus, dialogs, toasts, tooltips) lifts, on a soft drop.
+   Token names are the ones the dashboard has always used, so every stylesheet keeps resolving; what changed is their
+   values, and where one name now stands for another (see "Aliases" at the end of each block). */
+:root {
+  color-scheme: light;
+  --color-email-surface: #FFFFFF;
+  --color-email-text: #181818;
+  /* An email on a dark mail client's canvas (Apple Mail's): the preview's dark mode. */
+  --color-email-dark-surface: #1E1E1E;
+  --color-email-dark-text: #FFFFFF;
+  --color-brand: #798ABA; /* the brand's periwinkle, on the public pages */
+  /* The one blue: ink for words (a link, info, a GET), solid for marks (the sent series, an info dot, a meter, a switch
+     that is on) and bar for a marked row in the room. */
+  --color-brand-ink: #3B5CF6;
+  --color-brand-solid: #3B5CF6;
+  --color-brand-bar: oklch(0.23 0.07 272);
+  --color-logo: #0A0B0F; /* the brand's ink: the wordmark and the stamp on a pale ground; docs/brand.md */
+  /* The room: the near-black ground of a page that is dark in either theme (the homepage), its two steps and its inks. */
+  --room-deep: #050607;
+  --room-surface: #0D0F13;
+  --room-raised: oklch(0.205 0.012 265);
+  --room-ink: #F4F2EC;
+  --room-soft: #C2C1BD;
+  --room-faint: oklch(0.69 0.005 92);
+  /* Paper, in either theme: the brand's paper for words and marks on a dark ground, and the stamp's paper for an object. */
+  --paper: #F4F2EC;
+  --paper-object: #F6F1E3;
+  --color-neutral-marker: var(--color-faint);
+  --color-overlay: rgb(0 0 0 / 40%);
+  --color-transparent: transparent;
+  --font-body: 'Inter', 'Inter Fallback', sans-serif;
+  /* Code alone is monospace: code blocks, IDs, keys, DNS values, an editor. */
+  --font-code: 'OpenTUI Mono', 'OpenTUI Mono Fallback', monospace;
+  --font-email: 'Inter', Arial, sans-serif;
+  /* Type: Inter, 13px, at two weights (440 regular, 530 for titles, labels and buttons). One size per role:
+     label 11/14 (tags, keycaps, chart axes, tooltips) · xs and sm 13/16 (secondary text: field labels, table heads,
+     metadata, statuses; muted, never smaller) · md 13/18 (body, tables, inputs, buttons, navigation)
+     · section 13/18 medium (a card's or section's title) · heading 15/20 medium (dialogs, empty states)
+     · lg 15/20 · title 15/20 medium (a page's title) · xl 24/28 · figure 24 (a headline figure) · display 26. */
+  --text-label: 11px;
+  --leading-label: 14px;
+  --tracking-label: .005em;
+  --tracking-email: -0.01em;
+  /* A heading in an email preview: the weight the delivered email writes (api/src/campaigns/blocks.ts), not a dashboard weight. */
+  --email-heading-weight: 600;
+  --text-xs: 13px;
+  --text-sm: 13px;
+  --text-md: 13px;
+  --text-section: 13px;
+  --text-heading: 15px;
+  --text-lg: 15px;
+  --text-title: 15px;
+  --text-xl: 24px;
+  --text-figure: 24px;
+  /* A stat card's figure (Overview). */
+  --text-figure-lg: 28px;
+  --text-display: 26px;
+  /* A field on a touch screen: 16px, so iOS never zooms in on focus. */
+  --text-touch: 16px;
+  --leading-xs: 16px;
+  --leading-sm: 16px;
+  --leading-md: 18px;
+  --leading-section: 18px;
+  --leading-heading: 20px;
+  --leading-lg: 20px;
+  --leading-title: 20px;
+  --leading-xl: 28px;
+  --tracking-body: -0.003em;
+  --tracking-section: -0.003em;
+  --tracking-heading: 0em;
+  --tracking-title: 0em;
+  --font-weight-regular: 440;
+  --font-weight-medium: 530;
+  --font-weight-semibold: 530;
+  --font-weight-bold: 530;
+  /* --space-2 is an inset or a split, never a nudge: a segmented control's or switch's track around what slides in it.
+     Alignment comes from line-height and box sizes (an icon in a box of its line's height), never a 1–3px margin. */
+  --space-2: 2px;
+  --space-4: 4px;
+  --space-6: 6px;
+  --space-8: 8px;
+  --space-12: 12px;
+  --space-16: 16px;
+  --space-20: 20px;
+  --space-24: 24px;
+  --space-28: 28px;
+  --space-32: 32px;
+  --space-40: 40px;
+  --space-48: 48px;
+  --space-64: 64px;
+  /* 2xs: tags, keycaps, marks inside a control · xs: small buttons, menu items · sm and md: controls, cards, menus,
+     tooltips · lg: toasts · dialog: dialogs · panel: the app's panel (10px above, 14px below) · sheet: a phone's sheet. */
+  --radius-2xs: 2px;
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-dialog: 12px;
+  --radius-panel: 10px;
+  --radius-panel-end: 14px;
+  --radius-sheet: 14px;
+  --control-height: 28px;
+  --control-height-sm: 24px;
+  --control-height-lg: 32px;
+  /* A button's side inset (a small one uses --space-8); a field's text sits --field-pad-x in. */
+  --control-pad-x: 11px;
+  --control-pad-x-sm: 9px;
+  --field-pad-x: 8px;
+  /* Keyboard focus is a 2px ring in the focus blue, 2px off a button, switch or link, and a 1px outline on a field.
+     --focus-reach is the room a scroll area keeps at its edges so the ring is never cut. */
+  --focus-width: 2px;
+  --focus-reach: 4px;
+  /* Table rows: 48px under a 32px head (DataTable). A table whose cells stack two lines takes the two-line row
+     (ui.css, .ui-table--two-line). */
+  --row-height: 48px;
+  --row-height-two-line: 56px;
+  --row-height-lg: 48px;
+  /* A hairline: the width of a half-pixel edge (a card, a button, a field, a menu). One CSS pixel by default, half of one
+     only on a screen with two device pixels or more to each (below), where half a pixel is a whole device pixel. An
+     edge drawn with it takes no room of its own: the box keeps a 1px transparent border at every density and the line is
+     an outline inside it (ui.css), so nothing is a different size on a 1x and a 2x screen. --hairline-rest is what a
+     hairline leaves of that pixel. */
+  --hairline: 1px;
+  --hairline-rest: calc(1px - var(--hairline));
+  --table-head: 32px;
+  /* A table's frame shows 2px round its rows (the Console's), and its head's labels are weight 500. */
+  --table-frame: 2px;
+  --font-weight-head: 500;
+  /* Event timelines (delivery waterfall, facts): one line. */
+  --row-height-dense: 28px;
+  /* A row of a facts list (an email's details): one dense line. */
+  --row-height-log: 32px;
+  --facet-width: 188px;
+  /* The compact shell (below 900px): a top bar on the deep frame, then the panel, whose first row is the 48px row of tabs
+     over a hairline. The frame shows 8px beside and under the panel (4px on a phone, with a 36px bar). */
+  --topbar-height: 44px;
+  --tabs-height: 49px;
+  --frame-pad: 8px;
+  /* The shell from 900px: a 208px sidebar on the deep frame beside the panel, whose first row is a 48px bar. */
+  --sidenav-width: 208px;
+  --sidenav-gap: 1px;
+  --panelbar-height: 48px;
+  --chrome-height: calc(var(--frame-pad) + var(--panelbar-height));
+  --sidebar-inset: var(--space-8);
+  /* A page's own padding inside the panel, the Console's: 64px beside it (16px on a phone), 64px above its first line
+     (32px) and 32px under its last. */
+  --page-pad-x: var(--space-64);
+  --page-pad-top: var(--space-64);
+  --page-pad-bottom: var(--space-32);
+  /* Every page is one width, centred in the panel: at most 1368px, with symmetric insets (at least 64px on each side,
+     matching the left edge of a 1432px frame inset 32px on both sides). A page's side selector (180px, 64px from its
+     content) and its rail are inside that width, so every page starts and ends on the same two edges. Settings alone is
+     the Console's settings layout: a 640px column (--page-form) centred in that frame, its list hanging 64px to its left. */
+  --page-width: 1368px;
+  --page-inset-start: max(var(--page-pad-x), calc((100% - var(--page-width)) / 2));
+  --page-inset-end: var(--page-inset-start);
+  /* Under a page's header: the Console's 28px before the page's content. */
+  --page-head-gap: 28px;
+  /* The row of tabs sits 5px inside the panel (the Console's), so a tab's 11px of padding puts its label 16px + 8px in. */
+  --tabs-inset: 5px;
+  --page-rail: 352px;
+  --page-rail-gap: var(--space-64);
+  --page-select: 180px;
+  --page-select-gap: var(--space-64);
+  /* A form that reads better short than at its column's width (an address's settings): the Console's settings column. */
+  --page-form: 640px;
+  --page-gap: var(--space-12);
+  /* Colour, fill and border changes on controls, links, rows and tabs. */
+  --motion-duration: 150ms;
+  --ease-standard: cubic-bezier(.4, 0, .2, 1);
+  /* Micro-interactions: strong ease-out for enters and feedback (120–250 ms). */
+  --ease-out-strong: cubic-bezier(.23, 1, .32, 1);
+  /* Data swaps (a new range on Overview, the selected tab's marker): 200 ms. */
+  --ease-swap: cubic-bezier(.2, .8, .2, 1);
+  /* Sheets: the iOS drawer curve. */
+  --ease-drawer: cubic-bezier(.32, .72, 0, 1);
+  /* Flat: nothing on a page casts a shadow. What floats over it (a menu, a tooltip, a toast; a dialog) lifts on a
+     soft drop under its hairline. */
+  --shadow-raised: none;
+  --shadow-button: none;
+  --shadow-popover: 0 4px 8px rgb(0 0 0 / 8%), 0 8px 16px rgb(0 0 0 / 4%);
+  --shadow-dialog: 0 8px 16px rgb(0 0 0 / 8%), 0 16px 32px rgb(0 0 0 / 4%);
+  /* The app's panel on the deep ground: the Console's raised edge, a half-pixel ring and the faintest lift. */
+  --shadow-panel: 0 0 0 var(--hairline) rgb(0 0 0 / 12%), 0 1px 2px -1px rgb(0 0 0 / 8%), 0 2px 4px 0 rgb(0 0 0 / 4%);
+  /* The line under the tab of the page shown. */
+  --color-line-inverse: #242424;
+  /* The sender score card's hover and focus steps (features/score/score.css); its resting fill is the card's. */
+  --score-neutral-hover: var(--color-control-hover);
+}
+/* Half a pixel is drawn only where it is a whole device pixel. */
+@media (min-resolution: 2dppx) { :root { --hairline: .5px; } }
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --color-brand: #798ABA;
+  --color-brand-ink: #A2BCFF;
+  --color-brand-solid: #7698FD;
+  --color-logo: #F4F2EC; /* the brand's paper: the marks on a dark ground */
+  --color-overlay: rgb(0 0 0 / 60%);
+  --shadow-popover: 0 4px 8px rgb(0 0 0 / 30%), 0 8px 16px rgb(0 0 0 / 30%);
+  --shadow-dialog: 0 8px 16px rgb(0 0 0 / 30%), 0 16px 32px rgb(0 0 0 / 30%);
+  --shadow-panel: 0 calc(-1 * var(--hairline)) 0 0 rgb(255 255 255 / 6%), 0 0 0 var(--hairline) rgb(255 255 255 / 16%), 0 1px 2px 0 rgb(0 0 0 / 30%), 0 2px 4px 0 rgb(0 0 0 / 30%);
+  --color-line-inverse: #FAFAFA;
+}
+
+/* ── Colour ──
+   Greys (R = G = B): 50 #FFFFFF · 100 #FAFAFA · 200 #F2F2F2 · 300 #EEEEEE · 400 #DBDBDB · 500 #AEAEAE · 600 #808080
+   · 700 #5C5C5C · 800 #3A3A3A · 900 #2E2E2E · 1000 #242424 · 1100 #161616 · 1200 #080808.
+   Light: a #FAFAFA frame around a #FFFFFF panel; cards #FAFAFA, then #F2F2F2 and #EEEEEE. Text #161616 / #5C5C5C /
+   #808080. Dark: a #080808 frame around a #161616 panel; cards #242424, then #2E2E2E and #3A3A3A. Text #FAFAFA /
+   #AEAEAE / #808080.
+   Lines, hover and press are the ink at part strength (black on light, white on dark), so one value is right on the
+   panel, a card, the frame and an overlay alike: borders 8%, 10% and 20%; hover 4% (6% dark), press 8% (10%).
+   The primary button is the Console's contrast fill with white text: #242424 on light, #5C5C5C under a light edge on dark.
+   Hue is rare: the one blue (focus, links, a switch that is on, a ticked box), status inks with their tinted tags, and
+   chart series. */
+:root {
+  --color-deep: #FAFAFA;
+  --color-surface: #FFFFFF;
+  --color-layer-1: #FAFAFA;
+  --color-layer-2: #F2F2F2;
+  --color-layer-3: #EEEEEE;
+  --color-layer-4: #DBDBDB;
+  /* What floats over the page: a menu, a tooltip and a toast are a card's step; a dialog is the panel's own. */
+  --color-overlay-surface: #FAFAFA;
+  --color-dialog-surface: #FFFFFF;
+  /* A button: the panel's white under a hairline. A field: the same. */
+  --color-button: #FFFFFF;
+  --color-button-hover: #F5F5F5;
+  --color-button-pressed: #EBEBEB;
+  --color-button-border: rgb(0 0 0 / 14%);
+  --color-field: #FFFFFF;
+  --color-field-hover: #F5F5F5;
+  --color-field-border: rgb(0 0 0 / 14%);
+  /* A placeholder for what is loading. */
+  --color-skeleton: rgb(0 0 0 / 6%);
+  /* A filled control with no line of its own (a chip, a segmented track, a keycap): the ink at part strength. */
+  --color-control: rgb(0 0 0 / 5%);
+  --color-control-hover: rgb(0 0 0 / 8%);
+  --color-control-focus: rgb(0 0 0 / 10%);
+  --color-control-pressed: rgb(0 0 0 / 12%);
+  /* An invalid field: the danger tint under a danger outline, its message in red under it. */
+  --color-control-invalid: #FCECEB;
+  --color-control-invalid-focus: #FCECEB;
+  /* The selected segment of a segmented switch; an unticked box's border; a keycap. */
+  --color-segment: #FFFFFF;
+  --color-checkbox: rgb(0 0 0 / 20%);
+  --color-checkbox-focus: rgb(0 0 0 / 30%);
+  --color-kbd-inset: #EEEEEE;
+  /* Hover, press and selection of rows, links, tabs and ghost buttons, on any surface. */
+  --color-hover: rgb(0 0 0 / 4%);
+  --color-pressed: rgb(0 0 0 / 8%);
+  --color-active-bg: rgb(0 0 0 / 8%);
+  /* The sidebar (the Console's): a row pointed at or shown, a glyph lit and at rest (a group's chevron), and the line
+     under the panel's bar (the strong border at 75%). */
+  --color-nav-hover: rgb(0 0 0 / 4%);
+  --color-icon: #3A3A3A;
+  --color-icon-faint: #AEAEAE;
+  --color-bar-line: rgb(0 0 0 / 15%);
+  /* The surfaces a page is made of: a card, a table's panel, a figure's well, the matte behind an email, a chip. */
+  --color-well: var(--color-layer-1);
+  --color-well-hover: var(--color-layer-2);
+  --color-thead: transparent;
+  --color-row-alt: transparent;
+  --color-card: var(--color-layer-1);
+  --color-matte: var(--color-layer-1);
+  --color-chip: var(--color-layer-2);
+  /* A staff note being written (the support reply box in note mode): the warning tint, so a note never looks like a reply. */
+  --color-note-bg: #FEFAEC;
+  --color-gridline: rgb(0 0 0 / 8%);
+  --color-text: #161616;
+  --color-muted: #5C5C5C;
+  --color-faint: #808080;
+  --color-border-muted: rgb(0 0 0 / 8%);
+  --color-border: rgb(0 0 0 / 10%);
+  --color-border-strong: rgb(0 0 0 / 20%);
+  /* Neutral ink for secondary series, meter tracks and a gauge's empty cells. */
+  --color-series: #AEAEAE;
+  --color-series-strong: #5C5C5C;
+  --color-track: #EEEEEE;
+  --color-tick: #DBDBDB;
+  --color-focus: #3B5CF6;
+  /* The primary button: the Console's contrast fill under a hairline of its own, white text. Disabled, 40%. */
+  --color-primary: #242424;
+  --color-primary-hover: #3E3E3E;
+  --color-primary-pressed: #585858;
+  --color-primary-border: #3A3A3A;
+  --color-on-primary: #FFFFFF;
+  /* The strong ink as a fill, for a mark that is not a button (a step's number, a picked choice, a meter): the text
+     colour with the panel's colour on it, in both themes; text actions in the text colour. */
+  --color-accent: #242424;
+  --color-accent-hover: #3E3E3E;
+  --color-accent-pressed: #585858;
+  --color-accent-text: #161616;
+  --color-on-accent: #FFFFFF;
+  --color-on-accent-edge: #5C5C5C;
+  --color-contrast: #242424;
+  --color-contrast-hover: #3E3E3E;
+  --color-on-contrast: #FFFFFF;
+  /* A table row pointed at. */
+  --color-row-hover: #F5F5F5;
+  /* What is on: a switch, a ticked box. */
+  --color-toggle: #3B5CF6;
+  --color-toggle-hover: #4E6CF7;
+  --color-on-toggle: #FFFFFF;
+  /* Status: ink for words, marker for dots and lines, and the tint and line of a status tag. */
+  --color-success: #198B43;
+  --color-success-marker: #2EAF5A;
+  --color-success-tint: #E7F9EA;
+  --color-success-line: #B8E9C1;
+  --color-warning: #8E7231;
+  --color-warning-marker: #CB9F34;
+  --color-warning-tint: #FEFAEC;
+  --color-warning-line: #F7E5B5;
+  --color-danger: #B82D35;
+  --color-danger-marker: #D92E3C;
+  --color-danger-tint: #FCECEB;
+  --color-danger-line: #F2BBB7;
+  --color-info-tint: #ECF1FE;
+  --color-info-line: #C3D4FD;
+  /* Data: one hue per kind of mail for multi-series charts. */
+  --color-series-received: #0096B8;
+  --color-series-opened: #623BE2;
+  --color-series-clicked: #E4429E;
+}
+
+:root[data-theme='dark'] {
+  --color-deep: #080808;
+  --color-surface: #161616;
+  --color-layer-1: #242424;
+  --color-layer-2: #2E2E2E;
+  --color-layer-3: #3A3A3A;
+  --color-layer-4: #5C5C5C;
+  --color-overlay-surface: #242424;
+  --color-dialog-surface: #161616;
+  --color-button: rgb(255 255 255 / 6%);
+  --color-button-hover: rgb(255 255 255 / 12%);
+  --color-button-pressed: rgb(255 255 255 / 16%);
+  --color-button-border: rgb(255 255 255 / 20%);
+  --color-field: #161616;
+  --color-field-hover: #1F1F1F;
+  --color-field-border: rgb(255 255 255 / 16%);
+  --color-skeleton: rgb(255 255 255 / 6%);
+  --color-control: rgb(255 255 255 / 6%);
+  --color-control-hover: rgb(255 255 255 / 10%);
+  --color-control-focus: rgb(255 255 255 / 12%);
+  --color-control-pressed: rgb(255 255 255 / 14%);
+  --color-control-invalid: #461516;
+  --color-control-invalid-focus: #461516;
+  --color-segment: var(--color-layer-3);
+  --color-checkbox: rgb(255 255 255 / 20%);
+  --color-checkbox-focus: rgb(255 255 255 / 30%);
+  --color-kbd-inset: #3A3A3A;
+  --color-hover: rgb(255 255 255 / 6%);
+  --color-pressed: rgb(255 255 255 / 10%);
+  --color-active-bg: rgb(255 255 255 / 10%);
+  --color-nav-hover: rgb(255 255 255 / 10%);
+  --color-icon: #DBDBDB;
+  --color-icon-faint: #5C5C5C;
+  --color-bar-line: rgb(255 255 255 / 15%);
+  --color-note-bg: #4B4025;
+  --color-gridline: rgb(255 255 255 / 8%);
+  --color-text: #FAFAFA;
+  --color-muted: #AEAEAE;
+  --color-faint: #808080;
+  --color-border-muted: rgb(255 255 255 / 8%);
+  --color-border: rgb(255 255 255 / 10%);
+  --color-border-strong: rgb(255 255 255 / 20%);
+  --color-series: #5C5C5C;
+  --color-series-strong: #AEAEAE;
+  --color-track: #3A3A3A;
+  --color-tick: #3A3A3A;
+  --color-focus: #6B8FFF;
+  --color-primary: #5C5C5C;
+  --color-primary-hover: #6A6A6A;
+  --color-primary-pressed: #787878;
+  --color-primary-border: rgb(255 255 255 / 40%);
+  --color-on-primary: #FFFFFF;
+  --color-accent: #FAFAFA;
+  --color-accent-hover: #FFFFFF;
+  --color-accent-pressed: #DBDBDB;
+  --color-accent-text: #FAFAFA;
+  --color-on-accent: #161616;
+  --color-on-accent-edge: #AEAEAE;
+  --color-contrast: #FAFAFA;
+  --color-contrast-hover: #FFFFFF;
+  --color-on-contrast: #161616;
+  --color-row-hover: #242424;
+  --color-toggle: #3B5CF6;
+  --color-toggle-hover: #4E6CF7;
+  --color-on-toggle: #FFFFFF;
+  /* The switch's thumb on the dark panel is the Console's grey-300, not white. */
+  --color-toggle-thumb: #EEEEEE;
+  --color-success: #6BD586;
+  --color-success-marker: #6BD586;
+  --color-success-tint: #14361D;
+  --color-success-line: #1D783C;
+  --color-warning: #F2CF76;
+  --color-warning-marker: #F2CF76;
+  --color-warning-tint: #4B4025;
+  --color-warning-line: #AC8833;
+  --color-danger: #F17471;
+  --color-danger-marker: #F17471;
+  --color-danger-tint: #461516;
+  --color-danger-line: #97252B;
+  --color-info-tint: #021945;
+  --color-info-line: #2C47C8;
+  --color-series-received: #00C5DF;
+  --color-series-opened: #9E99F7;
+  --color-series-clicked: #F799C6;
+}
+
+/* Either theme: a notice sits on a card's neutral surface (the tone's -bg), its colour in the dot and the ink alone;
+   a status tag alone takes its tone's tint. Info takes the one blue, as do the sent series, its chart line and meters.
+   The kinds of mail that share a status take its marker. */
+:root {
+  --color-success-bg: var(--color-layer-1);
+  --color-danger-bg: var(--color-layer-1);
+  --color-info: var(--color-brand-ink);
+  --color-info-marker: var(--color-brand-solid);
+  --color-accent-data: var(--color-brand-solid);
+  --color-series-sent: var(--color-accent-data);
+  --color-series-delivered: var(--color-success-marker);
+  --color-series-bounced: var(--color-warning-marker);
+  --color-series-complained: var(--color-danger-marker);
+}
+/* A phone or tablet: the frame is 4px and the bar 36px, and a page's padding halves. */
+@media (max-width: 899px) {
+  :root { --topbar-height: 36px; --frame-pad: 4px; --page-pad-x: var(--space-16); --page-pad-top: var(--space-32); --page-pad-bottom: var(--space-32); --chrome-height: calc(var(--topbar-height) + var(--tabs-height)); }
+}
+
+/* ── Outside the dashboard ──
+   The public pages (the homepage, the price and compare pages, the legal documents and the docs read signed out) were
+   drawn in the system before this one and are not part of the move to the Console's: where one of them is on screen,
+   every token that changed keeps the value it had, in both themes, and the new ones take the value that draws the
+   shared controls as they were (a solid fill, no hairline). Generated from the previous tokens.css; when a public page
+   is redrawn in the new system, take its root out of the selector, and delete the block with the last of them. */
+html:has(.pp, .chy, .legal-page, .docs-page) {
+  --color-primary: var(--color-accent);
+  --color-primary-hover: var(--color-accent-hover);
+  --color-primary-pressed: var(--color-accent-pressed);
+  --color-primary-border: transparent;
+  --color-on-primary: var(--color-on-accent);
+  --color-row-hover: var(--color-hover);
+  --color-brand-ink: oklch(0.46 0.15 272);
+  --color-brand-solid: oklch(0.52 0.17 272);
+  --color-contrast: #111111;
+  --color-contrast-hover: #2B2B2B;
+  --font-mono: 'OpenTUI Mono', 'OpenTUI Mono Fallback', monospace;
+  --tracking-label: .06em;
+  --text-xs: 12px;
+  --text-sm: 12px;
+  --text-heading: 14px;
+  --text-lg: 16px;
+  --text-title: 18px;
+  --text-figure: 22px;
+  --leading-lg: 22px;
+  --leading-title: 24px;
+  --leading-xl: 30px;
+  --tracking-section: -0.006em;
+  --tracking-heading: -0.01em;
+  --tracking-title: -0.015em;
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+  --font-weight-bold: 600;
+  --control-pad-x: 10px;
+  --row-height: 38px;
+  --row-height-two-line: 52px;
+  --row-height-lg: 44px;
+  --sidebar-width: 224px;
+  --shadow-popover: 0 8px 24px rgb(0 0 0 / 10%), 0 2px 6px rgb(0 0 0 / 6%);
+  --shadow-dialog: 0 16px 40px rgb(0 0 0 / 14%), 0 4px 12px rgb(0 0 0 / 6%);
+  --score-neutral: var(--color-deep-control);
+  --score-neutral-hover: var(--color-deep-control-hover);
+  --color-deep: #EFEFEF;
+  --color-layer-1: #F5F5F5;
+  --color-layer-2: #E8E8E8;
+  --color-layer-3: #D8D8D8;
+  --color-overlay-surface: var(--color-surface);
+  --color-control: #F0F0F0;
+  --color-control-hover: #E6E6E6;
+  --color-control-focus: #DCDCDC;
+  --color-control-pressed: #D4D4D4;
+  --color-control-invalid: #FBEBEB;
+  --color-control-invalid-focus: #F6DCDC;
+  --color-checkbox: #858585;
+  --color-checkbox-focus: #666666;
+  --color-kbd-inset: #FFFFFF;
+  --color-hover: #F0F0F0;
+  --color-pressed: #E6E6E6;
+  --color-active-bg: #E8E8E8;
+  --color-deep-hover: #E4E4E4;
+  --color-deep-active: #DCDCDC;
+  --color-deep-control: #E4E4E4;
+  --color-deep-control-hover: #DCDCDC;
+  --color-deep-control-focus: #D4D4D4;
+  --color-deep-control-pressed: #CCCCCC;
+  --color-raised-hover: #E8E8E8;
+  --color-raised-active: #E0E0E0;
+  --color-raised-control: #E4E4E4;
+  --color-raised-control-hover: #DCDCDC;
+  --color-raised-control-focus: #D4D4D4;
+  --color-raised-control-pressed: #CCCCCC;
+  --color-overlay-hover: #F0F0F0;
+  --color-overlay-active: #E6E6E6;
+  --color-overlay-control: #F0F0F0;
+  --color-overlay-control-hover: #E6E6E6;
+  --color-overlay-control-focus: #DCDCDC;
+  --color-overlay-control-pressed: #D4D4D4;
+  --color-thead: var(--color-layer-1);
+  --color-chip: #E8E8E8;
+  --color-note-bg: #F6EEDF;
+  --color-gridline: #F0F0F0;
+  --color-text: #111111;
+  --color-muted: #555555;
+  --color-faint: #666666;
+  --color-border-muted: #E5E5E5;
+  --color-border: #D0D0D0;
+  --color-border-strong: #A3A3A3;
+  --color-series: #B3B3B3;
+  --color-track: #E6E6E6;
+  --color-tick: #E2E2E2;
+  --color-focus: var(--color-text);
+  --color-accent: #111111;
+  --color-accent-hover: #2B2B2B;
+  --color-accent-pressed: #000000;
+  --color-accent-text: #111111;
+  --color-on-accent-edge: #585858;
+  --color-success: oklch(0.498 0.10 160);
+  --color-success-marker: oklch(0.58 0.15 150);
+  --color-warning: oklch(0.518 0.115 66);
+  --color-warning-marker: oklch(0.62 0.13 70);
+  --color-danger: oklch(0.45 0.17 25);
+  --color-danger-marker: oklch(0.53 0.21 27);
+  --color-series-received: oklch(0.50 0.085 215);
+  --color-series-opened: oklch(0.50 0.17 305);
+  --color-series-clicked: oklch(0.50 0.17 355);
+  --color-button: var(--color-control);
+  --color-button-hover: var(--color-control-hover);
+  --color-button-pressed: var(--color-control-pressed);
+  --color-button-border: transparent;
+  --color-field: var(--color-control);
+  --color-field-hover: var(--color-control-hover);
+  --color-field-border: transparent;
+  --color-skeleton: var(--color-layer-2);
+  --color-dialog-surface: var(--color-overlay-surface);
+  --color-layer-4: var(--color-layer-3);
+  --color-toggle: var(--color-contrast);
+  --color-toggle-hover: var(--color-contrast-hover);
+  --color-on-toggle: var(--color-on-contrast);
+  --color-success-tint: transparent;
+  --color-success-line: transparent;
+  --color-warning-tint: transparent;
+  --color-warning-line: transparent;
+  --color-danger-tint: transparent;
+  --color-danger-line: transparent;
+  --color-info-tint: transparent;
+  --color-info-line: transparent;
+  --field-pad-x: 10px;
+  --radius-dialog: var(--radius-lg);
+  --table-head: 30px;
+  --text-touch: 16px;
+}
+html[data-theme='dark']:has(.pp, .chy, .legal-page, .docs-page) {
+  --color-primary: var(--color-accent);
+  --color-primary-hover: var(--color-accent-hover);
+  --color-primary-pressed: var(--color-accent-pressed);
+  --color-primary-border: transparent;
+  --color-on-primary: var(--color-on-accent);
+  --color-row-hover: var(--color-hover);
+  --color-brand-ink: #9DAEFF;
+  --color-brand-solid: oklch(0.68 0.13 272);
+  --color-contrast: #F2F2F2;
+  --color-contrast-hover: #FFFFFF;
+  --color-on-contrast: #111111;
+  --shadow-popover: 0 8px 24px rgb(0 0 0 / 40%), 0 2px 6px rgb(0 0 0 / 30%);
+  --shadow-dialog: 0 16px 40px rgb(0 0 0 / 50%), 0 4px 12px rgb(0 0 0 / 30%);
+  --color-deep: #111111;
+  --color-surface: #181818;
+  --color-layer-1: #202020;
+  --color-layer-2: #2A2A2A;
+  --color-layer-3: #363636;
+  --color-control: #232323;
+  --color-control-hover: #2C2C2C;
+  --color-control-focus: #323232;
+  --color-control-pressed: #383838;
+  --color-control-invalid: #2E1F1F;
+  --color-control-invalid-focus: #3A2424;
+  --color-segment: #3A3A3A;
+  --color-checkbox: #767676;
+  --color-checkbox-focus: #949494;
+  --color-kbd-inset: #111111;
+  --color-hover: #242424;
+  --color-pressed: #2C2C2C;
+  --color-active-bg: #2B2B2B;
+  --color-deep-hover: #242424;
+  --color-deep-active: #2B2B2B;
+  --color-deep-control: #1F1F1F;
+  --color-deep-control-hover: #262626;
+  --color-deep-control-focus: #2C2C2C;
+  --color-deep-control-pressed: #323232;
+  --color-raised-hover: #2A2A2A;
+  --color-raised-active: #323232;
+  --color-raised-control: #2A2A2A;
+  --color-raised-control-hover: #323232;
+  --color-raised-control-focus: #383838;
+  --color-raised-control-pressed: #3E3E3E;
+  --color-overlay-hover: #2E2E2E;
+  --color-overlay-active: #343434;
+  --color-overlay-control: #2E2E2E;
+  --color-overlay-control-hover: #363636;
+  --color-overlay-control-focus: #3C3C3C;
+  --color-overlay-control-pressed: #424242;
+  --color-chip: #2C2C2C;
+  --color-note-bg: #2B261C;
+  --color-gridline: #222222;
+  --color-text: #F2F2F2;
+  --color-muted: oklch(0.79 0 0);
+  --color-faint: oklch(0.70 0 0);
+  --color-border-muted: #2B2B2B;
+  --color-border: #3A3A3A;
+  --color-border-strong: #525252;
+  --color-series-strong: #A3A3A3;
+  --color-track: #2C2C2C;
+  --color-tick: #2E2E2E;
+  --color-focus: var(--color-text);
+  --color-accent: #F2F2F2;
+  --color-accent-hover: #FFFFFF;
+  --color-accent-pressed: #D4D4D4;
+  --color-accent-text: #F2F2F2;
+  --color-on-accent: #111111;
+  --color-on-accent-edge: #B0B0B0;
+  --color-success: oklch(0.84 0.11 160);
+  --color-success-marker: oklch(0.73 0.19 150);
+  --color-warning: oklch(0.85 0.13 80);
+  --color-warning-marker: oklch(0.83 0.165 84);
+  --color-danger: oklch(0.77 0.13 25);
+  --color-danger-marker: oklch(0.65 0.21 27);
+  --color-series-received: oklch(0.74 0.12 210);
+  --color-series-opened: oklch(0.72 0.14 305);
+  --color-series-clicked: oklch(0.72 0.15 350);
+  --color-button: var(--color-control);
+  --color-button-hover: var(--color-control-hover);
+  --color-button-pressed: var(--color-control-pressed);
+  --color-button-border: transparent;
+  --color-field: var(--color-control);
+  --color-field-hover: var(--color-control-hover);
+  --color-field-border: transparent;
+  --color-skeleton: var(--color-layer-2);
+  --color-dialog-surface: var(--color-overlay-surface);
+  --color-layer-4: var(--color-layer-3);
+  --color-toggle: var(--color-contrast);
+  --color-toggle-hover: var(--color-contrast-hover);
+  --color-on-toggle: var(--color-on-contrast);
+  --color-success-tint: transparent;
+  --color-success-line: transparent;
+  --color-warning-tint: transparent;
+  --color-warning-line: transparent;
+  --color-danger-tint: transparent;
+  --color-danger-line: transparent;
+  --color-info-tint: transparent;
+  --color-info-line: transparent;
+}
+@media (max-width: 899px) {
+  html:has(.pp, .chy, .legal-page, .docs-page) { --text-md: 14px; --leading-md: 20px; --text-title: 20px; --leading-title: 28px; --topbar-height: 44px; }
+}

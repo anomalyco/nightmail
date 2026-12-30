@@ -1,0 +1,390 @@
+/// Tier 0 (0 B JS, 0 B WASM) and Tier 1 (blood-tap.min.js only, 0 B WASM) public pages:
+/// Legal (rendered from `app/src/features/legal/content/*.md`), Pricing, Docs (from `api/openapi.json`), and 404.
+namespace nm.site
+
+pub fn pub_head(title: str, desc: str, css_url: str, noindex: bool = false) -> web.Head {
+    web.Head {
+        title: title,
+        description: desc,
+        viewport: "width=device-width, initial-scale=1.0, viewport-fit=cover",
+        color_scheme: "light dark",
+        styles: [css_url.clone()],
+        preload_fonts: [
+            "/fonts/inter-latin.woff2",
+            "/fonts/opentui-regular.woff2",
+        ],
+        noindex,
+        more: [
+            web.Head.Tag.link("icon", "/favicon.ico").attr("sizes", "32x32"),
+            web.Head.Tag.link("icon", "/favicon.svg").attr("type", "image/svg+xml").attr("media", "(prefers-color-scheme: light)"),
+            web.Head.Tag.link("icon", "/favicon-dark.svg").attr("type", "image/svg+xml").attr("media", "(prefers-color-scheme: dark)"),
+            web.Head.Tag.link("apple-touch-icon", "/apple-touch-icon.png"),
+            web.Head.Tag.link("manifest", "/site.webmanifest"),
+        ],
+    }
+}
+
+priv fn pub_chrome(mut v: web.View<()>, active: str, narrow: bool, body: (mut web.View<()>) -> ()) {
+    v.div(class: "pub-shell") { v =>
+        v.header(class: "pub-head") { v =>
+            v.link("/", class: "wordmark", label: "nightmail") { v => v.span(class: "nm-wordmark", decorative: true) { _v => } }
+            v.nav(class: "pub-nav", label: "Site") { v =>
+                v.link("/pricing") { v => if active == "pricing" { v.aria(.Current("page")) }; v.text("Pricing") }
+                v.link("/docs") { v => if active == "docs" { v.aria(.Current("page")) }; v.text("Docs") }
+                v.link("/legal") { v => if active == "legal" { v.aria(.Current("page")) }; v.text("Legal") }
+                v.link("/overview", class: if active == "pricing" { "ui-btn" } else { "ui-btn ui-btn--primary" }) { v => v.text("Dashboard") }
+            }
+        }
+        v.main(class: if narrow { "pub-main pub-main--narrow" } else { "pub-main" }) { v =>
+            body(mut v)
+        }
+        v.footer(class: "pub-foot") { v =>
+            v.span { v => v.text("Nightmail") }
+            v.div(class: "cluster cluster--md") { v =>
+                v.link("/legal/terms") { v => v.text("Terms") }
+                v.link("/legal/privacy") { v => v.text("Privacy") }
+                v.link("/legal/acceptable-use") { v => v.text("Acceptable use") }
+                v.link("/legal/subprocessors") { v => v.text("Subprocessors") }
+            }
+        }
+    }
+}
+
+/// Minimal, safe Markdown-to-HTML renderer for Nightmail's trusted repo legal docs (headings, lists, tables, paragraphs, inline code/bold).
+priv fn render_inline_md(line: str) -> str {
+    let esc = web.escape_html(line)
+    // Toggle `code` and **bold** spans safely on already-escaped text.
+    let out = std.bytes.Bytes.with_capacity(esc.len() + 32u64)
+    let i: u64 = 0u64
+    let in_code = false
+    let in_bold = false
+    while i < esc.len() {
+        let b = esc.byte(i)
+        if b == '`' {
+            out.push_str(if in_code { "</code>" } else { "<code>" })
+            in_code = !in_code
+            i += 1u64
+        } else if !in_code && b == '*' && i + 1u64 < esc.len() && esc.byte(i + 1u64) == '*' {
+            out.push_str(if in_bold { "</strong>" } else { "<strong>" })
+            in_bold = !in_bold
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    if in_code { out.push_str("</code>") }
+    if in_bold { out.push_str("</strong>") }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn md_to_html(src: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len() + 512u64)
+    let lines = src.lines()
+    let in_ul = false
+    let in_tbl = false
+    let tbl_head_done = false
+    let para = ""
+    for i in 0..lines.len() {
+        let raw = lines[i].trim()
+        if raw.is_empty() {
+            if !para.is_empty() { out.push_str("<p>${render_inline_md(para)}</p>"); para = "" }
+            if in_ul { out.push_str("</ul>"); in_ul = false }
+            if in_tbl { out.push_str("</tbody></table>"); in_tbl = false; tbl_head_done = false }
+            continue
+        }
+        if raw.starts_with("|") && raw.ends_with("|") {
+            if !para.is_empty() { out.push_str("<p>${render_inline_md(para)}</p>"); para = "" }
+            if in_ul { out.push_str("</ul>"); in_ul = false }
+            if raw.contains("---") { tbl_head_done = true; continue }
+            let inner = raw[1u64..(raw.len() - 1u64)].clone()
+            let cells = inner.split("|")
+            if !in_tbl {
+                out.push_str("<table><thead><tr>")
+                for c in 0..cells.len() { out.push_str("<th>${render_inline_md(cells[c].trim())}</th>") }
+                out.push_str("</tr></thead><tbody>")
+                in_tbl = true
+            } else {
+                out.push_str("<tr>")
+                for c in 0..cells.len() { out.push_str("<td>${render_inline_md(cells[c].trim())}</td>") }
+                out.push_str("</tr>")
+            }
+            continue
+        }
+        if in_tbl { out.push_str("</tbody></table>"); in_tbl = false; tbl_head_done = false }
+        if raw.starts_with("### ") {
+            if !para.is_empty() { out.push_str("<p>${render_inline_md(para)}</p>"); para = "" }
+            if in_ul { out.push_str("</ul>"); in_ul = false }
+            out.push_str("<h3>${render_inline_md(raw[4u64..raw.len()])}</h3>")
+        } else if raw.starts_with("## ") {
+            if !para.is_empty() { out.push_str("<p>${render_inline_md(para)}</p>"); para = "" }
+            if in_ul { out.push_str("</ul>"); in_ul = false }
+            out.push_str("<h2>${render_inline_md(raw[3u64..raw.len()])}</h2>")
+        } else if raw.starts_with("# ") {
+            if !para.is_empty() { out.push_str("<p>${render_inline_md(para)}</p>"); para = "" }
+            if in_ul { out.push_str("</ul>"); in_ul = false }
+            out.push_str("<h1>${render_inline_md(raw[2u64..raw.len()])}</h1>")
+        } else if raw.starts_with("- ") || raw.starts_with("* ") {
+            if !para.is_empty() { out.push_str("<p>${render_inline_md(para)}</p>"); para = "" }
+            if !in_ul { out.push_str("<ul>"); in_ul = true }
+            out.push_str("<li>${render_inline_md(raw[2u64..raw.len()])}</li>")
+        } else if raw == "---" {
+            if !para.is_empty() { out.push_str("<p>${render_inline_md(para)}</p>"); para = "" }
+        } else {
+            if in_ul { out.push_str("</ul>"); in_ul = false }
+            if para.is_empty() { para = raw } else { para.push(" "); para.push(raw) }
+        }
+    }
+    if !para.is_empty() { out.push_str("<p>${render_inline_md(para)}</p>") }
+    if in_ul { out.push_str("</ul>") }
+    if in_tbl { out.push_str("</tbody></table>") }
+    let _ = tbl_head_done
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn add_legal_pages(mut site: web.build.Site, css_url: str, legal_dir: str) needs { std.sys.Fs } {
+    let docs: [(str, str, str); 4] = [
+        ("terms", "Terms of Service", "terms.md"),
+        ("privacy", "Privacy Policy", "privacy.md"),
+        ("acceptable-use", "Acceptable Use Policy", "acceptable-use.md"),
+        ("subprocessors", "Subprocessors", "subprocessors.md"),
+    ]
+    // Index page (Tier 0: 0 B JS, 0 B WASM)
+    let ih = pub_head("Legal · nightmail", "Nightmail legal documents and policies.", css_url)
+    site.add_page("/legal.html", ih) { v =>
+        pub_chrome(mut v, "legal", true) { v =>
+            v.div(class: "stack stack--lg") { v =>
+                v.h1(class: "pub-h1") { v => v.text("Legal") }
+                v.div(class: "ui-table-wrap") { v =>
+                    v.el("table", class: "ui-table") { v =>
+                        v.el("tbody") { v =>
+                            for i in 0..4u64 {
+                                let (slug, title, _f) = docs[i]
+                                v.el("tr", class: "is-link") { v =>
+                                    v.el("td") { v => v.link("/legal/${slug}", class: "cell-link fw-med") { v => v.text(title) } }
+                                    v.el("td", class: "right faint") { v => v.text("→") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..4u64 {
+        let (slug, title, fname) = docs[i]
+        let md = std.sys.Fs.read_text("${legal_dir}/${fname}") ?? "# ${title}\n"
+        let html = md_to_html(md)
+        let full_t = "${title} · nightmail"
+        let full_d = "Nightmail ${title}."
+        let h = pub_head(full_t, full_d, css_url)
+        site.add_page("/legal/${slug}.html", h) { v =>
+            pub_chrome(mut v, "legal", true) { v =>
+                v.div(class: "stack stack--md") { v =>
+                    v.link("/legal", class: "ui-back") { v => v.text("← Legal") }
+                    v.el("article", class: "prose") { v => v.html(web.Html.trusted(html)) }
+                }
+            }
+        }
+    }
+}
+
+priv fn price_panel(mut v: web.View<()>, id: str, selected: bool, vol: str, cost: str, note: str) {
+    v.div(class: "ui-card ui-card--lg", role: "tabpanel", hidden: !selected) { v =>
+        v.attr("data-bw-panel-group", "vol")
+        v.attr("data-bw-panel-id", id)
+        v.span(class: "muted") { v => v.text("${vol} emails sent / month") }
+        v.div(class: "cluster") { v =>
+            v.span(class: "price-big tnum") { v => v.text(cost) }
+            v.span(class: "muted") { v => v.text("/ month") }
+        }
+        v.p(class: "muted") { v => v.text(note) }
+    }
+}
+
+/// Pricing page (Tier 1: `blood-tap.min.js` only, 0 B WASM). Exact rates from `api/src/billing/rates.ts`.
+pub fn add_pricing_page(mut site: web.build.Site, css_url: str) {
+    let h = pub_head("Pricing · nightmail", "$0.20 per 1,000 emails, sent or received. 5,000 sent and 20,000 received free every month.", css_url)
+    site.add_page("/pricing.html", h) { v =>
+        pub_chrome(mut v, "pricing", false) { v =>
+            v.div(class: "stack stack--xl") { v =>
+                v.div(class: "stack stack--sm") { v =>
+                    v.h1(class: "pub-h1") { v => v.text("One flat rate. No tiers.") }
+                    v.p(class: "pub-lead") { v => v.text("$0.20 per 1,000 emails, sent or received. Pay for what you use with prepaid credit.") }
+                }
+                v.div(class: "grid-3") { v =>
+                    v.div(class: "ui-card ui-card--lg") { v =>
+                        v.span(class: "muted") { v => v.text("Free every month") }
+                        v.span(class: "price-big tnum") { v => v.text("5,000") }
+                        v.span(class: "muted") { v => v.text("sent + 20,000 received") }
+                    }
+                    v.div(class: "ui-card ui-card--lg") { v =>
+                        v.span(class: "muted") { v => v.text("After the free allowance") }
+                        v.span(class: "price-big tnum") { v => v.text("$0.20") }
+                        v.span(class: "muted") { v => v.text("per 1,000 emails") }
+                    }
+                    v.div(class: "ui-card ui-card--lg") { v =>
+                        v.span(class: "muted") { v => v.text("Stored mail after 1 GB") }
+                        v.span(class: "price-big tnum") { v => v.text("$0.25") }
+                        v.span(class: "muted") { v => v.text("per GB-month · AI decisions free") }
+                    }
+                }
+
+                // Tier 1 interactive volume estimator (zero WASM!)
+                v.section(class: "stack stack--md") { v =>
+                    v.div(class: "cluster cluster--between") { v =>
+                        v.h2(class: "ui-section-header__title") { v => v.text("Monthly estimate") }
+                        v.div(class: "ui-tabs", role: "tablist", label: "Monthly volume") { v =>
+                            let tabs: [(str, str, bool); 4] = [
+                                ("5k", "5,000", false),
+                                ("50k", "50,000", true),
+                                ("250k", "250,000", false),
+                                ("1m", "1,000,000", false),
+                            ]
+                            for i in 0..4u64 {
+                                let (id, lbl, sel) = tabs[i]
+                                v.el("button", class: "ui-tab") { v =>
+                                    v.attr("type", "button")
+                                    v.tap(.Tab { group: "vol", panel: id.clone(), selected: sel })
+                                    v.text(lbl)
+                                }
+                            }
+                        }
+                    }
+                    price_panel(mut v, "5k", false, "5,000", "$0", "Covered by the 5,000 free sent emails every month.")
+                    price_panel(mut v, "50k", true, "50,000", "$9", "45,000 billed × $0.20 / 1,000. Unlimited contacts, seats, and domains.")
+                    price_panel(mut v, "250k", false, "250,000", "$49", "245,000 billed × $0.20 / 1,000. No plan lock-in or seat fees.")
+                    price_panel(mut v, "1m", false, "1,000,000", "$199", "995,000 billed × $0.20 / 1,000. Prepaid top-ups from $20, valid 12 months.")
+                }
+
+                v.div(class: "cluster") { v =>
+                    v.link("/overview", class: "ui-btn ui-btn--primary ui-btn--lg") { v => v.text("Start sending") }
+                    v.link("/docs", class: "ui-btn ui-btn--lg") { v => v.text("API docs") }
+                }
+            }
+        }
+    }
+}
+
+priv struct ApiOp {
+    pub method: str
+    pub path: str
+    pub id: str
+    pub summary: str
+}
+
+priv fn parse_openapi_ops(bytes: [u8]) -> Vec<ApiOp> {
+    let out: Vec<ApiOp> = []
+    let root = std.json.Cursor.new(bytes)
+    let .Some(paths) = (root.opt_field("paths") ?? .None) else { return out }
+    let cur = paths
+    while true {
+        let .Some(pf) = (cur.next_field() ?? .None) else { break }
+        let p = pf.key_str() ?? ""
+        if p.is_empty() { continue }
+        let methods: [str; 5] = ["get", "post", "put", "patch", "delete"]
+        let upper: [str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"]
+        for m in 0..5u64 {
+            if (pf.value.opt_field(methods[m]) ?? .None) is .Some(op) {
+                out.push(ApiOp {
+                    method: upper[m].clone(),
+                    path: p.clone(),
+                    id: op.str_or("operationId", "") ?? "",
+                    summary: op.str_or("summary", "") ?? "",
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Docs page (Tier 1: `blood-tap.min.js` only, 0 B WASM) with quickstart tabs + full OpenAPI index.
+pub fn add_docs_page(mut site: web.build.Site, css_url: str, openapi_path: str) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(openapi_path) ?? []
+    let ops = parse_openapi_ops(raw)
+    let h = pub_head("Docs · nightmail", "Nightmail API quickstart, MCP setup, SMTP/IMAP, and full endpoint reference.", css_url)
+    let curl_snip = "curl -X POST https://nightmail.dev/v1/emails/send \\\n  -H \"Authorization: Bearer nm_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"from\":\"hello@example.com\",\"to\":\"you@example.com\",\"subject\":\"Hello\",\"text\":\"Sent from Nightmail.\"}'"
+    let ts_snip = "import { Nightmail } from '@nightmail/sdk'\n\nconst nm = new Nightmail({ apiKey: process.env.NIGHTMAIL_API_KEY })\nawait nm.emails.send({\n  from: 'hello@example.com',\n  to: 'you@example.com',\n  subject: 'Hello',\n  text: 'Sent from Nightmail.',\n})"
+    let mcp_snip = "{\n  \"mcp\": {\n    \"nightmail\": {\n      \"type\": \"remote\",\n      \"url\": \"https://nightmail.dev/mcp\"\n    }\n  }\n}"
+    let smtp_snip = "SMTP_HOST=smtp.nightmail.dev\nSMTP_PORT=465\nSMTP_USER=apikey\nSMTP_PASS=nm_..."
+
+    site.add_page("/docs.html", h) { v =>
+        pub_chrome(mut v, "docs", false) { v =>
+            v.div(class: "docs-grid") { v =>
+                v.nav(class: "docs-toc", label: "On this page") { v =>
+                    v.link("#quickstart") { v => v.text("Quickstart") }
+                    v.link("#auth") { v => v.text("Authentication") }
+                    v.link("#reference") { v => v.text("API reference (${ops.len()})") }
+                    v.link("/openapi.json") { v => v.text("openapi.json ↗") }
+                    v.link("/docs.md") { v => v.text("docs.md ↗") }
+                }
+                v.div(class: "stack stack--xl") { v =>
+                    v.section(id: "quickstart", class: "stack stack--md") { v =>
+                        v.h1(class: "pub-h1") { v => v.text("Documentation") }
+                        v.p(class: "pub-lead") { v => v.text("Send and receive email over HTTP, SMTP/IMAP, or MCP.") }
+                        v.div(class: "ui-tabs", role: "tablist", label: "Language") { v =>
+                            let langs: [(str, str, bool); 4] = [
+                                ("curl", "cURL", true), ("ts", "TypeScript", false),
+                                ("mcp", "MCP", false), ("smtp", "SMTP", false),
+                            ]
+                            for i in 0..4u64 {
+                                let (id, lbl, sel) = langs[i]
+                                v.el("button", class: "ui-tab") { v =>
+                                    v.attr("type", "button")
+                                    v.tap(.Tab { group: "qs", panel: id.clone(), selected: sel })
+                                    v.text(lbl)
+                                }
+                            }
+                        }
+                        code_panel(mut v, "curl", true, curl_snip)
+                        code_panel(mut v, "ts", false, ts_snip)
+                        code_panel(mut v, "mcp", false, mcp_snip)
+                        code_panel(mut v, "smtp", false, smtp_snip)
+                    }
+
+                    v.section(id: "auth", class: "stack stack--sm") { v =>
+                        v.h2(class: "ui-page-header__title") { v => v.text("Authentication") }
+                        v.p(class: "muted") { v => v.text("Pass an API key as Authorization: Bearer nm_... on every /v1/* request. Create and scope keys in the dashboard under API keys.") }
+                    }
+
+                    v.section(id: "reference", class: "stack stack--sm") { v =>
+                        v.h2(class: "ui-page-header__title") { v => v.text("API reference (${ops.len()} operations)") }
+                        v.div(class: "ui-table-wrap") { v =>
+                            for i in 0..ops.len() {
+                                let op = ops[i]
+                                v.div(class: "op-row") { v =>
+                                    let mcls = "op-method op-method--${op.method}"
+                                    v.span(class: mcls) { v => v.text(op.method) }
+                                    v.code(class: "break") { v => v.text(op.path) }
+                                    v.span(class: "muted trunc") { v => v.text(if op.summary.is_empty() { op.id } else { op.summary }) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn code_panel(mut v: web.View<()>, id: str, selected: bool, code: str) {
+    v.div(class: "stack stack--xs", role: "tabpanel", hidden: !selected) { v =>
+        v.attr("data-bw-panel-group", "qs")
+        v.attr("data-bw-panel-id", id)
+        v.pre(class: "ui-pre") { v => v.text(code) }
+        v.div { v => v.el("button", class: "ui-btn ui-btn--sm") { v => v.attr("type", "button"); v.tap(.Copy { text: code.clone(), done: "Copied" }); v.text("Copy") } }
+    }
+}
+
+pub fn add_404_page(mut site: web.build.Site, css_url: str) {
+    let h = pub_head("Not found · nightmail", "Page not found.", css_url, true)
+    site.add_page("/404.html", h) { v =>
+        pub_chrome(mut v, "", true) { v =>
+            v.div(class: "ui-empty") { v =>
+                v.h1(class: "pub-h1") { v => v.text("404") }
+                v.p(class: "muted") { v => v.text("That page does not exist.") }
+                v.link("/overview", class: "ui-btn ui-btn--primary") { v => v.text("Open dashboard") }
+            }
+        }
+    }
+}

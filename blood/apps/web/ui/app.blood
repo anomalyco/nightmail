@@ -1,0 +1,57 @@
+/// Root `blood-web` v4 `App` for Nightmail's dashboard.
+namespace nm.ui
+
+pub fn app() -> web.App<State, Msg, Props> {
+    web.App.from("nightmail", init, draw, on).on_mount(on_mount).listen(listen)
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    if s.route is .Home {
+        draw_home(s, mut v)
+        return
+    }
+    if s.signed_out {
+        draw_sign_in(s, mut v)
+        return
+    }
+    if s.route is .Onboarding {
+        draw_onboarding(s, mut v)
+        return
+    }
+    if s.route is .Connect(_) {
+        draw_connect(s, mut v)
+        return
+    }
+    draw_shell(s, mut v) { v =>
+        match s.route {
+            .Overview => draw_overview(s, mut v),
+            .Logs => draw_logs(s, mut v),
+            .LogDetail(id) => draw_log_detail(s, id, mut v),
+            .Domains => draw_domains(s, mut v),
+            .DomainDetail(id) => draw_domain_detail(s, id, mut v),
+            .ApiKeys => draw_api_keys(s, mut v),
+            .SmtpImap => draw_smtp_imap(s, mut v),
+            .Receiving(tab) => draw_receiving(s, tab, mut v),
+            .AddressDetail(id) => draw_address_detail(s, id, mut v),
+            .InboxDetail(id) => draw_inbox_detail(s, id, mut v),
+            .RuleDetail(key) => draw_rule_detail(s, key, mut v),
+            .Senders => draw_senders(s, mut v),
+            .Flows | .FlowDetail(_) => draw_flows(s, mut v),
+            .Audience(tab) => draw_audience(s, tab, mut v),
+            .ContactDetail(id) => draw_contact_detail(s, id, mut v),
+            .Campaigns => draw_campaigns(s, mut v),
+            .CampaignNew => draw_campaign_editor(s, "", mut v),
+            .CampaignEdit(id) => draw_campaign_editor(s, id, mut v),
+            .CampaignReview(id) => draw_campaign_review(s, id, mut v),
+            .Templates => draw_templates(s, mut v),
+            .Newsletters | .NewsletterDetail(_) => draw_newsletters(s, mut v),
+            .Settings(sec) => draw_settings(s, sec, mut v),
+            .WebhookDetail(id) => draw_webhook_detail(s, id, mut v),
+            .Support => draw_support_inbox(s, mut v),
+            .Operator(view) => draw_operator(s, view, mut v),
+            .Glass => draw_glass(s, mut v),
+            .DesignSheet => draw_design_sheet(s, mut v),
+            _ => draw_not_found(mut v),
+        }
+    }
+}

@@ -1,0 +1,241 @@
+/// Wave 2: Audience (Contacts, Lists, Segments, Topics, Suppressions, CSV paste import, Contact detail).
+namespace nm.ui
+
+pub fn draw_audience(s: State, tab: str, mut v: web.View<Msg>) {
+    page_header(mut v, "Audience") { v =>
+        if tab == "lists" { btn(mut v, "a-ls", "Create list", .OpenModal(.CreateList), "ui-btn--primary") }
+        else if tab == "segments" { btn(mut v, "a-sg", "Create segment", .OpenModal(.CreateSegment), "ui-btn--primary") }
+        else if tab == "topics" { btn(mut v, "a-tp", "Create topic", .OpenModal(.CreateTopic), "ui-btn--primary") }
+        else if tab == "suppressions" { btn(mut v, "a-sp", "Add suppression", .OpenModal(.AddSuppression), "ui-btn--primary") }
+        else {
+            btn_icon_text(mut v, "a-imp", "upload", "Import CSV", .OpenModal(.ImportCsv))
+            btn(mut v, "a-ct", "Add contact", .OpenModal(.CreateContact), "ui-btn--primary")
+        }
+    }
+
+    v.div(class: "split-nav") { v =>
+        v.nav(class: "subnav", label: "Audience sections") { v =>
+            sub_link(mut v, "/audience", "Contacts", tab == "contacts" || tab.is_empty(), s.contacts.len())
+            sub_link(mut v, "/audience/lists", "Lists", tab == "lists", s.lists.len())
+            sub_link(mut v, "/audience/segments", "Segments", tab == "segments", s.segments.len())
+            sub_link(mut v, "/audience/topics", "Topics", tab == "topics", s.topics.len())
+            sub_link(mut v, "/audience/suppressions", "Suppressions", tab == "suppressions", s.suppressions.len())
+        }
+        v.div(class: "stack") { v =>
+            if tab == "lists" { draw_lists(s, mut v) }
+            else if tab == "segments" { draw_segments(s, mut v) }
+            else if tab == "topics" { draw_topics(s, mut v) }
+            else if tab == "suppressions" { draw_suppressions(s, mut v) }
+            else { draw_contacts(s, mut v) }
+        }
+    }
+}
+
+priv fn draw_contacts(s: State, mut v: web.View<Msg>) {
+    v.div(class: "ui-search") { v =>
+        v.attr("style", "max-width:320px")
+        ic(mut v, "search", "sm")
+        v.field("aud-search", "Search contacts", s.aud_search, kind: .Search, class: "ui-input", placeholder: "Search contacts") { move q => .AudSearch(move q) }
+        kbd(mut v, "/")
+    }
+    if s.aud_st is .Loading && s.contacts.is_empty() {
+        table_skeleton(mut v, [("Contact", ""), ("Consent", "140px"), ("Lists", "80px"), ("Added", "130px"), ("", "44px")], 6u64, true)
+        return
+    }
+    if s.contacts.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No contacts yet", "Add a contact or paste a CSV to import.") }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table ui-table--two-line") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Contact") }
+                    v.el("th") { v => v.attr("style", "width:140px"); v.text("Consent") }
+                    v.el("th") { v => v.attr("style", "width:80px"); v.text("Lists") }
+                    v.el("th") { v => v.attr("style", "width:130px"); v.text("Added") }
+                    v.el("th") { v => v.attr("style", "width:44px") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.contacts.len() {
+                    let c = s.contacts[i]
+                    let cid = c.id.clone()
+                    let cem = c.email.clone()
+                    let href = "/audience/contacts/${url_encode(cid)}"
+                    v.el("tr", key: cid, class: "is-link") { v =>
+                        v.on_click(.Go(href.clone()))
+                        v.el("td") { v =>
+                            v.attr("data-slot", "title")
+                            v.div(class: "cell-stack") { v =>
+                                v.link(href, class: "cell-link") { v => private_addr(mut v, cem, s.privacy) }
+                                if !c.name.is_empty() { v.span(class: "cell-sub") { v => v.text(c.name) } }
+                            }
+                        }
+                        v.el("td") { v =>
+                            v.attr("data-slot", "badge")
+                            if c.suppressed { status_badge(mut v, "suppressed") }
+                            else { status_badge(mut v, c.consent) }
+                        }
+                        v.el("td", class: "tnum") { v => v.attr("data-slot", "value"); v.text("${c.list_count}") }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_date(c.created_at)) }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            row_menu(mut v, s.open_menu, "ct:${cid}", "Contact actions") { v =>
+                                menu_item(mut v, "ctd-${cid}", "trash", "Delete", .OpenModal(.ConfirmDelete("contact", cid.clone(), cem.clone())), true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_contact_detail(s: State, id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/audience", "Contacts")
+    let found: Option<Contact> = .None
+    for i in 0..s.contacts.len() {
+        if s.contacts[i].id == id { found = .Some(s.contacts[i].clone()); break }
+    }
+    let .Some(c) = found else { empty_state(mut v, "Contact not found"); return }
+    page_header(mut v, if c.name.is_empty() { c.email.clone() } else { c.name.clone() }) { v =>
+        btn(mut v, "ct-sub", "Mark subscribed", .SetConsent(c.id.clone(), "subscribed"))
+        btn(mut v, "ct-unsub", "Unsubscribe", .SetConsent(c.id.clone(), "unsubscribed"))
+        btn(mut v, "ct-del", "Delete", .OpenModal(.ConfirmDelete("contact", c.id.clone(), c.email.clone())), "ui-btn--danger")
+    }
+    v.div(class: "ui-card ui-card--lg") { v =>
+        v.el("dl", class: "ui-dl") { v =>
+            v.el("dt") { v => v.text("Email") }
+            v.el("dd") { v => private_addr(mut v, c.email, s.privacy, true) }
+            v.el("dt") { v => v.text("Consent") }
+            v.el("dd") { v => status_badge(mut v, if c.suppressed { "suppressed" } else { c.consent }) }
+            v.el("dt") { v => v.text("Added") }
+            v.el("dd") { v => v.text(fmt_date(c.created_at)) }
+            v.el("dt") { v => v.text("ID") }
+            v.el("dd", class: "mono") { v => v.text(c.id) }
+        }
+    }
+}
+
+priv fn draw_lists(s: State, mut v: web.View<Msg>) {
+    if s.lists.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No lists yet") }; return }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("List") }
+                    v.el("th", class: "right") { v => v.attr("style", "width:100px"); v.text("Total") }
+                    v.el("th", class: "right") { v => v.attr("style", "width:110px"); v.text("Subscribed") }
+                    v.el("th") { v => v.attr("style", "width:44px") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.lists.len() {
+                    let l = s.lists[i]
+                    let lid = l.id.clone(); let lnm = l.name.clone()
+                    v.el("tr", key: lid) { v =>
+                        v.el("td") { v => v.attr("data-slot", "title"); v.text(lnm) }
+                        v.el("td", class: "right tnum") { v => v.attr("data-slot", "meta"); v.text(fmt_u64(l.total)) }
+                        v.el("td", class: "right tnum") { v => v.attr("data-slot", "value"); v.text(fmt_u64(l.subscribed)) }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            row_menu(mut v, s.open_menu, "ls:${lid}", "List actions") { v =>
+                                menu_item(mut v, "lsd-${lid}", "trash", "Delete", .OpenModal(.ConfirmDelete("list", lid.clone(), lnm.clone())), true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_segments(s: State, mut v: web.View<Msg>) {
+    if s.segments.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No segments yet") }; return }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Segment") }
+                    v.el("th") { v => v.text("Rule") }
+                    v.el("th") { v => v.attr("style", "width:44px") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.segments.len() {
+                    let sg = s.segments[i]
+                    let sid = sg.id.clone(); let snm = sg.name.clone()
+                    v.el("tr", key: sid) { v =>
+                        v.el("td") { v => v.attr("data-slot", "title"); v.text(snm) }
+                        v.el("td", class: "mono muted") { v => v.attr("data-slot", "sub"); v.text(sg.summary) }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            row_menu(mut v, s.open_menu, "sg:${sid}", "Segment actions") { v =>
+                                menu_item(mut v, "sgd-${sid}", "trash", "Delete", .OpenModal(.ConfirmDelete("segment", sid.clone(), snm.clone())), true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_topics(s: State, mut v: web.View<Msg>) {
+    if s.topics.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No topics yet") }; return }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Topic") }
+                    v.el("th") { v => v.text("Description") }
+                    v.el("th") { v => v.attr("style", "width:120px"); v.text("Default") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.topics.len() {
+                    let t = s.topics[i]
+                    v.el("tr", key: t.id) { v =>
+                        v.el("td") { v => v.attr("data-slot", "title"); v.text(t.name) }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "sub"); v.text(if t.description.is_empty() { "—" } else { t.description }) }
+                        v.el("td") { v => v.attr("data-slot", "badge"); badge(mut v, if t.default_on { "Opt-out" } else { "Opt-in" }) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_suppressions(s: State, mut v: web.View<Msg>) {
+    if s.suppressions.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No suppressed addresses") }; return }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Address") }
+                    v.el("th") { v => v.attr("style", "width:140px"); v.text("Reason") }
+                    v.el("th") { v => v.attr("style", "width:130px"); v.text("Added") }
+                    v.el("th") { v => v.attr("style", "width:44px") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.suppressions.len() {
+                    let sp = s.suppressions[i]
+                    let em = sp.email.clone()
+                    v.el("tr", key: em) { v =>
+                        v.el("td") { v => v.attr("data-slot", "title"); private_addr(mut v, em, s.privacy, true) }
+                        v.el("td") { v => v.attr("data-slot", "badge"); badge(mut v, fmt_label(sp.reason), "danger") }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_date(sp.created_at)) }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            row_menu(mut v, s.open_menu, "sp:${em}", "Suppression actions") { v =>
+                                menu_item(mut v, "spd-${em}", "trash", "Remove", .OpenModal(.ConfirmDelete("suppression", em.clone(), em.clone())), true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

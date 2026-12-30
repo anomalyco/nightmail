@@ -1,0 +1,56 @@
+/* Nightmail public pages (Tier 0 legal/404, Tier 1 pricing/docs) — flat OpenCode Console style, 0 B WASM. */
+.nm-wordmark { display: inline-block; flex: none; --logo-cap: 12px; width: calc(var(--logo-cap) * 10.72); height: var(--logo-cap); background-color: var(--color-logo); -webkit-mask: url("/brand/nightmail-wordmark-128-light.svg") center / contain no-repeat; mask: url("/brand/nightmail-wordmark-128-light.svg") center / contain no-repeat; }
+.pub-shell { min-height: 100dvh; display: flex; flex-direction: column; background: var(--color-surface); color: var(--color-text); }
+.pub-head {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-16);
+  height: 56px; padding: 0 max(var(--space-24), calc((100% - 1120px) / 2));
+  border-bottom: 1px solid var(--color-border-muted);
+}
+.pub-nav { display: flex; align-items: center; gap: var(--space-16); font-size: var(--text-md); color: var(--color-muted); }
+.pub-nav a[aria-current='page'] { color: var(--color-text); font-weight: var(--font-weight-medium); }
+@media (hover: hover) and (pointer: fine) { .pub-nav a:hover { color: var(--color-text); } }
+.pub-main {
+  flex: 1; width: 100%; max-width: 1120px; margin: 0 auto;
+  padding: var(--space-48) var(--space-24) var(--space-64);
+}
+.pub-main--narrow { max-width: 740px; }
+.pub-foot {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-12);
+  padding: var(--space-20) max(var(--space-24), calc((100% - 1120px) / 2));
+  border-top: 1px solid var(--color-border-muted);
+  color: var(--color-muted); font-size: 12px;
+}
+.pub-h1 { font-size: 28px; line-height: 34px; font-weight: var(--font-weight-medium); letter-spacing: -0.02em; }
+.pub-lead { font-size: 15px; line-height: 22px; color: var(--color-muted); max-width: 580px; }
+
+.prose { display: flex; flex-direction: column; gap: var(--space-12); line-height: 1.65; font-size: 14px; }
+.prose h1 { font-size: 26px; line-height: 32px; font-weight: var(--font-weight-medium); margin-bottom: var(--space-8); }
+.prose h2 { font-size: 17px; line-height: 24px; font-weight: var(--font-weight-medium); margin-top: var(--space-24); padding-top: var(--space-16); border-top: 1px solid var(--color-border-muted); }
+.prose h3 { font-size: 14px; line-height: 20px; font-weight: var(--font-weight-medium); margin-top: var(--space-12); }
+.prose ul, .prose ol { padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
+.prose a { text-decoration: underline; text-underline-offset: 3px; }
+.prose code { padding: 1px 5px; border-radius: 3px; background: var(--color-layer-2); }
+.prose table { width: 100%; border-collapse: collapse; margin: var(--space-8) 0; font-size: 13px; }
+.prose th, .prose td { padding: var(--space-8) var(--space-10, 10px); border: 1px solid var(--color-border); text-align: left; vertical-align: top; }
+.prose th { background: var(--color-layer-1); font-weight: var(--font-weight-medium); }
+
+.docs-grid { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: var(--space-48); align-items: start; }
+.docs-toc { position: sticky; top: var(--space-24); display: flex; flex-direction: column; gap: 2px; max-height: calc(100dvh - 48px); overflow-y: auto; }
+.docs-toc a { padding: 4px 8px; border-radius: var(--radius-xs); color: var(--color-muted); font-size: 12px; }
+@media (hover: hover) and (pointer: fine) { .docs-toc a:hover { background: var(--color-hover); color: var(--color-text); } }
+.op-row { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; gap: var(--space-12); align-items: center; padding: var(--space-8) var(--space-12); border-bottom: 1px solid var(--color-border-muted); font-size: 12px; }
+.op-row:last-child { border-bottom: 0; }
+.op-method { font-family: var(--font-code); font-size: 11px; font-weight: 700; }
+.op-method--GET { color: var(--color-success); }
+.op-method--POST { color: var(--color-info); }
+.op-method--PATCH, .op-method--PUT { color: var(--color-warning); }
+.op-method--DELETE { color: var(--color-danger); }
+.price-big { font-size: 36px; line-height: 1.1; font-weight: var(--font-weight-regular); letter-spacing: -0.025em; }
+@media (max-width: 800px) {
+  .docs-grid { grid-template-columns: minmax(0, 1fr); }
+  .docs-toc { position: static; max-height: none; flex-direction: row; flex-wrap: wrap; }
+  .op-row { grid-template-columns: 56px minmax(0, 1fr); }
+  .op-row > :last-child { grid-column: 1 / -1; color: var(--color-muted); }
+  .pub-head { padding: 0 var(--space-16); }
+  .pub-nav { gap: var(--space-12); }
+}

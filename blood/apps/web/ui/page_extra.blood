@@ -1,0 +1,227 @@
+/// Wave 2: Home, Connect (device-code approval), Support inbox, Operator, Glass, Design sheet, NotFound.
+namespace nm.ui
+
+pub fn draw_home(s: State, mut v: web.View<Msg>) {
+    v.div(class: "solo-shell") { v =>
+        v.header(class: "solo-bar") { v =>
+            wordmark(mut v, "/")
+            v.div(class: "cluster cluster--md") { v =>
+                v.link("/pricing", class: "muted") { v => v.attr("data-native", ""); v.text("Pricing") }
+                v.link("/docs", class: "muted") { v => v.attr("data-native", ""); v.text("Docs") }
+                theme_toggle_btn(mut v, false)
+                btn_link(mut v, "/overview", if s.signed_out { "Sign in" } else { "Open dashboard" }, "ui-btn--primary")
+            }
+        }
+        v.main(class: "solo-main") { v =>
+            v.div(class: "solo-col solo-col--wide") { v =>
+                v.div(class: "stack stack--md") { v =>
+                    v.h1(class: "solo-title") { v => v.attr("style", "font-size:32px;line-height:38px"); v.text("Email infrastructure for apps and agents.") }
+                    v.p(class: "muted") { v => v.attr("style", "font-size:15px;line-height:22px"); v.text("$0.20 per 1,000 emails, sent or received via API. Free every month: 5,000 sent and 20,000 received.") }
+                }
+                v.div(class: "cluster") { v =>
+                    btn_link(mut v, "/overview", if s.signed_out { "Get started" } else { "Open dashboard" }, "ui-btn--primary ui-btn--lg")
+                    btn_link(mut v, "/docs", "Read docs", "ui-btn--lg", true)
+                }
+                v.pre(class: "ui-pre") { v =>
+                    v.text("curl -X POST https://nightmail.dev/v1/emails/send \\\n  -H \"Authorization: Bearer nm_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"from\":\"hello@example.com\",\"to\":\"you@example.com\",\"subject\":\"Hi\",\"text\":\"Sent.\"}'")
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_connect(s: State, mut v: web.View<Msg>) {
+    v.div(class: "solo-shell") { v =>
+        v.header(class: "solo-bar") { v =>
+            wordmark(mut v, "/overview")
+            theme_toggle_btn(mut v, false)
+        }
+        v.main(class: "solo-main") { v =>
+            v.div(class: "solo-col") { v =>
+                if !s.device_done.is_empty() {
+                    v.h1(class: "solo-title") { v =>
+                        v.text(if s.device_done == "approved" { "Agent connected" } else { "Request denied" })
+                    }
+                    v.p(class: "muted") { v => v.text("You can return to your coding agent or open the dashboard.") }
+                    btn_link(mut v, "/overview", "Open dashboard", "ui-btn--primary")
+                } else if s.device_st is .Ready && s.device_req.status == "pending" {
+                    v.h1(class: "solo-title") { v => v.text("Connect an agent?") }
+                    v.p(class: "muted") { v => v.text("Approve only an agent you started just now showing this code.") }
+                    v.el("dl", class: "ui-dl") { v =>
+                        v.el("dt") { v => v.text("Code") }
+                        v.el("dd") { v => v.code { v => v.text(s.device_req.user_code) } }
+                        v.el("dt") { v => v.text("Agent") }
+                        v.el("dd") { v => v.text(if s.device_req.client_name.is_empty() { "Unnamed" } else { s.device_req.client_name }) }
+                        v.el("dt") { v => v.text("Workspace") }
+                        v.el("dd") { v => v.text(s.me.workspace_name()) }
+                    }
+                    v.div(class: "cluster") { v =>
+                        btn(mut v, "dev-ok", "Approve", .DeviceDecide("approve"), "ui-btn--primary")
+                        btn(mut v, "dev-no", "Deny", .DeviceDecide("deny"), "ui-btn--danger")
+                    }
+                } else {
+                    v.h1(class: "solo-title") { v => v.text("Connect an agent") }
+                    v.p(class: "muted") { v => v.text("Type the eight-letter code your coding agent shows.") }
+                    field_input(mut v, "dev-code", "Code", s.device_code, "BCDF-GHJK", .Text, "") { move x => .DeviceCode(move x) }
+                    if !s.device_err.is_empty() { v.p(class: "ui-field__error") { v => v.text(s.device_err) } }
+                    if s.device_st is .Ready && s.device_req.status != "pending" {
+                        alert_box(mut v, "warn", "Code is ${s.device_req.status}")
+                    }
+                    btn(mut v, "dev-go", if s.device_st is .Loading { "Checking…" } else { "Continue" }, .DeviceLookup, "ui-btn--primary")
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_support_inbox(s: State, mut v: web.View<Msg>) {
+    page_header_plain(mut v, "Support")
+    if s.support_st is .Loading {
+        table_skeleton(mut v, [("Conversation", ""), ("Status", "110px"), ("Channel", "100px"), ("Updated", "140px")], 4u64)
+    } else if s.support_st is .Failed {
+        alert_box(mut v, "warn", "Support inbox unavailable", s.support_err)
+    } else if s.support_convs.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No open conversations") }
+    } else {
+        v.div(class: "ui-table-wrap") { v =>
+            v.el("table", class: "ui-table") { v =>
+                v.el("thead") { v =>
+                    v.el("tr") { v =>
+                        v.el("th") { v => v.text("Conversation") }
+                        v.el("th") { v => v.attr("style", "width:110px"); v.text("Status") }
+                        v.el("th") { v => v.attr("style", "width:100px"); v.text("Channel") }
+                        v.el("th") { v => v.attr("style", "width:140px"); v.text("Updated") }
+                    }
+                }
+                v.el("tbody") { v =>
+                    for i in 0..s.support_convs.len() {
+                        let c = s.support_convs[i]
+                        v.el("tr", key: c.id) { v =>
+                            v.el("td") { v => v.attr("data-slot", "title"); v.text(c.subject) }
+                            v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, c.status) }
+                            v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_label(c.channel)) }
+                            v.el("td", class: "muted") { v => v.attr("data-slot", "value"); v.text(fmt_datetime(c.updated_at)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_operator(s: State, view: str, mut v: web.View<Msg>) {
+    page_header(mut v, if view == "health" { "Health" } else { "Operator" }) { v =>
+        btn_link(mut v, "/operator", "Review queue", if view == "queue" { "" } else { "ui-btn--ghost" })
+        btn_link(mut v, "/operator?view=health", "Health", if view == "health" { "" } else { "ui-btn--ghost" })
+    }
+    if view == "health" {
+        if s.op_st is .Loading { skel(mut v, 240u64, 16u64) }
+        else { v.pre(class: "ui-pre") { v => v.text(if s.op_health_raw.is_empty() { "OK" } else { s.op_health_raw }) } }
+        return
+    }
+    if s.op_st is .Loading && s.op_workspaces.is_empty() {
+        table_skeleton(mut v, [("Workspace", "180px"), ("Standing", "110px"), ("Score", "80px"), ("Limit", "110px"), ("Reason", "")], 4u64)
+        return
+    }
+    if s.op_workspaces.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "Queue is clear") }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.attr("style", "width:180px"); v.text("Workspace") }
+                    v.el("th") { v => v.attr("style", "width:110px"); v.text("Standing") }
+                    v.el("th") { v => v.attr("style", "width:80px"); v.text("Score") }
+                    v.el("th") { v => v.attr("style", "width:110px"); v.text("Limit") }
+                    v.el("th") { v => v.text("Reason") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.op_workspaces.len() {
+                    let w = s.op_workspaces[i]
+                    v.el("tr", key: w.id) { v =>
+                        v.el("td") { v => v.attr("data-slot", "title"); v.text(w.name) }
+                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, w.step) }
+                        v.el("td", class: "tnum") { v =>
+                            v.attr("data-slot", "value")
+                            v.text(match w.score { .Some(sc) => fmt_f1(sc), .None => "—" })
+                        }
+                        v.el("td", class: "tnum") { v =>
+                            v.attr("data-slot", "meta")
+                            v.text(match w.daily_limit { .Some(l) => fmt_u64(l), .None => "—" })
+                        }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "sub"); v.text(w.reason) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_glass(s: State, mut v: web.View<Msg>) {
+    page_header_plain(mut v, "Glass")
+    let g = s.glass
+    v.div(class: "stack stack--lg") { v =>
+        v.div(class: "grid-4") { v =>
+            stat_card(mut v, "Signed up", "${fmt_u64(g.signed_up)} / ${fmt_u64(g.places_limit)}")
+            stat_card(mut v, "This week", fmt_u64(g.week_signups))
+            stat_card(mut v, "Held", fmt_u64(g.held))
+            stat_card(mut v, "Waitlist", fmt_u64(g.waiting))
+        }
+        v.div(class: "ui-card ui-card--lg") { v =>
+            section_header(mut v, "30-day activation funnel", false) { _v => }
+            let base = if g.funnel_signed_up == 0u64 { 1u64 } else { g.funnel_signed_up }
+            funnel_row(mut v, "Signed up", g.funnel_signed_up, base)
+            funnel_row(mut v, "Domain added", g.funnel_domain, base)
+            funnel_row(mut v, "Domain verified", g.funnel_verified, base)
+            funnel_row(mut v, "Key created", g.funnel_key, base)
+            funnel_row(mut v, "First send", g.funnel_send, base)
+        }
+    }
+}
+
+priv fn funnel_row(mut v: web.View<Msg>, label: str, val: u64, base: u64) {
+    v.div(class: "score-factor") { v =>
+        v.span { v => v.text(label) }
+        meter(mut v, val, base, "")
+        v.span(class: "right tnum") { v => v.text(fmt_u64(val)) }
+        v.span(class: "right faint tnum") { v => v.text(fmt_rate(val, base)) }
+    }
+}
+
+pub fn draw_design_sheet(s: State, mut v: web.View<Msg>) {
+    page_header_plain(mut v, "Design sheet")
+    v.div(class: "stack stack--lg") { v =>
+        v.div(class: "cluster") { v =>
+            btn(mut v, "ds-1", "Primary", .Noop, "ui-btn--primary")
+            btn(mut v, "ds-2", "Secondary", .Noop)
+            btn(mut v, "ds-3", "Ghost", .Noop, "ui-btn--ghost")
+            btn(mut v, "ds-4", "Danger", .Noop, "ui-btn--danger")
+            copy_btn(mut v, "nightmail", "Copy", false)
+            kbd(mut v, "⌘K")
+        }
+        v.div(class: "cluster cluster--md") { v =>
+            status_badge(mut v, "delivered")
+            status_badge(mut v, "bounced")
+            status_badge(mut v, "complained")
+            status_badge(mut v, "scheduled")
+            badge(mut v, "Verified", "ok")
+            badge(mut v, "Notice", "warn")
+            badge(mut v, "Revoked", "danger")
+        }
+        v.div(class: "cluster") { v =>
+            v.span(class: "muted") { v => v.text("PrivateAddress:") }
+            private_addr(mut v, "alex@example.com", s.privacy, true)
+            switch_btn(mut v, "ds-priv", "Privacy", s.privacy, .TogglePrivacy)
+        }
+    }
+}
+
+pub fn draw_not_found(mut v: web.View<Msg>) {
+    v.div(class: "ui-empty") { v =>
+        v.h1(class: "ui-page-header__title") { v => v.text("Page not found") }
+        btn_link(mut v, "/overview", "Return to overview")
+    }
+}

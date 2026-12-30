@@ -1,0 +1,268 @@
+/// Wave 1: Logs (facet rail, All/Sent/Received, 24h/7d/30d, search, CSV export, pagination)
+/// and Email Detail (sent & received: headers, events timeline, sandboxed preview/text/HTML/raw).
+namespace nm.ui
+
+priv fn facet_btn(mut v: web.View<Msg>, key: str, label: str, tone: str, count: u64, active: bool, loaded: bool, move msg: Msg) {
+    let cls = if loaded && count == 0u64 && !active { "facet-row facet-row--zero" } else { "facet-row" }
+    v.el("button", key: key, class: cls) { v =>
+        v.attr("type", "button")
+        v.aria(.Pressed(active))
+        v.on_click(msg.clone())
+        v.span(class: "cluster cluster--xs") { v =>
+            if !tone.is_empty() { dot(mut v, tone) }
+            v.text(label)
+        }
+        v.span(class: "facet-row__count tnum") { v =>
+            if loaded { v.text(fmt_u64(count)) } else { v.text("—") }
+        }
+    }
+}
+
+pub fn draw_logs(s: State, mut v: web.View<Msg>) {
+    page_header(mut v, "Logs") { v =>
+        seg_tabs(mut v, "Time range", s.logs_range, [("24h", "24h"), ("7d", "7d"), ("30d", "30d")]) { r => .LogsRange(r.clone()) }
+        btn_icon_text(mut v, "logs-exp", "download", "Export", .OpenModal(.ExportCsv))
+    }
+
+    let f = s.logs_facets
+    v.div(class: "logs-layout") { v =>
+        v.aside(class: "logs-facets", label: "Filters") { v =>
+            v.div(class: "facet-group") { v =>
+                v.div(class: "facet-title") { v => v.text("Status") }
+                facet_btn(mut v, "fs-del", "Delivered", "ok", f.delivered, s.logs_status == "delivered", f.loaded, .LogsStatus("delivered"))
+                facet_btn(mut v, "fs-bnc", "Bounced", "warn", f.bounced, s.logs_status == "bounced", f.loaded, .LogsStatus("bounced"))
+                facet_btn(mut v, "fs-cmp", "Complained", "danger", f.complained, s.logs_status == "complained", f.loaded, .LogsStatus("complained"))
+                facet_btn(mut v, "fs-dly", "Delayed", "warn", f.delayed, s.logs_status == "delivery_delayed", f.loaded, .LogsStatus("delivery_delayed"))
+                facet_btn(mut v, "fs-rej", "Rejected", "danger", f.rejected, s.logs_status == "rejected", f.loaded, .LogsStatus("rejected"))
+                facet_btn(mut v, "fs-sch", "Scheduled", "warn", f.scheduled, s.logs_status == "scheduled", f.loaded, .LogsStatus("scheduled"))
+                if s.logs_more_facets {
+                    facet_btn(mut v, "fs-fld", "Failed", "danger", f.failed, s.logs_status == "failed", f.loaded, .LogsStatus("failed"))
+                    facet_btn(mut v, "fs-que", "Queued", "info", f.queued, s.logs_status == "queued", f.loaded, .LogsStatus("queued"))
+                } else {
+                    v.el("button", key: "fs-more", class: "facet-row facet-row--zero") { v =>
+                        v.attr("type", "button")
+                        v.on_click(.LogsToggleMoreFacets)
+                        v.span(class: "cluster cluster--xs") { v => v.text("More"); ic(mut v, "chevron-down", "xs") }
+                        v.span(class: "facet-row__count tnum") { v => if f.loaded { v.text(fmt_u64(f.failed + f.queued)) } else { v.text("0") } }
+                    }
+                }
+            }
+            v.div(class: "facet-group") { v =>
+                v.div(class: "facet-title") { v => v.text("Stream") }
+                facet_btn(mut v, "fk-tx", "Transactional", "", f.transactional, s.logs_stream == "transactional", f.loaded, .LogsStream("transactional"))
+                facet_btn(mut v, "fk-mk", "Marketing", "", f.marketing, s.logs_stream == "marketing", f.loaded, .LogsStream("marketing"))
+            }
+        }
+
+        v.div(class: "stack stack--xs") { v =>
+            v.div(class: "logs-toolbar") { v =>
+                seg_tabs(mut v, "Direction", s.logs_dir, [("", "All"), ("sent", "Sent"), ("received", "Received")]) { d => .LogsDir(d.clone()) }
+                v.div(class: "ui-search") { v =>
+                    ic(mut v, "search", "sm")
+                    v.field("logs-search", "Search logs", s.logs_search, kind: .Search, class: "ui-input", placeholder: "Search logs") { move q => .LogsSearch(move q) }
+                    kbd(mut v, "/")
+                }
+                if !s.logs_status.is_empty() {
+                    btn(mut v, "clr-st", "${status_label(s.logs_status)} ×", .LogsStatus(s.logs_status.clone()), "ui-btn--sm")
+                }
+                if !s.logs_stream.is_empty() {
+                    btn(mut v, "clr-fk", "${fmt_label(s.logs_stream)} ×", .LogsStream(s.logs_stream.clone()), "ui-btn--sm")
+                }
+            }
+
+            if s.logs_st is .Loading && s.logs.is_empty() {
+                table_skeleton(mut v, [("Time · UTC", "140px"), ("", "56px"), ("Status", "118px"), ("From", "128px"), ("To", "128px"), ("Subject", ""), ("", "40px")], 10u64)
+            } else if s.logs_st is .Failed {
+                error_state(mut v, s.logs_err)
+            } else if s.logs.is_empty() {
+                v.div(class: "ui-table-wrap") { v =>
+                    empty_state(mut v, "No matching emails", "Try a wider time range or clear your filters.")
+                }
+            } else {
+                v.div(class: "ui-table-wrap") { v =>
+                    v.el("table", class: "ui-table") { v =>
+                        v.el("thead") { v =>
+                            v.el("tr") { v =>
+                                v.el("th") { v => v.attr("style", "width:140px"); v.text("Time · UTC") }
+                                v.el("th") { v => v.attr("style", "width:56px") }
+                                v.el("th") { v => v.attr("style", "width:118px"); v.text("Status") }
+                                v.el("th") { v => v.attr("style", "width:128px"); v.text("From") }
+                                v.el("th") { v => v.attr("style", "width:128px"); v.text("To") }
+                                v.el("th") { v => v.text("Subject") }
+                                v.el("th") { v => v.attr("style", "width:40px") }
+                            }
+                        }
+                        v.el("tbody") { v =>
+                            for i in 0..s.logs.len() {
+                                let row = s.logs[i]
+                                let href = "/logs/${url_encode(row.id)}"
+                                let is_in = row.direction == "received"
+                                let rid = row.id.clone()
+                                v.el("tr", key: rid, class: "is-link") { v =>
+                                    v.on_click(.Go(href.clone()))
+                                    v.el("td") { v => v.attr("data-slot", "meta"); ts_cell(mut v, row.at) }
+                                    v.el("td", class: "muted") { v => v.attr("data-slot", "hide"); v.text(if is_in { "In" } else { "Out" }) }
+                                    v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, row.status) }
+                                    v.el("td") { v =>
+                                        v.attr("data-slot", "hide")
+                                        if !row.from_name.is_empty() { v.text(row.from_name) }
+                                        else { private_addr(mut v, row.from_addr, s.privacy) }
+                                    }
+                                    v.el("td") { v =>
+                                        v.attr("data-slot", "sub")
+                                        private_addr(mut v, row.to_first, s.privacy)
+                                    }
+                                    v.el("td") { v =>
+                                        v.attr("data-slot", "title")
+                                        v.div(class: "cluster cluster--xs cluster--nowrap") { v =>
+                                            v.link(href, class: "cell-link grow") { v => v.text(row.subject) }
+                                            if row.attachments > 0u64 {
+                                                v.span(class: "faint", title: "Attachment") { v => ic(mut v, "paperclip", "xs") }
+                                            }
+                                            if row.thread_count > 1u64 {
+                                                badge(mut v, "↩ ${row.thread_count}")
+                                            }
+                                        }
+                                    }
+                                    v.el("td", class: "cell-actions") { v =>
+                                        v.attr("data-slot", "hide")
+                                        if row.status == "scheduled" {
+                                            row_menu(mut v, s.open_menu, "log:${rid}", "Email actions") { v =>
+                                                menu_item(mut v, "lv-${rid}", "eye", "Open", .Go("/logs/${url_encode(rid)}"))
+                                                menu_item(mut v, "lc-${rid}", "x", "Cancel send", .CancelEmail(rid.clone()), true)
+                                            }
+                                        } else {
+                                            v.span(class: "cell-chev") { v => ic(mut v, "chevron-right", "xs") }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pager(mut v, s.logs_page, !s.logs_next.is_empty())
+            }
+        }
+    }
+}
+
+pub fn draw_log_detail(s: State, id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/logs", "Logs")
+    if s.detail_st is .Loading {
+        page_header_plain(mut v, "Loading email…")
+        v.div(class: "detail-grid") { v =>
+            v.div(class: "ui-card") { v => v.attr("style", "height:440px"); skel(mut v, 240u64, 16u64) }
+            v.div(class: "stack") { v => skel(mut v, 180u64, 14u64); skel(mut v, 140u64, 14u64); skel(mut v, 200u64, 14u64) }
+        }
+        return
+    }
+    if s.detail_st is .Failed {
+        error_state(mut v, s.detail_err)
+        return
+    }
+    let d = s.detail
+    page_header(mut v, d.subject) { v =>
+        status_badge(mut v, d.status)
+        if d.status == "scheduled" {
+            btn(mut v, "dt-cancel", "Cancel send", .CancelEmail(id.clone()), "ui-btn--danger")
+        }
+    }
+
+    if !d.error_code.is_empty() || !d.suppression_reason.is_empty() {
+        let why = if !d.suppression_reason.is_empty() { d.suppression_reason.clone() } else { d.error_code.clone() }
+        alert_box(mut v, "warn", "Delivery note", why)
+    }
+
+    v.div(class: "detail-grid") { v =>
+        v.div(class: "stack stack--md") { v =>
+            v.div(class: "cluster cluster--between") { v =>
+                seg_tabs(mut v, "Body view", s.detail_tab, [
+                    ("preview", "Preview"),
+                    ("text", "Text"),
+                    ("html", "HTML"),
+                    ("raw", "Raw"),
+                ]) { t => .DetailTab(t.clone()) }
+                copy_btn(mut v, d.id, "Copy ID")
+            }
+            if s.detail_tab == "preview" {
+                if !d.html.is_empty() {
+                    email_frame(mut v, d.html)
+                } else if !d.text.is_empty() {
+                    v.pre(class: "ui-pre") { v => v.text(d.text) }
+                } else {
+                    empty_state(mut v, "No body stored")
+                }
+            } else if s.detail_tab == "text" {
+                v.pre(class: "ui-pre") { v => v.text(if d.text.is_empty() { "(no plain-text part)" } else { d.text }) }
+            } else if s.detail_tab == "html" {
+                v.pre(class: "ui-pre") { v => v.text(if d.html.is_empty() { "(no HTML part)" } else { d.html }) }
+            } else {
+                v.pre(class: "ui-pre") { v => v.text(d.raw_json) }
+            }
+        }
+
+        v.aside(class: "stack stack--lg") { v =>
+            v.div(class: "stack stack--sm") { v =>
+                section_header(mut v, "Headers", true) { _v => }
+                v.el("dl", class: "ui-dl") { v =>
+                    v.el("dt") { v => v.text("From") }
+                    v.el("dd", class: "break") { v =>
+                        if !d.from_name.is_empty() { v.span { v => v.text("${d.from_name} ") } }
+                        private_addr(mut v, d.from_addr, s.privacy, true)
+                    }
+                    v.el("dt") { v => v.text("To") }
+                    v.el("dd", class: "break") { v =>
+                        for i in 0..d.to.len() {
+                            if i > 0u64 { v.text(", ") }
+                            private_addr(mut v, d.to[i], s.privacy, true)
+                        }
+                    }
+                    v.el("dt") { v => v.text("Time") }
+                    v.el("dd", class: "mono") { v => v.text(fmt_datetime(d.created_at)) }
+                    if !d.kind.is_empty() {
+                        v.el("dt") { v => v.text("Stream") }
+                        v.el("dd") { v => v.text(fmt_label(d.kind)) }
+                    }
+                    if !d.aws_region.is_empty() {
+                        v.el("dt") { v => v.text("Region") }
+                        v.el("dd", class: "mono") { v => v.text(d.aws_region) }
+                    }
+                    v.el("dt") { v => v.text("ID") }
+                    v.el("dd", class: "mono break") { v => v.text(d.id) }
+                    if !d.provider_id.is_empty() {
+                        v.el("dt") { v => v.text("Provider ID") }
+                        v.el("dd", class: "mono break") { v => v.text(d.provider_id) }
+                    }
+                    if d.attachment_count > 0u64 {
+                        v.el("dt") { v => v.text("Attachments") }
+                        v.el("dd") { v => v.text("${d.attachment_count}") }
+                    }
+                }
+            }
+
+            v.div(class: "stack stack--sm") { v =>
+                section_header(mut v, "Events", true) { _v => }
+                if d.events.is_empty() {
+                    v.p(class: "faint") { v => v.text("No events recorded.") }
+                } else {
+                    v.div(class: "timeline") { v =>
+                        for i in 0..d.events.len() {
+                            let ev = d.events[i]
+                            v.div(class: "timeline__row") { v =>
+                                dot(mut v, status_tone(ev.kind))
+                                v.div(class: "cell-stack") { v =>
+                                    v.span { v => v.text(status_label(ev.kind)) }
+                                    if !ev.detail.is_empty() {
+                                        v.span(class: "cell-sub break") { v => v.text(ev.detail) }
+                                    }
+                                }
+                                let (_dp, tp) = fmt_ts_parts(ev.at)
+                                v.span(class: "faint mono") { v => v.text(tp) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

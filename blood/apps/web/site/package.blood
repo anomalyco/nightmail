@@ -1,0 +1,28 @@
+/// Static site & SSR shell builder for Nightmail (Tier 0 legal/404, Tier 1 pricing/docs, Tier 2 dashboard).
+Package {
+    name: "nm.site"
+    src: "."
+    entry: "nm.site.main"
+    caps: [.Fs, .Stdio, .Env]
+    test_caps: []
+    deps: [
+        Dep {
+            name: "web"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood-web.git"
+                rev: "8c56cafee160479ff97fb72e04dc73f2e72e4ba1"
+                path: "pkg/web"
+            }
+        }
+        Dep {
+            name: "web.build"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood-web.git"
+                rev: "8c56cafee160479ff97fb72e04dc73f2e72e4ba1"
+                path: "pkg/web/build"
+            }
+            caps: [.Fs, .Stdio]
+        }
+        Dep { name: "nm.ui" }
+    ]
+}

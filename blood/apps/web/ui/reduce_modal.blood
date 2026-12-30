@@ -1,0 +1,327 @@
+/// Modal form submission and destructive confirmation dispatch.
+namespace nm.ui
+
+priv fn perms_json(mut w: std.json.Writer, perm: str) {
+    w.key("permissions")
+    w.begin_array()
+    if perm == "manage" { w.str("manage") }
+    else if perm == "read" { w.str("read") }
+    else if perm == "read_send" { w.str("read"); w.str("send") }
+    else { w.str("send") }
+    w.end_array()
+}
+
+pub fn submit_modal(mut s: State, mut c: web.Cmds<Msg>) {
+    if s.draft.busy { return }
+    s.draft.error = ""
+    let m = s.modal.clone()
+    match m {
+        .AddDomain => {
+            let name = std.text.ascii_lower_str(s.draft.a.trim())
+            if name.is_empty() || !name.contains(".") {
+                s.draft.error = "Enter a valid domain, like mail.example.com."
+                return
+            }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("name"); w.str(name); w.end_object()
+            api_post_json(mut s, mut c, "/v1/domains", w.finish(), .CreateDomain)
+        },
+        .CreateKey(kind) => {
+            let name = s.draft.a.trim()
+            if name.is_empty() { s.draft.error = "Enter a name."; return }
+            if kind == "app" {
+                let inbox_id = if !s.draft.c.is_empty() {
+                    s.draft.c.clone()
+                } else if !s.inboxes.is_empty() {
+                    s.inboxes[0].id.clone()
+                } else { "" }
+                if inbox_id.is_empty() { s.draft.error = "Create an inbox first."; return }
+                if !s.draft.flag1 && !s.draft.flag2 { s.draft.error = "Choose IMAP, SMTP, or both."; return }
+                s.draft.busy = true
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.key("name"); w.str(name)
+                w.key("protocols"); w.begin_array()
+                if s.draft.flag1 { w.str("imap") }
+                if s.draft.flag2 { w.str("smtp") }
+                w.end_array()
+                w.end_object()
+                api_post_json(mut s, mut c, "/v1/inboxes/${url_encode(inbox_id)}/app-passwords", w.finish(), .CreateAppPassword)
+            } else if kind == "agent" {
+                s.draft.busy = true
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.key("purpose"); w.str(name)
+                perms_json(mut w, s.draft.perm)
+                w.key("expiresInSeconds"); w.u64(3600u64)
+                let doms = split_csv_list(s.draft.b)
+                if !doms.is_empty() {
+                    w.key("domains"); w.begin_array()
+                    for i in 0..doms.len() { w.str(doms[i]) }
+                    w.end_array()
+                }
+                w.end_object()
+                api_post_json(mut s, mut c, "/v1/agent-tokens", w.finish(), .CreateAgentToken)
+            } else {
+                s.draft.busy = true
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.key("name"); w.str(name)
+                perms_json(mut w, if kind == "smtp" { "send" } else { s.draft.perm })
+                if kind.starts_with("sender:") {
+                    w.key("senderId"); w.str(kind[7u64..kind.len()])
+                } else {
+                    let doms = split_csv_list(s.draft.b)
+                    if !doms.is_empty() {
+                        w.key("domains"); w.begin_array()
+                        for i in 0..doms.len() { w.str(doms[i]) }
+                        w.end_array()
+                    }
+                }
+                w.end_object()
+                api_post_json(mut s, mut c, "/v1/api-keys", w.finish(), .CreateApiKey)
+            }
+        },
+        .CreateSender => {
+            let name = s.draft.a.trim()
+            if name.is_empty() { s.draft.error = "Enter a sender name."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("name"); w.str(name)
+            if !s.draft.b.trim().is_empty() { w.key("clientReference"); w.str(s.draft.b.trim()) }
+            if !s.draft.c.trim().is_empty() {
+                let lim_res: Option<u64> = try std.num.parse_u64(s.draft.c.trim())
+                if lim_res is .Some(lim) { w.key("dailyLimit"); w.u64(lim) }
+            }
+            for i in 0..s.senders.len() {
+                if s.senders[i].parent_id.is_empty() {
+                    w.key("parentId"); w.str(s.senders[i].id)
+                    break
+                }
+            }
+            let doms = split_csv_list(s.draft.d)
+            if !doms.is_empty() {
+                w.key("domains"); w.begin_array()
+                for i in 0..doms.len() { w.str(doms[i]) }
+                w.end_array()
+            }
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/senders", w.finish(), .CreateSender)
+        },
+        .EditSender(id) => {
+            let name = s.draft.a.trim()
+            if name.is_empty() { s.draft.error = "Enter a sender name."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("name"); w.str(name)
+            let lim_s = s.draft.c.trim()
+            if !lim_s.is_empty() {
+                let lim = std.num.parse_u64(lim_s) ?? 0u64
+                w.key("dailyLimit"); w.u64(lim)
+            }
+            w.end_object()
+            api_patch_json(mut s, mut c, "/v1/senders/${url_encode(id)}", w.finish(), .UpdateSender)
+        },
+        .CreateAddress => {
+            let addr = s.draft.a.trim()
+            if !addr.contains("@") { s.draft.error = "Enter a full address on a receiving domain."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("address"); w.str(addr)
+            if !s.draft.b.trim().is_empty() { w.key("displayName"); w.str(s.draft.b.trim()) }
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/inbound/addresses", w.finish(), .CreateAddress)
+        },
+        .CreateInbox => {
+            let name = s.draft.a.trim()
+            let ty = if s.draft.b.is_empty() { "ephemeral" } else { s.draft.b.clone() }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("type"); w.str(ty)
+            if !name.is_empty() { w.key("name"); w.str(name) }
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/inboxes", w.finish(), .CreateInbox)
+        },
+        .CreateRoute => {
+            let pat = s.draft.a.trim()
+            let to = s.draft.b.trim()
+            if pat.is_empty() || to.is_empty() { s.draft.error = "Enter both a match pattern and target."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("match"); w.str(pat)
+            w.key("to"); w.str(to)
+            if !s.draft.c.trim().is_empty() { w.key("note"); w.str(s.draft.c.trim()) }
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/routing/routes", w.finish(), .CreateRoute)
+        },
+        .CreateEndpoint => {
+            let name = s.draft.a.trim()
+            let url = s.draft.b.trim()
+            if name.is_empty() || url.is_empty() { s.draft.error = "Enter a name and URL."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("type"); w.str("webhook")
+            w.key("name"); w.str(name)
+            w.key("url"); w.str(url)
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/endpoints", w.finish(), .CreateEndpoint)
+        },
+        .CreateContact => {
+            let email = s.draft.a.trim()
+            if !email.contains("@") { s.draft.error = "Enter a valid email address."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("email"); w.str(email)
+            if !s.draft.b.trim().is_empty() { w.key("name"); w.str(s.draft.b.trim()) }
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/contacts", w.finish(), .CreateContact)
+        },
+        .ImportCsv => {
+            let csv = s.draft.d.trim()
+            if csv.is_empty() { s.draft.error = "Paste CSV rows with an email header."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("csv"); w.str(csv)
+            if !s.draft.c.is_empty() { w.key("listId"); w.str(s.draft.c) }
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/contact-imports", w.finish(), .ImportCsvPreview)
+        },
+        .CreateList => {
+            let name = s.draft.a.trim()
+            if name.is_empty() { s.draft.error = "Enter a list name."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("name"); w.str(name)
+            w.key("description"); w.str(s.draft.b.trim())
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/lists", w.finish(), .CreateList)
+        },
+        .CreateSegment => {
+            let name = s.draft.a.trim()
+            let fld = if s.draft.b.trim().is_empty() { "email" } else { s.draft.b.trim() }
+            let val = s.draft.c.trim()
+            if name.is_empty() || val.is_empty() { s.draft.error = "Enter a name and match value."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("name"); w.str(name)
+            w.key("rule"); w.begin_object()
+            w.key("field"); w.str(fld)
+            w.key("operator"); w.str("contains")
+            w.key("value"); w.str(val)
+            w.end_object()
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/segments", w.finish(), .CreateSegment)
+        },
+        .CreateTopic => {
+            let name = s.draft.a.trim()
+            if name.is_empty() { s.draft.error = "Enter a topic name."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("name"); w.str(name)
+            w.key("description"); w.str(s.draft.b.trim())
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/topics", w.finish(), .CreateTopic)
+        },
+        .AddSuppression => {
+            let emails = split_csv_list(s.draft.a)
+            if emails.is_empty() { s.draft.error = "Enter at least one email address."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("emails"); w.begin_array()
+            for i in 0..emails.len() { w.str(emails[i]) }
+            w.end_array()
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/suppressions", w.finish(), .AddSuppression)
+        },
+        .CreateTemplate => {
+            let name = s.draft.a.trim()
+            if name.is_empty() { s.draft.error = "Enter a template name."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("name"); w.str(name)
+            w.key("description"); w.str(s.draft.b.trim())
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/templates", w.finish(), .CreateTemplate)
+        },
+        .CreateNewsletter => {
+            let name = s.draft.a.trim()
+            let from = s.draft.b.trim()
+            if name.is_empty() || !from.contains("@") { s.draft.error = "Enter a name and From address."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("name"); w.str(name); w.key("from"); w.str(from); w.end_object()
+            api_post_json(mut s, mut c, "/v1/newsletters", w.finish(), .CreateNewsletter)
+        },
+        .InviteMember => {
+            let email = s.draft.a.trim()
+            let role = if s.draft.b.is_empty() { "member" } else { s.draft.b.clone() }
+            if !email.contains("@") { s.draft.error = "Enter a valid email address."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("email"); w.str(email); w.key("role"); w.str(role); w.end_object()
+            api_post_json(mut s, mut c, "/v1/workspaces/current/invitations", w.finish(), .InviteMember)
+        },
+        .CreateWebhook => {
+            let url = s.draft.a.trim()
+            if !url.starts_with("https://") && !url.starts_with("http://") {
+                s.draft.error = "Enter an https:// endpoint URL."
+                return
+            }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("url"); w.str(url)
+            w.key("description"); w.str(s.draft.b.trim())
+            w.key("eventTypes"); w.begin_array()
+            w.str("email.delivered"); w.str("email.bounced"); w.str("email.complained")
+            w.end_array()
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/webhooks", w.finish(), .CreateWebhook)
+        },
+        _ => {},
+    }
+}
+
+pub fn run_confirm_delete(mut s: State, mut c: web.Cmds<Msg>) {
+    let .ConfirmDelete(kind, id, _lbl) = s.modal.clone() else { return }
+    s.modal = .None
+    if kind == "domain" { api_delete(mut s, mut c, "/v1/domains/${url_encode(id)}", .DeleteDomain(id)) }
+    else if kind == "api-key" { api_post_empty(mut s, mut c, "/v1/api-keys/${url_encode(id)}/revoke", .RevokeApiKey) }
+    else if kind == "agent-token" { api_post_empty(mut s, mut c, "/v1/agent-tokens/${url_encode(id)}/revoke", .RevokeAgentToken) }
+    else if kind == "app-password" {
+        let sep = id.find(":") ?? id.len()
+        if sep < id.len() {
+            let inb = id[0u64..sep].clone()
+            let pid = id[(sep + 1u64)..id.len()].clone()
+            api_delete(mut s, mut c, "/v1/inboxes/${url_encode(inb)}/app-passwords/${url_encode(pid)}", .RevokeAppPassword)
+        }
+    }
+    else if kind == "sender" { api_delete(mut s, mut c, "/v1/senders/${url_encode(id)}", .DeleteSender) }
+    else if kind == "address" { api_delete(mut s, mut c, "/v1/inbound/addresses/${url_encode(id)}", .DeleteAddress) }
+    else if kind == "inbox" { api_delete(mut s, mut c, "/v1/inboxes/${url_encode(id)}", .DeleteInbox) }
+    else if kind == "route" { api_delete(mut s, mut c, "/v1/routing/routes/${url_encode(id)}", .DeleteRoute) }
+    else if kind == "endpoint" { api_delete(mut s, mut c, "/v1/endpoints/${url_encode(id)}", .DeleteEndpoint) }
+    else if kind == "contact" { api_delete(mut s, mut c, "/v1/contacts/${url_encode(id)}", .DeleteContact) }
+    else if kind == "list" { api_delete(mut s, mut c, "/v1/lists/${url_encode(id)}", .DeleteList) }
+    else if kind == "segment" { api_delete(mut s, mut c, "/v1/segments/${url_encode(id)}", .DeleteSegment) }
+    else if kind == "suppression" { api_delete(mut s, mut c, "/v1/suppressions/${url_encode(id)}", .RemoveSuppression) }
+    else if kind == "template" { api_delete(mut s, mut c, "/v1/templates/${url_encode(id)}", .DeleteTemplate) }
+    else if kind == "newsletter" { api_delete(mut s, mut c, "/v1/newsletters/${url_encode(id)}", .DeleteNewsletter) }
+    else if kind == "invitation" { api_delete(mut s, mut c, "/v1/workspaces/current/invitations/${url_encode(id)}", .RevokeInvitation) }
+    else if kind == "webhook" { api_delete(mut s, mut c, "/v1/webhooks/${url_encode(id)}", .DeleteWebhook) }
+}
+

@@ -1,0 +1,159 @@
+/// Builds Nightmail's complete `blood-web` static distribution into `dist/` (or CLI arg 0):
+///   - Tier 0 (0 B JS, 0 B WASM): `/legal`, `/legal/{terms,privacy,acceptable-use,subprocessors}`, `/404.html`
+///   - Tier 1 (`blood-tap` only, 0 B WASM): `/pricing`, `/docs` (all OpenAPI operations)
+///   - Tier 2 (SSR-hydrated zero-import `nightmail.wasm`): `index.html` + per-route SSR shells
+///     so every cold load paints its exact skeleton immediately with 0.000 CLS and zero SSR mismatch.
+namespace nm.site
+
+priv fn add_spa_shell(
+    mut site: web.build.Site,
+    out_route: str,
+    app_path: str,
+    title: str,
+    css_url: str,
+    wasm_url: str,
+    tap_url: str,
+    build_id: str,
+) {
+    let props = nm.ui.Props { path: app_path.clone() }
+    let prop_hex = web.hex_encode(web.encode<nm.ui.Props>(props))
+    let initial = nm.ui.init(nm.ui.Props { path: app_path.clone() })
+    let ssr_inner = if app_path.is_empty() {
+        ""
+    } else {
+        web.render_view<nm.ui.Msg> { v => nm.ui.draw(initial, mut v) }
+    }
+    let has_tap_in_ssr = ssr_inner.contains("data-bw-tap=")
+    let more: Vec<web.Head.Tag> = [
+        web.Head.Tag.link("icon", "/favicon.ico").attr("sizes", "32x32"),
+        web.Head.Tag.link("icon", "/favicon.svg").attr("type", "image/svg+xml").attr("media", "(prefers-color-scheme: light)"),
+        web.Head.Tag.link("icon", "/favicon-dark.svg").attr("type", "image/svg+xml").attr("media", "(prefers-color-scheme: dark)"),
+        web.Head.Tag.link("apple-touch-icon", "/apple-touch-icon.png"),
+        web.Head.Tag.link("manifest", "/site.webmanifest"),
+        web.Head.Tag.link("preload", wasm_url).attr("as", "fetch").attr("type", "application/wasm").attr("crossorigin", ""),
+    ]
+    // Ensure blood-tap is present for dynamically opened Copy / DocAttr buttons even when the
+    // initial SSR skeleton contains no `data-bw-tap` attribute (see UPSTREAM_GAPS_WEB.md).
+    if !has_tap_in_ssr && !tap_url.is_empty() {
+        more.push(web.Head.Tag.script(tap_url, true))
+    }
+    let full_title = "${title} · nightmail"
+    let head = web.Head {
+        title: full_title,
+        description: "$0.20 per 1,000 emails, sent or received via API.",
+        viewport: "width=device-width, initial-scale=1.0, viewport-fit=cover",
+        color_scheme: "light dark",
+        styles: [css_url.clone()],
+        preload_fonts: [
+            "/fonts/inter-latin.woff2",
+            "/fonts/opentui-regular.woff2",
+        ],
+        noindex: true,
+        more: move more,
+    }
+    // Mounts SSR HTML without `View.mount`'s unused `S: Wire` bound (see UPSTREAM_GAPS_WEB.md).
+    site.add_page(out_route, head) { v =>
+        v.div(class: "bw-root") { v =>
+            v.attr("data-bw-island", "nightmail")
+            v.attr("data-bw-props", prop_hex)
+            v.attr("data-bw-build", build_id)
+            v.attr("data-bw-src", wasm_url)
+            v.attr("data-bw-boot", "eager")
+            v.attr("data-bw-feat", "net")
+            v.html(web.Html.trusted(ssr_inner))
+        }
+    }
+}
+
+priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let out_dir = if args.len() > 0u64 { args[0].clone() } else { "dist" }
+    let wasm_src = if args.len() > 1u64 { args[1].clone() } else { "target/nightmail.wasm" }
+    let repo_root = if args.len() > 2u64 { args[2].clone() } else { "../../.." }
+
+    if !std.sys.Fs.exists(wasm_src)? {
+        std.sys.Stdio.eprintln("nm.site: missing ${wasm_src}")
+        return false
+    }
+
+    let site = web.build.Site.new(out_dir)
+    site.clean = true
+    site.origin = "https://nightmail.dev"
+    site.public_dir = "public"
+    site.tap_file = "vendor/blood-web/blood-tap.min.js"
+    site.runtime_file = "vendor/blood-web/blood-boot-prod.min.js"
+
+    let app_css = site.add_css_bundle("app.css", [
+        "styles/tokens.css",
+        "styles/theme-auto.css",
+        "styles/icons.css",
+        "styles/app.css",
+    ])?
+    let pub_css = site.add_css_bundle("public.css", [
+        "styles/tokens.css",
+        "styles/theme-auto.css",
+        "styles/app.css",
+        "styles/public.css",
+    ])?
+    let wasm_url = site.add_asset("nightmail.wasm", wasm_src)?
+    let tap_url = site.add_asset("blood-tap-dyn.js", "vendor/blood-web/blood-tap.min.js")?
+    let build_id = "1"
+
+    // Tier 0 & Tier 1 public pages (0 B WASM)
+    add_legal_pages(mut site, pub_css, "${repo_root}/app/src/features/legal/content")
+    add_pricing_page(mut site, pub_css)
+    add_docs_page(mut site, pub_css, "${repo_root}/api/openapi.json")
+    add_404_page(mut site, pub_css)
+
+    // Tier 2 dashboard: fallback index.html + per-route SSR shells (exact 0-CLS hydration)
+    let shells: [(str, str, str); 18] = [
+        ("/", "", "nightmail"),
+        ("/overview.html", "/overview", "Overview"),
+        ("/logs.html", "/logs", "Logs"),
+        ("/domains.html", "/domains", "Domains"),
+        ("/api-keys.html", "/api-keys", "API keys"),
+        ("/smtp-imap.html", "/smtp-imap", "SMTP & IMAP"),
+        ("/onboarding.html", "/onboarding", "Get started"),
+        ("/connect.html", "/connect", "Connect an agent"),
+        ("/receiving.html", "/receiving", "Mail routing"),
+        ("/campaigns.html", "/campaigns", "Campaigns"),
+        ("/campaigns/templates.html", "/campaigns/templates", "Templates"),
+        ("/newsletters.html", "/newsletters", "Newsletters"),
+        ("/audience.html", "/audience", "Audience"),
+        ("/senders.html", "/senders", "Senders"),
+        ("/flows.html", "/flows", "Flows"),
+        ("/settings.html", "/settings", "Settings"),
+        ("/support.html", "/support", "Support"),
+        ("/operator.html", "/operator", "Operator"),
+    ]
+    for i in 0..18u64 {
+        let (out_r, path, title) = shells[i]
+        add_spa_shell(mut site, out_r, path, title, app_css, wasm_url, tap_url, build_id)
+    }
+    add_spa_shell(mut site, "/home.html", "/", "nightmail", app_css, wasm_url, tap_url, build_id)
+    add_spa_shell(mut site, "/glass.html", "/glass", "Glass", app_css, wasm_url, tap_url, build_id)
+    add_spa_shell(mut site, "/settings/billing.html", "/settings/billing", "Billing", app_css, wasm_url, tap_url, build_id)
+    add_spa_shell(mut site, "/settings/members.html", "/settings/members", "Members", app_css, wasm_url, tap_url, build_id)
+    add_spa_shell(mut site, "/settings/webhooks.html", "/settings/webhooks", "Webhooks", app_css, wasm_url, tap_url, build_id)
+    add_spa_shell(mut site, "/settings/activity.html", "/settings/activity", "Activity", app_css, wasm_url, tap_url, build_id)
+    add_spa_shell(mut site, "/settings/account.html", "/settings/account", "Account", app_css, wasm_url, tap_url, build_id)
+
+    site.header("/fonts/*", "Cache-Control", "public, max-age=86400, stale-while-revalidate=604800")
+    site.header("/assets/*.wasm", "Content-Type", "application/wasm")
+
+    let rep = site.build()?
+    std.sys.Stdio.write_out(rep.format_table())?
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ok = try { run_build()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("nm.site failed: ${e}")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

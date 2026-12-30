@@ -1,0 +1,208 @@
+/// Client/SSR router covering Nightmail's dashboard routes and legacy redirects.
+namespace nm.ui
+
+@derive(Eq, Show, Default)
+pub enum Route {
+    Home
+    Onboarding
+    Connect(str)
+    @std.Default(default)
+    Overview
+    Logs
+    LogDetail(str)
+    Receiving(str)
+    InboxDetail(str)
+    AddressDetail(str)
+    RuleDetail(str)
+    Campaigns
+    CampaignNew
+    CampaignEdit(str)
+    CampaignReview(str)
+    Templates
+    Newsletters
+    NewsletterDetail(str)
+    Audience(str)
+    ContactDetail(str)
+    Flows
+    FlowDetail(str)
+    Domains
+    DomainDetail(str)
+    ApiKeys
+    Senders
+    SmtpImap
+    Settings(str)
+    WebhookDetail(str)
+    Support
+    Operator(str)
+    Glass
+    DesignSheet
+    NotFound(str)
+}
+
+/// Wrapper carrying raw `pathname + search` so query parameters (`?tab=`, `?view=`, `?status=`, `?code=`)
+/// are always preserved when `Subs.route` fires.
+@derive(Eq, Show, Default)
+pub struct NavUrl {
+    pub raw: str = "/overview"
+}
+
+impl web.Route for NavUrl {
+    fn parse(path: str) -> Option<Self> {
+        .Some(NavUrl { raw: path.clone() })
+    }
+    fn href(r: Self) -> str {
+        r.raw.clone()
+    }
+}
+
+pub fn split_path_query(raw: str) -> (str, str) {
+    let q = raw.find("?") ?? raw.len()
+    let p = raw[0u64..q].clone()
+    let qs = if q < raw.len() { raw[(q + 1u64)..raw.len()].clone() } else { "" }
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == '/' { end -= 1u64 }
+    let clean = if end == 0u64 { "/" } else { p[0u64..end].clone() }
+    (clean, qs)
+}
+
+pub fn parse_route(raw: str) -> Route {
+    let (p, qs) = split_path_query(raw)
+    if p == "/" { return .Home }
+    if p == "/onboarding" { return .Onboarding }
+    if p == "/connect" { return .Connect(web.query(qs, "code") ?? "") }
+    if p == "/overview" { return .Overview }
+    if p == "/logs" || p == "/inbound" { return .Logs }
+    if p.starts_with("/logs/received/") { return .LogDetail(web.percent_decode(p[15u64..p.len()], false)) }
+    if p.starts_with("/logs/") { return .LogDetail(web.percent_decode(p[6u64..p.len()], false)) }
+
+    if p == "/receiving" || p == "/receiving/addresses" || p == "/receiving/routing" || p == "/inbound/addresses" {
+        let tab = web.query(qs, "tab") ?? "addresses"
+        return .Receiving(tab)
+    }
+    if p == "/receiving/rules" { return .Receiving("rules") }
+    if p == "/receiving/endpoints" || p == "/receiving/webhooks" || p == "/inbound/webhooks" { return .Receiving("destinations") }
+    if p == "/receiving/inboxes" || p == "/receiving/inbox" || p == "/mailboxes" { return .Receiving("inboxes") }
+    if p == "/receiving/trace" { return .Receiving("routes") }
+    if p.starts_with("/receiving/inboxes/") { return .InboxDetail(web.percent_decode(p[19u64..p.len()], false)) }
+    if p.starts_with("/receiving/addresses/") { return .AddressDetail(web.percent_decode(p[21u64..p.len()], false)) }
+    if p.starts_with("/receiving/rules/") { return .RuleDetail(web.percent_decode(p[17u64..p.len()], false)) }
+
+    if p == "/campaigns" { return .Campaigns }
+    if p == "/campaigns/new" { return .CampaignNew }
+    if p == "/campaigns/templates" || p == "/templates" { return .Templates }
+    if p.starts_with("/campaigns/") {
+        let rest = p[11u64..p.len()].clone()
+        if rest.ends_with("/edit") && rest.len() > 5u64 {
+            return .CampaignEdit(web.percent_decode(rest[0u64..(rest.len() - 5u64)], false))
+        }
+        if rest.ends_with("/review") && rest.len() > 7u64 {
+            return .CampaignReview(web.percent_decode(rest[0u64..(rest.len() - 7u64)], false))
+        }
+        return .CampaignReview(web.percent_decode(rest, false))
+    }
+
+    if p == "/newsletters" || p == "/newsletters/new" { return .Newsletters }
+    if p.starts_with("/newsletters/") { return .NewsletterDetail(web.percent_decode(p[13u64..p.len()], false)) }
+
+    if p == "/audience" || p == "/contacts" { return .Audience("contacts") }
+    if p == "/audience/lists" || p == "/lists" { return .Audience("lists") }
+    if p == "/audience/segments" || p == "/segments" { return .Audience("segments") }
+    if p == "/audience/topics" { return .Audience("topics") }
+    if p == "/audience/suppressions" { return .Audience("suppressions") }
+    if p.starts_with("/audience/contacts/") { return .ContactDetail(web.percent_decode(p[19u64..p.len()], false)) }
+    if p.starts_with("/contacts/") { return .ContactDetail(web.percent_decode(p[10u64..p.len()], false)) }
+
+    if p == "/flows" { return .Flows }
+    if p.starts_with("/flows/") { return .FlowDetail(web.percent_decode(p[7u64..p.len()], false)) }
+
+    if p == "/domains" { return .Domains }
+    if p.starts_with("/domains/") { return .DomainDetail(web.percent_decode(p[9u64..p.len()], false)) }
+
+    if p == "/api-keys" { return .ApiKeys }
+    if p == "/senders" { return .Senders }
+    if p == "/smtp-imap" { return .SmtpImap }
+
+    if p == "/settings" || p == "/settings/workspace" {
+        let sec = web.query(qs, "section") ?? "general"
+        return .Settings(sec)
+    }
+    if p == "/settings/members" { return .Settings("members") }
+    if p == "/settings/webhooks" { return .Settings("webhooks") }
+    if p == "/settings/activity" { return .Settings("activity") }
+    if p == "/settings/billing" { return .Settings("billing") }
+    if p == "/settings/account" { return .Settings("account") }
+    if p.starts_with("/settings/webhooks/") { return .WebhookDetail(web.percent_decode(p[19u64..p.len()], false)) }
+
+    if p == "/support" || p.starts_with("/support/") { return .Support }
+    if p == "/operator" || p.starts_with("/operator/") {
+        let view = web.query(qs, "view") ?? "queue"
+        return .Operator(view)
+    }
+    if p == "/glass" { return .Glass }
+    if p == "/_design-sheet" { return .DesignSheet }
+    .NotFound(p)
+}
+
+/// Returns `(group_label, page_label, parent_href)` for the topbar breadcrumb.
+pub fn route_crumb(r: Route) -> (str, str, str) {
+    match r {
+        .Home => ("", "Home", "/"),
+        .Onboarding => ("", "Get started", "/onboarding"),
+        .Connect(_) => ("", "Connect an agent", "/connect"),
+        .Overview => ("", "Overview", "/overview"),
+        .Logs => ("", "Logs", "/logs"),
+        .LogDetail(_) => ("Logs", "Email", "/logs"),
+        .Receiving(tab) => {
+            let lbl = if tab == "rules" { "Rules" }
+                else if tab == "destinations" { "Destinations" }
+                else if tab == "inboxes" { "Inboxes" }
+                else if tab == "routes" { "Routes" }
+                else { "Addresses" }
+            ("Inbound", lbl, "/receiving")
+        },
+        .InboxDetail(_) => ("Inbound", "Inbox", "/receiving?tab=inboxes"),
+        .AddressDetail(_) => ("Inbound", "Address", "/receiving"),
+        .RuleDetail(_) => ("Inbound", "Rule", "/receiving?tab=rules"),
+        .Campaigns => ("Outbound", "Campaigns", "/campaigns"),
+        .CampaignNew => ("Campaigns", "New campaign", "/campaigns"),
+        .CampaignEdit(_) => ("Campaigns", "Edit", "/campaigns"),
+        .CampaignReview(_) => ("Campaigns", "Review", "/campaigns"),
+        .Templates => ("Outbound", "Templates", "/campaigns/templates"),
+        .Newsletters | .NewsletterDetail(_) => ("Outbound", "Newsletters", "/newsletters"),
+        .Audience(_) => ("Outbound", "Audience", "/audience"),
+        .ContactDetail(_) => ("Audience", "Contact", "/audience"),
+        .Flows | .FlowDetail(_) => ("Inbound", "Flows", "/flows"),
+        .Domains => ("", "Domains", "/domains"),
+        .DomainDetail(_) => ("Domains", "Domain", "/domains"),
+        .ApiKeys => ("", "API keys", "/api-keys"),
+        .Senders => ("Outbound", "Senders", "/senders"),
+        .SmtpImap => ("", "SMTP & IMAP", "/smtp-imap"),
+        .Settings(sec) => ("Settings", fmt_label(sec), "/settings"),
+        .WebhookDetail(_) => ("Settings", "Webhook", "/settings?section=webhooks"),
+        .Support => ("", "Support", "/support"),
+        .Operator(_) => ("", "Operator", "/operator"),
+        .Glass => ("", "Glass", "/glass"),
+        .DesignSheet => ("", "Design sheet", "/_design-sheet"),
+        .NotFound(_) => ("", "Not found", "/overview"),
+    }
+}
+
+/// Which collapsible sidebar group owns `r` (empty when top-level).
+pub fn route_group(r: Route) -> str {
+    match r {
+        .Receiving(_) | .InboxDetail(_) | .AddressDetail(_) | .RuleDetail(_) | .Flows | .FlowDetail(_) => "inbound",
+        .Campaigns | .CampaignNew | .CampaignEdit(_) | .CampaignReview(_) | .Templates
+        | .Newsletters | .NewsletterDetail(_) | .Audience(_) | .ContactDetail(_) | .Senders => "outbound",
+        .Settings(_) | .WebhookDetail(_) => "settings",
+        .Operator(_) => "operator",
+        _ => "",
+    }
+}
+
+/// True when `r` renders outside the dashboard `AppShell`.
+pub fn is_solo_route(r: Route) -> bool {
+    match r {
+        .Home | .Onboarding | .Connect(_) => true,
+        _ => false,
+    }
+}

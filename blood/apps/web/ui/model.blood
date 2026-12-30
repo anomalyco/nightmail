@@ -1,0 +1,606 @@
+/// Typed domain models matching Nightmail's public `/v1/*` API contract (`api/openapi.json`).
+namespace nm.ui
+
+@derive(Copy, Eq, Show, Default)
+pub enum LoadKind {
+    @std.Default(default)
+    Idle
+    Loading
+    Ready
+    Failed
+}
+
+@derive(Eq, Show, Default)
+pub struct Workspace {
+    pub id: str = ""
+    pub name: str = ""
+    pub slug: str = ""
+    pub role: str = "member"
+}
+
+@derive(Eq, Show, Default)
+pub struct Identity {
+    pub id: str = ""
+    pub workspace_id: str = ""
+    pub role: str = "member"
+    pub multi_tenant: bool = true
+    pub simulated: bool = false
+    pub email: str = ""
+    pub name: str = ""
+    pub origin: str = ""
+    pub host: str = ""
+    pub has_connection: bool = false
+    pub conn_kind: str = ""
+    pub conn_region: str = ""
+    pub conn_state: str = ""
+    pub builtin_domain: str = ""
+    pub domains_total: u64 = 0u64
+    pub domains_verified: u64 = 0u64
+    pub sent_any: bool = false
+    pub received_any: bool = false
+    pub limit_cap: Option<u64> = .None
+    pub limit_used: u64 = 0u64
+    pub standing_step: str = "ok"
+    pub marketing_held: bool = false
+    pub billing_sending: str = "ok"
+    pub billing_receiving: str = "ok"
+    pub operator: str = ""
+    pub staff_sign_in: bool = false
+    pub ui_notes: bool = false
+    pub can_create_workspace: bool = false
+    pub byo: bool = false
+    pub flows_on: bool = false
+    pub senders_on: bool = false
+    pub smtp_host: str = ""
+    pub imap_host: str = ""
+    pub workspaces: Vec<Workspace> = []
+}
+
+pub fn Identity.can_admin(me: Identity) -> bool {
+    me.role == "owner" || me.role == "admin" || !me.multi_tenant
+}
+
+pub fn Identity.is_staff(me: Identity) -> bool {
+    !me.operator.is_empty() || me.staff_sign_in
+}
+
+pub fn Identity.has_mail_servers(me: Identity) -> bool {
+    !me.smtp_host.is_empty() || !me.imap_host.is_empty()
+}
+
+pub fn Identity.workspace_name(me: Identity) -> str {
+    for i in 0..me.workspaces.len() {
+        if me.workspaces[i].id == me.workspace_id {
+            return me.workspaces[i].name.clone()
+        }
+    }
+    if !me.name.is_empty() { me.name.clone() } else { "Workspace" }
+}
+
+@derive(Eq, Show, Default)
+pub struct MetricTotals {
+    pub emails: u64 = 0u64
+    pub accepted: u64 = 0u64
+    pub delivered: u64 = 0u64
+    pub bounced: u64 = 0u64
+    pub complained: u64 = 0u64
+    pub opened: u64 = 0u64
+    pub clicked: u64 = 0u64
+    pub failed: u64 = 0u64
+    pub delayed: u64 = 0u64
+}
+
+@derive(Eq, Show, Default)
+pub struct ChartPoint {
+    pub date: str = ""
+    pub count: u64 = 0u64
+    pub delivered: u64 = 0u64
+    pub bounced: u64 = 0u64
+    pub complained: u64 = 0u64
+}
+
+@derive(Eq, Show, Default)
+pub struct Metrics {
+    pub totals: MetricTotals = MetricTotals {}
+    pub has_prev: bool = false
+    pub prev_emails: u64 = 0u64
+    pub points: Vec<ChartPoint> = []
+}
+
+@derive(Eq, Show, Default)
+pub struct ScoreFactor {
+    pub key: str = ""
+    pub label: str = ""
+    pub score: Option<f64> = .None
+    pub value: Option<f64> = .None
+    pub weight: u64 = 0u64
+    pub source: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct ScorePoint {
+    pub date: str = ""
+    pub score: f64 = 0.0
+}
+
+@derive(Eq, Show, Default)
+pub struct SenderScore {
+    pub state: str = ""
+    pub score: Option<f64> = .None
+    pub grade: str = ""
+    pub next_grade: str = ""
+    pub next_at: u64 = 0u64
+    pub last_30d: u64 = 0u64
+    pub needed: u64 = 500u64
+    pub daily_limit: Option<u64> = .None
+    pub unlimited: bool = false
+    pub per_minute: u64 = 0u64
+    pub standing_step: str = "ok"
+    pub standing_reasons: Vec<str> = []
+    pub factors: Vec<ScoreFactor> = []
+    pub history: Vec<ScorePoint> = []
+}
+
+@derive(Eq, Show, Default)
+pub struct OverviewSetup {
+    pub domains_used: u64 = 0u64
+    pub domains_verified: u64 = 0u64
+    pub domains_limit: u64 = 0u64
+    pub api_keys_active: u64 = 0u64
+    pub emails_any: bool = false
+    pub webhooks_total: u64 = 0u64
+    pub invitations_pending: u64 = 0u64
+    pub has_agent: bool = false
+    pub has_inbox: bool = false
+    pub has_contacts: bool = false
+}
+
+@derive(Eq, Show, Default)
+pub struct LogEntry {
+    pub id: str = ""
+    pub direction: str = "sent"
+    pub at: str = ""
+    pub status: str = ""
+    pub from_name: str = ""
+    pub from_addr: str = ""
+    pub to_first: str = ""
+    pub to_count: u64 = 0u64
+    pub subject: str = ""
+    pub stream: str = ""
+    pub attachments: u64 = 0u64
+    pub thread_count: u64 = 0u64
+    pub aws_region: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct LogFacets {
+    pub delivered: u64 = 0u64
+    pub bounced: u64 = 0u64
+    pub complained: u64 = 0u64
+    pub delayed: u64 = 0u64
+    pub rejected: u64 = 0u64
+    pub scheduled: u64 = 0u64
+    pub failed: u64 = 0u64
+    pub queued: u64 = 0u64
+    pub transactional: u64 = 0u64
+    pub marketing: u64 = 0u64
+    pub loaded: bool = false
+}
+
+@derive(Eq, Show, Default)
+pub struct EmailEvent {
+    pub id: str = ""
+    pub kind: str = ""
+    pub at: str = ""
+    pub detail: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct EmailDetail {
+    pub id: str = ""
+    pub is_received: bool = false
+    pub status: str = ""
+    pub subject: str = ""
+    pub from_name: str = ""
+    pub from_addr: str = ""
+    pub to: Vec<str> = []
+    pub cc: Vec<str> = []
+    pub kind: str = ""
+    pub aws_region: str = ""
+    pub provider_id: str = ""
+    pub message_id: str = ""
+    pub error_code: str = ""
+    pub suppression_reason: str = ""
+    pub scheduled: bool = false
+    pub scheduled_at: str = ""
+    pub created_at: str = ""
+    pub html: str = ""
+    pub text: str = ""
+    pub raw_json: str = ""
+    pub attachment_count: u64 = 0u64
+    pub events: Vec<EmailEvent> = []
+}
+
+@derive(Eq, Show, Default)
+pub struct DnsRecord {
+    pub rtype: str = ""
+    pub name: str = ""
+    pub value: str = ""
+    pub purpose: str = ""
+    pub status: str = ""
+    pub priority: Option<u64> = .None
+}
+
+@derive(Eq, Show, Default)
+pub struct Domain {
+    pub id: str = ""
+    pub name: str = ""
+    pub aws_region: str = ""
+    pub verified: bool = false
+    pub ready: bool = false
+    pub sending: str = ""
+    pub receiving: str = ""
+    pub dkim_status: str = ""
+    pub dmarc_status: str = ""
+    pub dmarc_record: str = ""
+    pub mail_from: str = ""
+    pub mail_from_status: str = ""
+    pub address_count: u64 = 0u64
+    pub inbound_status: str = ""
+    pub dns: Vec<DnsRecord> = []
+}
+
+@derive(Eq, Show, Default)
+pub struct InboundDomain {
+    pub id: str = ""
+    pub name: str = ""
+    pub status: str = ""
+    pub catch_all: str = ""
+    pub address_count: u64 = 0u64
+}
+
+@derive(Eq, Show, Default)
+pub struct ReceivingHost {
+    pub id: str = ""
+    pub name: str = ""
+    pub status: str = ""
+    pub catch_all: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct ApiKey {
+    pub id: str = ""
+    pub name: str = ""
+    pub prefix: str = ""
+    pub permissions: Vec<str> = []
+    pub domains: Vec<str> = []
+    pub sender_id: str = ""
+    pub access_type: str = "workspace"
+    pub created_at: str = ""
+    pub last_used_at: str = ""
+    pub revoked_at: str = ""
+    pub expires_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct AgentToken {
+    pub id: str = ""
+    pub grant_id: str = ""
+    pub purpose: str = ""
+    pub permissions: Vec<str> = []
+    pub domains: Vec<str> = []
+    pub created_at: str = ""
+    pub expires_at: str = ""
+    pub revoked_at: str = ""
+    pub last_used_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct AppPassword {
+    pub id: str = ""
+    pub inbox_id: str = ""
+    pub inbox_address: str = ""
+    pub name: str = ""
+    pub protocols: Vec<str> = []
+    pub created_at: str = ""
+    pub last_used_at: str = ""
+    pub revoked_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct Sender {
+    pub id: str = ""
+    pub parent_id: str = ""
+    pub name: str = ""
+    pub client_ref: str = ""
+    pub status: str = "active"
+    pub daily_limit: Option<u64> = .None
+    pub domains: Vec<str> = []
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct InboundAddress {
+    pub id: str = ""
+    pub key: str = ""
+    pub address: str = ""
+    pub display_name: str = ""
+    pub domain: str = ""
+    pub aliases: Vec<str> = []
+    pub threads: u64 = 0u64
+    pub unread: u64 = 0u64
+    pub last_message_at: str = ""
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct AgentInbox {
+    pub id: str = ""
+    pub name: str = ""
+    pub address: str = ""
+    pub domain: str = ""
+    pub status: str = "active"
+    pub messages: u64 = 0u64
+    pub unread: u64 = 0u64
+    pub expires_at: str = ""
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct InboxMessage {
+    pub id: str = ""
+    pub from_addr: str = ""
+    pub subject: str = ""
+    pub snippet: str = ""
+    pub received_at: str = ""
+    pub read: bool = false
+}
+
+@derive(Eq, Show, Default)
+pub struct Endpoint {
+    pub id: str = ""
+    pub name: str = ""
+    pub etype: str = ""
+    pub status: str = ""
+    pub target: str = ""
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct MailRule {
+    pub key: str = ""
+    pub enabled: bool = true
+    pub calls: Vec<str> = []
+    pub addresses: Vec<str> = []
+    pub last_matched_at: str = ""
+    pub source: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct MailRoute {
+    pub id: str = ""
+    pub pattern: str = ""
+    pub to: str = ""
+    pub enabled: bool = true
+    pub note: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct Contact {
+    pub id: str = ""
+    pub email: str = ""
+    pub name: str = ""
+    pub consent: str = "unknown"
+    pub suppressed: bool = false
+    pub suppression_reason: str = ""
+    pub created_at: str = ""
+    pub list_count: u64 = 0u64
+}
+
+@derive(Eq, Show, Default)
+pub struct ContactList {
+    pub id: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub total: u64 = 0u64
+    pub subscribed: u64 = 0u64
+    pub unsubscribed: u64 = 0u64
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct Segment {
+    pub id: str = ""
+    pub name: str = ""
+    pub summary: str = ""
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct Topic {
+    pub id: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub default_on: bool = true
+    pub archived: bool = false
+}
+
+@derive(Eq, Show, Default)
+pub struct Suppression {
+    pub email: str = ""
+    pub reason: str = ""
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct Campaign {
+    pub id: str = ""
+    pub revision: u64 = 1u64
+    pub state: str = "draft"
+    pub name: str = ""
+    pub from_addr: str = ""
+    pub subject: str = ""
+    pub html: str = ""
+    pub text: str = ""
+    pub scheduled_at: str = ""
+    pub created_at: str = ""
+    pub updated_at: str = ""
+    pub total: u64 = 0u64
+    pub delivered: u64 = 0u64
+    pub bounced: u64 = 0u64
+    pub opened: u64 = 0u64
+    pub archived: bool = false
+}
+
+@derive(Eq, Show, Default)
+pub struct Template {
+    pub id: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub subject: str = ""
+    pub revision: u64 = 1u64
+    pub published: bool = false
+    pub updated_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct Newsletter {
+    pub id: str = ""
+    pub name: str = ""
+    pub from_addr: str = ""
+    pub subscribers: u64 = 0u64
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct Flow {
+    pub id: str = ""
+    pub name: str = ""
+    pub state: str = "draft"
+    pub revision: u64 = 1u64
+    pub has_review: bool = false
+    pub updated_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct WorkspaceSettings {
+    pub name: str = ""
+    pub postal_address: str = ""
+    pub required_notices: bool = false
+}
+
+@derive(Eq, Show, Default)
+pub struct Member {
+    pub id: str = ""
+    pub name: str = ""
+    pub email: str = ""
+    pub role: str = "member"
+}
+
+@derive(Eq, Show, Default)
+pub struct Invitation {
+    pub id: str = ""
+    pub email: str = ""
+    pub role: str = "member"
+    pub expires_at: str = ""
+    pub accept_url: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct Webhook {
+    pub id: str = ""
+    pub url: str = ""
+    pub description: str = ""
+    pub event_types: Vec<str> = []
+    pub paused: bool = false
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct WebhookDelivery {
+    pub id: str = ""
+    pub event_type: str = ""
+    pub status: str = ""
+    pub response_code: u64 = 0u64
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct Billing {
+    pub enforcement: str = ""
+    pub mode: str = "prepaid"
+    pub sending: str = "ok"
+    pub receiving: str = "ok"
+    pub available_uc: str = "0"
+    pub paid_uc: str = "0"
+    pub promo_uc: str = "0"
+    pub mtd_uc: str = "0"
+    pub free_sent_used: u64 = 0u64
+    pub free_sent_limit: u64 = 5000u64
+    pub free_recv_used: u64 = 0u64
+    pub free_recv_limit: u64 = 20000u64
+    pub storage_used: u64 = 0u64
+    pub storage_limit: u64 = 1_000_000_000u64
+    pub auto_enabled: bool = false
+    pub auto_threshold_cents: u64 = 0u64
+    pub auto_amount_cents: u64 = 0u64
+    pub card_brand: str = ""
+    pub card_last4: str = ""
+    pub card_exp: str = ""
+    pub per_thousand: str = "0.20"
+}
+
+@derive(Eq, Show, Default)
+pub struct ActivityItem {
+    pub id: str = ""
+    pub at: str = ""
+    pub action: str = ""
+    pub actor: str = ""
+    pub via: str = ""
+    pub target: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct OpWorkspace {
+    pub id: str = ""
+    pub name: str = ""
+    pub step: str = ""
+    pub score: Option<f64> = .None
+    pub daily_limit: Option<u64> = .None
+    pub reason: str = ""
+    pub paused: bool = false
+    pub strikes: u64 = 0u64
+}
+
+@derive(Eq, Show, Default)
+pub struct GlassStats {
+    pub generated_at: str = ""
+    pub places_limit: u64 = 0u64
+    pub signed_up: u64 = 0u64
+    pub held: u64 = 0u64
+    pub waiting: u64 = 0u64
+    pub week_signups: u64 = 0u64
+    pub funnel_signed_up: u64 = 0u64
+    pub funnel_domain: u64 = 0u64
+    pub funnel_verified: u64 = 0u64
+    pub funnel_key: u64 = 0u64
+    pub funnel_send: u64 = 0u64
+}
+
+@derive(Eq, Show, Default)
+pub struct SupportConv {
+    pub id: str = ""
+    pub subject: str = ""
+    pub status: str = ""
+    pub requester: str = ""
+    pub updated_at: str = ""
+    pub channel: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct DeviceReq {
+    pub user_code: str = ""
+    pub client_name: str = ""
+    pub status: str = ""
+    pub expires_at: str = ""
+}

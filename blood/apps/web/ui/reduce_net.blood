@@ -1,0 +1,410 @@
+/// HTTP response handler mapping each `ReqKind` to state updates, toasts, and follow-up reads.
+namespace nm.ui
+
+priv fn is_failure_status(st: str) -> bool {
+    st == "bounced" || st == "complained" || st == "delivery_delayed" || st == "delayed" || st == "failed" || st == "rejected"
+}
+
+/// Orders Overview's latest emails with failures first (up to 5 rows), matching React's Overview.
+priv fn order_latest(move rows: Vec<LogEntry>) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = []
+    for i in 0..rows.len() {
+        if out.len() >= 5u64 { break }
+        if is_failure_status(rows[i].status) { out.push(rows[i].clone()) }
+    }
+    for i in 0..rows.len() {
+        if out.len() >= 5u64 { break }
+        if !is_failure_status(rows[i].status) { out.push(rows[i].clone()) }
+    }
+    out
+}
+
+pub fn handle_http(mut s: State, raw_id: u64, move res: Result<web.Response, web.NetError>, mut c: web.Cmds<Msg>) {
+    let .Some(kind) = take_pending(mut s, raw_id) else { c.skip_draw(); return }
+    match move res {
+        .Ok(resp) => handle_ok(mut s, move kind, resp.body, mut c),
+        .Err(err) => handle_err(mut s, move kind, err),
+    }
+}
+
+priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<Msg>) {
+    match move kind {
+        .Me => {
+            s.me = decode_identity(body)
+            s.me_st = .Ready
+            s.signed_out = false
+            s.selected_ws = s.me.workspace_id.clone()
+            if s.onb_to.is_empty() { s.onb_to = s.me.email.clone() }
+            // Self-hosted "/" opens Overview; hosted workspace without a connection opens onboarding.
+            if s.route is .Home && !s.me.multi_tenant {
+                c.navigate("/overview", replace: true)
+            } else if s.me.multi_tenant && !s.me.has_connection && !s.onb_skipped && !is_solo_route(s.route) {
+                c.navigate("/onboarding", replace: true)
+            }
+            if (s.route is .Onboarding) && s.me.multi_tenant && !s.me.has_connection && !s.onb_conn_started {
+                s.onb_conn_started = true
+                api_post_json(mut s, mut c, "/v1/connection", "{\"kind\":\"shared\"}", .StartConnection)
+            }
+        },
+        .StartConnection => {
+            api_get(mut s, mut c, "/v1/me", .Me)
+            api_get(mut s, mut c, "/v1/domains?limit=10&refresh=false", .Domains)
+        },
+        .SignInLink => { s.signin_sent = true },
+        .SignOut => {
+            s.signed_out = true
+            s.me = Identity {}
+            s.me_st = .Ready
+            c.navigate("/", replace: true)
+        },
+        .SenderScore => { s.score = decode_sender_score(body); s.score_st = .Ready },
+        .OverviewSetup => { s.setup = decode_overview_setup(body); s.setup_st = .Ready },
+        .Metrics => { s.metrics = decode_metrics(body); s.metrics_st = .Ready; s.metrics_err = "" },
+        .OverviewLogs => {
+            let (rows, _nxt) = decode_logs(body)
+            s.ov_logs = order_latest(move rows)
+            s.ov_logs_st = .Ready
+        },
+        .OverviewCampaigns => { s.ov_campaigns = decode_campaigns(body) },
+        .Logs => {
+            let (rows, nxt) = decode_logs(body)
+            s.logs = move rows
+            s.logs_next = nxt
+            s.logs_st = .Ready
+            s.logs_err = ""
+        },
+        .LogFacets => {
+            let f = decode_log_facets(body)
+            if f.loaded { s.logs_facets = f }
+        },
+        .EmailDetail(id) => {
+            s.detail = if id.starts_with("msg_") { decode_received_detail(body) } else { decode_email_detail(body) }
+            s.detail_st = .Ready
+        },
+        .CancelEmail(id) => {
+            s.push_toast("Scheduled email cancelled.", false)
+            if s.route is .LogDetail(_) {
+                api_get(mut s, mut c, "/v1/emails/${url_encode(id)}/detail", .EmailDetail(id))
+            } else {
+                fetch_logs(mut s, mut c, "")
+            }
+        },
+        .Domains => { s.domains = decode_domains(body); s.domains_st = .Ready; s.domains_err = "" },
+        .InboundDomains => { s.inbound_domains = decode_inbound_domains(body) },
+        .DomainDetail(_) => {
+            s.dom_detail = decode_domain_obj(std.json.Cursor.new(body))
+            s.dom_detail_st = .Ready
+            if s.dom_mail_from_draft.is_empty() && !s.dom_detail.name.is_empty() {
+                s.dom_mail_from_draft = "bounce.${s.dom_detail.name}"
+            }
+        },
+        .ReceivingHosts(_) => { s.dom_hosts = decode_receiving_hosts(body) },
+        .CreateDomain => {
+            let d = decode_domain_obj(std.json.Cursor.new(body))
+            s.draft.busy = false
+            s.modal = .None
+            s.push_toast("Added ${d.name}.", false)
+            if !d.id.is_empty() { c.navigate("/domains/${url_encode(d.id)}") }
+            else { fetch_route(mut s, mut c) }
+        },
+        .VerifyDomain(id) => {
+            s.push_toast("DNS check finished.", false)
+            api_get(mut s, mut c, "/v1/domains/${url_encode(id)}", .DomainDetail(id))
+        },
+        .DeleteDomain(_) => {
+            s.push_toast("Domain deleted.", false)
+            s.domains = []
+            c.navigate("/domains")
+        },
+        .SetMailFrom(id) => {
+            s.push_toast("MAIL FROM domain saved.", false)
+            api_get(mut s, mut c, "/v1/domains/${url_encode(id)}", .DomainDetail(id))
+        },
+        .RemoveMailFrom(id) => {
+            s.push_toast("MAIL FROM domain removed.", false)
+            api_get(mut s, mut c, "/v1/domains/${url_encode(id)}", .DomainDetail(id))
+        },
+        .ToggleReceiving(id) => {
+            s.push_toast("Receiving updated.", false)
+            api_get(mut s, mut c, "/v1/domains/${url_encode(id)}", .DomainDetail(id))
+            api_get(mut s, mut c, "/v1/inbound/domains", .InboundDomains)
+        },
+        .AddReceivingHost(id) => {
+            s.dom_host_draft = ""
+            s.push_toast("Receiving host added.", false)
+            api_get(mut s, mut c, "/v1/inbound/domains/${url_encode(id)}/hosts", .ReceivingHosts(id))
+        },
+        .RemoveReceivingHost(id) => {
+            s.push_toast("Receiving host removed.", false)
+            api_get(mut s, mut c, "/v1/inbound/domains/${url_encode(id)}/hosts", .ReceivingHosts(id))
+        },
+        .ApiKeys => { s.api_keys = decode_api_keys(body); s.keys_st = .Ready; s.keys_err = "" },
+        .AgentTokens => { s.agent_tokens = decode_agent_tokens(body) },
+        .AppPasswords => { s.app_passwords = decode_app_passwords(body) },
+        .CreateApiKey => {
+            let cur = std.json.Cursor.new(body)
+            let sec = j_str(cur, "secret")
+            let nm = j_str_or(cur, "name", "API key")
+            s.draft.busy = false
+            s.modal = .Secret(SecretBanner {
+                title: "API key created",
+                note: "Copy ${nm} now. It won't be shown again.",
+                secret: sec,
+                extra_label: if s.me.smtp_host.is_empty() { "" } else { "SMTP username" },
+                extra_value: if s.me.smtp_host.is_empty() { "" } else { "apikey" },
+            })
+            fetch_keys(mut s, mut c)
+        },
+        .RevokeApiKey => { s.push_toast("API key revoked.", false); fetch_keys(mut s, mut c) },
+        .CreateAgentToken => {
+            let cur = std.json.Cursor.new(body)
+            let sec = j_str_or(cur, "token", j_str(cur, "secret"))
+            s.draft.busy = false
+            s.modal = .Secret(SecretBanner {
+                title: "Agent token created",
+                note: "Copy this token now. It expires in 1 hour and won't be shown again.",
+                secret: sec,
+            })
+            fetch_keys(mut s, mut c)
+        },
+        .RevokeAgentToken => { s.push_toast("Agent token revoked.", false); fetch_keys(mut s, mut c) },
+        .CreateAppPassword => {
+            let cur = std.json.Cursor.new(body)
+            let pw = j_str(cur, "password")
+            s.draft.busy = false
+            s.modal = .Secret(SecretBanner {
+                title: "App password created",
+                note: "Copy this password now. It won't be shown again.",
+                secret: pw,
+                extra_label: "IMAP / SMTP",
+                extra_value: "${s.me.imap_host}:993 · ${s.me.smtp_host}:465",
+            })
+            fetch_keys(mut s, mut c)
+        },
+        .RevokeAppPassword => { s.push_toast("App password revoked.", false); fetch_keys(mut s, mut c) },
+        .SendTestEmail => {
+            let cur = std.json.Cursor.new(body)
+            s.onb_sent_id = j_str_or(cur, "id", "sent")
+            s.onb_busy = false
+            s.onb_step = 1u8
+            s.push_toast("Test email queued.", false)
+        },
+        .OnbCreateKey => {
+            let cur = std.json.Cursor.new(body)
+            s.onb_key_secret = j_str(cur, "secret")
+            s.onb_busy = false
+        },
+        .Senders => { s.senders = decode_senders(body); s.senders_st = .Ready },
+        .CreateSender | .UpdateSender | .DeleteSender => {
+            s.draft.busy = false; s.modal = .None
+            s.push_toast("Senders updated.", false)
+            api_get(mut s, mut c, "/v1/senders", .Senders)
+        },
+        .InboundOverview => { s.rules = decode_rules_from_overview(body); s.inbound_st = .Ready },
+        .InboundAddresses => { s.addresses = decode_inbound_addresses(body); s.inbound_st = .Ready },
+        .Inboxes => { s.inboxes = decode_inboxes(body) },
+        .InboxMessages(_) => { s.inbox_msgs = decode_inbox_messages(body); s.inbox_msgs_st = .Ready },
+        .SimulateInbox(id) => {
+            s.push_toast("Simulated message delivered.", false)
+            api_get(mut s, mut c, "/v1/inboxes/${url_encode(id)}/messages?limit=50", .InboxMessages(id))
+        },
+        .Endpoints => { s.endpoints = decode_endpoints(body) },
+        .InboundWebhooks => { s.inbound_webhooks = decode_webhooks(body) },
+        .MailRoutes => { s.mail_routes = decode_mail_routes(body) },
+        .RuleSource(key) => { s.rule_source = decode_rule_source(body, key); s.rule_st = .Ready },
+        .SaveRule(_) => { s.push_toast("Rule saved.", false) },
+        .CreateAddress | .DeleteAddress | .CreateInbox | .DeleteInbox
+        | .CreateRoute | .DeleteRoute | .CreateEndpoint | .DeleteEndpoint => {
+            s.draft.busy = false; s.modal = .None
+            s.push_toast("Mail routing updated.", false)
+            fetch_route(mut s, mut c)
+        },
+        .Contacts => { let (rows, _n) = decode_contacts(body); s.contacts = move rows; s.aud_st = .Ready },
+        .CreateContact | .DeleteContact | .UpdateConsent(_) => {
+            s.draft.busy = false; s.modal = .None
+            s.push_toast("Contacts updated.", false)
+            api_get(mut s, mut c, "/v1/contacts?limit=50", .Contacts)
+        },
+        .ImportCsvPreview => {
+            let cur = std.json.Cursor.new(body)
+            s.draft.busy = false
+            s.draft.import_id = j_str(cur, "id")
+            let rows = j_u64(cur, "totalRows")
+            s.draft.import_summary = if rows > 0u64 { "Ready to import ${rows} rows." } else { "Preview ready. Confirm to import." }
+        },
+        .ImportCsvCommit => {
+            s.draft.busy = false; s.modal = .None
+            s.push_toast("CSV import started.", false)
+            api_get(mut s, mut c, "/v1/contacts?limit=50", .Contacts)
+        },
+        .Lists => { s.lists = decode_lists(body); s.aud_st = .Ready },
+        .CreateList | .DeleteList => {
+            s.draft.busy = false; s.modal = .None; s.push_toast("Lists updated.", false)
+            api_get(mut s, mut c, "/v1/lists?limit=100", .Lists)
+        },
+        .Segments => { s.segments = decode_segments(body); s.aud_st = .Ready },
+        .CreateSegment | .DeleteSegment => {
+            s.draft.busy = false; s.modal = .None; s.push_toast("Segments updated.", false)
+            api_get(mut s, mut c, "/v1/segments?limit=100", .Segments)
+        },
+        .Topics => { s.topics = decode_topics(body); s.aud_st = .Ready },
+        .CreateTopic => {
+            s.draft.busy = false; s.modal = .None; s.push_toast("Topic created.", false)
+            api_get(mut s, mut c, "/v1/topics", .Topics)
+        },
+        .Suppressions => { s.suppressions = decode_suppressions(body); s.aud_st = .Ready },
+        .AddSuppression | .RemoveSuppression => {
+            s.draft.busy = false; s.modal = .None; s.push_toast("Suppressions updated.", false)
+            api_get(mut s, mut c, "/v1/suppressions?limit=100", .Suppressions)
+        },
+        .Campaigns => { s.campaigns = decode_campaigns(body); s.camp_st = .Ready },
+        .CampaignDetail(_) => {
+            let cp = decode_campaign_obj(std.json.Cursor.new(body))
+            s.draft.a = cp.name.clone()
+            s.draft.b = cp.from_addr.clone()
+            s.draft.c = cp.subject.clone()
+            s.draft.d = cp.html.clone()
+            s.draft.e = cp.text.clone()
+            s.camp_detail = move cp
+            s.camp_detail_st = .Ready
+        },
+        .CreateCampaign => {
+            let cp = decode_campaign_obj(std.json.Cursor.new(body))
+            s.draft.busy = false
+            s.push_toast("Campaign saved.", false)
+            c.navigate("/campaigns/${url_encode(cp.id)}/review")
+        },
+        .UpdateCampaign(id) => {
+            s.draft.busy = false
+            s.push_toast("Draft saved.", false)
+            api_get(mut s, mut c, "/v1/campaigns/${url_encode(id)}", .CampaignDetail(id))
+        },
+        .CampaignAction(act) => {
+            s.push_toast("Campaign ${act} complete.", false)
+            fetch_route(mut s, mut c)
+        },
+        .Templates => { s.templates = decode_templates(body); s.camp_st = .Ready },
+        .CreateTemplate | .PublishTemplate | .DeleteTemplate => {
+            s.draft.busy = false; s.modal = .None; s.push_toast("Templates updated.", false)
+            api_get(mut s, mut c, "/v1/templates?limit=50", .Templates)
+        },
+        .Newsletters => { s.newsletters = decode_newsletters(body); s.camp_st = .Ready },
+        .CreateNewsletter | .DeleteNewsletter => {
+            s.draft.busy = false; s.modal = .None; s.push_toast("Newsletters updated.", false)
+            api_get(mut s, mut c, "/v1/newsletters", .Newsletters)
+        },
+        .Flows => { s.flows = decode_flows(body); s.flows_st = .Ready },
+        .WsSettings => {
+            s.ws_settings = decode_ws_settings(body)
+            s.ws_name_draft = s.ws_settings.name.clone()
+            s.ws_postal_draft = s.ws_settings.postal_address.clone()
+            s.ws_st = .Ready
+        },
+        .SaveWsSettings => {
+            s.push_toast("Workspace settings saved.", false)
+            api_get(mut s, mut c, "/v1/me", .Me)
+        },
+        .Members => { s.members = decode_members(body) },
+        .Invitations => { s.invitations = decode_invitations(body) },
+        .InviteMember => {
+            let cur = std.json.Cursor.new(body)
+            let url = j_str(cur, "acceptUrl")
+            s.draft.busy = false
+            if !url.is_empty() {
+                s.modal = .Secret(SecretBanner {
+                    title: "Invitation created",
+                    note: "Share this invite link with your teammate.",
+                    secret: url,
+                })
+            } else {
+                s.modal = .None
+                s.push_toast("Invitation sent.", false)
+            }
+            api_get(mut s, mut c, "/v1/workspaces/current/invitations", .Invitations)
+        },
+        .RevokeInvitation => {
+            s.push_toast("Invitation revoked.", false)
+            api_get(mut s, mut c, "/v1/workspaces/current/invitations", .Invitations)
+        },
+        .Webhooks => { s.webhooks = decode_webhooks(body) },
+        .WebhookDeliveries(_) => { s.wh_deliveries = decode_webhook_deliveries(body) },
+        .CreateWebhook => {
+            let cur = std.json.Cursor.new(body)
+            let sec = j_str(cur, "secret")
+            s.draft.busy = false
+            if !sec.is_empty() {
+                s.modal = .Secret(SecretBanner { title: "Webhook created", note: "Copy the signing secret now.", secret: sec })
+            } else {
+                s.modal = .None
+                s.push_toast("Webhook created.", false)
+            }
+            api_get(mut s, mut c, "/v1/webhooks", .Webhooks)
+        },
+        .TestWebhook => { s.push_toast("Test event sent.", false) },
+        .RotateWebhook => {
+            let cur = std.json.Cursor.new(body)
+            let sec = j_str(cur, "secret")
+            s.modal = .Secret(SecretBanner { title: "Signing secret rotated", note: "Update your receiver with the new secret.", secret: sec })
+        },
+        .DeleteWebhook => {
+            s.push_toast("Webhook deleted.", false)
+            api_get(mut s, mut c, "/v1/webhooks", .Webhooks)
+        },
+        .Billing => { s.billing = decode_billing(body); s.billing_st = .Ready },
+        .Activity => { s.activity = decode_activity(body) },
+        .OpWorkspaces => { s.op_workspaces = decode_op_workspaces(body); s.op_st = .Ready },
+        .OpHealth => { s.op_health_raw = std.text.from_utf8_lossy(body); s.op_st = .Ready },
+        .Glass => { s.glass = decode_glass(body); s.glass_st = .Ready },
+        .SupportInbox => { s.support_convs = decode_support_inbox(body); s.support_st = .Ready },
+        .DeviceLookup => { s.device_req = decode_device_req(body); s.device_st = .Ready },
+        .DeviceDecide(verb) => { s.device_done = if verb == "approve" { "approved" } else { "denied" } },
+    }
+}
+
+priv fn handle_err(mut s: State, move kind: ReqKind, err: web.NetError) {
+    if err is .Aborted { return }
+    let is_401 = match err { .Status(code, _) => code == 401u16, _ => false }
+    let msg = api_error_text(err)
+    match move kind {
+        .Me => {
+            if is_401 { s.signed_out = true; s.me_st = .Ready }
+            else { s.me_st = .Failed; s.me_err = msg }
+        },
+        .SignInLink => { s.me_err = msg },
+        .SenderScore => { s.score_st = .Failed },
+        .OverviewSetup => { s.setup_st = .Failed },
+        .Metrics => { if !is_401 { s.metrics_st = .Failed; s.metrics_err = msg } },
+        .OverviewLogs => { if !is_401 { s.ov_logs_st = .Failed } },
+        .Logs => { if !is_401 { s.logs_st = .Failed; s.logs_err = msg } },
+        .LogFacets | .OverviewCampaigns | .InboundDomains | .ReceivingHosts(_) | .AgentTokens | .AppPasswords => {},
+        .EmailDetail(_) => { s.detail_st = .Failed; s.detail_err = msg },
+        .Domains => { if !is_401 { s.domains_st = .Failed; s.domains_err = msg } },
+        .DomainDetail(_) => { s.dom_detail_st = .Failed },
+        .ApiKeys => { if !is_401 { s.keys_st = .Failed; s.keys_err = msg } },
+        .SendTestEmail | .OnbCreateKey => { s.onb_busy = false; s.onb_err = msg },
+        .Senders => { s.senders_st = .Failed },
+        .Flows => { s.flows_st = .Failed },
+        .InboundAddresses | .InboundOverview => { s.inbound_st = .Failed },
+        .InboxMessages(_) => { s.inbox_msgs_st = .Failed },
+        .RuleSource(_) => { s.rule_st = .Failed },
+        .Contacts | .Lists | .Segments | .Topics | .Suppressions => { s.aud_st = .Failed },
+        .Campaigns | .Templates | .Newsletters => { s.camp_st = .Failed },
+        .CampaignDetail(_) => { s.camp_detail_st = .Failed },
+        .WsSettings => { s.ws_st = .Failed },
+        .Billing => { s.billing_st = .Failed },
+        .OpWorkspaces | .OpHealth => { s.op_st = .Failed },
+        .Glass => { s.glass_st = .Failed },
+        .SupportInbox => { s.support_st = .Failed; s.support_err = msg },
+        .DeviceLookup | .DeviceDecide(_) => { s.device_st = .Failed; s.device_err = msg },
+        .CreateDomain | .CreateApiKey | .CreateAgentToken | .CreateAppPassword
+        | .CreateSender | .UpdateSender | .CreateAddress | .CreateInbox | .CreateRoute
+        | .CreateEndpoint | .CreateContact | .ImportCsvPreview | .ImportCsvCommit
+        | .CreateList | .CreateSegment | .CreateTopic | .AddSuppression
+        | .CreateTemplate | .CreateNewsletter | .InviteMember | .CreateWebhook
+        | .CreateCampaign | .UpdateCampaign(_) => {
+            s.draft.busy = false
+            if s.modal is .None { s.push_toast(msg, true) } else { s.draft.error = msg }
+        },
+        _ => { if !is_401 { s.push_toast(msg, true) } },
+    }
+}

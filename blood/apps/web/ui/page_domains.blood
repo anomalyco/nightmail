@@ -1,0 +1,224 @@
+/// Wave 1: Domains list and Domain detail (DNS records w/ copy & verify, DMARC, MAIL FROM, receiving hosts).
+namespace nm.ui
+
+priv fn find_inbound_domain(s: State, name: str) -> Option<InboundDomain> {
+    for i in 0..s.inbound_domains.len() {
+        if s.inbound_domains[i].name == name { return .Some(s.inbound_domains[i].clone()) }
+    }
+    .None
+}
+
+pub fn draw_domains(s: State, mut v: web.View<Msg>) {
+    if (s.me_st is .Ready) && !s.me.can_admin() { admin_only(mut v, "Domains"); return }
+    page_header(mut v, "Domains") { v =>
+        btn(mut v, "add-dom", "Add domain", .OpenModal(.AddDomain), "ui-btn--primary")
+    }
+    if s.domains_st is .Loading && s.domains.is_empty() {
+        table_skeleton(mut v, [("Domain", ""), ("Sending", "160px"), ("Receiving", "220px"), ("Addresses", "100px")], 5u64)
+        return
+    }
+    if s.domains_st is .Failed {
+        error_state(mut v, s.domains_err)
+        return
+    }
+    if s.domains.is_empty() {
+        v.div(class: "ui-table-wrap") { v =>
+            empty_state(mut v, "No domains yet", "Add a domain to verify DKIM and start sending from your own address.")
+        }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Domain") }
+                    v.el("th") { v => v.attr("style", "width:160px"); v.text("Sending") }
+                    v.el("th") { v => v.attr("style", "width:220px"); v.text("Receiving") }
+                    v.el("th", class: "right") { v => v.attr("style", "width:100px"); v.text("Addresses") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.domains.len() {
+                    let d = s.domains[i]
+                    let href = "/domains/${url_encode(d.id)}"
+                    let ib = find_inbound_domain(s, d.name)
+                    let addr_n = match ib { .Some(x) => x.address_count, .None => 0u64 }
+                    let recv_on = d.receiving == "verified" || d.receiving == "active"
+                    v.el("tr", key: d.id, class: "is-link") { v =>
+                        v.on_click(.Go(href.clone()))
+                        v.el("td") { v =>
+                            v.attr("data-slot", "title")
+                            v.link(href, class: "cell-link") { v => v.text(d.name) }
+                        }
+                        v.el("td") { v =>
+                            v.attr("data-slot", "badge")
+                            status_badge(mut v, d.sending, true)
+                        }
+                        v.el("td") { v =>
+                            v.attr("data-slot", "sub")
+                            if recv_on {
+                                v.span(class: "ui-status ui-status--neutral") { v =>
+                                    dot(mut v, "ok")
+                                    v.text(d.name)
+                                }
+                            } else {
+                                v.span(class: "ui-status ui-status--muted") { v =>
+                                    dot(mut v, "muted")
+                                    v.text("Off")
+                                }
+                            }
+                        }
+                        v.el("td", class: "right tnum") { v =>
+                            v.attr("data-slot", "value")
+                            if addr_n > 0u64 {
+                                v.link("/receiving", class: "link-u") { v => v.text("${addr_n}") }
+                            } else {
+                                v.span(class: "faint") { v => v.text("—") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_domain_detail(s: State, id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/domains", "Domains")
+    if s.dom_detail_st is .Loading {
+        page_header_plain(mut v, "Loading domain…")
+        table_skeleton(mut v, [("Type", "72px"), ("Name", ""), ("Value", ""), ("Status", "110px"), ("Copy", "140px")], 5u64)
+        return
+    }
+    if s.dom_detail_st is .Failed {
+        error_state(mut v, "Could not load domain.")
+        return
+    }
+    let d = s.dom_detail
+    let did = if d.id.is_empty() { id.clone() } else { d.id.clone() }
+    page_header(mut v, d.name) { v =>
+        btn_icon_text(mut v, "dom-ver", "refresh-cw", "Verify DNS", .VerifyDomain(did.clone()))
+        btn(mut v, "dom-del", "Delete", .OpenModal(.ConfirmDelete("domain", did.clone(), d.name.clone())), "ui-btn--danger")
+    }
+
+    v.div(class: "stack stack--lg") { v =>
+        // Summary strip
+        v.div(class: "grid-4") { v =>
+            v.div(class: "ui-card") { v =>
+                v.span(class: "muted") { v => v.text("Sending") }
+                status_badge(mut v, d.sending)
+            }
+            v.div(class: "ui-card") { v =>
+                v.span(class: "muted") { v => v.text("Receiving") }
+                status_badge(mut v, d.receiving)
+            }
+            v.div(class: "ui-card") { v =>
+                v.span(class: "muted") { v => v.text("DMARC") }
+                status_badge(mut v, if d.dmarc_status.is_empty() { "missing" } else { d.dmarc_status })
+            }
+            v.div(class: "ui-card") { v =>
+                v.span(class: "muted") { v => v.text("Region") }
+                v.span(class: "mono") { v => v.text(if d.aws_region.is_empty() { "—" } else { d.aws_region }) }
+            }
+        }
+
+        // DNS records table
+        v.section(class: "stack stack--sm") { v =>
+            section_header(mut v, "DNS records", false) { v =>
+                v.span(class: "muted") { v => v.text("${d.dns.len()} records") }
+            }
+            if d.dns.is_empty() {
+                v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No DNS records returned") }
+            } else {
+                v.div(class: "ui-table-wrap") { v =>
+                    v.el("table", class: "ui-table") { v =>
+                        v.el("thead") { v =>
+                            v.el("tr") { v =>
+                                v.el("th") { v => v.attr("style", "width:72px"); v.text("Type") }
+                                v.el("th") { v => v.text("Name") }
+                                v.el("th") { v => v.text("Value") }
+                                v.el("th") { v => v.attr("style", "width:110px"); v.text("Status") }
+                                v.el("th", class: "right") { v => v.attr("style", "width:140px"); v.text("Copy") }
+                            }
+                        }
+                        v.el("tbody") { v =>
+                            for i in 0..d.dns.len() {
+                                let r = d.dns[i]
+                                let val_disp = match r.priority {
+                                    .Some(p) => "${p} ${r.value}",
+                                    .None => r.value.clone(),
+                                }
+                                let dk = "dns-${i}"
+                                v.el("tr", key: dk) { v =>
+                                    v.el("td", class: "mono") { v => v.attr("data-slot", "meta"); badge(mut v, r.rtype) }
+                                    v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.attr("title", r.name); v.text(r.name) }
+                                    v.el("td", class: "mono") { v => v.attr("data-slot", "sub"); v.attr("title", val_disp); v.text(val_disp) }
+                                    v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, r.status) }
+                                    v.el("td", class: "right") { v =>
+                                        v.attr("data-slot", "value")
+                                        v.div(class: "cluster cluster--xs cluster--end cluster--nowrap") { v =>
+                                            copy_btn(mut v, r.name, "Name")
+                                            copy_btn(mut v, r.value, "Value")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // MAIL FROM & Receiving side by side
+        v.div(class: "grid-2") { v =>
+            v.section(class: "ui-card ui-card--lg") { v =>
+                section_header(mut v, "Custom MAIL FROM", false) { _v => }
+                if !d.mail_from.is_empty() {
+                    v.div(class: "cluster cluster--between") { v =>
+                        v.code { v => v.text(d.mail_from) }
+                        status_badge(mut v, if d.mail_from_status.is_empty() { "pending" } else { d.mail_from_status })
+                    }
+                    v.div { v => btn(mut v, "mf-rm", "Remove MAIL FROM", .RemoveMailFrom(did.clone()), "ui-btn--sm") }
+                } else {
+                    v.p(class: "muted") { v => v.text("Align SPF with your own bounce subdomain.") }
+                    v.div(class: "cluster cluster--nowrap") { v =>
+                        let mf_ph = "bounce.${d.name}"
+                        v.field("mf-in", "MAIL FROM subdomain", s.dom_mail_from_draft, class: "ui-input", placeholder: mf_ph) { move x => .DomMailFromDraft(move x) }
+                        btn(mut v, "mf-save", "Save", .SaveMailFrom(did.clone()))
+                    }
+                }
+            }
+
+            v.section(class: "ui-card ui-card--lg") { v =>
+                let ib = find_inbound_domain(s, d.name)
+                let ib_on = match ib { .Some(x) => x.status != "off", .None => d.receiving == "verified" }
+                section_header(mut v, "Receiving", false) { v =>
+                    switch_btn(mut v, "recv-sw", "Enable receiving", ib_on, .ToggleReceiving(did.clone(), !ib_on))
+                }
+                v.p(class: "muted") { v =>
+                    v.text(if ib_on { "Inbound mail is enabled for this domain." } else { "Enable to accept mail and create addresses." })
+                }
+                if !s.dom_hosts.is_empty() {
+                    v.div(class: "stack stack--xs") { v =>
+                        for i in 0..s.dom_hosts.len() {
+                            let h = s.dom_hosts[i]
+                            let hid = h.id.clone()
+                            v.div(class: "cluster cluster--between") { v =>
+                                v.code { v => v.text(h.name) }
+                                v.div(class: "cluster cluster--xs") { v =>
+                                    badge(mut v, h.catch_all)
+                                    btn(mut v, "rh-${hid}", "Remove", .RemoveReceivingHost(did.clone(), hid.clone()), "ui-btn--ghost ui-btn--sm")
+                                }
+                            }
+                        }
+                    }
+                }
+                v.div(class: "cluster cluster--nowrap") { v =>
+                    let rh_ph = "in.${d.name}"
+                    v.field("rh-in", "Receiving host", s.dom_host_draft, class: "ui-input", placeholder: rh_ph) { move x => .DomHostDraft(move x) }
+                    btn(mut v, "rh-add", "Add host", .AddReceivingHost(did.clone()))
+                }
+            }
+        }
+    }
+}

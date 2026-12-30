@@ -1,0 +1,546 @@
+/// App lifecycle (`init`, `on_mount`, `listen`) and message reducer (`on`).
+namespace nm.ui
+
+pub struct CmdItem {
+    pub label: str
+    pub icon: str
+    pub hint: str
+    pub href: str
+    pub action: str // "" = navigate to href, "native" = full load, "score", "agent", "privacy", "help", "signout"
+}
+
+pub fn build_commands(s: State) -> Vec<CmdItem> {
+    let all: Vec<CmdItem> = [
+        CmdItem { label: "Overview", icon: "layout-grid", hint: "G O", href: "/overview", action: "" },
+        CmdItem { label: "Logs", icon: "scroll-text", hint: "G L", href: "/logs", action: "" },
+        CmdItem { label: "Mail routing", icon: "inbox", hint: "G R", href: "/receiving", action: "" },
+        CmdItem { label: "Inbound rules", icon: "code", hint: "", href: "/receiving?tab=rules", action: "" },
+        CmdItem { label: "Agent inboxes", icon: "mail", hint: "", href: "/receiving?tab=inboxes", action: "" },
+        CmdItem { label: "Campaigns", icon: "send", hint: "G C", href: "/campaigns", action: "" },
+        CmdItem { label: "New campaign", icon: "plus", hint: "", href: "/campaigns/new", action: "" },
+        CmdItem { label: "Templates", icon: "file-text", hint: "", href: "/campaigns/templates", action: "" },
+        CmdItem { label: "Newsletters", icon: "newspaper", hint: "", href: "/newsletters", action: "" },
+        CmdItem { label: "Audience", icon: "users", hint: "G A", href: "/audience", action: "" },
+        CmdItem { label: "Domains", icon: "globe", hint: "G D", href: "/domains", action: "" },
+        CmdItem { label: "API keys", icon: "key-round", hint: "G K", href: "/api-keys", action: "" },
+        CmdItem { label: "SMTP & IMAP", icon: "server", hint: "G M", href: "/smtp-imap", action: "" },
+        CmdItem { label: "Docs", icon: "book-open", hint: "", href: "/docs", action: "native" },
+        CmdItem { label: "Pricing", icon: "tag", hint: "", href: "/pricing", action: "native" },
+        CmdItem { label: "Settings", icon: "settings", hint: "G S", href: "/settings", action: "" },
+        CmdItem { label: "Billing & usage", icon: "activity", hint: "", href: "/settings?section=billing", action: "" },
+        CmdItem { label: "Webhooks", icon: "webhook", hint: "", href: "/settings?section=webhooks", action: "" },
+        CmdItem { label: "Sender score", icon: "shield-check", hint: "", href: "", action: "score" },
+        CmdItem { label: "Connect your agent", icon: "bot", hint: "", href: "", action: "agent" },
+        CmdItem { label: "Toggle privacy mode", icon: "eye-off", hint: "⇧P", href: "", action: "privacy" },
+    ]
+    if s.me.senders_on {
+        all.push(CmdItem { label: "Senders", icon: "building-2", hint: "", href: "/senders", action: "" })
+    }
+    if s.me.flows_on {
+        all.push(CmdItem { label: "Flows", icon: "workflow", hint: "G F", href: "/flows", action: "" })
+    }
+    if s.me.is_staff() {
+        all.push(CmdItem { label: "Support inbox", icon: "life-buoy", hint: "", href: "/support", action: "" })
+        all.push(CmdItem { label: "Operator", icon: "shield-check", hint: "", href: "/operator", action: "" })
+        all.push(CmdItem { label: "Glass", icon: "gauge", hint: "", href: "/glass", action: "" })
+    }
+    let q = s.cmd_query.trim()
+    if q.is_empty() { return all }
+    let out: Vec<CmdItem> = []
+    for item in move all {
+        if contains_ci(item.label, q) || contains_ci(item.href, q) {
+            out.push(move item)
+        }
+    }
+    out
+}
+
+priv fn apply_url_params(mut s: State, raw: str) {
+    let (_p, qs) = split_path_query(raw)
+    if s.route is .Overview {
+        if web.query(qs, "range") is .Some(r) {
+            if r == "24h" || r == "7d" || r == "30d" { s.ov_range = r }
+        }
+        if web.query(qs, "stream") is .Some(st) {
+            if st == "transactional" || st == "marketing" || st.is_empty() { s.ov_stream = st }
+        }
+    } else if s.route is .Logs {
+        if web.query(qs, "view") is .Some(vw) {
+            s.logs_dir = if vw == "sent" || vw == "received" { vw } else { "" }
+        } else if raw.starts_with("/inbound") {
+            s.logs_dir = "received"
+        }
+        if web.query(qs, "status") is .Some(st) { s.logs_status = st }
+        if web.query(qs, "range") is .Some(r) {
+            if r == "24h" || r == "7d" || r == "30d" { s.logs_range = r }
+        }
+        if web.query(qs, "kind") is .Some(k) { s.logs_stream = k }
+    }
+}
+
+pub fn init(move p: Props) -> State {
+    let r = parse_route(p.path)
+    let s = State { route: r, raw_url: p.path }
+    apply_url_params(mut s, s.raw_url.clone())
+    s
+}
+
+pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
+    if env.now_ms > 0i64 { s.now_ms = env.now_ms }
+    s.dark = env.dark
+    let live = "${env.path}${env.query}"
+    if !env.path.is_empty() && live != s.raw_url {
+        s.raw_url = live.clone()
+        s.route = parse_route(live)
+        apply_url_params(mut s, s.raw_url.clone())
+    }
+    // Kick off identity, sender score, and current route reads in parallel (1 RTT cold load).
+    api_get(mut s, mut c, "/v1/me", .Me)
+    if !is_solo_route(s.route) {
+        api_get(mut s, mut c, "/v1/sender-score", .SenderScore)
+    }
+    fetch_route(mut s, mut c)
+}
+
+pub fn listen(s: State, mut sub: web.Subs<Msg>) {
+    sub.route<NavUrl, Msg> { move u => .Routed(move u) }
+    sub.responses { id, move res => .Http(id, move res) }
+
+    // Global keyboard shortcuts (matched synchronously in JS before entering Wasm).
+    sub.shortcut("k", .OpenModal(.Command), meta: true, ignore_inputs: false)
+    sub.shortcut("k", .OpenModal(.Command), ctrl: true, ignore_inputs: false)
+    sub.shortcut("p", .TogglePrivacy, shift: true)
+    sub.shortcut("/", .FocusSearch)
+
+    if !(s.modal is .None) || !s.open_menu.is_empty() {
+        sub.shortcut("Escape", .CloseOverlays, ignore_inputs: false)
+    }
+    if s.modal is .Command {
+        sub.shortcut("ArrowDown", .CmdMove(1i64), ignore_inputs: false)
+        sub.shortcut("ArrowUp", .CmdMove(-1i64), ignore_inputs: false)
+        sub.shortcut("Enter", .CmdRun, ignore_inputs: false)
+    } else if s.modal is .None {
+        if s.go_armed {
+            sub.after("go-disarm", std.time.millis(1000i64), .DisarmGo)
+            sub.shortcut("o", .GoKey("/overview"))
+            sub.shortcut("l", .GoKey("/logs"))
+            sub.shortcut("r", .GoKey("/receiving"))
+            sub.shortcut("c", .GoKey("/campaigns"))
+            sub.shortcut("a", .GoKey("/audience"))
+            sub.shortcut("f", .GoKey("/flows"))
+            sub.shortcut("d", .GoKey("/domains"))
+            sub.shortcut("k", .GoKey("/api-keys"))
+            sub.shortcut("m", .GoKey("/smtp-imap"))
+            sub.shortcut("s", .GoKey("/settings"))
+        } else {
+            sub.shortcut("g", .ArmGo, prevent: false)
+        }
+    }
+    if s.toast is .Some(t) {
+        sub.after("toast-${t.id}", std.time.millis(4000i64), .DismissToast(t.id))
+    }
+}
+
+priv fn enter_route(mut s: State, raw: str, mut c: web.Cmds<Msg>) {
+    s.raw_url = raw.clone()
+    let next = parse_route(raw)
+    if next is .Logs && !(s.route is .Logs) {
+        s.logs_dir = ""
+        s.logs_status = ""
+        s.logs_stream = ""
+        s.logs_page = 1u64
+        s.logs_cursors = []
+    }
+    s.route = next
+    s.open_menu = ""
+    s.modal = .None
+    s.go_armed = false
+    apply_url_params(mut s, raw)
+    if s.score_st is .Idle && !is_solo_route(s.route) {
+        s.score_st = .Loading
+        api_get(mut s, mut c, "/v1/sender-score", .SenderScore)
+    }
+    fetch_route(mut s, mut c)
+}
+
+priv fn run_cmd_item(mut s: State, item: CmdItem, mut c: web.Cmds<Msg>) {
+    s.modal = .None
+    s.cmd_query = ""
+    s.cmd_idx = 0u64
+    if item.action == "native" { c.load(item.href) }
+    else if item.action == "score" { s.modal = .Score }
+    else if item.action == "agent" { s.modal = .ConnectAgent }
+    else if item.action == "privacy" {
+        s.privacy = !s.privacy
+        s.push_toast(if s.privacy { "Privacy mode on." } else { "Privacy mode off." }, false)
+    } else if !item.href.is_empty() {
+        c.navigate(item.href)
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Noop => c.skip_draw(),
+        .Routed(u) => enter_route(mut s, u.raw, mut c),
+        .Go(url) => { s.open_menu = ""; s.modal = .None; c.navigate(url) },
+        .Http(id, res) => handle_http(mut s, id.raw(), move res, mut c),
+        .ToggleSidebar => { s.sidebar_hidden = !s.sidebar_hidden },
+        .ToggleGroup(key) => {
+            let found: Option<u64> = .None
+            for i in 0..s.open_groups.len() {
+                if s.open_groups[i] == key { found = .Some(i); break }
+            }
+            if found is .Some(idx) {
+                let _ = s.open_groups.swap_remove(idx) ?? ""
+            } else {
+                s.open_groups.push(key)
+            }
+        },
+        .ToggleMenu(id) => { s.open_menu = if s.open_menu == id { "" } else { id } },
+        .CloseOverlays => { s.open_menu = ""; s.modal = .None; s.cmd_query = ""; s.cmd_idx = 0u64 },
+        .OpenModal(m) => {
+            s.open_menu = ""
+            if m is .Command && s.modal is .Command {
+                s.modal = .None
+                s.cmd_query = ""
+                return
+            }
+            s.draft = FormDraft {}
+            if m is .EditSender(id) {
+                for i in 0..s.senders.len() {
+                    if s.senders[i].id == id {
+                        s.draft.a = s.senders[i].name.clone()
+                        if s.senders[i].daily_limit is .Some(lim) { s.draft.c = "${lim}" }
+                    }
+                }
+            } else if m is .InviteMember {
+                s.draft.b = "member"
+            } else if m is .CreateInbox {
+                s.draft.b = "ephemeral"
+            }
+            s.cmd_query = ""
+            s.cmd_idx = 0u64
+            let is_cmd = m is .Command
+            s.modal = move m
+            if is_cmd { c.focus(web.Id.root().child("cmd-input")) }
+        },
+        .SetTheme(dark) => { s.dark = dark; s.open_menu = "" },
+        .TogglePrivacy => {
+            s.privacy = !s.privacy
+            s.push_toast(if s.privacy { "Privacy mode on." } else { "Privacy mode off." }, false)
+        },
+        .SetTzUtc(utc) => { s.tz_utc = utc },
+        .SwitchWorkspace(ws_id) => {
+            s.open_menu = ""
+            if ws_id == s.me.workspace_id { return }
+            s.selected_ws = ws_id
+            s.epoch += 1u64
+            s.pending = []
+            s.domains = []
+            s.api_keys = []
+            s.logs = []
+            s.ov_logs = []
+            s.campaigns = []
+            s.contacts = []
+            s.addresses = []
+            s.inboxes = []
+            s.me_st = .Loading
+            s.score_st = .Loading
+            api_get(mut s, mut c, "/v1/me", .Me)
+            api_get(mut s, mut c, "/v1/sender-score", .SenderScore)
+            fetch_route(mut s, mut c)
+        },
+        .CmdQuery(q) => { s.cmd_query = q; s.cmd_idx = 0u64 },
+        .CmdMove(delta) => {
+            let items = build_commands(s)
+            if items.is_empty() { return }
+            let n = items.len()
+            if delta > 0i64 { s.cmd_idx = (s.cmd_idx + 1u64) % n }
+            else { s.cmd_idx = if s.cmd_idx == 0u64 { n - 1u64 } else { s.cmd_idx - 1u64 } }
+        },
+        .CmdRun => {
+            let items = build_commands(s)
+            if s.cmd_idx < items.len() {
+                let pick = items[s.cmd_idx]
+                run_cmd_item(mut s, pick, mut c)
+            }
+        },
+        .ArmGo => { s.go_armed = true; c.skip_draw() },
+        .DisarmGo => { s.go_armed = false; c.skip_draw() },
+        .GoKey(href) => { s.go_armed = false; c.navigate(href) },
+        .FocusSearch => {
+            if s.route is .Logs { c.focus(web.Id.root().child("logs-search")) }
+            else if s.route is .Audience(_) { c.focus(web.Id.root().child("aud-search")) }
+            else { s.modal = .Command; c.focus(web.Id.root().child("cmd-input")) }
+        },
+        .DismissToast(id) => {
+            if s.toast is .Some(t) && t.id == id { s.toast = .None }
+        },
+        .RetryRoute => {
+            if s.me_st is .Failed { s.me_st = .Loading; api_get(mut s, mut c, "/v1/me", .Me) }
+            fetch_route(mut s, mut c)
+        },
+
+        .SignInEmail(e) => { s.signin_email = e; c.skip_draw() },
+        .SubmitSignIn => {
+            let em = s.signin_email.trim()
+            if !em.contains("@") { s.me_err = "Enter a valid email address."; return }
+            s.me_err = ""
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("email"); w.str(em); w.end_object()
+            api_post_json(mut s, mut c, "/api/auth/sign-in/link", w.finish(), .SignInLink)
+        },
+        .SignOut => {
+            s.open_menu = ""
+            api_post_json(mut s, mut c, "/api/auth/sign-out", "{}", .SignOut)
+        },
+
+        .OnbTo(v) => { s.onb_to = v; c.skip_draw() },
+        .OnbSendTest => {
+            let to = if s.onb_to.trim().is_empty() { s.me.email.clone() } else { s.onb_to.trim() }
+            if !to.contains("@") { s.onb_err = "Enter a recipient email address."; return }
+            let dom = if !s.me.builtin_domain.is_empty() {
+                s.me.builtin_domain.clone()
+            } else if !s.domains.is_empty() {
+                s.domains[0].name.clone()
+            } else { "" }
+            if dom.is_empty() { s.onb_err = "Your sending domain is still starting. Try again in a moment."; return }
+            s.onb_busy = true
+            s.onb_err = ""
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("from"); w.str("hello@${dom}")
+            w.key("to"); w.str(to)
+            w.key("subject"); w.str("Hello from Nightmail")
+            w.key("text"); w.str("Your first email from Nightmail arrived.")
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/emails/send", w.finish(), .SendTestEmail)
+        },
+        .OnbCreateKey => {
+            s.onb_busy = true
+            s.onb_err = ""
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("name"); w.str("First key")
+            w.key("permissions"); w.begin_array(); w.str("send"); w.str("read"); w.end_array()
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/api-keys", w.finish(), .OnbCreateKey)
+        },
+        .OnbStep(st) => { s.onb_step = st; s.onb_err = "" },
+        .OnbSkip => { s.onb_skipped = true; c.navigate("/overview", replace: true) },
+
+        .OvRange(r) => {
+            if s.ov_range != r { s.ov_range = r; fetch_overview(mut s, mut c) }
+        },
+        .OvStream(st) => {
+            if s.ov_stream != st { s.ov_stream = st; fetch_overview(mut s, mut c) }
+        },
+        .OvTogglePanel => { s.ov_panel_hidden = !s.ov_panel_hidden },
+        .OvDismissFirstRun => { s.ov_firstrun_dismissed = true },
+
+        .LogsRange(r) => { s.logs_range = r; s.logs_page = 1u64; s.logs_cursors = []; fetch_logs(mut s, mut c, "") },
+        .LogsDir(d) => { s.logs_dir = d; s.logs_page = 1u64; s.logs_cursors = []; fetch_logs(mut s, mut c, "") },
+        .LogsStatus(st) => {
+            s.logs_status = if s.logs_status == st { "" } else { st }
+            s.logs_page = 1u64; s.logs_cursors = []; fetch_logs(mut s, mut c, "")
+        },
+        .LogsStream(st) => {
+            s.logs_stream = if s.logs_stream == st { "" } else { st }
+            s.logs_page = 1u64; s.logs_cursors = []; fetch_logs(mut s, mut c, "")
+        },
+        .LogsSearch(q) => { s.logs_search = q; s.logs_page = 1u64; s.logs_cursors = []; fetch_logs(mut s, mut c, "") },
+        .LogsSubmitSearch => { s.logs_page = 1u64; s.logs_cursors = []; fetch_logs(mut s, mut c, "") },
+        .LogsNext => {
+            if !s.logs_next.is_empty() {
+                let nxt = s.logs_next.clone()
+                s.logs_cursors.push(nxt.clone())
+                s.logs_page += 1u64
+                fetch_logs(mut s, mut c, nxt)
+            }
+        },
+        .LogsPrev => {
+            if s.logs_page > 1u64 {
+                let _ = s.logs_cursors.pop() ?? ""
+                s.logs_page -= 1u64
+                let cur = if s.logs_cursors.is_empty() { "" } else { s.logs_cursors[s.logs_cursors.len() - 1u64].clone() }
+                fetch_logs(mut s, mut c, cur)
+            }
+        },
+        .LogsToggleMoreFacets => { s.logs_more_facets = !s.logs_more_facets },
+        .DetailTab(t) => { s.detail_tab = t },
+        .CancelEmail(id) => {
+            s.open_menu = ""
+            api_post_empty(mut s, mut c, "/v1/emails/${url_encode(id)}/cancel", .CancelEmail(id))
+        },
+
+        .VerifyDomain(id) => {
+            api_post_empty(mut s, mut c, "/v1/domains/${url_encode(id)}/verify", .VerifyDomain(id))
+        },
+        .DomMailFromDraft(v) => { s.dom_mail_from_draft = v; c.skip_draw() },
+        .SaveMailFrom(id) => {
+            let mf = s.dom_mail_from_draft.trim()
+            if mf.is_empty() { return }
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("mailFromDomain"); w.str(mf); w.end_object()
+            api_post_json(mut s, mut c, "/v1/domains/${url_encode(id)}/mail-from", w.finish(), .SetMailFrom(id))
+        },
+        .RemoveMailFrom(id) => {
+            api_delete(mut s, mut c, "/v1/domains/${url_encode(id)}/mail-from", .RemoveMailFrom(id))
+        },
+        .ToggleReceiving(id, enable) => {
+            let verb = if enable { "enable" } else { "disable" }
+            api_post_empty(mut s, mut c, "/v1/inbound/domains/${url_encode(id)}/${verb}", .ToggleReceiving(id))
+        },
+        .DomHostDraft(v) => { s.dom_host_draft = v; c.skip_draw() },
+        .AddReceivingHost(id) => {
+            let h = s.dom_host_draft.trim()
+            if h.is_empty() { return }
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("name"); w.str(h); w.key("catchAll"); w.str("store"); w.end_object()
+            api_post_json(mut s, mut c, "/v1/inbound/domains/${url_encode(id)}/hosts", w.finish(), .AddReceivingHost(id))
+        },
+        .RemoveReceivingHost(id, hid) => {
+            api_delete(mut s, mut c, "/v1/inbound/domains/${url_encode(id)}/hosts/${url_encode(hid)}", .RemoveReceivingHost(id))
+        },
+
+        .KeysTab(t) => { s.keys_tab = t },
+        .KeysShowInactive(on) => { s.keys_show_inactive = on },
+
+        .ToggleSenderStatus(id, next_st) => {
+            s.open_menu = ""
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("status"); w.str(next_st); w.end_object()
+            api_patch_json(mut s, mut c, "/v1/senders/${url_encode(id)}", w.finish(), .UpdateSender)
+        },
+
+        .SimulateInbox(id) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("from"); w.str("sender@example.net")
+            w.key("subject"); w.str("Simulated test message")
+            w.key("text"); w.str("Sent from the Nightmail dashboard.")
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/inboxes/${url_encode(id)}/simulate", w.finish(), .SimulateInbox(id))
+        },
+        .RuleSource(src) => { s.rule_source = src; c.skip_draw() },
+        .SaveRule(key) => {
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("source"); w.str(s.rule_source); w.end_object()
+            api_put_json(mut s, mut c, "/v1/rules/scripts/${url_encode(key)}", w.finish(), .SaveRule(key))
+        },
+
+        .AudSearch(q) => {
+            s.aud_search = q
+            let u = if s.aud_search.trim().is_empty() { "/v1/contacts?limit=50" }
+                else { "/v1/contacts?limit=50&search=${url_encode(s.aud_search.trim())}" }
+            api_get(mut s, mut c, u, .Contacts)
+        },
+        .AudSubmitSearch => fetch_route(mut s, mut c),
+        .SetConsent(id, consent) => {
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("marketingConsent"); w.str(consent); w.key("source"); w.str("dashboard"); w.end_object()
+            api_post_json(mut s, mut c, "/v1/contacts/${url_encode(id)}/consent", w.finish(), .UpdateConsent(id))
+        },
+        .CommitCsvImport => {
+            if s.draft.import_id.is_empty() { return }
+            s.draft.busy = true
+            let id = s.draft.import_id.clone()
+            api_post_json(mut s, mut c, "/v1/contact-imports/${url_encode(id)}/commit", "{}", .ImportCsvCommit)
+        },
+
+        .CampFilter(f) => { s.camp_filter = f },
+        .CampTab(t) => { s.camp_tab = t },
+        .SaveCampaign(id) => {
+            let name = s.draft.a.trim()
+            if name.is_empty() { s.draft.error = "Enter a campaign name."; return }
+            s.draft.busy = true
+            s.draft.error = ""
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("name"); w.str(name)
+            w.key("from"); w.str(s.draft.b.trim())
+            w.key("subject"); w.str(s.draft.c.trim())
+            w.key("html"); w.str(s.draft.d)
+            w.key("text"); w.str(s.draft.e)
+            w.end_object()
+            if id.is_empty() {
+                api_post_json(mut s, mut c, "/v1/campaigns", w.finish(), .CreateCampaign)
+            } else {
+                api_patch_json(mut s, mut c, "/v1/campaigns/${url_encode(id)}", w.finish(), .UpdateCampaign(id))
+            }
+        },
+        .CampaignAction(id, act) => {
+            s.open_menu = ""
+            if act == "archive" {
+                api_patch_json(mut s, mut c, "/v1/campaigns/${url_encode(id)}/archive", "{\"archived\":true}", .CampaignAction(act))
+            } else if act == "test" {
+                let w = std.json.Writer.new()
+                w.begin_object(); w.key("to"); w.begin_array(); w.str(s.me.email); w.end_array(); w.end_object()
+                api_post_json(mut s, mut c, "/v1/campaigns/${url_encode(id)}/test", w.finish(), .CampaignAction(act))
+            } else if act == "schedule" {
+                let at = s.draft.e.trim()
+                if at.is_empty() { s.push_toast("Enter an ISO-8601 UTC send time.", true); return }
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.key("revision"); w.u64(s.camp_detail.revision)
+                w.key("scheduledAt"); w.str(at)
+                w.end_object()
+                api_post_json(mut s, mut c, "/v1/campaigns/${url_encode(id)}/schedule", w.finish(), .CampaignAction(act))
+            } else {
+                api_post_json(mut s, mut c, "/v1/campaigns/${url_encode(id)}/${act}", "{}", .CampaignAction(act))
+            }
+        },
+        .PublishTemplate(id) => {
+            s.open_menu = ""
+            api_post_empty(mut s, mut c, "/v1/templates/${url_encode(id)}/publish", .PublishTemplate)
+        },
+
+        .WsName(v) => { s.ws_name_draft = v; c.skip_draw() },
+        .WsPostal(v) => { s.ws_postal_draft = v; c.skip_draw() },
+        .SaveWsSettings => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("name"); w.str(s.ws_name_draft.trim())
+            if !s.ws_postal_draft.trim().is_empty() {
+                w.key("postalAddress"); w.str(s.ws_postal_draft.trim())
+            }
+            w.end_object()
+            api_patch_json(mut s, mut c, "/v1/settings/workspace", w.finish(), .SaveWsSettings)
+        },
+        .TestWebhook(id) => {
+            s.open_menu = ""
+            api_post_empty(mut s, mut c, "/v1/webhooks/${url_encode(id)}/test", .TestWebhook)
+        },
+        .RotateWebhook(id) => {
+            s.open_menu = ""
+            api_post_empty(mut s, mut c, "/v1/webhooks/${url_encode(id)}/rotate-secret", .RotateWebhook)
+        },
+
+        .DeviceCode(v) => { s.device_code = v; s.device_err = ""; c.skip_draw() },
+        .DeviceLookup => {
+            let code = s.device_code.trim()
+            if code.is_empty() { s.device_err = "Enter the 8-letter code from your agent."; return }
+            s.device_st = .Loading
+            s.device_err = ""
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("userCode"); w.str(code); w.end_object()
+            api_post_json(mut s, mut c, "/v1/agent/device/lookup", w.finish(), .DeviceLookup)
+        },
+        .DeviceDecide(verb) => {
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("userCode"); w.str(s.device_req.user_code); w.end_object()
+            api_post_json(mut s, mut c, "/v1/agent/device/${verb}", w.finish(), .DeviceDecide(verb))
+        },
+
+        .DraftA(v) => { s.draft.a = v; c.skip_draw() },
+        .DraftB(v) => { s.draft.b = v; c.skip_draw() },
+        .DraftC(v) => { s.draft.c = v; c.skip_draw() },
+        .DraftD(v) => { s.draft.d = v; c.skip_draw() },
+        .DraftE(v) => { s.draft.e = v; c.skip_draw() },
+        .DraftPerm(v) => { s.draft.perm = v },
+        .DraftFlag1(b) => { s.draft.flag1 = b },
+        .DraftFlag2(b) => { s.draft.flag2 = b },
+        .SubmitModal => submit_modal(mut s, mut c),
+        .ConfirmDelete => run_confirm_delete(mut s, mut c),
+    }
+}

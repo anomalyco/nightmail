@@ -1,0 +1,467 @@
+/// Wave 1: Overview — 4 KPI cards (sparkbars & 20-cell gauges), smooth SVG activity chart,
+/// 24h/7d/30d range switch, stream filter, panel toggle, first-run strip, daily limit,
+/// standing notice, next steps, recent campaigns, and latest emails (failures first).
+namespace nm.ui
+
+/// Buckets `points` into `n` bars for a KPI sparkbar.
+priv fn draw_sparkbars(mut v: web.View<Msg>, pts: [ChartPoint], delivered_only: bool, n: u64) {
+    v.div(class: "ov-bars", decorative: true) { v =>
+        if pts.is_empty() {
+            for _i in 0..n {
+                v.span(class: "ov-bar ov-bar--empty") { _v => }
+            }
+            return
+        }
+        let vals: Vec<u64> = []
+        let max_v: u64 = 0u64
+        let len = pts.len()
+        for b in 0..n {
+            let lo = (b * len) / n
+            let hi_raw = ((b + 1u64) * len) / n
+            let hi = if hi_raw <= lo { lo + 1u64 } else { hi_raw }
+            let sum: u64 = 0u64
+            let j = lo
+            while j < hi && j < len {
+                sum += if delivered_only { pts[j].delivered } else { pts[j].count }
+                j += 1u64
+            }
+            if sum > max_v { max_v = sum }
+            vals.push(sum)
+        }
+        let cls = if delivered_only { "ov-bar ov-bar--ok" } else { "ov-bar" }
+        for i in 0..vals.len() {
+            let val = vals[i]
+            if val == 0u64 || max_v == 0u64 {
+                v.span(class: "ov-bar ov-bar--empty") { _v => }
+            } else {
+                let pct = 14u64 + (val * 86u64) / max_v
+                let sc = if pct >= 100u64 { "1" } else { "0.${pct}" }
+                v.span(class: cls) { v => v.attr("style", "transform:scaleY(${sc})") }
+            }
+        }
+    }
+}
+
+/// 20-cell segmented gauge scaled to `cap_bp` basis points (5% = 500, 0.1% = 10).
+priv fn draw_gauge(mut v: web.View<Msg>, num: u64, den: u64, cap_bp: u64) {
+    let filled: u64 = if den == 0u64 || num == 0u64 {
+        0u64
+    } else {
+        let bp = (num * 10000u64) / den
+        let cells = (bp * 20u64 + cap_bp - 1u64) / cap_bp
+        if cells == 0u64 { 1u64 } else if cells > 20u64 { 20u64 } else { cells }
+    }
+    let tone = if filled >= 16u64 { "ov-gauge__cell ov-gauge__cell--danger" }
+        else if filled >= 10u64 { "ov-gauge__cell ov-gauge__cell--warn" }
+        else { "ov-gauge__cell ov-gauge__cell--on" }
+    v.div(class: "ov-gauge", decorative: true) { v =>
+        for i in 0..20u64 {
+            v.span(class: if i < filled { tone } else { "ov-gauge__cell" }) { _v => }
+        }
+    }
+}
+
+/// Builds a crisp, smooth SVG activity chart (rendered via `Html.trusted` only after data loads,
+/// working around `blood-core.js` `createElement` lacking `createElementNS` for dynamic SVG).
+/// Renders the activity chart with crisp HTML Y/X axis labels (never squished on narrow phones)
+/// and a non-scaling-stroke SVG spline plot (mounted via Html.trusted only once data is ready).
+priv fn draw_activity_chart(mut v: web.View<Msg>, pts: [ChartPoint], range: str) {
+    let raw_n = pts.len()
+    let target: u64 = if raw_n > 48u64 { 48u64 } else { raw_n }
+    let ys: Vec<u64> = []
+    let bs: Vec<u64> = []
+    let cs: Vec<u64> = []
+    let labels: Vec<str> = []
+    let max_v: u64 = 0u64
+    for i in 0..target {
+        let lo = (i * raw_n) / target
+        let hi_r = ((i + 1u64) * raw_n) / target
+        let hi = if hi_r <= lo { lo + 1u64 } else { hi_r }
+        let sc: u64 = 0u64; let sb: u64 = 0u64; let sp: u64 = 0u64
+        let j = lo
+        while j < hi && j < raw_n {
+            sc += pts[j].count; sb += pts[j].bounced; sp += pts[j].complained
+            j += 1u64
+        }
+        if sc > max_v { max_v = sc }
+        ys.push(sc); bs.push(sb); cs.push(sp)
+        labels.push(if lo < raw_n { pts[lo].date.clone() } else { "" })
+    }
+    let top: u64 = if max_v == 0u64 { 3u64 }
+        else if max_v <= 6u64 { 6u64 }
+        else if max_v <= 15u64 { 15u64 }
+        else if max_v <= 30u64 { 30u64 }
+        else if max_v <= 45u64 { 45u64 }
+        else if max_v <= 90u64 { 90u64 }
+        else if max_v <= 150u64 { 150u64 }
+        else if max_v <= 300u64 { 300u64 }
+        else if max_v <= 600u64 { 600u64 }
+        else { ((max_v + 299u64) / 300u64) * 300u64 }
+    let top_f = top.to_f64()
+
+    v.div(class: "ov-chart-y tnum", decorative: true) { v =>
+        v.span { v => v.text(fmt_u64(top)) }
+        v.span { v => v.text(fmt_u64((top * 2u64) / 3u64)) }
+        v.span { v => v.text(fmt_u64(top / 3u64)) }
+        v.span { v => v.text("0") }
+    }
+
+    let pw: f64 = 600.0
+    let pt: f64 = 6.0
+    let ph: f64 = 124.0
+    let out = std.bytes.Bytes.with_capacity(3072u64)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 600 136\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"Email activity chart\">")
+    for g in 0..4u64 {
+        let gy = fmt_f1(pt + ph - (ph * g.to_f64()) / 3.0)
+        out.push_str("<line x1=\"0\" y1=\"${gy}\" x2=\"600\" y2=\"${gy}\" stroke=\"var(--color-gridline)\" stroke-width=\"1\" vector-effect=\"non-scaling-stroke\"/>")
+    }
+    let n = ys.len()
+    if n >= 2u64 {
+        let denom = (n - 1u64).to_f64()
+        let path = std.bytes.Bytes.with_capacity(1024u64)
+        for i in 0..n {
+            let x = (pw * i.to_f64()) / denom
+            let y = pt + ph - (ph * ys[i].to_f64()) / top_f
+            if i == 0u64 { path.push_str("M${fmt_f1(x)},${fmt_f1(y)}") }
+            else {
+                let px = (pw * (i - 1u64).to_f64()) / denom
+                let py = pt + ph - (ph * ys[i - 1u64].to_f64()) / top_f
+                let mx = (px + x) * 0.5
+                path.push_str(" C${fmt_f1(mx)},${fmt_f1(py)} ${fmt_f1(mx)},${fmt_f1(y)} ${fmt_f1(x)},${fmt_f1(y)}")
+            }
+        }
+        let d = std.text.from_utf8_lossy(path.view_of())
+        out.push_str("<path d=\"${d}\" fill=\"none\" stroke=\"var(--color-series-sent)\" stroke-width=\"1.6\" vector-effect=\"non-scaling-stroke\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>")
+        for i in 0..n {
+            let x = (pw * i.to_f64()) / denom
+            if bs[i] > 0u64 {
+                let by = pt + ph - (ph * bs[i].to_f64()) / top_f
+                out.push_str("<circle cx=\"${fmt_f1(x)}\" cy=\"${fmt_f1(by)}\" r=\"3\" fill=\"var(--color-warning-marker)\"/>")
+            }
+            if cs[i] > 0u64 {
+                let cy = pt + ph - (ph * cs[i].to_f64()) / top_f
+                out.push_str("<circle cx=\"${fmt_f1(x)}\" cy=\"${fmt_f1(cy)}\" r=\"3\" fill=\"var(--color-danger-marker)\"/>")
+            }
+        }
+    }
+    out.push_str("</svg>")
+    let svg = std.text.from_utf8_lossy(out.view_of())
+    v.div(class: "ov-chart-plot") { v => v.html(web.Html.trusted(svg)) }
+
+    v.div(class: "ov-chart-end tnum", decorative: true) { v =>
+        if n >= 1u64 {
+            let lv = ys[n - 1u64]
+            let top_pct = 94u64 - (lv * 88u64) / (if top == 0u64 { 1u64 } else { top })
+            v.span { v => v.attr("style", "top:${top_pct}%"); v.text("${lv}") }
+        }
+    }
+
+    v.div(class: "ov-chart-x tnum", decorative: true) { v =>
+        if n >= 2u64 {
+            let ticks: u64 = 5u64
+            for t in 0..ticks {
+                let idx = (t * (n - 1u64)) / (ticks - 1u64)
+                v.span { v => v.text(fmt_axis_tick(labels[idx], range)) }
+            }
+        }
+    }
+}
+priv fn draw_kpis(s: State, mut v: web.View<Msg>) {
+    let ready = s.metrics_st is .Ready
+    let t = s.metrics.totals
+    let r = s.ov_range
+    v.div(class: "ov-kpis") { v =>
+        // 1. Emails
+        v.link("/logs?view=sent&range=${r}", class: "ov-kpi") { v =>
+            v.div(class: "ov-kpi__top") { v =>
+                v.span { v => v.text("Emails") }
+                if ready && s.metrics.has_prev {
+                    v.span(class: "tnum") { v => v.text(fmt_delta(t.emails, s.metrics.prev_emails)) }
+                }
+            }
+            v.div(class: "ov-kpi__mid") { v =>
+                if ready { v.span(class: "ov-kpi__val tnum") { v => v.text(fmt_u64(t.emails)) } }
+                else { skel(mut v, 68u64, 24u64) }
+            }
+            draw_sparkbars(mut v, s.metrics.points, false, 24u64)
+        }
+        // 2. Delivered
+        v.link("/logs?view=sent&status=delivered&range=${r}", class: "ov-kpi") { v =>
+            v.div(class: "ov-kpi__top") { v =>
+                v.span { v => v.text("Delivered") }
+                if ready { v.span(class: "tnum") { v => v.text(fmt_u64(t.delivered)) } }
+            }
+            v.div(class: "ov-kpi__mid") { v =>
+                if ready { v.span(class: "ov-kpi__val tnum") { v => v.text(fmt_rate(t.delivered, t.emails)) } }
+                else { skel(mut v, 80u64, 24u64) }
+            }
+            draw_sparkbars(mut v, s.metrics.points, true, 24u64)
+        }
+        // 3. Bounced
+        v.link("/logs?view=sent&status=bounced&range=${r}", class: "ov-kpi") { v =>
+            v.div(class: "ov-kpi__top") { v =>
+                v.span { v => v.text("Bounced") }
+                if ready { v.span(class: "tnum") { v => v.text(fmt_u64(t.bounced)) } }
+            }
+            v.div(class: "ov-kpi__mid") { v =>
+                if ready { v.span(class: "ov-kpi__val tnum") { v => v.text(fmt_rate(t.bounced, t.emails)) } }
+                else { skel(mut v, 60u64, 24u64) }
+                v.span(class: "ov-kpi__cap") { v => v.text("· 5% max") }
+            }
+            draw_gauge(mut v, t.bounced, t.emails, 500u64)
+        }
+        // 4. Complaints
+        v.link("/logs?view=sent&status=complained&range=${r}", class: "ov-kpi") { v =>
+            v.div(class: "ov-kpi__top") { v =>
+                v.span { v => v.text("Complaints") }
+                if ready { v.span(class: "tnum") { v => v.text(fmt_u64(t.complained)) } }
+            }
+            v.div(class: "ov-kpi__mid") { v =>
+                if ready { v.span(class: "ov-kpi__val tnum") { v => v.text(fmt_rate(t.complained, t.emails)) } }
+                else { skel(mut v, 48u64, 24u64) }
+                v.span(class: "ov-kpi__cap") { v => v.text("· 0.1% max") }
+            }
+            draw_gauge(mut v, t.complained, t.emails, 10u64)
+        }
+    }
+}
+
+priv fn draw_first_run(s: State, mut v: web.View<Msg>) {
+    if s.ov_firstrun_dismissed || !(s.setup_st is .Ready) { return }
+    let has_dom = s.setup.domains_used > 0u64
+    let has_sent = s.setup.emails_any
+    let has_key = s.setup.api_keys_active > 0u64 || s.setup.has_agent
+    if has_dom && has_sent && has_key { return }
+    v.div(class: "ov-firstrun") { v =>
+        v.link("/domains", class: "ov-firstrun__step") { v =>
+            v.span(class: if has_dom { "ov-firstrun__num ov-firstrun__num--done" } else { "ov-firstrun__num" }) { v =>
+                if has_dom { ic(mut v, "check", "xs") } else { v.text("1") }
+            }
+            v.div(class: "cell-stack") { v =>
+                v.span(class: "fw-med") { v => v.text("Verify a domain") }
+                v.span(class: "cell-sub") { v => v.text(if has_dom { "Done" } else { "Add DNS records" }) }
+            }
+        }
+        v.link("/onboarding", class: "ov-firstrun__step") { v =>
+            v.span(class: if has_sent { "ov-firstrun__num ov-firstrun__num--done" } else { "ov-firstrun__num" }) { v =>
+                if has_sent { ic(mut v, "check", "xs") } else { v.text("2") }
+            }
+            v.div(class: "cell-stack") { v =>
+                v.span(class: "fw-med") { v => v.text("Send a test email") }
+                v.span(class: "cell-sub") { v => v.text(if has_sent { "Done" } else { "Check delivery" }) }
+            }
+        }
+        v.link("/api-keys", class: "ov-firstrun__step") { v =>
+            v.span(class: if has_key { "ov-firstrun__num ov-firstrun__num--done" } else { "ov-firstrun__num" }) { v =>
+                if has_key { ic(mut v, "check", "xs") } else { v.text("3") }
+            }
+            v.div(class: "cell-stack") { v =>
+                v.span(class: "fw-med") { v => v.text("Create an API key") }
+                v.span(class: "cell-sub") { v => v.text(if has_key { "Done" } else { "Connect app or agent" }) }
+            }
+        }
+    }
+}
+
+priv fn draw_latest_table(s: State, mut v: web.View<Msg>) {
+    v.section(class: "stack stack--sm") { v =>
+        section_header(mut v, "Latest emails", true) { v =>
+            v.link("/logs", class: "cluster cluster--xs fw-med") { v =>
+                v.text("Logs")
+                ic(mut v, "arrow-up-right", "xs")
+            }
+        }
+        if s.ov_logs_st is .Loading {
+            table_skeleton(mut v, [("Time · UTC", "144px"), ("Status", "128px"), ("To · from", "210px"), ("Subject", ""), ("", "28px")], 5u64)
+        } else if s.ov_logs.is_empty() {
+            v.div(class: "ui-table-wrap") { v =>
+                empty_state(mut v, "No emails yet", "Send your first email and it will appear here.")
+            }
+        } else {
+            v.div(class: "ui-table-wrap") { v =>
+                v.el("table", class: "ui-table") { v =>
+                    v.el("thead") { v =>
+                        v.el("tr") { v =>
+                            v.el("th") { v => v.attr("style", "width:144px"); v.text("Time · UTC") }
+                            v.el("th") { v => v.attr("style", "width:128px"); v.text("Status") }
+                            v.el("th") { v => v.attr("style", "width:210px"); v.text("To · from") }
+                            v.el("th") { v => v.text("Subject") }
+                            v.el("th") { v => v.attr("style", "width:28px") }
+                        }
+                    }
+                    v.el("tbody") { v =>
+                        for i in 0..s.ov_logs.len() {
+                            let row = s.ov_logs[i]
+                            let href = "/logs/${url_encode(row.id)}"
+                            let is_in = row.direction == "received"
+                            let addr = if is_in { row.from_addr.clone() } else { row.to_first.clone() }
+                            v.el("tr", key: row.id, class: "is-link") { v =>
+                                v.on_click(.Go(href.clone()))
+                                v.el("td") { v => v.attr("data-slot", "meta"); ts_cell(mut v, row.at) }
+                                v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, row.status) }
+                                v.el("td") { v =>
+                                    v.attr("data-slot", "sub")
+                                    v.span(class: "faint") { v => v.text(if is_in { "From " } else { "To " }) }
+                                    private_addr(mut v, addr, s.privacy)
+                                }
+                                v.el("td") { v =>
+                                    v.attr("data-slot", "title")
+                                    v.link(href, class: "cell-link") { v => v.text(row.subject) }
+                                }
+                                v.el("td", class: "cell-chev right") { v =>
+                                    v.attr("data-slot", "hide")
+                                    ic(mut v, "chevron-right", "xs")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_rail(s: State, mut v: web.View<Msg>) {
+    v.aside(class: "ov-rail") { v =>
+        // Wait for score & setup together so rail sections appear once in their final order (0 CLS).
+        if (s.me_st is .Loading) || (s.score_st is .Loading) || (s.setup_st is .Loading) {
+            v.div(class: "stack stack--md") { v =>
+                v.aria(.Busy(true))
+                skel(mut v, 260u64, 14u64)
+                skel(mut v, 200u64, 14u64)
+                skel(mut v, 220u64, 14u64)
+            }
+            return
+        }
+        draw_first_run(s, mut v)
+        // Standing reasons (e.g. complaint notice)
+        if s.score_st is .Ready && !s.score.standing_reasons.is_empty() {
+            let tone = status_tone(s.score.standing_step)
+            v.div(class: "stack stack--sm") { v =>
+                for i in 0..s.score.standing_reasons.len() {
+                    v.div(class: "ov-standing") { v =>
+                        dot(mut v, tone)
+                        v.span { v => v.text(s.score.standing_reasons[i]) }
+                    }
+                }
+            }
+        }
+
+        // Daily limit (shown when capped)
+        if s.me_st is .Ready {
+            if s.me.limit_cap is .Some(cap) {
+                v.div(class: "stack stack--sm") { v =>
+                    section_header(mut v, "Daily limit", true) { v =>
+                        v.span(class: "muted tnum") { v => v.text("${fmt_u64(s.me.limit_used)} / ${fmt_u64(cap)}") }
+                    }
+                    meter(mut v, s.me.limit_used, cap, "")
+                }
+            }
+        }
+
+        // Next steps
+        let has_complaint = (s.score_st is .Ready) && s.score.standing_step != "ok"
+        let has_inv = (s.setup_st is .Ready) && s.setup.invitations_pending > 0u64
+        let needs_wh = (s.setup_st is .Ready) && s.setup.webhooks_total == 0u64
+        if has_complaint || has_inv || needs_wh {
+            v.div(class: "stack stack--xs") { v =>
+                section_header(mut v, "Next steps", true) { _v => }
+                v.div(class: "ov-rail-list") { v =>
+                    if has_complaint {
+                        v.link("/logs?view=sent&status=complained", class: "ov-rail-row") { v =>
+                            v.span { v => v.text("Review complaints in Logs") }
+                            ic(mut v, "arrow-up-right", "xs")
+                        }
+                    }
+                    if has_inv {
+                        v.link("/settings?section=members", class: "ov-rail-row") { v =>
+                            v.span { v => v.text("Share your pending invitation link") }
+                            ic(mut v, "arrow-up-right", "xs")
+                        }
+                    }
+                    if needs_wh {
+                        v.link("/settings?section=webhooks", class: "ov-rail-row") { v =>
+                            v.span { v => v.text("Add a delivery webhook") }
+                            ic(mut v, "arrow-up-right", "xs")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Recent campaigns
+        v.div(class: "stack stack--xs") { v =>
+            section_header(mut v, "Campaigns", true) { v =>
+                v.link("/campaigns", class: "cluster cluster--xs fw-med") { v =>
+                    v.text("All")
+                    ic(mut v, "arrow-up-right", "xs")
+                }
+            }
+            if s.ov_campaigns.is_empty() {
+                v.p(class: "faint") { v => v.text("No campaigns yet.") }
+            } else {
+                v.div(class: "ov-rail-list") { v =>
+                    for i in 0..s.ov_campaigns.len() {
+                        let cp = s.ov_campaigns[i]
+                        let href = if cp.state == "draft" { "/campaigns/${url_encode(cp.id)}/edit" } else { "/campaigns/${url_encode(cp.id)}/review" }
+                        v.link(href, class: "ov-rail-row") { v =>
+                            v.span(class: "trunc") { v => v.text(cp.name) }
+                            v.span(class: "cluster cluster--xs faint nowrap") { v =>
+                                v.text(fmt_label(cp.state))
+                                ic(mut v, "arrow-up-right", "xs")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_overview(s: State, mut v: web.View<Msg>) {
+    page_header(mut v, "Overview") { v =>
+        seg_tabs(mut v, "Time range", s.ov_range, [("24h", "24h"), ("7d", "7d"), ("30d", "30d")]) { r => .OvRange(r.clone()) }
+        select_box(mut v, "ov-stream", "Stream", s.ov_stream, [
+            ("", "All emails"),
+            ("transactional", "Transactional"),
+            ("marketing", "Marketing"),
+        ], "136px") { st => .OvStream(st.clone()) }
+        icon_btn(mut v, "ov-panel", "panel-right",
+            if s.ov_panel_hidden { "Show details" } else { "Hide details" },
+            .OvTogglePanel, "ov-panel-toggle")
+    }
+
+    draw_kpis(s, mut v)
+
+    let bcls = if s.ov_panel_hidden { "ov-body ov-body--wide" } else { "ov-body" }
+    v.div(class: bcls) { v =>
+        v.div(class: "ov-main") { v =>
+            v.section { v =>
+                v.div(class: "ov-chart-head") { v =>
+                    v.h2(class: "ui-section-header__title ui-section-header__title--muted") { v => v.text("Activity") }
+                    v.div(class: "ov-legend") { v =>
+                        v.span(class: "ov-legend__item") { v => v.span(class: "ov-legend__line") { _v => }; v.text("Emails") }
+                        v.span(class: "ov-legend__item") { v => dot(mut v, "warn"); v.text("Bounced") }
+                        v.span(class: "ov-legend__item") { v => dot(mut v, "danger"); v.text("Complaints") }
+                    }
+                }
+                v.div(class: "ov-chart-box") { v =>
+                    if s.metrics_st is .Ready {
+                        draw_activity_chart(mut v, s.metrics.points, s.ov_range)
+                    } else if s.metrics_st is .Failed {
+                        alert_box(mut v, "danger", "Couldn't load metrics", s.metrics_err)
+                    } else {
+                        v.div(class: "ov-chart-y", decorative: true) { _v => }
+                        v.div(class: "ov-chart-skel", decorative: true) { v =>
+                            v.leaf("i"); v.leaf("i"); v.leaf("i"); v.leaf("i")
+                        }
+                    }
+                }
+            }
+            draw_latest_table(s, mut v)
+        }
+        if !s.ov_panel_hidden {
+            draw_rail(s, mut v)
+        }
+    }
+}

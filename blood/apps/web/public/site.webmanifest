@@ -1,0 +1,16 @@
+{
+  "name": "nightmail",
+  "short_name": "nightmail",
+  "description": "$0.20 per 1,000 emails, sent or received via API. Free every month: 5,000 sent and 20,000 received.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#EFEFEF",
+  "background_color": "#EFEFEF",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}
