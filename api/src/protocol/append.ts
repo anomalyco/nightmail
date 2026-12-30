@@ -97,10 +97,14 @@ export async function streamedAppend(c: Ctx, encoded: string, digest: string) {
         ? createMimeLiftScanner({
             hashLifted: false,
             requireLiftableRoot: true,
+            // Client uploads may span up to streamMaxMs of network I/O; active scan time stays capped at 5s.
+            maxScanMs: MEMORY_LIMITS.streamMaxMs,
+            maxActiveMs: 5_000,
             onSkeletonGrow: (skeletonBytes) => {
+              if (!lease || lease.released) return false;
               const need = Math.max(LARGE_MIME_BASE_BYTES, skeletonBytes * 2 + 2 * 1024 * 1024);
               if (need <= held) return true;
-              if (!lease?.tryResize(need)) return false;
+              if (!lease.tryResize(need)) return false;
               held = need;
               return true;
             },
@@ -115,7 +119,8 @@ export async function streamedAppend(c: Ctx, encoded: string, digest: string) {
         transform(chunk, ctl) {
           if (bytes + chunk.length > p.size) throw new ApiError(413, 'TOO_LARGE', 'Size exceeded.');
           if (bytes < capture.length) capture.set(chunk.subarray(0, capture.length - bytes), bytes);
-          if (scanner && !scanner.aborted && !scanner.push(chunk)) {
+          if (scanner && !scanner.aborted && (!lease || lease.released || !scanner.push(chunk))) {
+            scanner.abort();
             lease?.release();
             lease = null;
           }
@@ -148,18 +153,22 @@ export async function streamedAppend(c: Ctx, encoded: string, digest: string) {
     } else {
       let largeMail: Email | null = null;
       let largeIndex: MimePart | null = null;
-      const scanned = scanner && !scanner.aborted ? scanner.finish() : null;
-      if (scanned) {
-        const parseNeed = Math.max(LARGE_MIME_BASE_BYTES, scanned.skeleton.byteLength * 6 + 2 * 1024 * 1024);
-        if (parseNeed <= held || lease?.tryResize(parseNeed)) {
-          const skeleton = scanned.skeleton;
-          scanned.skeleton = new Uint8Array(0);
-          const mail = await parseInboundMime(skeleton);
-          if (mail && matchLiftedAttachments(mail, scanned.lifted, scanned.nonce)) {
-            largeMail = mail;
-            largeIndex = scanned.index;
+      if (scanner && !scanner.aborted && lease && !lease.released) {
+        const scanned = scanner.finish();
+        if (scanned && !lease.released) {
+          const parseNeed = Math.max(LARGE_MIME_BASE_BYTES, scanned.skeleton.byteLength * 6 + 2 * 1024 * 1024);
+          if ((parseNeed <= held || lease.tryResize(parseNeed)) && !lease.released) {
+            const skeleton = scanned.skeleton;
+            scanned.skeleton = new Uint8Array(0);
+            const mail = await parseInboundMime(skeleton);
+            if (mail && matchLiftedAttachments(mail, scanned.lifted, scanned.nonce)) {
+              largeMail = mail;
+              largeIndex = scanned.index;
+            }
           }
         }
+      } else {
+        scanner?.abort();
       }
       bodyParsed = largeMail !== null;
       headerMail = largeMail !== null ? (header !== null ? largeMail : null) : (header !== null ? await parseInboundMime(capture.subarray(0, header)) : null);

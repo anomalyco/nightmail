@@ -88,23 +88,101 @@ export async function headWorkspaceRaw(client: S3Client, bucket: string, source:
   return { size: head.ContentLength, etag: head.ETag, ...(notAfter && { notAfter }) };
 }
 
-/** Stream a bounded byte range of an already-inspected staging object, pinned to its ETag with identity encoding. */
-export async function readWorkspaceRawRange(client: S3Client, bucket: string, source: string, head: RawObjectHead, start: number, length: number): Promise<ReadableStream<Uint8Array>> {
+const RANGE_IDLE_MS = 15_000, RANGE_TOTAL_MS = 60_000;
+
+/** Invalid, missing or truncated byte-range response from mail object storage. */
+export class MailRangeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MailRangeError';
+  }
+}
+
+async function cancelS3Body(body: unknown) {
+  if (!body || typeof body !== 'object') return;
+  const b = body as { cancel?: () => Promise<void>; destroy?: () => void; transformToWebStream?: () => ReadableStream<Uint8Array> };
+  try {
+    if (typeof b.cancel === 'function') await b.cancel();
+    else if (typeof b.destroy === 'function') b.destroy();
+    else if (typeof b.transformToWebStream === 'function') await b.transformToWebStream().cancel();
+  } catch { /* best-effort release of rejected response body */ }
+}
+
+/** Stream a bounded byte range of an already-inspected staging object, pinned to its ETag with identity encoding,
+ *  cancelling the body on an invalid Content-Range and enforcing idle/total read timeouts after headers arrive. */
+export async function readWorkspaceRawRange(
+  client: S3Client, bucket: string, source: string, head: RawObjectHead, start: number, length: number,
+  timeouts?: { idleMs?: number; totalMs?: number },
+): Promise<ReadableStream<Uint8Array>> {
   const end = start + length;
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(length) || start < 0 || length <= 0 || end > head.size) {
-    throw new Error('Invalid S3 range');
+    throw new MailRangeError('Invalid S3 range');
   }
   const { GetObjectCommand } = await loadS3Commands();
+  const ac = new AbortController();
   const object = await client.send(new GetObjectCommand({
     Bucket: bucket, Key: source, IfMatch: head.etag,
     ...(head.notAfter && { IfUnmodifiedSince: head.notAfter }),
     ResponseContentEncoding: 'identity',
     Range: `bytes=${start}-${end - 1}`,
-  }));
+  }), { abortSignal: ac.signal });
   if (!object.Body || object.ContentRange !== `bytes ${start}-${end - 1}/${head.size}`) {
-    throw new Error('Expected a bounded S3 range response');
+    await cancelS3Body(object.Body);
+    ac.abort();
+    throw new MailRangeError('Expected a bounded S3 range response');
   }
-  return object.Body.transformToWebStream() as ReadableStream<Uint8Array>;
+  const reader = (object.Body.transformToWebStream() as ReadableStream<Uint8Array>).getReader();
+  const idleMs = timeouts?.idleMs ?? RANGE_IDLE_MS, totalMs = timeouts?.totalMs ?? RANGE_TOTAL_MS;
+  const deadline = Date.now() + totalMs;
+  let closed = false;
+  const stop = async (reason?: unknown) => {
+    if (closed) return;
+    closed = true;
+    ac.abort(reason);
+    await reader.cancel(reason).catch(() => {});
+    try { reader.releaseLock(); } catch { /* already released */ }
+  };
+  const timeoutError = () => Object.assign(new Error('S3 range read timed out'), { name: 'TimeoutError' });
+  return new ReadableStream<Uint8Array>({
+    async pull(ctl) {
+      if (closed) return;
+      const waitMs = Math.min(idleMs, deadline - Date.now());
+      if (waitMs <= 0) {
+        const err = timeoutError();
+        await stop(err);
+        try { ctl.error(err); } catch { /* stream already cancelled */ }
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const readPromise = reader.read();
+      // Avoid an unhandled rejection if the timeout wins and reader.cancel() rejects the pending read.
+      readPromise.catch(() => {});
+      try {
+        const result = await Promise.race([
+          readPromise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(timeoutError()), waitMs);
+            (timer as unknown as { unref?: () => void }).unref?.();
+          }),
+        ]);
+        if (closed) return;
+        if (result.done) {
+          closed = true;
+          try { reader.releaseLock(); } catch { /* already released */ }
+          ctl.close();
+        } else {
+          ctl.enqueue(result.value);
+        }
+      } catch (err) {
+        const wasClosed = closed;
+        await stop(err);
+        if (!wasClosed) { try { ctl.error(err); } catch { /* stream already cancelled */ } }
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    },
+    cancel: reason => stop(reason),
+  }, { highWaterMark: 1 });
 }
 
 /** Read, scrub blind headers, and store an already-inspected and byte-reserved staging object. */

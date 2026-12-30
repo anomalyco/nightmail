@@ -2466,16 +2466,18 @@ test('mail gateway: a submission parses as it would whole, its large files lifte
 });
 test('inbound MIME: streaming attachment lifter parses > 6 MiB mail with PostalMime parity and bounded fallbacks', async () => {
   const [
-    { canLiftLargeMime, createMimeLiftScanner, decodeLiftedStream, matchLiftedAttachments },
+    { canLiftLargeMime, createMimeLiftScanner, createPartDecoder, decodeLiftedStream, encodeLiftMarker, LiftedIntegrityError, matchLiftedAttachments, scanLargeMime },
     { extractParsedBody, parseInboundMime, parseLargeInboundMime },
     { mimeIndex },
-    { memoryInUse, reserveMemory },
+    { MailRangeError, readWorkspaceRawRange },
+    { memoryInUse, reclaimExpiredMemory, reserveMemory },
     { s3MailObjects },
     { S3Client },
   ] = await Promise.all([
     import('./src/mailbox/mime-lift.js'),
     import('./src/mailbox/ingest/pipeline.js'),
     import('./src/mailbox/mime-index.js'),
+    import('./src/mailbox/mime.js'),
     import('./src/core/isolate-memory.js'),
     import('./src/mailbox/objects.js'),
     import('@aws-sdk/client-s3'),
@@ -2604,8 +2606,21 @@ test('inbound MIME: streaming attachment lifter parses > 6 MiB mail with PostalM
 
   // 5. Un-liftable / malformed / over-limit / memory-pressure inputs return null (unparsed).
   let reads = 0;
-  for (const ct of ['text/plain', 'text/html', 'text/calendar', 'multipart/mixed', "multipart/mixed; boundary=a; boundary*=utf-8''b"]) {
-    const hdr = Buffer.from(`From: a@example.invalid\r\nContent-Type: ${ct}\r\n\r\n` + 'x'.repeat(1024));
+  for (const ct of [
+    'text/plain', 'text/html', 'text/calendar', 'multipart/mixed',
+    "multipart/mixed; boundary=a; boundary*=utf-8''b",
+    'multipart/mixed; boundary="b "',
+    'multipart/mixed; boundary=" b"',
+    'multipart/mixed; boundary="b\t"',
+    'multipart/mixed; boundary="b\x01"',
+    'multipart/mixed; boundary="ab\xe9cd"',
+    'multipart/mixed; boundary; boundary="b"',
+    'multipart/mixed; boundary="a"; boundary="b"',
+    'multipart/mixed; boundary="b" (comment)',
+    'multipart/mixed; boundary="b"x',
+    'multipart/mixed; boundary="b',
+  ]) {
+    const hdr = Buffer.from(`From: a@example.invalid\r\nContent-Type: ${ct}\r\n\r\n` + 'x'.repeat(1024), 'latin1');
     assert.equal(canLiftLargeMime(hdr), null, ct);
     assert.equal(await parseLargeInboundMime({ prefix: hdr, sizeBytes: 7 * 1024 * 1024, readRange: readFrom(hdr, () => reads++) }), null, ct);
   }
@@ -2637,6 +2652,167 @@ test('inbound MIME: streaming attachment lifter parses > 6 MiB mail with PostalM
     assert.equal(await parseLargeInboundMime({ prefix: midSkel.slice(0, 64 * 1024), sizeBytes: midSkel.length, readRange: readFrom(midSkel), workspaceId: 'ws_lift' }), null);
   } finally {
     blocker.release();
+  }
+
+  // 6. Boundary CR differentials, header-block CR/whitespace, and ambiguous framing fail closed to null.
+  const liftedPad = 'A'.repeat(70 * 1024);
+  const badFraming: Record<string, Buffer> = {
+    'double-cr boundary hiding part': Buffer.from(`From: a@example.invalid\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\n${liftedPad}\r\n--B\r\r\nContent-Type: application/x-msdownload\r\nContent-Disposition: attachment; filename="evil.exe"\r\n\r\nMZ\r\n--B--\r\n`),
+    'double-cr closing boundary': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\r\n`),
+    'wsp double-cr boundary': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B  \r\r\nContent-Type: text/plain\r\n\r\n2\r\n--B--\r\n`),
+    'bare-cr after boundary': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\n--B\rx\r\n--B--\r\n`),
+    'bare-cr closing at eof': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r`),
+    'double-cr before boundary': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: application/octet-stream\r\n\r\n${liftedPad}\r\r\n--B--\r\n`),
+    'excess trailing wsp on boundary': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: application/octet-stream\r\n\r\n--B${' '.repeat(250)}X\r\n--B--\r\n`),
+    'double-cr root header end': Buffer.from(`From: a@example.invalid\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n`),
+    'double-cr part header end': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\r\nhi\r\n--B--\r\n`),
+    'bare-cr in part header': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nX-A: 1\r2\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n`),
+    'space before colon in CTE': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding : quoted-printable\r\n\r\n${liftedPad}\r\n--B--\r\n`),
+    'space before colon in root CT': Buffer.from(`Content-Type : multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n`),
+    'tab before colon': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type\t: text/plain\r\n\r\nhi\r\n--B--\r\n`),
+    'leading wsp first header line': Buffer.from(` From: a@example.invalid\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n`),
+    'non-field header line': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nnot-a-header\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n`),
+    'empty field name': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n: val\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n`),
+    'mbox From line': Buffer.from(`From sender@example.invalid Mon Jan 1 00:00:00 2026\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B--\r\n`),
+    'disposition trailing token': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\nContent-Disposition: attachment garbage\r\n\r\nhi\r\n--B--\r\n`),
+    'terminator-colliding boundary': Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: multipart/mixed; boundary="B--"\r\n\r\n--B----\r\n--B--\r\n`),
+    'raw root trailing bare cr': Buffer.from(`Content-Type: application/octet-stream\r\n\r\n${liftedPad}\r`),
+  };
+  for (const [label, buf] of Object.entries(badFraming)) {
+    assert.equal(await parseLargeInboundMime({ prefix: buf.subarray(0, Math.min(buf.length, 1024)), sizeBytes: buf.length, readRange: readFrom(buf) }), null, label);
+    // Also verify 1-byte chunk splits on the short framing cases (and 3-byte splits around --B\r\r\n).
+    if (buf.length < 512) {
+      const sc = createMimeLiftScanner({ hashLifted: true, requireLiftableRoot: true });
+      for (let i = 0; i < buf.length && !sc.aborted; i++) sc.push(buf.subarray(i, i + 1));
+      assert.equal(sc.finish(), null, `${label} (1-byte)`);
+    }
+  }
+  // A line starting with --B + modest trailing WSP + 'X' is NOT a boundary and still parses cleanly.
+  const nearBoundary = Buffer.from(`Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: application/octet-stream\r\n\r\n--B${' '.repeat(100)}X\r\n${liftedPad}\r\n--B--\r\n`);
+  const nearParsed = await parseLargeInboundMime({ prefix: nearBoundary.subarray(0, 128), sizeBytes: nearBoundary.length, readRange: readFrom(nearBoundary) });
+  assert.ok(nearParsed && nearParsed.lifted[0]!.decodedSize === 3 + 100 + 1 + 2 + liftedPad.length);
+
+  // 7. Full 3x3 encoding-distinct marker matrix: only matching encodings pass matchLiftedAttachments.
+  const encs = ['base64', 'quoted-printable', 'raw'] as const;
+  const cteHeader = { base64: 'base64', 'quoted-printable': 'quoted-printable', raw: '7bit' } as const;
+  const testNonce = '0123456789abcdef0123456789abcdef';
+  for (const ours of encs) {
+    const { marker, wireMarker } = encodeLiftMarker(ours, testNonce, 0);
+    const fakePart = { marker, bodyStart: 0, bodyEnd: 1, encoding: ours, ended: true, decodedSize: 0, sha256: '' };
+    for (const theirs of encs) {
+      const skel = Buffer.from(`Content-Type: multipart/mixed; boundary=M\r\n\r\n--M\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: ${cteHeader[theirs]}\r\n\r\n${wireMarker}\r\n--M--\r\n`, 'latin1');
+      const m = (await parseInboundMime(skel))!;
+      const res = matchLiftedAttachments(m, [fakePart], testNonce);
+      assert.equal(res !== null, ours === theirs, `marker ours=${ours} theirs=${theirs}`);
+    }
+  }
+
+  // 8. Scan deadline cancels stream and returns null; lease.released mid-scan and pre-parse cancels and returns null.
+  let deadlineCancelled = false;
+  const dlRes = await scanLargeMime({
+    prefix: nearBoundary.subarray(0, 64),
+    sizeBytes: nearBoundary.length,
+    options: { maxScanMs: 1 },
+    readRange: async (off, len) => {
+      await new Promise(r => setTimeout(r, 10));
+      return new ReadableStream<Uint8Array>({
+        start(ctl) { ctl.enqueue(nearBoundary.subarray(off, off + len)); },
+        cancel() { deadlineCancelled = true; },
+      });
+    },
+  });
+  assert.equal(dlRes, null);
+  assert.equal(deadlineCancelled, true);
+
+  let reclaimCancelled = false;
+  const reclaimRes = await parseLargeInboundMime({
+    prefix: nearBoundary.subarray(0, 64),
+    sizeBytes: nearBoundary.length,
+    workspaceId: 'ws_reclaim',
+    readRange: async (off, len) => new ReadableStream<Uint8Array>({
+      start(ctl) {
+        reclaimExpiredMemory(Date.now() + 200_000);
+        ctl.enqueue(nearBoundary.subarray(off, off + 64));
+        ctl.enqueue(nearBoundary.subarray(off + 64, off + len));
+        ctl.close();
+      },
+      cancel() { reclaimCancelled = true; },
+    }),
+  });
+  assert.equal(reclaimRes, null);
+  assert.equal(reclaimCancelled, true);
+
+  // Reclaimed after the last chunk is pushed, right before PostalMime parses the skeleton.
+  const reclaimBeforeParse = await parseLargeInboundMime({
+    prefix: nearBoundary.subarray(0, 64),
+    sizeBytes: nearBoundary.length,
+    workspaceId: 'ws_reclaim',
+    readRange: async (off, len) => {
+      let sent = false;
+      return new ReadableStream<Uint8Array>({
+        pull(ctl) {
+          if (!sent) { sent = true; ctl.enqueue(nearBoundary.subarray(off, off + len)); return; }
+          reclaimExpiredMemory(Date.now() + 200_000);
+          ctl.close();
+        },
+      });
+    },
+  });
+  assert.equal(reclaimBeforeParse, null);
+
+  // 9. readWorkspaceRawRange cancels body on invalid Content-Range and times out on a stalled body; s3MailObjects.put cancels unread stream.
+  for (const kind of ['cancel', 'web'] as const) {
+    let bodyCancelled = false, aborted = false;
+    const badS3 = {
+      send: async (_cmd: any, opts?: { abortSignal?: AbortSignal }) => {
+        opts?.abortSignal?.addEventListener('abort', () => { aborted = true; });
+        return {
+          ContentRange: 'bytes 0-99/100',
+          Body: kind === 'cancel'
+            ? { cancel: async () => { bodyCancelled = true; } }
+            : { transformToWebStream: () => new ReadableStream({ cancel() { bodyCancelled = true; } }) },
+        };
+      },
+    } as unknown as InstanceType<typeof S3Client>;
+    await assert.rejects(readWorkspaceRawRange(badS3, 'b', 'k', { size: 100, etag: '"e"' }, 0, 10), MailRangeError);
+    assert.equal(bodyCancelled, true, `body cancelled (${kind})`);
+    assert.equal(aborted, true, `signal aborted (${kind})`);
+  }
+  {
+    let stalledCancelled = false, stalledAborted = false;
+    const stalledS3 = {
+      send: async (_cmd: any, opts?: { abortSignal?: AbortSignal }) => {
+        opts?.abortSignal?.addEventListener('abort', () => { stalledAborted = true; });
+        return {
+          ContentRange: 'bytes 0-9/100',
+          Body: { transformToWebStream: () => new ReadableStream<Uint8Array>({ pull() { return new Promise(() => {}); }, cancel() { stalledCancelled = true; } }) },
+        };
+      },
+    } as unknown as InstanceType<typeof S3Client>;
+    const stalled = await readWorkspaceRawRange(stalledS3, 'b', 'k', { size: 100, etag: '"e"' }, 0, 10, { idleMs: 30, totalMs: 200 });
+    await assert.rejects(drain(stalled), { name: 'TimeoutError' });
+    assert.equal(stalledCancelled, true);
+    assert.equal(stalledAborted, true);
+  }
+  {
+    let putCancelled = false;
+    const failingS3 = { send: async () => { throw new Error('boom before read'); } } as unknown as InstanceType<typeof S3Client>;
+    const unread = new ReadableStream<Uint8Array>({ cancel() { putCancelled = true; } });
+    await assert.rejects(s3MailObjects('ws_lift', failingS3, 'fixture-bucket').put('workspaces/ws_lift/att/msg_1/b/matt_2', { stream: unread, length: 4 }, 'application/octet-stream'), /boom before read/);
+    assert.equal(putCancelled, true);
+  }
+  // decodeLiftedStream emits typed errors + hooks; raw decoder (reuse=false) copies Node Buffer rather than returning a view.
+  {
+    let hookErr: Error | null = null, progress = 0;
+    await assert.rejects(drain(decodeLiftedStream(streamOf(flipped, 65536), liftedPdf, { onProgress: () => { progress++; }, onError: e => { hookErr = e; } })), LiftedIntegrityError);
+    assert.ok(hookErr! instanceof LiftedIntegrityError && progress > 0);
+    const bigNodeBuf = Buffer.alloc(128 * 1024, 0x5a);
+    const emitted: Uint8Array[] = [];
+    const rawDec = createPartDecoder('raw', true, c => emitted.push(c), false);
+    rawDec.push(bigNodeBuf.subarray(0, 100));
+    rawDec.finish();
+    assert.notEqual(emitted[0]!.buffer, bigNodeBuf.buffer);
+    assert.equal(emitted[0]!.buffer.byteLength, 100);
   }
   assert.equal(memoryInUse(), 0);
 });
@@ -50629,6 +50805,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       await db.query(`INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,status,catch_all) VALUES($1,$2,$3,'example.com',$4,'active','store')`, [unique('mdom'), scope, domainId, REGION]);
       const box = ok(await local('POST', '/v1/inbound/addresses', { address: 'caps@example.com' }, 'live'), 201);
       const raw = new Map<string, Uint8Array>(), uploaded = new Map<string, { size: number; sha256: string; checksum?: string }>();
+      let tamperAttachmentRead = false;
       t.mock.method(S3Client.prototype, 'send', async (cmd: any) => {
         if (cmd.constructor.name === 'HeadObjectCommand') return { ContentLength: raw.get(cmd.input.Key!)!.byteLength, ETag: '"fixture"' };
         if (cmd.constructor.name === 'CopyObjectCommand') return {};
@@ -50642,7 +50819,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.ok(cmd instanceof GetObjectCommand);
         const bytes = raw.get(cmd.input.Key!)!;
         const bodyOf = (slice: Uint8Array) => ({ transformToByteArray: async () => slice, transformToWebStream: () => new ReadableStream<Uint8Array>({ start(ctl) { for (let i = 0; i < slice.length; i += 65536) ctl.enqueue(slice.subarray(i, Math.min(slice.length, i + 65536))); ctl.close(); } }) });
-        if(cmd.input.Range){const [,start,end]=/^bytes=(\d+)-(\d+)$/.exec(cmd.input.Range)!;return {ContentRange:`bytes ${start}-${end}/${bytes.length}`,Body:bodyOf(bytes.subarray(+start!,+end!+1))};}
+        if(cmd.input.Range){const [,start,end]=/^bytes=(\d+)-(\d+)$/.exec(cmd.input.Range)!;let slice=bytes.subarray(+start!,+end!+1);if(tamperAttachmentRead&&+start!>0&&+end!+1<bytes.length){const copy=new Uint8Array(slice);copy[0]=copy[0]===65?66:65;slice=copy;}return {ContentRange:`bytes ${start}-${end}/${bytes.length}`,Body:bodyOf(slice)};}
         return { Body: bodyOf(bytes) };
       });
       const parseSpy = t.mock.method(PostalMime, 'parse');
@@ -50710,16 +50887,24 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(uploaded.get(attRow.storage_key), { size: pdfBytes.length, sha256: pdfSha, checksum: Buffer.from(pdfSha, 'hex').toString('base64') });
       assert.ok(ok(await local('GET', `/v1/inbound/messages/${parsedLarge.id}/attachments/${largeDetail.attachments[0].id}`, undefined, 'live')).url);
 
+      // Deterministic integrity mismatch on a lifted attachment's second-pass range read falls back to unparsed (no 503 loop).
+      tamperAttachmentRead = true;
+      const tampered = await ingest(largeMultipart, 'Tampered PDF', 'tampered-pdf@example.net');
+      tamperAttachmentRead = false;
+      assert.equal(tampered.status, 'unparsed');
+      assert.equal(tampered.body_truncated, true);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM mail_attachments WHERE workspace_id=$1 AND message_id=$2', [scope, tampered.id])).rows[0].n, 0);
+
       const lineHeader = 'From: Sender <sender@example.net>\r\nTo: caps@example.com\r\nSubject: Exact 120k lines\r\n\r\n';
       const atLineCap = Buffer.from(lineHeader + 'x\r\n'.repeat(120_000 - 4));
       const parsedLines = await ingest(atLineCap, 'Exact 120k lines', 'at-120k@example.net');
       assert.equal(parsedLines.status, 'received');
-      assert.equal(parseSpy.mock.callCount(), 3);
+      assert.equal(parseSpy.mock.callCount(), 4);
 
       const overLineCap = Buffer.from(lineHeader + 'x\r\n'.repeat(120_001 - 4));
       assert.ok(overLineCap.byteLength < 500_000);
       const unparsedLines = await ingest(overLineCap, 'Over 120k SES subject', 'over-120k@example.net');
-      assert.equal(parseSpy.mock.callCount(), 3, 'Messages over 120,000 lines must skip PostalMime.parse.');
+      assert.equal(parseSpy.mock.callCount(), 4, 'Messages over 120,000 lines must skip PostalMime.parse.');
       assert.equal(unparsedLines.status, 'unparsed');
       assert.equal(unparsedLines.body_truncated, true);
       assert.equal(unparsedLines.subject, 'Over 120k SES subject');
@@ -71014,6 +71199,54 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const tables = ['flow_people', 'flow_enrollments', 'flow_step_runs', 'flow_send_tally', 'flow_workspace_usage', 'flows', 'flow_versions', 'flow_events'];
       assert.deepEqual(Object.fromEntries(await Promise.all(tables.map(async table => [table, (await db.query(`SELECT count(*)::int AS n FROM ${table} WHERE workspace_id=$1`, [wid])).rows[0].n]))),
         Object.fromEntries(tables.map(table => [table, 0])));
+      // Migration 661 rollback safety: pilot_enrollments stays present with default 0 alongside day/daily_enrollments.
+      await db.query('INSERT INTO flow_workspace_usage(workspace_id, day, daily_enrollments) VALUES ($1, $2, 3)', [wid, '2026-12-29']);
+      assert.deepEqual((await db.query('SELECT pilot_enrollments, daily_enrollments FROM flow_workspace_usage WHERE workspace_id=$1', [wid])).rows[0], { pilot_enrollments: 0, daily_enrollments: 3 });
+      await db.query('DELETE FROM flow_workspace_usage WHERE workspace_id=$1', [wid]);
+      await db.query('INSERT INTO flow_workspace_usage(workspace_id, pilot_enrollments) VALUES ($1, 7)', [wid]);
+      assert.deepEqual((await db.query('SELECT pilot_enrollments, day::text, daily_enrollments FROM flow_workspace_usage WHERE workspace_id=$1', [wid])).rows[0], { pilot_enrollments: 7, day: '1970-01-01', daily_enrollments: 0 });
+    });
+  });
+
+  test('flows: erasing a contact with many sending steps deletes and hashes them in bounded batches and closes every key', async t => {
+    await flowsEnrolling(t, async ({ db, wid, person }) => {
+      const [{ drizzle }, { eraseContactFlowData }, { CLOSED_KEY, flowStepKey }, { FLOW_STEP_PATH }, { requestHash }] = await Promise.all([
+        import('drizzle-orm/node-postgres'), import('./src/flows/erase.js'), import('./src/flows/keys.js'), import('./src/flows/limits.js'), import('./src/core/idempotency.js'),
+      ]);
+      const cid = await person('batch-erase@example.com');
+      const total = 14;
+      for (let i = 0; i < total; i++) {
+        const fid = `flw_be_${String(i).padStart(2, '0')}`, eid = `enr_be_${String(i).padStart(2, '0')}`;
+        await db.query(`INSERT INTO flows(workspace_id, id, name, state, draft, created_by) VALUES ($1, $2, 'B', 'active', '{}', 'fixture')`, [wid, fid]);
+        await db.query(`INSERT INTO flow_enrollments(workspace_id, id, flow_id, version, contact_id, entry_key, trigger_context) VALUES ($1, $2, $3, 1, $4, $5, '{}')`, [wid, eid, fid, cid, `e:${i}`]);
+        const req = { to: 'batch-erase@example.com', subject: `S${i}`, html: i < 2 ? 'x'.repeat(2_500_000) : 'small' };
+        await db.query(`INSERT INTO flow_step_runs(workspace_id, enrollment_id, node, flow_id, contact_id, state, due_at, decision) VALUES ($1, $2, 'welcome', $3, $4, 'sending', now(), $5::jsonb)`,
+          [wid, eid, fid, cid, JSON.stringify({ request: req, actorKeyId: 'key_be' })]);
+        if (i === 0) {
+          // One already-admitted email: must be tallied (matching requestHash, not FLOW_STEP_KEY_UNEXPECTED).
+          await db.query(`INSERT INTO sending_idempotency(workspace_id, actor_key_id, path, request_key, request_hash, result) VALUES ($1, 'key_be', $2, $3, $4, '{"id":"eml_be_0"}'::jsonb)`,
+            [wid, FLOW_STEP_PATH, flowStepKey(eid, 'welcome'), await requestHash(req)]);
+        }
+      }
+      // Also one non-sending step to verify it is deleted without entering the sending batch loop.
+      await db.query(`INSERT INTO flow_step_runs(workspace_id, enrollment_id, node, flow_id, contact_id, state, due_at) VALUES ($1, 'enr_be_00', 'wait', 'flw_be_00', $2, 'pending', now())`, [wid, cid]);
+      const batchSizes: number[] = [];
+      const origQuery = db.query.bind(db);
+      t.mock.method(db, 'query', async (...args: any[]) => {
+        const res = await (origQuery as any)(...args);
+        const text = typeof args[0] === 'string' ? args[0] : args[0]?.text ?? '';
+        if (text.includes('DELETE FROM flow_step_runs') && text.includes('RETURNING enrollment_id, node, flow_id, decision')) batchSizes.push(res.rowCount ?? 0);
+        return res;
+      });
+      await eraseContactFlowData(drizzle(db), wid, cid);
+      // Two 2.5 MB steps cannot share a 4 MiB batch -> [1, 1+smalls..., rest], and every batch is <= 10 rows.
+      assert.equal(batchSizes[0], 1, 'two 2.5 MB sending steps must not be loaded in the same batch');
+      assert.ok(batchSizes.every(n => n >= 1 && n <= 10), JSON.stringify(batchSizes));
+      assert.equal(batchSizes.reduce((a, b) => a + b, 0), total);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM flow_step_runs WHERE workspace_id=$1 AND contact_id=$2', [wid, cid])).rows[0].n, 0);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM flow_enrollments WHERE workspace_id=$1 AND contact_id=$2', [wid, cid])).rows[0].n, 0);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM sending_idempotency WHERE workspace_id=$1 AND path=$2 AND request_hash=$3', [wid, FLOW_STEP_PATH, CLOSED_KEY])).rows[0].n, total - 1);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM flow_send_tally WHERE workspace_id=$1 AND flow_id=$2', [wid, 'flw_be_00'])).rows[0].n, 1);
     });
   });
 

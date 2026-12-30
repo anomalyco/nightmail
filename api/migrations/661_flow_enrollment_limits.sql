@@ -5,9 +5,10 @@ SET LOCAL lock_timeout='2s';
 -- retention sweep. Deleting a contact removes its open enrollment (freeing an active slot) without refunding today's
 -- daily count.
 --
--- On a live database: flow_workspace_usage is empty while NIGHTMAIL_FLOWS is off (and has no live readers or writers
--- while off). Both defaults are immutable constants, so Postgres updates metadata only and rewrites no rows.
+-- Rollback safety: pilot_enrollments is retained with DEFAULT 0 (rather than dropped here) so a rollback or rolling
+-- deploy never hits 42703 while new inserts omit it; drop it in a later release. All three changes are metadata-only
+-- (immutable constant defaults) and rewrite no rows.
 ALTER TABLE flow_workspace_usage
+  ALTER COLUMN pilot_enrollments SET DEFAULT 0,
   ADD COLUMN day date NOT NULL DEFAULT '1970-01-01'::date,
-  ADD COLUMN daily_enrollments integer NOT NULL DEFAULT 0 CONSTRAINT flow_workspace_usage_daily_positive CHECK (daily_enrollments >= 0),
-  DROP COLUMN pilot_enrollments;
+  ADD COLUMN daily_enrollments integer NOT NULL DEFAULT 0 CONSTRAINT flow_workspace_usage_daily_positive CHECK (daily_enrollments >= 0);

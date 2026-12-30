@@ -1,7 +1,7 @@
 import { createHash, type Hash } from 'node:crypto';
 import type { Email } from 'postal-mime';
 import type { MimePart } from './mime-index.js';
-import { PARSE_LIMIT } from './mime.js';
+import { MailRangeError, PARSE_LIMIT } from './mime.js';
 
 /**
  * Shared MIME attachment-lifting helpers and a bounded-memory streaming scanner for messages past PARSE_LIMIT (6 MiB)
@@ -21,7 +21,9 @@ export const LARGE_MIME_BASE_BYTES = 4 * 1024 * 1024;
 const SLAB_BYTES = 64 * 1024;
 const CHUNK_SLICE = 64 * 1024;
 const MAX_BOUNDARY_LEN = 70;
-const MAX_BOUNDARY_LINE = 1024;
+// '--' (2) + 70-char RFC 2046 boundary + '--' (2) + 128 trailing WSP + CRLF (2). Longer lines starting with an active
+// boundary fail closed to unparsed so we never miss a delimiter PostalMime accepts with arbitrary trailing WSP.
+const MAX_BOUNDARY_LINE = 204;
 const MAX_QP_WSP = 64 * 1024;
 const DEFAULT_HEADER_BYTES = 64 * 1024;
 const DEFAULT_HEADER_LINES = 256;
@@ -30,6 +32,40 @@ const DEFAULT_TOTAL_HEADER_LINES = 2048;
 const DEFAULT_MAX_DEPTH = 12;
 const DEFAULT_MAX_RFC822_DEPTH = 4;
 const DEFAULT_MAX_NODES = 200;
+const DEFAULT_MAX_SCAN_MS = 5_000;
+const DEFAULT_MAX_ACTIVE_MS = 5_000;
+// Printable ASCII (0x20..0x7e), 1..70 chars, no leading or trailing whitespace, no control chars or non-ASCII.
+const STRICT_BOUNDARY = /^[\x21-\x7e](?:[\x20-\x7e]{0,68}[\x21-\x7e])?$/;
+// RFC 5322 §3.6.8 field name (ftext): printable ASCII excluding ':', with NO whitespace before ':'.
+const STRICT_FIELD_NAME = /^[!-9;-~]+$/;
+
+/** Deterministic mismatch between a lifted part's scan-pass metadata and its decoded range stream. */
+export class LiftedIntegrityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LiftedIntegrityError';
+  }
+}
+
+/**
+ * Produces a placeholder marker whose wire form decodes back to `marker` ONLY under `encoding`:
+ * - base64: wire form is base64-encoded (raw/QP leave it encoded).
+ * - quoted-printable: wire form encodes 'n' and '-' as =6E / =2D (raw leaves escapes; base64 mangles it).
+ * - raw (7bit/8bit/binary): marker contains literal '=2D' (QP collapses it to '-'; base64 mangles it).
+ * Any transfer-encoding differential with PostalMime therefore fails matchLiftedAttachments closed.
+ */
+export function encodeLiftMarker(encoding: LiftEncoding, nonce: string, index: number): { marker: string; wireMarker: string } {
+  if (encoding === 'base64') {
+    const marker = `nightmail-part-b64-${nonce}-${index}`;
+    return { marker, wireMarker: Buffer.from(marker, 'latin1').toString('base64') };
+  }
+  if (encoding === 'quoted-printable') {
+    const marker = `nightmail-part-qp-${nonce}-${index}`;
+    return { marker, wireMarker: `=6Eightmail=2Dpart=2Dqp=2D${nonce}=2D${index}` };
+  }
+  const marker = `nightmail=2Dpart=2Draw-${nonce}-${index}`;
+  return { marker, wireMarker: marker };
+}
 
 export type LiftEncoding = 'base64' | 'quoted-printable' | 'raw';
 
@@ -82,16 +118,67 @@ function mimeParam(field: string, key: string): string | undefined {
   return undefined;
 }
 
-/** Extracts a single unambiguous RFC 2046 boundary parameter (1..70 chars); returns null if ambiguous or RFC 2231. */
+const trimWsp = (s: string) => {
+  let a = 0, b = s.length;
+  while (a < b && (s.charCodeAt(a) === 32 || s.charCodeAt(a) === 9)) a++;
+  while (b > a && (s.charCodeAt(b - 1) === 32 || s.charCodeAt(b - 1) === 9)) b--;
+  return s.slice(a, b);
+};
+
+/**
+ * Extracts a single unambiguous RFC 2046 boundary parameter (1..70 printable ASCII chars, no leading/trailing
+ * whitespace, no control chars). Rejects unquoted comments, unclosed quotes, valueless/duplicate boundary params, and
+ * RFC 2231 boundary* continuations so boundary parsing cannot diverge from PostalMime.
+ */
 function strictBoundary(field: string): { boundary: string | undefined; ambiguous: boolean } {
+  const segments: string[] = [];
+  let start = 0, inQuote = false, escaped = false;
+  for (let i = 0; i < field.length; i++) {
+    const ch = field.charCodeAt(i);
+    if (escaped) { escaped = false; continue; }
+    if (inQuote) {
+      if (ch === 92) escaped = true;
+      else if (ch === 34) inQuote = false;
+      continue;
+    }
+    if (ch === 34) { inQuote = true; continue; }
+    if (ch === 40 || ch === 41) return { boundary: undefined, ambiguous: true };
+    if (ch === 59) { segments.push(field.slice(start, i)); start = i + 1; }
+  }
+  if (inQuote || escaped) return { boundary: undefined, ambiguous: true };
+  segments.push(field.slice(start));
+
   let found: string | undefined;
-  for (const match of field.matchAll(/;\s*([\w*-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s]+))/g)) {
-    const name = match[1]!.toLowerCase();
+  for (let i = 1; i < segments.length; i++) {
+    const seg = trimWsp(segments[i]!);
+    if (!seg) continue;
+    const eq = seg.indexOf('=');
+    if (eq < 0) {
+      const bare = seg.toLowerCase();
+      if (bare === 'boundary' || bare.startsWith('boundary*')) return { boundary: undefined, ambiguous: true };
+      continue;
+    }
+    const name = trimWsp(seg.slice(0, eq)).toLowerCase();
     if (name.startsWith('boundary*')) return { boundary: undefined, ambiguous: true };
     if (name !== 'boundary') continue;
     if (found !== undefined) return { boundary: undefined, ambiguous: true };
-    found = match[2]?.replace(/\\(.)/g, '$1') ?? match[3] ?? '';
-    if (!found || found.length > MAX_BOUNDARY_LEN || /[\r\n]/.test(found)) return { boundary: undefined, ambiguous: true };
+    const rawVal = trimWsp(seg.slice(eq + 1));
+    if (rawVal.startsWith('"')) {
+      let val = '', esc = false, closedAt = -1;
+      for (let j = 1; j < rawVal.length; j++) {
+        const c = rawVal[j]!;
+        if (esc) { val += c; esc = false; continue; }
+        if (c === '\\') { esc = true; continue; }
+        if (c === '"') { closedAt = j; break; }
+        val += c;
+      }
+      if (esc || closedAt !== rawVal.length - 1) return { boundary: undefined, ambiguous: true };
+      found = val;
+    } else {
+      if (!rawVal || /[\s"\\]/.test(rawVal)) return { boundary: undefined, ambiguous: true };
+      found = rawVal;
+    }
+    if (found.length > MAX_BOUNDARY_LEN || !STRICT_BOUNDARY.test(found)) return { boundary: undefined, ambiguous: true };
   }
   return { boundary: found, ambiguous: false };
 }
@@ -139,28 +226,53 @@ type ParsedHeaders = {
 const UNIQUE_MIME_FIELDS = new Set(['content-type', 'content-transfer-encoding', 'content-disposition']);
 
 function parsePartHeaders(header: string, fallback: string): ParsedHeaders | null {
-  const fields = new Map<string, string>();
-  for (const line of header.replace(/\r?\n[ \t]+/g, ' ').split(/\r?\n/)) {
-    if (!line) continue;
+  // Reject any bare CR or double CR (\r\r\n): PostalMime treats \r\r\n as a blank header terminator and folds bare CRs.
+  for (let i = 0; i < header.length; i++) {
+    if (header.charCodeAt(i) === 13 && header.charCodeAt(i + 1) !== 10) return null;
+  }
+  const rawLines = header.split(/\r?\n/);
+  // Drop the trailing empty entries produced by the terminating blank line (\r?\n or \r?\n\r?\n).
+  while (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
+  const folded: string[][] = [];
+  for (const line of rawLines) {
+    if (!line) return null;
+    const first = line.charCodeAt(0);
+    if (first === 32 || first === 9) {
+      if (!folded.length) return null;
+      folded[folded.length - 1]!.push(line);
+      continue;
+    }
     const pos = line.indexOf(':');
-    if (pos <= 0) continue;
-    const key = line.slice(0, pos).trim().toLowerCase();
-    const value = line.slice(pos + 1).trim();
+    // Reject missing colon, empty field name, mbox "From ", non-ASCII, or whitespace before ':' (RFC 5322 obs-syntax).
+    if (pos <= 0 || !STRICT_FIELD_NAME.test(line.slice(0, pos))) return null;
+    folded.push([line]);
+  }
+  const fields = new Map<string, string>();
+  for (const parts of folded) {
+    // Unfold without collapsing WSP, matching PostalMime's processHeaders (preserves spaces in quoted boundaries).
+    const line = parts.join('');
+    const pos = line.indexOf(':');
+    const key = line.slice(0, pos).toLowerCase();
+    const value = trimWsp(line.slice(pos + 1));
     // Refuse conflicting duplicate MIME framing headers to avoid any differential with PostalMime.
     if (UNIQUE_MIME_FIELDS.has(key) && fields.has(key) && fields.get(key) !== value) return null;
     fields.set(key, value);
   }
   const ct = fields.get('content-type') ?? fallback;
-  const type = ct.split(';', 1)[0]!.trim().toLowerCase() || fallback;
+  const rawType = trimWsp(ct.split(';', 1)[0]!);
+  if (/[()]/.test(rawType)) return null;
+  const type = rawType.toLowerCase() || fallback;
   const cte = fields.get('content-transfer-encoding');
   const cd = fields.get('content-disposition');
+  const rawDisp = cd !== undefined ? trimWsp(cd.split(';', 1)[0]!) : '';
+  if (rawDisp && /[()\s]/.test(rawDisp)) return null;
   const b = type.startsWith('multipart/') ? strictBoundary(ct) : { boundary: undefined, ambiguous: false };
   if (b.ambiguous) return null;
   return {
     type,
     rawEncoding: (cte ?? '7bit').toLowerCase(),
     cleanEncoding: mimeEncodingOf(cte),
-    disposition: mimeValueOf(cd),
+    disposition: rawDisp ? rawDisp.toLowerCase() : null,
     charset: mimeParam(ct, 'charset'),
     filename: mimeParam(cd ?? '', 'filename') ?? mimeParam(ct, 'name'),
     boundary: b.boundary,
@@ -229,10 +341,13 @@ export function createPartDecoder(encoding: LiftEncoding, ended: boolean, onByte
   if (encoding === 'base64') {
     const minScratch = Math.floor(CHUNK_SLICE * 3 / 4) + 3;
     const scratch = reuse instanceof Uint8Array && reuse.length >= minScratch ? reuse : reuse ? new Uint8Array(minScratch) : null;
-    let k = 0, a = 0, b = 0, c = 0;
+    let k = 0, a = 0, b = 0, c = 0, scratchLen = 0;
+    const flushScratch = () => { if (scratch && scratchLen > 0) { onBytes(scratch.subarray(0, scratchLen)); scratchLen = 0; } };
     const decodeSlice = (src: Uint8Array) => {
-      const out = scratch ?? new Uint8Array(Math.floor(src.length * 3 / 4) + 3);
-      let n = 0;
+      const maxOut = Math.floor(src.length * 3 / 4) + 3;
+      if (scratch && scratchLen + maxOut > scratch.length) flushScratch();
+      const out = scratch ?? new Uint8Array(maxOut);
+      let n = scratch ? scratchLen : 0;
       for (let i = 0; i < src.length; i++) {
         const byte = src[i]!, v = BASE64[byte]!;
         if (v < 0) {
@@ -253,7 +368,8 @@ export function createPartDecoder(encoding: LiftEncoding, ended: boolean, onByte
         if (k === 0) a = v; else if (k === 1) b = v; else c = v;
         k++;
       }
-      if (n > 0) onBytes(out.subarray(0, n));
+      if (scratch) scratchLen = n;
+      else if (n > 0) onBytes(out.subarray(0, n));
     };
     return {
       push(chunk) {
@@ -262,30 +378,50 @@ export function createPartDecoder(encoding: LiftEncoding, ended: boolean, onByte
       },
       finish() {
         if (k >= 2) {
+          if (scratch && scratchLen + 2 > scratch.length) flushScratch();
           const out = scratch ?? new Uint8Array(2);
-          let n = 0;
+          let n = scratch ? scratchLen : 0;
           out[n++] = (a << 2) | (b >> 4);
           if (k === 3) out[n++] = ((b & 15) << 4) | (c >> 2);
-          onBytes(out.subarray(0, n));
+          if (scratch) scratchLen = n;
+          else onBytes(out.subarray(0, n));
         }
+        flushScratch();
         k = 0;
         return true;
       },
     };
   }
   if (encoding === 'raw') {
-    let lastByte = -1;
+    // Coalesce tiny chunks into the shared scratch buffer when hashing so millions of short lines do not call
+    // hash.update per line. When reuse is false, copy via new Uint8Array (Buffer.prototype.slice returns a view).
+    const scratch = reuse instanceof Uint8Array && reuse.length >= CHUNK_SLICE ? reuse : reuse ? new Uint8Array(CHUNK_SLICE) : null;
+    let scratchLen = 0, lastByte = -1;
+    const flushScratch = () => { if (scratch && scratchLen > 0) { onBytes(scratch.subarray(0, scratchLen)); scratchLen = 0; } };
     return {
       push(chunk) {
         if (!chunk.length) return true;
         lastByte = chunk[chunk.length - 1]!;
+        if (scratch) {
+          if (chunk.length >= CHUNK_SLICE) {
+            flushScratch();
+            for (let i = 0; i < chunk.length; i += CHUNK_SLICE) onBytes(chunk.subarray(i, Math.min(chunk.length, i + CHUNK_SLICE)));
+          } else {
+            if (scratchLen + chunk.length > scratch.length) flushScratch();
+            scratch.set(chunk, scratchLen);
+            scratchLen += chunk.length;
+          }
+          return true;
+        }
         for (let i = 0; i < chunk.length; i += CHUNK_SLICE) {
-          const slice = chunk.subarray(i, Math.min(chunk.length, i + CHUNK_SLICE));
-          onBytes(reuse ? slice : slice.slice());
+          onBytes(new Uint8Array(chunk.subarray(i, Math.min(chunk.length, i + CHUNK_SLICE))));
         }
         return true;
       },
       finish() {
+        // PostalMime strips trailing bare CRs at EOF before appending LF; fail closed rather than diverge.
+        if (!ended && lastByte === 13) return false;
+        flushScratch();
         // A part ended by EOF (or an inline message/rfc822) keeps its last LF, and gets one if it has none.
         if (!ended && lastByte !== 10) onBytes(Uint8Array.of(10));
         return true;
@@ -405,7 +541,8 @@ export function createPartDecoder(encoding: LiftEncoding, ended: boolean, onByte
         if (byte === 61) { eqState = 1; continue; }
         putByte(byte);
       }
-      flushOut();
+      // When reusing a scratch buffer (scan-pass hashing), coalesce tiny pushes until the 64 KiB buffer fills or finish().
+      if (!reuse) flushOut();
       return true;
     },
     finish() {
@@ -423,14 +560,19 @@ export function createPartDecoder(encoding: LiftEncoding, ended: boolean, onByte
  * Streams and decodes one lifted attachment from its exact wire-range stream [bodyStart, bodyEnd), enforcing the exact
  * raw byte count, decoded byte count and SHA-256 recorded during the scan pass.
  */
-export function decodeLiftedStream(source: ReadableStream<Uint8Array>, part: LiftedPart): ReadableStream<Uint8Array> {
+export function decodeLiftedStream(
+  source: ReadableStream<Uint8Array>,
+  part: LiftedPart,
+  hooks?: { onProgress?: () => void; onError?: (error: Error) => void },
+): ReadableStream<Uint8Array> {
   const expectedRaw = part.bodyEnd - part.bodyStart;
   const hash = createHash('sha256');
   let rawRead = 0, decodedWritten = 0;
   let controller: TransformStreamDefaultController<Uint8Array> | null = null;
+  const fail = (error: Error): never => { hooks?.onError?.(error); throw error; };
   const decoder = createPartDecoder(part.encoding, part.ended, chunk => {
     decodedWritten += chunk.length;
-    if (decodedWritten > part.decodedSize) throw new Error('Decoded attachment length exceeded');
+    if (decodedWritten > part.decodedSize) fail(new LiftedIntegrityError('Decoded attachment length exceeded'));
     hash.update(chunk);
     controller!.enqueue(chunk);
   }, false);
@@ -438,14 +580,15 @@ export function decodeLiftedStream(source: ReadableStream<Uint8Array>, part: Lif
     start(ctl) { controller = ctl; },
     transform(chunk) {
       rawRead += chunk.length;
-      if (rawRead > expectedRaw) throw new Error('Mail object range length changed');
-      if (!decoder.push(chunk)) throw new Error('Attachment decoding exceeded safety bound');
+      if (rawRead > expectedRaw) fail(new LiftedIntegrityError('Mail object range length changed'));
+      hooks?.onProgress?.();
+      if (!decoder.push(chunk)) fail(new LiftedIntegrityError('Attachment decoding exceeded safety bound'));
     },
     flush() {
-      if (rawRead !== expectedRaw) throw new Error('Incomplete mail object range');
-      if (!decoder.finish()) throw new Error('Attachment decoding exceeded safety bound');
+      if (rawRead !== expectedRaw) fail(new MailRangeError('Incomplete mail object range'));
+      if (!decoder.finish()) fail(new LiftedIntegrityError('Attachment decoding exceeded safety bound'));
       if (decodedWritten !== part.decodedSize || hash.digest('hex') !== part.sha256) {
-        throw new Error('Decoded attachment integrity mismatch');
+        fail(new LiftedIntegrityError('Decoded attachment integrity mismatch'));
       }
     },
   }));
@@ -503,7 +646,11 @@ export type MimeLiftScannerOptions = {
   hashLifted?: boolean;
   /** Abort immediately after the root header if the root cannot be lifted (saves scanning > PARSE_LIMIT plain text). */
   requireLiftableRoot?: boolean;
-  /** Called before growing the skeleton past its previous high-water mark; returning false aborts cleanly. */
+  /** Wall-clock deadline for the whole scan in ms (checked per push / 64 KiB slice; default 5,000 ms). */
+  maxScanMs?: number;
+  /** Accumulated time spent inside push() in ms (checked per 64 KiB slice; default 5,000 ms). */
+  maxActiveMs?: number;
+  /** Called before growing the skeleton; returning false aborts cleanly. */
   onSkeletonGrow?: (bytes: number) => boolean;
 };
 
@@ -546,7 +693,12 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
   const liftThreshold = options.liftThreshold ?? LIFTED;
   const hashLifted = options.hashLifted ?? true;
   const requireLiftableRoot = options.requireLiftableRoot ?? false;
+  const maxScanMs = options.maxScanMs ?? DEFAULT_MAX_SCAN_MS;
+  const maxActiveMs = options.maxActiveMs ?? DEFAULT_MAX_ACTIVE_MS;
   const onSkeletonGrow = options.onSkeletonGrow;
+  const deadline = Date.now() + maxScanMs;
+  let activeMs = 0;
+  let timedOut = false;
 
   const nonce = crypto.randomUUID().replace(/-/g, '');
   const slabs: (Uint8Array | null)[] = [];
@@ -559,17 +711,25 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
   let totalHeaderLines = 0;
   let rootNode: MimePart | null = null;
   const stack: Frame[] = [];
+  // Open (non-epilogue) multipart frames in outermost-to-innermost order, at most maxDepth + 1 entries.
+  const openBounds: { stackIndex: number; delimiter: Uint8Array }[] = [];
   const lifted: LiftedPart[] = [];
   let headerBuf: Uint8Array | null = new Uint8Array(Math.min(4096, maxHeaderBytes));
   let headerState: HeaderState | null = { start: 0, depth: 0, rfc822Depth: 0, fallback: 'text/plain', endedByBoundary: false, len: 0, lines: 0, lineStart: 0 };
 
-  // Line-framing state: strictly O(1) memory even for a 40 MiB line without '\n'.
+  // Line-framing state: strictly O(1) memory and O(1) per byte even for a 40 MiB line without '\n'.
   let lineMode: 'start' | 'maybeBoundary' | 'content' = 'start';
   let lineStartOffset = 0;
   let pendingEolLen: 0 | 1 | 2 = 0; // 1 = LF, 2 = CRLF
+  let pendingEolExtraCr = false; // True when the held-back CRLF was immediately preceded by another CR (\r\r\n).
   let trailingCr = false;
+  let prevBeforeTrailingCr = false;
   const boundaryBuf = new Uint8Array(MAX_BOUNDARY_LINE);
   let boundaryLen = 0;
+  // Incremental per-open-boundary matcher state for the current maybeBoundary line (no prefix rescanning).
+  const B_DEAD = 0, B_PREFIX = 1, B_EXACT = 2, B_DASH1 = 3, B_WSP_OPEN = 4, B_WSP_CLOSE = 5, B_CR_OPEN = 6, B_CR_CLOSE = 7;
+  const bState = new Uint8Array(maxDepth + 2);
+  let bWspOnly = false;
   // At most one leaf is open at a time, so all candidate/lifted leaves share one pending buffer and one decode scratch.
   let sharedPending: Uint8Array | null = null;
   let sharedScratch: Uint8Array | null = null;
@@ -580,6 +740,7 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
     slabs.length = 0;
     skeletonBytes = 0;
     stack.length = 0;
+    openBounds.length = 0;
     lifted.length = 0;
     headerBuf = null;
     headerState = null;
@@ -607,13 +768,7 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
     skeletonBytes = next;
   };
 
-  const hasOpenBoundary = () => {
-    for (let i = stack.length - 1; i >= 0; i--) {
-      const f = stack[i]!;
-      if (f.kind === 'multipart' && f.phase !== 'epilogue') return true;
-    }
-    return false;
-  };
+  const hasOpenBoundary = () => openBounds.length > 0;
 
   const ensureHeaderCap = (need: number): boolean => {
     if (need >= maxHeaderBytes) return false;
@@ -656,8 +811,13 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
 
     if (parsed.type.startsWith('multipart/') && parsed.boundary) {
       for (const f of stack) {
-        if (f.kind === 'multipart' && f.phase !== 'epilogue' && f.boundary === parsed.boundary) { abort(); return; }
+        if (f.kind === 'multipart' && f.phase !== 'epilogue' &&
+          (f.boundary === parsed.boundary || f.boundary + '--' === parsed.boundary || parsed.boundary + '--' === f.boundary)) {
+          abort();
+          return;
+        }
       }
+      const delimiter = Buffer.from('--' + parsed.boundary, 'latin1');
       node.parts = [];
       stack.push({
         kind: 'multipart',
@@ -665,10 +825,11 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
         depth: hs.depth,
         rfc822Depth: hs.rfc822Depth,
         boundary: parsed.boundary,
-        delimiter: Buffer.from('--' + parsed.boundary, 'latin1'),
+        delimiter,
         phase: 'preamble',
         childFallback: parsed.type === 'multipart/digest' ? 'message/rfc822' : 'text/plain',
       });
+      openBounds.push({ stackIndex: stack.length - 1, delimiter });
       return;
     }
     const encKind = liftEncodingKind(parsed.cleanEncoding);
@@ -704,6 +865,11 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
     hs.len += data.length;
     if (!endedLine) return;
     const lineLen = hs.len - hs.lineStart;
+    // The only legal CR in a header line is immediately before the terminating LF (reject bare CR and \r\r\n).
+    const crStop = hs.len - 2;
+    for (let i = hs.lineStart; i < crStop; i++) {
+      if (headerBuf![i] === 13) { abort(); return; }
+    }
     const blank = lineLen === 1 || (lineLen === 2 && headerBuf![hs.lineStart] === 13);
     if (blank) {
       finishHeader(endOffset);
@@ -718,7 +884,7 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
 
   const promoteLeaf = (leaf: Extract<Frame, { kind: 'leaf' }>) => {
     if (lifted.length >= maxAttachments) { abort(); return; }
-    const marker = `nightmail-part-${nonce}-${lifted.length}`;
+    const { marker, wireMarker } = encodeLiftMarker(leaf.encodingKind, nonce, lifted.length);
     const part: LiftedPart = {
       marker,
       bodyStart: leaf.bodyStart,
@@ -737,7 +903,6 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
     const active: ActiveLifted = { part, decoder, hash };
     leaf.lifted = active;
     lifted.push(part);
-    const wireMarker = leaf.encodingKind === 'base64' ? Buffer.from(marker).toString('base64') : marker;
     emitSkeleton(Buffer.from(wireMarker, 'latin1'));
     if (aborted) return;
     if (leaf.pending && leaf.pendingLen > 0 && decoder && !decoder.push(leaf.pending.subarray(0, leaf.pendingLen))) {
@@ -774,10 +939,12 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
     if (pendingEolLen === 0) return;
     const eol = pendingEolLen === 2 ? CRLF : LF;
     pendingEolLen = 0;
+    pendingEolExtraCr = false;
     deliverBody(eol);
   };
 
   const closeFramesAbove = (keepIndex: number, endOffset: number) => {
+    while (openBounds.length && openBounds[openBounds.length - 1]!.stackIndex > keepIndex) openBounds.pop();
     while (stack.length - 1 > keepIndex) {
       const f = stack.pop()!;
       f.node.length = endOffset - f.node.offset;
@@ -800,73 +967,76 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
     }
   };
 
-  /** Checks whether boundaryBuf[0..len] (without trailing LF) could still be a prefix of an active boundary line. */
-  const couldMatchBoundary = (len: number): boolean => {
-    for (let i = stack.length - 1; i >= 0; i--) {
-      const f = stack[i]!;
-      if (f.kind !== 'multipart' || f.phase === 'epilogue') continue;
-      const d = f.delimiter;
-      const cmp = Math.min(len, d.length);
-      let ok = true;
-      for (let j = 0; j < cmp; j++) if (boundaryBuf[j] !== d[j]) { ok = false; break; }
-      if (!ok) continue;
-      if (len <= d.length) return true;
-      let j = d.length;
-      if (boundaryBuf[j] === 45) {
-        if (j + 1 === len) return true;
-        if (boundaryBuf[j + 1] !== 45) continue;
-        j += 2;
+  /**
+   * Advances the incremental boundary matcher by one non-LF byte at line index `idx` (O(1) per byte; no rescanning).
+   * Returns true if at least one open boundary can still match, false to spill as ordinary content, and calls abort()
+   * if a candidate `--<boundary>[--][ \t]*\r` is followed by anything other than LF (e.g. `--B\r\r\n` or `--B\rx`),
+   * since PostalMime strips runs of trailing CRs before matching boundaries.
+   */
+  const stepBoundaryByte = (idx: number, byte: number): boolean => {
+    let alive = 0, allWsp = true;
+    const count = openBounds.length;
+    for (let k = 0; k < count; k++) {
+      let st = bState[k]!;
+      if (st === B_DEAD) continue;
+      if (st === B_CR_OPEN || st === B_CR_CLOSE) { abort(); return false; }
+      if (st === B_PREFIX) {
+        const d = openBounds[k]!.delimiter;
+        st = byte === d[idx] ? (idx + 1 === d.length ? B_EXACT : B_PREFIX) : B_DEAD;
+      } else if (st === B_EXACT) {
+        st = byte === 45 ? B_DASH1 : (byte === 32 || byte === 9) ? B_WSP_OPEN : byte === 13 ? B_CR_OPEN : B_DEAD;
+      } else if (st === B_DASH1) {
+        st = byte === 45 ? B_WSP_CLOSE : B_DEAD;
+      } else if (st === B_WSP_OPEN) {
+        st = (byte === 32 || byte === 9) ? B_WSP_OPEN : byte === 13 ? B_CR_OPEN : B_DEAD;
+      } else {
+        st = (byte === 32 || byte === 9) ? B_WSP_CLOSE : byte === 13 ? B_CR_CLOSE : B_DEAD;
       }
-      while (j < len && (boundaryBuf[j] === 32 || boundaryBuf[j] === 9)) j++;
-      if (j === len || (j + 1 === len && boundaryBuf[j] === 13)) return true;
+      bState[k] = st;
+      if (st !== B_DEAD) {
+        alive++;
+        if (st !== B_WSP_OPEN && st !== B_WSP_CLOSE) allWsp = false;
+      }
     }
-    return false;
-  };
-
-  /** Matches a complete line boundaryBuf[0..len] (without trailing LF) against open multipart frames, outermost first. */
-  const matchBoundary = (len: number, hadLf: boolean): { index: number; closing: boolean } | null => {
-    const end = hadLf && len > 0 && boundaryBuf[len - 1] === 13 ? len - 1 : len;
-    for (let i = 0; i < stack.length; i++) {
-      const f = stack[i]!;
-      if (f.kind !== 'multipart' || f.phase === 'epilogue') continue;
-      const d = f.delimiter;
-      if (end < d.length) continue;
-      let ok = true;
-      for (let j = 0; j < d.length; j++) if (boundaryBuf[j] !== d[j]) { ok = false; break; }
-      if (!ok) continue;
-      let j = d.length, closing = false;
-      if (j + 1 < end && boundaryBuf[j] === 45 && boundaryBuf[j + 1] === 45) { closing = true; j += 2; }
-      while (j < end && (boundaryBuf[j] === 32 || boundaryBuf[j] === 9)) j++;
-      if (j === end) return { index: i, closing };
-    }
-    return null;
+    bWspOnly = alive > 0 && allWsp;
+    return alive > 0;
   };
 
   const resolveBoundaryLine = (hadLf: boolean, lineEndOffset: number) => {
-    const hit = matchBoundary(boundaryLen, hadLf);
-    if (hit) {
-      // An outer boundary closing over an unclosed inner multipart, or inside a part's header block, is malformed.
-      for (let i = hit.index + 1; i < stack.length; i++) {
-        const f = stack[i]!;
-        if (f.kind === 'multipart' && f.phase !== 'epilogue') { abort(); return; }
+    let hitOpen = -1, closing = false;
+    for (let k = 0; k < openBounds.length; k++) {
+      const st = bState[k]!;
+      // A bare CR at EOF right after `--<boundary>[--][ \t]*` is stripped by PostalMime; fail closed.
+      if (!hadLf && (st === B_CR_OPEN || st === B_CR_CLOSE)) { abort(); return; }
+      if (hitOpen < 0 && (st === B_EXACT || st === B_WSP_OPEN || st === B_WSP_CLOSE || st === B_CR_OPEN || st === B_CR_CLOSE)) {
+        hitOpen = k;
+        closing = st === B_WSP_CLOSE || st === B_CR_CLOSE;
       }
-      if (headerState !== null) { abort(); return; }
-      const frame = stack[hit.index] as Extract<Frame, { kind: 'multipart' }>;
+    }
+    if (hitOpen >= 0) {
+      // Fail closed on an outer boundary closing over an unclosed inner multipart, a boundary inside a header block,
+      // or a preceding line ending in \r\r\n (PostalMime consumes all trailing CRs as the boundary's line break).
+      if (hitOpen !== openBounds.length - 1 || headerState !== null || pendingEolExtraCr) { abort(); return; }
+      const stackIndex = openBounds[hitOpen]!.stackIndex;
+      const frame = stack[stackIndex] as Extract<Frame, { kind: 'multipart' }>;
       if (frame.phase === 'child') {
-        closeFramesAbove(hit.index, lineStartOffset - pendingEolLen);
+        closeFramesAbove(stackIndex, lineStartOffset - pendingEolLen);
         if (aborted) return;
       }
       if (pendingEolLen > 0) {
         emitSkeleton(pendingEolLen === 2 ? CRLF : LF);
         pendingEolLen = 0;
+        pendingEolExtraCr = false;
       }
       emitSkeleton(boundaryBuf.subarray(0, boundaryLen));
       if (hadLf) emitSkeleton(LF);
       boundaryLen = 0;
+      bWspOnly = false;
       lineMode = 'start';
       if (aborted) return;
-      if (hit.closing) {
+      if (closing) {
         frame.phase = 'epilogue';
+        openBounds.pop();
       } else {
         if (!hadLf) { abort(); return; }
         frame.phase = 'child';
@@ -891,13 +1061,16 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
       flushPendingEolToBody();
       if (hadLf) {
         const hasCr = boundaryLen > 0 && boundaryBuf[boundaryLen - 1] === 13;
+        const extraCr = hasCr && boundaryLen >= 2 && boundaryBuf[boundaryLen - 2] === 13;
         deliverBody(boundaryBuf.subarray(0, hasCr ? boundaryLen - 1 : boundaryLen));
         pendingEolLen = hasCr ? 2 : 1;
+        pendingEolExtraCr = extraCr;
       } else {
         deliverBody(boundaryBuf.subarray(0, boundaryLen));
       }
     }
     boundaryLen = 0;
+    bWspOnly = false;
     lineMode = 'start';
   };
 
@@ -909,11 +1082,13 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
       if (boundaryLen > 0 && boundaryBuf[boundaryLen - 1] === 13) {
         deliverBody(boundaryBuf.subarray(0, boundaryLen - 1));
         trailingCr = true;
+        prevBeforeTrailingCr = boundaryLen >= 2 && boundaryBuf[boundaryLen - 2] === 13;
       } else {
         deliverBody(boundaryBuf.subarray(0, boundaryLen));
       }
     }
     boundaryLen = 0;
+    bWspOnly = false;
     lineMode = 'content';
   };
 
@@ -923,9 +1098,12 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
     while (pos < len && !aborted) {
       if (lineMode === 'start') {
         lineStartOffset = offset + pos;
-        if (chunk[pos] === 45 && hasOpenBoundary()) {
+        // Every MIME boundary begins with '--'; skip maybeBoundary when the second byte is already known not to be '-'.
+        if (chunk[pos] === 45 && hasOpenBoundary() && (pos + 1 >= len || chunk[pos + 1] === 45)) {
           lineMode = 'maybeBoundary';
           boundaryLen = 0;
+          bWspOnly = false;
+          for (let k = 0; k < openBounds.length; k++) bState[k] = B_PREFIX;
           continue;
         }
         if (headerState === null) flushPendingEolToBody();
@@ -939,12 +1117,17 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
           continue;
         }
         if (boundaryLen === MAX_BOUNDARY_LINE) {
-          // A line matching --boundary followed by > 900 bytes of trailing WSP is ambiguous; fall back to unparsed.
+          // Still matching --<boundary>[--] followed by > 128 bytes of trailing WSP; fail closed to unparsed.
           abort();
           return;
         }
+        if (bWspOnly && (byte === 32 || byte === 9)) {
+          boundaryBuf[boundaryLen++] = byte;
+          continue;
+        }
+        const idx = boundaryLen;
         boundaryBuf[boundaryLen++] = byte;
-        if (!couldMatchBoundary(boundaryLen)) spillBoundaryPrefix(offset + pos);
+        if (!stepBoundaryByte(idx, byte) && !aborted) spillBoundaryPrefix(offset + pos);
         continue;
       }
       // lineMode === 'content'
@@ -960,35 +1143,43 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
         }
         continue;
       }
-      // Body content: coalesce consecutive lines whose next line does not start with '-' into one deliverBody call.
+      // Body content: coalesce consecutive lines whose next line cannot start with '--' into one deliverBody call.
       const checkDash = hasOpenBoundary();
       let cur = pos;
       let nl = chunk.indexOf(10, cur);
-      while (nl >= 0 && nl + 1 < len && (!checkDash || chunk[nl + 1] !== 45)) {
+      while (nl >= 0 && nl + 1 < len && (!checkDash || chunk[nl + 1] !== 45 || (nl + 2 < len && chunk[nl + 2] !== 45))) {
         cur = nl + 1;
         nl = chunk.indexOf(10, cur);
       }
       if (nl < 0) {
-        if (trailingCr) { trailingCr = false; deliverBody(CR); }
+        const hadTrailingCr = trailingCr;
+        if (hadTrailingCr) { trailingCr = false; prevBeforeTrailingCr = false; deliverBody(CR); }
         if (chunk[len - 1] === 13) {
           deliverBody(chunk.subarray(pos, len - 1));
           trailingCr = true;
+          prevBeforeTrailingCr = len - 1 > pos ? chunk[len - 2] === 13 : hadTrailingCr;
         } else {
           deliverBody(chunk.subarray(pos, len));
         }
         pos = len;
       } else {
         if (nl === pos && trailingCr) {
-          trailingCr = false;
           pendingEolLen = 2;
+          pendingEolExtraCr = prevBeforeTrailingCr;
+          trailingCr = false;
+          prevBeforeTrailingCr = false;
         } else {
-          if (trailingCr) { trailingCr = false; deliverBody(CR); }
+          const hadTrailingCr = trailingCr;
+          if (hadTrailingCr) { trailingCr = false; prevBeforeTrailingCr = false; deliverBody(CR); }
           if (nl > pos && chunk[nl - 1] === 13) {
+            const extraCr = nl - 1 > pos ? chunk[nl - 2] === 13 : hadTrailingCr;
             deliverBody(chunk.subarray(pos, nl - 1));
             pendingEolLen = 2;
+            pendingEolExtraCr = extraCr;
           } else {
             deliverBody(chunk.subarray(pos, nl));
             pendingEolLen = 1;
+            pendingEolExtraCr = false;
           }
         }
         pos = nl + 1;
@@ -1000,25 +1191,29 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
 
   return {
     get aborted() { return aborted; },
+    get timedOut() { return timedOut; },
     get skeletonBytes() { return skeletonBytes; },
     abort,
     push(chunk: Uint8Array): boolean {
       if (aborted) return false;
       for (let i = 0; i < chunk.length && !aborted; i += CHUNK_SLICE) {
+        const started = Date.now();
+        if (started >= deadline || activeMs >= maxActiveMs) { timedOut = true; abort(); return false; }
         pushSlice(chunk.subarray(i, Math.min(chunk.length, i + CHUNK_SLICE)));
+        const ended = Date.now();
+        activeMs += Math.max(0, ended - started);
+        if (!aborted && (ended >= deadline || activeMs >= maxActiveMs)) { timedOut = true; abort(); return false; }
       }
       return !aborted;
     },
     finish(): MimeLiftScan | null {
       if (aborted) return null;
+      if (Date.now() >= deadline || activeMs >= maxActiveMs) { timedOut = true; abort(); return null; }
       if (lineMode === 'maybeBoundary') resolveBoundaryLine(false, offset);
       if (aborted || headerState !== null || !rootNode) { abort(); return null; }
-      if (trailingCr) { trailingCr = false; deliverBody(CR); }
+      if (trailingCr) { trailingCr = false; prevBeforeTrailingCr = false; deliverBody(CR); }
       flushPendingEolToBody();
-      if (aborted) return null;
-      for (const f of stack) {
-        if (f.kind === 'multipart' && f.phase !== 'epilogue') { abort(); return null; }
-      }
+      if (aborted || openBounds.length > 0) { abort(); return null; }
       closeFramesAbove(-1, offset);
       if (aborted) return null;
       let skeleton: Uint8Array;
@@ -1049,21 +1244,24 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
 
 /**
  * Scans a large Bcc-scrubbed message starting from its already-fetched `prefix`, then streaming the remaining bytes
- * [prefix.length, sizeBytes) from `readRange`. Cancels the stream immediately if the scanner aborts (returns null).
- * Throws only on storage/range I/O errors (including short or overlong responses from an untrusted BYO bucket).
+ * [prefix.length, sizeBytes) from `readRange`. Cancels the stream immediately if the scanner aborts or `onProgress`
+ * returns false (returns null). Throws only on storage/range I/O errors (including short or overlong responses from an
+ * untrusted BYO bucket).
  */
 export async function scanLargeMime(input: {
   prefix: Uint8Array;
   sizeBytes: number;
   readRange: (offset: number, length: number) => Promise<ReadableStream<Uint8Array>>;
   options?: MimeLiftScannerOptions;
-  onProgress?: () => void;
+  /** Called before opening the range and on each streamed chunk; returning false aborts and cancels the stream. */
+  onProgress?: () => boolean | void;
 }): Promise<MimeLiftScan | null> {
   const scanner = createMimeLiftScanner(input.options);
   const prefixLen = input.prefix.byteLength;
   if (!scanner.push(input.prefix)) return null;
   // Drop the caller's prefix reference on our input object so its backing buffer can be collected during the stream.
   input.prefix = new Uint8Array(0);
+  if (input.onProgress?.() === false) { scanner.abort(); return null; }
   const remaining = input.sizeBytes - prefixLen;
   if (remaining > 0) {
     const stream = await input.readRange(prefixLen, remaining);
@@ -1074,14 +1272,14 @@ export async function scanLargeMime(input: {
         const { done, value } = await reader.read();
         if (done) break;
         seen += value.byteLength;
-        if (seen > remaining) throw new Error('Mail object range length changed');
-        input.onProgress?.();
-        if (!scanner.push(value)) {
+        if (seen > remaining) throw new LiftedIntegrityError('Mail object range length changed');
+        if (input.onProgress?.() === false || !scanner.push(value)) {
+          scanner.abort();
           await reader.cancel().catch(() => {});
           return null;
         }
       }
-      if (seen !== remaining) throw new Error('Incomplete mail object range');
+      if (seen !== remaining) throw new MailRangeError('Incomplete mail object range');
     } catch (error) {
       scanner.abort();
       await reader.cancel().catch(() => {});

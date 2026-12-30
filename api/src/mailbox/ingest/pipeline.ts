@@ -2,9 +2,9 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { receivedMailStore, withMailObjects } from '../objects.js';
 import {mimeIndex, type MimePart} from '../mime-index.js';
 import {wirePreview} from '../../protocol/preview.js';
-import { headWorkspaceRaw, readWorkspaceRawRange, transferWorkspaceRaw, PARSE_LIMIT, RAW_MESSAGE_LIMIT, type RawObjectHead } from '../mime.js';
-import { canLiftLargeMime, decodeLiftedStream, LARGE_MIME_BASE_BYTES, matchLiftedAttachments, MAX_MIME_ATTACHMENTS, scanLargeMime, type LiftedPart } from '../mime-lift.js';
-import { reserveMemory, runInMemoryScope, withMemory } from '../../core/isolate-memory.js';
+import { headWorkspaceRaw, MailRangeError, readWorkspaceRawRange, transferWorkspaceRaw, PARSE_LIMIT, RAW_MESSAGE_LIMIT, type RawObjectHead } from '../mime.js';
+import { canLiftLargeMime, decodeLiftedStream, LARGE_MIME_BASE_BYTES, LiftedIntegrityError, matchLiftedAttachments, MAX_MIME_ATTACHMENTS, scanLargeMime, type LiftedPart } from '../mime-lift.js';
+import { reserveMemory, runInMemoryScope, type MemoryLease } from '../../core/isolate-memory.js';
 import { matchRouting, plusBase } from '../routing-match.js';
 import { storeNotice, wakeTargets } from '../inboxes/wake.js';
 import { storeIncoming, storeIncomingBatch, type Incoming, type IncomingBatchEntry } from './store.js';
@@ -512,7 +512,14 @@ export async function parseInboundMime(raw: Uint8Array, mode:'receipt'|'submissi
 }
 
 const isMemoryBusy = (error: unknown) => error instanceof ApiError && (error.code === 'ISOLATE_MEMORY_BUSY' || error.code === 'MEMORY_CONCURRENCY_LIMIT');
+const shouldFallbackRange = (error: unknown, attempts: number): boolean => {
+  if (error instanceof LiftedIntegrityError) return true;
+  if (error instanceof MailRangeError && attempts >= 2) return true;
+  const cause = error instanceof Error ? error.cause : undefined;
+  return cause instanceof LiftedIntegrityError || (cause instanceof MailRangeError && attempts >= 2);
+};
 const LARGE_MIME_WAIT_MS = 5_000;
+const LARGE_MIME_SCAN_MS = 5_000;
 const MiB = 1024 * 1024;
 export type LargeParsedMime = { mail: Email; index: MimePart; lifted: (LiftedPart | null)[] };
 /**
@@ -547,7 +554,11 @@ export async function parseLargeInboundMime(input: {
       prefix: input.prefix,
       sizeBytes: input.sizeBytes,
       readRange: input.readRange,
-      onProgress: () => lease.touch(),
+      onProgress: () => {
+        if (lease.released) { memoryDenied = true; return false; }
+        lease.touch();
+        return true;
+      },
       options: {
         skeletonLimit: PARSE_LIMIT,
         maxAttachments: MAX_ATTACHMENTS,
@@ -560,7 +571,10 @@ export async function parseLargeInboundMime(input: {
         maxTotalHeaderLines: TOTAL_HEADER_LINES,
         hashLifted: true,
         requireLiftableRoot: true,
+        maxScanMs: LARGE_MIME_SCAN_MS,
+        maxActiveMs: LARGE_MIME_SCAN_MS,
         onSkeletonGrow: (bytes: number) => {
+          if (lease.released) { memoryDenied = true; return false; }
           // 2x covers the 64 KiB slabs plus the contiguous skeleton buffer during finish(), plus 2 MiB scratch/chunk.
           const need = Math.max(LARGE_MIME_BASE_BYTES, bytes * 2 + 2 * MiB);
           if (need <= held) return true;
@@ -572,13 +586,15 @@ export async function parseLargeInboundMime(input: {
     };
     input.prefix = new Uint8Array(0);
     const scanned = await scanLargeMime(scanInput);
-    if (!scanned) return fallback(memoryDenied ? 'memory' : 'structure');
+    if (!scanned) return fallback(memoryDenied || lease.released ? 'memory' : 'structure');
+    if (lease.released) return fallback('memory');
     // PostalMime peaks around 5.3x on a 6 MiB HTML skeleton (measured ~31.5 MiB); reserve 6x + 4 MiB (max 40 MiB).
     const parseNeed = Math.max(LARGE_MIME_BASE_BYTES, scanned.skeleton.byteLength * 6 + 4 * MiB);
     if (parseNeed > held) {
       if (!lease.tryResize(parseNeed)) return fallback('memory');
       held = parseNeed;
     }
+    if (lease.released) return fallback('memory');
     let skeleton: Uint8Array | null = scanned.skeleton;
     scanned.skeleton = new Uint8Array(0);
     const mail = await runInMemoryScope(held, () => parseInboundMime(skeleton!), () => lease.touch());
@@ -836,7 +852,7 @@ type Prepared=Awaited<ReturnType<typeof prepareMessage>>;
  * Copies a planned receipt's raw message (Bcc scrubbed) to its store and prepares the message to store: MIME parsed,
  * attachments uploaded, author checked, rules run and, when they keep it, the raw moved to kept storage.
  */
-async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
+async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead,attempts=1){
   const {workspaceId,receipt,notification,store,keptStore,verdicts,messageRowId,sesMessageId,sourceKey,s3}=p;
   const copyRaw=(key:string,kind:'raw'|'kept',to:typeof store)=>transferWorkspaceRaw(s3,receipt.region,receipt.bucket,sourceKey,key,receipt.recipients,kind,head,to.r2?to.objects:undefined);
   const started=performance.now();
@@ -858,10 +874,14 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
     const liftHeaderEnd=canLiftLargeMime(raw,HEADER_LIMIT);
     if(liftHeaderEnd!==null){
       const scanInput={prefix:raw,sizeBytes,readRange,workspaceId};
-      // Keep only the root header block (<= 64 KiB) and 16 KiB wirePreview prefix so the 2 MiB scrub buffer can be GC'd.
-      raw=raw.slice(0,Math.min(raw.byteLength,Math.max(liftHeaderEnd,16384)));
+      // Copy (not .slice(): Node's Buffer.prototype.slice returns a view) only the root header block (<= 64 KiB) and
+      // 16 KiB wirePreview prefix so the 2 MiB scrub buffer can be GC'd.
+      raw=new Uint8Array(raw.subarray(0,Math.min(raw.byteLength,Math.max(liftHeaderEnd,16384))));
       copied.bytes=raw;
-      largeParsed=await parseLargeInboundMime(scanInput).catch(error=>{throw mapS3ReadError(rewritten(error,p.notAfter));});
+      largeParsed=await parseLargeInboundMime(scanInput).catch(error=>{
+        if(shouldFallbackRange(error,attempts)){log('warn',{code:'MAILBOX_LARGE_MIME_UNPARSED',reason:'integrity',workspaceId,sizeBytes});return null;}
+        throw mapS3ReadError(rewritten(error,p.notAfter));
+      });
     }
     email=largeParsed?.mail??null;
   } else {
@@ -876,9 +896,8 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
   let body = extractParsedBody(email, isLarge ? null : raw, skipAttachments, largeParsed?.index);
   if (largeParsed && email) { email.text = undefined; email.html = undefined; }
   const parts = skipAttachments ? [] : email?.attachments ?? [];
-  let uploadStarted = false;
-  const uploadParts = async () => {
-    uploadStarted = true;
+  const attemptedKeys: string[] = [];
+  const uploadParts = async (uploadLease?: MemoryLease) => {
     // Stable on retry. Reopening a processed receipt strictly grows its envelope, so a
     // cleanup already tagging the old batch can never touch the newly published keys.
     const batch=parts.length ? await digest(JSON.stringify([messageRowId,receipt.createdAt,receipt.recipients,...(store.r2?[store.bucket]:[])])) : null;
@@ -886,14 +905,23 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
     const keys=ids.map(id=>store.fileKey(batch!,id));
     if(keys.length)await runtime.db.execute(sql`INSERT INTO mail_candidate_uploads(batch,workspace_id,ses_message_id,bucket,region,message_id,keys) VALUES(${batch},${workspaceId},${sesMessageId},${store.bucket},${receipt.region},${messageRowId},ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::jsonb))) ON CONFLICT(batch) DO UPDATE SET check_at=now()+interval '1 hour'`);
     for (const [index, part] of parts.entries()) {
+      if (uploadLease?.released) throw new ApiError(503, 'ISOLATE_MEMORY_BUSY', 'Upload memory lease was reclaimed.', undefined, true);
+      uploadLease?.touch();
       const key = keys[index]!;
       const contentType = /^[\w.+-]+\/[\w.+-]+$/.test(part.mimeType) ? part.mimeType : 'application/octet-stream';
       const lifted = largeParsed?.lifted[index] ?? null;
-      let attSize: number, sha256: string, payload: Parameters<typeof store.objects.put>[1];
+      let attSize: number, sha256: string, payload: Parameters<typeof store.objects.put>[1], decodeError: Error | null = null;
       if (lifted) {
         payload = lifted.decodedSize === 0
           ? new Uint8Array(0)
-          : { stream: decodeLiftedStream(await readRange(lifted.bodyStart, lifted.bodyEnd - lifted.bodyStart), lifted), length: lifted.decodedSize, sha256: lifted.sha256 };
+          : {
+              stream: decodeLiftedStream(await readRange(lifted.bodyStart, lifted.bodyEnd - lifted.bodyStart), lifted, {
+                onProgress: () => uploadLease?.touch(),
+                onError: err => { decodeError ??= err; },
+              }),
+              length: lifted.decodedSize,
+              sha256: lifted.sha256,
+            };
         attSize = lifted.decodedSize;
         sha256 = lifted.sha256;
       } else {
@@ -903,22 +931,36 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead){
         sha256 = hex(await crypto.subtle.digest('SHA-256', bytes));
         if (largeParsed) part.content = new ArrayBuffer(0);
       }
-      await store.objects.put(key, payload, contentType);
+      attemptedKeys.push(key);
+      try {
+        await store.objects.put(key, payload, contentType);
+      } catch (putError) {
+        if (!(payload instanceof Uint8Array) && !payload.stream.locked) await payload.stream.cancel(putError).catch(() => {});
+        throw decodeError ?? putError;
+      }
       attachments.push({ id: ids[index]!, workspaceId, messageId: messageRowId, filename: (part.filename ?? `attachment-${index + 1}`).slice(0, 255), contentType, sizeBytes: attSize, contentId: normalizeMessageId(part.contentId), disposition: part.disposition === 'inline' || part.related ? 'inline' as const : 'attachment' as const, sha256, bucket: store.bucket, storageKey: key });
     }
   };
   try {
     if (largeParsed && parts.length) {
       const inlineBytes = parts.reduce((sum, part, i) => sum + (largeParsed!.lifted[i] ? 0 : typeof part.content === 'string' ? part.content.length * 2 : part.content.byteLength), 0);
-      const retained = ((body.text?.length ?? 0) + (body.html?.length ?? 0)) * 2 + inlineBytes;
-      await withMemory(retained + LARGE_MIME_BASE_BYTES, uploadParts, { route: 'mailbox.ingest.large', workspaceId, maxWaitMs: LARGE_MIME_WAIT_MS });
+      const need = ((body.text?.length ?? 0) + (body.html?.length ?? 0)) * 2 + inlineBytes + LARGE_MIME_BASE_BYTES;
+      const uploadLease = await reserveMemory(need, { route: 'mailbox.ingest.large', workspaceId, maxWaitMs: LARGE_MIME_WAIT_MS });
+      try {
+        await runInMemoryScope(need, () => uploadParts(uploadLease), () => uploadLease.touch());
+      } finally {
+        uploadLease.release();
+      }
     } else {
       await uploadParts();
     }
   } catch (error) {
-    if (largeParsed && !uploadStarted && isMemoryBusy(error)) {
-      log('info', { code: 'MAILBOX_LARGE_MIME_UNPARSED', reason: 'memory', workspaceId, sizeBytes });
-      email = null; largeParsed = null; skipAttachments = false; body = extractParsedBody(null, null);
+    const rangeFallback = !!largeParsed && shouldFallbackRange(error, attempts);
+    if (largeParsed && (isMemoryBusy(error) || rangeFallback)) {
+      log(rangeFallback ? 'warn' : 'info', { code: 'MAILBOX_LARGE_MIME_UNPARSED', reason: rangeFallback ? 'integrity' : 'memory', workspaceId, sizeBytes });
+      // R2 deletes partial uploads immediately; S3 roles lack delete and rely on mail_candidate_uploads recorded above.
+      if (attemptedKeys.length && store.r2) await store.objects.delete(attemptedKeys).catch(() => {});
+      attachments.length = 0; email = null; largeParsed = null; skipAttachments = false; body = extractParsedBody(null, null);
     } else {
       const mapped = rewritten(error, p.notAfter);
       if (mapped instanceof ModuleLoadError || (mapped instanceof ApiError && mapped.code === 'RAW_MESSAGE_MISSING')) throw mapped;
@@ -1146,7 +1188,7 @@ async function ingestBatch(runtime: Runtime, items: JobBatchItem[]): Promise<Job
     // 4. Parallel copy, parse, attachment upload and rule evaluation.
     const ready: State[] = [];
     await Promise.all(toTransfer.map(async st => {
-      try { st.prepared = await prepareMessage(runtime, st.p!, st.head!); ready.push(st); }
+      try { st.prepared = await prepareMessage(runtime, st.p!, st.head!, st.item.job.attempts); ready.push(st); }
       catch (error) { await fail(st, error); }
     }));
 

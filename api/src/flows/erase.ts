@@ -3,7 +3,11 @@ import type { DbExecutor } from '../core/types.js';
 import { requestHash } from '../core/idempotency.js';
 import { log } from '../log.js';
 import { closeKey, stepScope } from './keys.js';
-import { FLOW_STEP_PATH } from './limits.js';
+import { FLOW_LIMITS, FLOW_STEP_PATH } from './limits.js';
+
+/** Bounds how many 'sending' step decisions (each up to FLOW_LIMITS.stepRequestBytes) eraseContactFlowData loads at once. */
+const ERASE_SENDING_BATCH_ROWS = 10;
+const ERASE_SENDING_BATCH_BYTES = FLOW_LIMITS.stepRequestBytes;
 
 /** The transaction-local setting that lets a transaction delete its workspace's flow versions (migration 602). */
 const ERASING = 'nightmail.erasing_workspace';
@@ -60,19 +64,52 @@ export async function eraseContactFlowData(tx: DbExecutor, workspaceId: string, 
   const { rows: flows } = await tx.execute(sql`SELECT id FROM flows WHERE workspace_id = ${workspaceId}
     AND id IN (SELECT flow_id FROM flow_enrollments WHERE workspace_id = ${workspaceId} AND contact_id = ${contactId}) ORDER BY id FOR SHARE`);
   if (!flows.length) return;
-  const { rows: steps } = await tx.execute<{ enrollment_id: string; node: string; flow_id: string; sending: { request: unknown; actorKeyId: string } | null }>(sql`DELETE FROM flow_step_runs
-    WHERE workspace_id = ${workspaceId} AND enrollment_id IN (SELECT id FROM flow_enrollments WHERE workspace_id = ${workspaceId} AND contact_id = ${contactId})
-    RETURNING enrollment_id, node, flow_id, CASE WHEN state = 'sending' THEN decision END AS sending`);
+  // Delete non-sending steps without returning their payloads, and list only the keys and byte sizes of steps still
+  // sending. With up to 100 flows per workspace and up to 4 MiB per stored request, returning every sending decision at
+  // once could exceed a 128 MB Worker isolate; delete and hash them in row- and byte-bounded batches so only their
+  // 64-byte hashes stay in memory (zero extra queries when no step is sending).
+  const { rows: pending } = await tx.execute<{ enrollment_id: string; node: string; bytes: number }>(sql`WITH gone AS (
+      DELETE FROM flow_step_runs
+      WHERE workspace_id = ${workspaceId} AND (state <> 'sending' OR decision IS NULL)
+        AND enrollment_id IN (SELECT id FROM flow_enrollments WHERE workspace_id = ${workspaceId} AND contact_id = ${contactId})
+    )
+    SELECT enrollment_id, node, octet_length(decision::text)::int AS bytes
+    FROM flow_step_runs
+    WHERE workspace_id = ${workspaceId} AND state = 'sending' AND decision IS NOT NULL
+      AND enrollment_id IN (SELECT id FROM flow_enrollments WHERE workspace_id = ${workspaceId} AND contact_id = ${contactId})
+    ORDER BY enrollment_id, node`);
+  const sending: { scope: ReturnType<typeof stepScope>; flowId: string; hash: string }[] = [];
+  // route-lint: bounded-chunk
+  for (let i = 0; i < pending.length;) {
+    const batch: { enrollment_id: string; node: string }[] = [];
+    let batchBytes = 0;
+    while (i < pending.length && batch.length < ERASE_SENDING_BATCH_ROWS) {
+      const next = pending[i]!;
+      if (batch.length > 0 && batchBytes + next.bytes > ERASE_SENDING_BATCH_BYTES) break;
+      batch.push({ enrollment_id: next.enrollment_id, node: next.node });
+      batchBytes += next.bytes;
+      i++;
+    }
+    const { rows } = await tx.execute<{ enrollment_id: string; node: string; flow_id: string; decision: { request: unknown; actorKeyId: string } | null }>(sql`DELETE FROM flow_step_runs
+      WHERE workspace_id = ${workspaceId}
+        AND (enrollment_id, node) IN (SELECT b.enrollment_id, b.node FROM jsonb_to_recordset(${JSON.stringify(batch)}::jsonb) AS b(enrollment_id text, node text))
+      RETURNING enrollment_id, node, flow_id, decision`);
+    for (const step of rows) {
+      const decision = step.decision;
+      step.decision = null;
+      if (!decision) continue;
+      sending.push({ scope: stepScope({ workspaceId, enrollmentId: step.enrollment_id, node: step.node }, decision.actorKeyId), flowId: step.flow_id, hash: await requestHash(decision.request) });
+    }
+  }
   await tx.execute(sql`DELETE FROM flow_enrollments WHERE workspace_id = ${workspaceId} AND contact_id = ${contactId}`);
   // A step still sending leaves 'sending' as the runner would make it (leaveSending): its key is closed, whether an attempt
   // holds it or not, as the last row this locks, in the keys' order. An attempt still at work then commits nothing, however
   // late it ends and whatever happened to the contact since (keys.ts). That holds with the fence turned off since, too: an
   // attempt is only ever started with it on (runner.ts admitStep). An email one already admitted under the key stays in its flow's
   // tally, as any does. A key another transaction has open fails the whole deletion as the held receipt above does.
-  const sending = steps.flatMap(step => step.sending ? [{ scope: stepScope({ workspaceId, enrollmentId: step.enrollment_id, node: step.node }, step.sending.actorKeyId), flowId: step.flow_id, request: step.sending.request }] : [])
-    .sort((a, b) => a.scope.key < b.scope.key ? -1 : 1);
-  for (const { scope, flowId, request } of sending) {
-    const key = await closeKey(tx, scope, await requestHash(request), 'erased');
+  sending.sort((a, b) => a.scope.key < b.scope.key ? -1 : 1);
+  for (const { scope, flowId, hash } of sending) {
+    const key = await closeKey(tx, scope, hash, 'erased');
     if (key === 'closed') continue;
     if (key === 'busy') throw Object.assign(new Error('A flow email of this contact is being admitted.'), { code: '55P03' });
     // An email, or a record the step's request cannot have made: counted as one that may have been sent.

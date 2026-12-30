@@ -55,4 +55,5 @@ export const flowStepRuns = pgTable('flow_step_runs', { ...scope(), enrollmentId
 // Each flow's admitted emails, with no contact, for its per-flow daily cap (runner.ts); kept 25 hours.
 export const flowSendTally = pgTable('flow_send_tally', { ...scope(), flowId: text('flow_id').notNull(), at: at('at').notNull() },
   t => [index('flow_send_tally_flow').on(t.workspaceId, t.flowId, t.at)]);
-export const flowWorkspaceUsage = pgTable('flow_workspace_usage', { workspaceId: text('workspace_id').primaryKey(), day: date('day', { mode: 'string' }).notNull().default('1970-01-01'), dailyEnrollments: integer('daily_enrollments').notNull().default(0) });
+// pilot_enrollments is retained (default 0) for rollback safety (migration 661); drop in a later release.
+export const flowWorkspaceUsage = pgTable('flow_workspace_usage', { workspaceId: text('workspace_id').primaryKey(), pilotEnrollments: integer('pilot_enrollments').notNull().default(0), day: date('day', { mode: 'string' }).notNull().default('1970-01-01'), dailyEnrollments: integer('daily_enrollments').notNull().default(0) });
