@@ -51,9 +51,15 @@ explicit_modules = ["settings"];
 local_addrs = [];
 RSPAMD
 # A failed DNS lookup tells us nothing about whether the sender has a PTR.
+# Split into two rules because rspamd short-circuits `|` and remove_weight only clears matched atoms.
 cat > "$C/rspamd/composites.conf" <<'RSPAMD'
-RDNS_DNSFAIL_NO_PENALTY {
-  expression = "RDNS_DNSFAIL & (RDNS_NONE | HFILTER_HOSTNAME_UNKNOWN)";
+RDNS_DNSFAIL_NO_RDNS_NONE {
+  expression = "~RDNS_DNSFAIL & RDNS_NONE";
+  score = 0.0;
+  policy = "remove_weight";
+}
+RDNS_DNSFAIL_NO_HFILTER_UNKNOWN {
+  expression = "~RDNS_DNSFAIL & HFILTER_HOSTNAME_UNKNOWN";
   score = 0.0;
   policy = "remove_weight";
 }
