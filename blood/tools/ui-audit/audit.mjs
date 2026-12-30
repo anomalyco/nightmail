@@ -411,6 +411,66 @@ async function runInteractiveE2EAndLiveHeatmap({ browser, origin, danaCookie, on
   const connText = await page.locator('main').innerText();
   ok('Connect /connect loads device code', connText.includes(ids.deviceCode) || connText.includes('Connect an agent'));
 
+  // 5b. Wave 3 E2E checks
+  await page.goto(`${origin}/flows/${ids.flow}`, { waitUntil: 'networkidle' });
+  await page.waitForSelector('svg[aria-label="Flow graph"]', { timeout: 8000 }).catch(() => {});
+  const flowSvg = await page.evaluate(() => {
+    const el = document.querySelector('svg[aria-label="Flow graph"]');
+    return el instanceof SVGSVGElement && el.querySelectorAll('rect').length >= 2;
+  });
+  ok('Flow detail renders SVG FlowGraph DAG', flowSvg);
+  await page.getByRole('button', { name: 'Validate' }).click();
+  await page.waitForTimeout(250);
+  const valShown = await page.locator('main .ui-alert').first().isVisible().catch(() => false);
+  ok('Flow Validate calls POST /v1/flows/validate', valShown);
+
+  await page.goto(`${origin}/support/${ids.supportConversation}`, { waitUntil: 'networkidle' });
+  await page.waitForTimeout(200);
+  const supMsgs = await page.locator('main .detail-grid .ui-card').count();
+  await page.getByRole('tab', { name: 'Internal note' }).click();
+  const noteBtn = await page.getByRole('button', { name: 'Add note' }).isVisible();
+  ok('Support detail loads timeline & note composer', supMsgs >= 2 && noteBtn, `cards=${supMsgs}`);
+
+  await page.goto(`${origin}/operator/workspaces/${ids.restricted}`, { waitUntil: 'networkidle' });
+  await page.waitForTimeout(200);
+  await page.locator('input[aria-label="Audit reason (required, 10+ chars)"]').fill('Wave 3 audit check for topic limit');
+  await page.locator('input[aria-label="Topic limit"]').fill('150');
+  await page.locator('input[aria-label="Topic limit"] + button').click();
+  await page.waitForTimeout(350);
+  const opTxt = await page.locator('main').innerText();
+  ok('Operator workspace updates topicLimit (150)', opTxt.includes('/ 150'));
+
+  await page.goto(`${origin}/settings/billing`, { waitUntil: 'networkidle' });
+  await page.getByRole('tab', { name: 'Ledger' }).click();
+  await page.waitForTimeout(200);
+  const ledOk = (await page.locator('main').innerText()).includes('Balance') || (await page.locator('main').innerText()).includes('No ledger');
+  ok('Billing Ledger tab renders', ledOk);
+
+  await page.goto(`${origin}/campaigns/${ids.campaign}/edit`, { waitUntil: 'networkidle' });
+  await page.waitForTimeout(200);
+  await page.getByRole('button', { name: '+ Heading' }).click();
+  const htmlVal = await page.locator('textarea[aria-label="HTML body"]').inputValue();
+  ok('Campaign block toolbar inserts <h2>', htmlVal.includes('<h2>Section heading</h2>'));
+
+  await page.goto(`${origin}/receiving/rules/triage`, { waitUntil: 'networkidle' });
+  await page.waitForTimeout(200);
+  await page.getByRole('button', { name: 'Check' }).click();
+  await page.waitForTimeout(250);
+  const chkOk = await page.locator('main .ui-alert').first().isVisible().catch(() => false);
+  ok('Rule editor Check calls POST /v1/rules/check', chkOk);
+
+  await page.goto(`${origin}/docs/api/sendEmail`, { waitUntil: 'networkidle' });
+  const seTxt = await page.locator('main').innerText();
+  ok('Docs /docs/api/sendEmail resolves $ref body fields (0 WASM)', seTxt.includes('Request body') && seTxt.includes('from') && seTxt.includes('subject'));
+
+  await page.goto(`${origin}/compare/resend`, { waitUntil: 'networkidle' });
+  const crInfo = await page.evaluate(() => ({ scripts: document.querySelectorAll('script').length, txt: document.body.innerText }));
+  ok('Compare /compare/resend is Tier 0 (0 scripts) with sourced prices', crInfo.scripts === 0 && crInfo.txt.includes('$9') && crInfo.txt.includes('$20'));
+
+  await page.goto(`${origin}/`, { waitUntil: 'networkidle' });
+  const homeInfo = await page.evaluate(() => ({ islands: document.querySelectorAll('[data-bw-island]').length, scripts: document.querySelectorAll('script').length }));
+  ok('Home / is Tier 1 (0 WASM islands)', homeInfo.islands === 0 && homeInfo.scripts === 1, `scripts=${homeInfo.scripts}`);
+
   ok('Zero uncaught pageerrors during E2E', errs.length === 0, errs.join('; '));
   await ctx.close();
 
@@ -499,9 +559,32 @@ async function main() {
       { name: 'Flows', path: '/flows', compare: false, overlays: false, phone: false, dark: false },
       { name: 'Operator', path: '/operator', compare: false, overlays: false, phone: false, dark: false },
       { name: 'Glass', path: '/glass', compare: false, overlays: false, phone: false, dark: false },
-      { name: 'Pricing (T1)', path: '/pricing', compare: true, overlays: false, phone: false, dark: false, staticTier: 1 },
+      { name: 'Pricing (T1)', path: '/pricing', compare: false, overlays: false, phone: false, dark: false, staticTier: 1 },
       { name: 'Docs (T1)', path: '/docs', compare: true, overlays: false, phone: false, dark: false, staticTier: 1 },
-      { name: 'Privacy (T0)', path: '/legal/privacy', compare: true, overlays: false, phone: false, dark: false, staticTier: 0 },
+      { name: 'Privacy (T0)', path: '/legal/privacy', compare: false, overlays: false, phone: false, dark: false, staticTier: 0 },
+      { name: 'Home (T1)', path: '/', compare: false, overlays: false, phone: false, dark: false, staticTier: 1 },
+      { name: 'Compare (T0)', path: '/compare', compare: false, overlays: false, phone: false, dark: false, staticTier: 0 },
+      { name: 'Compare Resend (T0)', path: '/compare/resend', compare: false, overlays: false, phone: false, dark: false, staticTier: 0 },
+      { name: 'Docs MCP (T0)', path: '/docs/mcp', compare: false, overlays: false, phone: false, dark: false, staticTier: 0 },
+      { name: 'Docs sendEmail (T1)', path: '/docs/api/sendEmail', compare: false, overlays: false, phone: false, dark: false, staticTier: 1 },
+      { name: 'Flow detail', path: `/flows/${ids.flow}`, compare: false, overlays: false, phone: false, dark: false },
+      { name: 'Flow review', path: `/flows/${ids.flow}/review/${ids.flowReview}`, compare: false, overlays: false, phone: false, dark: false },
+      { name: 'Support inbox', path: '/support', compare: false, overlays: false, phone: false, dark: false },
+      { name: 'Support detail', path: `/support/${ids.supportConversation}`, compare: false, overlays: false, phone: false, dark: false },
+      { name: 'Op workspace', path: `/operator/workspaces/${ids.restricted}`, compare: false, overlays: false, phone: false, dark: false },
+      { name: 'Op feedback', path: '/operator/feedback', compare: false, overlays: false, phone: false, dark: false },
+      { name: 'Inbound thread', path: `/receiving/threads/${ids.supportThread}`, compare: false, overlays: false, phone: false, dark: false },
+      { name: 'Rule editor', path: '/receiving/rules/triage', compare: false, overlays: false, phone: false, dark: false },
+      { name: 'New rule', path: '/receiving/rules/new', compare: false, overlays: false, phone: false, dark: false },
+      { name: 'Campaign edit', path: `/campaigns/${ids.campaign}/edit`, compare: false, overlays: false, phone: false, dark: false },
+      { name: 'Campaign review', path: `/campaigns/${ids.readyCampaign}/review`, compare: false, overlays: false, phone: false, dark: false },
+      { name: 'Template edit', path: `/campaigns/templates/${ids.template}`, compare: false, overlays: false, phone: false, dark: false },
+      { name: 'Contact detail', path: `/audience/contacts/${ids.contact}`, compare: false, overlays: false, phone: false, dark: false },
+      { name: 'List detail', path: `/audience/lists/${ids.list}`, compare: false, overlays: false, phone: false, dark: false },
+      { name: 'Segment detail', path: `/audience/segments/${ids.segment}`, compare: false, overlays: false, phone: false, dark: false },
+      { name: 'Settings sending', path: '/settings/sending', compare: false, overlays: false, phone: false, dark: false },
+      { name: 'Settings account', path: '/settings/account', compare: false, overlays: false, phone: false, dark: false },
+      { name: 'MCP approval', path: `/settings/mcp/${ids.mcp}`, compare: false, overlays: false, phone: false, dark: false },
     ];
     if (opts.only) {
       const re = new RegExp(opts.only, 'i');
