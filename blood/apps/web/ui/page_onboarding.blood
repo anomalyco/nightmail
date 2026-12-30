@@ -80,11 +80,21 @@ pub fn draw_onboarding(s: State, mut v: web.View<Msg>) {
                         v.div(class: "onb-rule") { _v => }
                         v.div(class: "ui-field") { v =>
                             v.span(class: "ui-field__label") { v => v.text("API key") }
-                            if s.onb_key_secret.is_empty() {
-                                btn(mut v, "onb-key", if s.onb_busy { "Creating…" } else { "Create API key" }, .OnbCreateKey, "", s.onb_busy)
-                            } else {
+                            let active_key = ""
+                            for i in 0..s.api_keys.len() {
+                                if s.api_keys[i].revoked_at.is_empty() { active_key = s.api_keys[i].name.clone(); break }
+                            }
+                            if !s.onb_key_secret.is_empty() {
                                 code_copy(mut v, s.onb_key_secret)
                                 v.span(class: "ui-field__hint") { v => v.text("Copy it now. It won't be shown again.") }
+                            } else if !active_key.is_empty() {
+                                v.p(class: "muted") { v =>
+                                    v.text("You already created an API key (${active_key}). Manage it in ")
+                                    v.link("/api-keys", class: "link-u") { v => v.text("API keys") }
+                                    v.text(".")
+                                }
+                            } else {
+                                btn(mut v, "onb-key", if s.onb_busy { "Creating…" } else { "Create API key" }, .OnbCreateKey, "", s.onb_busy)
                             }
                         }
                         if !s.onb_err.is_empty() {

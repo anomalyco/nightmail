@@ -12,7 +12,17 @@ priv fn step_counts_of(st: FlowStats, node: str) -> (u64, u64) {
 
 /// Builds a crisp, flat SVG DAG matching `app/src/features/flows/FlowGraph.tsx`.
 /// Mounted via `Html.trusted` only when `flow_st is .Ready` (avoids `blood-web#76` & `#77`).
-priv fn build_flow_svg(f: FlowDetail, st: FlowStats) -> str {
+priv fn tpl_label_of(subjects: [(str, str)], tid: str) -> str {
+    for i in 0..subjects.len() { if subjects[i].0 == tid { return subjects[i].1.clone() } }
+    ""
+}
+
+priv fn node_has_issue(issues: [FlowIssue], node: str) -> bool {
+    for i in 0..issues.len() { if issues[i].node == node { return true } }
+    false
+}
+
+priv fn build_flow_svg(f: FlowDetail, st: FlowStats, subjects: [(str, str)], issues: [FlowIssue]) -> str {
     let n = f.path.len()
     let has_end_badge = f.end_kind != "done"
     let rows = 1u64 + n + (if has_end_badge { 1u64 } else { 0u64 })
@@ -45,13 +55,18 @@ priv fn build_flow_svg(f: FlowDetail, st: FlowStats) -> str {
             else if sp.kind == "exit" { "var(--color-success-marker)" }
             else { "var(--color-danger-marker)" }
         let sub = if sp.kind == "send" {
-            if sp.template_id.is_empty() { "Send email (no template)" } else { "Send · ${sp.template_id}" }
+            let subj = tpl_label_of(subjects, sp.template_id)
+            if !subj.is_empty() {
+                let short = if subj.len() > 38u64 && subj.is_char_boundary(38u64) { "${subj[0u64..38u64]}…" } else { subj }
+                "Email: ${short}"
+            } else if sp.template_id.is_empty() { "Send email (no template)" }
+            else { "Email" }
         } else if sp.kind == "wait" {
             "Wait · ${if sp.duration.is_empty() { "?" } else { sp.duration }}"
         } else if sp.kind == "exit" { "Exit flow" }
         else { "Unknown step" }
 
-        out.push_str("<rect x=\"${x0}\" y=\"${ny}\" width=\"${box_w}\" height=\"${box_h}\" rx=\"6\" fill=\"var(--color-surface)\" stroke=\"var(--color-border)\" stroke-width=\"1\"/>")
+        out.push_str("<rect x=\"${x0}\" y=\"${ny}\" width=\"${box_w}\" height=\"${box_h}\" rx=\"6\" fill=\"var(--color-surface)\" stroke=\"${if node_has_issue(issues, sp.node) { "var(--color-danger-marker)" } else { "var(--color-border)" }}\" stroke-width=\"${if node_has_issue(issues, sp.node) { "1.5" } else { "1" }}\"/>")
         out.push_str("<circle cx=\"${x0 + 18u64}\" cy=\"${ny + 20u64}\" r=\"3.5\" fill=\"${dot_col}\"/>")
         out.push_str("<text x=\"${x0 + 28u64}\" y=\"${ny + 24u64}\" fill=\"var(--color-text)\" font-size=\"13\" font-weight=\"530\" font-family=\"Inter,sans-serif\">${web.escape_html(sp.node)}</text>")
         out.push_str("<text x=\"${x0 + 14u64}\" y=\"${ny + 42u64}\" fill=\"var(--color-muted)\" font-size=\"11\" font-family=\"OpenTUI Mono,monospace\">${web.escape_html(sub)}</text>")
@@ -102,15 +117,18 @@ pub fn draw_flow_detail(s: State, id: str, mut v: web.View<Msg>) {
     page_header(mut v, f.name) { v =>
         status_badge(mut v, f.state)
         btn(mut v, "fl-val", "Validate", .W3(.ValidateFlow))
-        if !f.review_id.is_empty() {
+        if s.me.can_admin() && !f.review_id.is_empty() {
             btn_link(mut v, "/flows/${url_encode(id)}/review/${url_encode(f.review_id)}", "Review ${f.review_kind}", "ui-btn--primary")
         }
-        if f.state == "active" {
-            btn(mut v, "fl-pause", "Pause", .W3(.PauseFlow(id.clone())), "ui-btn--danger")
+        if s.me.can_admin() && f.state == "active" {
+            btn(mut v, "fl-pause", "Pause", .OpenModal(.ConfirmDelete("flow-pause", id.clone(), f.name.clone())), "ui-btn--danger")
         }
     }
 
     v.div(class: "stack stack--lg") { v =>
+        if f.state == "paused" {
+            alert_box(mut v, "info", "Flow is paused", "Nobody new enters and no step runs. Resuming needs a new review.")
+        }
         if s.w3.flow_validated {
             if s.w3.flow_valid && s.w3.flow_issues.is_empty() {
                 alert_box(mut v, "ok", "Definition is valid")
@@ -144,7 +162,7 @@ pub fn draw_flow_detail(s: State, id: str, mut v: web.View<Msg>) {
         } else {
             v.div(class: "detail-grid") { v =>
                 v.div(class: "ui-card ui-card--lg") { v =>
-                    v.html(web.Html.trusted(build_flow_svg(f, st)))
+                    v.html(web.Html.trusted(build_flow_svg(f, st, s.qa.flow_tpl_subjects, s.w3.flow_issues)))
                     if !f.detached.is_empty() {
                         v.div(class: "stack stack--xs") { v =>
                             v.span(class: "muted fw-med") { v => v.text("Unreachable steps (${f.detached.len()})") }
@@ -156,12 +174,15 @@ pub fn draw_flow_detail(s: State, id: str, mut v: web.View<Msg>) {
                 }
                 v.aside(class: "stack stack--md") { v =>
                     v.div(class: "ui-card") { v =>
-                        v.el("dl", class: "ui-dl") { v =>
-                            v.el("dt") { v => v.text("From") }
-                            v.el("dd") { v =>
+                        v.div(class: "cell-stack") { v =>
+                            v.attr("style", "margin-bottom:8px")
+                            v.span(class: "muted") { v => v.text("From") }
+                            v.span { v =>
                                 if f.from_addr.is_empty() { v.text("—") }
                                 else { private_addr(mut v, f.from_addr, s.privacy, true) }
                             }
+                        }
+                        v.el("dl", class: "ui-dl") { v =>
                             v.el("dt") { v => v.text("Trigger") }
                             v.el("dd", class: "mono") { v => v.text(if f.trigger_name.is_empty() { "—" } else { f.trigger_name }) }
                             v.el("dt") { v => v.text("Updated") }
@@ -204,8 +225,26 @@ priv fn draw_flow_people(s: State, fid: str, mut v: web.View<Msg>) {
                         let eid = e.id.clone()
                         v.el("tr", key: eid, class: "is-link") { v =>
                             v.on_click(.W3(.InspectEnrollment(fid.clone(), eid.clone())))
-                            v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.text(e.contact_id) }
-                            v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, e.state) }
+                            let cem = ""; let cnm = ""
+                            for j in 0..s.qa.flow_contacts.len() {
+                                if s.qa.flow_contacts[j].0 == e.contact_id { cem = s.qa.flow_contacts[j].1.clone(); cnm = s.qa.flow_contacts[j].2.clone(); break }
+                            }
+                            v.el("td") { v =>
+                                v.attr("data-slot", "title")
+                                if !cem.is_empty() {
+                                    v.div(class: "cell-stack") { v =>
+                                        private_addr(mut v, cem, s.privacy)
+                                        if !cnm.is_empty() { v.span(class: "cell-sub") { v => v.text(cnm) } }
+                                    }
+                                } else { v.span(class: "mono") { v => v.text(e.contact_id) } }
+                            }
+                            v.el("td") { v =>
+                                v.attr("data-slot", "badge")
+                                v.div(class: "cell-stack") { v =>
+                                    status_badge(mut v, e.state)
+                                    if !e.reason.is_empty() && e.reason != e.state { v.span(class: "cell-sub") { v => v.text(fmt_label(e.reason)) } }
+                                }
+                            }
                             v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_datetime(e.started_at)) }
                         }
                     }
@@ -237,6 +276,7 @@ priv fn draw_flow_people(s: State, fid: str, mut v: web.View<Msg>) {
 
 pub fn draw_flow_review(s: State, fid: str, rid: str, mut v: web.View<Msg>) {
     back_link(mut v, "/flows/${url_encode(fid)}", "Flow")
+    if (s.me_st is .Ready) && !s.me.can_admin() { admin_only(mut v, "Flow review"); return }
     if s.w3.flow_review_st is .Loading {
         page_header_plain(mut v, "Loading review…")
         return
@@ -246,26 +286,51 @@ pub fn draw_flow_review(s: State, fid: str, rid: str, mut v: web.View<Msg>) {
     let is_open = r.state == "open"
     page_header(mut v, if r.flow_name.is_empty() { "Flow review" } else { "Review · ${r.flow_name}" }) { v =>
         badge(mut v, fmt_label(r.state), if is_open { "warn" } else { "muted" })
-        if is_open {
-            btn(mut v, "fr-ok", "Confirm ${r.kind}", .W3(.ConfirmFlowReview(fid.clone(), rid.clone())), "ui-btn--primary")
+        if is_open && s.me.can_admin() {
+            btn(mut v, "fr-ok", "Confirm ${r.kind}", .OpenModal(.Qa(.ConfirmFlowActivate(fid.clone(), rid.clone(), r.kind.clone()))), "ui-btn--primary")
         }
     }
     v.div(class: "stack stack--lg") { v =>
         if !is_open {
-            alert_box(mut v, "warn", "This review is ${r.state}", "Ask your agent to request a new activation if you still want to launch it.")
+            let msg = if r.state == "expired" { "This review expired." }
+                else if r.state == "stale" { "This flow changed after the review was requested." }
+                else { "This review is no longer open (${r.state})." }
+            alert_box(mut v, "warn", msg, "Ask your agent to request a new activation if you still want to launch it.")
+            return
         }
         v.div(class: "ui-card ui-card--lg") { v =>
             v.el("dl", class: "ui-dl") { v =>
                 v.el("dt") { v => v.text("Requested by") }
-                v.el("dd") { v => v.text(if r.requested_by.is_empty() { "—" } else { r.requested_by }) }
+                v.el("dd") { v =>
+                    if r.requested_by.is_empty() { v.text("—") }
+                    else if r.requested_by.contains("@") { private_addr(mut v, r.requested_by, s.privacy, true) }
+                    else { v.text(r.requested_by) }
+                }
                 v.el("dt") { v => v.text("Trigger") }
                 v.el("dd", class: "mono") { v => v.text(if r.trigger_name.is_empty() { "—" } else { r.trigger_name }) }
                 v.el("dt") { v => v.text("From") }
                 v.el("dd") { v => if r.from_addr.is_empty() { v.text("—") } else { private_addr(mut v, r.from_addr, s.privacy, true) } }
+                if !r.postal_address.is_empty() {
+                    v.el("dt") { v => v.text("Postal address") }
+                    v.el("dd") { v => v.text(r.postal_address) }
+                }
                 v.el("dt") { v => v.text("24h caps") }
                 v.el("dd") { v => v.text("${r.cap_contact_24h}/contact · ${r.cap_flow_24h}/flow") }
                 v.el("dt") { v => v.text("Expires") }
                 v.el("dd") { v => v.text(fmt_datetime(r.expires_at)) }
+            }
+        }
+        if !r.steps.is_empty() {
+            let rf = FlowDetail { trigger_name: r.trigger_name.clone(), end_kind: "done" }
+            let rsubs: Vec<(str, str)> = []
+            for i in 0..r.steps.len() {
+                let sp = r.steps[i]
+                let key = "rev-${i}"
+                if !sp.subject.is_empty() { rsubs.push((key.clone(), sp.subject.clone())) }
+                rf.path.push(FlowStep { node: sp.node.clone(), kind: sp.kind.clone(), template_id: key, skip_tag: sp.skip_tag.clone(), duration: sp.duration.clone() })
+            }
+            v.div(class: "ui-card ui-card--lg") { v =>
+                v.html(web.Html.trusted(build_flow_svg(rf, FlowStats {}, rsubs, [])))
             }
         }
         if !r.steps.is_empty() {

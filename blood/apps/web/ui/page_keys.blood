@@ -1,20 +1,57 @@
 /// Wave 1: API keys (API keys, agent tokens, app passwords) and SMTP & IMAP settings.
 namespace nm.ui
 
-priv fn key_scope_line(k: ApiKey) -> str {
-    if !k.sender_id.is_empty() { return "A sender's domains · SMTP" }
-    if k.access_type == "addresses" { return "Scoped addresses · SMTP" }
-    if k.access_type == "inbox" { return "Single inbox" }
-    if k.domains.is_empty() { return "All domains · SMTP" }
-    "${std.text.join(k.domains, ", ")} · SMTP"
+priv fn resolve_addr_label(s: State, id: str) -> str {
+    for i in 0..s.addresses.len() { if s.addresses[i].id == id { return s.addresses[i].address.clone() } }
+    for i in 0..s.inboxes.len() { if s.inboxes[i].id == id { return s.inboxes[i].address.clone() } }
+    id.clone()
+}
+
+priv fn draw_key_access(s: State, k: ApiKey, mut v: web.View<Msg>) {
+    if k.access_type == "addresses" {
+        v.div(class: "cell-stack") { v =>
+            v.span(class: "trunc") { v =>
+                if k.access_all_addresses { v.text("All receiving addresses") }
+                else if k.access_address_ids.is_empty() { v.text("Created inboxes only") }
+                else {
+                    v.text("Addresses: ")
+                    for i in 0..k.access_address_ids.len() {
+                        if i > 0u64 { v.text(", ") }
+                        private_addr(mut v, resolve_addr_label(s, k.access_address_ids[i]), s.privacy)
+                    }
+                }
+            }
+            let mp = fmt_mail_perms(k.access_mail)
+            let suf = if vec_has(k.access_mail, "send") { " · SMTP" } else { "" }
+            v.span(class: "cell-sub") { v => v.text("${mp}${suf}") }
+        }
+    } else if k.access_type == "inbox" {
+        v.div(class: "cell-stack") { v =>
+            v.span(class: "trunc") { v =>
+                v.text("Inbox: ")
+                private_addr(mut v, resolve_addr_label(s, k.access_inbox_id), s.privacy)
+            }
+            v.span(class: "cell-sub") { v => v.text(fmt_mail_perms(k.access_mail)) }
+        }
+    } else {
+        let scope = if !k.sender_id.is_empty() { "A sender's domains · SMTP" }
+            else if k.domains.is_empty() { "All domains · SMTP" }
+            else { "${std.text.join(k.domains, ", ")} · SMTP" }
+        v.div(class: "cell-stack") { v =>
+            v.span { v => v.text(fmt_permissions(k.permissions)) }
+            v.span(class: "cell-sub") { v => v.text(scope) }
+        }
+    }
 }
 
 pub fn draw_api_keys(s: State, mut v: web.View<Msg>) {
     if (s.me_st is .Ready) && !s.me.can_admin() { admin_only(mut v, "API keys"); return }
     page_header(mut v, "API keys") { v =>
-        let create_kind = if s.keys_tab == "app" { "app" } else if s.keys_tab == "agent" { "agent" } else { "api" }
-        let create_lbl = if s.keys_tab == "app" { "Create app password" } else if s.keys_tab == "agent" { "Create token" } else { "Create key" }
-        btn(mut v, "ck-btn", create_lbl, .OpenModal(.CreateKey(create_kind)), "ui-btn--primary")
+        if s.keys_tab == "app" {
+            btn(mut v, "ck-btn", "Create app password", .OpenModal(.CreateKey("app")), "ui-btn--primary")
+        } else if s.keys_tab != "agent" {
+            btn(mut v, "ck-btn", "Create key", .OpenModal(.CreateKey("api")), "ui-btn--primary")
+        }
     }
 
     v.div(class: "cluster cluster--between") { v =>
@@ -26,6 +63,9 @@ pub fn draw_api_keys(s: State, mut v: web.View<Msg>) {
             ("app", "App passwords"),
         ]) { t => .KeysTab(t.clone()) }
         check_row(mut v, "keys-inact", "Show inactive", s.keys_show_inactive) { b => .KeysShowInactive(b) }
+    }
+    if s.keys_tab == "agent" {
+        v.p(class: "muted") { v => v.attr("style", "margin-bottom:12px"); v.text("Temporary agent tokens are minted directly from an MCP OAuth approval, not from the dashboard.") }
     }
 
     if s.keys_st is .Loading && s.api_keys.is_empty() {
@@ -99,10 +139,7 @@ pub fn draw_api_keys(s: State, mut v: web.View<Msg>) {
                             v.el("td") { v => v.attr("data-slot", "hide"); v.text("API key") }
                             v.el("td") { v =>
                                 v.attr("data-slot", "sub")
-                                v.div(class: "cell-stack") { v =>
-                                    v.span { v => v.text(fmt_permissions(k.permissions)) }
-                                    v.span(class: "cell-sub") { v => v.text(key_scope_line(k)) }
-                                }
+                                draw_key_access(s, k, mut v)
                             }
                             v.el("td", class: "mono") { v => v.attr("data-slot", "meta"); v.text(if k.prefix.is_empty() { "—" } else { k.prefix }) }
                             v.el("td") { v =>
@@ -115,6 +152,7 @@ pub fn draw_api_keys(s: State, mut v: web.View<Msg>) {
                                 v.attr("data-slot", "actions")
                                 if !revoked {
                                     row_menu(mut v, s.open_menu, "ak:${kid}", "Key actions") { v =>
+                                        menu_item(mut v, "ed-${kid}", "pencil", "Edit", .OpenModal(.Qa(.EditKey(kid.clone()))))
                                         menu_item(mut v, "rev-${kid}", "ban", "Revoke key", .OpenModal(.ConfirmDelete("api-key", kid.clone(), knm.clone())), true)
                                     }
                                 }

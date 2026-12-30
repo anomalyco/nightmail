@@ -99,6 +99,7 @@ pub struct RuleRecipe {
     pub name: str = ""
     pub description: str = ""
     pub category: str = ""
+    pub fields: Vec<RecipeField> = []
 }
 
 @derive(Eq, Show, Default)
@@ -115,6 +116,8 @@ pub struct ConsentEvent {
     pub status: str = ""
     pub topic_id: str = ""
     pub source: str = ""
+    pub evidence: str = ""
+    pub policy_version: str = ""
     pub at: str = ""
 }
 
@@ -129,6 +132,11 @@ pub struct TemplateDetail {
     pub preview_text: str = ""
     pub from_name: str = ""
     pub html: str = ""
+    pub published_revision: u64 = 0u64
+    pub archived: bool = false
+    pub reply_to: Vec<str> = []
+    pub attachments_raw: str = ""
+    pub unsub_url: str = ""
 }
 
 @derive(Eq, Show, Default)
@@ -244,6 +252,8 @@ pub struct SupportMsg {
     pub staff_name: str = ""
     pub held_reason: str = ""
     pub draft_outcome: str = ""
+    pub via_agent: bool = false
+    pub files: Vec<SupportFile> = []
     pub at: str = ""
 }
 
@@ -260,6 +270,9 @@ pub struct SupportDetail {
     pub workspace_name: str = ""
     pub ticket_id: str = ""
     pub ticket_severity: str = ""
+    pub ticket_resolved_at: str = ""
+    pub done_at: str = ""
+    pub done_by_name: str = ""
     pub reply_address: str = ""
     pub brief: str = ""
     pub messages: Vec<SupportMsg> = []
@@ -294,6 +307,12 @@ pub struct OpWsDetail {
     pub domains: Vec<(str, str, bool)> = [] // (name, dmarc, dkim)
     pub members: Vec<(str, str)> = [] // (email, role)
     pub campaigns: Vec<(str, str, str, u64)> = [] // (id, name, state, quarantines)
+    pub reasons: Vec<str> = []
+    pub factors: Vec<(str, u64, u64)> = [] // (label, points, weight)
+    pub growth_active: bool = false
+    pub growth_cap: u64 = 0u64
+    pub growth_until: str = ""
+    pub conn_resuming: bool = false
 }
 
 @derive(Eq, Show, Default)

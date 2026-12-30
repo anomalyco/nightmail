@@ -1,7 +1,11 @@
-/// Wave 2+3: Campaigns (list, block/HTML composer + audience picker + live sandboxed preview,
-/// review/stats/test/send/schedule/reschedule/unschedule/pacing/pause/resume/cancel/archive/delete),
-/// Templates (list + full editor `/campaigns/templates/:id`), and Newsletters.
+/// Campaigns (list, block/HTML composer + audience picker + lossless draft fields + preview,
+/// review w/ readiness/ramp plan, server-rendered preview, preparing/scheduled/sending controls)
+/// and Templates (active/archived, Use template, full editor).
 namespace nm.ui
+
+priv fn camp_editable(cp: Campaign) -> bool {
+    cp.state == "draft" || (cp.state == "failed" && cp.delivered == 0u64 && cp.total == 0u64)
+}
 
 pub fn draw_campaigns(s: State, mut v: web.View<Msg>) {
     page_header(mut v, "Campaigns") { v =>
@@ -18,10 +22,15 @@ pub fn draw_campaigns(s: State, mut v: web.View<Msg>) {
         table_skeleton(mut v, [("Campaign", ""), ("State", "120px"), ("Recipients", "110px"), ("Updated", "130px"), ("", "44px")], 5u64, true)
         return
     }
+    if s.camp_st is .Failed { error_state(mut v, "Could not load campaigns."); return }
     let shown: Vec<Campaign> = []
     for i in 0..s.campaigns.len() {
         let cp = s.campaigns[i]
-        if s.camp_filter == "all" || cp.state == s.camp_filter { shown.push(cp.clone()) }
+        let hit = if s.camp_filter == "all" { true }
+            else if s.camp_filter == "sent" { cp.state == "done" || cp.state == "sent" }
+            else if s.camp_filter == "scheduled" { cp.state == "scheduled" || cp.state == "preparing" || cp.state == "sending" || cp.state == "paused" }
+            else { cp.state == s.camp_filter }
+        if hit { shown.push(cp.clone()) }
     }
     if shown.is_empty() {
         v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No campaigns", "Create a campaign to send to a list or segment.") }
@@ -39,14 +48,15 @@ pub fn draw_campaigns(s: State, mut v: web.View<Msg>) {
             v.el("tbody") { v =>
                 for i in 0..shown.len() {
                     let cp = shown[i]
-                    let cid = cp.id.clone()
-                    let href = if cp.state == "draft" { "/campaigns/${url_encode(cid)}/edit" } else { "/campaigns/${url_encode(cid)}/review" }
+                    let cid = cp.id.clone(); let cnm = cp.name.clone()
+                    let can_ed = camp_editable(cp)
+                    let href = if can_ed { "/campaigns/${url_encode(cid)}/edit" } else { "/campaigns/${url_encode(cid)}/review" }
                     v.el("tr", key: cid, class: "is-link") { v =>
                         v.on_click(.Go(href.clone()))
                         v.el("td") { v =>
                             v.attr("data-slot", "title")
                             v.div(class: "cell-stack") { v =>
-                                v.link(href, class: "cell-link") { v => v.text(cp.name) }
+                                v.link(href, class: "cell-link") { v => v.text(cnm) }
                                 v.span(class: "cell-sub") { v => v.text(if cp.subject.is_empty() { "No subject" } else { cp.subject }) }
                             }
                         }
@@ -57,10 +67,12 @@ pub fn draw_campaigns(s: State, mut v: web.View<Msg>) {
                             v.attr("data-slot", "actions")
                             row_menu(mut v, s.open_menu, "cp:${cid}", "Campaign actions") { v =>
                                 menu_item(mut v, "cpr-${cid}", "eye", "Review & stats", .Go("/campaigns/${url_encode(cid)}/review"))
-                                menu_item(mut v, "cpe-${cid}", "pencil", "Edit", .Go("/campaigns/${url_encode(cid)}/edit"))
+                                if can_ed {
+                                    menu_item(mut v, "cpe-${cid}", "pencil", "Edit", .Go("/campaigns/${url_encode(cid)}/edit"))
+                                }
                                 menu_item(mut v, "cpa-${cid}", "archive", "Archive", .CampaignAction(cid.clone(), "archive"))
                                 if cp.state == "draft" {
-                                    menu_item(mut v, "cpd-${cid}", "trash", "Delete", .W3(.DeleteCampaign(cid.clone())), true)
+                                    menu_item(mut v, "cpd-${cid}", "trash", "Delete", .OpenModal(.ConfirmDelete("campaign", cid.clone(), cnm.clone())), true)
                                 }
                             }
                         }
@@ -74,13 +86,32 @@ pub fn draw_campaigns(s: State, mut v: web.View<Msg>) {
 pub fn draw_campaign_editor(s: State, id: str, mut v: web.View<Msg>) {
     back_link(mut v, "/campaigns", "Campaigns")
     let is_new = id.is_empty()
+    if !is_new {
+        if s.camp_detail_st is .Loading { page_header_plain(mut v, "Loading campaign…"); return }
+        if s.camp_detail_st is .Failed { error_state(mut v, "Could not load campaign."); return }
+        if !camp_editable(s.camp_detail) {
+            page_header(mut v, s.camp_detail.name) { v =>
+                status_badge(mut v, s.camp_detail.state)
+                btn_link(mut v, "/campaigns/${url_encode(id)}/review", "Open review", "ui-btn--primary")
+            }
+            alert_box(mut v, "info", "This campaign can no longer be edited", "Only drafts and failed campaigns that released nothing may be changed.")
+            if !s.camp_detail.html.is_empty() { email_frame(mut v, s.camp_detail.html) }
+            return
+        }
+    }
     page_header(mut v, if is_new { "New campaign" } else { "Edit campaign" }) { v =>
         seg_tabs(mut v, "Mode", s.camp_tab, [("edit", "Edit"), ("preview", "Preview")]) { t => .CampTab(t.clone()) }
         if !is_new { btn_link(mut v, "/campaigns/${url_encode(id)}/review", "Review") }
         btn(mut v, "cp-save", if s.draft.busy { "Saving…" } else { "Save draft" }, .SaveCampaign(id.clone()), "ui-btn--primary", s.draft.busy)
     }
     if !s.draft.error.is_empty() { alert_box(mut v, "danger", s.draft.error) }
-    if s.camp_tab == "preview" { email_frame(mut v, s.draft.d); return }
+    if s.camp_tab == "preview" {
+        let html = if !is_new && s.draft.d == s.camp_detail.html && !s.qa.camp_preview_html.is_empty() {
+            s.qa.camp_preview_html.clone()
+        } else { s.draft.d.clone() }
+        email_frame(mut v, html)
+        return
+    }
 
     v.div(class: "stack stack--md") { v =>
         v.attr("style", "max-width:820px")
@@ -90,12 +121,14 @@ pub fn draw_campaign_editor(s: State, id: str, mut v: web.View<Msg>) {
         }
         v.div(class: "grid-2") { v =>
             field_input(mut v, "cp-fn", "From name", s.w3.camp_from_name, "Northwind", .Text, "") { move x => .W3(.CampFromName(move x)) }
+            field_input(mut v, "cp-rt", "Reply-To (optional)", s.qa.camp_reply_to, "reply@example.com", .Text, "Comma-separated.") { move x => .Qa(.CampReplyTo(move x)) }
+        }
+        v.div(class: "grid-2") { v =>
+            field_input(mut v, "cp-subj", "Subject", s.draft.c, "What shipped this month", .Text, "") { move x => .DraftC(move x) }
             field_input(mut v, "cp-pt", "Preview text", s.w3.camp_preview_text, "Short inbox preheader", .Text, "") { move x => .W3(.CampPreviewText(move x)) }
         }
-        field_input(mut v, "cp-subj", "Subject", s.draft.c, "What shipped this month", .Text, "") { move x => .DraftC(move x) }
 
-        // Audience picker (List / Segment / Topic)
-        let lopts: Vec<(str, str)> = [("", "All subscribed contacts")]
+        let lopts: Vec<(str, str)> = [("", "Choose a list…")]
         for i in 0..s.lists.len() { lopts.push((s.lists[i].id.clone(), s.lists[i].name.clone())) }
         let sopts: Vec<(str, str)> = [("", "No segment filter")]
         for i in 0..s.segments.len() { sopts.push((s.segments[i].id.clone(), s.segments[i].name.clone())) }
@@ -115,8 +148,8 @@ pub fn draw_campaign_editor(s: State, id: str, mut v: web.View<Msg>) {
                 select_box(mut v, "cp-top", "Topic", s.w3.camp_topic_id, topts, "") { x => .W3(.CampTopic(x.clone())) }
             }
         }
+        check_row(mut v, "cp-trk", "Track opens and clicks", s.qa.camp_tracking) { b => .Qa(.CampTracking(b)) }
 
-        // Pure-Blood block insert toolbar + HTML editor
         v.div(class: "ui-field") { v =>
             v.div(class: "cluster cluster--between") { v =>
                 v.span(class: "ui-field__label") { v => v.text("Content (HTML / blocks)") }
@@ -137,11 +170,21 @@ pub fn draw_campaign_editor(s: State, id: str, mut v: web.View<Msg>) {
 pub fn draw_campaign_review(s: State, id: str, mut v: web.View<Msg>) {
     back_link(mut v, "/campaigns", "Campaigns")
     if s.camp_detail_st is .Loading { page_header_plain(mut v, "Loading campaign…"); return }
+    if s.camp_detail_st is .Failed { error_state(mut v, "Could not load campaign."); return }
+    if !s.w3.camp_list_id.is_empty() && !s.qa.camp_readiness.loaded { page_header_plain(mut v, "Loading campaign…"); return }
     let cp = s.camp_detail
+    let rd = s.qa.camp_readiness
+    let is_prep_sched = cp.state == "preparing" && !cp.scheduled_at.is_empty()
     page_header(mut v, cp.name) { v =>
         status_badge(mut v, cp.state)
-        btn_link(mut v, "/campaigns/${url_encode(id)}/edit", "Edit")
-        if cp.state == "sending" {
+        if camp_editable(cp) {
+            btn_link(mut v, "/campaigns/${url_encode(id)}/edit", "Edit")
+        }
+        if cp.state == "preparing" {
+            if is_prep_sched { btn(mut v, "cp-unp", "Unschedule", .CampaignAction(id.clone(), "unschedule")) }
+            btn(mut v, "cp-psp", "Pause", .CampaignAction(id.clone(), "pause"))
+            btn(mut v, "cp-canp", "Cancel", .CampaignAction(id.clone(), "cancel"), "ui-btn--danger")
+        } else if cp.state == "sending" {
             btn(mut v, "cp-pause", "Pause", .CampaignAction(id.clone(), "pause"))
             btn(mut v, "cp-can", "Cancel", .CampaignAction(id.clone(), "cancel"), "ui-btn--danger")
         } else if cp.state == "paused" {
@@ -153,19 +196,55 @@ pub fn draw_campaign_review(s: State, id: str, mut v: web.View<Msg>) {
         } else if cp.state == "draft" {
             if s.w3.camp_confirm_send {
                 btn(mut v, "cp-sno", "Cancel", .W3(.CampConfirmSend(false)))
-                btn(mut v, "cp-syes", "Confirm send now", .W3(.SendCampaignNow(id.clone())), "ui-btn--primary")
+                if !rd.batches.is_empty() {
+                    btn(mut v, "cp-splan", "Send with ramp plan", .Qa(.CampSendWithPlan(id.clone())), "ui-btn--primary")
+                }
+                if rd.verdict != "ramp_required" {
+                    btn(mut v, "cp-syes", "Confirm send now", .W3(.SendCampaignNow(id.clone())),
+                        if rd.batches.is_empty() { "ui-btn--primary" } else { "" })
+                }
             } else {
                 btn(mut v, "cp-send", "Send now", .W3(.CampConfirmSend(true)), "ui-btn--primary")
             }
         }
     }
     v.div(class: "stack stack--lg") { v =>
+        if (cp.state == "preparing" || cp.state == "sending") && s.qa.camp_delivery_total > 0u64 {
+            v.p(class: "muted tnum") { v =>
+                v.text("${fmt_u64(s.qa.camp_delivery_expanded)} of ${fmt_u64(s.qa.camp_delivery_total)} released · refreshes automatically")
+            }
+        }
         v.div(class: "grid-4") { v =>
             stat_card(mut v, "Recipients", if cp.total > 0u64 { fmt_u64(cp.total) } else if !s.w3.camp_audience_count.is_empty() { s.w3.camp_audience_count.clone() } else { "0" })
             stat_card(mut v, "Delivered", fmt_u64(cp.delivered))
             stat_card(mut v, "Bounced", fmt_u64(cp.bounced))
             stat_card(mut v, "Opened", fmt_u64(cp.opened))
         }
+
+        // Readiness checks & ramp plan (from GET /v1/campaigns/:id/audience?readiness=true)
+        if rd.loaded && !rd.verdict.is_empty() {
+            let tone = if rd.verdict == "ready" { "ok" } else if rd.verdict == "ramp_required" { "danger" } else { "warn" }
+            let rtitle = if rd.verdict == "ready" { "Ready to send" }
+                else if rd.verdict == "ramp_required" { "Ramp plan required" }
+                else { "Ramp plan recommended" }
+            v.div(class: if tone == "ok" { "ui-alert ui-alert--ok" } else if tone == "danger" { "ui-alert ui-alert--danger" } else { "ui-alert ui-alert--warn" }, role: "status") { v =>
+                dot(mut v, tone)
+                v.div(class: "ui-alert__body stack stack--xs") { v =>
+                    v.span(class: "ui-alert__title") { v => v.text(rtitle) }
+                    if !rd.summary.is_empty() { v.span { v => v.text(rd.summary) } }
+                    if !rd.batches.is_empty() {
+                        let bs: Vec<str> = []
+                        for i in 0..rd.batches.len() { bs.push("Day ${i + 1u64}: ${fmt_u64(rd.batches[i])}") }
+                        v.span(class: "mono muted") { v => v.text("Plan: ${std.text.join(bs, " · ")}") }
+                    }
+                    for i in 0..rd.findings.len() {
+                        let (fc, fm) = rd.findings[i]
+                        v.span(class: "muted") { v => v.text(if fm.is_empty() { fc } else { "• ${fm}" }) }
+                    }
+                }
+            }
+        }
+
         v.div(class: "grid-2") { v =>
             v.div(class: "ui-card ui-card--lg") { v =>
                 section_header(mut v, "Details & test", false) { _v => }
@@ -189,11 +268,12 @@ pub fn draw_campaign_review(s: State, id: str, mut v: web.View<Msg>) {
             }
             v.div(class: "ui-card ui-card--lg") { v =>
                 section_header(mut v, "Schedule & pacing", false) { _v => }
-                if cp.state == "draft" || cp.state == "scheduled" {
+                if cp.state == "draft" || cp.state == "scheduled" || is_prep_sched {
+                    let is_rs = cp.state == "scheduled" || is_prep_sched
                     v.div(class: "cluster cluster--nowrap") { v =>
                         v.field("cp-sched", "Schedule UTC ISO", s.w3.camp_sched_at, class: "ui-input", placeholder: "2027-01-05T15:00:00Z") { move x => .W3(.CampSchedAt(move x)) }
-                        let act = if cp.state == "scheduled" { "reschedule" } else { "schedule" }
-                        btn(mut v, "cp-sched-go", if cp.state == "scheduled" { "Reschedule" } else { "Schedule" }, .CampaignAction(id.clone(), act))
+                        let act = if is_rs { "reschedule" } else { "schedule" }
+                        btn(mut v, "cp-sched-go", if is_rs { "Reschedule" } else { "Schedule" }, .CampaignAction(id.clone(), act))
                     }
                 }
                 v.div(class: "cluster cluster--nowrap") { v =>
@@ -203,7 +283,8 @@ pub fn draw_campaign_review(s: State, id: str, mut v: web.View<Msg>) {
                 check_row(mut v, "cp-ap", "Auto-pause on high bounce/complaint rate", s.w3.camp_pace_autopause) { b => .W3(.CampAutoPause(b)) }
             }
         }
-        if !cp.html.is_empty() { email_frame(mut v, cp.html) }
+        let preview = if !s.qa.camp_preview_html.is_empty() { s.qa.camp_preview_html.clone() } else { cp.html.clone() }
+        if !preview.is_empty() { email_frame(mut v, preview) }
     }
 }
 
@@ -218,11 +299,22 @@ pub fn draw_templates(s: State, mut v: web.View<Msg>) {
     page_header(mut v, "Templates") { v =>
         btn(mut v, "add-tpl", "Create template", .OpenModal(.CreateTemplate), "ui-btn--primary")
     }
+    v.div(class: "cluster") { v =>
+        v.attr("style", "margin-bottom:12px")
+        seg_tabs(mut v, "Template status", if s.qa.tpl_archived { "archived" } else { "active" }, [
+            ("active", "Active"), ("archived", "Archived"),
+        ]) { t => .Qa(.TplArchived(t == "archived")) }
+    }
     if s.camp_st is .Loading && s.templates.is_empty() {
         table_skeleton(mut v, [("Template", ""), ("Status", "120px"), ("Revision", "90px"), ("Updated", "130px"), ("", "44px")], 4u64, true)
         return
     }
-    if s.templates.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No templates yet") }; return }
+    if s.templates.is_empty() {
+        v.div(class: "ui-table-wrap") { v =>
+            empty_state(mut v, if s.qa.tpl_archived { "No archived templates" } else { "No templates yet" })
+        }
+        return
+    }
     v.div(class: "ui-table-wrap") { v =>
         v.el("table", class: "ui-table ui-table--two-line") { v =>
             v.el("thead") { v => v.el("tr") { v =>
@@ -236,6 +328,7 @@ pub fn draw_templates(s: State, mut v: web.View<Msg>) {
                 for i in 0..s.templates.len() {
                     let t = s.templates[i]
                     let tid = t.id.clone(); let tnm = t.name.clone()
+                    let needs_pub = !t.archived && (!t.published || t.published_revision < t.revision)
                     let href = "/campaigns/templates/${url_encode(tid)}"
                     v.el("tr", key: tid, class: "is-link") { v =>
                         v.on_click(.Go(href.clone()))
@@ -246,14 +339,23 @@ pub fn draw_templates(s: State, mut v: web.View<Msg>) {
                                 if !t.subject.is_empty() { v.span(class: "cell-sub") { v => v.text(t.subject) } }
                             }
                         }
-                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, if t.published { "published" } else { "draft" }) }
+                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, if t.archived { "archived" } else if t.published { "published" } else { "draft" }) }
                         v.el("td", class: "mono") { v => v.attr("data-slot", "value"); v.text("r${t.revision}") }
                         v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_date(t.updated_at)) }
                         v.el("td", class: "cell-actions") { v =>
                             v.attr("data-slot", "actions")
                             row_menu(mut v, s.open_menu, "tp:${tid}", "Template actions") { v =>
-                                menu_item(mut v, "tpp-${tid}", "check", "Publish", .PublishTemplate(tid.clone()))
-                                menu_item(mut v, "tpa-${tid}", "archive", "Archive", .W3(.ArchiveTemplate(tid.clone())))
+                                if t.published && !t.archived {
+                                    menu_item(mut v, "tpu-${tid}", "send", "Use template", .Qa(.UseTemplate(tid.clone(), tnm.clone())))
+                                }
+                                if needs_pub {
+                                    menu_item(mut v, "tpp-${tid}", "check", "Publish", .PublishTemplate(tid.clone()))
+                                }
+                                if t.archived {
+                                    menu_item(mut v, "tpr-${tid}", "refresh-cw", "Restore", .Qa(.TplRestore(tid.clone())))
+                                } else {
+                                    menu_item(mut v, "tpa-${tid}", "archive", "Archive", .W3(.ArchiveTemplate(tid.clone())))
+                                }
                                 menu_item(mut v, "tpd-${tid}", "trash", "Delete", .OpenModal(.ConfirmDelete("template", tid.clone(), tnm.clone())), true)
                             }
                         }
@@ -267,10 +369,24 @@ pub fn draw_templates(s: State, mut v: web.View<Msg>) {
 pub fn draw_template_editor(s: State, id: str, mut v: web.View<Msg>) {
     back_link(mut v, "/campaigns/templates", "Templates")
     if s.w3.tpl_st is .Loading { page_header_plain(mut v, "Loading template…"); return }
+    if s.w3.tpl_st is .Failed { error_state(mut v, "Could not load template."); return }
     let t = s.w3.tpl_detail
-    page_header(mut v, if t.name.is_empty() { "Template" } else { t.name }) { v =>
+    let tnm = if t.name.is_empty() { "Template" } else { t.name.clone() }
+    let needs_pub = !t.archived && (!t.published || t.published_revision < t.revision)
+    page_header(mut v, tnm) { v =>
         seg_tabs(mut v, "Mode", s.w3.tpl_tab, [("edit", "Edit"), ("preview", "Preview")]) { m => .W3(.TplTab(m.clone())) }
-        btn(mut v, "tpl-pub", "Publish", .PublishTemplate(id.clone()))
+        if t.published && !t.archived {
+            btn(mut v, "tpl-use", "Use template", .Qa(.UseTemplate(id.clone(), tnm.clone())))
+        }
+        if t.archived {
+            btn(mut v, "tpl-rst", "Restore", .Qa(.TplRestore(id.clone())))
+        } else {
+            btn(mut v, "tpl-arc", "Archive", .W3(.ArchiveTemplate(id.clone())), "ui-btn--ghost")
+        }
+        btn(mut v, "tpl-del", "Delete", .OpenModal(.ConfirmDelete("template", id.clone(), tnm.clone())), "ui-btn--danger")
+        if needs_pub {
+            btn(mut v, "tpl-pub", "Publish", .PublishTemplate(id.clone()))
+        }
         btn(mut v, "tpl-save", "Save", .W3(.SaveTemplate(id.clone())), "ui-btn--primary")
     }
     if s.w3.tpl_tab == "preview" { email_frame(mut v, t.html); return }
@@ -280,52 +396,15 @@ pub fn draw_template_editor(s: State, id: str, mut v: web.View<Msg>) {
             field_input(mut v, "te-n", "Name", t.name, "", .Text, "") { move x => .W3(.TplField("name", move x)) }
             field_input(mut v, "te-f", "From name", t.from_name, "", .Text, "") { move x => .W3(.TplField("from", move x)) }
         }
-        field_input(mut v, "te-s", "Subject", t.subject, "", .Text, "") { move x => .W3(.TplField("subj", move x)) }
+        field_input(mut v, "te-d", "Description", t.description, "Optional internal note", .Text, "") { move x => .W3(.TplField("desc", move x)) }
+        v.div(class: "grid-2") { v =>
+            field_input(mut v, "te-s", "Subject", t.subject, "", .Text, "") { move x => .W3(.TplField("subj", move x)) }
+            field_input(mut v, "te-rt", "Reply-To (optional)", s.qa.tpl_reply_to, "support@example.com", .Text, "Comma-separated.") { move x => .Qa(.TplReplyTo(move x)) }
+        }
         field_input(mut v, "te-p", "Preview text", t.preview_text, "", .Text, "") { move x => .W3(.TplField("prev", move x)) }
         v.div(class: "ui-field") { v =>
             v.span(class: "ui-field__label") { v => v.text("HTML") }
             v.field("te-h", "HTML", t.html, kind: .Area, class: "ui-textarea ui-textarea--code", placeholder: "<p>Hello</p>") { move x => .W3(.TplField("html", move x)) }
-        }
-    }
-}
-
-pub fn draw_newsletters(s: State, mut v: web.View<Msg>) {
-    page_header(mut v, "Newsletters") { v =>
-        btn(mut v, "add-nl", "Create newsletter", .OpenModal(.CreateNewsletter), "ui-btn--primary")
-    }
-    if s.camp_st is .Loading && s.newsletters.is_empty() {
-        table_skeleton(mut v, [("Newsletter", ""), ("From", ""), ("Subscribers", "120px"), ("", "44px")], 3u64)
-        return
-    }
-    if s.newsletters.is_empty() {
-        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No newsletters yet", "Create a newsletter list with a dedicated sender address.") }
-        return
-    }
-    v.div(class: "ui-table-wrap") { v =>
-        v.el("table", class: "ui-table") { v =>
-            v.el("thead") { v => v.el("tr") { v =>
-                v.el("th") { v => v.text("Newsletter") }
-                v.el("th") { v => v.text("From") }
-                v.el("th", class: "right") { v => v.attr("style", "width:120px"); v.text("Subscribers") }
-                v.el("th") { v => v.attr("style", "width:44px") }
-            } }
-            v.el("tbody") { v =>
-                for i in 0..s.newsletters.len() {
-                    let n = s.newsletters[i]
-                    let nid = n.id.clone(); let nnm = n.name.clone()
-                    v.el("tr", key: nid) { v =>
-                        v.el("td") { v => v.attr("data-slot", "title"); v.text(nnm) }
-                        v.el("td") { v => v.attr("data-slot", "sub"); private_addr(mut v, n.from_addr, s.privacy, true) }
-                        v.el("td", class: "right tnum") { v => v.attr("data-slot", "value"); v.text(fmt_u64(n.subscribers)) }
-                        v.el("td", class: "cell-actions") { v =>
-                            v.attr("data-slot", "actions")
-                            row_menu(mut v, s.open_menu, "nl:${nid}", "Newsletter actions") { v =>
-                                menu_item(mut v, "nld-${nid}", "trash", "Delete", .OpenModal(.ConfirmDelete("newsletter", nid.clone(), nnm.clone())), true)
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }

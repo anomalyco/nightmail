@@ -70,3 +70,62 @@ pub fn api_error_text(err: web.NetError) -> str {
         .Decode(why) => "Could not read server response: ${why}",
     }
 }
+
+pub fn j_bool_or(c: std.json.Cursor, key: str, fb: bool) -> bool {
+    c.bool_or(key, fb) ?? fb
+}
+
+/// True when `key` is present on the JSON object (even if its value is `null`).
+pub fn j_has_key(c: std.json.Cursor, key: str) -> bool {
+    (c.get_field(key) ?? .None) is .Some(_)
+}
+
+/// Returns the verbatim raw JSON slice for a non-null field, or `""` when absent/null.
+pub fn j_raw(c: std.json.Cursor, key: str) -> str {
+    let .Some(v) = j_obj(c, key) else { return "" }
+    let b = v.raw() ?? []
+    std.text.from_utf8_lossy(b)
+}
+
+/// Counts elements of a JSON array field (0 if missing or not an array).
+pub fn j_arr_len(c: std.json.Cursor, key: str) -> u64 {
+    let .Some(arr) = j_obj(c, key) else { return 0u64 }
+    let cur = arr
+    let n: u64 = 0u64
+    while (cur.next_elem() ?? .None) is .Some(_) { n += 1u64 }
+    n
+}
+
+/// Writes a pre-validated raw JSON field value if non-empty.
+pub fn w_raw(mut w: std.json.Writer, key: str, raw: str) -> bool {
+    if raw.trim().is_empty() { return true }
+    let ok = try { w.field_raw(key, raw)?; true } catch { std.json.Bad { .. } => false }
+    ok
+}
+
+pub fn api_error_code(err: web.NetError) -> str {
+    match err {
+        .Status(_code, body) => {
+            let c = std.json.Cursor.new(std.bytes.of_str(body))
+            if j_obj(c, "error") is .Some(e) { return j_str(e, "code") }
+            ""
+        },
+        _ => "",
+    }
+}
+
+pub fn api_error_detail_str(err: web.NetError, key: str) -> str {
+    match err {
+        .Status(_code, body) => {
+            let c = std.json.Cursor.new(std.bytes.of_str(body))
+            if j_obj(c, "error") is .Some(e) {
+                if j_obj(e, "details") is .Some(arr) {
+                    let cur = arr
+                    if (cur.next_elem() ?? .None) is .Some(first) { return j_str(first, key) }
+                }
+            }
+            ""
+        },
+        _ => "",
+    }
+}

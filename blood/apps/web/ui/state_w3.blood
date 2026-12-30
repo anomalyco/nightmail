@@ -91,7 +91,7 @@ pub struct W3State {
     pub flow_email_text: str = ""
 
     // Support inbox & feedback
-    pub sup_view: str = "all" // "needs_you" | "all"
+    pub sup_view: str = "needs_you" // "needs_you" | "all"
     pub sup_q: str = ""
     pub sup_detail_st: LoadKind = .Loading
     pub sup_detail: SupportDetail = SupportDetail {}

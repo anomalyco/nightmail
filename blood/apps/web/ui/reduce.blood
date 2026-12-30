@@ -27,8 +27,8 @@ pub fn build_commands(s: State) -> Vec<CmdItem> {
         CmdItem { label: "Docs", icon: "book-open", hint: "", href: "/docs", action: "native" },
         CmdItem { label: "Pricing", icon: "tag", hint: "", href: "/pricing", action: "native" },
         CmdItem { label: "Settings", icon: "settings", hint: "G S", href: "/settings", action: "" },
-        CmdItem { label: "Billing & usage", icon: "activity", hint: "", href: "/settings?section=billing", action: "" },
-        CmdItem { label: "Webhooks", icon: "webhook", hint: "", href: "/settings?section=webhooks", action: "" },
+        CmdItem { label: "Billing & usage", icon: "activity", hint: "", href: "/settings/billing", action: "" },
+        CmdItem { label: "Webhooks", icon: "webhook", hint: "", href: "/settings/webhooks", action: "" },
         CmdItem { label: "Sender score", icon: "shield-check", hint: "", href: "", action: "score" },
         CmdItem { label: "Connect your agent", icon: "bot", hint: "", href: "", action: "agent" },
         CmdItem { label: "Toggle privacy mode", icon: "eye-off", hint: "⇧P", href: "", action: "privacy" },
@@ -55,7 +55,7 @@ pub fn build_commands(s: State) -> Vec<CmdItem> {
     out
 }
 
-priv fn apply_url_params(mut s: State, raw: str) {
+pub fn apply_url_params(mut s: State, raw: str) {
     let (_p, qs) = split_path_query(raw)
     if s.route is .Overview {
         if web.query(qs, "range") is .Some(r) {
@@ -63,18 +63,48 @@ priv fn apply_url_params(mut s: State, raw: str) {
         }
         if web.query(qs, "stream") is .Some(st) {
             if st == "transactional" || st == "marketing" || st.is_empty() { s.ov_stream = st }
+        } else { s.ov_stream = "" }
+    } else if s.route is .Onboarding {
+        if web.query(qs, "step") is .Some(sp) {
+            if sp == "1" { s.onb_step = 1u8 }
+            else if sp == "2" { s.onb_step = 2u8 }
+            else { s.onb_step = 0u8 }
         }
     } else if s.route is .Logs {
+        s.logs_dir = if raw.starts_with("/inbound") { "received" } else { "" }
         if web.query(qs, "view") is .Some(vw) {
             s.logs_dir = if vw == "sent" || vw == "received" { vw } else { "" }
-        } else if raw.starts_with("/inbound") {
-            s.logs_dir = "received"
         }
-        if web.query(qs, "status") is .Some(st) { s.logs_status = st }
+        s.logs_status = ""
+        if web.query(qs, "status") is .Some(st) {
+            let norm = if st == "delivery_delayed" { "delayed" } else { st }
+            if is_valid_logs_status(norm) { s.logs_status = norm }
+        }
+        s.logs_range = "30d"
         if web.query(qs, "range") is .Some(r) {
             if r == "24h" || r == "7d" || r == "30d" { s.logs_range = r }
         }
-        if web.query(qs, "kind") is .Some(k) { s.logs_stream = k }
+        s.logs_stream = ""
+        if web.query(qs, "stream") is .Some(st) {
+            if st == "transactional" || st == "marketing" { s.logs_stream = st }
+        } else if web.query(qs, "kind") is .Some(k) {
+            if k == "transactional" || k == "marketing" { s.logs_stream = k }
+        }
+        s.logs_search = web.query(qs, "q") ?? ""
+        sync_logs_compat(mut s)
+        s.qa.logs_return_url = build_logs_url(s)
+    } else if s.route is .Domains {
+        if web.query(qs, "add") is .Some(nm) {
+            s.draft = FormDraft { a: nm }
+            s.modal = .AddDomain
+        } else if qs == "add" {
+            s.draft = FormDraft {}
+            s.modal = .AddDomain
+        }
+    } else if (s.route is .Support) || (s.route is .Feedback) {
+        if web.query(qs, "view") is .Some(vw) {
+            if vw == "needs_you" || vw == "all" { s.w3.sup_view = vw }
+        }
     }
 }
 
@@ -90,16 +120,20 @@ pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
     s.dark = env.dark
     let live = "${env.path}${env.query}"
     if !env.path.is_empty() && live != s.raw_url {
-        s.raw_url = live.clone()
-        s.route = parse_route(live)
-        apply_url_params(mut s, s.raw_url.clone())
+        if s.raw_url.is_empty() {
+            // Empty fallback index.html has no SSR DOM to adopt; apply the live URL immediately.
+            s.raw_url = live.clone()
+            s.route = parse_route(live)
+            apply_url_params(mut s, s.raw_url.clone())
+        } else {
+            // Pre-rendered SSR shell: keep SSR state intact for ABI.ADOPT (0 mismatch, 0 stale nodes),
+            // then apply query params on the very next tick (or when /v1/me settles).
+            s.qa.pending_url = live
+        }
     }
-    // Kick off identity, sender score, and current route reads in parallel (1 RTT cold load).
+    // Auth-first boot: fetch /v1/me first so signed-out and non-staff/non-admin users never fire 401/403 storms.
+    s.qa.boot_fetched = false
     api_get(mut s, mut c, "/v1/me", .Me)
-    if !is_solo_route(s.route) {
-        api_get(mut s, mut c, "/v1/sender-score", .SenderScore)
-    }
-    fetch_route(mut s, mut c)
 }
 
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
@@ -136,27 +170,39 @@ pub fn listen(s: State, mut sub: web.Subs<Msg>) {
             sub.shortcut("g", .ArmGo, prevent: false)
         }
     }
+    if !s.qa.pending_url.is_empty() {
+        sub.after("hydrate-url", std.time.millis(0i64), .Qa(.ApplyPendingUrl))
+    }
+    if s.route is .CampaignReview(cid) {
+        if (s.camp_detail_st is .Ready) && (s.camp_detail.state == "preparing" || s.camp_detail.state == "sending") {
+            sub.every("camp-poll", std.time.millis(4000i64), .Qa(.CampPollTick(cid.clone())))
+        }
+    }
     if s.toast is .Some(t) {
         sub.after("toast-${t.id}", std.time.millis(4000i64), .DismissToast(t.id))
     }
 }
 
 priv fn enter_route(mut s: State, raw: str, mut c: web.Cmds<Msg>) {
+    let prev_grp = route_group(s.route)
     s.raw_url = raw.clone()
     let next = parse_route(raw)
+    let next_grp = route_group(next)
+    if !next_grp.is_empty() && next_grp != prev_grp {
+        for i in 0..s.qa.closed_groups.len() {
+            if s.qa.closed_groups[i] == next_grp { let _ = s.qa.closed_groups.swap_remove(i) ?? ""; break }
+        }
+    }
     if next is .Logs && !(s.route is .Logs) {
-        s.logs_dir = ""
-        s.logs_status = ""
-        s.logs_stream = ""
-        s.logs_page = 1u64
-        s.logs_cursors = []
+        s.logs_dir = ""; s.logs_status = ""; s.logs_stream = ""; s.logs_search = ""
+        s.logs_page = 1u64; s.logs_cursors = []
     }
     s.route = next
     s.open_menu = ""
     s.modal = .None
     s.go_armed = false
     apply_url_params(mut s, raw)
-    if s.score_st is .Idle && !is_solo_route(s.route) {
+    if (s.me_st is .Ready) && !s.signed_out && !(s.score_st is .Ready) && !is_solo_route(s.route) {
         s.score_st = .Loading
         api_get(mut s, mut c, "/v1/sender-score", .SenderScore)
     }
@@ -181,19 +227,24 @@ priv fn run_cmd_item(mut s: State, item: CmdItem, mut c: web.Cmds<Msg>) {
 pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
     match move msg {
         .Noop => c.skip_draw(),
-        .Routed(u) => enter_route(mut s, u.raw, mut c),
+        .Routed(u) => {
+            if u.raw == s.raw_url && s.qa.pending_url.is_empty() { c.skip_draw(); return }
+            enter_route(mut s, u.raw, mut c)
+        },
         .Go(url) => { s.open_menu = ""; s.modal = .None; c.navigate(url) },
         .Http(id, res) => handle_http(mut s, id.raw(), move res, mut c),
         .ToggleSidebar => { s.sidebar_hidden = !s.sidebar_hidden },
         .ToggleGroup(key) => {
-            let found: Option<u64> = .None
-            for i in 0..s.open_groups.len() {
-                if s.open_groups[i] == key { found = .Some(i); break }
-            }
-            if found is .Some(idx) {
-                let _ = s.open_groups.swap_remove(idx) ?? ""
+            if s.is_group_open(key) {
+                for i in 0..s.open_groups.len() {
+                    if s.open_groups[i] == key { let _ = s.open_groups.swap_remove(i) ?? ""; break }
+                }
+                if !vec_has(s.qa.closed_groups, key) { s.qa.closed_groups.push(key) }
             } else {
-                s.open_groups.push(key)
+                for i in 0..s.qa.closed_groups.len() {
+                    if s.qa.closed_groups[i] == key { let _ = s.qa.closed_groups.swap_remove(i) ?? ""; break }
+                }
+                if !vec_has(s.open_groups, key) { s.open_groups.push(key) }
             }
         },
         .ToggleMenu(id) => { s.open_menu = if s.open_menu == id { "" } else { id } },
@@ -210,13 +261,29 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                 for i in 0..s.senders.len() {
                     if s.senders[i].id == id {
                         s.draft.a = s.senders[i].name.clone()
+                        s.draft.b = s.senders[i].client_ref.clone()
                         if s.senders[i].daily_limit is .Some(lim) { s.draft.c = "${lim}" }
+                        s.draft.d = std.text.join(s.senders[i].domains, ", ")
                     }
                 }
             } else if m is .InviteMember {
                 s.draft.b = "member"
             } else if m is .CreateInbox {
                 s.draft.b = "ephemeral"
+            } else if m is .CreateKey(_) {
+                s.qa.key_scope_mode = "workspace"
+            } else if m is .CreateSegment {
+                s.draft.b = "email"; s.draft.e = "contains"
+            } else if m is .CreateTopic {
+                s.draft.flag1 = true
+            } else if m is .CreateRoute {
+                s.qa.route_mode = "dest"; s.qa.route_picks = []
+            } else if m is .CreateWebhook {
+                s.qa.wh_events = default_webhook_events()
+            } else if m is .ImportCsv {
+                s.qa.csv_headers = []; s.qa.csv_email_col = ""; s.qa.csv_name_col = ""; s.qa.csv_consent_ev = ""
+            } else if m is .Qa(qm) {
+                init_qa_modal(mut s, qm)
             }
             s.cmd_query = ""
             s.cmd_idx = 0u64
@@ -244,11 +311,11 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.contacts = []
             s.addresses = []
             s.inboxes = []
-            s.me_st = .Loading
-            s.score_st = .Loading
+            s.lists = []; s.segments = []; s.topics = []; s.suppressions = []; s.senders = []
+            s.onb_conn_started = false; s.onb_skipped = false; s.onb_step = 0u8
+            s.onb_sent_id = ""; s.onb_key_secret = ""; s.onb_err = ""
+            s.me_st = .Loading; s.score_st = .Loading; s.qa.boot_fetched = false
             api_get(mut s, mut c, "/v1/me", .Me)
-            api_get(mut s, mut c, "/v1/sender-score", .SenderScore)
-            fetch_route(mut s, mut c)
         },
         .CmdQuery(q) => { s.cmd_query = q; s.cmd_idx = 0u64 },
         .CmdMove(delta) => {
@@ -265,8 +332,8 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                 run_cmd_item(mut s, pick, mut c)
             }
         },
-        .ArmGo => { s.go_armed = true; c.skip_draw() },
-        .DisarmGo => { s.go_armed = false; c.skip_draw() },
+        .ArmGo => { s.go_armed = true },
+        .DisarmGo => { s.go_armed = false },
         .GoKey(href) => { s.go_armed = false; c.navigate(href) },
         .FocusSearch => {
             if s.route is .Logs { c.focus(web.Id.root().child("logs-search")) }
@@ -326,35 +393,62 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             w.end_object()
             api_post_json(mut s, mut c, "/v1/api-keys", w.finish(), .OnbCreateKey)
         },
-        .OnbStep(st) => { s.onb_step = st; s.onb_err = "" },
+        .OnbStep(st) => {
+            s.onb_step = st; s.onb_err = ""
+            replace_url(mut s, mut c, if st == 0u8 { "/onboarding" } else { "/onboarding?step=${st}" })
+        },
         .OnbSkip => { s.onb_skipped = true; c.navigate("/overview", replace: true) },
 
         .OvRange(r) => {
             if s.ov_range != r { s.ov_range = r; fetch_overview(mut s, mut c) }
         },
         .OvStream(st) => {
-            if s.ov_stream != st { s.ov_stream = st; fetch_overview(mut s, mut c) }
+            if s.ov_stream != st {
+                s.ov_stream = st
+                let u = if s.ov_stream.is_empty() { "/overview" } else { "/overview?stream=${url_encode(s.ov_stream)}" }
+                replace_url(mut s, mut c, u)
+                fetch_overview(mut s, mut c)
+            }
         },
         .OvTogglePanel => { s.ov_panel_hidden = !s.ov_panel_hidden },
         .OvDismissFirstRun => { s.ov_firstrun_dismissed = true },
 
-        .LogsRange(r) => { s.logs_range = r; s.logs_page = 1u64; s.logs_cursors = []; fetch_logs(mut s, mut c, "") },
-        .LogsDir(d) => { s.logs_dir = d; s.logs_page = 1u64; s.logs_cursors = []; fetch_logs(mut s, mut c, "") },
+        .LogsRange(r) => { s.logs_range = r; s.logs_page = 1u64; s.logs_cursors = []; sync_logs_url(mut s, mut c); fetch_logs(mut s, mut c, "") },
+        .LogsDir(d) => {
+            s.logs_dir = d; sync_logs_compat(mut s)
+            s.logs_page = 1u64; s.logs_cursors = []; sync_logs_url(mut s, mut c); fetch_logs(mut s, mut c, "")
+        },
         .LogsStatus(st) => {
-            s.logs_status = if s.logs_status == st { "" } else { st }
-            s.logs_page = 1u64; s.logs_cursors = []; fetch_logs(mut s, mut c, "")
+            let nxt = if s.logs_status == st { "" } else { st }
+            on_qa(mut s, .LogsSetStatus(nxt), mut c)
         },
         .LogsStream(st) => {
-            s.logs_stream = if s.logs_stream == st { "" } else { st }
-            s.logs_page = 1u64; s.logs_cursors = []; fetch_logs(mut s, mut c, "")
+            let nxt = if s.logs_stream == st { "" } else { st }
+            on_qa(mut s, .LogsSetStream(nxt), mut c)
         },
-        .LogsSearch(q) => { s.logs_search = q; s.logs_page = 1u64; s.logs_cursors = []; fetch_logs(mut s, mut c, "") },
-        .LogsSubmitSearch => { s.logs_page = 1u64; s.logs_cursors = []; fetch_logs(mut s, mut c, "") },
+        .LogsSearch(q) => {
+            s.logs_search = q
+            let t = s.logs_search.trim()
+            if t.len() >= 3u64 {
+                if t != s.qa.logs_applied_q {
+                    s.logs_page = 1u64; s.logs_cursors = []; sync_logs_url(mut s, mut c); fetch_logs(mut s, mut c, "")
+                }
+            } else if t.is_empty() && !s.qa.logs_applied_q.is_empty() {
+                s.logs_page = 1u64; s.logs_cursors = []; sync_logs_url(mut s, mut c); fetch_logs(mut s, mut c, "")
+            } else if !s.qa.logs_applied_q.is_empty() && t.len() < 3u64 {
+                s.logs_page = 1u64; s.logs_cursors = []; sync_logs_url(mut s, mut c); fetch_logs(mut s, mut c, "")
+            }
+        },
+        .LogsSubmitSearch => {
+            let t = s.logs_search.trim()
+            if t.is_empty() || t.len() >= 3u64 { s.logs_page = 1u64; s.logs_cursors = []; sync_logs_url(mut s, mut c); fetch_logs(mut s, mut c, "") }
+        },
         .LogsNext => {
             if !s.logs_next.is_empty() {
                 let nxt = s.logs_next.clone()
                 s.logs_cursors.push(nxt.clone())
                 s.logs_page += 1u64
+                sync_logs_url(mut s, mut c)
                 fetch_logs(mut s, mut c, nxt)
             }
         },
@@ -363,6 +457,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                 let _ = s.logs_cursors.pop() ?? ""
                 s.logs_page -= 1u64
                 let cur = if s.logs_cursors.is_empty() { "" } else { s.logs_cursors[s.logs_cursors.len() - 1u64].clone() }
+                sync_logs_url(mut s, mut c)
                 fetch_logs(mut s, mut c, cur)
             }
         },
@@ -376,10 +471,11 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .VerifyDomain(id) => {
             api_post_empty(mut s, mut c, "/v1/domains/${url_encode(id)}/verify", .VerifyDomain(id))
         },
-        .DomMailFromDraft(v) => { s.dom_mail_from_draft = v; c.skip_draw() },
+        .DomMailFromDraft(v) => { s.dom_mail_from_draft = v; s.qa.dom_mf_err = ""; c.skip_draw() },
         .SaveMailFrom(id) => {
             let mf = s.dom_mail_from_draft.trim()
-            if mf.is_empty() { return }
+            if mf.is_empty() || !mf.contains(".") { s.qa.dom_mf_err = "Enter a valid MAIL FROM subdomain, like bounce.${s.dom_detail.name}."; return }
+            s.qa.dom_mf_err = ""
             let w = std.json.Writer.new()
             w.begin_object(); w.key("mailFromDomain"); w.str(mf); w.end_object()
             api_post_json(mut s, mut c, "/v1/domains/${url_encode(id)}/mail-from", w.finish(), .SetMailFrom(id))
@@ -391,10 +487,11 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             let verb = if enable { "enable" } else { "disable" }
             api_post_empty(mut s, mut c, "/v1/inbound/domains/${url_encode(id)}/${verb}", .ToggleReceiving(id))
         },
-        .DomHostDraft(v) => { s.dom_host_draft = v; c.skip_draw() },
+        .DomHostDraft(v) => { s.dom_host_draft = v; s.qa.dom_host_err = ""; c.skip_draw() },
         .AddReceivingHost(id) => {
             let h = s.dom_host_draft.trim()
-            if h.is_empty() { return }
+            if h.is_empty() || !h.contains(".") { s.qa.dom_host_err = "Enter a valid receiving host, like in.${s.dom_detail.name}."; return }
+            s.qa.dom_host_err = ""
             let w = std.json.Writer.new()
             w.begin_object(); w.key("name"); w.str(h); w.key("catchAll"); w.str("store"); w.end_object()
             api_post_json(mut s, mut c, "/v1/inbound/domains/${url_encode(id)}/hosts", w.finish(), .AddReceivingHost(id))
@@ -404,13 +501,14 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         },
 
         .KeysTab(t) => { s.keys_tab = t },
-        .KeysShowInactive(on) => { s.keys_show_inactive = on },
+        .KeysShowInactive(on) => { s.keys_show_inactive = on; fetch_keys(mut s, mut c) },
 
         .ToggleSenderStatus(id, next_st) => {
             s.open_menu = ""
             let w = std.json.Writer.new()
             w.begin_object(); w.key("status"); w.str(next_st); w.end_object()
-            api_patch_json(mut s, mut c, "/v1/senders/${url_encode(id)}", w.finish(), .UpdateSender)
+            let note = if next_st == "paused" { "Sender paused." } else { "Sender resumed." }
+            api_patch_json(mut s, mut c, "/v1/senders/${url_encode(id)}", w.finish(), .Qa(.SenderAction(note)))
         },
 
         .SimulateInbox(id) => {
@@ -425,15 +523,20 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .RuleSource(src) => { s.rule_source = src; c.skip_draw() },
         .SaveRule(key) => {
             let w = std.json.Writer.new()
-            w.begin_object(); w.key("source"); w.str(s.rule_source); w.end_object()
+            w.begin_object()
+            w.key("key"); w.str(key)
+            w.key("source"); w.str(s.rule_source)
+            w.key("enabled"); w.bool(s.qa.rule_enabled)
+            if s.rule_source == s.qa.rule_orig_source && !s.qa.rule_recipe_raw.is_empty() {
+                let _ = w_raw(mut w, "recipe", s.qa.rule_recipe_raw)
+            }
+            w.end_object()
             api_put_json(mut s, mut c, "/v1/rules/scripts/${url_encode(key)}", w.finish(), .SaveRule(key))
         },
 
         .AudSearch(q) => {
-            s.aud_search = q
-            let u = if s.aud_search.trim().is_empty() { "/v1/contacts?limit=50" }
-                else { "/v1/contacts?limit=50&search=${url_encode(s.aud_search.trim())}" }
-            api_get(mut s, mut c, u, .Contacts)
+            s.aud_search = q; s.qa.aud_page = 1u64; s.qa.aud_cursors = []
+            fetch_contacts(mut s, mut c, "")
         },
         .AudSubmitSearch => fetch_route(mut s, mut c),
         .SetConsent(id, consent) => {
@@ -445,11 +548,23 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             if s.draft.import_id.is_empty() { return }
             s.draft.busy = true
             let id = s.draft.import_id.clone()
-            api_post_json(mut s, mut c, "/v1/contact-imports/${url_encode(id)}/commit", "{}", .ImportCsvCommit)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            let ev = s.qa.csv_consent_ev.trim()
+            if !ev.is_empty() {
+                w.key("consent"); w.begin_object(); w.key("status"); w.str("subscribed"); w.key("evidence"); w.str(ev); w.end_object()
+            }
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/contact-imports/${url_encode(id)}/commit", w.finish(), .ImportCsvCommit)
         },
 
         .CampFilter(f) => { s.camp_filter = f },
-        .CampTab(t) => { s.camp_tab = t },
+        .CampTab(t) => {
+            s.camp_tab = t.clone()
+            if t == "preview" && s.route is .CampaignEdit(cid) && s.draft.d == s.camp_detail.html && !s.draft.d.trim().is_empty() {
+                api_get(mut s, mut c, "/v1/campaigns/${url_encode(cid)}/preview", .Qa(.CampPreview))
+            }
+        },
         .SaveCampaign(id) => {
             let name = s.draft.a.trim()
             if name.is_empty() { s.draft.error = "Enter a campaign name."; return }
@@ -464,10 +579,32 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             if !s.w3.camp_preview_text.trim().is_empty() { w.key("previewText"); w.str(s.w3.camp_preview_text.trim()) }
             w.key("subject"); w.str(s.draft.c.trim())
             w.key("html"); w.str(s.draft.d)
-            if !s.w3.camp_list_id.is_empty() || !s.w3.camp_seg_id.is_empty() {
+            let rts = split_csv_list(s.qa.camp_reply_to)
+            w.key("replyTo"); w.begin_array()
+            for i in 0..rts.len() { w.str(rts[i]) }
+            w.end_array()
+            w.key("tracking"); w.bool(s.qa.camp_tracking)
+            if !s.qa.camp_defaults_raw.is_empty() { let _ = w_raw(mut w, "defaults", s.qa.camp_defaults_raw) }
+            if !s.qa.camp_attachments_raw.is_empty() { let _ = w_raw(mut w, "attachments", s.qa.camp_attachments_raw) }
+            if !s.qa.camp_unsub_url.is_empty() { w.key("unsubscribePageUrl"); w.str(s.qa.camp_unsub_url) }
+            if s.qa.camp_required_notice { w.key("requiredNotice"); w.bool(true) }
+            if !id.is_empty() && s.qa.camp_has_region_pinned && s.qa.camp_region_pinned && !s.qa.camp_region.is_empty() {
+                w.key("region"); w.str(s.qa.camp_region); w.key("regionPinned"); w.bool(true)
+            }
+            if !s.w3.camp_list_id.is_empty() || !s.w3.camp_seg_id.is_empty() || !s.qa.camp_audience_extra_raw.is_empty() {
                 w.key("audience"); w.begin_object()
                 if !s.w3.camp_list_id.is_empty() { w.key("listId"); w.str(s.w3.camp_list_id) }
                 if !s.w3.camp_seg_id.is_empty() { w.key("segmentId"); w.str(s.w3.camp_seg_id) }
+                if !s.qa.camp_audience_extra_raw.is_empty() {
+                    let ac = std.json.Cursor.new(std.bytes.of_str(s.qa.camp_audience_extra_raw))
+                    while true {
+                        let .Some(f) = (ac.next_field() ?? .None) else { break }
+                        let fk = f.key_str() ?? ""
+                        if fk.is_empty() || fk == "listId" || fk == "segmentId" { continue }
+                        let rb = f.value.raw() ?? []
+                        let _ = w_raw(mut w, fk, std.text.from_utf8_lossy(rb))
+                    }
+                }
                 w.end_object()
             }
             if !s.w3.camp_topic_id.is_empty() { w.key("topicId"); w.str(s.w3.camp_topic_id) }
@@ -509,7 +646,15 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         },
         .PublishTemplate(id) => {
             s.open_menu = ""
-            api_post_empty(mut s, mut c, "/v1/templates/${url_encode(id)}/publish", .PublishTemplate)
+            let rev: u64 = 0u64
+            if s.w3.tpl_detail.id == id { rev = s.w3.tpl_detail.revision }
+            if rev == 0u64 {
+                for i in 0..s.templates.len() { if s.templates[i].id == id { rev = s.templates[i].revision; break } }
+            }
+            if rev == 0u64 { rev = 1u64 }
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("revision"); w.u64(rev); w.end_object()
+            api_post_json(mut s, mut c, "/v1/templates/${url_encode(id)}/publish", w.finish(), .PublishTemplate)
         },
 
         .WsName(v) => { s.ws_name_draft = v; c.skip_draw() },
@@ -535,18 +680,35 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
 
         .DeviceCode(v) => { s.device_code = v; s.device_err = ""; c.skip_draw() },
         .DeviceLookup => {
-            let code = s.device_code.trim()
-            if code.is_empty() { s.device_err = "Enter the 8-letter code from your agent."; return }
+            let norm = read_device_code(s.device_code)
+            if norm.is_empty() {
+                s.device_err = "Type the eight letters your agent shows, like BCDF-GHJK."
+                return
+            }
+            s.device_code = norm.clone()
+            s.qa.device_typed = norm.clone()
+            s.qa.device_confirmed = true
+            s.device_done = ""
             s.device_st = .Loading
             s.device_err = ""
+            replace_url(mut s, mut c, "/connect?code=${url_encode(norm)}")
             let w = std.json.Writer.new()
-            w.begin_object(); w.key("userCode"); w.str(code); w.end_object()
+            w.begin_object(); w.key("userCode"); w.str(norm); w.end_object()
             api_post_json(mut s, mut c, "/v1/agent/device/lookup", w.finish(), .DeviceLookup)
         },
         .DeviceDecide(verb) => {
+            if s.qa.device_busy { return }
+            let is_typed = !s.qa.device_typed.is_empty() && s.qa.device_typed == s.device_req.user_code
+            if verb == "approve" && !is_typed && !s.qa.device_confirmed { return }
+            s.qa.device_busy = true; s.device_err = ""
             let w = std.json.Writer.new()
             w.begin_object(); w.key("userCode"); w.str(s.device_req.user_code); w.end_object()
-            api_post_json(mut s, mut c, "/v1/agent/device/${verb}", w.finish(), .DeviceDecide(verb))
+            let url = "/v1/agent/device/${verb}"
+            let req = web.Request.post(url, .Json(w.finish())).with_header("Accept", "application/json")
+            let ws = if verb == "approve" && !s.qa.device_ws.is_empty() { s.qa.device_ws.clone() } else { s.selected_ws.clone() }
+            if !ws.is_empty() { req = req.with_header("X-Nightmail-Workspace", ws) }
+            let id = c.fetch(move req)
+            s.pending.push(PendingReq { id: id.raw(), epoch: s.epoch, kind: .DeviceDecide(verb) })
         },
 
         .DraftA(v) => { s.draft.a = v; c.skip_draw() },
@@ -560,5 +722,6 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .SubmitModal => submit_modal(mut s, mut c),
         .ConfirmDelete => run_confirm_delete(mut s, mut c),
         .W3(wm) => on_w3(mut s, move wm, mut c),
+        .Qa(qm) => on_qa(mut s, move qm, mut c),
     }
 }

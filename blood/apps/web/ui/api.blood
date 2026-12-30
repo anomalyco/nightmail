@@ -76,12 +76,14 @@ pub fn fetch_overview(mut s: State, mut c: web.Cmds<Msg>) {
 }
 
 pub fn fetch_logs(mut s: State, mut c: web.Cmds<Msg>, cursor: str) {
+    sync_logs_compat(mut s)
     let from = url_encode(from_iso(s, s.logs_range))
     let url = "/v1/logs?limit=15&from=${from}"
     if !s.logs_dir.is_empty() { url.push("&direction="); url.push(url_encode(s.logs_dir)) }
     if !s.logs_status.is_empty() { url.push("&status="); url.push(url_encode(s.logs_status)) }
     if !s.logs_stream.is_empty() { url.push("&kind="); url.push(url_encode(s.logs_stream)) }
-    if !s.logs_search.trim().is_empty() { url.push("&search="); url.push(url_encode(s.logs_search.trim())) }
+    let lq = s.logs_search.trim()
+    if lq.len() >= 3u64 { url.push("&search="); url.push(url_encode(lq)); s.qa.logs_applied_q = lq } else { s.qa.logs_applied_q = "" }
     if !cursor.is_empty() { url.push("&cursor="); url.push(url_encode(cursor)) }
     s.logs_st = .Loading
     api_get(mut s, mut c, url, .Logs)
@@ -92,11 +94,11 @@ pub fn fetch_logs(mut s: State, mut c: web.Cmds<Msg>, cursor: str) {
 pub fn fetch_keys(mut s: State, mut c: web.Cmds<Msg>) {
     if s.api_keys.is_empty() { s.keys_st = .Loading }
     api_get(mut s, mut c, "/v1/api-keys", .ApiKeys)
-    api_get(mut s, mut c, "/v1/agent-tokens", .AgentTokens)
+    let at_url = if s.keys_show_inactive { "/v1/agent-tokens?includeInactive=true" } else { "/v1/agent-tokens" }
+    api_get(mut s, mut c, at_url, .AgentTokens)
     api_get(mut s, mut c, "/v1/app-passwords", .AppPasswords)
-    if s.inboxes.is_empty() {
-        api_get(mut s, mut c, "/v1/inboxes?limit=50", .Inboxes)
-    }
+    if s.inboxes.is_empty() { api_get(mut s, mut c, "/v1/inboxes?limit=50", .Inboxes) }
+    if s.addresses.is_empty() { api_get(mut s, mut c, "/v1/inbound/addresses?limit=100", .InboundAddresses) }
     if s.domains.is_empty() {
         api_get(mut s, mut c, "/v1/domains?limit=50&refresh=false", .Domains)
     }
@@ -104,18 +106,44 @@ pub fn fetch_keys(mut s: State, mut c: web.Cmds<Msg>) {
 
 pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
     let r = s.route.clone()
+    if r is .SupportContinue(cid, mid) {
+        if s.me_st is .Ready { fetch_sup_continue(mut s, mut c, cid, mid) }
+        return
+    }
+    if s.signed_out || !(s.me_st is .Ready) { return }
+    if is_staff_route(r) && !s.me.is_staff() { return }
     match r {
-        .Home => {},
+        .Home | .SupportContinue(_, _) => {},
+        .SupportAction(id) => {
+            s.qa.sa_err = ""; s.qa.sa_busy = false; s.qa.sa_unavail = false
+            if !id.starts_with("sac_") || id.len() != 36u64 {
+                s.qa.sa_st = .Failed; s.qa.sa_unavail = true
+            } else {
+                s.qa.sa_st = .Loading
+                api_get(mut s, mut c, "/v1/support-actions/${url_encode(id)}", .Qa(.SupActionGet))
+            }
+        },
         .Onboarding => {
+            start_onboarding_conn(mut s, mut c)
             api_get(mut s, mut c, "/v1/domains?limit=10&refresh=false", .Domains)
+            api_get(mut s, mut c, "/v1/api-keys", .ApiKeys)
         },
         .Connect(code) => {
+            s.device_done = ""; s.qa.device_busy = false
             if !code.is_empty() {
-                s.device_code = code.clone()
-                s.device_st = .Loading
-                let w = std.json.Writer.new()
-                w.begin_object(); w.key("userCode"); w.str(code); w.end_object()
-                api_post_json(mut s, mut c, "/v1/agent/device/lookup", w.finish(), .DeviceLookup)
+                let norm = read_device_code(code)
+                if norm.is_empty() {
+                    s.device_code = code
+                    s.device_st = .Idle
+                    s.device_err = "Type the eight letters your agent shows, like BCDF-GHJK."
+                } else {
+                    s.device_code = norm.clone()
+                    s.qa.device_confirmed = s.qa.device_typed == norm
+                    s.device_st = .Loading; s.device_err = ""
+                    let w = std.json.Writer.new()
+                    w.begin_object(); w.key("userCode"); w.str(norm); w.end_object()
+                    api_post_json(mut s, mut c, "/v1/agent/device/lookup", w.finish(), .DeviceLookup)
+                }
             }
         },
         .Overview => fetch_overview(mut s, mut c),
@@ -124,8 +152,9 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
             s.detail_st = .Loading
             s.detail_err = ""
             s.detail_tab = "preview"
+            s.qa.detail_load_images = false
             if id.starts_with("msg_") {
-                api_get(mut s, mut c, "/v1/inbound/messages/${url_encode(id)}", .EmailDetail(id))
+                api_get(mut s, mut c, "/v1/inbound/messages/${url_encode(id)}?includeHtml=true&includeAuthentication=true", .EmailDetail(id))
             } else {
                 api_get(mut s, mut c, "/v1/emails/${url_encode(id)}/detail", .EmailDetail(id))
             }
@@ -138,12 +167,14 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
         .DomainDetail(id) => {
             s.dom_detail_st = .Loading
             s.dom_hosts = []
+            s.dom_mail_from_draft = ""; s.qa.dom_mf_err = ""; s.qa.dom_host_err = ""
             api_get(mut s, mut c, "/v1/domains/${url_encode(id)}", .DomainDetail(id.clone()))
             api_get(mut s, mut c, "/v1/inbound/domains", .InboundDomains)
             api_get(mut s, mut c, "/v1/inbound/domains/${url_encode(id)}/hosts", .ReceivingHosts(id))
         },
         .ApiKeys | .SmtpImap => fetch_keys(mut s, mut c),
         .Senders => {
+            if !s.me.senders_on || !s.me.can_admin() { return }
             if s.senders.is_empty() { s.senders_st = .Loading }
             api_get(mut s, mut c, "/v1/senders", .Senders)
             if s.domains.is_empty() { api_get(mut s, mut c, "/v1/domains?limit=50&refresh=false", .Domains) }
@@ -157,8 +188,10 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
             api_get(mut s, mut c, "/v1/flows/${url_encode(id)}", .W3(.FlowDetail(id.clone())))
             api_get(mut s, mut c, "/v1/flows/${url_encode(id)}/stats", .W3(.FlowStats))
             api_get(mut s, mut c, "/v1/flows/${url_encode(id)}/enrollments?limit=50", .W3(.FlowEnrollments))
+            api_get(mut s, mut c, "/v1/templates?limit=100", .Qa(.FlowTemplates))
         },
         .FlowReview(fid, rid) => {
+            if !s.me.can_admin() { return }
             s.w3.flow_review_st = .Loading; s.w3.flow_email_html = ""; s.w3.flow_email_text = ""
             api_get(mut s, mut c, "/v1/flows/${url_encode(fid)}/approvals/${url_encode(rid)}", .W3(.FlowReview))
         },
@@ -170,7 +203,7 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
             api_get(mut s, mut c, "/v1/endpoints", .Endpoints)
             api_get(mut s, mut c, "/v1/inbound/webhooks", .InboundWebhooks)
             api_get(mut s, mut c, "/v1/routing/routes", .MailRoutes)
-            api_get(mut s, mut c, "/v1/inbound/threads?limit=50", .W3(.Threads))
+            fetch_threads(mut s, mut c)
             if s.domains.is_empty() { api_get(mut s, mut c, "/v1/domains?limit=50&refresh=false", .Domains) }
         },
         .InboxDetail(id) => {
@@ -178,9 +211,14 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
             if s.inboxes.is_empty() { api_get(mut s, mut c, "/v1/inboxes?limit=50", .Inboxes) }
             api_get(mut s, mut c, "/v1/inboxes/${url_encode(id)}/messages?limit=50", .InboxMessages(id))
         },
-        .RuleNew => { api_get(mut s, mut c, "/v1/rules/recipes", .W3(.Recipes)) },
+        .RuleNew => {
+            api_get(mut s, mut c, "/v1/rules/recipes", .W3(.Recipes))
+            if s.addresses.is_empty() { api_get(mut s, mut c, "/v1/inbound/addresses?limit=100", .InboundAddresses) }
+            if s.endpoints.is_empty() { api_get(mut s, mut c, "/v1/endpoints", .Endpoints) }
+        },
         .RuleDetail(key) => {
             s.rule_key = key.clone(); s.rule_st = .Loading; s.w3.rule_check_msg = ""
+            s.qa.rule_found = true; s.qa.rule_diags = []; s.w3.trace_out = ""
             api_get(mut s, mut c, "/v1/rules", .RuleSource(key))
             api_get(mut s, mut c, "/v1/rules/history", .W3(.RuleHistory))
         },
@@ -189,41 +227,39 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
             api_get(mut s, mut c, "/v1/inbound/threads/${url_encode(id)}", .W3(.ThreadDetail(id)))
         },
         .InboundWebhookDetail(id) => {
+            s.qa.inb_wh_st = .Loading; s.qa.inb_wh = Webhook {}; s.qa.inb_wh_detach_needed = false
+            api_get(mut s, mut c, "/v1/inbound/webhooks/${url_encode(id)}", .Qa(.InbWhDetail))
             api_get(mut s, mut c, "/v1/inbound/webhooks/${url_encode(id)}/deliveries?limit=25", .W3(.InbWhDeliveries))
         },
         .Audience(tab) => {
             s.aud_st = .Loading
             if tab == "lists" { api_get(mut s, mut c, "/v1/lists?limit=100", .Lists) }
-            else if tab == "segments" { api_get(mut s, mut c, "/v1/segments?limit=100", .Segments) }
-            else if tab == "topics" { api_get(mut s, mut c, "/v1/topics", .Topics) }
-            else if tab == "suppressions" { api_get(mut s, mut c, "/v1/suppressions?limit=100", .Suppressions) }
+            else if tab == "segments" { s.w3.seg_preview = ""; api_get(mut s, mut c, "/v1/segments?limit=100", .Segments) }
+            else if tab == "topics" { fetch_topics(mut s, mut c) }
+            else if tab == "suppressions" { s.qa.supp_page = 1u64; s.qa.supp_cursors = []; fetch_suppressions(mut s, mut c, "") }
             else {
-                let u = if s.aud_search.trim().is_empty() {
-                    "/v1/contacts?limit=50"
-                } else {
-                    "/v1/contacts?limit=50&search=${url_encode(s.aud_search.trim())}"
-                }
-                api_get(mut s, mut c, u, .Contacts)
-                if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=50", .Lists) }
+                s.qa.aud_page = 1u64; s.qa.aud_cursors = []
+                fetch_contacts(mut s, mut c, "")
+                if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=100", .Lists) }
             }
         },
         .ContactDetail(id) => {
-            s.w3.contact_name_draft = ""
-            if s.contacts.is_empty() { s.aud_st = .Loading; api_get(mut s, mut c, "/v1/contacts?limit=100", .Contacts) }
-            api_get(mut s, mut c, "/v1/contacts/${url_encode(id)}/consent", .W3(.ConsentEvents))
-            if s.topics.is_empty() { api_get(mut s, mut c, "/v1/topics", .Topics) }
-            if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=50", .Lists) }
+            s.w3.contact_name_draft = ""; s.qa.contact_prop_k = ""; s.qa.contact_prop_v = ""
+            s.qa.contact_st = .Loading; s.qa.contact = ContactDetail {}; s.qa.contact_logs = []
+            s.w3.consent_events = []
+            api_get(mut s, mut c, "/v1/contacts/${url_encode(id)}", .Qa(.ContactDetail(id)))
+            if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=100", .Lists) }
         },
         .ListDetail(id) => {
-            s.w3.list_detail_st = .Loading
-            if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=100", .Lists) }
-            api_get(mut s, mut c, "/v1/lists/${url_encode(id)}/members?limit=100", .W3(.ListMembers))
+            s.w3.list_members = []; s.qa.list_mem_page = 1u64; s.qa.list_mem_cursors = []; s.qa.list_mem_next = ""
+            s.qa.list_mem_search = ""; s.qa.list_mem_status = ""; s.qa.list_mem_add_email = ""
+            if s.lists.is_empty() { s.aud_st = .Loading }
+            api_get(mut s, mut c, "/v1/lists?limit=100", .Lists)
+            fetch_list_members(mut s, mut c, id, "")
         },
         .SegmentDetail(id) => {
-            s.w3.seg_preview = ""
-            for i in 0..s.segments.len() { if s.segments[i].id == id { s.w3.seg_name = s.segments[i].name.clone() } }
-            if s.segments.is_empty() { api_get(mut s, mut c, "/v1/segments?limit=100", .Segments) }
-            api_post_json(mut s, mut c, "/v1/segments/${url_encode(id)}/preview", "{}", .W3(.SegmentPreview))
+            s.qa.seg_st = .Loading; s.qa.seg_err = ""; s.w3.seg_preview = ""; s.w3.seg_name = ""
+            api_get(mut s, mut c, "/v1/segments/${url_encode(id)}", .Qa(.SegmentDetail(id)))
         },
         .Campaigns => {
             if s.campaigns.is_empty() { s.camp_st = .Loading }
@@ -234,29 +270,56 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
                 d: "<p>Hello,</p>\n<p>Write your message here.</p>",
                 e: "Hello,\n\nWrite your message here.",
             }
+            s.w3.camp_from_name = ""; s.w3.camp_preview_text = ""; s.w3.camp_list_id = ""
+            s.w3.camp_seg_id = ""; s.w3.camp_topic_id = ""
+            s.qa.camp_reply_to = ""; s.qa.camp_tracking = true; s.qa.camp_defaults_raw = ""
+            s.qa.camp_attachments_raw = ""; s.qa.camp_unsub_url = ""; s.qa.camp_region = ""
+            s.qa.camp_has_region_pinned = false; s.qa.camp_required_notice = false
+            s.qa.camp_audience_extra_raw = ""; s.qa.camp_preview_html = ""
+            let (_p, qs) = split_path_query(s.raw_url)
+            if web.query(qs, "newsletter") is .Some(nlid) {
+                s.w3.camp_list_id = nlid.clone()
+                if s.qa.nl.id == nlid { s.draft.b = s.qa.nl.from_addr.clone(); s.w3.camp_from_name = s.qa.nl.from_name.clone() }
+            }
             s.camp_tab = "edit"
             if s.domains.is_empty() { api_get(mut s, mut c, "/v1/domains?limit=50&refresh=false", .Domains) }
-            if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=50", .Lists) }
+            if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=100", .Lists) }
+            if s.segments.is_empty() { api_get(mut s, mut c, "/v1/segments?limit=100", .Segments) }
+            if s.topics.is_empty() { api_get(mut s, mut c, "/v1/topics", .Topics) }
         },
         .CampaignEdit(id) | .CampaignReview(id) => {
-            s.camp_detail_st = .Loading; s.w3.camp_confirm_send = false; s.w3.camp_audience_count = ""
-            api_get(mut s, mut c, "/v1/campaigns/${url_encode(id)}", .CampaignDetail(id.clone()))
-            api_get(mut s, mut c, "/v1/campaigns/${url_encode(id)}/stats", .W3(.CampStats))
-            if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=50", .Lists) }
-            if s.segments.is_empty() { api_get(mut s, mut c, "/v1/segments?limit=50", .Segments) }
+            s.camp_detail_st = .Loading; s.camp_detail = Campaign {}; s.camp_tab = "edit"
+            s.w3.camp_confirm_send = false; s.w3.camp_audience_count = ""
+            s.qa.camp_readiness = CampReadiness {}; s.qa.camp_preview_html = ""
+            s.qa.camp_delivery_total = 0u64; s.qa.camp_delivery_expanded = 0u64
+            api_get(mut s, mut c, "/v1/campaigns/${url_encode(id)}", .CampaignDetail(id))
+            if s.lists.is_empty() { api_get(mut s, mut c, "/v1/lists?limit=100", .Lists) }
+            if s.segments.is_empty() { api_get(mut s, mut c, "/v1/segments?limit=100", .Segments) }
             if s.topics.is_empty() { api_get(mut s, mut c, "/v1/topics", .Topics) }
         },
         .TemplateEdit(id) => {
-            s.w3.tpl_st = .Loading; s.w3.tpl_tab = "edit"
+            s.w3.tpl_st = .Loading; s.w3.tpl_detail = TemplateDetail {}; s.w3.tpl_tab = "edit"
+            s.qa.tpl_reply_to = ""; s.qa.tpl_preview_html = ""
             api_get(mut s, mut c, "/v1/templates/${url_encode(id)}", .W3(.TplDetail))
         },
         .Templates => {
             s.camp_st = .Loading
-            api_get(mut s, mut c, "/v1/templates?limit=50", .Templates)
+            fetch_templates(mut s, mut c)
         },
-        .Newsletters | .NewsletterDetail(_) => {
-            s.camp_st = .Loading
-            api_get(mut s, mut c, "/v1/newsletters", .Newsletters)
+        .Newsletters => {
+            if !s.me.can_admin() { return }
+            s.camp_st = .Loading; s.qa.nl_page = 1u64; s.qa.nl_cursors = []
+            fetch_newsletters(mut s, mut c, "")
+        },
+        .NewsletterNew => {
+            if !s.me.can_admin() { return }
+            s.draft = FormDraft {}
+        },
+        .NewsletterDetail(id) => {
+            if !s.me.can_admin() { return }
+            s.qa.nl_st = .Loading; s.qa.nl = NewsletterDetail {}; s.qa.nl_issues = []
+            api_get(mut s, mut c, "/v1/newsletters/${url_encode(id)}", .Qa(.NewsletterDetail(id.clone())))
+            api_get(mut s, mut c, "/v1/campaigns?listId=${url_encode(id)}&archived=false&limit=50", .Qa(.NewsletterIssues))
         },
         .Settings(sec) => {
             if sec == "members" {
@@ -295,13 +358,13 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
         .Support => fetch_support_list(mut s, mut c, false),
         .Feedback => fetch_support_list(mut s, mut c, true),
         .SupportDetail(id) | .FeedbackDetail(id) => {
-            s.w3.sup_detail_st = .Loading
+            s.w3.sup_detail_st = .Loading; s.w3.sup_reply = ""; s.w3.sup_note_mode = false
             api_get(mut s, mut c, "/v1/operator/support-inbox/${url_encode(id)}", .W3(.SupDetail))
         },
         .Operator(view) => {
             s.op_st = .Loading
             if view == "health" { api_get(mut s, mut c, "/v1/operator/health", .W3(.OpHealth)) }
-            else if view == "signups" {
+            else if view == "signups" || view == "waitlist" {
                 api_get(mut s, mut c, "/v1/operator/signups", .W3(.OpSignups))
                 api_get(mut s, mut c, "/v1/operator/waitlist?limit=100", .W3(.OpWaitlist))
             } else if view == "abuse" {
@@ -317,7 +380,7 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
             api_get(mut s, mut c, "/v1/operator/workspaces/${url_encode(id)}/timeline?limit=30", .W3(.OpWsTimeline))
         },
         .OpCluster(id) => {
-            s.w3.op_cluster_raw = ""
+            s.w3.op_cluster_raw = ""; s.qa.cluster_st = .Loading; s.qa.cluster = ClusterDetail {}
             api_get(mut s, mut c, "/v1/operator/abuse/clusters/${url_encode(id)}", .W3(.OpAbuseCluster))
         },
         .Glass => {

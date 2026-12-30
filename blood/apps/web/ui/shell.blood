@@ -114,7 +114,7 @@ priv fn draw_sidebar(s: State, mut v: web.View<Msg>) {
                 let is_c = (s.route is .Campaigns) || (s.route is .CampaignNew) || (s.route is .CampaignEdit(_)) || (s.route is .CampaignReview(_))
                 nav_row(mut v, "/campaigns", "Campaigns", "", is_c, false)
                 nav_row(mut v, "/campaigns/templates", "Templates", "", (s.route is .Templates) || (s.route is .TemplateEdit(_)), false)
-                nav_row(mut v, "/newsletters", "Newsletters", "", (s.route is .Newsletters) || (s.route is .NewsletterDetail(_)), false)
+                nav_row(mut v, "/newsletters", "Newsletters", "", (s.route is .Newsletters) || (s.route is .NewsletterNew) || (s.route is .NewsletterDetail(_)), false)
                 nav_row(mut v, "/audience", "Audience", "", (s.route is .Audience(_)) || (s.route is .ContactDetail(_)) || (s.route is .ListDetail(_)) || (s.route is .SegmentDetail(_)), false)
                 if show_senders {
                     nav_row(mut v, "/senders", "Senders", "", s.route is .Senders, locked)
@@ -134,16 +134,16 @@ priv fn draw_sidebar(s: State, mut v: web.View<Msg>) {
                 nav_row(mut v, "/settings/webhooks", "Webhooks", "", sec == "webhooks" || (s.route is .WebhookDetail(_)), locked)
                 nav_row(mut v, "/settings/activity", "Activity", "", sec == "activity", locked)
                 nav_row(mut v, "/settings/billing", "Billing", "", sec == "billing", false)
-                nav_row(mut v, "/settings/account", "Account", "", sec == "account", false)
+                nav_row(mut v, "/settings/account", "Account", "", sec == "account" || (s.route is .McpApproval(_)), false)
             }
             // Staff items append at the bottom so rows above never shift when /v1/me resolves.
             if s.me_st is .Ready && s.me.is_staff() {
-                nav_row(mut v, "/support", "Support", "life-buoy", s.route is .Support, false)
+                nav_row(mut v, "/support", "Support", "life-buoy", (s.route is .Support) || (s.route is .SupportDetail(_)), false)
                 nav_group(s, mut v, "operator", "Operator", "shield-check") { v =>
                     let ov = match s.route { .Operator(x) => x.clone(), _ => "" }
                     nav_row(mut v, "/operator", "Review queue", "", ov == "queue", false)
                     nav_row(mut v, "/operator?view=health", "Health", "", ov == "health", false)
-                    nav_row(mut v, "/operator?view=signups", "Sign-ups", "", ov == "signups", false)
+                    nav_row(mut v, "/operator?view=signups", "Sign-ups", "", ov == "signups" || ov == "waitlist", false)
                     nav_row(mut v, "/operator?view=abuse", "Abuse", "", ov == "abuse", false)
                     nav_row(mut v, "/operator?view=actions", "Actions", "", ov == "actions", false)
                     nav_row(mut v, "/operator/feedback", "Feedback", "", (s.route is .Feedback) || (s.route is .FeedbackDetail(_)), false)

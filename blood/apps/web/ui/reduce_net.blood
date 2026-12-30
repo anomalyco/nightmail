@@ -30,20 +30,30 @@ pub fn handle_http(mut s: State, raw_id: u64, move res: Result<web.Response, web
 priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<Msg>) {
     match move kind {
         .Me => {
+            let _ = apply_pending_url_now(mut s)
             s.me = decode_identity(body)
             s.me_st = .Ready
             s.signed_out = false
             s.selected_ws = s.me.workspace_id.clone()
             if s.onb_to.is_empty() { s.onb_to = s.me.email.clone() }
+            let first = !s.qa.boot_fetched
+            s.qa.boot_fetched = true
             // Self-hosted "/" opens Overview; hosted workspace without a connection opens onboarding.
             if s.route is .Home && !s.me.multi_tenant {
                 c.navigate("/overview", replace: true)
+                return
             } else if s.me.multi_tenant && !s.me.has_connection && !s.onb_skipped && !is_solo_route(s.route) {
+                start_onboarding_conn(mut s, mut c)
                 c.navigate("/onboarding", replace: true)
+                return
             }
-            if (s.route is .Onboarding) && s.me.multi_tenant && !s.me.has_connection && !s.onb_conn_started {
-                s.onb_conn_started = true
-                api_post_json(mut s, mut c, "/v1/connection", "{\"kind\":\"shared\"}", .StartConnection)
+            if s.route is .Onboarding { start_onboarding_conn(mut s, mut c) }
+            if first {
+                if !is_solo_route(s.route) {
+                    s.score_st = .Loading
+                    api_get(mut s, mut c, "/v1/sender-score", .SenderScore)
+                }
+                fetch_route(mut s, mut c)
             }
         },
         .StartConnection => {
@@ -70,6 +80,7 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
             let (rows, nxt) = decode_logs(body)
             s.logs = move rows
             s.logs_next = nxt
+            s.qa.logs_gen += 1u64
             s.logs_st = .Ready
             s.logs_err = ""
         },
@@ -103,13 +114,20 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
             let d = decode_domain_obj(std.json.Cursor.new(body))
             s.draft.busy = false
             s.modal = .None
+            if !s.qa.dom_replace_old_id.is_empty() {
+                let old = s.qa.dom_replace_old_id.clone()
+                s.qa.dom_replace_old_id = ""
+                api_delete(mut s, mut c, "/v1/domains/${url_encode(old)}", .DeleteDomain(old))
+            }
             s.push_toast("Added ${d.name}.", false)
             if !d.id.is_empty() { c.navigate("/domains/${url_encode(d.id)}") }
             else { fetch_route(mut s, mut c) }
         },
-        .VerifyDomain(id) => {
+        .VerifyDomain(_id) => {
+            // POST /verify returns fresh dns[].publicDns, dnsHost, and dnsIssue directly.
+            let d = decode_domain_obj(std.json.Cursor.new(body))
+            if !d.id.is_empty() { s.dom_detail = move d; s.dom_detail_st = .Ready }
             s.push_toast("DNS check finished.", false)
-            api_get(mut s, mut c, "/v1/domains/${url_encode(id)}", .DomainDetail(id))
         },
         .DeleteDomain(_) => {
             s.push_toast("Domain deleted.", false)
@@ -145,13 +163,15 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
             let cur = std.json.Cursor.new(body)
             let sec = j_str(cur, "secret")
             let nm = j_str_or(cur, "name", "API key")
+            let is_snd = s.qa.last_key_kind.starts_with("sender:") || !j_str(cur, "senderId").is_empty()
+            s.qa.last_key_kind = ""
             s.draft.busy = false
             s.modal = .Secret(SecretBanner {
-                title: "API key created",
+                title: if is_snd { "Key created" } else { "API key created" },
                 note: "Copy ${nm} now. It won't be shown again.",
                 secret: sec,
-                extra_label: if s.me.smtp_host.is_empty() { "" } else { "SMTP username" },
-                extra_value: if s.me.smtp_host.is_empty() { "" } else { "apikey" },
+                extra_label: if is_snd || s.me.smtp_host.is_empty() { "" } else { "SMTP username" },
+                extra_value: if is_snd || s.me.smtp_host.is_empty() { "" } else { "apikey" },
             })
             fetch_keys(mut s, mut c)
         },
@@ -187,6 +207,7 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
             s.onb_sent_id = j_str_or(cur, "id", "sent")
             s.onb_busy = false
             s.onb_step = 1u8
+            replace_url(mut s, mut c, "/onboarding?step=1")
             s.push_toast("Test email queued.", false)
         },
         .OnbCreateKey => {
@@ -195,11 +216,9 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
             s.onb_busy = false
         },
         .Senders => { s.senders = decode_senders(body); s.senders_st = .Ready },
-        .CreateSender | .UpdateSender | .DeleteSender => {
-            s.draft.busy = false; s.modal = .None
-            s.push_toast("Senders updated.", false)
-            api_get(mut s, mut c, "/v1/senders", .Senders)
-        },
+        .CreateSender => { s.draft.busy = false; s.modal = .None; s.push_toast("Sender created.", false); api_get(mut s, mut c, "/v1/senders", .Senders) },
+        .UpdateSender => { s.draft.busy = false; s.modal = .None; s.push_toast("Sender saved.", false); api_get(mut s, mut c, "/v1/senders", .Senders) },
+        .DeleteSender => { s.draft.busy = false; s.modal = .None; s.push_toast("Sender deleted.", false); api_get(mut s, mut c, "/v1/senders", .Senders) },
         .InboundOverview => { s.rules = decode_rules_from_overview(body); s.inbound_st = .Ready },
         .InboundAddresses => { s.addresses = decode_inbound_addresses(body); s.inbound_st = .Ready },
         .Inboxes => { s.inboxes = decode_inboxes(body) },
@@ -211,36 +230,81 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
         .Endpoints => { s.endpoints = decode_endpoints(body) },
         .InboundWebhooks => { s.inbound_webhooks = decode_webhooks(body) },
         .MailRoutes => { s.mail_routes = decode_mail_routes(body) },
-        .RuleSource(key) => { s.rule_source = decode_rule_source(body, key); s.rule_st = .Ready },
-        .SaveRule(_) => { s.push_toast("Rule saved.", false) },
-        .CreateAddress | .DeleteAddress | .CreateInbox | .DeleteInbox
+        .RuleSource(key) => {
+            let (found, src, en, rec, cfg) = decode_rule_entry(body, key)
+            s.qa.rule_found = found; s.qa.rule_enabled = en; s.qa.rule_recipe_raw = rec
+            s.qa.rule_orig_source = src.clone(); s.qa.rule_config_raw = cfg
+            s.rule_source = src; s.rule_st = .Ready
+        },
+        .SaveRule(key) => {
+            s.push_toast("Rule saved.", false)
+            api_get(mut s, mut c, "/v1/rules", .RuleSource(key))
+            api_get(mut s, mut c, "/v1/rules/history", .W3(.RuleHistory))
+        },
+        .DeleteAddress => {
+            s.draft.busy = false; s.modal = .None; s.push_toast("Address deleted.", false)
+            if s.route is .AddressDetail(_) { c.navigate("/receiving") } else { fetch_route(mut s, mut c) }
+        },
+        .DeleteInbox => {
+            s.draft.busy = false; s.modal = .None; s.push_toast("Inbox deleted.", false)
+            if s.route is .InboxDetail(_) { c.navigate("/receiving?tab=inboxes") } else { fetch_route(mut s, mut c) }
+        },
+        .CreateAddress | .CreateInbox
         | .CreateRoute | .DeleteRoute | .CreateEndpoint | .DeleteEndpoint => {
             s.draft.busy = false; s.modal = .None
             s.push_toast("Mail routing updated.", false)
             fetch_route(mut s, mut c)
         },
-        .Contacts => { let (rows, _n) = decode_contacts(body); s.contacts = move rows; s.aud_st = .Ready },
-        .CreateContact | .DeleteContact | .UpdateConsent(_) => {
-            s.draft.busy = false; s.modal = .None
-            s.push_toast("Contacts updated.", false)
-            api_get(mut s, mut c, "/v1/contacts?limit=50", .Contacts)
+        .Contacts => { let (rows, nxt) = decode_contacts(body); s.contacts = move rows; s.qa.aud_next = nxt; s.aud_st = .Ready },
+        .CreateContact => {
+            s.draft.busy = false; s.modal = .None; s.push_toast("Contact added.", false)
+            fetch_contacts(mut s, mut c, "")
+        },
+        .DeleteContact => {
+            s.draft.busy = false; s.modal = .None; s.push_toast("Contact deleted.", false)
+            if s.route is .ContactDetail(_) { s.qa.contact = ContactDetail {}; c.navigate("/audience") }
+            else { fetch_contacts(mut s, mut c, "") }
+        },
+        .UpdateConsent(cid) => {
+            s.draft.busy = false; s.modal = .None; s.push_toast("Consent updated.", false)
+            if s.route is .ContactDetail(_) {
+                api_get(mut s, mut c, "/v1/contacts/${url_encode(cid)}", .Qa(.ContactDetail(cid)))
+            } else { fetch_contacts(mut s, mut c, "") }
         },
         .ImportCsvPreview => {
             let cur = std.json.Cursor.new(body)
             s.draft.busy = false
             s.draft.import_id = j_str(cur, "id")
-            let rows = j_u64(cur, "totalRows")
-            s.draft.import_summary = if rows > 0u64 { "Ready to import ${rows} rows." } else { "Preview ready. Confirm to import." }
+            let rows = j_arr_len(cur, "rows")
+            let errs = j_arr_len(cur, "errors")
+            let risky = if j_obj(cur, "risky") is .Some(rk) { j_u64(rk, "total") } else { 0u64 }
+            let sum = "${fmt_u64(rows)} valid"
+            if errs > 0u64 { sum.push(" · ${fmt_u64(errs)} errors") }
+            if risky > 0u64 { sum.push(" · ${fmt_u64(risky)} risky") }
+            s.draft.import_summary = if rows > 0u64 { "Ready to import: ${sum}." } else { "No valid rows to import (${sum})." }
+            if rows == 0u64 { s.draft.import_id = "" }
         },
         .ImportCsvCommit => {
+            let cur = std.json.Cursor.new(body)
+            let imp = j_u64(cur, "imported")
+            let errs = j_arr_len(cur, "errors")
             s.draft.busy = false; s.modal = .None
-            s.push_toast("CSV import started.", false)
-            api_get(mut s, mut c, "/v1/contacts?limit=50", .Contacts)
+            let msg = if errs > 0u64 { "Imported ${fmt_u64(imp)} contacts (${fmt_u64(errs)} errors)." } else { "Imported ${fmt_u64(imp)} contacts." }
+            s.push_toast(msg, false)
+            if s.route is .ListDetail(lid) {
+                fetch_list_members(mut s, mut c, lid.clone(), "")
+                api_get(mut s, mut c, "/v1/lists?limit=100", .Lists)
+            } else { fetch_contacts(mut s, mut c, "") }
         },
         .Lists => { s.lists = decode_lists(body); s.aud_st = .Ready },
-        .CreateList | .DeleteList => {
-            s.draft.busy = false; s.modal = .None; s.push_toast("Lists updated.", false)
+        .CreateList => {
+            s.draft.busy = false; s.modal = .None; s.push_toast("List created.", false)
             api_get(mut s, mut c, "/v1/lists?limit=100", .Lists)
+        },
+        .DeleteList => {
+            s.draft.busy = false; s.modal = .None; s.w3.list_members = []; s.push_toast("List deleted.", false)
+            if s.route is .ListDetail(_) { c.navigate("/audience/lists") }
+            else { api_get(mut s, mut c, "/v1/lists?limit=100", .Lists) }
         },
         .Segments => {
             s.segments = decode_segments(body); s.aud_st = .Ready
@@ -257,12 +321,16 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
         .Topics => { s.topics = decode_topics(body); s.aud_st = .Ready },
         .CreateTopic => {
             s.draft.busy = false; s.modal = .None; s.push_toast("Topic created.", false)
-            api_get(mut s, mut c, "/v1/topics", .Topics)
+            fetch_topics(mut s, mut c)
         },
-        .Suppressions => { s.suppressions = decode_suppressions(body); s.aud_st = .Ready },
+        .Suppressions => {
+            s.suppressions = decode_suppressions(body)
+            s.qa.supp_next = j_str(std.json.Cursor.new(body), "nextCursor")
+            s.aud_st = .Ready
+        },
         .AddSuppression | .RemoveSuppression => {
             s.draft.busy = false; s.modal = .None; s.push_toast("Suppressions updated.", false)
-            api_get(mut s, mut c, "/v1/suppressions?limit=100", .Suppressions)
+            fetch_suppressions(mut s, mut c, "")
         },
         .Campaigns => { s.campaigns = decode_campaigns(body); s.camp_st = .Ready },
         .CampaignDetail(_) => {
@@ -280,17 +348,42 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
             s.w3.camp_list_id = ""
             s.w3.camp_seg_id = ""
             s.w3.camp_topic_id = ""
+            s.qa.camp_reply_to = ""; s.qa.camp_tracking = true; s.qa.camp_defaults_raw = ""
+            s.qa.camp_attachments_raw = ""; s.qa.camp_unsub_url = ""; s.qa.camp_region = ""
+            s.qa.camp_has_region_pinned = false; s.qa.camp_region_pinned = false
+            s.qa.camp_required_notice = false; s.qa.camp_audience_extra_raw = ""
             if j_obj(cur, "draft") is .Some(dr) {
                 s.w3.camp_from_name = j_str(dr, "fromName")
                 s.w3.camp_preview_text = j_str(dr, "previewText")
                 s.w3.camp_topic_id = j_str(dr, "topicId")
+                s.qa.camp_reply_to = std.text.join(j_strs(dr, "replyTo"), ", ")
+                s.qa.camp_tracking = j_bool_or(dr, "tracking", true)
+                s.qa.camp_defaults_raw = j_raw(dr, "defaults")
+                s.qa.camp_attachments_raw = j_raw(dr, "attachments")
+                s.qa.camp_unsub_url = j_str(dr, "unsubscribePageUrl")
+                s.qa.camp_region = j_str(dr, "region")
+                s.qa.camp_has_region_pinned = j_has_key(dr, "regionPinned")
+                s.qa.camp_region_pinned = j_bool(dr, "regionPinned")
+                s.qa.camp_required_notice = j_bool(dr, "requiredNotice")
                 if j_obj(dr, "audience") is .Some(au) {
                     s.w3.camp_list_id = j_str(au, "listId")
                     s.w3.camp_seg_id = j_str(au, "segmentId")
+                    s.qa.camp_audience_extra_raw = j_raw(dr, "audience")
                 }
             }
-            if !s.w3.camp_list_id.is_empty() && !cid.is_empty() {
-                api_get(mut s, mut c, "/v1/campaigns/${url_encode(cid)}/audience", .W3(.CampAudience))
+            if j_obj(cur, "delivery") is .Some(dl) {
+                s.qa.camp_delivery_total = j_u64(dl, "total")
+                s.qa.camp_delivery_expanded = j_u64(dl, "expanded")
+            }
+            if !cid.is_empty() {
+                api_get(mut s, mut c, "/v1/campaigns/${url_encode(cid)}/stats", .W3(.CampStats))
+                if !s.w3.camp_list_id.is_empty() {
+                    let au_url = if s.route is .CampaignReview(_) { "/v1/campaigns/${url_encode(cid)}/audience?readiness=true" } else { "/v1/campaigns/${url_encode(cid)}/audience" }
+                    api_get(mut s, mut c, au_url, .W3(.CampAudience))
+                }
+                if (s.route is .CampaignReview(_)) && !cp.html.trim().is_empty() {
+                    api_get(mut s, mut c, "/v1/campaigns/${url_encode(cid)}/preview", .Qa(.CampPreview))
+                }
             }
             s.camp_detail = move cp
             s.camp_detail_st = .Ready
@@ -311,14 +404,33 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
             fetch_route(mut s, mut c)
         },
         .Templates => { s.templates = decode_templates(body); s.camp_st = .Ready },
-        .CreateTemplate | .PublishTemplate | .DeleteTemplate => {
-            s.draft.busy = false; s.modal = .None; s.push_toast("Templates updated.", false)
-            api_get(mut s, mut c, "/v1/templates?limit=50", .Templates)
+        .CreateTemplate => {
+            s.draft.busy = false; s.modal = .None; s.push_toast("Template created.", false)
+            fetch_templates(mut s, mut c)
         },
-        .Newsletters => { s.newsletters = decode_newsletters(body); s.camp_st = .Ready },
-        .CreateNewsletter | .DeleteNewsletter => {
-            s.draft.busy = false; s.modal = .None; s.push_toast("Newsletters updated.", false)
-            api_get(mut s, mut c, "/v1/newsletters", .Newsletters)
+        .PublishTemplate => {
+            s.draft.busy = false; s.modal = .None; s.push_toast("Template published.", false)
+            fetch_templates(mut s, mut c)
+            if s.route is .TemplateEdit(tid) { api_get(mut s, mut c, "/v1/templates/${url_encode(tid)}", .W3(.TplDetail)) }
+        },
+        .DeleteTemplate => {
+            s.draft.busy = false; s.modal = .None; s.push_toast("Template deleted.", false)
+            if s.route is .TemplateEdit(_) { c.navigate("/campaigns/templates") } else { fetch_templates(mut s, mut c) }
+        },
+        .Newsletters => {
+            s.newsletters = decode_newsletters(body)
+            s.qa.nl_next = j_str(std.json.Cursor.new(body), "nextCursor")
+            s.camp_st = .Ready
+        },
+        .CreateNewsletter => {
+            let nid = j_str(std.json.Cursor.new(body), "id")
+            s.draft.busy = false; s.modal = .None; s.push_toast("Newsletter created.", false)
+            if (s.route is .NewsletterNew) && !nid.is_empty() { c.navigate("/newsletters/${url_encode(nid)}") }
+            else { fetch_newsletters(mut s, mut c, "") }
+        },
+        .DeleteNewsletter => {
+            s.draft.busy = false; s.modal = .None; s.push_toast("Newsletter removed.", false)
+            if s.route is .NewsletterDetail(_) { c.navigate("/newsletters") } else { fetch_newsletters(mut s, mut c, "") }
         },
         .Flows => { s.flows = decode_flows(body); s.flows_st = .Ready },
         .WsSettings => {
@@ -375,7 +487,7 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
         },
         .DeleteWebhook => {
             s.push_toast("Webhook deleted.", false)
-            api_get(mut s, mut c, "/v1/webhooks", .Webhooks)
+            if s.route is .WebhookDetail(_) { c.navigate("/settings/webhooks") } else { api_get(mut s, mut c, "/v1/webhooks", .Webhooks) }
         },
         .Billing => {
             s.billing = decode_billing(body); s.billing_st = .Ready
@@ -389,9 +501,23 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
         .OpHealth => { s.op_health_raw = std.text.from_utf8_lossy(body); s.op_st = .Ready },
         .Glass => { s.glass = decode_glass(body); s.glass_st = .Ready },
         .SupportInbox => { s.support_convs = decode_support_inbox(body); s.support_st = .Ready },
-        .DeviceLookup => { s.device_req = decode_device_req(body); s.device_st = .Ready },
-        .DeviceDecide(verb) => { s.device_done = if verb == "approve" { "approved" } else { "denied" } },
+        .DeviceLookup => {
+            let dr = decode_device_req(body)
+            s.qa.device_confirmed = !s.qa.device_typed.is_empty() && s.qa.device_typed == dr.user_code
+            let pick = ""
+            for i in 0..s.me.workspaces.len() {
+                let ws = s.me.workspaces[i]
+                if ws.role != "owner" && ws.role != "admin" { continue }
+                if !dr.suggested_ws_id.is_empty() && ws.id == dr.suggested_ws_id { pick = ws.id.clone(); break }
+                if ws.id == s.me.workspace_id && pick.is_empty() { pick = ws.id.clone() }
+                if pick.is_empty() { pick = ws.id.clone() }
+            }
+            s.qa.device_ws = pick
+            s.device_req = move dr; s.device_st = .Ready
+        },
+        .DeviceDecide(verb) => { s.qa.device_busy = false; s.device_done = if verb == "approve" { "approved" } else { "denied" } },
         .W3(wk) => handle_w3_ok(mut s, move wk, body, mut c),
+        .Qa(qk) => handle_qa_ok(mut s, move qk, body, mut c),
     }
 }
 
@@ -401,8 +527,13 @@ priv fn handle_err(mut s: State, move kind: ReqKind, err: web.NetError) {
     let msg = api_error_text(err)
     match move kind {
         .Me => {
-            if is_401 { s.signed_out = true; s.me_st = .Ready }
-            else { s.me_st = .Failed; s.me_err = msg }
+            let _ = apply_pending_url_now(mut s)
+            if is_401 {
+                s.signed_out = true; s.me_st = .Ready
+                if s.route is .SupportContinue(cid, mid) {
+                    s.qa.sc_state = if cid.starts_with("conv_") && cid.len() == 31u64 && mid.starts_with("msg_") && mid.len() == 36u64 { "signin" } else { "invalid" }
+                }
+            } else { s.me_st = .Failed; s.me_err = msg }
         },
         .SignInLink => { s.me_err = msg },
         .SenderScore => { s.score_st = .Failed },
@@ -429,17 +560,23 @@ priv fn handle_err(mut s: State, move kind: ReqKind, err: web.NetError) {
         .OpWorkspaces | .OpHealth => { s.op_st = .Failed },
         .Glass => { s.glass_st = .Failed },
         .SupportInbox => { s.support_st = .Failed; s.support_err = msg },
-        .DeviceLookup | .DeviceDecide(_) => { s.device_st = .Failed; s.device_err = msg },
+        .DeviceLookup => {
+            let is_404 = match err { .Status(code, _) => code == 404u16, _ => false }
+            s.device_st = .Failed
+            s.device_err = if is_404 { "No agent is waiting with that code. Check it, or start again in your agent." } else { msg }
+        },
+        .DeviceDecide(_) => { s.qa.device_busy = false; s.device_err = msg },
         .CreateDomain | .CreateApiKey | .CreateAgentToken | .CreateAppPassword
         | .CreateSender | .UpdateSender | .CreateAddress | .CreateInbox | .CreateRoute
         | .CreateEndpoint | .CreateContact | .ImportCsvPreview | .ImportCsvCommit
         | .CreateList | .CreateSegment | .CreateTopic | .AddSuppression
         | .CreateTemplate | .CreateNewsletter | .InviteMember | .CreateWebhook
-        | .CreateCampaign | .UpdateCampaign(_) => {
+        | .CreateCampaign | .UpdateCampaign(_) | .UpdateConsent(_) => {
             s.draft.busy = false
             if s.modal is .None { s.push_toast(msg, true) } else { s.draft.error = msg }
         },
-        .W3(wk) => { if !is_401 { handle_w3_err(mut s, move wk, msg) } },
+        .W3(wk) => { if !is_401 { handle_w3_err(mut s, move wk, err, msg) } },
+        .Qa(qk) => handle_qa_err(mut s, move qk, err, msg),
         _ => { if !is_401 { s.push_toast(msg, true) } },
     }
 }

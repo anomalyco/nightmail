@@ -2,6 +2,7 @@
 namespace nm.ui
 
 pub fn draw_senders(s: State, mut v: web.View<Msg>) {
+    if (s.me_st is .Ready) && !s.me.senders_on { draw_not_found(mut v); return }
     if (s.me_st is .Ready) && !s.me.can_admin() { admin_only(mut v, "Senders"); return }
     page_header(mut v, "Senders") { v =>
         btn(mut v, "add-snd", "Create sender", .OpenModal(.CreateSender), "ui-btn--primary")
@@ -10,7 +11,13 @@ pub fn draw_senders(s: State, mut v: web.View<Msg>) {
         table_skeleton(mut v, [("Sender", ""), ("Status", "110px"), ("Daily limit", "130px"), ("Domains", ""), ("", "44px")], 4u64, true)
         return
     }
-    if s.senders.is_empty() {
+    if s.senders_st is .Failed {
+        error_state(mut v, "Could not load senders.")
+        return
+    }
+    let children: Vec<Sender> = []
+    for i in 0..s.senders.len() { if !s.senders[i].parent_id.is_empty() { children.push(s.senders[i].clone()) } }
+    if children.is_empty() {
         v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No senders yet", "Create child senders to isolate customer domains and daily caps.") }
         return
     }
@@ -26,8 +33,8 @@ pub fn draw_senders(s: State, mut v: web.View<Msg>) {
                 }
             }
             v.el("tbody") { v =>
-                for i in 0..s.senders.len() {
-                    let sn = s.senders[i]
+                for i in 0..children.len() {
+                    let sn = children[i]
                     let sid = sn.id.clone()
                     let snm = sn.name.clone()
                     let is_root = sn.parent_id.is_empty()
@@ -59,7 +66,7 @@ pub fn draw_senders(s: State, mut v: web.View<Msg>) {
                             if !is_root {
                                 row_menu(mut v, s.open_menu, "sn:${sid}", "Sender actions") { v =>
                                     menu_item(mut v, "snk-${sid}", "key-round", "Create sender key", .OpenModal(.CreateKey("sender:${sid}")))
-                                    menu_item(mut v, "sne-${sid}", "pencil", "Edit limit", .OpenModal(.EditSender(sid.clone())))
+                                    menu_item(mut v, "sne-${sid}", "pencil", "Edit", .OpenModal(.EditSender(sid.clone())))
                                     menu_item(mut v, "snp-${sid}", if paused { "play" } else { "pause" },
                                         if paused { "Resume" } else { "Pause" },
                                         .ToggleSenderStatus(sid.clone(), if paused { "active" } else { "paused" }))

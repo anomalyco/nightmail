@@ -4,8 +4,23 @@
 /// Account (+ connected MCP agents, create workspace), and `/settings/mcp/:id`.
 namespace nm.ui
 
-pub fn draw_settings(s: State, sec: str, mut v: web.View<Msg>) {
+priv fn settings_frame(sec: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
+    let cur_href = if sec == "members" { "/settings/members" }
+        else if sec == "sending" { "/settings/sending" }
+        else if sec == "webhooks" { "/settings/webhooks" }
+        else if sec == "activity" { "/settings/activity" }
+        else if sec == "billing" { "/settings/billing" }
+        else if sec == "account" { "/settings/account" }
+        else { "/settings" }
     v.div(class: "settings-layout") { v =>
+        v.div(class: "subnav-picker") { v =>
+            select_box(mut v, "set-pick", "Settings sections", cur_href, [
+                ("/settings", "General"), ("/settings/members", "Members"),
+                ("/settings/sending", "Sending"), ("/settings/webhooks", "Webhooks"),
+                ("/settings/activity", "Activity"), ("/settings/billing", "Billing"),
+                ("/settings/account", "Account"),
+            ], "100%") { href => .Go(href.clone()) }
+        }
         v.nav(class: "subnav", label: "Settings sections") { v =>
             sub_link(mut v, "/settings", "General", sec == "general" || sec.is_empty(), 0u64)
             sub_link(mut v, "/settings/members", "Members", sec == "members", 0u64)
@@ -15,15 +30,20 @@ pub fn draw_settings(s: State, sec: str, mut v: web.View<Msg>) {
             sub_link(mut v, "/settings/billing", "Billing", sec == "billing", 0u64)
             sub_link(mut v, "/settings/account", "Account", sec == "account", 0u64)
         }
-        v.div(class: "settings-col stack stack--lg") { v =>
-            if sec == "members" { draw_members(s, mut v) }
-            else if sec == "sending" { draw_sending(s, mut v) }
-            else if sec == "webhooks" { draw_webhooks(s, mut v) }
-            else if sec == "activity" { draw_activity(s, mut v) }
-            else if sec == "billing" { draw_billing(s, mut v) }
-            else if sec == "account" { draw_account(s, mut v) }
-            else { draw_general(s, mut v) }
-        }
+        let sck = "sc-${sec}"
+        v.div(key: sck, class: "settings-col stack stack--lg") { v => body(mut v) }
+    }
+}
+
+pub fn draw_settings(s: State, sec: str, mut v: web.View<Msg>) {
+    settings_frame(sec, mut v) { v =>
+        if sec == "members" { draw_members(s, mut v) }
+        else if sec == "sending" { draw_sending(s, mut v) }
+        else if sec == "webhooks" { draw_webhooks(s, mut v) }
+        else if sec == "activity" { draw_activity(s, mut v) }
+        else if sec == "billing" { draw_billing(s, mut v) }
+        else if sec == "account" { draw_account(s, mut v) }
+        else { draw_general(s, mut v) }
     }
 }
 
@@ -169,9 +189,10 @@ priv fn draw_members(s: State, mut v: web.View<Msg>) {
                             v.attr("data-slot", "badge")
                             if can && !is_self {
                                 let rk = "mr-${mid}"
+                                let mlbl = if m.name.is_empty() { m.email.clone() } else { m.name.clone() }
                                 select_box(mut v, rk, "Role", m.role, [
                                     ("member", "Member"), ("admin", "Admin"), ("owner", "Owner"),
-                                ], "104px") { rl => .W3(.SetMemberRole(mid.clone(), rl.clone())) }
+                                ], "104px") { rl => .OpenModal(.Qa(.ConfirmMemberRole(mid.clone(), rl.clone(), mlbl.clone()))) }
                             } else {
                                 badge(mut v, fmt_label(m.role))
                             }
@@ -180,7 +201,8 @@ priv fn draw_members(s: State, mut v: web.View<Msg>) {
                             v.attr("data-slot", "actions")
                             if can && !is_self {
                                 row_menu(mut v, s.open_menu, "mb:${mid}", "Member actions") { v =>
-                                    menu_item(mut v, "mbr-${mid}", "trash", "Remove", .W3(.RemoveMember(mid.clone())), true)
+                                    let mlbl = if m.name.is_empty() { m.email.clone() } else { m.name.clone() }
+                                    menu_item(mut v, "mbr-${mid}", "trash", "Remove", .OpenModal(.ConfirmDelete("member", mid.clone(), mlbl)), true)
                                 }
                             }
                         }
@@ -245,6 +267,7 @@ priv fn draw_webhooks(s: State, mut v: web.View<Msg>) {
                         v.el("td", class: "cell-actions") { v =>
                             v.attr("data-slot", "actions")
                             row_menu(mut v, s.open_menu, "wh:${wid}", "Webhook actions") { v =>
+                                menu_item(mut v, "whe-${wid}", "pencil", "Edit", .OpenModal(.Qa(.EditWebhook(wid.clone()))))
                                 menu_item(mut v, "wht-${wid}", "send", "Send test", .TestWebhook(wid.clone()))
                                 menu_item(mut v, "whs-${wid}", "eye", "Reveal secret", .W3(.RevealWhSecret(wid.clone())))
                                 menu_item(mut v, "whr-${wid}", "refresh-cw", "Rotate secret", .RotateWebhook(wid.clone()))
@@ -260,37 +283,61 @@ priv fn draw_webhooks(s: State, mut v: web.View<Msg>) {
 }
 
 pub fn draw_webhook_detail(s: State, id: str, mut v: web.View<Msg>) {
-    back_link(mut v, "/settings/webhooks", "Webhooks")
-    page_header(mut v, "Webhook") { v =>
-        btn(mut v, "whd-sec", "Reveal secret", .W3(.RevealWhSecret(id.clone())))
-        btn(mut v, "whd-rot", "Rotate secret", .RotateWebhook(id.clone()))
-        btn(mut v, "whd-test", "Send test", .TestWebhook(id.clone()), "ui-btn--primary")
-    }
-    if s.wh_deliveries.is_empty() {
-        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No deliveries yet") }
-        return
-    }
-    v.div(class: "ui-table-wrap") { v =>
-        v.el("table", class: "ui-table") { v =>
-            v.el("thead") { v => v.el("tr") { v =>
-                v.el("th") { v => v.text("Event") }
-                v.el("th") { v => v.attr("style", "width:100px"); v.text("Status") }
-                v.el("th") { v => v.attr("style", "width:80px"); v.text("HTTP") }
-                v.el("th") { v => v.attr("style", "width:150px"); v.text("Time") }
-                v.el("th", class: "right") { v => v.attr("style", "width:80px") }
-            } }
-            v.el("tbody") { v =>
-                for i in 0..s.wh_deliveries.len() {
-                    let d = s.wh_deliveries[i]
-                    let did = d.id.clone()
-                    v.el("tr", key: did) { v =>
-                        v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.text(d.event_type) }
-                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, d.status) }
-                        v.el("td", class: "mono") { v => v.attr("data-slot", "value"); v.text(if d.response_code > 0u64 { "${d.response_code}" } else { "—" }) }
-                        v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_datetime(d.created_at)) }
-                        v.el("td", class: "right") { v =>
-                            v.attr("data-slot", "actions")
-                            btn(mut v, "whrt-${did}", "Retry", .W3(.RetryWhDelivery(id.clone(), did.clone())), "ui-btn--sm")
+    settings_frame("webhooks", mut v) { v =>
+        back_link(mut v, "/settings/webhooks", "Webhooks")
+        let found: Option<Webhook> = .None
+        for i in 0..s.webhooks.len() { if s.webhooks[i].id == id { found = .Some(s.webhooks[i].clone()); break } }
+        let wh = match found { .Some(x) => x, .None => Webhook { id: id.clone() } }
+        let title = if !wh.description.is_empty() { wh.description.clone() } else { "Webhook" }
+        page_header(mut v, title) { v =>
+            if !wh.url.is_empty() { status_badge(mut v, if wh.paused { "paused" } else { "active" }) }
+            btn(mut v, "whd-test", "Send test", .TestWebhook(id.clone()), "ui-btn--primary")
+        }
+        v.div(class: "cluster") { v =>
+            btn(mut v, "whd-ed", "Edit", .OpenModal(.Qa(.EditWebhook(id.clone()))), "ui-btn--sm")
+            btn(mut v, "whd-ps", if wh.paused { "Resume" } else { "Pause" }, .W3(.ToggleWhPause(id.clone(), !wh.paused)), "ui-btn--sm")
+            btn(mut v, "whd-sec", "Reveal secret", .W3(.RevealWhSecret(id.clone())), "ui-btn--sm")
+            btn(mut v, "whd-rot", "Rotate secret", .RotateWebhook(id.clone()), "ui-btn--sm")
+            btn(mut v, "whd-del", "Delete", .OpenModal(.ConfirmDelete("webhook", id.clone(), if wh.url.is_empty() { id.clone() } else { wh.url.clone() })), "ui-btn--danger ui-btn--sm")
+        }
+        if !wh.url.is_empty() {
+            v.div(class: "ui-card") { v =>
+                v.el("dl", class: "ui-dl") { v =>
+                    v.el("dt") { v => v.text("URL") }
+                    v.el("dd", class: "mono break") { v => v.text(wh.url) }
+                    v.el("dt") { v => v.text("Events") }
+                    v.el("dd", class: "mono") { v => v.text(if wh.event_types.is_empty() { "—" } else { std.text.join(wh.event_types, ", ") }) }
+                    v.el("dt") { v => v.text("Created") }
+                    v.el("dd") { v => v.text(fmt_date(wh.created_at)) }
+                }
+            }
+        }
+        if s.wh_deliveries.is_empty() {
+            v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No deliveries yet") }
+        } else {
+            v.div(class: "ui-table-wrap") { v =>
+                v.el("table", class: "ui-table") { v =>
+                    v.el("thead") { v => v.el("tr") { v =>
+                        v.el("th") { v => v.text("Event") }
+                        v.el("th") { v => v.attr("style", "width:96px"); v.text("Status") }
+                        v.el("th") { v => v.attr("style", "width:64px"); v.text("HTTP") }
+                        v.el("th") { v => v.attr("style", "width:130px"); v.text("Time") }
+                        v.el("th", class: "right") { v => v.attr("style", "width:72px") }
+                    } }
+                    v.el("tbody") { v =>
+                        for i in 0..s.wh_deliveries.len() {
+                            let d = s.wh_deliveries[i]
+                            let did = d.id.clone()
+                            v.el("tr", key: did) { v =>
+                                v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.text(if d.event_type.is_empty() { "—" } else { d.event_type }) }
+                                v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, d.status) }
+                                v.el("td", class: "mono") { v => v.attr("data-slot", "value"); v.text(if d.response_code > 0u64 { "${d.response_code}" } else { "—" }) }
+                                v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_datetime(d.created_at)) }
+                                v.el("td", class: "right") { v =>
+                                    v.attr("data-slot", "actions")
+                                    btn(mut v, "whrt-${did}", "Retry", .W3(.RetryWhDelivery(id.clone(), did.clone())), "ui-btn--sm")
+                                }
+                            }
                         }
                     }
                 }
@@ -382,7 +429,7 @@ priv fn draw_billing(s: State, mut v: web.View<Msg>) {
                             v.el("td", class: "right tnum") { v => v.attr("data-slot", "value"); v.text(fmt_cents(p.amount_cents)) }
                             v.el("td", class: "right") { v =>
                                 v.attr("data-slot", "meta")
-                                if !link.is_empty() { v.link(link, class: "link-u") { v => v.attr("target", "_blank"); v.text("View ↗") } }
+                                if !link.is_empty() { v.link(link, class: "link-u") { v => v.attr("target", "_blank"); v.attr("rel", "noopener noreferrer"); v.text("View ↗") } }
                                 else { v.span(class: "faint") { v => v.text("—") } }
                             }
                         }
@@ -529,6 +576,10 @@ priv fn draw_account(s: State, mut v: web.View<Msg>) {
 }
 
 pub fn draw_mcp_approval(s: State, id: str, mut v: web.View<Msg>) {
+    settings_frame("account", mut v) { v => draw_mcp_approval_inner(s, id, mut v) }
+}
+
+priv fn draw_mcp_approval_inner(s: State, id: str, mut v: web.View<Msg>) {
     back_link(mut v, "/settings/account", "Account")
     let found: Option<ConnectedAgent> = .None
     for i in 0..s.w3.agents.len() {

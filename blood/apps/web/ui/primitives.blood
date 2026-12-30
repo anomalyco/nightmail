@@ -150,7 +150,22 @@ pub fn meter(mut v: web.View<Msg>, value: u64, max_val: u64, tone: str = "") {
 pub fn private_addr(mut v: web.View<Msg>, addr: str, masked: bool, mono: bool = false) {
     let base = if mono { "priv-addr mono" } else { "priv-addr" }
     if !masked {
-        v.span(class: base) { v => v.text(addr) }
+        v.span(class: base) { v =>
+            let at = addr.find("@") ?? addr.len()
+            if at < addr.len() && at + 1u64 < addr.len() {
+                let left = addr[0u64..(at + 1u64)].clone()
+                let dom = addr[(at + 1u64)..addr.len()].clone()
+                v.text(left)
+                v.el("wbr") { _v => }
+                let parts = dom.split(".")
+                for i in 0..parts.len() {
+                    if i > 0u64 { v.text("."); v.el("wbr") { _v => } }
+                    v.text(parts[i])
+                }
+            } else {
+                v.text(addr)
+            }
+        }
         return
     }
     if masked_prefix(addr) is .Some(shown) {
@@ -375,10 +390,9 @@ pub fn dialog(
         else if danger { "ui-dialog ui-dialog--danger" }
         else { "ui-dialog" }
     v.div(class: "ui-dialog-backdrop") { v =>
-        v.on_click(.CloseOverlays)
+        v.div(class: "ui-dialog-scrim", decorative: true) { v => v.on_click(.CloseOverlays) }
         v.div(class: cls, role: "dialog", label: title) { v =>
             v.attr("aria-modal", "true")
-            v.on(web.CLICK, stop: true) { _e => .None }
             v.div(class: "ui-dialog__head") { v =>
                 v.h2(class: "ui-dialog__title") { v => v.text(title) }
                 icon_btn(mut v, "dlg-x", "x", "Close", .CloseOverlays)
@@ -393,8 +407,10 @@ pub fn dialog(
 /// no forms, no same-origin, no popups). Uses `Html.trusted` with `web.escape_html` on `srcdoc`
 /// because `blood-web`'s `is_safe_attr_name` blocks `srcdoc` on `View.attr` (see UPSTREAM_GAPS_WEB.md).
 /// Call ONLY in client-loaded `.Ready` states (never during SSR) to avoid `RawHtml` adopt mismatch.
-pub fn email_frame(mut v: web.View<Msg>, html: str) {
-    let wrapped = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\"><style>body{margin:16px;font-family:Inter,-apple-system,sans-serif;font-size:14px;line-height:1.5;color:#181818;background:#fff;}</style></head><body>${html}</body></html>"
+pub fn email_frame(mut v: web.View<Msg>, html: str, allow_images: bool = false) {
+    let body_html = if allow_images { html.clone() } else { strip_remote_images(html) }
+    let img_csp = if allow_images { "img-src data: https: http:;" } else { "img-src data:;" }
+    let wrapped = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; ${img_csp}\"><style>body{margin:16px;font-family:Inter,-apple-system,sans-serif;font-size:14px;line-height:1.5;color:#181818;background:#fff;}img{max-width:100%;height:auto;}</style></head><body>${body_html}</body></html>"
     let esc = web.escape_html(wrapped)
     let tag = "<iframe class=\"email-frame\" sandbox=\"\" referrerpolicy=\"no-referrer\" title=\"Email preview\" srcdoc=\"${esc}\"></iframe>"
     v.div(class: "email-frame-wrap") { v =>
@@ -428,4 +444,77 @@ pub fn pager(mut v: web.View<Msg>, page: u64, has_next: bool) {
 pub fn admin_only(mut v: web.View<Msg>, title: str) {
     page_header_plain(mut v, title)
     empty_state(mut v, "Owners and admins only", "Ask a workspace owner or admin for access to ${title}.")
+}
+
+pub fn staff_only(mut v: web.View<Msg>, title: str) {
+    page_header_plain(mut v, title)
+    empty_state(mut v, "Staff only", "This area is for Nightmail operators.")
+}
+
+pub fn empty_state_action(mut v: web.View<Msg>, title: str, desc: str, key: str, btn_label: str, move msg: Msg) {
+    v.div(class: "ui-empty") { v =>
+        v.p(class: "ui-empty__title") { v => v.text(title) }
+        if !desc.is_empty() { v.p(class: "ui-empty__desc") { v => v.text(desc) } }
+        btn(mut v, key, btn_label, msg.clone(), "ui-btn--sm")
+    }
+}
+
+pub fn pager_with(mut v: web.View<Msg>, prefix: str, page: u64, has_next: bool, move prev_msg: Msg, move next_msg: Msg) {
+    if page <= 1u64 && !has_next { return }
+    let pk = "${prefix}-prev"
+    let nk = "${prefix}-next"
+    v.div(class: "ui-pager") { v =>
+        icon_btn(mut v, pk, "chevron-left", "Previous page", prev_msg.clone(), "ui-btn--sm", page <= 1u64)
+        v.span(class: "tnum") { v => v.text("Page ${page}") }
+        icon_btn(mut v, nk, "chevron-right", "Next page", next_msg.clone(), "ui-btn--sm", !has_next)
+    }
+}
+
+/// Safe minimal inline Markdown renderer (`**bold**`, `` `code` ``, `[label](url)`) using pure View nodes (no `Html.trusted`).
+pub fn draw_inline_md(mut v: web.View<Msg>, text: str) {
+    let n = text.len()
+    let i: u64 = 0u64
+    let buf = std.bytes.Bytes.new()
+    while i < n {
+        let b = text.byte(i)
+        if b == '`' {
+            let end = text.find_from("`", i + 1u64) ?? n
+            if end < n && end > i + 1u64 {
+                if !buf.is_empty() { v.text(std.text.from_utf8_lossy(buf.view_of())); buf.clear() }
+                let code = text[(i + 1u64)..end].clone()
+                v.code { v => v.text(code) }
+                i = end + 1u64
+                continue
+            }
+        } else if b == '*' && i + 1u64 < n && text.byte(i + 1u64) == '*' {
+            let end = text.find_from("**", i + 2u64) ?? n
+            if end < n && end > i + 2u64 {
+                if !buf.is_empty() { v.text(std.text.from_utf8_lossy(buf.view_of())); buf.clear() }
+                let bold = text[(i + 2u64)..end].clone()
+                v.el("strong") { v => v.text(bold) }
+                i = end + 2u64
+                continue
+            }
+        } else if b == '[' {
+            let cb = text.find_from("](", i + 1u64) ?? n
+            let cp = if cb + 2u64 < n { text.find_from(")", cb + 2u64) ?? n } else { n }
+            if cb < n && cp < n && cb - i < 120u64 {
+                let lbl = text[(i + 1u64)..cb].clone()
+                let url = text[(cb + 2u64)..cp].clone()
+                if web.is_safe_url(url) && !url.contains(" ") {
+                    if !buf.is_empty() { v.text(std.text.from_utf8_lossy(buf.view_of())); buf.clear() }
+                    v.link(url, class: "link-u") { v =>
+                        v.attr("target", "_blank")
+                        v.attr("rel", "noopener noreferrer")
+                        v.text(lbl)
+                    }
+                    i = cp + 1u64
+                    continue
+                }
+            }
+        }
+        buf.push_byte(b)
+        i += 1u64
+    }
+    if !buf.is_empty() { v.text(std.text.from_utf8_lossy(buf.view_of())) }
 }

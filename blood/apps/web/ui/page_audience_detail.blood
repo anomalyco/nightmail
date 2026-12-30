@@ -1,0 +1,356 @@
+/// Audience detail views: Contact detail (`GET /v1/contacts/:id`), List detail, and Segment editor.
+namespace nm.ui
+
+priv fn topic_name_of(s: State, tid: str) -> str {
+    for i in 0..s.qa.contact.topics.len() { if s.qa.contact.topics[i].topic_id == tid { return s.qa.contact.topics[i].name.clone() } }
+    for i in 0..s.topics.len() { if s.topics[i].id == tid { return s.topics[i].name.clone() } }
+    tid.clone()
+}
+
+pub fn draw_contact_detail(s: State, _id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/audience", "Contacts")
+    if s.qa.contact_st is .Loading { page_header_plain(mut v, "Loading contact…"); return }
+    if s.qa.contact_st is .Failed || s.qa.contact.id.is_empty() {
+        empty_state_action(mut v, "Contact not found", "This contact was deleted or does not exist.", "ct-back", "Back to contacts", .Go("/audience"))
+        return
+    }
+    let c = s.qa.contact
+    let cid = c.id.clone()
+    let title = if c.name.is_empty() { c.email.clone() } else { c.name.clone() }
+    page_header(mut v, title) { v =>
+        if !c.suppressed {
+            if c.consent == "unsubscribed" {
+                btn(mut v, "ct-sub", "Resubscribe", .OpenModal(.Qa(.ConfirmResubscribe(cid.clone(), "", c.email.clone()))))
+            } else if c.consent != "subscribed" {
+                btn(mut v, "ct-sub", "Subscribe", .SetConsent(cid.clone(), "subscribed"))
+            }
+            if c.consent != "unsubscribed" {
+                btn(mut v, "ct-unsub", "Unsubscribe", .SetConsent(cid.clone(), "unsubscribed"))
+            }
+        }
+        btn(mut v, "ct-del", "Delete", .OpenModal(.ConfirmDelete("contact", cid.clone(), c.email.clone())), "ui-btn--danger")
+    }
+
+    v.div(class: "detail-grid") { v =>
+        v.div(class: "stack stack--md") { v =>
+            if !c.risk_reason.is_empty() {
+                let msg = if c.risk_allowed {
+                    "Flagged as ${fmt_label(c.risk_reason)}, but allowed by an admin: campaigns will include this contact."
+                } else if !c.risk_suggestion.is_empty() {
+                    "Flagged as ${fmt_label(c.risk_reason)} (did they mean ${c.risk_suggestion}?). Campaigns skip this address."
+                } else {
+                    "Flagged as ${fmt_label(c.risk_reason)}. Campaigns and marketing sends skip this address."
+                }
+                v.div(class: "ui-alert ui-alert--warn", role: "status") { v =>
+                    dot(mut v, "warn")
+                    v.div(class: "cluster cluster--between grow") { v =>
+                        v.span { v => v.text(msg) }
+                        if s.me.can_admin() {
+                            btn(mut v, "ct-risk", if c.risk_allowed { "Skip again" } else { "Send anyway" },
+                                .Qa(.ContactToggleRisk(cid.clone(), !c.risk_allowed)), "ui-btn--sm")
+                        }
+                    }
+                }
+            }
+
+            v.div(class: "ui-card ui-card--lg") { v =>
+                v.el("dl", class: "ui-dl") { v =>
+                    v.el("dt") { v => v.text("Email") }
+                    v.el("dd") { v => private_addr(mut v, c.email, s.privacy, true) }
+                    v.el("dt") { v => v.text("Consent") }
+                    v.el("dd") { v =>
+                        v.div(class: "cluster cluster--xs") { v =>
+                            status_badge(mut v, if c.suppressed { "suppressed" } else { c.consent })
+                            if c.suppressed && !c.suppression_reason.is_empty() {
+                                v.span(class: "muted") { v => v.text("(${fmt_label(c.suppression_reason)})") }
+                            }
+                        }
+                    }
+                    if !c.last_open_at.is_empty() {
+                        v.el("dt") { v => v.text("Last open") }
+                        v.el("dd") { v => v.text(fmt_datetime(c.last_open_at)) }
+                    }
+                    if !c.last_click_at.is_empty() {
+                        v.el("dt") { v => v.text("Last click") }
+                        v.el("dd") { v => v.text(fmt_datetime(c.last_click_at)) }
+                    }
+                    v.el("dt") { v => v.text("Added") }
+                    v.el("dd") { v => v.text(fmt_date(c.created_at)) }
+                    v.el("dt") { v => v.text("ID") }
+                    v.el("dd", class: "mono") { v => v.text(cid) }
+                }
+                v.div(class: "cluster cluster--nowrap") { v =>
+                    v.field("ct-nm", "Name", s.w3.contact_name_draft, class: "ui-input", placeholder: "Name") { move x => .W3(.ContactName(move x)) }
+                    btn(mut v, "ct-nm-s", "Save name", .W3(.SaveContactName(cid.clone())))
+                }
+            }
+
+            // Properties (country, plan, custom key/value)
+            v.div(class: "ui-card stack stack--sm") { v =>
+                section_header(mut v, "Properties", false) { _v => }
+                if c.props.is_empty() {
+                    v.p(class: "faint") { v => v.text("No properties set.") }
+                } else {
+                    for i in 0..c.props.len() {
+                        let (pk, pv) = c.props[i]
+                        let rk = "cpr-${i}"
+                        v.div(class: "cluster cluster--between") { v =>
+                            v.div(class: "cluster cluster--sm") { v =>
+                                v.code { v => v.text(pk) }
+                                v.span(class: "muted break") { v => v.text(pv) }
+                            }
+                            btn(mut v, rk, "Remove", .Qa(.ContactRemoveProp(cid.clone(), pk.clone())), "ui-btn--ghost ui-btn--sm")
+                        }
+                    }
+                }
+                v.div(class: "cluster cluster--nowrap") { v =>
+                    v.field("cp-k", "Property key", s.qa.contact_prop_k, class: "ui-input", placeholder: "country, plan, …") { move x => .Qa(.ContactPropK(move x)) }
+                    v.field("cp-v", "Property value", s.qa.contact_prop_v, class: "ui-input", placeholder: "US") { move x => .Qa(.ContactPropV(move x)) }
+                    btn(mut v, "cp-add", "Set", .Qa(.ContactAddProp(cid.clone())))
+                }
+            }
+
+            // Lists membership + add
+            v.div(class: "ui-card stack stack--sm") { v =>
+                section_header(mut v, "Lists (${c.list_ids.len()})", false) { _v => }
+                if c.list_ids.is_empty() {
+                    v.p(class: "faint") { v => v.text("Not on any list.") }
+                } else {
+                    for i in 0..c.list_ids.len() {
+                        let lid = c.list_ids[i].clone()
+                        let lnm = lid.clone()
+                        for j in 0..s.lists.len() { if s.lists[j].id == lid { lnm = s.lists[j].name.clone(); break } }
+                        v.div(class: "cluster cluster--between") { v =>
+                            v.link("/audience/lists/${url_encode(lid)}", class: "link-u") { v => v.text(lnm) }
+                            btn(mut v, "clr-${lid}", "Remove", .Qa(.ContactRemoveFromList(cid.clone(), lid.clone())), "ui-btn--ghost ui-btn--sm")
+                        }
+                    }
+                }
+                let avail: Vec<(str, str)> = []
+                for i in 0..s.lists.len() {
+                    if !vec_has(c.list_ids, s.lists[i].id) { avail.push((s.lists[i].id.clone(), s.lists[i].name.clone())) }
+                }
+                if !avail.is_empty() {
+                    let cur = if !s.w3.contact_list_pick.is_empty() && !vec_has(c.list_ids, s.w3.contact_list_pick) {
+                        s.w3.contact_list_pick.clone()
+                    } else { avail[0].0.clone() }
+                    v.div(class: "cluster cluster--nowrap") { v =>
+                        select_box(mut v, "ct-lp", "List", cur, avail, "") { x => .W3(.ContactListPick(x.clone())) }
+                        btn(mut v, "ct-la", "Add to list", .W3(.AddContactToList(cid.clone())))
+                    }
+                }
+            }
+
+            // Stateful topic preferences
+            if !c.topics.is_empty() {
+                v.div(class: "ui-card stack stack--sm") { v =>
+                    section_header(mut v, "Topic preferences", false) { _v => }
+                    if c.consent != "subscribed" || c.suppressed {
+                        v.p(class: "ui-field__hint") { v => v.text("Topic emails are sent only while marketing consent is subscribed and the address is not suppressed.") }
+                    }
+                    for i in 0..c.topics.len() {
+                        let tp = c.topics[i]
+                        let tid = tp.topic_id.clone()
+                        let tnm = tp.name.clone()
+                        let st_lbl = if tp.subscribed {
+                            if tp.chosen { "Opted in" } else { "Gets it by default" }
+                        } else {
+                            if tp.chosen { "Opted out" } else { "Not opted in" }
+                        }
+                        v.div(class: "cluster cluster--between") { v =>
+                            v.div(class: "cell-stack") { v =>
+                                v.span { v => v.text(tnm) }
+                                v.span(class: "cell-sub") { v => v.text(st_lbl) }
+                            }
+                            if !c.suppressed {
+                                if tp.subscribed {
+                                    btn(mut v, "tpu-${tid}", "Opt out", .W3(.SetTopicConsent(cid.clone(), tid.clone(), "unsubscribed")), "ui-btn--ghost ui-btn--sm")
+                                } else if tp.chosen {
+                                    btn(mut v, "tps-${tid}", "Opt in", .OpenModal(.Qa(.ConfirmResubscribe(cid.clone(), tid.clone(), tnm.clone()))), "ui-btn--sm")
+                                } else {
+                                    btn(mut v, "tps-${tid}", "Opt in", .W3(.SetTopicConsent(cid.clone(), tid.clone(), "subscribed")), "ui-btn--sm")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Recent email activity
+            if !s.qa.contact_logs.is_empty() {
+                v.div(class: "ui-card stack stack--sm") { v =>
+                    section_header(mut v, "Recent emails", false) { _v => }
+                    for i in 0..s.qa.contact_logs.len() {
+                        let lg = s.qa.contact_logs[i]
+                        v.div(class: "cluster cluster--between") { v =>
+                            v.link("/logs/${url_encode(lg.id)}", class: "link-u trunc") { v => v.text(lg.subject) }
+                            v.div(class: "cluster cluster--xs") { v =>
+                                status_badge(mut v, lg.status)
+                                v.span(class: "faint mono") { v => v.text(fmt_date(lg.at)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        v.aside(class: "ui-card") { v =>
+            section_header(mut v, "Consent history", true) { _v => }
+            if s.w3.consent_events.is_empty() {
+                v.p(class: "faint") { v => v.text("No consent events.") }
+            } else {
+                v.div(class: "timeline") { v =>
+                    for i in 0..s.w3.consent_events.len() {
+                        let ev = s.w3.consent_events[i]
+                        let scope = if ev.topic_id.is_empty() { "" } else { " · ${topic_name_of(s, ev.topic_id)}" }
+                        v.div(class: "timeline__row") { v =>
+                            dot(mut v, status_tone(ev.status))
+                            v.div(class: "cell-stack") { v =>
+                                v.span { v => v.text("${fmt_label(ev.status)}${scope}") }
+                                let meta = ev.source.clone()
+                                if !ev.policy_version.is_empty() { meta.push(" · ${ev.policy_version}") }
+                                if !ev.evidence.is_empty() { meta.push(" — ${ev.evidence}") }
+                                v.span(class: "cell-sub break") { v => v.text(meta) }
+                            }
+                            v.span(class: "faint mono") { v => v.text(fmt_date(ev.at)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_list_detail(s: State, id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/audience/lists", "Lists")
+    if s.w3.list_detail_st is .Failed {
+        empty_state_action(mut v, "List not found", "This list was deleted or does not exist.", "ld-back", "Back to lists", .Go("/audience/lists"))
+        return
+    }
+    let found: Option<ContactList> = .None
+    for i in 0..s.lists.len() { if s.lists[i].id == id { found = .Some(s.lists[i].clone()); break } }
+    if found.is_none() && ((s.me_st is .Loading) || (s.aud_st is .Loading) || (s.w3.list_detail_st is .Loading)) {
+        page_header_plain(mut v, "Loading list…")
+        return
+    }
+    let l = match found { .Some(x) => x, .None => ContactList { id: id.clone(), name: "List" } }
+    let title = l.name.clone()
+    page_header(mut v, title) { v =>
+        if s.me.can_admin() && l.unknown > 0u64 {
+            btn(mut v, "ld-bulk", "Mark ${fmt_u64(l.unknown)} as subscribed…", .Qa(.OpenBulkSubscribe(id.clone(), title.clone())))
+        }
+        btn(mut v, "ld-ed", "Edit", .OpenModal(.Qa(.EditList(id.clone()))))
+        btn(mut v, "ld-imp", "Import contacts", .Qa(.OpenImportForList(id.clone())))
+        btn(mut v, "ld-del", "Delete list", .OpenModal(.ConfirmDelete("list", id.clone(), title.clone())), "ui-btn--danger")
+    }
+    v.div(class: "stack stack--md") { v =>
+        if !l.description.is_empty() { v.p(class: "muted") { v => v.text(l.description) } }
+        v.div(class: "grid-4") { v =>
+            stat_card(mut v, "Total", fmt_u64(l.total))
+            stat_card(mut v, "Subscribed", fmt_u64(l.subscribed))
+            stat_card(mut v, "Unknown", fmt_u64(l.unknown))
+            stat_card(mut v, "Unsubscribed", fmt_u64(l.unsubscribed))
+        }
+        v.div(class: "cluster cluster--between") { v =>
+            seg_tabs(mut v, "Member status", s.qa.list_mem_status, [
+                ("", "All"), ("subscribed", "Subscribed"), ("unknown", "Unknown"),
+                ("unsubscribed", "Unsubscribed"), ("suppressed", "Suppressed"),
+            ]) { st => .Qa(.ListMemStatus(st.clone())) }
+            v.div(class: "cluster") { v =>
+                v.field("lm-q", "Search members", s.qa.list_mem_search, kind: .Search, class: "ui-input", placeholder: "Search members") { move q => .Qa(.ListMemSearch(move q)) }
+                v.field("lm-add", "Add contact email", s.qa.list_mem_add_email, kind: .Email, class: "ui-input", placeholder: "Add existing email…") { move x => .Qa(.ListMemAddEmail(move x)) }
+                btn(mut v, "lm-add-go", "Add", .Qa(.ListMemAddSubmit(id.clone())))
+            }
+        }
+        if s.w3.list_detail_st is .Loading && s.w3.list_members.is_empty() {
+            table_skeleton(mut v, [("Contact", ""), ("Consent", "130px"), ("", "90px")], 4u64)
+        } else if s.w3.list_members.is_empty() {
+            v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No members in this list") }
+        } else {
+            v.div(class: "ui-table-wrap") { v =>
+                v.el("table", class: "ui-table") { v =>
+                    v.el("thead") { v => v.el("tr") { v =>
+                        v.el("th") { v => v.text("Contact") }
+                        v.el("th") { v => v.attr("style", "width:130px"); v.text("Consent") }
+                        v.el("th", class: "right") { v => v.attr("style", "width:90px") }
+                    } }
+                    v.el("tbody") { v =>
+                        for i in 0..s.w3.list_members.len() {
+                            let m = s.w3.list_members[i]
+                            let cid = m.id.clone()
+                            v.el("tr", key: cid) { v =>
+                                v.el("td") { v =>
+                                    v.attr("data-slot", "title")
+                                    v.link("/audience/contacts/${url_encode(cid)}", class: "cell-link") { v =>
+                                        private_addr(mut v, m.email, s.privacy, true)
+                                    }
+                                }
+                                v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, contact_badge_status(m)) }
+                                v.el("td", class: "right") { v =>
+                                    v.attr("data-slot", "actions")
+                                    btn(mut v, "lmr-${cid}", "Remove", .W3(.RemoveListMember(id.clone(), cid.clone())), "ui-btn--ghost ui-btn--sm")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            pager_with(mut v, "lm", s.qa.list_mem_page, !s.qa.list_mem_next.is_empty(), .Qa(.ListMemPrev(id.clone())), .Qa(.ListMemNext(id.clone())))
+        }
+    }
+}
+
+pub fn draw_segment_detail(s: State, id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/audience/segments", "Segments")
+    if s.qa.seg_st is .Loading { page_header_plain(mut v, "Loading segment…"); return }
+    if s.qa.seg_st is .Failed { error_state(mut v, "Could not load segment."); return }
+    page_header(mut v, if s.w3.seg_name.is_empty() { "Segment" } else { s.w3.seg_name }) { v =>
+        if s.qa.seg_is_simple {
+            seg_tabs(mut v, "Editor mode", s.qa.seg_mode, [("simple", "Builder"), ("json", "JSON")]) { m => .Qa(.SegMode(m.clone())) }
+        }
+        btn(mut v, "sg-prev", "Preview", .W3(.PreviewSegment(id.clone())))
+        btn(mut v, "sg-save", "Save", .W3(.SaveSegment(id.clone())), "ui-btn--primary")
+    }
+    v.div(class: "ui-card ui-card--lg stack stack--md") { v =>
+        v.attr("style", "max-width:720px")
+        if !s.qa.seg_err.is_empty() { alert_box(mut v, "danger", s.qa.seg_err) }
+        if !s.w3.seg_preview.is_empty() { alert_box(mut v, "info", s.w3.seg_preview) }
+        field_input(mut v, "sge-n", "Name", s.w3.seg_name, "Pro plan", .Text, "") { move x => .W3(.SegName(move x)) }
+
+        if s.qa.seg_mode == "simple" && s.qa.seg_is_simple {
+            if s.qa.seg_conds.len() > 1u64 {
+                v.div(class: "cluster") { v =>
+                    v.span(class: "muted") { v => v.text("Match") }
+                    seg_tabs(mut v, "Match mode", s.qa.seg_join, [("and", "All (AND)"), ("or", "Any (OR)")]) { j => .Qa(.SegJoin(j.clone())) }
+                }
+            }
+            for i in 0..s.qa.seg_conds.len() {
+                let cd = s.qa.seg_conds[i]
+                let fk = "sge-f-${i}"; let ok = "sge-o-${i}"; let vk = "sge-v-${i}"; let rk = "sge-r-${i}"
+                v.div(class: "cluster cluster--nowrap") { v =>
+                    select_box(mut v, fk, "Field", cd.field, [
+                        ("email", "email"), ("firstName", "firstName"), ("plan", "plan"), ("country", "country"),
+                    ], "150px") { x => .Qa(.SegCondField(i, x.clone())) }
+                    select_box(mut v, ok, "Operator", cd.op, [
+                        ("eq", "equals"), ("neq", "not equals"), ("contains", "contains"),
+                    ], "140px") { x => .Qa(.SegCondOp(i, x.clone())) }
+                    v.field(vk, "Value", cd.val, class: "ui-input", placeholder: "pro") { move x => .Qa(.SegCondVal(i, move x)) }
+                    if s.qa.seg_conds.len() > 1u64 {
+                        icon_btn(mut v, rk, "x", "Remove condition", .Qa(.SegRemoveCond(i)), "ui-btn--sm")
+                    }
+                }
+            }
+            if s.qa.seg_conds.len() < 10u64 {
+                v.div { v => btn(mut v, "sg-add-c", "+ Add condition", .Qa(.SegAddCond), "ui-btn--sm") }
+            }
+        } else {
+            if !s.qa.seg_is_simple {
+                v.p(class: "ui-field__hint") { v => v.text("This segment uses property, date, number, activity, or nested rules. Edit it as JSON; saving preserves all conditions.") }
+            }
+            v.div(class: "ui-field") { v =>
+                v.span(class: "ui-field__label") { v => v.text("Rule (JSON)") }
+                v.field("sge-json", "Rule JSON", s.qa.seg_rule_raw, kind: .Area, class: "ui-textarea ui-textarea--code", placeholder: "{}") { move x => .Qa(.SegRaw(move x)) }
+            }
+        }
+    }
+}

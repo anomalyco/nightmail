@@ -1,0 +1,609 @@
+/// QA-pass message reducer, modal submitter, and HTTP response handlers.
+namespace nm.ui
+
+pub fn replace_url(mut s: State, mut c: web.Cmds<Msg>, url: str) {
+    if s.raw_url != url {
+        s.raw_url = url.clone()
+        c.navigate(url, replace: true)
+    }
+}
+
+pub fn start_onboarding_conn(mut s: State, mut c: web.Cmds<Msg>) {
+    if (s.me_st is .Ready) && s.me.multi_tenant && !s.me.has_connection && !s.onb_conn_started {
+        s.onb_conn_started = true
+        api_post_json(mut s, mut c, "/v1/connection", "{\"kind\":\"shared\"}", .StartConnection)
+    }
+}
+
+pub fn apply_pending_url_now(mut s: State) -> bool {
+    if s.qa.pending_url.is_empty() { return false }
+    let live = s.qa.pending_url.clone()
+    s.qa.pending_url = ""
+    s.raw_url = live.clone()
+    s.route = parse_route(live)
+    apply_url_params(mut s, s.raw_url.clone())
+    true
+}
+
+pub fn sync_logs_url(mut s: State, mut c: web.Cmds<Msg>) {
+    let u = build_logs_url(s)
+    s.qa.logs_return_url = u.clone()
+    replace_url(mut s, mut c, u)
+}
+
+pub fn sync_logs_compat(mut s: State) {
+    if s.logs_dir == "received" {
+        s.logs_stream = ""
+        if !s.logs_status.is_empty() && !is_received_status(s.logs_status) { s.logs_status = "" }
+    } else if s.logs_dir == "sent" {
+        if is_received_status(s.logs_status) { s.logs_status = "" }
+    }
+    if !s.logs_stream.is_empty() && is_received_status(s.logs_status) {
+        s.logs_status = ""
+    }
+    if !s.logs_status.is_empty() && !is_valid_logs_status(s.logs_status) {
+        s.logs_status = ""
+    }
+}
+
+pub fn fetch_contacts(mut s: State, mut c: web.Cmds<Msg>, cursor: str) {
+    let u = "/v1/contacts?limit=50"
+    let q = s.aud_search.trim()
+    if !q.is_empty() { u.push("&search="); u.push(url_encode(q)) }
+    let st = s.qa.aud_status
+    if st == "subscribed" || st == "unsubscribed" || st == "unknown" {
+        u.push("&consent="); u.push(st)
+    } else if st == "suppressed" {
+        u.push("&suppressed=true")
+    } else if st == "risky" {
+        u.push("&risky=true")
+    }
+    if !s.qa.aud_list_id.is_empty() { u.push("&listId="); u.push(url_encode(s.qa.aud_list_id)) }
+    if !cursor.is_empty() { u.push("&cursor="); u.push(url_encode(cursor)) }
+    s.aud_st = .Loading
+    api_get(mut s, mut c, u, .Contacts)
+}
+
+pub fn fetch_list_members(mut s: State, mut c: web.Cmds<Msg>, lid: str, cursor: str) {
+    let u = "/v1/lists/${url_encode(lid)}/members?limit=50"
+    let q = s.qa.list_mem_search.trim()
+    if !q.is_empty() { u.push("&search="); u.push(url_encode(q)) }
+    let st = s.qa.list_mem_status
+    if st == "subscribed" || st == "unsubscribed" || st == "unknown" {
+        u.push("&consent="); u.push(st)
+    } else if st == "suppressed" {
+        u.push("&suppressed=true")
+    }
+    if !cursor.is_empty() { u.push("&cursor="); u.push(url_encode(cursor)) }
+    s.w3.list_detail_st = .Loading
+    api_get(mut s, mut c, u, .W3(.ListMembers))
+}
+
+pub fn fetch_topics(mut s: State, mut c: web.Cmds<Msg>) {
+    let arch = if s.qa.topics_archived { "true" } else { "false" }
+    api_get(mut s, mut c, "/v1/topics?counts=true&archived=${arch}", .Topics)
+}
+
+pub fn fetch_suppressions(mut s: State, mut c: web.Cmds<Msg>, cursor: str) {
+    let u = "/v1/suppressions?limit=100"
+    let em = s.qa.supp_email.trim()
+    if !em.is_empty() && em.contains("@") { u.push("&email="); u.push(url_encode(em)) }
+    if !s.qa.supp_reason.is_empty() { u.push("&reason="); u.push(url_encode(s.qa.supp_reason)) }
+    if !cursor.is_empty() { u.push("&cursor="); u.push(url_encode(cursor)) }
+    s.aud_st = .Loading
+    api_get(mut s, mut c, u, .Suppressions)
+}
+
+pub fn fetch_templates(mut s: State, mut c: web.Cmds<Msg>) {
+    let arch = if s.qa.tpl_archived { "true" } else { "false" }
+    api_get(mut s, mut c, "/v1/templates?limit=50&archived=${arch}", .Templates)
+}
+
+pub fn fetch_newsletters(mut s: State, mut c: web.Cmds<Msg>, cursor: str) {
+    let u = "/v1/newsletters?limit=25"
+    if !cursor.is_empty() { u.push("&cursor="); u.push(url_encode(cursor)) }
+    api_get(mut s, mut c, u, .Newsletters)
+}
+
+pub fn fetch_threads(mut s: State, mut c: web.Cmds<Msg>) {
+    let vw = if s.qa.thread_view.is_empty() { "inbox" } else { s.qa.thread_view.clone() }
+    api_get(mut s, mut c, "/v1/inbound/threads?limit=50&view=${url_encode(vw)}", .W3(.Threads))
+}
+
+pub fn fetch_sup_continue(mut s: State, mut c: web.Cmds<Msg>, cid: str, mid: str) {
+    if !cid.starts_with("conv_") || cid.len() != 31u64 || !mid.starts_with("msg_") || mid.len() != 36u64 {
+        s.qa.sc_state = "invalid"
+        return
+    }
+    if s.signed_out {
+        s.qa.sc_state = "signin"
+        return
+    }
+    s.qa.sc_state = "loading"
+    s.qa.sc_busy = false
+    api_get(mut s, mut c, "/v1/support-conversations/${url_encode(cid)}/claim?messageId=${url_encode(mid)}", .Qa(.SupContPending))
+}
+
+pub fn eligible_app_pw_mailboxes(s: State) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..s.addresses.len() {
+        let a = s.addresses[i]
+        if a.kind == "address" && a.expires_at.is_empty() {
+            let lbl = if a.display_name.is_empty() { a.address.clone() } else { "${a.display_name} (${a.address})" }
+            out.push((a.id.clone(), lbl))
+        }
+    }
+    for i in 0..s.inboxes.len() {
+        let ib = s.inboxes[i]
+        if ib.status == "active" && ib.retention_mode == "forever" && ib.expires_at.is_empty() && ib.delete_after.is_empty() {
+            let dup = false
+            for j in 0..out.len() { if out[j].0 == ib.id { dup = true; break } }
+            if !dup {
+                let lbl = if ib.name.is_empty() || ib.name == ib.address { ib.address.clone() } else { "${ib.name} (${ib.address})" }
+                out.push((ib.id.clone(), lbl))
+            }
+        }
+    }
+    out
+}
+
+pub fn init_qa_modal(mut s: State, qm: QaModal) {
+    match qm {
+        .EditKey(id) => {
+            for i in 0..s.api_keys.len() {
+                if s.api_keys[i].id == id {
+                    let k = s.api_keys[i]
+                    s.draft.a = k.name.clone()
+                    s.draft.b = std.text.join(k.domains, ", ")
+                    let has_m = vec_has(k.permissions, "manage")
+                    let has_r = vec_has(k.permissions, "read")
+                    let has_s = vec_has(k.permissions, "send")
+                    s.draft.perm = if has_m { "manage" } else if has_r && has_s { "read_send" } else if has_r { "read" } else { "send" }
+                    break
+                }
+            }
+        },
+        .ChangeDomainName(_id, old_nm) => { s.draft.a = old_nm.clone() },
+        .EditAddress(id) => {
+            for i in 0..s.addresses.len() {
+                if s.addresses[i].id == id {
+                    let a = s.addresses[i]
+                    s.draft.a = a.display_name.clone()
+                    s.draft.b = std.text.join(a.aliases, ", ")
+                    s.draft.flag1 = a.require_dmarc
+                    break
+                }
+            }
+        },
+        .EditTopic(id) => {
+            for i in 0..s.topics.len() {
+                if s.topics[i].id == id {
+                    s.draft.a = s.topics[i].name.clone()
+                    s.draft.b = s.topics[i].description.clone()
+                    break
+                }
+            }
+        },
+        .EditList(id) => {
+            for i in 0..s.lists.len() {
+                if s.lists[i].id == id {
+                    s.draft.a = s.lists[i].name.clone()
+                    s.draft.b = s.lists[i].description.clone()
+                    break
+                }
+            }
+        },
+        .EditNewsletter(id) => {
+            if s.qa.nl.id == id {
+                s.draft.a = s.qa.nl.name.clone()
+                s.draft.b = s.qa.nl.from_addr.clone()
+                s.draft.c = s.qa.nl.from_name.clone()
+            } else {
+                for i in 0..s.newsletters.len() {
+                    if s.newsletters[i].id == id {
+                        s.draft.a = s.newsletters[i].name.clone()
+                        s.draft.b = s.newsletters[i].from_addr.clone()
+                        s.draft.c = s.newsletters[i].from_name.clone()
+                        break
+                    }
+                }
+            }
+        },
+        .EditWebhook(id) => {
+            for i in 0..s.webhooks.len() {
+                if s.webhooks[i].id == id {
+                    s.draft.a = s.webhooks[i].url.clone()
+                    s.draft.b = s.webhooks[i].description.clone()
+                    s.qa.wh_events = s.webhooks[i].event_types.clone()
+                    break
+                }
+            }
+        },
+        .EditInboundWebhook(_) => {
+            s.draft.a = s.qa.inb_wh.url.clone()
+            s.draft.b = s.qa.inb_wh.description.clone()
+            s.draft.c = if s.qa.inb_wh.format.is_empty() { "nightmail" } else { s.qa.inb_wh.format.clone() }
+        },
+        .CreateInboundWebhook => {
+            s.draft.c = "nightmail"
+        },
+        .ConfirmResubscribe(_, _, _) => {
+            s.draft.flag1 = false
+            s.draft.a = ""
+        },
+        .RescheduleEmail(id, _) => {
+            if s.detail.id == id && !s.detail.scheduled_at.is_empty() {
+                s.draft.a = s.detail.scheduled_at.clone()
+            }
+        },
+        .UseRecipe(rid) => {
+            s.qa.recipe_vals = []
+            s.qa.recipe_addr = ""
+            for i in 0..s.addresses.len() {
+                if s.addresses[i].kind == "address" { s.qa.recipe_addr = s.addresses[i].id.clone(); break }
+            }
+            if s.qa.recipe_addr.is_empty() && !s.addresses.is_empty() {
+                s.qa.recipe_addr = s.addresses[0].id.clone()
+            }
+            // Pre-select first matching endpoint for endpoint-typed fields.
+            for i in 0..s.w3.recipes.len() {
+                if s.w3.recipes[i].id != rid { continue }
+                for j in 0..s.w3.recipes[i].fields.len() {
+                    let fl = s.w3.recipes[i].fields[j]
+                    if fl.ftype == "slack" || fl.ftype == "discord" || fl.ftype == "chat" || fl.ftype == "forward" || fl.ftype == "webhook" {
+                        for k in 0..s.endpoints.len() {
+                            let et = s.endpoints[k].etype
+                            let ok = et == fl.ftype || (fl.ftype == "chat" && (et == "slack" || et == "discord"))
+                            if ok { s.qa.recipe_vals.push((fl.name.clone(), s.endpoints[k].name.clone())); break }
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn toggle_vec_str(mut xs: Vec<str>, val: str) {
+    for i in 0..xs.len() {
+        if xs[i] == val {
+            let _ = xs.swap_remove(i) ?? ""
+            return
+        }
+    }
+    xs.push(val.clone())
+}
+
+pub fn on_qa(mut s: State, move msg: QaMsg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .ApplyPendingUrl => {
+            if apply_pending_url_now(mut s) {
+                if s.me_st is .Ready { fetch_route(mut s, mut c) }
+            } else {
+                c.skip_draw()
+            }
+        },
+        .DeviceConfirm(b) => { s.qa.device_confirmed = b },
+        .DeviceWs(ws) => { s.qa.device_ws = ws },
+        .DeviceReset => {
+            s.device_code = ""; s.device_err = ""; s.device_done = ""
+            s.device_st = .Idle; s.device_req = DeviceReq {}
+            s.qa.device_typed = ""; s.qa.device_confirmed = false; s.qa.device_busy = false
+            s.route = .Connect("")
+            replace_url(mut s, mut c, "/connect")
+        },
+        .LogsClearFilters => {
+            s.logs_dir = ""; s.logs_status = ""; s.logs_stream = ""; s.logs_search = ""
+            s.qa.logs_applied_q = ""; s.logs_range = "30d"; s.logs_page = 1u64; s.logs_cursors = []
+            sync_logs_url(mut s, mut c)
+            fetch_logs(mut s, mut c, "")
+        },
+        .LogsSetStatus(st) => {
+            s.logs_status = st
+            if is_received_status(s.logs_status) {
+                s.logs_stream = ""
+                if s.logs_dir == "sent" { s.logs_dir = "" }
+            } else if !s.logs_status.is_empty() && s.logs_dir == "received" {
+                s.logs_dir = ""
+            }
+            s.logs_page = 1u64; s.logs_cursors = []
+            sync_logs_url(mut s, mut c)
+            fetch_logs(mut s, mut c, "")
+        },
+        .LogsSetStream(st) => {
+            s.logs_stream = st
+            if !s.logs_stream.is_empty() {
+                if s.logs_dir == "received" { s.logs_dir = "" }
+                if is_received_status(s.logs_status) { s.logs_status = "" }
+            }
+            s.logs_page = 1u64; s.logs_cursors = []
+            sync_logs_url(mut s, mut c)
+            fetch_logs(mut s, mut c, "")
+        },
+        .DetailLoadImages => { s.qa.detail_load_images = true },
+        .CheckMx(id) => {
+            api_post_empty(mut s, mut c, "/v1/inbound/domains/${url_encode(id)}/check", .Qa(.CheckInboundDomain(id)))
+        },
+        .KeyScopeMode(m) => { s.qa.key_scope_mode = m; s.draft.c = "" },
+        .ThreadView(vw) => { s.qa.thread_view = vw; fetch_threads(mut s, mut c) },
+        .RecipeAddr(a) => { s.qa.recipe_addr = a },
+        .RecipeVal(k, val) => {
+            let found = false
+            for i in 0..s.qa.recipe_vals.len() {
+                if s.qa.recipe_vals[i].0 == k { s.qa.recipe_vals[i] = (k.clone(), val.clone()); found = true; break }
+            }
+            if !found { s.qa.recipe_vals.push((k, val)) }
+        },
+        .RouteMode(m) => { s.qa.route_mode = m },
+        .RouteTogglePick(id) => { toggle_vec_str(mut s.qa.route_picks, id) },
+        .TraceMode(m) => { s.qa.trace_mode = m; s.w3.trace_out = "" },
+        .TraceFrom(v) => { s.qa.trace_from = v; c.skip_draw() },
+        .InbWhTogglePause(id, paused) => {
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("paused"); w.bool(paused); w.end_object()
+            api_patch_json(mut s, mut c, "/v1/inbound/webhooks/${url_encode(id)}", w.finish(), .Qa(.InbWhUpdate(id)))
+        },
+        .InbWhDeleteDetach(id) => {
+            api_delete(mut s, mut c, "/v1/inbound/webhooks/${url_encode(id)}?detach=true", .Qa(.InbWhDeleteDetach))
+        },
+        .AudStatus(st) => {
+            s.qa.aud_status = st; s.qa.aud_page = 1u64; s.qa.aud_cursors = []
+            fetch_contacts(mut s, mut c, "")
+        },
+        .AudList(lid) => {
+            s.qa.aud_list_id = lid; s.qa.aud_page = 1u64; s.qa.aud_cursors = []
+            fetch_contacts(mut s, mut c, "")
+        },
+        .AudClear => {
+            s.aud_search = ""; s.qa.aud_status = ""; s.qa.aud_list_id = ""
+            s.qa.aud_page = 1u64; s.qa.aud_cursors = []
+            fetch_contacts(mut s, mut c, "")
+        },
+        .AudNext => {
+            if !s.qa.aud_next.is_empty() {
+                let nxt = s.qa.aud_next.clone()
+                s.qa.aud_cursors.push(nxt.clone()); s.qa.aud_page += 1u64
+                fetch_contacts(mut s, mut c, nxt)
+            }
+        },
+        .AudPrev => {
+            if s.qa.aud_page > 1u64 {
+                let _ = s.qa.aud_cursors.pop() ?? ""; s.qa.aud_page -= 1u64
+                let cur = if s.qa.aud_cursors.is_empty() { "" } else { s.qa.aud_cursors[s.qa.aud_cursors.len() - 1u64].clone() }
+                fetch_contacts(mut s, mut c, cur)
+            }
+        },
+        .ContactPropK(v) => { s.qa.contact_prop_k = v; c.skip_draw() },
+        .ContactPropV(v) => { s.qa.contact_prop_v = v; c.skip_draw() },
+        .ContactAddProp(cid) => {
+            let k = s.qa.contact_prop_k.trim()
+            if k.is_empty() { s.push_toast("Enter a property name.", true); return }
+            let pj = patch_props_json(s.qa.contact.props_raw, k, s.qa.contact_prop_v.trim(), "")
+            let w = std.json.Writer.new()
+            w.begin_object(); let _ = w_raw(mut w, "properties", pj); w.end_object()
+            s.qa.contact_prop_k = ""; s.qa.contact_prop_v = ""
+            api_patch_json(mut s, mut c, "/v1/contacts/${url_encode(cid)}", w.finish(), .W3(.UpdateContact))
+        },
+        .ContactRemoveProp(cid, k) => {
+            let pj = patch_props_json(s.qa.contact.props_raw, "", "", k)
+            let w = std.json.Writer.new()
+            w.begin_object(); let _ = w_raw(mut w, "properties", pj); w.end_object()
+            api_patch_json(mut s, mut c, "/v1/contacts/${url_encode(cid)}", w.finish(), .W3(.UpdateContact))
+        },
+        .ContactToggleRisk(cid, allow) => {
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("riskAllowed"); w.bool(allow); w.end_object()
+            api_patch_json(mut s, mut c, "/v1/contacts/${url_encode(cid)}", w.finish(), .W3(.UpdateContact))
+        },
+        .ContactRemoveFromList(cid, lid) => {
+            api_delete(mut s, mut c, "/v1/lists/${url_encode(lid)}/members/${url_encode(cid)}", .W3(.RemoveListMember(lid)))
+        },
+        .ListSearch(q) => {
+            s.qa.list_search = q
+            let t = s.qa.list_search.trim()
+            let u = if t.is_empty() { "/v1/lists?limit=100" } else { "/v1/lists?limit=100&search=${url_encode(t)}" }
+            api_get(mut s, mut c, u, .Lists)
+        },
+        .ListMemSearch(q) => {
+            s.qa.list_mem_search = q; s.qa.list_mem_page = 1u64; s.qa.list_mem_cursors = []
+            if s.route is .ListDetail(lid) { fetch_list_members(mut s, mut c, lid.clone(), "") }
+        },
+        .ListMemStatus(st) => {
+            s.qa.list_mem_status = st; s.qa.list_mem_page = 1u64; s.qa.list_mem_cursors = []
+            if s.route is .ListDetail(lid) { fetch_list_members(mut s, mut c, lid.clone(), "") }
+        },
+        .ListMemAddEmail(v) => { s.qa.list_mem_add_email = v; c.skip_draw() },
+        .ListMemAddSubmit(lid) => {
+            let em = s.qa.list_mem_add_email.trim()
+            if !em.contains("@") { s.push_toast("Enter a contact email address.", true); return }
+            api_get(mut s, mut c, "/v1/contacts?email=${url_encode(em)}&limit=1", .Qa(.LookupAddListMember(lid)))
+        },
+        .ListMemNext(lid) => {
+            if !s.qa.list_mem_next.is_empty() {
+                let nxt = s.qa.list_mem_next.clone()
+                s.qa.list_mem_cursors.push(nxt.clone()); s.qa.list_mem_page += 1u64
+                fetch_list_members(mut s, mut c, lid, nxt)
+            }
+        },
+        .ListMemPrev(lid) => {
+            if s.qa.list_mem_page > 1u64 {
+                let _ = s.qa.list_mem_cursors.pop() ?? ""; s.qa.list_mem_page -= 1u64
+                let cur = if s.qa.list_mem_cursors.is_empty() { "" } else { s.qa.list_mem_cursors[s.qa.list_mem_cursors.len() - 1u64].clone() }
+                fetch_list_members(mut s, mut c, lid, cur)
+            }
+        },
+        .OpenImportForList(lid) => {
+            s.open_menu = ""
+            s.draft = FormDraft { c: lid }
+            s.qa.csv_headers = []; s.qa.csv_email_col = ""; s.qa.csv_name_col = ""; s.qa.csv_consent_ev = ""
+            s.modal = .ImportCsv
+        },
+        .CsvChanged(csv) => {
+            s.draft.d = csv
+            s.draft.import_id = ""; s.draft.import_summary = ""; s.draft.error = ""
+            let hdrs = parse_csv_headers(s.draft.d)
+            let (em, nm) = guess_csv_cols(hdrs)
+            s.qa.csv_headers = move hdrs
+            s.qa.csv_email_col = em
+            s.qa.csv_name_col = nm
+        },
+        .CsvEmailCol(col) => { s.qa.csv_email_col = col; s.draft.import_id = ""; s.draft.import_summary = "" },
+        .CsvNameCol(col) => { s.qa.csv_name_col = col; s.draft.import_id = ""; s.draft.import_summary = "" },
+        .CsvConsentEv(ev) => { s.qa.csv_consent_ev = ev; c.skip_draw() },
+        .SegMode(m) => {
+            if m == "json" && s.qa.seg_mode == "simple" && !s.qa.seg_conds.is_empty() {
+                let raw = build_simple_seg_json(s.qa.seg_join, s.qa.seg_conds)
+                s.qa.seg_rule_raw = std.json.format_pretty(raw) ?? raw
+            }
+            s.qa.seg_mode = m; s.qa.seg_err = ""
+        },
+        .SegJoin(j) => { s.qa.seg_join = j; s.qa.seg_dirty = true },
+        .SegCondField(idx, val) => { if idx < s.qa.seg_conds.len() { s.qa.seg_conds[idx].field = val; s.qa.seg_dirty = true } },
+        .SegCondOp(idx, val) => { if idx < s.qa.seg_conds.len() { s.qa.seg_conds[idx].op = val; s.qa.seg_dirty = true } },
+        .SegCondVal(idx, val) => { if idx < s.qa.seg_conds.len() { s.qa.seg_conds[idx].val = val; s.qa.seg_dirty = true }; c.skip_draw() },
+        .SegAddCond => {
+            if s.qa.seg_conds.len() < 10u64 { s.qa.seg_conds.push(SegCond {}); s.qa.seg_dirty = true }
+        },
+        .SegRemoveCond(idx) => {
+            if s.qa.seg_conds.len() > 1u64 && idx < s.qa.seg_conds.len() {
+                let out: Vec<SegCond> = []
+                for i in 0..s.qa.seg_conds.len() { if i != idx { out.push(s.qa.seg_conds[i].clone()) } }
+                s.qa.seg_conds = move out; s.qa.seg_dirty = true
+            }
+        },
+        .SegRaw(raw) => { s.qa.seg_rule_raw = raw; s.qa.seg_dirty = true; c.skip_draw() },
+        .TopicsArchived(arch) => { s.qa.topics_archived = arch; fetch_topics(mut s, mut c) },
+        .SuppEmail(v) => { s.qa.supp_email = v; c.skip_draw() },
+        .SuppReason(r) => {
+            s.qa.supp_reason = r; s.qa.supp_page = 1u64; s.qa.supp_cursors = []
+            fetch_suppressions(mut s, mut c, "")
+        },
+        .SuppApply => {
+            let em = s.qa.supp_email.trim()
+            if !em.is_empty() && !em.contains("@") { s.push_toast("Enter a full email address to filter.", true); return }
+            s.qa.supp_page = 1u64; s.qa.supp_cursors = []
+            fetch_suppressions(mut s, mut c, "")
+        },
+        .SuppClear => {
+            s.qa.supp_email = ""; s.qa.supp_reason = ""; s.qa.supp_page = 1u64; s.qa.supp_cursors = []
+            fetch_suppressions(mut s, mut c, "")
+        },
+        .SuppNext => {
+            if !s.qa.supp_next.is_empty() {
+                let nxt = s.qa.supp_next.clone()
+                s.qa.supp_cursors.push(nxt.clone()); s.qa.supp_page += 1u64
+                fetch_suppressions(mut s, mut c, nxt)
+            }
+        },
+        .SuppPrev => {
+            if s.qa.supp_page > 1u64 {
+                let _ = s.qa.supp_cursors.pop() ?? ""; s.qa.supp_page -= 1u64
+                let cur = if s.qa.supp_cursors.is_empty() { "" } else { s.qa.supp_cursors[s.qa.supp_cursors.len() - 1u64].clone() }
+                fetch_suppressions(mut s, mut c, cur)
+            }
+        },
+        .OpenBulkSubscribe(lid, lnm) => {
+            s.open_menu = ""
+            s.draft = FormDraft { flag1: false, flag2: false }
+            s.qa.bulk_st = .Loading; s.qa.bulk_plan_id = ""; s.qa.bulk_matched = 0u64; s.qa.bulk_err = ""
+            let safe_lid = lid.replace("'", "")
+            let stmt = if safe_lid.is_empty() {
+                "UPDATE contacts SET consent = 'subscribed' WHERE consent = 'unknown' AND suppressed = FALSE LIMIT 10000"
+            } else {
+                "UPDATE contacts SET consent = 'subscribed' WHERE consent = 'unknown' AND suppressed = FALSE AND list = '${safe_lid}' LIMIT 10000"
+            }
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("statement"); w.str(stmt); w.end_object()
+            s.modal = .Qa(.BulkSubscribe(lid, lnm))
+            api_post_json(mut s, mut c, "/v1/audience-query/plan", w.finish(), .Qa(.BulkPlan))
+        },
+        .CampReplyTo(v) => { s.qa.camp_reply_to = v; c.skip_draw() },
+        .CampTracking(b) => { s.qa.camp_tracking = b },
+        .CampPollTick(cid) => {
+            api_get(mut s, mut c, "/v1/campaigns/${url_encode(cid)}", .Qa(.CampPoll(cid)))
+        },
+        .CampSendWithPlan(id) => {
+            s.w3.camp_confirm_send = false
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("revision"); w.u64(s.camp_detail.revision)
+            w.key("pacing"); w.begin_object(); w.key("plan"); w.str("recommended"); w.end_object()
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/campaigns/${url_encode(id)}/send", w.finish(), .CampaignAction("send"))
+        },
+        .TplArchived(arch) => { s.qa.tpl_archived = arch; fetch_templates(mut s, mut c) },
+        .TplReplyTo(v) => { s.qa.tpl_reply_to = v; c.skip_draw() },
+        .TplRestore(id) => {
+            s.open_menu = ""
+            api_patch_json(mut s, mut c, "/v1/templates/${url_encode(id)}/archive", "{\"archived\":false}", .Qa(.TplRestore))
+        },
+        .UseTemplate(tid, tnm) => {
+            s.open_menu = ""
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("name"); w.str(if tnm.is_empty() { "Untitled campaign" } else { tnm })
+            w.key("templateId"); w.str(tid)
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/campaigns", w.finish(), .Qa(.UseTemplate))
+        },
+        .NlNext => {
+            if !s.qa.nl_next.is_empty() {
+                let nxt = s.qa.nl_next.clone()
+                s.qa.nl_cursors.push(nxt.clone()); s.qa.nl_page += 1u64
+                fetch_newsletters(mut s, mut c, nxt)
+            }
+        },
+        .NlPrev => {
+            if s.qa.nl_page > 1u64 {
+                let _ = s.qa.nl_cursors.pop() ?? ""; s.qa.nl_page -= 1u64
+                let cur = if s.qa.nl_cursors.is_empty() { "" } else { s.qa.nl_cursors[s.qa.nl_cursors.len() - 1u64].clone() }
+                fetch_newsletters(mut s, mut c, cur)
+            }
+        },
+        .NlCreatePage => {
+            let name = s.draft.a.trim(); let from = s.draft.b.trim()
+            if name.is_empty() || !from.contains("@") { s.draft.error = "Enter a name and From address."; return }
+            s.draft.busy = true; s.draft.error = ""
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("name"); w.str(name)
+            w.key("from"); w.str(from)
+            if !s.draft.c.trim().is_empty() { w.key("fromName"); w.str(s.draft.c.trim()) }
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/newsletters", w.finish(), .CreateNewsletter)
+        },
+        .WhToggleEvent(ev) => { toggle_vec_str(mut s.qa.wh_events, ev) },
+        .SupContClaim(cid, mid) => {
+            if s.qa.sc_busy { return }
+            s.qa.sc_busy = true
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("messageId"); w.str(mid); w.end_object()
+            api_post_json(mut s, mut c, "/v1/support-conversations/${url_encode(cid)}/claim", w.finish(), .Qa(.SupContClaim))
+        },
+        .SupContLink(cid, mid) => {
+            if s.qa.sc_busy { return }
+            s.qa.sc_busy = true
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("messageId"); w.str(mid); w.end_object()
+            api_post_json(mut s, mut c, "/v1/support-conversations/${url_encode(cid)}/sign-in-link", w.finish(), .Qa(.SupContSignInLink))
+        },
+        .SupContAnswer(cid, mid) => {
+            if s.qa.sc_busy { return }
+            s.qa.sc_busy = true
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("messageId"); w.str(mid); w.end_object()
+            api_post_json(mut s, mut c, "/v1/support-conversations/${url_encode(cid)}/answer-by-email", w.finish(), .Qa(.SupContAnswerEmail))
+        },
+        .SupContRetry(cid, mid) => fetch_sup_continue(mut s, mut c, cid, mid),
+        .SupActionDecide(id, verb) => {
+            if s.qa.sa_busy { return }
+            s.qa.sa_busy = true; s.qa.sa_err = ""
+            api_post_empty(mut s, mut c, "/v1/support-actions/${url_encode(id)}/${verb}", .Qa(.SupActionDecide))
+        },
+        .DelivWindow(win) => {
+            s.qa.deliv_win = win.clone(); s.qa.deliv_st = .Loading
+            api_get(mut s, mut c, "/v1/operator/glass/deliverability?window=${url_encode(win)}", .W3(.GlassDeliv))
+        },
+    }
+}
+

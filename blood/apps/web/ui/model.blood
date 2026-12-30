@@ -184,6 +184,13 @@ pub struct LogFacets {
     pub scheduled: u64 = 0u64
     pub failed: u64 = 0u64
     pub queued: u64 = 0u64
+    pub accepted: u64 = 0u64
+    pub suppressed: u64 = 0u64
+    pub rendering_failed: u64 = 0u64
+    pub canceled: u64 = 0u64
+    pub acceptance_unknown: u64 = 0u64
+    pub received: u64 = 0u64
+    pub spam: u64 = 0u64
     pub transactional: u64 = 0u64
     pub marketing: u64 = 0u64
     pub loaded: bool = false
@@ -220,6 +227,11 @@ pub struct EmailDetail {
     pub text: str = ""
     pub raw_json: str = ""
     pub attachment_count: u64 = 0u64
+    pub attachments: Vec<EmailAttachment> = []
+    pub reply_to: Vec<str> = []
+    pub spf: str = ""
+    pub dkim: str = ""
+    pub dmarc: str = ""
     pub events: Vec<EmailEvent> = []
 }
 
@@ -231,6 +243,11 @@ pub struct DnsRecord {
     pub purpose: str = ""
     pub status: str = ""
     pub priority: Option<u64> = .None
+    pub pub_state: str = "" // "found" | "missing" | "wrong_value"
+    pub pub_found: str = ""
+    pub wildcard: str = ""
+    pub parking_owner: str = ""
+    pub parking_target: str = ""
 }
 
 @derive(Eq, Show, Default)
@@ -249,6 +266,12 @@ pub struct Domain {
     pub mail_from_status: str = ""
     pub address_count: u64 = 0u64
     pub inbound_status: str = ""
+    pub built_in: bool = false
+    pub dns_issue_code: str = ""
+    pub dns_issue_msg: str = ""
+    pub has_dns_host: bool = false
+    pub dns_host_name: str = ""
+    pub dns_host_url: str = ""
     pub dns: Vec<DnsRecord> = []
 }
 
@@ -278,6 +301,10 @@ pub struct ApiKey {
     pub domains: Vec<str> = []
     pub sender_id: str = ""
     pub access_type: str = "workspace"
+    pub access_address_ids: Vec<str> = []
+    pub access_all_addresses: bool = false
+    pub access_inbox_id: str = ""
+    pub access_mail: Vec<str> = []
     pub created_at: str = ""
     pub last_used_at: str = ""
     pub revoked_at: str = ""
@@ -329,6 +356,9 @@ pub struct InboundAddress {
     pub display_name: str = ""
     pub domain: str = ""
     pub aliases: Vec<str> = []
+    pub kind: str = "address"
+    pub require_dmarc: bool = false
+    pub expires_at: str = ""
     pub threads: u64 = 0u64
     pub unread: u64 = 0u64
     pub last_message_at: str = ""
@@ -342,6 +372,9 @@ pub struct AgentInbox {
     pub address: str = ""
     pub domain: str = ""
     pub status: str = "active"
+    pub itype: str = "ephemeral"
+    pub retention_mode: str = "ephemeral"
+    pub delete_after: str = ""
     pub messages: u64 = 0u64
     pub unread: u64 = 0u64
     pub expires_at: str = ""
@@ -383,6 +416,7 @@ pub struct MailRoute {
     pub id: str = ""
     pub pattern: str = ""
     pub to: str = ""
+    pub to_list: Vec<str> = []
     pub enabled: bool = true
     pub note: str = ""
 }
@@ -397,6 +431,10 @@ pub struct Contact {
     pub suppression_reason: str = ""
     pub created_at: str = ""
     pub list_count: u64 = 0u64
+    pub list_ids: Vec<str> = []
+    pub risk_reason: str = ""
+    pub risk_suggestion: str = ""
+    pub risk_allowed: bool = false
 }
 
 @derive(Eq, Show, Default)
@@ -407,6 +445,8 @@ pub struct ContactList {
     pub total: u64 = 0u64
     pub subscribed: u64 = 0u64
     pub unsubscribed: u64 = 0u64
+    pub unknown: u64 = 0u64
+    pub suppressed: u64 = 0u64
     pub created_at: str = ""
 }
 
@@ -425,6 +465,9 @@ pub struct Topic {
     pub description: str = ""
     pub default_on: bool = true
     pub archived: bool = false
+    pub has_counts: bool = false
+    pub opted_in: u64 = 0u64
+    pub opted_out: u64 = 0u64
 }
 
 @derive(Eq, Show, Default)
@@ -432,6 +475,9 @@ pub struct Suppression {
     pub email: str = ""
     pub reason: str = ""
     pub created_at: str = ""
+    pub removable: bool = false
+    pub deleted: bool = false
+    pub contact_id: str = ""
 }
 
 @derive(Eq, Show, Default)
@@ -451,6 +497,7 @@ pub struct Campaign {
     pub delivered: u64 = 0u64
     pub bounced: u64 = 0u64
     pub opened: u64 = 0u64
+    pub clicked: u64 = 0u64
     pub archived: bool = false
 }
 
@@ -462,6 +509,8 @@ pub struct Template {
     pub subject: str = ""
     pub revision: u64 = 1u64
     pub published: bool = false
+    pub published_revision: u64 = 0u64
+    pub archived: bool = false
     pub updated_at: str = ""
 }
 
@@ -470,6 +519,7 @@ pub struct Newsletter {
     pub id: str = ""
     pub name: str = ""
     pub from_addr: str = ""
+    pub from_name: str = ""
     pub subscribers: u64 = 0u64
     pub created_at: str = ""
 }
@@ -515,6 +565,10 @@ pub struct Webhook {
     pub description: str = ""
     pub event_types: Vec<str> = []
     pub paused: bool = false
+    pub name: str = ""
+    pub key: str = ""
+    pub format: str = ""
+    pub address_ids: Vec<str> = []
     pub created_at: str = ""
 }
 
@@ -524,6 +578,8 @@ pub struct WebhookDelivery {
     pub event_type: str = ""
     pub status: str = ""
     pub response_code: u64 = 0u64
+    pub attempt_count: u64 = 0u64
+    pub last_error: str = ""
     pub created_at: str = ""
 }
 
@@ -606,4 +662,5 @@ pub struct DeviceReq {
     pub client_name: str = ""
     pub status: str = ""
     pub expires_at: str = ""
+    pub suggested_ws_id: str = ""
 }

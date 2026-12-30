@@ -1,6 +1,12 @@
-/// Wave 2+3: Audience — Contacts (+ detail, consent, topic toggles, list add, batch upsert, CSV paste import),
-/// Lists (+ member detail), Segments (+ rule builder & live preview), Topics (+ archive), Suppressions (+ lift).
+/// Audience index: Contacts (search, status/list/risky filters, pagination, bulk subscribe, CSV import),
+/// Lists, Segments, Topics (active/archived, edit, counts), and Suppressions (filters, pagination, gated actions).
 namespace nm.ui
+
+pub fn contact_badge_status(c: Contact) -> str {
+    if c.suppressed { "suppressed" }
+    else if !c.risk_reason.is_empty() && !c.risk_allowed { "risky" }
+    else { c.consent.clone() }
+}
 
 pub fn draw_audience(s: State, tab: str, mut v: web.View<Msg>) {
     page_header(mut v, "Audience") { v =>
@@ -15,12 +21,13 @@ pub fn draw_audience(s: State, tab: str, mut v: web.View<Msg>) {
     }
 
     v.div(class: "split-nav") { v =>
+        // Omit page-size / unloaded counts so the subnav never misreports a 50-row page as total contacts.
         v.nav(class: "subnav", label: "Audience sections") { v =>
-            sub_link(mut v, "/audience", "Contacts", tab == "contacts" || tab.is_empty(), s.contacts.len())
-            sub_link(mut v, "/audience/lists", "Lists", tab == "lists", s.lists.len())
-            sub_link(mut v, "/audience/segments", "Segments", tab == "segments", s.segments.len())
-            sub_link(mut v, "/audience/topics", "Topics", tab == "topics", s.topics.len())
-            sub_link(mut v, "/audience/suppressions", "Suppressions", tab == "suppressions", s.suppressions.len())
+            sub_link(mut v, "/audience", "Contacts", tab == "contacts" || tab.is_empty(), 0u64)
+            sub_link(mut v, "/audience/lists", "Lists", tab == "lists", 0u64)
+            sub_link(mut v, "/audience/segments", "Segments", tab == "segments", 0u64)
+            sub_link(mut v, "/audience/topics", "Topics", tab == "topics", 0u64)
+            sub_link(mut v, "/audience/suppressions", "Suppressions", tab == "suppressions", 0u64)
         }
         v.div(class: "stack") { v =>
             if tab == "lists" { draw_lists(s, mut v) }
@@ -33,18 +40,39 @@ pub fn draw_audience(s: State, tab: str, mut v: web.View<Msg>) {
 }
 
 priv fn draw_contacts(s: State, mut v: web.View<Msg>) {
-    v.div(class: "ui-search") { v =>
-        v.attr("style", "max-width:320px")
-        ic(mut v, "search", "sm")
-        v.field("aud-search", "Search contacts", s.aud_search, kind: .Search, class: "ui-input", placeholder: "Search contacts") { move q => .AudSearch(move q) }
-        kbd(mut v, "/")
+    let lopts: Vec<(str, str)> = [("", "All lists")]
+    for i in 0..s.lists.len() { lopts.push((s.lists[i].id.clone(), s.lists[i].name.clone())) }
+    v.div(class: "cluster") { v =>
+        v.div(class: "ui-search") { v =>
+            v.attr("style", "width:260px")
+            ic(mut v, "search", "sm")
+            v.field("aud-search", "Search contacts", s.aud_search, kind: .Search, class: "ui-input", placeholder: "Search contacts") { move q => .AudSearch(move q) }
+            kbd(mut v, "/")
+        }
+        select_box(mut v, "aud-st", "Status", s.qa.aud_status, [
+            ("", "All statuses"), ("subscribed", "Subscribed"), ("unknown", "Unknown"),
+            ("unsubscribed", "Unsubscribed"), ("suppressed", "Suppressed"), ("risky", "Risky"),
+        ], "150px") { x => .Qa(.AudStatus(x.clone())) }
+        select_box(mut v, "aud-ls", "List", s.qa.aud_list_id, lopts, "170px") { x => .Qa(.AudList(x.clone())) }
+        if s.me.can_admin() {
+            btn(mut v, "a-bulk", "Mark as subscribed…", .Qa(.OpenBulkSubscribe("", "")))
+        }
     }
     if s.aud_st is .Loading && s.contacts.is_empty() {
         table_skeleton(mut v, [("Contact", ""), ("Consent", "140px"), ("Lists", "80px"), ("Added", "130px"), ("", "44px")], 6u64, true)
         return
     }
+    if s.aud_st is .Failed { error_state(mut v, "Could not load contacts."); return }
+    let filtered = !s.aud_search.trim().is_empty() || !s.qa.aud_status.is_empty() || !s.qa.aud_list_id.is_empty()
     if s.contacts.is_empty() {
-        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No contacts yet", "Add a contact or paste a CSV to import.") }
+        v.div(class: "ui-table-wrap") { v =>
+            if filtered {
+                empty_state_action(mut v, "No matching contacts", "Try a different search or clear your filters.",
+                    "aud-clr", "Clear filters", .Qa(.AudClear))
+            } else {
+                empty_state(mut v, "No contacts yet", "Add a contact or paste a CSV to import.")
+            }
+        }
         return
     }
     v.div(class: "ui-table-wrap") { v =>
@@ -72,7 +100,7 @@ priv fn draw_contacts(s: State, mut v: web.View<Msg>) {
                         }
                         v.el("td") { v =>
                             v.attr("data-slot", "badge")
-                            status_badge(mut v, if c.suppressed { "suppressed" } else { c.consent })
+                            status_badge(mut v, contact_badge_status(c))
                         }
                         v.el("td", class: "tnum") { v => v.attr("data-slot", "value"); v.text("${c.list_count}") }
                         v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_date(c.created_at)) }
@@ -87,98 +115,29 @@ priv fn draw_contacts(s: State, mut v: web.View<Msg>) {
             }
         }
     }
-}
-
-pub fn draw_contact_detail(s: State, id: str, mut v: web.View<Msg>) {
-    back_link(mut v, "/audience", "Contacts")
-    let found: Option<Contact> = .None
-    for i in 0..s.contacts.len() { if s.contacts[i].id == id { found = .Some(s.contacts[i].clone()); break } }
-    let .Some(c) = found else {
-        if s.aud_st is .Loading { page_header_plain(mut v, "Loading contact…") }
-        else { empty_state(mut v, "Contact not found") }
-        return
-    }
-    page_header(mut v, if c.name.is_empty() { c.email.clone() } else { c.name.clone() }) { v =>
-        btn(mut v, "ct-sub", "Subscribe", .SetConsent(c.id.clone(), "subscribed"))
-        btn(mut v, "ct-unsub", "Unsubscribe", .SetConsent(c.id.clone(), "unsubscribed"))
-        btn(mut v, "ct-del", "Delete", .OpenModal(.ConfirmDelete("contact", c.id.clone(), c.email.clone())), "ui-btn--danger")
-    }
-    v.div(class: "detail-grid") { v =>
-        v.div(class: "stack stack--md") { v =>
-            v.div(class: "ui-card ui-card--lg") { v =>
-                v.el("dl", class: "ui-dl") { v =>
-                    v.el("dt") { v => v.text("Email") }
-                    v.el("dd") { v => private_addr(mut v, c.email, s.privacy, true) }
-                    v.el("dt") { v => v.text("Consent") }
-                    v.el("dd") { v => status_badge(mut v, if c.suppressed { "suppressed" } else { c.consent }) }
-                    v.el("dt") { v => v.text("Added") }
-                    v.el("dd") { v => v.text(fmt_date(c.created_at)) }
-                    v.el("dt") { v => v.text("ID") }
-                    v.el("dd", class: "mono") { v => v.text(c.id) }
-                }
-                v.div(class: "cluster cluster--nowrap") { v =>
-                    let nm_val = if s.w3.contact_name_draft.is_empty() { c.name.clone() } else { s.w3.contact_name_draft.clone() }
-                    v.field("ct-nm", "Name", nm_val, class: "ui-input", placeholder: "Name") { move x => .W3(.ContactName(move x)) }
-                    btn(mut v, "ct-nm-s", "Save name", .W3(.SaveContactName(c.id.clone())))
-                }
-            }
-            if !s.topics.is_empty() {
-                v.div(class: "ui-card") { v =>
-                    section_header(mut v, "Topic preferences", false) { _v => }
-                    for i in 0..s.topics.len() {
-                        let tp = s.topics[i]
-                        let tid = tp.id.clone()
-                        v.div(class: "cluster cluster--between") { v =>
-                            v.span { v => v.text(tp.name) }
-                            v.div(class: "cluster cluster--xs") { v =>
-                                btn(mut v, "tps-${tid}", "Opt in", .W3(.SetTopicConsent(c.id.clone(), tid.clone(), "subscribed")), "ui-btn--sm")
-                                btn(mut v, "tpu-${tid}", "Opt out", .W3(.SetTopicConsent(c.id.clone(), tid.clone(), "unsubscribed")), "ui-btn--ghost ui-btn--sm")
-                            }
-                        }
-                    }
-                }
-            }
-            if !s.lists.is_empty() {
-                let opts: Vec<(str, str)> = []
-                for i in 0..s.lists.len() { opts.push((s.lists[i].id.clone(), s.lists[i].name.clone())) }
-                let cur = if s.w3.contact_list_pick.is_empty() { opts[0].0.clone() } else { s.w3.contact_list_pick.clone() }
-                v.div(class: "ui-card") { v =>
-                    section_header(mut v, "Add to list", false) { _v => }
-                    v.div(class: "cluster cluster--nowrap") { v =>
-                        select_box(mut v, "ct-lp", "List", cur, opts, "") { x => .W3(.ContactListPick(x.clone())) }
-                        btn(mut v, "ct-la", "Add", .W3(.AddContactToList(c.id.clone())))
-                    }
-                }
-            }
-        }
-        v.aside(class: "ui-card") { v =>
-            section_header(mut v, "Consent history", true) { _v => }
-            if s.w3.consent_events.is_empty() {
-                v.p(class: "faint") { v => v.text("No consent events.") }
-            } else {
-                v.div(class: "timeline") { v =>
-                    for i in 0..s.w3.consent_events.len() {
-                        let ev = s.w3.consent_events[i]
-                        v.div(class: "timeline__row") { v =>
-                            dot(mut v, status_tone(ev.status))
-                            v.span { v => v.text("${fmt_label(ev.status)} · ${ev.source}") }
-                            v.span(class: "faint mono") { v => v.text(fmt_date(ev.at)) }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    pager_with(mut v, "aud", s.qa.aud_page, !s.qa.aud_next.is_empty(), .Qa(.AudPrev), .Qa(.AudNext))
 }
 
 priv fn draw_lists(s: State, mut v: web.View<Msg>) {
+    v.div(class: "ui-search") { v =>
+        v.attr("style", "max-width:280px")
+        ic(mut v, "search", "sm")
+        v.field("ls-search", "Search lists", s.qa.list_search, kind: .Search, class: "ui-input", placeholder: "Search lists") { move q => .Qa(.ListSearch(move q)) }
+    }
+    if s.aud_st is .Loading && s.lists.is_empty() {
+        table_skeleton(mut v, [("List", ""), ("Total", "80px"), ("Subscribed", "96px"), ("Unknown", "86px"), ("Unsub", "76px"), ("Created", "120px"), ("", "44px")], 4u64)
+        return
+    }
     if s.lists.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No lists yet") }; return }
     v.div(class: "ui-table-wrap") { v =>
         v.el("table", class: "ui-table") { v =>
             v.el("thead") { v => v.el("tr") { v =>
                 v.el("th") { v => v.text("List") }
-                v.el("th", class: "right") { v => v.attr("style", "width:100px"); v.text("Total") }
-                v.el("th", class: "right") { v => v.attr("style", "width:110px"); v.text("Subscribed") }
+                v.el("th", class: "right") { v => v.attr("style", "width:80px"); v.text("Total") }
+                v.el("th", class: "right") { v => v.attr("style", "width:96px"); v.text("Subscribed") }
+                v.el("th", class: "right") { v => v.attr("style", "width:86px"); v.text("Unknown") }
+                v.el("th", class: "right") { v => v.attr("style", "width:76px"); v.text("Unsub") }
+                v.el("th") { v => v.attr("style", "width:120px"); v.text("Created") }
                 v.el("th") { v => v.attr("style", "width:44px") }
             } }
             v.el("tbody") { v =>
@@ -191,47 +150,16 @@ priv fn draw_lists(s: State, mut v: web.View<Msg>) {
                         v.el("td") { v => v.attr("data-slot", "title"); v.link(href, class: "cell-link") { v => v.text(lnm) } }
                         v.el("td", class: "right tnum") { v => v.attr("data-slot", "meta"); v.text(fmt_u64(l.total)) }
                         v.el("td", class: "right tnum") { v => v.attr("data-slot", "value"); v.text(fmt_u64(l.subscribed)) }
+                        v.el("td", class: "right tnum muted") { v => v.attr("data-slot", "hide"); v.text(fmt_u64(l.unknown)) }
+                        v.el("td", class: "right tnum muted") { v => v.attr("data-slot", "hide"); v.text(fmt_u64(l.unsubscribed)) }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "sub"); v.text(fmt_date(l.created_at)) }
                         v.el("td", class: "cell-actions") { v =>
                             v.attr("data-slot", "actions")
                             row_menu(mut v, s.open_menu, "ls:${lid}", "List actions") { v =>
+                                menu_item(mut v, "lse-${lid}", "pencil", "Edit", .OpenModal(.Qa(.EditList(lid.clone()))))
+                                menu_item(mut v, "lsi-${lid}", "upload", "Import CSV", .Qa(.OpenImportForList(lid.clone())))
                                 menu_item(mut v, "lsd-${lid}", "trash", "Delete", .OpenModal(.ConfirmDelete("list", lid.clone(), lnm.clone())), true)
                             }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-pub fn draw_list_detail(s: State, id: str, mut v: web.View<Msg>) {
-    back_link(mut v, "/audience/lists", "Lists")
-    let title = "List"
-    for i in 0..s.lists.len() { if s.lists[i].id == id { title = s.lists[i].name.clone(); break } }
-    page_header(mut v, title) { v =>
-        btn(mut v, "ld-del", "Delete list", .OpenModal(.ConfirmDelete("list", id.clone(), title.clone())), "ui-btn--danger")
-    }
-    if s.w3.list_members.is_empty() {
-        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No members in this list") }
-        return
-    }
-    v.div(class: "ui-table-wrap") { v =>
-        v.el("table", class: "ui-table") { v =>
-            v.el("thead") { v => v.el("tr") { v =>
-                v.el("th") { v => v.text("Contact") }
-                v.el("th") { v => v.attr("style", "width:130px"); v.text("Consent") }
-                v.el("th", class: "right") { v => v.attr("style", "width:90px") }
-            } }
-            v.el("tbody") { v =>
-                for i in 0..s.w3.list_members.len() {
-                    let m = s.w3.list_members[i]
-                    let cid = m.id.clone()
-                    v.el("tr", key: cid) { v =>
-                        v.el("td") { v => v.attr("data-slot", "title"); private_addr(mut v, m.email, s.privacy, true) }
-                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, m.consent) }
-                        v.el("td", class: "right") { v =>
-                            v.attr("data-slot", "actions")
-                            btn(mut v, "lmr-${cid}", "Remove", .W3(.RemoveListMember(id.clone(), cid.clone())), "ui-btn--ghost ui-btn--sm")
                         }
                     }
                 }
@@ -273,55 +201,43 @@ priv fn draw_segments(s: State, mut v: web.View<Msg>) {
     }
 }
 
-pub fn draw_segment_detail(s: State, id: str, mut v: web.View<Msg>) {
-    back_link(mut v, "/audience/segments", "Segments")
-    page_header(mut v, if s.w3.seg_name.is_empty() { "Segment" } else { s.w3.seg_name }) { v =>
-        btn(mut v, "sg-prev", "Preview", .W3(.PreviewSegment(id.clone())))
-        btn(mut v, "sg-save", "Save", .W3(.SaveSegment(id.clone())), "ui-btn--primary")
-    }
-    v.div(class: "ui-card ui-card--lg") { v =>
-        v.attr("style", "max-width:640px")
-        if !s.w3.seg_preview.is_empty() { alert_box(mut v, "info", s.w3.seg_preview) }
-        field_input(mut v, "sge-n", "Name", s.w3.seg_name, "Pro plan", .Text, "") { move x => .W3(.SegName(move x)) }
-        v.div(class: "grid-3") { v =>
-            v.div(class: "ui-field") { v =>
-                v.span(class: "ui-field__label") { v => v.text("Field") }
-                select_box(mut v, "sge-f", "Field", s.w3.seg_field, [
-                    ("email", "email"), ("firstName", "firstName"), ("plan", "plan"), ("country", "country"),
-                ], "") { x => .W3(.SegField(x.clone())) }
-            }
-            v.div(class: "ui-field") { v =>
-                v.span(class: "ui-field__label") { v => v.text("Operator") }
-                select_box(mut v, "sge-o", "Operator", s.w3.seg_op, [
-                    ("eq", "equals"), ("neq", "not equals"), ("contains", "contains"),
-                ], "") { x => .W3(.SegOp(x.clone())) }
-            }
-            field_input(mut v, "sge-v", "Value", s.w3.seg_val, "pro", .Text, "") { move x => .W3(.SegVal(move x)) }
-        }
-    }
-}
-
 priv fn draw_topics(s: State, mut v: web.View<Msg>) {
-    if s.topics.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No topics yet") }; return }
+    v.div(class: "cluster") { v =>
+        seg_tabs(mut v, "Topic status", if s.qa.topics_archived { "archived" } else { "active" }, [
+            ("active", "Active"), ("archived", "Archived"),
+        ]) { t => .Qa(.TopicsArchived(t == "archived")) }
+    }
+    if s.topics.is_empty() {
+        v.div(class: "ui-table-wrap") { v =>
+            empty_state(mut v, if s.qa.topics_archived { "No archived topics" } else { "No topics yet" })
+        }
+        return
+    }
     v.div(class: "ui-table-wrap") { v =>
         v.el("table", class: "ui-table") { v =>
             v.el("thead") { v => v.el("tr") { v =>
                 v.el("th") { v => v.text("Topic") }
                 v.el("th") { v => v.text("Description") }
-                v.el("th") { v => v.attr("style", "width:110px"); v.text("Default") }
+                v.el("th") { v => v.attr("style", "width:100px"); v.text("Default") }
+                v.el("th", class: "right") { v => v.attr("style", "width:130px"); v.text("Choices") }
                 v.el("th") { v => v.attr("style", "width:44px") }
             } }
             v.el("tbody") { v =>
                 for i in 0..s.topics.len() {
                     let t = s.topics[i]
                     let tid = t.id.clone(); let arch = t.archived
+                    let ch = if !t.has_counts { "—" }
+                        else if t.default_on { "${fmt_u64(t.opted_out)} opted out" }
+                        else { "${fmt_u64(t.opted_in)} opted in" }
                     v.el("tr", key: tid) { v =>
                         v.el("td") { v => v.attr("data-slot", "title"); v.text(t.name) }
                         v.el("td", class: "muted") { v => v.attr("data-slot", "sub"); v.text(if t.description.is_empty() { "—" } else { t.description }) }
                         v.el("td") { v => v.attr("data-slot", "badge"); badge(mut v, if arch { "Archived" } else if t.default_on { "Opt-out" } else { "Opt-in" }) }
+                        v.el("td", class: "right muted tnum") { v => v.attr("data-slot", "value"); v.text(ch) }
                         v.el("td", class: "cell-actions") { v =>
                             v.attr("data-slot", "actions")
                             row_menu(mut v, s.open_menu, "tp:${tid}", "Topic actions") { v =>
+                                if !arch { menu_item(mut v, "tpe-${tid}", "pencil", "Edit", .OpenModal(.Qa(.EditTopic(tid.clone())))) }
                                 menu_item(mut v, "tpa-${tid}", "archive", if arch { "Unarchive" } else { "Archive" }, .W3(.ToggleTopicArchive(tid.clone(), !arch)))
                             }
                         }
@@ -333,6 +249,18 @@ priv fn draw_topics(s: State, mut v: web.View<Msg>) {
 }
 
 priv fn draw_suppressions(s: State, mut v: web.View<Msg>) {
+    v.div(class: "cluster") { v =>
+        v.field("sp-em", "Filter by exact email", s.qa.supp_email, kind: .Email, class: "ui-input", placeholder: "Exact email…") { move x => .Qa(.SuppEmail(move x)) }
+        select_box(mut v, "sp-rs", "Reason", s.qa.supp_reason, [
+            ("", "All reasons"), ("manual", "Manual"), ("hard_bounce", "Hard bounce"),
+            ("soft_bounce", "Soft bounce"), ("complaint", "Complaint"),
+            ("email_validation", "Validation"), ("transient", "Transient"),
+        ], "160px") { x => .Qa(.SuppReason(x.clone())) }
+        btn(mut v, "sp-go", "Filter", .Qa(.SuppApply))
+        if !s.qa.supp_email.is_empty() || !s.qa.supp_reason.is_empty() {
+            btn(mut v, "sp-clr", "Clear", .Qa(.SuppClear), "ui-btn--ghost")
+        }
+    }
     if !s.w3.lift_email.is_empty() {
         v.div(class: "ui-card") { v =>
             section_header(mut v, "Lift suppression · ${s.w3.lift_email}", false) { _v => }
@@ -356,15 +284,23 @@ priv fn draw_suppressions(s: State, mut v: web.View<Msg>) {
                 for i in 0..s.suppressions.len() {
                     let sp = s.suppressions[i]
                     let em = sp.email.clone()
+                    let can_rm = sp.removable
+                    let can_lift = !sp.removable && is_liftable_suppression(sp.reason)
                     v.el("tr", key: em) { v =>
                         v.el("td") { v => v.attr("data-slot", "title"); private_addr(mut v, em, s.privacy, true) }
                         v.el("td") { v => v.attr("data-slot", "badge"); badge(mut v, fmt_label(sp.reason), "danger") }
                         v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_date(sp.created_at)) }
                         v.el("td", class: "cell-actions") { v =>
                             v.attr("data-slot", "actions")
-                            row_menu(mut v, s.open_menu, "sp:${em}", "Suppression actions") { v =>
-                                menu_item(mut v, "spl-${em}", "check", "Lift with reason", .W3(.LiftEmail(em.clone())))
-                                menu_item(mut v, "spd-${em}", "trash", "Remove", .OpenModal(.ConfirmDelete("suppression", em.clone(), em.clone())), true)
+                            if can_rm || can_lift {
+                                row_menu(mut v, s.open_menu, "sp:${em}", "Suppression actions") { v =>
+                                    if can_lift {
+                                        menu_item(mut v, "spl-${em}", "check", "Lift with reason", .W3(.LiftEmail(em.clone())))
+                                    }
+                                    if can_rm {
+                                        menu_item(mut v, "spd-${em}", "trash", "Remove", .OpenModal(.ConfirmDelete("suppression", em.clone(), em.clone())), true)
+                                    }
+                                }
                             }
                         }
                     }
@@ -372,4 +308,5 @@ priv fn draw_suppressions(s: State, mut v: web.View<Msg>) {
             }
         }
     }
+    pager_with(mut v, "supp", s.qa.supp_page, !s.qa.supp_next.is_empty(), .Qa(.SuppPrev), .Qa(.SuppNext))
 }

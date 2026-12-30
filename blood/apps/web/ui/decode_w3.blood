@@ -92,7 +92,7 @@ pub fn decode_regions(bytes: [u8]) -> Vec<RegionInfo> {
 pub fn decode_agent_obj(el: std.json.Cursor) -> ConnectedAgent {
     let owner = ""
     if j_obj(el, "user") is .Some(u) { owner = j_str(u, "email") }
-    if owner.is_empty() { owner = j_str(el, "email") }
+    if owner.is_empty() { owner = j_str_or(el, "userEmail", j_str(el, "email")) }
     ConnectedAgent {
         id: j_str(el, "id"),
         name: j_str_or(el, "clientName", j_str_or(el, "name", "MCP client")),
@@ -136,8 +136,8 @@ pub fn decode_threads(bytes: [u8]) -> Vec<InboundThread> {
                 snippet: j_str(el, "snippet"),
                 from_addr: fa,
                 address_id: j_str(el, "addressId"),
-                unread: j_bool(el, "unread") || j_u64(el, "unreadCount") > 0u64,
-                archived: j_bool(el, "archived"),
+                unread: j_bool(el, "unread") || j_u64(el, "unreadCount") > 0u64 || decode_thread_flags(el.raw() ?? []).0,
+                archived: j_bool(el, "archived") || decode_thread_flags(el.raw() ?? []).1,
                 message_count: j_u64(el, "messageCount"),
                 last_at: j_str_or(el, "lastMessageAt", j_str(el, "updatedAt")),
             })
@@ -186,11 +186,26 @@ pub fn decode_recipes(bytes: [u8]) -> Vec<RuleRecipe> {
         let cur = arr
         while true {
             let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let flds: Vec<RecipeField> = []
+            if j_obj(el, "fields") is .Some(fa) {
+                let fc = fa
+                while true {
+                    let .Some(fl) = (fc.next_elem() ?? .None) else { break }
+                    flds.push(RecipeField {
+                        name: j_str(fl, "name"),
+                        ftype: j_str(fl, "type"),
+                        label: j_str_or(fl, "label", j_str(fl, "name")),
+                        placeholder: j_str(fl, "placeholder"),
+                        hint: j_str(fl, "hint"),
+                    })
+                }
+            }
             out.push(RuleRecipe {
                 id: j_str(el, "id"),
                 name: j_str_or(el, "title", j_str_or(el, "name", j_str(el, "id"))),
                 description: j_str_or(el, "summary", j_str(el, "description")),
-                category: j_str(el, "category"),
+                category: j_str_or(el, "group", j_str(el, "category")),
+                fields: move flds,
             })
         }
     }
@@ -228,7 +243,9 @@ pub fn decode_consent_events(bytes: [u8]) -> Vec<ConsentEvent> {
                 status: j_str(el, "status"),
                 topic_id: j_str(el, "topicId"),
                 source: j_str(el, "source"),
-                at: j_str_or(el, "createdAt", j_str(el, "at")),
+                evidence: j_str(el, "evidence"),
+                policy_version: j_str(el, "policyVersion"),
+                at: j_str_or(el, "occurredAt", j_str_or(el, "createdAt", j_str(el, "at"))),
             })
         }
     }
@@ -241,6 +258,8 @@ pub fn decode_template_detail(bytes: [u8]) -> TemplateDetail {
         id: j_str(c, "id"),
         revision: j_u64(c, "revision"),
         published: j_bool(c, "published") || j_u64(c, "publishedRevision") > 0u64,
+        published_revision: j_u64(c, "publishedRevision"),
+        archived: !j_str(c, "archivedAt").is_empty(),
         name: j_str(c, "name"),
         description: j_str(c, "description"),
         subject: j_str(c, "subject"),
@@ -254,6 +273,9 @@ pub fn decode_template_detail(bytes: [u8]) -> TemplateDetail {
         t.preview_text = j_str(dr, "previewText")
         t.from_name = j_str(dr, "fromName")
         t.html = j_str_or(dr, "html", t.html)
+        t.reply_to = j_strs(dr, "replyTo")
+        t.attachments_raw = j_raw(dr, "attachments")
+        t.unsub_url = j_str(dr, "unsubscribePageUrl")
     }
     t
 }
@@ -479,6 +501,11 @@ pub fn decode_support_detail(bytes: [u8]) -> SupportDetail {
         if j_obj(c, "ticket") is .Some(tk) {
             d.ticket_id = j_str(tk, "id")
             d.ticket_severity = j_str(tk, "severity")
+            d.ticket_resolved_at = j_str(tk, "resolvedAt")
+        }
+        if j_obj(c, "done") is .Some(dn) {
+            d.done_at = j_str(dn, "at")
+            d.done_by_name = j_str(dn, "name")
         }
     }
     if j_obj(root, "replyTarget") is .Some(rt) { d.reply_address = j_str(rt, "address") }
@@ -487,8 +514,17 @@ pub fn decode_support_detail(bytes: [u8]) -> SupportDetail {
         let cur = arr
         while true {
             let .Some(el) = (cur.next_elem() ?? .None) else { break }
-            let sn = if j_obj(el, "staff") is .Some(st) { j_str(st, "name") } else { "" }
+            let sn = ""; let va = false
+            if j_obj(el, "staff") is .Some(st) { sn = j_str(st, "name"); va = j_bool(st, "viaAgent") }
             let dout = if j_obj(el, "draft") is .Some(dr) { j_str(dr, "outcome") } else { "" }
+            let fls: Vec<SupportFile> = []
+            if j_obj(el, "files") is .Some(fa) {
+                let fc = fa
+                while true {
+                    let .Some(fl) = (fc.next_elem() ?? .None) else { break }
+                    fls.push(SupportFile { id: j_str(fl, "id"), name: j_str_or(fl, "name", j_str(fl, "id")), ftype: j_str(fl, "type"), size: j_u64(fl, "size") })
+                }
+            }
             d.messages.push(SupportMsg {
                 id: j_str(el, "id"),
                 author: j_str(el, "author"),
@@ -497,6 +533,8 @@ pub fn decode_support_detail(bytes: [u8]) -> SupportDetail {
                 staff_name: sn,
                 held_reason: j_str(el, "heldReason"),
                 draft_outcome: dout,
+                via_agent: va,
+                files: move fls,
                 at: j_str(el, "at"),
             })
         }
@@ -518,12 +556,36 @@ pub fn decode_op_ws_detail(bytes: [u8]) -> OpWsDetail {
         d.step = j_str_or(st, "step", "ok")
         d.version = j_u64(st, "version")
         d.marketing_held = j_bool(st, "marketingHeld")
+        if j_obj(st, "reasons") is .Some(ra) {
+            let rc = ra
+            while true {
+                let .Some(r) = (rc.next_elem() ?? .None) else { break }
+                let m = j_str_or(r, "message", j_str(r, "code"))
+                if !m.is_empty() { d.reasons.push(m) }
+            }
+        }
+        if j_obj(st, "growth") is .Some(gr) {
+            d.growth_until = j_str(gr, "until")
+            d.growth_cap = j_u64(gr, "cap")
+            d.growth_active = !d.growth_until.is_empty() && d.growth_cap > 0u64
+        }
     }
     if j_obj(c, "score") is .Some(sc) {
         d.score = j_opt_f64(sc, "score"); d.grade = j_str(sc, "grade")
+        if j_obj(sc, "factors") is .Some(fa) {
+            let fc = fa
+            while true {
+                let .Some(f) = (fc.next_elem() ?? .None) else { break }
+                let lbl = j_str_or(f, "label", j_str(f, "key"))
+                let pts = (j_f64(f, "score") + 0.5).to_u64()
+                let wt = (j_f64(f, "weight") * 100.0 + 0.5).to_u64()
+                if !lbl.is_empty() { d.factors.push((lbl, pts, wt)) }
+            }
+        }
     }
     if j_obj(c, "connection") is .Some(cn) {
         d.aws_region = j_str(cn, "region"); d.paused = j_bool(cn, "paused"); d.pause_reason = j_str(cn, "pauseReason")
+        d.conn_resuming = j_bool(cn, "resuming")
     }
     if j_obj(c, "override") is .Some(ov) { d.override_daily = j_opt_u64(ov, "daily") }
     if j_obj(c, "domainLimit") is .Some(dl) {

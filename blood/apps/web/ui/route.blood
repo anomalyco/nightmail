@@ -24,6 +24,7 @@ pub enum Route {
     Templates
     TemplateEdit(str)
     Newsletters
+    NewsletterNew
     NewsletterDetail(str)
     Audience(str)
     ContactDetail(str)
@@ -42,6 +43,8 @@ pub enum Route {
     McpApproval(str)
     Support
     SupportDetail(str)
+    SupportContinue(str, str)
+    SupportAction(str)
     Feedback
     FeedbackDetail(str)
     Operator(str)
@@ -119,7 +122,8 @@ pub fn parse_route(raw: str) -> Route {
         return .CampaignReview(web.percent_decode(rest, false))
     }
 
-    if p == "/newsletters" || p == "/newsletters/new" { return .Newsletters }
+    if p == "/newsletters" { return .Newsletters }
+    if p == "/newsletters/new" { return .NewsletterNew }
     if p.starts_with("/newsletters/") { return .NewsletterDetail(web.percent_decode(p[13u64..p.len()], false)) }
 
     if p == "/audience" || p == "/contacts" { return .Audience("contacts") }
@@ -163,6 +167,15 @@ pub fn parse_route(raw: str) -> Route {
     if p.starts_with("/settings/webhooks/") { return .WebhookDetail(web.percent_decode(p[19u64..p.len()], false)) }
 
     if p == "/support" { return .Support }
+    if p.starts_with("/support/continue/") {
+        let rest = p[18u64..p.len()].clone()
+        let sl = rest.find("/") ?? rest.len()
+        if sl < rest.len() {
+            return .SupportContinue(web.percent_decode(rest[0u64..sl], false), web.percent_decode(rest[(sl + 1u64)..rest.len()], false))
+        }
+        return .SupportContinue(web.percent_decode(rest, false), "")
+    }
+    if p.starts_with("/support/actions/") { return .SupportAction(web.percent_decode(p[17u64..p.len()], false)) }
     if p.starts_with("/support/") { return .SupportDetail(web.percent_decode(p[9u64..p.len()], false)) }
     if p == "/operator/feedback" { return .Feedback }
     if p.starts_with("/operator/feedback/") { return .FeedbackDetail(web.percent_decode(p[19u64..p.len()], false)) }
@@ -190,7 +203,9 @@ pub fn route_crumb(r: Route) -> (str, str, str) {
             let lbl = if tab == "rules" { "Rules" }
                 else if tab == "destinations" { "Destinations" }
                 else if tab == "inboxes" { "Inboxes" }
+                else if tab == "threads" { "Threads" }
                 else if tab == "routes" { "Routes" }
+                else if tab == "trace" { "Trace" }
                 else { "Addresses" }
             ("Inbound", lbl, "/receiving")
         },
@@ -207,6 +222,7 @@ pub fn route_crumb(r: Route) -> (str, str, str) {
         .Templates => ("Outbound", "Templates", "/campaigns/templates"),
         .TemplateEdit(_) => ("Templates", "Edit", "/campaigns/templates"),
         .Newsletters | .NewsletterDetail(_) => ("Outbound", "Newsletters", "/newsletters"),
+        .NewsletterNew => ("Newsletters", "New newsletter", "/newsletters"),
         .Audience(_) => ("Outbound", "Audience", "/audience"),
         .ContactDetail(_) => ("Audience", "Contact", "/audience"),
         .ListDetail(_) => ("Audience", "List", "/audience/lists"),
@@ -223,6 +239,7 @@ pub fn route_crumb(r: Route) -> (str, str, str) {
         .McpApproval(_) => ("Settings", "Connected agent", "/settings/account"),
         .Support => ("", "Support", "/support"),
         .SupportDetail(_) => ("Support", "Conversation", "/support"),
+        .SupportContinue(_, _) | .SupportAction(_) => ("", "Support", "/overview"),
         .Feedback | .FeedbackDetail(_) => ("Operator", "Feedback", "/operator/feedback"),
         .Operator(_) => ("", "Operator", "/operator"),
         .OpWorkspace(_) => ("Operator", "Workspace", "/operator"),
@@ -238,7 +255,7 @@ pub fn route_group(r: Route) -> str {
     match r {
         .Receiving(_) | .InboxDetail(_) | .AddressDetail(_) | .RuleNew | .RuleDetail(_) | .ThreadDetail(_) | .InboundWebhookDetail(_) | .Flows | .FlowDetail(_) | .FlowReview(_, _) => "inbound",
         .Campaigns | .CampaignNew | .CampaignEdit(_) | .CampaignReview(_) | .Templates | .TemplateEdit(_)
-        | .Newsletters | .NewsletterDetail(_) | .Audience(_) | .ContactDetail(_) | .ListDetail(_) | .SegmentDetail(_) | .Senders => "outbound",
+        | .Newsletters | .NewsletterNew | .NewsletterDetail(_) | .Audience(_) | .ContactDetail(_) | .ListDetail(_) | .SegmentDetail(_) | .Senders => "outbound",
         .Settings(_) | .WebhookDetail(_) | .McpApproval(_) => "settings",
         .Operator(_) | .OpWorkspace(_) | .OpCluster(_) | .Feedback | .FeedbackDetail(_) => "operator",
         _ => "",
@@ -248,7 +265,16 @@ pub fn route_group(r: Route) -> str {
 /// True when `r` renders outside the dashboard `AppShell`.
 pub fn is_solo_route(r: Route) -> bool {
     match r {
-        .Home | .Onboarding | .Connect(_) => true,
+        .Home | .Onboarding | .Connect(_) | .SupportContinue(_, _) | .SupportAction(_) => true,
+        _ => false,
+    }
+}
+
+/// True when `r` is restricted to Nightmail staff/operators.
+pub fn is_staff_route(r: Route) -> bool {
+    match r {
+        .Support | .SupportDetail(_) | .Feedback | .FeedbackDetail(_)
+        | .Operator(_) | .OpWorkspace(_) | .OpCluster(_) | .Glass => true,
         _ => false,
     }
 }

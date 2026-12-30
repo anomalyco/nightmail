@@ -10,8 +10,16 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
         draw_home(s, mut v)
         return
     }
+    if s.route is .SupportContinue(cid, mid) {
+        draw_support_continue(s, cid, mid, mut v)
+        return
+    }
     if s.signed_out {
         draw_sign_in(s, mut v)
+        return
+    }
+    if s.route is .SupportAction(id) {
+        draw_support_action(s, id, mut v)
         return
     }
     if s.route is .Onboarding {
@@ -23,6 +31,11 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
         return
     }
     draw_shell(s, mut v) { v =>
+        if (s.me_st is .Ready) && is_staff_route(s.route) && !s.me.is_staff() {
+            let (_g, lbl, _h) = route_crumb(s.route)
+            staff_only(mut v, lbl)
+            return
+        }
         match s.route {
             .Overview => draw_overview(s, mut v),
             .Logs => draw_logs(s, mut v),
@@ -52,7 +65,9 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
             .CampaignReview(id) => draw_campaign_review(s, id, mut v),
             .Templates => draw_templates(s, mut v),
             .TemplateEdit(id) => draw_template_editor(s, id, mut v),
-            .Newsletters | .NewsletterDetail(_) => draw_newsletters(s, mut v),
+            .Newsletters => draw_newsletters(s, mut v),
+            .NewsletterNew => draw_newsletter_new(s, mut v),
+            .NewsletterDetail(id) => draw_newsletter_detail(s, id, mut v),
             .Settings(sec) => draw_settings(s, sec, mut v),
             .WebhookDetail(id) => draw_webhook_detail(s, id, mut v),
             .McpApproval(id) => draw_mcp_approval(s, id, mut v),

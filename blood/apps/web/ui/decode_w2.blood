@@ -45,6 +45,9 @@ pub fn decode_inbound_addresses(bytes: [u8]) -> Vec<InboundAddress> {
                 display_name: j_str(el, "displayName"),
                 domain: j_str(el, "domain"),
                 aliases: j_strs(el, "aliases"),
+                kind: j_str_or(el, "kind", "address"),
+                require_dmarc: j_bool(el, "requireDmarc"),
+                expires_at: j_str(el, "expiresAt"),
                 threads: th,
                 unread: un,
                 last_message_at: lm,
@@ -74,6 +77,9 @@ pub fn decode_inboxes(bytes: [u8]) -> Vec<AgentInbox> {
                 address: j_str(el, "address"),
                 domain: j_str(el, "domain"),
                 status: j_str_or(el, "status", "active"),
+                itype: j_str_or(el, "type", "ephemeral"),
+                retention_mode: if j_obj(el, "retention") is .Some(rt) { j_str_or(rt, "mode", "ephemeral") } else { "ephemeral" },
+                delete_after: j_str(el, "deleteAfter"),
                 messages: msgs,
                 unread: un,
                 expires_at: j_str(el, "expiresAt"),
@@ -173,6 +179,7 @@ pub fn decode_mail_routes(bytes: [u8]) -> Vec<MailRoute> {
                 id: j_str(el, "id"),
                 pattern: j_str(el, "match"),
                 to: j_str(el, "to"),
+                to_list: j_strs(el, "to"),
                 enabled: el.bool_or("enabled", true) ?? true,
                 note: j_str(el, "note"),
             })
@@ -189,6 +196,11 @@ pub fn decode_contacts(bytes: [u8]) -> (Vec<Contact>, str) {
         while true {
             let .Some(el) = (cur.next_elem() ?? .None) else { break }
             let lists = j_strs(el, "listIds")
+            let lc = lists.len()
+            let rr = ""; let rs = ""; let ra = false
+            if j_obj(el, "risk") is .Some(rk) {
+                rr = j_str(rk, "reason"); rs = j_str(rk, "suggestion"); ra = j_bool(rk, "allowed")
+            }
             out.push(Contact {
                 id: j_str(el, "id"),
                 email: j_str(el, "email"),
@@ -197,7 +209,9 @@ pub fn decode_contacts(bytes: [u8]) -> (Vec<Contact>, str) {
                 suppressed: j_bool(el, "suppressed"),
                 suppression_reason: j_str(el, "suppressionReason"),
                 created_at: j_str(el, "createdAt"),
-                list_count: lists.len(),
+                list_count: lc,
+                list_ids: move lists,
+                risk_reason: rr, risk_suggestion: rs, risk_allowed: ra,
             })
         }
     }
@@ -213,11 +227,13 @@ pub fn decode_lists(bytes: [u8]) -> Vec<ContactList> {
             let .Some(el) = (cur.next_elem() ?? .None) else { break }
             let tot: u64 = 0u64
             let sub: u64 = 0u64
-            let unsub: u64 = 0u64
+            let unsub: u64 = 0u64; let unk: u64 = 0u64; let sup: u64 = 0u64
             if j_obj(el, "counts") is .Some(ct) {
                 tot = j_u64(ct, "total")
                 sub = j_u64(ct, "subscribed")
                 unsub = j_u64(ct, "unsubscribed")
+                unk = j_u64(ct, "unknown")
+                sup = j_u64(ct, "suppressed")
             }
             out.push(ContactList {
                 id: j_str(el, "id"),
@@ -226,6 +242,8 @@ pub fn decode_lists(bytes: [u8]) -> Vec<ContactList> {
                 total: tot,
                 subscribed: sub,
                 unsubscribed: unsub,
+                unknown: unk,
+                suppressed: sup,
                 created_at: j_str(el, "createdAt"),
             })
         }
@@ -246,7 +264,7 @@ pub fn decode_segments(bytes: [u8]) -> Vec<Segment> {
                 let op = j_str(r, "operator")
                 let val = j_str(r, "value")
                 if !fld.is_empty() { sum = "${fld} ${op} ${val}" }
-                else { sum = "Compound rule" }
+                else { let n = j_arr_len(r, "rules"); sum = if n > 0u64 { "${std.text.ascii_upper_str(op)} (${n} conditions)" } else { "Compound rule" } }
             }
             out.push(Segment {
                 id: j_str(el, "id"),
@@ -272,6 +290,9 @@ pub fn decode_topics(bytes: [u8]) -> Vec<Topic> {
                 description: j_str(el, "description"),
                 default_on: j_bool(el, "subscribedByDefault"),
                 archived: !j_str(el, "archivedAt").is_empty(),
+                has_counts: j_obj(el, "counts").is_some(),
+                opted_in: if j_obj(el, "counts") is .Some(ct) { j_u64(ct, "optedIn") } else { 0u64 },
+                opted_out: if j_obj(el, "counts") is .Some(ct) { j_u64(ct, "optedOut") } else { 0u64 },
             })
         }
     }
@@ -288,7 +309,10 @@ pub fn decode_suppressions(bytes: [u8]) -> Vec<Suppression> {
             out.push(Suppression {
                 email: j_str(el, "email"),
                 reason: j_str_or(el, "reason", "manual"),
-                created_at: j_str(el, "createdAt"),
+                created_at: j_str_or(el, "suppressedAt", j_str(el, "createdAt")),
+                removable: j_bool(el, "removable"),
+                deleted: j_bool(el, "deleted"),
+                contact_id: j_str(el, "contactId"),
             })
         }
     }
@@ -323,6 +347,10 @@ pub fn decode_campaign_obj(el: std.json.Cursor) -> Campaign {
     }
     if j_obj(el, "stats") is .Some(st) {
         cp.opened = j_u64(st, "opened")
+        cp.clicked = j_u64(st, "clicked")
+    }
+    if cp.total == 0u64 {
+        if j_obj(el, "delivery") is .Some(dl) { cp.total = j_u64(dl, "total") }
     }
     cp
 }
@@ -354,6 +382,8 @@ pub fn decode_templates(bytes: [u8]) -> Vec<Template> {
                 subject: j_str(el, "subject"),
                 revision: j_u64(el, "revision"),
                 published: j_bool(el, "published"),
+                published_revision: j_u64(el, "publishedRevision"),
+                archived: !j_str(el, "archivedAt").is_empty(),
                 updated_at: j_str(el, "updatedAt"),
             })
         }
@@ -376,6 +406,7 @@ pub fn decode_newsletters(bytes: [u8]) -> Vec<Newsletter> {
                 id: j_str(el, "id"),
                 name: j_str(el, "name"),
                 from_addr: j_str(el, "from"),
+                from_name: j_str(el, "fromName"),
                 subscribers: subs,
                 created_at: j_str(el, "createdAt"),
             })
@@ -457,14 +488,7 @@ pub fn decode_webhooks(bytes: [u8]) -> Vec<Webhook> {
         let cur = arr
         while true {
             let .Some(el) = (cur.next_elem() ?? .None) else { break }
-            out.push(Webhook {
-                id: j_str(el, "id"),
-                url: j_str(el, "url"),
-                description: j_str(el, "description"),
-                event_types: j_strs(el, "eventTypes"),
-                paused: j_bool(el, "paused"),
-                created_at: j_str(el, "createdAt"),
-            })
+            out.push(decode_webhook_obj(el))
         }
     }
     out
@@ -477,11 +501,17 @@ pub fn decode_webhook_deliveries(bytes: [u8]) -> Vec<WebhookDelivery> {
         let cur = arr
         while true {
             let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let ev = if j_obj(el, "payload") is .Some(pl) { j_str(pl, "type") } else { "" }
+            if ev.is_empty() { ev = j_str_or(el, "eventType", j_str_or(el, "event", j_str(el, "eventId"))) }
+            let code = j_u64(el, "lastStatusCode")
+            if code == 0u64 { code = j_u64(el, "statusCode") }
             out.push(WebhookDelivery {
                 id: j_str(el, "id"),
-                event_type: j_str_or(el, "eventType", j_str(el, "event")),
-                status: j_str_or(el, "status", "sent"),
-                response_code: j_u64(el, "statusCode"),
+                event_type: ev,
+                status: j_str_or(el, "status", "pending"),
+                response_code: code,
+                attempt_count: j_u64(el, "attemptCount"),
+                last_error: j_str(el, "lastError"),
                 created_at: j_str(el, "createdAt"),
             })
         }
@@ -652,5 +682,6 @@ pub fn decode_device_req(bytes: [u8]) -> DeviceReq {
         client_name: j_str(c, "clientName"),
         status: j_str(c, "status"),
         expires_at: j_str(c, "expiresAt"),
+        suggested_ws_id: j_str(c, "suggestedWorkspaceId"),
     }
 }

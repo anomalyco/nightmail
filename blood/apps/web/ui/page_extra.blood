@@ -34,40 +34,113 @@ pub fn draw_connect(s: State, mut v: web.View<Msg>) {
     v.div(class: "solo-shell") { v =>
         v.header(class: "solo-bar") { v =>
             wordmark(mut v, "/overview")
-            theme_toggle_btn(mut v, false)
+            v.div(class: "cluster") { v =>
+                theme_toggle_btn(mut v, false)
+                btn(mut v, "dev-out", "Sign out", .SignOut, "ui-btn--ghost")
+            }
         }
         v.main(class: "solo-main") { v =>
             v.div(class: "solo-col") { v =>
                 if !s.device_done.is_empty() {
-                    v.h1(class: "solo-title") { v =>
-                        v.text(if s.device_done == "approved" { "Agent connected" } else { "Request denied" })
-                    }
-                    v.p(class: "muted") { v => v.text("You can return to your coding agent or open the dashboard.") }
-                    btn_link(mut v, "/overview", "Open dashboard", "ui-btn--primary")
-                } else if s.device_st is .Ready && s.device_req.status == "pending" {
-                    v.h1(class: "solo-title") { v => v.text("Connect an agent?") }
-                    v.p(class: "muted") { v => v.text("Approve only an agent you started just now showing this code.") }
-                    v.el("dl", class: "ui-dl") { v =>
-                        v.el("dt") { v => v.text("Code") }
-                        v.el("dd") { v => v.code { v => v.text(s.device_req.user_code) } }
-                        v.el("dt") { v => v.text("Agent") }
-                        v.el("dd") { v => v.text(if s.device_req.client_name.is_empty() { "Unnamed" } else { s.device_req.client_name }) }
-                        v.el("dt") { v => v.text("Workspace") }
-                        v.el("dd") { v => v.text(s.me.workspace_name()) }
+                    let ok = s.device_done == "approved"
+                    v.h1(class: "solo-title") { v => v.text(if ok { "Agent connected" } else { "Request denied" }) }
+                    v.p(class: "muted") { v =>
+                        v.text(if ok { "Your agent gets its key on its next check, within seconds. You can close this page." } else { "You can close this page." })
                     }
                     v.div(class: "cluster") { v =>
-                        btn(mut v, "dev-ok", "Approve", .DeviceDecide("approve"), "ui-btn--primary")
-                        btn(mut v, "dev-no", "Deny", .DeviceDecide("deny"), "ui-btn--danger")
+                        if ok { btn_link(mut v, "/api-keys", "Open API keys", "ui-btn--primary") }
+                        else { btn_link(mut v, "/overview", "Open dashboard", "ui-btn--primary") }
+                        btn(mut v, "dev-again", "Use another code", .Qa(.DeviceReset), "ui-btn--ghost")
                     }
+                } else if (s.device_st is .Ready) && s.device_req.status == "pending" {
+                    let code = s.device_req.user_code.clone()
+                    let is_typed = !s.qa.device_typed.is_empty() && s.qa.device_typed == code
+                    let choices: Vec<(str, str)> = []
+                    for i in 0..s.me.workspaces.len() {
+                        let ws = s.me.workspaces[i]
+                        if ws.role == "owner" || ws.role == "admin" { choices.push((ws.id.clone(), ws.name.clone())) }
+                    }
+                    let can_approve = !s.me.multi_tenant || !choices.is_empty()
+                    let confirmed = is_typed || s.qa.device_confirmed
+                    v.h1(class: "solo-title") { v => v.text("Connect an agent?") }
+                    v.p(class: "muted") { v => v.text("Approve only an agent you started just now, showing this code. Anyone can send you a link like this one.") }
+                    v.el("dl", class: "ui-dl") { v =>
+                        v.el("dt") { v => v.text("Code") }
+                        v.el("dd") { v => v.code { v => v.text(code) } }
+                        v.el("dt") { v => v.text("Agent") }
+                        v.el("dd") { v =>
+                            if s.device_req.client_name.is_empty() { v.span(class: "muted") { v => v.text("Didn’t name itself") } }
+                            else { v.text(s.device_req.client_name); v.span(class: "muted") { v => v.text(" · as it names itself") } }
+                        }
+                        if !s.device_req.expires_at.is_empty() {
+                            v.el("dt") { v => v.text("Expires") }
+                            v.el("dd") { v => v.text(fmt_expires_in(s.device_req.expires_at, s.now_ms)) }
+                        }
+                        if !s.me.email.is_empty() {
+                            v.el("dt") { v => v.text("Account") }
+                            v.el("dd") { v => private_addr(mut v, s.me.email, s.privacy, true) }
+                        }
+                        if choices.len() <= 1u64 {
+                            v.el("dt") { v => v.text("Workspace") }
+                            v.el("dd") { v => v.text(if choices.len() == 1u64 { choices[0].1.clone() } else { s.me.workspace_name() }) }
+                        }
+                    }
+                    if choices.len() > 1u64 {
+                        let cur_ws = if s.qa.device_ws.is_empty() { choices[0].0.clone() } else { s.qa.device_ws.clone() }
+                        v.div(class: "ui-field") { v =>
+                            v.span(class: "ui-field__label") { v => v.text("Workspace") }
+                            select_box(mut v, "dev-ws", "Workspace", cur_ws, choices, "") { x => .Qa(.DeviceWs(x.clone())) }
+                            v.span(class: "ui-field__hint") { v => v.text("The agent’s key works in this workspace only.") }
+                        }
+                    }
+                    v.section(class: "connect-grants", label: "What the agent gets") { v =>
+                        v.span(class: "fw-med") { v => v.text("Its own API key:") }
+                        let grants: [(bool, str); 5] = [
+                            (true, "Send email from your domains"),
+                            (true, "Add and verify domains, create inboxes and set up receiving"),
+                            (true, "Read logs and received mail; manage webhooks, audience and campaigns"),
+                            (false, "Never create API keys, inbox keys or mail-client (IMAP/SMTP) passwords"),
+                            (false, "Never manage members or billing"),
+                        ]
+                        v.el("ul") { v =>
+                            for i in 0..5u64 {
+                                let (can, txt) = grants[i]
+                                v.el("li") { v =>
+                                    if !can { v.attr("data-deny", "1") }
+                                    ic(mut v, if can { "check" } else { "x" }, "xs")
+                                    v.span { v => v.text(txt) }
+                                }
+                            }
+                        }
+                    }
+                    if !is_typed && can_approve {
+                        let clbl = "I started this agent, and it shows ${code}"
+                        check_row(mut v, "dev-cfm", clbl, s.qa.device_confirmed) { b => .Qa(.DeviceConfirm(b)) }
+                    }
+                    if !can_approve {
+                        alert_box(mut v, "info", "Only an owner or admin of a workspace can approve an agent.")
+                    }
+                    if !s.device_err.is_empty() { alert_box(mut v, "danger", s.device_err) }
+                    v.div(class: "cluster") { v =>
+                        btn(mut v, "dev-ok", if s.qa.device_busy { "Working…" } else { "Approve" }, .DeviceDecide("approve"), "ui-btn--primary", !can_approve || !confirmed || s.qa.device_busy)
+                        btn(mut v, "dev-no", "Deny", .DeviceDecide("deny"), "ui-btn--ghost", s.qa.device_busy)
+                        btn(mut v, "dev-oth", "Use another code", .Qa(.DeviceReset), "ui-btn--ghost", s.qa.device_busy)
+                    }
+                } else if (s.device_st is .Ready) && s.device_req.status != "pending" {
+                    let st = s.device_req.status
+                    let msg = if st == "expired" { "This code expired. Start again in your agent for a new one." }
+                        else if st == "denied" { "This code was denied." }
+                        else if st == "approved" { "This code was already approved. Its agent gets its key on its next check." }
+                        else { "This code was already used: its agent has its key." }
+                    v.h1(class: "solo-title") { v => v.text("Connect an agent") }
+                    alert_box(mut v, if st == "expired" { "warn" } else { "info" }, s.device_req.user_code, msg)
+                    btn(mut v, "dev-oth2", "Use another code", .Qa(.DeviceReset), "ui-btn--primary")
                 } else {
                     v.h1(class: "solo-title") { v => v.text("Connect an agent") }
                     v.p(class: "muted") { v => v.text("Type the eight-letter code your coding agent shows.") }
                     field_input(mut v, "dev-code", "Code", s.device_code, "BCDF-GHJK", .Text, "") { move x => .DeviceCode(move x) }
-                    if !s.device_err.is_empty() { v.p(class: "ui-field__error") { v => v.text(s.device_err) } }
-                    if s.device_st is .Ready && s.device_req.status != "pending" {
-                        alert_box(mut v, "warn", "Code is ${s.device_req.status}")
-                    }
-                    btn(mut v, "dev-go", if s.device_st is .Loading { "Checking…" } else { "Continue" }, .DeviceLookup, "ui-btn--primary")
+                    if !s.device_err.is_empty() { v.p(class: "ui-field__error", role: "alert") { v => v.text(s.device_err) } }
+                    btn(mut v, "dev-go", if s.device_st is .Loading { "Checking…" } else { "Continue" }, .DeviceLookup, "ui-btn--primary", s.device_st is .Loading)
                 }
             }
         }

@@ -53,6 +53,7 @@ pub enum Modal {
     InviteMember
     CreateWebhook
     ConfirmDelete(str, str, str) // (kind, id, label)
+    Qa(QaModal)
 }
 
 @derive(Eq, Show)
@@ -166,6 +167,7 @@ pub enum ReqKind {
     DeviceLookup
     DeviceDecide(str)
     W3(W3Req)
+    Qa(QaReq)
 }
 
 @derive(Eq, Show)
@@ -358,6 +360,7 @@ pub struct State {
     // Active modal / form draft
     pub draft: FormDraft = FormDraft {}
     pub w3: W3State = W3State {}
+    pub qa: QaState = QaState {}
 }
 
 pub enum Msg {
@@ -474,9 +477,11 @@ pub enum Msg {
     SubmitModal
     ConfirmDelete
     W3(W3Msg)
+    Qa(QaMsg)
 }
 
 pub fn State.is_group_open(s: State, key: str) -> bool {
+    if vec_has(s.qa.closed_groups, key) { return false }
     if route_group(s.route) == key { return true }
     for i in 0..s.open_groups.len() {
         if s.open_groups[i] == key { return true }

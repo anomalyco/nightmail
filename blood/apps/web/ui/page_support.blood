@@ -67,12 +67,27 @@ pub fn draw_support_detail(s: State, id: str, feedback: bool, mut v: web.View<Ms
     if s.w3.sup_detail_st is .Failed { error_state(mut v, "Could not load conversation."); return }
     let d = s.w3.sup_detail
     let paused = d.agent_state == "paused"
+    let is_fb = d.channel == "agent_feedback" || feedback
+    let is_closed = d.status == "closed"
+    let has_open_ticket = !d.ticket_id.is_empty() && d.ticket_resolved_at.is_empty()
+    let is_done = !d.done_at.is_empty()
+    let can_reply = !is_fb && !is_closed
+    let note_mode = s.w3.sup_note_mode || !can_reply
     page_header(mut v, d.subject) { v =>
         status_badge(mut v, d.status)
-        btn(mut v, "sp-ag", if paused { "Resume agent" } else { "Pause agent" }, .W3(.SupAct(id.clone(), if paused { "resume" } else { "pause" })))
-        btn(mut v, "sp-wk", "Wake", .W3(.SupAct(id.clone(), "wake")), "ui-btn--ghost")
-        btn(mut v, "sp-res", "Resolve", .W3(.SupAct(id.clone(), "resolve")))
-        btn(mut v, "sp-done", "Mark done", .W3(.SupAct(id.clone(), "done")), "ui-btn--primary")
+        if is_done { badge(mut v, "Done", "ok") }
+        if !is_fb && !is_closed {
+            btn(mut v, "sp-ag", if paused { "Resume agent" } else { "Pause agent" }, .W3(.SupAct(id.clone(), if paused { "resume" } else { "pause" })))
+            btn(mut v, "sp-wk", "Wake", .W3(.SupAct(id.clone(), "wake")), "ui-btn--ghost")
+        }
+        if has_open_ticket {
+            btn(mut v, "sp-res", "Resolve", .W3(.SupAct(id.clone(), "resolve")))
+        }
+        if !is_done {
+            btn(mut v, "sp-done", "Mark done", .W3(.SupAct(id.clone(), "done")), "ui-btn--primary")
+        } else {
+            btn(mut v, "sp-und-h", "Undo done", .W3(.SupAct(id.clone(), "undo_done")))
+        }
     }
 
     v.div(class: "detail-grid") { v =>
@@ -90,12 +105,26 @@ pub fn draw_support_detail(s: State, id: str, feedback: bool, mut v: web.View<Ms
                             v.span(class: "fw-med") { v =>
                                 v.text(if !m.staff_name.is_empty() { m.staff_name } else { fmt_label(m.author) })
                             }
+                            if m.via_agent { badge(mut v, "via agent") }
                             if is_note { badge(mut v, "Internal note", "warn") }
                             if is_held { badge(mut v, "Held draft", "warn") }
                         }
                         v.span(class: "faint mono") { v => v.text(fmt_datetime(m.at)) }
                     }
-                    v.p(class: "break") { v => v.attr("style", "white-space:pre-wrap"); v.text(m.text) }
+                    v.p(class: "break") { v =>
+                        v.attr("style", "white-space:pre-wrap")
+                        if m.author == "agent" || m.author == "staff" || !m.staff_name.is_empty() { draw_inline_md(mut v, m.text) }
+                        else { v.text(m.text) }
+                    }
+                    if !m.files.is_empty() {
+                        v.div(class: "cluster cluster--xs") { v =>
+                            for fi in 0..m.files.len() {
+                                let fl = m.files[fi]
+                                let lbl = if fl.size > 0u64 { "${fl.name} · ${fmt_bytes(fl.size)}" } else { fl.name.clone() }
+                                badge(mut v, lbl)
+                            }
+                        }
+                    }
                     if is_held {
                         v.div(class: "cluster") { v =>
                             btn(mut v, "ds-${mid}", "Send draft", .W3(.SupDraft(id.clone(), mid.clone(), true)), "ui-btn--primary ui-btn--sm")
@@ -107,18 +136,22 @@ pub fn draw_support_detail(s: State, id: str, feedback: bool, mut v: web.View<Ms
 
             // Reply / internal note composer
             v.div(class: "ui-card ui-card--lg") { v =>
-                if s.w3.sup_note_mode { v.attr("style", "background:var(--color-note-bg)") }
-                seg_tabs(mut v, "Composer mode", if s.w3.sup_note_mode { "note" } else { "reply" }, [
-                    ("reply", "Reply"),
-                    ("note", "Internal note"),
-                ]) { m => .W3(.SupNoteMode(m == "note")) }
+                if note_mode { v.attr("style", "background:var(--color-note-bg)") }
+                if can_reply {
+                    seg_tabs(mut v, "Composer mode", if note_mode { "note" } else { "reply" }, [
+                        ("reply", "Reply"),
+                        ("note", "Internal note"),
+                    ]) { m => .W3(.SupNoteMode(m == "note")) }
+                } else {
+                    v.span(class: "fw-med") { v => v.text("Internal note") }
+                }
                 v.field("sup-rep", "Message", s.w3.sup_reply, kind: .Area, class: "ui-textarea",
-                    placeholder: if s.w3.sup_note_mode { "Internal note (staff only)…" } else { "Reply to customer…" }) { move x => .W3(.SupReplyText(move x)) }
+                    placeholder: if note_mode { "Internal note (staff only)…" } else { "Reply to customer…" }) { move x => .W3(.SupReplyText(move x)) }
                 v.div(class: "cluster cluster--between") { v =>
                     v.span(class: "faint") { v =>
-                        v.text(if s.w3.sup_note_mode { "Never shown to the customer or agent." } else { "Replying pauses the support agent." })
+                        v.text(if note_mode { "Never shown to the customer or agent." } else { "Replying pauses the support agent." })
                     }
-                    btn(mut v, "sup-send", if s.w3.sup_note_mode { "Add note" } else { "Send reply" }, .W3(.SupSend(id.clone())), "ui-btn--primary")
+                    btn(mut v, "sup-send", if note_mode { "Add note" } else { "Send reply" }, .W3(.SupSend(id.clone())), "ui-btn--primary")
                 }
             }
         }
@@ -144,13 +177,19 @@ pub fn draw_support_detail(s: State, id: str, feedback: bool, mut v: web.View<Ms
                     }
                     if !d.ticket_id.is_empty() {
                         v.el("dt") { v => v.text("Ticket") }
-                        v.el("dd", class: "mono") { v => v.text(d.ticket_id) }
+                        v.el("dd") { v =>
+                            v.span(class: "mono") { v => v.text(d.ticket_id) }
+                            if !d.ticket_resolved_at.is_empty() { v.span(class: "muted") { v => v.text(" · resolved") } }
+                        }
+                    }
+                    if is_done {
+                        v.el("dt") { v => v.text("Done") }
+                        v.el("dd") { v => v.text(fmt_datetime(d.done_at)) }
                     }
                 }
             }
             v.div(class: "cluster") { v =>
                 btn(mut v, "sp-unr", "Mark unread", .W3(.SupAct(id.clone(), "unread")), "ui-btn--sm")
-                btn(mut v, "sp-und", "Undo done", .W3(.SupAct(id.clone(), "undo_done")), "ui-btn--sm")
             }
         }
     }

@@ -112,7 +112,7 @@ pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
             api_post_json(mut s, mut c, "/v1/connection/verify", w.finish(), .W3(.ConnectionVerify))
         },
         .DisconnectConnection => api_delete(mut s, mut c, "/v1/connection", .W3(.ConnectionRemove)),
-        .ProvisionRegion(r) => api_post_empty(mut s, mut c, "/v1/regions/${url_encode(r)}/provision", .W3(.ProvisionRegion(r))),
+        .ProvisionRegion(r) => api_w3_mut(mut s, mut c, .Post, "/v1/regions/${url_encode(r)}/provision", "{\"confirm\":true}", .None, .ProvisionRegion(r)),
         .RevokeAgent(id) => {
             s.open_menu = ""
             api_post_empty(mut s, mut c, "/v1/agents/${url_encode(id)}/revoke", .W3(.RevokeAgent))
@@ -120,7 +120,7 @@ pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
         .SetAgentWs(id, ws) => {
             let w = std.json.Writer.new()
             w.begin_object(); w.key("workspaceId"); w.str(ws); w.end_object()
-            api_patch_json(mut s, mut c, "/v1/agents/${url_encode(id)}", w.finish(), .W3(.SetAgentWs))
+            api_post_json(mut s, mut c, "/v1/mcp-connections/${url_encode(id)}/workspace", w.finish(), .W3(.SetAgentWs))
         },
         .NewWsName(v) => { s.w3.new_ws_name = v; c.skip_draw() },
         .CreateWorkspace => {
@@ -174,27 +174,33 @@ pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
         },
         .RedeliverMsg(mid) => api_post_empty(mut s, mut c, "/v1/inbound/messages/${url_encode(mid)}/redeliver", .W3(.RedeliverMsg)),
         .UseRecipe(rid) => {
-            let w = std.json.Writer.new()
-            w.begin_object(); w.key("recipe"); w.str(rid); w.key("params"); w.begin_object(); w.end_object(); w.end_object()
-            api_post_json(mut s, mut c, "/v1/rules/recipes", w.finish(), .W3(.CreateFromRecipe))
+            s.draft = FormDraft {}
+            let qm = QaModal.UseRecipe(rid)
+            init_qa_modal(mut s, qm)
+            s.modal = .Qa(move qm)
         },
         .RuleNewKey(v) => { s.w3.rule_new_key = v; c.skip_draw() },
         .CreateNewRule => {
             let k = std.text.ascii_lower_str(s.w3.rule_new_key.trim())
-            if k.is_empty() { s.push_toast("Enter a rule key (lowercase, hyphens).", true); return }
-            s.rule_source = "export default async function (mail) {\n  // Inspect mail.subject, mail.from, mail.text\n}\n"
-            c.navigate("/receiving/rules/${url_encode(k)}")
+            if !is_valid_rule_key(k) { s.push_toast("Use lowercase letters, digits, and hyphens (starting with a letter or digit).", true); return }
+            let starter = "export default function route(email, ctx) {\n  // Inspect email.subject, email.from.address, email.text\n}\n"
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("key"); w.str(k); w.key("source"); w.str(starter); w.end_object()
+            api_put_json(mut s, mut c, "/v1/rules/scripts/${url_encode(k)}", w.finish(), .Qa(.CreateRuleScript(k)))
         },
         .CheckRule(key) => {
             let w = std.json.Writer.new()
             w.begin_object(); w.key("key"); w.str(key); w.key("source"); w.str(s.rule_source); w.end_object()
             api_post_json(mut s, mut c, "/v1/rules/check", w.finish(), .W3(.CheckRule))
         },
-        .TestRule(_key) => {
+        .TestRule(key) => {
             let mid = s.w3.trace_msg_id.trim()
             if mid.is_empty() { s.push_toast("Enter a stored message ID (msg_…) to dry-run.", true); return }
             let w = std.json.Writer.new()
-            w.begin_object(); w.key("messageId"); w.str(mid); w.end_object()
+            w.begin_object(); w.key("messageId"); w.str(mid)
+            let draft_cfg = build_draft_rule_config(s.qa.rule_config_raw, key, s.rule_source)
+            if !draft_cfg.is_empty() { let _ = w_raw(mut w, "config", draft_cfg) }
+            w.end_object()
             api_post_json(mut s, mut c, "/v1/rules/test", w.finish(), .W3(.TestRule))
         },
         .RestoreRule(ver, key) => {
@@ -223,14 +229,18 @@ pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
         .TraceMsgId(v) => { s.w3.trace_msg_id = v; c.skip_draw() },
         .TraceTo(v) => { s.w3.trace_to = v; c.skip_draw() },
         .RunTrace => {
-            let mid = s.w3.trace_msg_id.trim()
-            if mid.is_empty() { s.push_toast("Enter an inbound message ID (msg_…).", true); return }
             let w = std.json.Writer.new()
-            w.begin_object(); w.key("messageId"); w.str(mid)
-            if !s.w3.trace_to.trim().is_empty() {
+            w.begin_object()
+            if s.qa.trace_mode == "env" {
+                let to = s.w3.trace_to.trim()
+                if !to.contains("@") { s.push_toast("Enter a recipient email address.", true); return }
                 w.key("envelope"); w.begin_object()
-                w.key("to"); w.begin_array(); w.str(s.w3.trace_to.trim()); w.end_array()
+                w.key("to"); w.begin_array(); w.str(to); w.end_array()
                 w.end_object()
+            } else {
+                let mid = s.w3.trace_msg_id.trim()
+                if mid.is_empty() { s.push_toast("Enter an inbound message ID (msg_…).", true); return }
+                w.key("messageId"); w.str(mid)
             }
             w.end_object()
             api_post_json(mut s, mut c, "/v1/routing/test", w.finish(), .W3(.RoutingTrace))
@@ -279,14 +289,26 @@ pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
         .SegOp(v) => { s.w3.seg_op = v },
         .SegVal(v) => { s.w3.seg_val = v; c.skip_draw() },
         .SaveSegment(id) => {
+            let nm = s.w3.seg_name.trim()
+            if nm.is_empty() { s.qa.seg_err = "Enter a segment name."; return }
+            s.qa.seg_err = ""
             let w = std.json.Writer.new()
             w.begin_object()
-            w.key("name"); w.str(s.w3.seg_name.trim())
-            w.key("rule"); w.begin_object()
-            w.key("field"); w.str(s.w3.seg_field)
-            w.key("operator"); w.str(s.w3.seg_op)
-            w.key("value"); w.str(s.w3.seg_val.trim())
-            w.end_object(); w.end_object()
+            w.key("name"); w.str(nm)
+            if s.qa.seg_dirty {
+                let rule_json = if s.qa.seg_mode == "simple" && !s.qa.seg_conds.is_empty() {
+                    build_simple_seg_json(s.qa.seg_join, s.qa.seg_conds)
+                } else {
+                    s.qa.seg_rule_raw.trim()
+                }
+                if !w_raw(mut w, "rule", rule_json) {
+                    s.qa.seg_err = "Rule JSON is not valid JSON."
+                    return
+                }
+            } else if !s.qa.seg_rule_orig.is_empty() {
+                let _ = w_raw(mut w, "rule", s.qa.seg_rule_orig)
+            }
+            w.end_object()
             api_patch_json(mut s, mut c, "/v1/segments/${url_encode(id)}", w.finish(), .W3(.UpdateSegment))
         },
         .PreviewSegment(id) => {
@@ -339,9 +361,9 @@ pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
         .InsertBlock(kind) => {
             let snip = if kind == "h2" { "\n<h2>Section heading</h2>\n" }
                 else if kind == "p" { "\n<p>Write a paragraph here.</p>\n" }
-                else if kind == "btn" { "\n<p><a href=\"https://example.com\" style=\"display:inline-block;padding:10px 18px;background:#242424;color:#fff;text-decoration:none;border-radius:6px;\">Open link</a></p>\n" }
-                else if kind == "hr" { "\n<hr style=\"border:0;border-top:1px solid #e5e5e5;margin:20px 0;\"/>\n" }
-                else if kind == "note" { "\n<div style=\"padding:12px 16px;background:#f5f5f5;border-radius:6px;\">Note text</div>\n" }
+                else if kind == "btn" { "\n<a data-button href=\"https://example.com\">Open link</a>\n" }
+                else if kind == "hr" { "\n<hr>\n" }
+                else if kind == "note" { "\n<blockquote><p>Note text</p></blockquote>\n" }
                 else { "{{name}}" }
             s.draft.d.push(snip)
         },
@@ -391,6 +413,12 @@ pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
             w.key("subject"); w.str(t.subject)
             if !t.preview_text.is_empty() { w.key("previewText"); w.str(t.preview_text) }
             if !t.from_name.is_empty() { w.key("fromName"); w.str(t.from_name) }
+            let rts = split_csv_list(s.qa.tpl_reply_to)
+            w.key("replyTo"); w.begin_array()
+            for i in 0..rts.len() { w.str(rts[i]) }
+            w.end_array()
+            if !t.attachments_raw.is_empty() { let _ = w_raw(mut w, "attachments", t.attachments_raw) }
+            if !t.unsub_url.is_empty() { w.key("unsubscribePageUrl"); w.str(t.unsub_url) }
             w.key("html"); w.str(t.html)
             w.end_object(); w.end_object()
             api_patch_json(mut s, mut c, "/v1/templates/${url_encode(id)}", w.finish(), .W3(.TplSave(id)))
@@ -406,7 +434,7 @@ pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
             let body = "{\"definition\":${s.w3.flow.def_raw}}"
             api_post_json(mut s, mut c, "/v1/flows/validate", body, .W3(.FlowValidate))
         },
-        .PauseFlow(id) => api_post_empty(mut s, mut c, "/v1/flows/${url_encode(id)}/pause", .W3(.FlowPause(id))),
+        .PauseFlow(id) => { if s.me.can_admin() { api_post_empty(mut s, mut c, "/v1/flows/${url_encode(id)}/pause", .W3(.FlowPause(id))) } },
         .InspectEnrollment(fid, eid) => {
             s.w3.flow_trace_id = eid.clone()
             api_get(mut s, mut c, "/v1/flows/${url_encode(fid)}/enrollments/${url_encode(eid)}", .W3(.FlowEnrollment(eid)))
@@ -425,6 +453,8 @@ pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
         .SupView(vw) => {
             s.w3.sup_view = vw
             let fb = s.raw_url.starts_with("/operator/feedback")
+            let base = if fb { "/operator/feedback" } else { "/support" }
+            replace_url(mut s, mut c, if s.w3.sup_view == "needs_you" { base } else { "${base}?view=${url_encode(s.w3.sup_view)}" })
             fetch_support_list(mut s, mut c, fb)
         },
         .SupQuery(q) => {
@@ -439,7 +469,8 @@ pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
             if txt.is_empty() { return }
             let w = std.json.Writer.new()
             w.begin_object(); w.key("text"); w.str(txt); w.end_object()
-            let seg = if s.w3.sup_note_mode { "notes" } else { "replies" }
+            let force_note = s.w3.sup_detail.channel == "agent_feedback" || s.w3.sup_detail.status == "closed"
+            let seg = if s.w3.sup_note_mode || force_note { "notes" } else { "replies" }
             api_w3_mut(mut s, mut c, .Post, "/v1/operator/support-inbox/${url_encode(id)}/${seg}", w.finish(), .None, .SupMut(id))
         },
         .SupAct(id, act) => {
@@ -447,7 +478,7 @@ pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
             if act == "done" {
                 let w = std.json.Writer.new()
                 w.begin_object(); w.key("ticketId")
-                if s.w3.sup_detail.ticket_id.is_empty() { w.null() } else { w.str(s.w3.sup_detail.ticket_id) }
+                if s.w3.sup_detail.ticket_id.is_empty() || !s.w3.sup_detail.ticket_resolved_at.is_empty() { w.null() } else { w.str(s.w3.sup_detail.ticket_id) }
                 w.end_object()
                 api_w3_mut(mut s, mut c, .Post, "${base}/done", w.finish(), .None, .SupMut(id))
             } else if act == "undo_done" {
@@ -495,7 +526,8 @@ pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
         .GlassTab(t) => {
             s.w3.glass_tab = t.clone()
             if t == "deliverability" {
-                api_get(mut s, mut c, "/v1/operator/glass/deliverability?window=7d", .W3(.GlassDeliv))
+                s.qa.deliv_st = .Loading
+                api_get(mut s, mut c, "/v1/operator/glass/deliverability?window=${url_encode(s.qa.deliv_win)}", .W3(.GlassDeliv))
             }
         },
     }
@@ -540,6 +572,8 @@ priv fn run_op_ws_act(mut s: State, mut c: web.Cmds<Msg>, wid: str, act: str) {
     } else if act == "mx_on" || act == "mx_off" {
         w.key("enabled"); w.bool(act == "mx_on"); w.end_object()
         api_w3_mut(mut s, mut c, .Put, "${base}/own-mx", w.finish(), .None, .OpWsMut(wid.clone()))
+    } else if act == "lift_growth" {
+        w.end_object(); api_w3_mut(mut s, mut c, .Post, "${base}/growth/lift", w.finish(), ver, .OpWsMut(wid.clone()))
     } else if act == "free_on" || act == "free_off" {
         w.key("free"); w.bool(act == "free_on"); w.end_object()
         api_w3_mut(mut s, mut c, .Put, "/v1/operator/billing/${url_encode(wid)}/free", w.finish(), .None, .OpWsMut(wid.clone()))

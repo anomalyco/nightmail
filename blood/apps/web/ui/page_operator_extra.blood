@@ -1,0 +1,212 @@
+/// Structured Operator abuse-cluster detail and Glass Deliverability board (replaces raw JSON dumps).
+namespace nm.ui
+
+pub fn draw_op_cluster(s: State, id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/operator?view=abuse", "Abuse")
+    if s.qa.cluster_st is .Loading { page_header_plain(mut v, "Loading cluster…"); return }
+    if s.qa.cluster_st is .Failed { error_state(mut v, "Could not load abuse cluster."); return }
+    let d = s.qa.cluster
+    page_header(mut v, "Cluster ${if d.id.is_empty() { id } else { d.id }}") { v =>
+        badge(mut v, fmt_label(d.band), if d.band == "high" || d.band == "critical" { "danger" } else if d.band == "medium" { "warn" } else { "muted" })
+    }
+    v.div(class: "stack stack--lg") { v =>
+        v.div(class: "grid-4") { v =>
+            stat_card(mut v, "Score", "${d.score}")
+            stat_card(mut v, "Peak", "${d.peak}")
+            stat_card(mut v, "Accounts", "${d.accounts.len()}")
+            stat_card(mut v, "Workspaces", "${d.workspaces.len()}")
+        }
+        if !d.reasons.is_empty() {
+            v.div(class: "ui-card stack stack--xs") { v =>
+                section_header(mut v, "Signals", false) { _v => }
+                for i in 0..d.reasons.len() {
+                    v.span(class: "muted") { v => v.text("• ${d.reasons[i]}") }
+                }
+            }
+        }
+        v.section(class: "stack stack--sm") { v =>
+            section_header(mut v, "Accounts (${d.accounts.len()})", false) { _v => }
+            if d.accounts.is_empty() {
+                v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No accounts") }
+            } else {
+                v.div(class: "ui-table-wrap") { v =>
+                    v.el("table", class: "ui-table") { v =>
+                        v.el("thead") { v => v.el("tr") { v =>
+                            v.el("th") { v => v.attr("style", "width:80px"); v.text("Key") }
+                            v.el("th") { v => v.text("Account") }
+                            v.el("th") { v => v.attr("style", "width:120px"); v.text("Kind") }
+                        } }
+                        v.el("tbody") { v =>
+                            for i in 0..d.accounts.len() {
+                                let a = d.accounts[i]
+                                v.el("tr", key: a.key) { v =>
+                                    v.el("td", class: "mono") { v => v.attr("data-slot", "meta"); v.text(a.key) }
+                                    v.el("td") { v =>
+                                        v.attr("data-slot", "title")
+                                        if !a.email.is_empty() { private_addr(mut v, a.email, s.privacy, true) }
+                                        else if !a.name.is_empty() { v.text(a.name) }
+                                        else { v.span(class: "muted") { v => v.text("Refused sign-in") } }
+                                    }
+                                    v.el("td") { v => v.attr("data-slot", "badge"); badge(mut v, fmt_label(a.kind)) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.section(class: "stack stack--sm") { v =>
+            section_header(mut v, "Workspaces (${d.workspaces.len()})", false) { _v => }
+            if d.workspaces.is_empty() {
+                v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No workspaces") }
+            } else {
+                v.div(class: "ui-table-wrap") { v =>
+                    v.el("table", class: "ui-table") { v =>
+                        v.el("thead") { v => v.el("tr") { v =>
+                            v.el("th") { v => v.text("Workspace") }
+                            v.el("th") { v => v.attr("style", "width:90px"); v.text("Account") }
+                            v.el("th") { v => v.attr("style", "width:90px"); v.text("Plan") }
+                            v.el("th") { v => v.attr("style", "width:110px"); v.text("Standing") }
+                            v.el("th") { v => v.attr("style", "width:130px"); v.text("Created") }
+                        } }
+                        v.el("tbody") { v =>
+                            for i in 0..d.workspaces.len() {
+                                let ws = d.workspaces[i]
+                                let href = "/operator/workspaces/${url_encode(ws.id)}"
+                                v.el("tr", key: ws.id, class: "is-link") { v =>
+                                    v.on_click(.Go(href.clone()))
+                                    v.el("td") { v => v.attr("data-slot", "title"); v.link(href, class: "cell-link") { v => v.text(ws.name) } }
+                                    v.el("td", class: "mono muted") { v => v.attr("data-slot", "sub"); v.text(if ws.account.is_empty() { "—" } else { ws.account }) }
+                                    v.el("td") { v => v.attr("data-slot", "value"); v.text(fmt_label(ws.plan)) }
+                                    v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, if ws.paused { "paused" } else { ws.step }) }
+                                    v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_date(ws.created_at)) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !d.links.is_empty() {
+            v.section(class: "stack stack--sm") { v =>
+                section_header(mut v, "Shared links (${d.links.len()})", false) { _v => }
+                v.div(class: "ui-table-wrap") { v =>
+                    v.el("table", class: "ui-table") { v =>
+                        v.el("thead") { v => v.el("tr") { v =>
+                            v.el("th") { v => v.text("Between") }
+                            v.el("th") { v => v.attr("style", "width:100px"); v.text("Strength") }
+                            v.el("th") { v => v.text("Shared signals") }
+                        } }
+                        v.el("tbody") { v =>
+                            for i in 0..d.links.len() {
+                                let lk = d.links[i]
+                                let rk = "cl-${i}"
+                                v.el("tr", key: rk) { v =>
+                                    v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.text("${lk.a} ↔ ${lk.b}") }
+                                    v.el("td") { v => v.attr("data-slot", "badge"); badge(mut v, fmt_label(lk.strength)) }
+                                    v.el("td", class: "muted") { v => v.attr("data-slot", "sub"); v.text(if lk.kinds.is_empty() { "—" } else { lk.kinds }) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_glass_deliv(s: State, mut v: web.View<Msg>) {
+    v.div(class: "stack stack--lg") { v =>
+        v.div(class: "cluster cluster--between") { v =>
+            seg_tabs(mut v, "Window", s.qa.deliv_win, [("24h", "24h"), ("7d", "7d"), ("30d", "30d")]) { w => .Qa(.DelivWindow(w.clone())) }
+            if !s.qa.deliv.generated_at.is_empty() {
+                v.span(class: "faint mono") { v => v.text("Updated ${fmt_datetime(s.qa.deliv.generated_at)} UTC") }
+            }
+        }
+        if s.qa.deliv_st is .Loading && !s.qa.deliv.loaded {
+            table_skeleton(mut v, [("Provider", ""), ("Accepted", "100px"), ("Delivered", "100px"), ("Hard bounce", "110px"), ("Complaints", "110px")], 4u64)
+            return
+        }
+        if s.qa.deliv_st is .Failed { error_state(mut v, "Could not load deliverability board."); return }
+        let g = s.qa.deliv
+        v.div(class: "grid-4") { v =>
+            stat_card(mut v, "Accepted", fmt_u64(g.accepted))
+            stat_card(mut v, "Delivered", "${fmt_rate(g.delivered, g.accepted)} (${fmt_u64(g.delivered)})")
+            stat_card(mut v, "Hard bounced", "${fmt_rate(g.hard_bounced, g.accepted)} (${fmt_u64(g.hard_bounced)})")
+            stat_card(mut v, "Complained", "${fmt_rate(g.complained, g.accepted, 2u64)} (${fmt_u64(g.complained)})")
+        }
+        v.section(class: "stack stack--sm") { v =>
+            section_header(mut v, "By mailbox provider", false) { _v => }
+            if g.providers.is_empty() {
+                v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No mail in this window") }
+            } else {
+                v.div(class: "ui-table-wrap") { v =>
+                    v.el("table", class: "ui-table") { v =>
+                        v.el("thead") { v => v.el("tr") { v =>
+                            v.el("th") { v => v.text("Provider") }
+                            v.el("th", class: "right") { v => v.attr("style", "width:100px"); v.text("Accepted") }
+                            v.el("th", class: "right") { v => v.attr("style", "width:100px"); v.text("Delivered") }
+                            v.el("th", class: "right") { v => v.attr("style", "width:100px"); v.text("Bounced") }
+                            v.el("th", class: "right") { v => v.attr("style", "width:100px"); v.text("Complaints") }
+                            v.el("th", class: "right") { v => v.attr("style", "width:90px"); v.text("Opened") }
+                        } }
+                        v.el("tbody") { v =>
+                            for i in 0..g.providers.len() {
+                                let p = g.providers[i]
+                                v.el("tr", key: p.name) { v =>
+                                    v.el("td") { v => v.attr("data-slot", "title"); v.text(fmt_label(p.name)) }
+                                    v.el("td", class: "right tnum") { v => v.attr("data-slot", "meta"); v.text(fmt_u64(p.accepted)) }
+                                    v.el("td", class: "right tnum") { v => v.attr("data-slot", "value"); v.text(fmt_rate(p.delivered, p.accepted)) }
+                                    v.el("td", class: "right tnum") { v => v.attr("data-slot", "sub"); v.text(fmt_u64(p.hard_bounced)) }
+                                    v.el("td", class: "right tnum") { v => v.attr("data-slot", "hide"); v.text(fmt_u64(p.complained)) }
+                                    v.el("td", class: "right tnum muted") { v => v.attr("data-slot", "hide"); v.text(fmt_u64(p.opened)) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !g.regions.is_empty() {
+            v.section(class: "stack stack--sm") { v =>
+                section_header(mut v, "SES regions", false) { _v => }
+                v.div(class: "ui-table-wrap") { v =>
+                    v.el("table", class: "ui-table") { v =>
+                        v.el("thead") { v => v.el("tr") { v =>
+                            v.el("th") { v => v.text("Region") }
+                            v.el("th") { v => v.attr("style", "width:140px"); v.text("Enforcement") }
+                            v.el("th") { v => v.attr("style", "width:120px"); v.text("Sending") }
+                        } }
+                        v.el("tbody") { v =>
+                            for i in 0..g.regions.len() {
+                                let r = g.regions[i]
+                                v.el("tr", key: r.aws_region) { v =>
+                                    v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.text(r.aws_region) }
+                                    v.el("td") { v => v.attr("data-slot", "badge"); v.text(if r.enforcement.is_empty() { "—" } else { r.enforcement }) }
+                                    v.el("td") { v => v.attr("data-slot", "value"); status_badge(mut v, if r.sending { "active" } else { "paused" }) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !g.blocklist.is_empty() {
+            v.section(class: "stack stack--sm") { v =>
+                section_header(mut v, "Blocklist (Spamhaus DBL)", false) { _v => }
+                v.div(class: "ui-card stack stack--xs") { v =>
+                    for i in 0..g.blocklist.len() {
+                        let (dom, st, held) = g.blocklist[i]
+                        v.div(class: "cluster cluster--between") { v =>
+                            v.code { v => v.text(dom) }
+                            v.div(class: "cluster cluster--xs") { v =>
+                                badge(mut v, fmt_label(st), if st == "listed" { "danger" } else if st == "clear" { "ok" } else { "muted" })
+                                if held { badge(mut v, "Held", "warn") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

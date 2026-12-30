@@ -1,0 +1,152 @@
+/// Newsletters: list (admin-only, clickable rows, no fabricated 0 count, edit, pagination),
+/// `/newsletters/new` form, and `/newsletters/:id` detail (readers, 30d growth, issues, New issue).
+namespace nm.ui
+
+pub fn draw_newsletters(s: State, mut v: web.View<Msg>) {
+    if (s.me_st is .Ready) && !s.me.can_admin() { admin_only(mut v, "Newsletters"); return }
+    page_header(mut v, "Newsletters") { v =>
+        btn(mut v, "add-nl", "Create newsletter", .OpenModal(.CreateNewsletter), "ui-btn--primary")
+    }
+    if s.camp_st is .Loading && s.newsletters.is_empty() {
+        table_skeleton(mut v, [("Newsletter", ""), ("From", ""), ("Created", "140px"), ("", "44px")], 3u64)
+        return
+    }
+    if s.camp_st is .Failed { error_state(mut v, "Could not load newsletters."); return }
+    if s.newsletters.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No newsletters yet", "Create a newsletter list with a dedicated sender address.") }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th") { v => v.text("Newsletter") }
+                v.el("th") { v => v.text("From") }
+                v.el("th") { v => v.attr("style", "width:140px"); v.text("Created") }
+                v.el("th") { v => v.attr("style", "width:44px") }
+            } }
+            v.el("tbody") { v =>
+                for i in 0..s.newsletters.len() {
+                    let n = s.newsletters[i]
+                    let nid = n.id.clone(); let nnm = n.name.clone()
+                    let href = "/newsletters/${url_encode(nid)}"
+                    v.el("tr", key: nid, class: "is-link") { v =>
+                        v.on_click(.Go(href.clone()))
+                        v.el("td") { v => v.attr("data-slot", "title"); v.link(href, class: "cell-link") { v => v.text(nnm) } }
+                        v.el("td") { v =>
+                            v.attr("data-slot", "sub")
+                            if !n.from_name.is_empty() { v.span { v => v.text("${n.from_name} · ") } }
+                            private_addr(mut v, n.from_addr, s.privacy, true)
+                        }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_date(n.created_at)) }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            row_menu(mut v, s.open_menu, "nl:${nid}", "Newsletter actions") { v =>
+                                menu_item(mut v, "nle-${nid}", "pencil", "Edit", .OpenModal(.Qa(.EditNewsletter(nid.clone()))))
+                                menu_item(mut v, "nld-${nid}", "trash", "Delete", .OpenModal(.ConfirmDelete("newsletter", nid.clone(), nnm.clone())), true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pager_with(mut v, "nl", s.qa.nl_page, !s.qa.nl_next.is_empty(), .Qa(.NlPrev), .Qa(.NlNext))
+}
+
+pub fn draw_newsletter_new(s: State, mut v: web.View<Msg>) {
+    if (s.me_st is .Ready) && !s.me.can_admin() { admin_only(mut v, "Newsletters"); return }
+    back_link(mut v, "/newsletters", "Newsletters")
+    page_header_plain(mut v, "New newsletter")
+    v.div(class: "ui-card ui-card--lg stack stack--md") { v =>
+        v.attr("style", "max-width:520px")
+        if !s.draft.error.is_empty() { alert_box(mut v, "danger", s.draft.error) }
+        field_input(mut v, "nln-a", "Name", s.draft.a, "Release notes", .Text, "Creates a contact list with this name.") { move x => .DraftA(move x) }
+        field_input(mut v, "nln-b", "From address", s.draft.b, "news@example.com", .Email, "") { move x => .DraftB(move x) }
+        field_input(mut v, "nln-c", "From name (optional)", s.draft.c, "Northwind", .Text, "") { move x => .DraftC(move x) }
+        v.div(class: "cluster") { v =>
+            btn(mut v, "nln-go", if s.draft.busy { "Creating…" } else { "Create newsletter" }, .Qa(.NlCreatePage), "ui-btn--primary", s.draft.busy)
+            btn_link(mut v, "/newsletters", "Cancel", "ui-btn--ghost")
+        }
+    }
+}
+
+pub fn draw_newsletter_detail(s: State, id: str, mut v: web.View<Msg>) {
+    if (s.me_st is .Ready) && !s.me.can_admin() { admin_only(mut v, "Newsletters"); return }
+    back_link(mut v, "/newsletters", "Newsletters")
+    if s.qa.nl_st is .Loading { page_header_plain(mut v, "Loading newsletter…"); return }
+    if s.qa.nl_st is .Failed { error_state(mut v, "Could not load newsletter."); return }
+    let n = s.qa.nl
+    page_header(mut v, n.name) { v =>
+        btn(mut v, "nld-ed", "Edit", .OpenModal(.Qa(.EditNewsletter(id.clone()))))
+        btn(mut v, "nld-del", "Delete", .OpenModal(.ConfirmDelete("newsletter", id.clone(), n.name.clone())), "ui-btn--danger")
+        btn_link(mut v, "/campaigns/new?newsletter=${url_encode(id)}", "New issue", "ui-btn--primary")
+    }
+    v.div(class: "stack stack--lg") { v =>
+        v.div(class: "grid-3") { v =>
+            v.div(class: "ui-card") { v =>
+                v.span(class: "muted") { v => v.text("Readers") }
+                v.span(class: "ov-kpi__val tnum") { v =>
+                    v.text(if n.has_readers { "${fmt_u64(n.reader_count)} readers" } else { "Counting…" })
+                }
+                if n.has_readers {
+                    v.span(class: "cell-sub tnum") { v => v.text("${fmt_u64(n.joined_30d)} joined in 30 days") }
+                }
+            }
+            v.div(class: "ui-card") { v =>
+                v.span(class: "muted") { v => v.text("From") }
+                v.span(class: "fw-med") { v =>
+                    if !n.from_name.is_empty() { v.text(n.from_name) } else { private_addr(mut v, n.from_addr, s.privacy, true) }
+                }
+                if !n.from_name.is_empty() {
+                    v.span(class: "cell-sub") { v => private_addr(mut v, n.from_addr, s.privacy, true) }
+                }
+            }
+            v.div(class: "ui-card") { v =>
+                v.span(class: "muted") { v => v.text("Issues") }
+                v.span(class: "ov-kpi__val tnum") { v => v.text(fmt_u64(s.qa.nl_issues.len())) }
+                v.link("/audience/lists/${url_encode(id)}", class: "cell-sub link-u") { v => v.text("View subscriber list →") }
+            }
+        }
+
+        v.section(class: "stack stack--sm") { v =>
+            section_header(mut v, "Issues", false) { _v => }
+            if s.qa.nl_issues.is_empty() {
+                v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No issues yet", "Write your first issue to send to this newsletter's readers.") }
+            } else {
+                v.div(class: "ui-table-wrap") { v =>
+                    v.el("table", class: "ui-table ui-table--two-line") { v =>
+                        v.el("thead") { v => v.el("tr") { v =>
+                            v.el("th") { v => v.text("Issue") }
+                            v.el("th") { v => v.attr("style", "width:110px"); v.text("State") }
+                            v.el("th", class: "right") { v => v.attr("style", "width:90px"); v.text("Readers") }
+                            v.el("th", class: "right") { v => v.attr("style", "width:90px"); v.text("Opened") }
+                            v.el("th", class: "right") { v => v.attr("style", "width:90px"); v.text("Clicked") }
+                            v.el("th") { v => v.attr("style", "width:120px"); v.text("Updated") }
+                        } }
+                        v.el("tbody") { v =>
+                            for i in 0..s.qa.nl_issues.len() {
+                                let cp = s.qa.nl_issues[i]
+                                let href = if cp.state == "draft" { "/campaigns/${url_encode(cp.id)}/edit" } else { "/campaigns/${url_encode(cp.id)}/review" }
+                                v.el("tr", key: cp.id, class: "is-link") { v =>
+                                    v.on_click(.Go(href.clone()))
+                                    v.el("td") { v =>
+                                        v.attr("data-slot", "title")
+                                        v.div(class: "cell-stack") { v =>
+                                            v.link(href, class: "cell-link") { v => v.text(cp.name) }
+                                            if !cp.subject.is_empty() { v.span(class: "cell-sub") { v => v.text(cp.subject) } }
+                                        }
+                                    }
+                                    v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, cp.state) }
+                                    v.el("td", class: "right tnum") { v => v.attr("data-slot", "value"); v.text(fmt_u64(cp.total)) }
+                                    v.el("td", class: "right tnum muted") { v => v.attr("data-slot", "hide"); v.text(fmt_u64(cp.opened)) }
+                                    v.el("td", class: "right tnum muted") { v => v.attr("data-slot", "hide"); v.text(fmt_u64(cp.clicked)) }
+                                    v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_date(cp.updated_at)) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

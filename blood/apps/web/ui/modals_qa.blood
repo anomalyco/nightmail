@@ -1,0 +1,289 @@
+/// QA-pass dialogs (edit forms, confirmations, recipe builder, bulk subscribe, webhook event picker).
+namespace nm.ui
+
+pub fn draw_wh_events_picker(s: State, mut v: web.View<Msg>) {
+    let evs = all_webhook_events()
+    v.div(class: "ui-field") { v =>
+        v.span(class: "ui-field__label") { v => v.text("Events") }
+        v.div(class: "wh-events-grid") { v =>
+            for i in 0..11u64 {
+                let ev = evs[i].clone()
+                let on = vec_has(s.qa.wh_events, ev)
+                let k = "whe-${i}"
+                check_row(mut v, k, ev, on) { _b => .Qa(.WhToggleEvent(ev.clone())) }
+            }
+        }
+    }
+}
+
+pub fn draw_qa_modal(s: State, qm: QaModal, mut v: web.View<Msg>) {
+    match qm {
+        .None => {},
+        .RescheduleEmail(_id, subj) => {
+            dialog(mut v, "Reschedule email", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    if !subj.is_empty() { v.p(class: "muted") { v => v.text(subj) } }
+                    field_input(mut v, "rs-at", "Send at (UTC ISO-8601)", s.draft.a, "2027-01-05T15:00:00Z", .Text,
+                        "Between now and 30 days ahead, in RFC 3339 UTC format.") { move x => .DraftA(move x) }
+                },
+                { v => modal_foot(s, mut v, "Reschedule") }
+            )
+        },
+        .EditKey(id) => {
+            let is_ws = true; let is_snd = false
+            for i in 0..s.api_keys.len() {
+                if s.api_keys[i].id == id {
+                    is_ws = s.api_keys[i].access_type == "workspace"
+                    is_snd = !s.api_keys[i].sender_id.is_empty()
+                    break
+                }
+            }
+            dialog(mut v, "Edit API key", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "ek-name", "Name", s.draft.a, "", .Text, "") { move x => .DraftA(move x) }
+                    if is_ws && !is_snd {
+                        v.div(class: "ui-field") { v =>
+                            v.span(class: "ui-field__label") { v => v.text("Permissions") }
+                            select_box(mut v, "ek-perm", "Permissions", s.draft.perm, [
+                                ("send", "Send only"), ("read", "Read only"),
+                                ("read_send", "Read and send"), ("manage", "Full access"),
+                            ], "") { x => .DraftPerm(x.clone()) }
+                        }
+                        field_input(mut v, "ek-dom", "Domains (optional)", s.draft.b, "mail.example.com", .Text,
+                            "Leave blank for all domains, or list comma-separated.") { move x => .DraftB(move x) }
+                    } else {
+                        v.p(class: "ui-field__hint") { v => v.text("Changes the display name while keeping its secret and scope.") }
+                    }
+                },
+                { v => modal_foot(s, mut v, "Save") }
+            )
+        },
+        .ChangeDomainName(_id, old_nm) => {
+            dialog(mut v, "Change domain name", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    v.p(class: "muted") { v => v.text("Adds the corrected domain and removes ${old_nm} once created.") }
+                    field_input(mut v, "cdn-a", "New domain", s.draft.a, "mail.example.com", .Text, "") { move x => .DraftA(move x) }
+                },
+                { v => modal_foot(s, mut v, "Replace domain") }
+            )
+        },
+        .EditAddress(_) => {
+            dialog(mut v, "Edit address", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "ea-dn", "Display name", s.draft.a, "Support", .Text, "") { move x => .DraftA(move x) }
+                    field_input(mut v, "ea-al", "Aliases", s.draft.b, "help@example.com", .Text, "Comma-separated extra addresses delivered here.") { move x => .DraftB(move x) }
+                    check_row(mut v, "ea-dm", "Require DMARC pass before emitting message.received", s.draft.flag1) { b => .DraftFlag1(b) }
+                },
+                { v => modal_foot(s, mut v, "Save") }
+            )
+        },
+        .EditTopic(_) => {
+            dialog(mut v, "Edit topic", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "et-a", "Name", s.draft.a, "", .Text, "") { move x => .DraftA(move x) }
+                    field_input(mut v, "et-b", "Description", s.draft.b, "", .Text, "Shown under the name on the preference page.") { move x => .DraftB(move x) }
+                },
+                { v => modal_foot(s, mut v, "Save") }
+            )
+        },
+        .EditList(_) => {
+            dialog(mut v, "Edit list", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "el-a", "Name", s.draft.a, "", .Text, "") { move x => .DraftA(move x) }
+                    field_input(mut v, "el-b", "Description", s.draft.b, "", .Text, "") { move x => .DraftB(move x) }
+                },
+                { v => modal_foot(s, mut v, "Save") }
+            )
+        },
+        .EditNewsletter(_) => {
+            dialog(mut v, "Edit newsletter", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "en-a", "Name", s.draft.a, "", .Text, "") { move x => .DraftA(move x) }
+                    field_input(mut v, "en-b", "From address", s.draft.b, "news@example.com", .Email, "") { move x => .DraftB(move x) }
+                    field_input(mut v, "en-c", "From name (optional)", s.draft.c, "Northwind", .Text, "") { move x => .DraftC(move x) }
+                },
+                { v => modal_foot(s, mut v, "Save") }
+            )
+        },
+        .EditWebhook(_) => {
+            dialog(mut v, "Edit webhook", true, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "ew-a", "Endpoint URL", s.draft.a, "https://example.com/webhooks", .Url, "") { move x => .DraftA(move x) }
+                    field_input(mut v, "ew-b", "Description", s.draft.b, "", .Text, "") { move x => .DraftB(move x) }
+                    draw_wh_events_picker(s, mut v)
+                },
+                { v => modal_foot(s, mut v, "Save") }
+            )
+        },
+        .EditInboundWebhook(_) => {
+            dialog(mut v, "Edit inbound webhook", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "eiw-a", "Endpoint URL", s.draft.a, "https://hooks.example.com/mail", .Url, "") { move x => .DraftA(move x) }
+                    field_input(mut v, "eiw-b", "Description", s.draft.b, "", .Text, "") { move x => .DraftB(move x) }
+                    v.div(class: "ui-field") { v =>
+                        v.span(class: "ui-field__label") { v => v.text("Format") }
+                        select_box(mut v, "eiw-c", "Format", s.draft.c, [("nightmail", "Nightmail (Standard Webhooks)"), ("inbound", "inbound.new compatible")], "") { x => .DraftC(x.clone()) }
+                    }
+                },
+                { v => modal_foot(s, mut v, "Save") }
+            )
+        },
+        .CreateInboundWebhook => {
+            dialog(mut v, "Add inbound webhook", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "ciw-a", "Endpoint URL", s.draft.a, "https://hooks.example.com/inbound", .Url, "") { move x => .DraftA(move x) }
+                    field_input(mut v, "ciw-b", "Description", s.draft.b, "Helpdesk intake", .Text, "") { move x => .DraftB(move x) }
+                    v.div(class: "ui-field") { v =>
+                        v.span(class: "ui-field__label") { v => v.text("Format") }
+                        select_box(mut v, "ciw-c", "Format", s.draft.c, [("nightmail", "Nightmail (Standard Webhooks)"), ("inbound", "inbound.new compatible")], "") { x => .DraftC(x.clone()) }
+                    }
+                },
+                { v => modal_foot(s, mut v, "Add webhook") }
+            )
+        },
+        .ConfirmResubscribe(_cid, tid, lbl) => {
+            let title = if tid.is_empty() { "Resubscribe contact?" } else { "Opt back in to ${lbl}?" }
+            dialog(mut v, title, false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    v.p(class: "muted") { v =>
+                        v.text("This contact opted out before. Record renewed, verifiable consent before subscribing them again.")
+                    }
+                    field_input(mut v, "rsb-ev", "Evidence", s.draft.a, "Asked to resubscribe via support email", .Text,
+                        "Stored on the consent audit record.") { move x => .DraftA(move x) }
+                    check_row(mut v, "rsb-ok", "They opted out before and have subscribed again", s.draft.flag1) { b => .DraftFlag1(b) }
+                },
+                { v => modal_foot(s, mut v, "Confirm subscribe") }
+            )
+        },
+        .ConfirmMemberRole(_mid, role, lbl) => {
+            let is_owner = role == "owner"
+            let title = if is_owner { "Make ${lbl} an owner?" } else { "Change role to ${fmt_label(role)}?" }
+            dialog(mut v, title, false, is_owner,
+                { v =>
+                    v.p(class: "muted") { v =>
+                        if is_owner {
+                            v.text("Owners have full control of this workspace, including billing, members, API keys, and deletion.")
+                        } else {
+                            v.text("${lbl}'s workspace permissions change to ${fmt_label(role)} immediately.")
+                        }
+                    }
+                },
+                { v =>
+                    btn(mut v, "cmr-no", "Cancel", .CloseOverlays)
+                    btn(mut v, "cmr-yes", if is_owner { "Make owner" } else { "Change role" }, .SubmitModal,
+                        if is_owner { "ui-btn--danger" } else { "ui-btn--primary" })
+                }
+            )
+        },
+        .BulkSubscribe(_lid, lnm) => {
+            dialog(mut v, "Mark as subscribed", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    if s.qa.bulk_st is .Loading {
+                        v.p(class: "muted") { v => v.text("Counting contacts with unknown consent…") }
+                    } else if s.qa.bulk_st is .Failed {
+                        alert_box(mut v, "danger", "Could not plan update", s.qa.bulk_err)
+                    } else if s.qa.bulk_matched == 0u64 {
+                        v.p(class: "muted") { v => v.text("No contacts with unknown consent${if lnm.is_empty() { "" } else { " on ${lnm}" }}.") }
+                    } else {
+                        let scope = if lnm.is_empty() { "in your audience" } else { "on ${lnm}" }
+                        v.p { v => v.text("${fmt_u64(s.qa.bulk_matched)} contacts with unknown consent ${scope}. Prior opt-outs and suppressions are untouched.") }
+                        field_input(mut v, "bk-ev", "How they consented", s.draft.a, "Opted in at sign-up", .Text,
+                            "Stored with each contact's consent audit record.") { move x => .DraftA(move x) }
+                        check_row(mut v, "bk-at", "These contacts agreed to receive marketing email", s.draft.flag1) { b => .DraftFlag1(b) }
+                        if s.qa.bulk_need_resub {
+                            check_row(mut v, "bk-rs", "Confirm renewed consent for prior opt-outs", s.draft.flag2) { b => .DraftFlag2(b) }
+                        }
+                    }
+                },
+                { v =>
+                    btn(mut v, "bk-no", "Cancel", .CloseOverlays)
+                    let dis = s.draft.busy || !(s.qa.bulk_st is .Ready) || s.qa.bulk_matched == 0u64
+                    btn(mut v, "bk-yes", if s.draft.busy { "Updating…" } else { "Mark as subscribed" }, .SubmitModal, "ui-btn--primary", dis)
+                }
+            )
+        },
+        .ConfirmFlowActivate(_fid, _rid, kind) => {
+            dialog(mut v, "Confirm ${kind}?", false, false,
+                { v =>
+                    v.p(class: "muted") { v =>
+                        v.text("People who trigger this flow enter it and receive its emails according to the reviewed steps and caps.")
+                    }
+                },
+                { v =>
+                    btn(mut v, "cfa-no", "Cancel", .CloseOverlays)
+                    btn(mut v, "cfa-yes", "Confirm ${kind}", .SubmitModal, "ui-btn--primary")
+                }
+            )
+        },
+        .UseRecipe(rid) => {
+            let found: Option<RuleRecipe> = .None
+            for i in 0..s.w3.recipes.len() { if s.w3.recipes[i].id == rid { found = .Some(s.w3.recipes[i].clone()); break } }
+            let rc = match found { .Some(x) => x, .None => RuleRecipe { id: rid.clone(), name: rid.clone() } }
+            let aopts: Vec<(str, str)> = []
+            for i in 0..s.addresses.len() {
+                let a = s.addresses[i]
+                if a.kind == "address" { aopts.push((a.id.clone(), a.address.clone())) }
+            }
+            if aopts.is_empty() {
+                for i in 0..s.addresses.len() { aopts.push((s.addresses[i].id.clone(), s.addresses[i].address.clone())) }
+            }
+            dialog(mut v, rc.name, false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    if !rc.description.is_empty() { v.p(class: "muted") { v => v.text(rc.description) } }
+                    v.div(class: "ui-field") { v =>
+                        v.span(class: "ui-field__label") { v => v.text("Receiving address") }
+                        if aopts.is_empty() {
+                            v.p(class: "ui-field__hint") { v => v.text("Add a receiving address first.") }
+                        } else {
+                            let cur = if s.qa.recipe_addr.is_empty() { aopts[0].0.clone() } else { s.qa.recipe_addr.clone() }
+                            select_box(mut v, "rc-addr", "Receiving address", cur, aopts, "") { x => .Qa(.RecipeAddr(x.clone())) }
+                        }
+                    }
+                    for i in 0..rc.fields.len() {
+                        let fl = rc.fields[i]
+                        let fnm = fl.name.clone()
+                        let cur = ""
+                        for k in 0..s.qa.recipe_vals.len() { if s.qa.recipe_vals[k].0 == fnm { cur = s.qa.recipe_vals[k].1.clone(); break } }
+                        let fk = "rcf-${fnm}"
+                        if fl.ftype == "slack" || fl.ftype == "discord" || fl.ftype == "chat" || fl.ftype == "forward" || fl.ftype == "webhook" {
+                            let eopts: Vec<(str, str)> = []
+                            for k in 0..s.endpoints.len() {
+                                let ep = s.endpoints[k]
+                                if ep.etype == fl.ftype || (fl.ftype == "chat" && (ep.etype == "slack" || ep.etype == "discord")) {
+                                    eopts.push((ep.name.clone(), "${ep.name} (${ep.etype})"))
+                                }
+                            }
+                            v.div(class: "ui-field") { v =>
+                                v.span(class: "ui-field__label") { v => v.text(fl.label) }
+                                if eopts.is_empty() {
+                                    v.field(fk, fl.label, cur, class: "ui-input", placeholder: "endpoint-name") { move x => .Qa(.RecipeVal(fnm.clone(), move x)) }
+                                    v.span(class: "ui-field__hint") { v => v.text("No matching ${fl.ftype} endpoint yet; add one under Destinations.") }
+                                } else {
+                                    let sel = if cur.is_empty() { eopts[0].0.clone() } else { cur }
+                                    select_box(mut v, fk, fl.label, sel, eopts, "") { x => .Qa(.RecipeVal(fnm.clone(), x.clone())) }
+                                }
+                            }
+                        } else {
+                            let hint = if fl.ftype == "senders" && fl.hint.is_empty() { "Comma-separated addresses or @domains." } else { fl.hint.clone() }
+                            field_input(mut v, fk, fl.label, cur, fl.placeholder, .Text, hint) { move x => .Qa(.RecipeVal(fnm.clone(), move x)) }
+                        }
+                    }
+                },
+                { v => modal_foot(s, mut v, "Create rule") }
+            )
+        },
+    }
+}

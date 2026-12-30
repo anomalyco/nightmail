@@ -4,7 +4,7 @@ namespace nm.ui
 
 pub fn draw_operator_v3(s: State, view: str, mut v: web.View<Msg>) {
     let title = if view == "health" { "Health" }
-        else if view == "signups" { "Sign-ups" }
+        else if view == "signups" || view == "waitlist" { "Sign-ups" }
         else if view == "abuse" { "Abuse" }
         else if view == "actions" { "Actions" }
         else { "Operator" }
@@ -14,14 +14,15 @@ pub fn draw_operator_v3(s: State, view: str, mut v: web.View<Msg>) {
         v.nav(class: "subnav", label: "Operator sections") { v =>
             sub_link(mut v, "/operator", "Review queue", view == "queue" || view.is_empty(), s.op_workspaces.len())
             sub_link(mut v, "/operator?view=health", "Health", view == "health", s.w3.op_health.alerts.len())
-            sub_link(mut v, "/operator?view=signups", "Sign-ups", view == "signups", 0u64)
+            sub_link(mut v, "/operator?view=signups", "Sign-ups", view == "signups" || view == "waitlist", 0u64)
             sub_link(mut v, "/operator?view=abuse", "Abuse", view == "abuse", s.w3.op_abuse.len())
             sub_link(mut v, "/operator?view=actions", "Actions", view == "actions", 0u64)
             sub_link(mut v, "/operator/feedback", "Feedback", false, 0u64)
         }
-        v.div(class: "stack stack--md") { v =>
+        let ovk = "opv-${view}"
+        v.div(key: ovk, class: "stack stack--md") { v =>
             if view == "health" { draw_op_health(s, mut v) }
-            else if view == "signups" { draw_op_signups(s, mut v) }
+            else if view == "signups" || view == "waitlist" { draw_op_signups(s, mut v) }
             else if view == "abuse" { draw_op_abuse(s, mut v) }
             else if view == "actions" { draw_op_actions(s, mut v) }
             else { draw_op_queue(s, mut v) }
@@ -236,11 +237,7 @@ priv fn draw_op_abuse(s: State, mut v: web.View<Msg>) {
     }
 }
 
-pub fn draw_op_cluster(s: State, id: str, mut v: web.View<Msg>) {
-    back_link(mut v, "/operator?view=abuse", "Abuse")
-    page_header_plain(mut v, "Cluster ${id}")
-    v.pre(class: "ui-pre") { v => v.text(if s.w3.op_cluster_raw.is_empty() { "Loading…" } else { s.w3.op_cluster_raw }) }
-}
+// draw_op_cluster lives in page_operator_extra.blood.
 
 priv fn draw_op_actions(s: State, mut v: web.View<Msg>) {
     if s.w3.op_actions.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No operator actions recorded") }; return }
@@ -290,6 +287,17 @@ pub fn draw_op_workspace(s: State, id: str, mut v: web.View<Msg>) {
             stat_card(mut v, "Topics", "${d.topic_limit.used} / ${d.topic_limit.limit}")
         }
 
+        if !d.reasons.is_empty() || !d.pause_reason.is_empty() {
+            v.div(class: "ui-alert ui-alert--warn", role: "status") { v =>
+                dot(mut v, "warn")
+                v.div(class: "ui-alert__body stack stack--xs") { v =>
+                    v.span(class: "ui-alert__title") { v => v.text("Standing reasons") }
+                    if !d.pause_reason.is_empty() { v.span { v => v.text(d.pause_reason) } }
+                    for i in 0..d.reasons.len() { v.span(class: "muted") { v => v.text("• ${d.reasons[i]}") } }
+                }
+            }
+        }
+
         // Audited overrides & limits (including topicLimit!)
         v.section(class: "ui-card ui-card--lg") { v =>
             section_header(mut v, "Standing & overrides", false) { _v => }
@@ -309,6 +317,9 @@ pub fn draw_op_workspace(s: State, id: str, mut v: web.View<Msg>) {
                     .W3(.OpWsAct(id.clone(), if d.own_mx { "mx_off" } else { "mx_on" })))
                 btn(mut v, "op-fr", if d.free { "Remove free plan" } else { "Grant free plan" },
                     .W3(.OpWsAct(id.clone(), if d.free { "free_off" } else { "free_on" })))
+                if d.growth_active {
+                    btn(mut v, "op-gl", "Lift growth pace (${fmt_u64(d.growth_cap)}/day)", .W3(.OpWsAct(id.clone(), "lift_growth")))
+                }
             }
             v.div(class: "grid-3") { v =>
                 v.div(class: "ui-field") { v =>
@@ -358,6 +369,38 @@ pub fn draw_op_workspace(s: State, id: str, mut v: web.View<Msg>) {
             }
         }
 
+        if !d.campaigns.is_empty() {
+            v.div(class: "ui-card stack stack--sm") { v =>
+                section_header(mut v, "Campaigns (${d.campaigns.len()})", false) { _v => }
+                for i in 0..d.campaigns.len() {
+                    let (cid, cnm, cst, qn) = d.campaigns[i]
+                    v.div(class: "cluster cluster--between") { v =>
+                        v.div(class: "cluster cluster--xs") { v =>
+                            v.span(class: "fw-med") { v => v.text(cnm) }
+                            status_badge(mut v, cst)
+                            if qn > 0u64 { badge(mut v, "Quarantined (${qn})", "warn") }
+                        }
+                        if qn > 0u64 || cst == "paused" {
+                            btn(mut v, "op-rc-${cid}", "Release campaign", .W3(.OpReleaseCamp(id.clone(), cid.clone())), "ui-btn--sm")
+                        }
+                    }
+                }
+            }
+        }
+        if !d.factors.is_empty() {
+            v.div(class: "ui-card stack stack--xs") { v =>
+                section_header(mut v, "Score factors", false) { _v => }
+                for i in 0..d.factors.len() {
+                    let (fl, pts, wt) = d.factors[i]
+                    v.div(class: "score-factor") { v =>
+                        v.span { v => v.text(fl) }
+                        meter(mut v, pts, 100u64, "")
+                        v.span(class: "right tnum") { v => v.text("${pts}") }
+                        v.span(class: "right faint tnum") { v => v.text("${wt}%") }
+                    }
+                }
+            }
+        }
         if !s.w3.op_timeline.is_empty() {
             v.div(class: "ui-card") { v =>
                 section_header(mut v, "Timeline", false) { _v => }
@@ -381,7 +424,7 @@ pub fn draw_glass_v3(s: State, mut v: web.View<Msg>) {
         seg_tabs(mut v, "Glass view", s.w3.glass_tab, [("live", "Live"), ("deliverability", "Deliverability")]) { t => .W3(.GlassTab(t.clone())) }
     }
     if s.w3.glass_tab == "deliverability" {
-        v.pre(class: "ui-pre") { v => v.text(if s.w3.glass_deliv_raw.is_empty() { "Loading 7d deliverability…" } else { s.w3.glass_deliv_raw }) }
+        draw_glass_deliv(s, mut v)
         return
     }
     let g = s.glass
