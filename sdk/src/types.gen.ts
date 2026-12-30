@@ -5382,7 +5382,7 @@ export type CreateEndpoint = {
      */
     address: string;
     /**
-     * Receiving address ID (mbx_…) or address that sends the confirmation request. Mail a route forwards for an address with no permanent inbox of its own is forwarded from it too. Defaults to the oldest permanent receiving address.
+     * Receiving address ID (mbx_…) or address that sends the confirmation request. Mail a route forwards for an address whose domain cannot send falls back to it too; addresses on a verified sending domain forward from the addressed recipient itself. Defaults to the oldest permanent receiving address.
      */
     from?: string;
     /**

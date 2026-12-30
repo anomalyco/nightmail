@@ -134,7 +134,7 @@ const CreateEndpoint = z.discriminatedUnion('type', [
   }).strict(),
   z.object({
     type: z.literal('forward'), name: Name, address: z.email().max(254).toLowerCase().describe('Recipient. They confirm with an emailed link unless preverify applies.'),
-    from: z.string().max(254).optional().describe('Receiving address ID (mbx_…) or address that sends the confirmation request. Mail a route forwards for an address with no permanent inbox of its own is forwarded from it too. Defaults to the oldest permanent receiving address.'),
+    from: z.string().max(254).optional().describe('Receiving address ID (mbx_…) or address that sends the confirmation request. Mail a route forwards for an address whose domain cannot send falls back to it too; addresses on a verified sending domain forward from the addressed recipient itself. Defaults to the oldest permanent receiving address.'),
     preverify: z.union([z.boolean(), z.literal('auto')]).default('auto').describe('Skip the emailed confirmation. true: only for an address on a domain this workspace has verified, or the calling user’s own recently proven sign-in mailbox (not GitHub-only or declined); refused anywhere else. auto (default): skipped where that applies, and the recipient emailed everywhere else; false: always email a confirmation link. confirmation in the answer says which happened.'),
     createSender: z.boolean().default(false).describe('With no from and no permanent address that can send the confirmation request, create the one FORWARD_SENDER_REQUIRED would suggest (forward@ at a host that receives mail now; never one that turns receiving on) and send it from there, in the same request. createdSender names it. Refused as before when none can be offered.'),
   }).strict(),
@@ -1368,18 +1368,18 @@ export type ForwardSenderChoice = {
 };
 
 /**
- * Resolves the forward's sender while keeping behaviour byte-identical to the prior rule for every forward whose
- * previously chosen sender can still send:
- * 0. Compute the mailbox the original rule chooses: permanent receiving address for recipient / plus base, else
- *    request_from (keeping the inbox filter `b.kind <> 'inbox' OR a.address = requestFrom` everywhere so a routed
- *    address's persistent inbox never receives forwarded copies in its Sent folder or message.queued events), else the
- *    workspace's oldest permanent sender. If that mailbox's domain can send, return it unchanged.
- * 1. Only when that sender is unusable (e.g. stopped built-in domain or unverified Hosted claim) or none exists:
- *    (a) Same mailbox rules restricted to usable domains (matching permanent address / request_from, then oldest
- *        permanent non-inbox sender on a usable domain).
- *    (b) Mailbox-less send from the addressed recipient itself when its domain is an own domain the send path accepts
- *        (closest-claim verified on Hosted, registered in operation_domains self-hosted).
- *    (c) Otherwise 422 FORWARD_SENDER_REQUIRED with an actionable message.
+ * Resolves the forward's sender, preferring the addressed recipient itself whenever its domain can send:
+ * 1. A usable permanent receiving address matching `recipient` or its plus base (keeping the inbox filter
+ *    `b.kind <> 'inbox' OR a.address = requestFrom` so a routed address's persistent inbox never receives forwarded
+ *    copies in its Sent folder or `message.queued` events unless it was the address that asked to confirm).
+ * 2. Mailbox-less send (`box: null`, via `sendFromDomain`) from the addressed recipient itself when its domain is an
+ *    own domain the send path accepts (closest-claim verified on Hosted, registered in `operation_domains` self-hosted),
+ *    so bare routes, patterns, catch-alls and persistent inboxes forward from the address that received the mail
+ *    instead of an unrelated `request_from` or older workspace mailbox — without creating a mailbox row per alias.
+ * 3. `request_from`'s mailbox when usable (for recipients on receiving-only, pending-subdomain or built-in domains,
+ *    or when no recipient is supplied).
+ * 4. The workspace's oldest usable permanent non-inbox sender.
+ * 5. Otherwise 422 FORWARD_SENDER_REQUIRED with an actionable message.
  */
 export async function resolveForwardSender(
   runtime: Pick<Runtime, 'config'>,
@@ -1391,9 +1391,10 @@ export async function resolveForwardSender(
 ): Promise<ForwardSenderChoice> {
   const state = preloaded ?? await workspaceForwardDomains(runtime, tx, w);
   const target = recipient.trim().toLowerCase();
+  const base = target ? plusBase(target) : '';
   const asked = requestFrom?.trim().toLowerCase() || null;
   const recipientCanSend = !!target && state.canSendAddress(target);
-  const candidates = [...new Set([target, target ? plusBase(target) : '', asked ?? ''].filter(Boolean))];
+  const candidates = [...new Set([target, base, asked ?? ''].filter(Boolean))];
   const matched = candidates.length
     ? (await tx.execute<{ id: string; address: string }>(sql`
         SELECT b.id, a.address
@@ -1405,30 +1406,35 @@ export async function resolveForwardSender(
         ORDER BY array_position(${sql.param(candidates)}::text[], a.address)`)).rows
     : [];
   const loadBox = async (id: string) => (await tx.select().from(mailboxes).where(and(eq(mailboxes.workspaceId, w), eq(mailboxes.id, id))))[0];
+  const pickUsable = async (rows: { id: string; address: string }[]) => {
+    for (const row of rows) {
+      if (!state.canSendMailbox(row.address)) continue;
+      const box = await loadBox(row.id);
+      if (box && state.canSendMailbox(box.address)) return box;
+    }
+    return undefined;
+  };
 
-  // Step 0: exact prior rule. If the sender it picks can send, return it unchanged.
-  const firstMatch = matched[0] ? await loadBox(matched[0].id) : undefined;
-  const devBox = firstMatch ?? (await permanentSenders(tx, w, 1))[0];
-  if (devBox && state.canSendMailbox(devBox.address)) {
-    return { from: devBox.address, box: devBox, recipientCanSend };
-  }
+  // 1. Usable permanent receiving address matching the addressed recipient (or its plus base).
+  const isRecipientRow = (address: string) => address === target || (!!base && address === base);
+  const recipientBox = await pickUsable(matched.filter(row => isRecipientRow(row.address)));
+  if (recipientBox) return { from: recipientBox.address, box: recipientBox, recipientCanSend };
 
-  // Fallback (a): same rules restricted to usable domains (keeping the inbox filter everywhere).
-  for (const row of matched) {
-    if (!state.canSendMailbox(row.address)) continue;
-    const box = await loadBox(row.id);
-    if (box && state.canSendMailbox(box.address)) return { from: box.address, box, recipientCanSend };
-  }
-  const senders = await permanentSenders(tx, w, 20, state.builtinStopped ? state.builtin : null);
-  const oldestUsable = senders.find(box => (box.kind !== 'inbox' || box.address.toLowerCase() === asked) && state.canSendMailbox(box.address));
-  if (oldestUsable) return { from: oldestUsable.address, box: oldestUsable, recipientCanSend };
-
-  // Fallback (b): mailbox-less send from the addressed recipient when its domain is an own verified sending domain.
+  // 2. Mailbox-less send from the addressed recipient when its domain is an own verified sending domain.
   if (target && ReplyAddress.safeParse(target).success && state.isOwnVerified(target)) {
     return { from: target, box: null, recipientCanSend: true };
   }
 
-  // Fallback (c): no usable sender exists.
+  // 3. Fallback to request_from when the recipient's own domain cannot send (or no recipient was given).
+  const askedBox = await pickUsable(matched.filter(row => !isRecipientRow(row.address)));
+  if (askedBox) return { from: askedBox.address, box: askedBox, recipientCanSend };
+
+  // 4. Fallback to the workspace's oldest usable permanent sender (keeping the inbox filter).
+  const senders = await permanentSenders(tx, w, 20, state.builtinStopped ? state.builtin : null);
+  const oldestUsable = senders.find(box => (box.kind !== 'inbox' || box.address.toLowerCase() === asked) && state.canSendMailbox(box.address));
+  if (oldestUsable) return { from: oldestUsable.address, box: oldestUsable, recipientCanSend };
+
+  // 5. No usable sender exists.
   throw forwardSenderMissing(state);
 }
 
