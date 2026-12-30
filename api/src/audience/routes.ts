@@ -241,27 +241,39 @@ export function registerAudience(app: App) {
     const now = new Date().toISOString();
     let contact: typeof contacts.$inferSelect | undefined;
     try {
-      // Restore a soft-deleted row with the new profile while leaving marketing_consent, suppressed,
-      // suppression_reason, suppressed_at, and consent/topic history untouched. Active rows return nothing (409).
-      const createRow = async (db: DbExecutor) => {
-        if (!restoreDeleted) {
-          const [created] = await db.insert(contacts).values({ id: rowId('con'), ...scopeValues(identity), ...input, risk })
-            .onConflictDoNothing({ target: [contacts.workspaceId, contacts.email] })
-            .returning();
-          if (created) return created;
-          const [existing] = await db.select({ deletedAt: contacts.deletedAt }).from(contacts)
-            .where(and(scope(contacts, identity), eq(contacts.email, input.email))).limit(1);
-          if (existing?.deletedAt) throw new ApiError(409, 'CONTACT_DELETED', 'This address belongs to a deleted contact. Omit restoreDeleted or set it to true to restore it.', 'email');
-          throw new ApiError(409, 'CONTACT_EXISTS', 'This address already has a contact in this workspace.');
-        }
-        const [created] = await db.insert(contacts).values({ id: rowId('con'), ...scopeValues(identity), ...input, risk })
-          .onConflictDoUpdate({
-            target: [contacts.workspaceId, contacts.email],
-            set: { name: sql`excluded.name`, properties: sql`excluded.properties`, deletedAt: null, updatedAt: now, risk: sql`excluded.risk`, riskAllowed: false },
-            setWhere: isNotNull(contacts.deletedAt),
-          }).returning();
-        if (!created) throw new ApiError(409, 'CONTACT_EXISTS', 'This address already has a contact in this workspace.');
-        return created;
+      // Single round trip: restore a soft-deleted row (when restoreDeleted is true) with the new profile while
+      // leaving marketing_consent, suppressed, suppression_reason, suppressed_at, and consent/topic history untouched.
+      // When nothing is written, read the conflicting row's deleted_at to distinguish CONTACT_DELETED from CONTACT_EXISTS.
+      const createRow = async (db: DbExecutor): Promise<typeof contacts.$inferSelect> => {
+        const { rows: [row] } = await db.execute<typeof contacts.$inferSelect & { _created: boolean }>(sql`
+          WITH ins AS (
+            INSERT INTO audience_contacts (id, workspace_id, email, name, properties, risk)
+            VALUES (${rowId('con')}, ${identity.workspaceId}, ${input.email}, ${input.name ?? null}, ${JSON.stringify(input.properties)}::jsonb, ${risk ?? null})
+            ON CONFLICT (workspace_id, email) DO UPDATE
+              SET name = excluded.name, properties = excluded.properties, deleted_at = NULL, updated_at = ${now}::timestamptz, risk = excluded.risk, risk_allowed = false
+              WHERE ${restoreDeleted}::boolean AND audience_contacts.deleted_at IS NOT NULL
+            RETURNING *
+          )
+          SELECT true AS _created, id, workspace_id AS "workspaceId", email, name, properties,
+            marketing_consent AS "marketingConsent", suppressed, suppression_reason AS "suppressionReason",
+            last_open_at::text AS "lastOpenAt", last_click_at::text AS "lastClickAt",
+            observed_since::text AS "observedSince", open_observed_since::text AS "openObservedSince",
+            click_observed_since::text AS "clickObservedSince", deleted_at::text AS "deletedAt",
+            created_at::text AS "createdAt", updated_at::text AS "updatedAt", risk, risk_allowed AS "riskAllowed"
+          FROM ins
+          UNION ALL
+          SELECT false AS _created, id, workspace_id AS "workspaceId", email, name, properties,
+            marketing_consent AS "marketingConsent", suppressed, suppression_reason AS "suppressionReason",
+            last_open_at::text AS "lastOpenAt", last_click_at::text AS "lastClickAt",
+            observed_since::text AS "observedSince", open_observed_since::text AS "openObservedSince",
+            click_observed_since::text AS "clickObservedSince", deleted_at::text AS "deletedAt",
+            created_at::text AS "createdAt", updated_at::text AS "updatedAt", risk, risk_allowed AS "riskAllowed"
+          FROM audience_contacts
+          WHERE NOT EXISTS (SELECT 1 FROM ins) AND workspace_id = ${identity.workspaceId} AND email = ${input.email}
+          LIMIT 1`);
+        if (row?._created) { const { _created: _, ...created } = row; return created; }
+        if (!restoreDeleted && row?.deletedAt) throw new ApiError(409, 'CONTACT_DELETED', 'This address belongs to a deleted contact. Omit restoreDeleted or set it to true to restore it.', 'email');
+        throw new ApiError(409, 'CONTACT_EXISTS', 'This address already has a contact in this workspace.');
       };
       contact = desiredLists.length || consent
         ? await c.env.db.transaction(async tx => {
