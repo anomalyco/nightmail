@@ -724,7 +724,7 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
         const current=await hostedDomain(db,job.workspaceId,row.id,true);
         if (!current?.identity?.adopted || current.token!==row.token || current.expired) return;
         // A newer MX observation, or an operator re-attestation made while SES was read, wins over this read.
-        if (current.receiving_host!==row.receiving_host || current.identity.adopted.fingerprint!==row.identity!.adopted!.fingerprint) defer(5000);
+        if (current.receiving_host!==row.receiving_host || (current.identity.receivingChoice ?? null)!==(row.identity?.receivingChoice ?? null) || current.identity.adopted.fingerprint!==row.identity!.adopted!.fingerprint) defer(5000);
         const attested=verified && sends(current);
         if (!current.mx_host) await db.execute(sql`UPDATE domain_claims SET ${observeProof(attested)},receiving_identity_at=CASE WHEN ${verified} THEN now() END WHERE workspace_id=${job.workspaceId} AND token=${row.token} AND connection_id=${current.connection.id}`);
         await saveObservation(db,current,job.workspaceId,runtime.config,ses,observation,{sending:attested,sendingRevoked:!verified,identityVerified:verified,proven:attested},dmarc);
@@ -757,7 +757,7 @@ export const domainVerify: JobHandler = async (runtime,payload,job) => {
       if (!current || current.token!==row.token || current.expired) return null;
       assertSharedAccount(runtime,current.connection); // The account may have changed during the AWS/DNS read.
       const mailFrom=(facts:IdentityFacts|null)=>facts?.ses.MailFromAttributes?.MailFromDomain ?? null, mailFromStatus=(facts:IdentityFacts|null)=>facts?.ses.MailFromAttributes?.MailFromDomainStatus ?? null;
-      if (current.receiving_host!==row.receiving_host || mailFrom(current.identity)!==mailFrom(row.identity) || (mailFromStatus(current.identity)==='PENDING' &&
+      if (current.receiving_host!==row.receiving_host || (current.identity?.receivingChoice ?? null)!==(row.identity?.receivingChoice ?? null) || mailFrom(current.identity)!==mailFrom(row.identity) || (mailFromStatus(current.identity)==='PENDING' &&
         (mailFromStatus(row.identity)!=='PENDING' || mailFrom(current.identity)!==report.mailFromDomain))) {
         defer(5000); // The newer configuration has its own poll; never replace it with a stale observation.
       }
@@ -830,9 +830,13 @@ export const domainMx:JobHandler=async(runtime,payload,job)=>{
       catch(e){if(!(e instanceof ApiError) || e.code!=='SES_IDENTITY_NOT_FOUND')throw e;retainedIdentity=false;}
     }
   }
+  let staleChoice=false;
   await runtime.db.transaction(async db=>{
     const current=await hostedDomain(db,job.workspaceId,row.id,true);
     if (!current || current.expired || current.connection.id!==row.connection.id || (!current.identity && !current.mx_host) || current.token!==row.token || current.receiving_host!==row.receiving_host) return;
+    // Before MX is live, receiving_host is still null while choosing a host updates identity.receivingChoice;
+    // never overwrite the chosen host row with an observation read for the previous suggestion.
+    if ((current.identity?.receivingChoice ?? null)!==(row.identity?.receivingChoice ?? null)) { staleChoice=true; return; }
     assertSharedAccount(runtime,current.connection);
     if(proof!==undefined) await db.execute(sql`UPDATE domain_claims SET ${observeProof(proof)} WHERE workspace_id=${job.workspaceId} AND token=${row.token} AND connection_id=${row.connection.id}`);
     // Either an active receiving state or identity.proven elects this claim in the database. For
@@ -847,6 +851,7 @@ export const domainMx:JobHandler=async(runtime,payload,job)=>{
     const seen=await adoptTransitionMx(db,runtime.config,current,row,observation,proof,job.workspaceId);
     await saveObservation(db,current,job.workspaceId,runtime.config,current.identity?.ses ?? {VerificationStatus:'PENDING'},seen,{sending:undefined,identityVerified:current.identity?.ses?.VerificationStatus==='SUCCESS',proven:proof??(!current.mx_host && !!current.identity?.proven && attested)},dmarc);
   });
+  if (staleChoice) throw new JobDeferred(new Date(Date.now()+5000).toISOString(),payload);
   // A host still waiting for its MX is looked at again soon (followMxJob), until the follow-ups run out.
   const follow=typeof payload.follow==='number' ? payload.follow : null;
   if(observation && follow!==null && follow<FOLLOW_MX.length && (await runtime.db.execute(sql`SELECT 1 FROM mailbox_domains m WHERE m.workspace_id=${job.workspaceId} AND m.status='waiting_for_mx'
