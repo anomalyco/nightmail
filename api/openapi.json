@@ -25284,7 +25284,7 @@
             "secureDashboardSession": []
           }
         ],
-        "description": "Create a contact, or restore a soft-deleted contact with the same email while preserving its existing marketing consent, suppression, and consent/topic history. Active duplicates return 409 CONTACT_EXISTS. Optional consent records an initial decision (evidence required when subscribed; never overrides a prior unsubscribe without confirmResubscribe: true, and never lifts suppression).",
+        "description": "Create a contact, or restore a soft-deleted contact with the same email while preserving its existing marketing consent, suppression, and consent/topic history. Pass restoreDeleted: false to leave a soft-deleted contact untouched and return 409 CONTACT_DELETED instead. Active duplicates return 409 CONTACT_EXISTS. Optional consent records an initial decision (evidence required when subscribed; never overrides a prior unsubscribe without confirmResubscribe: true, and never lifts suppression).",
         "requestBody": {
           "required": true,
           "content": {
@@ -25336,6 +25336,11 @@
                   },
                   "consent": {
                     "$ref": "#/components/schemas/ContactConsentInput"
+                  },
+                  "restoreDeleted": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "When false, leave a soft-deleted contact with the same email untouched and return 409 CONTACT_DELETED instead of restoring it. Defaults to true."
                   }
                 },
                 "required": [
@@ -25478,12 +25483,12 @@
           {
             "lang": "TypeScript",
             "label": "TypeScript SDK",
-            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { createContact } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await createContact({\n  client,\n  body: {\n    \"email\": \"recipient@example.com\",\n    \"properties\": {}\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
+            "source": "import { createClient } from '@nightmail/sdk/client';\nimport { createContact } from '@nightmail/sdk';\n\nconst client = createClient({\n  baseUrl: 'https://nightmail.dev',\n  auth: scheme => scheme.scheme === 'bearer'\n    ? process.env.NIGHTMAIL_API_KEY\n    : undefined,\n});\n\nconst result = await createContact({\n  client,\n  body: {\n    \"email\": \"recipient@example.com\",\n    \"properties\": {},\n    \"restoreDeleted\": true\n  },\n  throwOnError: true,\n});\n\nconsole.log(result.data);"
           },
           {
             "lang": "Shell",
             "label": "cURL",
-            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/contacts' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"email\": \"recipient@example.com\",\n  \"properties\": {}\n}'"
+            "source": "curl --request POST \\\n  --url 'https://nightmail.dev/v1/contacts' \\\n  --header \"Authorization: Bearer $NIGHTMAIL_API_KEY\" \\\n  --header 'Content-Type: application/json' \\\n  --data '{\n  \"email\": \"recipient@example.com\",\n  \"properties\": {},\n  \"restoreDeleted\": true\n}'"
           }
         ]
       }

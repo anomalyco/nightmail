@@ -19781,12 +19781,20 @@ describe('Contacts and explicit consent', () => {
     assert.equal(unsubscribedAudit.source, 'acceptance-fixture');
     assert.equal(ok(await http('DELETE', `/v1/contacts/${contact.id}`, key.secret)).deleted, true);
     error(await http('GET', `/v1/contacts/${contact.id}`, key.secret), 404, 'NOT_FOUND');
+    // restoreDeleted: false leaves a soft-deleted contact untouched and returns 409 CONTACT_DELETED (even with consent).
+    error(await http('POST', '/v1/contacts', key.secret, { email, restoreDeleted: false, name: 'Should Not Restore' }), 409, 'CONTACT_DELETED');
+    error(await http('POST', '/v1/contacts', key.secret, { email, restoreDeleted: false, consent: { status: 'subscribed', evidence: 'signup', confirmResubscribe: true } }), 409, 'CONTACT_DELETED');
+    error(await http('GET', `/v1/contacts/${contact.id}`, key.secret), 404, 'NOT_FOUND');
+    // restoreDeleted: false still creates a genuinely new contact.
+    const fresh = ok(await http('POST', '/v1/contacts', key.secret, { email: address(), restoreDeleted: false }), 201);
+    assert.equal(fresh.deletedAt, null);
     // Re-creating a soft-deleted contact restores it (same ID) with the new profile while keeping its opt-out and audit history.
     const restored = ok(await http('POST', '/v1/contacts', key.secret, { email, name: 'Restored', properties: { plan: 'starter' } }), 201);
     assert.deepEqual([restored.id, restored.name, restored.properties, restored.marketingConsent, restored.deletedAt], [contact.id, 'Restored', { plan: 'starter' }, 'unsubscribed', null]);
     assert.equal(page(await http('GET', `/v1/contacts/${contact.id}/consent`, key.secret)).length, 2);
     // Active duplicates still fail with 409 CONTACT_EXISTS.
     error(await http('POST', '/v1/contacts', key.secret, { email }), 409, 'CONTACT_EXISTS');
+    error(await http('POST', '/v1/contacts', key.secret, { email, restoreDeleted: false }), 409, 'CONTACT_EXISTS');
   });
 
   test('restoring soft-deleted contacts and initial consent on createContact and upsertContacts preserve suppression and opt-outs', async t => {

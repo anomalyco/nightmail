@@ -9,7 +9,7 @@ import { contacts, listMembers, lists, consentAudit, segments } from '../db/audi
 import { contactTopicStates, recordTopicChoices } from './topics.js';
 import { buildBoundedPageJson } from '../core/read-bounds.js';
 import { bouncedElsewhere, classifyAddress, combinedRisk, domainOf, domainRisks, hygieneLists, riskFor, type Risk } from './hygiene/lists.js';
-import { AUDIENCE_READ_SECONDS, CONTACT_PROPERTIES_DB_MAX_BYTES, CONTACT_PROPERTIES_MAX_KEYS, ContactBatchInput, ContactBatchResult, ContactQuery, ContactRead, withAudienceReadMemory, findList, CONTACT_LIST_IDS_PAGE_MAX, AUDIENCE_READ_MAX_BYTES, ContactInput, Contact, scopeValues, lockLists, isContactSizeCheckViolation, contactBody, ContactDetail, findContact, CONTACT_LIST_IDS_SINGLE_MAX, ContactPatch, scope, Deleted, ConsentInput, Audit, paginate, ListQuery, ListRead, listColumns, ListInput, List, SearchQuery, Segment, SegmentInput, findSegment, Counts } from './schemas.js';
+import { AUDIENCE_READ_SECONDS, CONTACT_PROPERTIES_DB_MAX_BYTES, CONTACT_PROPERTIES_MAX_KEYS, ContactBatchInput, ContactBatchResult, ContactQuery, ContactRead, withAudienceReadMemory, findList, CONTACT_LIST_IDS_PAGE_MAX, AUDIENCE_READ_MAX_BYTES, ContactInput, CreateContactInput, Contact, scopeValues, lockLists, isContactSizeCheckViolation, contactBody, ContactDetail, findContact, CONTACT_LIST_IDS_SINGLE_MAX, ContactPatch, scope, Deleted, ConsentInput, Audit, paginate, ListQuery, ListRead, listColumns, ListInput, List, SearchQuery, Segment, SegmentInput, findSegment, Counts } from './schemas.js';
 import { boundedContactPage, readContacts, recordConsent, searchText, readLists, lockContacts } from './consent.js';
 import { PREVIEW_READ_SECONDS, previewSegmentCounts } from './segments.js';
 import { registerAudienceImports } from './imports.js';
@@ -233,8 +233,8 @@ export function registerAudience(app: App) {
       return new Response(body, { status: 200, headers: { 'content-type': 'application/json; charset=UTF-8' } });
     }) as never;
   });
-  app.openapi(createRoute({ method: 'post', path: '/v1/contacts', operationId: 'createContact', tags: ['Audience'], security, description: 'Create a contact, or restore a soft-deleted contact with the same email while preserving its existing marketing consent, suppression, and consent/topic history. Active duplicates return 409 CONTACT_EXISTS. Optional consent records an initial decision (evidence required when subscribed; never overrides a prior unsubscribe without confirmResubscribe: true, and never lifts suppression).', request: { body: json(ContactInput) }, responses: { 201: response(Contact), ...errors } }), async c => {
-    const identity = actor(c, 'editContent'), { listIds, consent, ...input } = c.req.valid('json');
+  app.openapi(createRoute({ method: 'post', path: '/v1/contacts', operationId: 'createContact', tags: ['Audience'], security, description: 'Create a contact, or restore a soft-deleted contact with the same email while preserving its existing marketing consent, suppression, and consent/topic history. Pass restoreDeleted: false to leave a soft-deleted contact untouched and return 409 CONTACT_DELETED instead. Active duplicates return 409 CONTACT_EXISTS. Optional consent records an initial decision (evidence required when subscribed; never overrides a prior unsubscribe without confirmResubscribe: true, and never lifts suppression).', request: { body: json(CreateContactInput) }, responses: { 201: response(Contact), ...errors } }), async c => {
+    const identity = actor(c, 'editContent'), { listIds, consent, restoreDeleted, ...input } = c.req.valid('json');
     const desiredLists = listIds ? [...new Set(listIds)].sort() : [];
     if (desiredLists.length) actor(c, 'manage');
     const risk = await riskFor(c.env, input.email, identity.workspaceId) as unknown as Risk;
@@ -244,6 +244,16 @@ export function registerAudience(app: App) {
       // Restore a soft-deleted row with the new profile while leaving marketing_consent, suppressed,
       // suppression_reason, suppressed_at, and consent/topic history untouched. Active rows return nothing (409).
       const createRow = async (db: DbExecutor) => {
+        if (!restoreDeleted) {
+          const [created] = await db.insert(contacts).values({ id: rowId('con'), ...scopeValues(identity), ...input, risk })
+            .onConflictDoNothing({ target: [contacts.workspaceId, contacts.email] })
+            .returning();
+          if (created) return created;
+          const [existing] = await db.select({ deletedAt: contacts.deletedAt }).from(contacts)
+            .where(and(scope(contacts, identity), eq(contacts.email, input.email))).limit(1);
+          if (existing?.deletedAt) throw new ApiError(409, 'CONTACT_DELETED', 'This address belongs to a deleted contact. Omit restoreDeleted or set it to true to restore it.', 'email');
+          throw new ApiError(409, 'CONTACT_EXISTS', 'This address already has a contact in this workspace.');
+        }
         const [created] = await db.insert(contacts).values({ id: rowId('con'), ...scopeValues(identity), ...input, risk })
           .onConflictDoUpdate({
             target: [contacts.workspaceId, contacts.email],
