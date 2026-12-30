@@ -126,8 +126,9 @@ export const releaseScheduled: JobHandler = retryDatabaseFailures(async (runtime
         }
       }
       const route = d.mails[0]!;
-      const overrides = screenPolicyOverrides(runtime, wid, screenSourceOf(row.actorKeyId, s));
-      const policyInput = { shared: route.connection?.kind === 'shared', from: row.from, probation: false, simulated: isSimulatedSes(runtime), kind: s.kind, screen: s.screen };
+      const source = screenSourceOf(row.actorKeyId, s);
+      const overrides = screenPolicyOverrides(runtime, wid, source);
+      const policyInput = { source, shared: route.connection?.kind === 'shared', from: row.from, probation: false, simulated: isSimulatedSes(runtime), kind: s.kind, screen: s.screen };
       const usable = hasUsableScreenVerdict(s.screenVerdict);
       const needsVerdict = !usable && resolveHostedContentPolicy(runtime.config, policyInput, overrides).screened;
       const skipVerdict = !usable && !needsVerdict && overrides.classifierOverrideId && resolveHostedContentPolicy(runtime.config, policyInput).screened

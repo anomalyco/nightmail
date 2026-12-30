@@ -367,8 +367,11 @@ export const hasUsableScreenVerdict = (v: EmailSnapshot['screenVerdict'] | undef
 /** Coarse source label used when matching optional `scope.source` on runtime overrides. */
 export const screenSourceOf = (keyId?: string, snapshot?: Pick<EmailSnapshot, 'mailApp'>): string =>
   keyId?.startsWith('forward:') ? 'forward' : keyId?.startsWith('relay:') ? 'relay' : snapshot?.mailApp ? 'smtp' : 'api';
-/** Whether the content screen's verdict on a message counts toward the sending workspace's standing. A forward is mail someone else
- *  wrote: it's screened, and refused, like any send, but the verdict says nothing about the workspace that passes it on. */
+/** A forward was checked at ingest under the original From. Only an operator can opt its rewritten copy back in,
+ *  even for older snapshots that still carry screen: true. */
+export const classifierModeFor = (source: string | undefined, mode?: ClassifierMode): ClassifierMode =>
+  source === 'forward' && mode !== 'enforce' && mode !== 'flag' ? 'bypass_all' : mode ?? 'enforce';
+/** A forward's content is someone else's, so even an operator-requested verdict never counts toward workspace standing. */
 export const ownContent = (keyId?: string): boolean => screenSourceOf(keyId) !== 'forward';
 /** Whether local zero-I/O Hosted content/attachment rules apply (decoupled from `screen.classifier` overrides; keeps NIGHTMAIL_HOSTED_SCREEN=false compatible). */
 export function hostedContentRulesActive(config: Pick<Runtime['config'], 'hostedScreen'> & { multiTenant?: boolean }, overrides?: Pick<ScreenPolicyOverrides, 'contentRules'>): boolean {
@@ -384,14 +387,14 @@ export function hostedContentRulesActive(config: Pick<Runtime['config'], 'hosted
  * even when the installation has selected advisory mode. Local `contentRules` (`rules`) stays independent of `classifierMode`.
  */
 export function resolveHostedContentPolicy(config: Pick<Runtime['config'], 'hostedScreen' | 'trustedPool' | 'builtinDomain'>,
-  m: { shared: boolean; poolTier?: string | null; legacyNames?: boolean | null; from: string; probation: boolean; simulated: boolean; kind: EmailSnapshot['kind']; screen?: boolean },
+  m: { source?: string; shared: boolean; poolTier?: string | null; legacyNames?: boolean | null; from: string; probation: boolean; simulated: boolean; kind: EmailSnapshot['kind']; screen?: boolean },
   overrides?: ScreenPolicyOverrides) {
   const hosted = m.shared && !!config.hostedScreen, builtin = isBuiltinHost(config, m.from.split('@')[1] ?? '');
   const trusted = !builtin && !!config.trustedPool && m.poolTier === 'trusted' && m.legacyNames === false;
   const rulesMode = overrides?.contentRules;
-  const rulesEnabled = rulesMode === 'off' ? false : rulesMode !== undefined ? m.shared : hosted;
+  const rulesEnabled = rulesMode === 'off' ? false : rulesMode !== undefined ? m.shared : hosted && m.source !== 'forward';
   const rules: ContentRules = m.simulated || !rulesEnabled || trusted ? null : rulesMode === 'standard_only' ? 'standard' : m.probation || builtin ? 'probation' : 'standard';
-  const classifierMode = overrides?.classifierMode ?? 'enforce';
+  const classifierMode = classifierModeFor(m.source, overrides?.classifierMode);
   const explicit = !!m.screen && m.kind === 'transactional';
   const screened = m.simulated || classifierMode === 'bypass_all' ? false : classifierMode === 'bypass_hosted' ? explicit : hosted || explicit;
   const required = classifierMode === 'enforce' && hosted && (!trusted || m.kind === 'marketing');
