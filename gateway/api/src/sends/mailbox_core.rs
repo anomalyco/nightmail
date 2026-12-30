@@ -1641,8 +1641,13 @@ fn check_fields(request: &Request<'_>) -> Result<(), Failure> {
 
 /// `mayScreenAtAccept` (`api/src/sending/front-door.ts:232`) for live mail: `explicit` is the
 /// message's own `screen: true`.
-fn may_screen_at_accept(hosted_screen: bool, mode: Option<ClassifierMode>, explicit: bool) -> bool {
-    match mode.unwrap_or_default() {
+fn may_screen_at_accept(
+    hosted_screen: bool,
+    mode: Option<ClassifierMode>,
+    explicit: bool,
+    source: &str,
+) -> bool {
+    match overrides::classifier_mode_for(source, mode) {
         ClassifierMode::BypassAll => false,
         ClassifierMode::BypassHosted => explicit,
         ClassifierMode::Enforce | ClassifierMode::Flag => hosted_screen || explicit,
@@ -1656,13 +1661,14 @@ fn may_run_accept_policy(
     hosted_screen: bool,
     ovr: &ScreenPolicyOverrides,
     explicit: bool,
+    source: &str,
 ) -> bool {
     let bypassed = matches!(
         ovr.classifier_mode,
         Some(ClassifierMode::BypassHosted | ClassifierMode::BypassAll)
     );
-    may_screen_at_accept(hosted_screen, ovr.classifier_mode, explicit)
-        || (bypassed && may_screen_at_accept(hosted_screen, None, explicit))
+    may_screen_at_accept(hosted_screen, ovr.classifier_mode, explicit, source)
+        || (bypassed && may_screen_at_accept(hosted_screen, None, explicit, source))
         || (multi_tenant
             && matches!(
                 ovr.content_rules,
@@ -2063,8 +2069,8 @@ async fn queue_mailbox_email(
     let source = overrides::screen_source_of(Some(&message.actor.key_id), false);
     let ovr = overrides::screen_policy_overrides_from(&active, Some(workspace), Some(source));
     let bypassed = matches!(
-        ovr.classifier_mode,
-        Some(ClassifierMode::BypassHosted | ClassifierMode::BypassAll)
+        overrides::classifier_mode_for(source, ovr.classifier_mode),
+        ClassifierMode::BypassHosted | ClassifierMode::BypassAll
     );
     let oversize = if hs.hosted_screen && !bypassed {
         let limit = hs.screen_limits.message_bytes;
@@ -2246,13 +2252,20 @@ async fn queue_mailbox_email(
     let (mut held, mut count_screened) = (false, false);
     let mut verdict: Option<Value> = None;
     let mut copy: Option<Cleaned> = None;
-    if may_run_accept_policy(site.settings.multi_tenant, hs.hosted_screen, &ovr, explicit) {
+    if may_run_accept_policy(
+        site.settings.multi_tenant,
+        hs.hosted_screen,
+        &ovr,
+        explicit,
+        source,
+    ) {
         let cfg = PolicyConfig {
             hosted_screen: hs.hosted_screen,
             trusted_pool: hs.trusted_pool,
             builtin_domain: site.settings.builtin_domain.as_deref(),
         };
         let input = PolicyInput {
+            source,
             shared: shared_connection,
             pool_tier: pool_tier.as_deref(),
             legacy_names,
@@ -2391,7 +2404,7 @@ async fn queue_mailbox_email(
                     }
                     passed.insert("rules".into(), rules.into());
                     verdict = Some(Value::Object(passed));
-                    count_screened = policy.hosted;
+                    count_screened = policy.hosted && source != "forward";
                     copy = cleaned;
                 }
             }
@@ -2597,12 +2610,22 @@ pub(crate) async fn prescreen_mailbox_send(
     if unsupported(settings, message).is_some() {
         return Ok(None);
     }
-    // screensMailboxSend: queueMailboxEmail's own test, under the overrides that apply to all mail.
+    // screensMailboxSend: a forward needs a matching operator override to opt back in.
     let active = shared
         .overrides
         .load(OverrideExec::Pool(db), settings.multi_tenant)
         .await;
-    let mode = overrides::screen_policy_overrides_from(&active, None, None).classifier_mode;
+    let source = overrides::screen_source_of(Some(&message.actor.key_id), false);
+    let mode = if source == "forward" {
+        overrides::screen_policy_overrides_from(
+            &active,
+            Some(&message.actor.workspace_id),
+            Some(source),
+        )
+    } else {
+        overrides::screen_policy_overrides_from(&active, None, None)
+    }
+    .classifier_mode;
     let mut html_cache = precomputed_html.unwrap_or_default();
     if let Some(raw_html) = message.html.as_deref().filter(|h| !h.is_empty())
         && !html_cache.contains_key(&html_cache_key(raw_html))
@@ -2615,7 +2638,12 @@ pub(crate) async fn prescreen_mailbox_send(
                 .html_cache,
         );
     }
-    if !may_screen_at_accept(site.hs.hosted_screen, mode, message.screen == Some(true)) {
+    if !may_screen_at_accept(
+        site.hs.hosted_screen,
+        mode,
+        message.screen == Some(true),
+        source,
+    ) {
         return Ok((!html_cache.is_empty()).then_some(Prescreen {
             verdicts: HashMap::new(),
             html_cache,
@@ -3048,7 +3076,7 @@ pub(crate) async fn count_screen_rejection(
         .hosted_send
         .as_ref()
         .is_some_and(|hs| hs.hosted_screen);
-    if !hosted {
+    if !hosted || overrides::screen_source_of(Some(&message.actor.key_id), false) == "forward" {
         return;
     }
     let recipients: Vec<&str> = message
@@ -3645,7 +3673,7 @@ mod tests {
             (true, Some(BypassAll), true, false),
         ] {
             assert_eq!(
-                may_screen_at_accept(hosted, mode, explicit),
+                may_screen_at_accept(hosted, mode, explicit, "api"),
                 expected,
                 "{hosted} {mode:?} {explicit}"
             );
@@ -3661,32 +3689,47 @@ mod tests {
             true,
             true,
             &with(Some(BypassAll), None),
-            false
+            false,
+            "api"
         ));
         assert!(may_run_accept_policy(
             true,
             true,
             &with(Some(BypassHosted), None),
-            false
+            false,
+            "api"
         ));
         assert!(!may_run_accept_policy(
             true,
             false,
             &with(Some(BypassAll), None),
-            false
+            false,
+            "api"
         ));
         assert!(!may_run_accept_policy(
             true,
             false,
             &with(None, None),
-            false
+            false,
+            "api"
         ));
         // Local content rules an override turns on run without the classifier.
         let enforce = with(None, Some(ContentRulesMode::Enforce));
-        assert!(may_run_accept_policy(true, false, &enforce, false));
-        assert!(!may_run_accept_policy(false, false, &enforce, false));
+        assert!(may_run_accept_policy(true, false, &enforce, false, "api"));
+        assert!(!may_run_accept_policy(false, false, &enforce, false, "api"));
         let off = with(None, Some(ContentRulesMode::Off));
-        assert!(!may_run_accept_policy(true, false, &off, false));
+        assert!(!may_run_accept_policy(true, false, &off, false, "api"));
+        assert!(!may_run_accept_policy(
+            true,
+            true,
+            &with(None, None),
+            true,
+            "forward"
+        ));
+        assert!(may_run_accept_policy(
+            true, true, &enforce, false, "forward"
+        ));
+        assert!(may_screen_at_accept(true, Some(Flag), false, "forward"));
     }
 
     #[test]

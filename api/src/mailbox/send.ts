@@ -384,10 +384,12 @@ async function mailboxRequests(runtime: Runtime, db: DbExecutor, message: Outgoi
  *  forever, migration 632, its Sent folder has bodies), or any other address's. */
 const sentLifecycle = (current: MailboxRow) => current.kind==='inbox'?(current.expiresAt?'ephemeral' as const:'kept' as const):current.retentionMode==='forever'&&permanentMailbox(current)?'kept' as const:'default' as const;
 /** Whether a mailbox send is screened at accept (queueMailboxEmail's own test), so is worth a prescreen. */
-export async function screensMailboxSend(runtime: Runtime, screen?: boolean) {
-  const [{ mayScreenAtAccept }, { loadRuntimeOverrides }, { isSimulatedSes }] = await wrapModuleLoad(() => Promise.all([import('../sending/front-door.js'), import('../operator/overrides.js'), import('../core/ses.js')]));
+export async function screensMailboxSend(runtime: Runtime, screen?: boolean, actor?: Pick<Actor, 'workspaceId' | 'keyId'>) {
+  const [{ mayScreenAtAccept }, { loadRuntimeOverrides, screenPolicyOverrides }, { screenSourceOf }] = await wrapModuleLoad(() => Promise.all([import('../sending/front-door.js'), import('../operator/overrides.js'), import('../sending/mime.js')]));
   if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime);
-  return mayScreenAtAccept(runtime, [{ kind: 'transactional', screen: !!screen }]);
+  const source = screenSourceOf(actor?.keyId);
+  const overrides = source === 'forward' ? screenPolicyOverrides(runtime, actor?.workspaceId, source) : undefined;
+  return mayScreenAtAccept(runtime, [{ kind: 'transactional', screen: !!screen }], overrides, source);
 }
 /**
  * sendFromMailbox's classifier verdicts, asked before the caller's transaction so the classifier's HTTP call never runs
@@ -399,7 +401,7 @@ export async function screensMailboxSend(runtime: Runtime, screen?: boolean) {
  * the message unscreened for screenHeldMail rather than issuing a classifier fetch inside the transaction.
  */
 export async function prescreenMailboxSend(runtime: Runtime, message: OutgoingMessage): Promise<Prescreen | undefined> {
-  if (!await screensMailboxSend(runtime, message.screen)) return undefined;
+  if (!await screensMailboxSend(runtime, message.screen, message.actor)) return undefined;
   const { queueMailboxEmail } = await wrapModuleLoad(() => import('../sending/front-door.js'));
   try {
     const recipients = [...message.to, ...message.cc, ...message.bcc];
@@ -543,7 +545,7 @@ async function domainRequests(runtime: Runtime, db: DbExecutor, message: DomainO
 }
 /** sendFromDomain's classifier verdicts, asked before the caller's transaction so JevF never runs under DB locks. */
 export async function prescreenDomainSend(runtime: Runtime, message: DomainOutgoingMessage): Promise<Prescreen | undefined> {
-  if (!await screensMailboxSend(runtime, message.screen)) return undefined;
+  if (!await screensMailboxSend(runtime, message.screen, message.actor)) return undefined;
   const { queueMailboxEmail } = await wrapModuleLoad(() => import('../sending/front-door.js'));
   try {
     const { requests } = await domainRequests(runtime, runtime.db, message);

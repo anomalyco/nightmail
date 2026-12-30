@@ -1546,6 +1546,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
   // Any incoming loop token blocks a forward (forwardEligibility), including tokens from other installations.
   const loop = await crypto.subtle.importKey('raw', Buffer.from(runtime.config.encryptionKey, 'hex'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const token = Buffer.from(await crypto.subtle.sign('HMAC', loop, new TextEncoder().encode(w + ':' + first.id))).toString('base64url');
+  const actor = { workspaceId: w, keyId: 'forward:' + endpointId, permissions: ['send' as const], domains: [] };
   const buildForwardDraft = async (db: DbExecutor, m: typeof mailMessages.$inferSelect) => {
     const chosen = await resolveForwardSender(runtime, db, w, recipient, requestFrom), { box, from: senderAddress } = chosen;
     const relay = (await db.execute<{ on: boolean; own: boolean; taken: boolean }>(sql`SELECT ws.relay_replies_enabled AND h.relay_replies_enabled AND h.relay_replies_status='on' AS on,
@@ -1582,14 +1583,14 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
         copy: { copyId, business, snapshot },
         msg: {
           asWorkspace: true,
-          actor: { workspaceId: w, keyId: 'forward:' + endpointId, permissions: ['send' as const], domains: [] },
+          actor,
           scope: { workspaceId: w }, from: business,
           fromName: sender,
           to: [address], cc: [], bcc: [], replyTo: [],
           subject: m.subject.slice(0, 998) || '(no subject)',
           text: `${text || '(No plain text)'}\n\n--\n${lines.footer}\n${lines.stop}`,
           ...(rich && rich.length <= FORWARD_BODY ? { html: `${rich}<div style="margin-top:24px;padding-top:8px;border-top:1px solid #ddd;${quiet}">${escapeHtml(lines.footer)} <a href="${escapeHtml(stopUrl)}">Stop these forwards</a></div>` } : {}),
-          screen: true, inReplyTo: ancestors.at(-1) ?? (wire(m.inReplyTo) ? m.inReplyTo : null), references: [copyId, ...snapshot.references, ...ancestors], autoSubmitted: 'auto-generated' as const,
+          inReplyTo: ancestors.at(-1) ?? (wire(m.inReplyTo) ? m.inReplyTo : null), references: [copyId, ...snapshot.references, ...ancestors], autoSubmitted: 'auto-generated' as const,
           headers: [{ name: loopHeader, value: 'v1.1.' + token }, { name: 'X-Auto-Response-Suppress', value: 'All' }],
           attachments: files,
           sealed: true as const,
@@ -1602,14 +1603,14 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
       copy: null,
       msg: {
         asWorkspace: true,
-        actor: { workspaceId: w, keyId: 'forward:' + endpointId, permissions: ['send' as const], domains: [] },
+        actor,
         scope: { workspaceId: w }, from: senderAddress,
         fromName: sender,
         to: [address], cc: [], bcc: [], replyTo,
         subject: m.subject.slice(0, 998) || '(no subject)',
         text: `${text || '(No plain text)'}\n\n--\nForwarded by ${senderAddress}.${notes ? ' ' + notes : ''} Stop these forwards: ${stopUrl}`,
         ...(rich && rich.length <= FORWARD_BODY ? { html: rich + footer } : {}),
-        screen: true, inReplyTo: null, references: [], autoSubmitted: 'auto-generated' as const,
+        inReplyTo: null, references: [], autoSubmitted: 'auto-generated' as const,
         headers: [{ name: loopHeader, value: 'v1.1.' + token }],
         attachments: files,
         sealed: true as const,
@@ -1618,7 +1619,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
     };
   };
   let prescreen: Prescreen | undefined;
-  if (await screensMailboxSend(runtime, true)) {
+  if (await screensMailboxSend(runtime, false, actor)) {
     try {
       const preview = await buildForwardDraft(runtime.db, first);
       if (preview) {

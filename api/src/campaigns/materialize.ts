@@ -187,7 +187,7 @@ export async function readRun(runtime: Runtime, a: Actor, campaignId: string): P
   return review?.rendered ? { ...run, review: { ...review, rendered: review.rendered } } : { ...run, review: null };
 }
 /** How a campaign's copies are delivered, as each message of it is (resolveHostedContentPolicy). */
-const campaignRules = (runtime: Runtime, row: RunRow) => resolveHostedContentPolicy(runtime.config, { shared: row.account?.kind === 'shared', poolTier: row.account?.poolTier,
+const campaignRules = (runtime: Runtime, row: RunRow) => resolveHostedContentPolicy(runtime.config, { source: 'campaign', shared: row.account?.kind === 'shared', poolTier: row.account?.poolTier,
   legacyNames: row.account?.legacyNames, from: row.review.draft.from, probation: row.account?.contentProbation != null, simulated: isSimulatedSes(runtime), kind: 'marketing' }, screenPolicyOverrides(runtime, row.workspaceId, 'campaign')).rules;
 /** The review's screening state, when it is for the review's content. */
 export const currentScreen = (row: RunRow) => row.review.screen?.contentHash === row.review.hash ? row.review.screen : null;

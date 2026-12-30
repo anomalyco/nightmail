@@ -2142,6 +2142,7 @@ impl Run<'_> {
             builtin_domain: self.site.settings.builtin_domain.as_deref(),
         };
         let input = PolicyInput {
+            source: overrides::screen_source_of(Some(&self.caller.key_id), false),
             shared: route.shared,
             pool_tier: route.pool_tier.as_deref(),
             legacy_names: route.legacy_names,

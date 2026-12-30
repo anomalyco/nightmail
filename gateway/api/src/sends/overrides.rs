@@ -160,6 +160,7 @@ pub(crate) struct PolicyConfig<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PolicyInput<'a> {
+    pub(crate) source: &'a str,
     pub(crate) shared: bool,
     pub(crate) pool_tier: Option<&'a str>,
     pub(crate) legacy_names: Option<bool>,
@@ -817,6 +818,17 @@ pub(crate) fn hosted_content_rules_active(
     }
 }
 
+/// `classifierModeFor` (mime.ts): ingest checked the original sender. Only a positive override
+/// screens a forward again, including older queued copies that still carry `screen: true`.
+pub(crate) fn classifier_mode_for(source: &str, mode: Option<ClassifierMode>) -> ClassifierMode {
+    if source == "forward" && !matches!(mode, Some(ClassifierMode::Enforce | ClassifierMode::Flag))
+    {
+        ClassifierMode::BypassAll
+    } else {
+        mode.unwrap_or_default()
+    }
+}
+
 /// `resolveHostedContentPolicy` (mime.ts): the local content rules (`rules`) answer to `screen.content_rules` alone,
 /// and the classifier (`screened`, `required`) to `screen.classifier` alone.
 pub(crate) fn resolve_hosted_content_policy(
@@ -834,7 +846,7 @@ pub(crate) fn resolve_hosted_content_policy(
     let rules_enabled = match overrides.content_rules {
         Some(ContentRulesMode::Off) => false,
         Some(ContentRulesMode::Enforce | ContentRulesMode::StandardOnly) => input.shared,
-        None => hosted,
+        None => hosted && input.source != "forward",
     };
     let rules = if input.simulated || !rules_enabled || trusted {
         None
@@ -845,7 +857,7 @@ pub(crate) fn resolve_hosted_content_policy(
     } else {
         Some(ContentRules::Standard)
     };
-    let mode = overrides.classifier_mode.unwrap_or_default();
+    let mode = classifier_mode_for(input.source, overrides.classifier_mode);
     let explicit = input.screen && input.kind == "transactional";
     let screened = !input.simulated
         && match mode {
@@ -1952,6 +1964,7 @@ mod tests {
 
     /// A new sender on shared sending: no tier, not on probation.
     const MAIL: PolicyInput<'static> = PolicyInput {
+        source: "api",
         shared: true,
         pool_tier: None,
         legacy_names: None,
@@ -2000,6 +2013,55 @@ mod tests {
             rules,
             screened,
             required,
+        }
+    }
+
+    #[test]
+    fn forwards_only_apply_the_outbound_checks_an_operator_enables() {
+        let forward = PolicyInput {
+            source: "forward",
+            probation: true,
+            ..MAIL
+        };
+        let skipped = outcome(true, false, None, false, false);
+        assert_eq!(policy(HOSTED, forward, None, None), skipped);
+        let legacy = PolicyInput {
+            screen: true,
+            ..forward
+        };
+        assert_eq!(policy(HOSTED, legacy, None, None), skipped);
+        assert_eq!(
+            policy(HOSTED, legacy, Some(ClassifierMode::BypassHosted), None),
+            skipped
+        );
+        let builtin = PolicyInput {
+            source: "forward",
+            from: "sender@ws.nightmail.app",
+            ..TRUSTED
+        };
+        assert_eq!(policy(HOSTED, builtin, None, None), skipped);
+        assert_eq!(
+            policy(HOSTED, forward, Some(ClassifierMode::Enforce), None),
+            outcome(true, false, None, true, true)
+        );
+        assert_eq!(
+            policy(HOSTED, forward, Some(ClassifierMode::Flag), None),
+            outcome(true, false, None, true, false)
+        );
+        assert_eq!(
+            policy(HOSTED, forward, None, Some(ContentRulesMode::Enforce)),
+            outcome(true, false, PROBATION, false, false)
+        );
+        assert_eq!(
+            policy(HOSTED, builtin, None, Some(ContentRulesMode::StandardOnly)),
+            outcome(true, false, STANDARD, false, false)
+        );
+        for source in ["relay", "api", "smtp", "campaign"] {
+            let mail = PolicyInput { source, ..forward };
+            assert_eq!(
+                policy(HOSTED, mail, None, None),
+                outcome(true, false, PROBATION, true, true)
+            );
         }
     }
 
