@@ -46965,6 +46965,21 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       admission.mock.restore();
     });
   });
+  test('abuse monitoring: newer ineligible acceptances do not crowd eligible mail out of the sample or advance its mark', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db }) => {
+      const h = await abuseHarness(runtime, db), workspace = await h.workspace('busy');
+      await db.query(`UPDATE abuse_state SET active_since=now()-interval '1 hour'`);
+      const eligible = await h.mail({ workspace, html: h.offer(1), accepted: `now()-interval '30 minutes'` });
+      // More than a full sample of later acceptances, none eligible for fingerprinting.
+      for (let i = 0; i < 45; i++) await h.mail({ workspace, accepted: `now()-interval '20 minutes'`, snapshot: { testCampaignId: 'cmp_fixture' } });
+      const sample = await h.abuse.runAbuseStage(runtime, 'sample');
+      assert.deepEqual([sample.items, (await h.kinds('workspace', workspace)).includes('content')], [1, true]);
+      const { rows } = await db.query(`SELECT s.sampled_through=v.created_at AS through_eligible FROM abuse_sampling s
+        JOIN sending_email_events v USING (workspace_id) WHERE s.workspace_id=$1 AND v.email_id=$2 AND v.type='accepted'`, [workspace, eligible]);
+      assert.deepEqual(rows, [{ through_eligible: true }]);
+    });
+  });
+
   test('abuse monitoring: the sample remembers how far it read a workspace even when none of its mail was eligible, so a workspace whose mail is all its own costs nothing the next run, while one that then mails others is sampled at the next run; the mark never passes the start of a session holding a write lock on sent-mail events (one whose start is hidden holds every new mark, and Health says so after three runs), nor comes within 15 minutes of the run, so mail that becomes visible late is still read, and nothing else (autovacuum, an idle transaction) holds it back', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
       const h = await abuseHarness(runtime, db), { abuse } = h;
