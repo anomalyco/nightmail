@@ -1,9 +1,9 @@
-/// Static site & SSR shell builder for Nightmail (Tier 0 legal/404, Tier 1 pricing/docs, Tier 2 dashboard).
+/// Static site & SSR shell builder for Nightmail (Tier 0 legal/compare/guides/404, Tier 1 home/pricing/docs, Tier 2 dashboard).
 Package {
     name: "nm.site"
     src: "."
     entry: "nm.site.main"
-    caps: [.Fs, .Stdio, .Env]
+    caps: [.Fs, .Stdio, .Env, .Clock]
     test_caps: []
     deps: [
         Dep {

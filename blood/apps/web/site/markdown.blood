@@ -1,0 +1,647 @@
+/// Safe GFM-subset Markdown renderer, heading slugger, and guide `.md` twin formatter.
+namespace nm.site
+
+priv fn is_repo_image_line(trimmed: str) -> bool {
+    if !trimmed.starts_with("![") || !trimmed.ends_with(")") { return false }
+    let cb = trimmed.find("](images/") ?? trimmed.len()
+    if cb >= trimmed.len() { return false }
+    let cp = trimmed.find_from(")", cb + 9u64) ?? trimmed.len()
+    cp + 1u64 == trimmed.len() && cp > cb + 9u64
+}
+
+/// Strips repo-only `![...](images/...)` screenshot lines (and trailing blank lines),
+/// matching `app/site-pages.ts`.
+pub fn strip_repo_images(src: str) -> str {
+    let norm = src.replace("\r\n", "\n")
+    let out = std.bytes.Bytes.with_capacity(norm.len())
+    let n = norm.len()
+    let i: u64 = 0u64
+    let in_fence = false
+    while i < n {
+        let nl = norm.find_from("\n", i) ?? n
+        let line = norm[i..nl]
+        let t = line.trim()
+        if t.starts_with("```") || t.starts_with("~~~") { in_fence = !in_fence }
+        if !in_fence && is_repo_image_line(t) {
+            i = if nl < n { nl + 1u64 } else { n }
+            while i < n && norm.byte(i) == '\n' { i += 1u64 }
+            continue
+        }
+        out.push_str(line)
+        if nl < n { out.push_byte('\n'); i = nl + 1u64 } else { i = n }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Formats a guide's `.md` twin with `Canonical page:` under its `# Title` and no repo-only images.
+pub fn guide_markdown_twin(raw: str, slug: str) -> str {
+    let norm = raw.replace("\r\n", "\n")
+    let with_canon = if norm.starts_with("# ") {
+        let nl = norm.find("\n") ?? norm.len()
+        if nl < norm.len() {
+            let head = norm[0u64..(nl + 1u64)]
+            let rest = norm[(nl + 1u64)..norm.len()]
+            "${head}\nCanonical page: ${SITE_ORIGIN}/docs/${slug}\n${rest}"
+        } else {
+            "${norm}\n\nCanonical page: ${SITE_ORIGIN}/docs/${slug}\n"
+        }
+    } else {
+        "Canonical page: ${SITE_ORIGIN}/docs/${slug}\n\n${norm}"
+    }
+    strip_repo_images(with_canon)
+}
+
+priv fn count_run(s: str, at: u64, ch: u8) -> u64 {
+    let n = s.len()
+    let k: u64 = 0u64
+    while at + k < n && s.byte(at + k) == ch { k += 1u64 }
+    k
+}
+
+/// Finds the start index of a closing backtick run of exact length `ticks`, or `s.len()`.
+priv fn find_closing_ticks(s: str, from: u64, ticks: u64) -> u64 {
+    let n = s.len()
+    let i = from
+    while i < n {
+        if s.byte(i) == '`' {
+            let k = count_run(s, i, '`')
+            if k == ticks { return i }
+            i += k
+        } else {
+            i += 1u64
+        }
+    }
+    n
+}
+
+priv fn is_ascii_punct(b: u8) -> bool {
+    (b >= 33u8 && b <= 47u8) || (b >= 58u8 && b <= 64u8) || (b >= 91u8 && b <= 96u8) || (b >= 123u8 && b <= 126u8)
+}
+
+priv fn push_html_byte(mut out: std.bytes.Bytes, b: u8) {
+    if b == '&' { out.push_str("&amp;") }
+    else if b == '<' { out.push_str("&lt;") }
+    else if b == '>' { out.push_str("&gt;") }
+    else if b == '"' { out.push_str("&quot;") }
+    else { out.push_byte(b) }
+}
+
+/// Finds the matching `]` for `[` at `open`, skipping code spans and backslash escapes.
+priv fn find_link_label_end(s: str, open: u64) -> u64 {
+    let n = s.len()
+    let i = open + 1u64
+    let depth: u64 = 1u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1u64 < n && is_ascii_punct(s.byte(i + 1u64)) {
+            i += 2u64
+        } else if b == '`' {
+            let k = count_run(s, i, '`')
+            let close = find_closing_ticks(s, i + k, k)
+            i = if close < n { close + k } else { i + k }
+        } else if b == '[' {
+            depth += 1u64
+            i += 1u64
+        } else if b == ']' {
+            depth -= 1u64
+            if depth == 0u64 { return i }
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    n
+}
+
+/// Finds the matching `)` for `(` at `open` (balanced parens, no bare whitespace).
+priv fn find_link_url_end(s: str, open: u64) -> u64 {
+    let n = s.len()
+    let i = open + 1u64
+    let depth: u64 = 1u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1u64 < n { i += 2u64; continue }
+        if b == '(' { depth += 1u64 }
+        else if b == ')' {
+            depth -= 1u64
+            if depth == 0u64 { return i }
+        } else if b <= 32u8 {
+            return n
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn find_closing_delim(s: str, from: u64, double: bool) -> u64 {
+    let n = s.len()
+    let i = from
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1u64 < n && is_ascii_punct(s.byte(i + 1u64)) {
+            i += 2u64
+        } else if b == '`' {
+            let k = count_run(s, i, '`')
+            let close = find_closing_ticks(s, i + k, k)
+            i = if close < n { close + k } else { i + k }
+        } else if b == '[' {
+            let cb = find_link_label_end(s, i)
+            if cb + 1u64 < n && s.byte(cb + 1u64) == '(' {
+                let cp = find_link_url_end(s, cb + 1u64)
+                if cp < n { i = cp + 1u64; continue }
+            }
+            i += 1u64
+        } else if b == '*' {
+            if double {
+                if i + 1u64 < n && s.byte(i + 1u64) == '*' && i > from && s.byte(i - 1u64) > 32u8 {
+                    return i
+                }
+                i += 1u64
+            } else {
+                let prev_ok = i > from && s.byte(i - 1u64) > 32u8 && s.byte(i - 1u64) != '*'
+                let next_ok = i + 1u64 >= n || s.byte(i + 1u64) != '*'
+                if prev_ok && next_ok { return i }
+                i += count_run(s, i, '*')
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    n
+}
+
+/// Safe inline Markdown renderer: multi-backtick code spans, backslash escapes,
+/// images (omitting repo-only `images/*`), links with recursively rendered labels,
+/// `**bold**`, and `*italic*`.
+pub fn render_inline_md(line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 32u64)
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b == '\\' && i + 1u64 < n && is_ascii_punct(line.byte(i + 1u64)) {
+            push_html_byte(mut out, line.byte(i + 1u64))
+            i += 2u64
+        } else if b == '`' {
+            let k = count_run(line, i, '`')
+            let close = find_closing_ticks(line, i + k, k)
+            if close < n {
+                let cs = i + k
+                let ce = close
+                // CommonMark: strip one space from each end when padded and not all spaces.
+                if ce >= cs + 2u64 && line.byte(cs) == ' ' && line.byte(ce - 1u64) == ' ' {
+                    let has_non_space = for p in cs..ce {
+                        if line.byte(p) != ' ' { break true }
+                    } else { false }
+                    if has_non_space { cs += 1u64; ce -= 1u64 }
+                }
+                out.push_str("<code>")
+                for p in cs..ce { push_html_byte(mut out, line.byte(p)) }
+                out.push_str("</code>")
+                i = close + k
+            } else {
+                for _p in 0..k { out.push_byte('`') }
+                i += k
+            }
+        } else if b == '!' && i + 1u64 < n && line.byte(i + 1u64) == '[' {
+            let cb = find_link_label_end(line, i + 1u64)
+            if cb + 1u64 < n && line.byte(cb + 1u64) == '(' {
+                let cp = find_link_url_end(line, cb + 1u64)
+                if cp < n {
+                    let alt = line[(i + 2u64)..cb]
+                    let url = line[(cb + 2u64)..cp]
+                    if url.starts_with("images/") {
+                        i = cp + 1u64
+                        continue
+                    }
+                    if web.is_safe_url(url) {
+                        out.push_str("<img src=\"${web.escape_html(url)}\" alt=\"${web.escape_html(alt)}\" loading=\"lazy\">")
+                        i = cp + 1u64
+                        continue
+                    }
+                }
+            }
+            out.push_byte('!')
+            i += 1u64
+        } else if b == '[' {
+            let cb = find_link_label_end(line, i)
+            if cb + 1u64 < n && line.byte(cb + 1u64) == '(' {
+                let cp = find_link_url_end(line, cb + 1u64)
+                if cp < n {
+                    let lbl = line[(i + 1u64)..cb].clone()
+                    let url = line[(cb + 2u64)..cp].clone()
+                    if web.is_safe_url(url) {
+                        let rel = if url.starts_with("http://") || url.starts_with("https://") { " rel=\"noopener noreferrer\"" } else { "" }
+                        out.push_str("<a href=\"${web.escape_html(url)}\"${rel}>${render_inline_md(lbl)}</a>")
+                        i = cp + 1u64
+                        continue
+                    }
+                }
+            }
+            out.push_byte('[')
+            i += 1u64
+        } else if b == '*' && i + 1u64 < n && line.byte(i + 1u64) == '*' {
+            if i + 2u64 < n && line.byte(i + 2u64) > 32u8 {
+                let close = find_closing_delim(line, i + 2u64, true)
+                if close < n {
+                    let inner = line[(i + 2u64)..close].clone()
+                    out.push_str("<strong>${render_inline_md(inner)}</strong>")
+                    i = close + 2u64
+                    continue
+                }
+            }
+            out.push_str("**")
+            i += 2u64
+        } else if b == '*' && i + 1u64 < n && line.byte(i + 1u64) > 32u8 {
+            let close = find_closing_delim(line, i + 1u64, false)
+            if close < n {
+                let inner = line[(i + 1u64)..close].clone()
+                out.push_str("<em>${render_inline_md(inner)}</em>")
+                i = close + 1u64
+                continue
+            }
+            out.push_byte('*')
+            i += 1u64
+        } else {
+            push_html_byte(mut out, b)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Computes a stable heading slug matching `app/legal-markdown.ts`'s `slug()`.
+pub fn heading_slug(text: str) -> str {
+    // 1. Strip links `[label](url)` -> `label`, inline HTML `<...>`, and `*`, `_`, `` ` ``.
+    let plain = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == '<' {
+            let gt = text.find_from(">", i + 1u64) ?? n
+            if gt < n { i = gt + 1u64; continue }
+        }
+        if b == '[' {
+            let cb = find_link_label_end(text, i)
+            if cb + 1u64 < n && text.byte(cb + 1u64) == '(' {
+                let cp = find_link_url_end(text, cb + 1u64)
+                if cp < n {
+                    for p in (i + 1u64)..cb {
+                        let lb = text.byte(p)
+                        if lb != '*' && lb != '_' && lb != '`' { plain.push_byte(lb) }
+                    }
+                    i = cp + 1u64
+                    continue
+                }
+            }
+        }
+        if b != '*' && b != '_' && b != '`' { plain.push_byte(b) }
+        i += 1u64
+    }
+    let ps = std.text.from_utf8_lossy(plain.view_of())
+    let pn = ps.len()
+    // 2. Strip leading section number: `^(\d+(\.\d+)*\.?|\([a-z]\))\s+`.
+    let start: u64 = 0u64
+    if pn > 0u64 && ps.byte(0u64) >= '0' && ps.byte(0u64) <= '9' {
+        let j: u64 = 0u64
+        while j < pn && ps.byte(j) >= '0' && ps.byte(j) <= '9' { j += 1u64 }
+        while j + 1u64 < pn && ps.byte(j) == '.' && ps.byte(j + 1u64) >= '0' && ps.byte(j + 1u64) <= '9' {
+            j += 1u64
+            while j < pn && ps.byte(j) >= '0' && ps.byte(j) <= '9' { j += 1u64 }
+        }
+        if j < pn && ps.byte(j) == '.' { j += 1u64 }
+        if j < pn && ps.byte(j) <= 32u8 {
+            while j < pn && ps.byte(j) <= 32u8 { j += 1u64 }
+            start = j
+        }
+    } else if pn >= 4u64 && ps.byte(0u64) == '(' && ps.byte(2u64) == ')' && ps.byte(3u64) <= 32u8 {
+        let c = web.to_lower_ascii(ps.byte(1u64))
+        if c >= 'a' && c <= 'z' {
+            let j: u64 = 3u64
+            while j < pn && ps.byte(j) <= 32u8 { j += 1u64 }
+            start = j
+        }
+    }
+    // 3. Lowercase, drop `'` and `’` (U+2019), collapse non-[a-z0-9]+ to `-`, trim `-`.
+    let out = std.bytes.Bytes.with_capacity(pn)
+    let k = start
+    let pending_dash = false
+    while k < pn {
+        let b = ps.byte(k)
+        if b == '\'' { k += 1u64; continue }
+        if b == 0xe2u8 && k + 2u64 < pn && ps.byte(k + 1u64) == 0x80u8 && ps.byte(k + 2u64) == 0x99u8 {
+            k += 3u64
+            continue
+        }
+        let lo = web.to_lower_ascii(b)
+        if (lo >= 'a' && lo <= 'z') || (lo >= '0' && lo <= '9') {
+            if pending_dash && out.len() > 0u64 { out.push_byte('-') }
+            pending_dash = false
+            out.push_byte(lo)
+        } else {
+            pending_dash = true
+        }
+        k += 1u64
+    }
+    let res = std.text.from_utf8_lossy(out.view_of())
+    if res.is_empty() { "section" } else { res }
+}
+
+priv fn unique_slug(text: str, mut used: Vec<str>) -> str {
+    let base = heading_slug(text)
+    if !has_str(used, base) {
+        used.push(base.clone())
+        return base
+    }
+    let n: u64 = 2u64
+    while true {
+        let cand = "${base}-${n}"
+        if !has_str(used, cand) {
+            used.push(cand.clone())
+            return cand
+        }
+        n += 1u64
+    }
+    base
+}
+
+/// Splits a GFM table row on unescaped `|` outside code spans, unescaping `\|` to `|` (GFM §4.10).
+priv fn split_table_row(raw: str) -> Vec<str> {
+    let n = raw.len()
+    let start: u64 = if n > 0u64 && raw.byte(0u64) == '|' { 1u64 } else { 0u64 }
+    let end: u64 = if n > start && raw.byte(n - 1u64) == '|' && !(n >= 2u64 && raw.byte(n - 2u64) == '\\') {
+        n - 1u64
+    } else {
+        n
+    }
+    let cells: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i = start
+    let code_ticks: u64 = 0u64
+    while i < end {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1u64 < end && raw.byte(i + 1u64) == '|' {
+            cur.push_byte('|')
+            i += 2u64
+        } else if b == '`' {
+            let k = count_run(raw, i, '`')
+            let run = if i + k > end { end - i } else { k }
+            if code_ticks == 0u64 {
+                let close = find_closing_ticks(raw[0u64..end], i + run, run)
+                if close < end { code_ticks = run }
+            } else if code_ticks == run {
+                code_ticks = 0u64
+            }
+            for _p in 0..run { cur.push_byte('`') }
+            i += run
+        } else if b == '|' && code_ticks == 0u64 {
+            cells.push(std.text.from_utf8_lossy(cur.view_of()).trim())
+            cur.clear()
+            i += 1u64
+        } else {
+            cur.push_byte(b)
+            i += 1u64
+        }
+    }
+    cells.push(std.text.from_utf8_lossy(cur.view_of()).trim())
+    cells
+}
+
+priv fn is_table_sep(cells: [str]) -> bool {
+    if cells.is_empty() { return false }
+    for i in 0..cells.len() {
+        let c = cells[i]
+        if c.is_empty() { return false }
+        let dashes: u64 = 0u64
+        for j in 0..c.len() {
+            let b = c.byte(j)
+            if b == '-' { dashes += 1u64 }
+            else if b == ':' && (j == 0u64 || j + 1u64 == c.len()) { () }
+            else { return false }
+        }
+        if dashes < 2u64 { return false }
+    }
+    true
+}
+
+priv fn ol_prefix_len(raw: str) -> u64 {
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n && i < 4u64 && raw.byte(i) >= '0' && raw.byte(i) <= '9' { i += 1u64 }
+    if i > 0u64 && i + 1u64 < n && raw.byte(i) == '.' && raw.byte(i + 1u64) == ' ' { i + 2u64 } else { 0u64 }
+}
+
+priv fn leading_spaces(s: str) -> u64 {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1u64
+    }
+    i
+}
+
+@derive(Copy, Eq)
+priv struct ListFrame {
+    pub is_ol: bool
+    pub indent: u64
+    pub li_open: bool
+}
+
+priv fn close_lists_to(mut out: std.bytes.Bytes, mut stack: Vec<ListFrame>, target_len: u64) {
+    while stack.len() > target_len {
+        let top = stack.pop() catch { std.NotFound { .. } => break }
+        if top.li_open { out.push_str("</li>") }
+        out.push_str(if top.is_ol { "</ol>" } else { "</ul>" })
+    }
+}
+
+priv fn flush_para(mut out: std.bytes.Bytes, mut para: str) {
+    if !para.is_empty() {
+        out.push_str("<p>${render_inline_md(para)}</p>")
+        para = ""
+    }
+}
+
+priv fn flush_bq(mut out: std.bytes.Bytes, mut bq: Vec<str>) {
+    if bq.is_empty() { return }
+    out.push_str("<blockquote>")
+    let p = ""
+    for i in 0..bq.len() {
+        let ln = bq[i].trim()
+        if ln.is_empty() {
+            flush_para(mut out, mut p)
+        } else if p.is_empty() {
+            p = ln
+        } else {
+            p.push(" ")
+            p.push(ln)
+        }
+    }
+    flush_para(mut out, mut p)
+    out.push_str("</blockquote>")
+    bq.clear()
+}
+
+priv fn flush_tbl(mut out: std.bytes.Bytes, mut in_tbl: bool) {
+    if in_tbl {
+        out.push_str("</tbody></table></div>")
+        in_tbl = false
+    }
+}
+
+priv fn is_hr_line(raw: str) -> bool {
+    if raw.len() < 3u64 { return false }
+    let ch = raw.byte(0u64)
+    if ch != '-' && ch != '*' && ch != '_' { return false }
+    for i in 0..raw.len() {
+        if raw.byte(i) != ch { return false }
+    }
+    true
+}
+
+priv fn heading_level(raw: str) -> u64 {
+    let k = count_run(raw, 0u64, '#')
+    if k >= 1u64 && k <= 6u64 && k < raw.len() && raw.byte(k) == ' ' { k } else { 0u64 }
+}
+
+/// Safe Markdown-to-HTML renderer for repo-owned legal docs and guides.
+pub fn md_to_html(src: str) -> str {
+    let norm = src.replace("\r\n", "\n")
+    let out = std.bytes.Bytes.with_capacity(norm.len() + 2048u64)
+    let lines = norm.lines()
+    let lists: Vec<ListFrame> = []
+    let bq: Vec<str> = []
+    let used_ids: Vec<str> = []
+    let in_tbl = false
+    let fence_ch: u8 = 0u8
+    let fence_len: u64 = 0u64
+    let fence_buf = std.bytes.Bytes.new()
+    let para = ""
+
+    for i in 0..lines.len() {
+        let orig = lines[i]
+        let raw = orig.trim()
+        if fence_len > 0u64 {
+            let k = count_run(raw, 0u64, fence_ch)
+            if k >= fence_len && k == raw.len() {
+                let code = std.text.from_utf8_lossy(fence_buf.view_of())
+                out.push_str("<pre class=\"ui-pre\"><code>${web.escape_html(code)}</code></pre>")
+                fence_buf.clear()
+                fence_len = 0u64
+                fence_ch = 0u8
+            } else {
+                if fence_buf.len() > 0u64 { fence_buf.push_byte('\n') }
+                fence_buf.push_str(orig)
+            }
+            continue
+        }
+        if raw.len() >= 3u64 && (raw.byte(0u64) == '`' || raw.byte(0u64) == '~') {
+            let ch = raw.byte(0u64)
+            let k = count_run(raw, 0u64, ch)
+            if k >= 3u64 {
+                flush_para(mut out, mut para)
+                flush_bq(mut out, mut bq)
+                close_lists_to(mut out, mut lists, 0u64)
+                flush_tbl(mut out, mut in_tbl)
+                fence_ch = ch
+                fence_len = k
+                continue
+            }
+        }
+        if is_repo_image_line(raw) {
+            flush_para(mut out, mut para)
+            continue
+        }
+        if raw.is_empty() {
+            flush_para(mut out, mut para)
+            flush_bq(mut out, mut bq)
+            close_lists_to(mut out, mut lists, 0u64)
+            flush_tbl(mut out, mut in_tbl)
+            continue
+        }
+        if raw == ">" || raw.starts_with("> ") {
+            flush_para(mut out, mut para)
+            close_lists_to(mut out, mut lists, 0u64)
+            flush_tbl(mut out, mut in_tbl)
+            bq.push(if raw.len() > 2u64 { raw[2u64..raw.len()].clone() } else { "" })
+            continue
+        }
+        flush_bq(mut out, mut bq)
+        if raw.starts_with("|") && raw.ends_with("|") && raw.len() >= 2u64 {
+            flush_para(mut out, mut para)
+            close_lists_to(mut out, mut lists, 0u64)
+            let cells = split_table_row(raw)
+            if is_table_sep(cells) { continue }
+            if !in_tbl {
+                out.push_str("<div class=\"prose-table-wrap\"><table><thead><tr>")
+                for c in 0..cells.len() { out.push_str("<th scope=\"col\">${render_inline_md(cells[c])}</th>") }
+                out.push_str("</tr></thead><tbody>")
+                in_tbl = true
+            } else {
+                out.push_str("<tr>")
+                for c in 0..cells.len() { out.push_str("<td>${render_inline_md(cells[c])}</td>") }
+                out.push_str("</tr>")
+            }
+            continue
+        }
+        flush_tbl(mut out, mut in_tbl)
+        let hl = heading_level(raw)
+        if hl > 0u64 {
+            flush_para(mut out, mut para)
+            close_lists_to(mut out, mut lists, 0u64)
+            let htext = raw[(hl + 1u64)..raw.len()].trim()
+            let id = unique_slug(htext, mut used_ids)
+            let tag = if hl == 1u64 { "h1" } else if hl == 2u64 { "h2" } else if hl == 3u64 { "h3" } else { "h4" }
+            out.push_str("<${tag} id=\"${web.escape_html(id)}\">${render_inline_md(htext)}</${tag}>")
+            continue
+        }
+        if is_hr_line(raw) {
+            flush_para(mut out, mut para)
+            close_lists_to(mut out, mut lists, 0u64)
+            out.push_str("<hr>")
+            continue
+        }
+        let is_ul = raw.starts_with("- ") || raw.starts_with("* ")
+        let olp = if is_ul { 0u64 } else { ol_prefix_len(raw) }
+        if is_ul || olp > 0u64 {
+            flush_para(mut out, mut para)
+            let is_ol = olp > 0u64
+            let indent = leading_spaces(orig)
+            let item_text = if is_ul { raw[2u64..raw.len()] } else { raw[olp..raw.len()] }
+            while !lists.is_empty() && lists[lists.len() - 1u64].indent > indent {
+                let next_len = lists.len() - 1u64
+                close_lists_to(mut out, mut lists, next_len)
+            }
+            if !lists.is_empty() && lists[lists.len() - 1u64].indent == indent && lists[lists.len() - 1u64].is_ol != is_ol {
+                let next_len = lists.len() - 1u64
+                close_lists_to(mut out, mut lists, next_len)
+            }
+            if lists.is_empty() || lists[lists.len() - 1u64].indent < indent {
+                out.push_str(if is_ol { "<ol>" } else { "<ul>" })
+                lists.push(ListFrame { is_ol, indent, li_open: false })
+            }
+            let top_i = lists.len() - 1u64
+            if lists[top_i].li_open { out.push_str("</li>") }
+            out.push_str("<li>${render_inline_md(item_text)}")
+            lists[top_i].li_open = true
+            continue
+        }
+        if !lists.is_empty() && leading_spaces(orig) >= 2u64 {
+            out.push_str(" ${render_inline_md(raw)}")
+            continue
+        }
+        close_lists_to(mut out, mut lists, 0u64)
+        if para.is_empty() { para = raw } else { para.push(" "); para.push(raw) }
+    }
+
+    if fence_len > 0u64 {
+        let code = std.text.from_utf8_lossy(fence_buf.view_of())
+        out.push_str("<pre class=\"ui-pre\"><code>${web.escape_html(code)}</code></pre>")
+    }
+    flush_para(mut out, mut para)
+    flush_bq(mut out, mut bq)
+    close_lists_to(mut out, mut lists, 0u64)
+    flush_tbl(mut out, mut in_tbl)
+    std.text.from_utf8_lossy(out.view_of())
+}

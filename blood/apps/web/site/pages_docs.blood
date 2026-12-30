@@ -1,8 +1,8 @@
 /// Tier 0/1 Documentation generator (0 B WASM):
 ///   - `/docs.html` (Tier 1): quickstart tabs, 12 guides, tag-group `Tap.Tab` filter across all 269 ops
-///   - `/docs/<guide>.html` (Tier 0, 0 B JS!) + `/docs/<guide>.md` for all 12 `GUIDE_INDEX` guides
+///   - `/docs/<guide>.html` (Tier 0, 0 B JS) + `/docs/<guide>.md` for all 12 `GUIDE_INDEX` guides
 ///   - `/docs/api/<operationId>.html` (Tier 1, 0 B WASM) for every OpenAPI operation with params,
-///     `$ref`-resolved request body fields, responses, and copyable cURL example.
+///     `$ref`/`oneOf`/`anyOf`/`allOf`-resolved request body fields, responses, and copyable cURL example.
 namespace nm.site
 
 priv struct OpParam {
@@ -16,7 +16,20 @@ priv struct OpParam {
 priv struct OpField {
     pub name: str
     pub ftype: str
+    pub required: bool
     pub desc: str
+}
+
+priv struct OpVariant {
+    pub title: str
+    pub desc: str
+    pub fields: Vec<OpField>
+}
+
+priv struct OpBody {
+    pub desc: str
+    pub fields: Vec<OpField>
+    pub variants: Vec<OpVariant>
 }
 
 priv struct OpResp {
@@ -32,7 +45,7 @@ priv struct ApiOp {
     pub desc: str
     pub group: str
     pub params: Vec<OpParam>
-    pub body_fields: Vec<OpField>
+    pub body: OpBody
     pub responses: Vec<OpResp>
 }
 
@@ -45,43 +58,324 @@ priv fn op_group(path: str) -> str {
     else { "workspace" }
 }
 
-priv fn schema_type_str(sc: std.json.Cursor) -> str {
-    let t = sc.str_or("type", "") ?? ""
-    if !t.is_empty() { return t }
+priv fn ref_leaf(sc: std.json.Cursor) -> str {
     let rf = sc.str_or("$$ref", "") ?? ""
-    if !rf.is_empty() {
-        let parts = rf.split("/")
-        if !parts.is_empty() { return parts[parts.len() - 1u64].clone() }
-    }
-    "value"
+    if rf.is_empty() { return "" }
+    let parts = rf.split("/")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1u64].clone() }
 }
 
-priv fn extract_props(sc: std.json.Cursor, schemas_opt: Option<std.json.Cursor>) -> Vec<OpField> {
-    let out: Vec<OpField> = []
-    let target = sc
-    let rf = sc.str_or("$$ref", "") ?? ""
-    if !rf.is_empty() {
-        let parts = rf.split("/")
-        if !parts.is_empty() {
-            let name = parts[parts.len() - 1u64].clone()
-            if schemas_opt is .Some(sm) {
-                if (sm.opt_field(name) ?? .None) is .Some(resolved) { target = resolved }
+priv fn resolve_ref_name(sc: std.json.Cursor, schemas_opt: Option<std.json.Cursor>) -> str {
+    let name = ref_leaf(sc)
+    if name.is_empty() { return "" }
+    let .Some(sm) = schemas_opt else { return "" }
+    for _d in 0..6u64 {
+        let .Some(next) = (sm.opt_field(name) ?? .None) else { return "" }
+        let nn = ref_leaf(next)
+        if nn.is_empty() { return name }
+        name = nn
+    }
+    name
+}
+
+priv fn push_unique(mut items: Vec<str>, val: str) {
+    if val.is_empty() { return }
+    let exists = for i in 0..items.len() {
+        if items[i] == val { break true }
+    } else { false }
+    if !exists { items.push(val.clone()) }
+}
+
+priv fn join_strs(items: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_str(sep) }
+        out.push_str(items[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn array_type_str(sc: std.json.Cursor, schemas_opt: Option<std.json.Cursor>, depth: u64) -> str {
+    if (sc.opt_field("items") ?? .None) is .Some(it) {
+        let inner = schema_type_str(it, schemas_opt, depth + 1u64)
+        if inner.contains(" | ") || inner.contains(" & ") { "(${inner})[]" } else { "${inner}[]" }
+    } else {
+        "array"
+    }
+}
+
+priv fn schema_type_opt(sc: std.json.Cursor, schemas_opt: Option<std.json.Cursor>, depth: u64) -> str {
+    if depth > 6u64 { return "object" }
+    let rname = ref_leaf(sc)
+    if !rname.is_empty() {
+        if schemas_opt is .Some(sm) {
+            if (sm.opt_field(rname) ?? .None) is .Some(res) {
+                let rt = res.str_or("type", "") ?? ""
+                if rt == "string" || rt == "integer" || rt == "number" || rt == "boolean" { return rt }
+                if rt == "array" { return array_type_str(res, schemas_opt, depth + 1u64) }
+            }
+        }
+        return rname
+    }
+    let union_opt: Option<std.json.Cursor> = if (sc.opt_field("oneOf") ?? .None) is .Some(u) { .Some(u) } else { sc.opt_field("anyOf") ?? .None }
+    if union_opt is .Some(ua) {
+        let parts: Vec<str> = []
+        let uc = ua
+        while true {
+            let .Some(el) = (uc.next_elem() ?? .None) else { break }
+            push_unique(mut parts, schema_type_str(el, schemas_opt, depth + 1u64))
+        }
+        if !parts.is_empty() { return join_strs(parts, " | ") }
+    }
+    if (sc.opt_field("allOf") ?? .None) is .Some(aa) {
+        let parts: Vec<str> = []
+        let ac = aa
+        while true {
+            let .Some(el) = (ac.next_elem() ?? .None) else { break }
+            let sub = schema_type_opt(el, schemas_opt, depth + 1u64)
+            if !sub.is_empty() { push_unique(mut parts, sub) }
+        }
+        if !parts.is_empty() { return join_strs(parts, " & ") }
+    }
+    if (sc.opt_field("type") ?? .None) is .Some(tf) {
+        let kind = tf.kind() ?? .Null
+        match kind {
+            .Str => {
+                let t = tf.as_str() ?? ""
+                if t == "array" { return array_type_str(sc, schemas_opt, depth) }
+                if !t.is_empty() { return t }
+            }
+            .Array => {
+                let parts: Vec<str> = []
+                let tc = tf
+                while true {
+                    let .Some(el) = (tc.next_elem() ?? .None) else { break }
+                    let t = el.as_str() ?? ""
+                    if t == "array" { push_unique(mut parts, array_type_str(sc, schemas_opt, depth)) }
+                    else if !t.is_empty() { push_unique(mut parts, t) }
+                }
+                if !parts.is_empty() { return join_strs(parts, " | ") }
+            }
+            _ => (),
+        }
+    }
+    if (sc.opt_field("properties") ?? .None) is .Some(_) { return "object" }
+    if (sc.opt_field("additionalProperties") ?? .None) is .Some(_) { return "object" }
+    if (sc.opt_field("const") ?? .None) is .Some(cv) {
+        match cv.kind() ?? .Null {
+            .Str => return "string",
+            .Number => return "number",
+            .Bool => return "boolean",
+            .Null => return "null",
+            _ => return "object",
+        }
+    }
+    if (sc.opt_field("enum") ?? .None) is .Some(ev) {
+        let ec = ev
+        if (ec.next_elem() ?? .None) is .Some(first) {
+            match first.kind() ?? .Null {
+                .Str => return "string",
+                .Number => return "number",
+                .Bool => return "boolean",
+                _ => (),
             }
         }
     }
-    let .Some(props) = (target.opt_field("properties") ?? .None) else { return out }
+    ""
+}
+
+priv fn schema_type_str(sc: std.json.Cursor, schemas_opt: Option<std.json.Cursor>, depth: u64 = 0u64) -> str {
+    let t = schema_type_opt(sc, schemas_opt, depth)
+    if t.is_empty() { "any" } else { t }
+}
+
+priv fn fixed_literal(sc: std.json.Cursor, schemas_opt: Option<std.json.Cursor>) -> str {
+    let res = sc
+    let res_rn = resolve_ref_name(sc, schemas_opt)
+    if !res_rn.is_empty() { if schemas_opt is .Some(sm) { if (sm.opt_field(res_rn) ?? .None) is .Some(rr) { res = rr } } }
+    let c = res.str_or("const", "") ?? ""
+    if !c.is_empty() { return c }
+    if (res.opt_field("enum") ?? .None) is .Some(ev) {
+        let ec = ev
+        if (ec.next_elem() ?? .None) is .Some(first) {
+            if (ec.next_elem() ?? .None) is .None {
+                return first.as_str() ?? ""
+            }
+        }
+    }
+    ""
+}
+
+priv fn schema_desc(sc: std.json.Cursor, schemas_opt: Option<std.json.Cursor>) -> str {
+    let d = sc.str_or("description", "") ?? ""
+    if !d.is_empty() { return d }
+    if (sc.opt_field("allOf") ?? .None) is .Some(aa) {
+        let ac = aa
+        while true {
+            let .Some(el) = (ac.next_elem() ?? .None) else { break }
+            let ed = el.str_or("description", "") ?? ""
+            if !ed.is_empty() { return ed }
+        }
+    }
+    let res = sc
+    let res_rn = resolve_ref_name(sc, schemas_opt)
+    if !res_rn.is_empty() { if schemas_opt is .Some(sm) { if (sm.opt_field(res_rn) ?? .None) is .Some(rr) { res = rr } } }
+    let rd = res.str_or("description", "") ?? ""
+    if !rd.is_empty() { return rd }
+    let lit = fixed_literal(sc, schemas_opt)
+    if !lit.is_empty() { return "Must be \"${lit}\"." }
+    ""
+}
+
+priv fn collect_required(sc: std.json.Cursor, schemas_opt: Option<std.json.Cursor>, mut req: Vec<str>, depth: u64) {
+    if depth > 6u64 { return }
+    let res = sc
+    let res_rn = resolve_ref_name(sc, schemas_opt)
+    if !res_rn.is_empty() { if schemas_opt is .Some(sm) { if (sm.opt_field(res_rn) ?? .None) is .Some(rr) { res = rr } } }
+    if (res.opt_field("allOf") ?? .None) is .Some(aa) {
+        let ac = aa
+        while true {
+            let .Some(el) = (ac.next_elem() ?? .None) else { break }
+            collect_required(el, schemas_opt, mut req, depth + 1u64)
+        }
+    }
+    if (res.opt_field("required") ?? .None) is .Some(ra) {
+        let rc = ra
+        while true {
+            let .Some(el) = (rc.next_elem() ?? .None) else { break }
+            let s = el.as_str() ?? ""
+            if !s.is_empty() { push_unique(mut req, s) }
+        }
+    }
+}
+
+priv fn collect_props(
+    sc: std.json.Cursor,
+    schemas_opt: Option<std.json.Cursor>,
+    req: [str],
+    mut out: Vec<OpField>,
+    depth: u64,
+) {
+    if depth > 6u64 { return }
+    let res = sc
+    let res_rn = resolve_ref_name(sc, schemas_opt)
+    if !res_rn.is_empty() { if schemas_opt is .Some(sm) { if (sm.opt_field(res_rn) ?? .None) is .Some(rr) { res = rr } } }
+    if (res.opt_field("allOf") ?? .None) is .Some(aa) {
+        let ac = aa
+        while true {
+            let .Some(el) = (ac.next_elem() ?? .None) else { break }
+            collect_props(el, schemas_opt, req, mut out, depth + 1u64)
+        }
+    }
+    let .Some(props) = (res.opt_field("properties") ?? .None) else { return }
     let cur = props
-    while out.len() < 32u64 {
+    while out.len() < 128u64 {
         let .Some(f) = (cur.next_field() ?? .None) else { break }
         let k = f.key_str() ?? ""
         if k.is_empty() { continue }
-        out.push(OpField {
-            name: k,
-            ftype: schema_type_str(f.value),
-            desc: f.value.str_or("description", "") ?? "",
-        })
+        let is_req = for ri in 0..req.len() {
+            if req[ri] == k { break true }
+        } else { false }
+        let field = OpField {
+            name: k.clone(),
+            ftype: schema_type_str(f.value, schemas_opt),
+            required: is_req,
+            desc: schema_desc(f.value, schemas_opt),
+        }
+        let existing = for oi in 0..out.len() {
+            if out[oi].name == k { break oi }
+        } else { out.len() }
+        if existing < out.len() { out[existing] = move field } else { out.push(move field) }
     }
+}
+
+priv fn extract_fields(sc: std.json.Cursor, schemas_opt: Option<std.json.Cursor>) -> Vec<OpField> {
+    let req: Vec<str> = []
+    collect_required(sc, schemas_opt, mut req, 0u64)
+    let out: Vec<OpField> = []
+    collect_props(sc, schemas_opt, req, mut out, 0u64)
     out
+}
+
+priv fn variant_discriminator(branches: [std.json.Cursor], schemas_opt: Option<std.json.Cursor>) -> str {
+    if branches.is_empty() { return "" }
+    let first = branches[0]
+    let first_rn = resolve_ref_name(branches[0], schemas_opt)
+    if !first_rn.is_empty() { if schemas_opt is .Some(sm) { if (sm.opt_field(first_rn) ?? .None) is .Some(rr) { first = rr } } }
+    let .Some(props) = (first.opt_field("properties") ?? .None) else { return "" }
+    let pc = props
+    while true {
+        let .Some(f) = (pc.next_field() ?? .None) else { break }
+        let k = f.key_str() ?? ""
+        if k.is_empty() { continue }
+        let seen: Vec<str> = []
+        let all_ok = for bi in 0..branches.len() {
+            let br = branches[bi]
+            let br_rn = resolve_ref_name(branches[bi], schemas_opt)
+            if !br_rn.is_empty() { if schemas_opt is .Some(sm) { if (sm.opt_field(br_rn) ?? .None) is .Some(rr) { br = rr } } }
+            let .Some(bp) = (br.opt_field("properties") ?? .None) else { break false }
+            let .Some(pv) = (bp.opt_field(k) ?? .None) else { break false }
+            let lit = fixed_literal(pv, schemas_opt)
+            if lit.is_empty() { break false }
+            let dup = for si in 0..seen.len() {
+                if seen[si] == lit { break true }
+            } else { false }
+            if dup { break false }
+            seen.push(lit)
+        } else { true }
+        if all_ok { return k }
+    }
+    ""
+}
+
+priv fn extract_body(sc: std.json.Cursor, schemas_opt: Option<std.json.Cursor>) -> OpBody {
+    let res = sc
+    let res_rn = resolve_ref_name(sc, schemas_opt)
+    if !res_rn.is_empty() { if schemas_opt is .Some(sm) { if (sm.opt_field(res_rn) ?? .None) is .Some(rr) { res = rr } } }
+    let desc = schema_desc(sc, schemas_opt)
+    let fields = extract_fields(res, schemas_opt)
+    if !fields.is_empty() {
+        return OpBody { desc, fields: move fields, variants: [] }
+    }
+    let union_opt: Option<std.json.Cursor> = if (res.opt_field("oneOf") ?? .None) is .Some(u) { .Some(u) } else { res.opt_field("anyOf") ?? .None }
+    let variants: Vec<OpVariant> = []
+    if union_opt is .Some(ua) {
+        let branches: Vec<std.json.Cursor> = []
+        let uc = ua
+        while true {
+            let .Some(el) = (uc.next_elem() ?? .None) else { break }
+            branches.push(el)
+        }
+        let disc = variant_discriminator(branches, schemas_opt)
+        for i in 0..branches.len() {
+            let raw_b = branches[i]
+            let br = raw_b
+            let br_rn = resolve_ref_name(raw_b, schemas_opt)
+            if !br_rn.is_empty() { if schemas_opt is .Some(sm) { if (sm.opt_field(br_rn) ?? .None) is .Some(rr) { br = rr } } }
+            let vfields = extract_fields(br, schemas_opt)
+            if vfields.is_empty() { continue }
+            let title = if !disc.is_empty() {
+                let lit = if (br.opt_field("properties") ?? .None) is .Some(bp) {
+                    if (bp.opt_field(disc) ?? .None) is .Some(pv) { fixed_literal(pv, schemas_opt) } else { "" }
+                } else { "" }
+                "${disc}: ${lit}"
+            } else {
+                let own = br.str_or("title", "") ?? ""
+                if !own.is_empty() { own }
+                else {
+                    let rn = ref_leaf(raw_b)
+                    let idx = i + 1u64
+                    if !rn.is_empty() { "Variant ${idx}: ${rn}" } else { "Variant ${idx}" }
+                }
+            }
+            variants.push(OpVariant {
+                title,
+                desc: br.str_or("description", "") ?? "",
+                fields: move vfields,
+            })
+        }
+    }
+    OpBody { desc, fields: [], variants: move variants }
 }
 
 priv fn parse_openapi_ops(bytes: [u8]) -> Vec<ApiOp> {
@@ -105,22 +399,28 @@ priv fn parse_openapi_ops(bytes: [u8]) -> Vec<ApiOp> {
                 let pc = pa
                 while true {
                     let .Some(el) = (pc.next_elem() ?? .None) else { break }
-                    let pt = if (el.opt_field("schema") ?? .None) is .Some(sc) { schema_type_str(sc) } else { "string" }
+                    let pt = if (el.opt_field("schema") ?? .None) is .Some(sc) {
+                        schema_type_str(sc, schemas_opt)
+                    } else { "string" }
+                    let pd = el.str_or("description", "") ?? ""
+                    let desc = if !pd.is_empty() { pd }
+                        else if (el.opt_field("schema") ?? .None) is .Some(sc) { schema_desc(sc, schemas_opt) }
+                        else { "" }
                     params.push(OpParam {
                         name: el.str_or("name", "") ?? "",
                         where_: el.str_or("in", "query") ?? "query",
                         ptype: pt,
                         required: el.bool_or("required", false) ?? false,
-                        desc: el.str_or("description", "") ?? "",
+                        desc,
                     })
                 }
             }
-            let body_fields: Vec<OpField> = []
+            let body = OpBody { desc: "", fields: [], variants: [] }
             if (op.opt_field("requestBody") ?? .None) is .Some(rb) {
                 if (rb.opt_field("content") ?? .None) is .Some(ct) {
                     if (ct.opt_field("application/json") ?? .None) is .Some(aj) {
                         if (aj.opt_field("schema") ?? .None) is .Some(sc) {
-                            body_fields = extract_props(sc, schemas_opt)
+                            body = extract_body(sc, schemas_opt)
                         }
                     }
                 }
@@ -144,12 +444,34 @@ priv fn parse_openapi_ops(bytes: [u8]) -> Vec<ApiOp> {
                 desc: op.str_or("description", "") ?? "",
                 group: op_group(p),
                 params: move params,
-                body_fields: move body_fields,
+                body: move body,
                 responses: move responses,
             })
         }
     }
     out
+}
+
+priv fn draw_fields_table(mut v: web.View<()>, fields: [OpField]) {
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table pub-table pub-table--api") { v =>
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th", class: "col-name") { v => v.attr("scope", "col"); v.text("Field") }
+                v.el("th", class: "col-type") { v => v.attr("scope", "col"); v.text("Type") }
+                v.el("th") { v => v.attr("scope", "col"); v.text("Description") }
+            } }
+            v.el("tbody") { v =>
+                for f in 0..fields.len() {
+                    let fl = fields[f]
+                    v.el("tr") { v =>
+                        v.el("td", class: "mono") { v => v.text(if fl.required { "${fl.name} *" } else { fl.name }) }
+                        v.el("td", class: "mono muted") { v => v.text(fl.ftype) }
+                        v.el("td", class: "cell-wrap muted") { v => v.text(fl.desc) }
+                    }
+                }
+            }
+        }
+    }
 }
 
 priv fn draw_op_list(mut v: web.View<()>, ops: [ApiOp], filter: str) {
@@ -168,7 +490,12 @@ priv fn draw_op_list(mut v: web.View<()>, ops: [ApiOp], filter: str) {
     }
 }
 
-pub fn add_docs_pages(mut site: web.build.Site, css_url: str, repo_root: str) needs { std.sys.Fs } {
+pub fn add_docs_pages(
+    mut site: web.build.Site,
+    css_url: str,
+    repo_root: str,
+    mut sitemap: Vec<SitemapEntry>,
+) needs { std.sys.Fs } {
     let guides: [(str, str, str); 12] = [
         ("receiving", "Receiving", "Addresses, routes, rules and endpoints for incoming mail."),
         ("rules", "Rules and AI decisions", "Post, forward, junk and label mail with scripts or AI decisions."),
@@ -184,42 +511,71 @@ pub fn add_docs_pages(mut site: web.build.Site, css_url: str, repo_root: str) ne
         ("migrate-from-inbound", "Migrate from inbound.new", "Move domains, addresses, webhooks, forwards and IMAP mail."),
     ]
 
-    // 1. 12 Guide pages (Tier 0: 0 B JS, 0 B WASM!) + .md twins
+    sitemap.push(SitemapEntry { path: "/docs", lastmod: "" })
+
+    // 1. 12 Guide pages (Tier 0: 0 B JS, 0 B WASM) + .md twins with Canonical page and stripped repo-only images.
     for i in 0..12u64 {
         let (slug, title, summary) = guides[i]
         let md = std.sys.Fs.read_text("${repo_root}/docs/${slug}.md") ?? "# ${title}\n\n${summary}\n"
-        site.add_raw("docs/${slug}.md", md)
-        let html = md_to_html(md)
+        site.add_raw("docs/${slug}.md", guide_markdown_twin(md, slug))
+        let html = md_to_html(strip_repo_images(md))
+        let path = "/docs/${slug}"
         let ft = "${title} · Docs · nightmail"
-        let h = pub_head(ft, summary, css_url)
-        site.add_page("/docs/${slug}.html", h) { v =>
+        let crumbs: [Crumb; 3] = [
+            Crumb { name: "Nightmail", path: "/" },
+            Crumb { name: "Docs", path: "/docs" },
+            Crumb { name: title.clone(), path: path.clone() },
+        ]
+        let meta = PageMeta {
+            title: ft.clone(),
+            desc: summary.clone(),
+            canonical: abs_url(path),
+            md_path: "${path}.md",
+            json_ld: ld_webpage(LdPageSpec { path: path.clone(), title: ft.clone(), desc: summary.clone() }, crumbs),
+        }
+        let h = pub_head(meta, css_url)
+        site.add_page("${path}.html", h) { v =>
             pub_chrome(mut v, "docs", true) { v =>
                 v.div(class: "stack stack--md") { v =>
                     v.div(class: "cluster cluster--between") { v =>
                         v.link("/docs", class: "ui-back") { v => v.text("← Docs") }
-                        v.link("/docs/${slug}.md", class: "faint mono") { v => v.text("Markdown ↗") }
+                        v.link("${path}.md", class: "faint mono") { v => v.text("Markdown ↗") }
                     }
                     v.el("article", class: "prose") { v => v.html(web.Html.trusted(html)) }
                 }
             }
         }
+        sitemap.push(SitemapEntry { path, lastmod: "" })
     }
 
-    // 2. Parse OpenAPI and emit 269 per-operation pages (Tier 1: blood-tap only, 0 B WASM)
+    // 2. Parse OpenAPI and emit 269 per-operation pages (Tier 1: blood-tap only, 0 B WASM).
     let raw = std.sys.Fs.read("${repo_root}/api/openapi.json") ?? []
     let ops = parse_openapi_ops(raw)
     for i in 0..ops.len() {
         let op = ops[i]
         if op.id.is_empty() { continue }
+        let path = "/docs/api/${op.id}"
         let ft = "${op.id} · API · nightmail"
         let fd = if !op.summary.is_empty() { op.summary.clone() } else { "${op.method} ${op.path}" }
-        let h = pub_head(ft, fd, css_url)
+        let crumbs: [Crumb; 3] = [
+            Crumb { name: "Nightmail", path: "/" },
+            Crumb { name: "Docs", path: "/docs" },
+            Crumb { name: op.id.clone(), path: path.clone() },
+        ]
+        let meta = PageMeta {
+            title: ft.clone(),
+            desc: fd.clone(),
+            canonical: abs_url(path),
+            md_path: "/docs/operations/${op.id}.md",
+            json_ld: ld_webpage(LdPageSpec { path: path.clone(), title: ft.clone(), desc: fd.clone() }, crumbs),
+        }
+        let h = pub_head(meta, css_url)
         let curl = if op.method == "GET" || op.method == "DELETE" {
             "curl -X ${op.method} \"https://nightmail.dev${op.path}\" \\\n  -H \"Authorization: Bearer nm_...\""
         } else {
             "curl -X ${op.method} \"https://nightmail.dev${op.path}\" \\\n  -H \"Authorization: Bearer nm_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{}'"
         }
-        site.add_page("/docs/api/${op.id}.html", h) { v =>
+        site.add_page("${path}.html", h) { v =>
             pub_chrome(mut v, "docs", true) { v =>
                 v.div(class: "stack stack--lg") { v =>
                     v.link("/docs#reference", class: "ui-back") { v => v.text("← API reference") }
@@ -264,11 +620,11 @@ pub fn add_docs_pages(mut site: web.build.Site, css_url: str, repo_root: str) ne
                         v.section(class: "stack stack--sm") { v =>
                             v.h2(class: "ui-section-header__title") { v => v.text("Parameters") }
                             v.div(class: "ui-table-wrap") { v =>
-                                v.el("table", class: "ui-table") { v =>
+                                v.el("table", class: "ui-table pub-table pub-table--api") { v =>
                                     v.el("thead") { v => v.el("tr") { v =>
-                                        v.el("th") { v => v.attr("style", "width:160px"); v.text("Name") }
-                                        v.el("th") { v => v.attr("style", "width:100px"); v.text("In / Type") }
-                                        v.el("th") { v => v.text("Description") }
+                                        v.el("th", class: "col-name") { v => v.attr("scope", "col"); v.text("Name") }
+                                        v.el("th", class: "col-type") { v => v.attr("scope", "col"); v.text("In / Type") }
+                                        v.el("th") { v => v.attr("scope", "col"); v.text("Description") }
                                     } }
                                     v.el("tbody") { v =>
                                         for p in 0..op.params.len() {
@@ -284,25 +640,21 @@ pub fn add_docs_pages(mut site: web.build.Site, css_url: str, repo_root: str) ne
                             }
                         }
                     }
-                    if !op.body_fields.is_empty() {
+                    if !op.body.fields.is_empty() || !op.body.variants.is_empty() {
                         v.section(class: "stack stack--sm") { v =>
                             v.h2(class: "ui-section-header__title") { v => v.text("Request body (JSON)") }
-                            v.div(class: "ui-table-wrap") { v =>
-                                v.el("table", class: "ui-table") { v =>
-                                    v.el("thead") { v => v.el("tr") { v =>
-                                        v.el("th") { v => v.attr("style", "width:170px"); v.text("Field") }
-                                        v.el("th") { v => v.attr("style", "width:110px"); v.text("Type") }
-                                        v.el("th") { v => v.text("Description") }
-                                    } }
-                                    v.el("tbody") { v =>
-                                        for f in 0..op.body_fields.len() {
-                                            let fl = op.body_fields[f]
-                                            v.el("tr") { v =>
-                                                v.el("td", class: "mono") { v => v.text(fl.name) }
-                                                v.el("td", class: "mono muted") { v => v.text(fl.ftype) }
-                                                v.el("td", class: "cell-wrap muted") { v => v.text(fl.desc) }
-                                            }
-                                        }
+                            if !op.body.desc.is_empty() {
+                                v.p(class: "muted") { v => v.text(op.body.desc) }
+                            }
+                            if !op.body.fields.is_empty() {
+                                draw_fields_table(mut v, op.body.fields)
+                            } else {
+                                for vi in 0..op.body.variants.len() {
+                                    let vr = op.body.variants[vi]
+                                    v.div(class: "stack stack--xs") { v =>
+                                        v.h3(class: "pub-variant-title") { v => v.code { v => v.text(vr.title) } }
+                                        if !vr.desc.is_empty() { v.p(class: "muted") { v => v.text(vr.desc) } }
+                                        draw_fields_table(mut v, vr.fields)
                                     }
                                 }
                             }
@@ -326,10 +678,24 @@ pub fn add_docs_pages(mut site: web.build.Site, css_url: str, repo_root: str) ne
                 }
             }
         }
+        sitemap.push(SitemapEntry { path, lastmod: "" })
     }
 
-    // 3. /docs.html index (Tier 1: quickstart tabs + 12 guides + tag-group filter tabs, 0 B WASM)
-    let h = pub_head("Docs · nightmail", "Nightmail API quickstart, guides, MCP setup, and full endpoint reference.", css_url)
+    // 3. /docs.html index (Tier 1: quickstart tabs + 12 guides + tag-group filter tabs, 0 B WASM).
+    let d_title = "Docs · nightmail"
+    let d_desc = "Nightmail API quickstart, guides, MCP setup, and full endpoint reference."
+    let d_crumbs: [Crumb; 2] = [
+        Crumb { name: "Nightmail", path: "/" },
+        Crumb { name: "Docs", path: "/docs" },
+    ]
+    let d_meta = PageMeta {
+        title: d_title.clone(),
+        desc: d_desc.clone(),
+        canonical: abs_url("/docs"),
+        md_path: "/docs.md",
+        json_ld: ld_webpage(LdPageSpec { path: "/docs", title: d_title.clone(), desc: d_desc.clone(), include_app: true }, d_crumbs),
+    }
+    let h = pub_head(d_meta, css_url)
     let curl_snip = "curl -X POST https://nightmail.dev/v1/emails/send \\\n  -H \"Authorization: Bearer nm_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"from\":\"hello@example.com\",\"to\":\"you@example.com\",\"subject\":\"Hello\",\"text\":\"Sent from Nightmail.\"}'"
     let ts_snip = "import { Nightmail } from '@nightmail/sdk'\n\nconst nm = new Nightmail({ apiKey: process.env.NIGHTMAIL_API_KEY })\nawait nm.emails.send({\n  from: 'hello@example.com',\n  to: 'you@example.com',\n  subject: 'Hello',\n  text: 'Sent from Nightmail.',\n})"
     let mcp_snip = "{\n  \"mcp\": {\n    \"nightmail\": { \"type\": \"remote\", \"url\": \"https://nightmail.dev/mcp\" }\n  }\n}"
