@@ -50,6 +50,14 @@ dns { nameserver = ["172.29.84.1:53"]; }
 explicit_modules = ["settings"];
 local_addrs = [];
 RSPAMD
+# A failed DNS lookup tells us nothing about whether the sender has a PTR.
+cat > "$C/rspamd/composites.conf" <<'RSPAMD'
+RDNS_DNSFAIL_NO_PENALTY {
+  expression = "RDNS_DNSFAIL & (RDNS_NONE | HFILTER_HOSTNAME_UNKNOWN)";
+  score = 0.0;
+  policy = "remove_weight";
+}
+RSPAMD
 echo 'level = "warning";' >"$C/rspamd/logging.inc"
 touch "$C/no-bayes.conf"
 
