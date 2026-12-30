@@ -1510,8 +1510,10 @@ export async function warnForwardSenders(runtime: Runtime, db: DbExecutor, w: st
  * address (SES signs it with that domain's DKIM, so SPF and DKIM align with From), with the original sender in the
  * display name, and Reply-To is the original Reply-To or From, so a reply reaches the sender. Resent-* fields would
  * leave the original From in place, which fails DMARC (and a p=reject domain is refused) once SES signs for another
- * domain. Auto-Submitted: auto-generated discourages automatic replies. The loop header stops a returning copy:
- * forwardEligibility refuses it under any of our header names, including tokens from other installations.
+ * domain. Auto-Submitted: auto-generated discourages replies but is eligible for forwarding. The loop header stops
+ * returning copies under any of our header names, including tokens from other installations. If another forwarder
+ * strips it, FORWARDS_PER_HOUR bounds each endpoint and forwardEligibility requires fewer than 25 Received fields
+ * when the intervening servers preserve the trace.
  *
  * Reply through forwards (src/mailbox/relay/, only for a workspace an operator turned it on for and a forward whose
  * own switch is on): the copy is From the exact address the mail was sent to, also for a pattern or catch-all, with the
@@ -1634,8 +1636,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
     if (!draft) return;
     // One forward per message and endpoint, decided in the same transaction as the send.
     if (!(await tx.execute(sql`INSERT INTO mail_forward_once(workspace_id,message_id,endpoint,grants) VALUES(${w},${m.id},${endpointId},${JSON.stringify(grants)}::jsonb) ON CONFLICT DO NOTHING RETURNING 1`)).rowCount) return;
-    // A forward is a send: the send admission applies the workspace's sending limits. Per endpoint, an hourly bound
-    // stops a runaway alias (a loop through a forwarder that strips the loop header) without capping a busy one.
+    // Bound a loop even if a forwarder strips both the token and the Received trace. Workspace limits also apply.
     await debit(tx, w, 'forward-hourly:' + endpointId, FORWARDS_PER_HOUR, 'hour', 'FORWARD_LIMIT', `At most ${FORWARDS_PER_HOUR.toLocaleString('en-US')} forwards per endpoint per hour.`);
     const sent = await (draft.box
       ? sendFromMailbox(runtime, tx, { ...draft.msg, mailbox: draft.box, prescreen })

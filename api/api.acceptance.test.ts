@@ -3731,21 +3731,36 @@ test('forward eligibility: check every loop, reply and bounce marker, independen
   const mail = { status: 'received', spam: false, automated: true, fromAddress: 'reports@example.org', verdicts: { virus: 'PASS', dmarc: 'PASS' } };
   const notification = { key: 'auto-submitted', value: '(report) Auto-Generated; owner=sender' };
   assert.equal(forwardEligibility(mail, [notification, { key: 'x-auto-response-suppress', value: 'All' }]), true);
+  for (const value of ['no', ' (notice) Auto-Notified; owner-email="list@example.org"; token="a;b" (ok)', 'auto-generated (a (b))'])
+    assert.equal(forwardEligibility(mail, [{ key: 'Auto-Submitted', value }]), true, value);
+  for (const value of ['', ' \t', '(comment)', '; owner=me', '"no"', 'n(comment)o', 'no (unfinished', 'no; invalid',
+    'auto-generated; owner=', 'no; token="unfinished', 'no; owner=me extra', 'no, auto-replied', '=?UTF-8?Q?no?='])
+    assert.equal(forwardEligibility(mail, [notification, { key: 'Auto-Submitted', value }]), false, value);
+  assert.equal(forwardEligibility(mail, [
+    { key: 'Return-Path', value: '(sender) <list@example.org>' },
+    { key: 'Content-Type', value: 'multipart/report; report-type=feedback-report; boundary="x;report-type=delivery-status"' },
+  ]), true);
   for (const [key, value] of [
-    ['x-nightmail-loop', ''], ['x-bane-loop', 'other'], ['x-opensend-loop', 'legacy'],
+    ['X-Nightmail-Loop', ''], ['x-bane-loop', 'other'], ['x-opensend-loop', 'legacy'],
+    ['X-Autoreply', ''], ['X-Autorespond', '\t'], ['X-Failed-Recipients', ''], ['x-failed-recipients', 'user@example.org'],
+    ['return-path', '<>'], ['Return-Path', '\t(server (nested)) <> (bounce) '],
     ['x-autoreply', 'yes'], ['x-autorespond', 'yes'], ['auto-submitted', 'auto-replied (vacation)'],
     ['auto-submitted', '=?UTF-8?B?YXV0by1yZXBsaWVk?='], ['auto-submitted', 'unknown'],
     ['precedence', 'auto_reply'], ['precedence', 'Auto-Reply; param=value'], ['precedence', 'junk'],
     ['content-type', 'multipart/report; report-type="delivery-status"; boundary=dsn'],
     ['content-type', 'multipart/report; report-type=disposition-notification (receipt)'],
     ['content-type', 'multipart/report; report-type=global-delivery-status'],
-    ['content-type', 'multipart/report; report-type=global-disposition-notification'],
+    ['Content-Type', 'Multipart/Report; REPORT-TYPE="Global-Disposition-Notification"'],
+    ['content-type', 'multipart/report; report-type=other; REPORT-TYPE=Delivery-Status'],
+    ['content-type', 'multipart/report; report-type=disposition-notification; report-type=other'],
+    ['content-type', 'message/delivery-status'], ['content-type', 'Message/Global-Delivery-Status; charset=utf-8'],
+    ['content-type', 'message/disposition-notification'], ['content-type', 'message/global-disposition-notification'],
   ] as const) assert.equal(forwardEligibility(mail, [notification, { key, value }]), false, `${key}: ${value}`);
-  for (const fromAddress of ['MAILER-DAEMON@example.org', 'postmaster@example.org'])
+  for (const fromAddress of ['MAILER-DAEMON@example.org', 'postmaster@example.org', 'mailer-daemon', 'POSTMASTER'])
     assert.equal(forwardEligibility({ ...mail, fromAddress }, [notification]), false, fromAddress);
   for (const patch of [{ status: 'unparsed' }, { spam: true }, { verdicts: {} }, { verdicts: { virus: 'FAIL' } }])
     assert.equal(forwardEligibility({ ...mail, ...patch }, [notification]), false);
-  for (const [key, max] of [['received', 24], ['x-test', 199]] as const) {
+  for (const [key, max] of [['Received', 24], ['x-test', 199]] as const) {
     const headers = Array(max).fill({ key, value: 'example' });
     assert.equal(forwardEligibility(mail, headers), true);
     assert.equal(forwardEligibility(mail, [...headers, headers[0]]), false);
@@ -61498,6 +61513,15 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           ['fwd-report','Auto-Submitted:\r\n Auto-Generated; owner=sender',true,true],
           ['fwd-notice','Auto-Submitted: auto-notified',true,true],
           ['fwd-vacation','Auto-Submitted: no\r\nAuto-Submitted: auto-replied',false,false],
+          ['fwd-empty','Auto-Submitted:',false,false],
+          ['fwd-comment','Auto-Submitted: (unknown)',false,false],
+          ['fwd-invalid','Auto-Submitted: no; invalid',false,false],
+          ['fwd-blank-reply','X-AutoReply:',false,false],
+          ['fwd-blank-response','X-Autorespond:',false,false],
+          ['fwd-failed','X-Failed-Recipients:',false,false],
+          ['fwd-bounce','Auto-Submitted: auto-generated\r\nReturn-Path: (bounce) <>',true,false],
+          ['fwd-mdn','Content-Type: Message/Disposition-Notification',false,false],
+          ['fwd-dsn','Content-Type: multipart/report; report-type=other; REPORT-TYPE=Delivery-Status; boundary="b"',false,false],
           ['fwd-return','Precedence: bulk\r\nX-OpenSend-Loop: v1.1.other',true,false],
         ] as const){
           const m=await receive(mid,['whole@receive.example'],`From: Agent <a@example.org>\r\n${extra}\r\nSubject: ${mid}\r\nMessage-ID: <${mid}@example.org>\r\n\r\nHello`);
