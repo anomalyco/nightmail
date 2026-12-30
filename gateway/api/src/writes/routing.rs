@@ -3033,7 +3033,7 @@ async fn test_routing(
     let mut routed = match_routing(
         &routing,
         &to,
-        spam != "PASS",
+        !matches!(spam.as_str(), "PASS" | "GRAY"),
         &dmarc,
         &received,
         clock::unix_ms(),

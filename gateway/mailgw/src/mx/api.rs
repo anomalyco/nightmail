@@ -925,8 +925,9 @@ fn dropped(reason: Option<&str>, verdicts: &Verdicts) -> Reason {
     {
         return given;
     }
-    let bad = |verdict| matches!(verdict, Verdict::Fail | Verdict::Gray);
-    match (bad(verdicts.spam), bad(verdicts.virus)) {
+    let spam = matches!(verdicts.spam, Verdict::Fail);
+    let virus = matches!(verdicts.virus, Verdict::Fail | Verdict::Gray);
+    match (spam, virus) {
         (true, true) => BuiltinMixed,
         (false, true) => BuiltinVirus,
         (true, false) => BuiltinSpam,
