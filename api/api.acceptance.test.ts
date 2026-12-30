@@ -40111,18 +40111,40 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         [wid, loopThr, REGION, loopFrom, JSON.stringify([{ name: null, address: loopTo }]), JSON.stringify([loopTo])]);
       await assert.rejects(() => sendLoop(undefined, loopTo), { code: 'RECIPIENT_SEND_LIMIT' });
 
-      // (h) Byte-identical From preservation for forwards that already work on dev, once permanent addresses exist on own:
+      // (h) Even once permanent addresses exist on own (or another verified domain), forwards for addresses on a verified
+      // own sending domain send from the addressed recipient itself without creating a mailbox row or using request_from:
       const ops = ok(await local('POST', '/v1/inbound/addresses', { address: `ops@${own}` }), 201);
       // Distinct created_at inside the single-transaction fixture so permanentSenders' ORDER BY created_at, id is deterministic.
       await db.query("UPDATE mailboxes SET created_at=now()-interval '1 minute' WHERE id=$1", [ops.id]);
       const fwdAddr = ok(await local('POST', '/v1/inbound/addresses', { address: `forward@${own}` }), 201);
-      // Preverified forward (request_from = null) on bare route & catch-all still uses oldest permanent address ops@own.
-      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, `sales@${own}`, null)).from, ops.address);
-      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, `random@${own}`, null)).from, ops.address);
-      // Forward whose request_from mailbox was deleted still falls back to ops@own.
-      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, `sales@${own}`, `deleted@${own}`)).from, ops.address);
-      // Forward with request_from = forward@own whose route address has a sending persistent inbox still uses forward@own.
-      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, sendInbox.address, fwdAddr.address)).from, fwdAddr.address);
+      // Exact permanent receiving address (and its plus alias) still uses its own mailbox.
+      const opsMatch = await resolveForwardSender(runtime, runtime.db, wid, `ops+tag@${own}`, fwdAddr.address);
+      assert.deepEqual([opsMatch.from, opsMatch.box?.id], [ops.address, ops.id]);
+      // Bare route & catch-all on a verified own domain send directly from the addressed recipient (box: null).
+      for (const [rcpt, asked] of [[`sales@${own}`, null], [`random@${own}`, null], [`sales@${own}`, `deleted@${own}`], [`random@${own}`, fwdAddr.address]] as const) {
+        const picked = await resolveForwardSender(runtime, runtime.db, wid, rcpt, asked);
+        assert.deepEqual([picked.from, picked.box], [rcpt, null]);
+      }
+      // A persistent sending inbox at the routed address sends from itself with box: null (never filing into its Sent folder),
+      // unless it is itself request_from.
+      const inboxPicked = await resolveForwardSender(runtime, runtime.db, wid, sendInbox.address, fwdAddr.address);
+      assert.deepEqual([inboxPicked.from, inboxPicked.box], [sendInbox.address, null]);
+      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, sendInbox.address, sendInbox.address)).box?.id, sendInbox.id);
+      // A second verified own domain with zero mailboxes sharing an endpoint confirmed from forward@own forwards from its own catch-all address.
+      const own2 = `${unique('ownfwd2')}.example`, own2DomainId = unique('dom'), own2Mdom = unique('mdom');
+      await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state,receiving_state,receiving_host,ever_proven,identity,receiving_proved_at,receiving_identity_at)
+        VALUES ($1,$2,$2,'verified','active',$1,true,$3::jsonb,now(),now())`, [own2, wid, JSON.stringify(ownIdentity)]);
+      await db.query('INSERT INTO operation_domains(id,workspace_id,name,region) VALUES ($1,$2,$3,$4)', [own2DomainId, wid, own2, REGION]);
+      await db.query(`INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,receiving_host,status,catch_all,enabled_at) VALUES ($1,$2,$3,$4,$5,$4,'active','store',now())`, [own2Mdom, wid, own2DomainId, own2, REGION]);
+      await db.query('UPDATE mailbox_webhooks SET request_from=$3 WHERE workspace_id=$1 AND id=$2', [wid, hookId, fwdAddr.address]);
+      const cross = await deliverForward('cross-domain-catchall', `alerts@${own2}`);
+      assert.deepEqual([cross.delivery.status, cross.delivery.last_error], ['delivered', null]);
+      assert.deepEqual([cross.sent.from_address, cross.sent.sender_mailbox_id], [`alerts@${own2}`, null]);
+      assert.equal((await db.query('SELECT count(*)::int AS n FROM mailbox_addresses WHERE workspace_id=$1 AND address=$2', [wid, `alerts@${own2}`])).rows[0].n, 0);
+      await db.query('UPDATE mailbox_webhooks SET request_from=$3 WHERE workspace_id=$1 AND id=$2', [wid, hookId, helloInbox.address]);
+      // A recipient on a pending subdomain (cannot send) still falls back to request_from, then oldest usable permanent sender.
+      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, `sales@${sub}`, fwdAddr.address)).from, fwdAddr.address);
+      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, `sales@${sub}`, `deleted@${own}`)).from, ops.address);
       // And legacy@<builtin> now falls back to ops@own, clears the warning, redelivers cleanly, and clears GET nextStep.
       assert.deepEqual(ok(await local('POST', '/v1/routing/test', { envelope: { to: [`legacy@${builtin}`] } })).recipients[0].warnings, []);
       assert.deepEqual(ok(await local('POST', `/v1/inbound/messages/${noSender.mid}/redeliver`, {}), 202), { queued: 1 });
