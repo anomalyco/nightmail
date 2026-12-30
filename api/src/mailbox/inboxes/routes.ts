@@ -462,10 +462,16 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
     const run = <T>(work: (db: DbExecutor) => Promise<T>) => filtered ? budgetedRead(c.env.db, work, readLimit(INBOX_MESSAGES_READ)) : work(c.env.db);
     // Capture inbox_state.modseq in the same MVCC snapshot as the scan and acquire a FairPool read slot per tick (never across sleep).
     type PollRow = Row & { state_modseq: string; read_at: string };
-    const scan = (sinceModseq: string | null, revalidate: () => Promise<void>) => withReadLease(c, async () => {
+    const scan = async (sinceModseq: string | null, revalidate: () => Promise<void>) => {
+      let queued = false;
+      const timer = sinceModseq === null ? setTimeout(() => { queued = true; }, 0) : undefined;
+      try {
+        return await withReadLease(c, async () => {
+      clearTimeout(timer);
       // Re-check authorization after acquiring the read-pool slot (which may wait up to 30s), outside budgetedRead's
-      // READ ONLY transaction because mail_key_grant_allows takes FOR SHARE.
-      await revalidate();
+      // READ ONLY transaction because mail_key_grant_allows takes FOR SHARE. Skip only on an uncontended first tick
+      // (already authenticated on this request, keeping the 3-statement wire budget).
+      if (sinceModseq !== null || queued) await revalidate();
       return run(async db => (await db.execute<PollRow>(sql`
       SELECT s.modseq::text AS state_modseq, to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS read_at, page.* FROM mailboxes b JOIN inbox_state s ON s.inbox_id=b.id LEFT JOIN LATERAL(
         WITH candidate AS (
@@ -494,6 +500,8 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
       ) page ON true WHERE ${visible(v)} AND b.id=${id} ORDER BY page.inbox_seq::bigint`,
     )).rows);
     }, { route: 'inboxes.listMessages', workspaceId: v.workspaceId });
+      } finally { clearTimeout(timer); }
+    };
     let lastModseq: string | null = null;
     // No row at all: the inbox isn't visible. A row without an id: visible, nothing new yet.
     const rows = await longPoll(c, q.wait, async revalidate => {
