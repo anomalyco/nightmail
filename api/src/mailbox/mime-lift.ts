@@ -1,7 +1,7 @@
 import { createHash, type Hash } from 'node:crypto';
 import type { Email } from 'postal-mime';
 import type { MimePart } from './mime-index.js';
-import { MailRangeError, PARSE_LIMIT } from './mime.js';
+import { MailRangeError, PARSE_LIMIT, RAW_MESSAGE_LIMIT } from './mime.js';
 
 /**
  * Shared MIME attachment-lifting helpers and a bounded-memory streaming scanner for messages past PARSE_LIMIT (6 MiB)
@@ -34,10 +34,21 @@ const DEFAULT_MAX_RFC822_DEPTH = 4;
 const DEFAULT_MAX_NODES = 200;
 const DEFAULT_MAX_SCAN_MS = 5_000;
 const DEFAULT_MAX_ACTIVE_MS = 5_000;
+// Deterministic CPU/work budgets: in Cloudflare Workers, Date.now() does not advance during synchronous JS execution.
+// A 40 MiB 76-col base64 message is ~538k lines (64-col ~635k) and only a handful of '--' boundary lines.
+const DEFAULT_MAX_LINES = 2_000_000;
+const DEFAULT_MAX_BOUNDARY_CANDIDATES = 200_000;
+const DEFAULT_MAX_BOUNDARY_STEPS = 8_000_000;
 // Printable ASCII (0x20..0x7e), 1..70 chars, no leading or trailing whitespace, no control chars or non-ASCII.
 const STRICT_BOUNDARY = /^[\x21-\x7e](?:[\x20-\x7e]{0,68}[\x21-\x7e])?$/;
 // RFC 5322 §3.6.8 field name (ftext): printable ASCII excluding ':', with NO whitespace before ':'.
 const STRICT_FIELD_NAME = /^[!-9;-~]+$/;
+// Strict RFC 2045 token (tchar subset: printable ASCII minus tspecials/braces).
+const RFC2045_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const TOKEN_CHAR = new Uint8Array(128);
+for (let c = 0x21; c <= 0x7e; c++) if (RFC2045_TOKEN.test(String.fromCharCode(c))) TOKEN_CHAR[c] = 1;
+const isTokenChar = (c: number) => c < 128 && TOKEN_CHAR[c] === 1;
+const isWspChar = (c: number) => c === 32 || c === 9;
 
 /** Deterministic mismatch between a lifted part's scan-pass metadata and its decoded range stream. */
 export class LiftedIntegrityError extends Error {
@@ -126,61 +137,79 @@ const trimWsp = (s: string) => {
 };
 
 /**
- * Extracts a single unambiguous RFC 2046 boundary parameter (1..70 printable ASCII chars, no leading/trailing
- * whitespace, no control chars). Rejects unquoted comments, unclosed quotes, valueless/duplicate boundary params, and
- * RFC 2231 boundary* continuations so boundary parsing cannot diverge from PostalMime.
+ * Strictly parses a Content-Type header left to right per RFC 2045:
+ *   type "/" subtype *( ";" token "=" ( token / quoted-string ) ) [ ";" ]
+ * Quotes are allowed ONLY to begin a parameter value right after '=' (plus optional WSP), closed by an unescaped '"'
+ * and followed only by optional WSP and ';' or end-of-header. Rejects quotes in parameter names or unquoted values,
+ * comments, control chars, non-ASCII, empty/valueless parameters (except a single trailing ';'), duplicate boundary,
+ * and RFC 2231 boundary* so parameter framing can never diverge from PostalMime.
  */
-function strictBoundary(field: string): { boundary: string | undefined; ambiguous: boolean } {
-  const segments: string[] = [];
-  let start = 0, inQuote = false, escaped = false;
-  for (let i = 0; i < field.length; i++) {
-    const ch = field.charCodeAt(i);
-    if (escaped) { escaped = false; continue; }
-    if (inQuote) {
-      if (ch === 92) escaped = true;
-      else if (ch === 34) inQuote = false;
-      continue;
-    }
-    if (ch === 34) { inQuote = true; continue; }
-    if (ch === 40 || ch === 41) return { boundary: undefined, ambiguous: true };
-    if (ch === 59) { segments.push(field.slice(start, i)); start = i + 1; }
-  }
-  if (inQuote || escaped) return { boundary: undefined, ambiguous: true };
-  segments.push(field.slice(start));
-
-  let found: string | undefined;
-  for (let i = 1; i < segments.length; i++) {
-    const seg = trimWsp(segments[i]!);
-    if (!seg) continue;
-    const eq = seg.indexOf('=');
-    if (eq < 0) {
-      const bare = seg.toLowerCase();
-      if (bare === 'boundary' || bare.startsWith('boundary*')) return { boundary: undefined, ambiguous: true };
-      continue;
-    }
-    const name = trimWsp(seg.slice(0, eq)).toLowerCase();
-    if (name.startsWith('boundary*')) return { boundary: undefined, ambiguous: true };
-    if (name !== 'boundary') continue;
-    if (found !== undefined) return { boundary: undefined, ambiguous: true };
-    const rawVal = trimWsp(seg.slice(eq + 1));
-    if (rawVal.startsWith('"')) {
-      let val = '', esc = false, closedAt = -1;
-      for (let j = 1; j < rawVal.length; j++) {
-        const c = rawVal[j]!;
-        if (esc) { val += c; esc = false; continue; }
-        if (c === '\\') { esc = true; continue; }
-        if (c === '"') { closedAt = j; break; }
-        val += c;
+function parseStrictContentType(field: string): { type: string; params: Map<string, string>; boundary: string | undefined } | null {
+  const len = field.length;
+  let i = 0;
+  const skipWsp = () => { while (i < len && isWspChar(field.charCodeAt(i))) i++; };
+  const readToken = (): string | null => {
+    const start = i;
+    while (i < len && isTokenChar(field.charCodeAt(i))) i++;
+    return i > start ? field.slice(start, i) : null;
+  };
+  skipWsp();
+  const main = readToken();
+  if (!main || i >= len || field.charCodeAt(i) !== 47 /* '/' */) return null;
+  i++;
+  const sub = readToken();
+  if (!sub) return null;
+  const type = `${main}/${sub}`.toLowerCase();
+  const params = new Map<string, string>();
+  let boundary: string | undefined;
+  for (;;) {
+    skipWsp();
+    if (i === len) break;
+    if (field.charCodeAt(i) !== 59 /* ';' */) return null;
+    i++;
+    skipWsp();
+    if (i === len) break; // Single optional trailing ';'.
+    const rawName = readToken();
+    if (!rawName) return null;
+    skipWsp();
+    if (i >= len || field.charCodeAt(i) !== 61 /* '=' */) return null;
+    i++;
+    skipWsp();
+    if (i >= len) return null;
+    let val: string;
+    if (field.charCodeAt(i) === 34 /* '"' */) {
+      i++;
+      val = '';
+      let closed = false;
+      while (i < len) {
+        const ch = field.charCodeAt(i++);
+        if (ch === 34) { closed = true; break; }
+        if (ch === 92 /* '\\' */) {
+          if (i >= len) return null;
+          const next = field.charCodeAt(i++);
+          if (next !== 9 && (next < 0x20 || next > 0x7e)) return null;
+          val += String.fromCharCode(next);
+        } else {
+          if (ch !== 9 && (ch < 0x20 || ch > 0x7e)) return null;
+          val += String.fromCharCode(ch);
+        }
       }
-      if (esc || closedAt !== rawVal.length - 1) return { boundary: undefined, ambiguous: true };
-      found = val;
+      if (!closed) return null;
     } else {
-      if (!rawVal || /[\s"\\]/.test(rawVal)) return { boundary: undefined, ambiguous: true };
-      found = rawVal;
+      const tok = readToken();
+      if (!tok) return null;
+      val = tok;
     }
-    if (found.length > MAX_BOUNDARY_LEN || !STRICT_BOUNDARY.test(found)) return { boundary: undefined, ambiguous: true };
+    const name = rawName.toLowerCase();
+    if (name.startsWith('boundary*')) return null;
+    if (name === 'boundary') {
+      if (boundary !== undefined) return null;
+      if (val.length > MAX_BOUNDARY_LEN || !STRICT_BOUNDARY.test(val)) return null;
+      boundary = val;
+    }
+    if (!params.has(name)) params.set(name, val);
   }
-  return { boundary: found, ambiguous: false };
+  return { type, params, boundary };
 }
 
 /** Finds the byte offset immediately after the root header block's blank line, or null if past limit. */
@@ -258,24 +287,22 @@ function parsePartHeaders(header: string, fallback: string): ParsedHeaders | nul
     if (UNIQUE_MIME_FIELDS.has(key) && fields.has(key) && fields.get(key) !== value) return null;
     fields.set(key, value);
   }
-  const ct = fields.get('content-type') ?? fallback;
-  const rawType = trimWsp(ct.split(';', 1)[0]!);
-  if (/[()]/.test(rawType)) return null;
-  const type = rawType.toLowerCase() || fallback;
+  const rawCt = fields.get('content-type');
+  const parsedCt = rawCt !== undefined ? parseStrictContentType(rawCt) : { type: fallback, params: new Map<string, string>(), boundary: undefined };
+  if (!parsedCt) return null;
   const cte = fields.get('content-transfer-encoding');
+  if (cte !== undefined && /[^\x09\x20-\x7e]/.test(cte)) return null;
   const cd = fields.get('content-disposition');
   const rawDisp = cd !== undefined ? trimWsp(cd.split(';', 1)[0]!) : '';
-  if (rawDisp && /[()\s]/.test(rawDisp)) return null;
-  const b = type.startsWith('multipart/') ? strictBoundary(ct) : { boundary: undefined, ambiguous: false };
-  if (b.ambiguous) return null;
+  if (cd !== undefined && !RFC2045_TOKEN.test(rawDisp)) return null;
   return {
-    type,
+    type: parsedCt.type,
     rawEncoding: (cte ?? '7bit').toLowerCase(),
     cleanEncoding: mimeEncodingOf(cte),
     disposition: rawDisp ? rawDisp.toLowerCase() : null,
-    charset: mimeParam(ct, 'charset'),
-    filename: mimeParam(cd ?? '', 'filename') ?? mimeParam(ct, 'name'),
-    boundary: b.boundary,
+    charset: parsedCt.params.get('charset')?.slice(0, 255),
+    filename: mimeParam(cd ?? '', 'filename') ?? parsedCt.params.get('name')?.slice(0, 255),
+    boundary: parsedCt.type.startsWith('multipart/') ? parsedCt.boundary : undefined,
   };
 }
 
@@ -563,13 +590,18 @@ export function createPartDecoder(encoding: LiftEncoding, ended: boolean, onByte
 export function decodeLiftedStream(
   source: ReadableStream<Uint8Array>,
   part: LiftedPart,
-  hooks?: { onProgress?: () => void; onError?: (error: Error) => void },
+  hooks?: { onProgress?: () => void; onError?: (error: Error) => void; signal?: AbortSignal },
 ): ReadableStream<Uint8Array> {
   const expectedRaw = part.bodyEnd - part.bodyStart;
   const hash = createHash('sha256');
   let rawRead = 0, decodedWritten = 0;
   let controller: TransformStreamDefaultController<Uint8Array> | null = null;
   const fail = (error: Error): never => { hooks?.onError?.(error); throw error; };
+  const checkProgress = () => {
+    if (!hooks?.onProgress) return;
+    try { hooks.onProgress(); }
+    catch (err) { fail(err instanceof Error ? err : new Error(String(err))); }
+  };
   const decoder = createPartDecoder(part.encoding, part.ended, chunk => {
     decodedWritten += chunk.length;
     if (decodedWritten > part.decodedSize) fail(new LiftedIntegrityError('Decoded attachment length exceeded'));
@@ -579,19 +611,20 @@ export function decodeLiftedStream(
   return source.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
     start(ctl) { controller = ctl; },
     transform(chunk) {
+      checkProgress();
       rawRead += chunk.length;
       if (rawRead > expectedRaw) fail(new LiftedIntegrityError('Mail object range length changed'));
-      hooks?.onProgress?.();
       if (!decoder.push(chunk)) fail(new LiftedIntegrityError('Attachment decoding exceeded safety bound'));
     },
     flush() {
+      checkProgress();
       if (rawRead !== expectedRaw) fail(new MailRangeError('Incomplete mail object range'));
       if (!decoder.finish()) fail(new LiftedIntegrityError('Attachment decoding exceeded safety bound'));
       if (decodedWritten !== part.decodedSize || hash.digest('hex') !== part.sha256) {
         fail(new LiftedIntegrityError('Decoded attachment integrity mismatch'));
       }
     },
-  }));
+  }), hooks?.signal ? { signal: hooks.signal } : undefined);
 }
 
 /**
@@ -648,8 +681,16 @@ export type MimeLiftScannerOptions = {
   requireLiftableRoot?: boolean;
   /** Wall-clock deadline for the whole scan in ms (checked per push / 64 KiB slice; default 5,000 ms). */
   maxScanMs?: number;
-  /** Accumulated time spent inside push() in ms (checked per 64 KiB slice; default 5,000 ms). */
+  /** Accumulated time spent inside push() in ms (Node backstop; default 5,000 ms). */
   maxActiveMs?: number;
+  /** Deterministic cap on total scanned wire bytes (default RAW_MESSAGE_LIMIT = 40 MiB). */
+  maxScanBytes?: number;
+  /** Deterministic cap on total scanned lines (default 2,000,000; bounds CPU even when Date.now() is frozen). */
+  maxLines?: number;
+  /** Deterministic cap on lines entering boundary matching ('--' starts; default 200,000). */
+  maxBoundaryCandidates?: number;
+  /** Deterministic cap on total boundary-matcher steps across open multipart frames (default 8,000,000). */
+  maxBoundarySteps?: number;
   /** Called before growing the skeleton; returning false aborts cleanly. */
   onSkeletonGrow?: (bytes: number) => boolean;
 };
@@ -663,7 +704,7 @@ type ActiveLifted = {
 type Frame =
   | { kind: 'multipart'; node: MimePart; depth: number; rfc822Depth: number; boundary: string; delimiter: Uint8Array; phase: 'preamble' | 'child' | 'epilogue'; childFallback: 'message/rfc822' | 'text/plain' }
   | { kind: 'rfc822'; node: MimePart; depth: number; rfc822Depth: number }
-  | { kind: 'leaf'; node: MimePart; depth: number; rfc822Depth: number; endedByBoundary: boolean; liftCandidate: boolean; encodingKind: LiftEncoding; bodyStart: number; pending: Uint8Array | null; pendingLen: number; lifted: ActiveLifted | null };
+  | { kind: 'leaf'; node: MimePart; depth: number; rfc822Depth: number; endedByBoundary: boolean; liftCandidate: boolean; encodingKind: LiftEncoding; bodyStart: number; lastByte: number; pending: Uint8Array | null; pendingLen: number; lifted: ActiveLifted | null };
 
 type HeaderState = {
   start: number;
@@ -695,10 +736,17 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
   const requireLiftableRoot = options.requireLiftableRoot ?? false;
   const maxScanMs = options.maxScanMs ?? DEFAULT_MAX_SCAN_MS;
   const maxActiveMs = options.maxActiveMs ?? DEFAULT_MAX_ACTIVE_MS;
+  const maxScanBytes = options.maxScanBytes ?? RAW_MESSAGE_LIMIT;
+  const maxLines = options.maxLines ?? DEFAULT_MAX_LINES;
+  const maxBoundaryCandidates = options.maxBoundaryCandidates ?? DEFAULT_MAX_BOUNDARY_CANDIDATES;
+  const maxBoundarySteps = options.maxBoundarySteps ?? DEFAULT_MAX_BOUNDARY_STEPS;
   const onSkeletonGrow = options.onSkeletonGrow;
   const deadline = Date.now() + maxScanMs;
   let activeMs = 0;
   let timedOut = false;
+  let totalLines = 0;
+  let boundaryCandidates = 0;
+  let boundarySteps = 0;
 
   const nonce = crypto.randomUUID().replace(/-/g, '');
   const slabs: (Uint8Array | null)[] = [];
@@ -851,6 +899,7 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
       liftCandidate,
       encodingKind: encKind ?? 'raw',
       bodyStart,
+      lastByte: -1,
       pending: null,
       pendingLen: 0,
       lifted: null,
@@ -920,6 +969,7 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
       emitSkeleton(data);
       return;
     }
+    top.lastByte = data[data.length - 1]!;
     if (top.lifted) {
       if (top.lifted.decoder && !top.lifted.decoder.push(data)) abort();
       return;
@@ -950,6 +1000,9 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
       f.node.length = endOffset - f.node.offset;
       if (f.kind === 'leaf') {
         if (f.lifted) {
+          // PostalMime strips trailing bare CRs at EOF (or inline message/rfc822 end) before appending LF;
+          // enforce in scanner framing so it also fails closed when hashLifted is false (e.g. IMAP APPEND).
+          if (!f.endedByBoundary && f.encodingKind === 'raw' && f.lastByte === 13) { abort(); return; }
           f.lifted.part.bodyEnd = endOffset;
           if (f.lifted.decoder) {
             if (!f.lifted.decoder.finish()) { abort(); return; }
@@ -976,6 +1029,8 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
   const stepBoundaryByte = (idx: number, byte: number): boolean => {
     let alive = 0, allWsp = true;
     const count = openBounds.length;
+    boundarySteps += count;
+    if (boundarySteps > maxBoundarySteps) { abort(); return false; }
     for (let k = 0; k < count; k++) {
       let st = bState[k]!;
       if (st === B_DEAD) continue;
@@ -1100,6 +1155,7 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
         lineStartOffset = offset + pos;
         // Every MIME boundary begins with '--'; skip maybeBoundary when the second byte is already known not to be '-'.
         if (chunk[pos] === 45 && hasOpenBoundary() && (pos + 1 >= len || chunk[pos + 1] === 45)) {
+          if (++boundaryCandidates > maxBoundaryCandidates || (boundarySteps += openBounds.length) > maxBoundarySteps) { abort(); return; }
           lineMode = 'maybeBoundary';
           boundaryLen = 0;
           bWspOnly = false;
@@ -1113,6 +1169,7 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
       if (lineMode === 'maybeBoundary') {
         const byte = chunk[pos++]!;
         if (byte === 10) {
+          if (++totalLines > maxLines) { abort(); return; }
           resolveBoundaryLine(true, offset + pos);
           continue;
         }
@@ -1122,6 +1179,7 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
           return;
         }
         if (bWspOnly && (byte === 32 || byte === 9)) {
+          if (++boundarySteps > maxBoundarySteps) { abort(); return; }
           boundaryBuf[boundaryLen++] = byte;
           continue;
         }
@@ -1137,6 +1195,7 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
           deliverHeader(chunk.subarray(pos, len), false, offset + len);
           pos = len;
         } else {
+          if (++totalLines > maxLines) { abort(); return; }
           deliverHeader(chunk.subarray(pos, nl + 1), true, offset + nl + 1);
           pos = nl + 1;
           lineMode = 'start';
@@ -1148,9 +1207,11 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
       let cur = pos;
       let nl = chunk.indexOf(10, cur);
       while (nl >= 0 && nl + 1 < len && (!checkDash || chunk[nl + 1] !== 45 || (nl + 2 < len && chunk[nl + 2] !== 45))) {
+        if (++totalLines > maxLines) { abort(); return; }
         cur = nl + 1;
         nl = chunk.indexOf(10, cur);
       }
+      if (nl >= 0 && ++totalLines > maxLines) { abort(); return; }
       if (nl < 0) {
         const hadTrailingCr = trailingCr;
         if (hadTrailingCr) { trailingCr = false; prevBeforeTrailingCr = false; deliverBody(CR); }
@@ -1196,6 +1257,7 @@ export function createMimeLiftScanner(options: MimeLiftScannerOptions = {}) {
     abort,
     push(chunk: Uint8Array): boolean {
       if (aborted) return false;
+      if (offset + chunk.length > maxScanBytes) { abort(); return false; }
       for (let i = 0; i < chunk.length && !aborted; i += CHUNK_SLICE) {
         const started = Date.now();
         if (started >= deadline || activeMs >= maxActiveMs) { timedOut = true; abort(); return false; }

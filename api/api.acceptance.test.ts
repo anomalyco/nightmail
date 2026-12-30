@@ -2619,12 +2619,38 @@ test('inbound MIME: streaming attachment lifter parses > 6 MiB mail with PostalM
     'multipart/mixed; boundary="b" (comment)',
     'multipart/mixed; boundary="b"x',
     'multipart/mixed; boundary="b',
+    'multipart/mixed; a"; boundary=X; x"=y; boundary=B',
+    'multipart/mixed; "a"=1; boundary=B',
+    'multipart/mixed; a=1"2; boundary=B',
+    'multipart/mixed; a="1" "2"; boundary=B',
+    'multipart/mixed; a=; boundary=B',
+    'multipart/mixed; foo; boundary=B',
+    'multipart/mixed; boundary=B;;',
+    'multipart/mixed;; boundary=B',
+    'multipart/mixed; (c) boundary=B',
+    'multipart/mixed; boundary=B; x="caf\xe9"',
+    'multipart/mixed; boundary=B; x="a\x01b"',
+    'multipart/mixed; boundary*0="B"',
+    'multipart/bad/sub; boundary=B',
+    'multipart /mixed; boundary=B',
+    '',
   ]) {
     const hdr = Buffer.from(`From: a@example.invalid\r\nContent-Type: ${ct}\r\n\r\n` + 'x'.repeat(1024), 'latin1');
     assert.equal(canLiftLargeMime(hdr), null, ct);
     assert.equal(await parseLargeInboundMime({ prefix: hdr, sizeBytes: 7 * 1024 * 1024, readRange: readFrom(hdr, () => reads++) }), null, ct);
   }
   assert.equal(reads, 0, 'un-liftable roots must perform zero extra storage reads');
+  // Valid RFC 2045 Content-Type edge cases: single trailing ';' and quoted boundary containing '='.
+  assert.ok(canLiftLargeMime(Buffer.from('Content-Type: multipart/mixed; boundary="----=_Part_1";\r\n\r\n')) !== null);
+  // Quoted-param-name trick inside a nested part header and malformed Content-Disposition also fail closed.
+  for (const badHdr of [
+    'Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: application/pdf; a"; x"=y\r\n\r\nhi\r\n--B--\r\n',
+    'Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\nContent-Disposition: "attachment"\r\n\r\nhi\r\n--B--\r\n',
+    'Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\nContent-Disposition:\r\n\r\nhi\r\n--B--\r\n',
+  ]) {
+    const b = Buffer.from(badHdr, 'latin1');
+    assert.equal(await parseLargeInboundMime({ prefix: b, sizeBytes: b.length, readRange: readFrom(b) }), null, badHdr);
+  }
   const hugeHtml = Buffer.concat([Buffer.from('From: a@example.invalid\r\nContent-Type: multipart/mixed; boundary=h\r\n\r\n--h\r\nContent-Type: text/html\r\n\r\n'), Buffer.alloc(7 * 1024 * 1024, 0x61), Buffer.from('\r\n--h--\r\n')]);
   assert.equal(await parseLargeInboundMime({ prefix: hugeHtml.slice(0, 64 * 1024), sizeBytes: hugeHtml.length, readRange: readFrom(hugeHtml) }), null);
   const unclosed = Buffer.concat([Buffer.from('From: a@example.invalid\r\nContent-Type: multipart/mixed; boundary=u\r\n\r\n--u\r\nContent-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n'), Buffer.alloc(7 * 1024 * 1024, 65)]);
@@ -2707,22 +2733,52 @@ test('inbound MIME: streaming attachment lifter parses > 6 MiB mail with PostalM
     }
   }
 
-  // 8. Scan deadline cancels stream and returns null; lease.released mid-scan and pre-parse cancels and returns null.
-  let deadlineCancelled = false;
-  const dlRes = await scanLargeMime({
-    prefix: nearBoundary.subarray(0, 64),
-    sizeBytes: nearBoundary.length,
-    options: { maxScanMs: 1 },
-    readRange: async (off, len) => {
-      await new Promise(r => setTimeout(r, 10));
-      return new ReadableStream<Uint8Array>({
-        start(ctl) { ctl.enqueue(nearBoundary.subarray(off, off + len)); },
-        cancel() { deadlineCancelled = true; },
+  // APPEND mode (hashLifted: false) also rejects a lifted non-boundary-ended raw leaf ending in bare CR at EOF.
+  {
+    const rawCr = Buffer.from(`Content-Type: application/octet-stream\r\n\r\n${liftedPad}\r`);
+    const sc = createMimeLiftScanner({ hashLifted: false, requireLiftableRoot: true });
+    assert.equal(sc.push(rawCr), true);
+    assert.equal(sc.finish(), null);
+  }
+
+  // 8. Scan deadline (deterministic clock) and deterministic work budgets (frozen clock, as in workerd) cancel and return null.
+  {
+    const origNow = Date.now;
+    let fakeNow = 1_000_000;
+    Date.now = () => fakeNow;
+    try {
+      let deadlineCancelled = false;
+      const dlRes = await scanLargeMime({
+        prefix: nearBoundary.subarray(0, 64),
+        sizeBytes: nearBoundary.length,
+        options: { maxScanMs: 100 },
+        readRange: async (off, len) => {
+          fakeNow += 200;
+          return new ReadableStream<Uint8Array>({
+            start(ctl) { ctl.enqueue(nearBoundary.subarray(off, off + len)); },
+            cancel() { deadlineCancelled = true; },
+          });
+        },
       });
-    },
-  });
-  assert.equal(dlRes, null);
-  assert.equal(deadlineCancelled, true);
+      assert.equal(dlRes, null);
+      assert.equal(deadlineCancelled, true);
+
+      // Frozen clock: '--\n' candidate bomb, '-\n' line bomb, and boundarySteps bomb all abort deterministically.
+      const bombHdr = Buffer.from('Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: application/octet-stream\r\n\r\n');
+      const runBomb = (unit: string, opts: Parameters<typeof createMimeLiftScanner>[0] = {}) => {
+        const sc = createMimeLiftScanner({ hashLifted: false, requireLiftableRoot: true, ...opts });
+        sc.push(bombHdr);
+        const blk = Buffer.from(unit.repeat(Math.floor(65536 / unit.length)), 'latin1');
+        for (let i = 0; i < 160 && !sc.aborted; i++) sc.push(blk);
+        return sc.aborted && sc.finish() === null;
+      };
+      assert.equal(runBomb('--\n'), true, 'boundary candidate budget');
+      assert.equal(runBomb('-\n'), true, 'line budget');
+      assert.equal(runBomb(`--B${' '.repeat(120)}X\r\n`, { maxBoundarySteps: 50_000 }), true, 'boundary step budget');
+    } finally {
+      Date.now = origNow;
+    }
+  }
 
   let reclaimCancelled = false;
   const reclaimRes = await parseLargeInboundMime({
@@ -2793,6 +2849,47 @@ test('inbound MIME: streaming attachment lifter parses > 6 MiB mail with PostalM
     await assert.rejects(drain(stalled), { name: 'TimeoutError' });
     assert.equal(stalledCancelled, true);
     assert.equal(stalledAborted, true);
+  }
+  // Persistent totalMs timer closes the S3 body even under downstream backpressure (no active pull()).
+  {
+    let bpCancelled = false, bpAborted = false, pulls = 0;
+    const bpS3 = {
+      send: async (_cmd: any, opts?: { abortSignal?: AbortSignal }) => {
+        opts?.abortSignal?.addEventListener('abort', () => { bpAborted = true; });
+        return {
+          ContentRange: 'bytes 0-99/100',
+          Body: { transformToWebStream: () => new ReadableStream<Uint8Array>({
+            pull(ctl) { pulls++; ctl.enqueue(new Uint8Array(10)); },
+            cancel() { bpCancelled = true; },
+          }, { highWaterMark: 1 }) },
+        };
+      },
+    } as unknown as InstanceType<typeof S3Client>;
+    const bp = await readWorkspaceRawRange(bpS3, 'b', 'k', { size: 100, etag: '"e"' }, 0, 100, { idleMs: 5_000, totalMs: 40 });
+    // Wait until the persistent lifetime timer fires without pulling from bp.
+    const waitStart = Date.now();
+    while ((!bpCancelled || !bpAborted) && Date.now() - waitStart < 2_000) await new Promise(r => setTimeout(r, 15));
+    assert.equal(bpCancelled, true, 'upstream cancelled under backpressure');
+    assert.equal(bpAborted, true, 'abortSignal fired under backpressure');
+    assert.ok(pulls >= 1 && pulls <= 3);
+    await assert.rejects(drain(bp), { name: 'TimeoutError' });
+  }
+  // decodeLiftedStream aborts when signal fires or onProgress throws (lease reclaim).
+  {
+    const ac = new AbortController();
+    let srcCancelled = false;
+    const slowSrc = new ReadableStream<Uint8Array>({ pull() { return new Promise(() => {}); }, cancel() { srcCancelled = true; } });
+    const dec = decodeLiftedStream(slowSrc, liftedPdf, { signal: ac.signal });
+    const reason = new Error('lease reclaimed');
+    ac.abort(reason);
+    await assert.rejects(drain(dec), /lease reclaimed/);
+    assert.equal(srcCancelled, true);
+    let captured: Error | null = null;
+    await assert.rejects(drain(decodeLiftedStream(streamOf(big.subarray(liftedPdf.bodyStart, liftedPdf.bodyEnd), 65536), liftedPdf, {
+      onProgress: () => { throw new Error('reclaimed mid-chunk'); },
+      onError: e => { captured = e; },
+    })), /reclaimed mid-chunk/);
+    assert.match(captured!.message, /reclaimed mid-chunk/);
   }
   {
     let putCancelled = false;

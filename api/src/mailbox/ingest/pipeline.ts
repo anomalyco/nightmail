@@ -599,6 +599,7 @@ export async function parseLargeInboundMime(input: {
     scanned.skeleton = new Uint8Array(0);
     const mail = await runInMemoryScope(held, () => parseInboundMime(skeleton!), () => lease.touch());
     skeleton = null;
+    if (lease.released) return fallback('memory');
     if (!mail) return fallback('structure');
     const lifted = matchLiftedAttachments(mail, scanned.lifted, scanned.nonce, MAX_ATTACHMENTS);
     if (!lifted) return fallback('structure');
@@ -860,13 +861,15 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead,attem
   const rawMs=performance.now()-started,{sizeBytes,large:isLarge}=copied;
   let raw:Uint8Array=copied.bytes;
   const removed=head.size-sizeBytes;
-  const readRange=async(offset:number,length:number):Promise<ReadableStream<Uint8Array>>=>{
+  const readRange=async(offset:number,length:number,signal?:AbortSignal):Promise<ReadableStream<Uint8Array>>=>{
+    if(signal?.aborted)throw signal.reason??new DOMException('Aborted','AbortError');
     if(store.r2){
       const stream=await store.objects.get(store.rawKey,{offset,length});
       if(!stream)throw new Error('Missing mail object range');
+      if(signal?.aborted){const err=signal.reason??new DOMException('Aborted','AbortError');await stream.cancel(err).catch(()=>{});throw err;}
       return stream;
     }
-    return readWorkspaceRawRange(s3,receipt.bucket,sourceKey,head,offset+removed,length);
+    return readWorkspaceRawRange(s3,receipt.bucket,sourceKey,head,offset+removed,length,signal?{signal}:undefined);
   };
   let largeParsed:LargeParsedMime|null=null;
   let email:Email|null;
@@ -896,8 +899,15 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead,attem
   let body = extractParsedBody(email, isLarge ? null : raw, skipAttachments, largeParsed?.index);
   if (largeParsed && email) { email.text = undefined; email.html = undefined; }
   const parts = skipAttachments ? [] : email?.attachments ?? [];
-  const attemptedKeys: string[] = [];
+  const leaseReclaimed = () => new ApiError(503, 'ISOLATE_MEMORY_BUSY', 'Upload memory lease was reclaimed.', undefined, true);
   const uploadParts = async (uploadLease?: MemoryLease) => {
+    const uploadAbort = new AbortController();
+    let activeStream: ReadableStream<Uint8Array> | null = null;
+    uploadLease?.onReclaim(() => {
+      const err = leaseReclaimed();
+      uploadAbort.abort(err);
+      if (activeStream && !activeStream.locked) void activeStream.cancel(err).catch(() => {});
+    });
     // Stable on retry. Reopening a processed receipt strictly grows its envelope, so a
     // cleanup already tagging the old batch can never touch the newly published keys.
     const batch=parts.length ? await digest(JSON.stringify([messageRowId,receipt.createdAt,receipt.recipients,...(store.r2?[store.bucket]:[])])) : null;
@@ -905,23 +915,30 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead,attem
     const keys=ids.map(id=>store.fileKey(batch!,id));
     if(keys.length)await runtime.db.execute(sql`INSERT INTO mail_candidate_uploads(batch,workspace_id,ses_message_id,bucket,region,message_id,keys) VALUES(${batch},${workspaceId},${sesMessageId},${store.bucket},${receipt.region},${messageRowId},ARRAY(SELECT jsonb_array_elements_text(${JSON.stringify(keys)}::jsonb))) ON CONFLICT(batch) DO UPDATE SET check_at=now()+interval '1 hour'`);
     for (const [index, part] of parts.entries()) {
-      if (uploadLease?.released) throw new ApiError(503, 'ISOLATE_MEMORY_BUSY', 'Upload memory lease was reclaimed.', undefined, true);
+      if (uploadLease?.released) throw leaseReclaimed();
       uploadLease?.touch();
       const key = keys[index]!;
       const contentType = /^[\w.+-]+\/[\w.+-]+$/.test(part.mimeType) ? part.mimeType : 'application/octet-stream';
       const lifted = largeParsed?.lifted[index] ?? null;
       let attSize: number, sha256: string, payload: Parameters<typeof store.objects.put>[1], decodeError: Error | null = null;
       if (lifted) {
-        payload = lifted.decodedSize === 0
-          ? new Uint8Array(0)
-          : {
-              stream: decodeLiftedStream(await readRange(lifted.bodyStart, lifted.bodyEnd - lifted.bodyStart), lifted, {
-                onProgress: () => uploadLease?.touch(),
-                onError: err => { decodeError ??= err; },
-              }),
-              length: lifted.decodedSize,
-              sha256: lifted.sha256,
-            };
+        if (lifted.decodedSize === 0) {
+          payload = new Uint8Array(0);
+        } else {
+          const source = await readRange(lifted.bodyStart, lifted.bodyEnd - lifted.bodyStart, uploadLease ? uploadAbort.signal : undefined);
+          if (uploadLease?.released) {
+            const err = leaseReclaimed();
+            await source.cancel(err).catch(() => {});
+            throw err;
+          }
+          const stream = decodeLiftedStream(source, lifted, {
+            signal: uploadLease ? uploadAbort.signal : undefined,
+            onProgress: () => { if (uploadLease?.released) throw leaseReclaimed(); uploadLease?.touch(); },
+            onError: err => { decodeError ??= err; },
+          });
+          activeStream = stream;
+          payload = { stream, length: lifted.decodedSize, sha256: lifted.sha256 };
+        }
         attSize = lifted.decodedSize;
         sha256 = lifted.sha256;
       } else {
@@ -931,13 +948,17 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead,attem
         sha256 = hex(await crypto.subtle.digest('SHA-256', bytes));
         if (largeParsed) part.content = new ArrayBuffer(0);
       }
-      attemptedKeys.push(key);
       try {
         await store.objects.put(key, payload, contentType);
       } catch (putError) {
         if (!(payload instanceof Uint8Array) && !payload.stream.locked) await payload.stream.cancel(putError).catch(() => {});
+        if (uploadLease?.released) throw leaseReclaimed();
         throw decodeError ?? putError;
+      } finally {
+        activeStream = null;
       }
+      // Never accept a parsed message whose upload lease was reclaimed while put() was in flight.
+      if (uploadLease?.released) throw leaseReclaimed();
       attachments.push({ id: ids[index]!, workspaceId, messageId: messageRowId, filename: (part.filename ?? `attachment-${index + 1}`).slice(0, 255), contentType, sizeBytes: attSize, contentId: normalizeMessageId(part.contentId), disposition: part.disposition === 'inline' || part.related ? 'inline' as const : 'attachment' as const, sha256, bucket: store.bucket, storageKey: key });
     }
   };
@@ -958,8 +979,8 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead,attem
     const rangeFallback = !!largeParsed && shouldFallbackRange(error, attempts);
     if (largeParsed && (isMemoryBusy(error) || rangeFallback)) {
       log(rangeFallback ? 'warn' : 'info', { code: 'MAILBOX_LARGE_MIME_UNPARSED', reason: rangeFallback ? 'integrity' : 'memory', workspaceId, sizeBytes });
-      // R2 deletes partial uploads immediately; S3 roles lack delete and rely on mail_candidate_uploads recorded above.
-      if (attemptedKeys.length && store.r2) await store.objects.delete(attemptedKeys).catch(() => {});
+      // Keys are deterministic across retries, so never delete eagerly here (a stale attempt could delete a newer
+      // retry's published objects); mail_candidate_uploads (staging.ts cleanCandidates) reclaims unreferenced R2/S3 keys.
       attachments.length = 0; email = null; largeParsed = null; skipAttachments = false; body = extractParsedBody(null, null);
     } else {
       const mapped = rewritten(error, p.notAfter);

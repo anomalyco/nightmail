@@ -1,4 +1,4 @@
-import type { S3Client } from '@aws-sdk/client-s3';
+import type { GetObjectCommandOutput, S3Client } from '@aws-sdk/client-s3';
 import type { MailObjects } from './objects.js';
 import {mailKindTag} from '../core/resource-tags.js';
 import { ApiError, lazyModule } from '../core/errors.js';
@@ -112,38 +112,78 @@ async function cancelS3Body(body: unknown) {
  *  cancelling the body on an invalid Content-Range and enforcing idle/total read timeouts after headers arrive. */
 export async function readWorkspaceRawRange(
   client: S3Client, bucket: string, source: string, head: RawObjectHead, start: number, length: number,
-  timeouts?: { idleMs?: number; totalMs?: number },
+  options?: { idleMs?: number; totalMs?: number; signal?: AbortSignal },
 ): Promise<ReadableStream<Uint8Array>> {
   const end = start + length;
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(length) || start < 0 || length <= 0 || end > head.size) {
     throw new MailRangeError('Invalid S3 range');
   }
+  const external = options?.signal;
+  const abortReason = () => external?.reason ?? new DOMException('Aborted', 'AbortError');
+  if (external?.aborted) throw abortReason();
   const { GetObjectCommand } = await loadS3Commands();
   const ac = new AbortController();
-  const object = await client.send(new GetObjectCommand({
-    Bucket: bucket, Key: source, IfMatch: head.etag,
-    ...(head.notAfter && { IfUnmodifiedSince: head.notAfter }),
-    ResponseContentEncoding: 'identity',
-    Range: `bytes=${start}-${end - 1}`,
-  }), { abortSignal: ac.signal });
+  const onSendAbort = () => ac.abort(abortReason());
+  external?.addEventListener('abort', onSendAbort, { once: true });
+  let object: GetObjectCommandOutput;
+  try {
+    object = await client.send(new GetObjectCommand({
+      Bucket: bucket, Key: source, IfMatch: head.etag,
+      ...(head.notAfter && { IfUnmodifiedSince: head.notAfter }),
+      ResponseContentEncoding: 'identity',
+      Range: `bytes=${start}-${end - 1}`,
+    }), { abortSignal: ac.signal });
+  } finally {
+    external?.removeEventListener('abort', onSendAbort);
+  }
+  if (external?.aborted) {
+    await cancelS3Body(object.Body);
+    ac.abort(abortReason());
+    throw abortReason();
+  }
   if (!object.Body || object.ContentRange !== `bytes ${start}-${end - 1}/${head.size}`) {
     await cancelS3Body(object.Body);
     ac.abort();
     throw new MailRangeError('Expected a bounded S3 range response');
   }
   const reader = (object.Body.transformToWebStream() as ReadableStream<Uint8Array>).getReader();
-  const idleMs = timeouts?.idleMs ?? RANGE_IDLE_MS, totalMs = timeouts?.totalMs ?? RANGE_TOTAL_MS;
+  const idleMs = options?.idleMs ?? RANGE_IDLE_MS, totalMs = options?.totalMs ?? RANGE_TOTAL_MS;
   const deadline = Date.now() + totalMs;
   let closed = false;
+  let totalTimer: ReturnType<typeof setTimeout> | undefined;
+  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const timeoutError = () => Object.assign(new Error('S3 range read timed out'), { name: 'TimeoutError' });
+  const onStreamAbort = () => failStream(abortReason());
+  const clearLifetime = () => {
+    if (totalTimer !== undefined) { clearTimeout(totalTimer); totalTimer = undefined; }
+    external?.removeEventListener('abort', onStreamAbort);
+  };
   const stop = async (reason?: unknown) => {
     if (closed) return;
     closed = true;
+    clearLifetime();
     ac.abort(reason);
     await reader.cancel(reason).catch(() => {});
     try { reader.releaseLock(); } catch { /* already released */ }
   };
-  const timeoutError = () => Object.assign(new Error('S3 range read timed out'), { name: 'TimeoutError' });
+  const failStream = (err: unknown) => {
+    if (closed) return;
+    const c = controller;
+    void stop(err);
+    if (c) { try { c.error(err); } catch { /* stream already closed or errored */ } }
+  };
   return new ReadableStream<Uint8Array>({
+    start(ctl) {
+      controller = ctl;
+      // Persistent total-lifetime timer (never reset/cleared between pulls) so downstream backpressure cannot keep
+      // the S3 response body open past totalMs.
+      totalTimer = setTimeout(() => failStream(timeoutError()), Math.max(0, totalMs));
+      (totalTimer as unknown as { unref?: () => void }).unref?.();
+      if (external) {
+        if (external.aborted) failStream(abortReason());
+        else external.addEventListener('abort', onStreamAbort, { once: true });
+      }
+    },
     async pull(ctl) {
       if (closed) return;
       const waitMs = Math.min(idleMs, deadline - Date.now());
@@ -153,21 +193,22 @@ export async function readWorkspaceRawRange(
         try { ctl.error(err); } catch { /* stream already cancelled */ }
         return;
       }
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
       const readPromise = reader.read();
-      // Avoid an unhandled rejection if the timeout wins and reader.cancel() rejects the pending read.
+      // Avoid an unhandled rejection if a timeout/abort wins and reader.cancel() rejects the pending read.
       readPromise.catch(() => {});
       try {
         const result = await Promise.race([
           readPromise,
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(timeoutError()), waitMs);
-            (timer as unknown as { unref?: () => void }).unref?.();
+            idleTimer = setTimeout(() => reject(timeoutError()), waitMs);
+            (idleTimer as unknown as { unref?: () => void }).unref?.();
           }),
         ]);
         if (closed) return;
         if (result.done) {
           closed = true;
+          clearLifetime();
           try { reader.releaseLock(); } catch { /* already released */ }
           ctl.close();
         } else {
@@ -178,7 +219,7 @@ export async function readWorkspaceRawRange(
         await stop(err);
         if (!wasClosed) { try { ctl.error(err); } catch { /* stream already cancelled */ } }
       } finally {
-        if (timer !== undefined) clearTimeout(timer);
+        if (idleTimer !== undefined) clearTimeout(idleTimer);
       }
     },
     cancel: reason => stop(reason),
