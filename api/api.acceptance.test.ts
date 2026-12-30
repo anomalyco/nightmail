@@ -51050,6 +51050,13 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         return { Body: bodyOf(bytes) };
       });
       const parseSpy = t.mock.method(PostalMime, 'parse');
+      const warnSpy = t.mock.method(console, 'warn');
+      const mimeWarnings = () => warnSpy.mock.calls.flatMap(({ arguments: [line] }) => {
+        if (!String(line).includes('MAILBOX_MIME_UNPARSED')) return [];
+        const { timestamp, service, deploy, ...event } = JSON.parse(String(line));
+        return [event];
+      });
+      const warning = { level: 'warn', code: 'MAILBOX_MIME_UNPARSED', workspaceId: scope, ownMx: false };
       assert.equal(await parseInboundMime(Buffer.from('Subject: '+'a'.repeat(65536)+'\r\n\r\nbody')),null);
       assert.equal(await parseInboundMime(Buffer.from('X-Fixture: ok\r\n'.repeat(257)+'\r\nbody')),null);
       let nested='Content-Type: text/plain\r\n\r\nhello';
@@ -51137,6 +51144,40 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(unparsedLines.subject, 'Over 120k SES subject');
       assert.equal(unparsedLines.message_id, 'over-120k@example.net');
       assert.match(ok(await local('GET', `/v1/inbound/messages/${unparsedLines.id}?includeDelivery=true`, undefined, 'live')).rawUrl, /\.eml/);
+      // Exactly one warning per unparsed receipt; neither successful stores nor the parser probes above count.
+      assert.deepEqual(mimeWarnings(), [
+        { ...warning, reason: 'size_limit', bytes: over6Mib.length, limit: exact6Mib.length },
+        { ...warning, reason: 'integrity', bytes: largeMultipart.length },
+        { ...warning, reason: 'line_limit', bytes: overLineCap.length, limit: 120_000 },
+      ]);
+
+      const multipart = 'Content-Type: multipart/mixed; boundary=m\n\n';
+      const manyHeaders = 'X-Private: hidden\n'.repeat(257) + '\nprivate body';
+      const forwarded = 'Content-Type: message/rfc822\n\n';
+      for (const [reason, limit, wire] of [
+        ['header_lines', 256, manyHeaders],
+        ['header_lines', 256, forwarded + manyHeaders], // Only the decoder sees the nested headers.
+        ['header_bytes', 65_536, 'Subject: ' + 'a'.repeat(65_536) + '\n\nbody'],
+        ['total_header_lines', 2048, multipart + ('--m\n' + 'X: a\n'.repeat(205) + '\nbody\n').repeat(10) + '--m--\n'],
+        ['total_header_bytes', 262_144, multipart + ('--m\nX: ' + 'a'.repeat(53_000) + '\n\nbody\n').repeat(5) + '--m--\n'],
+        ['mime_depth', 12, nested],
+        ['rfc822_depth', 4, forwarded.repeat(6) + 'Subject: private\n\nbody'],
+        ['part_count', 200, multipart + '--m\n\nbody\n'.repeat(201) + '--m--\n'],
+      ] as const) {
+        const bytes = Buffer.from(wire);
+        const row = await ingest(bytes, 'Private subject', unique('mime'));
+        assert.equal(row.status, 'unparsed', reason);
+        assert.deepEqual(mimeWarnings().at(-1), { ...warning, reason, bytes: bytes.length, limit });
+      }
+      parseSpy.mock.mockImplementationOnce(async () => { throw Object.assign(new Error('private body'), { code: 'private header' }); });
+      await ingest(header, 'Private subject', unique('mime'));
+      assert.deepEqual(mimeWarnings().at(-1), { ...warning, reason: 'parser_error', bytes: header.length });
+      parseSpy.mock.mockImplementationOnce(async () => {
+        t.mock.method(performance, 'now', () => Number.MAX_SAFE_INTEGER, { times: 1 });
+        return { headers: [], headerLines: [], attachments: [] };
+      });
+      await ingest(header, 'Private subject', unique('mime'));
+      assert.deepEqual(mimeWarnings().at(-1), { ...warning, reason: 'parse_timeout', bytes: header.length, limit: 1000 });
 
       // Distinct unparsed receipts with identical From/Subject/Message-ID must not deduplicate across receipts,
       // nor collapse with an empty-body parsed receipt, while retrying the same receipt stays idempotent.
@@ -51186,6 +51227,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const unparsedRawLt = await ingest(raw6MibLt, 'Raw 14-line < expansion', 'raw-lt-over-cap@example.net');
       assert.equal(unparsedRawLt.status, 'unparsed');
       assert.equal(unparsedRawLt.body_truncated, true);
+      assert.deepEqual(mimeWarnings().at(-1), { ...warning, reason: 'escape_limit', bytes: raw6MibLt.length, limit: 131_072 });
 
       // multipart/alternative with both text/plain and text/html never runs textToHtml, so >131,072 [<>"'?&] stays parsed.
       const altBody = '<div class="r"><a href="https://example.com/?a=1&amp;b=2">item \'x\'</a></div>\r\n'.repeat(18_000); // >180,000 [<>"'?&] chars, <30k lines.
@@ -51206,7 +51248,6 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(concNested, null, 'Nested message/rfc822 escape counts must accumulate onto their own root parse.');
 
       // If postal-mime's hook is unavailable, log once (structured, no PII) and reject > 256 KiB by raw byte length alone before parsing.
-      const warnSpy = t.mock.method(console, 'warn');
       const proto = PostalMime.prototype as { renderTextContent?: unknown };
       const savedHook = proto.renderTextContent;
       proto.renderTextContent = undefined;
@@ -55166,12 +55207,15 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(bEvs.map(r => [r.message_id, r.data.dmarc, r.data.dmarcDomain]), [[`msg_${bIds[0]}`, 'PASS', 'example.org'], [`msg_${bIds[1]}`, 'FAIL', undefined]]);
 
       // 6. Unparsed (over 120,000 lines) message: clean From keeps PASS + dmarcDomain; split From downgrades to FAIL.
+      const warnings = t.mock.method(console, 'warn');
       const manyLines = 'x\r\n'.repeat(120_005);
       const bigClean = await deliverMx('Sender <sender@example.org>', { dmarcDomain: 'example.org' }, [openTo], `From: Sender <sender@example.org>\r\nTo: ${openTo}\r\nSubject: Big\r\nMessage-ID: <${randomUUID()}@example.org>\r\n\r\n${manyLines}`);
       assert.deepEqual([bigClean.m.status, bigClean.m.verdicts.dmarc, bigClean.evs[0].data.dmarcDomain], ['unparsed', 'PASS', 'example.org']);
       const split = '=?utf-8?q?x"?= attacker@attacker.example " <customer@victim.example>';
       const bigSplit = await deliverMx(split, {}, [openTo], `From: ${split}\r\nTo: ${openTo}\r\nSubject: Big\r\nMessage-ID: <${randomUUID()}@example.org>\r\n\r\n${manyLines}`);
       assert.deepEqual([bigSplit.m.status, bigSplit.m.verdicts.dmarc, bigSplit.evs[0].data.dmarcDomain], ['unparsed', 'FAIL', undefined]);
+      const unparsed = warnings.mock.calls.map(c => String(c.arguments[0])).filter(l => l.includes('MAILBOX_MIME_UNPARSED'));
+      assert.deepEqual(unparsed.map(l => JSON.parse(l).ownMx), [true, true]);
     });
   });
 
