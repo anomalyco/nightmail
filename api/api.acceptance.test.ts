@@ -3726,6 +3726,46 @@ test('rules: compiler diagnostics, linear regex, plain scores and atomic step/ou
   const dts=ritualTypings({endpoints:[{name:'billing',type:'slack',status:'ready'},{name:'support-hook',type:'webhook',status:'ready'}],inboxes:['support'],lists:['vip']});assert.match(dts,/billing\(message: \{ text: string \}\): void/);assert.match(dts,/"support-hook"\(payload\?: Record<string, unknown>\): void/);assert.match(dts,/deliver\(key: "support"\)/);assert.match(dts,/has\(list: "vip", value: string\)/);assert.match(dts,/declare function decisions</);assert.match(dts,/@deprecated The earlier name for decisions\(\)[^\n]*\ndeclare function omens</);
   for(const r of [runRitual(ir,{subject:'news',text:'x'.repeat(65537)},{},{}),runRitual(ir,{subject:'news',text:'hi'},{},{},{},2)]){assert.ok(r.error);assert.deepEqual(r.intents,[])}
 });
+test('forward eligibility: check every loop, reply and bounce marker, independently of the automated flag', async () => {
+  const { forwardEligibility } = await import('./src/mailbox/ingest/pipeline.js');
+  const mail = { status: 'received', spam: false, automated: true, fromAddress: 'reports@example.org', verdicts: { virus: 'PASS', dmarc: 'PASS' } };
+  const notification = { key: 'auto-submitted', value: '(report) Auto-Generated; owner=sender' };
+  assert.equal(forwardEligibility(mail, [notification, { key: 'x-auto-response-suppress', value: 'All' }]), true);
+  for (const value of ['no', ' (notice) Auto-Notified; owner-email="list@example.org"; token="a;b" (ok)', 'auto-generated (a (b))'])
+    assert.equal(forwardEligibility(mail, [{ key: 'Auto-Submitted', value }]), true, value);
+  for (const value of ['', ' \t', '(comment)', '; owner=me', '"no"', 'n(comment)o', 'no (unfinished', 'no; invalid',
+    'auto-generated; owner=', 'no; token="unfinished', 'no; owner=me extra', 'no, auto-replied', '=?UTF-8?Q?no?='])
+    assert.equal(forwardEligibility(mail, [notification, { key: 'Auto-Submitted', value }]), false, value);
+  assert.equal(forwardEligibility(mail, [
+    { key: 'Return-Path', value: '(sender) <list@example.org>' },
+    { key: 'Content-Type', value: 'multipart/report; report-type=feedback-report; boundary="x;report-type=delivery-status"' },
+  ]), true);
+  for (const [key, value] of [
+    ['X-Nightmail-Loop', ''], ['x-bane-loop', 'other'], ['x-opensend-loop', 'legacy'],
+    ['X-Autoreply', ''], ['X-Autorespond', '\t'], ['X-Failed-Recipients', ''], ['x-failed-recipients', 'user@example.org'],
+    ['return-path', '<>'], ['Return-Path', '\t(server (nested)) <> (bounce) '],
+    ['x-autoreply', 'yes'], ['x-autorespond', 'yes'], ['auto-submitted', 'auto-replied (vacation)'],
+    ['auto-submitted', '=?UTF-8?B?YXV0by1yZXBsaWVk?='], ['auto-submitted', 'unknown'],
+    ['precedence', 'auto_reply'], ['precedence', 'Auto-Reply; param=value'], ['precedence', 'junk'],
+    ['content-type', 'multipart/report; report-type="delivery-status"; boundary=dsn'],
+    ['content-type', 'multipart/report; report-type=disposition-notification (receipt)'],
+    ['content-type', 'multipart/report; report-type=global-delivery-status'],
+    ['Content-Type', 'Multipart/Report; REPORT-TYPE="Global-Disposition-Notification"'],
+    ['content-type', 'multipart/report; report-type=other; REPORT-TYPE=Delivery-Status'],
+    ['content-type', 'multipart/report; report-type=disposition-notification; report-type=other'],
+    ['content-type', 'message/delivery-status'], ['content-type', 'Message/Global-Delivery-Status; charset=utf-8'],
+    ['content-type', 'message/disposition-notification'], ['content-type', 'message/global-disposition-notification'],
+  ] as const) assert.equal(forwardEligibility(mail, [notification, { key, value }]), false, `${key}: ${value}`);
+  for (const fromAddress of ['MAILER-DAEMON@example.org', 'postmaster@example.org', 'mailer-daemon', 'POSTMASTER'])
+    assert.equal(forwardEligibility({ ...mail, fromAddress }, [notification]), false, fromAddress);
+  for (const patch of [{ status: 'unparsed' }, { spam: true }, { verdicts: {} }, { verdicts: { virus: 'FAIL' } }])
+    assert.equal(forwardEligibility({ ...mail, ...patch }, [notification]), false);
+  for (const [key, max] of [['Received', 24], ['x-test', 199]] as const) {
+    const headers = Array(max).fill({ key, value: 'example' });
+    assert.equal(forwardEligibility(mail, headers), true);
+    assert.equal(forwardEligibility(mail, [...headers, headers[0]]), false);
+  }
+});
 test('forwards and the DMARC preset: by default an unevaluated DMARC check stops only our own MX from forwarding, and the shared preset junks only a failure',async()=>{
   // Forwarding is decided at ingest for mail from either source, from these verdicts, and again when a forward is sent.
   // GRAY (no policy, or one that asks for nothing), no verdict at all and an SES check that wasn't evaluated are
@@ -3734,7 +3774,7 @@ test('forwards and the DMARC preset: by default an unevaluated DMARC check stops
   const ses='0100018c4f2b7a1e-1f2e3d4c-5b6a-7980-a1b2-c3d4e5f60718-000000',mx='mx-01JD7Z3K4M5N6P7Q8R9S0T1V2W';
   const clean={status:'received',automated:false,spam:false,verdicts:{spf:'PASS',dkim:'PASS',dmarc:'PASS',spam:'PASS',virus:'PASS'}};
   for(const [receipt,processingFailed] of [[ses,true],[mx,false]] as const){
-    const forwards=(dmarc:string|undefined)=>forwardEligibility({...clean,sesMessageId:receipt,verdicts:{...clean.verdicts,dmarc}},['from','subject']);
+    const forwards=(dmarc:string|undefined)=>forwardEligibility({...clean,sesMessageId:receipt,verdicts:{...clean.verdicts,dmarc}},[]);
     assert.deepEqual(['PASS','GRAY','NONE',undefined,'FAIL','PROCESSING_FAILED'].map(forwards),[true,true,true,true,false,processingFailed],receipt);
   }
   // The one switch: our own mail server's mail only (the default), or all receiving. The source is the receipt's ID.
@@ -40289,10 +40329,10 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.deepEqual(over.delivery, { status: 'pending', last_error: 'FORWARD_LIMIT' });
       assert.equal((await db.query('SELECT count(*)::int AS n FROM mail_forward_once WHERE workspace_id=$1 AND message_id=$2', [wid, over.mid])).rows[0].n, 0);
 
-      // 5. Loop headers (X-Nightmail-Loop / Auto-Submitted) are still never forwarded.
-      const clean = { spam: false, status: 'received', automated: false, verdicts: { virus: 'PASS', dmarc: 'PASS' }, sesMessageId: 'ses-ok' };
-      assert.equal(forwardEligibility(clean, ['from', 'subject', 'x-nightmail-loop']), false);
-      assert.equal(forwardEligibility({ ...clean, automated: true }, ['from', 'subject', 'auto-submitted']), false);
+      // 5. The loop token and automatic replies are still refused.
+      const clean = { spam: false, status: 'received', verdicts: { virus: 'PASS', dmarc: 'PASS' }, sesMessageId: 'ses-ok' };
+      assert.equal(forwardEligibility(clean, [{ key: 'x-nightmail-loop', value: 'v1.1.fixture' }]), false);
+      assert.equal(forwardEligibility(clean, [{ key: 'auto-submitted', value: 'auto-replied' }]), false);
       const blocked = await deliver(boxHook, ops.address, 'loop-blocked', false);
       assert.deepEqual(blocked.delivery, { status: 'failed', last_error: 'FORWARD_BLOCKED' });
     });
@@ -44277,6 +44317,22 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
     assert.equal(sharedFormatRefusal({mime:'x'},policy(config,fresh))?.code,'SEALED_MAIL_UNAVAILABLE');
     assert.equal(sharedFormatRefusal({mime:'x'},policy(config,trusted)),undefined);
     assert.equal(sharedFormatRefusal({raw:'x',mime:'x'},policy(config,{...fresh,shared:false})),undefined);
+    // Inbound checks use the original sender. A rewrite for forwarding never opts into outbound checks on its own.
+    const forward = { ...fresh, source: 'forward', probation: true };
+    const skipped = { shared: true, hosted: true, trusted: false, rules: null, screened: false, required: false };
+    assert.deepEqual(policy(config, forward), skipped);
+    assert.equal(sharedFormatRefusal({ raw: 'opaque' }, policy(config, forward))?.code, 'SHARED_RAW_UNSUPPORTED');
+    assert.equal(sharedFormatRefusal({ mime: 'opaque' }, policy(config, forward))?.code, 'SEALED_MAIL_UNAVAILABLE');
+    assert.deepEqual(policy(config, { ...forward, screen: true }), skipped, 'older queued forward');
+    assert.deepEqual(policy(config, { ...forward, screen: true }, { classifierMode: 'bypass_hosted' }), skipped);
+    assert.deepEqual(policy(config, { ...trusted, source: 'forward', from: 'a@ws.built.invalid' }), skipped);
+    assert.deepEqual(policy(config, forward, { classifierMode: 'enforce' }), { ...skipped, screened: true, required: true });
+    assert.deepEqual(policy(config, forward, { classifierMode: 'flag' }), { ...skipped, screened: true });
+    assert.deepEqual(policy(config, forward, { contentRules: 'enforce' }), { ...skipped, rules: 'probation' });
+    assert.deepEqual(policy(config, forward, { contentRules: 'standard_only' }), { ...skipped, rules: 'standard' });
+    for (const source of ['relay', 'api', 'smtp', 'campaign']) {
+      assert.deepEqual(policy(config, { ...forward, source }), { ...skipped, rules: 'probation', screened: true, required: true }, source);
+    }
     // Split local contentRules from external classifierMode.
     assert.deepEqual(policy(config,{...fresh,probation:true,screen:true},{classifierMode:'bypass_hosted'}),{shared:true,hosted:true,trusted:false,rules:'probation',screened:true,required:false});
     assert.deepEqual(policy(config,{...fresh,probation:true},{classifierMode:'bypass_hosted'}),{shared:true,hosted:true,trusted:false,rules:'probation',screened:false,required:false});
@@ -45435,8 +45491,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         [{ type: 'email.rejected', eid: spam.id, code: 'CONTENT_REJECTED_SPAM' }]);
 
       // No classifier configured is not an outage: required Hosted mail is a retryable 503 with Retry-After, nothing queued,
-      // and an explicitly requested screen is refused the same way. (An inbound forward waits held instead: its delivery job
-      // has a finite retry budget.)
+      // and an explicitly requested screen is refused the same way.
       runtime.config.screen = undefined;
       const unconfigured = await campaign('Missing classifier', '<p>Hello {{first_name}}</p>', [{ first_name: 'Eva' }]);
       for (const action of ['send', 'schedule', 'test']) {
@@ -45490,40 +45545,86 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.ok(!/Private fixture|news@outage-hold|user@example|jevf-fixture-key/.test(JSON.stringify(logs.filter(l => l.code === 'CONTENT_SCREEN_CALL' || l.code === 'HELD_SCREEN_SWEEP'))));
     }));
   });
-  test('hosted screen: an inbound forward with no classifier is queued held, not refused, and the sweep sends it once JevF answers', async t => {
+  test('hosted screen: a forward uses its inbound checks unless an operator opts the copy into outbound screening', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => t.test('classifier', async t => {
-      const acct = '112223330046', { wid, delivered } = await hostedScreenFixture(t, runtime, db, acct, 'forward.invalid');
-      const { lockSendScope } = await import('./src/sending/scope.js'), { queueMailboxEmail } = await import('./src/sending/front-door.js');
+      const acct = '112223330046', { wid, delivered, screened } = await hostedScreenFixture(t, runtime, db, acct, 'forward.invalid');
+      const { lockSendScope } = await import('./src/sending/scope.js'), { mayRunAcceptPolicy, queueMailboxEmail } = await import('./src/sending/front-door.js');
       const { screenHeldMail } = await import('./src/sending/held-screen.js'), { runDispatcher } = await import('./src/sending/dispatcher.js'), { initialGate } = await import('./src/sending/quota.js');
-      const screen = runtime.config.screen; runtime.config.screen = undefined;
-      // The real mailbox send a forward's rule makes: its own key, the forwarded body and loop header, screen: true.
-      const pass = async (text: string, keyId = 'forward:fixture') => {
-        const send = (held: Parameters<typeof queueMailboxEmail>[2], prescreen?: Parameters<typeof queueMailboxEmail>[6]) => queueMailboxEmail(runtime, runtime.db, held, { workspaceId: wid, keyId, permissions: ['send'], domains: [] }, {
+      const { screensMailboxSend } = await import('./src/mailbox/send.js');
+      const { loadRuntimeOverrides, screenPolicyOverrides, seedRuntimeOverrides, setRuntimeOverride } = await import('./src/operator/overrides.js');
+      const actor = { workspaceId: wid, keyId: 'forward:fixture', permissions: ['send' as const], domains: [] };
+      const pass = async (text: string, keyId = actor.keyId, html?: string, mime?: string) => {
+        const send = (held: Parameters<typeof queueMailboxEmail>[2], prescreen?: Parameters<typeof queueMailboxEmail>[6]) => queueMailboxEmail(runtime, runtime.db, held, { ...actor, keyId }, {
           from: 'forwarder@forward.invalid', fromName: 'Sender via forwarder', to: ['reader@example.net'], cc: [], bcc: [], replyTo: [], region: REGION,
-          subject: 'Fwd: Receipt', text, attachments: [], headers: [{ Name: 'X-Nightmail-Loop', Value: 'v1.1.fixture' }], screen: true,
+          subject: 'Fwd: Receipt', text, html, mime, attachments: [], headers: [{ Name: 'X-Nightmail-Loop', Value: 'v1.1.fixture' }],
         }, null, prescreen);
-        const verdicts = new Map(); // Asked before the locks, as every mailbox send is.
-        if (runtime.config.screen) await send('none', { verdicts, collect: true });
+        const verdicts = new Map();
+        if (await screensMailboxSend(runtime, false, { ...actor, keyId })) await send('none', { verdicts, collect: true });
         return send(await lockSendScope(runtime.db, wid), { verdicts });
       };
-      const queued = await pass('Forwarded body');
+      const base = { expiresAtMs: Date.now() + 300_000, version: 1 };
+      const broad: import('./src/operator/overrides.js').CachedOverride[] = [
+        { ...base, id: 'global', key: 'screen.classifier', value: 'flag', scope: null },
+        { ...base, id: 'standard', key: 'screen.content_rules', value: 'standard_only', scope: null },
+        { ...base, id: 'workspace', key: 'screen.classifier', value: 'enforce', scope: { workspaceId: wid } },
+        { ...base, id: 'rules', key: 'screen.content_rules', value: 'enforce', scope: { workspaceId: wid } },
+      ];
+      const policy = (source: string) => screenPolicyOverrides(runtime, wid, source);
+      for (const count of [2, 4]) {
+        seedRuntimeOverrides(runtime, broad.slice(0, count));
+        assert.deepEqual(policy('forward'), {});
+        assert.equal(await screensMailboxSend(runtime, false, actor), false);
+        assert.equal(mayRunAcceptPolicy(runtime, [{ kind: 'transactional' }], undefined, 'forward'), false);
+      }
+      seedRuntimeOverrides(runtime, [...broad,
+        { ...base, id: 'forward', key: 'screen.classifier', value: 'flag', scope: { source: 'forward' } },
+        { ...base, id: 'forward_rules', key: 'screen.content_rules', value: 'standard_only', scope: { source: 'forward' } },
+      ]);
+      assert.deepEqual(policy('forward'), { classifierMode: 'flag', classifierOverrideId: 'forward', contentRules: 'standard_only' });
+      assert.deepEqual(policy('api'), { classifierMode: 'enforce', classifierOverrideId: 'workspace', contentRules: 'enforce' });
+      seedRuntimeOverrides(runtime, [
+        { ...base, id: 'bypass', key: 'screen.classifier', value: 'bypass_all', scope: null },
+        { ...base, id: 'off', key: 'screen.content_rules', value: 'off', scope: { workspaceId: wid } },
+      ]);
+      assert.deepEqual(policy('forward'), { classifierMode: 'bypass_all', classifierOverrideId: 'bypass', contentRules: 'off' });
+
+      // A forward is structured today. Even without screening, an opaque snapshot must reach sharedFormatRefusal.
+      seedRuntimeOverrides(runtime, broad);
+      assert.equal(mayRunAcceptPolicy(runtime, [{ snapshot: { kind: 'transactional', raw: 'opaque' } }], policy('forward'), 'forward'), true);
+      await assert.rejects(pass('Signed message', actor.keyId, undefined, 'opaque'), { code: 'SEALED_MAIL_UNAVAILABLE' });
+      const image = '<img src="cid:report" width="600" height="400">';
+      const screen = runtime.config.screen; runtime.config.screen = undefined;
+      assert.equal(await screensMailboxSend(runtime, false, actor), false);
+      const queued = await pass('Forwarded body', actor.keyId, image);
       // Dispatch rechecks the forward's confirmed endpoint and the original inbound message at claim time.
       await db.query("INSERT INTO mailbox_webhooks(id,workspace_id,type,key,encrypted_target,event_types,verified) VALUES('fixture',$1,'forward','fixture','synthetic-target','[]',true)", [wid]);
       await db.query("INSERT INTO mail_threads(id,workspace_id) VALUES('forward-thread',$1)", [wid]);
       await db.query(`INSERT INTO mail_messages(id,workspace_id,thread_id,direction,verdicts) VALUES('forward-original',$1,'forward-thread','inbound','{"dmarc":"PASS"}')`, [wid]);
       await db.query("INSERT INTO mail_forward_once(workspace_id,message_id,endpoint,email_id) VALUES($1,'forward-original','fixture',$2)", [wid, queued.emailId]);
-      const row = async () => (await db.query('SELECT screened,status FROM sending_emails WHERE id=$1', [queued.emailId])).rows[0];
-      assert.deepEqual(await row(), { screened: false, status: 'queued' }, 'A forward waits held rather than spending its delivery retries.');
-      const dispatch = () => runDispatcher(runtime, { region: REGION, accountId: acct, gate: initialGate(), lanes: 1 });
-      assert.equal((await dispatch()).sent, 0);
-      assert.equal(delivered.has('reader@example.net'), false);
+      const row = async (id: string) => (await db.query(`SELECT screened,status,snapshot->'screenVerdict' AS verdict FROM sending_emails WHERE id=$1`, [id])).rows[0];
+      const ready = { screened: true, status: 'queued', verdict: null };
+      assert.deepEqual(await row(queued.emailId), ready, 'ready for dispatch even without a classifier');
+      assert.equal((await runDispatcher(runtime, { region: REGION, accountId: acct, gate: initialGate(), lanes: 1 })).sent, 1);
+      assert.equal(delivered.get('reader@example.net')?.html, image);
       runtime.config.screen = screen;
+      const legacy = await pass('SampleMarker prize inside.');
+      assert.deepEqual(await row(legacy.emailId), ready);
+      assert.deepEqual(await row((await pass('x'.repeat(70_000))).emailId), ready, 'the classifier size limit does not apply');
+      await db.query(`UPDATE sending_emails SET screened=false,snapshot=snapshot||'{"screen":true}' WHERE id=$1`, [legacy.emailId]);
       assert.equal((await screenHeldMail(runtime)).passed, 1);
-      assert.equal((await dispatch()).sent, 1);
-      assert.equal(delivered.has('reader@example.net'), true);
-      assert.equal((await row()).screened, true);
+      assert.deepEqual(await row(legacy.emailId), ready, 'a pre-deploy hold clears without a classifier verdict');
+      assert.deepEqual(screened, []);
 
-      // Someone else wrote a forward: spam in one is refused, held or not, and neither verdict is the workspace's standing.
+      const override = async (key: 'screen.classifier' | 'screen.content_rules') => {
+        await setRuntimeOverride(runtime.db, { key, value: 'enforce', scope: { workspaceId: wid, source: 'forward' }, minutes: 5, reason: 'Forward fixture' }, 'fixture');
+        await loadRuntimeOverrides(runtime, { force: true });
+      };
+      await override('screen.content_rules');
+      assert.equal(await screensMailboxSend(runtime, false, actor), false);
+      await assert.rejects(pass('Image', actor.keyId, image), { code: 'CONTENT_IMAGE_ONLY' });
+      await override('screen.classifier');
+      assert.equal(await screensMailboxSend(runtime, false, actor), true);
+      // Even an operator-requested verdict on a forward never counts against the workspace.
       const counted = async () => (await db.query('SELECT coalesce(sum(screened),0)::int AS screened,coalesce(sum(rejected),0)::int AS rejected FROM hosted_screen_hourly WHERE workspace_id=$1', [wid])).rows[0];
       const refused = (keyId?: string) => assert.rejects(pass('SampleMarker prize inside.', keyId), (e: Json) => e.code === 'CONTENT_REJECTED_SPAM');
       runtime.config.screen = undefined;
@@ -53610,14 +53711,18 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       for (const [id, direction, status, automated, spam, verdicts, hs] of shapes)
         await admin.query(`INSERT INTO mail_messages(id,workspace_id,thread_id,direction,status,automated,spam,subject,verdicts,headers) VALUES($1,'contract-332','thr',$2,$3,$4,$5,'shape',$6::jsonb,$7::jsonb)`,
           [id, direction, status, automated, spam, JSON.stringify(verdicts), JSON.stringify(hs)]);
-      // The read #347 shipped (sendToEndpoint, then storedForwardEligibility for a message without forwardEligible), on
-      // each stored row: its answer, or that it threw.
-      const { forwardEligibility } = await import('./src/mailbox/ingest/pipeline.js');
+      // Freeze the historical read here: migration 332 predates value-aware forwarding.
+      const blocked = new Set(['x-nightmail-loop', 'x-bane-loop', 'x-opensend-loop', 'auto-submitted', 'x-autoreply', 'x-autorespond', 'list-id', 'precedence']);
       type Stored = { id: string; direction: string; status: string; automated: boolean; spam: boolean; verdicts: any; headers: any };
       const shipped = (m: Stored): { value: unknown } | 'threw' => {
         try {
           let eligible = m.verdicts.forwardEligible;
-          if (eligible === undefined) eligible = m.verdicts.forwardSafe !== false && forwardEligibility(m, m.headers.map((h: { name: string }) => h.name.toLowerCase()));
+          if (eligible === undefined) {
+            if (m.verdicts.forwardSafe === false) return { value: false };
+            const names: string[] = m.headers.map((h: { name: string }) => h.name.toLowerCase());
+            eligible = m.status === 'received' && !m.automated && !m.spam && m.verdicts.virus === 'PASS' && m.verdicts.dmarc !== 'FAIL'
+              && names.length < 200 && !names.some(name => blocked.has(name)) && names.filter(name => name === 'received').length < 25;
+          }
           return { value: eligible };
         } catch { return 'threw'; }
       };
@@ -61232,10 +61337,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const {mailboxEventJobs}=await import('./src/mailbox/events.js');
         const hookId=(await db.query("SELECT id AS hook_id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='team' AND type='forward' AND verified",[wid])).rows[0].hook_id;
         const hops=(n:number)=>'Received: from relay.example.org by mx.example.org\r\n'.repeat(n);
-        // [message, extra headers, forwardable]: the strictest of the three earlier checks (ingest, the stored-column
-        // fallback and the send transaction), so nothing is forwarded that one of them refused.
-        const cases=[['fwd-old','',true],['fwd-old-loop','X-Bane-Loop: v1.1.synthetic\r\n',false],['fwd-new-loop','X-Nightmail-Loop: v1.1.synthetic\r\n',false],
-          ['fwd-list','List-Id: <spring.example.net>\r\n',false],['fwd-precedence','Precedence: first-class\r\n',false],['fwd-hops-24',hops(24),true],['fwd-hops-25',hops(25),false],['fwd-was-refused','',true]] as const;
+        // [message, extra headers, eligible at ingest today, eligible after the historical backfill below]
+        const cases=[
+          ['fwd-old','',true,true],['fwd-old-loop','X-Bane-Loop: v1.1.synthetic\r\n',false,false],['fwd-new-loop','X-Nightmail-Loop: v1.1.synthetic\r\n',false,false],
+          ['fwd-list','List-Id: <spring.example.net>\r\n',true,false],['fwd-precedence','Precedence: first-class\r\n',true,false],
+          ['fwd-hops-24',hops(24),true,true],['fwd-hops-25',hops(25),false,false],['fwd-was-refused','',true,false]
+        ] as const;
         const verdicts=async():Promise<Record<string,Json>>=>(await db.query('SELECT ses_message_id AS mid,verdicts FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=ANY($2)',[wid,cases.map(c=>c[0])])).rows
           .reduce((all:Record<string,Json>,row:Json)=>({...all,[row.mid]:row.verdicts}),{});
         for(const [mid,extra] of cases){raw.set(mid,Buffer.from(`From: Agent <a@example.org>\r\n${extra}Subject: Test ${mid}\r\nMessage-ID: <${mid}@example.org>\r\n\r\nHello`));await submit(mid,['late@receive.example'],'Mail');await run('mailbox.ingest',{sesMessageId:mid});await expandFixtureOutbox(runtime,wid);}
@@ -61251,7 +61358,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const before=await verdicts(),page=await readFile(new URL('./migrations/332_forward_eligible_only.sql',import.meta.url),'utf8');
         const migrate=async()=>{let cursor='';for(;;){const next=(await db.query(page,[cursor])).rows[0].cursor;if(next===null)return;assert.notEqual(next,cursor);cursor=next;}};
         await migrate();const once=await verdicts();await migrate();assert.deepEqual(await verdicts(),once);
-        assert.deepEqual(Object.fromEntries(Object.entries(once).map(([mid,v])=>[mid,v.forwardEligible])),Object.fromEntries(cases.map(([mid,,ok])=>[mid,ok&&mid!=='fwd-was-refused'])));
+        assert.deepEqual(Object.fromEntries(Object.entries(once).map(([mid,v])=>[mid,v.forwardEligible])),Object.fromEntries(cases.map(([mid,,,ok])=>[mid,ok])));
         const others=(v:Json)=>Object.fromEntries(Object.entries(v).filter(([key])=>key!=='forwardSafe'&&key!=='forwardEligible'));
         for(const [mid,v] of Object.entries(once)) assert.deepEqual(others(v),others(before[mid]),mid);
         assert.ok(Object.values(once).every(v=>!('forwardSafe' in v)),'No forwardSafe is left.');
@@ -61259,8 +61366,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await db.query("UPDATE mail_messages SET verdicts=verdicts-'forwardEligible' WHERE workspace_id=$1 AND ses_message_id='fwd-old'",[wid]);
         await call('PUT','/v1/rules',{rituals:[{key:'forward',source:'export default function route(email,ctx){endpoints.team() }'}],attachments:[{ritual:'forward',target:box.id}]});
         try{
-          for(const [mid,,ok] of cases){
-            const [status,error]=ok&&mid!=='fwd-was-refused'&&mid!=='fwd-old'?['delivered',null]:['failed','FORWARD_BLOCKED'];
+          for(const [mid,,,ok] of cases){
+            const [status,error]=ok&&mid!=='fwd-old'?['delivered',null]:['failed','FORWARD_BLOCKED'];
             await submit(mid,['late@receive.example',box.address],'Mail');await run('mailbox.ingest',{sesMessageId:mid});await expandFixtureOutbox(runtime,wid);
             const m=(await db.query('SELECT id FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];
             const d=(await db.query("SELECT id FROM mailbox_webhook_deliveries WHERE webhook_id=$1 AND payload->>'messageId'=$2",[hookId,m.id])).rows[0];
@@ -61486,6 +61593,31 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.match(error(await local('PUT','/v1/rules',{rituals:[{key:'forward-nope',source:'export default function route(email,ctx){endpoints.nope() }'}],attachments:[{ritual:'forward-nope',target:box.id}]}),422).message,/declined or stopped/);
         }finally{await call('PUT','/v1/rules',{});}
       });
+      await t.test('forwards: newsletters and notifications reach a confirmed recipient without changing the automated flag',async()=>{
+        const hookId=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='whole'",[wid])).rows[0].id as string;
+        for(const [mid,extra,automated,eligible] of [
+          ['fwd-news','List-Id: <news.example.org>\r\nPrecedence: bulk',true,true],
+          ['fwd-digest','Precedence: list',true,true],
+          ['fwd-human','Auto-Submitted: (human) NO; owner=me',false,true],
+          ['fwd-report','Auto-Submitted:\r\n Auto-Generated; owner=sender',true,true],
+          ['fwd-notice','Auto-Submitted: auto-notified',true,true],
+          ['fwd-vacation','Auto-Submitted: no\r\nAuto-Submitted: auto-replied',false,false],
+          ['fwd-empty','Auto-Submitted:',false,false],
+          ['fwd-comment','Auto-Submitted: (unknown)',false,false],
+          ['fwd-invalid','Auto-Submitted: no; invalid',false,false],
+          ['fwd-blank-reply','X-AutoReply:',false,false],
+          ['fwd-blank-response','X-Autorespond:',false,false],
+          ['fwd-failed','X-Failed-Recipients:',false,false],
+          ['fwd-bounce','Auto-Submitted: auto-generated\r\nReturn-Path: (bounce) <>',true,false],
+          ['fwd-mdn','Content-Type: Message/Disposition-Notification',false,false],
+          ['fwd-dsn','Content-Type: multipart/report; report-type=other; REPORT-TYPE=Delivery-Status; boundary="b"',false,false],
+          ['fwd-return','Precedence: bulk\r\nX-OpenSend-Loop: v1.1.other',true,false],
+        ] as const){
+          const m=await receive(mid,['whole@receive.example'],`From: Agent <a@example.org>\r\n${extra}\r\nSubject: ${mid}\r\nMessage-ID: <${mid}@example.org>\r\n\r\nHello`);
+          assert.deepEqual([m.automated,m.verdicts.forwardEligible],[automated,eligible],mid);
+          assert.deepEqual(await forwardDelivery(hookId,m.id),{status:eligible?'delivered':'failed',last_error:eligible?null:'FORWARD_BLOCKED',routed:true},mid);
+        }
+      });
       await t.test('forwards: a forward that comes back (A forwards to B, B forwards to A) is never forwarded again',async()=>{
         assert.ok(forwarded.mime,'The whole-message forward ran first.');
         const hookId=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='whole'",[wid])).rows[0].id as string;
@@ -61574,15 +61706,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const hookId=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='whole'",[wid])).rows[0].id as string;
         await route('screened@receive.example',['forward:whole'],'screened');
         const png=Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001','hex');
-        const parts=[['photo.png','image/png',png],['page.html','text/html',Buffer.from('<html><body>login</body></html>')],['fake.pdf','application/pdf',Buffer.from('not a pdf')]] as const;
+        const parts=[['photo.png','image/png',png],['page.html','text/html',Buffer.from('<html><body>login</body></html>')],['fake.pdf','application/pdf',Buffer.from('not a pdf')],['tool.exe','application/octet-stream',Buffer.from('MZ')]] as const;
         const mime=['From: Ana Sender <ana@example.org>','To: screened@receive.example','Subject: Screened files','Message-ID: <fwd-screened@example.org>','MIME-Version: 1.0','Content-Type: multipart/mixed; boundary="m"','',
-          '--m','Content-Type: text/plain; charset=utf-8','','Three files.',...parts.flatMap(([name,type,body])=>['--m',`Content-Type: ${type}`,'Content-Transfer-Encoding: base64',`Content-Disposition: attachment; filename="${name}"`,'',body.toString('base64')]),'--m--',''].join('\r\n');
-        const m=await receive('fwd-screened',['screened@receive.example'],mime);assert.equal(m.attachment_count,3);
+          '--m','Content-Type: text/html; charset=utf-8','','<p>Four files.</p><script>alert(1)</script>',...parts.flatMap(([name,type,body])=>['--m',`Content-Type: ${type}`,'Content-Transfer-Encoding: base64',`Content-Disposition: attachment; filename="${name}"`,'',body.toString('base64')]),'--m--',''].join('\r\n');
+        const m=await receive('fwd-screened',['screened@receive.example'],mime);assert.equal(m.attachment_count,4);
         const prior=runtime.config.hostedScreen;runtime.config.hostedScreen=true;
         try{assert.deepEqual(await forwardDelivery(hookId,m.id),{status:'delivered',last_error:null,routed:true});}finally{runtime.config.hostedScreen=prior;}
-        const sent=(await db.query("SELECT id,text FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Screened files'",[wid])).rows[0];
+        const sent=(await db.query("SELECT id,text,html FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Screened files'",[wid])).rows[0];
+        assert.match(sent.html,/<p>Four files\.<\/p>/);assert.doesNotMatch(sent.html,/<script|alert\(/i);
         assert.deepEqual((await db.query('SELECT filename,content_type FROM mail_attachments WHERE message_id=$1',[sent.id])).rows,[{filename:'photo.png',content_type:'image/png'}]);
-        assert.deepEqual(/Not attached: (.+) \(over the 100-file/.exec(sent.text)![1]!.split(', ').sort(),['fake.pdf','page.html']);
+        assert.deepEqual(/Not attached: (.+) \(over the 100-file/.exec(sent.text)![1]!.split(', ').sort(),['fake.pdf','page.html','tool.exe']);
       });
       // Reply through forwards (src/mailbox/relay/). Off for every workspace until an operator turns it on; then a forward's
       // own switch turns on when its recipient's reply to a test copy passes the sender check. Every received message below

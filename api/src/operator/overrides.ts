@@ -413,10 +413,14 @@ export function clearRuntimeOverridesCache(runtime?: OverrideRuntime) {
 function matchOverride(rows: CachedOverride[], key: OverrideKey, ctx?: { workspaceId?: string; source?: string }): CachedOverride | undefined {
   let best: CachedOverride | undefined, bestScore = -1;
   for (const row of rows) {
-    if (row.key !== key) continue;
+    if (row.key !== key || (row.scope && 'partition' in row.scope)) continue;
+    // Relaxing ordinary outbound mail must never opt a forward into screening. Filter before ranking:
+    // a workspace-wide row would otherwise outrank a source-only forward override.
+    if (ctx?.source === 'forward' && row.scope?.source !== 'forward' &&
+      ((key === 'screen.classifier' && (row.value === 'enforce' || row.value === 'flag')) ||
+       (key === 'screen.content_rules' && (row.value === 'enforce' || row.value === 'standard_only')))) continue;
     let score = 0;
     if (row.scope) {
-      if ('partition' in row.scope) continue;
       if (row.scope.workspaceId) {
         if (row.scope.workspaceId !== ctx?.workspaceId) continue;
         score += 2;

@@ -274,10 +274,11 @@ export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachm
   let mail = leased.mail;
   if (mail.simulated && !isSimulatedSes(runtime)) throw new ApiError(409, 'SES_MODE_CHANGED', 'This message was queued for simulated delivery. Submit it again to send through SES.');
   if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime);
+  const source = mail.campaignId ? 'campaign' : screenSourceOf(mail.actorKeyId, mail.snapshot);
   const policy = resolveHostedContentPolicy(runtime.config, {
-    shared: !!leased.owner.tenantName, poolTier: leased.owner.poolTier, legacyNames: leased.owner.legacyNames,
+    source, shared: !!leased.owner.tenantName, poolTier: leased.owner.poolTier, legacyNames: leased.owner.legacyNames,
     from: mail.from, probation: !!leased.owner.probation, simulated: isSimulatedSes(runtime), kind: mail.snapshot.kind, screen: mail.snapshot.screen,
-  }, screenPolicyOverrides(runtime, mail.workspaceId, mail.campaignId ? 'campaign' : screenSourceOf(mail.actorKeyId, mail.snapshot)));
+  }, screenPolicyOverrides(runtime, mail.workspaceId, source));
   // Mail queued before screen-at-accept (migration 459), or by an older isolate during the rollout, has no verdict. It never
   // goes out unscreened: it leaves the mail room's queue (screened = false) for the screen sweep.
   if (policy.screened) {

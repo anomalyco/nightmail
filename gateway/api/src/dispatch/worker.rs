@@ -3691,6 +3691,7 @@ fn prepare_row(
     let policy: HostedContentPolicy = overrides::resolve_hosted_content_policy(
         &context.policy_config,
         &PolicyInput {
+            source,
             shared: true,
             pool_tier: owner.pool_tier.as_deref(),
             legacy_names: owner.legacy_names,
@@ -5400,6 +5401,43 @@ mod tests {
         let mut changed = snapshot();
         changed[key] = value;
         changed
+    }
+
+    #[test]
+    fn a_forward_without_an_outbound_verdict_can_reach_the_claim() {
+        let partition = partition();
+        let mut ctx = context(&partition);
+        let mut mail = snapshot_with("screenVerdict", Value::Null);
+        let forward = |queue: &mut QueueRow, meta: &mut Hydrated| {
+            queue.actor_key_id = "forward:fixture".to_owned();
+            meta.probation = true;
+        };
+        let prepared = sent(prepare_with(&ctx, &mail, forward));
+        assert_eq!(prepared.claim_input["actor_key_id"], "forward:fixture");
+        mail["screen"] = json!(true);
+        sent(prepare_with(&ctx, &mail, forward));
+        assert!(matches!(
+            prepare_with(&ctx, &mail, |queue, _| queue.actor_key_id =
+                "relay:fixture".to_owned()),
+            Verdict::HoldUnscreened
+        ));
+
+        let rows = [overrides::CachedOverride {
+            id: "override_fixture".into(),
+            key: overrides::OverrideKey::ScreenClassifier,
+            value: overrides::OverrideValue::Classifier(overrides::ClassifierMode::Enforce),
+            scope: Some(overrides::OverrideScope {
+                source: Some("forward".into()),
+                workspace_id: None,
+            }),
+            expires_at_ms: i64::MAX,
+            version: 1,
+        }];
+        ctx.override_rows = &rows;
+        assert!(matches!(
+            prepare_with(&ctx, &mail, forward),
+            Verdict::HoldUnscreened
+        ));
     }
 
     #[test]

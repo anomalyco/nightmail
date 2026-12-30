@@ -160,6 +160,7 @@ pub(crate) struct PolicyConfig<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PolicyInput<'a> {
+    pub(crate) source: &'a str,
     pub(crate) shared: bool,
     pub(crate) pool_tier: Option<&'a str>,
     pub(crate) legacy_names: Option<bool>,
@@ -709,6 +710,20 @@ fn match_override<'r>(
         if row.key != key {
             continue;
         }
+        // A broad relaxation must not opt forwards into screening. Exclude it before a
+        // workspace-wide row can outrank a source-only forward override.
+        if source == Some("forward")
+            && row.scope.as_ref().and_then(|s| s.source.as_deref()) != Some("forward")
+            && matches!(
+                row.value,
+                OverrideValue::Classifier(ClassifierMode::Enforce | ClassifierMode::Flag)
+                    | OverrideValue::ContentRules(
+                        ContentRulesMode::Enforce | ContentRulesMode::StandardOnly
+                    )
+            )
+        {
+            continue;
+        }
         let mut score = 0_u8;
         if let Some(scope) = &row.scope {
             if let Some(wanted) = scope.workspace_id.as_deref().filter(|id| !id.is_empty()) {
@@ -817,6 +832,17 @@ pub(crate) fn hosted_content_rules_active(
     }
 }
 
+/// `classifierModeFor` (mime.ts): ingest checked the original sender. Only a positive override
+/// screens a forward again, including older queued copies that still carry `screen: true`.
+pub(crate) fn classifier_mode_for(source: &str, mode: Option<ClassifierMode>) -> ClassifierMode {
+    if source == "forward" && !matches!(mode, Some(ClassifierMode::Enforce | ClassifierMode::Flag))
+    {
+        ClassifierMode::BypassAll
+    } else {
+        mode.unwrap_or_default()
+    }
+}
+
 /// `resolveHostedContentPolicy` (mime.ts): the local content rules (`rules`) answer to `screen.content_rules` alone,
 /// and the classifier (`screened`, `required`) to `screen.classifier` alone.
 pub(crate) fn resolve_hosted_content_policy(
@@ -834,7 +860,7 @@ pub(crate) fn resolve_hosted_content_policy(
     let rules_enabled = match overrides.content_rules {
         Some(ContentRulesMode::Off) => false,
         Some(ContentRulesMode::Enforce | ContentRulesMode::StandardOnly) => input.shared,
-        None => hosted,
+        None => hosted && input.source != "forward",
     };
     let rules = if input.simulated || !rules_enabled || trusted {
         None
@@ -845,7 +871,7 @@ pub(crate) fn resolve_hosted_content_policy(
     } else {
         Some(ContentRules::Standard)
     };
-    let mode = overrides.classifier_mode.unwrap_or_default();
+    let mode = classifier_mode_for(input.source, overrides.classifier_mode);
     let explicit = input.screen && input.kind == "transactional";
     let screened = !input.simulated
         && match mode {
@@ -1353,6 +1379,68 @@ mod tests {
             match_override(&empty, OverrideKey::ScreenClassifier, None, None)
                 .map(|row| row.id.clone()),
             named("empty")
+        );
+    }
+
+    #[test]
+    fn only_rows_naming_forwards_can_enable_their_outbound_checks() {
+        use ClassifierMode::{BypassAll, Enforce, Flag};
+        use OverrideValue::ContentRules;
+        let workspace = Some((Some("ws_1"), None));
+        let forward = Some((None, Some("forward")));
+        let rows = [
+            classifier("global", Flag, None),
+            entry(
+                "standard",
+                ContentRules(ContentRulesMode::StandardOnly),
+                None,
+                FAR,
+            ),
+            classifier("workspace", Enforce, workspace),
+            entry(
+                "rules",
+                ContentRules(ContentRulesMode::Enforce),
+                workspace,
+                FAR,
+            ),
+            classifier("forward", Flag, forward),
+            entry(
+                "forward_rules",
+                ContentRules(ContentRulesMode::StandardOnly),
+                forward,
+                FAR,
+            ),
+        ];
+        let policy = |rows: &[CachedOverride], source| {
+            screen_policy_overrides_from(rows, Some("ws_1"), Some(source))
+        };
+        for count in [2, 4] {
+            assert_eq!(
+                policy(&rows[..count], "forward"),
+                ScreenPolicyOverrides::default()
+            );
+        }
+        assert_eq!(policy(&rows, "api").classifier_mode, Some(Enforce));
+        assert_eq!(
+            policy(&rows, "api").content_rules,
+            Some(ContentRulesMode::Enforce)
+        );
+        assert_eq!(
+            policy(&rows, "forward"),
+            ScreenPolicyOverrides {
+                classifier_mode: Some(Flag),
+                content_rules: Some(ContentRulesMode::StandardOnly),
+                classifier_override_id: Some("forward".into()),
+            }
+        );
+        let bypass = [
+            classifier("bypass", BypassAll, None),
+            entry("off", ContentRules(ContentRulesMode::Off), workspace, FAR),
+        ];
+        assert_eq!(policy(&bypass, "forward").classifier_mode, Some(BypassAll));
+        assert_eq!(
+            policy(&bypass, "forward").content_rules,
+            Some(ContentRulesMode::Off)
         );
     }
 
@@ -1952,6 +2040,7 @@ mod tests {
 
     /// A new sender on shared sending: no tier, not on probation.
     const MAIL: PolicyInput<'static> = PolicyInput {
+        source: "api",
         shared: true,
         pool_tier: None,
         legacy_names: None,
@@ -2000,6 +2089,63 @@ mod tests {
             rules,
             screened,
             required,
+        }
+    }
+
+    #[test]
+    fn forwards_only_apply_the_outbound_checks_an_operator_enables() {
+        let forward = PolicyInput {
+            source: "forward",
+            probation: true,
+            ..MAIL
+        };
+        let skipped = outcome(true, false, None, false, false);
+        assert_eq!(policy(HOSTED, forward, None, None), skipped);
+        assert_eq!(
+            shared_format_refusal(true, false, &skipped).unwrap().code,
+            "SHARED_RAW_UNSUPPORTED"
+        );
+        assert_eq!(
+            shared_format_refusal(false, true, &skipped).unwrap().code,
+            "SEALED_MAIL_UNAVAILABLE"
+        );
+        let legacy = PolicyInput {
+            screen: true,
+            ..forward
+        };
+        assert_eq!(policy(HOSTED, legacy, None, None), skipped);
+        assert_eq!(
+            policy(HOSTED, legacy, Some(ClassifierMode::BypassHosted), None),
+            skipped
+        );
+        let builtin = PolicyInput {
+            source: "forward",
+            from: "sender@ws.nightmail.app",
+            ..TRUSTED
+        };
+        assert_eq!(policy(HOSTED, builtin, None, None), skipped);
+        assert_eq!(
+            policy(HOSTED, forward, Some(ClassifierMode::Enforce), None),
+            outcome(true, false, None, true, true)
+        );
+        assert_eq!(
+            policy(HOSTED, forward, Some(ClassifierMode::Flag), None),
+            outcome(true, false, None, true, false)
+        );
+        assert_eq!(
+            policy(HOSTED, forward, None, Some(ContentRulesMode::Enforce)),
+            outcome(true, false, PROBATION, false, false)
+        );
+        assert_eq!(
+            policy(HOSTED, builtin, None, Some(ContentRulesMode::StandardOnly)),
+            outcome(true, false, STANDARD, false, false)
+        );
+        for source in ["relay", "api", "smtp", "campaign"] {
+            let mail = PolicyInput { source, ..forward };
+            assert_eq!(
+                policy(HOSTED, mail, None, None),
+                outcome(true, false, PROBATION, true, true)
+            );
         }
     }
 

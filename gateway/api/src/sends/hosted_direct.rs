@@ -2605,6 +2605,7 @@ impl Task<'_> {
 }
 
 struct ScreenPlan<'a> {
+    source: &'a str,
     ovr: &'a ScreenPolicyOverrides,
     routes: &'a [Route],
     /// The workspace is still on probation (`pre.probation !== null`).
@@ -2628,6 +2629,7 @@ fn lay_out<'a>(
             return Err(Reply::failure(html_screen::timeout_failure()));
         }
         let input = PolicyInput {
+            source: plan.source,
             shared: route.shared,
             pool_tier: route.pool_tier.as_deref(),
             legacy_names: route.legacy_names,
@@ -2799,6 +2801,7 @@ async fn lay_out_bounded<'a>(
     let mut first_format_refusal: Option<Failure> = None;
     for (index, (mail, route)) in items.iter().zip(plan.routes).enumerate() {
         let input = PolicyInput {
+            source: plan.source,
             shared: route.shared,
             pool_tier: route.pool_tier.as_deref(),
             legacy_names: route.legacy_names,
@@ -4210,6 +4213,7 @@ impl Run<'_> {
         // nothing), and passing through now would charge the key twice.
         let routes = routes(&pre.decision, items.len()).ok_or_else(unreadable)?;
         let plan = ScreenPlan {
+            source: overrides::screen_source_of(Some(&self.caller.key_id), false),
             ovr,
             routes: &routes,
             probation: pre.probation,
@@ -4699,6 +4703,7 @@ impl Shadow<'_> {
         };
         let ids = vec![String::new(); items.len()];
         let plan = ScreenPlan {
+            source,
             ovr: &ovr,
             routes: &routes,
             probation: dry.probation,
@@ -5647,6 +5652,7 @@ mod tests {
         html_mail.text = None;
         html_mail.html = Some("<!doctype html><script>x()</script><p>Hello world</p>".to_owned());
         let prob_plan = ScreenPlan {
+            source: "api",
             ovr: &ovr,
             routes: &routes,
             probation: true,
@@ -5668,6 +5674,7 @@ mod tests {
                 .to_owned(),
         );
         let std_plan = ScreenPlan {
+            source: "api",
             ovr: &ovr,
             routes: &routes,
             probation: false,
