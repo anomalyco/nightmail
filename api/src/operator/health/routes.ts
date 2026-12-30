@@ -487,7 +487,7 @@ function directMailQuery(config: Pick<Runtime['config'], 'multiTenant' | 'liveEn
       SELECT q.workspace_id,sp.sponsor,
         coalesce(pc.kind='byo',false) AS is_byo,
         CASE WHEN pc.kind='byo' AND jsonb_typeof(pc.health->'issues')='array' THEN pc.health->'issues' ELSE '[]'::jsonb END AS byo_issues,
-        coalesce(pc.paused_at IS NOT NULL OR (pc.id IS NOT NULL AND pc.state<>'ready') OR sh.hold='pause',false) AS paused,
+        coalesce(pc.paused_at IS NOT NULL OR (pc.id IS NOT NULL AND pc.state<>'ready') OR sh.hold='pause' OR EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id=q.workspace_id),false) AS paused,
         CASE WHEN q.has_held_stream AND pc.paused_at IS NULL AND (pc.id IS NULL OR pc.state='ready')
           THEN coalesce(sh.hold IS NOT NULL OR (pc.kind='shared' AND (pc.marketing_held_at IS NOT NULL OR coalesce(ss.marketing_hold,false) OR ss.step IN ('restrict','pause')) AND hosted_marketing_held(q.workspace_id)),false)
           ELSE false END AS marketing_held,

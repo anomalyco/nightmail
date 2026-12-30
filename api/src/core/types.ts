@@ -329,7 +329,9 @@ export type AppEnv = { Bindings: Runtime; Variables: { actor: Actor; boundedBody
    *  (counters.ts countProbe), logged only when it fails, and then without a request ID. */
   probe?: 'config' | 'probe';
   /** Who a protocol handler authenticated (MCP authenticates inside its route), for the request log line. */
-  principal?: { type: string; workspace?: string }; support?: SupportScope } };
+  principal?: { type: string; workspace?: string }; support?: SupportScope;
+  /** Deferred sliding dashboard session refresh, executed by app.ts only once the final response is < 400. */
+  pendingSessionRefresh?: () => Promise<void> } };
 export type App = OpenAPIHono<AppEnv>;
 export type Ctx = Context<AppEnv>;
 /** Who sent a request: its ID, and the client's address and user agent as the entry point (server.ts, worker.ts) set them. */

@@ -104,7 +104,7 @@ export type AttemptRow = {
   stripe_credit_product: string | null; charged_cents: number | null; tax_cents: number | null; idempotency_key: string; stripe_checkout_session: string | null; stripe_payment_intent: string | null;
   stripe_invoice: string | null; stripe_charge: string | null; checkout_url: string | null; expires_at: string | null; invoice_url: string | null; invoice_pdf: string | null;
   receipt_url: string | null; card_brand: string | null; card_last4: string | null; card_fingerprint: string | null; failure_code: string | null; failure_message: string | null;
-  refunded_uc: string; created_by: string; created_at: string; updated_at: string; settled_at: string | null; age_s: number;
+  refunded_uc: string; fraud_warned_at: string | null; created_by: string; created_at: string; updated_at: string; settled_at: string | null; age_s: number;
 };
 export const OPEN = ['created', 'pending', 'requires_action'];
 const open = sql`('created','pending','requires_action')`;
@@ -264,7 +264,11 @@ export async function saveCard(runtime: Runtime, attemptId: string, source: { pa
     const locked = await lockAttempt(tx, attemptId);
     if (!locked) return null;
     const { attempt: a } = locked;
-    const [{ blocked } = { blocked: false }] = card?.fingerprint ? await rows<{ blocked: boolean }>(tx, sql`SELECT EXISTS (SELECT FROM billing_blocked_cards WHERE fingerprint=${card.fingerprint}) AS blocked`) : [];
+    // If an early fraud warning arrived after creditAttempt and before card_fingerprint was recorded, block the card now.
+    if (a.fraud_warned_at && card?.fingerprint) await tx.execute(sql`INSERT INTO billing_blocked_cards(fingerprint, reason) VALUES (${card.fingerprint}, 'early_fraud_warning')
+      ON CONFLICT (fingerprint) DO UPDATE SET reason=excluded.reason`);
+    const [{ blocked: cardBlocked } = { blocked: false }] = card?.fingerprint ? await rows<{ blocked: boolean }>(tx, sql`SELECT EXISTS (SELECT FROM billing_blocked_cards WHERE fingerprint=${card.fingerprint}) AS blocked`) : [];
+    const blocked = Boolean(a.fraud_warned_at) || cardBlocked;
     await tx.execute(sql`UPDATE billing_payment_attempts SET card_brand=coalesce(${card?.brand ?? null},card_brand), card_last4=coalesce(${card?.last4 ?? null},card_last4),
       card_fingerprint=coalesce(${card?.fingerprint ?? null},card_fingerprint), receipt_url=coalesce(${charge?.receipt_url ?? null},receipt_url), stripe_charge=coalesce(stripe_charge,${charge?.id ?? null}),
       stripe_invoice=coalesce(stripe_invoice,${invoice?.id ?? null}), invoice_url=coalesce(${invoice?.hosted_invoice_url ?? null},invoice_url), invoice_pdf=coalesce(${invoice?.invoice_pdf ?? null},invoice_pdf), updated_at=now()
@@ -993,6 +997,9 @@ export async function fraudWarning(runtime: Runtime, attemptId: string, warning:
   await runtime.db.transaction(async tx => {
     const locked = await lockAttempt(tx, attemptId);
     if (!locked) return;
+    // Record durably on the attempt itself so a warning arriving before saveCard stores card_fingerprint survives
+    // later card updates and auto-recharge re-enables (and saveCard blocks the fingerprint once it arrives).
+    await tx.execute(sql`UPDATE billing_payment_attempts SET fraud_warned_at=coalesce(fraud_warned_at, now()), updated_at=now() WHERE id=${attemptId}`);
     await blockCard(tx, locked.attempt, 'early_fraud_warning');
     log('error', { code: 'BILLING_EARLY_FRAUD_WARNING', workspaceId: locked.attempt.workspace_id, attemptId, warningId: warning.id, fraudType: warning.fraud_type ?? null });
   });

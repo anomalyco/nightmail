@@ -1547,13 +1547,13 @@ pub(crate) const ROUTES: [Route; 109] = [
         operation_id: "listInboxes",
         method: "GET",
         path: "/v1/inboxes",
-        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical type, status, cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary unrestricted bearer API key (not sender-domain-limited, nm_mbx_ inbox key, sender-bound or approval-backed), optional canonical type, status, cursor and limit 1..=100 (no q), no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "getInbox",
         method: "GET",
         path: "/v1/inboxes/{id}",
-        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary bearer API key (not nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
+        shape: "reverse-proxy mode and NIGHTMAIL_ORIGIN_MODE=reads (all required columns already granted in grant-origin-reads.ts), ordinary unrestricted bearer API key (not sender-domain-limited, nm_mbx_ inbox key, sender-bound or approval-backed), ID of 1 to 120 letters, digits, _ or -, no query, no body, no environment header, no Connection token but close or keep-alive, headers of at most 15,000 bytes (not HEAD)",
     },
     Route {
         operation_id: "listInboxFolders",

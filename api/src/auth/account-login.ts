@@ -1,13 +1,13 @@
 import * as oidc from 'oauth4webapi';
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
-import { ApiError, logError, wrapModuleLoad } from '../core/errors.js';
+import { ApiError, databaseConflict, logError, transientDatabaseError, wrapModuleLoad } from '../core/errors.js';
 import { digest } from '../core/http.js';
 import { log } from '../log.js';
 import type { AccountRequestMetrics, Actor, Ctx, DbExecutor, Runtime } from '../core/types.js';
 import { setCookie } from 'hono/cookie';
 import { onboardNewUser, pendingInvitation } from './workspaces.js';
-import { acceptedMethods, githubVerifiedAddress, isStaffSignIn, provenMailbox, PROVIDER_IDENTITY_CLAIM, providerIdentity, type ProviderIdentity } from './account-policy.js';
+import { acceptedMethods, githubVerifiedAddress, isStaffSignIn, MAILBOX_PROOF_DAYS, provenMailbox, PROVIDER_IDENTITY_CLAIM, providerIdentity, SESSION_MAX_SECONDS, SESSION_REFRESH_SECONDS, SESSION_SECONDS, STAFF_SESSION_MAX_SECONDS, STAFF_SESSION_SECONDS, type ProviderIdentity } from './account-policy.js';
 import { AUTH_STATE_SECONDS, SIGN_IN_SECONDS } from './state.js';
 import { clientIpHeader, productName, requestHeader } from '../brand.js';
 import { METHOD_ACR } from '../config.js';
@@ -150,9 +150,17 @@ async function sessionJar(runtime: Runtime, headers: Headers): Promise<Jar> {
   return { slots, selected: header === null ? null : accountId.test(header) ? header : '', preferred: preferred && accountId.test(preferred) ? preferred : null };
 }
 const hashes = (jar: Jar) => sql.param(jar.slots.map(s => s.hash));
-/** The one session a request acts as: the tab's account, else the browser's default, else the first connected slot. */
+const sessionPrivileged = (s: SQL) => sql`(${s}.staff OR EXISTS (SELECT 1 FROM platform_operators p WHERE p.user_id=${s}.user_id))`;
+const sessionTtl = (s: SQL) => sql`make_interval(secs => (CASE WHEN ${sessionPrivileged(s)} THEN ${STAFF_SESSION_SECONDS}::int ELSE ${SESSION_SECONDS}::int END)::float8)`;
+const sessionCap = (s: SQL) => sql`(${s}.created_at + make_interval(secs => (CASE WHEN ${sessionPrivileged(s)} THEN ${STAFF_SESSION_MAX_SECONDS}::int ELSE ${SESSION_MAX_SECONDS}::int END)::float8))`;
+const sessionRefreshDue = (s: SQL) => sql`(${s}.expires_at < least(now() + ${sessionTtl(s)} - make_interval(secs => ${SESSION_REFRESH_SECONDS}::float8), ${sessionCap(s)}))`;
+const sessionMailboxFresh = (s: SQL) => sql`${s}.created_at > now() - make_interval(days => ${MAILBOX_PROOF_DAYS}::int)`;
+/** The one session a request acts as: the tab's account, else the browser's default, else the first connected slot.
+ *  Enforces both expires_at and the absolute cap from created_at (14d for staff/operators, 90d for regular users) so
+ *  a newly promoted operator's older session cannot outlive the 14-day cap. */
 function activeSession(runtime: Runtime, jar: Jar) {
-  return sql`SELECT s.* FROM nightmail_sessions s WHERE s.token_hash=ANY(${hashes(jar)}::text[]) AND s.issuer=${runtime.config.accountIssuer} AND s.expires_at>now()
+  return sql`SELECT s.* FROM nightmail_sessions s WHERE s.token_hash=ANY(${hashes(jar)}::text[]) AND s.issuer=${runtime.config.accountIssuer}
+    AND s.expires_at>now() AND ${sessionCap(sql`s`)}>now()
     ${jar.selected === null ? sql`` : sql`AND s.user_id=${jar.selected}`}
     ORDER BY (s.user_id=${jar.preferred ?? ''}) DESC, array_position(${hashes(jar)}::text[], s.token_hash) LIMIT 1`;
 }
@@ -160,7 +168,8 @@ function activeSession(runtime: Runtime, jar: Jar) {
 async function connectedAccounts(runtime: Runtime, jar: Jar, db: DbExecutor = runtime.db) {
   if (!jar.slots.length) return { accounts: [] as { slot: number; hash: string; id: string; name: string; email: string | null }[], dead: [] as number[] };
   const { rows } = await db.execute<{ token_hash: string; id: string; name: string; email: string | null }>(sql`SELECT s.token_hash,u.id,u.name,u.email
-    FROM nightmail_sessions s JOIN nightmail_users u ON u.id=s.user_id WHERE s.token_hash=ANY(${hashes(jar)}::text[]) AND s.issuer=${runtime.config.accountIssuer} AND s.expires_at>now()`);
+    FROM nightmail_sessions s JOIN nightmail_users u ON u.id=s.user_id WHERE s.token_hash=ANY(${hashes(jar)}::text[]) AND s.issuer=${runtime.config.accountIssuer}
+      AND s.expires_at>now() AND ${sessionCap(sql`s`)}>now()`);
   const live = new Map(rows.map(row => [row.token_hash, row]));
   const accounts = jar.slots.flatMap(s => { const row = live.get(s.hash); return row ? [{ slot: s.slot, hash: s.hash, id: row.id, name: row.name, email: row.email }] : []; });
   return { accounts, dead: jar.slots.filter(s => !live.has(s.hash)).map(s => s.slot) };
@@ -322,7 +331,7 @@ export async function finishAccountLogin(runtime: Runtime, url: URL, binding: st
   // or Google for a Google-hosted mailbox (provenMailbox), never email_verified alone from GitHub or a password.
   const mailbox = provenMailbox(claims.acr, upstream, emailAtLogin);
   const session = oidc.generateRandomState();
-  let admitted = 'signed_in', slot = 0, userId = '', signedUp = false, created: string | null = null;
+  let admitted = 'signed_in', slot = 0, userId = '', signedUp = false, created: string | null = null, sessionMaxAge = staff ? STAFF_SESSION_MAX_SECONDS : SESSION_MAX_SECONDS;
   try {
     await phase('signin-db', () => runtime.db.transaction(async db => {
       await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify([claims.iss,claims.sub])},83062))`);
@@ -366,6 +375,8 @@ export async function finishAccountLogin(runtime: Runtime, url: URL, binding: st
           await db.execute(sql`INSERT INTO workspace_members(id,user_id,workspace_id,role) VALUES(${crypto.randomUUID()},${userId},'default','owner')`);
         }
       }
+      // Serialize session writes/TTL choice with set_operator_role (migration 657) before touching nightmail_sessions.
+      await db.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${'operator-sessions:' + userId}, 0))`);
       // Serialize email ownership changes separately from the stable subject. A
       // conflicting address must never transfer somebody else's user or memberships. An address the provider doesn't
       // vouch for (email_verified) never replaces a verified one: support and invitations read that as the person's.
@@ -395,8 +406,17 @@ export async function finishAccountLogin(runtime: Runtime, url: URL, binding: st
       if (!same.length && free === undefined) throw new AccountLimit();
       slot = same[0]?.slot ?? free!;
       if (same.length) await db.execute(sql`DELETE FROM nightmail_sessions WHERE token_hash=ANY(${sql.param(same.map(account => account.hash))}::text[])`);
-      await db.execute(sql`INSERT INTO nightmail_sessions(token_hash,user_id,issuer,subject,verified_email,staff,expires_at) VALUES
-        (${await digest(session)},${userId},${claims.iss},${claims.sub},${proven ?? null},${staff},now()+interval '7 days')`);
+      // Staff and platform operators get the tighter 7-day sliding / 14-day absolute window; regular users get 30d / 90d.
+      // The browser cookie is issued once with the absolute cap (14d / 90d) while expires_at enforces the sliding idle
+      // window server-side, so background refreshes never emit Set-Cookie and cannot overwrite a newer login in the slot.
+      const { rows: [issued] } = await db.execute<{ cookie_max_age: number }>(sql`INSERT INTO nightmail_sessions(token_hash,user_id,issuer,subject,verified_email,staff,created_at,expires_at)
+        SELECT ${await digest(session)},${userId},${claims.iss},${claims.sub},${proven ?? null},${staff},now(),
+          now()+make_interval(secs => ttl.seconds::float8)
+        FROM (SELECT CASE WHEN ${staff}::boolean OR EXISTS (SELECT 1 FROM platform_operators p WHERE p.user_id=${userId})
+          THEN ${STAFF_SESSION_SECONDS}::int ELSE ${SESSION_SECONDS}::int END AS seconds) ttl
+        RETURNING CASE WHEN expires_at - created_at <= make_interval(secs => ${STAFF_SESSION_SECONDS}::float8)
+          THEN ${STAFF_SESSION_MAX_SECONDS}::int ELSE ${SESSION_MAX_SECONDS}::int END AS cookie_max_age`);
+      sessionMaxAge = issued?.cookie_max_age ?? sessionMaxAge;
     }));
   } catch (error) {
     if (!(error instanceof NotAdmitted)) throw error;
@@ -435,7 +455,7 @@ export async function finishAccountLogin(runtime: Runtime, url: URL, binding: st
   }
   // Admitted with a verified address: nothing is left to tell it at launch.
   if (emailAtLogin && runtime.config.multiTenant) await runtime.db.execute(sql`DELETE FROM nightmail_waitlist WHERE email=lower(${emailAtLogin})`).catch(() => {});
-  return {session, slot, userId, returnUrl:returnUrl.href};
+  return {session, slot, userId, returnUrl:returnUrl.href, maxAge:sessionMaxAge};
 }
 
 // Cookies are named nightmail.* (__Host- on HTTPS). A browser that still holds the bane.* cookies from before the rename
@@ -451,14 +471,16 @@ const clearCookie = (c: Ctx, name: string) => {
   setCookie(c, cookieName(c.env, name), '', cookieOptions(c.env, 0));
   if (cookieValue(c.req.raw.headers, legacyCookieName(c.env, name)) !== null) setCookie(c, legacyCookieName(c.env, name), '', cookieOptions(c.env, 0));
 };
-const SESSION_SECONDS = 604800;
+export { SESSION_SECONDS, SESSION_MAX_SECONDS, STAFF_SESSION_SECONDS, STAFF_SESSION_MAX_SECONDS, SESSION_REFRESH_SECONDS };
+export type PendingSessionRefresh = { hash: string; userId: string };
 
 /** Moves a browser's pre-rename bane.* session and default-account cookies to nightmail.*, once, without signing it out. */
 export function migrateLegacyCookies(c: Ctx) {
   for (const name of [...Array.from({ length: MAX_ACCOUNTS }, (_, slot) => slotName(slot)), 'account']) {
     const legacy = cookieValue(c.req.raw.headers, legacyCookieName(c.env, name));
     if (legacy === null) continue;
-    if (cookieValue(c.req.raw.headers, cookieName(c.env, name)) === null) setCookie(c, cookieName(c.env, name), legacy, cookieOptions(c.env, SESSION_SECONDS));
+    // Legacy bane.* cookies were all issued with a 7-day TTL; they expire on that schedule and re-login gets the new cap.
+    if (cookieValue(c.req.raw.headers, cookieName(c.env, name)) === null) setCookie(c, cookieName(c.env, name), legacy, cookieOptions(c.env, STAFF_SESSION_SECONDS));
     setCookie(c, legacyCookieName(c.env, name), '', cookieOptions(c.env, 0));
   }
 }
@@ -475,7 +497,7 @@ export async function accountSessionUser(runtime: Runtime, headers: Headers, req
   const jar = await sessionJar(runtime, headers);
   if (!jar.slots.length) return null;
   const {rows:[user]} = await runtime.db.execute<{id:string;email:string}>(sql`SELECT u.id,u.email FROM (${activeSession(runtime, jar)}) s
-    JOIN nightmail_users u ON u.id=s.user_id ${requireCurrentEmail ? sql`WHERE u.email_verified AND lower(u.email)=lower(s.verified_email)` : sql``}`);
+    JOIN nightmail_users u ON u.id=s.user_id ${requireCurrentEmail ? sql`WHERE u.email_verified AND lower(u.email)=lower(s.verified_email) AND ${sessionMailboxFresh(sql`s`)}` : sql``}`);
   return user ?? null;
 }
 
@@ -483,7 +505,7 @@ export async function accountSessionUser(runtime: Runtime, headers: Headers, req
 export async function accountSessionMailbox(runtime: Runtime, headers: Headers) {
   const jar = await sessionJar(runtime, headers);
   if (!jar.slots.length) return null;
-  const { rows: [row] } = await runtime.db.execute<{ verified_email: string | null }>(sql`SELECT s.verified_email FROM (${activeSession(runtime, jar)}) s`);
+  const { rows: [row] } = await runtime.db.execute<{ verified_email: string | null }>(sql`SELECT s.verified_email FROM (${activeSession(runtime, jar)}) s WHERE ${sessionMailboxFresh(sql`s`)}`);
   return row?.verified_email ?? null;
 }
 
@@ -494,8 +516,8 @@ export async function accountSessionPolicy(runtime: Runtime, headers: Headers) {
 }
 
 const signedOut = () => new ApiError(401, 'ACCOUNT_SIGNED_OUT', `This account is no longer signed in to ${productName} in this browser.`);
-export async function accountSessionActor(runtime: Runtime, headers: Headers): Promise<Actor|null> {
-  return resolveAccountSessionActor(runtime, headers, runtime.db, true);
+export async function accountSessionActor(runtime: Runtime, headers: Headers, onRefreshDue?: (pending: PendingSessionRefresh) => void): Promise<Actor|null> {
+  return resolveAccountSessionActor(runtime, headers, runtime.db, true, onRefreshDue);
 }
 
 /** Revalidate a parked dashboard facet request in its fresh read-only snapshot. A retry is not a workspace selection. */
@@ -503,13 +525,15 @@ export async function accountSessionActorOnFacetRetry(runtime: Runtime, headers:
   return resolveAccountSessionActor(runtime, headers, db, false);
 }
 
-async function resolveAccountSessionActor(runtime: Runtime, headers: Headers, db: DbExecutor, rememberSelection: boolean): Promise<Actor|null> {
+async function resolveAccountSessionActor(runtime: Runtime, headers: Headers, db: DbExecutor, rememberSelection: boolean, onRefreshDue?: (pending: PendingSessionRefresh) => void): Promise<Actor|null> {
   const jar = await sessionJar(runtime, headers);
   if (!jar.slots.length) return null;
   const selected = requestHeader(headers, 'workspace');
-  const {rows:[m]} = await db.execute<{id:string;email:string;name:string;workspace:string;role:string;staff:boolean}>(sql`
+  const {rows:[m]} = await db.execute<{id:string;email:string;name:string;workspace:string;role:string;staff:boolean;token_hash:string;needs_refresh:boolean}>(sql`
     WITH active AS MATERIALIZED (${activeSession(runtime, jar)}),
-    member AS (SELECT u.id,u.email,u.name,m.workspace_id AS workspace,m.role,s.staff FROM active s JOIN nightmail_users u ON s.user_id=u.id
+    member AS (SELECT u.id,u.email,u.name,m.workspace_id AS workspace,m.role,s.staff,s.token_hash,
+        ${rememberSelection ? sessionRefreshDue(sql`s`) : sql`false`} AS needs_refresh
+      FROM active s JOIN nightmail_users u ON s.user_id=u.id
       JOIN workspace_members m ON m.user_id=u.id WHERE m.role IN ('owner','admin','member')
       ${runtime.config.multiTenant ? sql`` : sql`AND m.role IN ('owner','admin') AND ${JSON.stringify(runtime.config.allowedSubjects)}::jsonb ? s.subject`}
       ${selected && runtime.config.multiTenant ? sql`AND m.workspace_id=${selected}` : sql``}
@@ -523,7 +547,29 @@ async function resolveAccountSessionActor(runtime: Runtime, headers: Headers, db
     if (selected && runtime.config.multiTenant) throw new ApiError(403,'WORKSPACE_ACCESS_DENIED','This workspace is not available to your session.');
     return null;
   }
+  if (rememberSelection && m.needs_refresh && onRefreshDue) onRefreshDue({ hash: m.token_hash, userId: m.id });
   return { keyId:`user_${m.id}`, email:m.email, name:m.name, workspaceId:m.workspace, role:m.role, permissions:m.role==='member'?['read','send']:['manage'], domains:[],credential:'dashboard', staff:m.staff };
+}
+
+/**
+ * Extends a live dashboard session's server-side expires_at at most once per 24 hours, capped at created_at + 90 days
+ * (14 days for staff and platform operators). Never emits Set-Cookie: the browser slot cookie is already issued at login
+ * with the absolute cap, so a delayed in-flight response can never overwrite a newer login (or sign-out) in the same
+ * numeric slot. Runs sequentially after a successful authenticated response so it never contends on a max:1 Worker pool
+ * and never extends a session during a failed, revoked or expired request. Non-fatal when the database is read-only or
+ * transiently unavailable. Never modifies created_at, verified_email or nightmail_users.mailbox_proved_at.
+ */
+export async function refreshAccountSession(c: Ctx, pending: PendingSessionRefresh): Promise<void> {
+  const runtime = c.env;
+  try {
+    // refresh_nightmail_session (migration 657) takes the shared operator-sessions lock before updating on a fresh
+    // snapshot, so a concurrent operator promotion cannot be missed by READ COMMITTED subquery evaluation.
+    await runtime.db.execute(sql`
+      SELECT refresh_nightmail_session(${pending.hash}, ${pending.userId}, ${runtime.config.accountIssuer}) AS max_age`);
+  } catch (error) {
+    const code = transientDatabaseError(error) || databaseConflict(error) ? 'SESSION_REFRESH_SKIPPED' : 'SESSION_REFRESH_FAILED';
+    logError(error, { code }, 'warn');
+  }
 }
 
 /**
@@ -533,7 +579,7 @@ async function resolveAccountSessionActor(runtime: Runtime, headers: Headers, db
 export function settleDefaultAccount(c: Ctx, userId: string) {
   if (requestHeader(c.req.raw.headers, 'account') !== null) return;
   const name = cookieName(c.env, 'account');
-  if (readCookie(c.env, c.req.raw.headers, 'account') !== userId) setCookie(c, name, userId, cookieOptions(c.env, SESSION_SECONDS));
+  if (readCookie(c.env, c.req.raw.headers, 'account') !== userId) setCookie(c, name, userId, cookieOptions(c.env, SESSION_MAX_SECONDS));
 }
 
 /** This browser's connected accounts, each with its own workspaces, read with that account's own session. */
@@ -549,7 +595,7 @@ async function accountList(runtime: Runtime, c: Ctx, jar: Jar, connection?: stri
   // Which connected account an MCP approval belongs to, so its page acts as that account and never as whichever is active.
   const owner = connection && unique.length ? (await runtime.db.execute<{ user_id: string }>(sql`SELECT user_id FROM nightmail_resource_grants WHERE id=${connection} AND user_id=ANY(${ids}::text[])`)).rows[0]?.user_id ?? null : null;
   const active = jar.selected !== null ? unique.find(account => account.id === jar.selected) : unique.find(account => account.id === jar.preferred) ?? unique[0];
-  if (jar.selected === null && active && active.id !== jar.preferred) setCookie(c, cookieName(runtime, 'account'), active.id, cookieOptions(runtime, SESSION_SECONDS));
+  if (jar.selected === null && active && active.id !== jar.preferred) setCookie(c, cookieName(runtime, 'account'), active.id, cookieOptions(runtime, SESSION_MAX_SECONDS));
   return {
     accounts: unique.map(({ id, name, email }) => ({ id, name, email, workspaces: memberships.filter(m => m.user_id === id).map(({ id, name, slug, role }) => ({ id, name, slug, role })) })),
     active: active?.id ?? null, limit: MAX_ACCOUNTS, ...connection === undefined ? {} : { connection: { id: connection, account: owner } },
@@ -632,10 +678,10 @@ export async function accountBrowserRoute(c: Ctx) {
     const metrics: AccountRequestMetrics = {};
     c.set('accountRequestMetrics', metrics);
     try {
-      const { session,slot,userId,returnUrl } = await finishAccountLogin(runtime,new URL(c.req.url),binding,await jar(),url => { started = url; },requestNetwork(c.req.raw.headers),c.get('serverTimings'),metrics);
-      setCookie(c,cookieName(runtime,slotName(slot)),session,cookieOptions(runtime,SESSION_SECONDS));
+      const { session,slot,userId,returnUrl,maxAge } = await finishAccountLogin(runtime,new URL(c.req.url),binding,await jar(),url => { started = url; },requestNetwork(c.req.raw.headers),c.get('serverTimings'),metrics);
+      setCookie(c,cookieName(runtime,slotName(slot)),session,cookieOptions(runtime,maxAge));
       // The account just signed in becomes this browser's default, and the page it returns to opens as it.
-      setCookie(c,cookieName(runtime,'account'),userId,cookieOptions(runtime,SESSION_SECONDS));
+      setCookie(c,cookieName(runtime,'account'),userId,cookieOptions(runtime,SESSION_MAX_SECONDS));
       if (cookieValue(c.req.raw.headers,cookieName(runtime,'waitlist')) !== null) clearCookie(c,'waitlist');
       const target = new URL(returnUrl);
       target.searchParams.set('account', userId);
@@ -701,7 +747,7 @@ export async function accountBrowserRoute(c: Ctx) {
     const { account } = await body(z.object({ account: z.string().regex(accountId) }).strict());
     const { accounts } = await connectedAccounts(runtime, await jar());
     if (!accounts.some(connected => connected.id === account)) throw signedOut();
-    setCookie(c,cookieName(runtime,'account'),account,cookieOptions(runtime,SESSION_SECONDS));
+    setCookie(c,cookieName(runtime,'account'),account,cookieOptions(runtime,SESSION_MAX_SECONDS));
     return c.json({account});
   }
   if (path === '/api/auth/sign-out' && c.req.method === 'POST') {
@@ -715,7 +761,7 @@ export async function accountBrowserRoute(c: Ctx) {
     for (const s of leaving) clearCookie(c,slotName(s.slot));
     const remaining = accounts.filter(account => !leaving.some(s => s.slot === account.slot));
     const next = remaining.find(account => account.id === browser.preferred) ?? remaining[0];
-    if (next) setCookie(c,cookieName(runtime,'account'),next.id,cookieOptions(runtime,SESSION_SECONDS));
+    if (next) setCookie(c,cookieName(runtime,'account'),next.id,cookieOptions(runtime,SESSION_MAX_SECONDS));
     else clearCookie(c,'account');
     return c.json({success:true, accounts:[...new Set(remaining.map(account => account.id))], active:next?.id ?? null});
   }

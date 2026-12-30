@@ -31,13 +31,9 @@ export async function operatorRole(db: DbExecutor, userId: string) {
 
 /**
  * Grants, changes or removes (role 'off') the role of the user bound to this issuer subject, with its audit row, in
- * one statement. Returns the user and the previous role; no user when that subject has never signed in.
+ * one statement (migration 657 set_operator_role). On grant, serializes with session issuance/refresh and clamps
+ * existing sessions to the 7-day sliding / 14-day absolute window. Returns the user and the previous role; null
+ * user_id when that subject has never signed in.
  */
-export const setOperatorRole = (issuer: string, subject: string, role: OperatorRole | 'off', reason: string) => sql`WITH u AS (SELECT user_id AS id FROM nightmail_oidc_identities WHERE issuer=${issuer} AND subject=${subject}),
-    previous AS (SELECT p.role FROM platform_operators p JOIN u ON u.id=p.user_id),
-    removed AS (DELETE FROM platform_operators p USING u WHERE p.user_id=u.id AND ${role}='off' RETURNING p.user_id),
-    granted AS (INSERT INTO platform_operators(user_id,role,reason) SELECT id,${role},${reason} FROM u WHERE ${role}<>'off'
-      ON CONFLICT(user_id) DO UPDATE SET role=excluded.role,reason=excluded.reason,granted_at=now() RETURNING user_id),
-    audit AS (INSERT INTO hosted_operator_audit(workspace_id,action,details,operator_id,via,reason,before,after)
-      SELECT 'platform','set-operator',jsonb_build_object('userId',u.id),u.id,'script',${reason},to_jsonb((SELECT role FROM previous)),to_jsonb(nullif(${role}::text,'off')) FROM u)
-  SELECT (SELECT id FROM u) AS user_id,(SELECT role FROM previous) AS previous`;
+export const setOperatorRole = (issuer: string, subject: string, role: OperatorRole | 'off', reason: string) =>
+  sql`SELECT user_id, previous FROM set_operator_role(${issuer}, ${subject}, ${role}, ${reason})`;

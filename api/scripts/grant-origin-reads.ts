@@ -103,6 +103,7 @@ if (bootstrapReaderRoleHash) {
       'SELECT (workspace_id, default_region, enabled_regions) ON public.ses_installation_settings',
       'SELECT (workspace_id, region, report, credentials_fingerprint, public_url, last_discovered_at, provision_job_id) ON public.ses_region_discovery',
       'SELECT (id, workspace_id, filename, content_type, size, disposition, content_id, created_at) ON public.template_assets',
+      'SELECT (workspace_id) ON public.workspace_deletion_requests',
       'SELECT (id, name, send_cap_override, exempt_hosted_quotas, quota_sponsor, send_cap_override_expires_at, domain_limit, topic_limit, postal_address, required_notices, focus) ON public.workspaces',
     ];
     for (const grant of grants) await db.query(`GRANT ${grant} TO "${role}"`);

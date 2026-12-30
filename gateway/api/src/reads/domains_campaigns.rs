@@ -2950,7 +2950,7 @@ static READ_CAMPAIGN_OWN_LINK_HOSTS: Statement = Statement::read(
 static READ_CAMPAIGN_MAY_LINK: Statement = Statement::read(
     "read_campaign_may_link",
     &[Type::TEXT],
-    "SELECT NOT (EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = $1 AND pc.paused_at IS NOT NULL)      OR EXISTS (SELECT 1 FROM sender_standing s WHERE s.workspace_id = $1 AND s.step = 'pause')) AS ok",
+    "SELECT NOT (EXISTS (SELECT 1 FROM provider_connections pc WHERE pc.workspace_id = $1 AND pc.paused_at IS NOT NULL)      OR EXISTS (SELECT 1 FROM sender_standing s WHERE s.workspace_id = $1 AND s.step = 'pause')      OR EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = $1)) AS ok",
 );
 
 const RAMP_CEILINGS: [i64; 9] = [

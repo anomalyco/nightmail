@@ -785,7 +785,7 @@ export function registerSupportConversations(app: App) {
           'signedIn', coalesce((SELECT json_agg(si.message_id ORDER BY si.signed_in_at, si.message_id) FROM support_email_signins si WHERE si.conversation_id = s.id AND si.user_id = s.user_id), '[]')) AS conversation,
         (SELECT json_build_object('id', u.id, 'name', u.name, 'email', u.email, 'mailboxProven', ${mailboxProven(sql`u`)},
           'activeSession', EXISTS (SELECT FROM nightmail_sessions ns WHERE ns.user_id = u.id AND ns.expires_at > now()),
-          'sessionSince', (SELECT to_char((min(ns.expires_at) - interval '7 days') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') FROM nightmail_sessions ns WHERE ns.user_id = u.id AND ns.expires_at > now())
+          'sessionSince', (SELECT to_char(min(ns.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') FROM nightmail_sessions ns WHERE ns.user_id = u.id AND ns.expires_at > now())
         ) FROM nightmail_users u WHERE u.id = s.user_id) AS user,
         (SELECT json_build_object('id', id, 'name', name, 'role', role) FROM memberships WHERE id = s.workspace_id) AS workspace,
         coalesce((SELECT json_agg(json_build_object('id', id, 'name', name, 'role', role) ORDER BY name, id) FROM memberships WHERE s.workspace_id IS NULL OR s.channel = 'email' OR id = s.workspace_id), '[]') AS workspaces,

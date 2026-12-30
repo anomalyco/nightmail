@@ -20,8 +20,8 @@ export type OperationPermission = {
    * What the credential's limits must cover. workspace: the whole workspace, so a key limited to sender domains or to
    * addresses is refused. domain: the sender domain the request names or the resource has (a domain-limited key sees
    * its own). address: the receiving address or inbox, for a key limited to addresses or a workspace-wide one.
-   * recipient: received mail, for a key limited to the address it reached, a key limited to sender domains with read
-   * (mail addressed to those domains: core/access.ts domainMailAccess) or a workspace-wide one.
+   * recipient: received mail or agent inboxes, for a key limited to the address/inbox, a key limited to sender domains
+   * with read (inboxes on and mail addressed to those domains: core/access.ts domainMailAccess) or a workspace-wide one.
    */
   scope?: 'workspace' | 'domain' | 'address' | 'recipient';
   /**
@@ -155,12 +155,12 @@ export const OPERATION_PERMISSIONS: Record<string, OperationPermission> = {
   attachRules: rulesChange, getRules: rulesRead, applyRules: rulesChange, testRules: rulesRead,
   // Agent inboxes: their mail and folders, mail client passwords, and the inboxes themselves.
   listInboxFolders: mailRead, createInboxFolder: mailChange, updateInboxFolder: mailChange, deleteInboxFolder: mailChange,
-  updateInboxMessage: mailChange, deleteInboxMessage: mailChange, getInboxMessage: mailRead, moveInboxMessage: mailChange, copyInboxMessage: mailChange, expungeInboxFolder: mailChange,
+  updateInboxMessage: mailChange, deleteInboxMessage: mailChange, getInboxMessage: recipientRead, moveInboxMessage: mailChange, copyInboxMessage: mailChange, expungeInboxFolder: mailChange,
   getInboxChanges: mailRead,
   createInboxAppPassword: needs('configuration', 'write', 'workspace', adminLasting), listInboxAppPasswords: needs('configuration', 'write', 'workspace', admin),
   listAppPasswords: needs('configuration', 'write', 'workspace', admin), revokeInboxAppPassword: needs('configuration', 'write', 'workspace', adminLasting),
-  createInbox: needs('inboxes', 'write', 'address', { person: 'admin', withinCaller: true }), listInboxes: needs('inboxes', 'read', 'address'), getInbox: needs('inboxes', 'read', 'address'),
-  updateInbox: mailChange, deleteInbox: mailChange, simulateInboxMessage: mailChange, listInboxMessages: mailRead, getInboxAttachment: mailRead,
+  createInbox: needs('inboxes', 'write', 'address', { person: 'admin', withinCaller: true }), listInboxes: needs('inboxes', 'read', 'recipient'), getInbox: needs('inboxes', 'read', 'recipient'),
+  updateInbox: mailChange, deleteInbox: mailChange, simulateInboxMessage: mailChange, listInboxMessages: recipientRead, getInboxAttachment: recipientRead,
   // Receiving: retired addresses, scan policy, receiving domains, hosts and subdomains.
   releaseRetiredAddress: needs('inboxes', 'write', 'workspace', admin), getInboundScanPolicy: hostsRead, updateInboundScanPolicy: hostsRead,
   listInboundDomains: hostsRead, getInboundDomain: hostsRead, updateInboundDomain: hostsChange, checkInboundDomain: hostsRead, enableInboundDomain: hostsChange, disableInboundDomain: hostsChange,

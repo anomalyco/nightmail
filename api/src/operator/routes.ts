@@ -13,7 +13,7 @@ import { productName } from '../brand.js';
 import { auditContext, type AuditContext } from '../auth/audit.js';
 import { placesOpened, readPlaces, setLimit } from '../auth/signups.js';
 import { waitlistNoticeStatus } from '../auth/notices.js';
-import { insertOwnedWorkspace, maxOwnedWorkspaces } from '../auth/workspaces.js';
+import { insertOwnedWorkspace, lockWorkspaceCaps, maxOwnedWorkspaces } from '../auth/workspaces.js';
 import { baneUsers } from '../db/users.js';
 import { ScreenComparison, screenComparison } from '../screening/comparison.js';
 import { diskAlertSetup } from './disk-alert.js';
@@ -325,7 +325,8 @@ export function registerOperator(app: App) {
     // insertOwnedWorkspace writes the single workspace.create row to audit_events (naming both subject userId and operator);
     // skipping hosted_operator_audit avoids audit_mirror_operator inserting a second row for the same creation.
     const created = await mutate(c, operator, 'platform', body, async tx => {
-      const [user] = await tx.select({ id: baneUsers.id }).from(baneUsers).where(eq(baneUsers.id, userId)).for('update');
+      await lockWorkspaceCaps(tx, [userId]);
+      const [user] = await tx.select({ id: baneUsers.id }).from(baneUsers).where(eq(baneUsers.id, userId));
       if (!user) notFound('User');
       const row = await insertOwnedWorkspace(tx, userId, body.name, c.env.config.regions[0]!, { ownedBelow: maxOwnedWorkspaces }, operatorAudit, c.env.config,
         { userId, details: { ownerUserId: userId, operatorUserId: operator.userId } });

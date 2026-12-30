@@ -11,7 +11,7 @@ import { mailboxKeys } from '../db/mailbox.js';
 import { AuditEntry, auditContext, auditInsert, keyTrail, LastChange, lastChanges, recordAudit, type AuditVia } from './audit.js';
 import { apiKeyBearer, inboxKeyPrefix, productName, secretPrefixes, shownPrefix } from '../brand.js';
 import { idempotencyGate, idempotent, IdempotencyHeaders, idempotentRequest, validIdempotencyKey } from '../core/idempotency.js';
-import { approvalField, approvalTie, approvalTies, tiedNextStep } from '../mcp/approval-ties.js';
+import { approvalField, approvalTie, approvalTies, tieAllows, tiedNextStep } from '../mcp/approval-ties.js';
 
 // A private symbol carries server-authorized identity through request-cloning middleware.
 // HTTP headers/cookies cannot supply it, and every internal dispatch gets a fresh runtime.
@@ -121,8 +121,11 @@ export async function reservePolls(c: Ctx, workspaceId: string, keyId: string, p
  * spin a poll. The second's read stays as the fallback.
  */
 const WOKEN_GAP_MS = 100;
-export async function longPoll<T>(c: Ctx, seconds: number, read: () => Promise<T>, done: (result: T) => boolean, wake?: { workspaceId: string; inboxId: string }): Promise<T> {
+class PollAuthChanged extends Error {}
+export async function longPoll<T>(c: Ctx, seconds: number, read: (revalidate: () => Promise<void>) => Promise<T>, done: (result: T) => boolean, wake?: { workspaceId: string; inboxId: string }): Promise<T> {
   const deadline = Date.now() + seconds * 1000, unchanged = keyUnchanged(c), inboxes = wake && seconds > 0 ? c.env.inboxWake : undefined;
+  // Passed to `read` so callers that wait on a bounded-read pool slot can re-check authorization right after acquiring it.
+  const revalidate = async () => { if (unchanged && !(await unchanged())) throw new PollAuthChanged(); };
   let fired = false;
   const watch = () => { fired = false; const w = inboxes!.watch(wake!.workspaceId, wake!.inboxId, deadline - Date.now()); return { ...w, woken: w.woken.then(() => { fired = true; }) }; };
   let watching: ReturnType<typeof watch> | undefined, found: { result: T } | undefined;
@@ -130,7 +133,13 @@ export async function longPoll<T>(c: Ctx, seconds: number, read: () => Promise<T
     for (let left = seconds; ; left--) {
       const readAt = Date.now();
       let result: T;
-      try { result = await read(); } catch (error) { return pollEnded(error, found); }
+      try { result = await read(revalidate); } catch (error) {
+        if (error instanceof PollAuthChanged) {
+          if (found) return found.result;
+          throw new ApiError(401, 'AUTH_INVALID', 'This credential changed while the request waited. Retry the request.');
+        }
+        return pollEnded(error, found);
+      }
       found = { result };
       if (done(result) || !left || Date.now() >= deadline || c.req.raw.signal.aborted) return result;
       if (inboxes) watching ??= watch();
@@ -161,15 +170,22 @@ function pollEnded<T>(error: unknown, found: { result: T } | undefined): T {
 function keyUnchanged(c: Ctx) {
   const box = c.get('mailboxAccess'), a = c.get('actor'), same = (x: unknown, y: unknown) => JSON.stringify(x) === JSON.stringify(y);
   if (box?.keyId.startsWith('mbk_')) return async () => {
-    const { rows: [now] } = await c.env.db.execute<{ mailbox_ids: string[] | null; permissions: string[] }>(sql`SELECT mailbox_ids, permissions FROM mailbox_keys
-      WHERE id = ${box.keyId} AND workspace_id = ${box.workspaceId} AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())`);
+    const { rows: [now] } = await c.env.db.execute<{ mailbox_ids: string[] | null; permissions: string[]; grant_ok: boolean }>(sql`
+      SELECT k.mailbox_ids, k.permissions, ${tieAllows(c.env.config, sql`k.workspace_id`, sql`k.id`, 'key')} AS grant_ok
+      FROM mailbox_keys k
+      WHERE k.id = ${box.keyId} AND k.workspace_id = ${box.workspaceId} AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())`);
     if (!now) throw new ApiError(401, 'AUTH_INVALID', 'The inbox key is invalid or expired.');
+    if (!now.grant_ok) throw new ApiError(401, 'AUTH_INVALID', 'The originating receiving approval is no longer active.');
     return same(now.mailbox_ids, box.scopeIds ?? null) && same(now.permissions, box.permissions);
   };
   if (a?.credential === 'apiKey') return async () => {
-    const { rows: [now] } = await c.env.db.execute<{ permissions: string[]; domains: string[] }>(sql`SELECT permissions, domains FROM api_keys
-      WHERE id = ${a.keyId} AND workspace_id = ${a.workspaceId} AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())`);
+    // Revalidate any originating/tied MCP management approval and its user's owner/admin role on each tick (matching bearerActor).
+    const { rows: [now] } = await c.env.db.execute<{ permissions: string[]; domains: string[]; grant_ok: boolean }>(sql`
+      SELECT k.permissions, k.domains, ${tieAllows(c.env.config, sql`k.workspace_id`, sql`k.id`, 'api_key')} AS grant_ok
+      FROM api_keys k
+      WHERE k.id = ${a.keyId} AND k.workspace_id = ${a.workspaceId} AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())`);
     if (!now) throw await keyRefusal(c.env.db, sql`k.id = ${a.keyId} AND k.workspace_id = ${a.workspaceId}`);
+    if (!now.grant_ok) throw new ApiError(401, 'AUTH_INVALID', 'The originating management approval is no longer active.');
     return same(now.permissions, a.permissions) && same(now.domains, a.domains);
   };
   // A sign-in (over MCP) or an agent token: its approval, read as bearerActor and the MCP call read it, the person's role
@@ -331,16 +347,20 @@ export const authenticate: MiddlewareHandler<AppEnv> = async (c, next) => {
       throw new ApiError(503, 'AUTH_NOT_CONFIGURED', 'Dashboard sign-in is not configured for this deployment.');
     }
     if (!hasSessionCookie(c.req.raw.headers)) throw new ApiError(401, 'AUTH_REQUIRED', 'Sign in or supply a bearer API key.');
-    const { getDashboardActor, migrateLegacyCookies, requireDashboardOrigin, settleDefaultAccount } = await wrapModuleLoad(() => import('./dashboard-session.js'));
+    const { getDashboardActor, migrateLegacyCookies, refreshAccountSession, requireDashboardOrigin, settleDefaultAccount } = await wrapModuleLoad(() => import('./dashboard-session.js'));
     // A background continuation for a private Logs view must not choose a workspace on the user's behalf.
     // It uses the same session, expiry, membership and role resolver without the preference write.
     const facetRefresh=c.req.method==='GET' && c.req.path==='/v1/logs/facets' && c.req.query('mode')==='refresh';
+    let pendingRefresh: import('./account-login.js').PendingSessionRefresh | undefined;
     const dashboard = await timed(c,'session-db',async()=>facetRefresh
       ? (await wrapModuleLoad(()=>import('./account-login.js'))).accountSessionActorOnFacetRetry(c.env,c.req.raw.headers,c.env.db)
-      : getDashboardActor(c.env,c.req.raw.headers));
+      : getDashboardActor(c.env,c.req.raw.headers, pending => { pendingRefresh = pending; }));
     if (!dashboard) throw new ApiError(401, 'AUTH_REQUIRED', 'Sign in or supply a bearer API key.');
     migrateLegacyCookies(c); settleDefaultAccount(c, dashboard.keyId.slice('user_'.length));
     if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) requireDashboardOrigin(c.env, c.req.raw);
+    // Defer sliding refresh to app.ts's outer post-response hook so callers that invoke authenticate with a no-op
+    // next() before their own authorization check (e.g. support/routes.ts operatorGate) never refresh on a denial.
+    if (pendingRefresh) { const due = pendingRefresh; c.set('pendingSessionRefresh', () => refreshAccountSession(c, due)); }
     c.set('actor', dashboard);
   }
   await next();

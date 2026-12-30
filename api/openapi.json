@@ -15314,7 +15314,8 @@
                 "modseq",
                 "deleted"
               ]
-            }
+            },
+            "description": "Empty for sender-domain-limited API keys, which cannot read folders."
           },
           "additionalFolders": {
             "type": "array",
@@ -15365,22 +15366,26 @@
                 "modseq",
                 "deleted"
               ]
-            }
+            },
+            "description": "Empty for sender-domain-limited API keys."
           },
           "modseq": {
-            "type": "string"
+            "type": "string",
+            "description": "Inbox change sequence of this message (\"0\" for sender-domain-limited API keys, which cannot read folders or changes)."
           },
           "uid": {
             "type": [
               "number",
               "null"
-            ]
+            ],
+            "description": "Folder UID when listing a folder; null otherwise (and always null for sender-domain-limited API keys)."
           },
           "uidValidity": {
             "type": [
               "number",
               "null"
-            ]
+            ],
+            "description": "Folder UIDVALIDITY when listing a folder; null otherwise (and always null for sender-domain-limited API keys)."
           },
           "junk": {
             "type": "boolean",
@@ -22595,7 +22600,7 @@
                     },
                     "canCreateWorkspace": {
                       "type": "boolean",
-                      "description": "Dashboard sessions: whether createWorkspace currently lets this session create another workspace. Hosted: true for staff, or when the account owns or sponsors fewer than 3 workspaces, at least one workspace it owns and sponsors has finished its sending evaluation, and no owned or sponsored workspace is paused, restricted or under a marketing hold. False for keys, MCP and agent tokens."
+                      "description": "Dashboard sessions: whether createWorkspace currently lets this session create another workspace. Hosted: true for staff, or when the account already owns and sponsors a workspace, has fewer than its cap of active owned or sponsored workspaces (3, or 10 once one it owns and sponsors has finished its sending evaluation or completed a paid top-up; workspaces awaiting deletion do not count toward active slots), has created fewer than that cap in the last 30 days, and has no owned or sponsored workspace paused, restricted or under a marketing hold. False for keys, MCP and agent tokens."
                     },
                     "analytics": {
                       "type": "boolean",
@@ -59669,8 +59674,8 @@
         "x-nightmail-permission": {
           "permission": "receivedMail",
           "level": "read",
-          "scope": "address",
-          "text": "Needs Received mail: read for the address or inbox."
+          "scope": "recipient",
+          "text": "Needs Received mail: read for the address it reached, or a sender domain it was addressed to."
         },
         "x-codeSamples": [
           {
@@ -61544,7 +61549,7 @@
         ],
         "operationId": "createInbox",
         "summary": "Create an agent inbox",
-        "description": "Creates an inbox with a fresh address. Set type=persistent for forever retention (no lease or default per-inbox cap; workspace manage permission; may also be created while a receiving host is waiting for its MX record, returning receiving with the record to publish). The default is an expiring inbox on one of the workspace’s active receiving domains, or a sandbox inbox that needs no DNS. Then wait for mail with GET /v1/inboxes/{id}/messages?wait=30 (or the SDK’s waitForMessage). Needs a workspace admin or a key with create permission. Limits: 60 creates per minute and 50,000 retained inboxes (including grace and pending erasure) per workspace. Errors: RECEIVING_DOMAIN_REQUIRED and RECEIVING_NOT_ACTIVE name the DNS step to take; ADDRESS_TAKEN, ADDRESS_RETIRED, EPHEMERAL_INBOX_LIMIT, INBOX_CREATE_RATE (with Retry-After) and IDEMPOTENCY_CONFLICT.",
+        "description": "Creates an inbox with a fresh address. Set type=persistent for forever retention (no lease or default per-inbox cap; workspace manage permission; may also be created while a receiving host is waiting for its MX record, returning receiving with the record to publish). The default is an expiring inbox on one of the workspace’s active receiving domains, or a sandbox inbox that needs no DNS. Then wait for mail with GET /v1/inboxes/{id}/messages?wait=30 (or the SDK’s waitForMessage). For permanent receiving addresses that need aliases, wildcard rules, publicAddress, requireDmarc, flow, key or sendLimits loop guards, use POST /v1/inbound/addresses instead. Needs a workspace admin or a key with create permission. Limits: 60 creates per minute and 50,000 retained inboxes (including grace and pending erasure) per workspace. Errors: RECEIVING_DOMAIN_REQUIRED and RECEIVING_NOT_ACTIVE name the DNS step to take; ADDRESS_TAKEN, ADDRESS_RETIRED, EPHEMERAL_INBOX_LIMIT, INBOX_CREATE_RATE (with Retry-After) and IDEMPOTENCY_CONFLICT.",
         "requestBody": {
           "required": true,
           "content": {
@@ -61857,7 +61862,7 @@
         ],
         "operationId": "listInboxes",
         "summary": "List agent inboxes",
-        "description": "Inboxes this credential can see, ordered by ID, with status and usage. A provisioning key sees the inboxes it created. Pages are also bounded by response size and may return fewer than limit inboxes; pass nextCursor as cursor for the next page. Filtered queries (type, status, q): Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.",
+        "description": "Agent inboxes this credential can see, ordered by ID, with status and usage. A provisioning key sees the inboxes it created; a sender-domain-limited read key sees only agent inboxes on its domains with usage counted over messages addressed to them. To also list permanent receiving addresses created via Mail routing or POST /v1/inbound/addresses, use listInboundAddresses. Pages are also bounded by response size and may return fewer than limit inboxes; pass nextCursor as cursor for the next page. Filtered queries (type, status, q) and domain-limited reads: Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.",
         "parameters": [
           {
             "schema": {
@@ -62047,8 +62052,8 @@
         "x-nightmail-permission": {
           "permission": "inboxes",
           "level": "read",
-          "scope": "address",
-          "text": "Needs Inboxes: read for the address or inbox."
+          "scope": "recipient",
+          "text": "Needs Inboxes: read for the address it reached, or a sender domain it was addressed to."
         },
         "x-codeSamples": [
           {
@@ -62082,7 +62087,7 @@
         ],
         "operationId": "getInbox",
         "summary": "Read an agent inbox",
-        "description": "Address, status, expiry, limits and usage of one inbox.",
+        "description": "Address, status, expiry, limits and usage of one agent inbox. A sender-domain-limited read key sees only inboxes on its domains, with usage counted over messages addressed to them. For receiving addresses with aliases, rules or routing fields, use getInboundAddress.",
         "parameters": [
           {
             "schema": {
@@ -62220,8 +62225,8 @@
         "x-nightmail-permission": {
           "permission": "inboxes",
           "level": "read",
-          "scope": "address",
-          "text": "Needs Inboxes: read for the address or inbox."
+          "scope": "recipient",
+          "text": "Needs Inboxes: read for the address it reached, or a sender domain it was addressed to."
         },
         "x-codeSamples": [
           {
@@ -62909,7 +62914,7 @@
         ],
         "operationId": "listInboxMessages",
         "summary": "List or wait for inbox messages",
-        "description": "Oldest first, in commit order. Without after, the page starts at the first message, so mail that arrived before the call is included. With wait, the call holds until a matching message arrives or the time runs out, and answers as soon as the message is stored; pass the returned cursor as after on the next call (the query also takes it as cursor; after and cursor with different values is 422 VALIDATION_FAILED). Pages are also bounded by response size and may return fewer than limit messages while hasMore is true; to returns at most 20 addresses with the total in toCount. Junk, unverified and held mail never wake a waiter: list them with include=held. Each waited second counts as one request against the key’s per-minute budget. Filtered queries: Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.",
+        "description": "Oldest first, in commit order. Without after, the page starts at the first message, so mail that arrived before the call is included. With wait, the call holds until a matching message arrives or the time runs out, and answers as soon as the message is stored; pass the returned cursor as after on the next call (the query also takes it as cursor; after and cursor with different values is 422 VALIDATION_FAILED). Pages are also bounded by response size and may return fewer than limit messages while hasMore is true; to returns at most 20 addresses with the total in toCount. Junk, unverified and held mail never wake a waiter: list them with include=held. Each waited second counts as one request against the key’s per-minute budget. Sender-domain-limited keys cannot pass folder (403 UNRESTRICTED_KEY_REQUIRED) and receive empty folders and modseq \"0\". Filtered queries and domain-limited reads: Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.",
         "parameters": [
           {
             "schema": {
@@ -63187,8 +63192,8 @@
         "x-nightmail-permission": {
           "permission": "receivedMail",
           "level": "read",
-          "scope": "address",
-          "text": "Needs Received mail: read for the address or inbox."
+          "scope": "recipient",
+          "text": "Needs Received mail: read for the address it reached, or a sender domain it was addressed to."
         },
         "x-codeSamples": [
           {
@@ -63380,8 +63385,8 @@
         "x-nightmail-permission": {
           "permission": "receivedMail",
           "level": "read",
-          "scope": "address",
-          "text": "Needs Received mail: read for the address or inbox."
+          "scope": "recipient",
+          "text": "Needs Received mail: read for the address it reached, or a sender domain it was addressed to."
         },
         "x-codeSamples": [
           {
@@ -66656,9 +66661,8 @@
           }
         ],
         "operationId": "listInboundAddresses",
-        "deprecated": true,
         "summary": "List receivable addresses",
-        "description": "An address key sees only addresses it can access. An inbox being deleted isn’t listed, as GET /v1/inboxes doesn’t list it: a real inbox’s address is free to use again at once (a sandbox inbox’s stays reserved). Pages are also bounded by response size and may return fewer than limit addresses; pass nextCursor as cursor to continue. Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.",
+        "description": "Lists both permanent receiving addresses and agent inboxes (use GET /v1/inboxes for agent inboxes alone, and /v1/inboxes/{id}/messages to read any address’s mail). An address key sees only addresses it can access. An inbox being deleted isn’t listed, as GET /v1/inboxes doesn’t list it: a real inbox’s address is free to use again at once (a sandbox inbox’s stays reserved). Pages are also bounded by response size and may return fewer than limit addresses; pass nextCursor as cursor to continue. Each statement stops after 5 seconds: a request that needs longer is refused with 422 READ_TOO_LARGE. Narrow the dates or filters.",
         "parameters": [
           {
             "schema": {
@@ -66895,9 +66899,8 @@
           }
         ],
         "operationId": "createInboundAddress",
-        "deprecated": true,
         "summary": "Create a receivable address",
-        "description": "Admin only. Mail arrives once the domain is verified and its receiving MX record is active. Hosted, an address on one of your own domains (or a subdomain of one), verified or still being verified, where nothing receives yet turns receiving on at its host, as addReceivingHost does, and the answer’s receiving names the MX record to publish, the host’s status and whether the domain is verified yet; a host whose mail another provider receives today is refused with RECEIVING_HOST_IN_USE and the call that moves it. A refused request creates nothing, and receiving stays as it was. Permanent addresses claim earlier unrouted mail (kept 30 days) for their address or rules; temporary addresses start empty. Expiry stops new delivery and sending without deleting history. A permanent address opens in a mail app (IMAP, SMTP) with an app password: createInboxAppPassword with its ID.",
+        "description": "Admin only. Use this endpoint for permanent receiving addresses and features POST /v1/inboxes does not yet expose: aliases, wildcard rules, publicAddress, requireDmarc, flow, key and sendLimits loop guards. Use POST /v1/inboxes for ephemeral, sandbox or persistent agent inboxes with generated addresses or inline inbox keys. Mail arrives once the domain is verified and its receiving MX record is active. Hosted, an address on one of your own domains (or a subdomain of one), verified or still being verified, where nothing receives yet turns receiving on at its host, as addReceivingHost does, and the answer’s receiving names the MX record to publish, the host’s status and whether the domain is verified yet; a host whose mail another provider receives today is refused with RECEIVING_HOST_IN_USE and the call that moves it. A refused request creates nothing, and receiving stays as it was. Permanent addresses claim earlier unrouted mail (kept 30 days) for their address or rules; temporary addresses start empty. Expiry stops new delivery and sending without deleting history. A permanent address opens in a mail app (IMAP, SMTP) with an app password: createInboxAppPassword with its ID.",
         "requestBody": {
           "required": true,
           "content": {
@@ -67068,8 +67071,8 @@
           }
         ],
         "operationId": "getInboundAddress",
-        "deprecated": true,
         "summary": "Read a receivable address",
+        "description": "Read a receiving address or agent inbox with its aliases, rules, publicAddress, requireDmarc, key and sendLimits. Use GET /v1/inboxes/{id} for agent-inbox retention/usage fields, and GET /v1/inboxes/{id}/messages to read mail.",
         "parameters": [
           {
             "schema": {
@@ -67241,8 +67244,7 @@
           }
         ],
         "operationId": "updateInboundAddress",
-        "deprecated": true,
-        "description": "Admin only. Only supplied fields change. The address, public sender and expiry are immutable. A persistent inbox takes the same edits except sendLimits; an expiring inbox is refused with MANAGED_INBOX.",
+        "description": "Admin only. Update key, displayName, aliases, wildcard rules, metadata, sendLimits loop guards or requireDmarc (use PATCH /v1/inboxes/{id} for an agent inbox’s expiry, send.enabled or delivery limits). Only supplied fields change. The address, public sender and expiry are immutable. A persistent inbox takes the same edits except sendLimits; an expiring inbox is refused with MANAGED_INBOX.",
         "parameters": [
           {
             "schema": {
@@ -67425,8 +67427,7 @@
           }
         ],
         "operationId": "deleteInboundAddress",
-        "deprecated": true,
-        "description": "Admin only. Releases this address and removes its per-address state. Stored messages are kept, except mail kept for a mail app (received after the address got its first app password), which is erased with it as a persistent inbox’s mail is; future mail follows normal routing. Its rule attachments go with it: a two-way rule (split, split-by-meaning) that ran only here is deleted, any other rule stays unattached, and a rule shared with another address keeps running there. If a route delivers to this inbox, pass detach=true to remove it from those routes in the same change.",
+        "description": "Admin only. Releases a receiving address (or ends an agent inbox; use DELETE /v1/inboxes/{id} for agent inboxes) and removes its per-address state. Stored messages are kept, except mail kept for a mail app (received after the address got its first app password), which is erased with it as a persistent inbox’s mail is; future mail follows normal routing. Its rule attachments go with it: a two-way rule (split, split-by-meaning) that ran only here is deleted, any other rule stays unattached, and a rule shared with another address keeps running there. If a route delivers to this inbox, pass detach=true to remove it from those routes in the same change.",
         "parameters": [
           {
             "schema": {

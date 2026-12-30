@@ -1,5 +1,5 @@
 import { createRoute, z } from '@hono/zod-openapi';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, sql, type SQL } from 'drizzle-orm';
 import { auditContext, auditInsert, recordAudit, type AuditContext } from './audit.js';
 import { ApiError, denied, errors, notFound, wrapModuleLoad } from '../core/errors.js';
 import { dashboardSession, memberAdminRefusal } from '../core/access.js';
@@ -46,8 +46,17 @@ const claimableInvitationWhere = (invitationId: string, email: string, acceptedF
 export async function claimInvitation(db: DbExecutor, userId: string, email: string, invitationId: string, request: Omit<AuditContext, 'actor'> = { requestId: null, ipNetwork: null, userAgent: null }) {
   const audit = auditInsert({ ...request, actor: { type: 'member', id: userId, userId, via: 'dashboard' } },
     { action: 'member.join', workspaceId: sql`joined.workspace_id`, target: { type: 'member', id: sql`joined.id` }, after: sql`jsonb_build_object('role', joined.role)`, details: { invitationId } }, { from: sql`joined` });
-  const result = await db.execute<{ workspace_id: string }>(sql`WITH pending AS (
-    SELECT i.id FROM workspace_invitations i ${invitationInviterJoin}
+  // Share-lock workspaces FIRST (matching administer() and cancelWorkspaceDeletionRequest's FOR NO KEY UPDATE order,
+  // ahead of workspace_invitations and workspace_members) so an accepted owner invitation cannot slip past a
+  // concurrent deletion cancellation's owner enumeration or deadlock with revokeWorkspaceInvitation/changeMember.
+  const result = await db.execute<{ workspace_id: string }>(sql`WITH ws_lock AS MATERIALIZED (
+    SELECT w.id FROM workspaces w
+    WHERE w.id = (SELECT i.workspace_id FROM workspace_invitations i WHERE i.id = ${invitationId} AND i.email = ${email.toLowerCase()})
+    FOR SHARE OF w
+  ), pending AS (
+    SELECT i.id FROM ws_lock
+    JOIN workspace_invitations i ON i.workspace_id = ws_lock.id
+    ${invitationInviterJoin}
     JOIN nightmail_users recipient ON recipient.id=${userId} AND recipient.email_verified AND lower(recipient.email)=i.email
     WHERE ${claimableInvitationWhere(invitationId, email)} FOR UPDATE OF i FOR SHARE OF inviter,recipient
   ), claimed AS (
@@ -92,15 +101,19 @@ export function ownerName(name: string, email: string | null) {
 type BuiltinConfig = Pick<Config, 'multiTenant' | 'builtinDomain'>;
 // The built-in domain's label is given in the same transaction (builtin-domain.ts); the domain itself follows the workspace's
 // Hosted connection (provider-connections.ts).
-const hostedCountedWorkspaces = (userId: string) => sql`SELECT m.workspace_id AS id FROM workspace_members m WHERE m.user_id = ${userId} AND m.role = 'owner'
+const hostedCountedWorkspaces = (userId: string | SQL) => sql`SELECT m.workspace_id AS id FROM workspace_members m WHERE m.user_id = ${userId} AND m.role = 'owner'
   UNION
   SELECT w.id FROM workspaces w WHERE w.quota_sponsor = ${userId}`;
+// Workspaces with an open deletion request have sending paused (send_admission, claim.ts, workspacePaused), so they do
+// not occupy an active slot; holds and the 30-day creation cap still inspect every workspace, pending deletion included.
+const hostedActiveWorkspaces = (userId: string | SQL) => sql`SELECT u.id FROM (${hostedCountedWorkspaces(userId)}) u
+  WHERE NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = u.id)`;
 
 export async function insertOwnedWorkspace(db: DbExecutor, userId: string, name: string, region: string, limit?: { ownedBelow: number; includeSponsored?: boolean; memberOf?: string }, audit?: AuditContext, config?: BuiltinConfig, auditEvent?: { userId?: string | null; details?: Record<string, unknown> }) {
   const workspaceId = id('ws');
   const slug = `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0,30).replace(/^-|-$/g, '') || 'workspace'}-${workspaceId.slice(3)}`;
   const countSql = limit?.includeSponsored
-    ? sql`(SELECT count(*) FROM (${hostedCountedWorkspaces(userId)}) u)`
+    ? sql`(SELECT count(*) FROM (${hostedActiveWorkspaces(userId)}) u)`
     : sql`(SELECT count(*) FROM workspace_members WHERE user_id = ${userId} AND role = 'owner')`;
   const result = await db.execute<{ id: string; name: string; slug: string }>(sql`WITH created AS (
     INSERT INTO workspaces(id, name, slug, quota_sponsor) SELECT ${workspaceId}, ${name}, ${slug}, ${userId}
@@ -112,6 +125,8 @@ export async function insertOwnedWorkspace(db: DbExecutor, userId: string, name:
     SELECT id, ${id('install')}, ${region}, ${JSON.stringify([region])}::jsonb FROM created
   ), owner AS (
     INSERT INTO workspace_members(id, workspace_id, user_id, role) SELECT ${id('mem')}, id, ${userId}, 'owner' FROM created
+  ), creation_log AS (
+    INSERT INTO workspace_creations(id, sponsor_id) SELECT id, ${userId} FROM created ON CONFLICT (id) DO NOTHING
   )${audit ? sql`, audit AS (${auditInsert(audit, { action: 'workspace.create', workspaceId: sql`created.id`, ...(auditEvent?.userId !== undefined ? { userId: auditEvent.userId } : {}), target: { type: 'workspace', id: sql`created.id` }, after: { name, region }, ...(auditEvent?.details ? { details: auditEvent.details } : {}) }, { from: sql`created` })})` : sql``}
   SELECT id, name, slug FROM created`);
   const row = result.rows[0];
@@ -121,27 +136,119 @@ export async function insertOwnedWorkspace(db: DbExecutor, userId: string, name:
 export const maxOwnedWorkspaces = 10;
 export const maxHostedOwnedWorkspaces = 3;
 
-export type HostedCreateEligibility = { owned: number; evaluated: boolean; held: boolean };
-/** Hosted non-staff workspace creation rule: distinct owned-or-sponsored count, whether a workspace the user both owns
- *  and sponsors finished evaluation (phase = 'graded'), and whether any owned or sponsored workspace is paused,
- *  restricted, under a marketing hold, or under a sponsor hold. Uses indexed lookups only. */
-export const hostedCreateEligibilityQuery = (userId: string) => sql`SELECT
-  (SELECT count(*)::int FROM (${hostedCountedWorkspaces(userId)}) u) AS owned,
+export type HostedCreateEligibility = { owned: number; hasOwn: boolean; evaluated: boolean; paid: boolean; held: boolean; recentCreated: number };
+/** Active owned-or-sponsored workspace cap (and rolling 30-day creation cap) for a non-staff Hosted account:
+ *  3 while ungraded and unpaid, 10 once a workspace the account both owns and sponsors is graded or has a completed
+ *  paid top-up (matching staff). */
+export const hostedWorkspaceCap = (state: Pick<HostedCreateEligibility, 'evaluated' | 'paid'>) =>
+  state.evaluated || state.paid ? maxOwnedWorkspaces : maxHostedOwnedWorkspaces;
+const hostedCapSql = sql`CASE WHEN e.evaluated OR e.paid THEN ${maxOwnedWorkspaces}::int ELSE ${maxHostedOwnedWorkspaces}::int END`;
+/** Hosted non-staff workspace creation rule (indexed lookups only):
+ *  - owned: active (not awaiting deletion) distinct owned-or-sponsored workspaces;
+ *  - hasOwn: already owns and sponsors at least one workspace (so invited guests and co-owners cannot bypass the
+ *    sign-up gate or mint a fresh quota_sponsor);
+ *  - evaluated: owns and sponsors a workspace with phase = 'graded';
+ *  - paid: owns and sponsors a workspace with a succeeded, not fully refunded, undisputed Stripe top-up (promo grants,
+ *    operator adjustments and card-setup attempts do not count);
+ *  - held: any owned or sponsored workspace (including ones awaiting deletion) is paused, restricted, under a marketing
+ *    hold, or under a sponsor hold;
+ *  - recentCreated: workspaces sponsored by the user created in the last 30 days (including ones awaiting deletion), so
+ *    requesting deletion cannot be cycled to farm fresh workspaces. */
+export const hostedCreateEligibilityQuery = (userId: string | SQL) => sql`SELECT
+  (SELECT count(*)::int FROM (${hostedActiveWorkspaces(userId)}) u) AS owned,
+  EXISTS (SELECT 1 FROM workspace_members m JOIN workspaces w ON w.id = m.workspace_id
+    WHERE m.user_id = ${userId} AND m.role = 'owner' AND w.quota_sponsor = ${userId}) AS "hasOwn",
   EXISTS (SELECT 1 FROM workspace_members m JOIN workspaces w ON w.id = m.workspace_id JOIN sender_standing s ON s.workspace_id = m.workspace_id
     WHERE m.user_id = ${userId} AND m.role = 'owner' AND w.quota_sponsor = ${userId} AND s.phase = 'graded') AS evaluated,
+  EXISTS (SELECT 1 FROM workspace_members m JOIN workspaces w ON w.id = m.workspace_id
+    WHERE m.user_id = ${userId} AND m.role = 'owner' AND w.quota_sponsor = ${userId}
+      AND EXISTS (SELECT 1 FROM billing_payment_attempts pa
+        WHERE pa.workspace_id = w.id AND pa.status = 'succeeded'
+          AND pa.kind IN ('checkout', 'saved_card', 'recharge') AND pa.amount_uc > pa.refunded_uc
+          AND (pa.card_fingerprint IS NULL OR NOT EXISTS (
+            SELECT 1 FROM billing_blocked_cards bc WHERE bc.fingerprint = pa.card_fingerprint)))
+      -- Durable dispute and fraud-warning checks (recharge_disabled_reason alone clears when a new card is saved).
+      AND NOT EXISTS (SELECT 1 FROM billing_ledger d
+        WHERE d.workspace_id = w.id AND d.kind = 'dispute' AND d.paid_uc <> 0
+          AND NOT EXISTS (SELECT 1 FROM billing_ledger r
+            WHERE r.kind = 'dispute_reversal' AND r.source_id = d.source_id))
+      AND NOT EXISTS (SELECT 1 FROM billing_payment_attempts fp
+        WHERE fp.workspace_id = w.id
+          AND (fp.fraud_warned_at IS NOT NULL
+            OR EXISTS (SELECT 1 FROM billing_blocked_cards bc
+              WHERE bc.fingerprint = fp.card_fingerprint AND bc.reason = 'early_fraud_warning')))
+      AND NOT EXISTS (SELECT 1 FROM billing_accounts ba
+        WHERE ba.workspace_id = w.id AND ba.recharge_disabled_reason IN ('dispute', 'early_fraud_warning'))) AS paid,
   EXISTS (SELECT 1 FROM (${hostedCountedWorkspaces(userId)}) r
     LEFT JOIN sender_standing s ON s.workspace_id = r.id
     LEFT JOIN provider_connections pc ON pc.workspace_id = r.id AND pc.kind = 'shared'
-    WHERE s.step IN ('restrict', 'pause') OR s.pause_kind IS NOT NULL OR coalesce(s.marketing_hold, false) OR pc.paused_at IS NOT NULL OR pc.marketing_held_at IS NOT NULL OR hosted_sponsor_hold(r.id) IS NOT NULL) AS held`;
+    WHERE s.step IN ('restrict', 'pause') OR s.pause_kind IS NOT NULL OR coalesce(s.marketing_hold, false) OR pc.paused_at IS NOT NULL OR pc.marketing_held_at IS NOT NULL OR hosted_sponsor_hold(r.id) IS NOT NULL) AS held,
+  (SELECT count(*)::int FROM (
+    SELECT w.id FROM workspaces w WHERE w.quota_sponsor = ${userId} AND w.created_at > now() - interval '30 days'
+    UNION
+    SELECT wc.id FROM workspace_creations wc WHERE wc.sponsor_id = ${userId} AND wc.created_at > now() - interval '30 days'
+  ) rc) AS "recentCreated"`;
 
 function hostedCreateRefusal(state: HostedCreateEligibility | undefined): string | null {
-  if (!state || state.owned >= maxHostedOwnedWorkspaces)
-    return `You already own ${maxHostedOwnedWorkspaces} workspaces, the most one account can have.`;
+  if (!state) return `You already own ${maxHostedOwnedWorkspaces} workspaces, the most one account can have.`;
+  if (!state.hasOwn)
+    return 'Only an account that already owns its own workspace can add another.';
+  const cap = hostedWorkspaceCap(state);
+  if (state.owned >= cap)
+    return `You already own ${cap} workspaces, the most one account can have.`;
   if (state.held)
     return 'Resolve the pause or restriction on your workspace before adding another.';
-  if (!state.evaluated)
-    return 'You can add another workspace once your first one has finished its sending evaluation.';
+  if (state.recentCreated >= cap)
+    return `You have already created ${cap} workspaces in the last 30 days. Wait before adding another.`;
   return null;
+}
+
+/** Serializes workspace-cap checks (createWorkspace, operatorCreateWorkspaceForUser, cancelWorkspaceDeletionRequest)
+ *  without locking nightmail_users, so it never deadlocks with FK FOR KEY SHARE checks (e.g. invitation creation) or
+ *  session/dispatch locks. Ordered by lock hash (OFFSET 0 prevents evaluating pg_advisory_xact_lock before sorting). */
+export async function lockWorkspaceCaps(db: DbExecutor, userIds: readonly string[]) {
+  const unique = [...new Set(userIds)];
+  if (!unique.length) return;
+  await db.execute(sql`SELECT pg_advisory_xact_lock(h) FROM (
+    SELECT hashtextextended('workspace-cap:' || uid, 0) AS h FROM unnest(${sql.param(unique)}::text[]) AS uid ORDER BY 1 OFFSET 0
+  ) ordered`);
+}
+
+/** Prevents cancelling a deletion request from pushing any owner (including co-owners) or the quota sponsor over their
+ *  active workspace cap after a replacement workspace was created. Called inside the cancel transaction after locking
+ *  the workspace row (FOR NO KEY UPDATE) and deleting the open request row (so counts include the restored workspace;
+ *  throwing rolls back the delete). Staff exemption is evaluated per account, never inherited from a staff caller. */
+async function assertCanRestoreWorkspace(db: DbExecutor, workspaceId: string, callerId: string, callerIsStaff: boolean) {
+  // Statement 1: collect every owner plus the quota sponsor (stable under workspaces FOR NO KEY UPDATE) and acquire
+  // their workspace-cap advisory locks in hash order.
+  const { rows: affected } = await db.execute<{ uid: string }>(sql`SELECT ordered.uid, pg_advisory_xact_lock(ordered.h) AS locked FROM (
+    SELECT uid, hashtextextended('workspace-cap:' || uid, 0) AS h FROM (
+      SELECT m.user_id AS uid FROM workspace_members m WHERE m.workspace_id = ${workspaceId} AND m.role = 'owner'
+      UNION
+      SELECT w.quota_sponsor AS uid FROM workspaces w WHERE w.id = ${workspaceId} AND w.quota_sponsor IS NOT NULL
+    ) ids ORDER BY 2 OFFSET 0
+  ) ordered`);
+  const userIds = affected.map(r => r.uid);
+  if (!userIds.length) return;
+  // Statement 2: fresh READ COMMITTED snapshot taken after all advisory locks are held.
+  const { rows } = await db.execute<HostedCreateEligibility & { uid: string; isOperator: boolean; ownedOnly: number }>(sql`
+    SELECT target_user.id AS uid, e.*,
+      EXISTS (SELECT 1 FROM platform_operators p WHERE p.user_id = target_user.id) AS "isOperator",
+      (SELECT count(*)::int FROM workspace_members m
+        WHERE m.user_id = target_user.id AND m.role = 'owner'
+          AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = m.workspace_id)) AS "ownedOnly"
+    FROM unnest(${sql.param(userIds)}::text[]) AS target_user(id)
+    CROSS JOIN LATERAL (${hostedCreateEligibilityQuery(sql`target_user.id`)}) e`);
+  for (const state of rows) {
+    const isStaffAccount = state.uid === callerId ? callerIsStaff : state.isOperator;
+    const cap = isStaffAccount ? maxOwnedWorkspaces : hostedWorkspaceCap(state);
+    const count = isStaffAccount ? state.ownedOnly : state.owned;
+    if (count > cap) {
+      throw new ApiError(409, 'WORKSPACE_LIMIT', state.uid === callerId
+        ? `You already have ${cap} active workspaces, the most this account can have. Request deletion of another workspace before cancelling this request.`
+        : `An owner or sponsor of this workspace already has ${cap} active workspaces, the most that account can have. Request deletion of another workspace before cancelling this request.`);
+    }
+  }
 }
 
 export type SessionMembershipRow = { workspaces: { id: string; name: string; slug: string; role: string }[]; operator: OperatorRole | null; focus: WorkspaceFocus[] | null; ageSeconds: number | null; byo: boolean; canCreateWorkspace: boolean };
@@ -149,7 +256,7 @@ export type SessionMembershipRow = { workspaces: { id: string; name: string; slu
 export const sessionMembershipsQuery = (userId: string, current: string, staff = false) => sql`SELECT ${operatorRoleOf(userId)} AS operator,
   coalesce((SELECT json_agg(json_build_object('id',w.id,'name',w.name,'slug',w.slug,'role',m.role) ORDER BY w.name,w.id) FROM workspace_members m JOIN workspaces w ON w.id=m.workspace_id WHERE m.user_id=${userId}),'[]') AS workspaces,
   cw.focus, extract(epoch FROM now()-cw.created_at)::float8 AS "ageSeconds", coalesce(cw.byo_v2_enabled,false) AS byo,
-  ${staff ? sql`true` : sql`(SELECT e.owned < ${maxHostedOwnedWorkspaces} AND e.evaluated AND NOT e.held FROM (${hostedCreateEligibilityQuery(userId)}) e)`} AS "canCreateWorkspace"
+  ${staff ? sql`true` : sql`(SELECT e."hasOwn" AND NOT e.held AND e.owned < (${hostedCapSql}) AND e."recentCreated" < (${hostedCapSql}) FROM (${hostedCreateEligibilityQuery(userId)}) e)`} AS "canCreateWorkspace"
   FROM (SELECT 1) one LEFT JOIN workspaces cw ON cw.id=${current}`;
 
 // Serialize governance writes per workspace. Read the caller and owner count *after* locking:
@@ -223,15 +330,17 @@ async function invite(c: Ctx, input: z.infer<typeof Invite>) {
 }
 
 export function registerWorkspaces(app: App) {
-  registerWorkspaceDeletion(app);
+  registerWorkspaceDeletion(app, assertCanRestoreWorkspace);
   app.openapi(createRoute({ method: 'post', path: '/v1/workspaces', operationId: 'createWorkspace', tags, security,
-    description: `Create another workspace you own. Hosted: up to ${maxHostedOwnedWorkspaces} owned or sponsored workspaces per account once at least one workspace the account owns and sponsors has finished its sending evaluation and no owned or sponsored workspace is paused, restricted or under a marketing hold (staff may own up to ${maxOwnedWorkspaces} without waiting; ineligible accounts get 403 WORKSPACE_LIMIT, and GET /v1/me reports canCreateWorkspace). Select it with X-Nightmail-Workspace.`,
+    description: `Create another workspace you own. Hosted: an account that already owns and sponsors a workspace may have up to ${maxHostedOwnedWorkspaces} active owned or sponsored workspaces (no evaluation wait), or up to ${maxOwnedWorkspaces} once a workspace it owns and sponsors has finished its sending evaluation or completed a paid top-up (promotional grants do not count). Workspaces awaiting deletion are excluded from active slots, at most the same cap may be created per rolling 30 days, and no owned or sponsored workspace may be paused, restricted or under a marketing hold (staff may own up to ${maxOwnedWorkspaces}; ineligible accounts get 403 WORKSPACE_LIMIT, and GET /v1/me reports canCreateWorkspace). Select it with X-Nightmail-Workspace.`,
     request: { body: json(z.object({ name: z.string().trim().min(1).max(120) }).strict()) }, responses: { 201: response(Workspace), ...errors } }), async c => {
     const a = dashboardSession(c), { name } = c.req.valid('json'), policy = await accountSessionPolicy(c.env, c.req.raw.headers);
     const created = await c.env.db.transaction(async db => {
-      // Lock the user so concurrent creates count each other's workspaces.
-      const [user] = await db.select({id:baneUsers.id}).from(baneUsers).where(eq(baneUsers.id,a.userId)).for('update');
+      // Serialize concurrent creates and deletion cancellations via advisory lock (no nightmail_users row lock).
+      await lockWorkspaceCaps(db, [a.userId]);
+      const [user] = await db.select({id:baneUsers.id}).from(baneUsers).where(eq(baneUsers.id,a.userId));
       const hostedNonStaff = c.env.config.multiTenant && policy?.staff !== true;
+      let cap = maxOwnedWorkspaces;
       if (!c.env.config.multiTenant) {
         if (!user || !policy || !c.env.config.allowedSubjects.includes(policy.subject))
           throw new ApiError(403, 'SIGNUP_NOT_APPROVED', 'This account is not approved to create workspaces.');
@@ -241,8 +350,8 @@ export function registerWorkspaces(app: App) {
         const { rows: [state] } = await db.execute<HostedCreateEligibility>(hostedCreateEligibilityQuery(a.userId));
         const refusal = hostedCreateRefusal(state);
         if (refusal) throw new ApiError(403, 'WORKSPACE_LIMIT', refusal);
+        cap = hostedWorkspaceCap(state!);
       }
-      const cap = hostedNonStaff ? maxHostedOwnedWorkspaces : maxOwnedWorkspaces;
       const row = await insertOwnedWorkspace(db, a.userId, name, c.env.config.regions[0]!, { ownedBelow: cap, includeSponsored: hostedNonStaff, memberOf: a.workspaceId }, auditContext(c), c.env.config);
       if (row) return row;
       const [member] = await db.select({ id: workspaceMembers.id }).from(workspaceMembers).where(and(eq(workspaceMembers.userId, a.userId), eq(workspaceMembers.workspaceId, a.workspaceId)));

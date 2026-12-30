@@ -282,10 +282,14 @@ fn seek_sql(after: &str) -> String {
     format!(
         "SELECT heads.workspace_id FROM (
         (SELECT s.workspace_id FROM sending_emails s WHERE s.region = $1 AND s.status = 'queued' AND s.screened
-          AND {supported} AND s.scheduled_at IS NULL AND s.workspace_id > {after} ORDER BY s.workspace_id LIMIT 1)
+          AND {supported} AND s.scheduled_at IS NULL AND s.workspace_id > {after}
+          AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = s.workspace_id)
+          ORDER BY s.workspace_id LIMIT 1)
         UNION ALL
         (SELECT s.workspace_id FROM sending_emails s WHERE s.region = $1 AND s.status = 'queued' AND s.screened
-          AND {supported} AND s.scheduled_at <= statement_timestamp() AND s.workspace_id > {after} ORDER BY s.workspace_id LIMIT 1)
+          AND {supported} AND s.scheduled_at <= statement_timestamp() AND s.workspace_id > {after}
+          AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = s.workspace_id)
+          ORDER BY s.workspace_id LIMIT 1)
       ) heads ORDER BY heads.workspace_id LIMIT 1"
     )
 }
@@ -351,6 +355,7 @@ fn pull_sql(variant: PullVariant) -> String {
         WHERE s.region = $1 AND s.status = 'queued' AND s.screened AND (s.snapshot->>'kind') = 'transactional'
           AND {supported} AND (s.scheduled_at IS NULL OR s.scheduled_at <= statement_timestamp()) AND {unleased}
           AND {shard} AND {sender}
+          AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = s.workspace_id)
         ORDER BY s.created_at, s.id LIMIT $3::int
       ) t GROUP BY t.workspace_id ORDER BY min(t.created_at), min(t.id) LIMIT {owners}",
         supported = supported_sql("s"),
@@ -415,6 +420,7 @@ fn pull_sql(variant: PullVariant) -> String {
       WHERE pc.region = $1 AND pc.aws_account_id = $2 AND pc.kind = 'shared' AND pc.tenant_state = 'ready'
         AND pc.paused_at IS NULL AND {connection_supported}
         AND hosted_sponsor_hold(q.workspace_id) IS DISTINCT FROM 'pause'
+        AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = q.workspace_id)
         AND {shard}
         AND (p.cap IS NULL OR p.cap - coalesce(bm.used, 0) > 0
           OR (p.pool_paced AND g.key IS NULL AND p.tx_cap - coalesce(bt.used, 0) > 0))

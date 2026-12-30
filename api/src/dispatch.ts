@@ -97,7 +97,7 @@ export async function dispatchPartitions(runtime: Runtime, recoverInterrupted = 
     SELECT DISTINCT c.aws_account_id AS "accountId", c.region, c.kind, l.max_send_rate AS "maxSendRate"
     FROM ${sendingConnections(runtime)} c
     LEFT JOIN provider_account_limits l ON l.aws_account_id = c.aws_account_id AND l.region = c.region AND l.max_send_rate > 0
-    WHERE c.paused_at IS NULL AND EXISTS (SELECT 1 FROM sending_emails e WHERE e.workspace_id=c.workspace_id AND e.region=c.region AND e.status='queued' AND e.screened
+    WHERE c.paused_at IS NULL AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id=c.workspace_id) AND EXISTS (SELECT 1 FROM sending_emails e WHERE e.workspace_id=c.workspace_id AND e.region=c.region AND e.status='queued' AND e.screened
       AND e.scheduled_at IS NULL AND (e.lease_until IS NULL OR e.lease_until < now()) UNION ALL
       SELECT 1 FROM sending_emails e WHERE e.workspace_id=c.workspace_id AND e.region=c.region AND e.status='queued' AND e.screened
       AND e.scheduled_at <= now() AND (e.lease_until IS NULL OR e.lease_until < now()))` : sql`

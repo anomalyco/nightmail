@@ -1935,8 +1935,8 @@ macro_rules! inbox_candidates {
     };
 }
 
-/// Whether listInboxMessages is answered here: a key on every address (one limited to sender domains is refused in
-/// receivedMailRefusal's words for it, which TypeScript writes), and no message of the page stored with HTML
+/// Whether listInboxMessages is answered here: a key on every address (one limited to sender domains is handed back
+/// uncharged to TypeScript for domainMailAccess filtering or refusal), and no message of the page stored with HTML
 /// (visibleMail reads that through parse5). An inbox the key does not see passes, and answers 404.
 macro_rules! inbox_messages_gate {
     ($seq:literal, $join:literal, $kept:literal) => {
