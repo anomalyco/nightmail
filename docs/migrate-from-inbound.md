@@ -109,7 +109,7 @@ npx -y @nightmail/sdk@latest migrate-inbound --apply --secrets-out ./nightmail-s
 Webhooks the script creates use **`format: "inbound"`**: the same `email.received` body your handler reads today, with inbound.new's headers (`X-Webhook-Verification-Token`, `X-Endpoint-ID`, `X-Webhook-Event`, `X-Webhook-Timestamp`). What changes in it:
 
 - IDs: messages are `msg_…`, threads `thr_…`, the endpoint `mwh_…`.
-- `email.threadPosition` isn't sent, and `spam.reason` is `ses_spam`, `guard_rule` (when a rule marks an otherwise clean message as junk for that recipient), or `null`.
+- `email.threadPosition` isn't sent, and `spam.isJunk` is the verdict for that delivery after your rules ran. `spam.reason` is `ses_spam`, `guard_rule` (a rule marked otherwise clean mail as junk, or failed) or `null`.
 - The body is at most 512 KiB. A longer one sets `email.bodyTruncated` and links the full message (`email.messageUrl`, `parsedData.rawUrl`); attachments of a message over 6 MiB are fetched from `rawUrl`. Following `parsedData.rawUrl` requires an owner/admin session or an unrestricted `manage` API key; attachment `downloadUrl` links work with any credential that can read the message.
 
 `X-Webhook-Verification-Token` has a new value (`verificationToken`, in the secrets file), so a handler that compares it keeps working once you update it. Better: check the signature every delivery carries, with the webhook's secret. inbound.new's `verifyWebhookFromHeaders` won't work with Nightmail.
