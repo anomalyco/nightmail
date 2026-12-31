@@ -61,7 +61,7 @@
     "js-yaml": "5.4.1",
     "sharp": "0.35.5",
     "undici": "7.30.2",
-    "ws": "8.23.0"
+    "ws": "8.23.2"
   },
   "trustedDependencies": [
     "esbuild",
