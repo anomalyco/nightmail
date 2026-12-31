@@ -8,7 +8,7 @@ Each tool call acts in one workspace: pass `workspace` (an ID or name), or the c
 
 Plain listings summarize required and common fields. Use `describe_tool({resource, action})` for the full input and output schemas of a listed action, or pass known arguments directly.
 
-The remaining rows are human steps: OAuth consent, a forward recipient's confirmation link, browser redirects and account administration. Tools that start one return its status and the next step.
+The remaining rows are human steps: OAuth consent, a forward recipient's optional confirmation link, browser redirects and account administration. Tools that start one return its status and the next step.
 
 | Code Mode operation | Plain tool · action · toolset, or why it is a human step |
 |---|---|

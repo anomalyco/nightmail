@@ -149,8 +149,6 @@ function RouteDialog({ draft, version, destinations, owners, onClose, addressSea
     <EndpointDialog open={!!creating} onOpenChange={open => { if (!open) setCreating(null) }} types={[creating ?? 'webhook']} taken={destinations.map(d => d.webhook?.key ?? '').filter(Boolean)} onCreated={async endpoint => {
       setCreating(null); setCreated(endpoint)
       if (endpoint.type === 'forward') {
-        // Ticked at once: it forwards mail received from the moment its recipient agrees (at once on a domain this
-        // workspace verified).
         await refreshForwards()
         tick(endpoint.id)
         return

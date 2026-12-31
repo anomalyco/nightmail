@@ -266,9 +266,7 @@ type AddressOption = { id: string; address: string; aliases: string[]; expiresAt
 type EndpointType = OverviewEndpoint['type']
 const NEW = '+new'
 const endpointTypes: Partial<Record<FieldType, EndpointType[]>> = { slack: ['slack'], discord: ['discord'], chat: ['slack', 'discord'], forward: ['forward'], webhook: ['webhook'] }
-// A new forward's option says what happens next: the recipient confirms by email first (unless it's on a domain this
-// workspace verified); the rule is saved at once and forwards mail received from the moment they agree.
-const newOption: Partial<Record<FieldType, string>> = { slack: 'New Slack channel', discord: 'New Discord channel', chat: 'New channel', forward: 'Someone new, who confirms by email', webhook: 'New webhook' }
+const newOption: Partial<Record<FieldType, string>> = { slack: 'New Slack channel', discord: 'New Discord channel', chat: 'New channel', forward: 'New recipient', webhook: 'New webhook' }
 const newTarget: Partial<Record<FieldType, { label: string; placeholder: string; empty: string }>> = {
   slack: { label: 'Slack incoming webhook URL', placeholder: 'https://hooks.slack.com/services/…', empty: 'Paste the Slack webhook URL.' },
   discord: { label: 'Discord webhook URL', placeholder: 'https://discord.com/api/webhooks/…', empty: 'Paste the Discord webhook URL.' },
@@ -351,8 +349,6 @@ function RecipeEditor({ recipe, overview, addresses, preset, header, back, addre
     const post = (body: Record<string, unknown>) => request<Endpoint & { secret?: string }>('/v1/endpoints', { method: 'POST', body, idempotencyKey: idempotencyFor(attempt, body) })
     let created: Endpoint & { secret?: string }
     if (type === 'forward') {
-      // The API decides: on a domain this workspace verified nobody is asked; anywhere else the recipient agrees first,
-      // asked by the address the rule runs on (with none that can, one the API makes).
       const sender = forwardFrom ?? targets[0]
       created = await post({ type, name, address: url, preverify: 'auto', ...(sender ? { from: sender } : { createSender: true }) })
     } else created = await post({ type, name, url })

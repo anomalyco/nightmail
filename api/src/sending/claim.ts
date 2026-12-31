@@ -452,8 +452,13 @@ export function forwardStillAllowed(runtime: Pick<Runtime, 'config'>, x: SQL) {
     AND ${dmarcForwardableSql(sql`m.verdicts->>'dmarc'`, sql`m.ses_message_id`)}
     AND h.verified AND h.declined_at IS NULL AND NOT h.paused AND NOT h.reconfirm
     AND NOT EXISTS(SELECT FROM jsonb_array_elements_text(${x}.destinations) dest_addr
+      -- Match forwardRecipientHashes: old literal declines and the shared cooldown for aliases.
+      CROSS JOIN LATERAL (SELECT lower(trim(dest_addr)) AS addr) a
+      CROSS JOIN LATERAL (SELECT split_part(split_part(a.addr,'@',1),'+',1) AS local_part,split_part(a.addr,'@',2) AS host) p
+      CROSS JOIN LATERAL (VALUES (a.addr), (CASE WHEN p.host IN ('gmail.com','googlemail.com')
+        THEN replace(p.local_part,'.','')||'@gmail.com' ELSE p.local_part||'@'||p.host END)) recipient(addr)
       JOIN mail_forward_declines fd ON fd.workspace_id=f.workspace_id
-        AND fd.address_hash=encode(sha256(convert_to(lower(dest_addr),'UTF8')),'hex')
+        AND fd.address_hash=encode(sha256(convert_to(recipient.addr,'UTF8')),'hex')
       WHERE fd.declined_at > now() - interval '30 days')
     AND mail_key_grant_allows(f.workspace_id,f.endpoint,'endpoint',${receivingPolicy(runtime.config)}::jsonb)
     AND NOT EXISTS(SELECT FROM jsonb_array_elements_text(f.grants) gid WHERE NOT mail_receiving_grant(f.workspace_id,gid,${receivingPolicy(runtime.config)}::jsonb))

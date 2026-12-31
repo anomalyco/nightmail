@@ -7,7 +7,7 @@ import { sql } from 'drizzle-orm';
 import { ApiError, errors } from '../../core/errors.js';
 import { json, response, security } from '../../core/http.js';
 import { receivingAdmin } from '../../core/access.js';
-import type { App, Ctx, DbExecutor, Runtime } from '../../core/types.js';
+import type { App, Ctx, DbExecutor } from '../../core/types.js';
 import { recordAudit } from '../../auth/audit.js';
 import { lockMailboxLane } from '../store.js';
 import { InboundAddressId } from '../inbound/threads.js';
@@ -15,7 +15,7 @@ import { RitualConfig, type Config } from '../../rituals/pipeline.js';
 import { ritualRecipes, type RecipeParams } from '../../ritual-schema.js';
 import { checkVersion, currentVersion, listRoutes, makeRoute, MailRoute, routeFor, RouteFields, save as saveRoutes, type Route } from '../routing.js';
 import { apply as applyRecipe, current as currentRules, freeKey, holdReceiving, RecipeInputParams, save as saveRules, targetRows } from '../../rituals/routes.js';
-import { canAsk, createEndpointRecord, Endpoint, endpointRowOf, endpointView, precheckForwardDomain, type ForwardDomainPrecheck } from '../../webhooks/endpoints.js';
+import { canAsk, createEndpointRecord, Endpoint, endpointRowOf, endpointView } from '../../webhooks/endpoints.js';
 import { legacyWebhookFormat } from '../../brand.js';
 import { rolledBack } from '../../core/idempotency.js';
 
@@ -29,28 +29,28 @@ const Split = z.object({
 }).strict().openapi('InboundAddressSplit');
 const RuleKey = z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/);
 /** Slack, Discord and webhook endpoints made in the same transaction, as createEndpoint makes them: split params name
- *  them, and deliver names a webhook as webhook:<name>. A forward is made with createEndpoint first: its recipient confirms. */
+ *  them, and deliver names a webhook as webhook:<name>. Use flow.forward for a new forward. */
 const NewEndpoints = z.array(z.object({
   type: z.enum(['webhook', 'slack', 'discord']),
   name: RuleKey.describe('Endpoint name, unique in the workspace across every type.'),
   url: z.string().max(2048).describe('As createEndpoint takes it: a Slack or Discord webhook URL, or a public HTTPS URL for a webhook (its signing secret is not returned here).'),
 }).strict()).max(4).describe('New endpoints this change uses, made with it: a refusal or failure makes none of them.');
-/** A forward made with a new address, asked from it: createEndpoint's forward, with the address made first. */
+/** A forward made in the same transaction as the address flow. */
 const NewForward = z.object({
   name: RuleKey.describe('Endpoint name, unique in the workspace across every type.'),
-  address: z.email().max(254).toLowerCase().describe('Recipient. They confirm with an emailed link, sent from the new address when it can send it (else as createEndpoint picks one), unless preverify applies.'),
-  preverify: z.union([z.boolean(), z.literal('auto')]).default('auto').describe('As createEndpoint takes it: auto (default) skips the confirmation only for an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox.'),
+  address: z.email().max(254).toLowerCase().describe('Recipient address outside the workspace’s receiving hosts.'),
+  preverify: z.union([z.boolean(), z.literal('auto')]).default('auto').describe('auto (default) or true: ready immediately without emailing the recipient. false: send a 7-day confirmation link from this address if possible, otherwise from another usable address.'),
 }).strict();
 /** createInboundAddress's flow: the same change for the address it creates. */
 export const CreateFlow = z.object({
   endpoints: NewEndpoints.optional(),
-  forward: NewForward.optional().describe('A new forward, made after the address: its recipient is asked by the new address. deliver and split may name it at once (forward:<name>; <name> in split params): mail received from the moment they allow it is forwarded, never mail received before. The answer’s forward says whether they were emailed.'),
+  forward: NewForward.optional().describe('A new forward. Use forward:<name> in deliver or <name> in split params. Only mail received from creation (or from Allow if confirmation was requested) is forwarded.'),
   deliver: Deliver.optional(),
   split: Split.optional().describe('Adds a two-way rule on the new address. Its params may name the new address as inbox:<key>.'),
 }).strict().openapi('CreateInboundAddressFlow');
 const SetFlow = z.object({
   endpoints: NewEndpoints.optional(),
-  forward: NewForward.optional().describe('A new forward: its recipient is asked by this address when it can send the request (else as createEndpoint picks one). deliver and split may name it at once: mail received from the moment they allow it is forwarded, never mail received before. The answer’s forward says whether they were emailed.'),
+  forward: NewForward.optional().describe('A new forward. Use forward:<name> in deliver or <name> in split params. Only mail received from creation (or from Allow if confirmation was requested) is forwarded.'),
   deliver: Deliver.optional(),
   rule: RuleKey.optional().describe('The key of the two-way rule (split or split-by-meaning) on this address that split changes.'),
   split: Split.nullable().optional().describe('With rule: rewrites that rule. A rule other addresses also run is left as it is for them, and this address gets its own copy under a new key. Without rule: adds a new two-way rule on this address. null, with rule: takes the rule off this address, and deletes it once no address runs it.'),
@@ -60,7 +60,7 @@ const SetFlow = z.object({
 }).openapi('SetInboundAddressFlow');
 const FlowResult = z.object({
   version: z.number().int().describe('The routing and rules version after the change, also the ETag; unchanged when nothing changed.'),
-  forward: Endpoint.extend({ confirmation: z.enum(['emailed', 'skipped']).describe('emailed: its recipient was asked to confirm (requestFrom names who asked); skipped: preverified, ready at once.') })
+  forward: Endpoint.extend({ confirmation: z.enum(['emailed', 'skipped']).describe('skipped (default): ready immediately. emailed: waiting for the recipient to choose Allow in the message from requestFrom.') })
     .optional().describe('The forward flow.forward made, as getEndpoint returns it.'),
   route: z.union([MailRoute, z.null()]).describe("The route for the address's own address, as getRoute returns it; null when there is none."),
   rule: z.string().nullable().describe('The two-way rule this change left on the address: the rule it named, its own copy when the rule was shared, or the new rule. null when it was taken off, or no rule was named or added.'),
@@ -114,16 +114,12 @@ async function nextRules(tx: DbExecutor, c: Ctx, w: string, config: Config, box:
   return { config: await forget(await applyRecipe(moved, tx, c, w, copy, split.recipe, split.params, here.map(a => a.target), prev.enabled)), rule: copy, action: 'ritual.recipe' };
 }
 
-/** Pre-checks an inline flow forward's external domain ownership (Hosted NS delegation or live self-hosted SES) outside the write transaction. */
-export const precheckFlowForward = (runtime: Runtime, w: string, flow?: Pick<Flow, 'forward'>) =>
-  flow?.forward ? precheckForwardDomain(runtime, w, { type: 'forward', key: flow.forward.name, address: flow.forward.address, preverify: flow.forward.preverify }) : Promise.resolve(undefined);
-
 /**
  * Applies one address's flow in the caller's transaction, which holds the address lane and read `version`: its route
  * through routing's write, then its rules through the rule write, both in the one version the route write took (or the
  * next one when only the rules change). A refusal from either throws, so the caller's transaction keeps nothing.
  */
-export async function applyFlow(tx: DbExecutor, c: Ctx, w: string, box: Address, flow: Flow, version: number, verifiedSelfHosted?: ForwardDomainPrecheck) {
+export async function applyFlow(tx: DbExecutor, c: Ctx, w: string, box: Address, flow: Flow, version: number) {
   await holdReceiving(tx, c);
   // New endpoints first: the rule names them, and the route takes a new webhook by its ID.
   const made = new Map<string, string>();
@@ -135,11 +131,11 @@ export async function applyFlow(tx: DbExecutor, c: Ctx, w: string, box: Address,
     await recordAudit(tx, c, { action: 'endpoint.create', workspaceId: w, target: { type: 'endpoint', id: row.id }, after: { name: e.name, type: e.type } });
     if (e.type === 'webhook') made.set('webhook:' + e.name, row.id);
   }
-  // A new address's forward, asked by the address itself when it can send the request (a built-in domain may not).
+  // Only an optional confirmation needs a sender. Prefer this address if the built-in domain allows it.
   let forward: Awaited<ReturnType<typeof createEndpointRecord>>['row'] | undefined;
   if (flow.forward) {
-    const f = flow.forward, from = await canAsk(c.env, tx, w, box.address, f.address) ? box.id : undefined;
-    ({ row: forward } = await createEndpointRecord(tx, c, w, { type: 'forward', key: f.name, address: f.address, from, preverify: f.preverify }, 'forward.name', verifiedSelfHosted));
+    const f = flow.forward, from = f.preverify === false && await canAsk(c.env, tx, w, box.address, f.address) ? box.id : undefined;
+    ({ row: forward } = await createEndpointRecord(tx, c, w, { type: 'forward', key: f.name, address: f.address, from, preverify: f.preverify }, 'forward.name'));
     await recordAudit(tx, c, { action: 'endpoint.create', workspaceId: w, target: { type: 'endpoint', id: forward.id }, after: { name: f.name, type: 'forward', address: f.address, preverified: forward.verified } });
   }
   if (Array.isArray(flow.deliver)) flow = { ...flow, deliver: flow.deliver.map(ref => made.get(ref) ?? ref) };
@@ -198,14 +194,13 @@ export function registerAddressFlow(app: App) {
     responses: { 200: response(FlowResult), ...errors },
   }), async c => {
     const w = receivingAdmin(c, 'change routes and rules').workspaceId, { addressId } = c.req.valid('param'), input = c.req.valid('json');
-    const verifiedSelfHosted = await precheckFlowForward(c.env, w, input);
     const result = await c.env.db.transaction(async tx => { try {
       await lockMailboxLane(tx, w, 'address');
       const version = await currentVersion(tx, w);
       checkVersion(c, version);
       const box = (await tx.execute<Address>(sql`SELECT id,address FROM mailboxes WHERE workspace_id=${w} AND id=${addressId} AND (delete_after IS NULL OR delete_after>now())`)).rows[0];
       if (!box) throw new ApiError(404, 'NOT_FOUND', 'Receiving address was not found.');
-      return await applyFlow(tx, c, w, box, input, version, verifiedSelfHosted);
+      return await applyFlow(tx, c, w, box, input, version);
     } catch (e) { rolledBack(c); throw e; } });
     c.header('ETag', `"${result.version}"`);
     const { forward, ...flow } = result;

@@ -1145,12 +1145,13 @@ static LINK_USE: Statement = Statement::write(
      RETURNING f.recipients",
 );
 
-/// `requestConfirmation`: `$1` the workspace, `$2` the recipient's hash. Until when it declined.
+/// `requestConfirmation`: `$1` the workspace, `$2` the recipient's literal and canonical hashes.
 static DECLINED: Statement = Statement::write(
     "send_r8b_et_declined",
-    TEXT_2,
+    &[Type::TEXT, Type::TEXT_ARRAY],
     "SELECT (declined_at + interval '30 days')::text AS until FROM mail_forward_declines \
-     WHERE workspace_id = $1 AND address_hash = $2 AND declined_at > now() - interval '30 days' LIMIT 1",
+     WHERE workspace_id = $1 AND address_hash = ANY($2) AND declined_at > now() - interval '30 days' \
+     ORDER BY declined_at DESC LIMIT 1",
 );
 
 /// `debit` by the day (`api/src/webhooks/endpoints.ts:386-391`): `$1` the workspace, `$2` the
@@ -3316,14 +3317,30 @@ fn declined_refusal(address: &str, until: &str) -> Result<Failure, Failure> {
     ))
 }
 
+/// `forwardRecipientHashes`: retain pre-alias declines and use the same lock order as Stop/Decline.
+fn forward_recipient_hashes(address: &str) -> Vec<String> {
+    let lower = address.trim().to_lowercase();
+    let base = crate::writes::routing::plus_base(&lower);
+    let canonical = match base.rsplit_once('@') {
+        Some((local, "gmail.com" | "googlemail.com")) => {
+            format!("{}@gmail.com", local.replace('.', ""))
+        }
+        _ => base,
+    };
+    let mut hashes = vec![auth::digest(&lower), auth::digest(&canonical)];
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
 async fn assert_not_declined(
     tx: &mut WriteTx<'_>,
     workspace: &str,
     address: &str,
-    address_hash: &str,
+    hashes: &[String],
 ) -> Result<(), Failure> {
     let declined = tx
-        .query(&DECLINED, &[&workspace, &address_hash])
+        .query(&DECLINED, &[&workspace, &hashes])
         .await
         .map_err(map_db_error)?;
     if let Some(row) = declined.first() {
@@ -3819,9 +3836,12 @@ async fn request_confirmation(
 
     let mailbox = sender_box(&mut Exec::Tx(tx), asking.settings, workspace, from).await?;
     let origin = forward_origin(tx, workspace, asking.link_host, &mailbox.address).await?;
-    let address_hash = auth::digest(&address.to_lowercase());
-    assert_not_declined(tx, workspace, &address, &address_hash).await?;
-    let per_address = format!("forward-verification:{address_hash}");
+    let hashes = forward_recipient_hashes(&address);
+    assert_not_declined(tx, workspace, &address, &hashes).await?;
+    let per_address = format!(
+        "forward-verification:{}",
+        auth::digest(&address.to_lowercase())
+    );
     debit(
         tx,
         workspace,
@@ -3927,11 +3947,13 @@ async fn request_confirmation(
         })
     })?;
 
-    let lock_key = format!("forward-recipient:{workspace}:{address_hash}");
-    tx.query(&LOCK_RECIPIENT, &[&lock_key])
-        .await
-        .map_err(map_db_error)?;
-    assert_not_declined(tx, workspace, &to_addr, &address_hash).await?;
+    for hash in &hashes {
+        let lock_key = format!("forward-recipient:{workspace}:{hash}");
+        tx.query(&LOCK_RECIPIENT, &[&lock_key])
+            .await
+            .map_err(map_db_error)?;
+    }
+    assert_not_declined(tx, workspace, &to_addr, &hashes).await?;
     let Some(locked) = lock_endpoint_row(tx, workspace, &endpoint.id, &endpoint.kind).await? else {
         return Err(refusal(
             StatusCode::NOT_FOUND,

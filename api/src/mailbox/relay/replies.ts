@@ -191,8 +191,8 @@ const finish = (db: DbExecutor, w: string, messageId: string, outcome: string, e
  * for the old one's copies. Read without a lock: a send takes the row's share lock last, as sendForward does.
  */
 async function forwardFor(runtime: Runtime, db: DbExecutor, w: string, recipient: string, through: string | null): Promise<Forward | null> {
-  const { decrypt } = await import('../../webhooks/crypto.js'), { targetBinding } = await import('../../webhooks/endpoints.js');
-  const declined = sql`EXISTS(SELECT FROM mail_forward_declines fd WHERE fd.workspace_id=h.workspace_id AND fd.address_hash=${await digest(recipient.toLowerCase())} AND fd.declined_at>now()-interval '30 days')`;
+  const { decrypt } = await import('../../webhooks/crypto.js'), { forwardDeclines, forwardRecipientHashes, targetBinding } = await import('../../webhooks/endpoints.js');
+  const declined = sql`EXISTS(${forwardDeclines(w, await forwardRecipientHashes(recipient))})`;
   const { rows } = await db.execute<Forward>(sql`SELECT h.id,h.key,h.encrypted_target,h.request_from,h.verified AND h.declined_at IS NULL AND NOT ${declined} AS allowed,h.verified AND h.declined_at IS NULL AND NOT h.paused AND NOT h.reconfirm AND NOT ${declined} AS confirmed,h.relay_replies_enabled AS relay_on,h.relay_replies_status AS status,
       h.relay_replies_auth_mode AS auth_mode,h.relay_replies_signer AS signer,h.relay_replies_test_copy AS test_copy,ws.relay_replies_enabled AS workspace_on
     FROM mailbox_webhooks h JOIN workspaces ws ON ws.id=h.workspace_id WHERE h.workspace_id=${w} AND h.type='forward' AND h.relay_replies_recipient_hash=${await recipientHash(runtime, w, recipient)}

@@ -326,7 +326,7 @@ export async function finishAccountLogin(runtime: Runtime, url: URL, binding: st
   // existing user. The account service gives an account one subject whichever of its linked methods (GitHub, Google)
   // signs in, so a person who uses both stays one user here; an account it keeps apart is another user.
   const staff = isStaffSignIn(runtime.config, claims.acr, upstream);
-  // What is bound to an address (an invitation, forward auto-preverification via mailbox_proved, and the session's
+  // What is bound to an address (an invitation, email support and the session's
   // verified_email) needs a sign-in that proves its mailbox now on hosted and self-hosted alike: an emailed link or code,
   // or Google for a Google-hosted mailbox (provenMailbox), never email_verified alone from GitHub or a password.
   const mailbox = provenMailbox(claims.acr, upstream, emailAtLogin);

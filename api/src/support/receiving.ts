@@ -114,7 +114,7 @@ export function registerSupportReceiving(app: App, meta: SupportMeta, WorkspaceF
   // ---------- forward confirmations waiting ----------
   const Forward = z.object({
     workspaceId: z.string(), id: z.string(), name: z.string().nullable().describe('The forward endpoint’s name.'), recipientDomain: z.string().nullable().describe('The domain of the address it forwards to (never the whole address).'),
-    status: z.enum(['pending', 'expired', 'declined', 'paused']).describe('pending: the confirmation email was sent and its link is still open; expired: its 24-hour link lapsed (create the forward again to resend it); declined: the recipient declined, and this workspace can’t ask them again for 30 days; paused: deliveries are held.'),
+    status: z.enum(['pending', 'expired', 'declined', 'paused']).describe('pending: the confirmation email was sent and its link is still open; expired: its 7-day link lapsed (use sendEndpointVerification to resend it); declined: the recipient declined or stopped forwarding from this workspace for 30 days; paused: deliveries are held.'),
     requestedFrom: z.string().nullable().describe('The workspace’s address the confirmation was sent from.'), requestedAt: z.string().nullable(), expiresAt: z.string().nullable(), declinedAt: z.string().nullable(),
   }).openapi('SupportPendingForward');
   app.openapi(createRoute({ ...meta('listSupportPendingForwards', 'Forward endpoints whose recipient hasn’t confirmed: the confirmation email Nightmail sent (from which address, when) and whether its link is still open, lapsed or was declined. At most 50, newest first.'),

@@ -5,8 +5,7 @@
 // /v1/inbound/webhooks (webhooks, named or not) are two views of it with the same checks and caps.
 import { createRoute, z } from '@hono/zod-openapi';
 import { sql, and, desc, eq, lt } from 'drizzle-orm';
-import { ApiError, errors, ModuleLoadError, wrapModuleLoad } from '../core/errors.js';
-import { getSes, isSimulatedSes } from '../core/ses.js';
+import { ApiError, errors, wrapModuleLoad } from '../core/errors.js';
 import { chargeBudget, digest, id, IdParams, isoTime, json, nextCursor, page as pageSchema, randomSecret, readCursor, response, security } from '../core/http.js';
 import { canViewWebhookUrlPath, lasting, receivingAdmin, WEBHOOK_CHANGE, webhookUrlHint, WebhookUrlHint } from '../core/access.js';
 import type { App, Ctx, ClaimedWebhook, DbExecutor, MailboxAccess, Runtime } from '../core/types.js';
@@ -15,7 +14,6 @@ import { assertBuiltinRecipients, assertBuiltinStillSends } from '../domains/bui
 import { endpoints, mailAttachments, mailboxDomains, mailboxes, mailboxWebhookDeliveries, mailMessages, retainedMail, type EndpointRecord } from '../db/mailbox.js';
 import { holdReceiving, ownReceiving, recordReceivingTie, resumeNeedsUrl } from '../rituals/routes.js';
 import { recordAudit } from '../auth/audit.js';
-import { mailboxProven } from '../auth/account-policy.js';
 import { approvalField, approvalTie, approvalTies, tieAllows, tiedNextStep, type Tie } from '../mcp/approval-ties.js';
 import { assertCanRevealWebhookSecret, encrypt, decrypt, encryptWebhookHeaders, postWebhook, recordWebhookSecret, REVEALS_PER_MINUTE, sameNullableStringSet, sameStringSet, webhookHeadersChanged, webhookHeaderViews, WebhookHeaders, WebhookHeaderViews, webhookSecret, webhookUrl } from './crypto.js';
 import { inboundEventTypes, recordEvents, webhookSecretBinding } from '../mailbox/events.js';
@@ -120,7 +118,7 @@ export const Endpoint = z.object({
   target: z.string().describe('Where it delivers. Webhook URLs show origin and path with query strings and token-like segments masked; Slack, Discord and other capability URLs mask the path; forwards show the address.'),
   policy: Policy,
   expiresAt: z.string().nullable().describe('When a pending forward confirmation link expires.'),
-  requestFrom: z.string().nullable().describe('A forward: the address that emailed its recipient to confirm. null when none was asked (preverified) and for other types.'),
+  requestFrom: z.string().nullable().describe('Address that sent the confirmation request. null when confirmation was skipped and for other endpoint types.'),
   nextStep: z.string().describe('What to do next, for people and agents.'),
   createdAt: z.string(),
 }).openapi('Endpoint');
@@ -133,10 +131,10 @@ const CreateEndpoint = z.discriminatedUnion('type', [
     headers: WebhookHeaders.optional(), timeoutSeconds: z.number().int().min(1).max(30).optional(), retryAttempts: z.number().int().min(0).max(10).optional(),
   }).strict(),
   z.object({
-    type: z.literal('forward'), name: Name, address: z.email().max(254).toLowerCase().describe('Recipient. They confirm with an emailed link unless preverify applies.'),
-    from: z.string().max(254).optional().describe('Receiving address ID (mbx_…) or address that sends the confirmation request. Mail a route forwards for an address whose domain cannot send falls back to it too; addresses on a verified sending domain forward from the addressed recipient itself. Defaults to the oldest permanent receiving address.'),
-    preverify: z.union([z.boolean(), z.literal('auto')]).default('auto').describe('Skip the emailed confirmation. true: only for an address on a domain this workspace has verified, or the calling user’s own recently proven sign-in mailbox (not GitHub-only or declined); refused anywhere else. auto (default): skipped where that applies, and the recipient emailed everywhere else; false: always email a confirmation link. confirmation in the answer says which happened.'),
-    createSender: z.boolean().default(false).describe('With no from and no permanent address that can send the confirmation request, create the one FORWARD_SENDER_REQUIRED would suggest (forward@ at a host that receives mail now; never one that turns receiving on) and send it from there, in the same request. createdSender names it. Refused as before when none can be offered.'),
+    type: z.literal('forward'), name: Name, address: z.email().max(254).toLowerCase().describe('Recipient address outside the workspace’s receiving hosts.'),
+    from: z.string().max(254).optional().describe('Only with preverify: false. Receiving address ID (mbx_…) or address to send the confirmation from. Defaults to the oldest usable permanent address. Also serves as a fallback sender for forwarded mail.'),
+    preverify: z.union([z.boolean(), z.literal('auto')]).default('auto').describe('auto (default) or true: ready immediately without emailing the recipient. false: email a single-use link and wait for the recipient to choose Allow.'),
+    createSender: z.boolean().default(false).describe('Only with preverify: false and no from. If no permanent address can send the confirmation, create one at a host that already receives mail and return it as createdSender. Fails with FORWARD_SENDER_REQUIRED if no such host is available.'),
   }).strict(),
 ]).openapi('CreateEndpoint');
 const UpdateEndpoint = Policy.partial().extend({
@@ -273,9 +271,7 @@ export type NewEndpoint =
   | { type: 'slack' | 'discord'; key: string; url: string }
   | { type: 'forward'; key: string; address: string; from?: string; preverify: boolean | 'auto'; createSender?: boolean };
 /** Creates any endpoint. Returns the row and, for a webhook, its signing secret (shown once). */
-/** External checks run outside the write transaction before creating a forward (live self-hosted SES or Hosted NS delegation). */
-export type ForwardDomainPrecheck = { selfHosted?: string | null; undelegatedUnder?: string | null };
-export async function createEndpointRecord(tx: DbExecutor, c: Ctx, w: string, spec: NewEndpoint, nameField = 'name', precheck?: ForwardDomainPrecheck) {
+export async function createEndpointRecord(tx: DbExecutor, c: Ctx, w: string, spec: NewEndpoint, nameField = 'name') {
   await lockMailboxLane(tx, w, 'address');
   if (spec.key) await assertEndpointName(tx, w, spec.key, '', nameField);
   const endpointId = newEndpointId(spec.type);
@@ -295,19 +291,20 @@ export async function createEndpointRecord(tx: DbExecutor, c: Ctx, w: string, sp
   } else {
     await assertCapacity(tx, w, 'other');
     const forward = spec.type === 'forward', value = forward ? spec.address : pinnedUrl(spec.type, spec.url);
-    const forwardHash = forward ? await digest(value.toLowerCase()) : null;
-    if (forward) { await checkExternal(tx, w, value); await assertNotDeclined(tx, w, value, forwardHash!); }
-    // auto: skipped exactly where preverify true is allowed, emailed everywhere else.
-    const own = forward && spec.preverify !== false && (await ownVerifiedDomain(c.env, tx, w, value, precheck) || await ownProvenMailbox(tx, c, w, value));
-    if (forward && spec.preverify === true && !own)
-      throw new ApiError(422, 'PREVERIFY_NOT_ALLOWED', `preverify works only for addresses on a domain this workspace has verified or your own recently proven sign-in mailbox. Omit it (or send auto) to email ${value} a confirmation link.`, 'preverify');
-    const preverified = forward && own;
+    const forwardHashes = forward ? await forwardRecipientHashes(value) : null;
+    const preverified = forward && spec.preverify !== false;
+    if (forward) {
+      await checkExternal(tx, w, value);
+      await assertNotDeclined(tx, w, value, forwardHashes!);
+      // Count creations even when the endpoint is later deleted, so rotating recipients can't bypass the cap.
+      await debit(tx, w, 'forward-create', 50, 'day', 'FORWARD_LIMIT', 'At most 50 forward endpoints can be created per workspace per day.');
+    }
     await tx.execute(sql`INSERT INTO mailbox_webhooks(id,workspace_id,type,key,encrypted_target,event_types,verified,expires_at,preverified_by)
       VALUES(${endpointId},${w},${spec.type},${spec.key},${await encrypt(c.env, value, targetBinding(w, endpointId))},'[]',${!forward || preverified},${forward && !preverified ? sql`now()+interval '7 days'` : null},${preverified ? c.get('actor').keyId : null})`);
     await ownReceiving(tx, c, 'endpoint', endpointId, true);
     if (forward && !preverified) createdSender = await requestConfirmation(c, tx, w, endpointId, value, spec.from, spec.createSender);
     // Serialize with Stop/Decline last (requestConfirmation already does this after its send locks for !preverified).
-    else if (forward) { await lockForwardRecipient(tx, w, forwardHash!); await assertNotDeclined(tx, w, value, forwardHash!); }
+    else if (forward) { await lockForwardRecipient(tx, w, forwardHashes!); await assertNotDeclined(tx, w, value, forwardHashes!); }
   }
   const [row] = await tx.select().from(endpoints).where(and(eq(endpoints.workspaceId, w), eq(endpoints.id, endpointId)));
   return { row: row!, secret, createdSender };
@@ -329,7 +326,7 @@ export async function changeEndpointRecord(tx: DbExecutor, c: Ctx, row: Endpoint
   if (retype && q.url === undefined) throw new ApiError(422, 'ENDPOINT_URL_REQUIRED', `Switching ${label} to ${retype === 'slack' ? 'Slack' : 'Discord'} needs its ${retype === 'slack' ? 'Slack incoming webhook' : 'Discord webhook'} URL.`, 'url');
   const misplaced = row.type === 'webhook' ? undefined : webhookOnly.find(k => q[k] !== undefined);
   if (misplaced) throw new ApiError(422, 'WEBHOOK_SETTING_ONLY', `${misplaced} applies to webhook endpoints only.`, misplaced);
-  if (q.url !== undefined && row.type === 'forward') throw new ApiError(422, 'FORWARD_ADDRESS_FIXED', 'A forward address cannot change. Create a new forward endpoint so its recipient can confirm.', 'url');
+  if (q.url !== undefined && row.type === 'forward') throw new ApiError(422, 'FORWARD_ADDRESS_FIXED', 'A forward address cannot change. Create a new forward endpoint for the new address.', 'url');
   const rekey = q.key !== undefined && q.key !== row.key ? q.key : undefined;
   if (rekey === null && row.type !== 'webhook') throw new ApiError(422, 'ENDPOINT_NAME_REQUIRED', 'Slack, Discord and forward endpoints are called by name.', nameField);
   if (rekey !== undefined || retype) await assertEndpointUnused(tx, w, { name: row.key, id: row.id }, rekey !== undefined ? 'rename' : 'switch', rekey !== undefined ? nameField : 'type');
@@ -425,121 +422,33 @@ async function checkExternal(tx: DbExecutor, w: string, address: string) {
   if ((await tx.execute(sql`SELECT FROM mailbox_domains WHERE workspace_id=${w} AND coalesce(receiving_host,name)=split_part(${address},'@',2) LIMIT 1`)).rowCount)
     throw new ApiError(422, 'FORWARD_LOOP', 'Cannot forward to a receiving host of this workspace; mail would loop.', 'address');
 }
-/** Serializes forward creation, sendForward's final check, and Stop/Decline per (workspace, recipient). Always taken
- *  after any send locks and before locking mailbox_webhooks rows. */
-const lockForwardRecipient = (tx: DbExecutor, w: string, addressHash: string, shared = false) =>
-  tx.execute(shared
-    ? sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${`forward-recipient:${w}:${addressHash}`}, 0))`
-    : sql`SELECT pg_advisory_xact_lock(hashtextextended(${`forward-recipient:${w}:${addressHash}`}, 0))`);
-const declinedUntil = async (tx: DbExecutor, w: string, addressHash: string) =>
-  (await tx.execute<{ until: string }>(sql`SELECT (declined_at+interval '30 days')::text AS until FROM mail_forward_declines WHERE workspace_id=${w} AND address_hash=${addressHash} AND declined_at>now()-interval '30 days'`)).rows[0]?.until ?? null;
-async function assertNotDeclined(tx: DbExecutor, w: string, address: string, addressHash?: string) {
-  const until = await declinedUntil(tx, w, addressHash ?? await digest(address.toLowerCase()));
+/** Cooldowns treat plus tags as aliases everywhere, and dots and googlemail.com as aliases only on Gmail.
+ *  Never rewrite the delivery address or the authenticated reply identity. Keep dispatch's SQL in sync. */
+function canonicalForwardAddress(address: string) {
+  const base = plusBase(address.trim().toLowerCase()), at = base.lastIndexOf('@'), domain = base.slice(at + 1);
+  return domain === 'gmail.com' || domain === 'googlemail.com' ? `${base.slice(0, at).replaceAll('.', '')}@gmail.com` : base;
+}
+/** Keep the literal hash for existing declines and take all recipient locks in the same order. */
+export async function forwardRecipientHashes(address: string) {
+  const lower = address.trim().toLowerCase(), canonical = canonicalForwardAddress(lower);
+  const literal = await digest(lower);
+  return lower === canonical ? [literal] : [...new Set([literal, await digest(canonical)])].sort();
+}
+/** After send locks and before mailbox_webhooks rows, always in forwardRecipientHashes order. */
+function lockForwardRecipient(tx: DbExecutor, w: string, hashes: string[], shared = false) {
+  const lock = shared ? sql`pg_advisory_xact_lock_shared` : sql`pg_advisory_xact_lock`;
+  const keys = hashes.map(hash => `forward-recipient:${w}:${hash}`);
+  return tx.execute(sql`SELECT ${lock}(hashtextextended(k, 0))
+    FROM unnest(${sql.param(keys)}::text[]) WITH ORDINALITY AS keys(k, ord) ORDER BY ord`);
+}
+export const forwardDeclines = (w: string, hashes: string[]) =>
+  sql`SELECT (declined_at+interval '30 days')::text AS until FROM mail_forward_declines
+    WHERE workspace_id=${w} AND address_hash=ANY(${sql.param(hashes)}::text[]) AND declined_at>now()-interval '30 days'`;
+const declinedUntil = async (tx: DbExecutor, w: string, hashes: string[]) =>
+  (await tx.execute<{ until: string }>(sql`${forwardDeclines(w, hashes)} ORDER BY declined_at DESC LIMIT 1`)).rows[0]?.until ?? null;
+async function assertNotDeclined(tx: DbExecutor, w: string, address: string, hashes: string[]) {
+  const until = await declinedUntil(tx, w, hashes);
   if (until) throw new ApiError(409, 'FORWARD_DECLINED', `${address} declined forwarding from this workspace. You can ask again after ${new Date(until).toISOString()}.`, 'address');
-}
-/** Self-hosted live SES check for a matching operation_domains row (operation_domains itself is inserted before SES
- *  verifies DNS and stores no status column). Returns the verified domain name, or null when unverified/unreachable. */
-async function verifySelfHostedDomain(runtime: Runtime, db: DbExecutor, w: string, address: string): Promise<string | null> {
-  const host = address.split('@')[1]!;
-  const { rows } = await db.execute<{ name: string; region: string }>(sql`SELECT name, region FROM operation_domains
-    WHERE workspace_id=${w} AND (name=${host} OR right(${host},length(name)+1)='.'||name) ORDER BY length(name) DESC LIMIT 5`);
-  if (!rows.length) return null;
-  const { withRegionSettings } = await wrapModuleLoad(() => import('../ses/region-state.js'));
-  const { GetEmailIdentityCommand } = await wrapModuleLoad(() => import('@aws-sdk/client-sesv2'));
-  const scoped = await withRegionSettings(runtime, w);
-  for (const row of rows) {
-    if (!scoped.config.regions.includes(row.region)) continue;
-    const identity = await (await getSes(scoped, row.region)).send(new GetEmailIdentityCommand({ EmailIdentity: row.name })).catch((error: unknown) => {
-      if (error instanceof ModuleLoadError) throw error;
-      return null;
-    });
-    if (identity?.VerifiedForSendingStatus === true && identity.VerificationStatus === 'SUCCESS') return row.name;
-  }
-  return null;
-}
-/** Pre-checks external forward-domain ownership outside the write transaction (no DB lock spans DNS or AWS I/O):
- *  on Hosted, verifies no child/intermediate label under an ancestor sending claim is an NS-delegated zone (failing
- *  closed on delegation, >10 labels, or DNS failure); on live self-hosted SES, checks GetEmailIdentity. */
-export async function precheckForwardDomain(runtime: Runtime, w: string, spec: NewEndpoint): Promise<ForwardDomainPrecheck | undefined> {
-  if (spec.type !== 'forward' || spec.preverify === false) return undefined;
-  if (runtime.config.multiTenant) {
-    const host = spec.address.split('@')[1]!.toLowerCase();
-    const { rows: [claim] } = await runtime.db.execute<{ name: string }>(sql`SELECT dc.name FROM domain_claims dc
-      WHERE dc.workspace_id=${w} AND ${claimSends()} AND (dc.name=${host} OR right(${host},length(dc.name)+1)='.'||dc.name)
-      ORDER BY length(dc.name) DESC LIMIT 1`);
-    if (!claim) return { undelegatedUnder: null };
-    if (claim.name === host) return { undelegatedUnder: claim.name };
-    const [{ namesUnder }, { delegatedZone }] = await Promise.all([
-      wrapModuleLoad(() => import('../domains/receiving/host.js')),
-      wrapModuleLoad(() => import('../mailbox/dns.js')),
-    ]);
-    const names = namesUnder(host, claim.name);
-    if (!names.length || names.length > 10) return { undelegatedUnder: null };
-    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 5000);
-    try {
-      const results = await Promise.all(names.map(name => delegatedZone(name, controller.signal)));
-      return { undelegatedUnder: results.every(r => r === false) ? claim.name : null };
-    } finally {
-      clearTimeout(timer);
-      controller.abort();
-    }
-  }
-  if (isSimulatedSes(runtime)) return undefined;
-  return { selfHosted: await verifySelfHostedDomain(runtime, runtime.db, w, spec.address) };
-}
-/** The address is on a domain this workspace has proven it controls (a verified sending domain or an undelegated subdomain of one). */
-async function ownVerifiedDomain(runtime: Runtime, tx: DbExecutor, w: string, address: string, precheck?: ForwardDomainPrecheck) {
-  const host = address.split('@')[1]!.toLowerCase();
-  if (runtime.config.multiTenant) {
-    const { rows: [claim] } = await tx.execute<{ name: string }>(sql`SELECT dc.name FROM domain_claims dc
-      WHERE dc.workspace_id=${w} AND ${claimSends()} AND (dc.name=${host} OR right(${host},length(dc.name)+1)='.'||dc.name)
-      ORDER BY length(dc.name) DESC LIMIT 1 FOR SHARE`);
-    if (!claim) return false;
-    // A child or intermediate host claimed or routed by another workspace belongs to them, not a parent claim
-    // (matching domains/receiving/host.ts hostOwners); likewise an NS delegation or closer non-sending claim blocks inheritance.
-    const { hostOwners } = await wrapModuleLoad(() => import('../domains/receiving/host.js'));
-    const owners = await hostOwners(tx, [host], w, claim.name), taken = owners.taken.get(host);
-    if (owners.claimed.has(host) || (taken && !taken.own)) return false;
-    if (claim.name !== host) {
-      if (precheck?.undelegatedUnder !== claim.name) return false;
-      const closer = await tx.execute(sql`SELECT 1 FROM domain_claims dc
-        WHERE dc.workspace_id=${w} AND length(dc.name)>length(${claim.name})
-          AND (dc.name=${host} OR right(${host},length(dc.name)+1)='.'||dc.name)
-          AND NOT (${claimSends()}) LIMIT 1`);
-      if (closer.rowCount) return false;
-    }
-    return true;
-  }
-  if (isSimulatedSes(runtime)) {
-    // Under simulated SES there is no live GetEmailIdentity call: require a verified entry in ses_region_discovery,
-    // never a bare operation_domains row inserted before verification.
-    const cached = await tx.execute(sql`SELECT 1 FROM operation_domains o
-      JOIN ses_region_discovery s ON s.workspace_id=o.workspace_id AND s.region=o.region
-      CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(s.report->'domains')='array' THEN s.report->'domains' ELSE '[]'::jsonb END) d
-      WHERE o.workspace_id=${w} AND (o.name=${host} OR right(${host},length(o.name)+1)='.'||o.name)
-        AND lower(d->>'name')=lower(o.name) AND d->>'verificationStatus'='SUCCESS' AND d->'sendingEnabled'='true'::jsonb
-      LIMIT 1`);
-    return !!cached.rowCount;
-  }
-  // Live self-hosted SES must be prechecked outside the transaction (precheckForwardDomain); fail closed otherwise
-  // so no transaction holds a connection while withRegionSettings queries runtime.db or an AWS call runs.
-  const verifiedSelfHosted = precheck?.selfHosted;
-  if (verifiedSelfHosted === null || verifiedSelfHosted === undefined) return false;
-  const still = await tx.execute(sql`SELECT 1 FROM operation_domains WHERE workspace_id=${w} AND name=${verifiedSelfHosted} AND (name=${host} OR right(${host},length(name)+1)='.'||name) LIMIT 1`);
-  return !!still.rowCount;
-}
-/** The address is the calling person's own recently proven mailbox (account-policy.ts mailboxProven: emailed link/code or
- *  Google-hosted Gmail/Workspace; never GitHub-only, unverified, another person's, a headless API key or an agent token). */
-async function ownProvenMailbox(tx: DbExecutor, c: Ctx, w: string, address: string) {
-  const a = c.get('actor');
-  const userId = a.credential === 'dashboard' && a.keyId.startsWith('user_') ? a.keyId.slice(5)
-    : a.credential === 'mcp' && a.keyId.startsWith('mcp_') ? a.userId
-    : undefined;
-  if (!userId) return false;
-  const found = await tx.execute(sql`SELECT 1 FROM workspace_members wm JOIN nightmail_users u ON u.id=wm.user_id
-    WHERE wm.workspace_id=${w} AND u.id=${userId} AND lower(u.email)=${address.toLowerCase()} AND ${mailboxProven(sql`u`, !c.env.config.multiTenant)}
-    LIMIT 1`);
-  return !!found.rowCount;
 }
 /**
  * Why the confirmation request from `from` to `to` wouldn't be sent, by the send's own checks of the built-in domain
@@ -622,8 +531,8 @@ async function senderBox(runtime: Runtime, tx: DbExecutor, w: string, to: string
   const why = from ? (!box ? `${from} isn’t one of this workspace’s addresses.`
       : !permanentMailbox(box) ? (box.kind === 'inbox' ? `${box.address} is an expiring inbox, which only replies, so it can’t send the confirmation request.` : `${box.address} expires, so it can’t send the confirmation request.`)
       : `${box.address} is an inbox with sending off, so it can’t send the confirmation request. Turn it on with PATCH /v1/inboxes/${box.id} and {"send":{"enabled":true}}.`)
-    : none ? 'Forwarding first emails the recipient a confirmation request from one of your permanent addresses, and this workspace has none yet.'
-    : `Forwarding first emails the recipient a confirmation request from one of your permanent addresses, and none of them can send it to ${to}.`;
+    : none ? 'A confirmation request needs one of your permanent addresses, and this workspace has none yet.'
+    : `A confirmation request needs one of your permanent addresses, and none of them can send it to ${to}.`;
   const fix = suggested.address ? ` Create one with POST /v1/inbound/addresses and {"address":"${suggested.address}"}, then send this again with "from":"${suggested.address}".`
     : reason === 'domain_not_receiving' ? ` It needs an address at ${own!.name}, which doesn’t receive mail yet. Turn receiving on at ${own!.name} or a subdomain of it with POST /v1/inbound/domains/${own!.id}/hosts and publish its MX record, create a permanent address there with POST /v1/inbound/addresses, then send this again with its address as "from".`
     : reason === 'builtin_members_only' ? ` The built-in domain sends only to members of this workspace at their sign-in addresses: forward to one of those, or verify a domain of your own with POST /v1/domains and create an address there that receives mail.`
@@ -644,8 +553,9 @@ async function requestConfirmation(c: Ctx, tx: DbExecutor, w: string, endpointId
   let made: { id: string; address: string } | null = null;
   const box = await senderBox(c.env, tx, w, address, from, createSender ? async sender => { const box = await createSenderAddress(c, tx, w, sender); made = { id: box.id, address: box.address }; return box; } : undefined);
   const origin = await linkOrigin(c.env, tx, w, box.address, 'forward');
+  const hashes = await forwardRecipientHashes(address);
+  await assertNotDeclined(tx, w, address, hashes);
   const addressHash = await digest(address.toLowerCase());
-  await assertNotDeclined(tx, w, address, addressHash);
   await debit(tx, w, 'forward-verification', 20, 'day', 'FORWARD_LIMIT', 'At most 20 forward confirmation requests per workspace per day.');
   await debit(tx, w, 'forward-verification:' + addressHash, 3, 'day', 'FORWARD_LIMIT', 'At most 3 confirmation requests per address per day.');
   // Across every workspace: one address cannot be flooded with requests by many workspaces.
@@ -667,8 +577,8 @@ async function requestConfirmation(c: Ctx, tx: DbExecutor, w: string, endpointId
     text: `${asked}\n\n${held}\n\nTo allow or decline, open this link within 7 days:\n${url}\n\n${unknown}\n`,
     inReplyTo: null, references: [], headers: [], attachments: [], autoSubmitted: 'auto-generated', sealed: true,
   });
-  await lockForwardRecipient(tx, w, addressHash);
-  await assertNotDeclined(tx, w, address, addressHash);
+  await lockForwardRecipient(tx, w, hashes);
+  await assertNotDeclined(tx, w, address, hashes);
   const locked = await lockEndpointRow(tx, w, endpointId, 'forward');
   if (!locked) throw new ApiError(404, 'NOT_FOUND', 'Forward endpoint was not found.');
   if (locked.type !== 'forward') throw new ApiError(422, 'VERIFICATION_NOT_NEEDED', `${locked.type} endpoints need no recipient confirmation.`);
@@ -733,10 +643,10 @@ export function registerEndpoints(app: App) {
   });
   app.openapi(createRoute({
     ...meta, method: 'post', path: base, operationId: 'createEndpoint', summary: 'Create an endpoint',
-    description: 'Create a named Slack, Discord, webhook or forward endpoint. Slack and Discord URLs are credentials: stored encrypted, pinned to the provider host and never returned. A webhook endpoint is a route-only inbound webhook; its signing secret is returned once. A forward emails its recipient a single-use confirmation link (7 days); it stays pending until they choose Allow. By default (preverify: auto), an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox is ready at once, and any other address is emailed. A rule calls it as endpoints.<name>() and a route forwards to it as forward:<name>, also while it waits: the recipient gets each message received from the moment they allow it, whole (text, HTML and attachments), and none received before.',
+    description: 'Create a named Slack, Discord, webhook or forward endpoint. Slack and Discord URLs are credentials: stored encrypted, pinned to the provider host and never returned. A webhook endpoint is a route-only inbound webhook; its signing secret is returned once. A forward is ready immediately by default, with no confirmation email or sender mailbox required to create it. Set preverify to false to email a 7-day confirmation link instead. A rule calls endpoints.<name>() and a route uses forward:<name>. Only mail received from creation (or from Allow if confirmation was requested) is forwarded, with text, HTML and attachments. Each workspace can create up to 50 forwards per day.',
     request: { body: json(CreateEndpoint) }, responses: { 201: response(Endpoint.extend({
       secret: z.string().optional().describe('Webhook signing secret, shown once.'),
-      confirmation: z.enum(['emailed', 'skipped']).optional().describe('A forward: emailed, its recipient was asked to confirm (requestFrom names the address that asked); skipped, preverified and ready at once.'),
+      confirmation: z.enum(['emailed', 'skipped']).optional().describe('Forwards: skipped (default) means ready immediately; emailed means the recipient must choose Allow in the message from requestFrom.'),
       createdSender: z.object({ id: z.string(), address: z.string() }).optional().describe('A forward made with createSender: the address created to send the confirmation request.'),
     }).openapi('CreatedEndpoint')), ...errors },
   }), async c => {
@@ -744,9 +654,8 @@ export function registerEndpoints(app: App) {
     const spec: NewEndpoint = q.type === 'webhook'
       ? { type: 'webhook', key: q.name, name: q.name, url: q.url, description: '', eventTypes: [], addressIds: null, paused: false, format: legacyWebhookFormat, headers: q.headers, timeoutSeconds: q.timeoutSeconds, retryAttempts: q.retryAttempts }
       : q.type === 'forward' ? { type: 'forward', key: q.name, address: q.address, from: q.from, preverify: q.preverify, createSender: q.createSender } : { type: q.type, key: q.name, url: q.url };
-    const precheck = await precheckForwardDomain(c.env, w, spec);
     const { row, secret, createdSender } = await c.env.db.transaction(async tx => {
-      const created = await createEndpointRecord(tx, c, w, spec, 'name', precheck);
+      const created = await createEndpointRecord(tx, c, w, spec);
       // Slack and Discord URLs are credentials: only a forward's address is named.
       await recordAudit(tx, c, { action: 'endpoint.create', workspaceId: w, target: { type: 'endpoint', id: created.row.id }, after: { name: q.name, type: q.type,
         ...(q.type === 'webhook' ? { headerNames: q.headers?.map(h => h.name) } : q.type === 'forward' ? { address: q.address, preverified: created.row.verified } : {}) } });
@@ -758,7 +667,7 @@ export function registerEndpoints(app: App) {
     return c.json({ ...created, ...(secret ? { secret } : {}), ...(q.type === 'forward' ? { confirmation: row.verified ? 'skipped' as const : 'emailed' as const } : {}), ...(createdSender ? { createdSender } : {}) }, 201);
   });
   app.openapi(createRoute({ ...meta, method: 'patch', path: `${base}/{name}`, operationId: 'updateEndpoint', summary: 'Edit an endpoint',
-    description: 'Edit an endpoint: its name, type, URL, pause state, rate or retry policy. Send only what changes. URLs and headers are write-only: an omitted url keeps the current one, and none is ever returned. Moving an inbound-format webhook to a new URL rotates its signing secret and returns secret and verificationToken once. A forward’s address is fixed (its recipient confirmed it); create a new forward instead. An owner or admin’s own MCP sign-in may edit any endpoint (any non-descriptive delivery change ties it to that approval); an API key created by an MCP approval edits only endpoints that approval created that no other owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).',
+    description: 'Edit an endpoint: its name, type, URL, pause state, rate or retry policy. Send only what changes. URLs and headers are write-only: an omitted url keeps the current one, and none is ever returned. Moving an inbound-format webhook to a new URL rotates its signing secret and returns secret and verificationToken once. A forward’s address is fixed; create a new forward instead. An owner or admin’s own MCP sign-in may edit any endpoint (any non-descriptive delivery change ties it to that approval); an API key created by an MCP approval edits only endpoints that approval created that no other owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).',
     request: { params: NameParam, body: json(UpdateEndpoint) }, responses: { 200: response(Endpoint.extend({
       secret: z.string().optional().describe('New webhook signing secret, shown once when moving an inbound-format webhook to a new URL.'),
       verificationToken: z.string().optional().describe('New X-Webhook-Verification-Token for an inbound-format webhook, shown once when its URL changes.'),
@@ -1084,21 +993,27 @@ export async function forwardStopUrl(runtime: Runtime, endpointId: string, origi
 }
 type Pending = { workspace_id: string; id: string; encrypted_target: string; request_from: string | null };
 const pendingWhere = async (token: string) => sql`proof_hash=${await digest(token)} AND type='forward' AND NOT verified AND declined_at IS NULL AND expires_at>now()`;
-async function decline(tx: DbExecutor, runtime: Runtime, row: Pending) {
-  const address = (await decrypt(runtime, row.encrypted_target, targetBinding(row.workspace_id, row.id))).toLowerCase();
-  const hash = await digest(address);
-  await lockForwardRecipient(tx, row.workspace_id, hash);
-  // Stop/Decline applies to the recipient across this workspace: decline sibling forwards to the same address too,
+async function lockChoiceRecipient(tx: DbExecutor, runtime: Runtime, row: Pending) {
+  const address = await decrypt(runtime, row.encrypted_target, targetBinding(row.workspace_id, row.id));
+  const hashes = await forwardRecipientHashes(address);
+  await lockForwardRecipient(tx, row.workspace_id, hashes);
+  return { address, hashes };
+}
+async function decline(tx: DbExecutor, runtime: Runtime, row: Pending, recipient: { address: string; hashes: string[] }) {
+  const canonical = canonicalForwardAddress(recipient.address);
+  // Stop/Decline applies to the recipient across this workspace, including sibling forwards to aliases,
   // locked in ID order so concurrent choices cannot deadlock (bounded by ENDPOINT_CAPS.other).
   const others = (await tx.execute<{ id: string; encrypted_target: string }>(sql`SELECT id,encrypted_target FROM mailbox_webhooks WHERE workspace_id=${row.workspace_id} AND type='forward' AND declined_at IS NULL AND id<>${row.id} AND encrypted_target IS NOT NULL ORDER BY id`)).rows;
   const ids = [row.id];
   for (const other of others) {
-    if ((await decrypt(runtime, other.encrypted_target, targetBinding(row.workspace_id, other.id))).toLowerCase() === address) ids.push(other.id);
+    if (canonicalForwardAddress(await decrypt(runtime, other.encrypted_target, targetBinding(row.workspace_id, other.id))) === canonical) ids.push(other.id);
   }
   ids.sort();
   await tx.execute(sql`SELECT id FROM mailbox_webhooks WHERE workspace_id=${row.workspace_id} AND id=ANY(${sql.param(ids)}::text[]) ORDER BY id FOR UPDATE`);
   await tx.execute(sql`UPDATE mailbox_webhooks SET verified=false,proof_hash=NULL,declined_at=now(),relay_replies_enabled=false,relay_replies_status='off',relay_replies_test_copy=NULL WHERE workspace_id=${row.workspace_id} AND id=ANY(${sql.param(ids)}::text[])`);
-  await tx.execute(sql`INSERT INTO mail_forward_declines(workspace_id,address_hash) VALUES(${row.workspace_id},${hash}) ON CONFLICT(workspace_id,address_hash) DO UPDATE SET declined_at=now()`);
+  await tx.execute(sql`INSERT INTO mail_forward_declines(workspace_id,address_hash)
+    SELECT ${row.workspace_id},unnest(${sql.param(recipient.hashes)}::text[])
+    ON CONFLICT(workspace_id,address_hash) DO UPDATE SET declined_at=now()`);
 }
 /**
  * How long a recipient's Stop or Decline waits for the forward's row, twice. A send holds the row only from its last check
@@ -1124,17 +1039,15 @@ export async function answerForward(runtime: Runtime, token: string, choice: 'al
     // Peek unlocked so lockForwardRecipient is always taken before mailbox_webhooks FOR UPDATE (matching decline/stop).
     const peek = (await tx.execute<Pending>(sql`SELECT workspace_id,id,encrypted_target,request_from FROM mailbox_webhooks WHERE ${where}`)).rows[0];
     if (!peek) throw new ApiError(410, 'CONFIRMATION_UNAVAILABLE', 'This link was already used or has expired.');
-    const address = await decrypt(runtime, peek.encrypted_target, targetBinding(peek.workspace_id, peek.id));
-    const hash = await digest(address.toLowerCase());
-    await lockForwardRecipient(tx, peek.workspace_id, hash);
+    const recipient = await lockChoiceRecipient(tx, runtime, peek);
     const row = (await tx.execute<Pending>(sql`SELECT workspace_id,id,encrypted_target,request_from FROM mailbox_webhooks WHERE ${where} FOR UPDATE`)).rows[0];
     if (!row) throw new ApiError(410, 'CONFIRMATION_UNAVAILABLE', 'This link was already used or has expired.');
     // The moment they chose Allow (the clock, not this transaction's start): mail received from then on is forwarded.
     if (choice === 'allow') {
-      if (await declinedUntil(tx, row.workspace_id, hash)) throw new ApiError(410, 'CONFIRMATION_UNAVAILABLE', 'This link was already used or has expired.');
+      if (await declinedUntil(tx, row.workspace_id, recipient.hashes)) throw new ApiError(410, 'CONFIRMATION_UNAVAILABLE', 'This link was already used or has expired.');
       await tx.execute(sql`UPDATE mailbox_webhooks SET verified=true,proof_hash=NULL,confirmed_at=clock_timestamp() WHERE workspace_id=${row.workspace_id} AND id=${row.id}`);
-    } else await decline(tx, runtime, row);
-    return { address, from: row.request_from };
+    } else await decline(tx, runtime, row, recipient);
+    return { address: recipient.address, from: row.request_from };
   };
   if (choice === 'allow') return runtime.db.transaction(choose);
   const done = await onTheRow(runtime, choose);
@@ -1189,7 +1102,11 @@ function registerForwardPages(app: App) {
     if (!sameOrigin(c)) return page(c, 'Open the link from a forwarded email', '<p>Stopping only counts on the page the stop link opens. Open the link in a forwarded email again, then stop there.</p>', 403);
     const row = await stopRow(c);
     if (!row) return invalid(c);
-    if (await onTheRow(c.env, tx => decline(tx, c.env, row)) === BUSY) {
+    const stopped = await onTheRow(c.env, async tx => {
+      const recipient = await lockChoiceRecipient(tx, c.env, row);
+      await decline(tx, c.env, row, recipient);
+    });
+    if (stopped === BUSY) {
       log('error', { code: 'FORWARD_CHOICE_BUSY', choice: 'stop', workspaceId: row.workspace_id, endpointId: row.id });
       return page(c, 'Not stopped yet', '<p>Forwarding couldn’t be stopped just now, so nothing has changed yet. Press Stop forwarding again in a moment.</p><form method="post"><button name="choice" value="decline">Stop forwarding</button></form>', 503);
     }
@@ -1211,7 +1128,7 @@ export async function sendToEndpoint(runtime: Runtime, w: string, h: ClaimedWebh
   const d = await beforeSending(async () => (await runtime.db.execute<{ type: EndpointType; encrypted_target: string; request_from: string | null; paused: boolean; allowed: boolean }>(sql`WITH ties AS MATERIALIZED (SELECT ${tieAllows(runtime.config, w, endpointId, 'endpoint')} AS allowed)
     SELECT h.type,h.encrypted_target,h.request_from,(h.paused OR h.reconfirm) AS paused,t.allowed FROM ties t, mailbox_webhooks h WHERE h.workspace_id=${w} AND h.id=${endpointId} AND h.type<>'webhook' AND h.verified AND h.declined_at IS NULL`)).rows[0]);
   if (!d || event.type !== 'message.received' || event.data.junk || !event.data.recipients?.length)
-    throw new ApiError(422, 'CONNECTOR_UNAVAILABLE', 'Only confirmed endpoints receive routed, non-junk mail.');
+    throw new ApiError(422, 'CONNECTOR_UNAVAILABLE', 'Only ready endpoints receive routed, non-junk mail.');
   if (d.paused) throw new ApiError(409, 'ENDPOINT_PAUSED', 'Endpoint is paused.', undefined, true);
   if (!d.allowed) throw new ApiError(403, 'GRANT_REVOKED', 'The receiving grant is no longer active.');
   const value = await decrypt(runtime, d.encrypted_target, targetBinding(w, endpointId));
@@ -1503,7 +1420,7 @@ export async function warnForwardSenders(runtime: Runtime, db: DbExecutor, w: st
   }
 }
 /**
- * Forwards a received message whole to a confirmed recipient: its text, its HTML through the same allow-list as every
+ * Forwards a received message whole to an outside address: its text, its HTML through the same allow-list as every
  * other received HTML Nightmail passes on (safeForwardHtml), and its attachments (forwardAttachments).
  *
  * Headers keep the forward deliverable under the original sender's DMARC policy: From is the workspace's own receiving
@@ -1526,14 +1443,14 @@ export async function warnForwardSenders(runtime: Runtime, db: DbExecutor, w: st
 async function sendForward(runtime: Runtime, w: string, endpointId: string, address: string, requestFrom: string | null, messageId: string, recipient: string, grants: string[]) {
   // Ingest stores eligibility from the full message. Check the retained original and apply today's DMARC rule before
   // creating a new outbound email. A message stored without eligibility (sandbox mail, an IMAP append), or received
-  // before its recipient allowed forwarding, is never forwarded.
+  // before its forward became ready, is never forwarded.
   const received = async (db: DbExecutor, alreadyQueued = false) => {
     const [m] = await db.select().from(mailMessages).where(and(eq(mailMessages.workspaceId, w), eq(mailMessages.id, messageId), eq(mailMessages.direction, 'inbound'), retainedMail()));
     if (!m || m.verdicts.forwardEligible !== true || (!alreadyQueued && !dmarcForwardable(m.verdicts.dmarc, m.sesMessageId))) throw forwardBlocked();
     // From the moment they allowed it (made preverified: from its creation), read with the endpoint, so a later Allow counts.
     // Received is when SES took it (received_at), so mail taken before the Allow and stored after it is never forwarded either.
     const early = (await db.execute<{ early: boolean }>(sql`SELECT m.received_at < coalesce(h.confirmed_at,h.created_at) AS early FROM mail_messages m JOIN mailbox_webhooks h ON h.workspace_id=m.workspace_id AND h.id=${endpointId} WHERE m.workspace_id=${w} AND m.id=${messageId}`)).rows[0]?.early;
-    if (early !== false) throw new ApiError(422, 'FORWARD_BEFORE_ALLOW', 'Received before its recipient allowed forwarding: only mail received from then on is forwarded.');
+    if (early !== false) throw new ApiError(422, 'FORWARD_BEFORE_ALLOW', 'This message arrived before the forward was ready.');
     return m;
   };
   // Redelivering this handoff never creates another outbound email. The dispatcher checks the original receipt before
@@ -1541,9 +1458,9 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
   const alreadyQueued = !!(await runtime.db.execute(sql`SELECT FROM mail_forward_once WHERE workspace_id=${w} AND message_id=${messageId} AND endpoint=${endpointId}`)).rowCount;
   const first = await received(runtime.db, alreadyQueued);
   if (alreadyQueued) return;
-  const addressHash = await digest(address.toLowerCase());
-  if (await declinedUntil(runtime.db, w, addressHash))
-    throw new ApiError(422, 'CONNECTOR_UNAVAILABLE', 'Only confirmed endpoints receive routed, non-junk mail.');
+  const hashes = await forwardRecipientHashes(address);
+  if (await declinedUntil(runtime.db, w, hashes))
+    throw new ApiError(422, 'CONNECTOR_UNAVAILABLE', 'Only ready endpoints receive routed, non-junk mail.');
   const { files, left } = await forwardAttachments(runtime, w, first);
   // Any incoming loop token blocks a forward (forwardEligibility), including tokens from other installations.
   const loop = await crypto.subtle.importKey('raw', Buffer.from(runtime.config.encryptionKey, 'hex'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -1657,10 +1574,10 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
       const snapshot = { ...draft.copy.snapshot, grants: copyGrants };
       await tx.execute(sql`INSERT INTO mail_forward_copies(copy_id,workspace_id,endpoint_id,email_id,recipient,business_address,snapshot,thread_id) VALUES(${draft.copy.copyId},${w},${endpointId},${sent.message.sendingEmailId},${address},${draft.copy.business},${JSON.stringify(snapshot)}::jsonb,${m.threadId})`);
     }
-    await lockForwardRecipient(tx, w, addressHash, true);
+    await lockForwardRecipient(tx, w, hashes, true);
     await tx.execute(sql`SELECT FROM mailbox_webhooks WHERE workspace_id=${w} AND id=${endpointId} FOR SHARE`);
     if (!(await tx.execute(sql`SELECT FROM mailbox_webhooks WHERE workspace_id=${w} AND id=${endpointId} AND verified AND declined_at IS NULL AND NOT paused AND NOT reconfirm
-      AND NOT EXISTS (SELECT FROM mail_forward_declines d WHERE d.workspace_id=${w} AND d.address_hash=${addressHash} AND d.declined_at>now()-interval '30 days')`)).rowCount)
-      throw new ApiError(422, 'CONNECTOR_UNAVAILABLE', 'Only confirmed endpoints receive routed, non-junk mail.');
+      AND NOT EXISTS (${forwardDeclines(w, hashes)})`)).rowCount)
+      throw new ApiError(422, 'CONNECTOR_UNAVAILABLE', 'Only ready endpoints receive routed, non-junk mail.');
   });
 }

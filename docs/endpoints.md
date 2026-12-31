@@ -100,17 +100,18 @@ Forward endpoints send received mail whole to an external email address. The rec
 
 ### Confirmation lifecycle
 
-1. `createEndpoint` (`type: "forward"`) defaults `preverify` to `"auto"`, skipping confirmation for addresses on a verified workspace domain or the calling user's own recently proven sign-in mailbox (not GitHub-only or declined). Otherwise it sets status `pending` and emails a single-use link containing a random 256-bit `fwd_…` token (stored only as a hash, valid **7 days**).
-2. **`preverify`:** `false` (default) always emails. `true` skips confirmation only if `address` is on a domain verified by this workspace (`422 PREVERIFY_NOT_ALLOWED` otherwise). `"auto"` skips where allowed and emails everywhere else. The response includes `confirmation: "skipped" | "emailed"`.
-3. **Sender address (`from` / `createSender`):** Defaults to the workspace's oldest permanent receiving address (preferring active receiving hosts; persistent inboxes come after permanent addresses). With `createSender: true`, if none can send, Nightmail creates `forward@<host>` (or `forward-2@…`) on an already-active receiving host in the same request — never enabling receiving on an inactive host — and returns `createdSender`.
+1. **Ready by default.** `createEndpoint` (`type: "forward"`) and `flow.forward` return `status: "ready"` and `confirmation: "skipped"` when `preverify` is omitted, `"auto"` or `true`. No one is emailed, and creation needs no sender mailbox. Check the address and get the recipient's permission before routing mail. Only mail received from creation onward can be forwarded.
+2. **Optional confirmation.** Set `preverify: false` to send a single-use link and wait for the recipient. The response includes `status: "pending"`, `confirmation: "emailed"`, `requestFrom` and `expiresAt`. The link contains a random 256-bit `fwd_…` token (stored only as a hash, valid **7 days**). Existing pending and expired forwards still require confirmation.
+3. **Confirmation sender.** With `preverify: false`, `createEndpoint` accepts `from` (receiving address or ID) or chooses the oldest usable permanent address, preferring active hosts. With `createSender: true` and no `from`, if none can send, Nightmail can create `forward@<host>` (or `forward-2@…`) on an active receiving host and return `createdSender`. An inline forward tries its own receiving address first.
 4. **Recipient confirmation:** No Nightmail account required. Opening the link displays the request (`GET`); a same-origin `POST` records **Allow** (`ready`) or **Decline** (`declined`), so email link scanners cannot confirm. The confirmation email is **sealed** in sent mail, threads and content APIs (the link is withheld from the workspace).
 5. **Pending forwards on routes and rules:** A route or rule **may** reference a `pending` forward. Nothing is forwarded until the recipient chooses **Allow**, and only mail received **after** that moment is ever forwarded. Routes and rules refuse a `declined` forward (`422 FORWARD_NOT_CONFIRMED` on routes).
-6. **Stopping & resending:** Every forwarded email contains a one-click stop page link (same-origin `POST`) that moves the forward to `declined` immediately. `sendEndpointVerification` resends a new link (invalidating the previous one) when `pending`, `expired`, or `declined` after the 30-day cooldown (`409 ALREADY_CONFIRMED`, `422 VERIFICATION_NOT_NEEDED`).
+6. **Stop and resend.** Every forwarded copy includes a Stop link. Stopping or declining blocks forwarding to that address across the workspace for **30 days**, even if the endpoint is deleted and recreated. `sendEndpointVerification` replaces the link for a pending or expired forward, or a declined one after the cooldown. A ready forward returns `409 ALREADY_CONFIRMED`.
 
-### Confirmation abuse limits
+### Creation and confirmation limits
 
 | Scope | Limit | Error code |
 | --- | ---: | --- |
+| New forwards per workspace (including inline and later deleted forwards) | 50 / day | `429 FORWARD_LIMIT` |
 | Workspace confirmation requests | 20 / day | `429 FORWARD_LIMIT` |
 | Requests per target address per workspace | 3 / day | `429 FORWARD_LIMIT` |
 | Requests per target address across all workspaces | 5 / day | `429 FORWARD_LIMIT` |
@@ -122,15 +123,15 @@ Forward endpoints send received mail whole to an external email address. The rec
 - **Loop & volume guard:** `X-Nightmail-Loop`, `X-Bane-Loop` or `X-OpenSend-Loop` stops a returning copy. `Auto-Submitted: auto-generated` discourages automatic replies but still allows forwarding. If another server strips the loop header, two limits still apply. Each endpoint can forward at most **1,000 messages per hour** (`FORWARDS_PER_HOUR`, `429 FORWARD_LIMIT`). Messages must have **fewer than 25 `Received` headers**, so loops also stop when servers preserve those headers. Forwards count toward the workspace's normal sending limits and billing. They do not count against the sending mailbox's ordinary sends or its per-recipient and per-thread reply limits.
 - **Deduplication:** Each message is forwarded at most once per endpoint, even if matched by both a route and a rule (deduplicated inside the send transaction).
 - **Content and attachments:** By default, forwards rely on inbound screening and skip outbound body checks after the sender is rewritten. Each copy includes the text body, allow-listed HTML (preserving formatting, links, tables and inline `cid:` images; stripping scripts, forms, styles and remote embeds), and up to **100 files / 25 MiB decoded total** in order (filename control chars and slashes replaced with `_`, max 200 chars). Overflow files, SES-blocked extensions (e.g. `.exe`), files exceeding attachment storage quota, or (on Hosted Nightmail) files failing the content screen's attachment check are listed by name at the end of the forward instead of blocking delivery.
-- **Sender selection:** `From` is (1) a usable permanent receiving address matching the addressed recipient (or its plus base), else (2) the addressed recipient itself when its domain is an own verified sending domain (so bare routes, patterns, catch-alls and persistent inboxes forward from the address that received the mail, without creating a mailbox per alias or writing to an inbox's Sent folder), else (3) `requestFrom` when usable, else (4) the workspace's oldest usable permanent sender (for receiving-only, pending-subdomain or built-in domains). If no usable sender exists, delivery fails with `422 FORWARD_SENDER_REQUIRED` (surfaced in `getEndpoint`'s `nextStep` and warned in `POST /v1/routing/test`).
+- **Sender selection:** `From` is (1) a usable permanent receiving address matching the addressed recipient (or its plus base), else (2) the addressed recipient itself when its domain is an own verified sending domain (so bare routes, patterns, catch-alls and persistent inboxes forward from the address that received the mail, without creating a mailbox per alias or writing to an inbox's Sent folder), else (3) `requestFrom` when usable, else (4) the workspace's oldest usable permanent sender (for receiving-only, pending-subdomain or built-in domains). Built-in domains still enforce sending restrictions at delivery. A members-only domain cannot forward to a nonmember (`BUILTIN_DOMAIN_RECIPIENT`), and an external `Reply-To` can cause an earlier `BUILTIN_DOMAIN_UNSUPPORTED` refusal. If no usable sender exists, delivery fails with `422 FORWARD_SENDER_REQUIRED` (surfaced in `getEndpoint`'s `nextStep` and warned in `POST /v1/routing/test`).
 - **Headers:** `From` is the selected workspace address with the original sender as the display name (`<fromName>` when author-verified, otherwise `<fromAddress>` with `@` replaced by ` at `); `Reply-To` is the original `Reply-To` or `From` (when reply forwarding is off). Keeps the original `Subject` (`(no subject)` when empty). Adds `Auto-Submitted: auto-generated` and a signed `X-Nightmail-Loop` token.
 
 ## Reply forwarding
 
-Reply forwarding is enabled by default for every workspace (an operator can turn it off per workspace, which returns `404 REPLY_FORWARDING_UNAVAILABLE`). `setEndpointReplyForwarding` lets a forward's recipient hit Reply / Reply all from their own inbox and relay the response out from the business address.
+Reply forwarding is available by default to every workspace (an operator can turn it off per workspace, which returns `404 REPLY_FORWARDING_UNAVAILABLE`). `setEndpointReplyForwarding` lets a forward's recipient hit Reply / Reply all from their own inbox and relay the response out from the business address.
 
 - **States:** `off` | `testing` | `on` (read with `getEndpointReplyForwarding`).
-- **Activation:** `PUT /v1/endpoints/{name}/reply-forwarding` with `{ "enabled": true }` sends one test email to the recipient (max **5/hour** per forward, `429 REPLY_TEST_LIMIT`; only a reply to the latest test counts). Only **one** forward per business address can have reply forwarding on (`409 REPLY_FORWARDING_CONFLICT`).
+- **Activation:** `PUT /v1/endpoints/{name}/reply-forwarding` with `{ "enabled": true }` sends one test email to the recipient (max **5/hour** per forward, `429 REPLY_TEST_LIMIT`; only an authenticated reply from the recipient to the latest test activates it, even if forward confirmation was skipped). Only **one** forward per business address can have reply forwarding on (`409 REPLY_FORWARDING_CONFLICT`).
 - **Setup test failure codes:** `OTHER_ADDRESS`, `DKIM_MISSING`, `DKIM_FAILED`, `DKIM_COVERAGE`, `DKIM_UNATTRIBUTED`, `SPF_FALLBACK_REFUSED`, `FROM_MISMATCH`, `DUPLICATE_HEADERS`, `MALFORMED_HEADERS`, `CONFLICT`, `FORWARD_OFF`.
 - **Full privacy, header, recipient, quote-rewriting and retention contract:** [/docs/receiving.md#privacy-when-replying-from-a-forwarded-address](/docs/receiving.md#privacy-when-replying-from-a-forwarded-address).
 
@@ -291,11 +292,11 @@ curl -X POST "https://nightmail.dev/v1/endpoints" \
   -H "Content-Type: application/json" \
   -d '{"type":"webhook","name":"crm","url":"https://app.example.com/hooks/mail","timeoutSeconds":10,"retryAttempts":5}'
 
-# Create a forward endpoint (auto-preverifies if on your own verified domain)
+# Create a forward ready immediately. Add "preverify": false to request confirmation instead.
 curl -X POST "https://nightmail.dev/v1/endpoints" \
   -H "Authorization: Bearer $NIGHTMAIL_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"type":"forward","name":"team","address":"ops@partner.example","preverify":"auto"}'
+  -d '{"type":"forward","name":"team","address":"ops@partner.example"}'
 
 # Route support@reply.example.com to both its inbox and the webhook + forward
 curl -X POST "https://nightmail.dev/v1/routing/routes" \
