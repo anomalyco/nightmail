@@ -120,7 +120,7 @@ pub fn fetch_sup_continue(mut s: State, mut c: web.Cmds<Msg>, cid: str, mid: str
         return
     }
     s.qa.sc_state = "loading"
-    s.qa.sc_busy = false
+    s.qa.sc_busy = false; s.qa.sc_answering = false
     api_get(mut s, mut c, "/v1/support-conversations/${url_encode(cid)}/claim?messageId=${url_encode(mid)}", .Qa(.SupContPending))
 }
 
@@ -589,12 +589,19 @@ pub fn on_qa(mut s: State, move msg: QaMsg, mut c: web.Cmds<Msg>) {
         },
         .SupContAnswer(cid, mid) => {
             if s.qa.sc_busy { return }
-            s.qa.sc_busy = true
+            s.qa.sc_busy = true; s.qa.sc_answering = true
             let w = std.json.Writer.new()
             w.begin_object(); w.key("messageId"); w.str(mid); w.end_object()
             api_post_json(mut s, mut c, "/v1/support-conversations/${url_encode(cid)}/answer-by-email", w.finish(), .Qa(.SupContAnswerEmail))
         },
-        .SupContRetry(cid, mid) => fetch_sup_continue(mut s, mut c, cid, mid),
+        .SupContRetry(cid, mid) => {
+            if s.me_st is .Idle {
+                s.qa.sc_state = "loading"; s.qa.sc_busy = false; s.qa.sc_answering = false
+                api_get(mut s, mut c, "/api/auth/get-session", .Qa(.SupSession))
+            } else {
+                fetch_sup_continue(mut s, mut c, cid, mid)
+            }
+        },
         .SupActionDecide(id, verb) => {
             if s.qa.sa_busy { return }
             s.qa.sa_busy = true; s.qa.sa_err = ""

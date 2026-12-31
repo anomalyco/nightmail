@@ -111,10 +111,10 @@ pub fn draw_logs(s: State, mut v: web.View<Msg>) {
                     }
                 }
                 if !s.logs_status.is_empty() {
-                    btn(mut v, "clr-st", "${status_label(s.logs_status)} ×", .LogsStatus(s.logs_status.clone()), "ui-btn--sm")
+                    btn(mut v, "clr-st", "${status_label(s.logs_status)} ×", .LogsStatus(s.logs_status.clone()), "ui-btn--sm logs-chip")
                 }
                 if !s.logs_stream.is_empty() {
-                    btn(mut v, "clr-fk", "${fmt_label(s.logs_stream)} ×", .LogsStream(s.logs_stream.clone()), "ui-btn--sm")
+                    btn(mut v, "clr-fk", "${fmt_label(s.logs_stream)} ×", .LogsStream(s.logs_stream.clone()), "ui-btn--sm logs-chip")
                 }
             }
 
@@ -175,7 +175,11 @@ pub fn draw_logs(s: State, mut v: web.View<Msg>) {
                                     v.el("td") { v =>
                                         v.attr("data-slot", "title")
                                         v.div(class: "cluster cluster--xs cluster--nowrap") { v =>
-                                            v.link(href, class: "cell-link grow") { v => v.text(rsubj) }
+                                            let lhref = href.clone()
+                                            v.link(href, class: "cell-link grow") { v =>
+                                                v.on(web.CLICK, prevent: true, stop: true) { _e => .Some(.Go(lhref.clone())) }
+                                                v.text(rsubj)
+                                            }
                                             if row.attachments > 0u64 {
                                                 v.span(class: "faint", title: "Attachment") { v => ic(mut v, "paperclip", "xs") }
                                             }
@@ -202,7 +206,8 @@ pub fn draw_logs(s: State, mut v: web.View<Msg>) {
                         }
                     }
                 }
-                pager(mut v, s.logs_page, !s.logs_next.is_empty())
+                let lpk = "lpg-${s.qa.logs_gen}"
+                v.div(key: lpk) { v => pager(mut v, s.logs_page, !s.logs_next.is_empty()) }
             }
         }
     }

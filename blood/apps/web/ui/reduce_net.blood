@@ -78,6 +78,20 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
         .OverviewCampaigns => { s.ov_campaigns = decode_campaigns(body) },
         .Logs => {
             let (rows, nxt) = decode_logs(body)
+            if s.qa.logs_walk_page > 0u64 && s.qa.logs_walk_page < s.logs_page {
+                if !nxt.is_empty() {
+                    s.logs_cursors.push(nxt.clone())
+                    s.qa.logs_walk_page += 1u64
+                    fetch_logs_page(mut s, mut c, nxt)
+                    return
+                }
+                s.logs_page = s.qa.logs_walk_page
+                s.qa.logs_walk_page = 0u64
+                if s.route is .Logs { sync_logs_url(mut s, mut c) }
+            } else if s.qa.logs_walk_page > 0u64 {
+                s.qa.logs_walk_page = 0u64
+                if s.route is .Logs { sync_logs_url(mut s, mut c) }
+            }
             s.logs = move rows
             s.logs_next = nxt
             s.qa.logs_gen += 1u64
@@ -540,7 +554,7 @@ priv fn handle_err(mut s: State, move kind: ReqKind, err: web.NetError) {
         .OverviewSetup => { s.setup_st = .Failed },
         .Metrics => { if !is_401 { s.metrics_st = .Failed; s.metrics_err = msg } },
         .OverviewLogs => { if !is_401 { s.ov_logs_st = .Failed } },
-        .Logs => { if !is_401 { s.logs_st = .Failed; s.logs_err = msg } },
+        .Logs => { s.qa.logs_walk_page = 0u64; if !is_401 { s.logs_st = .Failed; s.logs_err = msg } },
         .LogFacets | .OverviewCampaigns | .InboundDomains | .ReceivingHosts(_) | .AgentTokens | .AppPasswords => {},
         .EmailDetail(_) => { s.detail_st = .Failed; s.detail_err = msg },
         .Domains => { if !is_401 { s.domains_st = .Failed; s.domains_err = msg } },

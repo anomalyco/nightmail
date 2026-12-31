@@ -221,6 +221,7 @@ pub struct QaState {
     pub logs_gen: u64 = 1u64
     pub logs_return_url: str = "/logs"
     pub logs_applied_q: str = ""
+    pub logs_walk_page: u64 = 0u64
     pub detail_load_images: bool = false
 
     // Domains
@@ -336,6 +337,7 @@ pub struct QaState {
     pub sc_received_at: str = ""
     pub sc_address: str = ""
     pub sc_busy: bool = false
+    pub sc_answering: bool = false
     pub sa_st: LoadKind = .Loading
     pub sa: SupportAction = SupportAction {}
     pub sa_err: str = ""
@@ -380,6 +382,7 @@ pub enum QaReq {
     FlowContact(str)
     FlowTemplates
     UpdateWebhook(str)
+    SupSession
     SupContPending
     SupContClaim
     SupContSignInLink

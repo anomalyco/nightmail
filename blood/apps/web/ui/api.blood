@@ -75,7 +75,7 @@ pub fn fetch_overview(mut s: State, mut c: web.Cmds<Msg>) {
     api_get(mut s, mut c, "/v1/campaigns?limit=4&archived=false", .OverviewCampaigns)
 }
 
-pub fn fetch_logs(mut s: State, mut c: web.Cmds<Msg>, cursor: str) {
+pub fn fetch_logs_page(mut s: State, mut c: web.Cmds<Msg>, cursor: str) {
     sync_logs_compat(mut s)
     let from = url_encode(from_iso(s, s.logs_range))
     let url = "/v1/logs?limit=15&from=${from}"
@@ -87,6 +87,17 @@ pub fn fetch_logs(mut s: State, mut c: web.Cmds<Msg>, cursor: str) {
     if !cursor.is_empty() { url.push("&cursor="); url.push(url_encode(cursor)) }
     s.logs_st = .Loading
     api_get(mut s, mut c, url, .Logs)
+}
+
+pub fn fetch_logs(mut s: State, mut c: web.Cmds<Msg>, cursor: str) {
+    if cursor.is_empty() && s.logs_page > 1u64 {
+        s.logs_cursors = []
+        s.qa.logs_walk_page = 1u64
+    } else {
+        s.qa.logs_walk_page = 0u64
+    }
+    fetch_logs_page(mut s, mut c, cursor)
+    let from = url_encode(from_iso(s, s.logs_range))
     let furl = "/v1/logs/facets?mode=refresh&range=${url_encode(s.logs_range)}&from=${from}"
     api_get(mut s, mut c, furl, .LogFacets)
 }
@@ -107,7 +118,16 @@ pub fn fetch_keys(mut s: State, mut c: web.Cmds<Msg>) {
 pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
     let r = s.route.clone()
     if r is .SupportContinue(cid, mid) {
-        if s.me_st is .Ready { fetch_sup_continue(mut s, mut c, cid, mid) }
+        if s.me_st is .Ready {
+            fetch_sup_continue(mut s, mut c, cid, mid)
+        } else if s.me_st is .Idle {
+            if !cid.starts_with("conv_") || cid.len() != 31u64 || !mid.starts_with("msg_") || mid.len() != 36u64 {
+                s.qa.sc_state = "invalid"
+            } else {
+                s.qa.sc_state = "loading"; s.qa.sc_busy = false; s.qa.sc_answering = false
+                api_get(mut s, mut c, "/api/auth/get-session", .Qa(.SupSession))
+            }
+        }
         return
     }
     if s.signed_out || !(s.me_st is .Ready) { return }

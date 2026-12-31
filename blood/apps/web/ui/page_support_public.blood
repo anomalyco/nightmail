@@ -43,26 +43,29 @@ pub fn draw_support_continue(s: State, cid: str, mid: str, mut v: web.View<Msg>)
             v.div(class: "solo-col") { v =>
                 v.div(class: "ui-card ui-card--lg stack stack--md") { v =>
                     v.h1(class: "solo-title") { v => v.text(title) }
-                    v.p(class: "muted") { v => v.text(body) }
-                    if st == "loading" {
-                        v.div(class: "stack stack--xs") { v => skel(mut v, 240u64, 14u64); skel(mut v, 160u64, 12u64) }
-                    } else if st == "ready" {
-                        v.div(class: "cell-stack") { v =>
-                            v.span(class: "fw-med") { v => v.text(s.qa.sc_subject) }
-                            if !s.qa.sc_received_at.is_empty() {
-                                v.span(class: "cell-sub") { v => v.text("Received ${fmt_datetime(s.qa.sc_received_at)} UTC") }
+                    v.p(class: "muted sc-body") { v => v.text(body) }
+                    v.div(class: "sc-slot") { v =>
+                        if st == "loading" {
+                            v.div(class: "stack stack--xs") { v => skel(mut v, 240u64, 14u64); skel(mut v, 160u64, 12u64) }
+                        } else if st == "ready" {
+                            v.div(class: "cell-stack") { v =>
+                                v.span(class: "fw-med") { v => v.text(s.qa.sc_subject) }
+                                if !s.qa.sc_received_at.is_empty() {
+                                    v.span(class: "cell-sub") { v => v.text("Received ${fmt_datetime(s.qa.sc_received_at)} UTC") }
+                                }
+                            }
+                        } else if show_instead {
+                            v.p(class: "ui-field__hint") { v =>
+                                v.text("With a sign-in, support can look at your account to answer. By email, you get a general answer that looks at no account.")
                             }
                         }
-                    } else if show_instead {
-                        v.p(class: "ui-field__hint") { v =>
-                            v.text("With a sign-in, support can look at your account to answer. By email, you get a general answer that looks at no account.")
-                        }
                     }
-                    v.div(class: "cluster") { v =>
+                    let ack = "sc-act-${st}"
+                    v.div(key: ack, class: "cluster sc-actions") { v =>
                         if st == "ready" {
                             btn(mut v, "sc-go", if s.qa.sc_busy { "Confirming…" } else { "Continue" }, .Qa(.SupContClaim(cid.clone(), mid.clone())), "ui-btn--primary", s.qa.sc_busy)
                         } else if st == "mailbox" {
-                            btn(mut v, "sc-lnk", if s.qa.sc_busy { "Sending…" } else { "Email me a sign-in link" }, .Qa(.SupContLink(cid.clone(), mid.clone())), "ui-btn--primary", s.qa.sc_busy)
+                            btn(mut v, "sc-lnk", if s.qa.sc_busy && !s.qa.sc_answering { "Sending…" } else { "Email me a sign-in link" }, .Qa(.SupContLink(cid.clone(), mid.clone())), "ui-btn--primary", s.qa.sc_busy)
                         } else if st == "signin" {
                             btn_link(mut v, "/overview", "Sign in", "ui-btn--primary")
                         } else if st == "failed" {
@@ -71,7 +74,7 @@ pub fn draw_support_continue(s: State, cid: str, mid: str, mut v: web.View<Msg>)
                             btn_link(mut v, "/overview", "Done", "ui-btn--primary")
                         }
                         if show_instead {
-                            btn(mut v, "sc-em", "Answer me by email instead", .Qa(.SupContAnswer(cid.clone(), mid.clone())), "", s.qa.sc_busy)
+                            btn(mut v, "sc-em", if s.qa.sc_answering { "Sending…" } else { "Answer me by email instead" }, .Qa(.SupContAnswer(cid.clone(), mid.clone())), "sc-instead", s.qa.sc_busy)
                         }
                     }
                 }
@@ -154,7 +157,8 @@ pub fn draw_support_action(s: State, id: str, mut v: web.View<Msg>) {
                             alert_box(mut v, tone, txt)
                         }
                         if !s.qa.sa_err.is_empty() { alert_box(mut v, "danger", s.qa.sa_err) }
-                        v.div(class: "cluster") { v =>
+                        let sak = "sa-act-${a.status}"
+                        v.div(key: sak, class: "cluster") { v =>
                             if open {
                                 btn(mut v, "sa-ok", if s.qa.sa_busy { "Working…" } else { sup_action_verb(a.kind) }, .Qa(.SupActionDecide(id.clone(), "confirm")), "ui-btn--primary", s.qa.sa_busy)
                                 btn(mut v, "sa-no", "Decline", .Qa(.SupActionDecide(id.clone(), "decline")), "", s.qa.sa_busy)

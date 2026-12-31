@@ -411,17 +411,38 @@ pub fn handle_qa_ok(mut s: State, move kind: QaReq, body: [u8], mut c: web.Cmds<
             }
             api_get(mut s, mut c, "/v1/webhooks", .Webhooks)
         },
+        .SupSession => {
+            let _ = apply_pending_url_now(mut s)
+            let uid = if body.len() > 0u64 && body[0u64] == '{' { j_str(cur, "id") } else { "" }
+            if uid.is_empty() {
+                s.signed_out = true
+                s.me_st = .Ready
+                s.qa.boot_fetched = true
+                if s.route is .SupportContinue(cid, mid) {
+                    fetch_sup_continue(mut s, mut c, cid, mid)
+                }
+            } else {
+                s.signed_out = false
+                if s.route is .SupportContinue(cid, mid) {
+                    s.me_st = .Idle
+                    fetch_sup_continue(mut s, mut c, cid, mid)
+                } else {
+                    s.me_st = .Loading
+                    api_get(mut s, mut c, "/v1/me", .Me)
+                }
+            }
+        },
         .SupContPending => {
             s.qa.sc_subject = j_str_or(cur, "subject", "(no subject)")
             s.qa.sc_received_at = j_str(cur, "receivedAt")
             s.qa.sc_state = "ready"
-            s.qa.sc_busy = false
+            s.qa.sc_busy = false; s.qa.sc_answering = false
         },
-        .SupContClaim => { s.qa.sc_state = "claimed"; s.qa.sc_busy = false },
+        .SupContClaim => { s.qa.sc_state = "claimed"; s.qa.sc_busy = false; s.qa.sc_answering = false },
         .SupContSignInLink => {
             let a = j_str(cur, "address")
             if !a.is_empty() { s.qa.sc_address = a }
-            s.qa.sc_state = "sent"; s.qa.sc_busy = false
+            s.qa.sc_state = "sent"; s.qa.sc_busy = false; s.qa.sc_answering = false
         },
         .SupContAnswerEmail => {
             let out = j_str(cur, "outcome")
@@ -430,7 +451,7 @@ pub fn handle_qa_ok(mut s: State, move kind: QaReq, body: [u8], mut c: web.Cmds<
             s.qa.sc_state = if out == "answered" { "went" }
                 else if out == "already_answered" { "already" }
                 else { "answered" }
-            s.qa.sc_busy = false
+            s.qa.sc_busy = false; s.qa.sc_answering = false
         },
         .SupActionGet => {
             s.qa.sa = decode_support_action(body)
@@ -456,8 +477,16 @@ pub fn handle_qa_err(mut s: State, move kind: QaReq, err: web.NetError, msg: str
         .InbWhDetail => { s.qa.inb_wh_st = .Failed },
         .NewsletterDetail(_) => { s.qa.nl_st = .Failed },
         .BulkPlan => { s.qa.bulk_st = .Failed; s.qa.bulk_err = msg.clone() },
+        .SupSession => {
+            let _ = apply_pending_url_now(mut s)
+            if s.route is .SupportContinue(_, _) {
+                s.me_st = .Idle; s.qa.sc_busy = false; s.qa.sc_answering = false; s.qa.sc_state = "failed"
+            } else {
+                s.me_st = .Failed; s.me_err = msg.clone()
+            }
+        },
         .SupContPending | .SupContClaim => {
-            s.qa.sc_busy = false
+            s.qa.sc_busy = false; s.qa.sc_answering = false
             let addr = api_error_detail_str(err, "address")
             if !addr.is_empty() { s.qa.sc_address = addr }
             s.qa.sc_state = if code == 401u16 { "signin" }
@@ -468,11 +497,11 @@ pub fn handle_qa_err(mut s: State, move kind: QaReq, err: web.NetError, msg: str
                 else { "failed" }
         },
         .SupContSignInLink => {
-            s.qa.sc_busy = false
+            s.qa.sc_busy = false; s.qa.sc_answering = false
             s.qa.sc_state = if code == 429u16 { "links" } else { "failed" }
         },
         .SupContAnswerEmail => {
-            s.qa.sc_busy = false
+            s.qa.sc_busy = false; s.qa.sc_answering = false
             s.qa.sc_state = if code == 429u16 { "busy" } else if code == 404u16 || code == 422u16 { "invalid" } else { "failed" }
         },
         .SupActionGet => {

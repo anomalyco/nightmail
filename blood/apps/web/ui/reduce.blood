@@ -91,6 +91,10 @@ pub fn apply_url_params(mut s: State, raw: str) {
             if k == "transactional" || k == "marketing" { s.logs_stream = k }
         }
         s.logs_search = web.query(qs, "q") ?? ""
+        let raw_pg = std.num.parse_u64(web.query(qs, "page") ?? "1") ?? 1u64
+        s.logs_page = if raw_pg < 1u64 { 1u64 } else if raw_pg > 20u64 { 20u64 } else { raw_pg }
+        s.logs_cursors = []
+        s.qa.logs_walk_page = 0u64
         sync_logs_compat(mut s)
         s.qa.logs_return_url = build_logs_url(s)
     } else if s.route is .Domains {
@@ -132,8 +136,21 @@ pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
         }
     }
     // Auth-first boot: fetch /v1/me first so signed-out and non-staff/non-admin users never fire 401/403 storms.
+    // Public support-link routes probe /api/auth/get-session (200 null when signed out) to avoid a 401 console error.
     s.qa.boot_fetched = false
-    api_get(mut s, mut c, "/v1/me", .Me)
+    let boot_r = if s.qa.pending_url.is_empty() { s.route.clone() } else { parse_route(s.qa.pending_url) }
+    if boot_r is .SupportContinue(cid, mid) {
+        if !cid.starts_with("conv_") || cid.len() != 31u64 || !mid.starts_with("msg_") || mid.len() != 36u64 {
+            s.qa.sc_state = "invalid"
+            s.me_st = .Idle
+        } else {
+            api_get(mut s, mut c, "/api/auth/get-session", .Qa(.SupSession))
+        }
+    } else if boot_r is .SupportAction(_) {
+        api_get(mut s, mut c, "/api/auth/get-session", .Qa(.SupSession))
+    } else {
+        api_get(mut s, mut c, "/v1/me", .Me)
+    }
 }
 
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
@@ -202,6 +219,12 @@ priv fn enter_route(mut s: State, raw: str, mut c: web.Cmds<Msg>) {
     s.modal = .None
     s.go_armed = false
     apply_url_params(mut s, raw)
+    if (s.me_st is .Idle) && !(s.route is .SupportContinue(_, _)) {
+        s.me_st = .Loading
+        s.qa.boot_fetched = false
+        api_get(mut s, mut c, "/v1/me", .Me)
+        return
+    }
     if (s.me_st is .Ready) && !s.signed_out && !(s.score_st is .Ready) && !is_solo_route(s.route) {
         s.score_st = .Loading
         api_get(mut s, mut c, "/v1/sender-score", .SenderScore)

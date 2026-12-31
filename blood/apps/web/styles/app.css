@@ -1420,6 +1420,7 @@ h1, h2, h3, h4, p, ul, ol, dl, dd, figure { margin: 0; }
   .logs-facets { display: none; }
   .logs-toolbar .ui-search { max-width: none; }
   .logs-mobile-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-8); width: 100%; }
+  .logs-chip { display: none; }
 }
 
 /* ── Email detail & sandboxed frame ── */
@@ -1491,6 +1492,15 @@ h1, h2, h3, h4, p, ul, ol, dl, dd, figure { margin: 0; }
   width: min(460px, 100%);
 }
 .solo-col--wide { width: min(560px, 100%); }
+.sc-body { min-height: 3lh; }
+.sc-slot { display: flex; flex-direction: column; justify-content: flex-start; min-height: 48px; }
+.sc-actions { min-height: var(--control-height); }
+.sc-actions .ui-btn--primary { min-width: 172px; justify-content: center; }
+.sc-actions .sc-instead { min-width: 196px; justify-content: center; }
+@media (max-width: 639px) {
+  .sc-body { min-height: 4lh; }
+  .sc-slot { min-height: 60px; }
+}
 .solo-title {
   font-size: 22px;
   line-height: 28px;

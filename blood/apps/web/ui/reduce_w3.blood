@@ -359,13 +359,36 @@ pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
         .CampSeg(v) => { s.w3.camp_seg_id = v },
         .CampTopic(v) => { s.w3.camp_topic_id = v },
         .InsertBlock(kind) => {
-            let snip = if kind == "h2" { "\n<h2>Section heading</h2>\n" }
-                else if kind == "p" { "\n<p>Write a paragraph here.</p>\n" }
-                else if kind == "btn" { "\n<a data-button href=\"https://example.com\">Open link</a>\n" }
-                else if kind == "hr" { "\n<hr>\n" }
-                else if kind == "note" { "\n<blockquote><p>Note text</p></blockquote>\n" }
-                else { "{{name}}" }
-            s.draft.d.push(snip)
+            if kind == "var" {
+                let cur = s.draft.d.clone()
+                let end = cur.len()
+                while end > 0u64 {
+                    let b = cur.byte(end - 1u64)
+                    if b == ' ' || b == '\n' || b == '\r' || b == '\t' { end -= 1u64 } else { break }
+                }
+                if end >= 4u64 && cur.byte(end - 4u64) == '<' && cur.byte(end - 3u64) == '/' && cur.byte(end - 2u64) == 'p' && cur.byte(end - 1u64) == '>' {
+                    let cut = end - 4u64
+                    let prev = if cut > 0u64 { cur.byte(cut - 1u64) } else { '>' }
+                    let sep = if prev == '>' || prev == ' ' || prev == '\n' || prev == '\t' { "" } else { " " }
+                    let out = cur[0u64..cut].clone()
+                    out.push(sep)
+                    out.push("{{name}}")
+                    out.push(cur[cut..cur.len()])
+                    s.draft.d = out
+                } else if end == 0u64 {
+                    s.draft.d = "<p>{{name}}</p>\n"
+                } else {
+                    s.draft.d.push("\n<p>{{name}}</p>\n")
+                }
+            } else {
+                let snip = if kind == "h2" { "\n<h2>Section heading</h2>\n" }
+                    else if kind == "p" { "\n<p>Write a paragraph here.</p>\n" }
+                    else if kind == "btn" { "\n<a data-button href=\"https://example.com\">Open link</a>\n" }
+                    else if kind == "hr" { "\n<hr>\n" }
+                    else if kind == "note" { "\n<blockquote><p>Note text</p></blockquote>\n" }
+                    else { "\n<p>{{name}}</p>\n" }
+                s.draft.d.push(snip)
+            }
         },
         .CampPace(v) => { s.w3.camp_pace_per_day = v; c.skip_draw() },
         .CampAutoPause(b) => { s.w3.camp_pace_autopause = b },
