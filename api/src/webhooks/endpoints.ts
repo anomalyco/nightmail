@@ -291,11 +291,11 @@ export async function createEndpointRecord(tx: DbExecutor, c: Ctx, w: string, sp
   } else {
     await assertCapacity(tx, w, 'other');
     const forward = spec.type === 'forward', value = forward ? spec.address : pinnedUrl(spec.type, spec.url);
-    const forwardHash = forward ? await digest(value.toLowerCase()) : null;
+    const forwardHashes = forward ? await forwardRecipientHashes(value) : null;
     const preverified = forward && spec.preverify !== false;
     if (forward) {
       await checkExternal(tx, w, value);
-      await assertNotDeclined(tx, w, value, forwardHash!);
+      await assertNotDeclined(tx, w, value, forwardHashes!);
       // Count creations even when the endpoint is later deleted, so rotating recipients can't bypass the cap.
       await debit(tx, w, 'forward-create', 50, 'day', 'FORWARD_LIMIT', 'At most 50 forward endpoints can be created per workspace per day.');
     }
@@ -304,7 +304,7 @@ export async function createEndpointRecord(tx: DbExecutor, c: Ctx, w: string, sp
     await ownReceiving(tx, c, 'endpoint', endpointId, true);
     if (forward && !preverified) createdSender = await requestConfirmation(c, tx, w, endpointId, value, spec.from, spec.createSender);
     // Serialize with Stop/Decline last (requestConfirmation already does this after its send locks for !preverified).
-    else if (forward) { await lockForwardRecipient(tx, w, forwardHash!); await assertNotDeclined(tx, w, value, forwardHash!); }
+    else if (forward) { await lockForwardRecipient(tx, w, forwardHashes!); await assertNotDeclined(tx, w, value, forwardHashes!); }
   }
   const [row] = await tx.select().from(endpoints).where(and(eq(endpoints.workspaceId, w), eq(endpoints.id, endpointId)));
   return { row: row!, secret, createdSender };
@@ -422,16 +422,32 @@ async function checkExternal(tx: DbExecutor, w: string, address: string) {
   if ((await tx.execute(sql`SELECT FROM mailbox_domains WHERE workspace_id=${w} AND coalesce(receiving_host,name)=split_part(${address},'@',2) LIMIT 1`)).rowCount)
     throw new ApiError(422, 'FORWARD_LOOP', 'Cannot forward to a receiving host of this workspace; mail would loop.', 'address');
 }
-/** Serializes forward creation, sendForward's final check, and Stop/Decline per (workspace, recipient). Always taken
- *  after any send locks and before locking mailbox_webhooks rows. */
-const lockForwardRecipient = (tx: DbExecutor, w: string, addressHash: string, shared = false) =>
-  tx.execute(shared
-    ? sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${`forward-recipient:${w}:${addressHash}`}, 0))`
-    : sql`SELECT pg_advisory_xact_lock(hashtextextended(${`forward-recipient:${w}:${addressHash}`}, 0))`);
-const declinedUntil = async (tx: DbExecutor, w: string, addressHash: string) =>
-  (await tx.execute<{ until: string }>(sql`SELECT (declined_at+interval '30 days')::text AS until FROM mail_forward_declines WHERE workspace_id=${w} AND address_hash=${addressHash} AND declined_at>now()-interval '30 days'`)).rows[0]?.until ?? null;
-async function assertNotDeclined(tx: DbExecutor, w: string, address: string, addressHash?: string) {
-  const until = await declinedUntil(tx, w, addressHash ?? await digest(address.toLowerCase()));
+/** Cooldowns treat plus tags as aliases everywhere, and dots and googlemail.com as aliases only on Gmail.
+ *  Never rewrite the delivery address or the authenticated reply identity. Keep dispatch's SQL in sync. */
+function canonicalForwardAddress(address: string) {
+  const base = plusBase(address.trim().toLowerCase()), at = base.lastIndexOf('@'), domain = base.slice(at + 1);
+  return domain === 'gmail.com' || domain === 'googlemail.com' ? `${base.slice(0, at).replaceAll('.', '')}@gmail.com` : base;
+}
+/** Keep the literal hash for existing declines and take all recipient locks in the same order. */
+export async function forwardRecipientHashes(address: string) {
+  const lower = address.trim().toLowerCase(), canonical = canonicalForwardAddress(lower);
+  const literal = await digest(lower);
+  return lower === canonical ? [literal] : [...new Set([literal, await digest(canonical)])].sort();
+}
+/** After send locks and before mailbox_webhooks rows, always in forwardRecipientHashes order. */
+function lockForwardRecipient(tx: DbExecutor, w: string, hashes: string[], shared = false) {
+  const lock = shared ? sql`pg_advisory_xact_lock_shared` : sql`pg_advisory_xact_lock`;
+  const keys = hashes.map(hash => `forward-recipient:${w}:${hash}`);
+  return tx.execute(sql`SELECT ${lock}(hashtextextended(k, 0))
+    FROM unnest(${sql.param(keys)}::text[]) WITH ORDINALITY AS keys(k, ord) ORDER BY ord`);
+}
+export const forwardDeclines = (w: string, hashes: string[]) =>
+  sql`SELECT (declined_at+interval '30 days')::text AS until FROM mail_forward_declines
+    WHERE workspace_id=${w} AND address_hash=ANY(${sql.param(hashes)}::text[]) AND declined_at>now()-interval '30 days'`;
+const declinedUntil = async (tx: DbExecutor, w: string, hashes: string[]) =>
+  (await tx.execute<{ until: string }>(sql`${forwardDeclines(w, hashes)} ORDER BY declined_at DESC LIMIT 1`)).rows[0]?.until ?? null;
+async function assertNotDeclined(tx: DbExecutor, w: string, address: string, hashes: string[]) {
+  const until = await declinedUntil(tx, w, hashes);
   if (until) throw new ApiError(409, 'FORWARD_DECLINED', `${address} declined forwarding from this workspace. You can ask again after ${new Date(until).toISOString()}.`, 'address');
 }
 /**
@@ -537,8 +553,9 @@ async function requestConfirmation(c: Ctx, tx: DbExecutor, w: string, endpointId
   let made: { id: string; address: string } | null = null;
   const box = await senderBox(c.env, tx, w, address, from, createSender ? async sender => { const box = await createSenderAddress(c, tx, w, sender); made = { id: box.id, address: box.address }; return box; } : undefined);
   const origin = await linkOrigin(c.env, tx, w, box.address, 'forward');
+  const hashes = await forwardRecipientHashes(address);
+  await assertNotDeclined(tx, w, address, hashes);
   const addressHash = await digest(address.toLowerCase());
-  await assertNotDeclined(tx, w, address, addressHash);
   await debit(tx, w, 'forward-verification', 20, 'day', 'FORWARD_LIMIT', 'At most 20 forward confirmation requests per workspace per day.');
   await debit(tx, w, 'forward-verification:' + addressHash, 3, 'day', 'FORWARD_LIMIT', 'At most 3 confirmation requests per address per day.');
   // Across every workspace: one address cannot be flooded with requests by many workspaces.
@@ -560,8 +577,8 @@ async function requestConfirmation(c: Ctx, tx: DbExecutor, w: string, endpointId
     text: `${asked}\n\n${held}\n\nTo allow or decline, open this link within 7 days:\n${url}\n\n${unknown}\n`,
     inReplyTo: null, references: [], headers: [], attachments: [], autoSubmitted: 'auto-generated', sealed: true,
   });
-  await lockForwardRecipient(tx, w, addressHash);
-  await assertNotDeclined(tx, w, address, addressHash);
+  await lockForwardRecipient(tx, w, hashes);
+  await assertNotDeclined(tx, w, address, hashes);
   const locked = await lockEndpointRow(tx, w, endpointId, 'forward');
   if (!locked) throw new ApiError(404, 'NOT_FOUND', 'Forward endpoint was not found.');
   if (locked.type !== 'forward') throw new ApiError(422, 'VERIFICATION_NOT_NEEDED', `${locked.type} endpoints need no recipient confirmation.`);
@@ -976,21 +993,27 @@ export async function forwardStopUrl(runtime: Runtime, endpointId: string, origi
 }
 type Pending = { workspace_id: string; id: string; encrypted_target: string; request_from: string | null };
 const pendingWhere = async (token: string) => sql`proof_hash=${await digest(token)} AND type='forward' AND NOT verified AND declined_at IS NULL AND expires_at>now()`;
-async function decline(tx: DbExecutor, runtime: Runtime, row: Pending) {
-  const address = (await decrypt(runtime, row.encrypted_target, targetBinding(row.workspace_id, row.id))).toLowerCase();
-  const hash = await digest(address);
-  await lockForwardRecipient(tx, row.workspace_id, hash);
-  // Stop/Decline applies to the recipient across this workspace: decline sibling forwards to the same address too,
+async function lockChoiceRecipient(tx: DbExecutor, runtime: Runtime, row: Pending) {
+  const address = await decrypt(runtime, row.encrypted_target, targetBinding(row.workspace_id, row.id));
+  const hashes = await forwardRecipientHashes(address);
+  await lockForwardRecipient(tx, row.workspace_id, hashes);
+  return { address, hashes };
+}
+async function decline(tx: DbExecutor, runtime: Runtime, row: Pending, recipient: { address: string; hashes: string[] }) {
+  const canonical = canonicalForwardAddress(recipient.address);
+  // Stop/Decline applies to the recipient across this workspace, including sibling forwards to aliases,
   // locked in ID order so concurrent choices cannot deadlock (bounded by ENDPOINT_CAPS.other).
   const others = (await tx.execute<{ id: string; encrypted_target: string }>(sql`SELECT id,encrypted_target FROM mailbox_webhooks WHERE workspace_id=${row.workspace_id} AND type='forward' AND declined_at IS NULL AND id<>${row.id} AND encrypted_target IS NOT NULL ORDER BY id`)).rows;
   const ids = [row.id];
   for (const other of others) {
-    if ((await decrypt(runtime, other.encrypted_target, targetBinding(row.workspace_id, other.id))).toLowerCase() === address) ids.push(other.id);
+    if (canonicalForwardAddress(await decrypt(runtime, other.encrypted_target, targetBinding(row.workspace_id, other.id))) === canonical) ids.push(other.id);
   }
   ids.sort();
   await tx.execute(sql`SELECT id FROM mailbox_webhooks WHERE workspace_id=${row.workspace_id} AND id=ANY(${sql.param(ids)}::text[]) ORDER BY id FOR UPDATE`);
   await tx.execute(sql`UPDATE mailbox_webhooks SET verified=false,proof_hash=NULL,declined_at=now(),relay_replies_enabled=false,relay_replies_status='off',relay_replies_test_copy=NULL WHERE workspace_id=${row.workspace_id} AND id=ANY(${sql.param(ids)}::text[])`);
-  await tx.execute(sql`INSERT INTO mail_forward_declines(workspace_id,address_hash) VALUES(${row.workspace_id},${hash}) ON CONFLICT(workspace_id,address_hash) DO UPDATE SET declined_at=now()`);
+  await tx.execute(sql`INSERT INTO mail_forward_declines(workspace_id,address_hash)
+    SELECT ${row.workspace_id},unnest(${sql.param(recipient.hashes)}::text[])
+    ON CONFLICT(workspace_id,address_hash) DO UPDATE SET declined_at=now()`);
 }
 /**
  * How long a recipient's Stop or Decline waits for the forward's row, twice. A send holds the row only from its last check
@@ -1016,17 +1039,15 @@ export async function answerForward(runtime: Runtime, token: string, choice: 'al
     // Peek unlocked so lockForwardRecipient is always taken before mailbox_webhooks FOR UPDATE (matching decline/stop).
     const peek = (await tx.execute<Pending>(sql`SELECT workspace_id,id,encrypted_target,request_from FROM mailbox_webhooks WHERE ${where}`)).rows[0];
     if (!peek) throw new ApiError(410, 'CONFIRMATION_UNAVAILABLE', 'This link was already used or has expired.');
-    const address = await decrypt(runtime, peek.encrypted_target, targetBinding(peek.workspace_id, peek.id));
-    const hash = await digest(address.toLowerCase());
-    await lockForwardRecipient(tx, peek.workspace_id, hash);
+    const recipient = await lockChoiceRecipient(tx, runtime, peek);
     const row = (await tx.execute<Pending>(sql`SELECT workspace_id,id,encrypted_target,request_from FROM mailbox_webhooks WHERE ${where} FOR UPDATE`)).rows[0];
     if (!row) throw new ApiError(410, 'CONFIRMATION_UNAVAILABLE', 'This link was already used or has expired.');
     // The moment they chose Allow (the clock, not this transaction's start): mail received from then on is forwarded.
     if (choice === 'allow') {
-      if (await declinedUntil(tx, row.workspace_id, hash)) throw new ApiError(410, 'CONFIRMATION_UNAVAILABLE', 'This link was already used or has expired.');
+      if (await declinedUntil(tx, row.workspace_id, recipient.hashes)) throw new ApiError(410, 'CONFIRMATION_UNAVAILABLE', 'This link was already used or has expired.');
       await tx.execute(sql`UPDATE mailbox_webhooks SET verified=true,proof_hash=NULL,confirmed_at=clock_timestamp() WHERE workspace_id=${row.workspace_id} AND id=${row.id}`);
-    } else await decline(tx, runtime, row);
-    return { address, from: row.request_from };
+    } else await decline(tx, runtime, row, recipient);
+    return { address: recipient.address, from: row.request_from };
   };
   if (choice === 'allow') return runtime.db.transaction(choose);
   const done = await onTheRow(runtime, choose);
@@ -1081,7 +1102,11 @@ function registerForwardPages(app: App) {
     if (!sameOrigin(c)) return page(c, 'Open the link from a forwarded email', '<p>Stopping only counts on the page the stop link opens. Open the link in a forwarded email again, then stop there.</p>', 403);
     const row = await stopRow(c);
     if (!row) return invalid(c);
-    if (await onTheRow(c.env, tx => decline(tx, c.env, row)) === BUSY) {
+    const stopped = await onTheRow(c.env, async tx => {
+      const recipient = await lockChoiceRecipient(tx, c.env, row);
+      await decline(tx, c.env, row, recipient);
+    });
+    if (stopped === BUSY) {
       log('error', { code: 'FORWARD_CHOICE_BUSY', choice: 'stop', workspaceId: row.workspace_id, endpointId: row.id });
       return page(c, 'Not stopped yet', '<p>Forwarding couldn’t be stopped just now, so nothing has changed yet. Press Stop forwarding again in a moment.</p><form method="post"><button name="choice" value="decline">Stop forwarding</button></form>', 503);
     }
@@ -1433,8 +1458,8 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
   const alreadyQueued = !!(await runtime.db.execute(sql`SELECT FROM mail_forward_once WHERE workspace_id=${w} AND message_id=${messageId} AND endpoint=${endpointId}`)).rowCount;
   const first = await received(runtime.db, alreadyQueued);
   if (alreadyQueued) return;
-  const addressHash = await digest(address.toLowerCase());
-  if (await declinedUntil(runtime.db, w, addressHash))
+  const hashes = await forwardRecipientHashes(address);
+  if (await declinedUntil(runtime.db, w, hashes))
     throw new ApiError(422, 'CONNECTOR_UNAVAILABLE', 'Only ready endpoints receive routed, non-junk mail.');
   const { files, left } = await forwardAttachments(runtime, w, first);
   // Any incoming loop token blocks a forward (forwardEligibility), including tokens from other installations.
@@ -1549,10 +1574,10 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
       const snapshot = { ...draft.copy.snapshot, grants: copyGrants };
       await tx.execute(sql`INSERT INTO mail_forward_copies(copy_id,workspace_id,endpoint_id,email_id,recipient,business_address,snapshot,thread_id) VALUES(${draft.copy.copyId},${w},${endpointId},${sent.message.sendingEmailId},${address},${draft.copy.business},${JSON.stringify(snapshot)}::jsonb,${m.threadId})`);
     }
-    await lockForwardRecipient(tx, w, addressHash, true);
+    await lockForwardRecipient(tx, w, hashes, true);
     await tx.execute(sql`SELECT FROM mailbox_webhooks WHERE workspace_id=${w} AND id=${endpointId} FOR SHARE`);
     if (!(await tx.execute(sql`SELECT FROM mailbox_webhooks WHERE workspace_id=${w} AND id=${endpointId} AND verified AND declined_at IS NULL AND NOT paused AND NOT reconfirm
-      AND NOT EXISTS (SELECT FROM mail_forward_declines d WHERE d.workspace_id=${w} AND d.address_hash=${addressHash} AND d.declined_at>now()-interval '30 days')`)).rowCount)
+      AND NOT EXISTS (${forwardDeclines(w, hashes)})`)).rowCount)
       throw new ApiError(422, 'CONNECTOR_UNAVAILABLE', 'Only ready endpoints receive routed, non-junk mail.');
   });
 }

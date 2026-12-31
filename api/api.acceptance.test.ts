@@ -61609,6 +61609,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         await route('nope@receive.example',['forward:nope'],'nope');
         assert.equal((await choose(await tokenFor('nope@example.net'),'decline')).status,200);
         assert.equal(await status('nope'),'declined');
+        error(await local('POST','/v1/endpoints',{type:'forward',name:'nope-tag',address:'nope+tag@example.net'}),409,'FORWARD_DECLINED');
         const nopeHook=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='nope'",[wid])).rows[0].id;
         const declined=await mail('fwd-declined','nope@receive.example');
         assert.deepEqual(await forwardDelivery(nopeHook,declined.id),{status:'failed',last_error:'CONNECTOR_UNAVAILABLE',routed:true});
@@ -61659,6 +61660,41 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         error(await local('POST','/v1/endpoints',again),409,'FORWARD_DECLINED');
         await db.query("UPDATE mail_forward_declines SET declined_at=now()-interval '31 days' WHERE workspace_id=$1 AND address_hash=$2",[wid,hash]);
         assert.equal((await call('POST','/v1/endpoints',again,201)).status,'ready');
+      });
+      await t.test('forwards: Stop covers Gmail aliases, plus tags on any domain and copies already queued for an alias',async it=>{
+        const {forwardStopUrl}=await import('./src/webhooks/endpoints.js');
+        const create=(name:string,address:string)=>call('POST','/v1/endpoints',{type:'forward',name,address},201);
+        const stop=async(id:string)=>assert.equal((await rawFetch(new Request(await forwardStopUrl(runtime,id,PUBLIC_ORIGIN),{
+          method:'POST',headers:{'content-type':'application/x-www-form-urlencoded',origin:PUBLIC_ORIGIN},body:'choice=decline',
+        }))).status,200);
+        const refused=async(address:string)=>error(await local('POST','/v1/endpoints',{type:'forward',name:'alias-retry',address}),409,'FORWARD_DECLINED');
+        const original=await create('alias-original','a.lice+1@googlemail.com'),alias=await create('alias-existing','alice+2@gmail.com');
+        await route('alias@receive.example',['forward:alias-existing'],'alias');
+        const mail=(mid:string)=>receive(mid,['alias@receive.example'],`From: Ana <ana@example.org>\r\nSubject: ${mid}\r\nMessage-ID: <${mid}@example.org>\r\n\r\nHello`);
+        const queued=await mail('alias-queued');
+        assert.equal((await forwardDelivery(alias.id,queued.id)).status,'delivered');
+        const waiting=await mail('alias-waiting');
+        await stop(original.id);
+        assert.equal((await call('GET','/v1/endpoints/alias-existing')).status,'declined');
+        await call('DELETE','/v1/endpoints/alias-original');
+        for(const address of ['alice@gmail.com','a.lice@gmail.com','alice+2@gmail.com','alice@googlemail.com'])await refused(address);
+        assert.deepEqual(await forwardDelivery(alias.id,waiting.id),{status:'failed',last_error:'CONNECTOR_UNAVAILABLE',routed:true});
+
+        // Even a stale ready row can't queue another copy or release the one already in the outbound queue.
+        await db.query('UPDATE mailbox_webhooks SET verified=true,declined_at=NULL WHERE workspace_id=$1 AND id=$2',[wid,alias.id]);
+        const after=await mail('alias-after');
+        assert.equal((await forwardDelivery(alias.id,after.id)).last_error,'CONNECTOR_UNAVAILABLE');
+        assert.equal((await db.query('SELECT FROM mail_forward_once WHERE endpoint=$1 AND message_id=$2',[alias.id,after.id])).rowCount,0);
+        assert.deepEqual(await dispatchedForward(it,queued.id,alias.id),[]);
+        assert.equal((await db.query('SELECT e.status FROM sending_emails e JOIN mail_forward_once f ON f.email_id=e.id WHERE f.endpoint=$1 AND f.message_id=$2',[alias.id,queued.id])).rows[0].status,'canceled');
+
+        // Both hashes were written. A legacy literal-only row still protects its exact address.
+        const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
+        assert.equal((await db.query('DELETE FROM mail_forward_declines WHERE workspace_id=$1 AND address_hash=$2',[wid,sha('alice@gmail.com')])).rowCount,1);
+        await refused('a.lice+1@googlemail.com');
+        await stop((await create('alias-other','bob@outside.example')).id);
+        await refused('bob+2@outside.example');
+        assert.equal((await create('alias-dotted','b.ob@outside.example')).status,'ready');
       });
       await t.test('forwards: newsletters and notifications reach a confirmed recipient without changing the automated flag',async()=>{
         const hookId=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='whole'",[wid])).rows[0].id as string;
