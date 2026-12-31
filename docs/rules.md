@@ -168,7 +168,7 @@ The full, typed list for your workspace (including your endpoint names, inbox ke
 |---|---|
 | `block(reason?)` | Reject for this recipient. Nothing is stored or delivered for it. |
 | `drop(reason?)` | Discard for this recipient without storing it. |
-| `junk(reason?)` | Store as junk. Webhooks without junk include skip it. |
+| `junk(reason?)` | Store as junk. Webhooks without junk include skip it; the others get `message.junk`, or `spam.isJunk: true` in `inbound` format. |
 | `allow()` | Clear the junk flag. Ignored unless `email.auth.fromVerified`. |
 | `label(name)` | Add a label (up to 10; letters, digits, `:`, `-`, `_`). |
 | `inbox.deliver(key)` | Also deliver to the inbox with this key. |
