@@ -71207,6 +71207,23 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
             const res = await worker.fetch(new Request('https://dev.bane.mx' + path), env);
             assert.deepEqual([res.status, res.headers.get('cache-control'), await res.text()], [404, 'no-store', ''], path);
           }
+          // 2b) Missing public page 404 strips conditional/range headers on both /404 and the / shell fallback (no bodyless 304 -> 404).
+          const seen404 = [];
+          const condHeaders = { 'if-none-match': '"etag"', 'if-modified-since': 'Wed, 31 Dec 2030 00:00:00 GMT', 'if-match': '"etag"', 'if-unmodified-since': 'Thu, 01 Jan 1970 00:00:00 GMT', range: 'bytes=0-4', 'if-range': '"etag"' };
+          const make404Env = (shellHtml) => ({ ...env, ASSETS: { async fetch(req) {
+            const p = new URL(req.url).pathname;
+            seen404.push([p, Object.keys(condHeaders).filter(h => req.headers.has(h))]);
+            if (p === '/404') return new Response(null, { status: 404 });
+            if (req.headers.has('if-none-match')) return new Response(null, { status: 304 });
+            return new Response(shellHtml, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+          } } });
+          const island404 = await worker.fetch(new Request('https://dev.bane.mx/compare/does-not-exist', { headers: condHeaders }), make404Env('<div data-bw-island="nightmail"></div>'));
+          assert.deepEqual([island404.status, await island404.text()], [404, '<div data-bw-island="nightmail"></div>']);
+          assert.match(island404.headers.get('content-security-policy') ?? '', /'wasm-unsafe-eval'/);
+          assert.deepEqual(seen404, [['/404', []], ['/', []]]);
+          const plain404 = await worker.fetch(new Request('https://dev.bane.mx/compare/does-not-exist', { headers: condHeaders }), make404Env('<div id="root"></div>'));
+          assert.equal(plain404.status, 404);
+          assert.ok(!plain404.headers.get('content-security-policy')?.includes("'wasm-unsafe-eval'"));
 
           // 3) Exhaust public auth & unsubscribe failure budgets for peer 203.0.113.9; encoded variants must return 429 PUBLIC_RATE_LIMITED (and never hit ASSETS).
           const { digest, guardPublicRequest } = await import(mod('src/core/http.js'));

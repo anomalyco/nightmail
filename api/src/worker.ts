@@ -621,9 +621,12 @@ export default {
       // run_worker_first); one reaches it only when there is no such file: not found below, so search engines drop it
       // rather than index the dashboard's shell (a soft 404). Prefer a static 404.html when the build emits one.
       if (isMissingComparePage(pathname) || isMissingDocsPage(pathname) || isMissingLegalPage(pathname)) {
-        const missing = await assets.fetch(new Request(new URL('/404', url), { method: request.method }));
+        // Strip conditional and range headers so an upstream 304/206 never turns into a bodyless or partial 404.
+        const freshHeaders = new Headers(request.headers);
+        for (const name of ['if-none-match', 'if-modified-since', 'if-match', 'if-unmodified-since', 'range', 'if-range']) freshHeaders.delete(name);
+        const missing = await assets.fetch(new Request(new URL('/404', url), { method: request.method, headers: freshHeaders }));
         if (missing.ok) return untransformed(missing, request, 404);
-        return shellResponse(await assets.fetch(new Request(new URL('/', url), request)), request, 404);
+        return shellResponse(await assets.fetch(new Request(new URL('/', url), { method: request.method, headers: freshHeaders })), request, 404);
       }
       const shell = await assets.fetch(new Request(new URL('/', url), request));
       // A signed-in screen (site-index.ts): a crawler sees the sign-in under its address, so it stays out of search.
