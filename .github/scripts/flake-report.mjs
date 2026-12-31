@@ -14,7 +14,7 @@ const runs = dirs.filter(name => !name.startsWith('nightly-cls-')), clsRuns = di
 const tests = new Map(); // name -> { passed, failed, errors: string[] }
 const suiteFailures = [];
 // Each repetition now has multiple artifacts. Missing uploads must not turn a broken shard into a clean night.
-const clsShards = ['0', '1', '2', '3', '4', '5', '6', '7', 'alone', 'docs'];
+const clsShards = ['blood'];
 const clsPrepResult = process.env.CLS_PREP_RESULT;
 if (clsPrepResult && clsPrepResult !== 'success') suiteFailures.push(`CLS prep: ${clsPrepResult} (CLS shards did not run)`);
 const repetitions = JSON.parse(process.env.NIGHTLY_RUNS ?? 'null');
@@ -59,7 +59,17 @@ for (const run of clsRuns) {
     continue;
   }
   let results = [];
-  try { results = JSON.parse(readFileSync(join(root, run, 'report.json'), 'utf8')); } catch {
+  try {
+    const raw = JSON.parse(readFileSync(join(root, run, 'report.json'), 'utf8'));
+    results = Array.isArray(raw) ? raw : [
+      ...(raw.routes ?? []).flatMap(rt => [['desktop', 'light', rt.blood], ['desktop', 'dark', rt.bloodDark], ['phone', 'light', rt.bloodPhone]]
+        .filter(([, , m]) => m)
+        .map(([device, scheme, m]) => ({ page: rt.name, device, scheme, mode: 'cold', cls: m.perf.cls, error: m.errors?.[0] || (m.mismatches?.length ? 'SSR mismatch' : '') }))),
+      ...(raw.throttledCls ?? []).map(t => ({ page: t.name, device: 'desktop', scheme: 'light', mode: 'ooo', cls: t.cls, error: '' })),
+      ...(raw.navLatency?.blood ?? []).map(n => ({ page: n.label, device: 'desktop', scheme: 'light', mode: 'nav', cls: n.cls, error: '' })),
+      ...(raw.e2e?.checks ?? []).map(c => ({ page: c.name, device: 'desktop', scheme: 'light', mode: 'e2e', cls: 0, error: c.pass ? '' : (c.detail || 'failed') })),
+    ];
+  } catch {
     suiteFailures.push(`CLS run ${label}: no report (${outcome.outcome ?? 'unknown'}: the build or fixture failed, see the run log)`);
     continue;
   }

@@ -94,11 +94,20 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE: ${{ needs.changes.outputs.base }}
         run: node --import tsx scripts/check-premerge.ts --base "$BASE"
-      - if: needs.changes.outputs.dashboard == 'true'
-        run: cd app && bun run build
-      - name: Prepare static assets for the Worker bundles
-        if: needs.changes.outputs.api == 'true' && needs.changes.outputs.dashboard != 'true'
-        run: cd app && ./node_modules/.bin/vite build
+      - name: Keep React rollback dashboard type-checked and linted
+        if: needs.changes.outputs.dashboard == 'true'
+        run: cd app && bun run typecheck && bun run design-lint
+      - &blood-cache
+        if: needs.changes.outputs.api == 'true' || needs.changes.outputs.dashboard == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cache/nightmail-blood/0.0.28
+            ~/.cache/blood
+          key: blood-0.0.28-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('blood/apps/web/package.lock') }}
+      - name: Check, lint and build Blood web UI
+        if: needs.changes.outputs.api == 'true' || needs.changes.outputs.dashboard == 'true'
+        run: BLOOD_LINT=1 CLEAN_TARGET=1 bash blood/apps/web/build.sh app/dist
       - name: Build API and bundle both Workers without deploying
         if: needs.changes.outputs.api == 'true' || needs.changes.outputs.dashboard == 'true'
         working-directory: api
@@ -396,8 +405,9 @@ jobs:
         with:
           path: ~/.bun/install/cache
           key: bun-1.3.14-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('api/bun.lock', 'app/bun.lock') }}
-      - run: for pkg in api app; do (cd "$pkg" && bun install --frozen-lockfile); done
-      - run: cd app && ./node_modules/.bin/vite build
+      - *blood-cache
+      - run: cd api && bun install --frozen-lockfile
+      - run: CLEAN_TARGET=1 bash blood/apps/web/build.sh app/dist
       - name: Migrations (fresh and upgraded), the Worker under wrangler dev, and every route
         working-directory: api
         env:
@@ -438,8 +448,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # docs: the painted docs pages against the app's (below), on a runner of its own so the slowest shard waits for nothing more.
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, alone, docs]
+        shard: [blood]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     services:
@@ -466,24 +475,12 @@ jobs:
       - run: for pkg in api app; do (cd "$pkg" && bun install --frozen-lockfile); done
       # Restores the exact-SHA build and Chromium cached by cls-prep (building only on a cache miss).
       - uses: ./.github/actions/cls-build
-      - name: Measure layout shift on every page
-        if: matrix.shard != 'docs'
-        working-directory: app
+      - name: Measure layout shift, hydration and E2E on Blood web UI
         env:
           SHARD_REPORT: *shard-report
-          CLS_SHARD_INDEX: ${{ matrix.shard }}
+          LC_ALL: C.UTF-8
           CLS_PG_URL: postgresql://postgres:fixture-admin@127.0.0.1:5432/postgres
-        # Every entry but docs measures layout shift.
-        run: CLS_SHARD_COUNT=$(( ${{ strategy.job-total }} - 1 )) node scripts/cls.mjs
-      # Every painted docs page (the overview, the guides, every operation's reference) says word for word what the app's
-      # says once it takes over, and keeps the reader's place (scripts/docs-sweep.mjs), in a shard of its own.
-      - name: Compare every painted docs page with the app's
-        if: matrix.shard == 'docs'
-        working-directory: app
-        env:
-          SHARD_REPORT: *shard-report
-          CLS_PG_URL: postgresql://postgres:fixture-admin@127.0.0.1:5432/postgres
-        run: node scripts/docs-sweep.mjs
+        run: node blood/tools/ui-audit/audit.mjs --mode blood --direct --strict --cls-gate 0.001 --blood-dist app/dist --out app/.cls --report app/.cls/REPORT.md
       - *publish-shard
       - name: Upload the shift sources
         if: failure()
@@ -573,7 +570,7 @@ jobs:
           inventories = {
               'acceptance': [['integration-contract', 'integration-core', 'integration-rest', 'simulated-a-h', 'simulated-rest']],
               'support': [['chat', 'queues']],
-              'cls': [[*map(str, range(8)), 'alone'], ['docs']],
+              'cls': [['blood']],
           }[suite]
           expected = {shard for group in inventories for shard in group}
           seen, errors = {}, []
