@@ -465,6 +465,53 @@ pub fn handle_qa_ok(mut s: State, move kind: QaReq, body: [u8], mut c: web.Cmds<
             s.push_toast(note, false)
             api_get(mut s, mut c, "/v1/senders", .Senders)
         },
+        .HealthForSignIn => {
+            let orig = j_str(cur, "origin")
+            if orig.is_empty() {
+                s.qa.auth_busy = false
+                s.me_err = "Couldn’t load this installation’s address."
+            } else {
+                s.qa.instance_origin = orig.clone()
+                post_sign_in_account(mut s, mut c, orig, s.qa.auth_pending_select, s.qa.auth_pending_google)
+            }
+        },
+        .SignInAccount => {
+            let url = j_str(cur, "url")
+            if url.starts_with("https://") {
+                c.load(url)
+            } else {
+                s.qa.auth_busy = false
+                s.me_err = "Invalid sign-in redirect."
+            }
+        },
+        .SendFeedback => {
+            s.draft.busy = false; s.draft.error = ""; s.draft.d = ""
+            s.qa.help_sent = true
+        },
+        .InviteGet => {
+            let st = j_str(cur, "status")
+            if st == "pending" {
+                s.qa.inv_ws_name = j_str_or(cur, "workspaceName", "workspace")
+                let nm = j_str(cur, "inviterName")
+                let em = j_str(cur, "inviterEmail")
+                s.qa.inv_by = if !nm.is_empty() { nm } else { em }
+                s.qa.inv_role = j_str_or(cur, "role", "member")
+                s.qa.inv_st = .Ready
+            } else {
+                let clean = strip_query_key(s.raw_url, "invitation")
+                s.qa.inv_id = ""; s.qa.inv_st = .Idle
+                replace_url(mut s, mut c, clean)
+            }
+        },
+        .InviteAccept => {
+            let wid = j_str(cur, "workspaceId")
+            let clean = strip_query_key(s.raw_url, "invitation")
+            s.qa.inv_id = ""; s.qa.inv_st = .Idle; s.qa.inv_busy = false; s.qa.inv_err = ""
+            if !wid.is_empty() { s.selected_ws = wid }
+            s.me_st = .Loading; s.qa.boot_fetched = false
+            replace_url(mut s, mut c, if clean == "/" { "/overview" } else { clean })
+            api_get(mut s, mut c, "/v1/me", .Me)
+        },
     }
 }
 
@@ -510,6 +557,17 @@ pub fn handle_qa_err(mut s: State, move kind: QaReq, err: web.NetError, msg: str
             s.qa.sa_err = msg.clone()
         },
         .SupActionDecide => { s.qa.sa_busy = false; s.qa.sa_err = msg.clone() },
+        .HealthForSignIn => { s.qa.auth_busy = false; s.me_err = "Couldn’t start sign-in. Try again." },
+        .SignInAccount => {
+            s.qa.auth_busy = false
+            s.me_err = if ecode == "AUTH_STATE_LIMIT" { "Too many sign-ins from this network just now. Try again in a moment." } else { msg.clone() }
+        },
+        .SendFeedback => { s.draft.busy = false; s.draft.error = msg.clone() },
+        .InviteGet => {
+            s.qa.inv_st = .Failed
+            if !s.signed_out && code != 401u16 { s.push_toast(msg, true) }
+        },
+        .InviteAccept => { s.qa.inv_busy = false; s.qa.inv_err = msg.clone() },
         .ContactLogs | .CampPreview | .CampPoll(_) | .TplPreview | .NewsletterIssues | .FlowContact(_) | .FlowTemplates => {},
         .RescheduleEmail(_) | .UpdateApiKey | .UpdateAddress(_) | .UpdateTopic | .UpdateList(_)
         | .UpdateNewsletter(_) | .UpdateWebhook(_) | .InbWhUpdate(_) | .InbWhCreate | .BulkApply(_) => {

@@ -493,6 +493,7 @@ priv fn draw_op_list(mut v: web.View<()>, ops: [ApiOp], filter: str) {
 pub fn add_docs_pages(
     mut site: web.build.Site,
     css_url: str,
+    origin: str,
     repo_root: str,
     mut sitemap: Vec<SitemapEntry>,
 ) needs { std.sys.Fs } {
@@ -517,7 +518,7 @@ pub fn add_docs_pages(
     for i in 0..12u64 {
         let (slug, title, summary) = guides[i]
         let md = std.sys.Fs.read_text("${repo_root}/docs/${slug}.md") ?? "# ${title}\n\n${summary}\n"
-        site.add_raw("docs/${slug}.md", guide_markdown_twin(md, slug))
+        site.add_raw("docs/${slug}.md", guide_markdown_twin(md, slug, origin))
         let html = md_to_html(strip_repo_images(md))
         let path = "/docs/${slug}"
         let ft = "${title} · Docs · nightmail"
@@ -529,11 +530,11 @@ pub fn add_docs_pages(
         let meta = PageMeta {
             title: ft.clone(),
             desc: summary.clone(),
-            canonical: abs_url(path),
+            canonical: abs_url(origin, path),
             md_path: "${path}.md",
-            json_ld: ld_webpage(LdPageSpec { path: path.clone(), title: ft.clone(), desc: summary.clone() }, crumbs),
+            json_ld: ld_webpage(LdPageSpec { path: path.clone(), title: ft.clone(), desc: summary.clone() }, crumbs, origin),
         }
-        let h = pub_head(meta, css_url)
+        let h = pub_head(meta, css_url, origin)
         site.add_page("${path}.html", h) { v =>
             pub_chrome(mut v, "docs", true) { v =>
                 v.div(class: "stack stack--md") { v =>
@@ -565,15 +566,15 @@ pub fn add_docs_pages(
         let meta = PageMeta {
             title: ft.clone(),
             desc: fd.clone(),
-            canonical: abs_url(path),
+            canonical: abs_url(origin, path),
             md_path: "/docs/operations/${op.id}.md",
-            json_ld: ld_webpage(LdPageSpec { path: path.clone(), title: ft.clone(), desc: fd.clone() }, crumbs),
+            json_ld: ld_webpage(LdPageSpec { path: path.clone(), title: ft.clone(), desc: fd.clone() }, crumbs, origin),
         }
-        let h = pub_head(meta, css_url)
+        let h = pub_head(meta, css_url, origin)
         let curl = if op.method == "GET" || op.method == "DELETE" {
-            "curl -X ${op.method} \"https://nightmail.dev${op.path}\" \\\n  -H \"Authorization: Bearer nm_...\""
+            "curl -X ${op.method} \"${origin}${op.path}\" \\\n  -H \"Authorization: Bearer nm_...\""
         } else {
-            "curl -X ${op.method} \"https://nightmail.dev${op.path}\" \\\n  -H \"Authorization: Bearer nm_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{}'"
+            "curl -X ${op.method} \"${origin}${op.path}\" \\\n  -H \"Authorization: Bearer nm_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{}'"
         }
         site.add_page("${path}.html", h) { v =>
             pub_chrome(mut v, "docs", true) { v =>
@@ -691,14 +692,14 @@ pub fn add_docs_pages(
     let d_meta = PageMeta {
         title: d_title.clone(),
         desc: d_desc.clone(),
-        canonical: abs_url("/docs"),
+        canonical: abs_url(origin, "/docs"),
         md_path: "/docs.md",
-        json_ld: ld_webpage(LdPageSpec { path: "/docs", title: d_title.clone(), desc: d_desc.clone(), include_app: true }, d_crumbs),
+        json_ld: ld_webpage(LdPageSpec { path: "/docs", title: d_title.clone(), desc: d_desc.clone(), include_app: true }, d_crumbs, origin),
     }
-    let h = pub_head(d_meta, css_url)
-    let curl_snip = "curl -X POST https://nightmail.dev/v1/emails/send \\\n  -H \"Authorization: Bearer nm_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"from\":\"hello@example.com\",\"to\":\"you@example.com\",\"subject\":\"Hello\",\"text\":\"Sent from Nightmail.\"}'"
+    let h = pub_head(d_meta, css_url, origin)
+    let curl_snip = "curl -X POST ${origin}/v1/emails/send \\\n  -H \"Authorization: Bearer nm_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"from\":\"hello@example.com\",\"to\":\"you@example.com\",\"subject\":\"Hello\",\"text\":\"Sent from Nightmail.\"}'"
     let ts_snip = "import { Nightmail } from '@nightmail/sdk'\n\nconst nm = new Nightmail({ apiKey: process.env.NIGHTMAIL_API_KEY })\nawait nm.emails.send({\n  from: 'hello@example.com',\n  to: 'you@example.com',\n  subject: 'Hello',\n  text: 'Sent from Nightmail.',\n})"
-    let mcp_snip = "{\n  \"mcp\": {\n    \"nightmail\": { \"type\": \"remote\", \"url\": \"https://nightmail.dev/mcp\" }\n  }\n}"
+    let mcp_snip = "{\n  \"mcp\": {\n    \"nightmail\": { \"type\": \"remote\", \"url\": \"${origin}/mcp\" }\n  }\n}"
     let smtp_snip = "SMTP_HOST=smtp.nightmail.dev\nSMTP_PORT=465\nSMTP_USER=apikey\nSMTP_PASS=nm_..."
 
     site.add_page("/docs.html", h) { v =>

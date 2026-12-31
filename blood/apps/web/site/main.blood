@@ -10,6 +10,7 @@ priv struct ShellAssets {
     pub wasm_url: str
     pub tap_url: str
     pub build_id: str
+    pub origin: str
 }
 
 priv struct ShellSpec {
@@ -51,7 +52,7 @@ priv fn add_spa_shell(mut site: web.build.Site, spec: ShellSpec, assets: ShellAs
             "/fonts/inter-latin.woff2",
             "/fonts/opentui-regular.woff2",
         ],
-        social: default_social(),
+        social: default_social(assets.origin),
         noindex: true,
         more: move more,
     }
@@ -80,9 +81,10 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.
         return false
     }
 
+    let origin = normalize_origin(std.sys.Env.var("VITE_PUBLIC_URL") ?? "")
     let site = web.build.Site.new(out_dir)
     site.clean = true
-    site.origin = SITE_ORIGIN
+    site.origin = origin.clone()
     site.public_dir = "public"
     site.tap_file = "vendor/blood-web/blood-tap.min.js"
     site.runtime_file = "vendor/blood-web/blood-boot-prod.min.js"
@@ -106,24 +108,25 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.
     ])?
     let wasm_url = site.add_asset("nightmail.wasm", wasm_src)?
     let tap_url = site.add_asset("blood-tap-dyn.js", "vendor/blood-web/blood-tap.min.js")?
-    let assets = ShellAssets { css_url: app_css, wasm_url, tap_url, build_id: "1" }
+    let assets = ShellAssets { css_url: app_css, wasm_url, tap_url, build_id: "1", origin: origin.clone() }
 
     let now_ns = std.sys.Clock.wall().ns
+    let home_md = build_home_md(origin)
     let price_entries: Vec<SitemapEntry> = []
-    let home_mod = add_pricing_and_compare_pages(mut site, pub_css, "site/data/pricing.json", mut price_entries)
+    let home_mod = add_pricing_and_compare_pages(mut site, pub_css, origin, "site/data/pricing.json", "site/data/pricing-docs.json", home_md, mut price_entries)
 
     let sitemap: Vec<SitemapEntry> = []
-    add_home_page(mut site, pub_css, home_mod, mut sitemap)
+    add_home_page(mut site, pub_css, origin, home_mod, home_md, mut sitemap)
     for i in 0..price_entries.len() {
         sitemap.push(SitemapEntry {
             path: price_entries[i].path.clone(),
             lastmod: price_entries[i].lastmod.clone(),
         })
     }
-    add_docs_pages(mut site, pub_css, repo_root, mut sitemap)
-    let legal_ok = add_legal_pages(mut site, pub_css, repo_root, now_ns, mut sitemap)
+    add_docs_pages(mut site, pub_css, origin, repo_root, mut sitemap)
+    let legal_ok = add_legal_pages(mut site, pub_css, origin, repo_root, now_ns, mut sitemap)
     if !legal_ok { return false }
-    add_404_page(mut site, pub_css)
+    add_404_page(mut site, pub_css, origin)
 
     // Tier 2 dashboard: fallback index.html + per-route SSR shells (exact 0-CLS hydration).
     let shells: [(str, str, str); 27] = [
@@ -167,9 +170,9 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.
         "/operator", "/glass",
     ]
     let site_index_src = std.sys.Fs.read_text("${repo_root}/api/src/docs/site-index.ts") ?? ""
-    site.add_raw("sitemap.xml", render_sitemap_xml(sitemap))
-    site.add_raw("robots.txt", render_robots_txt(site_index_src))
-    site.add_raw("_headers", render_cf_headers(tier2_prefixes))
+    site.add_raw("sitemap.xml", render_sitemap_xml(sitemap, origin))
+    site.add_raw("robots.txt", render_robots_txt(site_index_src, origin))
+    site.add_raw("_headers", render_cf_headers(tier2_prefixes, origin))
 
     let rep = site.build()?
     std.sys.Stdio.write_out(rep.format_table())?

@@ -154,13 +154,27 @@ pub fn draw_modal(s: State, mut v: web.View<Msg>) {
         .Help => {
             dialog(mut v, "Help", false, false,
                 { v =>
-                    alert_box(mut v, "info", "Live support chat requires WebSocket",
-                        "blood-web v4 (8c56caf) ships fetch and SSE, without a WebSocket client yet. Tracked in UPSTREAM_GAPS_WEB.md.")
-                    v.p(class: "muted") { v => v.text("Browse the API reference and guides, or inspect your workspace status.") }
+                    v.p(class: "muted") { v =>
+                        v.text("Browse the docs, email ")
+                        v.link("mailto:support@nightmail.dev", class: "link-u") { v => v.text("support@nightmail.dev") }
+                        v.text(", or send a note to the team below. Replies go to your account email.")
+                    }
+                    if s.qa.help_sent {
+                        alert_box(mut v, "ok", "Message sent", "Thanks — our team received your note and will reply by email if it needs an answer.")
+                    } else {
+                        modal_err(s, mut v)
+                        field_input(mut v, "h-msg", "Message or feedback", s.draft.d, "What happened, or what are you trying to do?", .Area,
+                            "Include a request ID (req_…) if a call failed. Keys and tokens are stripped automatically.") { move x => .DraftD(move x) }
+                    }
                 },
                 { v =>
                     btn_link(mut v, "/docs", "Open docs", "", true)
-                    btn(mut v, "h-close", "Close", .CloseOverlays, "ui-btn--primary")
+                    if s.qa.help_sent {
+                        btn(mut v, "h-close", "Done", .CloseOverlays, "ui-btn--primary")
+                    } else {
+                        btn(mut v, "h-close", "Close", .CloseOverlays)
+                        btn(mut v, "h-send", if s.draft.busy { "Sending…" } else { "Send note" }, .Qa(.SubmitFeedback), "ui-btn--primary", s.draft.busy)
+                    }
                 }
             )
         },
@@ -188,7 +202,7 @@ pub fn draw_modal(s: State, mut v: web.View<Msg>) {
             dialog(mut v, "Export visible logs (CSV)", true, false,
                 { v =>
                     v.pre(class: "ui-pre") { v => v.attr("style", "max-height:280px"); v.text(csv) }
-                    v.p(class: "ui-field__hint") { v => v.text("Copy CSV to save locally. Direct Blob file download awaits a blood-web Cmds.download API.") }
+                    v.p(class: "ui-field__hint") { v => v.text("Copy the CSV above to save it locally.") }
                 },
                 { v =>
                     copy_btn(mut v, csv, "Copy CSV", false)
@@ -214,6 +228,9 @@ pub fn draw_modal(s: State, mut v: web.View<Msg>) {
                     field_input(mut v, "sn-ref", "Client reference", s.draft.b, "cust_123", .Text, "Optional unique ID in your system.") { move x => .DraftB(move x) }
                     field_input(mut v, "sn-lim", "Daily limit", s.draft.c, "1000", .Number, "Required. Whole number of recipients per rolling 24h (0 or more).") { move x => .DraftC(move x) }
                     field_input(mut v, "sn-dom", "Domains", s.draft.d, "mail.example.com", .Text, "Comma-separated workspace domains.") { move x => .DraftD(move x) }
+                    if s.qa.sender_force_needed {
+                        check_row(mut v, "sn-force", "Move domain anyway (pending mail may be canceled or rejected, and campaigns may fail)", s.qa.sender_force) { b => .Qa(.SenderForce(b)) }
+                    }
                 },
                 { v => modal_foot(s, mut v, "Create sender") }
             )
@@ -226,6 +243,9 @@ pub fn draw_modal(s: State, mut v: web.View<Msg>) {
                     field_input(mut v, "es-ref", "Client reference", s.draft.b, "cust_123", .Text, "Optional unique ID in your system.") { move x => .DraftB(move x) }
                     field_input(mut v, "es-lim", "Daily limit", s.draft.c, "1000", .Number, "Required whole number, 0 or more.") { move x => .DraftC(move x) }
                     field_input(mut v, "es-dom", "Domains", s.draft.d, "mail.example.com", .Text, "Comma-separated workspace domains.") { move x => .DraftD(move x) }
+                    if s.qa.sender_force_needed {
+                        check_row(mut v, "es-force", "Move domain anyway (pending mail may be canceled or rejected, and campaigns may fail)", s.qa.sender_force) { b => .Qa(.SenderForce(b)) }
+                    }
                 },
                 { v => modal_foot(s, mut v, "Save") }
             )
@@ -342,7 +362,7 @@ pub fn draw_modal(s: State, mut v: web.View<Msg>) {
                         }
                     }
                     field_input(mut v, "csv-d", "CSV content", s.draft.d, "email,name\nalex@example.com,Alex", .Area,
-                        "Paste CSV with a header row (file-picker upload awaits blood-web#81).") { move x => .Qa(.CsvChanged(move x)) }
+                        "Paste CSV with a header row.") { move x => .Qa(.CsvChanged(move x)) }
                     if !s.qa.csv_headers.is_empty() {
                         let eopts: Vec<(str, str)> = [("", "Select column…")]
                         let nopts: Vec<(str, str)> = [("", "None")]

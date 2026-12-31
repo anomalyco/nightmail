@@ -52,8 +52,16 @@ pub struct LdComparisonSpec {
     pub vendor_url: str
 }
 
-pub fn abs_url(path: str) -> str {
-    "${SITE_ORIGIN}${path}"
+pub fn normalize_origin(raw: str) -> str {
+    let s = raw.trim()
+    if !s.starts_with("https://") && !s.starts_with("http://") { return SITE_ORIGIN }
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' { end -= 1u64 }
+    if end == 0u64 { SITE_ORIGIN } else { s[0u64..end].clone() }
+}
+
+pub fn abs_url(origin: str, path: str) -> str {
+    "${origin}${path}"
 }
 
 /// Escapes `<`, `>`, and U+2028/U+2029 so JSON-LD cannot close `<script>` or open `<!--`.
@@ -83,11 +91,11 @@ pub fn escape_json_ld(raw: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-pub fn default_social() -> web.Social {
+pub fn default_social(origin: str) -> web.Social {
     web.Social {
         card: .LargeImage,
         site_name: "nightmail",
-        image: OG_IMAGE_URL,
+        image: "${origin}/og.png",
         image_width: 1200u32,
         image_height: 630u32,
         image_alt: OG_IMAGE_ALT,
@@ -107,14 +115,18 @@ pub fn push_icon_tags(mut more: Vec<web.Head.Tag>) {
     more.push(web.Head.Tag.meta("og:image:type", "image/png"))
 }
 
-pub fn pub_head(meta: PageMeta, css_url: str) -> web.Head {
+pub fn pub_head(meta: PageMeta, css_url: str, origin: str) -> web.Head {
     let more: Vec<web.Head.Tag> = []
     push_icon_tags(mut more)
     more.push(web.Head.Tag.link("describedby", "/llms.txt"))
     if !meta.md_path.is_empty() {
-        let md_href = abs_url(meta.md_path)
+        let md_href = abs_url(origin, meta.md_path)
         let md_lbl = if meta.md_title.is_empty() { "${meta.title}, in Markdown" } else { meta.md_title.clone() }
-        more.push(web.Head.Tag.link("alternate", md_href).attr("type", "text/markdown").attr("title", md_lbl))
+        more.push(web.Head.Tag {
+            kind: "link",
+            attrs: [("rel", "alternate"), ("type", "text/markdown"), ("href", md_href), ("title", md_lbl)],
+            body: "",
+        })
     }
     if !meta.json_ld.is_empty() {
         more.push(web.Head.Tag {
@@ -134,8 +146,8 @@ pub fn pub_head(meta: PageMeta, css_url: str) -> web.Head {
             "/fonts/inter-latin.woff2",
             "/fonts/opentui-regular.woff2",
         ],
-        social: default_social(),
-        noindex: meta.noindex,
+        social: default_social(origin),
+        noindex: meta.noindex || origin != SITE_ORIGIN,
         more: move more,
     }
 }
@@ -146,19 +158,19 @@ priv fn push_kv(mut out: std.bytes.Bytes, key: str, val: str) {
     std.json.push_str(mut out, val)
 }
 
-priv fn push_ld_org(mut out: std.bytes.Bytes) {
-    out.push_str("{\"@type\":\"Organization\",\"@id\":\"https://nightmail.dev/#organization\",\"name\":\"Anomaly\",\"legalName\":\"Anomaly Innovations, Inc.\",\"url\":\"https://anoma.ly\"}")
+priv fn push_ld_org(mut out: std.bytes.Bytes, origin: str) {
+    out.push_str("{\"@type\":\"Organization\",\"@id\":\"${origin}/#organization\",\"name\":\"Anomaly\",\"legalName\":\"Anomaly Innovations, Inc.\",\"url\":\"https://anoma.ly\"}")
 }
 
-priv fn push_ld_site(mut out: std.bytes.Bytes) {
-    out.push_str("{\"@type\":\"WebSite\",\"@id\":\"https://nightmail.dev/#website\",\"name\":\"Nightmail\",\"url\":\"https://nightmail.dev/\",\"publisher\":{\"@id\":\"https://nightmail.dev/#organization\"}}")
+priv fn push_ld_site(mut out: std.bytes.Bytes, origin: str) {
+    out.push_str("{\"@type\":\"WebSite\",\"@id\":\"${origin}/#website\",\"name\":\"Nightmail\",\"url\":\"${origin}/\",\"publisher\":{\"@id\":\"${origin}/#organization\"}}")
 }
 
-priv fn push_ld_app(mut out: std.bytes.Bytes) {
-    out.push_str("{\"@type\":\"SoftwareApplication\",\"@id\":\"https://nightmail.dev/#app\",\"name\":\"Nightmail\",\"url\":\"https://nightmail.dev/\",\"publisher\":{\"@id\":\"https://nightmail.dev/#organization\"},\"applicationCategory\":\"BusinessApplication\",\"applicationSubCategory\":\"Email API\",\"operatingSystem\":\"Web\",\"description\":\"An email API that sends and receives transactional and marketing email on your own domains. $0.20 per 1,000 emails, sent or received, after 5,000 sent and 20,000 received free every month.\",\"offers\":[{\"@type\":\"Offer\",\"price\":\"0\",\"priceCurrency\":\"USD\",\"url\":\"https://nightmail.dev/pricing\",\"description\":\"5,000 sent and 20,000 received free every month.\"},{\"@type\":\"Offer\",\"url\":\"https://nightmail.dev/pricing\",\"description\":\"$0.20 per 1,000 emails, sent or received, after 5,000 sent and 20,000 received free every month. Contacts and teammates: no charge.\",\"priceSpecification\":{\"@type\":\"UnitPriceSpecification\",\"price\":\"0.20\",\"priceCurrency\":\"USD\",\"referenceQuantity\":{\"@type\":\"QuantitativeValue\",\"value\":1000,\"unitText\":\"emails\"}}}]}")
+priv fn push_ld_app(mut out: std.bytes.Bytes, origin: str) {
+    out.push_str("{\"@type\":\"SoftwareApplication\",\"@id\":\"${origin}/#app\",\"name\":\"Nightmail\",\"url\":\"${origin}/\",\"publisher\":{\"@id\":\"${origin}/#organization\"},\"applicationCategory\":\"BusinessApplication\",\"applicationSubCategory\":\"Email API\",\"operatingSystem\":\"Web\",\"description\":\"An email API that sends and receives transactional and marketing email on your own domains. $0.20 per 1,000 emails, sent or received, after 5,000 sent and 20,000 received free every month.\",\"offers\":[{\"@type\":\"Offer\",\"price\":\"0\",\"priceCurrency\":\"USD\",\"url\":\"${origin}/pricing\",\"description\":\"5,000 sent and 20,000 received free every month.\"},{\"@type\":\"Offer\",\"url\":\"${origin}/pricing\",\"description\":\"$0.20 per 1,000 emails, sent or received, after 5,000 sent and 20,000 received free every month. Contacts and teammates: no charge.\",\"priceSpecification\":{\"@type\":\"UnitPriceSpecification\",\"price\":\"0.20\",\"priceCurrency\":\"USD\",\"referenceQuantity\":{\"@type\":\"QuantitativeValue\",\"value\":1000,\"unitText\":\"emails\"}}}]}")
 }
 
-priv fn push_ld_crumbs(mut out: std.bytes.Bytes, page_url: str, crumbs: [Crumb]) {
+priv fn push_ld_crumbs(mut out: std.bytes.Bytes, page_url: str, crumbs: [Crumb], origin: str) {
     out.push_str("{\"@type\":\"BreadcrumbList\",")
     push_kv(mut out, "@id", "${page_url}#breadcrumb")
     out.push_str(",\"itemListElement\":[")
@@ -169,7 +181,7 @@ priv fn push_ld_crumbs(mut out: std.bytes.Bytes, page_url: str, crumbs: [Crumb])
         out.push_byte(',')
         push_kv(mut out, "name", crumbs[i].name)
         out.push_byte(',')
-        push_kv(mut out, "item", abs_url(crumbs[i].path))
+        push_kv(mut out, "item", abs_url(origin, crumbs[i].path))
         out.push_byte('}')
     }
     out.push_str("]}")
@@ -184,8 +196,8 @@ priv fn push_str_array(mut out: std.bytes.Bytes, items: [str]) {
     out.push_byte(']')
 }
 
-pub fn ld_webpage(spec: LdPageSpec, crumbs: [Crumb]) -> str {
-    let url = abs_url(spec.path)
+pub fn ld_webpage(spec: LdPageSpec, crumbs: [Crumb], origin: str) -> str {
+    let url = abs_url(origin, spec.path)
     let out = std.bytes.Bytes.with_capacity(1024u64)
     out.push_str("{\"@context\":\"https://schema.org\",\"@graph\":[{\"@type\":\"WebPage\",")
     push_kv(mut out, "@id", url)
@@ -195,9 +207,9 @@ pub fn ld_webpage(spec: LdPageSpec, crumbs: [Crumb]) -> str {
     push_kv(mut out, "name", spec.title)
     out.push_byte(',')
     push_kv(mut out, "description", spec.desc)
-    out.push_str(",\"inLanguage\":\"en\",\"isPartOf\":{\"@id\":\"https://nightmail.dev/#website\"}")
+    out.push_str(",\"inLanguage\":\"en\",\"isPartOf\":{\"@id\":\"${origin}/#website\"}")
     if spec.include_app {
-        out.push_str(",\"about\":{\"@id\":\"https://nightmail.dev/#app\"}")
+        out.push_str(",\"about\":{\"@id\":\"${origin}/#app\"}")
     }
     if !spec.modified.is_empty() {
         out.push_byte(',')
@@ -211,22 +223,22 @@ pub fn ld_webpage(spec: LdPageSpec, crumbs: [Crumb]) -> str {
     out.push_byte('}')
     if !crumbs.is_empty() {
         out.push_byte(',')
-        push_ld_crumbs(mut out, url, crumbs)
+        push_ld_crumbs(mut out, url, crumbs, origin)
     }
     out.push_byte(',')
-    push_ld_site(mut out)
+    push_ld_site(mut out, origin)
     if spec.include_app {
         out.push_byte(',')
-        push_ld_app(mut out)
+        push_ld_app(mut out, origin)
     }
     out.push_byte(',')
-    push_ld_org(mut out)
+    push_ld_org(mut out, origin)
     out.push_str("]}")
     std.text.from_utf8_lossy(out.view_of())
 }
 
-pub fn ld_collection(spec: LdPageSpec, items: [LdItem], citations: [str]) -> str {
-    let url = abs_url(spec.path)
+pub fn ld_collection(spec: LdPageSpec, items: [LdItem], citations: [str], origin: str) -> str {
+    let url = abs_url(origin, spec.path)
     let out = std.bytes.Bytes.with_capacity(4096u64)
     out.push_str("{\"@context\":\"https://schema.org\",\"@graph\":[{\"@type\":\"CollectionPage\",")
     push_kv(mut out, "@id", url)
@@ -236,7 +248,7 @@ pub fn ld_collection(spec: LdPageSpec, items: [LdItem], citations: [str]) -> str
     push_kv(mut out, "name", spec.title)
     out.push_byte(',')
     push_kv(mut out, "description", spec.desc)
-    out.push_str(",\"inLanguage\":\"en\",\"isPartOf\":{\"@id\":\"https://nightmail.dev/#website\"}")
+    out.push_str(",\"inLanguage\":\"en\",\"isPartOf\":{\"@id\":\"${origin}/#website\"}")
     if !spec.modified.is_empty() {
         out.push_byte(',')
         push_kv(mut out, "dateModified", spec.modified)
@@ -267,17 +279,17 @@ pub fn ld_collection(spec: LdPageSpec, items: [LdItem], citations: [str]) -> str
         Crumb { name: "Nightmail", path: "/" },
         Crumb { name: "Compare", path: "/compare" },
     ]
-    push_ld_crumbs(mut out, url, crumbs)
+    push_ld_crumbs(mut out, url, crumbs, origin)
     out.push_byte(',')
-    push_ld_site(mut out)
+    push_ld_site(mut out, origin)
     out.push_byte(',')
-    push_ld_org(mut out)
+    push_ld_org(mut out, origin)
     out.push_str("]}")
     std.text.from_utf8_lossy(out.view_of())
 }
 
-pub fn ld_comparison(spec: LdComparisonSpec, citations: [str], faqs: [LdFaq]) -> str {
-    let url = abs_url(spec.path)
+pub fn ld_comparison(spec: LdComparisonSpec, citations: [str], faqs: [LdFaq], origin: str) -> str {
+    let url = abs_url(origin, spec.path)
     let out = std.bytes.Bytes.with_capacity(4096u64)
     out.push_str("{\"@context\":\"https://schema.org\",\"@graph\":[{\"@type\":\"WebPage\",")
     push_kv(mut out, "@id", url)
@@ -287,7 +299,7 @@ pub fn ld_comparison(spec: LdComparisonSpec, citations: [str], faqs: [LdFaq]) ->
     push_kv(mut out, "name", spec.title)
     out.push_byte(',')
     push_kv(mut out, "description", spec.desc)
-    out.push_str(",\"inLanguage\":\"en\",\"isPartOf\":{\"@id\":\"https://nightmail.dev/#website\"},\"about\":{\"@id\":\"https://nightmail.dev/#app\"}")
+    out.push_str(",\"inLanguage\":\"en\",\"isPartOf\":{\"@id\":\"${origin}/#website\"},\"about\":{\"@id\":\"${origin}/#app\"}")
     if !spec.modified.is_empty() {
         out.push_byte(',')
         push_kv(mut out, "dateModified", spec.modified)
@@ -306,13 +318,13 @@ pub fn ld_comparison(spec: LdComparisonSpec, citations: [str], faqs: [LdFaq]) ->
         Crumb { name: "Compare", path: "/compare" },
         Crumb { name: spec.vendor.clone(), path: spec.path.clone() },
     ]
-    push_ld_crumbs(mut out, url, crumbs)
+    push_ld_crumbs(mut out, url, crumbs, origin)
     out.push_byte(',')
-    push_ld_site(mut out)
+    push_ld_site(mut out, origin)
     out.push_byte(',')
-    push_ld_app(mut out)
+    push_ld_app(mut out, origin)
     out.push_byte(',')
-    push_ld_org(mut out)
+    push_ld_org(mut out, origin)
     if !faqs.is_empty() {
         out.push_str(",{\"@type\":\"FAQPage\",")
         push_kv(mut out, "@id", "${url}#questions")
@@ -331,14 +343,14 @@ pub fn ld_comparison(spec: LdComparisonSpec, citations: [str], faqs: [LdFaq]) ->
     std.text.from_utf8_lossy(out.view_of())
 }
 
-pub fn render_sitemap_xml(entries: [SitemapEntry]) -> str {
+pub fn render_sitemap_xml(entries: [SitemapEntry], origin: str) -> str {
     let out = std.bytes.Bytes.with_capacity(entries.len() * 96u64 + 128u64)
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
     out.push_str("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n")
     for i in 0..entries.len() {
         let e = entries[i]
         out.push_str("  <url><loc>")
-        web.push_escaped(mut out, abs_url(e.path))
+        web.push_escaped(mut out, abs_url(origin, e.path))
         out.push_str("</loc>")
         if !e.lastmod.is_empty() {
             out.push_str("<lastmod>")
@@ -352,7 +364,7 @@ pub fn render_sitemap_xml(entries: [SitemapEntry]) -> str {
 }
 
 /// Parses `CRAWL_DISALLOW = [...]` from `api/src/docs/site-index.ts` and emits `robots.txt`.
-pub fn render_robots_txt(site_index_src: str) -> str {
+pub fn render_robots_txt(site_index_src: str, origin: str) -> str {
     let disallow: Vec<str> = []
     if (site_index_src.find("CRAWL_DISALLOW = [") ?? site_index_src.len()) < site_index_src.len() {
         let start = (site_index_src.find("CRAWL_DISALLOW = [") ?? 0u64) + 18u64
@@ -383,7 +395,7 @@ pub fn render_robots_txt(site_index_src: str) -> str {
     for i in 0..disallow.len() {
         out.push_str("Disallow: ${disallow[i]}\n")
     }
-    out.push_str("\nSitemap: ${SITE_ORIGIN}/sitemap.xml\n")
+    out.push_str("\nSitemap: ${origin}/sitemap.xml\n")
     std.text.from_utf8_lossy(out.view_of())
 }
 
@@ -392,14 +404,15 @@ priv fn csp_value(allow_wasm: bool) -> str {
     "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; ${script_src}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' https://media.nightmail.dev https://media.dev.nightmail.dev; connect-src 'self' https://support.nightmail.dev wss://support.nightmail.dev https://support.dev.nightmail.dev wss://support.dev.nightmail.dev https://support.bane.mx wss://support.bane.mx https://support.dev.bane.mx wss://support.dev.bane.mx https://media.nightmail.dev https://media.dev.nightmail.dev; frame-src 'self' blob:; worker-src 'self' blob:; form-action 'self'"
 }
 
-priv fn push_t2_csp(mut out: std.bytes.Bytes, pattern: str, t2_csp: str) {
+priv fn push_t2_csp(mut out: std.bytes.Bytes, pattern: str, t2_csp: str, noindex: bool) {
     out.push_str("\n${pattern}\n  ! Content-Security-Policy\n  Content-Security-Policy: ${t2_csp}\n")
+    if noindex { out.push_str("  X-Robots-Tag: noindex\n") }
 }
 
 /// Emits Cloudflare Workers Assets `_headers` matching `app/public/_headers`.
 /// `'wasm-unsafe-eval'` is restricted strictly to Tier 2 SPA shells and routes (never Tier 0/1).
 /// Emitted via `Site.add_raw` because `web.build.Site.header` cannot emit `! Header` unset rules.
-pub fn render_cf_headers(tier2_prefixes: [str]) -> str {
+pub fn render_cf_headers(tier2_prefixes: [str], origin: str) -> str {
     let base_csp = csp_value(false)
     let t2_csp = csp_value(true)
     let out = std.bytes.Bytes.with_capacity(8192u64)
@@ -411,20 +424,21 @@ pub fn render_cf_headers(tier2_prefixes: [str]) -> str {
     out.push_str("  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\n")
     out.push_str("  Strict-Transport-Security: max-age=31536000; includeSubDomains\n")
     out.push_str("\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n")
-    out.push_str("\n/*.wasm\n  Content-Type: application/wasm\n")
-    out.push_str("\n/assets/*.wasm\n  Content-Type: application/wasm\n")
+    out.push_str("\n/*.wasm\n  ! Content-Type\n  Content-Type: application/wasm\n")
     out.push_str("\n/fonts/*\n  Cache-Control: public, max-age=86400, stale-while-revalidate=604800\n  Access-Control-Allow-Origin: *\n")
-    out.push_str("\n/*.md\n  Content-Type: text/markdown; charset=utf-8\n  Link: <${SITE_ORIGIN}/:splat>; rel=\"canonical\"\n")
-    out.push_str("\n/index.md\n  ! Link\n  Link: <${SITE_ORIGIN}/>; rel=\"canonical\"\n")
+    out.push_str("\n/*.md\n  Content-Type: text/markdown; charset=utf-8\n  Link: <${origin}/:splat>; rel=\"canonical\"\n")
+    out.push_str("\n/index.md\n  ! Link\n  Link: <${origin}/>; rel=\"canonical\"\n")
     out.push_str("\n/*.txt\n  Content-Type: text/plain; charset=utf-8\n")
     out.push_str("\n/llms-full.txt\n  X-Robots-Tag: noindex\n")
-    // Tier 2 SPA fallback (index.html; `/` serves Tier 1 home.html) and dashboard route shells.
-    push_t2_csp(mut out, "/index.html", t2_csp)
+    // Tier 2 SPA fallback (index.html; Worker serves /home for hosted `/` and fetches `/` for dynamic SPA routes)
+    // and pre-rendered dashboard route shells (served asset-first, so they also carry X-Robots-Tag: noindex).
+    push_t2_csp(mut out, "/", t2_csp, false)
+    push_t2_csp(mut out, "/index.html", t2_csp, false)
     for i in 0..tier2_prefixes.len() {
         let p = tier2_prefixes[i]
-        push_t2_csp(mut out, p, t2_csp)
-        push_t2_csp(mut out, "${p}.html", t2_csp)
-        push_t2_csp(mut out, "${p}/*", t2_csp)
+        push_t2_csp(mut out, p, t2_csp, true)
+        push_t2_csp(mut out, "${p}.html", t2_csp, true)
+        push_t2_csp(mut out, "${p}/*", t2_csp, true)
     }
     std.text.from_utf8_lossy(out.view_of())
 }

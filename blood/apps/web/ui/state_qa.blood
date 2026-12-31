@@ -350,6 +350,27 @@ pub struct QaState {
     pub deliv: GlassDeliv = GlassDeliv {}
     pub deliv_st: LoadKind = .Idle
     pub deliv_win: str = "7d"
+
+    // Hosted OIDC sign-in, waitlist, invitation review, Help feedback, sender force-move
+    pub instance_origin: str = ""
+    pub auth_busy: bool = false
+    pub auth_code: str = ""
+    pub auth_place: str = ""
+    pub auth_pos: str = ""
+    pub auth_link_expired: bool = false
+    pub auth_has_link: bool = false
+    pub auth_pending_select: bool = false
+    pub auth_pending_google: bool = false
+    pub inv_id: str = ""
+    pub inv_ws_name: str = ""
+    pub inv_by: str = ""
+    pub inv_role: str = ""
+    pub inv_st: LoadKind = .Idle
+    pub inv_busy: bool = false
+    pub inv_err: str = ""
+    pub help_sent: bool = false
+    pub sender_force: bool = false
+    pub sender_force_needed: bool = false
 }
 
 @derive(Eq, Show)
@@ -390,6 +411,11 @@ pub enum QaReq {
     SupActionGet
     SupActionDecide
     SenderAction(str) // toast message
+    HealthForSignIn
+    SignInAccount
+    SendFeedback
+    InviteGet
+    InviteAccept
 }
 
 @derive(Eq, Show)
@@ -470,4 +496,9 @@ pub enum QaMsg {
     SupContRetry(str, str)
     SupActionDecide(str, str) // (id, "confirm"|"decline")
     DelivWindow(str)
+    StartSignIn(bool, bool) // (select_account, google)
+    SubmitFeedback
+    AcceptInvite
+    DismissInvite
+    SenderForce(bool)
 }

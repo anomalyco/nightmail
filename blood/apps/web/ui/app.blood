@@ -6,16 +6,28 @@ pub fn app() -> web.App<State, Msg, Props> {
 }
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
-    if s.route is .Home {
-        draw_home(s, mut v)
-        return
-    }
     if s.route is .SupportContinue(cid, mid) {
         draw_support_continue(s, cid, mid, mut v)
         return
     }
+    if !s.qa.inv_id.is_empty() && (s.qa.inv_st is .Ready) {
+        draw_invitation_review(s, mut v)
+        return
+    }
+    if s.route is .Home {
+        if !s.qa.auth_code.is_empty() || s.qa.auth_has_link || !s.qa.inv_id.is_empty() {
+            draw_sign_in(s, mut v)
+        } else {
+            draw_home(s, mut v)
+        }
+        return
+    }
     if s.signed_out {
         draw_sign_in(s, mut v)
+        return
+    }
+    if s.me_st is .Failed {
+        draw_session_error(s, mut v)
         return
     }
     if s.route is .SupportAction(id) {
@@ -33,7 +45,13 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
     draw_shell(s, mut v) { v =>
         if (s.me_st is .Ready) && is_staff_route(s.route) && !s.me.is_staff() {
             let (_g, lbl, _h) = route_crumb(s.route)
-            staff_only(mut v, lbl)
+            if s.me.staff_sign_in {
+                page_header_plain(mut v, lbl)
+                empty_state_action(mut v, "Google sign-in required", "Staff tools require signing in with Google.",
+                    "staff-google", if s.qa.auth_busy { "Redirecting…" } else { "Sign in with Google" }, .Qa(.StartSignIn(false, true)))
+            } else {
+                staff_only(mut v, lbl)
+            }
             return
         }
         match s.route {

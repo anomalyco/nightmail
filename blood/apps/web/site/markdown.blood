@@ -34,19 +34,19 @@ pub fn strip_repo_images(src: str) -> str {
 }
 
 /// Formats a guide's `.md` twin with `Canonical page:` under its `# Title` and no repo-only images.
-pub fn guide_markdown_twin(raw: str, slug: str) -> str {
+pub fn guide_markdown_twin(raw: str, slug: str, origin: str) -> str {
     let norm = raw.replace("\r\n", "\n")
     let with_canon = if norm.starts_with("# ") {
         let nl = norm.find("\n") ?? norm.len()
         if nl < norm.len() {
             let head = norm[0u64..(nl + 1u64)]
             let rest = norm[(nl + 1u64)..norm.len()]
-            "${head}\nCanonical page: ${SITE_ORIGIN}/docs/${slug}\n${rest}"
+            "${head}\nCanonical page: ${origin}/docs/${slug}\n${rest}"
         } else {
-            "${norm}\n\nCanonical page: ${SITE_ORIGIN}/docs/${slug}\n"
+            "${norm}\n\nCanonical page: ${origin}/docs/${slug}\n"
         }
     } else {
-        "Canonical page: ${SITE_ORIGIN}/docs/${slug}\n\n${norm}"
+        "Canonical page: ${origin}/docs/${slug}\n\n${norm}"
     }
     strip_repo_images(with_canon)
 }

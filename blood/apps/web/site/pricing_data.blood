@@ -402,9 +402,9 @@ priv fn draw_method_disclosure(mut v: web.View<()>, note: str, sources: [SourceR
 
 priv fn md_cell(s: str) -> str { s.replace("|", "\\|") }
 
-priv fn build_pricing_md(data: PricingData) -> str {
+priv fn build_pricing_md(data: PricingData, origin: str) -> str {
     let out = std.bytes.Bytes.with_capacity(8192u64)
-    out.push_str("# Nightmail pricing\n\n> ${data.pricing_desc}\n\nCanonical page: ${SITE_ORIGIN}/pricing\n\n## Terms\n\n")
+    out.push_str("# Nightmail pricing\n\n> ${data.pricing_desc}\n\nCanonical page: ${origin}/pricing\n\n## Terms\n\n")
     for i in 0..data.terms.lines.len() { out.push_str("- ${data.terms.lines[i]}\n") }
     out.push_str("\n## Monthly prices (emails sent, 1 teammate)\n\n${data.pricing_method}\n")
     for i in 0..data.calc.len() {
@@ -413,17 +413,17 @@ priv fn build_pricing_md(data: PricingData) -> str {
         out.push_str("| Nightmail | No plan | ${t.nm_price} | Current |\n")
         for r in 0..t.rows.len() {
             let rw = t.rows[r]
-            out.push_str("| [${md_cell(rw.vendor)}](${SITE_ORIGIN}/compare/${rw.slug}.md) | ${md_cell(rw.plan)} | ${rw.price} | [${rw.checked_day}](${rw.pricing_url}) |\n")
+            out.push_str("| [${md_cell(rw.vendor)}](${origin}/compare/${rw.slug}.md) | ${md_cell(rw.plan)} | ${rw.price} | [${rw.checked_day}](${rw.pricing_url}) |\n")
         }
     }
     out.push_str("\n${data.trademarks}\n")
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn build_hub_md(data: PricingData) -> str {
+priv fn build_hub_md(data: PricingData, origin: str) -> str {
     let h = data.hub
     let out = std.bytes.Bytes.with_capacity(8192u64)
-    out.push_str("# ${h.h1_line1} ${h.h1_line2}\n\n> ${h.caption}\n\nCanonical page: ${SITE_ORIGIN}/compare\n\n")
+    out.push_str("# ${h.h1_line1} ${h.h1_line2}\n\n> ${h.caption}\n\nCanonical page: ${origin}/compare\n\n")
     for gi in 0..h.groups.len() {
         let g = h.groups[gi]
         out.push_str("## ${g.title}\n\n")
@@ -435,7 +435,7 @@ priv fn build_hub_md(data: PricingData) -> str {
             }
             for ri in 0..t.rows.len() {
                 let r = t.rows[ri]
-                let name = if r.href.is_empty() { md_cell(r.label) } else { "[${md_cell(r.label)}](${SITE_ORIGIN}${r.href}.md)" }
+                let name = if r.href.is_empty() { md_cell(r.label) } else { "[${md_cell(r.label)}](${origin}${r.href}.md)" }
                 out.push_str("| ${name} | ${r.c1} | ${r.c2} | ${r.c3} |\n")
             }
             out.push_byte('\n')
@@ -450,9 +450,9 @@ priv fn build_hub_md(data: PricingData) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn build_comp_md(c: Comp, trademarks: str) -> str {
+priv fn build_comp_md(c: Comp, trademarks: str, origin: str) -> str {
     let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("# ${c.title}\n\n> Nightmail ${c.ours}. ${c.vendor} ${c.theirs}. ${c.caption}\n\nCanonical page: ${SITE_ORIGIN}/compare/${c.slug}\n\n")
+    out.push_str("# ${c.title}\n\n> Nightmail ${c.ours}. ${c.vendor} ${c.theirs}. ${c.caption}\n\nCanonical page: ${origin}/compare/${c.slug}\n\n")
     out.push_str("## ${c.table_title}\n\n${c.method}\n\n")
     if c.head.len() >= 4u64 {
         out.push_str("| ${md_cell(c.head[0])} | ${md_cell(c.head[1])} | ${md_cell(c.head[2])} | ${md_cell(c.head[3])} |\n| --- | ---: | ---: | --- |\n")

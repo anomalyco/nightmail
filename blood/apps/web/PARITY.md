@@ -1,6 +1,6 @@
 # Nightmail `blood-web` Parity Matrix
 
-Tracks every feature folder in `app/src/features/` (21 total) plus `AppShell` and shared UI primitives against `blood/apps/web/` (`anomalyco/blood-web` `v4 @ 8c56caf`, Blood `0.0.28`, base `nightmail @ 883926d`).
+Tracks every feature folder in `app/src/features/` (21 total) plus `AppShell` and shared UI primitives against `blood/apps/web/` (`anomalyco/blood-web` `v4 @ 8c56caf`, Blood `0.0.28`, base `nightmail @ 43f0a60`).
 
 Status definitions:
 - **`done`** — Core and secondary user workflows implemented in pure Blood, wired to the real `/v1/*` API (or exact build-time repo sources for static pages), verified in headless Chrome, 0 user JS. Minor items blocked on an open `blood-web` issue (`#76`–`#83`) are called out inline.
@@ -13,17 +13,17 @@ Status definitions:
 | Status | Count | Features |
 | --- | ---: | --- |
 | `done` | **17** | `overview`, `logs`, `onboarding`, `settings`, `senders`, `score`, `inbound`, `audience`, `campaigns`, `newsletters`, `flows`, `connect`, `legal`, `docs`, `operator`, `support-inbox`, `design-sheet` |
-| `partial` | **2** | `pricing` (7-volume T1 calculator + all 34 `/compare/:vendor` T0 pages; free-form arbitrary-number input & `/alternatives/:vendor` SEO variants remain), `home` (clean T1 0-WASM landing page; interactive 1980s CRT TV media showcase kept separate) |
+| `partial` | **2** | `pricing` (7-volume T1 calculator + all 34 `/compare/:vendor` + all 17 `/pricing/:vendor`, `/alternatives/:vendor`, and use-case T0 pages + `llms-site.txt`/`llms-full.txt`; free-form arbitrary-number input remains), `home` (clean T1 0-WASM landing page; interactive 1980s CRT TV media showcase kept separate) |
 | `blocked-upstream` | **2** | `support` (live AI chat needs `WebSocket`, `blood-web#78`), `ui-notes` (DOM screenshot/annotation capture needs DOM rect & capture APIs) |
 | `todo` | **0** | — |
 
 *(Up from 9 `done` / 10 `partial` / 2 `blocked-upstream` in Waves 1–2. `AppShell` and shared UI primitives are also **`done`**.)*
 
-## Built Output (352 HTML pages + 12 Markdown twins, 7.2 MB `dist/` vs React 47 MB)
+## Built Output (369 HTML pages + 71 Markdown twins + `llms-site.txt`/`llms-full.txt`, 9.7 MB `dist/` vs React 47 MB)
 
-- **Tier 0 (53 pages — `0 B` JS, `0 B` WASM, `16.5 KB` CSS br-11):** `/legal`, `/legal/{terms,privacy,acceptable-use,subprocessors}`, `/compare`, all **34** `/compare/<vendor>`, all **12** `/docs/<guide>` (+ `.md` twins), `/404.html`.
-- **Tier 1 (272 pages — `517 B` JS `blood-tap`, `0 B` WASM, `16.5 KB` CSS br-11):** `/` (`home.html`), `/pricing`, `/docs`, and all **269** `/docs/api/<operationId>`.
-- **Tier 2 (27 SSR shells — `11.8 KB` JS + `392.0 KB` WASM + `18.8 KB` CSS br-11, `0 B` user JS, `0` WASM imports):** shared single `nightmail.wasm` (`1,559,202 B` raw / `556,039 B` gz / `401,450 B` br-11 after `wasm-opt -Oz`; pre-`wasm-opt` `1,795,612 B` raw / `402,584 B` br-11), cached across every dashboard route.
+- **Tier 0 (70 pages — `0 B` JS, `0 B` WASM, `17.5 KB` CSS br-11):** `/legal`, `/legal/{terms,privacy,acceptable-use,subprocessors}`, `/compare`, all **34** `/compare/<vendor>`, all **8** `/pricing/<vendor>`, all **6** `/alternatives/<vendor>`, **3** use-case pages (`/email-for-ai-agents`, `/cheapest-email-api`, `/free-email-api`), all **12** `/docs/<guide>` (with `.md` twins), `/404.html`.
+- **Tier 1 (272 pages — `517 B` JS `blood-tap`, `0 B` WASM, `17.5 KB` CSS br-11):** `/` (`home.html`), `/pricing`, `/docs`, and all **269** `/docs/api/<operationId>`.
+- **Tier 2 (27 SSR shells — `11.8 KB` JS + `401.5 KB` WASM + `18.8 KB` CSS br-11, `0 B` user JS, `0` WASM imports):** shared single `nightmail.wasm` (`1,595,044 B` raw / `570,071 B` gz / `411,138 B` br-11 after `wasm-opt -Oz`; pre-`wasm-opt` `1,833,520 B` raw / `589,288 B` gz / `412,694 B` br-11), cached across every dashboard route.
 
 ## All 21 Feature Folders
 

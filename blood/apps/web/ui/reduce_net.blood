@@ -23,7 +23,7 @@ pub fn handle_http(mut s: State, raw_id: u64, move res: Result<web.Response, web
     let .Some(kind) = take_pending(mut s, raw_id) else { c.skip_draw(); return }
     match move res {
         .Ok(resp) => handle_ok(mut s, move kind, resp.body, mut c),
-        .Err(err) => handle_err(mut s, move kind, err),
+        .Err(err) => handle_err(mut s, move kind, err, mut c),
     }
 }
 
@@ -34,8 +34,14 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
             s.me = decode_identity(body)
             s.me_st = .Ready
             s.signed_out = false
+            if !s.me.origin.is_empty() { s.qa.instance_origin = s.me.origin.clone() }
             s.selected_ws = s.me.workspace_id.clone()
             if s.onb_to.is_empty() { s.onb_to = s.me.email.clone() }
+            if !s.qa.inv_id.is_empty() && (s.qa.inv_st is .Idle) {
+                s.qa.inv_st = .Loading
+                let iid = s.qa.inv_id.clone()
+                api_get(mut s, mut c, "/v1/workspaces/invitations/${url_encode(iid)}", .Qa(.InviteGet))
+            }
             let first = !s.qa.boot_fetched
             s.qa.boot_fetched = true
             // Self-hosted "/" opens Overview; hosted workspace without a connection opens onboarding.
@@ -62,10 +68,15 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
         },
         .SignInLink => { s.signin_sent = true },
         .SignOut => {
-            s.signed_out = true
+            let active = j_str(std.json.Cursor.new(body), "active")
             s.me = Identity {}
-            s.me_st = .Ready
-            c.navigate("/", replace: true)
+            if !active.is_empty() {
+                c.load("/overview")
+            } else {
+                s.signed_out = true
+                s.me_st = .Ready
+                c.load("/")
+            }
         },
         .SenderScore => { s.score = decode_sender_score(body); s.score_st = .Ready },
         .OverviewSetup => { s.setup = decode_overview_setup(body); s.setup_st = .Ready },
@@ -535,7 +546,7 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
     }
 }
 
-priv fn handle_err(mut s: State, move kind: ReqKind, err: web.NetError) {
+priv fn handle_err(mut s: State, move kind: ReqKind, err: web.NetError, mut c: web.Cmds<Msg>) {
     if err is .Aborted { return }
     let is_401 = match err { .Status(code, _) => code == 401u16, _ => false }
     let msg = api_error_text(err)
@@ -546,8 +557,15 @@ priv fn handle_err(mut s: State, move kind: ReqKind, err: web.NetError) {
                 s.signed_out = true; s.me_st = .Ready
                 if s.route is .SupportContinue(cid, mid) {
                     s.qa.sc_state = if cid.starts_with("conv_") && cid.len() == 31u64 && mid.starts_with("msg_") && mid.len() == 36u64 { "signin" } else { "invalid" }
+                } else if !s.qa.inv_id.is_empty() && (s.qa.inv_st is .Idle) {
+                    s.qa.inv_st = .Loading
+                    let iid = s.qa.inv_id.clone()
+                    api_get(mut s, mut c, "/v1/workspaces/invitations/${url_encode(iid)}", .Qa(.InviteGet))
                 }
-            } else { s.me_st = .Failed; s.me_err = msg }
+            } else {
+                s.me_st = .Failed
+                s.me_err = if api_error_code(err) == "AUTH_NOT_CONFIGURED" { "Sign-in is not configured on this installation." } else { msg }
+            }
         },
         .SignInLink => { s.me_err = msg },
         .SenderScore => { s.score_st = .Failed },
@@ -580,8 +598,13 @@ priv fn handle_err(mut s: State, move kind: ReqKind, err: web.NetError) {
             s.device_err = if is_404 { "No agent is waiting with that code. Check it, or start again in your agent." } else { msg }
         },
         .DeviceDecide(_) => { s.qa.device_busy = false; s.device_err = msg },
+        .CreateSender | .UpdateSender => {
+            s.draft.busy = false
+            if api_error_code(err) == "DOMAIN_HAS_ACTIVE_MAIL" { s.qa.sender_force_needed = true }
+            if s.modal is .None { s.push_toast(msg, true) } else { s.draft.error = msg }
+        },
         .CreateDomain | .CreateApiKey | .CreateAgentToken | .CreateAppPassword
-        | .CreateSender | .UpdateSender | .CreateAddress | .CreateInbox | .CreateRoute
+        | .CreateAddress | .CreateInbox | .CreateRoute
         | .CreateEndpoint | .CreateContact | .ImportCsvPreview | .ImportCsvCommit
         | .CreateList | .CreateSegment | .CreateTopic | .AddSuppression
         | .CreateTemplate | .CreateNewsletter | .InviteMember | .CreateWebhook

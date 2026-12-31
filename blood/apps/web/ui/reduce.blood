@@ -56,6 +56,7 @@ pub fn build_commands(s: State) -> Vec<CmdItem> {
 }
 
 pub fn apply_url_params(mut s: State, raw: str) {
+    apply_auth_params(mut s, raw)
     let (_p, qs) = split_path_query(raw)
     if s.route is .Overview {
         if web.query(qs, "range") is .Some(r) {
@@ -280,6 +281,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                 return
             }
             s.draft = FormDraft {}
+            s.qa.help_sent = false; s.qa.sender_force = false; s.qa.sender_force_needed = false
             if m is .EditSender(id) {
                 for i in 0..s.senders.len() {
                     if s.senders[i].id == id {

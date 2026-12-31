@@ -320,27 +320,157 @@ pub fn draw_shell(s: State, mut v: web.View<Msg>, page: (mut web.View<Msg>) -> (
     }
 }
 
+priv fn draw_sign_in_consent(mut v: web.View<Msg>) {
+    v.p(class: "ui-field__hint") { v =>
+        v.text("By continuing you agree to the ")
+        v.link("/legal/terms", class: "link-u") { v => v.attr("data-native", ""); v.text("Terms of Service") }
+        v.text(" and ")
+        v.link("/legal/privacy", class: "link-u") { v => v.attr("data-native", ""); v.text("Privacy Policy") }
+        v.text(". We’ll email you product news and service status. Unsubscribe any time.")
+    }
+}
+
+priv fn draw_auth_notice(s: State, mut v: web.View<Msg>) {
+    if !s.me_err.is_empty() {
+        alert_box(mut v, "danger", s.me_err)
+        return
+    }
+    let ac = s.qa.auth_code
+    if ac == "google_required" {
+        alert_box(mut v, "danger", "Nightmail requires Google sign-in. Try again and choose Google at Anomaly account. Still can’t sign in? Email support@nightmail.dev.")
+    } else if ac == "method_required" {
+        alert_box(mut v, "danger", "Sign in again using the authentication method required by this installation. Still can’t sign in? Email support@nightmail.dev.")
+    } else if ac == "interaction_required" {
+        alert_box(mut v, "info", "Your identity provider needs you to complete sign-in. Try again and follow its prompts.")
+    } else if ac == "account_limit" {
+        alert_box(mut v, "danger", "This browser has the most accounts it can hold. Sign out of one to add another.")
+    } else if ac == "error" {
+        alert_box(mut v, "danger", "Sign-in didn’t finish. Check that you used your invited or approved account. Still can’t sign in? Email support@nightmail.dev.")
+    } else if !s.qa.inv_id.is_empty() {
+        alert_box(mut v, "info", "You have a workspace invitation", "Sign in with an emailed link to the invited address, or its Google account. You join only after you confirm.")
+    } else if s.qa.auth_has_link {
+        alert_box(mut v, "info", "There’s a place for you", "Sign in with any account to take it. The link works once.")
+    }
+}
+
 pub fn draw_sign_in(s: State, mut v: web.View<Msg>) {
+    let is_wait = s.qa.auth_code == "waitlist"
+    let is_nf = s.route is .NotFound(_)
+    let is_conn = s.route is .Connect(_)
+    let ready_place = s.qa.auth_place == "held" || s.qa.auth_place == "ready"
     v.div(class: "solo-shell") { v =>
         v.header(class: "solo-bar") { v =>
-            wordmark(mut v, "/")
+            v.link("/", class: "wordmark", label: "nightmail") { v =>
+                v.attr("data-native", "")
+                v.span(class: "nm-wordmark", decorative: true) { _v => }
+            }
             theme_toggle_btn(mut v, false)
         }
         v.main(class: "solo-main") { v =>
             v.div(class: "solo-col") { v =>
-                v.div(class: "stack stack--sm") { v =>
-                    v.h1(class: "solo-title") { v => v.text("Sign in to Nightmail") }
-                    v.p(class: "muted") { v => v.text("Enter your email for a one-time sign-in link.") }
-                }
-                if s.signin_sent {
-                    alert_box(mut v, "ok", "Check your inbox", "If an account matches ${s.signin_email}, a sign-in link is on the way.")
-                } else {
-                    v.div(class: "stack stack--md") { v =>
-                        field_input(mut v, "si-email", "Email", s.signin_email, "you@company.com", .Email, "") { move x => .SignInEmail(move x) }
-                        if !s.me_err.is_empty() {
-                            v.p(class: "ui-field__error") { v => v.text(s.me_err) }
+                if is_wait {
+                    v.div(class: "stack stack--sm") { v =>
+                        v.h1(class: "solo-title") { v => v.text(if ready_place { "Confirm your email" } else { "Nightmail is full for now" }) }
+                        if s.qa.auth_link_expired {
+                            alert_box(mut v, "info", "That sign-in link was already used or has expired. Ask for a new one below.")
                         }
-                        btn(mut v, "si-go", "Send sign-in link", .SubmitSignIn, "ui-btn--primary ui-btn--lg")
+                        if ready_place {
+                            v.p(class: "muted") { v => v.text("Enter your address to receive a one-time sign-in link.") }
+                        } else {
+                            v.p { v =>
+                                if !s.qa.auth_pos.is_empty() {
+                                    v.text("You’re number ${s.qa.auth_pos} on the waitlist. We’ll email you as soon as a place opens.")
+                                } else {
+                                    v.text("You’re on the waitlist. We’ll email you as soon as a place opens.")
+                                }
+                            }
+                            v.p(class: "muted") { v => v.text("Got an email saying you’re in? Sign in with that address, or get a sign-in link sent to it.") }
+                        }
+                    }
+                    if s.signin_sent {
+                        alert_box(mut v, "ok", "Check your inbox", "If ${s.signin_email} has a place waiting, a sign-in link is on the way.")
+                    } else {
+                        v.div(class: "stack stack--sm") { v =>
+                            field_input(mut v, "si-email", "Email", s.signin_email, "you@company.com", .Email, "") { move x => .SignInEmail(move x) }
+                            if !s.me_err.is_empty() { v.p(class: "ui-field__error") { v => v.text(s.me_err) } }
+                            btn(mut v, "si-link", "Send sign-in link", .SubmitSignIn, if ready_place { "ui-btn--primary" } else { "" })
+                        }
+                    }
+                    btn(mut v, "si-switch", if s.qa.auth_busy { "Redirecting…" } else { "Use a different account" },
+                        .Qa(.StartSignIn(true, false)), if ready_place { "ui-btn--ghost" } else { "ui-btn--primary" }, s.qa.auth_busy)
+                    v.div(class: "cluster cluster--md") { v =>
+                        v.link("/", class: "muted link-u") { v => v.attr("data-native", ""); v.text("Homepage") }
+                        v.link("/docs", class: "muted link-u") { v => v.attr("data-native", ""); v.text("Docs") }
+                    }
+                } else if is_nf {
+                    v.div(class: "stack stack--sm") { v =>
+                        v.h1(class: "solo-title") { v => v.text("Page not found") }
+                        v.p(class: "muted") { v => v.text("That page does not exist.") }
+                    }
+                    draw_auth_notice(s, mut v)
+                    v.div(class: "cluster") { v =>
+                        btn(mut v, "si-go", if s.qa.auth_busy { "Redirecting…" } else { "Sign in" }, .Qa(.StartSignIn(false, false)), "ui-btn--primary", s.qa.auth_busy)
+                        btn_link(mut v, "/", "Go to Nightmail", "", true)
+                    }
+                    draw_sign_in_consent(mut v)
+                } else {
+                    v.div(class: "stack stack--sm") { v =>
+                        v.h1(class: "solo-title") { v => v.text(if is_conn { "Sign in to approve your agent" } else { "Sign in to Nightmail" }) }
+                        if is_conn {
+                            v.p(class: "muted") { v => v.text("Sign in to review the request and give your agent its own API key.") }
+                        }
+                    }
+                    draw_auth_notice(s, mut v)
+                    btn(mut v, "si-go", if s.qa.auth_busy { "Redirecting…" } else { "Continue to sign in" },
+                        .Qa(.StartSignIn(false, false)), "ui-btn--primary ui-btn--lg", s.qa.auth_busy)
+                    draw_sign_in_consent(mut v)
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_session_error(s: State, mut v: web.View<Msg>) {
+    v.div(class: "solo-shell") { v =>
+        v.header(class: "solo-bar") { v =>
+            v.link("/", class: "wordmark", label: "nightmail") { v =>
+                v.attr("data-native", "")
+                v.span(class: "nm-wordmark", decorative: true) { _v => }
+            }
+            theme_toggle_btn(mut v, false)
+        }
+        v.main(class: "solo-main") { v =>
+            v.div(class: "solo-col") { v =>
+                v.h1(class: "solo-title") { v => v.text("Couldn’t check your session") }
+                alert_box(mut v, "warn", if s.me_err.is_empty() { "Nightmail couldn’t verify your session." } else { s.me_err })
+                btn(mut v, "se-retry", "Try again", .RetryRoute, "ui-btn--primary")
+            }
+        }
+    }
+}
+
+pub fn draw_invitation_review(s: State, mut v: web.View<Msg>) {
+    v.div(class: "solo-shell") { v =>
+        v.header(class: "solo-bar") { v =>
+            v.link("/", class: "wordmark", label: "nightmail") { v =>
+                v.attr("data-native", "")
+                v.span(class: "nm-wordmark", decorative: true) { _v => }
+            }
+            theme_toggle_btn(mut v, false)
+        }
+        v.main(class: "solo-main") { v =>
+            v.div(class: "solo-col") { v =>
+                v.div(class: "ui-card ui-card--lg stack stack--md") { v =>
+                    v.h1(class: "solo-title") { v => v.text("Join ${s.qa.inv_ws_name}") }
+                    v.p(class: "muted") { v =>
+                        let who = if s.qa.inv_by.is_empty() { "A teammate" } else { s.qa.inv_by.clone() }
+                        let role = if s.qa.inv_role.is_empty() { "member" } else { s.qa.inv_role.clone() }
+                        v.text("${who} invited you to join as ${role}.")
+                    }
+                    if !s.qa.inv_err.is_empty() { alert_box(mut v, "danger", s.qa.inv_err) }
+                    v.div(class: "cluster") { v =>
+                        btn(mut v, "inv-join", if s.qa.inv_busy { "Joining…" } else { "Join workspace" }, .Qa(.AcceptInvite), "ui-btn--primary", s.qa.inv_busy)
+                        btn(mut v, "inv-no", "Cancel", .Qa(.DismissInvite), "", s.qa.inv_busy)
                     }
                 }
             }

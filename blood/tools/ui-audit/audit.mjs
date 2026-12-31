@@ -36,6 +36,8 @@ function parseArgs(argv) {
     events: '',
     mode: 'all', // all | blood | heatmap
     clsGate: 0.001,
+    direct: false,
+    strict: false,
     chrome: '',
     playwright: '',
   };
@@ -52,6 +54,8 @@ function parseArgs(argv) {
     else if (k === '--events') { out.events = v; i++; }
     else if (k === '--mode') { out.mode = v; i++; }
     else if (k === '--cls-gate') { out.clsGate = Number(v); i++; }
+    else if (k === '--direct') { out.direct = true; }
+    else if (k === '--strict') { out.strict = true; }
     else if (k === '--chrome') { out.chrome = v; i++; }
     else if (k === '--playwright') { out.playwright = v; i++; }
   }
@@ -63,8 +67,11 @@ function parseArgs(argv) {
   return out;
 }
 
-function findChrome(explicit) {
+function findChrome(explicit, chromium) {
   if (explicit && fs.existsSync(explicit)) return explicit;
+  if (process.env.CLS_CHROME && fs.existsSync(process.env.CLS_CHROME)) return process.env.CLS_CHROME;
+  const pwExec = chromium?.executablePath?.();
+  if (pwExec && fs.existsSync(pwExec)) return pwExec;
   const home = process.env.HOME || '';
   const candidates = [
     `${home}/Library/Caches/ms-playwright/chromium-1254/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing`,
@@ -133,7 +140,7 @@ const INIT_OBSERVERS = () => {
   mo.observe(document, { subtree: true, attributes: true, attributeFilter: ['data-bw-hydrated'] });
 };
 
-async function measureRoute({ browser, origin, distDir, cookie, route, viewport, colorScheme, isMobile = false, isBlood = false, capture = true }) {
+async function measureRoute({ browser, origin, distDir, cookie, route, viewport, colorScheme, isMobile = false, isBlood = false, capture = true, delayFn = null }) {
   const ctx = await browser.newContext({
     viewport,
     colorScheme,
@@ -146,6 +153,13 @@ async function measureRoute({ browser, origin, distDir, cookie, route, viewport,
     await ctx.addCookies([{ name: 'nightmail.session_token', value: encodeURIComponent(cookie), url: origin }]);
   }
   await ctx.addInitScript(INIT_OBSERVERS);
+  if (delayFn) {
+    await ctx.route('**/v1/**', async rt => {
+      const ms = delayFn(rt.request().url());
+      if (ms > 0) await new Promise(r => setTimeout(r, ms));
+      await rt.continue();
+    });
+  }
   const page = await ctx.newPage();
   const cdp = await ctx.newCDPSession(page);
   await cdp.send('Performance.enable');
@@ -189,7 +203,7 @@ async function measureRoute({ browser, origin, distDir, cookie, route, viewport,
       title: document.title,
       h1: (document.querySelector('h1')?.textContent || '').trim(),
       hasHydrated: !!document.querySelector('[data-bw-hydrated="1"]'),
-      scriptCount: document.querySelectorAll('script').length,
+      scriptCount: document.querySelectorAll('script:not([type="application/ld+json"])').length,
     };
   });
 
@@ -464,11 +478,11 @@ async function runInteractiveE2EAndLiveHeatmap({ browser, origin, danaCookie, on
   ok('Docs /docs/api/sendEmail resolves $ref body fields (0 WASM)', seTxt.includes('Request body') && seTxt.includes('from') && seTxt.includes('subject'));
 
   await page.goto(`${origin}/compare/resend`, { waitUntil: 'networkidle' });
-  const crInfo = await page.evaluate(() => ({ scripts: document.querySelectorAll('script').length, txt: document.body.innerText }));
+  const crInfo = await page.evaluate(() => ({ scripts: document.querySelectorAll('script:not([type="application/ld+json"])').length, txt: document.body.innerText }));
   ok('Compare /compare/resend is Tier 0 (0 scripts) with sourced prices', crInfo.scripts === 0 && crInfo.txt.includes('$9') && crInfo.txt.includes('$20'));
 
   await page.goto(`${origin}/`, { waitUntil: 'networkidle' });
-  const homeInfo = await page.evaluate(() => ({ islands: document.querySelectorAll('[data-bw-island]').length, scripts: document.querySelectorAll('script').length }));
+  const homeInfo = await page.evaluate(() => ({ islands: document.querySelectorAll('[data-bw-island]').length, scripts: document.querySelectorAll('script:not([type="application/ld+json"])').length }));
   ok('Home / is Tier 1 (0 WASM islands)', homeInfo.islands === 0 && homeInfo.scripts === 1, `scripts=${homeInfo.scripts}`);
 
   ok('Zero uncaught pageerrors during E2E', errs.length === 0, errs.join('; '));
@@ -503,7 +517,7 @@ async function main() {
   const pwPkg = opts.playwright || path.join(opts.repo, 'app/package.json');
   const req = createRequire(pwPkg.endsWith('package.json') ? pwPkg : path.join(pwPkg, 'package.json'));
   const { chromium } = req('playwright-core');
-  const chromePath = findChrome(opts.chrome);
+  const chromePath = findChrome(opts.chrome, chromium);
   if (!chromePath) throw new Error('No Chromium/Chrome executable found. Pass --chrome <path>.');
 
   const fixtureMod = await import(pathToFileURL(path.join(opts.repo, 'app/scripts/cls-fixture.mjs')).href);
@@ -529,7 +543,9 @@ async function main() {
     return 120;
   };
 
-  const bloodProxy = await startDistProxy({ distDir: opts.bloodDist, apiOrigin: fx.origin, allowWasm: true, delayFn: oooDelay });
+  const useDirect = opts.direct && !hasReact;
+  const bloodProxy = useDirect ? null : await startDistProxy({ distDir: opts.bloodDist, apiOrigin: fx.origin, allowWasm: true, delayFn: oooDelay });
+  const bloodOrigin = useDirect ? fx.origin : bloodProxy.origin;
   const reactProxy = hasReact ? await startDistProxy({ distDir: opts.reactDist, apiOrigin: fx.origin, allowWasm: false, delayFn: oooDelay }) : null;
   const browser = await chromium.launch({ executablePath: chromePath });
   const helperCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -604,7 +620,7 @@ async function main() {
       const s = slug(r.name);
       const cookie = r.user === 'pia' ? pia : r.user === 'ona' ? ona : dana;
       const bLight = await measureRoute({
-        browser, origin: bloodProxy.origin, distDir: opts.bloodDist, cookie, route: r,
+        browser, origin: bloodOrigin, distDir: opts.bloodDist, cookie, route: r,
         viewport: { width: 1440, height: 900 }, colorScheme: 'light', isBlood: true,
       });
       fs.writeFileSync(path.join(opts.outDir, `blood-${s}-light.png`), bLight.shot);
@@ -612,14 +628,14 @@ async function main() {
       let bDark = null, bPhone = null, rLight = null, diff = null;
       if (r.dark) {
         bDark = await measureRoute({
-          browser, origin: bloodProxy.origin, distDir: opts.bloodDist, cookie, route: r,
+          browser, origin: bloodOrigin, distDir: opts.bloodDist, cookie, route: r,
           viewport: { width: 1440, height: 900 }, colorScheme: 'dark', isBlood: true,
         });
         fs.writeFileSync(path.join(opts.outDir, `blood-${s}-dark.png`), bDark.shot);
       }
       if (r.phone) {
         bPhone = await measureRoute({
-          browser, origin: bloodProxy.origin, distDir: opts.bloodDist, cookie, route: r,
+          browser, origin: bloodOrigin, distDir: opts.bloodDist, cookie, route: r,
           viewport: { width: 390, height: 844 }, colorScheme: 'light', isMobile: true, isBlood: true,
         });
         fs.writeFileSync(path.join(opts.outDir, `blood-${s}-phone.png`), bPhone.shot);
@@ -671,19 +687,20 @@ async function main() {
     }
 
     // Throttled out-of-order CLS pass on core routes
-    bloodProxy.setDelay(true);
+    if (bloodProxy) bloodProxy.setDelay(true);
     for (const name of ['Overview', 'Logs', 'Domains', 'API keys', 'SMTP & IMAP']) {
       const r = routes.find(x => x.name === name);
       if (!r) continue;
       const m = await measureRoute({
-        browser, origin: bloodProxy.origin, distDir: opts.bloodDist, cookie: dana, route: r,
+        browser, origin: bloodOrigin, distDir: opts.bloodDist, cookie: dana, route: r,
         viewport: { width: 1440, height: 900 }, colorScheme: 'light', isBlood: true, capture: false,
+        delayFn: useDirect ? oooDelay : null,
       });
       report.throttledCls.push({ name, cls: m.perf.cls, shifts: m.perf.shifts, pass: m.perf.cls <= opts.clsGate });
       console.log(`[cls-ooo] ${name.padEnd(16)} CLS=${m.perf.cls.toFixed(5)} ${m.perf.cls <= opts.clsGate ? 'PASS' : 'FAIL'}`);
       if (m.perf.cls > opts.clsGate) console.log('   SHIFTS:', JSON.stringify(m.perf.shifts));
     }
-    bloodProxy.setDelay(false);
+    if (bloodProxy) bloodProxy.setDelay(false);
 
     // In-app route-switch latency
     const navSeq = [
@@ -693,14 +710,14 @@ async function main() {
       ['SMTP & IMAP', '/smtp-imap', 'SMTP & IMAP'],
       ['Overview', '/overview', 'Overview'],
     ];
-    report.navLatency.blood = await measureNavLatency({ browser, origin: bloodProxy.origin, cookie: dana, sequence: navSeq });
+    report.navLatency.blood = await measureNavLatency({ browser, origin: bloodOrigin, cookie: dana, sequence: navSeq });
     if (hasReact) {
       report.navLatency.react = await measureNavLatency({ browser, origin: reactProxy.origin, cookie: dana, sequence: navSeq });
     }
 
     // Interactive E2E + live heatmap
     report.e2e = await runInteractiveE2EAndLiveHeatmap({
-      browser, origin: bloodProxy.origin, danaCookie: dana, onaCookie: ona, ids,
+      browser, origin: bloodOrigin, danaCookie: dana, onaCookie: ona, ids,
       helperPage, outDir: opts.outDir, externalEventsPath: opts.events,
     });
     for (const c of report.e2e.checks) {
@@ -711,10 +728,42 @@ async function main() {
     fs.writeFileSync(path.join(opts.outDir, 'report.json'), JSON.stringify(report, null, 2));
     fs.writeFileSync(opts.report, formatMarkdown(report, opts));
     console.log(`[audit] wrote ${opts.report} and ${path.join(opts.outDir, 'report.json')}`);
+
+    const gateFailures = [];
+    let measurements = 0;
+    for (const r of report.routes) {
+      for (const [tag, m] of [['light', r.blood], ['dark', r.bloodDark], ['phone', r.bloodPhone]]) {
+        if (!m) continue;
+        measurements++;
+        if (m.perf.cls > opts.clsGate) gateFailures.push(`${r.name} (${tag}) CLS ${m.perf.cls.toFixed(5)} > ${opts.clsGate}`);
+        if (m.errors.length) gateFailures.push(`${r.name} (${tag}) ${m.errors.length} error(s): ${m.errors[0]}`);
+        if (m.mismatches.length) gateFailures.push(`${r.name} (${tag}) ${m.mismatches.length} SSR mismatch(es)`);
+        if (tag === 'phone' && m.horizontalOverflow) gateFailures.push(`${r.name} (phone) horizontal overflow`);
+      }
+    }
+    for (const t of report.throttledCls) {
+      measurements++;
+      if (!t.pass) gateFailures.push(`${t.name} (ooo) CLS ${t.cls.toFixed(5)} > ${opts.clsGate}`);
+    }
+    for (const n of report.navLatency.blood) {
+      measurements++;
+      if (n.cls > opts.clsGate) gateFailures.push(`nav -> ${n.label} CLS ${n.cls.toFixed(5)} > ${opts.clsGate}`);
+    }
+    for (const c of report.e2e?.checks ?? []) {
+      measurements++;
+      if (!c.pass) gateFailures.push(`e2e: ${c.name}${c.detail ? ' (' + c.detail + ')' : ''}`);
+    }
+    if (process.env.SHARD_REPORT) {
+      fs.appendFileSync(process.env.SHARD_REPORT, JSON.stringify({ id: 'blood', ran: measurements, total: measurements }) + '\n');
+    }
+    if (opts.strict && gateFailures.length) {
+      for (const f of gateFailures) console.error(`::error title=Blood UI gate::${f}`);
+      process.exitCode = 1;
+    }
   } finally {
     await helperCtx.close().catch(() => {});
     await browser.close().catch(() => {});
-    await bloodProxy.close().catch(() => {});
+    if (bloodProxy) await bloodProxy.close().catch(() => {});
     if (reactProxy) await reactProxy.close().catch(() => {});
     await fx.stop().catch(() => {});
   }

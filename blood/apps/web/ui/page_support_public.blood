@@ -67,7 +67,7 @@ pub fn draw_support_continue(s: State, cid: str, mid: str, mut v: web.View<Msg>)
                         } else if st == "mailbox" {
                             btn(mut v, "sc-lnk", if s.qa.sc_busy && !s.qa.sc_answering { "Sending…" } else { "Email me a sign-in link" }, .Qa(.SupContLink(cid.clone(), mid.clone())), "ui-btn--primary", s.qa.sc_busy)
                         } else if st == "signin" {
-                            btn_link(mut v, "/overview", "Sign in", "ui-btn--primary")
+                            btn(mut v, "sc-si", if s.qa.auth_busy { "Redirecting…" } else { "Sign in" }, .Qa(.StartSignIn(false, false)), "ui-btn--primary", s.qa.auth_busy || s.qa.sc_busy)
                         } else if st == "failed" {
                             btn(mut v, "sc-rt", "Try again", .Qa(.SupContRetry(cid.clone(), mid.clone())), "ui-btn--primary")
                         } else if st != "loading" {

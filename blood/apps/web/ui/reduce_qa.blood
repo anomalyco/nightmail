@@ -1,6 +1,81 @@
 /// QA-pass message reducer, modal submitter, and HTTP response handlers.
 namespace nm.ui
 
+/// Strips one-shot OAuth callback query params (`auth`, `place`, `position`, and `link=expired`)
+/// while preserving `invitation`, `link`, `code`, and route filters for `callbackURL`.
+pub fn build_signin_callback(s: State, origin: str) -> str {
+    let (p, qs) = split_path_query(s.raw_url)
+    let path = if (s.route is .Home) || (s.route is .NotFound(_)) || p.is_empty() || p == "/" {
+        "/overview"
+    } else {
+        p
+    }
+    let kept: Vec<str> = []
+    if !qs.is_empty() {
+        let n = qs.len()
+        let i: u64 = 0u64
+        while i < n {
+            let amp = qs.find_from("&", i) ?? n
+            let part = qs[i..amp]
+            if !part.is_empty() {
+                let eq = part.find("=") ?? part.len()
+                let k = part[0u64..eq]
+                let v = if eq < part.len() { part[(eq + 1u64)..part.len()] } else { "" }
+                let drop = k == "auth" || k == "place" || k == "position" || (k == "link" && v == "expired")
+                if !drop { kept.push(part.clone()) }
+            }
+            i = amp + 1u64
+        }
+    }
+    if kept.is_empty() { "${origin}${path}" } else { "${origin}${path}?${std.text.join(kept, "&")}" }
+}
+
+pub fn apply_auth_params(mut s: State, raw: str) {
+    let (_p, qs) = split_path_query(raw)
+    s.qa.auth_code = web.query(qs, "auth") ?? ""
+    s.qa.auth_place = web.query(qs, "place") ?? ""
+    let pos = web.query(qs, "position") ?? ""
+    let pos_n = std.num.parse_u64(pos) ?? 0u64
+    s.qa.auth_pos = if pos_n > 0u64 && pos_n <= 9_999_999u64 { fmt_u64(pos_n) } else { "" }
+    let lnk = web.query(qs, "link") ?? ""
+    s.qa.auth_link_expired = lnk == "expired"
+    s.qa.auth_has_link = !lnk.is_empty() && lnk != "expired"
+    let inv = web.query(qs, "invitation") ?? ""
+    if inv != s.qa.inv_id {
+        s.qa.inv_id = inv
+        s.qa.inv_st = .Idle
+        s.qa.inv_ws_name = ""; s.qa.inv_by = ""; s.qa.inv_role = ""; s.qa.inv_err = ""; s.qa.inv_busy = false
+    }
+}
+
+pub fn post_sign_in_account(mut s: State, mut c: web.Cmds<Msg>, origin: str, select: bool, google: bool) {
+    let cb = build_signin_callback(s, origin)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("callbackURL"); w.str(cb)
+    if select { w.key("prompt"); w.str("select_account") }
+    if google { w.key("method"); w.str("google") }
+    w.end_object()
+    api_post_json(mut s, mut c, "/api/auth/sign-in/account", w.finish(), .Qa(.SignInAccount))
+}
+
+pub fn strip_query_key(raw: str, remove_key: str) -> str {
+    let (p, qs) = split_path_query(raw)
+    if qs.is_empty() { return p }
+    let kept: Vec<str> = []
+    let n = qs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let amp = qs.find_from("&", i) ?? n
+        let part = qs[i..amp]
+        if !part.is_empty() {
+            let eq = part.find("=") ?? part.len()
+            if part[0u64..eq] != remove_key { kept.push(part.clone()) }
+        }
+        i = amp + 1u64
+    }
+    if kept.is_empty() { p } else { "${p}?${std.text.join(kept, "&")}" }
+}
 pub fn replace_url(mut s: State, mut c: web.Cmds<Msg>, url: str) {
     if s.raw_url != url {
         s.raw_url = url.clone()
@@ -611,6 +686,41 @@ pub fn on_qa(mut s: State, move msg: QaMsg, mut c: web.Cmds<Msg>) {
             s.qa.deliv_win = win.clone(); s.qa.deliv_st = .Loading
             api_get(mut s, mut c, "/v1/operator/glass/deliverability?window=${url_encode(win)}", .W3(.GlassDeliv))
         },
+        .StartSignIn(select, google) => {
+            if s.qa.auth_busy { return }
+            s.qa.auth_busy = true; s.me_err = ""
+            let orig = if !s.me.origin.is_empty() { s.me.origin.clone() } else { s.qa.instance_origin.clone() }
+            if orig.is_empty() {
+                s.qa.auth_pending_select = select; s.qa.auth_pending_google = google
+                api_get(mut s, mut c, "/health", .Qa(.HealthForSignIn))
+            } else {
+                post_sign_in_account(mut s, mut c, orig, select, google)
+            }
+        },
+        .SubmitFeedback => {
+            let msg = s.draft.d.trim()
+            if msg.is_empty() { s.draft.error = "Write a short message first."; return }
+            s.draft.busy = true; s.draft.error = ""
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("message"); w.str(msg)
+            if !s.raw_url.is_empty() { w.key("context"); w.str("Dashboard page: ${s.raw_url}") }
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/feedback", w.finish(), .Qa(.SendFeedback))
+        },
+        .AcceptInvite => {
+            if s.qa.inv_busy || s.qa.inv_id.is_empty() { return }
+            s.qa.inv_busy = true; s.qa.inv_err = ""
+            let iid = s.qa.inv_id.clone()
+            api_post_empty(mut s, mut c, "/v1/workspaces/invitations/${url_encode(iid)}/accept", .Qa(.InviteAccept))
+        },
+        .DismissInvite => {
+            let clean = strip_query_key(s.raw_url, "invitation")
+            s.qa.inv_id = ""; s.qa.inv_st = .Idle; s.qa.inv_err = ""; s.qa.inv_busy = false
+            replace_url(mut s, mut c, clean)
+            if s.signed_out { api_post_json(mut s, mut c, "/api/auth/sign-out", "{}", .SignOut) }
+        },
+        .SenderForce(on) => { s.qa.sender_force = on },
     }
 }
 

@@ -124,7 +124,8 @@ pub fn submit_modal(mut s: State, mut c: web.Cmds<Msg>) {
                 w.end_array()
             }
             w.end_object()
-            api_post_json(mut s, mut c, "/v1/senders", w.finish(), .CreateSender)
+            let su = if s.qa.sender_force { "/v1/senders?force=true" } else { "/v1/senders" }
+            api_post_json(mut s, mut c, su, w.finish(), .CreateSender)
         },
         .EditSender(id) => {
             let name = s.draft.a.trim()
@@ -145,7 +146,8 @@ pub fn submit_modal(mut s: State, mut c: web.Cmds<Msg>) {
             for i in 0..doms.len() { w.str(doms[i]) }
             w.end_array()
             w.end_object()
-            api_patch_json(mut s, mut c, "/v1/senders/${url_encode(id)}", w.finish(), .UpdateSender)
+            let su = if s.qa.sender_force { "/v1/senders/${url_encode(id)}?force=true" } else { "/v1/senders/${url_encode(id)}" }
+            api_patch_json(mut s, mut c, su, w.finish(), .UpdateSender)
         },
         .CreateAddress => {
             let addr = s.draft.a.trim()

@@ -1,7 +1,7 @@
 /// Tier 0/1 Pricing, `/compare` hub, and 34 sourced `/compare/:vendor` pages (0 B WASM).
 namespace nm.site
 
-priv fn add_pricing_page(mut site: web.build.Site, css_url: str, data: PricingData, mut sitemap: Vec<SitemapEntry>) {
+priv fn add_pricing_page(mut site: web.build.Site, css_url: str, origin: str, data: PricingData, mut sitemap: Vec<SitemapEntry>) -> str {
     let crumbs: [Crumb; 2] = [
         Crumb { name: "Nightmail", path: "/" },
         Crumb { name: "Pricing", path: "/pricing" },
@@ -9,7 +9,7 @@ priv fn add_pricing_page(mut site: web.build.Site, css_url: str, data: PricingDa
     let meta = PageMeta {
         title: data.pricing_search_title.clone(),
         desc: data.pricing_desc.clone(),
-        canonical: abs_url("/pricing"),
+        canonical: abs_url(origin, "/pricing"),
         md_path: "/pricing.md",
         md_title: "${data.pricing_title}, in Markdown",
         json_ld: ld_webpage(LdPageSpec {
@@ -18,9 +18,9 @@ priv fn add_pricing_page(mut site: web.build.Site, css_url: str, data: PricingDa
             desc: data.pricing_desc.clone(),
             modified: data.pricing_modified.clone(),
             include_app: true,
-        }, crumbs),
+        }, crumbs, origin),
     }
-    let ph = pub_head(meta, css_url)
+    let ph = pub_head(meta, css_url, origin)
     let tm = data.terms
     site.add_page("/pricing.html", ph) { v =>
         pub_chrome(mut v, "pricing", false) { v =>
@@ -138,11 +138,13 @@ priv fn add_pricing_page(mut site: web.build.Site, css_url: str, data: PricingDa
             }
         }
     }
-    site.add_raw("pricing.md", build_pricing_md(data))
+    let md = build_pricing_md(data, origin)
+    site.add_raw("pricing.md", md.clone())
     sitemap.push(SitemapEntry { path: "/pricing", lastmod: data.pricing_modified.clone() })
+    md
 }
 
-priv fn add_compare_hub(mut site: web.build.Site, css_url: str, data: PricingData, mut sitemap: Vec<SitemapEntry>) {
+priv fn add_compare_hub(mut site: web.build.Site, css_url: str, origin: str, data: PricingData, mut sitemap: Vec<SitemapEntry>) -> str {
     let h = data.hub
     let items: Vec<LdItem> = []
     for gi in 0..h.groups.len() {
@@ -152,7 +154,7 @@ priv fn add_compare_hub(mut site: web.build.Site, css_url: str, data: PricingDat
             for ri in 0..t.rows.len() {
                 let r = t.rows[ri]
                 if !r.href.is_empty() {
-                    items.push(LdItem { name: "Nightmail vs ${r.label}", url: abs_url(r.href) })
+                    items.push(LdItem { name: "Nightmail vs ${r.label}", url: abs_url(origin, r.href) })
                 }
             }
         }
@@ -160,7 +162,7 @@ priv fn add_compare_hub(mut site: web.build.Site, css_url: str, data: PricingDat
     let meta = PageMeta {
         title: h.search_title.clone(),
         desc: h.desc.clone(),
-        canonical: abs_url("/compare"),
+        canonical: abs_url(origin, "/compare"),
         md_path: "/compare.md",
         md_title: "${h.title}, in Markdown",
         json_ld: ld_collection(LdPageSpec {
@@ -168,9 +170,9 @@ priv fn add_compare_hub(mut site: web.build.Site, css_url: str, data: PricingDat
             title: h.search_title.clone(),
             desc: h.desc.clone(),
             modified: h.modified.clone(),
-        }, items, h.citations),
+        }, items, h.citations, origin),
     }
-    let ch = pub_head(meta, css_url)
+    let ch = pub_head(meta, css_url, origin)
     let no_sources: [SourceRef; 0] = []
     site.add_page("/compare.html", ch) { v =>
         pub_chrome(mut v, "compare", true) { v =>
@@ -237,11 +239,13 @@ priv fn add_compare_hub(mut site: web.build.Site, css_url: str, data: PricingDat
             }
         }
     }
-    site.add_raw("compare.md", build_hub_md(data))
+    let md = build_hub_md(data, origin)
+    site.add_raw("compare.md", md.clone())
     sitemap.push(SitemapEntry { path: "/compare", lastmod: h.modified.clone() })
+    md
 }
 
-priv fn add_comparison_page(mut site: web.build.Site, css_url: str, c: Comp, trademarks: str, mut sitemap: Vec<SitemapEntry>) {
+priv fn add_comparison_page(mut site: web.build.Site, css_url: str, origin: str, c: Comp, trademarks: str, mut sitemap: Vec<SitemapEntry>) -> str {
     let path = "/compare/${c.slug}"
     let citations: Vec<str> = []
     for i in 0..c.sources.len() { citations.push(c.sources[i].url.clone()) }
@@ -250,7 +254,7 @@ priv fn add_comparison_page(mut site: web.build.Site, css_url: str, c: Comp, tra
     let meta = PageMeta {
         title: c.search_title.clone(),
         desc: c.desc.clone(),
-        canonical: abs_url(path),
+        canonical: abs_url(origin, path),
         md_path: "${path}.md",
         md_title: "${c.title}, in Markdown",
         json_ld: ld_comparison(LdComparisonSpec {
@@ -260,9 +264,9 @@ priv fn add_comparison_page(mut site: web.build.Site, css_url: str, c: Comp, tra
             modified: c.modified.clone(),
             vendor: c.vendor.clone(),
             vendor_url: c.pricing_url.clone(),
-        }, citations, ld_faqs),
+        }, citations, ld_faqs, origin),
     }
-    let h = pub_head(meta, css_url)
+    let h = pub_head(meta, css_url, origin)
     site.add_page("${path}.html", h) { v =>
         pub_chrome(mut v, "compare", true) { v =>
             v.div(class: "stack stack--xl") { v =>
@@ -368,8 +372,10 @@ priv fn add_comparison_page(mut site: web.build.Site, css_url: str, c: Comp, tra
             }
         }
     }
-    site.add_raw("compare/${c.slug}.md", build_comp_md(c, trademarks))
+    let md = build_comp_md(c, trademarks, origin)
+    site.add_raw("compare/${c.slug}.md", md.clone())
     sitemap.push(SitemapEntry { path, lastmod: c.modified.clone() })
+    md
 }
 
 /// Emits `/pricing`, `/compare`, and all 34 `/compare/<vendor>` pages (plus `.md` twins).
@@ -377,16 +383,28 @@ priv fn add_comparison_page(mut site: web.build.Site, css_url: str, c: Comp, tra
 pub fn add_pricing_and_compare_pages(
     mut site: web.build.Site,
     css_url: str,
+    origin: str,
     json_path: str,
+    docs_json_path: str,
+    home_md: str,
     mut sitemap: Vec<SitemapEntry>,
 ) -> str needs { std.sys.Fs } {
     let raw = std.sys.Fs.read(json_path) ?? []
     let data = parse_pricing(raw)
+    let docs_raw = std.sys.Fs.read(docs_json_path) ?? []
+    let bundle = parse_price_docs(docs_raw)
     let home_mod = data.home_modified.clone()
-    add_pricing_page(mut site, css_url, data, mut sitemap)
-    add_compare_hub(mut site, css_url, data, mut sitemap)
+    let twins: Vec<str> = [home_md.clone()]
+    twins.push(add_pricing_page(mut site, css_url, origin, data, mut sitemap))
+    let hub_md = add_compare_hub(mut site, css_url, origin, data, mut sitemap)
     for i in 0..data.comps.len() {
-        add_comparison_page(mut site, css_url, data.comps[i], data.trademarks, mut sitemap)
+        twins.push(add_comparison_page(mut site, css_url, origin, data.comps[i], data.trademarks, mut sitemap))
     }
+    for i in 0..bundle.docs.len() {
+        twins.push(add_price_doc_page(mut site, css_url, origin, bundle.docs[i], data.trademarks, mut sitemap))
+    }
+    twins.push(hub_md)
+    site.add_raw("llms-site.txt", build_llms_site_txt(data, bundle, origin))
+    site.add_raw("llms-full.txt", build_llms_full_txt(data, bundle, twins, origin))
     home_mod
 }
