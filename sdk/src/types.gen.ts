@@ -5382,7 +5382,7 @@ export type CreateEndpoint = {
      */
     address: string;
     /**
-     * Receiving address ID (mbx_…) or address that sends the confirmation request. Mail a route forwards for an address with no permanent inbox of its own is forwarded from it too. Defaults to the oldest permanent receiving address.
+     * Receiving address ID (mbx_…) or address that sends the confirmation request. Mail a route forwards for an address whose domain cannot send falls back to it too; addresses on a verified sending domain forward from the addressed recipient itself. Defaults to the oldest permanent receiving address.
      */
     from?: string;
     /**
@@ -32111,7 +32111,12 @@ export type ListSendersResponse = ListSendersResponses[keyof ListSendersResponse
 export type CreateSenderData = {
     body: CreateSender;
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * Changing a domain’s sender while it has queued or scheduled mail or an active campaign returns 409 DOMAIN_HAS_ACTIVE_MAIL. Pass true to proceed: pending mail can be canceled or rejected and campaigns can fail.
+         */
+        force?: 'true' | 'false';
+    };
     url: '/v1/senders';
 };
 
@@ -32317,7 +32322,12 @@ export type UpdateSenderData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * Changing a domain’s sender while it has queued or scheduled mail or an active campaign returns 409 DOMAIN_HAS_ACTIVE_MAIL. Pass true to proceed: pending mail can be canceled or rejected and campaigns can fail.
+         */
+        force?: 'true' | 'false';
+    };
     url: '/v1/senders/{id}';
 };
 

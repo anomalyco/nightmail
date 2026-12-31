@@ -62,9 +62,10 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
     const wid = r.workspace_id, id = r.id, ver = r.dispatch_version;
     const snapshot = r.snapshot;
     // The connection is read only on a multi-tenant installation, so a single-tenant one never has shared mail.
-    const conn = r.connection, policyInput = { shared: conn?.kind === 'shared', poolTier: conn?.pool_tier, legacyNames: conn?.legacy_names,
+    const source = r.campaign_id ? 'campaign' : screenSourceOf(r.actor_key_id, snapshot);
+    const conn = r.connection, policyInput = { source, shared: conn?.kind === 'shared', poolTier: conn?.pool_tier, legacyNames: conn?.legacy_names,
       from: r.from_address, probation: r.on_probation, simulated: isSimulatedSes(runtime) || r.simulated, kind: snapshot.kind, screen: snapshot.screen };
-    const overrides = screenPolicyOverrides(runtime, wid, r.campaign_id ? 'campaign' : screenSourceOf(r.actor_key_id, snapshot));
+    const overrides = screenPolicyOverrides(runtime, wid, source);
     const policy = resolveHostedContentPolicy(runtime.config, policyInput, overrides);
     const { hosted, required, rules } = policy;
 

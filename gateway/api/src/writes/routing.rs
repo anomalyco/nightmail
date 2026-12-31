@@ -2617,7 +2617,11 @@ async fn resolve_forward_sender(
     } else {
         plus_base(&target)
     };
-    for candidate in [target.clone(), base, asked.clone().unwrap_or_default()] {
+    for candidate in [
+        target.clone(),
+        base.clone(),
+        asked.clone().unwrap_or_default(),
+    ] {
         if !candidate.is_empty() && !candidates.contains(&candidate) {
             candidates.push(candidate);
         }
@@ -2631,26 +2635,10 @@ async fn resolve_forward_sender(
             matched.push((column(row, "id")?, column(row, "address")?));
         }
     }
-    // The prior rule's sender, unchanged while it can send.
-    let first = match matched.first() {
-        Some((id, _)) => load_box(db, workspace, id).await?,
-        None => None,
-    };
-    let chosen = match first {
-        Some(found) => Some(found),
-        None => permanent_senders(db, workspace, 1, None)
-            .await?
-            .into_iter()
-            .next(),
-    };
-    if let Some(found) = chosen
-        && state.can_send(&found.address)
-    {
-        return Ok(Ok(found.address));
-    }
-    // The same rules restricted to domains that can send.
+    let is_recipient = |address: &str| address == target || (!base.is_empty() && address == base);
+    // 1. Usable permanent receiving address matching the addressed recipient (or its plus base).
     for (id, address) in &matched {
-        if !state.can_send(address) {
+        if !is_recipient(address) || !state.can_send(address) {
             continue;
         }
         if let Some(found) = load_box(db, workspace, id).await?
@@ -2659,6 +2647,22 @@ async fn resolve_forward_sender(
             return Ok(Ok(found.address));
         }
     }
+    // 2. Mailbox-less send from the addressed recipient on a verified domain of the workspace's own.
+    if !target.is_empty() && reply_address(&target) && state.is_own_verified(&target) {
+        return Ok(Ok(target));
+    }
+    // 3. Fallback to request_from when the recipient's own domain cannot send.
+    for (id, address) in &matched {
+        if is_recipient(address) || !state.can_send(address) {
+            continue;
+        }
+        if let Some(found) = load_box(db, workspace, id).await?
+            && state.can_send(&found.address)
+        {
+            return Ok(Ok(found.address));
+        }
+    }
+    // 4. Fallback to the workspace's oldest usable permanent sender (keeping the inbox filter).
     let exclude = if state.builtin_stopped {
         state.builtin.as_deref()
     } else {
@@ -2674,10 +2678,6 @@ async fn resolve_forward_sender(
     });
     if let Some(found) = usable {
         return Ok(Ok(found.address));
-    }
-    // A mailbox-less send from the addressed recipient on a domain of the workspace's own.
-    if !target.is_empty() && reply_address(&target) && state.is_own_verified(&target) {
-        return Ok(Ok(target));
     }
     Ok(Err(state.missing()))
 }
@@ -3033,7 +3033,7 @@ async fn test_routing(
     let mut routed = match_routing(
         &routing,
         &to,
-        spam != "PASS",
+        !matches!(spam.as_str(), "PASS" | "GRAY"),
         &dmarc,
         &received,
         clock::unix_ms(),

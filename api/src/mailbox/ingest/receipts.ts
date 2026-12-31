@@ -51,7 +51,7 @@ export const mxIdTime=(id:string)=>mxIdPattern.test(id)?[...id.slice(3,13)].redu
  *  domains off (NIGHTMAIL_BUILTIN_DOMAIN unset, the kill switch) everything to them is dropped. The parent's own name
  *  receives only its role addresses (builtinApex), for the platform workspace: anything else to it is dropped. */
 export const takenIn=(config:Runtime['config'],addr:SQL,spam:SQL,virus:SQL)=>{const apex=builtinApex(config);return sql`(NOT EXISTS (SELECT FROM builtin_domains bd WHERE bd.name=split_part(${addr},'@',2))
-      OR (${!!config.builtinDomain} AND NOT (coalesce(${spam},'') IN ('FAIL','GRAY') OR coalesce(${virus},'') IN ('FAIL','GRAY'))))
+      OR (${!!config.builtinDomain} AND NOT (coalesce(${spam},'')='FAIL' OR coalesce(${virus},'') IN ('FAIL','GRAY'))))
       AND NOT coalesce(lower(split_part(${addr},'@',2))=${apex.parent}::text AND lower(split_part(${addr},'@',1))<>ALL(${sql.param(apex.locals)}::text[]),false)`;};
 
 // Both live SNS and held envelopes pass through exactly the same ownership and receipt fences.

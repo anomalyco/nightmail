@@ -622,7 +622,7 @@ pub mod tests {
         assert_eq!(checking.lab.api.commits().len(), 4);
         checking.lab.holds(&[refusal]);
     }
-    /// The scanners' lines say why, never a signature's name, rspamd's action, an error's words or anything of the
+    /// The scanners' lines say why, never a signature's name, an arbitrary action, an error's words or anything of the
     /// message; and the record of a message refused for a virus keeps the scan's times and causes.
     #[tokio::test]
     async fn scanner_lines_hold_no_names_and_a_virus_keeps_its_report() {
@@ -707,13 +707,51 @@ pub mod tests {
         checking.lab.holds(&[virus]);
     }
     #[tokio::test]
+    async fn rspamd_logs_only_the_largest_safe_rule_weights() {
+        let (log, _guard) = Log::capture();
+        let checking = Checking::start(&[SPF]).await;
+        let mut symbols = json!({
+            "NEGATIVE": {"score": -20, "options": ["private@example.org"], "description": "secret"},
+            "user@example.org": {"score": 90},
+            "BAD\nNAME": {"score": 91},
+        });
+        symbols["A".repeat(65)] = json!({"score": 92});
+        for n in 1..=18 {
+            symbols[format!("RULE_{n}")] = json!({"score": n});
+        }
+        let answer = json!({
+            "action": "add header", "score": 6.5, "required_score": 15, "symbols": symbols,
+            "message-id": "private@example.org", "subject": "secret"
+        });
+        checking
+            .scanners
+            .rspamd
+            .script([rspamd_says("200 OK", &answer.to_string())]);
+        assert_eq!(checking.verdicts(BODY).await[3], "GRAY");
+        let lines = log.lines("MX_RSPAMD_SCORE");
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert_eq!(line["action"], "add header");
+        assert_eq!(line["score"], 6.5);
+        assert_eq!(line["required_score"], 15.0);
+        let rules = line["symbols"].as_array().unwrap();
+        assert_eq!(rules.len(), 16);
+        assert_eq!(rules[0], json!(["NEGATIVE", -20.0]));
+        assert_eq!(rules[1], json!(["RULE_18", 18.0]));
+        assert_eq!(rules[15], json!(["RULE_4", 4.0]));
+        for private in ["private", "secret", "@", "BAD", "options", "description"] {
+            assert!(!line.to_string().contains(private));
+        }
+        checking.lab.holds(&[]);
+    }
+    #[tokio::test]
     async fn every_action_reaches_the_commit() {
         let checking = Checking::start(&[SPF]).await;
         for (act, spam) in [
             (action("no action"), "PASS"),
             (action("greylist"), "GRAY"),
             (action("soft reject"), FAILED),
-            (action("add header"), "FAIL"),
+            (action("add header"), "GRAY"),
             (action("rewrite subject"), "FAIL"),
             (action("reject"), "FAIL"),
             (action("quarantine"), FAILED),

@@ -19,6 +19,8 @@ export type RouteTier = (typeof ROUTE_TIERS)[number];
 export const MESSAGE_INBOX_LIMIT = 10;
 export const MESSAGE_WEBHOOK_LIMIT = 20;
 export const plusBase = (address: string) => address.replace(/\+[^@]*@/, '@');
+// GRAY is inconclusive. A missing or unfinished scan still takes the junk path.
+export const isSpamVerdict = (verdict?: string) => verdict !== 'PASS' && verdict !== 'GRAY';
 
 // Consume literal segments in order, anchoring both ends. No backtracking or generated regex.
 export function addressGlob(pattern: string, address: string) {

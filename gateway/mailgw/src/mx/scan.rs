@@ -305,8 +305,8 @@ impl Scanner {
     /// | rspamd | verdict |
     /// |---|---|
     /// | `no action` | PASS |
-    /// | `greylist` | GRAY |
-    /// | `add header`, `rewrite subject`, `reject` | FAIL |
+    /// | `greylist`, `add header` (suspect, still deliverable) | GRAY |
+    /// | `rewrite subject`, `reject` | FAIL |
     /// | `soft reject`, which is about now; another action, an unreadable answer, one that says it failed or skipped the message with `no action`, 413 | PROCESSING_FAILED |
     ///
     /// Any other status is an rspamd that isn't working, as one that can't be reached is: it is no answer about this message.
@@ -326,8 +326,8 @@ impl Scanner {
         let action = scan.map_err(|error| failed(&error, RSPAMD))?;
         Ok(match action.as_deref() {
             Ok("no action") => (Verdict::Pass, None),
-            Ok("greylist") => (Verdict::Gray, None),
-            Ok("add header" | "rewrite subject" | "reject") => (Verdict::Fail, None),
+            Ok("greylist" | "add header") => (Verdict::Gray, None),
+            Ok("rewrite subject" | "reject") => (Verdict::Fail, None),
             Ok(action) => {
                 let reason = match action {
                     "soft reject" => Reason::RspamdSoftReject,
@@ -382,9 +382,12 @@ impl Scanner {
             () = stalled(taken) => bail!(Fail::Stall),
         };
         let status = response.status();
+        let mut bytes = Vec::new();
         let answer = match status {
-            StatusCode::OK => serde_json::from_slice(&rspamd_answer(response).await?)
-                .map_err(|_| Reason::RspamdUnreadable),
+            StatusCode::OK => {
+                bytes = rspamd_answer(response).await?;
+                serde_json::from_slice(&bytes).map_err(|_| Reason::RspamdUnreadable)
+            }
             // Over rspamd's limit.
             StatusCode::PAYLOAD_TOO_LARGE => Err(Reason::RspamdOversize),
             _ => bail!(Fail::Http),
@@ -396,7 +399,12 @@ impl Scanner {
                 action,
                 is_skipped,
                 error: None,
-            }) if !is_skipped || action != "no action" => Ok(action),
+            }) if !is_skipped || action != "no action" => {
+                if meta.peer.is_some() {
+                    log_rspamd_score(&action, &bytes);
+                }
+                Ok(action)
+            }
             Ok(Answer {
                 is_skipped, error, ..
             }) => {
@@ -422,6 +430,54 @@ impl Scanner {
             }
         })
     }
+}
+
+/// Parse diagnostics separately: missing or malformed scores must never change a verdict.
+/// Only known actions, rule identifiers and numeric contributions belong in the local journal.
+fn log_rspamd_score(action: &str, bytes: &[u8]) {
+    if !matches!(
+        action,
+        "no action" | "greylist" | "add header" | "rewrite subject" | "reject"
+    ) {
+        return;
+    }
+    #[derive(Deserialize)]
+    struct Symbol {
+        score: Option<f64>,
+    }
+    #[derive(Deserialize)]
+    struct Scores {
+        score: f64,
+        required_score: Option<f64>,
+        #[serde(default)]
+        symbols: std::collections::BTreeMap<String, Symbol>,
+    }
+    let Ok(scores) = serde_json::from_slice::<Scores>(bytes) else {
+        return;
+    };
+    let mut symbols: Vec<_> = scores
+        .symbols
+        .into_iter()
+        .filter(|(name, _)| {
+            name.len() <= 64
+                && name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        })
+        .filter_map(|(name, symbol)| Some((name, symbol.score?)))
+        .collect();
+    // Include strong negative contributions. Equal weights retain name order.
+    symbols.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+    symbols.truncate(16);
+    // Lines keeps the pairs as JSON. This diagnostic stays outside the shipped MX_MESSAGE schema.
+    let line = serde_json::json!({
+        "message": "MX_RSPAMD_SCORE", "level": "INFO", "timestamp": chrono::Utc::now(),
+        "action": action, "score": scores.score, "required_score": scores.required_score,
+        "symbols": symbols,
+    })
+    .to_string();
+    tracing::info!(record = line.as_str(), "MX_RSPAMD_SCORE");
 }
 
 /// A message's bytes as they are read.
@@ -1378,7 +1434,7 @@ pub mod tests {
             (action("no action"), "Pass"),
             (action("greylist"), "Gray"),
             (action("soft reject"), "ProcessingFailed"),
-            (action("add header"), "Fail"),
+            (action("add header"), "Gray"),
             (action("rewrite subject"), "Fail"),
             (action("reject"), "Fail"),
             (action("quarantine"), "ProcessingFailed"),
@@ -1411,7 +1467,14 @@ pub mod tests {
             ),
             (
                 rspamd_says("200 OK", r#"{"is_skipped":true,"action":"add header"}"#),
-                "Fail",
+                "Gray",
+            ),
+            (
+                rspamd_says(
+                    "200 OK",
+                    r#"{"action":"add header","score":"bad","symbols":[]}"#,
+                ),
+                "Gray",
             ),
             (
                 rspamd_says(

@@ -134,7 +134,7 @@ const CreateEndpoint = z.discriminatedUnion('type', [
   }).strict(),
   z.object({
     type: z.literal('forward'), name: Name, address: z.email().max(254).toLowerCase().describe('Recipient. They confirm with an emailed link unless preverify applies.'),
-    from: z.string().max(254).optional().describe('Receiving address ID (mbx_…) or address that sends the confirmation request. Mail a route forwards for an address with no permanent inbox of its own is forwarded from it too. Defaults to the oldest permanent receiving address.'),
+    from: z.string().max(254).optional().describe('Receiving address ID (mbx_…) or address that sends the confirmation request. Mail a route forwards for an address whose domain cannot send falls back to it too; addresses on a verified sending domain forward from the addressed recipient itself. Defaults to the oldest permanent receiving address.'),
     preverify: z.union([z.boolean(), z.literal('auto')]).default('auto').describe('Skip the emailed confirmation. true: only for an address on a domain this workspace has verified, or the calling user’s own recently proven sign-in mailbox (not GitHub-only or declined); refused anywhere else. auto (default): skipped where that applies, and the recipient emailed everywhere else; false: always email a confirmation link. confirmation in the answer says which happened.'),
     createSender: z.boolean().default(false).describe('With no from and no permanent address that can send the confirmation request, create the one FORWARD_SENDER_REQUIRED would suggest (forward@ at a host that receives mail now; never one that turns receiving on) and send it from there, in the same request. createdSender names it. Refused as before when none can be offered.'),
   }).strict(),
@@ -1227,7 +1227,7 @@ const FORWARD_FILES = SEND_LIMITS.attachments, FORWARD_BODY = 500_000;
 const FORWARDS_PER_HOUR = 1000;
 const ReplyAddress = mailAddress();
 type Received = typeof mailMessages.$inferSelect;
-const forwardBlocked = () => new ApiError(422, 'FORWARD_BLOCKED', 'Automated, junk, unparsed, looped or unscanned mail is never forwarded.');
+const forwardBlocked = () => new ApiError(422, 'FORWARD_BLOCKED', 'This message did not pass forwarding checks for junk, viruses, DMARC, parsing, loops, bounces or auto-replies.');
 /**
  * The received attachments a forward carries, copied into sending uploads in order, as many as one sent message may
  * (SEND_LIMITS.attachments files, 25 MiB decoded together). The rest (over those limits, a type SES does not deliver, or past the workspace's
@@ -1368,18 +1368,18 @@ export type ForwardSenderChoice = {
 };
 
 /**
- * Resolves the forward's sender while keeping behaviour byte-identical to the prior rule for every forward whose
- * previously chosen sender can still send:
- * 0. Compute the mailbox the original rule chooses: permanent receiving address for recipient / plus base, else
- *    request_from (keeping the inbox filter `b.kind <> 'inbox' OR a.address = requestFrom` everywhere so a routed
- *    address's persistent inbox never receives forwarded copies in its Sent folder or message.queued events), else the
- *    workspace's oldest permanent sender. If that mailbox's domain can send, return it unchanged.
- * 1. Only when that sender is unusable (e.g. stopped built-in domain or unverified Hosted claim) or none exists:
- *    (a) Same mailbox rules restricted to usable domains (matching permanent address / request_from, then oldest
- *        permanent non-inbox sender on a usable domain).
- *    (b) Mailbox-less send from the addressed recipient itself when its domain is an own domain the send path accepts
- *        (closest-claim verified on Hosted, registered in operation_domains self-hosted).
- *    (c) Otherwise 422 FORWARD_SENDER_REQUIRED with an actionable message.
+ * Resolves the forward's sender, preferring the addressed recipient itself whenever its domain can send:
+ * 1. A usable permanent receiving address matching `recipient` or its plus base (keeping the inbox filter
+ *    `b.kind <> 'inbox' OR a.address = requestFrom` so a routed address's persistent inbox never receives forwarded
+ *    copies in its Sent folder or `message.queued` events unless it was the address that asked to confirm).
+ * 2. Mailbox-less send (`box: null`, via `sendFromDomain`) from the addressed recipient itself when its domain is an
+ *    own domain the send path accepts (closest-claim verified on Hosted, registered in `operation_domains` self-hosted),
+ *    so bare routes, patterns, catch-alls and persistent inboxes forward from the address that received the mail
+ *    instead of an unrelated `request_from` or older workspace mailbox — without creating a mailbox row per alias.
+ * 3. `request_from`'s mailbox when usable (for recipients on receiving-only, pending-subdomain or built-in domains,
+ *    or when no recipient is supplied).
+ * 4. The workspace's oldest usable permanent non-inbox sender.
+ * 5. Otherwise 422 FORWARD_SENDER_REQUIRED with an actionable message.
  */
 export async function resolveForwardSender(
   runtime: Pick<Runtime, 'config'>,
@@ -1391,9 +1391,10 @@ export async function resolveForwardSender(
 ): Promise<ForwardSenderChoice> {
   const state = preloaded ?? await workspaceForwardDomains(runtime, tx, w);
   const target = recipient.trim().toLowerCase();
+  const base = target ? plusBase(target) : '';
   const asked = requestFrom?.trim().toLowerCase() || null;
   const recipientCanSend = !!target && state.canSendAddress(target);
-  const candidates = [...new Set([target, target ? plusBase(target) : '', asked ?? ''].filter(Boolean))];
+  const candidates = [...new Set([target, base, asked ?? ''].filter(Boolean))];
   const matched = candidates.length
     ? (await tx.execute<{ id: string; address: string }>(sql`
         SELECT b.id, a.address
@@ -1405,30 +1406,35 @@ export async function resolveForwardSender(
         ORDER BY array_position(${sql.param(candidates)}::text[], a.address)`)).rows
     : [];
   const loadBox = async (id: string) => (await tx.select().from(mailboxes).where(and(eq(mailboxes.workspaceId, w), eq(mailboxes.id, id))))[0];
+  const pickUsable = async (rows: { id: string; address: string }[]) => {
+    for (const row of rows) {
+      if (!state.canSendMailbox(row.address)) continue;
+      const box = await loadBox(row.id);
+      if (box && state.canSendMailbox(box.address)) return box;
+    }
+    return undefined;
+  };
 
-  // Step 0: exact prior rule. If the sender it picks can send, return it unchanged.
-  const firstMatch = matched[0] ? await loadBox(matched[0].id) : undefined;
-  const devBox = firstMatch ?? (await permanentSenders(tx, w, 1))[0];
-  if (devBox && state.canSendMailbox(devBox.address)) {
-    return { from: devBox.address, box: devBox, recipientCanSend };
-  }
+  // 1. Usable permanent receiving address matching the addressed recipient (or its plus base).
+  const isRecipientRow = (address: string) => address === target || (!!base && address === base);
+  const recipientBox = await pickUsable(matched.filter(row => isRecipientRow(row.address)));
+  if (recipientBox) return { from: recipientBox.address, box: recipientBox, recipientCanSend };
 
-  // Fallback (a): same rules restricted to usable domains (keeping the inbox filter everywhere).
-  for (const row of matched) {
-    if (!state.canSendMailbox(row.address)) continue;
-    const box = await loadBox(row.id);
-    if (box && state.canSendMailbox(box.address)) return { from: box.address, box, recipientCanSend };
-  }
-  const senders = await permanentSenders(tx, w, 20, state.builtinStopped ? state.builtin : null);
-  const oldestUsable = senders.find(box => (box.kind !== 'inbox' || box.address.toLowerCase() === asked) && state.canSendMailbox(box.address));
-  if (oldestUsable) return { from: oldestUsable.address, box: oldestUsable, recipientCanSend };
-
-  // Fallback (b): mailbox-less send from the addressed recipient when its domain is an own verified sending domain.
+  // 2. Mailbox-less send from the addressed recipient when its domain is an own verified sending domain.
   if (target && ReplyAddress.safeParse(target).success && state.isOwnVerified(target)) {
     return { from: target, box: null, recipientCanSend: true };
   }
 
-  // Fallback (c): no usable sender exists.
+  // 3. Fallback to request_from when the recipient's own domain cannot send (or no recipient was given).
+  const askedBox = await pickUsable(matched.filter(row => !isRecipientRow(row.address)));
+  if (askedBox) return { from: askedBox.address, box: askedBox, recipientCanSend };
+
+  // 4. Fallback to the workspace's oldest usable permanent sender (keeping the inbox filter).
+  const senders = await permanentSenders(tx, w, 20, state.builtinStopped ? state.builtin : null);
+  const oldestUsable = senders.find(box => (box.kind !== 'inbox' || box.address.toLowerCase() === asked) && state.canSendMailbox(box.address));
+  if (oldestUsable) return { from: oldestUsable.address, box: oldestUsable, recipientCanSend };
+
+  // 5. No usable sender exists.
   throw forwardSenderMissing(state);
 }
 
@@ -1504,8 +1510,10 @@ export async function warnForwardSenders(runtime: Runtime, db: DbExecutor, w: st
  * address (SES signs it with that domain's DKIM, so SPF and DKIM align with From), with the original sender in the
  * display name, and Reply-To is the original Reply-To or From, so a reply reaches the sender. Resent-* fields would
  * leave the original From in place, which fails DMARC (and a p=reject domain is refused) once SES signs for another
- * domain. Each forward carries Auto-Submitted and a loop token, and any message carrying either is never forwarded
- * (forwardEligibility), so a forward that comes back, through another forwarder or another installation, stops there.
+ * domain. Auto-Submitted: auto-generated discourages replies but is eligible for forwarding. The loop header stops
+ * returning copies under any of our header names, including tokens from other installations. If another forwarder
+ * strips it, FORWARDS_PER_HOUR bounds each endpoint and forwardEligibility requires fewer than 25 Received fields
+ * when the intervening servers preserve the trace.
  *
  * Reply through forwards (src/mailbox/relay/, only for a workspace an operator turned it on for and a forward whose
  * own switch is on): the copy is From the exact address the mail was sent to, also for a pattern or catch-all, with the
@@ -1540,6 +1548,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
   // Any incoming loop token blocks a forward (forwardEligibility), including tokens from other installations.
   const loop = await crypto.subtle.importKey('raw', Buffer.from(runtime.config.encryptionKey, 'hex'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const token = Buffer.from(await crypto.subtle.sign('HMAC', loop, new TextEncoder().encode(w + ':' + first.id))).toString('base64url');
+  const actor = { workspaceId: w, keyId: 'forward:' + endpointId, permissions: ['send' as const], domains: [] };
   const buildForwardDraft = async (db: DbExecutor, m: typeof mailMessages.$inferSelect) => {
     const chosen = await resolveForwardSender(runtime, db, w, recipient, requestFrom), { box, from: senderAddress } = chosen;
     const relay = (await db.execute<{ on: boolean; own: boolean; taken: boolean }>(sql`SELECT ws.relay_replies_enabled AND h.relay_replies_enabled AND h.relay_replies_status='on' AS on,
@@ -1576,14 +1585,14 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
         copy: { copyId, business, snapshot },
         msg: {
           asWorkspace: true,
-          actor: { workspaceId: w, keyId: 'forward:' + endpointId, permissions: ['send' as const], domains: [] },
+          actor,
           scope: { workspaceId: w }, from: business,
           fromName: sender,
           to: [address], cc: [], bcc: [], replyTo: [],
           subject: m.subject.slice(0, 998) || '(no subject)',
           text: `${text || '(No plain text)'}\n\n--\n${lines.footer}\n${lines.stop}`,
           ...(rich && rich.length <= FORWARD_BODY ? { html: `${rich}<div style="margin-top:24px;padding-top:8px;border-top:1px solid #ddd;${quiet}">${escapeHtml(lines.footer)} <a href="${escapeHtml(stopUrl)}">Stop these forwards</a></div>` } : {}),
-          screen: true, inReplyTo: ancestors.at(-1) ?? (wire(m.inReplyTo) ? m.inReplyTo : null), references: [copyId, ...snapshot.references, ...ancestors], autoSubmitted: 'auto-generated' as const,
+          inReplyTo: ancestors.at(-1) ?? (wire(m.inReplyTo) ? m.inReplyTo : null), references: [copyId, ...snapshot.references, ...ancestors], autoSubmitted: 'auto-generated' as const,
           headers: [{ name: loopHeader, value: 'v1.1.' + token }, { name: 'X-Auto-Response-Suppress', value: 'All' }],
           attachments: files,
           sealed: true as const,
@@ -1596,14 +1605,14 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
       copy: null,
       msg: {
         asWorkspace: true,
-        actor: { workspaceId: w, keyId: 'forward:' + endpointId, permissions: ['send' as const], domains: [] },
+        actor,
         scope: { workspaceId: w }, from: senderAddress,
         fromName: sender,
         to: [address], cc: [], bcc: [], replyTo,
         subject: m.subject.slice(0, 998) || '(no subject)',
         text: `${text || '(No plain text)'}\n\n--\nForwarded by ${senderAddress}.${notes ? ' ' + notes : ''} Stop these forwards: ${stopUrl}`,
         ...(rich && rich.length <= FORWARD_BODY ? { html: rich + footer } : {}),
-        screen: true, inReplyTo: null, references: [], autoSubmitted: 'auto-generated' as const,
+        inReplyTo: null, references: [], autoSubmitted: 'auto-generated' as const,
         headers: [{ name: loopHeader, value: 'v1.1.' + token }],
         attachments: files,
         sealed: true as const,
@@ -1612,7 +1621,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
     };
   };
   let prescreen: Prescreen | undefined;
-  if (await screensMailboxSend(runtime, true)) {
+  if (await screensMailboxSend(runtime, false, actor)) {
     try {
       const preview = await buildForwardDraft(runtime.db, first);
       if (preview) {
@@ -1628,8 +1637,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
     if (!draft) return;
     // One forward per message and endpoint, decided in the same transaction as the send.
     if (!(await tx.execute(sql`INSERT INTO mail_forward_once(workspace_id,message_id,endpoint,grants) VALUES(${w},${m.id},${endpointId},${JSON.stringify(grants)}::jsonb) ON CONFLICT DO NOTHING RETURNING 1`)).rowCount) return;
-    // A forward is a send: the send admission applies the workspace's sending limits. Per endpoint, an hourly bound
-    // stops a runaway alias (a loop through a forwarder that strips the loop header) without capping a busy one.
+    // Bound a loop even if a forwarder strips both the token and the Received trace. Workspace limits also apply.
     await debit(tx, w, 'forward-hourly:' + endpointId, FORWARDS_PER_HOUR, 'hour', 'FORWARD_LIMIT', `At most ${FORWARDS_PER_HOUR.toLocaleString('en-US')} forwards per endpoint per hour.`);
     const sent = await (draft.box
       ? sendFromMailbox(runtime, tx, { ...draft.msg, mailbox: draft.box, prescreen })

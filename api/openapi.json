@@ -13978,7 +13978,7 @@
               "from": {
                 "type": "string",
                 "maxLength": 254,
-                "description": "Receiving address ID (mbx_…) or address that sends the confirmation request. Mail a route forwards for an address with no permanent inbox of its own is forwarded from it too. Defaults to the oldest permanent receiving address."
+                "description": "Receiving address ID (mbx_…) or address that sends the confirmation request. Mail a route forwards for an address whose domain cannot send falls back to it too; addresses on a verified sending domain forward from the addressed recipient itself. Defaults to the oldest permanent receiving address."
               },
               "preverify": {
                 "anyOf": [
@@ -63756,7 +63756,7 @@
             "secureDashboardSession": []
           }
         ],
-        "description": "Non-PASS virus scans are always quarantined. Store non-PASS spam scans without normal receipt notifications, or quarantine them privately.",
+        "description": "Non-PASS virus scans are always quarantined. Spam verdicts of PASS or GRAY allow normal delivery. For any other or missing spam verdict, store the message without normal receipt notifications or quarantine it privately.",
         "requestBody": {
           "required": true,
           "content": {
@@ -75601,6 +75601,23 @@
           }
         ],
         "description": "A child sender under the root, sending from its own domains within a per-sender daily ceiling (children may overcommit; the workspace’s own limits still cap total sends). Assign domains here or with updateSender, then send with senderId on sendEmail/sendEmailBatch or a key made for it (createApiKey senderId).",
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ],
+              "default": "false",
+              "description": "Changing a domain’s sender while it has queued or scheduled mail or an active campaign returns 409 DOMAIN_HAS_ACTIVE_MAIL. Pass true to proceed: pending mail can be canceled or rejected and campaigns can fail."
+            },
+            "required": false,
+            "description": "Changing a domain’s sender while it has queued or scheduled mail or an active campaign returns 409 DOMAIN_HAS_ACTIVE_MAIL. Pass true to proceed: pending mail can be canceled or rejected and campaigns can fail.",
+            "name": "force",
+            "in": "query"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -75953,6 +75970,21 @@
             "required": true,
             "name": "id",
             "in": "path"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ],
+              "default": "false",
+              "description": "Changing a domain’s sender while it has queued or scheduled mail or an active campaign returns 409 DOMAIN_HAS_ACTIVE_MAIL. Pass true to proceed: pending mail can be canceled or rejected and campaigns can fail."
+            },
+            "required": false,
+            "description": "Changing a domain’s sender while it has queued or scheduled mail or an active campaign returns 409 DOMAIN_HAS_ACTIVE_MAIL. Pass true to proceed: pending mail can be canceled or rejected and campaigns can fail.",
+            "name": "force",
+            "in": "query"
           }
         ],
         "requestBody": {

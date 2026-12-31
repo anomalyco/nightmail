@@ -97,7 +97,7 @@ stateDiagram-v2
 | Active, under its limits | Delivered; `message.received` | ✓ |
 | Active, over 200 messages or 25 MiB (or a lower `limits`) | Stored and **held** (`held: "quota"`); `message.held`, and `inbox.quota_exceeded` once | – (list with `include=held`) |
 | Expired, in grace (`expiresAt` to `deleteAfter`) | Stored and **held** (`held: "expired"`) | – (list with `include=held`) |
-| Junk (SES spam verdict) or unverified (address requires DMARC) | Stored, `junk: true` or labelled | – (list with `include=held`) |
+| Junk (spam verdict other than `PASS` or `GRAY`, or missing) or unverified (address requires DMARC) | Stored, `junk: true` or labelled | – (list with `include=held`) |
 | Ended (deleted, or past `deleteAfter`) | The real address returns to the domain’s normal routing; a sandbox address stays reserved for 30 days | – |
 
 - **Create**: one statement checks the idempotency key (`clientId`), the rate and the cap, picks a random unguessable local part, and inserts the inbox, its address and its optional key. A workspace admin (or an MCP `manage` approval with receiving consent, not a temporary agent token) may choose `localPart` (trimmed and lowercased); admins may also create `persistent` inboxes while a receiving host is `waiting_for_mx` or `provisioning`. For provisioning keys, MCP approvals without receiving consent, and agent tokens, a generated address may not fall under an exact route, a non-catch-all wildcard pattern (catch-all `*@host` routes do not block it), or the domain’s auto-create catch-all. Role names (`postmaster`, `abuse`, …) are allowed for admins on their own domains, and stay reserved on built-in domains and for non-admin/provisioning credentials.
