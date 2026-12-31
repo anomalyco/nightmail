@@ -1,0 +1,312 @@
+/// Audience index: Contacts (search, status/list/risky filters, pagination, bulk subscribe, CSV import),
+/// Lists, Segments, Topics (active/archived, edit, counts), and Suppressions (filters, pagination, gated actions).
+namespace nm.ui
+
+pub fn contact_badge_status(c: Contact) -> str {
+    if c.suppressed { "suppressed" }
+    else if !c.risk_reason.is_empty() && !c.risk_allowed { "risky" }
+    else { c.consent.clone() }
+}
+
+pub fn draw_audience(s: State, tab: str, mut v: web.View<Msg>) {
+    page_header(mut v, "Audience") { v =>
+        if tab == "lists" { btn(mut v, "a-ls", "Create list", .OpenModal(.CreateList), "ui-btn--primary") }
+        else if tab == "segments" { btn(mut v, "a-sg", "Create segment", .OpenModal(.CreateSegment), "ui-btn--primary") }
+        else if tab == "topics" { btn(mut v, "a-tp", "Create topic", .OpenModal(.CreateTopic), "ui-btn--primary") }
+        else if tab == "suppressions" { btn(mut v, "a-sp", "Add suppression", .OpenModal(.AddSuppression), "ui-btn--primary") }
+        else {
+            btn_icon_text(mut v, "a-imp", "upload", "Import CSV", .OpenModal(.ImportCsv))
+            btn(mut v, "a-ct", "Add contact", .OpenModal(.CreateContact), "ui-btn--primary")
+        }
+    }
+
+    v.div(class: "split-nav") { v =>
+        // Omit page-size / unloaded counts so the subnav never misreports a 50-row page as total contacts.
+        v.nav(class: "subnav", label: "Audience sections") { v =>
+            sub_link(mut v, "/audience", "Contacts", tab == "contacts" || tab.is_empty(), 0u64)
+            sub_link(mut v, "/audience/lists", "Lists", tab == "lists", 0u64)
+            sub_link(mut v, "/audience/segments", "Segments", tab == "segments", 0u64)
+            sub_link(mut v, "/audience/topics", "Topics", tab == "topics", 0u64)
+            sub_link(mut v, "/audience/suppressions", "Suppressions", tab == "suppressions", 0u64)
+        }
+        v.div(class: "stack") { v =>
+            if tab == "lists" { draw_lists(s, mut v) }
+            else if tab == "segments" { draw_segments(s, mut v) }
+            else if tab == "topics" { draw_topics(s, mut v) }
+            else if tab == "suppressions" { draw_suppressions(s, mut v) }
+            else { draw_contacts(s, mut v) }
+        }
+    }
+}
+
+priv fn draw_contacts(s: State, mut v: web.View<Msg>) {
+    let lopts: Vec<(str, str)> = [("", "All lists")]
+    for i in 0..s.lists.len() { lopts.push((s.lists[i].id.clone(), s.lists[i].name.clone())) }
+    v.div(class: "cluster") { v =>
+        v.div(class: "ui-search") { v =>
+            v.attr("style", "width:260px")
+            ic(mut v, "search", "sm")
+            v.field("aud-search", "Search contacts", s.aud_search, kind: .Search, class: "ui-input", placeholder: "Search contacts") { move q => .AudSearch(move q) }
+            kbd(mut v, "/")
+        }
+        select_box(mut v, "aud-st", "Status", s.qa.aud_status, [
+            ("", "All statuses"), ("subscribed", "Subscribed"), ("unknown", "Unknown"),
+            ("unsubscribed", "Unsubscribed"), ("suppressed", "Suppressed"), ("risky", "Risky"),
+        ], "150px") { x => .Qa(.AudStatus(x.clone())) }
+        select_box(mut v, "aud-ls", "List", s.qa.aud_list_id, lopts, "170px") { x => .Qa(.AudList(x.clone())) }
+        if s.me.can_admin() {
+            btn(mut v, "a-bulk", "Mark as subscribed…", .Qa(.OpenBulkSubscribe("", "")))
+        }
+    }
+    if s.aud_st is .Loading && s.contacts.is_empty() {
+        table_skeleton(mut v, [("Contact", ""), ("Consent", "140px"), ("Lists", "80px"), ("Added", "130px"), ("", "44px")], 6u64, true)
+        return
+    }
+    if s.aud_st is .Failed { error_state(mut v, "Could not load contacts."); return }
+    let filtered = !s.aud_search.trim().is_empty() || !s.qa.aud_status.is_empty() || !s.qa.aud_list_id.is_empty()
+    if s.contacts.is_empty() {
+        v.div(class: "ui-table-wrap") { v =>
+            if filtered {
+                empty_state_action(mut v, "No matching contacts", "Try a different search or clear your filters.",
+                    "aud-clr", "Clear filters", .Qa(.AudClear))
+            } else {
+                empty_state(mut v, "No contacts yet", "Add a contact or paste a CSV to import.")
+            }
+        }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table ui-table--two-line") { v =>
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th") { v => v.text("Contact") }
+                v.el("th") { v => v.attr("style", "width:140px"); v.text("Consent") }
+                v.el("th") { v => v.attr("style", "width:80px"); v.text("Lists") }
+                v.el("th") { v => v.attr("style", "width:130px"); v.text("Added") }
+                v.el("th") { v => v.attr("style", "width:44px") }
+            } }
+            v.el("tbody") { v =>
+                for i in 0..s.contacts.len() {
+                    let c = s.contacts[i]
+                    let cid = c.id.clone(); let cem = c.email.clone()
+                    let href = "/audience/contacts/${url_encode(cid)}"
+                    v.el("tr", key: cid, class: "is-link") { v =>
+                        v.on_click(.Go(href.clone()))
+                        v.el("td") { v =>
+                            v.attr("data-slot", "title")
+                            v.div(class: "cell-stack") { v =>
+                                v.link(href, class: "cell-link") { v => private_addr(mut v, cem, s.privacy) }
+                                if !c.name.is_empty() { v.span(class: "cell-sub") { v => v.text(c.name) } }
+                            }
+                        }
+                        v.el("td") { v =>
+                            v.attr("data-slot", "badge")
+                            status_badge(mut v, contact_badge_status(c))
+                        }
+                        v.el("td", class: "tnum") { v => v.attr("data-slot", "value"); v.text("${c.list_count}") }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_date(c.created_at)) }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            row_menu(mut v, s.open_menu, "ct:${cid}", "Contact actions") { v =>
+                                menu_item(mut v, "ctd-${cid}", "trash", "Delete", .OpenModal(.ConfirmDelete("contact", cid.clone(), cem.clone())), true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pager_with(mut v, "aud", s.qa.aud_page, !s.qa.aud_next.is_empty(), .Qa(.AudPrev), .Qa(.AudNext))
+}
+
+priv fn draw_lists(s: State, mut v: web.View<Msg>) {
+    v.div(class: "ui-search") { v =>
+        v.attr("style", "max-width:280px")
+        ic(mut v, "search", "sm")
+        v.field("ls-search", "Search lists", s.qa.list_search, kind: .Search, class: "ui-input", placeholder: "Search lists") { move q => .Qa(.ListSearch(move q)) }
+    }
+    if s.aud_st is .Loading && s.lists.is_empty() {
+        table_skeleton(mut v, [("List", ""), ("Total", "80px"), ("Subscribed", "96px"), ("Unknown", "86px"), ("Unsub", "76px"), ("Created", "120px"), ("", "44px")], 4u64)
+        return
+    }
+    if s.lists.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No lists yet") }; return }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th") { v => v.text("List") }
+                v.el("th", class: "right") { v => v.attr("style", "width:80px"); v.text("Total") }
+                v.el("th", class: "right") { v => v.attr("style", "width:96px"); v.text("Subscribed") }
+                v.el("th", class: "right") { v => v.attr("style", "width:86px"); v.text("Unknown") }
+                v.el("th", class: "right") { v => v.attr("style", "width:76px"); v.text("Unsub") }
+                v.el("th") { v => v.attr("style", "width:120px"); v.text("Created") }
+                v.el("th") { v => v.attr("style", "width:44px") }
+            } }
+            v.el("tbody") { v =>
+                for i in 0..s.lists.len() {
+                    let l = s.lists[i]
+                    let lid = l.id.clone(); let lnm = l.name.clone()
+                    let href = "/audience/lists/${url_encode(lid)}"
+                    v.el("tr", key: lid, class: "is-link") { v =>
+                        v.on_click(.Go(href.clone()))
+                        v.el("td") { v => v.attr("data-slot", "title"); v.link(href, class: "cell-link") { v => v.text(lnm) } }
+                        v.el("td", class: "right tnum") { v => v.attr("data-slot", "meta"); v.text(fmt_u64(l.total)) }
+                        v.el("td", class: "right tnum") { v => v.attr("data-slot", "value"); v.text(fmt_u64(l.subscribed)) }
+                        v.el("td", class: "right tnum muted") { v => v.attr("data-slot", "hide"); v.text(fmt_u64(l.unknown)) }
+                        v.el("td", class: "right tnum muted") { v => v.attr("data-slot", "hide"); v.text(fmt_u64(l.unsubscribed)) }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "sub"); v.text(fmt_date(l.created_at)) }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            row_menu(mut v, s.open_menu, "ls:${lid}", "List actions") { v =>
+                                menu_item(mut v, "lse-${lid}", "pencil", "Edit", .OpenModal(.Qa(.EditList(lid.clone()))))
+                                menu_item(mut v, "lsi-${lid}", "upload", "Import CSV", .Qa(.OpenImportForList(lid.clone())))
+                                menu_item(mut v, "lsd-${lid}", "trash", "Delete", .OpenModal(.ConfirmDelete("list", lid.clone(), lnm.clone())), true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_segments(s: State, mut v: web.View<Msg>) {
+    if !s.w3.seg_preview.is_empty() { alert_box(mut v, "info", "Segment preview", s.w3.seg_preview) }
+    if s.segments.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No segments yet") }; return }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th") { v => v.text("Segment") }
+                v.el("th") { v => v.text("Rule") }
+                v.el("th") { v => v.attr("style", "width:44px") }
+            } }
+            v.el("tbody") { v =>
+                for i in 0..s.segments.len() {
+                    let sg = s.segments[i]
+                    let sid = sg.id.clone(); let snm = sg.name.clone()
+                    let href = "/audience/segments/${url_encode(sid)}"
+                    v.el("tr", key: sid, class: "is-link") { v =>
+                        v.on_click(.Go(href.clone()))
+                        v.el("td") { v => v.attr("data-slot", "title"); v.link(href, class: "cell-link") { v => v.text(snm) } }
+                        v.el("td", class: "mono muted") { v => v.attr("data-slot", "sub"); v.text(sg.summary) }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            row_menu(mut v, s.open_menu, "sg:${sid}", "Segment actions") { v =>
+                                menu_item(mut v, "sgp-${sid}", "eye", "Preview count", .W3(.PreviewSegment(sid.clone())))
+                                menu_item(mut v, "sgd-${sid}", "trash", "Delete", .OpenModal(.ConfirmDelete("segment", sid.clone(), snm.clone())), true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_topics(s: State, mut v: web.View<Msg>) {
+    v.div(class: "cluster") { v =>
+        seg_tabs(mut v, "Topic status", if s.qa.topics_archived { "archived" } else { "active" }, [
+            ("active", "Active"), ("archived", "Archived"),
+        ]) { t => .Qa(.TopicsArchived(t == "archived")) }
+    }
+    if s.topics.is_empty() {
+        v.div(class: "ui-table-wrap") { v =>
+            empty_state(mut v, if s.qa.topics_archived { "No archived topics" } else { "No topics yet" })
+        }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th") { v => v.text("Topic") }
+                v.el("th") { v => v.text("Description") }
+                v.el("th") { v => v.attr("style", "width:100px"); v.text("Default") }
+                v.el("th", class: "right") { v => v.attr("style", "width:130px"); v.text("Choices") }
+                v.el("th") { v => v.attr("style", "width:44px") }
+            } }
+            v.el("tbody") { v =>
+                for i in 0..s.topics.len() {
+                    let t = s.topics[i]
+                    let tid = t.id.clone(); let arch = t.archived
+                    let ch = if !t.has_counts { "—" }
+                        else if t.default_on { "${fmt_u64(t.opted_out)} opted out" }
+                        else { "${fmt_u64(t.opted_in)} opted in" }
+                    v.el("tr", key: tid) { v =>
+                        v.el("td") { v => v.attr("data-slot", "title"); v.text(t.name) }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "sub"); v.text(if t.description.is_empty() { "—" } else { t.description }) }
+                        v.el("td") { v => v.attr("data-slot", "badge"); badge(mut v, if arch { "Archived" } else if t.default_on { "Opt-out" } else { "Opt-in" }) }
+                        v.el("td", class: "right muted tnum") { v => v.attr("data-slot", "value"); v.text(ch) }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            row_menu(mut v, s.open_menu, "tp:${tid}", "Topic actions") { v =>
+                                if !arch { menu_item(mut v, "tpe-${tid}", "pencil", "Edit", .OpenModal(.Qa(.EditTopic(tid.clone())))) }
+                                menu_item(mut v, "tpa-${tid}", "archive", if arch { "Unarchive" } else { "Archive" }, .W3(.ToggleTopicArchive(tid.clone(), !arch)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_suppressions(s: State, mut v: web.View<Msg>) {
+    v.div(class: "cluster") { v =>
+        v.field("sp-em", "Filter by exact email", s.qa.supp_email, kind: .Email, class: "ui-input", placeholder: "Exact email…") { move x => .Qa(.SuppEmail(move x)) }
+        select_box(mut v, "sp-rs", "Reason", s.qa.supp_reason, [
+            ("", "All reasons"), ("manual", "Manual"), ("hard_bounce", "Hard bounce"),
+            ("soft_bounce", "Soft bounce"), ("complaint", "Complaint"),
+            ("email_validation", "Validation"), ("transient", "Transient"),
+        ], "160px") { x => .Qa(.SuppReason(x.clone())) }
+        btn(mut v, "sp-go", "Filter", .Qa(.SuppApply))
+        if !s.qa.supp_email.is_empty() || !s.qa.supp_reason.is_empty() {
+            btn(mut v, "sp-clr", "Clear", .Qa(.SuppClear), "ui-btn--ghost")
+        }
+    }
+    if !s.w3.lift_email.is_empty() {
+        v.div(class: "ui-card") { v =>
+            section_header(mut v, "Lift suppression · ${s.w3.lift_email}", false) { _v => }
+            v.div(class: "cluster cluster--nowrap") { v =>
+                v.field("lf-r", "Reason", s.w3.lift_reason, class: "ui-input", placeholder: "Reason (10+ chars, logged in audit)…") { move x => .W3(.LiftReason(move x)) }
+                btn(mut v, "lf-ok", "Lift", .W3(.SubmitLift), "ui-btn--primary")
+                btn(mut v, "lf-no", "Cancel", .W3(.LiftEmail("")))
+            }
+        }
+    }
+    if s.suppressions.is_empty() { v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No suppressed addresses") }; return }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v => v.el("tr") { v =>
+                v.el("th") { v => v.text("Address") }
+                v.el("th") { v => v.attr("style", "width:140px"); v.text("Reason") }
+                v.el("th") { v => v.attr("style", "width:130px"); v.text("Added") }
+                v.el("th") { v => v.attr("style", "width:44px") }
+            } }
+            v.el("tbody") { v =>
+                for i in 0..s.suppressions.len() {
+                    let sp = s.suppressions[i]
+                    let em = sp.email.clone()
+                    let can_rm = sp.removable
+                    let can_lift = !sp.removable && is_liftable_suppression(sp.reason)
+                    v.el("tr", key: em) { v =>
+                        v.el("td") { v => v.attr("data-slot", "title"); private_addr(mut v, em, s.privacy, true) }
+                        v.el("td") { v => v.attr("data-slot", "badge"); badge(mut v, fmt_label(sp.reason), "danger") }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_date(sp.created_at)) }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            if can_rm || can_lift {
+                                row_menu(mut v, s.open_menu, "sp:${em}", "Suppression actions") { v =>
+                                    if can_lift {
+                                        menu_item(mut v, "spl-${em}", "check", "Lift with reason", .W3(.LiftEmail(em.clone())))
+                                    }
+                                    if can_rm {
+                                        menu_item(mut v, "spd-${em}", "trash", "Remove", .OpenModal(.ConfirmDelete("suppression", em.clone(), em.clone())), true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pager_with(mut v, "supp", s.qa.supp_page, !s.qa.supp_next.is_empty(), .Qa(.SuppPrev), .Qa(.SuppNext))
+}

@@ -1,0 +1,125 @@
+/// Wave 2: Senders (multi-tenant child senders, pause/resume, daily limit, sender-scoped keys) and Flows.
+namespace nm.ui
+
+pub fn draw_senders(s: State, mut v: web.View<Msg>) {
+    if (s.me_st is .Ready) && !s.me.senders_on { draw_not_found(mut v); return }
+    if (s.me_st is .Ready) && !s.me.can_admin() { admin_only(mut v, "Senders"); return }
+    page_header(mut v, "Senders") { v =>
+        btn(mut v, "add-snd", "Create sender", .OpenModal(.CreateSender), "ui-btn--primary")
+    }
+    if s.senders_st is .Loading && s.senders.is_empty() {
+        table_skeleton(mut v, [("Sender", ""), ("Status", "110px"), ("Daily limit", "130px"), ("Domains", ""), ("", "44px")], 4u64, true)
+        return
+    }
+    if s.senders_st is .Failed {
+        error_state(mut v, "Could not load senders.")
+        return
+    }
+    let children: Vec<Sender> = []
+    for i in 0..s.senders.len() { if !s.senders[i].parent_id.is_empty() { children.push(s.senders[i].clone()) } }
+    if children.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No senders yet", "Create child senders to isolate customer domains and daily caps.") }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table ui-table--two-line") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Sender") }
+                    v.el("th") { v => v.attr("style", "width:110px"); v.text("Status") }
+                    v.el("th") { v => v.attr("style", "width:130px"); v.text("Daily limit") }
+                    v.el("th") { v => v.text("Domains") }
+                    v.el("th") { v => v.attr("style", "width:44px") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..children.len() {
+                    let sn = children[i]
+                    let sid = sn.id.clone()
+                    let snm = sn.name.clone()
+                    let is_root = sn.parent_id.is_empty()
+                    let paused = sn.status == "paused"
+                    v.el("tr", key: sid) { v =>
+                        v.el("td") { v =>
+                            v.attr("data-slot", "title")
+                            v.div(class: "cell-stack") { v =>
+                                v.span { v => v.text(snm) }
+                                v.span(class: "cell-sub mono") { v =>
+                                    v.text(if is_root { "Root sender" } else if !sn.client_ref.is_empty() { sn.client_ref } else { sid })
+                                }
+                            }
+                        }
+                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, sn.status) }
+                        v.el("td", class: "tnum") { v =>
+                            v.attr("data-slot", "value")
+                            match sn.daily_limit {
+                                .Some(lim) => v.text("${fmt_u64(lim)}/day"),
+                                .None => v.span(class: "muted") { v => v.text("Workspace") },
+                            }
+                        }
+                        v.el("td", class: "muted") { v =>
+                            v.attr("data-slot", "sub")
+                            v.text(if sn.domains.is_empty() { "All" } else { std.text.join(sn.domains, ", ") })
+                        }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            if !is_root {
+                                row_menu(mut v, s.open_menu, "sn:${sid}", "Sender actions") { v =>
+                                    menu_item(mut v, "snk-${sid}", "key-round", "Create sender key", .OpenModal(.CreateKey("sender:${sid}")))
+                                    menu_item(mut v, "sne-${sid}", "pencil", "Edit", .OpenModal(.EditSender(sid.clone())))
+                                    menu_item(mut v, "snp-${sid}", if paused { "play" } else { "pause" },
+                                        if paused { "Resume" } else { "Pause" },
+                                        .ToggleSenderStatus(sid.clone(), if paused { "active" } else { "paused" }))
+                                    menu_item(mut v, "snd-${sid}", "trash", "Delete", .OpenModal(.ConfirmDelete("sender", sid.clone(), snm.clone())), true)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_flows(s: State, mut v: web.View<Msg>) {
+    page_header_plain(mut v, "Flows")
+    if s.flows_st is .Loading && s.flows.is_empty() {
+        table_skeleton(mut v, [("Flow", ""), ("State", "140px"), ("Revision", "100px"), ("Updated", "150px")], 6u64)
+        return
+    }
+    if s.flows.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No flows yet") }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Flow") }
+                    v.el("th") { v => v.attr("style", "width:140px"); v.text("State") }
+                    v.el("th") { v => v.attr("style", "width:100px"); v.text("Revision") }
+                    v.el("th") { v => v.attr("style", "width:150px"); v.text("Updated") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.flows.len() {
+                    let f = s.flows[i]
+                    let href = "/flows/${url_encode(f.id)}"
+                    v.el("tr", key: f.id, class: "is-link") { v =>
+                        v.on_click(.Go(href.clone()))
+                        v.el("td") { v =>
+                            v.attr("data-slot", "title")
+                            v.div(class: "cluster cluster--xs") { v =>
+                                v.link(href, class: "cell-link") { v => v.text(f.name) }
+                                if f.has_review { badge(mut v, "Review pending", "warn") }
+                            }
+                        }
+                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, f.state) }
+                        v.el("td", class: "mono") { v => v.attr("data-slot", "value"); v.text("r${f.revision}") }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_date(f.updated_at)) }
+                    }
+                }
+            }
+        }
+    }
+}

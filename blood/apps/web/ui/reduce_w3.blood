@@ -1,0 +1,605 @@
+/// Wave 3 reducer, idempotent/If-Match HTTP helpers, and response handlers.
+namespace nm.ui
+
+pub fn next_idem(mut s: State) -> str {
+    let n = s.w3.idem_seq
+    s.w3.idem_seq += 1u64
+    "bw-${s.now_ms}-${n}"
+}
+
+pub fn api_w3_mut(mut s: State, mut c: web.Cmds<Msg>, method: web.Method, url: str, move json: str, if_match: Option<u64>, move kind: W3Req) {
+    let body: web.Body = if json.is_empty() { .None } else { .Json(move json) }
+    let req = web.Request { method, url: url.clone(), body: move body }
+        .with_header("Idempotency-Key", next_idem(mut s))
+    if if_match is .Some(ver) {
+        if ver > 0u64 { req = req.with_header("If-Match", "${ver}") }
+    }
+    send_req(mut s, mut c, move req, .W3(move kind))
+}
+
+pub fn fetch_support_list(mut s: State, mut c: web.Cmds<Msg>, feedback: bool) {
+    s.support_st = .Loading
+    s.support_err = ""
+    let ch = if feedback { "agent_feedback" } else { "chat,email" }
+    let url = "/v1/operator/support-inbox?view=${url_encode(s.w3.sup_view)}&limit=50&channel=${url_encode(ch)}"
+    if !s.w3.sup_q.trim().is_empty() {
+        url.push("&q="); url.push(url_encode(s.w3.sup_q.trim()))
+    }
+    api_get(mut s, mut c, url, .SupportInbox)
+}
+
+pub fn fetch_op_queue(mut s: State, mut c: web.Cmds<Msg>) {
+    s.op_st = .Loading
+    let url = "/v1/operator/workspaces?limit=200"
+    if !s.w3.op_step.is_empty() { url.push("&step="); url.push(url_encode(s.w3.op_step)) }
+    if !s.w3.op_q.trim().is_empty() { url.push("&q="); url.push(url_encode(s.w3.op_q.trim())) }
+    api_get(mut s, mut c, url, .OpWorkspaces)
+}
+
+priv fn parse_dollars_cents(raw: str) -> Option<u64> {
+    let s = raw.trim().replace("$", "").trim()
+    if s.is_empty() { return .None }
+    let dot = s.find(".") ?? s.len()
+    let whole_s = s[0u64..dot].clone()
+    let w_opt: Option<u64> = try std.num.parse_u64(whole_s)
+    let .Some(w) = w_opt else { return .None }
+    let frac: u64 = if dot + 1u64 < s.len() {
+        let fs = s[(dot + 1u64)..s.len()].clone()
+        let f2 = if fs.len() == 1u64 { "${fs}0" } else if fs.len() >= 2u64 { fs[0u64..2u64].clone() } else { "0" }
+        std.num.parse_u64(f2) ?? 0u64
+    } else { 0u64 }
+    .Some(w * 100u64 + frac)
+}
+
+pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        // ── Settings ──
+        .BillingTab(t) => {
+            s.w3.billing_tab = t.clone()
+            if t == "ledger" { api_get(mut s, mut c, "/v1/billing/ledger?limit=30", .W3(.Ledger)) }
+            else if t == "payments" { api_get(mut s, mut c, "/v1/billing/payments?limit=30", .W3(.Payments)) }
+        },
+        .TopUpDollars(v) => { s.w3.topup_dollars = v; c.skip_draw() },
+        .StartTopUp(mode) => {
+            let .Some(cents) = parse_dollars_cents(s.w3.topup_dollars) else {
+                s.push_toast("Enter an amount between $20 and $10,000.", true); return
+            }
+            if cents < 2000u64 || cents > 1_000_000u64 {
+                s.push_toast("Top-up must be $20 to $10,000.", true); return
+            }
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("amountCents"); w.u64(cents)
+            if mode == "link" {
+                w.end_object()
+                api_w3_mut(mut s, mut c, .Post, "/v1/billing/top-up-links", w.finish(), .None, .TopUpLink)
+            } else {
+                w.key("method"); w.str("checkout"); w.end_object()
+                api_w3_mut(mut s, mut c, .Post, "/v1/billing/top-ups", w.finish(), .None, .TopUp)
+            }
+        },
+        .ArEnabled(b) => { s.w3.ar_enabled = b },
+        .ArThreshold(v) => { s.w3.ar_threshold = v; c.skip_draw() },
+        .ArAmount(v) => { s.w3.ar_amount = v; c.skip_draw() },
+        .ArCap(v) => { s.w3.ar_cap = v; c.skip_draw() },
+        .SaveAutoRecharge => {
+            let th = parse_dollars_cents(s.w3.ar_threshold) ?? 1000u64
+            let am = parse_dollars_cents(s.w3.ar_amount) ?? 2500u64
+            let cp = parse_dollars_cents(s.w3.ar_cap) ?? 50000u64
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("enabled"); w.bool(s.w3.ar_enabled)
+            w.key("thresholdCents"); w.u64(th)
+            w.key("amountCents"); w.u64(am)
+            w.key("monthlyCapCents"); w.u64(cp)
+            w.end_object()
+            api_put_json(mut s, mut c, "/v1/billing/auto-recharge", w.finish(), .W3(.AutoRecharge))
+        },
+        .SetupCard => api_post_empty(mut s, mut c, "/v1/billing/payment-method", .W3(.SetupCard)),
+        .RemoveCard => api_delete(mut s, mut c, "/v1/billing/payment-method", .W3(.RemoveCard)),
+        .DelConfirm(v) => { s.w3.del_confirm = v; c.skip_draw() },
+        .RequestDeletion => {
+            let cf = s.w3.del_confirm.trim()
+            if cf.is_empty() { s.push_toast("Type the workspace name to confirm.", true); return }
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("confirm"); w.str(cf); w.end_object()
+            api_post_json(mut s, mut c, "/v1/workspaces/current/deletion-request", w.finish(), .W3(.DeletionMut))
+        },
+        .CancelDeletion => api_delete(mut s, mut c, "/v1/workspaces/current/deletion-request", .W3(.DeletionMut)),
+        .AwsAcct(v) => { s.w3.aws_acct_draft = v; c.skip_draw() },
+        .VerifyConnection => {
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("awsAccountId"); w.str(s.w3.aws_acct_draft.trim()); w.end_object()
+            api_post_json(mut s, mut c, "/v1/connection/verify", w.finish(), .W3(.ConnectionVerify))
+        },
+        .DisconnectConnection => api_delete(mut s, mut c, "/v1/connection", .W3(.ConnectionRemove)),
+        .ProvisionRegion(r) => api_w3_mut(mut s, mut c, .Post, "/v1/regions/${url_encode(r)}/provision", "{\"confirm\":true}", .None, .ProvisionRegion(r)),
+        .RevokeAgent(id) => {
+            s.open_menu = ""
+            api_post_empty(mut s, mut c, "/v1/agents/${url_encode(id)}/revoke", .W3(.RevokeAgent))
+        },
+        .SetAgentWs(id, ws) => {
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("workspaceId"); w.str(ws); w.end_object()
+            api_post_json(mut s, mut c, "/v1/mcp-connections/${url_encode(id)}/workspace", w.finish(), .W3(.SetAgentWs))
+        },
+        .NewWsName(v) => { s.w3.new_ws_name = v; c.skip_draw() },
+        .CreateWorkspace => {
+            let nm = s.w3.new_ws_name.trim()
+            if nm.is_empty() { return }
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("name"); w.str(nm); w.end_object()
+            api_post_json(mut s, mut c, "/v1/workspaces", w.finish(), .W3(.CreateWorkspace))
+        },
+        .SetMemberRole(id, role) => {
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("role"); w.str(role); w.end_object()
+            api_patch_json(mut s, mut c, "/v1/workspaces/current/members/${url_encode(id)}", w.finish(), .W3(.UpdateMember))
+        },
+        .RemoveMember(id) => {
+            s.open_menu = ""
+            api_delete(mut s, mut c, "/v1/workspaces/current/members/${url_encode(id)}", .W3(.RemoveMember))
+        },
+        .RevealWhSecret(id) => {
+            s.open_menu = ""
+            api_get(mut s, mut c, "/v1/webhooks/${url_encode(id)}/secret", .W3(.RevealWebhookSecret))
+        },
+        .ToggleWhPause(id, paused) => {
+            s.open_menu = ""
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("paused"); w.bool(paused); w.end_object()
+            api_patch_json(mut s, mut c, "/v1/webhooks/${url_encode(id)}", w.finish(), .W3(.ToggleWebhookPause))
+        },
+        .RetryWhDelivery(wid, did) => {
+            api_post_empty(mut s, mut c, "/v1/webhooks/${url_encode(wid)}/deliveries/${url_encode(did)}/retry", .W3(.RetryWebhookDelivery(wid)))
+        },
+
+        // ── Inbound ──
+        .ThreadReplyText(v) => { s.w3.thread_reply = v; c.skip_draw() },
+        .SendThreadReply(tid) => {
+            let txt = s.w3.thread_reply.trim()
+            if txt.is_empty() { return }
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("text"); w.str(txt); w.end_object()
+            api_w3_mut(mut s, mut c, .Post, "/v1/inbound/threads/${url_encode(tid)}/reply", w.finish(), .None, .ThreadReply(tid))
+        },
+        .MarkThreadRead(tid, read) => {
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("read"); w.bool(read); w.end_object()
+            api_patch_json(mut s, mut c, "/v1/inbound/threads/${url_encode(tid)}", w.finish(), .W3(.ThreadPatch(tid)))
+        },
+        .ArchiveThread(tid, arch) => {
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("archived"); w.bool(arch); w.end_object()
+            api_patch_json(mut s, mut c, "/v1/inbound/threads/${url_encode(tid)}", w.finish(), .W3(.ThreadPatch(tid)))
+        },
+        .RedeliverMsg(mid) => api_post_empty(mut s, mut c, "/v1/inbound/messages/${url_encode(mid)}/redeliver", .W3(.RedeliverMsg)),
+        .UseRecipe(rid) => {
+            s.draft = FormDraft {}
+            let qm = QaModal.UseRecipe(rid)
+            init_qa_modal(mut s, qm)
+            s.modal = .Qa(move qm)
+        },
+        .RuleNewKey(v) => { s.w3.rule_new_key = v; c.skip_draw() },
+        .CreateNewRule => {
+            let k = std.text.ascii_lower_str(s.w3.rule_new_key.trim())
+            if !is_valid_rule_key(k) { s.push_toast("Use lowercase letters, digits, and hyphens (starting with a letter or digit).", true); return }
+            let starter = "export default function route(email, ctx) {\n  // Inspect email.subject, email.from.address, email.text\n}\n"
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("key"); w.str(k); w.key("source"); w.str(starter); w.end_object()
+            api_put_json(mut s, mut c, "/v1/rules/scripts/${url_encode(k)}", w.finish(), .Qa(.CreateRuleScript(k)))
+        },
+        .CheckRule(key) => {
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("key"); w.str(key); w.key("source"); w.str(s.rule_source); w.end_object()
+            api_post_json(mut s, mut c, "/v1/rules/check", w.finish(), .W3(.CheckRule))
+        },
+        .TestRule(key) => {
+            let mid = s.w3.trace_msg_id.trim()
+            if mid.is_empty() { s.push_toast("Enter a stored message ID (msg_…) to dry-run.", true); return }
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("messageId"); w.str(mid)
+            let draft_cfg = build_draft_rule_config(s.qa.rule_config_raw, key, s.rule_source)
+            if !draft_cfg.is_empty() { let _ = w_raw(mut w, "config", draft_cfg) }
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/rules/test", w.finish(), .W3(.TestRule))
+        },
+        .RestoreRule(ver, key) => {
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("version"); w.u64(ver); w.end_object()
+            api_post_json(mut s, mut c, "/v1/rules/restore", w.finish(), .W3(.RestoreRule(key)))
+        },
+        .ToggleRule(key, en) => {
+            s.open_menu = ""
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("enabled"); w.bool(en); w.end_object()
+            api_patch_json(mut s, mut c, "/v1/rules/scripts/${url_encode(key)}", w.finish(), .W3(.ToggleRule))
+        },
+        .DeleteRule(key) => {
+            s.open_menu = ""
+            api_delete(mut s, mut c, "/v1/rules/scripts/${url_encode(key)}", .W3(.DeleteRule))
+        },
+        .TestEndpoint(nm) => { s.open_menu = ""; api_post_empty(mut s, mut c, "/v1/endpoints/${url_encode(nm)}/test", .W3(.TestEndpoint)) },
+        .VerifyEndpoint(nm) => { s.open_menu = ""; api_post_empty(mut s, mut c, "/v1/endpoints/${url_encode(nm)}/verification", .W3(.VerifyEndpoint)) },
+        .ToggleRoute(id, en) => {
+            s.open_menu = ""
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("enabled"); w.bool(en); w.end_object()
+            api_patch_json(mut s, mut c, "/v1/routing/routes/${url_encode(id)}", w.finish(), .W3(.ToggleRoute))
+        },
+        .TraceMsgId(v) => { s.w3.trace_msg_id = v; c.skip_draw() },
+        .TraceTo(v) => { s.w3.trace_to = v; c.skip_draw() },
+        .RunTrace => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if s.qa.trace_mode == "env" {
+                let to = s.w3.trace_to.trim()
+                if !to.contains("@") { s.push_toast("Enter a recipient email address.", true); return }
+                w.key("envelope"); w.begin_object()
+                w.key("to"); w.begin_array(); w.str(to); w.end_array()
+                w.end_object()
+            } else {
+                let mid = s.w3.trace_msg_id.trim()
+                if mid.is_empty() { s.push_toast("Enter an inbound message ID (msg_…).", true); return }
+                w.key("messageId"); w.str(mid)
+            }
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/routing/test", w.finish(), .W3(.RoutingTrace))
+        },
+        .InbWhAction(id, act) => {
+            s.open_menu = ""
+            if act == "secret" { api_get(mut s, mut c, "/v1/inbound/webhooks/${url_encode(id)}/secret", .W3(.InbWhSecret)) }
+            else if act == "rotate" { api_post_empty(mut s, mut c, "/v1/inbound/webhooks/${url_encode(id)}/rotate-secret", .W3(.InbWhRotate)) }
+            else if act == "test" { api_post_empty(mut s, mut c, "/v1/inbound/webhooks/${url_encode(id)}/test", .W3(.InbWhTest)) }
+            else if act == "delete" { api_delete(mut s, mut c, "/v1/inbound/webhooks/${url_encode(id)}", .W3(.InbWhDelete)) }
+        },
+        .InbWhRetry(wid, did) => {
+            api_post_empty(mut s, mut c, "/v1/inbound/webhooks/${url_encode(wid)}/deliveries/${url_encode(did)}/retry", .W3(.InbWhRetry(wid)))
+        },
+
+        // ── Audience ──
+        .ContactName(v) => { s.w3.contact_name_draft = v; c.skip_draw() },
+        .SaveContactName(id) => {
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("name"); w.str(s.w3.contact_name_draft.trim()); w.end_object()
+            api_patch_json(mut s, mut c, "/v1/contacts/${url_encode(id)}", w.finish(), .W3(.UpdateContact))
+        },
+        .ContactListPick(v) => { s.w3.contact_list_pick = v },
+        .AddContactToList(cid) => {
+            let lid = if !s.w3.contact_list_pick.is_empty() { s.w3.contact_list_pick.clone() }
+                else if !s.lists.is_empty() { s.lists[0].id.clone() } else { "" }
+            if lid.is_empty() { return }
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("contactIds"); w.begin_array(); w.str(cid); w.end_array(); w.end_object()
+            api_post_json(mut s, mut c, "/v1/lists/${url_encode(lid)}/members", w.finish(), .W3(.AddListMember(lid)))
+        },
+        .SetTopicConsent(cid, tid, st) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("status"); w.str(st)
+            w.key("topicId"); w.str(tid)
+            w.key("source"); w.str("dashboard")
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/contacts/${url_encode(cid)}/consent", w.finish(), .UpdateConsent(cid))
+        },
+        .RemoveListMember(lid, cid) => {
+            api_delete(mut s, mut c, "/v1/lists/${url_encode(lid)}/members/${url_encode(cid)}", .W3(.RemoveListMember(lid)))
+        },
+        .SegName(v) => { s.w3.seg_name = v; c.skip_draw() },
+        .SegField(v) => { s.w3.seg_field = v },
+        .SegOp(v) => { s.w3.seg_op = v },
+        .SegVal(v) => { s.w3.seg_val = v; c.skip_draw() },
+        .SaveSegment(id) => {
+            let nm = s.w3.seg_name.trim()
+            if nm.is_empty() { s.qa.seg_err = "Enter a segment name."; return }
+            s.qa.seg_err = ""
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("name"); w.str(nm)
+            if s.qa.seg_dirty {
+                let rule_json = if s.qa.seg_mode == "simple" && !s.qa.seg_conds.is_empty() {
+                    build_simple_seg_json(s.qa.seg_join, s.qa.seg_conds)
+                } else {
+                    s.qa.seg_rule_raw.trim()
+                }
+                if !w_raw(mut w, "rule", rule_json) {
+                    s.qa.seg_err = "Rule JSON is not valid JSON."
+                    return
+                }
+            } else if !s.qa.seg_rule_orig.is_empty() {
+                let _ = w_raw(mut w, "rule", s.qa.seg_rule_orig)
+            }
+            w.end_object()
+            api_patch_json(mut s, mut c, "/v1/segments/${url_encode(id)}", w.finish(), .W3(.UpdateSegment))
+        },
+        .PreviewSegment(id) => {
+            s.open_menu = ""
+            api_post_json(mut s, mut c, "/v1/segments/${url_encode(id)}/preview", "{}", .W3(.SegmentPreview))
+        },
+        .ToggleTopicArchive(id, arch) => {
+            s.open_menu = ""
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("archived"); w.bool(arch); w.end_object()
+            api_patch_json(mut s, mut c, "/v1/topics/${url_encode(id)}", w.finish(), .W3(.ToggleTopicArchive))
+        },
+        .LiftEmail(em) => { s.open_menu = ""; s.w3.lift_email = em; s.w3.lift_reason = "" },
+        .LiftReason(r) => { s.w3.lift_reason = r; c.skip_draw() },
+        .SubmitLift => {
+            let r = s.w3.lift_reason.trim()
+            if r.len() < 10u64 { s.push_toast("Enter a reason of at least 10 characters.", true); return }
+            let em = s.w3.lift_email.clone()
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("reason"); w.str(r); w.end_object()
+            api_post_json(mut s, mut c, "/v1/suppressions/${url_encode(em)}/lift", w.finish(), .W3(.LiftSuppression))
+        },
+        .BatchLines(v) => { s.w3.batch_lines = v; c.skip_draw() },
+        .SubmitBatch => {
+            let lines = s.w3.batch_lines.lines()
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("contacts"); w.begin_array()
+            let n: u64 = 0u64
+            for i in 0..lines.len() {
+                let ln = lines[i].trim()
+                if !ln.contains("@") { continue }
+                let parts = ln.split(",")
+                w.begin_object()
+                w.key("email"); w.str(parts[0].trim())
+                if parts.len() > 1u64 && !parts[1].trim().is_empty() { w.key("name"); w.str(parts[1].trim()) }
+                w.end_object()
+                n += 1u64
+            }
+            w.end_array(); w.end_object()
+            if n == 0u64 { s.push_toast("Enter at least one email address.", true); return }
+            api_post_json(mut s, mut c, "/v1/contacts/batch", w.finish(), .W3(.BatchContacts))
+        },
+
+        // ── Campaigns & Templates ──
+        .CampFromName(v) => { s.w3.camp_from_name = v; c.skip_draw() },
+        .CampPreviewText(v) => { s.w3.camp_preview_text = v; c.skip_draw() },
+        .CampList(v) => { s.w3.camp_list_id = v },
+        .CampSeg(v) => { s.w3.camp_seg_id = v },
+        .CampTopic(v) => { s.w3.camp_topic_id = v },
+        .InsertBlock(kind) => {
+            if kind == "var" {
+                let cur = s.draft.d.clone()
+                let end = cur.len()
+                while end > 0u64 {
+                    let b = cur.byte(end - 1u64)
+                    if b == ' ' || b == '\n' || b == '\r' || b == '\t' { end -= 1u64 } else { break }
+                }
+                if end >= 4u64 && cur.byte(end - 4u64) == '<' && cur.byte(end - 3u64) == '/' && cur.byte(end - 2u64) == 'p' && cur.byte(end - 1u64) == '>' {
+                    let cut = end - 4u64
+                    let prev = if cut > 0u64 { cur.byte(cut - 1u64) } else { '>' }
+                    let sep = if prev == '>' || prev == ' ' || prev == '\n' || prev == '\t' { "" } else { " " }
+                    let out = cur[0u64..cut].clone()
+                    out.push(sep)
+                    out.push("{{name}}")
+                    out.push(cur[cut..cur.len()])
+                    s.draft.d = out
+                } else if end == 0u64 {
+                    s.draft.d = "<p>{{name}}</p>\n"
+                } else {
+                    s.draft.d.push("\n<p>{{name}}</p>\n")
+                }
+            } else {
+                let snip = if kind == "h2" { "\n<h2>Section heading</h2>\n" }
+                    else if kind == "p" { "\n<p>Write a paragraph here.</p>\n" }
+                    else if kind == "btn" { "\n<a data-button href=\"https://example.com\">Open link</a>\n" }
+                    else if kind == "hr" { "\n<hr>\n" }
+                    else if kind == "note" { "\n<blockquote><p>Note text</p></blockquote>\n" }
+                    else { "\n<p>{{name}}</p>\n" }
+                s.draft.d.push(snip)
+            }
+        },
+        .CampPace(v) => { s.w3.camp_pace_per_day = v; c.skip_draw() },
+        .CampAutoPause(b) => { s.w3.camp_pace_autopause = b },
+        .SavePacing(id) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            let ps = s.w3.camp_pace_per_day.trim()
+            w.key("perDay")
+            if ps.is_empty() { w.null() } else { w.u64(std.num.parse_u64(ps) ?? 1000u64) }
+            w.key("autoPause"); w.bool(s.w3.camp_pace_autopause)
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/campaigns/${url_encode(id)}/pacing", w.finish(), .W3(.CampPacing(id)))
+        },
+        .CampTestTo(v) => { s.w3.camp_test_to = v; c.skip_draw() },
+        .CampSchedAt(v) => { s.w3.camp_sched_at = v; c.skip_draw() },
+        .CampConfirmSend(b) => { s.w3.camp_confirm_send = b },
+        .SendCampaignNow(id) => {
+            s.w3.camp_confirm_send = false
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("revision"); w.u64(s.camp_detail.revision); w.end_object()
+            api_post_json(mut s, mut c, "/v1/campaigns/${url_encode(id)}/send", w.finish(), .CampaignAction("send"))
+        },
+        .DeleteCampaign(id) => {
+            s.open_menu = ""
+            api_delete(mut s, mut c, "/v1/campaigns/${url_encode(id)}", .W3(.CampDelete))
+        },
+        .TplTab(t) => { s.w3.tpl_tab = t },
+        .TplField(k, v) => {
+            if k == "name" { s.w3.tpl_detail.name = v }
+            else if k == "desc" { s.w3.tpl_detail.description = v }
+            else if k == "subj" { s.w3.tpl_detail.subject = v }
+            else if k == "prev" { s.w3.tpl_detail.preview_text = v }
+            else if k == "from" { s.w3.tpl_detail.from_name = v }
+            else if k == "html" { s.w3.tpl_detail.html = v }
+            c.skip_draw()
+        },
+        .SaveTemplate(id) => {
+            let t = s.w3.tpl_detail
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("revision"); w.u64(t.revision)
+            w.key("draft"); w.begin_object()
+            w.key("name"); w.str(t.name.trim())
+            w.key("description"); w.str(t.description.trim())
+            w.key("subject"); w.str(t.subject)
+            if !t.preview_text.is_empty() { w.key("previewText"); w.str(t.preview_text) }
+            if !t.from_name.is_empty() { w.key("fromName"); w.str(t.from_name) }
+            let rts = split_csv_list(s.qa.tpl_reply_to)
+            w.key("replyTo"); w.begin_array()
+            for i in 0..rts.len() { w.str(rts[i]) }
+            w.end_array()
+            if !t.attachments_raw.is_empty() { let _ = w_raw(mut w, "attachments", t.attachments_raw) }
+            if !t.unsub_url.is_empty() { w.key("unsubscribePageUrl"); w.str(t.unsub_url) }
+            w.key("html"); w.str(t.html)
+            w.end_object(); w.end_object()
+            api_patch_json(mut s, mut c, "/v1/templates/${url_encode(id)}", w.finish(), .W3(.TplSave(id)))
+        },
+        .ArchiveTemplate(id) => {
+            s.open_menu = ""
+            api_patch_json(mut s, mut c, "/v1/templates/${url_encode(id)}/archive", "{\"archived\":true}", .W3(.TplArchive))
+        },
+
+        // ── Flows ──
+        .FlowTab(t) => { s.w3.flow_tab = t },
+        .ValidateFlow => {
+            let body = "{\"definition\":${s.w3.flow.def_raw}}"
+            api_post_json(mut s, mut c, "/v1/flows/validate", body, .W3(.FlowValidate))
+        },
+        .PauseFlow(id) => { if s.me.can_admin() { api_post_empty(mut s, mut c, "/v1/flows/${url_encode(id)}/pause", .W3(.FlowPause(id))) } },
+        .InspectEnrollment(fid, eid) => {
+            s.w3.flow_trace_id = eid.clone()
+            api_get(mut s, mut c, "/v1/flows/${url_encode(fid)}/enrollments/${url_encode(eid)}", .W3(.FlowEnrollment(eid)))
+        },
+        .PreviewFlowEmail(fid, rid, node) => {
+            s.w3.flow_email_node = node.clone()
+            api_get(mut s, mut c, "/v1/flows/${url_encode(fid)}/approvals/${url_encode(rid)}/emails/${url_encode(node)}", .W3(.FlowReviewEmail(node)))
+        },
+        .ConfirmFlowReview(fid, rid) => {
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("digest"); w.str(s.w3.flow_review.digest); w.end_object()
+            api_post_json(mut s, mut c, "/v1/flows/${url_encode(fid)}/approvals/${url_encode(rid)}/confirm", w.finish(), .W3(.FlowConfirm(fid)))
+        },
+
+        // ── Support inbox ──
+        .SupView(vw) => {
+            s.w3.sup_view = vw
+            let fb = s.raw_url.starts_with("/operator/feedback")
+            let base = if fb { "/operator/feedback" } else { "/support" }
+            replace_url(mut s, mut c, if s.w3.sup_view == "needs_you" { base } else { "${base}?view=${url_encode(s.w3.sup_view)}" })
+            fetch_support_list(mut s, mut c, fb)
+        },
+        .SupQuery(q) => {
+            s.w3.sup_q = q
+            let fb = s.raw_url.starts_with("/operator/feedback")
+            fetch_support_list(mut s, mut c, fb)
+        },
+        .SupReplyText(v) => { s.w3.sup_reply = v; c.skip_draw() },
+        .SupNoteMode(b) => { s.w3.sup_note_mode = b },
+        .SupSend(id) => {
+            let txt = s.w3.sup_reply.trim()
+            if txt.is_empty() { return }
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("text"); w.str(txt); w.end_object()
+            let force_note = s.w3.sup_detail.channel == "agent_feedback" || s.w3.sup_detail.status == "closed"
+            let seg = if s.w3.sup_note_mode || force_note { "notes" } else { "replies" }
+            api_w3_mut(mut s, mut c, .Post, "/v1/operator/support-inbox/${url_encode(id)}/${seg}", w.finish(), .None, .SupMut(id))
+        },
+        .SupAct(id, act) => {
+            let base = "/v1/operator/support-inbox/${url_encode(id)}"
+            if act == "done" {
+                let w = std.json.Writer.new()
+                w.begin_object(); w.key("ticketId")
+                if s.w3.sup_detail.ticket_id.is_empty() || !s.w3.sup_detail.ticket_resolved_at.is_empty() { w.null() } else { w.str(s.w3.sup_detail.ticket_id) }
+                w.end_object()
+                api_w3_mut(mut s, mut c, .Post, "${base}/done", w.finish(), .None, .SupMut(id))
+            } else if act == "undo_done" {
+                api_w3_mut(mut s, mut c, .Delete, "${base}/done", "", .None, .SupMut(id))
+            } else if act == "read" || act == "unread" {
+                let body = if act == "read" { "{\"read\":true}" } else { "{\"read\":false}" }
+                api_put_json(mut s, mut c, "${base}/read", body, .W3(.SupMut(id)))
+            } else {
+                api_w3_mut(mut s, mut c, .Post, "${base}/${act}", "", .None, .SupMut(id))
+            }
+        },
+        .SupDraft(cid, mid, send) => {
+            let verb = if send { "send" } else { "discard" }
+            let body = if send { "{}" } else { "" }
+            api_w3_mut(mut s, mut c, .Post, "/v1/operator/support-inbox/${url_encode(cid)}/drafts/${url_encode(mid)}/${verb}", body, .None, .SupMut(cid))
+        },
+
+        // ── Operator & Glass ──
+        .OpQuery(q) => { s.w3.op_q = q; fetch_op_queue(mut s, mut c) },
+        .OpStep(st) => { s.w3.op_step = st; fetch_op_queue(mut s, mut c) },
+        .OpSignupLimit(v) => { s.w3.op_signup_limit_draft = v; c.skip_draw() },
+        .OpSaveSignups => {
+            let lim = std.num.parse_u64(s.w3.op_signup_limit_draft.trim()) ?? s.w3.op_signups.limit
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("limit"); w.u64(lim); w.key("raise"); w.str("hold"); w.end_object()
+            api_w3_mut(mut s, mut c, .Put, "/v1/operator/signups", w.finish(), .None, .OpSetSignups)
+        },
+        .OpAbuseReview(aid, act) => {
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("action"); w.str(act); w.end_object()
+            api_post_json(mut s, mut c, "/v1/operator/abuse/alerts/${url_encode(aid)}/review", w.finish(), .W3(.OpAbuseReview))
+        },
+        .OpReason(v) => { s.w3.op_reason = v; c.skip_draw() },
+        .OpDaily(v) => { s.w3.op_daily_draft = v; c.skip_draw() },
+        .OpDomLimit(v) => { s.w3.op_dom_limit_draft = v; c.skip_draw() },
+        .OpTopicLimit(v) => { s.w3.op_topic_limit_draft = v; c.skip_draw() },
+        .OpWsAct(wid, act) => run_op_ws_act(mut s, mut c, wid, act),
+        .OpReleaseCamp(wid, cid) => {
+            let r = s.w3.op_reason.trim()
+            if r.len() < 10u64 { s.push_toast("Enter an audit reason (10+ characters).", true); return }
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("reason"); w.str(r); w.end_object()
+            api_w3_mut(mut s, mut c, .Post, "/v1/operator/campaigns/${url_encode(cid)}/release", w.finish(), .None, .OpWsMut(wid.clone()))
+        },
+        .GlassTab(t) => {
+            s.w3.glass_tab = t.clone()
+            if t == "deliverability" {
+                s.qa.deliv_st = .Loading
+                api_get(mut s, mut c, "/v1/operator/glass/deliverability?window=${url_encode(s.qa.deliv_win)}", .W3(.GlassDeliv))
+            }
+        },
+    }
+}
+
+priv fn run_op_ws_act(mut s: State, mut c: web.Cmds<Msg>, wid: str, act: str) {
+    let r = s.w3.op_reason.trim()
+    if r.len() < 10u64 {
+        s.push_toast("Enter an audit reason of at least 10 characters first.", true)
+        return
+    }
+    let base = "/v1/operator/workspaces/${url_encode(wid)}"
+    let ver: Option<u64> = if s.w3.op_ws.version > 0u64 { .Some(s.w3.op_ws.version) } else { .None }
+    let w = std.json.Writer.new()
+    w.begin_object(); w.key("reason"); w.str(r)
+    if act == "pause" {
+        w.end_object(); api_w3_mut(mut s, mut c, .Post, "${base}/pause", w.finish(), ver, .OpWsMut(wid.clone()))
+    } else if act == "resume50" || act == "resume100" {
+        w.key("restore"); w.u64(if act == "resume50" { 50u64 } else { 100u64 }); w.end_object()
+        api_w3_mut(mut s, mut c, .Post, "${base}/resume", w.finish(), ver, .OpWsMut(wid.clone()))
+    } else if act == "hold_mkt" || act == "rel_mkt" {
+        w.key("held"); w.bool(act == "hold_mkt"); w.end_object()
+        api_w3_mut(mut s, mut c, .Put, "${base}/marketing", w.finish(), ver, .OpWsMut(wid.clone()))
+    } else if act == "daily" {
+        let ds = s.w3.op_daily_draft.trim()
+        w.key("daily"); if ds.is_empty() { w.null() } else { w.u64(std.num.parse_u64(ds) ?? 500u64) }
+        w.key("expiresAt"); w.null(); w.end_object()
+        api_w3_mut(mut s, mut c, .Put, "${base}/limit", w.finish(), ver, .OpWsMut(wid.clone()))
+    } else if act == "dom_limit" {
+        let ds = s.w3.op_dom_limit_draft.trim()
+        w.key("limit"); if ds.is_empty() { w.null() } else { w.u64(std.num.parse_u64(ds) ?? 100u64) }
+        w.end_object()
+        api_w3_mut(mut s, mut c, .Put, "${base}/domain-limit", w.finish(), .None, .OpWsMut(wid.clone()))
+    } else if act == "topic_limit" {
+        let ds = s.w3.op_topic_limit_draft.trim()
+        w.key("limit"); if ds.is_empty() { w.null() } else { w.u64(std.num.parse_u64(ds) ?? 100u64) }
+        w.end_object()
+        api_w3_mut(mut s, mut c, .Put, "${base}/topic-limit", w.finish(), .None, .OpWsMut(wid.clone()))
+    } else if act == "relay_on" || act == "relay_off" {
+        w.key("enabled"); w.bool(act == "relay_on"); w.end_object()
+        api_w3_mut(mut s, mut c, .Put, "${base}/relay-replies", w.finish(), .None, .OpWsMut(wid.clone()))
+    } else if act == "mx_on" || act == "mx_off" {
+        w.key("enabled"); w.bool(act == "mx_on"); w.end_object()
+        api_w3_mut(mut s, mut c, .Put, "${base}/own-mx", w.finish(), .None, .OpWsMut(wid.clone()))
+    } else if act == "lift_growth" {
+        w.end_object(); api_w3_mut(mut s, mut c, .Post, "${base}/growth/lift", w.finish(), ver, .OpWsMut(wid.clone()))
+    } else if act == "free_on" || act == "free_off" {
+        w.key("free"); w.bool(act == "free_on"); w.end_object()
+        api_w3_mut(mut s, mut c, .Put, "/v1/operator/billing/${url_encode(wid)}/free", w.finish(), .None, .OpWsMut(wid.clone()))
+    }
+}
+

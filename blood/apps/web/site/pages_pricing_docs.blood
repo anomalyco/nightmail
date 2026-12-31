@@ -1,0 +1,393 @@
+/// Tier 0 vendor pricing (`/pricing/<vendor>`), alternatives (`/alternatives/<vendor>`),
+/// and use-case pages (`/email-for-ai-agents`, `/cheapest-email-api`, `/free-email-api`),
+/// plus `llms-site.txt` and `llms-full.txt` (matching `api/src/docs/site-index.ts` and `app/price-pages.ts`).
+namespace nm.site
+
+priv struct DocRun {
+    pub text: str
+    pub href: str
+    pub ours: bool
+}
+
+priv struct DocRow {
+    pub mark: bool
+    pub cells: Vec<Vec<DocRun>>
+}
+
+priv struct DocBlock {
+    pub kind: str // "table" | "list" | "p"
+    pub head: Vec<str>
+    pub numeric: Vec<bool>
+    pub method: str
+    pub rows: Vec<DocRow>
+    pub items: Vec<str>
+    pub text: str
+}
+
+priv struct DocSection {
+    pub id: str
+    pub title: str
+    pub quiet: bool
+    pub blocks: Vec<DocBlock>
+}
+
+priv struct PriceDoc {
+    pub path: str
+    pub title: str
+    pub search_title: str
+    pub desc: str
+    pub modified: str
+    pub llms: str
+    pub h1_1: Vec<DocRun>
+    pub h1_2: Vec<DocRun>
+    pub caption: str
+    pub crumbs: Vec<Crumb>
+    pub sections: Vec<DocSection>
+    pub sources: Vec<SourceRef>
+    pub related: Vec<RelLink>
+    pub markdown: str
+}
+
+priv struct PriceDocsBundle {
+    pub start: str
+    pub hub_llms: str
+    pub docs: Vec<PriceDoc>
+}
+
+priv fn parse_doc_runs_arr(arr: std.json.Cursor) -> Vec<DocRun> {
+    let out: Vec<DocRun> = []
+    let cur = arr
+    while true {
+        let .Some(el) = (cur.next_elem() ?? .None) else { break }
+        out.push(DocRun {
+            text: s_of(el, "text"),
+            href: s_of(el, "href"),
+            ours: b_of(el, "ours"),
+        })
+    }
+    out
+}
+
+priv fn parse_doc_runs(c: std.json.Cursor, k: str) -> Vec<DocRun> {
+    let .Some(arr) = (c.opt_field(k) ?? .None) else { return [] }
+    parse_doc_runs_arr(arr)
+}
+
+priv fn parse_bools(c: std.json.Cursor, k: str) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let .Some(arr) = (c.opt_field(k) ?? .None) else { return out }
+    let cur = arr
+    while true {
+        let .Some(el) = (cur.next_elem() ?? .None) else { break }
+        out.push(el.as_bool() ?? false)
+    }
+    out
+}
+
+priv fn parse_doc_rows(c: std.json.Cursor) -> Vec<DocRow> {
+    let out: Vec<DocRow> = []
+    let .Some(arr) = (c.opt_field("rows") ?? .None) else { return out }
+    let cur = arr
+    while true {
+        let .Some(el) = (cur.next_elem() ?? .None) else { break }
+        let cells: Vec<Vec<DocRun>> = []
+        if (el.opt_field("cells") ?? .None) is .Some(ca) {
+            let cc = ca
+            while true {
+                let .Some(ce) = (cc.next_elem() ?? .None) else { break }
+                cells.push(parse_doc_runs_arr(ce))
+            }
+        }
+        out.push(DocRow { mark: b_of(el, "mark"), cells: move cells })
+    }
+    out
+}
+
+priv fn parse_doc_sections(c: std.json.Cursor) -> Vec<DocSection> {
+    let out: Vec<DocSection> = []
+    let .Some(arr) = (c.opt_field("sections") ?? .None) else { return out }
+    let cur = arr
+    while true {
+        let .Some(el) = (cur.next_elem() ?? .None) else { break }
+        let blocks: Vec<DocBlock> = []
+        if (el.opt_field("blocks") ?? .None) is .Some(ba) {
+            let bc = ba
+            while true {
+                let .Some(be) = (bc.next_elem() ?? .None) else { break }
+                blocks.push(DocBlock {
+                    kind: s_of(be, "kind"),
+                    head: strs_of(be, "head"),
+                    numeric: parse_bools(be, "numeric"),
+                    method: s_of(be, "method"),
+                    rows: parse_doc_rows(be),
+                    items: strs_of(be, "items"),
+                    text: s_of(be, "text"),
+                })
+            }
+        }
+        out.push(DocSection {
+            id: s_of(el, "id"),
+            title: s_of(el, "title"),
+            quiet: b_of(el, "quiet"),
+            blocks: move blocks,
+        })
+    }
+    out
+}
+
+priv fn parse_price_docs(bytes: [u8]) -> PriceDocsBundle {
+    let c = std.json.Cursor.new(bytes)
+    let docs: Vec<PriceDoc> = []
+    if (c.opt_field("docs") ?? .None) is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let crumbs: Vec<Crumb> = []
+            if (el.opt_field("crumbs") ?? .None) is .Some(ca) {
+                let cc = ca
+                while true {
+                    let .Some(ce) = (cc.next_elem() ?? .None) else { break }
+                    crumbs.push(Crumb { name: s_of(ce, "name"), path: s_of(ce, "path") })
+                }
+            }
+            let rel: Vec<RelLink> = []
+            if (el.opt_field("related") ?? .None) is .Some(ra) {
+                let rc = ra
+                while true {
+                    let .Some(re) = (rc.next_elem() ?? .None) else { break }
+                    rel.push(RelLink { title: s_of(re, "title"), path: s_of(re, "path") })
+                }
+            }
+            docs.push(PriceDoc {
+                path: s_of(el, "path"),
+                title: s_of(el, "title"),
+                search_title: s_of(el, "searchTitle"),
+                desc: s_of(el, "description"),
+                modified: s_of(el, "modified"),
+                llms: s_of(el, "llms"),
+                h1_1: parse_doc_runs(el, "h1Line1"),
+                h1_2: parse_doc_runs(el, "h1Line2"),
+                caption: s_of(el, "caption"),
+                crumbs: move crumbs,
+                sections: parse_doc_sections(el),
+                sources: parse_sources(el, "sources"),
+                related: move rel,
+                markdown: s_of(el, "markdown"),
+            })
+        }
+    }
+    PriceDocsBundle {
+        start: s_of(c, "start"),
+        hub_llms: s_of(c, "hubLlms"),
+        docs: move docs,
+    }
+}
+
+priv fn draw_doc_runs(mut v: web.View<()>, runs: [DocRun]) {
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.href.is_empty() {
+            if r.ours { v.span(class: "fw-med") { v => v.text(r.text) } }
+            else { v.text(r.text) }
+        } else {
+            v.link(r.href, class: "link-u") { v =>
+                if !r.href.starts_with("/") {
+                    v.attr("target", "_blank")
+                    v.attr("rel", "noopener noreferrer")
+                }
+                v.text(r.text)
+            }
+        }
+    }
+}
+
+priv fn add_price_doc_page(
+    mut site: web.build.Site,
+    css_url: str,
+    origin: str,
+    d: PriceDoc,
+    trademarks: str,
+    mut sitemap: Vec<SitemapEntry>,
+) -> str {
+    let path = d.path.clone()
+    let md_path = "${path}.md"
+    let meta = PageMeta {
+        title: d.search_title.clone(),
+        desc: d.desc.clone(),
+        canonical: abs_url(origin, path),
+        md_path: md_path.clone(),
+        md_title: "${d.title}, in Markdown",
+        json_ld: ld_webpage(LdPageSpec {
+            path: path.clone(),
+            title: d.search_title.clone(),
+            desc: d.desc.clone(),
+            modified: d.modified.clone(),
+            include_app: true,
+        }, d.crumbs, origin),
+    }
+    let h = pub_head(meta, css_url, origin)
+    let active = if path.starts_with("/pricing/") { "pricing" } else { "compare" }
+    let back_href = if path.starts_with("/pricing/") { "/pricing" } else { "/compare" }
+    let back_lbl = if path.starts_with("/pricing/") { "← Pricing" } else { "← Compare" }
+    site.add_page("${path}.html", h) { v =>
+        pub_chrome(mut v, active, true) { v =>
+            v.div(class: "stack stack--xl") { v =>
+                v.section(class: "stack stack--xs") { v =>
+                    v.link(back_href, class: "ui-back") { v => v.text(back_lbl) }
+                    v.h1(class: "pub-verdict") { v =>
+                        v.span(class: "pub-verdict__line") { v => draw_doc_runs(mut v, d.h1_1) }
+                        if !d.h1_2.is_empty() {
+                            v.span(class: "pub-verdict__line pub-verdict__line--muted") { v =>
+                                v.text(" ")
+                                draw_doc_runs(mut v, d.h1_2)
+                            }
+                        }
+                    }
+                    if !d.caption.is_empty() { v.p(class: "pub-caption") { v => v.text(d.caption) } }
+                }
+                for si in 0..d.sections.len() {
+                    let sec = d.sections[si]
+                    v.section(id: sec.id, class: "stack stack--sm") { v =>
+                        if !sec.title.is_empty() {
+                            v.h2(class: if sec.quiet { "sr-only" } else { "ui-section-header__title" }) { v => v.text(sec.title) }
+                        }
+                        for bi in 0..sec.blocks.len() {
+                            let b = sec.blocks[bi]
+                            if b.kind == "table" {
+                                v.div(class: "ui-table-wrap") { v =>
+                                    v.el("table", class: "ui-table pub-table") { v =>
+                                        v.el("thead") { v => v.el("tr") { v =>
+                                            for hi in 0..b.head.len() {
+                                                let num = hi < b.numeric.len() && b.numeric[hi]
+                                                v.el("th", class: if num { "right" } else { "" }) { v =>
+                                                    v.attr("scope", "col")
+                                                    v.text(b.head[hi])
+                                                }
+                                            }
+                                        } }
+                                        v.el("tbody") { v =>
+                                            for ri in 0..b.rows.len() {
+                                                let rw = b.rows[ri]
+                                                v.el("tr") { v =>
+                                                    if rw.mark { v.attr("data-mark", "") }
+                                                    for ci in 0..rw.cells.len() {
+                                                        let num = ci < b.numeric.len() && b.numeric[ci]
+                                                        let cls = if num { "right tnum" } else if ci > 0u64 { "muted cell-wrap" } else { "tnum" }
+                                                        v.el("td", class: cls) { v => draw_doc_runs(mut v, rw.cells[ci]) }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                draw_method_disclosure(mut v, b.method, d.sources, trademarks)
+                            } else if b.kind == "list" {
+                                v.el("ul", class: "pub-facts") { v =>
+                                    for li in 0..b.items.len() { v.el("li") { v => v.text(b.items[li]) } }
+                                }
+                            } else if !b.text.is_empty() {
+                                v.p(class: "muted") { v => v.text(b.text) }
+                            }
+                        }
+                    }
+                }
+                if !d.related.is_empty() {
+                    v.nav(class: "pub-related", label: "Related pages") { v =>
+                        for ri in 0..d.related.len() {
+                            let rl = d.related[ri]
+                            v.link(rl.path) { v => v.text(rl.title) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let md = if origin == SITE_ORIGIN { d.markdown.clone() } else { d.markdown.replace(SITE_ORIGIN, origin) }
+    let rel_md = if md_path.starts_with("/") { md_path[1u64..md_path.len()].clone() } else { md_path }
+    site.add_raw(rel_md, md.clone())
+    sitemap.push(SitemapEntry { path, lastmod: d.modified.clone() })
+    md
+}
+
+priv fn strip_trailing_section(src: str, marker: str) -> str {
+    let at = src.find(marker) ?? src.len()
+    if at < src.len() { src[0u64..at].clone() } else { src.clone() }
+}
+
+/// Demotes Markdown ATX headings (`# `..`##### `) by one level for `llms-full.txt`.
+priv fn demote_headings(src: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64u64)
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        let nl = src.find_from("\n", i) ?? n
+        let line = src[i..nl]
+        let hashes: u64 = 0u64
+        while hashes < line.len() && hashes < 6u64 && line.byte(hashes) == '#' { hashes += 1u64 }
+        if hashes >= 1u64 && hashes <= 5u64 && hashes < line.len() && line.byte(hashes) == ' ' {
+            out.push_byte('#')
+        }
+        out.push_str(line)
+        if nl < n { out.push_byte('\n'); i = nl + 1u64 } else { i = n }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn build_llms_site_txt(data: PricingData, bundle: PriceDocsBundle, origin: str) -> str {
+    let start_raw = if bundle.start.is_empty() {
+        "To use Nightmail for someone, follow the Quickstart and “Give a coding agent its own key” in ${SITE_ORIGIN}/docs.md: you get your own API key when that person approves you from their Nightmail account."
+    } else {
+        bundle.start.clone()
+    }
+    let start = if origin == SITE_ORIGIN { start_raw } else { start_raw.replace(SITE_ORIGIN, origin) }
+    let price = "${data.terms.per_thousand} per 1,000 emails, sent or received, after ${data.terms.free_sent} sent and ${data.terms.free_received} received free every month"
+    let out = std.bytes.Bytes.with_capacity(16384u64)
+    out.push_str("${start}\n\n")
+    out.push_str("Hosted Nightmail charges ${price}. Contacts and teammates: no charge.\n\n")
+    out.push_str("## Product and pricing\n\n")
+    out.push_str("- [Nightmail](${origin}/index.md): what it does and what it costs\n")
+    out.push_str("- [Price calculator](${origin}/pricing.md): Nightmail beside ${data.comps.len()} email providers across monthly volumes\n")
+    out.push_str("- [The website in full](${origin}/llms-full.txt): these pages and every comparison, in one file\n")
+    let hub_line = if bundle.hub_llms.is_empty() { data.hub.desc.clone() } else { bundle.hub_llms.clone() }
+    out.push_str("- [Compare](${origin}/compare.md): ${hub_line}\n")
+    if !bundle.docs.is_empty() {
+        out.push_str("\n## What other email services cost\n\n")
+        for i in 0..bundle.docs.len() {
+            let d = bundle.docs[i]
+            out.push_str("- [${d.title}](${origin}${d.path}.md): ${d.llms}\n")
+        }
+    }
+    out.push_str("\n## Comparisons\n\n")
+    for i in 0..data.comps.len() {
+        let c = data.comps[i]
+        let cap = c.caption.replace("\u{00a0}", " ")
+        out.push_str("- [${c.title}](${origin}/compare/${c.slug}.md): Nightmail ${c.ours}. ${c.vendor} ${c.theirs}. ${cap}\n")
+    }
+    out.push_byte('\n')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn build_llms_full_txt(data: PricingData, bundle: PriceDocsBundle, twins: [str], origin: str) -> str {
+    let start_raw = if bundle.start.is_empty() {
+        "To use Nightmail for someone, follow the Quickstart and “Give a coding agent its own key” in ${SITE_ORIGIN}/docs.md: you get your own API key when that person approves you from their Nightmail account."
+    } else {
+        bundle.start.clone()
+    }
+    let start = if origin == SITE_ORIGIN { start_raw } else { start_raw.replace(SITE_ORIGIN, origin) }
+    let price = "${data.terms.per_thousand} per 1,000 emails, sent or received, after ${data.terms.free_sent} sent and ${data.terms.free_received} received free every month"
+    let out = std.bytes.Bytes.with_capacity(262144u64)
+    out.push_str("# Nightmail: the website in full\n\n")
+    out.push_str("> The homepage, the price calculator and every comparison, as Markdown. Nightmail charges ${price}. API documentation: ${origin}/docs.md.\n\n")
+    out.push_str("${start}\n")
+    let dup_start = "\n\n${start}"
+    for i in 0..twins.len() {
+        let body = twins[i].trim()
+        let s1 = strip_trailing_section(body, "\n## More\n")
+        let s2 = strip_trailing_section(s1, "\n## Comparisons\n")
+        let s3 = s2.replace(dup_start, "")
+        out.push_str("\n")
+        out.push_str(demote_headings(s3.trim()))
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

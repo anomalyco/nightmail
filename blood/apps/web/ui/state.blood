@@ -1,0 +1,496 @@
+/// Application state, props, messages, modals, in-flight request tracking, and form drafts.
+/// Strictly `std.Storable` (no `fn` pointers). Uses `web.host.dispatch_prod` in Wasm so `State`
+/// does not need `web.Wire` (only `Props` does).
+namespace nm.ui
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct Props {
+    pub path: str = "/overview"
+}
+
+@derive(Eq, Show, Default)
+pub struct Toast {
+    pub id: u64 = 0u64
+    pub text: str = ""
+    pub danger: bool = false
+}
+
+@derive(Eq, Show, Default)
+pub struct SecretBanner {
+    pub title: str = ""
+    pub note: str = ""
+    pub secret: str = ""
+    pub extra_label: str = ""
+    pub extra_value: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub enum Modal {
+    @std.Default(default)
+    None
+    Command
+    Score
+    ConnectAgent
+    Help
+    Secret(SecretBanner)
+    ExportCsv
+    AddDomain
+    CreateKey(str) // "api" | "smtp" | "app" | "agent" | "sender:<id>"
+    CreateSender
+    EditSender(str)
+    CreateAddress
+    CreateInbox
+    CreateRoute
+    CreateEndpoint
+    CreateContact
+    ImportCsv
+    CreateList
+    CreateSegment
+    CreateTopic
+    AddSuppression
+    CreateTemplate
+    CreateNewsletter
+    InviteMember
+    CreateWebhook
+    ConfirmDelete(str, str, str) // (kind, id, label)
+    Qa(QaModal)
+}
+
+@derive(Eq, Show)
+pub enum ReqKind {
+    Me
+    StartConnection
+    SignInLink
+    SignOut
+    SenderScore
+    OverviewSetup
+    Metrics
+    OverviewLogs
+    OverviewCampaigns
+    Logs
+    LogFacets
+    EmailDetail(str)
+    CancelEmail(str)
+    Domains
+    InboundDomains
+    DomainDetail(str)
+    ReceivingHosts(str)
+    CreateDomain
+    VerifyDomain(str)
+    DeleteDomain(str)
+    SetMailFrom(str)
+    RemoveMailFrom(str)
+    ToggleReceiving(str)
+    AddReceivingHost(str)
+    RemoveReceivingHost(str)
+    ApiKeys
+    AgentTokens
+    AppPasswords
+    CreateApiKey
+    RevokeApiKey
+    CreateAgentToken
+    RevokeAgentToken
+    CreateAppPassword
+    RevokeAppPassword
+    SendTestEmail
+    OnbCreateKey
+    Senders
+    CreateSender
+    UpdateSender
+    DeleteSender
+    InboundOverview
+    InboundAddresses
+    Inboxes
+    InboxMessages(str)
+    SimulateInbox(str)
+    Endpoints
+    InboundWebhooks
+    MailRoutes
+    RuleSource(str)
+    SaveRule(str)
+    CreateAddress
+    DeleteAddress
+    CreateInbox
+    DeleteInbox
+    CreateRoute
+    DeleteRoute
+    CreateEndpoint
+    DeleteEndpoint
+    Contacts
+    CreateContact
+    DeleteContact
+    UpdateConsent(str)
+    ImportCsvPreview
+    ImportCsvCommit
+    Lists
+    CreateList
+    DeleteList
+    Segments
+    CreateSegment
+    DeleteSegment
+    Topics
+    CreateTopic
+    Suppressions
+    AddSuppression
+    RemoveSuppression
+    Campaigns
+    CampaignDetail(str)
+    CreateCampaign
+    UpdateCampaign(str)
+    CampaignAction(str)
+    Templates
+    CreateTemplate
+    PublishTemplate
+    DeleteTemplate
+    Newsletters
+    CreateNewsletter
+    DeleteNewsletter
+    Flows
+    WsSettings
+    SaveWsSettings
+    Members
+    Invitations
+    InviteMember
+    RevokeInvitation
+    Webhooks
+    WebhookDeliveries(str)
+    CreateWebhook
+    TestWebhook
+    RotateWebhook
+    DeleteWebhook
+    Billing
+    Activity
+    OpWorkspaces
+    OpHealth
+    Glass
+    SupportInbox
+    DeviceLookup
+    DeviceDecide(str)
+    W3(W3Req)
+    Qa(QaReq)
+}
+
+@derive(Eq, Show)
+pub struct PendingReq {
+    pub id: u64
+    pub epoch: u64
+    pub kind: ReqKind
+}
+
+/// Reusable generic form draft fields for modals & single-page forms (keeps `State` compact).
+@derive(Eq, Show, Default)
+pub struct FormDraft {
+    pub a: str = "" // primary: name / email / domain / address / url / code
+    pub b: str = "" // secondary: description / from / target / role / ref / subdomain
+    pub c: str = "" // tertiary: subject / limit / domains / value / inbox_id
+    pub d: str = "" // body / html / csv / postal / source
+    pub e: str = "" // plain text / extra / schedule_at
+    pub perm: str = "send" // "send" | "read" | "read_send" | "manage"
+    pub flag1: bool = true
+    pub flag2: bool = true
+    pub error: str = ""
+    pub busy: bool = false
+    pub import_id: str = ""
+    pub import_summary: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct State {
+    pub route: Route = .Overview
+    pub raw_url: str = "/overview"
+    pub now_ms: i64 = 1_798_656_000_000i64
+    pub dark: bool = false
+    pub privacy: bool = false
+    pub tz_utc: bool = true
+    pub sidebar_hidden: bool = false
+    pub open_groups: Vec<str> = []
+    pub open_menu: str = "" // "", "ws", "more", "row:<id>"
+    pub modal: Modal = .None
+    pub cmd_query: str = ""
+    pub cmd_idx: u64 = 0u64
+    pub go_armed: bool = false
+    pub toast: Option<Toast> = .None
+    pub next_toast: u64 = 1u64
+    pub epoch: u64 = 1u64
+    pub pending: Vec<PendingReq> = []
+    pub selected_ws: str = ""
+
+    // Auth / identity
+    pub me_st: LoadKind = .Loading
+    pub signed_out: bool = false
+    pub me: Identity = Identity {}
+    pub me_err: str = ""
+    pub signin_email: str = ""
+    pub signin_sent: bool = false
+
+    // Onboarding
+    pub onb_step: u8 = 0u8 // 0 = send first email, 1 = connect agent / key, 2 = done
+    pub onb_skipped: bool = false
+    pub onb_to: str = ""
+    pub onb_sent_id: str = ""
+    pub onb_key_secret: str = ""
+    pub onb_busy: bool = false
+    pub onb_err: str = ""
+    pub onb_conn_started: bool = false
+
+    // Shared score
+    pub score_st: LoadKind = .Loading
+    pub score: SenderScore = SenderScore {}
+
+    // Overview
+    pub ov_range: str = "24h"
+    pub ov_stream: str = ""
+    pub ov_panel_hidden: bool = false
+    pub ov_firstrun_dismissed: bool = false
+    pub metrics_st: LoadKind = .Loading
+    pub metrics: Metrics = Metrics {}
+    pub metrics_err: str = ""
+    pub setup_st: LoadKind = .Loading
+    pub setup: OverviewSetup = OverviewSetup {}
+    pub ov_logs_st: LoadKind = .Loading
+    pub ov_logs: Vec<LogEntry> = []
+    pub ov_campaigns: Vec<Campaign> = []
+
+    // Logs & detail
+    pub logs_range: str = "30d"
+    pub logs_dir: str = "" // "", "sent", "received"
+    pub logs_status: str = ""
+    pub logs_stream: str = ""
+    pub logs_search: str = ""
+    pub logs_page: u64 = 1u64
+    pub logs_cursors: Vec<str> = []
+    pub logs_next: str = ""
+    pub logs_st: LoadKind = .Loading
+    pub logs: Vec<LogEntry> = []
+    pub logs_err: str = ""
+    pub logs_facets: LogFacets = LogFacets {}
+    pub logs_more_facets: bool = false
+    pub detail_st: LoadKind = .Loading
+    pub detail: EmailDetail = EmailDetail {}
+    pub detail_err: str = ""
+    pub detail_tab: str = "preview" // "preview" | "text" | "html" | "raw"
+
+    // Domains
+    pub domains_st: LoadKind = .Loading
+    pub domains: Vec<Domain> = []
+    pub domains_err: str = ""
+    pub inbound_domains: Vec<InboundDomain> = []
+    pub dom_detail_st: LoadKind = .Loading
+    pub dom_detail: Domain = Domain {}
+    pub dom_hosts: Vec<ReceivingHost> = []
+    pub dom_mail_from_draft: str = ""
+    pub dom_host_draft: str = ""
+
+    // Keys / SMTP
+    pub keys_tab: str = "all" // "all" | "api" | "agent" | "app"
+    pub keys_show_inactive: bool = false
+    pub keys_st: LoadKind = .Loading
+    pub api_keys: Vec<ApiKey> = []
+    pub agent_tokens: Vec<AgentToken> = []
+    pub app_passwords: Vec<AppPassword> = []
+    pub keys_err: str = ""
+
+    // Senders & Flows
+    pub senders_st: LoadKind = .Loading
+    pub senders: Vec<Sender> = []
+    pub flows_st: LoadKind = .Loading
+    pub flows: Vec<Flow> = []
+
+    // Inbound / Receiving
+    pub inbound_st: LoadKind = .Loading
+    pub addresses: Vec<InboundAddress> = []
+    pub inboxes: Vec<AgentInbox> = []
+    pub inbox_msgs_st: LoadKind = .Loading
+    pub inbox_msgs: Vec<InboxMessage> = []
+    pub endpoints: Vec<Endpoint> = []
+    pub inbound_webhooks: Vec<Webhook> = []
+    pub rules: Vec<MailRule> = []
+    pub mail_routes: Vec<MailRoute> = []
+    pub rule_key: str = ""
+    pub rule_source: str = ""
+    pub rule_st: LoadKind = .Idle
+
+    // Audience
+    pub aud_st: LoadKind = .Loading
+    pub aud_search: str = ""
+    pub contacts: Vec<Contact> = []
+    pub lists: Vec<ContactList> = []
+    pub segments: Vec<Segment> = []
+    pub topics: Vec<Topic> = []
+    pub suppressions: Vec<Suppression> = []
+
+    // Campaigns / Templates / Newsletters
+    pub camp_st: LoadKind = .Loading
+    pub camp_filter: str = "all"
+    pub campaigns: Vec<Campaign> = []
+    pub camp_detail: Campaign = Campaign {}
+    pub camp_detail_st: LoadKind = .Loading
+    pub camp_tab: str = "edit" // "edit" | "preview"
+    pub templates: Vec<Template> = []
+    pub newsletters: Vec<Newsletter> = []
+
+    // Settings
+    pub ws_st: LoadKind = .Loading
+    pub ws_settings: WorkspaceSettings = WorkspaceSettings {}
+    pub ws_name_draft: str = ""
+    pub ws_postal_draft: str = ""
+    pub members: Vec<Member> = []
+    pub invitations: Vec<Invitation> = []
+    pub webhooks: Vec<Webhook> = []
+    pub wh_deliveries: Vec<WebhookDelivery> = []
+    pub billing_st: LoadKind = .Loading
+    pub billing: Billing = Billing {}
+    pub activity: Vec<ActivityItem> = []
+
+    // Operator / Glass / Support / Connect
+    pub op_st: LoadKind = .Loading
+    pub op_workspaces: Vec<OpWorkspace> = []
+    pub op_health_raw: str = ""
+    pub glass_st: LoadKind = .Loading
+    pub glass: GlassStats = GlassStats {}
+    pub support_st: LoadKind = .Loading
+    pub support_convs: Vec<SupportConv> = []
+    pub support_err: str = ""
+    pub device_code: str = ""
+    pub device_st: LoadKind = .Idle
+    pub device_req: DeviceReq = DeviceReq {}
+    pub device_err: str = ""
+    pub device_done: str = ""
+
+    // Active modal / form draft
+    pub draft: FormDraft = FormDraft {}
+    pub w3: W3State = W3State {}
+    pub qa: QaState = QaState {}
+}
+
+pub enum Msg {
+    Noop
+    Routed(NavUrl)
+    Go(str)
+    Http(web.RequestId, Result<web.Response, web.NetError>)
+    ToggleSidebar
+    ToggleGroup(str)
+    ToggleMenu(str)
+    CloseOverlays
+    OpenModal(Modal)
+    SetTheme(bool)
+    TogglePrivacy
+    SetTzUtc(bool)
+    SwitchWorkspace(str)
+    CmdQuery(str)
+    CmdMove(i64)
+    CmdRun
+    ArmGo
+    DisarmGo
+    GoKey(str)
+    FocusSearch
+    DismissToast(u64)
+    RetryRoute
+
+    // Auth
+    SignInEmail(str)
+    SubmitSignIn
+    SignOut
+
+    // Onboarding
+    OnbTo(str)
+    OnbSendTest
+    OnbCreateKey
+    OnbStep(u8)
+    OnbSkip
+
+    // Overview
+    OvRange(str)
+    OvStream(str)
+    OvTogglePanel
+    OvDismissFirstRun
+
+    // Logs
+    LogsRange(str)
+    LogsDir(str)
+    LogsStatus(str)
+    LogsStream(str)
+    LogsSearch(str)
+    LogsSubmitSearch
+    LogsNext
+    LogsPrev
+    LogsToggleMoreFacets
+    DetailTab(str)
+    CancelEmail(str)
+
+    // Domains
+    VerifyDomain(str)
+    DomMailFromDraft(str)
+    SaveMailFrom(str)
+    RemoveMailFrom(str)
+    ToggleReceiving(str, bool)
+    DomHostDraft(str)
+    AddReceivingHost(str)
+    RemoveReceivingHost(str, str)
+
+    // Keys
+    KeysTab(str)
+    KeysShowInactive(bool)
+
+    // Senders
+    ToggleSenderStatus(str, str)
+
+    // Inbound
+    SimulateInbox(str)
+    RuleSource(str)
+    SaveRule(str)
+
+    // Audience
+    AudSearch(str)
+    AudSubmitSearch
+    SetConsent(str, str)
+    CommitCsvImport
+
+    // Campaigns & Templates
+    CampFilter(str)
+    CampTab(str)
+    SaveCampaign(str) // "" = new, else id
+    CampaignAction(str, str) // (id, "send"|"pause"|"resume"|"cancel"|"archive"|"test"|"schedule")
+    PublishTemplate(str)
+
+    // Settings
+    WsName(str)
+    WsPostal(str)
+    SaveWsSettings
+    TestWebhook(str)
+    RotateWebhook(str)
+
+    // Connect
+    DeviceCode(str)
+    DeviceLookup
+    DeviceDecide(str) // "approve" | "deny"
+
+    // Generic modal draft & submit
+    DraftA(str)
+    DraftB(str)
+    DraftC(str)
+    DraftD(str)
+    DraftE(str)
+    DraftPerm(str)
+    DraftFlag1(bool)
+    DraftFlag2(bool)
+    SubmitModal
+    ConfirmDelete
+    W3(W3Msg)
+    Qa(QaMsg)
+}
+
+pub fn State.is_group_open(s: State, key: str) -> bool {
+    if vec_has(s.qa.closed_groups, key) { return false }
+    if route_group(s.route) == key { return true }
+    for i in 0..s.open_groups.len() {
+        if s.open_groups[i] == key { return true }
+    }
+    false
+}
+
+pub fn State.push_toast(mut s: State, text: str, danger: bool) {
+    let id = s.next_toast
+    s.next_toast += 1u64
+    s.toast = .Some(Toast { id, text: text.clone(), danger })
+}

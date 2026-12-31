@@ -1,0 +1,484 @@
+/// Data types, JSON parser, and Markdown twin builders for `site/data/pricing.json`.
+namespace nm.site
+
+priv struct SourceRef {
+    pub url: str
+    pub label: str
+    pub checked: str
+    pub checked_day: str
+}
+
+priv struct CalcRow {
+    pub id: str
+    pub slug: str
+    pub vendor: str
+    pub plan: str
+    pub price: str
+    pub checked_day: str
+    pub pricing_url: str
+}
+
+priv struct CalcTier {
+    pub id: str
+    pub label: str
+    pub sent: str
+    pub nm_price: str
+    pub rows: Vec<CalcRow>
+    pub sources: Vec<SourceRef>
+}
+
+priv struct HubRow {
+    pub label: str
+    pub href: str
+    pub is_ours: bool
+    pub c1: str
+    pub s1: str
+    pub r1: str
+    pub c2: str
+    pub s2: str
+    pub r2: str
+    pub c3: str
+    pub s3: str
+    pub r3: str
+}
+
+priv struct HubTable {
+    pub head: Vec<str>
+    pub note: str
+    pub rows: Vec<HubRow>
+}
+
+priv struct HubGroup {
+    pub id: str
+    pub title: str
+    pub tables: Vec<HubTable>
+}
+
+priv struct HubData {
+    pub title: str
+    pub search_title: str
+    pub desc: str
+    pub h1_line1: str
+    pub h1_line2: str
+    pub caption: str
+    pub modified: str
+    pub citations: Vec<str>
+    pub groups: Vec<HubGroup>
+    pub facts_title: str
+    pub facts: Vec<str>
+}
+
+priv struct SizeRow {
+    pub label: str
+    pub nm: str
+    pub theirs: str
+    pub plan: str
+    pub mark: bool
+}
+
+priv struct TextRun {
+    pub text: str
+    pub href: str
+}
+
+priv struct FaqRow {
+    pub q: str
+    pub a: str
+    pub runs: Vec<TextRun>
+}
+
+priv struct RelLink {
+    pub title: str
+    pub path: str
+}
+
+priv struct Comp {
+    pub slug: str
+    pub vendor: str
+    pub title: str
+    pub search_title: str
+    pub desc: str
+    pub modified: str
+    pub pricing_url: str
+    pub ours: str
+    pub theirs: str
+    pub verdict_sent: str
+    pub verdict_received: str
+    pub caption: str
+    pub table_title: str
+    pub head: Vec<str>
+    pub method: str
+    pub sizes: Vec<SizeRow>
+    pub facts_title: str
+    pub facts: Vec<str>
+    pub faqs: Vec<FaqRow>
+    pub sources: Vec<SourceRef>
+    pub related: Vec<RelLink>
+}
+
+priv struct TermsData {
+    pub per_thousand: str
+    pub free_sent: str
+    pub free_received: str
+    pub storage_per_gb: str
+    pub free_storage_gb: str
+    pub storage_after_days: str
+    pub lines: Vec<str>
+}
+
+priv struct PricingData {
+    pub trademarks: str
+    pub home_modified: str
+    pub pricing_title: str
+    pub pricing_search_title: str
+    pub pricing_desc: str
+    pub pricing_modified: str
+    pub pricing_method: str
+    pub terms: TermsData
+    pub calc: Vec<CalcTier>
+    pub hub: HubData
+    pub comps: Vec<Comp>
+}
+
+priv fn s_of(c: std.json.Cursor, k: str) -> str { c.str_or(k, "") ?? "" }
+priv fn b_of(c: std.json.Cursor, k: str) -> bool { c.bool_or(k, false) ?? false }
+
+priv fn strs_of(c: std.json.Cursor, k: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(arr) = (c.opt_field(k) ?? .None) else { return out }
+    let cur = arr
+    while true {
+        let .Some(el) = (cur.next_elem() ?? .None) else { break }
+        out.push(el.as_str() ?? "")
+    }
+    out
+}
+
+priv fn parse_sources(c: std.json.Cursor, k: str) -> Vec<SourceRef> {
+    let out: Vec<SourceRef> = []
+    let .Some(arr) = (c.opt_field(k) ?? .None) else { return out }
+    let cur = arr
+    while true {
+        let .Some(el) = (cur.next_elem() ?? .None) else { break }
+        out.push(SourceRef {
+            url: s_of(el, "url"),
+            label: s_of(el, "label"),
+            checked: s_of(el, "checked"),
+            checked_day: s_of(el, "checkedDay"),
+        })
+    }
+    out
+}
+
+priv fn parse_hub(root: std.json.Cursor) -> HubData {
+    let .Some(h) = (root.opt_field("hub") ?? .None) else {
+        return HubData {
+            title: "Compare", search_title: "Compare · nightmail", desc: "",
+            h1_line1: "Compare Nightmail", h1_line2: "", caption: "", modified: "",
+            citations: [], groups: [], facts_title: "With Nightmail", facts: [],
+        }
+    }
+    let groups: Vec<HubGroup> = []
+    if (h.opt_field("groups") ?? .None) is .Some(ga) {
+        let gc = ga
+        while true {
+            let .Some(g) = (gc.next_elem() ?? .None) else { break }
+            let tables: Vec<HubTable> = []
+            if (g.opt_field("tables") ?? .None) is .Some(ta) {
+                let tc = ta
+                while true {
+                    let .Some(t) = (tc.next_elem() ?? .None) else { break }
+                    let rows: Vec<HubRow> = []
+                    if (t.opt_field("rows") ?? .None) is .Some(ra) {
+                        let rc = ra
+                        while true {
+                            let .Some(r) = (rc.next_elem() ?? .None) else { break }
+                            rows.push(HubRow {
+                                label: s_of(r, "label"), href: s_of(r, "href"), is_ours: b_of(r, "isOurs"),
+                                c1: s_of(r, "c1"), s1: s_of(r, "s1"), r1: s_of(r, "r1"),
+                                c2: s_of(r, "c2"), s2: s_of(r, "s2"), r2: s_of(r, "r2"),
+                                c3: s_of(r, "c3"), s3: s_of(r, "s3"), r3: s_of(r, "r3"),
+                            })
+                        }
+                    }
+                    tables.push(HubTable { head: strs_of(t, "head"), note: s_of(t, "note"), rows: move rows })
+                }
+            }
+            groups.push(HubGroup { id: s_of(g, "id"), title: s_of(g, "title"), tables: move tables })
+        }
+    }
+    HubData {
+        title: s_of(h, "title"),
+        search_title: s_of(h, "searchTitle"),
+        desc: s_of(h, "description"),
+        h1_line1: s_of(h, "h1Line1"),
+        h1_line2: s_of(h, "h1Line2"),
+        caption: s_of(h, "caption"),
+        modified: s_of(h, "modified"),
+        citations: strs_of(h, "citations"),
+        groups: move groups,
+        facts_title: s_of(h, "factsTitle"),
+        facts: strs_of(h, "facts"),
+    }
+}
+
+priv fn parse_pricing(bytes: [u8]) -> PricingData {
+    let root = std.json.Cursor.new(bytes)
+    let p_title = "Price calculator"
+    let p_st = "Pricing · nightmail"
+    let p_desc = ""
+    let p_mod = ""
+    let p_method = ""
+    if (root.opt_field("pricing") ?? .None) is .Some(p) {
+        p_title = s_of(p, "title")
+        p_st = s_of(p, "searchTitle")
+        p_desc = s_of(p, "description")
+        p_mod = s_of(p, "modified")
+        p_method = s_of(p, "method")
+    }
+    let terms = if (root.opt_field("terms") ?? .None) is .Some(tm) {
+        TermsData {
+            per_thousand: s_of(tm, "perThousand"),
+            free_sent: s_of(tm, "freeSent"),
+            free_received: s_of(tm, "freeReceived"),
+            storage_per_gb: s_of(tm, "storagePerGb"),
+            free_storage_gb: s_of(tm, "freeStorageGb"),
+            storage_after_days: s_of(tm, "storageAfterDays"),
+            lines: strs_of(tm, "lines"),
+        }
+    } else {
+        TermsData {
+            per_thousand: "$0.20", free_sent: "5,000", free_received: "20,000",
+            storage_per_gb: "$0.25", free_storage_gb: "1", storage_after_days: "90",
+            lines: [],
+        }
+    }
+    let calc: Vec<CalcTier> = []
+    if (root.opt_field("calc") ?? .None) is .Some(ca) {
+        let cur = ca
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let rows: Vec<CalcRow> = []
+            if (el.opt_field("rows") ?? .None) is .Some(ra) {
+                let rc = ra
+                while true {
+                    let .Some(r) = (rc.next_elem() ?? .None) else { break }
+                    rows.push(CalcRow {
+                        id: s_of(r, "id"), slug: s_of(r, "slug"), vendor: s_of(r, "vendor"),
+                        plan: s_of(r, "plan"), price: s_of(r, "price"),
+                        checked_day: s_of(r, "checkedDay"), pricing_url: s_of(r, "pricingUrl"),
+                    })
+                }
+            }
+            calc.push(CalcTier {
+                id: s_of(el, "id"), label: s_of(el, "label"), sent: s_of(el, "sent"),
+                nm_price: s_of(el, "nmPrice"), rows: move rows, sources: parse_sources(el, "sources"),
+            })
+        }
+    }
+    let comps: Vec<Comp> = []
+    if (root.opt_field("comparisons") ?? .None) is .Some(cp) {
+        let cur = cp
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let sizes: Vec<SizeRow> = []
+            if (el.opt_field("sizes") ?? .None) is .Some(sa) {
+                let sc = sa
+                while true {
+                    let .Some(r) = (sc.next_elem() ?? .None) else { break }
+                    sizes.push(SizeRow {
+                        label: s_of(r, "label"), nm: s_of(r, "nm"), theirs: s_of(r, "theirs"),
+                        plan: s_of(r, "plan"), mark: b_of(r, "mark"),
+                    })
+                }
+            }
+            let faqs: Vec<FaqRow> = []
+            if (el.opt_field("questions") ?? .None) is .Some(qa) {
+                let qc = qa
+                while true {
+                    let .Some(r) = (qc.next_elem() ?? .None) else { break }
+                    let runs: Vec<TextRun> = []
+                    if (r.opt_field("runs") ?? .None) is .Some(rna) {
+                        let rnc = rna
+                        while true {
+                            let .Some(rn) = (rnc.next_elem() ?? .None) else { break }
+                            runs.push(TextRun { text: s_of(rn, "text"), href: s_of(rn, "href") })
+                        }
+                    }
+                    faqs.push(FaqRow { q: s_of(r, "q"), a: s_of(r, "a"), runs: move runs })
+                }
+            }
+            let related: Vec<RelLink> = []
+            if (el.opt_field("related") ?? .None) is .Some(rla) {
+                let rlc = rla
+                while true {
+                    let .Some(r) = (rlc.next_elem() ?? .None) else { break }
+                    related.push(RelLink { title: s_of(r, "title"), path: s_of(r, "path") })
+                }
+            }
+            comps.push(Comp {
+                slug: s_of(el, "slug"), vendor: s_of(el, "vendor"),
+                title: s_of(el, "title"), search_title: s_of(el, "searchTitle"),
+                desc: s_of(el, "description"), modified: s_of(el, "modified"),
+                pricing_url: s_of(el, "pricingUrl"),
+                ours: s_of(el, "ours"), theirs: s_of(el, "theirs"),
+                verdict_sent: s_of(el, "verdictSent"), verdict_received: s_of(el, "verdictReceived"),
+                caption: s_of(el, "caption"), table_title: s_of(el, "tableTitle"),
+                head: strs_of(el, "head"), method: s_of(el, "method"),
+                sizes: move sizes, facts_title: s_of(el, "factsTitle"), facts: strs_of(el, "facts"),
+                faqs: move faqs, sources: parse_sources(el, "sources"), related: move related,
+            })
+        }
+    }
+    PricingData {
+        trademarks: s_of(root, "trademarks"),
+        home_modified: s_of(root, "homeModified"),
+        pricing_title: p_title,
+        pricing_search_title: p_st,
+        pricing_desc: p_desc,
+        pricing_modified: p_mod,
+        pricing_method: p_method,
+        terms: move terms,
+        calc: move calc,
+        hub: parse_hub(root),
+        comps: move comps,
+    }
+}
+
+priv fn draw_ours(mut v: web.View<()>, text: str, sent: str, received: str) {
+    if !sent.is_empty() && !received.is_empty() {
+        v.span { v =>
+            v.attr("data-nightmail-sent", sent)
+            v.attr("data-nightmail-received", received)
+            v.text(text)
+        }
+    } else {
+        v.text(text)
+    }
+}
+
+/// Renders `"Checked 22 Dec 2026 on <a href=...>host/path</a>."` grouped by day (matching React's `Checked`).
+priv fn draw_checked_sources(mut v: web.View<()>, sources: [SourceRef]) {
+    if sources.is_empty() { return }
+    v.p { v =>
+        let n = sources.len()
+        let i: u64 = 0u64
+        let first_day = true
+        while i < n {
+            let day = sources[i].checked
+            let day_lbl = sources[i].checked_day
+            let j = i + 1u64
+            while j < n && sources[j].checked == day { j += 1u64 }
+            let count = j - i
+            v.text(if first_day { "Checked ${day_lbl} on " } else { "; ${day_lbl} on " })
+            first_day = false
+            for k in 0..count {
+                if k > 0u64 {
+                    v.text(if k + 1u64 == count { " and " } else { ", " })
+                }
+                let src = sources[i + k]
+                v.link(src.url) { v =>
+                    v.attr("target", "_blank")
+                    v.attr("rel", "noopener noreferrer")
+                    v.text(src.label)
+                }
+            }
+            i = j
+        }
+        v.text(".")
+    }
+}
+
+priv fn draw_method_disclosure(mut v: web.View<()>, note: str, sources: [SourceRef], trademarks: str) {
+    v.el("details", class: "pub-disclosure pub-disclosure--method") { v =>
+        v.el("summary") { v => v.text("How we compared") }
+        v.div(class: "pub-disclosure__body") { v =>
+            if !note.is_empty() { v.p { v => v.text(note) } }
+            draw_checked_sources(mut v, sources)
+            if !trademarks.is_empty() { v.p { v => v.text(trademarks) } }
+        }
+    }
+}
+
+priv fn md_cell(s: str) -> str { s.replace("|", "\\|") }
+
+priv fn build_pricing_md(data: PricingData, origin: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("# Nightmail pricing\n\n> ${data.pricing_desc}\n\nCanonical page: ${origin}/pricing\n\n## Terms\n\n")
+    for i in 0..data.terms.lines.len() { out.push_str("- ${data.terms.lines[i]}\n") }
+    out.push_str("\n## Monthly prices (emails sent, 1 teammate)\n\n${data.pricing_method}\n")
+    for i in 0..data.calc.len() {
+        let t = data.calc[i]
+        out.push_str("\n### ${t.label} emails sent a month\n\n| Provider | Plan | Monthly | Checked |\n| --- | --- | ---: | --- |\n")
+        out.push_str("| Nightmail | No plan | ${t.nm_price} | Current |\n")
+        for r in 0..t.rows.len() {
+            let rw = t.rows[r]
+            out.push_str("| [${md_cell(rw.vendor)}](${origin}/compare/${rw.slug}.md) | ${md_cell(rw.plan)} | ${rw.price} | [${rw.checked_day}](${rw.pricing_url}) |\n")
+        }
+    }
+    out.push_str("\n${data.trademarks}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn build_hub_md(data: PricingData, origin: str) -> str {
+    let h = data.hub
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("# ${h.h1_line1} ${h.h1_line2}\n\n> ${h.caption}\n\nCanonical page: ${origin}/compare\n\n")
+    for gi in 0..h.groups.len() {
+        let g = h.groups[gi]
+        out.push_str("## ${g.title}\n\n")
+        for ti in 0..g.tables.len() {
+            let t = g.tables[ti]
+            if !t.note.is_empty() { out.push_str("${t.note}\n\n") }
+            if t.head.len() >= 4u64 {
+                out.push_str("| ${md_cell(t.head[0])} | ${t.head[1]} | ${t.head[2]} | ${t.head[3]} |\n| --- | ---: | ---: | ---: |\n")
+            }
+            for ri in 0..t.rows.len() {
+                let r = t.rows[ri]
+                let name = if r.href.is_empty() { md_cell(r.label) } else { "[${md_cell(r.label)}](${origin}${r.href}.md)" }
+                out.push_str("| ${name} | ${r.c1} | ${r.c2} | ${r.c3} |\n")
+            }
+            out.push_byte('\n')
+        }
+    }
+    if !h.facts.is_empty() {
+        out.push_str("## ${h.facts_title}\n\n")
+        for i in 0..h.facts.len() { out.push_str("- ${h.facts[i]}\n") }
+        out.push_byte('\n')
+    }
+    out.push_str("${data.trademarks}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn build_comp_md(c: Comp, trademarks: str, origin: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("# ${c.title}\n\n> Nightmail ${c.ours}. ${c.vendor} ${c.theirs}. ${c.caption}\n\nCanonical page: ${origin}/compare/${c.slug}\n\n")
+    out.push_str("## ${c.table_title}\n\n${c.method}\n\n")
+    if c.head.len() >= 4u64 {
+        out.push_str("| ${md_cell(c.head[0])} | ${md_cell(c.head[1])} | ${md_cell(c.head[2])} | ${md_cell(c.head[3])} |\n| --- | ---: | ---: | --- |\n")
+    }
+    for i in 0..c.sizes.len() {
+        let s = c.sizes[i]
+        out.push_str("| ${s.label} | ${s.nm} | ${s.theirs} | ${md_cell(s.plan)} |\n")
+    }
+    if !c.facts.is_empty() {
+        out.push_str("\n## ${c.facts_title}\n\n")
+        for i in 0..c.facts.len() { out.push_str("- ${c.facts[i]}\n") }
+    }
+    if !c.faqs.is_empty() {
+        out.push_str("\n## Questions\n")
+        for i in 0..c.faqs.len() {
+            let fq = c.faqs[i]
+            out.push_str("\n### ${fq.q}\n\n${fq.a}\n")
+        }
+    }
+    if !c.sources.is_empty() {
+        out.push_str("\n## Sources\n\n")
+        for i in 0..c.sources.len() {
+            let s = c.sources[i]
+            out.push_str("- [${s.label}](${s.url}), checked ${s.checked_day}\n")
+        }
+    }
+    out.push_str("\n${trademarks}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}

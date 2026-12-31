@@ -1,0 +1,414 @@
+/// Wave 3 domain models (settings/billing/regions/MCP, inbound threads/rules/trace,
+/// audience details, campaign/template details, flows DAG/review, support inbox, operator/glass).
+namespace nm.ui
+
+@derive(Eq, Show, Default)
+pub struct LedgerEntry {
+    pub id: str = ""
+    pub at: str = ""
+    pub kind: str = ""
+    pub amount_uc: str = "0"
+    pub balance_after_uc: str = "0"
+    pub description: str = ""
+    pub invoice_url: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct Payment {
+    pub id: str = ""
+    pub at: str = ""
+    pub kind: str = ""
+    pub status: str = ""
+    pub amount_cents: u64 = 0u64
+    pub card_label: str = ""
+    pub receipt_url: str = ""
+    pub invoice_url: str = ""
+    pub failure: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct DeletionReq {
+    pub requested: bool = false
+    pub requested_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct ConnectionInfo {
+    pub present: bool = false
+    pub id: str = ""
+    pub kind: str = ""
+    pub aws_region: str = ""
+    pub state: str = ""
+    pub tenant: str = ""
+    pub aws_account_id: str = ""
+    pub role_arn: str = ""
+    pub quick_create_url: str = ""
+    pub template_version: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct RegionInfo {
+    pub name: str = ""
+    pub enabled: bool = false
+    pub provision_status: str = ""
+    pub discovery_status: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct ConnectedAgent {
+    pub id: str = ""
+    pub name: str = ""
+    pub label: str = ""
+    pub status: str = "active"
+    pub workspace_id: str = ""
+    pub owner_email: str = ""
+    pub own: bool = false
+    pub permissions: Vec<str> = []
+    pub created_at: str = ""
+    pub last_used_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct InboundThread {
+    pub id: str = ""
+    pub subject: str = ""
+    pub snippet: str = ""
+    pub from_addr: str = ""
+    pub address_id: str = ""
+    pub unread: bool = false
+    pub archived: bool = false
+    pub message_count: u64 = 0u64
+    pub last_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct ThreadMsg {
+    pub id: str = ""
+    pub direction: str = "inbound"
+    pub from_name: str = ""
+    pub from_addr: str = ""
+    pub subject: str = ""
+    pub text: str = ""
+    pub html: str = ""
+    pub at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct RuleRecipe {
+    pub id: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub category: str = ""
+    pub fields: Vec<RecipeField> = []
+}
+
+@derive(Eq, Show, Default)
+pub struct RuleVersion {
+    pub version: u64 = 0u64
+    pub at: str = ""
+    pub actor: str = ""
+    pub note: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct ConsentEvent {
+    pub id: str = ""
+    pub status: str = ""
+    pub topic_id: str = ""
+    pub source: str = ""
+    pub evidence: str = ""
+    pub policy_version: str = ""
+    pub at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct TemplateDetail {
+    pub id: str = ""
+    pub revision: u64 = 1u64
+    pub published: bool = false
+    pub name: str = ""
+    pub description: str = ""
+    pub subject: str = ""
+    pub preview_text: str = ""
+    pub from_name: str = ""
+    pub html: str = ""
+    pub published_revision: u64 = 0u64
+    pub archived: bool = false
+    pub reply_to: Vec<str> = []
+    pub attachments_raw: str = ""
+    pub unsub_url: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct FlowStep {
+    pub node: str = ""
+    pub kind: str = "unknown" // "send" | "wait" | "exit" | "unknown"
+    pub template_id: str = ""
+    pub skip_tag: str = ""
+    pub duration: str = ""
+    pub next: str = ""
+    pub entered: u64 = 0u64
+    pub waiting: u64 = 0u64
+}
+
+@derive(Eq, Show, Default)
+pub struct FlowDetail {
+    pub id: str = ""
+    pub name: str = ""
+    pub state: str = "draft"
+    pub revision: u64 = 1u64
+    pub live_version: u64 = 0u64
+    pub review_id: str = ""
+    pub review_kind: str = ""
+    pub from_addr: str = ""
+    pub trigger_name: str = ""
+    pub start_node: str = ""
+    pub end_kind: str = "empty" // "done" | "open" | "loop" | "empty"
+    pub end_note: str = ""
+    pub path: Vec<FlowStep> = []
+    pub detached: Vec<FlowStep> = []
+    pub def_raw: str = "{}"
+    pub updated_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct FlowIssue {
+    pub node: str = ""
+    pub code: str = ""
+    pub message: str = ""
+    pub hint: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct FlowStats {
+    pub active: u64 = 0u64
+    pub completed: u64 = 0u64
+    pub exited: u64 = 0u64
+    pub failed: u64 = 0u64
+    pub quota_active_used: u64 = 0u64
+    pub quota_active_cap: u64 = 0u64
+    pub quota_daily_used: u64 = 0u64
+    pub quota_daily_cap: u64 = 0u64
+    pub step_counts: Vec<(str, u64, u64)> = [] // (node, entered, waiting)
+}
+
+@derive(Eq, Show, Default)
+pub struct FlowEnrollment {
+    pub id: str = ""
+    pub contact_id: str = ""
+    pub version: u64 = 0u64
+    pub state: str = ""
+    pub reason: str = ""
+    pub started_at: str = ""
+    pub next_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct FlowTraceStep {
+    pub node: str = ""
+    pub kind: str = ""
+    pub state: str = ""
+    pub at: str = ""
+    pub reason: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct FlowReviewStep {
+    pub node: str = ""
+    pub kind: str = ""
+    pub subject: str = ""
+    pub sample_subject: str = ""
+    pub duration: str = ""
+    pub skip_tag: str = ""
+    pub topic_name: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct FlowReview {
+    pub id: str = ""
+    pub flow_id: str = ""
+    pub flow_name: str = ""
+    pub kind: str = "activate"
+    pub state: str = "open"
+    pub digest: str = ""
+    pub requested_by: str = ""
+    pub requested_at: str = ""
+    pub expires_at: str = ""
+    pub from_addr: str = ""
+    pub postal_address: str = ""
+    pub trigger_name: str = ""
+    pub cap_contact_24h: u64 = 0u64
+    pub cap_flow_24h: u64 = 0u64
+    pub note: str = ""
+    pub steps: Vec<FlowReviewStep> = []
+}
+
+@derive(Eq, Show, Default)
+pub struct SupportMsg {
+    pub id: str = ""
+    pub author: str = ""
+    pub kind: str = ""
+    pub text: str = ""
+    pub staff_name: str = ""
+    pub held_reason: str = ""
+    pub draft_outcome: str = ""
+    pub via_agent: bool = false
+    pub files: Vec<SupportFile> = []
+    pub at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct SupportDetail {
+    pub id: str = ""
+    pub subject: str = ""
+    pub channel: str = "chat"
+    pub status: str = "open"
+    pub agent_state: str = "active"
+    pub customer_name: str = ""
+    pub customer_email: str = ""
+    pub workspace_id: str = ""
+    pub workspace_name: str = ""
+    pub ticket_id: str = ""
+    pub ticket_severity: str = ""
+    pub ticket_resolved_at: str = ""
+    pub done_at: str = ""
+    pub done_by_name: str = ""
+    pub reply_address: str = ""
+    pub brief: str = ""
+    pub messages: Vec<SupportMsg> = []
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct OpQuota {
+    pub used: u64 = 0u64
+    pub limit: u64 = 100u64
+    pub custom: bool = false
+}
+
+@derive(Eq, Show, Default)
+pub struct OpWsDetail {
+    pub id: str = ""
+    pub name: str = ""
+    pub created_at: str = ""
+    pub step: str = "ok"
+    pub version: u64 = 0u64
+    pub marketing_held: bool = false
+    pub paused: bool = false
+    pub pause_reason: str = ""
+    pub aws_region: str = ""
+    pub score: Option<f64> = .None
+    pub grade: str = ""
+    pub override_daily: Option<u64> = .None
+    pub domain_limit: OpQuota = OpQuota {}
+    pub topic_limit: OpQuota = OpQuota {}
+    pub relay_replies: bool = false
+    pub own_mx: bool = false
+    pub free: bool = false
+    pub domains: Vec<(str, str, bool)> = [] // (name, dmarc, dkim)
+    pub members: Vec<(str, str)> = [] // (email, role)
+    pub campaigns: Vec<(str, str, str, u64)> = [] // (id, name, state, quarantines)
+    pub reasons: Vec<str> = []
+    pub factors: Vec<(str, u64, u64)> = [] // (label, points, weight)
+    pub growth_active: bool = false
+    pub growth_cap: u64 = 0u64
+    pub growth_until: str = ""
+    pub conn_resuming: bool = false
+}
+
+@derive(Eq, Show, Default)
+pub struct OpAction {
+    pub at: str = ""
+    pub workspace_id: str = ""
+    pub action: str = ""
+    pub actor: str = ""
+    pub reason: str = ""
+    pub ticket_ref: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct HealthAlert {
+    pub key: str = ""
+    pub label: str = ""
+    pub severity: str = "warning"
+    pub words: str = ""
+    pub since: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct HealthQueue {
+    pub name: str = ""
+    pub depth: u64 = 0u64
+    pub oldest_s: u64 = 0u64
+    pub behind: bool = false
+}
+
+@derive(Eq, Show, Default)
+pub struct HealthJob {
+    pub jtype: str = ""
+    pub pending: u64 = 0u64
+    pub failed: u64 = 0u64
+    pub failed_1h: u64 = 0u64
+    pub behind: bool = false
+}
+
+@derive(Eq, Show, Default)
+pub struct OpHealth {
+    pub generated_at: str = ""
+    pub stale: bool = false
+    pub req_count: u64 = 0u64
+    pub req_errors: u64 = 0u64
+    pub alerts: Vec<HealthAlert> = []
+    pub queues: Vec<HealthQueue> = []
+    pub jobs: Vec<HealthJob> = []
+}
+
+@derive(Eq, Show, Default)
+pub struct AbuseCluster {
+    pub id: str = ""
+    pub score: u64 = 0u64
+    pub band: str = "low"
+    pub accounts: u64 = 0u64
+    pub workspaces: u64 = 0u64
+    pub reasons: str = ""
+    pub changed_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct AbuseAlert {
+    pub id: str = ""
+    pub cluster_id: str = ""
+    pub band: str = ""
+    pub score: u64 = 0u64
+    pub kind: str = ""
+    pub status: str = ""
+    pub reviewed: str = ""
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct WaitlistEntry {
+    pub email: str = ""
+    pub name: str = ""
+    pub attempts: u64 = 0u64
+    pub last_at: str = ""
+    pub let_in_at: str = ""
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct SignupPlaces {
+    pub limit: u64 = 0u64
+    pub signed_up: u64 = 0u64
+    pub held: u64 = 0u64
+    pub waiting: u64 = 0u64
+    pub open: u64 = 0u64
+}
+
+@derive(Eq, Show, Default)
+pub struct GlassEvent {
+    pub id: str = ""
+    pub at: str = ""
+    pub kind: str = ""
+    pub workspace: str = ""
+    pub subject: str = ""
+    pub tone: str = "neutral"
+}

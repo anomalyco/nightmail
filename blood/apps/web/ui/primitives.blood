@@ -1,0 +1,520 @@
+/// Reusable, pure-Blood UI primitives matching Nightmail's OpenCode Console design system.
+/// Flat visuals, 28px controls, 6px corners, 32px table head, 48px/56px rows, <640px card slots.
+namespace nm.ui
+
+pub fn ic(mut v: web.View<Msg>, name: str, size: str = "") {
+    let cls = if size.is_empty() { "ic ic-${name}" } else { "ic ic--${size} ic-${name}" }
+    v.span(class: cls, decorative: true) { _v => }
+}
+
+pub fn wordmark(mut v: web.View<Msg>, href: str = "/overview", native: bool = false) {
+    v.link(href, class: "wordmark", label: "nightmail") { v =>
+        if native { v.attr("data-native", "") }
+        v.span(class: "nm-wordmark", decorative: true) { _v => }
+    }
+}
+
+pub fn dot(mut v: web.View<Msg>, tone: str) {
+    let cls = if tone == "ok" || tone == "warn" || tone == "danger" || tone == "info" {
+        "ui-dot ui-dot--${tone}"
+    } else {
+        "ui-dot"
+    }
+    v.span(class: cls, decorative: true) { _v => }
+}
+
+pub fn status_badge(mut v: web.View<Msg>, raw: str, neutral_text: bool = false) {
+    let tone = status_tone(raw)
+    let lbl = status_label(raw)
+    let cls = if neutral_text && tone == "ok" {
+        "ui-status ui-status--neutral"
+    } else {
+        "ui-status ui-status--${tone}"
+    }
+    v.span(class: cls) { v =>
+        dot(mut v, tone)
+        v.text(lbl)
+    }
+}
+
+pub fn badge(mut v: web.View<Msg>, text: str, tone: str = "") {
+    let cls = if tone.is_empty() || tone == "muted" { "ui-badge" } else { "ui-badge ui-badge--${tone}" }
+    v.span(class: cls) { v => v.text(text) }
+}
+
+pub fn kbd(mut v: web.View<Msg>, text: str) {
+    v.el("kbd", class: "ui-kbd") { v => v.text(text) }
+}
+
+pub fn btn(mut v: web.View<Msg>, key: str, label: str, move msg: Msg, variant: str = "", disabled: bool = false, stop: bool = false) {
+    let cls = if variant.is_empty() { "ui-btn" } else { "ui-btn ${variant}" }
+    v.button(key, label, move msg, class: cls, disabled: disabled, stop: stop)
+}
+
+pub fn btn_icon_text(mut v: web.View<Msg>, key: str, icon_name: str, label: str, move msg: Msg, variant: str = "", disabled: bool = false) {
+    let cls = if variant.is_empty() { "ui-btn" } else { "ui-btn ${variant}" }
+    v.el("button", key: key, class: cls, disabled: disabled) { v =>
+        v.attr("type", "button")
+        v.on_click(msg.clone())
+        ic(mut v, icon_name, "sm")
+        v.span { v => v.text(label) }
+    }
+}
+
+pub fn icon_btn(mut v: web.View<Msg>, key: str, icon_name: str, label: str, move msg: Msg, extra: str = "", disabled: bool = false) {
+    let cls = if extra.is_empty() { "ui-btn ui-btn--ghost ui-btn--icon" } else { "ui-btn ui-btn--ghost ui-btn--icon ${extra}" }
+    v.el("button", key: key, class: cls, label: label, title: label, disabled: disabled) { v =>
+        v.attr("type", "button")
+        v.on_click(msg.clone())
+        ic(mut v, icon_name, "sm")
+    }
+}
+
+pub fn btn_link(mut v: web.View<Msg>, href: str, label: str, variant: str = "", native: bool = false) {
+    let cls = if variant.is_empty() { "ui-btn" } else { "ui-btn ${variant}" }
+    v.link(href, class: cls) { v =>
+        if native { v.attr("data-native", "") }
+        v.text(label)
+    }
+}
+
+/// Text-only copy button powered by `blood-tap.js` (`Tap.Copy`).
+/// Kept free of child icon nodes because `blood-tap.js` overwrites `el.textContent` on click
+/// (documented in `blood/UPSTREAM_GAPS_WEB.md`).
+pub fn copy_btn(mut v: web.View<Msg>, text: str, label: str = "Copy", small: bool = true) {
+    let cls = if small { "ui-btn ui-btn--sm" } else { "ui-btn" }
+    v.el("button", class: cls) { v =>
+        v.attr("type", "button")
+        v.tap(.Copy { text: text.clone(), done: "Copied" })
+        v.text(label)
+    }
+}
+
+pub fn code_copy(mut v: web.View<Msg>, value: str) {
+    v.div(class: "ui-code") { v =>
+        v.code(class: "break") { v => v.text(value) }
+        copy_btn(mut v, value)
+    }
+}
+
+pub fn theme_toggle_btn(mut v: web.View<Msg>, as_menu_item: bool = false) {
+    let cls = if as_menu_item { "ui-menu__item" } else { "ui-btn ui-btn--ghost ui-btn--icon" }
+    let cl = "${cls} only-light"
+    v.el("button", class: cl, label: "Switch to dark mode", title: "Switch to dark mode") { v =>
+        v.attr("type", "button")
+        v.tap(.DocAttr { name: "data-theme", value: "dark", remember: true })
+        v.on_click(.SetTheme(true))
+        ic(mut v, "moon", "sm")
+        if as_menu_item { v.span { v => v.text("Dark mode") } }
+    }
+    let cd = "${cls} only-dark"
+    v.el("button", class: cd, label: "Switch to light mode", title: "Switch to light mode") { v =>
+        v.attr("type", "button")
+        v.tap(.DocAttr { name: "data-theme", value: "light", remember: true })
+        v.on_click(.SetTheme(false))
+        ic(mut v, "sun", "sm")
+        if as_menu_item { v.span { v => v.text("Light mode") } }
+    }
+}
+
+pub fn alert_box(mut v: web.View<Msg>, tone: str, title: str, body: str = "") {
+    let cls = if tone == "danger" || tone == "warn" || tone == "ok" {
+        "ui-alert ui-alert--${tone}"
+    } else {
+        "ui-alert"
+    }
+    v.div(class: cls, role: if tone == "danger" { "alert" } else { "status" }) { v =>
+        dot(mut v, tone)
+        v.div(class: "ui-alert__body") { v =>
+            if !title.is_empty() { v.span(class: "ui-alert__title") { v => v.text(title) } }
+            if !body.is_empty() { v.span(class: "muted") { v => v.text(body) } }
+        }
+    }
+}
+
+pub fn meter(mut v: web.View<Msg>, value: u64, max_val: u64, tone: str = "") {
+    let pct = if max_val == 0u64 { 0u64 } else {
+        let p = (value * 100u64) / max_val
+        if p > 100u64 { 100u64 } else { p }
+    }
+    let fcls = if tone.is_empty() { "ui-meter__fill" } else { "ui-meter__fill ui-meter__fill--${tone}" }
+    v.span(class: "ui-meter", role: "meter") { v =>
+        v.attr("aria-valuenow", "${value}")
+        v.attr("aria-valuemax", "${max_val}")
+        v.span(class: fcls) { v => v.attr("style", "width:${pct}%") }
+    }
+}
+
+/// Renders an email address honoring privacy mode (`Shift+P`).
+/// When masked, only the first 2 characters enter the DOM; the rest is omitted completely.
+pub fn private_addr(mut v: web.View<Msg>, addr: str, masked: bool, mono: bool = false) {
+    let base = if mono { "priv-addr mono" } else { "priv-addr" }
+    if !masked {
+        v.span(class: base) { v =>
+            let at = addr.find("@") ?? addr.len()
+            if at < addr.len() && at + 1u64 < addr.len() {
+                let left = addr[0u64..(at + 1u64)].clone()
+                let dom = addr[(at + 1u64)..addr.len()].clone()
+                v.text(left)
+                v.el("wbr") { _v => }
+                let parts = dom.split(".")
+                for i in 0..parts.len() {
+                    if i > 0u64 { v.text("."); v.el("wbr") { _v => } }
+                    v.text(parts[i])
+                }
+            } else {
+                v.text(addr)
+            }
+        }
+        return
+    }
+    if masked_prefix(addr) is .Some(shown) {
+        let rem = if addr.len() > shown.len() { addr.len() - shown.len() } else { 8u64 }
+        let px = if rem * 6u64 > 140u64 { 140u64 } else if rem * 6u64 < 40u64 { 40u64 } else { rem * 6u64 }
+        v.span(class: base, title: PRIVATE_TITLE) { v =>
+            v.text(shown)
+            v.span(class: "priv-addr__rest", decorative: true) { v =>
+                v.attr("style", "width:${px}px")
+            }
+        }
+    } else {
+        v.span(class: base) { v => v.text(addr) }
+    }
+}
+
+pub fn ts_cell(mut v: web.View<Msg>, ts: str) {
+    let (d, t) = fmt_ts_parts(ts)
+    v.span(class: "nowrap") { v =>
+        v.span(class: "muted") { v => v.text(d) }
+        if !t.is_empty() {
+            v.text(" ")
+            v.span(class: "tnum") { v => v.text(t) }
+        }
+    }
+}
+
+pub fn page_header(mut v: web.View<Msg>, title: str, actions: (mut web.View<Msg>) -> ()) {
+    v.div(class: "ui-page-header") { v =>
+        v.div(class: "ui-page-header__left") { v =>
+            v.h1(class: "ui-page-header__title") { v => v.text(title) }
+        }
+        v.div(class: "ui-page-header__actions") { v => actions(mut v) }
+    }
+}
+
+pub fn page_header_plain(mut v: web.View<Msg>, title: str) {
+    page_header(mut v, title) { _v => }
+}
+
+pub fn back_link(mut v: web.View<Msg>, href: str, label: str) {
+    v.link(href, class: "ui-back") { v =>
+        ic(mut v, "arrow-left", "xs")
+        v.text(label)
+    }
+}
+
+pub fn section_header(mut v: web.View<Msg>, title: str, muted: bool, right: (mut web.View<Msg>) -> ()) {
+    let tcls = if muted { "ui-section-header__title ui-section-header__title--muted" } else { "ui-section-header__title" }
+    v.div(class: "ui-section-header") { v =>
+        v.h2(class: tcls) { v => v.text(title) }
+        right(mut v)
+    }
+}
+
+pub fn seg_tabs(mut v: web.View<Msg>, label: str, current: str, items: [(str, str)], make: (str) -> Msg) {
+    v.div(class: "ui-tabs", role: "tablist", label: label) { v =>
+        for i in 0..items.len() {
+            let val = items[i].0.clone()
+            let lbl = items[i].1.clone()
+            let on = val == current
+            let msg = make(val.clone())
+            v.el("button", key: val, class: "ui-tab", role: "tab") { v =>
+                v.attr("type", "button")
+                v.aria(.Selected(on))
+                v.on_click(msg.clone())
+                v.text(lbl)
+            }
+        }
+    }
+}
+
+pub fn select_box(mut v: web.View<Msg>, key: str, label: str, current: str, opts: [(str, str)], width_css: str, make: (str) -> Msg) {
+    v.el("select", key: key, class: "ui-select", label: label) { v =>
+        if !width_css.is_empty() { v.attr("style", "width:${width_css}") }
+        v.value(current)
+        v.on(web.CHANGE) { ev => .Some(make(ev.value.clone())) }
+        for i in 0..opts.len() {
+            let val = opts[i].0.clone()
+            let lbl = opts[i].1.clone()
+            v.el("option") { v =>
+                v.attr("value", val)
+                if val == current { v.attr("selected", "") }
+                v.text(lbl)
+            }
+        }
+    }
+}
+
+pub fn field_input(
+    mut v: web.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    placeholder: str,
+    kind: web.FieldKind,
+    hint: str,
+    send: (move str) -> Msg,
+) {
+    v.div(class: "ui-field") { v =>
+        v.label(class: "ui-field__label") { v => v.text(label) }
+        let cls = if kind is .Area { "ui-textarea" } else { "ui-input" }
+        v.field(key, label, value, web.FieldOptions { kind, class: cls, placeholder }, send)
+        if !hint.is_empty() {
+            v.span(class: "ui-field__hint") { v => v.text(hint) }
+        }
+    }
+}
+
+pub fn check_row(mut v: web.View<Msg>, key: str, label: str, on: bool, send: (bool) -> Msg) {
+    v.label(class: "ui-check") { v =>
+        v.checkbox(key, label, on, send)
+        v.span { v => v.text(label) }
+    }
+}
+
+pub fn switch_btn(mut v: web.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    v.el("button", key: key, class: "ui-switch", role: "switch", label: label) { v =>
+        v.attr("type", "button")
+        v.aria(.Checked(on))
+        v.on_click(msg.clone())
+        v.span(class: "ui-switch__thumb", decorative: true) { _v => }
+    }
+}
+
+pub fn skel(mut v: web.View<Msg>, width_px: u64, height_px: u64 = 12u64) {
+    v.span(class: "ui-skel", decorative: true) { v =>
+        v.attr("style", "width:${width_px}px;height:${height_px}px")
+    }
+}
+
+pub fn table_skeleton(mut v: web.View<Msg>, cols: [(str, str)], rows: u64, two_line: bool = false) {
+    let tcls = if two_line { "ui-table ui-table--two-line" } else { "ui-table" }
+    v.div(class: "ui-table-wrap") { v =>
+        v.aria(.Busy(true))
+        v.el("table", class: tcls) { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    for i in 0..cols.len() {
+                        let lbl = cols[i].0.clone()
+                        let cw = cols[i].1.clone()
+                        v.el("th") { v =>
+                            if !cw.is_empty() { v.attr("style", "width:${cw}") }
+                            v.text(lbl)
+                        }
+                    }
+                }
+            }
+            v.el("tbody") { v =>
+                for r in 0..rows {
+                    v.el("tr") { v =>
+                        for c in 0..cols.len() {
+                            let slot = if c == 0u64 { "title" } else if c == 1u64 { "badge" } else if c == 2u64 { "sub" } else { "hide" }
+                            let w = 64u64 + ((r * 29u64 + c * 37u64) % 72u64)
+                            v.el("td") { v =>
+                                v.attr("data-slot", slot)
+                                skel(mut v, w, 12u64)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn empty_state(mut v: web.View<Msg>, title: str, desc: str = "") {
+    v.div(class: "ui-empty") { v =>
+        v.p(class: "ui-empty__title") { v => v.text(title) }
+        if !desc.is_empty() { v.p(class: "ui-empty__desc") { v => v.text(desc) } }
+    }
+}
+
+pub fn error_state(mut v: web.View<Msg>, msg: str) {
+    v.div(class: "ui-empty", role: "alert") { v =>
+        v.p(class: "ui-empty__title") { v => v.text("Couldn't load this page") }
+        v.p(class: "ui-empty__desc") { v => v.text(msg) }
+        btn(mut v, "retry", "Try again", .RetryRoute)
+    }
+}
+
+pub fn row_menu(mut v: web.View<Msg>, open_menu: str, menu_id: str, label: str, items: (mut web.View<Msg>) -> ()) {
+    let is_open = open_menu == menu_id
+    v.div(class: "ui-menu-wrap") { v =>
+        let mk = "m-${menu_id}"
+        v.el("button", key: mk, class: "ui-btn ui-btn--ghost ui-btn--icon ui-btn--sm", label: label, title: label) { v =>
+            v.attr("type", "button")
+            v.aria(.Expanded(is_open))
+            v.on(web.CLICK, stop: true) { _e => .Some(.ToggleMenu(menu_id.clone())) }
+            ic(mut v, "ellipsis", "sm")
+        }
+        if is_open {
+            v.div(class: "ui-menu-backdrop") { v =>
+                v.on(web.CLICK, stop: true) { _e => .Some(.CloseOverlays) }
+            }
+            v.div(class: "ui-menu", role: "menu") { v =>
+                items(mut v)
+            }
+        }
+    }
+}
+
+pub fn menu_item(mut v: web.View<Msg>, key: str, icon_name: str, label: str, move msg: Msg, danger: bool = false) {
+    let cls = if danger { "ui-menu__item ui-menu__item--danger" } else { "ui-menu__item" }
+    v.el("button", key: key, class: cls, role: "menuitem") { v =>
+        v.attr("type", "button")
+        v.on(web.CLICK, stop: true) { _e => .Some(msg.clone()) }
+        if !icon_name.is_empty() { ic(mut v, icon_name, "sm") }
+        v.span { v => v.text(label) }
+    }
+}
+
+pub fn dialog(
+    mut v: web.View<Msg>,
+    title: str,
+    wide: bool,
+    danger: bool,
+    body: (mut web.View<Msg>) -> (),
+    foot: (mut web.View<Msg>) -> (),
+) {
+    let cls = if wide { "ui-dialog ui-dialog--wide" }
+        else if danger { "ui-dialog ui-dialog--danger" }
+        else { "ui-dialog" }
+    v.div(class: "ui-dialog-backdrop") { v =>
+        v.div(class: "ui-dialog-scrim", decorative: true) { v => v.on_click(.CloseOverlays) }
+        v.div(class: cls, role: "dialog", label: title) { v =>
+            v.attr("aria-modal", "true")
+            v.div(class: "ui-dialog__head") { v =>
+                v.h2(class: "ui-dialog__title") { v => v.text(title) }
+                icon_btn(mut v, "dlg-x", "x", "Close", .CloseOverlays)
+            }
+            v.div(class: "ui-dialog__body") { v => body(mut v) }
+            v.div(class: "ui-dialog__foot") { v => foot(mut v) }
+        }
+    }
+}
+
+/// Renders untrusted email HTML inside a strictly sandboxed iframe (`sandbox=""` — no scripts,
+/// no forms, no same-origin, no popups). Uses `Html.trusted` with `web.escape_html` on `srcdoc`
+/// because `blood-web`'s `is_safe_attr_name` blocks `srcdoc` on `View.attr` (see UPSTREAM_GAPS_WEB.md).
+/// Call ONLY in client-loaded `.Ready` states (never during SSR) to avoid `RawHtml` adopt mismatch.
+pub fn email_frame(mut v: web.View<Msg>, html: str, allow_images: bool = false) {
+    let body_html = if allow_images { html.clone() } else { strip_remote_images(html) }
+    let img_csp = if allow_images { "img-src data: https: http:;" } else { "img-src data:;" }
+    let wrapped = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; ${img_csp}\"><style>body{margin:16px;font-family:Inter,-apple-system,sans-serif;font-size:14px;line-height:1.5;color:#181818;background:#fff;}img{max-width:100%;height:auto;}</style></head><body>${body_html}</body></html>"
+    let esc = web.escape_html(wrapped)
+    let tag = "<iframe class=\"email-frame\" sandbox=\"\" referrerpolicy=\"no-referrer\" title=\"Email preview\" srcdoc=\"${esc}\"></iframe>"
+    v.div(class: "email-frame-wrap") { v =>
+        v.html(web.Html.trusted(tag))
+    }
+}
+
+pub fn toast_host(s: State, mut v: web.View<Msg>) {
+    let .Some(t) = s.toast else { return }
+    let cls = if t.danger { "ui-toast ui-toast--danger" } else { "ui-toast" }
+    let tid = t.id
+    v.div(class: "ui-toast-host", role: "status") { v =>
+        let tk = "t-${tid}"
+        v.div(key: tk, class: cls) { v =>
+            dot(mut v, if t.danger { "danger" } else { "ok" })
+            v.span(class: "grow") { v => v.text(t.text) }
+            icon_btn(mut v, "toast-x", "x", "Dismiss", .DismissToast(tid), "ui-btn--sm")
+            v.span(class: "ui-toast__bar", decorative: true) { _v => }
+        }
+    }
+}
+
+pub fn pager(mut v: web.View<Msg>, page: u64, has_next: bool) {
+    v.div(class: "ui-pager") { v =>
+        icon_btn(mut v, "pg-prev", "chevron-left", "Previous page", .LogsPrev, "ui-btn--sm", page <= 1u64)
+        v.span(class: "tnum") { v => v.text("Page ${page}") }
+        icon_btn(mut v, "pg-next", "chevron-right", "Next page", .LogsNext, "ui-btn--sm", !has_next)
+    }
+}
+
+pub fn admin_only(mut v: web.View<Msg>, title: str) {
+    page_header_plain(mut v, title)
+    empty_state(mut v, "Owners and admins only", "Ask a workspace owner or admin for access to ${title}.")
+}
+
+pub fn staff_only(mut v: web.View<Msg>, title: str) {
+    page_header_plain(mut v, title)
+    empty_state(mut v, "Staff only", "This area is for Nightmail operators.")
+}
+
+pub fn empty_state_action(mut v: web.View<Msg>, title: str, desc: str, key: str, btn_label: str, move msg: Msg) {
+    v.div(class: "ui-empty") { v =>
+        v.p(class: "ui-empty__title") { v => v.text(title) }
+        if !desc.is_empty() { v.p(class: "ui-empty__desc") { v => v.text(desc) } }
+        btn(mut v, key, btn_label, msg.clone(), "ui-btn--sm")
+    }
+}
+
+pub fn pager_with(mut v: web.View<Msg>, prefix: str, page: u64, has_next: bool, move prev_msg: Msg, move next_msg: Msg) {
+    if page <= 1u64 && !has_next { return }
+    let pk = "${prefix}-prev"
+    let nk = "${prefix}-next"
+    v.div(class: "ui-pager") { v =>
+        icon_btn(mut v, pk, "chevron-left", "Previous page", prev_msg.clone(), "ui-btn--sm", page <= 1u64)
+        v.span(class: "tnum") { v => v.text("Page ${page}") }
+        icon_btn(mut v, nk, "chevron-right", "Next page", next_msg.clone(), "ui-btn--sm", !has_next)
+    }
+}
+
+/// Safe minimal inline Markdown renderer (`**bold**`, `` `code` ``, `[label](url)`) using pure View nodes (no `Html.trusted`).
+pub fn draw_inline_md(mut v: web.View<Msg>, text: str) {
+    let n = text.len()
+    let i: u64 = 0u64
+    let buf = std.bytes.Bytes.new()
+    while i < n {
+        let b = text.byte(i)
+        if b == '`' {
+            let end = text.find_from("`", i + 1u64) ?? n
+            if end < n && end > i + 1u64 {
+                if !buf.is_empty() { v.text(std.text.from_utf8_lossy(buf.view_of())); buf.clear() }
+                let code = text[(i + 1u64)..end].clone()
+                v.code { v => v.text(code) }
+                i = end + 1u64
+                continue
+            }
+        } else if b == '*' && i + 1u64 < n && text.byte(i + 1u64) == '*' {
+            let end = text.find_from("**", i + 2u64) ?? n
+            if end < n && end > i + 2u64 {
+                if !buf.is_empty() { v.text(std.text.from_utf8_lossy(buf.view_of())); buf.clear() }
+                let bold = text[(i + 2u64)..end].clone()
+                v.el("strong") { v => v.text(bold) }
+                i = end + 2u64
+                continue
+            }
+        } else if b == '[' {
+            let cb = text.find_from("](", i + 1u64) ?? n
+            let cp = if cb + 2u64 < n { text.find_from(")", cb + 2u64) ?? n } else { n }
+            if cb < n && cp < n && cb - i < 120u64 {
+                let lbl = text[(i + 1u64)..cb].clone()
+                let url = text[(cb + 2u64)..cp].clone()
+                if web.is_safe_url(url) && !url.contains(" ") {
+                    if !buf.is_empty() { v.text(std.text.from_utf8_lossy(buf.view_of())); buf.clear() }
+                    v.link(url, class: "link-u") { v =>
+                        v.attr("target", "_blank")
+                        v.attr("rel", "noopener noreferrer")
+                        v.text(lbl)
+                    }
+                    i = cp + 1u64
+                    continue
+                }
+            }
+        }
+        buf.push_byte(b)
+        i += 1u64
+    }
+    if !buf.is_empty() { v.text(std.text.from_utf8_lossy(buf.view_of())) }
+}

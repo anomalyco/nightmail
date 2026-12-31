@@ -1,0 +1,754 @@
+/// JSON decoders for Wave 3 endpoints (`std.json.Cursor`, resilient to nulls/missing fields).
+namespace nm.ui
+
+pub fn decode_ledger(bytes: [u8]) -> Vec<LedgerEntry> {
+    let c = std.json.Cursor.new(bytes)
+    let out: Vec<LedgerEntry> = []
+    if j_obj(c, "data") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            out.push(LedgerEntry {
+                id: j_str(el, "id"),
+                at: j_str(el, "at"),
+                kind: j_str(el, "kind"),
+                amount_uc: j_str_or(el, "amount", "0"),
+                balance_after_uc: j_str_or(el, "balanceAfter", "0"),
+                description: j_str(el, "description"),
+                invoice_url: j_str(el, "invoiceUrl"),
+            })
+        }
+    }
+    out
+}
+
+pub fn decode_payments(bytes: [u8]) -> Vec<Payment> {
+    let c = std.json.Cursor.new(bytes)
+    let out: Vec<Payment> = []
+    if j_obj(c, "data") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let card = ""
+            if j_obj(el, "card") is .Some(cd) {
+                card = "${fmt_label(j_str(cd, "brand"))} •••• ${j_str(cd, "last4")}"
+            }
+            let fail_msg = ""
+            if j_obj(el, "failure") is .Some(fl) { fail_msg = j_str(fl, "message") }
+            out.push(Payment {
+                id: j_str(el, "id"),
+                at: j_str(el, "at"),
+                kind: j_str(el, "kind"),
+                status: j_str(el, "status"),
+                amount_cents: j_u64(el, "amountCents"),
+                card_label: card,
+                receipt_url: j_str(el, "receiptUrl"),
+                invoice_url: j_str(el, "invoiceUrl"),
+                failure: fail_msg,
+            })
+        }
+    }
+    out
+}
+
+pub fn decode_connection(bytes: [u8]) -> ConnectionInfo {
+    let root = std.json.Cursor.new(bytes)
+    let src: Option<std.json.Cursor> = if j_obj(root, "connection") is .Some(cn) { .Some(cn) }
+        else if !j_str(root, "kind").is_empty() { .Some(root) }
+        else { .None }
+    let .Some(c) = src else { return ConnectionInfo {} }
+    ConnectionInfo {
+        present: true,
+        id: j_str(c, "id"),
+        kind: j_str(c, "kind"),
+        aws_region: j_str(c, "region"),
+        state: j_str(c, "state"),
+        tenant: j_str(c, "tenant"),
+        aws_account_id: j_str(c, "awsAccountId"),
+        role_arn: j_str(c, "roleArn"),
+        quick_create_url: j_str(c, "quickCreateUrl"),
+        template_version: j_str(c, "templateVersion"),
+    }
+}
+
+pub fn decode_regions(bytes: [u8]) -> Vec<RegionInfo> {
+    let c = std.json.Cursor.new(bytes)
+    let out: Vec<RegionInfo> = []
+    if j_obj(c, "data") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            out.push(RegionInfo {
+                name: j_str(el, "region"),
+                enabled: j_bool(el, "enabled"),
+                provision_status: j_str_or(el, "provisionStatus", "none"),
+                discovery_status: j_str_or(el, "discoveryStatus", "unknown"),
+            })
+        }
+    }
+    out
+}
+
+pub fn decode_agent_obj(el: std.json.Cursor) -> ConnectedAgent {
+    let owner = ""
+    if j_obj(el, "user") is .Some(u) { owner = j_str(u, "email") }
+    if owner.is_empty() { owner = j_str_or(el, "userEmail", j_str(el, "email")) }
+    ConnectedAgent {
+        id: j_str(el, "id"),
+        name: j_str_or(el, "clientName", j_str_or(el, "name", "MCP client")),
+        label: j_str(el, "label"),
+        status: j_str_or(el, "status", "active"),
+        workspace_id: j_str(el, "workspaceId"),
+        owner_email: owner,
+        own: j_bool(el, "own"),
+        permissions: j_strs(el, "permissions"),
+        created_at: j_str(el, "createdAt"),
+        last_used_at: j_str(el, "lastUsedAt"),
+    }
+}
+
+pub fn decode_agents(bytes: [u8]) -> Vec<ConnectedAgent> {
+    let c = std.json.Cursor.new(bytes)
+    let out: Vec<ConnectedAgent> = []
+    if j_obj(c, "data") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            out.push(decode_agent_obj(el))
+        }
+    }
+    out
+}
+
+pub fn decode_threads(bytes: [u8]) -> Vec<InboundThread> {
+    let c = std.json.Cursor.new(bytes)
+    let out: Vec<InboundThread> = []
+    if j_obj(c, "data") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let fa = ""
+            if j_obj(el, "from") is .Some(fr) { fa = j_str(fr, "address") }
+            if fa.is_empty() { fa = j_str(el, "lastFrom") }
+            out.push(InboundThread {
+                id: j_str(el, "id"),
+                subject: j_str_or(el, "subject", "(no subject)"),
+                snippet: j_str(el, "snippet"),
+                from_addr: fa,
+                address_id: j_str(el, "addressId"),
+                unread: j_bool(el, "unread") || j_u64(el, "unreadCount") > 0u64 || decode_thread_flags(el.raw() ?? []).0,
+                archived: j_bool(el, "archived") || decode_thread_flags(el.raw() ?? []).1,
+                message_count: j_u64(el, "messageCount"),
+                last_at: j_str_or(el, "lastMessageAt", j_str(el, "updatedAt")),
+            })
+        }
+    }
+    out
+}
+
+pub fn decode_thread_detail(bytes: [u8]) -> (str, Vec<ThreadMsg>) {
+    let c = std.json.Cursor.new(bytes)
+    let subj = j_str(c, "subject")
+    if subj.is_empty() {
+        if j_obj(c, "thread") is .Some(t) { subj = j_str(t, "subject") }
+    }
+    let out: Vec<ThreadMsg> = []
+    let arr_opt: Option<std.json.Cursor> = if j_obj(c, "messages") is .Some(m) {
+        if j_obj(m, "data") is .Some(d) { .Some(d) } else { .Some(m) }
+    } else { .None }
+    if arr_opt is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let fn_ = ""; let fa = ""
+            if j_obj(el, "from") is .Some(fr) { fn_ = j_str(fr, "name"); fa = j_str(fr, "address") }
+            if fa.is_empty() { fa = j_str(el, "from") }
+            out.push(ThreadMsg {
+                id: j_str(el, "id"),
+                direction: j_str_or(el, "direction", "inbound"),
+                from_name: fn_,
+                from_addr: fa,
+                subject: j_str(el, "subject"),
+                text: j_str_or(el, "text", j_str(el, "snippet")),
+                html: j_str(el, "html"),
+                at: j_str_or(el, "receivedAt", j_str(el, "createdAt")),
+            })
+        }
+    }
+    (if subj.is_empty() { "Thread" } else { subj }, out)
+}
+
+pub fn decode_recipes(bytes: [u8]) -> Vec<RuleRecipe> {
+    let c = std.json.Cursor.new(bytes)
+    let out: Vec<RuleRecipe> = []
+    let arr_opt: Option<std.json.Cursor> = if j_obj(c, "recipes") is .Some(r) { .Some(r) } else { j_obj(c, "data") }
+    if arr_opt is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let flds: Vec<RecipeField> = []
+            if j_obj(el, "fields") is .Some(fa) {
+                let fc = fa
+                while true {
+                    let .Some(fl) = (fc.next_elem() ?? .None) else { break }
+                    flds.push(RecipeField {
+                        name: j_str(fl, "name"),
+                        ftype: j_str(fl, "type"),
+                        label: j_str_or(fl, "label", j_str(fl, "name")),
+                        placeholder: j_str(fl, "placeholder"),
+                        hint: j_str(fl, "hint"),
+                    })
+                }
+            }
+            out.push(RuleRecipe {
+                id: j_str(el, "id"),
+                name: j_str_or(el, "title", j_str_or(el, "name", j_str(el, "id"))),
+                description: j_str_or(el, "summary", j_str(el, "description")),
+                category: j_str_or(el, "group", j_str(el, "category")),
+                fields: move flds,
+            })
+        }
+    }
+    out
+}
+
+pub fn decode_rule_versions(bytes: [u8]) -> Vec<RuleVersion> {
+    let c = std.json.Cursor.new(bytes)
+    let out: Vec<RuleVersion> = []
+    let arr_opt: Option<std.json.Cursor> = if j_obj(c, "versions") is .Some(v) { .Some(v) } else { j_obj(c, "data") }
+    if arr_opt is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            out.push(RuleVersion {
+                version: j_u64(el, "version"),
+                at: j_str_or(el, "createdAt", j_str(el, "at")),
+                actor: j_str_or(el, "actor", j_str(el, "by")),
+                note: j_str(el, "summary"),
+            })
+        }
+    }
+    out
+}
+
+pub fn decode_consent_events(bytes: [u8]) -> Vec<ConsentEvent> {
+    let c = std.json.Cursor.new(bytes)
+    let out: Vec<ConsentEvent> = []
+    if j_obj(c, "data") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            out.push(ConsentEvent {
+                id: j_str(el, "id"),
+                status: j_str(el, "status"),
+                topic_id: j_str(el, "topicId"),
+                source: j_str(el, "source"),
+                evidence: j_str(el, "evidence"),
+                policy_version: j_str(el, "policyVersion"),
+                at: j_str_or(el, "occurredAt", j_str_or(el, "createdAt", j_str(el, "at"))),
+            })
+        }
+    }
+    out
+}
+
+pub fn decode_template_detail(bytes: [u8]) -> TemplateDetail {
+    let c = std.json.Cursor.new(bytes)
+    let t = TemplateDetail {
+        id: j_str(c, "id"),
+        revision: j_u64(c, "revision"),
+        published: j_bool(c, "published") || j_u64(c, "publishedRevision") > 0u64,
+        published_revision: j_u64(c, "publishedRevision"),
+        archived: !j_str(c, "archivedAt").is_empty(),
+        name: j_str(c, "name"),
+        description: j_str(c, "description"),
+        subject: j_str(c, "subject"),
+        html: j_str(c, "html"),
+    }
+    if t.revision == 0u64 { t.revision = 1u64 }
+    if j_obj(c, "draft") is .Some(dr) {
+        t.name = j_str_or(dr, "name", t.name)
+        t.description = j_str_or(dr, "description", t.description)
+        t.subject = j_str_or(dr, "subject", t.subject)
+        t.preview_text = j_str(dr, "previewText")
+        t.from_name = j_str(dr, "fromName")
+        t.html = j_str_or(dr, "html", t.html)
+        t.reply_to = j_strs(dr, "replyTo")
+        t.attachments_raw = j_raw(dr, "attachments")
+        t.unsub_url = j_str(dr, "unsubscribePageUrl")
+    }
+    t
+}
+
+priv fn parse_flow_step(node: str, el: std.json.Cursor) -> FlowStep {
+    let kind = j_str_or(el, "type", "unknown")
+    let tpl = ""
+    if j_obj(el, "template") is .Some(t) { tpl = j_str(t, "id") }
+    let skip = ""
+    if j_obj(el, "skipIf") is .Some(sk) { skip = j_str(sk, "tag") }
+    FlowStep {
+        node: node.clone(),
+        kind,
+        template_id: tpl,
+        skip_tag: skip,
+        duration: j_str(el, "duration"),
+        next: j_str(el, "next"),
+    }
+}
+
+pub fn decode_flow_detail(bytes: [u8]) -> FlowDetail {
+    let c = std.json.Cursor.new(bytes)
+    let f = FlowDetail {
+        id: j_str(c, "id"),
+        name: j_str(c, "name"),
+        state: j_str_or(c, "state", "draft"),
+        revision: j_u64(c, "revision"),
+        updated_at: j_str(c, "updatedAt"),
+    }
+    if j_obj(c, "live") is .Some(lv) { f.live_version = j_u64(lv, "version") }
+    if j_obj(c, "pendingReview") is .Some(pr) {
+        f.review_id = j_str(pr, "id")
+        f.review_kind = j_str_or(pr, "kind", "activate")
+    }
+    let .Some(def) = j_obj(c, "definition") else { return f }
+    let raw_b = def.raw() ?? []
+    f.def_raw = std.text.from_utf8_lossy(raw_b)
+    f.from_addr = j_str(def, "from")
+    if j_obj(def, "trigger") is .Some(tr) { f.trigger_name = j_str(tr, "name") }
+    f.start_node = j_str(def, "start")
+
+    let all: Vec<FlowStep> = []
+    if j_obj(def, "steps") is .Some(st) {
+        let cur = st
+        while all.len() < 200u64 {
+            let .Some(fld) = (cur.next_field() ?? .None) else { break }
+            let k = fld.key_str() ?? ""
+            if !k.is_empty() { all.push(parse_flow_step(k, fld.value)) }
+        }
+    }
+    // Bounded walk from start (matches app/src/features/flows/graph.ts)
+    let seen: Vec<str> = []
+    f.end_kind = if all.is_empty() { "empty" } else { "open" }
+    let cur_node = f.start_node.clone()
+    while !cur_node.is_empty() && f.path.len() < 100u64 {
+        let dup = false
+        for i in 0..seen.len() { if seen[i] == cur_node { dup = true; break } }
+        if dup { f.end_kind = "loop"; f.end_note = cur_node; break }
+        let hit: Option<FlowStep> = .None
+        for i in 0..all.len() { if all[i].node == cur_node { hit = .Some(all[i].clone()); break } }
+        let .Some(step) = hit else { f.end_kind = "open"; f.end_note = cur_node; break }
+        seen.push(cur_node.clone())
+        let nxt = step.next.clone()
+        let is_exit = step.kind == "exit"
+        f.path.push(step)
+        if is_exit { f.end_kind = "done"; break }
+        if nxt.is_empty() { f.end_kind = "open"; break }
+        cur_node = nxt
+    }
+    for i in 0..all.len() {
+        let used = false
+        for j in 0..seen.len() { if seen[j] == all[i].node { used = true; break } }
+        if !used { f.detached.push(all[i].clone()) }
+    }
+    f
+}
+
+pub fn decode_flow_stats(bytes: [u8]) -> FlowStats {
+    let c = std.json.Cursor.new(bytes)
+    let st = FlowStats {}
+    if j_obj(c, "enrollments") is .Some(e) {
+        st.active = j_u64(e, "active")
+        st.completed = j_u64(e, "completed")
+        st.exited = j_u64(e, "exited")
+        st.failed = j_u64(e, "failed")
+    }
+    if j_obj(c, "usage") is .Some(u) {
+        if j_obj(u, "active") is .Some(a) { st.quota_active_used = j_u64(a, "used"); st.quota_active_cap = j_u64(a, "cap") }
+        if j_obj(u, "daily") is .Some(d) { st.quota_daily_used = j_u64(d, "used"); st.quota_daily_cap = j_u64(d, "cap") }
+    }
+    if j_obj(c, "steps") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            st.step_counts.push((j_str(el, "node"), j_u64(el, "entered"), j_u64(el, "waiting")))
+        }
+    }
+    st
+}
+
+pub fn decode_flow_issues(bytes: [u8]) -> (bool, Vec<FlowIssue>) {
+    let c = std.json.Cursor.new(bytes)
+    let valid = j_bool(c, "valid")
+    let out: Vec<FlowIssue> = []
+    if j_obj(c, "issues") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            out.push(FlowIssue {
+                node: j_str(el, "node"),
+                code: j_str(el, "code"),
+                message: j_str(el, "message"),
+                hint: j_str(el, "hint"),
+            })
+        }
+    }
+    (valid, out)
+}
+
+pub fn decode_flow_enrollments(bytes: [u8]) -> Vec<FlowEnrollment> {
+    let c = std.json.Cursor.new(bytes)
+    let out: Vec<FlowEnrollment> = []
+    if j_obj(c, "data") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            out.push(FlowEnrollment {
+                id: j_str(el, "id"),
+                contact_id: j_str(el, "contactId"),
+                version: j_u64(el, "version"),
+                state: j_str(el, "state"),
+                reason: j_str(el, "reason"),
+                started_at: j_str(el, "startedAt"),
+                next_at: j_str(el, "nextAt"),
+            })
+        }
+    }
+    out
+}
+
+pub fn decode_flow_trace(bytes: [u8]) -> Vec<FlowTraceStep> {
+    let c = std.json.Cursor.new(bytes)
+    let out: Vec<FlowTraceStep> = []
+    if j_obj(c, "trace") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let reason = ""
+            if j_obj(el, "decision") is .Some(d) { reason = j_str(d, "reason") }
+            out.push(FlowTraceStep {
+                node: j_str(el, "node"),
+                kind: j_str(el, "type"),
+                state: j_str(el, "state"),
+                at: j_str_or(el, "at", j_str(el, "dueAt")),
+                reason,
+            })
+        }
+    }
+    out
+}
+
+pub fn decode_flow_review(bytes: [u8]) -> FlowReview {
+    let c = std.json.Cursor.new(bytes)
+    let r = FlowReview {
+        id: j_str(c, "id"),
+        flow_id: j_str(c, "flowId"),
+        flow_name: j_str(c, "flowName"),
+        kind: j_str_or(c, "kind", "activate"),
+        state: j_str_or(c, "state", "open"),
+        digest: j_str(c, "digest"),
+        requested_at: j_str(c, "requestedAt"),
+        expires_at: j_str(c, "expiresAt"),
+        from_addr: j_str(c, "from"),
+        postal_address: j_str(c, "postalAddress"),
+        note: j_str(c, "note"),
+    }
+    if j_obj(c, "requestedBy") is .Some(rb) {
+        r.requested_by = j_str_or(rb, "label", j_str(rb, "credential"))
+    }
+    if j_obj(c, "trigger") is .Some(tr) { r.trigger_name = j_str(tr, "name") }
+    if j_obj(c, "caps") is .Some(cp) {
+        r.cap_contact_24h = j_u64(cp, "perContact24h")
+        r.cap_flow_24h = j_u64(cp, "perFlow24h")
+    }
+    if j_obj(c, "steps") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let sk = if j_obj(el, "skipIf") is .Some(x) { j_str(x, "tag") } else { "" }
+            let tp = if j_obj(el, "topic") is .Some(x) { j_str(x, "name") } else { "" }
+            r.steps.push(FlowReviewStep {
+                node: j_str(el, "node"),
+                kind: j_str(el, "type"),
+                subject: j_str(el, "subject"),
+                sample_subject: j_str(el, "sampleSubject"),
+                duration: j_str(el, "duration"),
+                skip_tag: sk,
+                topic_name: tp,
+            })
+        }
+    }
+    r
+}
+
+pub fn decode_support_detail(bytes: [u8]) -> SupportDetail {
+    let root = std.json.Cursor.new(bytes)
+    let d = SupportDetail {}
+    if j_obj(root, "conversation") is .Some(c) {
+        d.id = j_str(c, "id")
+        d.subject = j_str_or(c, "subject", "Conversation")
+        d.channel = j_str_or(c, "channel", "chat")
+        d.status = j_str_or(c, "status", "open")
+        d.agent_state = j_str_or(c, "agentState", "active")
+        if j_obj(c, "customer") is .Some(cu) {
+            d.customer_name = j_str(cu, "name")
+            d.customer_email = j_str(cu, "email")
+        }
+        if d.customer_email.is_empty() { d.customer_email = j_str(c, "sender") }
+        if j_obj(c, "workspace") is .Some(ws) {
+            d.workspace_id = j_str(ws, "id")
+            d.workspace_name = j_str(ws, "name")
+        }
+        if j_obj(c, "ticket") is .Some(tk) {
+            d.ticket_id = j_str(tk, "id")
+            d.ticket_severity = j_str(tk, "severity")
+            d.ticket_resolved_at = j_str(tk, "resolvedAt")
+        }
+        if j_obj(c, "done") is .Some(dn) {
+            d.done_at = j_str(dn, "at")
+            d.done_by_name = j_str(dn, "name")
+        }
+    }
+    if j_obj(root, "replyTarget") is .Some(rt) { d.reply_address = j_str(rt, "address") }
+    if j_obj(root, "brief") is .Some(br) { d.brief = j_str_or(br, "summary", j_str(br, "text")) }
+    if j_obj(root, "messages") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let sn = ""; let va = false
+            if j_obj(el, "staff") is .Some(st) { sn = j_str(st, "name"); va = j_bool(st, "viaAgent") }
+            let dout = if j_obj(el, "draft") is .Some(dr) { j_str(dr, "outcome") } else { "" }
+            let fls: Vec<SupportFile> = []
+            if j_obj(el, "files") is .Some(fa) {
+                let fc = fa
+                while true {
+                    let .Some(fl) = (fc.next_elem() ?? .None) else { break }
+                    fls.push(SupportFile { id: j_str(fl, "id"), name: j_str_or(fl, "name", j_str(fl, "id")), ftype: j_str(fl, "type"), size: j_u64(fl, "size") })
+                }
+            }
+            d.messages.push(SupportMsg {
+                id: j_str(el, "id"),
+                author: j_str(el, "author"),
+                kind: j_str(el, "kind"),
+                text: j_str(el, "text"),
+                staff_name: sn,
+                held_reason: j_str(el, "heldReason"),
+                draft_outcome: dout,
+                via_agent: va,
+                files: move fls,
+                at: j_str(el, "at"),
+            })
+        }
+    }
+    d
+}
+
+pub fn decode_op_ws_detail(bytes: [u8]) -> OpWsDetail {
+    let c = std.json.Cursor.new(bytes)
+    let d = OpWsDetail {
+        relay_replies: j_bool(c, "relayRepliesEnabled"),
+        own_mx: j_bool(c, "ownMxEnabled"),
+        free: j_bool(c, "exempt"),
+    }
+    if j_obj(c, "workspace") is .Some(ws) {
+        d.id = j_str(ws, "id"); d.name = j_str(ws, "name"); d.created_at = j_str(ws, "createdAt")
+    }
+    if j_obj(c, "standing") is .Some(st) {
+        d.step = j_str_or(st, "step", "ok")
+        d.version = j_u64(st, "version")
+        d.marketing_held = j_bool(st, "marketingHeld")
+        if j_obj(st, "reasons") is .Some(ra) {
+            let rc = ra
+            while true {
+                let .Some(r) = (rc.next_elem() ?? .None) else { break }
+                let m = j_str_or(r, "message", j_str(r, "code"))
+                if !m.is_empty() { d.reasons.push(m) }
+            }
+        }
+        if j_obj(st, "growth") is .Some(gr) {
+            d.growth_until = j_str(gr, "until")
+            d.growth_cap = j_u64(gr, "cap")
+            d.growth_active = !d.growth_until.is_empty() && d.growth_cap > 0u64
+        }
+    }
+    if j_obj(c, "score") is .Some(sc) {
+        d.score = j_opt_f64(sc, "score"); d.grade = j_str(sc, "grade")
+        if j_obj(sc, "factors") is .Some(fa) {
+            let fc = fa
+            while true {
+                let .Some(f) = (fc.next_elem() ?? .None) else { break }
+                let lbl = j_str_or(f, "label", j_str(f, "key"))
+                let pts = (j_f64(f, "score") + 0.5).to_u64()
+                let wt = (j_f64(f, "weight") * 100.0 + 0.5).to_u64()
+                if !lbl.is_empty() { d.factors.push((lbl, pts, wt)) }
+            }
+        }
+    }
+    if j_obj(c, "connection") is .Some(cn) {
+        d.aws_region = j_str(cn, "region"); d.paused = j_bool(cn, "paused"); d.pause_reason = j_str(cn, "pauseReason")
+        d.conn_resuming = j_bool(cn, "resuming")
+    }
+    if j_obj(c, "override") is .Some(ov) { d.override_daily = j_opt_u64(ov, "daily") }
+    if j_obj(c, "domainLimit") is .Some(dl) {
+        d.domain_limit = OpQuota { used: j_u64(dl, "used"), limit: j_u64(dl, "limit"), custom: j_bool(dl, "custom") }
+    }
+    if j_obj(c, "topicLimit") is .Some(tl) {
+        d.topic_limit = OpQuota { used: j_u64(tl, "used"), limit: j_u64(tl, "limit"), custom: j_bool(tl, "custom") }
+    }
+    if j_obj(c, "domains") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            d.domains.push((j_str(el, "name"), j_str_or(el, "dmarc", "—"), j_bool(el, "dkim")))
+        }
+    }
+    if j_obj(c, "members") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            d.members.push((j_str(el, "email"), j_str(el, "role")))
+        }
+    }
+    if j_obj(c, "campaigns") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            d.campaigns.push((j_str(el, "id"), j_str(el, "name"), j_str(el, "state"), j_u64(el, "quarantines")))
+        }
+    }
+    d
+}
+
+pub fn decode_op_health(bytes: [u8]) -> OpHealth {
+    let c = std.json.Cursor.new(bytes)
+    let h = OpHealth { generated_at: j_str(c, "generatedAt"), stale: j_bool(c, "stale") }
+    if j_obj(c, "requests") is .Some(rq) { h.req_count = j_u64(rq, "count"); h.req_errors = j_u64(rq, "errors") }
+    if j_obj(c, "alerts") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            h.alerts.push(HealthAlert {
+                key: j_str(el, "key"), label: j_str(el, "label"),
+                severity: j_str_or(el, "severity", "warning"),
+                words: j_str_or(el, "summary", j_str(el, "words")), since: j_str(el, "since"),
+            })
+        }
+    }
+    if j_obj(c, "queues") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            h.queues.push(HealthQueue {
+                name: j_str(el, "name"), depth: j_u64(el, "depth"),
+                oldest_s: j_u64(el, "oldestSeconds"), behind: j_bool(el, "behind"),
+            })
+        }
+    }
+    if j_obj(c, "jobs") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            h.jobs.push(HealthJob {
+                jtype: j_str(el, "type"), pending: j_u64(el, "pending"),
+                failed: j_u64(el, "failed"), failed_1h: j_u64(el, "failedLastHour"), behind: j_bool(el, "behind"),
+            })
+        }
+    }
+    h
+}
+
+pub fn decode_op_actions(bytes: [u8]) -> Vec<OpAction> {
+    let c = std.json.Cursor.new(bytes)
+    let out: Vec<OpAction> = []
+    if j_obj(c, "data") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            out.push(OpAction {
+                at: j_str(el, "at"), workspace_id: j_str(el, "workspaceId"),
+                action: j_str(el, "action"),
+                actor: j_str_or(el, "operatorEmail", j_str_or(el, "via", "system")),
+                reason: j_str(el, "reason"), ticket_ref: j_str(el, "ticketRef"),
+            })
+        }
+    }
+    out
+}
+
+pub fn decode_abuse_clusters(bytes: [u8]) -> Vec<AbuseCluster> {
+    let c = std.json.Cursor.new(bytes)
+    let out: Vec<AbuseCluster> = []
+    if j_obj(c, "data") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let rs: Vec<str> = []
+            if j_obj(el, "reasons") is .Some(ra) {
+                let rc = ra
+                while true {
+                    let .Some(r) = (rc.next_elem() ?? .None) else { break }
+                    rs.push(j_str(r, "code"))
+                }
+            }
+            out.push(AbuseCluster {
+                id: j_str(el, "id"), score: j_u64(el, "score"), band: j_str_or(el, "band", "low"),
+                accounts: j_u64(el, "accounts"), workspaces: j_u64(el, "workspaces"),
+                reasons: std.text.join(rs, ", "), changed_at: j_str(el, "changedAt"),
+            })
+        }
+    }
+    out
+}
+
+pub fn decode_abuse_alerts(bytes: [u8]) -> Vec<AbuseAlert> {
+    let c = std.json.Cursor.new(bytes)
+    let out: Vec<AbuseAlert> = []
+    if j_obj(c, "data") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let rev = if j_obj(el, "review") is .Some(rv) { j_str(rv, "action") } else { "" }
+            out.push(AbuseAlert {
+                id: j_str(el, "id"), cluster_id: j_str(el, "clusterId"),
+                band: j_str(el, "band"), score: j_u64(el, "score"),
+                kind: j_str(el, "kind"), status: j_str(el, "status"),
+                reviewed: rev, created_at: j_str(el, "createdAt"),
+            })
+        }
+    }
+    out
+}
+
+pub fn decode_waitlist(bytes: [u8]) -> Vec<WaitlistEntry> {
+    let c = std.json.Cursor.new(bytes)
+    let out: Vec<WaitlistEntry> = []
+    if j_obj(c, "data") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            out.push(WaitlistEntry {
+                email: j_str(el, "email"), name: j_str(el, "name"),
+                attempts: j_u64(el, "attempts"), last_at: j_str(el, "lastAt"),
+                let_in_at: j_str(el, "letInAt"),
+            })
+        }
+    }
+    out
+}
+
+pub fn decode_glass_events(bytes: [u8]) -> Vec<GlassEvent> {
+    let c = std.json.Cursor.new(bytes)
+    let out: Vec<GlassEvent> = []
+    if j_obj(c, "events") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let ws = if j_obj(el, "workspace") is .Some(w) { j_str(w, "name") } else { "" }
+            out.push(GlassEvent {
+                id: j_str(el, "id"), at: j_str(el, "at"), kind: j_str(el, "kind"),
+                workspace: ws, subject: j_str_or(el, "subject", j_str(el, "detail")),
+                tone: j_str_or(el, "tone", "neutral"),
+            })
+        }
+    }
+    out
+}

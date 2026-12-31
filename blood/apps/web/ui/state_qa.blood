@@ -1,0 +1,504 @@
+/// QA-pass models, nested state, modals, requests, and messages (keeps every `.blood` file <= 800 lines).
+namespace nm.ui
+
+@derive(Eq, Show, Default)
+pub struct EmailAttachment {
+    pub id: str = ""
+    pub filename: str = ""
+    pub content_type: str = ""
+    pub size: u64 = 0u64
+    pub url: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct RecipeField {
+    pub name: str = ""
+    pub ftype: str = ""
+    pub label: str = ""
+    pub placeholder: str = ""
+    pub hint: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct ContactTopicState {
+    pub topic_id: str = ""
+    pub name: str = ""
+    pub subscribed: bool = false
+    pub chosen: bool = false
+    pub updated_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct ContactDetail {
+    pub id: str = ""
+    pub email: str = ""
+    pub name: str = ""
+    pub consent: str = "unknown"
+    pub suppressed: bool = false
+    pub suppression_reason: str = ""
+    pub risk_reason: str = ""
+    pub risk_suggestion: str = ""
+    pub risk_allowed: bool = false
+    pub list_ids: Vec<str> = []
+    pub props: Vec<(str, str)> = [] // (key, display value)
+    pub props_raw: str = "{}"
+    pub topics: Vec<ContactTopicState> = []
+    pub last_open_at: str = ""
+    pub last_click_at: str = ""
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct SegCond {
+    pub field: str = "email"
+    pub op: str = "contains"
+    pub val: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct CampReadiness {
+    pub loaded: bool = false
+    pub verdict: str = "" // "ready" | "ramp_recommended" | "ramp_required"
+    pub summary: str = ""
+    pub batches: Vec<u64> = []
+    pub findings: Vec<(str, str)> = [] // (code, message)
+    pub matched: u64 = 0u64
+    pub eligible: u64 = 0u64
+    pub unsubscribed: u64 = 0u64
+    pub suppressed: u64 = 0u64
+    pub risky: u64 = 0u64
+}
+
+@derive(Eq, Show, Default)
+pub struct NewsletterDetail {
+    pub id: str = ""
+    pub name: str = ""
+    pub from_addr: str = ""
+    pub from_name: str = ""
+    pub created_at: str = ""
+    pub has_readers: bool = false
+    pub reader_count: u64 = 0u64
+    pub joined_30d: u64 = 0u64
+}
+
+@derive(Eq, Show, Default)
+pub struct SupportFile {
+    pub id: str = ""
+    pub name: str = ""
+    pub ftype: str = ""
+    pub size: u64 = 0u64
+}
+
+@derive(Eq, Show, Default)
+pub struct SupportAction {
+    pub id: str = ""
+    pub kind: str = ""
+    pub status: str = "" // proposed | running | done | failed | declined | expired
+    pub summary: str = ""
+    pub err_code: str = ""
+    pub err_msg: str = ""
+    pub result_code: u64 = 0u64
+    pub deliv_status: str = ""
+    pub deliv_code: u64 = 0u64
+    pub expires_at: str = ""
+    pub resolved_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct ClusterAccount {
+    pub key: str = ""
+    pub kind: str = ""
+    pub email: str = ""
+    pub name: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct ClusterWs {
+    pub id: str = ""
+    pub name: str = ""
+    pub account: str = ""
+    pub plan: str = ""
+    pub step: str = ""
+    pub paused: bool = false
+    pub created_at: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct ClusterLink {
+    pub a: str = ""
+    pub b: str = ""
+    pub strength: str = ""
+    pub kinds: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct ClusterDetail {
+    pub id: str = ""
+    pub score: u64 = 0u64
+    pub band: str = ""
+    pub peak: u64 = 0u64
+    pub reasons: Vec<str> = []
+    pub first_at: str = ""
+    pub changed_at: str = ""
+    pub accounts: Vec<ClusterAccount> = []
+    pub workspaces: Vec<ClusterWs> = []
+    pub links: Vec<ClusterLink> = []
+}
+
+@derive(Eq, Show, Default)
+pub struct DelivProvider {
+    pub name: str = ""
+    pub accepted: u64 = 0u64
+    pub delivered: u64 = 0u64
+    pub hard_bounced: u64 = 0u64
+    pub soft_bounced: u64 = 0u64
+    pub complained: u64 = 0u64
+    pub opened: u64 = 0u64
+    pub clicked: u64 = 0u64
+}
+
+@derive(Eq, Show, Default)
+pub struct DelivRegion {
+    pub aws_region: str = ""
+    pub place: str = ""
+    pub sending: bool = false
+    pub enforcement: str = ""
+    pub prod_access: bool = false
+    pub ses_status: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct GlassDeliv {
+    pub loaded: bool = false
+    pub window: str = "7d"
+    pub generated_at: str = ""
+    pub accepted: u64 = 0u64
+    pub delivered: u64 = 0u64
+    pub hard_bounced: u64 = 0u64
+    pub complained: u64 = 0u64
+    pub opened: u64 = 0u64
+    pub clicked: u64 = 0u64
+    pub providers: Vec<DelivProvider> = []
+    pub regions: Vec<DelivRegion> = []
+    pub blocklist: Vec<(str, str, bool)> = [] // (domain, status, held)
+}
+
+@derive(Eq, Show, Default)
+pub enum QaModal {
+    @std.Default(default)
+    None
+    RescheduleEmail(str, str) // (id, subject)
+    EditKey(str) // key id
+    ChangeDomainName(str, str) // (old_id, old_name)
+    EditAddress(str) // address id
+    EditTopic(str) // topic id
+    EditList(str) // list id
+    EditNewsletter(str) // newsletter id
+    EditWebhook(str) // webhook id
+    EditInboundWebhook(str) // inbound webhook id
+    CreateInboundWebhook
+    ConfirmResubscribe(str, str, str) // (contact_id, topic_id (""=global), label)
+    ConfirmMemberRole(str, str, str) // (member_id, new_role, label)
+    BulkSubscribe(str, str) // (list_id (""=all), list_name)
+    ConfirmFlowActivate(str, str, str) // (flow_id, review_id, kind)
+    UseRecipe(str) // recipe id
+}
+
+@derive(Eq, Show, Default)
+pub struct QaState {
+    // Boot / SSR hydration (defer query-param route switch until after ABI.ADOPT)
+    pub pending_url: str = ""
+    pub boot_fetched: bool = false
+    pub closed_groups: Vec<str> = []
+
+    // Connect (RFC 8628 §5.4 anti-phishing)
+    pub device_typed: str = ""
+    pub device_confirmed: bool = false
+    pub device_ws: str = ""
+    pub device_busy: bool = false
+
+    // Logs & Email detail
+    pub logs_gen: u64 = 1u64
+    pub logs_return_url: str = "/logs"
+    pub logs_applied_q: str = ""
+    pub logs_walk_page: u64 = 0u64
+    pub detail_load_images: bool = false
+
+    // Domains
+    pub dom_mf_err: str = ""
+    pub dom_host_err: str = ""
+    pub dom_replace_old_id: str = ""
+
+    // Keys (remember if last create was sender-scoped)
+    pub last_key_kind: str = ""
+    pub key_scope_mode: str = "workspace" // "workspace" | "addresses" | "inbox"
+
+    // Inbound: rules, recipes, threads, inbound webhook detail, routes
+    pub rule_found: bool = true
+    pub rule_enabled: bool = true
+    pub rule_recipe_raw: str = ""
+    pub rule_orig_source: str = ""
+    pub rule_config_raw: str = ""
+    pub rule_diags: Vec<str> = []
+    pub recipe_addr: str = ""
+    pub recipe_vals: Vec<(str, str)> = [] // (field_name, value)
+    pub thread_view: str = "inbox" // "inbox" | "archive" | "all"
+    pub thread_unread: bool = false
+    pub thread_archived: bool = false
+    pub inb_wh_st: LoadKind = .Idle
+    pub inb_wh: Webhook = Webhook {}
+    pub inb_wh_detach_needed: bool = false
+    pub route_mode: str = "dest" // "dest" | "drop" | "store"
+    pub route_picks: Vec<str> = []
+    pub trace_mode: str = "msg" // "msg" | "env"
+    pub trace_from: str = ""
+
+    // Audience: contacts pagination/filters, contact detail, list detail, segment, topics, suppressions, CSV, bulk
+    pub aud_status: str = "" // "" | "subscribed" | "unsubscribed" | "unknown" | "suppressed" | "risky"
+    pub aud_list_id: str = ""
+    pub aud_page: u64 = 1u64
+    pub aud_cursors: Vec<str> = []
+    pub aud_next: str = ""
+    pub contact_st: LoadKind = .Loading
+    pub contact: ContactDetail = ContactDetail {}
+    pub contact_props_draft: str = ""
+    pub contact_prop_k: str = ""
+    pub contact_prop_v: str = ""
+    pub contact_logs: Vec<LogEntry> = []
+    pub list_search: str = ""
+    pub list_mem_search: str = ""
+    pub list_mem_status: str = "" // "" | "subscribed" | "unknown" | "unsubscribed" | "suppressed"
+    pub list_mem_add_email: str = ""
+    pub list_mem_page: u64 = 1u64
+    pub list_mem_cursors: Vec<str> = []
+    pub list_mem_next: str = ""
+    pub seg_st: LoadKind = .Loading
+    pub seg_mode: str = "simple" // "simple" | "json"
+    pub seg_is_simple: bool = true
+    pub seg_join: str = "and" // "and" | "or"
+    pub seg_conds: Vec<SegCond> = []
+    pub seg_rule_raw: str = ""
+    pub seg_rule_orig: str = ""
+    pub seg_dirty: bool = false
+    pub seg_err: str = ""
+    pub topics_archived: bool = false
+    pub supp_email: str = ""
+    pub supp_reason: str = ""
+    pub supp_page: u64 = 1u64
+    pub supp_cursors: Vec<str> = []
+    pub supp_next: str = ""
+    pub csv_email_col: str = ""
+    pub csv_name_col: str = ""
+    pub csv_headers: Vec<str> = []
+    pub csv_consent_ev: str = ""
+    pub bulk_st: LoadKind = .Idle
+    pub bulk_plan_id: str = ""
+    pub bulk_matched: u64 = 0u64
+    pub bulk_need_resub: bool = false
+    pub bulk_err: str = ""
+
+    // Campaigns & Templates: lossless draft round-trip + readiness + server preview
+    pub camp_reply_to: str = ""
+    pub camp_tracking: bool = true
+    pub camp_defaults_raw: str = ""
+    pub camp_attachments_raw: str = ""
+    pub camp_unsub_url: str = ""
+    pub camp_region: str = ""
+    pub camp_region_pinned: bool = false
+    pub camp_has_region_pinned: bool = false
+    pub camp_required_notice: bool = false
+    pub camp_audience_extra_raw: str = ""
+    pub camp_readiness: CampReadiness = CampReadiness {}
+    pub camp_preview_html: str = ""
+    pub camp_delivery_total: u64 = 0u64
+    pub camp_delivery_expanded: u64 = 0u64
+    pub tpl_archived: bool = false
+    pub tpl_reply_to: str = ""
+    pub tpl_preview_html: str = ""
+
+    // Newsletters
+    pub nl_st: LoadKind = .Loading
+    pub nl: NewsletterDetail = NewsletterDetail {}
+    pub nl_issues: Vec<Campaign> = []
+    pub nl_page: u64 = 1u64
+    pub nl_cursors: Vec<str> = []
+    pub nl_next: str = ""
+
+    // Flows: resolved contact emails & template subjects
+    pub flow_contacts: Vec<(str, str, str)> = [] // (id, email, name)
+    pub flow_tpl_subjects: Vec<(str, str)> = [] // (tpl_id, subject_or_name)
+
+    // Webhooks event-type checkboxes
+    pub wh_events: Vec<str> = []
+
+    // Public support links (/support/continue/:conv/:msg, /support/actions/:id)
+    pub sc_state: str = "loading"
+    pub sc_subject: str = ""
+    pub sc_received_at: str = ""
+    pub sc_address: str = ""
+    pub sc_busy: bool = false
+    pub sc_answering: bool = false
+    pub sa_st: LoadKind = .Loading
+    pub sa: SupportAction = SupportAction {}
+    pub sa_err: str = ""
+    pub sa_unavail: bool = false
+    pub sa_busy: bool = false
+
+    // Operator structured views
+    pub cluster: ClusterDetail = ClusterDetail {}
+    pub cluster_st: LoadKind = .Loading
+    pub deliv: GlassDeliv = GlassDeliv {}
+    pub deliv_st: LoadKind = .Idle
+    pub deliv_win: str = "7d"
+
+    // Hosted OIDC sign-in, waitlist, invitation review, Help feedback, sender force-move
+    pub instance_origin: str = ""
+    pub auth_busy: bool = false
+    pub auth_code: str = ""
+    pub auth_place: str = ""
+    pub auth_pos: str = ""
+    pub auth_link_expired: bool = false
+    pub auth_has_link: bool = false
+    pub auth_pending_select: bool = false
+    pub auth_pending_google: bool = false
+    pub inv_id: str = ""
+    pub inv_ws_name: str = ""
+    pub inv_by: str = ""
+    pub inv_role: str = ""
+    pub inv_st: LoadKind = .Idle
+    pub inv_busy: bool = false
+    pub inv_err: str = ""
+    pub help_sent: bool = false
+    pub sender_force: bool = false
+    pub sender_force_needed: bool = false
+}
+
+@derive(Eq, Show)
+pub enum QaReq {
+    RescheduleEmail(str)
+    CheckInboundDomain(str)
+    UpdateApiKey
+    UpdateAddress(str)
+    CreateRuleScript(str)
+    InbWhDetail
+    InbWhUpdate(str)
+    InbWhCreate
+    InbWhDeleteDetach
+    ContactDetail(str)
+    ContactLogs
+    SegmentDetail(str)
+    UpdateTopic
+    UpdateList(str)
+    LookupAddListMember(str) // list_id
+    BulkPlan
+    BulkApply(str) // list_id
+    CampPreview
+    CampPoll(str)
+    TplPreview
+    UseTemplate
+    TplRestore
+    NewsletterDetail(str)
+    NewsletterIssues
+    UpdateNewsletter(str)
+    FlowContact(str)
+    FlowTemplates
+    UpdateWebhook(str)
+    SupSession
+    SupContPending
+    SupContClaim
+    SupContSignInLink
+    SupContAnswerEmail
+    SupActionGet
+    SupActionDecide
+    SenderAction(str) // toast message
+    HealthForSignIn
+    SignInAccount
+    SendFeedback
+    InviteGet
+    InviteAccept
+}
+
+@derive(Eq, Show)
+pub enum QaMsg {
+    ApplyPendingUrl
+    DeviceConfirm(bool)
+    DeviceWs(str)
+    DeviceReset
+    LogsClearFilters
+    LogsSetStatus(str)
+    LogsSetStream(str)
+    DetailLoadImages
+    CheckMx(str)
+    KeyScopeMode(str)
+    ThreadView(str)
+    RecipeAddr(str)
+    RecipeVal(str, str)
+    RouteMode(str)
+    RouteTogglePick(str)
+    TraceMode(str)
+    TraceFrom(str)
+    InbWhTogglePause(str, bool)
+    InbWhDeleteDetach(str)
+    AudStatus(str)
+    AudList(str)
+    AudClear
+    AudNext
+    AudPrev
+    ContactPropK(str)
+    ContactPropV(str)
+    ContactAddProp(str)
+    ContactRemoveProp(str, str)
+    ContactToggleRisk(str, bool)
+    ContactRemoveFromList(str, str)
+    ListSearch(str)
+    ListMemSearch(str)
+    ListMemStatus(str)
+    ListMemAddEmail(str)
+    ListMemAddSubmit(str)
+    ListMemNext(str)
+    ListMemPrev(str)
+    OpenImportForList(str)
+    CsvChanged(str)
+    CsvEmailCol(str)
+    CsvNameCol(str)
+    CsvConsentEv(str)
+    SegMode(str)
+    SegJoin(str)
+    SegCondField(u64, str)
+    SegCondOp(u64, str)
+    SegCondVal(u64, str)
+    SegAddCond
+    SegRemoveCond(u64)
+    SegRaw(str)
+    TopicsArchived(bool)
+    SuppEmail(str)
+    SuppReason(str)
+    SuppApply
+    SuppClear
+    SuppNext
+    SuppPrev
+    OpenBulkSubscribe(str, str)
+    CampReplyTo(str)
+    CampTracking(bool)
+    CampPollTick(str)
+    CampSendWithPlan(str)
+    TplArchived(bool)
+    TplReplyTo(str)
+    TplRestore(str)
+    UseTemplate(str, str) // (id, name)
+    NlNext
+    NlPrev
+    NlCreatePage
+    WhToggleEvent(str)
+    SupContClaim(str, str)
+    SupContLink(str, str)
+    SupContAnswer(str, str)
+    SupContRetry(str, str)
+    SupActionDecide(str, str) // (id, "confirm"|"decline")
+    DelivWindow(str)
+    StartSignIn(bool, bool) // (select_account, google)
+    SubmitFeedback
+    AcceptInvite
+    DismissInvite
+    SenderForce(bool)
+}

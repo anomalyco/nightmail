@@ -1,0 +1,516 @@
+/// QA-pass JSON decoders (ContactDetail, SegmentDetail, CampReadiness, NewsletterDetail,
+/// SupportAction, ClusterDetail, GlassDeliv, rule config lookup, thread addressStates).
+namespace nm.ui
+
+pub fn decode_contact_detail(bytes: [u8]) -> ContactDetail {
+    let c = std.json.Cursor.new(bytes)
+    let d = ContactDetail {
+        id: j_str(c, "id"),
+        email: j_str(c, "email"),
+        name: j_str(c, "name"),
+        consent: j_str_or(c, "marketingConsent", "unknown"),
+        suppressed: j_bool(c, "suppressed"),
+        suppression_reason: j_str(c, "suppressionReason"),
+        list_ids: j_strs(c, "listIds"),
+        last_open_at: j_str(c, "lastOpenAt"),
+        last_click_at: j_str(c, "lastClickAt"),
+        created_at: j_str(c, "createdAt"),
+    }
+    if j_obj(c, "risk") is .Some(rk) {
+        d.risk_reason = j_str(rk, "reason")
+        d.risk_suggestion = j_str(rk, "suggestion")
+        d.risk_allowed = j_bool(rk, "allowed")
+    }
+    let pr = j_raw(c, "properties")
+    d.props_raw = if pr.is_empty() { "{}" } else { pr }
+    if j_obj(c, "properties") is .Some(po) {
+        let cur = po
+        while d.props.len() < 50u64 {
+            let .Some(f) = (cur.next_field() ?? .None) else { break }
+            let k = f.key_str() ?? ""
+            if k.is_empty() { continue }
+            let sv = f.value.as_str() ?? ""
+            let disp = if !sv.is_empty() {
+                sv
+            } else {
+                let rb = f.value.raw() ?? []
+                let rs = std.text.from_utf8_lossy(rb)
+                if rs == "\"\"" { "" } else { rs }
+            }
+            d.props.push((k, disp))
+        }
+    }
+    if j_obj(c, "topics") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            d.topics.push(ContactTopicState {
+                topic_id: j_str(el, "topicId"),
+                name: j_str(el, "name"),
+                subscribed: j_bool(el, "subscribed"),
+                chosen: j_bool(el, "chosen"),
+                updated_at: j_str(el, "updatedAt"),
+            })
+        }
+    }
+    d
+}
+
+priv fn parse_simple_leaf(r: std.json.Cursor) -> Option<SegCond> {
+    let fld = j_str(r, "field")
+    let op = j_str(r, "operator")
+    let ok_f = fld == "email" || fld == "firstName" || fld == "plan" || fld == "country"
+    let ok_o = op == "eq" || op == "neq" || op == "contains"
+    if !ok_f || !ok_o { return .None }
+    let val = j_str(r, "value")
+    .Some(SegCond { field: fld, op, val })
+}
+
+/// Hydrates segment editor state from `GET /v1/segments/:id` without losing compound/property rules.
+pub fn apply_segment_detail(mut s: State, bytes: [u8]) {
+    let c = std.json.Cursor.new(bytes)
+    s.w3.seg_name = j_str(c, "name")
+    let raw = j_raw(c, "rule")
+    let pretty = if raw.is_empty() { "{}" } else { std.json.format_pretty(raw) ?? raw.clone() }
+    s.qa.seg_rule_orig = raw.clone()
+    s.qa.seg_rule_raw = pretty
+    s.qa.seg_dirty = false
+    s.qa.seg_err = ""
+    s.qa.seg_conds = []
+    s.qa.seg_join = "and"
+    s.qa.seg_is_simple = false
+    if j_obj(c, "rule") is .Some(r) {
+        if parse_simple_leaf(r) is .Some(lf) {
+            s.w3.seg_field = lf.field.clone()
+            s.w3.seg_op = lf.op.clone()
+            s.w3.seg_val = lf.val.clone()
+            s.qa.seg_conds.push(move lf)
+            s.qa.seg_is_simple = true
+        } else if j_obj(r, "rules") is .Some(arr) {
+            let jn = j_str(r, "operator")
+            if jn == "and" || jn == "or" {
+                let cur = arr
+                let all_ok = true
+                let list: Vec<SegCond> = []
+                while true {
+                    let .Some(el) = (cur.next_elem() ?? .None) else { break }
+                    if parse_simple_leaf(el) is .Some(lf) { list.push(move lf) }
+                    else { all_ok = false; break }
+                }
+                if all_ok && !list.is_empty() {
+                    s.qa.seg_join = jn
+                    s.qa.seg_conds = move list
+                    s.qa.seg_is_simple = true
+                }
+            }
+        }
+    }
+    s.qa.seg_mode = if s.qa.seg_is_simple { "simple" } else { "json" }
+    s.qa.seg_st = .Ready
+}
+
+/// Serializes `s.qa.seg_conds` (1 leaf or AND/OR group) into canonical SegmentRule JSON.
+pub fn build_simple_seg_json(join: str, conds: [SegCond]) -> str {
+    let w = std.json.Writer.new()
+    if conds.len() == 1u64 {
+        w.begin_object()
+        w.key("field"); w.str(conds[0].field)
+        w.key("operator"); w.str(conds[0].op)
+        w.key("value"); w.str(conds[0].val)
+        w.end_object()
+    } else {
+        w.begin_object()
+        w.key("operator"); w.str(if join == "or" { "or" } else { "and" })
+        w.key("rules"); w.begin_array()
+        for i in 0..conds.len() {
+            w.begin_object()
+            w.key("field"); w.str(conds[i].field)
+            w.key("operator"); w.str(conds[i].op)
+            w.key("value"); w.str(conds[i].val)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.finish()
+}
+
+/// Decodes a single rule entry from `GET /v1/rules`: `(found, source, enabled, recipe_raw, config_raw)`.
+pub fn decode_rule_entry(bytes: [u8], key: str) -> (bool, str, bool, str, str) {
+    let c = std.json.Cursor.new(bytes)
+    let cfg_raw = j_raw(c, "config")
+    if j_obj(c, "config") is .Some(cfg) {
+        if j_obj(cfg, "rules") is .Some(arr) {
+            let cur = arr
+            while true {
+                let .Some(el) = (cur.next_elem() ?? .None) else { break }
+                if j_str(el, "key") == key {
+                    let src = j_str(el, "source")
+                    let en = j_bool_or(el, "enabled", true)
+                    let rec = j_raw(el, "recipe")
+                    return (true, src, en, rec, cfg_raw)
+                }
+            }
+        }
+        return (false, "", true, "", cfg_raw)
+    }
+    if j_str(c, "key") == key {
+        return (true, j_str(c, "source"), j_bool_or(c, "enabled", true), j_raw(c, "recipe"), "")
+    }
+    (false, "", true, "", "")
+}
+
+/// Builds a modified `RuleConfigInput` JSON string replacing `key`'s source with `draft_src` (enabled=true) for dry-run tests.
+pub fn build_draft_rule_config(cfg_raw: str, key: str, draft_src: str) -> str {
+    if cfg_raw.is_empty() { return "" }
+    let cfg = std.json.Cursor.new(std.bytes.of_str(cfg_raw))
+    let .Some(rules_arr) = j_obj(cfg, "rules") else { return "" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("rules"); w.begin_array()
+    let cur = rules_arr
+    let replaced = false
+    while true {
+        let .Some(el) = (cur.next_elem() ?? .None) else { break }
+        let rk = j_str(el, "key")
+        if rk == key {
+            w.begin_object()
+            w.key("key"); w.str(key)
+            w.key("source"); w.str(draft_src)
+            w.key("enabled"); w.bool(true)
+            w.end_object()
+            replaced = true
+        } else {
+            let rb = el.raw() ?? []
+            let rs = std.text.from_utf8_lossy(rb)
+            let _ok = try { w.raw(rs)?; true } catch { std.json.Bad { .. } => false }
+        }
+    }
+    if !replaced {
+        w.begin_object()
+        w.key("key"); w.str(key)
+        w.key("source"); w.str(draft_src)
+        w.key("enabled"); w.bool(true)
+        w.end_object()
+    }
+    w.end_array()
+    // Copy remaining config fields (attachments, senderLists, evaluateDomains, evaluateRoutes)
+    let fc = cfg
+    while true {
+        let .Some(f) = (fc.next_field() ?? .None) else { break }
+        let fk = f.key_str() ?? ""
+        if fk.is_empty() || fk == "rules" { continue }
+        let rb = f.value.raw() ?? []
+        let rs = std.text.from_utf8_lossy(rb)
+        let _ = w_raw(mut w, fk, rs)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes `addressStates` from `GET /v1/inbound/threads/:id` into `(unread, archived)`.
+pub fn decode_thread_flags(bytes: [u8]) -> (bool, bool) {
+    let c = std.json.Cursor.new(bytes)
+    let arr_opt: Option<std.json.Cursor> = if j_obj(c, "addressStates") is .Some(a) {
+        .Some(a)
+    } else if j_obj(c, "thread") is .Some(t) {
+        j_obj(t, "addressStates")
+    } else { .None }
+    let .Some(arr) = arr_opt else { return (false, false) }
+    let cur = arr
+    let unread = false
+    let any = false
+    let all_arch = true
+    while true {
+        let .Some(el) = (cur.next_elem() ?? .None) else { break }
+        any = true
+        if j_u64(el, "unreadCount") > 0u64 { unread = true }
+        if !j_bool(el, "archived") { all_arch = false }
+    }
+    (unread, any && all_arch)
+}
+
+pub fn decode_webhook_obj(el: std.json.Cursor) -> Webhook {
+    Webhook {
+        id: j_str(el, "id"),
+        url: j_str(el, "url"),
+        description: j_str(el, "description"),
+        event_types: j_strs(el, "eventTypes"),
+        paused: j_bool(el, "paused"),
+        name: j_str(el, "name"),
+        key: j_str(el, "key"),
+        format: j_str(el, "format"),
+        address_ids: j_strs(el, "addressIds"),
+        created_at: j_str(el, "createdAt"),
+    }
+}
+
+pub fn decode_camp_readiness(bytes: [u8]) -> CampReadiness {
+    let c = std.json.Cursor.new(bytes)
+    let r = CampReadiness {
+        loaded: true,
+        matched: j_u64(c, "matched"),
+        eligible: j_u64(c, "eligible"),
+        unsubscribed: j_u64(c, "unsubscribed"),
+        suppressed: j_u64(c, "suppressed"),
+        risky: j_u64(c, "risky"),
+    }
+    if j_obj(c, "readiness") is .Some(rd) {
+        r.verdict = j_str(rd, "verdict")
+        r.summary = j_str(rd, "summary")
+        if j_obj(rd, "plan") is .Some(pl) {
+            if j_obj(pl, "batches") is .Some(ba) {
+                let bc = ba
+                while true {
+                    let .Some(el) = (bc.next_elem() ?? .None) else { break }
+                    r.batches.push(el.as_u64() ?? 0u64)
+                }
+            }
+        }
+        let fa_opt: Option<std.json.Cursor> = if j_obj(rd, "findings") is .Some(f) { .Some(f) } else { j_obj(rd, "reasons") }
+        if fa_opt is .Some(fa) {
+            let fc = fa
+            while true {
+                let .Some(el) = (fc.next_elem() ?? .None) else { break }
+                let code = j_str(el, "code")
+                let msg = j_str(el, "message")
+                if !code.is_empty() || !msg.is_empty() { r.findings.push((code, msg)) }
+            }
+        }
+    }
+    r
+}
+
+pub fn decode_newsletter_detail(bytes: [u8]) -> NewsletterDetail {
+    let c = std.json.Cursor.new(bytes)
+    let d = NewsletterDetail {
+        id: j_str(c, "id"),
+        name: j_str(c, "name"),
+        from_addr: j_str(c, "from"),
+        from_name: j_str(c, "fromName"),
+        created_at: j_str(c, "createdAt"),
+    }
+    if j_obj(c, "readers") is .Some(rd) {
+        d.has_readers = true
+        d.reader_count = j_u64(rd, "count")
+        if j_obj(rd, "daily") is .Some(da) {
+            let vals: Vec<u64> = []
+            let dc = da
+            while true {
+                let .Some(el) = (dc.next_elem() ?? .None) else { break }
+                vals.push(el.as_u64() ?? 0u64)
+            }
+            let start = if vals.len() > 30u64 { vals.len() - 30u64 } else { 0u64 }
+            let sum: u64 = 0u64
+            for i in start..vals.len() { sum += vals[i] }
+            d.joined_30d = sum
+        }
+    }
+    d
+}
+
+pub fn decode_support_action(bytes: [u8]) -> SupportAction {
+    let c = std.json.Cursor.new(bytes)
+    let a = SupportAction {
+        id: j_str(c, "id"),
+        kind: j_str(c, "kind"),
+        status: j_str(c, "status"),
+        summary: j_str(c, "summary"),
+        expires_at: j_str(c, "expiresAt"),
+        resolved_at: j_str(c, "resolvedAt"),
+    }
+    if j_obj(c, "error") is .Some(e) {
+        a.err_code = j_str(e, "code")
+        a.err_msg = j_str(e, "message")
+    }
+    if j_obj(c, "result") is .Some(r) { a.result_code = j_u64(r, "statusCode") }
+    if j_obj(c, "delivery") is .Some(dl) {
+        a.deliv_status = j_str(dl, "status")
+        a.deliv_code = j_u64(dl, "statusCode")
+    }
+    a
+}
+
+pub fn decode_cluster_detail(bytes: [u8]) -> ClusterDetail {
+    let c = std.json.Cursor.new(bytes)
+    let d = ClusterDetail {
+        id: j_str(c, "id"),
+        score: j_u64(c, "score"),
+        band: j_str_or(c, "band", "low"),
+        peak: j_u64(c, "peak"),
+        first_at: j_str(c, "firstAt"),
+        changed_at: j_str(c, "changedAt"),
+    }
+    if j_obj(c, "reasons") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let msg = j_str_or(el, "message", j_str(el, "code"))
+            if !msg.is_empty() { d.reasons.push(msg) }
+        }
+    }
+    if j_obj(c, "accounts") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            d.accounts.push(ClusterAccount {
+                key: j_str(el, "key"),
+                kind: j_str(el, "kind"),
+                email: j_str(el, "email"),
+                name: j_str(el, "name"),
+            })
+        }
+    }
+    if j_obj(c, "workspaces") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            d.workspaces.push(ClusterWs {
+                id: j_str(el, "id"),
+                name: j_str(el, "name"),
+                account: j_str(el, "account"),
+                plan: j_str(el, "plan"),
+                step: j_str_or(el, "step", "ok"),
+                paused: j_bool(el, "paused"),
+                created_at: j_str(el, "createdAt"),
+            })
+        }
+    }
+    if j_obj(c, "links") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let ks: Vec<str> = []
+            if j_obj(el, "kinds") is .Some(ka) {
+                let kc = ka
+                while true {
+                    let .Some(k) = (kc.next_elem() ?? .None) else { break }
+                    let kn = j_str(k, "kind")
+                    let sh = j_u64(k, "shared")
+                    if !kn.is_empty() { ks.push("${fmt_label(kn)} (${sh})") }
+                }
+            }
+            d.links.push(ClusterLink {
+                a: j_str(el, "a"),
+                b: j_str(el, "b"),
+                strength: j_str(el, "strength"),
+                kinds: std.text.join(ks, ", "),
+            })
+        }
+    }
+    d
+}
+
+pub fn decode_glass_deliv(bytes: [u8]) -> GlassDeliv {
+    let c = std.json.Cursor.new(bytes)
+    let g = GlassDeliv {
+        loaded: true,
+        window: j_str_or(c, "window", "7d"),
+        generated_at: j_str(c, "generatedAt"),
+    }
+    if j_obj(c, "cube") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let prov = j_str_or(el, "provider", "other")
+            let .Some(ct) = j_obj(el, "current") else { continue }
+            let ac = j_u64(ct, "accepted")
+            let dl = j_u64(ct, "delivered")
+            let hb = j_u64(ct, "hardBounced")
+            let sb = j_u64(ct, "softBounced")
+            let cp = j_u64(ct, "complained")
+            let op = j_u64(ct, "opened")
+            let ck = j_u64(ct, "clicked")
+            g.accepted += ac; g.delivered += dl; g.hard_bounced += hb
+            g.complained += cp; g.opened += op; g.clicked += ck
+            let idx: Option<u64> = .None
+            for i in 0..g.providers.len() { if g.providers[i].name == prov { idx = .Some(i); break } }
+            if idx is .Some(k) {
+                g.providers[k].accepted += ac
+                g.providers[k].delivered += dl
+                g.providers[k].hard_bounced += hb
+                g.providers[k].soft_bounced += sb
+                g.providers[k].complained += cp
+                g.providers[k].opened += op
+                g.providers[k].clicked += ck
+            } else {
+                g.providers.push(DelivProvider {
+                    name: prov, accepted: ac, delivered: dl, hard_bounced: hb,
+                    soft_bounced: sb, complained: cp, opened: op, clicked: ck,
+                })
+            }
+        }
+    }
+    if j_obj(c, "regions") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let enf = ""; let prod = false; let st = ""
+            if j_obj(el, "ses") is .Some(ss) {
+                enf = j_str(ss, "enforcement")
+                prod = j_bool(ss, "productionAccess")
+                st = j_str(ss, "status")
+            }
+            g.regions.push(DelivRegion {
+                aws_region: j_str(el, "region"),
+                place: j_str(el, "place"),
+                sending: j_bool(el, "sending"),
+                enforcement: enf,
+                prod_access: prod,
+                ses_status: st,
+            })
+        }
+    }
+    if j_obj(c, "blocklist") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            g.blocklist.push((j_str(el, "domain"), j_str_or(el, "status", "unknown"), j_bool(el, "held")))
+        }
+    }
+    g
+}
+
+/// Decodes `diagnostics[]` from `POST /v1/rules/check` into readable lines.
+pub fn decode_rule_diagnostics(cur: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    if j_obj(cur, "diagnostics") is .Some(arr) {
+        let ac = arr
+        while true {
+            let .Some(el) = (ac.next_elem() ?? .None) else { break }
+            let msg = j_str(el, "message")
+            let ln = j_u64(el, "line")
+            let col = j_u64(el, "column")
+            let hint = j_str(el, "hint")
+            let s = if ln > 0u64 && col > 0u64 { "Line ${ln}:${col} — ${msg}" }
+                else if ln > 0u64 { "Line ${ln} — ${msg}" }
+                else { msg }
+            if !hint.is_empty() { s.push(" (${hint})") }
+            if !s.is_empty() { out.push(s) }
+        }
+    }
+    out
+}
+
+/// Builds a `properties` JSON object from `existing_raw`, setting `set_k = set_v` (when non-empty)
+/// and omitting `del_k` (when non-empty), preserving existing typed values verbatim.
+pub fn patch_props_json(existing_raw: str, set_k: str, set_v: str, del_k: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !existing_raw.is_empty() {
+        let cur = std.json.Cursor.new(std.bytes.of_str(existing_raw))
+        while true {
+            let .Some(f) = (cur.next_field() ?? .None) else { break }
+            let k = f.key_str() ?? ""
+            if k.is_empty() || k == del_k || (!set_k.is_empty() && k == set_k) { continue }
+            let rb = f.value.raw() ?? []
+            let rs = std.text.from_utf8_lossy(rb)
+            let _ = w_raw(mut w, k, rs)
+        }
+    }
+    if !set_k.is_empty() {
+        w.key(set_k); w.str(set_v)
+    }
+    w.end_object()
+    w.finish()
+}

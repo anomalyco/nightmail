@@ -13,6 +13,7 @@ import { clientIpHeader, clientNetworkHeader, legacyClientIpHeaders, publicOrigi
 import { oldDashboardReference } from './docs/dashboard-reference.js';
 import { isMissingComparePage, isMissingDocsPage, isMissingLegalPage, isPublicPage, movedPage, SITE_INDEX, withSiteIndex } from './docs/site-index.js';
 import { admissionDenied, admissionPeer, digest, guardPublicRequest, snsIngress } from './core/http.js';
+import { SECURITY_HEADERS, withWasmCsp } from './core/security-headers.js';
 import { ApiError, logError } from './core/errors.js';
 import { log, setLogContext } from './log.js';
 import { brotliCompress, constants, gzip } from 'node:zlib';
@@ -23,13 +24,29 @@ import { promisify } from 'node:util';
 // Hashed /assets/* are immutable and compressed once per process; fonts follow _headers; the HTML shell revalidates.
 const encoders = { br: (raw: Buffer) => promisify(brotliCompress)(raw, { params: { [constants.BROTLI_PARAM_QUALITY]: 9 } }), gzip: (raw: Buffer) => promisify(gzip)(raw, { level: 9 }) };
 const encoded = new Map<string, Promise<Buffer>>();
-async function dashboardFile(request: Request, path: string, response: Response) {
-  if (!['GET', 'HEAD'].includes(request.method) || response.status !== 200) return response;
+const islandFiles = new Map<string, boolean>();
+function fileHasIsland(file: string): boolean {
+  let cached = islandFiles.get(file);
+  if (cached === undefined) {
+    try { cached = readFileSync(file, 'utf8').includes('data-bw-island'); } catch { cached = false; }
+    if (islandFiles.size < 1000) islandFiles.set(file, cached);
+  }
+  return cached;
+}
+function hasAuthQuery(url: string): boolean {
+  const q = new URL(url).searchParams;
+  return q.has('auth') || q.has('link') || q.has('invitation');
+}
+async function dashboardFile(request: Request, path: string, response: Response, file?: string) {
+  const status = response.status;
+  if (!['GET', 'HEAD'].includes(request.method) || (status !== 200 && status !== 404)) return response;
   // The public docs (the Docs page reads the 1.7 MB OpenAPI document) are the same for every reader: compress them too.
   // Exactly these paths: a longer one that only starts like them is a dashboard route, with its own answer below.
-  if (/^\/(?:openapi\.json|llms\.txt|docs\.md|docs\/(?:operations|tags)\/[^/]+)$/.test(path)) return encode(request, path, response, new Headers(response.headers), response.headers.get('content-length') ?? '');
+  if (status === 200 && /^\/(?:openapi\.json|llms\.txt|docs\.md|docs\/(?:operations|tags)\/[^/]+)$/.test(path)) return encode(request, path, response, new Headers(response.headers), response.headers.get('content-length') ?? '');
   if (/^\/(?:health|v1|api|mcp|\.well-known|unsubscribe|i|docs\/(?:operations|tags))(?:\/|$)/.test(path)) return response;
   const html = response.headers.get('content-type')?.startsWith('text/html');
+  // Only HTML 404s (e.g. the SPA shell fallback when 404.html is absent) continue below, and keep status 404.
+  if (status === 404 && !html) return response;
   const md = path.endsWith('.md') && !html;
   const asset = path.startsWith('/assets/'), font = path.startsWith('/fonts/'); // A missing one is a 404 (the fallback below).
   if (!html && !md && !asset && !font) return response;
@@ -42,10 +59,23 @@ async function dashboardFile(request: Request, path: string, response: Response)
     return encode(request, path, response, headers, '');
   }
   // (HTML is never transformed on the way, as on Cloudflare: src/worker.ts, untransformed.)
-  headers.set('cache-control', asset ? 'public, max-age=31536000, immutable' : font ? 'public, max-age=86400, stale-while-revalidate=604800' : 'no-cache, no-transform');
+  headers.set('cache-control', status === 200 && asset ? 'public, max-age=31536000, immutable' : status === 200 && font ? 'public, max-age=86400, stale-while-revalidate=604800' : 'no-cache, no-transform');
   // Fonts load cross-origin too: in webmail, from the account emails (src/auth/customer-notices.ts), as app/public/_headers serves them.
-  if (font) headers.set('access-control-allow-origin', '*');
-  if (!asset || !/\.(?:js|css|svg|json|map)$/.test(path)) return new Response(response.body, { status: 200, headers });
+  if (status === 200 && font) headers.set('access-control-allow-origin', '*');
+  if (status === 200 && asset && path.endsWith('.wasm')) headers.set('content-type', 'application/wasm');
+  if (html) {
+    if (file) {
+      if (fileHasIsland(file)) headers.set('content-security-policy', withWasmCsp(headers.get('content-security-policy') ?? SECURITY_HEADERS['Content-Security-Policy']!));
+      return new Response(response.body, { status, headers });
+    }
+    if (request.method === 'GET' && response.body && !headers.has('content-encoding')) {
+      const bytes = Buffer.from(await response.arrayBuffer());
+      if (bytes.includes('data-bw-island')) headers.set('content-security-policy', withWasmCsp(headers.get('content-security-policy') ?? SECURITY_HEADERS['Content-Security-Policy']!));
+      return new Response(new Uint8Array(bytes), { status, headers });
+    }
+    return new Response(response.body, { status, headers });
+  }
+  if (!asset || !/\.(?:js|css|svg|json|map|wasm)$/.test(path)) return new Response(response.body, { status: 200, headers });
   return encode(request, path, response, headers, '');
 }
 // Brotli (or gzip) once per file per process; `version` separates bodies that can change under one path.
@@ -83,12 +113,16 @@ try {
   // The request counters (src/operator/health/counters.ts), written every 20 seconds for the runner's health tick.
   setInterval(() => void flushCounters(runtime.db), 20_000).unref();
   const publicRoot = fileURLToPath(new URL('../public/', import.meta.url));
-  const assets = serveStatic({ root: publicRoot });
-  const dashboard = serveStatic({ path: `${publicRoot}index.html` });
+  // Record the exact file serveStatic picked so GET and HEAD (including / vs /?auth= and 404 fallbacks) share one CSP decision.
+  const servedFile = new WeakMap<Request, string>();
+  const onFound = (file: string, c: { req: { raw: Request } }) => { servedFile.set(c.req.raw, file); };
+  const assets = serveStatic({ root: publicRoot, onFound });
+  const dashboard = serveStatic({ path: `${publicRoot}index.html`, onFound });
   // A page the build wrote as its own file (pricing.html for /pricing: app/price-pages.ts), as Workers Assets answers it.
-  const pages = serveStatic({ root: publicRoot, rewriteRequestPath: path => `${path.replace(/\/+$/, '')}.html` });
+  const pages = serveStatic({ root: publicRoot, rewriteRequestPath: path => `${path.replace(/\/+$/, '')}.html`, onFound });
   // "/" on a multi-tenant installation is the homepage: home.html, as the Worker answers it (src/worker.ts).
-  const homepage = runtime.config.multiTenant && existsSync(`${publicRoot}home.html`) ? serveStatic({ path: `${publicRoot}home.html` }) : null;
+  const homepage = runtime.config.multiTenant && existsSync(`${publicRoot}home.html`) ? serveStatic({ path: `${publicRoot}home.html`, onFound }) : null;
+  const notFoundPage = existsSync(`${publicRoot}404.html`) ? serveStatic({ path: `${publicRoot}404.html`, onFound }) : null;
   // The website's own pages for /llms.txt, as the Worker adds them (src/docs/site-index.ts).
   const siteIndex = existsSync(`${publicRoot}${SITE_INDEX.slice(1)}`) ? readFileSync(`${publicRoot}${SITE_INDEX.slice(1)}`, 'utf8') : '';
   const app = createApp({ fallback: async (c, next) => {
@@ -96,7 +130,7 @@ try {
     if (!['GET', 'HEAD'].includes(c.req.method) || /^\/(?:health|v1|api|mcp|\.well-known|unsubscribe|i|docs\/(?:operations|tags))(?:\/|$)/.test(c.req.path) || ['/openapi.json', '/docs.md', '/llms.txt'].includes(c.req.path)) return next();
     const old = oldDashboardReference(c.req.path, c.req.method);
     if (old) return old;
-    if (homepage && c.req.path === '/') { const response = await homepage(c, next); if (response) return response; }
+    if (homepage && c.req.path === '/' && !hasAuthQuery(c.req.url)) { const response = await homepage(c, next); if (response) return response; }
     return assets(c, async () => {
       // A build file, link-preview card or font that isn't there is not found, never the shell (as on the Worker, src/worker.ts).
       if (/^\/(?:assets|og|fonts)\//.test(c.req.path)) { c.res = new Response(null, { status: 404, headers: { 'cache-control': 'no-store' } }); return; }
@@ -108,10 +142,20 @@ try {
         if (shell && renamed) { c.res = new Response(null, { status: 301, headers: { location: renamed + new URL(c.req.url).search, 'cache-control': 'public, max-age=3600' } }); return; }
         // A comparison, an operation or a legal document with no page of its own is not found, and a signed-in screen stays
         // out of search, as on the Worker (src/worker.ts, site-index.ts).
-        if (shell) c.res = isMissingComparePage(c.req.path) || isMissingDocsPage(c.req.path) || isMissingLegalPage(c.req.path) ? new Response(shell.body, { status: 404, headers: shell.headers }) : shell;
+        if (shell && (isMissingComparePage(c.req.path) || isMissingDocsPage(c.req.path) || isMissingLegalPage(c.req.path))) {
+          const missing = notFoundPage ? await notFoundPage(c, next) : null;
+          if (missing) void shell.body?.cancel();
+          const page = missing ?? shell;
+          c.res = new Response(page.body, { status: 404, headers: page.headers });
+        } else if (shell) {
+          c.res = shell;
+        }
         if (shell && !isPublicPage(c.req.path)) c.res.headers.set('x-robots-tag', 'noindex');
       });
-      if (response) c.res = response;
+      if (response) {
+        c.res = response;
+        if (!isPublicPage(c.req.path)) c.res.headers.set('x-robots-tag', 'noindex');
+      }
     });
   } });
   // Coarse per-process admission guard; trusted proxy/WAF controls remain necessary for distributed abuse.
@@ -131,9 +175,10 @@ try {
     headers.set(clientIpHeader, address);
     headers.delete(clientNetworkHeader);
     const path = getPath(request);
-    let answer = await guardPublicRequest(path, headers, await digest(address), async () => app.fetch(new Request(request, { headers }), path === '/internal/v1/analytics' ? { ...runtime, analyticsPeer: { ip: client ?? '' } } : runtime));
+    const inner = new Request(request, { headers });
+    let answer = await guardPublicRequest(path, headers, await digest(address), async () => app.fetch(inner, path === '/internal/v1/analytics' ? { ...runtime, analyticsPeer: { ip: client ?? '' } } : runtime));
     if (path === '/llms.txt' && request.method === 'GET' && answer.ok && siteIndex) { const head = new Headers(answer.headers); head.delete('content-length'); answer = new Response(withSiteIndex(await answer.text(), siteIndex), { status: answer.status, headers: head }); }
-    const response = await dashboardFile(request, path, answer);
+    const response = await dashboardFile(request, path, answer, servedFile.get(inner));
     // A size rejection can leave upload bytes unread. Do not offer that HTTP/1 socket for reuse, and close it in stages.
     if (response.status === 413 && !connection.incoming.readableEnded && 'shouldKeepAlive' in connection.outgoing) {
       connection.outgoing.shouldKeepAlive = false;

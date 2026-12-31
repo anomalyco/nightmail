@@ -1,0 +1,410 @@
+/// Tier 0/1 Pricing, `/compare` hub, and 34 sourced `/compare/:vendor` pages (0 B WASM).
+namespace nm.site
+
+priv fn add_pricing_page(mut site: web.build.Site, css_url: str, origin: str, data: PricingData, mut sitemap: Vec<SitemapEntry>) -> str {
+    let crumbs: [Crumb; 2] = [
+        Crumb { name: "Nightmail", path: "/" },
+        Crumb { name: "Pricing", path: "/pricing" },
+    ]
+    let meta = PageMeta {
+        title: data.pricing_search_title.clone(),
+        desc: data.pricing_desc.clone(),
+        canonical: abs_url(origin, "/pricing"),
+        md_path: "/pricing.md",
+        md_title: "${data.pricing_title}, in Markdown",
+        json_ld: ld_webpage(LdPageSpec {
+            path: "/pricing",
+            title: data.pricing_search_title.clone(),
+            desc: data.pricing_desc.clone(),
+            modified: data.pricing_modified.clone(),
+            include_app: true,
+        }, crumbs, origin),
+    }
+    let ph = pub_head(meta, css_url, origin)
+    let tm = data.terms
+    site.add_page("/pricing.html", ph) { v =>
+        pub_chrome(mut v, "pricing", false) { v =>
+            v.div(class: "stack stack--xl") { v =>
+                v.div(class: "stack stack--sm") { v =>
+                    v.h1(class: "pub-h1") { v => v.text("One flat rate. No tiers.") }
+                    v.p(class: "pub-lead") { v => v.text("${tm.per_thousand} per 1,000 emails, sent or received. Pay for what you use with prepaid credit.") }
+                }
+                v.div(class: "grid-3") { v =>
+                    v.div(class: "ui-card ui-card--lg") { v =>
+                        v.span(class: "muted") { v => v.text("Free every month") }
+                        v.span(class: "price-big tnum") { v => v.text(tm.free_sent) }
+                        v.span(class: "muted") { v => v.text("sent + ${tm.free_received} received") }
+                    }
+                    v.div(class: "ui-card ui-card--lg") { v =>
+                        v.span(class: "muted") { v => v.text("After the free allowance") }
+                        v.span(class: "price-big tnum") { v => v.text(tm.per_thousand) }
+                        v.span(class: "muted") { v => v.text("per 1,000 emails") }
+                    }
+                    v.div(class: "ui-card ui-card--lg") { v =>
+                        v.span(class: "muted") { v => v.text("Stored mail past ${tm.storage_after_days} days") }
+                        v.span(class: "price-big tnum") { v => v.text(tm.storage_per_gb) }
+                        v.span(class: "muted") { v => v.text("per GB-month after ${tm.free_storage_gb} GB free") }
+                    }
+                }
+
+                v.section(id: "month", class: "stack stack--md") { v =>
+                    v.div(class: "cluster cluster--between") { v =>
+                        v.h2(class: "ui-section-header__title") { v => v.text("Monthly calculator (emails sent)") }
+                        v.div(class: "ui-tabs", role: "tablist", label: "Monthly volume") { v =>
+                            v.attr("style", "flex-wrap:wrap;height:auto")
+                            for i in 0..data.calc.len() {
+                                let t = data.calc[i]
+                                let sel = t.id == "50k"
+                                v.el("button", class: "ui-tab") { v =>
+                                    v.attr("type", "button")
+                                    v.tap(.Tab { group: "vol", panel: t.id.clone(), selected: sel })
+                                    v.text(t.label)
+                                }
+                            }
+                        }
+                    }
+                    for i in 0..data.calc.len() {
+                        let t = data.calc[i]
+                        let sel = t.id == "50k"
+                        v.div(class: "stack stack--md", role: "tabpanel", hidden: !sel) { v =>
+                            v.attr("data-bw-panel-group", "vol")
+                            v.attr("data-bw-panel-id", t.id)
+                            v.div(class: "ui-card ui-card--lg") { v =>
+                                v.span(class: "muted") { v => v.text("${t.label} emails sent / month on Nightmail") }
+                                v.div(class: "cluster") { v =>
+                                    v.span(class: "price-big tnum") { v => draw_ours(mut v, t.nm_price, t.sent, "0") }
+                                    v.span(class: "muted") { v => v.text("/ month · contacts and teammates free") }
+                                }
+                            }
+                            if !t.rows.is_empty() {
+                                v.div(class: "stack stack--xs") { v =>
+                                    v.div(class: "ui-table-wrap") { v =>
+                                        v.el("table", class: "ui-table pub-table") { v =>
+                                            v.el("thead") { v => v.el("tr") { v =>
+                                                v.el("th") { v => v.attr("scope", "col"); v.text("Provider") }
+                                                v.el("th") { v => v.attr("scope", "col"); v.text("Plan") }
+                                                v.el("th", class: "right") { v => v.attr("scope", "col"); v.text("Monthly") }
+                                                v.el("th", class: "right") { v => v.attr("scope", "col"); v.text("Checked") }
+                                            } }
+                                            v.el("tbody") { v =>
+                                                v.el("tr") { v =>
+                                                    v.attr("data-mark", "")
+                                                    v.el("td", class: "fw-med") { v => v.text("Nightmail") }
+                                                    v.el("td", class: "muted") { v => v.text("No plan") }
+                                                    v.el("td", class: "right tnum fw-med text-success") { v => draw_ours(mut v, t.nm_price, t.sent, "0") }
+                                                    v.el("td", class: "right faint") { v => v.text("Current") }
+                                                }
+                                                for r in 0..t.rows.len() {
+                                                    let rw = t.rows[r]
+                                                    v.el("tr") { v =>
+                                                        v.attr("data-offer", rw.id)
+                                                        v.el("td") { v => v.link("/compare/${rw.slug}", class: "link-u") { v => v.text(rw.vendor) } }
+                                                        v.el("td", class: "muted cell-wrap") { v => v.text(rw.plan) }
+                                                        v.el("td", class: "right tnum") { v => v.text(rw.price) }
+                                                        v.el("td", class: "right faint") { v =>
+                                                            v.link(rw.pricing_url, class: "link-u") { v =>
+                                                                v.attr("target", "_blank")
+                                                                v.attr("rel", "noopener noreferrer")
+                                                                v.text("${rw.checked_day} ↗")
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    draw_method_disclosure(mut v, data.pricing_method, t.sources, data.trademarks)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !tm.lines.is_empty() {
+                    v.section(id: "terms", class: "stack stack--sm") { v =>
+                        v.h2(class: "ui-section-header__title") { v => v.text("Terms") }
+                        v.el("ul", class: "pub-terms") { v =>
+                            for i in 0..tm.lines.len() {
+                                v.el("li") { v => v.text(tm.lines[i]) }
+                            }
+                        }
+                    }
+                }
+
+                v.div(class: "cluster") { v =>
+                    v.link("/overview", class: "ui-btn ui-btn--primary ui-btn--lg") { v => v.text("Start sending") }
+                    v.link("/compare", class: "ui-btn ui-btn--lg") { v => v.text("All ${data.comps.len()} comparisons") }
+                }
+            }
+        }
+    }
+    let md = build_pricing_md(data, origin)
+    site.add_raw("pricing.md", md.clone())
+    sitemap.push(SitemapEntry { path: "/pricing", lastmod: data.pricing_modified.clone() })
+    md
+}
+
+priv fn add_compare_hub(mut site: web.build.Site, css_url: str, origin: str, data: PricingData, mut sitemap: Vec<SitemapEntry>) -> str {
+    let h = data.hub
+    let items: Vec<LdItem> = []
+    for gi in 0..h.groups.len() {
+        let g = h.groups[gi]
+        for ti in 0..g.tables.len() {
+            let t = g.tables[ti]
+            for ri in 0..t.rows.len() {
+                let r = t.rows[ri]
+                if !r.href.is_empty() {
+                    items.push(LdItem { name: "Nightmail vs ${r.label}", url: abs_url(origin, r.href) })
+                }
+            }
+        }
+    }
+    let meta = PageMeta {
+        title: h.search_title.clone(),
+        desc: h.desc.clone(),
+        canonical: abs_url(origin, "/compare"),
+        md_path: "/compare.md",
+        md_title: "${h.title}, in Markdown",
+        json_ld: ld_collection(LdPageSpec {
+            path: "/compare",
+            title: h.search_title.clone(),
+            desc: h.desc.clone(),
+            modified: h.modified.clone(),
+        }, items, h.citations, origin),
+    }
+    let ch = pub_head(meta, css_url, origin)
+    let no_sources: [SourceRef; 0] = []
+    site.add_page("/compare.html", ch) { v =>
+        pub_chrome(mut v, "compare", true) { v =>
+            v.div(class: "stack stack--xl") { v =>
+                v.section(class: "stack stack--xs") { v =>
+                    v.h1(class: "pub-verdict") { v =>
+                        v.span(class: "pub-verdict__line") { v => v.text(h.h1_line1) }
+                        if !h.h1_line2.is_empty() {
+                            v.span(class: "pub-verdict__line pub-verdict__line--muted") { v => v.text(" ${h.h1_line2}") }
+                        }
+                    }
+                    if !h.caption.is_empty() { v.p(class: "pub-caption") { v => v.text(h.caption) } }
+                }
+                for gi in 0..h.groups.len() {
+                    let g = h.groups[gi]
+                    v.section(id: g.id, class: "stack stack--md") { v =>
+                        v.h2(class: "ui-page-header__title") { v => v.text(g.title) }
+                        for ti in 0..g.tables.len() {
+                            let t = g.tables[ti]
+                            v.div(class: "stack stack--xs") { v =>
+                                v.div(class: "ui-table-wrap") { v =>
+                                    v.el("table", class: "ui-table pub-table") { v =>
+                                        if t.head.len() >= 4u64 {
+                                            v.el("thead") { v => v.el("tr") { v =>
+                                                v.el("th", class: "cell-wrap") { v => v.attr("scope", "col"); v.text(t.head[0]) }
+                                                v.el("th", class: "right") { v => v.attr("scope", "col"); v.text(t.head[1]) }
+                                                v.el("th", class: "right") { v => v.attr("scope", "col"); v.text(t.head[2]) }
+                                                v.el("th", class: "right") { v => v.attr("scope", "col"); v.text(t.head[3]) }
+                                            } }
+                                        }
+                                        v.el("tbody") { v =>
+                                            for ri in 0..t.rows.len() {
+                                                let r = t.rows[ri]
+                                                v.el("tr") { v =>
+                                                    if r.is_ours { v.attr("data-mark", "") }
+                                                    v.el("td", class: if r.is_ours { "fw-med" } else { "" }) { v =>
+                                                        if r.href.is_empty() { v.text(r.label) }
+                                                        else { v.link(r.href, class: "link-u") { v => v.text(r.label) } }
+                                                    }
+                                                    let nc = if r.is_ours { "right tnum fw-med" } else { "right tnum" }
+                                                    v.el("td", class: nc) { v => draw_ours(mut v, r.c1, r.s1, r.r1) }
+                                                    v.el("td", class: nc) { v => draw_ours(mut v, r.c2, r.s2, r.r2) }
+                                                    v.el("td", class: nc) { v => draw_ours(mut v, r.c3, r.s3, r.r3) }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !t.note.is_empty() {
+                                    draw_method_disclosure(mut v, t.note, no_sources, data.trademarks)
+                                }
+                            }
+                        }
+                    }
+                }
+                if !h.facts.is_empty() {
+                    v.section(id: "facts", class: "stack stack--sm") { v =>
+                        v.h2(class: "ui-section-header__title") { v => v.text(h.facts_title) }
+                        v.el("ul", class: "pub-facts") { v =>
+                            for i in 0..h.facts.len() { v.el("li") { v => v.text(h.facts[i]) } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let md = build_hub_md(data, origin)
+    site.add_raw("compare.md", md.clone())
+    sitemap.push(SitemapEntry { path: "/compare", lastmod: h.modified.clone() })
+    md
+}
+
+priv fn add_comparison_page(mut site: web.build.Site, css_url: str, origin: str, c: Comp, trademarks: str, mut sitemap: Vec<SitemapEntry>) -> str {
+    let path = "/compare/${c.slug}"
+    let citations: Vec<str> = []
+    for i in 0..c.sources.len() { citations.push(c.sources[i].url.clone()) }
+    let ld_faqs: Vec<LdFaq> = []
+    for i in 0..c.faqs.len() { ld_faqs.push(LdFaq { q: c.faqs[i].q.clone(), a: c.faqs[i].a.clone() }) }
+    let meta = PageMeta {
+        title: c.search_title.clone(),
+        desc: c.desc.clone(),
+        canonical: abs_url(origin, path),
+        md_path: "${path}.md",
+        md_title: "${c.title}, in Markdown",
+        json_ld: ld_comparison(LdComparisonSpec {
+            path: path.clone(),
+            title: c.search_title.clone(),
+            desc: c.desc.clone(),
+            modified: c.modified.clone(),
+            vendor: c.vendor.clone(),
+            vendor_url: c.pricing_url.clone(),
+        }, citations, ld_faqs, origin),
+    }
+    let h = pub_head(meta, css_url, origin)
+    site.add_page("${path}.html", h) { v =>
+        pub_chrome(mut v, "compare", true) { v =>
+            v.div(class: "stack stack--xl") { v =>
+                v.section(class: "stack stack--xs") { v =>
+                    v.link("/compare", class: "ui-back") { v => v.text("← Compare") }
+                    v.h1(class: "pub-verdict") { v =>
+                        v.span(class: "pub-verdict__line") { v =>
+                            v.text("Nightmail ")
+                            draw_ours(mut v, c.ours, c.verdict_sent, c.verdict_received)
+                            v.text(".")
+                        }
+                        v.span(class: "pub-verdict__line pub-verdict__line--muted") { v =>
+                            v.text(" ${c.vendor} ${c.theirs}.")
+                        }
+                    }
+                    if !c.caption.is_empty() { v.p(class: "pub-caption") { v => v.text(c.caption) } }
+                }
+
+                if !c.sizes.is_empty() {
+                    v.section(id: "sizes", class: "stack stack--xs") { v =>
+                        v.h2(class: "sr-only") { v => v.text(c.table_title) }
+                        v.div(class: "ui-table-wrap") { v =>
+                            v.el("table", class: "ui-table pub-table") { v =>
+                                v.el("thead") { v => v.el("tr") { v =>
+                                    let h0 = if c.head.len() > 0u64 { c.head[0] } else { "Volume" }
+                                    let h1 = if c.head.len() > 1u64 { c.head[1] } else { "Nightmail" }
+                                    let h2 = if c.head.len() > 2u64 { c.head[2] } else { c.vendor }
+                                    let h3 = if c.head.len() > 3u64 { c.head[3] } else { "Plan" }
+                                    v.el("th") { v => v.attr("scope", "col"); v.text(h0) }
+                                    v.el("th", class: "right") { v => v.attr("scope", "col"); v.text(h1) }
+                                    v.el("th", class: "right") { v => v.attr("scope", "col"); v.text(h2) }
+                                    v.el("th") { v => v.attr("scope", "col"); v.text(h3) }
+                                } }
+                                v.el("tbody") { v =>
+                                    for si in 0..c.sizes.len() {
+                                        let sr = c.sizes[si]
+                                        v.el("tr") { v =>
+                                            if sr.mark { v.attr("data-mark", "") }
+                                            v.el("td", class: "tnum") { v => v.text(sr.label) }
+                                            v.el("td", class: "right tnum fw-med") { v => v.text(sr.nm) }
+                                            v.el("td", class: "right tnum") { v => v.text(sr.theirs) }
+                                            v.el("td", class: "muted cell-wrap") { v => v.text(sr.plan) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        draw_method_disclosure(mut v, c.method, c.sources, trademarks)
+                    }
+                }
+
+                if !c.facts.is_empty() {
+                    v.section(id: "facts", class: "stack stack--sm") { v =>
+                        v.h2(class: "ui-section-header__title") { v => v.text(c.facts_title) }
+                        v.el("ul", class: "pub-facts") { v =>
+                            for fi in 0..c.facts.len() { v.el("li") { v => v.text(c.facts[fi]) } }
+                        }
+                    }
+                }
+
+                if !c.faqs.is_empty() {
+                    v.section(id: "questions", class: "stack stack--xs") { v =>
+                        v.h2(class: "ui-section-header__title") { v => v.text("Questions") }
+                        for qi in 0..c.faqs.len() {
+                            let fq = c.faqs[qi]
+                            v.el("details", class: "pub-disclosure") { v =>
+                                v.el("summary") { v => v.h3 { v => v.text(fq.q) } }
+                                v.div(class: "pub-disclosure__body") { v =>
+                                    v.p { v =>
+                                        if fq.runs.is_empty() {
+                                            v.text(fq.a)
+                                        } else {
+                                            for ri in 0..fq.runs.len() {
+                                                let rn = fq.runs[ri]
+                                                if rn.href.is_empty() {
+                                                    v.text(rn.text)
+                                                } else {
+                                                    v.link(rn.href) { v =>
+                                                        if !rn.href.starts_with("/") {
+                                                            v.attr("target", "_blank")
+                                                            v.attr("rel", "noopener noreferrer")
+                                                        }
+                                                        v.text(rn.text)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !c.related.is_empty() {
+                    v.nav(class: "pub-related", label: "More comparisons") { v =>
+                        for ri in 0..c.related.len() {
+                            let rl = c.related[ri]
+                            v.link(rl.path) { v => v.text(rl.title) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let md = build_comp_md(c, trademarks, origin)
+    site.add_raw("compare/${c.slug}.md", md.clone())
+    sitemap.push(SitemapEntry { path, lastmod: c.modified.clone() })
+    md
+}
+
+/// Emits `/pricing`, `/compare`, and all 34 `/compare/<vendor>` pages (plus `.md` twins).
+/// Returns `homeModified` (newest checked date across all price pages) for `/` in `sitemap.xml`.
+pub fn add_pricing_and_compare_pages(
+    mut site: web.build.Site,
+    css_url: str,
+    origin: str,
+    json_path: str,
+    docs_json_path: str,
+    home_md: str,
+    mut sitemap: Vec<SitemapEntry>,
+) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(json_path) ?? []
+    let data = parse_pricing(raw)
+    let docs_raw = std.sys.Fs.read(docs_json_path) ?? []
+    let bundle = parse_price_docs(docs_raw)
+    let home_mod = data.home_modified.clone()
+    let twins: Vec<str> = [home_md.clone()]
+    twins.push(add_pricing_page(mut site, css_url, origin, data, mut sitemap))
+    let hub_md = add_compare_hub(mut site, css_url, origin, data, mut sitemap)
+    for i in 0..data.comps.len() {
+        twins.push(add_comparison_page(mut site, css_url, origin, data.comps[i], data.trademarks, mut sitemap))
+    }
+    for i in 0..bundle.docs.len() {
+        twins.push(add_price_doc_page(mut site, css_url, origin, bundle.docs[i], data.trademarks, mut sitemap))
+    }
+    twins.push(hub_md)
+    site.add_raw("llms-site.txt", build_llms_site_txt(data, bundle, origin))
+    site.add_raw("llms-full.txt", build_llms_full_txt(data, bundle, twins, origin))
+    home_mod
+}

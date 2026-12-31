@@ -1,0 +1,347 @@
+/// Wave 3 nested state, messages, and request tags (keeps `state.blood` and `reduce.blood` concise).
+namespace nm.ui
+
+@derive(Eq, Show, Default)
+pub struct W3State {
+    pub idem_seq: u64 = 1u64
+
+    // Settings: billing, deletion, connection/regions, MCP agents, webhook editing
+    pub ledger: Vec<LedgerEntry> = []
+    pub payments: Vec<Payment> = []
+    pub billing_tab: str = "overview" // "overview" | "ledger" | "payments"
+    pub topup_dollars: str = "25"
+    pub ar_enabled: bool = false
+    pub ar_threshold: str = "10"
+    pub ar_amount: str = "25"
+    pub ar_cap: str = "500"
+    pub deletion: DeletionReq = DeletionReq {}
+    pub del_confirm: str = ""
+    pub conn: ConnectionInfo = ConnectionInfo {}
+    pub regions: Vec<RegionInfo> = []
+    pub aws_acct_draft: str = ""
+    pub agents: Vec<ConnectedAgent> = []
+    pub agent_detail: ConnectedAgent = ConnectedAgent {}
+    pub agent_st: LoadKind = .Idle
+    pub new_ws_name: str = ""
+
+    // Inbound: threads, recipes, rule check/test/history, trace, inbound webhook detail
+    pub threads: Vec<InboundThread> = []
+    pub thread_st: LoadKind = .Idle
+    pub thread_id: str = ""
+    pub thread_subject: str = ""
+    pub thread_msgs: Vec<ThreadMsg> = []
+    pub thread_reply: str = ""
+    pub recipes: Vec<RuleRecipe> = []
+    pub rule_versions: Vec<RuleVersion> = []
+    pub rule_check_msg: str = ""
+    pub rule_check_ok: bool = true
+    pub rule_new_key: str = ""
+    pub trace_msg_id: str = ""
+    pub trace_to: str = ""
+    pub trace_out: str = ""
+    pub inb_wh_deliveries: Vec<WebhookDelivery> = []
+
+    // Audience: contact consent/topics, list detail, segment editor/preview, lift suppression
+    pub consent_events: Vec<ConsentEvent> = []
+    pub contact_name_draft: str = ""
+    pub contact_list_pick: str = ""
+    pub list_members: Vec<Contact> = []
+    pub list_detail_st: LoadKind = .Idle
+    pub seg_preview: str = ""
+    pub seg_field: str = "email"
+    pub seg_op: str = "contains"
+    pub seg_val: str = ""
+    pub seg_name: str = ""
+    pub lift_reason: str = ""
+    pub lift_email: str = ""
+    pub batch_lines: str = ""
+
+    // Campaigns & Templates: audience picker, pacing, template editor, stats
+    pub camp_from_name: str = ""
+    pub camp_preview_text: str = ""
+    pub camp_list_id: str = ""
+    pub camp_seg_id: str = ""
+    pub camp_topic_id: str = ""
+    pub camp_audience_count: str = ""
+    pub camp_pace_per_day: str = ""
+    pub camp_pace_autopause: bool = true
+    pub camp_test_to: str = ""
+    pub camp_sched_at: str = ""
+    pub camp_confirm_send: bool = false
+    pub tpl_detail: TemplateDetail = TemplateDetail {}
+    pub tpl_st: LoadKind = .Idle
+    pub tpl_tab: str = "edit"
+
+    // Flows
+    pub flow_st: LoadKind = .Loading
+    pub flow: FlowDetail = FlowDetail {}
+    pub flow_stats: FlowStats = FlowStats {}
+    pub flow_issues: Vec<FlowIssue> = []
+    pub flow_validated: bool = false
+    pub flow_valid: bool = true
+    pub flow_enrollments: Vec<FlowEnrollment> = []
+    pub flow_trace_id: str = ""
+    pub flow_trace: Vec<FlowTraceStep> = []
+    pub flow_tab: str = "graph" // "graph" | "people" | "definition"
+    pub flow_review_st: LoadKind = .Loading
+    pub flow_review: FlowReview = FlowReview {}
+    pub flow_email_node: str = ""
+    pub flow_email_subject: str = ""
+    pub flow_email_html: str = ""
+    pub flow_email_text: str = ""
+
+    // Support inbox & feedback
+    pub sup_view: str = "needs_you" // "needs_you" | "all"
+    pub sup_q: str = ""
+    pub sup_detail_st: LoadKind = .Loading
+    pub sup_detail: SupportDetail = SupportDetail {}
+    pub sup_reply: str = ""
+    pub sup_note_mode: bool = false
+
+    // Operator & Glass
+    pub op_q: str = ""
+    pub op_step: str = ""
+    pub op_health: OpHealth = OpHealth {}
+    pub op_actions: Vec<OpAction> = []
+    pub op_signups: SignupPlaces = SignupPlaces {}
+    pub op_signup_limit_draft: str = ""
+    pub op_waitlist: Vec<WaitlistEntry> = []
+    pub op_abuse: Vec<AbuseCluster> = []
+    pub op_abuse_alerts: Vec<AbuseAlert> = []
+    pub op_cluster_raw: str = ""
+    pub op_ws_st: LoadKind = .Loading
+    pub op_ws: OpWsDetail = OpWsDetail {}
+    pub op_reason: str = ""
+    pub op_daily_draft: str = ""
+    pub op_dom_limit_draft: str = ""
+    pub op_topic_limit_draft: str = ""
+    pub op_timeline: Vec<(str, str, str)> = [] // (at, kind, title)
+    pub glass_tab: str = "live" // "live" | "deliverability"
+    pub glass_events: Vec<GlassEvent> = []
+    pub glass_deliv_raw: str = ""
+}
+
+@derive(Eq, Show)
+pub enum W3Req {
+    Ledger
+    Payments
+    TopUp
+    TopUpLink
+    AutoRecharge
+    SetupCard
+    RemoveCard
+    DeletionGet
+    DeletionMut
+    ConnectionGet
+    ConnectionVerify
+    ConnectionRemove
+    Regions
+    ProvisionRegion(str)
+    Agents
+    AgentDetail
+    RevokeAgent
+    SetAgentWs
+    CreateWorkspace
+    UpdateMember
+    RemoveMember
+    RevealWebhookSecret
+    ToggleWebhookPause
+    RetryWebhookDelivery(str)
+
+    Threads
+    ThreadDetail(str)
+    ThreadReply(str)
+    ThreadPatch(str)
+    RedeliverMsg
+    Recipes
+    CreateFromRecipe
+    RuleHistory
+    RestoreRule(str)
+    CheckRule
+    TestRule
+    ToggleRule
+    DeleteRule
+    TestEndpoint
+    VerifyEndpoint
+    ToggleRoute
+    InbWhDeliveries
+    InbWhSecret
+    InbWhRotate
+    InbWhTest
+    InbWhRetry(str)
+    InbWhDelete
+    RoutingTrace
+
+    ConsentEvents
+    UpdateContact
+    BatchContacts
+    ListMembers
+    AddListMember(str)
+    RemoveListMember(str)
+    SegmentPreview
+    UpdateSegment
+    ToggleTopicArchive
+    LiftSuppression
+
+    CampAudience
+    CampStats
+    CampPacing(str)
+    CampDelete
+    TplDetail
+    TplSave(str)
+    TplArchive
+
+    FlowDetail(str)
+    FlowStats
+    FlowValidate
+    FlowEnrollments
+    FlowEnrollment(str)
+    FlowPause(str)
+    FlowReview
+    FlowReviewEmail(str)
+    FlowConfirm(str)
+
+    SupDetail
+    SupMut(str)
+
+    OpHealth
+    OpActions
+    OpSignups
+    OpSetSignups
+    OpWaitlist
+    OpAbuse
+    OpAbuseAlerts
+    OpAbuseReview
+    OpAbuseCluster
+    OpWsDetail(str)
+    OpWsBilling
+    OpWsTimeline
+    OpWsMut(str)
+    GlassActivity
+    GlassDeliv
+}
+
+@derive(Eq, Show)
+pub enum W3Msg {
+    // Settings
+    BillingTab(str)
+    TopUpDollars(str)
+    StartTopUp(str) // "checkout" | "link"
+    ArEnabled(bool)
+    ArThreshold(str)
+    ArAmount(str)
+    ArCap(str)
+    SaveAutoRecharge
+    SetupCard
+    RemoveCard
+    DelConfirm(str)
+    RequestDeletion
+    CancelDeletion
+    AwsAcct(str)
+    VerifyConnection
+    DisconnectConnection
+    ProvisionRegion(str)
+    RevokeAgent(str)
+    SetAgentWs(str, str)
+    NewWsName(str)
+    CreateWorkspace
+    SetMemberRole(str, str)
+    RemoveMember(str)
+    RevealWhSecret(str)
+    ToggleWhPause(str, bool)
+    RetryWhDelivery(str, str)
+
+    // Inbound
+    ThreadReplyText(str)
+    SendThreadReply(str)
+    MarkThreadRead(str, bool)
+    ArchiveThread(str, bool)
+    RedeliverMsg(str)
+    UseRecipe(str)
+    RuleNewKey(str)
+    CreateNewRule
+    CheckRule(str)
+    TestRule(str)
+    RestoreRule(u64, str)
+    ToggleRule(str, bool)
+    DeleteRule(str)
+    TestEndpoint(str)
+    VerifyEndpoint(str)
+    ToggleRoute(str, bool)
+    TraceMsgId(str)
+    TraceTo(str)
+    RunTrace
+    InbWhAction(str, str) // (id, "secret"|"rotate"|"test"|"delete")
+    InbWhRetry(str, str)
+
+    // Audience
+    ContactName(str)
+    SaveContactName(str)
+    ContactListPick(str)
+    AddContactToList(str)
+    SetTopicConsent(str, str, str) // (contactId, topicId, "subscribed"|"unsubscribed")
+    RemoveListMember(str, str)
+    SegName(str)
+    SegField(str)
+    SegOp(str)
+    SegVal(str)
+    SaveSegment(str)
+    PreviewSegment(str)
+    ToggleTopicArchive(str, bool)
+    LiftEmail(str)
+    LiftReason(str)
+    SubmitLift
+    BatchLines(str)
+    SubmitBatch
+
+    // Campaigns & Templates
+    CampFromName(str)
+    CampPreviewText(str)
+    CampList(str)
+    CampSeg(str)
+    CampTopic(str)
+    InsertBlock(str)
+    CampPace(str)
+    CampAutoPause(bool)
+    SavePacing(str)
+    CampTestTo(str)
+    CampSchedAt(str)
+    CampConfirmSend(bool)
+    SendCampaignNow(str)
+    DeleteCampaign(str)
+    TplTab(str)
+    TplField(str, str) // ("name"|"desc"|"subj"|"prev"|"from"|"html", val)
+    SaveTemplate(str)
+    ArchiveTemplate(str)
+
+    // Flows
+    FlowTab(str)
+    ValidateFlow
+    PauseFlow(str)
+    InspectEnrollment(str, str)
+    PreviewFlowEmail(str, str, str) // (flowId, reviewId, node)
+    ConfirmFlowReview(str, str)
+
+    // Support inbox
+    SupView(str)
+    SupQuery(str)
+    SupReplyText(str)
+    SupNoteMode(bool)
+    SupSend(str)
+    SupAct(str, str) // (id, "pause"|"resume"|"resolve"|"wake"|"done"|"undo_done"|"read"|"unread")
+    SupDraft(str, str, bool) // (convId, msgId, send?)
+
+    // Operator & Glass
+    OpQuery(str)
+    OpStep(str)
+    OpSignupLimit(str)
+    OpSaveSignups
+    OpAbuseReview(str, str) // (alertId, "watch"|"dismiss")
+    OpReason(str)
+    OpDaily(str)
+    OpDomLimit(str)
+    OpTopicLimit(str)
+    OpWsAct(str, str) // (wsId, "pause"|"resume50"|"resume100"|"hold_mkt"|"rel_mkt"|"daily"|"dom_limit"|"topic_limit"|"relay_on"|"relay_off"|"mx_on"|"mx_off"|"free_on"|"free_off")
+    OpReleaseCamp(str, str) // (wsId, campId)
+    GlassTab(str)
+}

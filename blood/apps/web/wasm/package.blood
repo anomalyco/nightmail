@@ -1,0 +1,18 @@
+/// Freestanding zero-import wasm32-unknown-unknown cdylib entry for Nightmail's dashboard.
+Package {
+    name: "nm.wasm"
+    src: "."
+    caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep {
+            name: "web"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood-web.git"
+                rev: "8c56cafee160479ff97fb72e04dc73f2e72e4ba1"
+                path: "pkg/web"
+            }
+        }
+        Dep { name: "nm.ui" }
+    ]
+}

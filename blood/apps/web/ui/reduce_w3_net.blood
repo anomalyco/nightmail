@@ -1,0 +1,366 @@
+/// Wave 3 HTTP response handlers.
+namespace nm.ui
+
+pub fn handle_w3_ok(mut s: State, move kind: W3Req, body: [u8], mut c: web.Cmds<Msg>) {
+    let cur = std.json.Cursor.new(body)
+    match move kind {
+        .Ledger => { s.w3.ledger = decode_ledger(body) },
+        .Payments => { s.w3.payments = decode_payments(body) },
+        .TopUp | .SetupCard => {
+            let url = j_str(cur, "checkoutUrl")
+            if !url.is_empty() { c.load(url) }
+            else { s.push_toast("Checkout started.", false); api_get(mut s, mut c, "/v1/billing", .Billing) }
+        },
+        .TopUpLink => {
+            let url = j_str_or(cur, "url", j_str(cur, "checkoutUrl"))
+            s.modal = .Secret(SecretBanner { title: "Top-up link", note: "Open or share this Stripe checkout link.", secret: url })
+        },
+        .AutoRecharge | .RemoveCard => {
+            s.billing = decode_billing(body)
+            s.w3.ar_enabled = s.billing.auto_enabled
+            s.push_toast("Billing updated.", false)
+        },
+        .DeletionGet => {
+            s.w3.deletion = DeletionReq { requested: j_bool(cur, "requested"), requested_at: j_str(cur, "requestedAt") }
+        },
+        .DeletionMut => {
+            s.w3.deletion = DeletionReq { requested: j_bool(cur, "requested"), requested_at: j_str(cur, "requestedAt") }
+            s.w3.del_confirm = ""
+            s.push_toast(if s.w3.deletion.requested { "Deletion requested." } else { "Deletion cancelled." }, false)
+        },
+        .ConnectionGet => { s.w3.conn = decode_connection(body) },
+        .ConnectionVerify => { s.w3.conn = decode_connection(body); s.push_toast("AWS connection checked.", false) },
+        .ConnectionRemove => { s.push_toast("Connection disconnected.", false); api_get(mut s, mut c, "/v1/connection", .W3(.ConnectionGet)) },
+        .Regions => { s.w3.regions = decode_regions(body) },
+        .ProvisionRegion(r) => { s.push_toast("Provisioning ${r}…", false); api_get(mut s, mut c, "/v1/regions", .W3(.Regions)) },
+        .Agents => { s.w3.agents = decode_agents(body); s.w3.agent_st = .Ready },
+        .AgentDetail => { s.w3.agent_detail = decode_agent_obj(cur); s.w3.agent_st = .Ready },
+        .RevokeAgent => { s.push_toast("Agent revoked.", false); api_get(mut s, mut c, "/v1/agents", .W3(.Agents)) },
+        .SetAgentWs => { s.push_toast("Default workspace updated.", false); api_get(mut s, mut c, "/v1/agents?includeInactive=true", .W3(.Agents)) },
+        .CreateWorkspace => {
+            s.w3.new_ws_name = ""
+            s.push_toast("Workspace created.", false)
+            api_get(mut s, mut c, "/v1/me", .Me)
+        },
+        .UpdateMember | .RemoveMember => {
+            s.push_toast("Members updated.", false)
+            api_get(mut s, mut c, "/v1/workspaces/current/members", .Members)
+        },
+        .RevealWebhookSecret | .InbWhSecret => {
+            let sec = j_str_or(cur, "secret", j_str(cur, "current"))
+            let vt = j_str(cur, "verificationToken")
+            s.modal = .Secret(SecretBanner {
+                title: "Webhook signing secret", note: "Keep this secret private.", secret: sec,
+                extra_label: if vt.is_empty() { "" } else { "Verification token" }, extra_value: vt,
+            })
+        },
+        .InbWhRotate => {
+            let sec = j_str_or(cur, "secret", j_str(cur, "current"))
+            let vt = j_str(cur, "verificationToken")
+            s.modal = .Secret(SecretBanner {
+                title: "Signing secret rotated", note: "Update your receiver with the new secret.", secret: sec,
+                extra_label: if vt.is_empty() { "" } else { "Verification token" }, extra_value: vt,
+            })
+        },
+        .ToggleWebhookPause => { s.push_toast("Webhook updated.", false); api_get(mut s, mut c, "/v1/webhooks", .Webhooks) },
+        .RetryWebhookDelivery(wid) => {
+            s.push_toast("Retry queued.", false)
+            api_get(mut s, mut c, "/v1/webhooks/${url_encode(wid)}/deliveries?limit=25", .WebhookDeliveries(wid))
+        },
+
+        .Threads => { s.w3.threads = decode_threads(body); s.inbound_st = .Ready },
+        .ThreadDetail(tid) => {
+            let (subj, msgs) = decode_thread_detail(body)
+            let (unr, arch) = decode_thread_flags(body)
+            s.qa.thread_unread = unr; s.qa.thread_archived = arch
+            s.w3.thread_id = tid; s.w3.thread_subject = subj; s.w3.thread_msgs = move msgs; s.w3.thread_st = .Ready
+        },
+        .ThreadReply(tid) => {
+            s.w3.thread_reply = ""
+            s.push_toast("Reply sent.", false)
+            api_get(mut s, mut c, "/v1/inbound/threads/${url_encode(tid)}", .W3(.ThreadDetail(tid)))
+        },
+        .ThreadPatch(tid) => {
+            s.push_toast("Thread updated.", false)
+            api_get(mut s, mut c, "/v1/inbound/threads/${url_encode(tid)}", .W3(.ThreadDetail(tid)))
+        },
+        .RedeliverMsg => { s.push_toast("Redelivery queued.", false) },
+        .Recipes => { s.w3.recipes = decode_recipes(body) },
+        .CreateFromRecipe => {
+            let key = j_str(cur, "key")
+            s.draft.busy = false; s.modal = .None
+            s.push_toast("Rule created from recipe.", false)
+            if !key.is_empty() { c.navigate("/receiving/rules/${url_encode(key)}") }
+            else { c.navigate("/receiving?tab=rules") }
+        },
+        .RuleHistory => { s.w3.rule_versions = decode_rule_versions(body) },
+        .RestoreRule(key) => {
+            s.push_toast("Rule version restored.", false)
+            api_get(mut s, mut c, "/v1/rules", .RuleSource(key))
+            api_get(mut s, mut c, "/v1/rules/history", .W3(.RuleHistory))
+        },
+        .CheckRule => {
+            let ok = cur.bool_or("ok", true) ?? true
+            let err = j_str(cur, "error")
+            let diags = decode_rule_diagnostics(cur)
+            s.w3.rule_check_ok = ok && err.is_empty() && diags.is_empty()
+            if s.w3.rule_check_ok {
+                s.w3.rule_check_msg = "Syntax and types valid."
+                s.qa.rule_diags = []
+            } else if !diags.is_empty() {
+                s.w3.rule_check_msg = "${diags.len()} issue(s) found"
+                s.qa.rule_diags = move diags
+            } else {
+                s.w3.rule_check_msg = if err.is_empty() { "Rule check failed." } else { err }
+                s.qa.rule_diags = []
+            }
+        },
+        .TestRule | .RoutingTrace => {
+            let raw = std.text.from_utf8_lossy(body)
+            s.w3.trace_out = std.json.format_pretty(raw) ?? raw
+        },
+        .ToggleRule => {
+            s.push_toast("Rule updated.", false)
+            api_get(mut s, mut c, "/v1/inbound/overview?limit=50", .InboundOverview)
+            if s.route is .RuleDetail(rk) { api_get(mut s, mut c, "/v1/rules", .RuleSource(rk.clone())) }
+        },
+        .DeleteRule => {
+            s.push_toast("Rule deleted.", false)
+            if s.route is .RuleDetail(_) { c.navigate("/receiving?tab=rules") }
+            else { api_get(mut s, mut c, "/v1/inbound/overview?limit=50", .InboundOverview) }
+        },
+        .TestEndpoint | .InbWhTest => { s.push_toast("Test event sent.", false) },
+        .VerifyEndpoint => { s.push_toast("Verification sent.", false); api_get(mut s, mut c, "/v1/endpoints", .Endpoints) },
+        .ToggleRoute => { s.push_toast("Route updated.", false); api_get(mut s, mut c, "/v1/routing/routes", .MailRoutes) },
+        .InbWhDeliveries => { s.w3.inb_wh_deliveries = decode_webhook_deliveries(body) },
+        .InbWhRetry(wid) => {
+            s.push_toast("Retry queued.", false)
+            api_get(mut s, mut c, "/v1/inbound/webhooks/${url_encode(wid)}/deliveries?limit=25", .W3(.InbWhDeliveries))
+        },
+        .InbWhDelete => { s.push_toast("Inbound webhook deleted.", false); c.navigate("/receiving?tab=destinations") },
+
+        .ConsentEvents => { s.w3.consent_events = decode_consent_events(body) },
+        .UpdateContact => {
+            s.push_toast("Contact saved.", false)
+            if s.route is .ContactDetail(cid) {
+                api_get(mut s, mut c, "/v1/contacts/${url_encode(cid)}", .Qa(.ContactDetail(cid.clone())))
+            } else { fetch_contacts(mut s, mut c, "") }
+        },
+        .BatchContacts => {
+            s.w3.batch_lines = ""
+            s.push_toast("Batch upsert complete.", false)
+            api_get(mut s, mut c, "/v1/contacts?limit=50", .Contacts)
+        },
+        .ListMembers => { let (rows, nxt) = decode_contacts(body); s.w3.list_members = move rows; s.qa.list_mem_next = nxt; s.w3.list_detail_st = .Ready },
+        .AddListMember(lid) | .RemoveListMember(lid) => {
+            s.push_toast("List updated.", false)
+            if s.route is .ContactDetail(cid) {
+                api_get(mut s, mut c, "/v1/contacts/${url_encode(cid)}", .Qa(.ContactDetail(cid.clone())))
+            } else {
+                fetch_list_members(mut s, mut c, lid, "")
+                api_get(mut s, mut c, "/v1/lists?limit=100", .Lists)
+            }
+        },
+        .SegmentPreview => {
+            let m = j_u64(cur, "matched")
+            let el = j_u64(cur, "eligible")
+            let un = j_u64(cur, "unsubscribed")
+            let sp = j_u64(cur, "suppressed")
+            let rk = j_u64(cur, "risky")
+            let txt = "${fmt_u64(m)} match · ${fmt_u64(el)} eligible · ${fmt_u64(un)} not subscribed · ${fmt_u64(sp)} suppressed"
+            if rk > 0u64 { txt.push(" · ${fmt_u64(rk)} risky") }
+            s.w3.seg_preview = txt
+        },
+        .UpdateSegment => {
+            s.push_toast("Segment saved.", false)
+            apply_segment_detail(mut s, body)
+            if s.route is .SegmentDetail(sid) {
+                api_post_json(mut s, mut c, "/v1/segments/${url_encode(sid)}/preview", "{}", .W3(.SegmentPreview))
+            }
+            api_get(mut s, mut c, "/v1/segments?limit=100", .Segments)
+        },
+        .ToggleTopicArchive => { s.push_toast("Topic updated.", false); fetch_topics(mut s, mut c) },
+        .LiftSuppression => {
+            s.w3.lift_email = ""; s.w3.lift_reason = ""
+            s.push_toast("Suppression lifted.", false)
+            fetch_suppressions(mut s, mut c, "")
+        },
+
+        .CampAudience => {
+            let rd = decode_camp_readiness(body)
+            s.w3.camp_audience_count = "${fmt_u64(rd.eligible)} eligible"
+            s.qa.camp_readiness = move rd
+        },
+        .CampStats => {
+            let op = j_u64(cur, "opened")
+            if op > 0u64 { s.camp_detail.opened = op }
+        },
+        .CampPacing(id) => {
+            s.push_toast("Pacing saved.", false)
+            api_get(mut s, mut c, "/v1/campaigns/${url_encode(id)}", .CampaignDetail(id))
+        },
+        .CampDelete => {
+            s.push_toast("Campaign deleted.", false)
+            if s.route is .Campaigns { api_get(mut s, mut c, "/v1/campaigns?limit=50&archived=false", .Campaigns) }
+            else { c.navigate("/campaigns") }
+        },
+        .TplDetail => {
+            let td = decode_template_detail(body)
+            s.qa.tpl_reply_to = std.text.join(td.reply_to, ", ")
+            s.w3.tpl_detail = move td; s.w3.tpl_st = .Ready
+        },
+        .TplSave(id) => {
+            s.push_toast("Template saved.", false)
+            api_get(mut s, mut c, "/v1/templates/${url_encode(id)}", .W3(.TplDetail))
+        },
+        .TplArchive => {
+            s.push_toast("Template archived.", false)
+            fetch_templates(mut s, mut c)
+            if s.route is .TemplateEdit(tid) { api_get(mut s, mut c, "/v1/templates/${url_encode(tid)}", .W3(.TplDetail)) }
+        },
+
+        .FlowDetail(_) => {
+            let fd = decode_flow_detail(body)
+            let is_draft = fd.state == "draft"
+            let def = fd.def_raw.clone()
+            s.w3.flow = move fd; s.w3.flow_st = .Ready
+            if is_draft && !def.is_empty() {
+                api_post_json(mut s, mut c, "/v1/flows/validate", "{\"definition\":${def}}", .W3(.FlowValidate))
+            }
+        },
+        .FlowStats => { s.w3.flow_stats = decode_flow_stats(body) },
+        .FlowValidate => {
+            let (ok, iss) = decode_flow_issues(body)
+            s.w3.flow_validated = true; s.w3.flow_valid = ok; s.w3.flow_issues = move iss
+        },
+        .FlowEnrollments => {
+            let rows = decode_flow_enrollments(body)
+            let seen: Vec<str> = []
+            for i in 0..rows.len() {
+                let cid = rows[i].contact_id.clone()
+                if cid.is_empty() || vec_has(seen, cid) || seen.len() >= 20u64 { continue }
+                let cached = false
+                for j in 0..s.qa.flow_contacts.len() { if s.qa.flow_contacts[j].0 == cid { cached = true; break } }
+                if !cached {
+                    seen.push(cid.clone())
+                    api_get(mut s, mut c, "/v1/contacts/${url_encode(cid)}", .Qa(.FlowContact(cid)))
+                }
+            }
+            s.w3.flow_enrollments = move rows
+        },
+        .FlowEnrollment(_) => { s.w3.flow_trace = decode_flow_trace(body) },
+        .FlowPause(id) => {
+            s.push_toast("Flow paused.", false)
+            api_get(mut s, mut c, "/v1/flows/${url_encode(id)}", .W3(.FlowDetail(id)))
+        },
+        .FlowReview => { s.w3.flow_review = decode_flow_review(body); s.w3.flow_review_st = .Ready },
+        .FlowReviewEmail(_) => {
+            s.w3.flow_email_subject = j_str(cur, "subject")
+            s.w3.flow_email_html = j_str(cur, "html")
+            s.w3.flow_email_text = j_str(cur, "text")
+        },
+        .FlowConfirm(fid) => {
+            s.push_toast("Flow activated.", false)
+            c.navigate("/flows/${url_encode(fid)}")
+        },
+
+        .SupDetail => {
+            let sd = decode_support_detail(body)
+            if sd.channel == "agent_feedback" || sd.status == "closed" { s.w3.sup_note_mode = true }
+            s.w3.sup_detail = move sd; s.w3.sup_detail_st = .Ready
+        },
+        .SupMut(id) => {
+            s.w3.sup_reply = ""
+            s.push_toast("Updated.", false)
+            api_get(mut s, mut c, "/v1/operator/support-inbox/${url_encode(id)}", .W3(.SupDetail))
+        },
+
+        .OpHealth => { s.w3.op_health = decode_op_health(body); s.op_st = .Ready },
+        .OpActions => { s.w3.op_actions = decode_op_actions(body); s.op_st = .Ready },
+        .OpSignups => {
+            s.w3.op_signups = SignupPlaces {
+                limit: j_u64(cur, "limit"), signed_up: j_u64(cur, "signedUp"),
+                held: j_u64(cur, "held"), waiting: j_u64(cur, "waiting"), open: j_u64(cur, "open"),
+            }
+            s.w3.op_signup_limit_draft = "${s.w3.op_signups.limit}"
+            s.op_st = .Ready
+        },
+        .OpSetSignups => {
+            s.push_toast("Sign-up limit updated.", false)
+            api_get(mut s, mut c, "/v1/operator/signups", .W3(.OpSignups))
+        },
+        .OpWaitlist => { s.w3.op_waitlist = decode_waitlist(body) },
+        .OpAbuse => { s.w3.op_abuse = decode_abuse_clusters(body); s.op_st = .Ready },
+        .OpAbuseAlerts => { s.w3.op_abuse_alerts = decode_abuse_alerts(body) },
+        .OpAbuseReview => {
+            s.push_toast("Alert reviewed.", false)
+            api_get(mut s, mut c, "/v1/operator/abuse/alerts?limit=50", .W3(.OpAbuseAlerts))
+        },
+        .OpAbuseCluster => {
+            s.qa.cluster = decode_cluster_detail(body)
+            s.qa.cluster_st = .Ready
+        },
+        .OpWsDetail(_) => {
+            let d = decode_op_ws_detail(body)
+            s.w3.op_daily_draft = match d.override_daily { .Some(v) => "${v}", .None => "" }
+            s.w3.op_dom_limit_draft = "${d.domain_limit.limit}"
+            s.w3.op_topic_limit_draft = "${d.topic_limit.limit}"
+            s.w3.op_ws = move d
+            s.w3.op_ws_st = .Ready
+        },
+        .OpWsBilling => {
+            if j_obj(cur, "free") is .Some(fr) { s.w3.op_ws.free = j_bool(fr, "free") }
+        },
+        .OpWsTimeline => {
+            let out: Vec<(str, str, str)> = []
+            if j_obj(cur, "data") is .Some(arr) {
+                let ac = arr
+                while true {
+                    let .Some(el) = (ac.next_elem() ?? .None) else { break }
+                    out.push((j_str(el, "at"), j_str(el, "kind"), j_str(el, "title")))
+                }
+            }
+            s.w3.op_timeline = move out
+        },
+        .OpWsMut(wid) => {
+            s.w3.op_reason = ""
+            s.push_toast("Workspace updated.", false)
+            api_get(mut s, mut c, "/v1/operator/workspaces/${url_encode(wid)}", .W3(.OpWsDetail(wid.clone())))
+            api_get(mut s, mut c, "/v1/operator/workspaces/${url_encode(wid)}/timeline?limit=30", .W3(.OpWsTimeline))
+        },
+        .GlassActivity => { s.w3.glass_events = decode_glass_events(body) },
+        .GlassDeliv => {
+            s.qa.deliv = decode_glass_deliv(body)
+            s.qa.deliv_st = .Ready
+        },
+    }
+}
+
+pub fn handle_w3_err(mut s: State, move kind: W3Req, err: web.NetError, msg: str) {
+    let code = match err { .Status(sc, _) => sc, _ => 0u16 }
+    match move kind {
+        .FlowDetail(_) => { s.w3.flow_st = .Failed },
+        .FlowReview => { s.w3.flow_review_st = .Failed },
+        .SupDetail => { s.w3.sup_detail_st = .Failed },
+        .OpWsDetail(_) => { s.w3.op_ws_st = .Failed },
+        .ThreadDetail(_) => { s.w3.thread_st = .Failed },
+        .TplDetail => { s.w3.tpl_st = .Failed },
+        .AgentDetail | .Agents => { s.w3.agent_st = .Failed },
+        .ListMembers => { s.w3.list_detail_st = .Failed },
+        .CampAudience => { s.qa.camp_readiness.loaded = true },
+        .OpAbuseCluster => { s.qa.cluster_st = .Failed },
+        .GlassDeliv => { s.qa.deliv_st = .Failed },
+        .CreateFromRecipe => { s.draft.busy = false; if s.modal is .None { s.push_toast(msg, true) } else { s.draft.error = msg.clone() } },
+        .InbWhDelete => {
+            if code == 409u16 { s.qa.inb_wh_detach_needed = true }
+            s.push_toast(msg, true)
+        },
+        .UpdateSegment => { s.qa.seg_err = msg.clone() },
+        .CheckRule => { s.w3.rule_check_ok = false; s.w3.rule_check_msg = msg.clone(); s.qa.rule_diags = [] },
+        .Ledger | .Payments | .DeletionGet | .ConnectionGet | .Regions
+        | .FlowStats | .FlowEnrollments | .CampStats | .ConsentEvents
+        | .OpWsBilling | .OpWsTimeline | .GlassActivity | .RuleHistory | .Recipes
+        | .OpWaitlist | .OpAbuseAlerts | .InbWhDeliveries => {},
+        _ => { s.push_toast(msg, true) },
+    }
+}

@@ -1,0 +1,300 @@
+/// Wave 2: Home, Connect (device-code approval), Support inbox, Operator, Glass, Design sheet, NotFound.
+namespace nm.ui
+
+pub fn draw_home(s: State, mut v: web.View<Msg>) {
+    v.div(class: "solo-shell") { v =>
+        v.header(class: "solo-bar") { v =>
+            wordmark(mut v, "/")
+            v.div(class: "cluster cluster--md") { v =>
+                v.link("/pricing", class: "muted") { v => v.attr("data-native", ""); v.text("Pricing") }
+                v.link("/docs", class: "muted") { v => v.attr("data-native", ""); v.text("Docs") }
+                theme_toggle_btn(mut v, false)
+                btn_link(mut v, "/overview", if s.signed_out { "Sign in" } else { "Open dashboard" }, "ui-btn--primary")
+            }
+        }
+        v.main(class: "solo-main") { v =>
+            v.div(class: "solo-col solo-col--wide") { v =>
+                v.div(class: "stack stack--md") { v =>
+                    v.h1(class: "solo-title") { v => v.attr("style", "font-size:32px;line-height:38px"); v.text("Email infrastructure for apps and agents.") }
+                    v.p(class: "muted") { v => v.attr("style", "font-size:15px;line-height:22px"); v.text("$0.20 per 1,000 emails, sent or received via API. Free every month: 5,000 sent and 20,000 received.") }
+                }
+                v.div(class: "cluster") { v =>
+                    btn_link(mut v, "/overview", if s.signed_out { "Get started" } else { "Open dashboard" }, "ui-btn--primary ui-btn--lg")
+                    btn_link(mut v, "/docs", "Read docs", "ui-btn--lg", true)
+                }
+                v.pre(class: "ui-pre") { v =>
+                    v.text("curl -X POST https://nightmail.dev/v1/emails/send \\\n  -H \"Authorization: Bearer nm_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"from\":\"hello@example.com\",\"to\":\"you@example.com\",\"subject\":\"Hi\",\"text\":\"Sent.\"}'")
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_connect(s: State, mut v: web.View<Msg>) {
+    v.div(class: "solo-shell") { v =>
+        v.header(class: "solo-bar") { v =>
+            wordmark(mut v, "/overview")
+            v.div(class: "cluster") { v =>
+                theme_toggle_btn(mut v, false)
+                btn(mut v, "dev-out", "Sign out", .SignOut, "ui-btn--ghost")
+            }
+        }
+        v.main(class: "solo-main") { v =>
+            v.div(class: "solo-col") { v =>
+                if !s.device_done.is_empty() {
+                    let ok = s.device_done == "approved"
+                    v.h1(class: "solo-title") { v => v.text(if ok { "Agent connected" } else { "Request denied" }) }
+                    v.p(class: "muted") { v =>
+                        v.text(if ok { "Your agent gets its key on its next check, within seconds. You can close this page." } else { "You can close this page." })
+                    }
+                    v.div(class: "cluster") { v =>
+                        if ok { btn_link(mut v, "/api-keys", "Open API keys", "ui-btn--primary") }
+                        else { btn_link(mut v, "/overview", "Open dashboard", "ui-btn--primary") }
+                        btn(mut v, "dev-again", "Use another code", .Qa(.DeviceReset), "ui-btn--ghost")
+                    }
+                } else if (s.device_st is .Ready) && s.device_req.status == "pending" {
+                    let code = s.device_req.user_code.clone()
+                    let is_typed = !s.qa.device_typed.is_empty() && s.qa.device_typed == code
+                    let choices: Vec<(str, str)> = []
+                    for i in 0..s.me.workspaces.len() {
+                        let ws = s.me.workspaces[i]
+                        if ws.role == "owner" || ws.role == "admin" { choices.push((ws.id.clone(), ws.name.clone())) }
+                    }
+                    let can_approve = !s.me.multi_tenant || !choices.is_empty()
+                    let confirmed = is_typed || s.qa.device_confirmed
+                    v.h1(class: "solo-title") { v => v.text("Connect an agent?") }
+                    v.p(class: "muted") { v => v.text("Approve only an agent you started just now, showing this code. Anyone can send you a link like this one.") }
+                    v.el("dl", class: "ui-dl") { v =>
+                        v.el("dt") { v => v.text("Code") }
+                        v.el("dd") { v => v.code { v => v.text(code) } }
+                        v.el("dt") { v => v.text("Agent") }
+                        v.el("dd") { v =>
+                            if s.device_req.client_name.is_empty() { v.span(class: "muted") { v => v.text("Didn’t name itself") } }
+                            else { v.text(s.device_req.client_name); v.span(class: "muted") { v => v.text(" · as it names itself") } }
+                        }
+                        if !s.device_req.expires_at.is_empty() {
+                            v.el("dt") { v => v.text("Expires") }
+                            v.el("dd") { v => v.text(fmt_expires_in(s.device_req.expires_at, s.now_ms)) }
+                        }
+                        if !s.me.email.is_empty() {
+                            v.el("dt") { v => v.text("Account") }
+                            v.el("dd") { v => private_addr(mut v, s.me.email, s.privacy, true) }
+                        }
+                        if choices.len() <= 1u64 {
+                            v.el("dt") { v => v.text("Workspace") }
+                            v.el("dd") { v => v.text(if choices.len() == 1u64 { choices[0].1.clone() } else { s.me.workspace_name() }) }
+                        }
+                    }
+                    if choices.len() > 1u64 {
+                        let cur_ws = if s.qa.device_ws.is_empty() { choices[0].0.clone() } else { s.qa.device_ws.clone() }
+                        v.div(class: "ui-field") { v =>
+                            v.span(class: "ui-field__label") { v => v.text("Workspace") }
+                            select_box(mut v, "dev-ws", "Workspace", cur_ws, choices, "") { x => .Qa(.DeviceWs(x.clone())) }
+                            v.span(class: "ui-field__hint") { v => v.text("The agent’s key works in this workspace only.") }
+                        }
+                    }
+                    v.section(class: "connect-grants", label: "What the agent gets") { v =>
+                        v.span(class: "fw-med") { v => v.text("Its own API key:") }
+                        let grants: [(bool, str); 5] = [
+                            (true, "Send email from your domains"),
+                            (true, "Add and verify domains, create inboxes and set up receiving"),
+                            (true, "Read logs and received mail; manage webhooks, audience and campaigns"),
+                            (false, "Never create API keys, inbox keys or mail-client (IMAP/SMTP) passwords"),
+                            (false, "Never manage members or billing"),
+                        ]
+                        v.el("ul") { v =>
+                            for i in 0..5u64 {
+                                let (can, txt) = grants[i]
+                                v.el("li") { v =>
+                                    if !can { v.attr("data-deny", "1") }
+                                    ic(mut v, if can { "check" } else { "x" }, "xs")
+                                    v.span { v => v.text(txt) }
+                                }
+                            }
+                        }
+                    }
+                    if !is_typed && can_approve {
+                        let clbl = "I started this agent, and it shows ${code}"
+                        check_row(mut v, "dev-cfm", clbl, s.qa.device_confirmed) { b => .Qa(.DeviceConfirm(b)) }
+                    }
+                    if !can_approve {
+                        alert_box(mut v, "info", "Only an owner or admin of a workspace can approve an agent.")
+                    }
+                    if !s.device_err.is_empty() { alert_box(mut v, "danger", s.device_err) }
+                    v.div(class: "cluster") { v =>
+                        btn(mut v, "dev-ok", if s.qa.device_busy { "Working…" } else { "Approve" }, .DeviceDecide("approve"), "ui-btn--primary", !can_approve || !confirmed || s.qa.device_busy)
+                        btn(mut v, "dev-no", "Deny", .DeviceDecide("deny"), "ui-btn--ghost", s.qa.device_busy)
+                        btn(mut v, "dev-oth", "Use another code", .Qa(.DeviceReset), "ui-btn--ghost", s.qa.device_busy)
+                    }
+                } else if (s.device_st is .Ready) && s.device_req.status != "pending" {
+                    let st = s.device_req.status
+                    let msg = if st == "expired" { "This code expired. Start again in your agent for a new one." }
+                        else if st == "denied" { "This code was denied." }
+                        else if st == "approved" { "This code was already approved. Its agent gets its key on its next check." }
+                        else { "This code was already used: its agent has its key." }
+                    v.h1(class: "solo-title") { v => v.text("Connect an agent") }
+                    alert_box(mut v, if st == "expired" { "warn" } else { "info" }, s.device_req.user_code, msg)
+                    btn(mut v, "dev-oth2", "Use another code", .Qa(.DeviceReset), "ui-btn--primary")
+                } else {
+                    v.h1(class: "solo-title") { v => v.text("Connect an agent") }
+                    v.p(class: "muted") { v => v.text("Type the eight-letter code your coding agent shows.") }
+                    field_input(mut v, "dev-code", "Code", s.device_code, "BCDF-GHJK", .Text, "") { move x => .DeviceCode(move x) }
+                    if !s.device_err.is_empty() { v.p(class: "ui-field__error", role: "alert") { v => v.text(s.device_err) } }
+                    btn(mut v, "dev-go", if s.device_st is .Loading { "Checking…" } else { "Continue" }, .DeviceLookup, "ui-btn--primary", s.device_st is .Loading)
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_support_inbox(s: State, mut v: web.View<Msg>) {
+    page_header_plain(mut v, "Support")
+    if s.support_st is .Loading {
+        table_skeleton(mut v, [("Conversation", ""), ("Status", "110px"), ("Channel", "100px"), ("Updated", "140px")], 4u64)
+    } else if s.support_st is .Failed {
+        alert_box(mut v, "warn", "Support inbox unavailable", s.support_err)
+    } else if s.support_convs.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No open conversations") }
+    } else {
+        v.div(class: "ui-table-wrap") { v =>
+            v.el("table", class: "ui-table") { v =>
+                v.el("thead") { v =>
+                    v.el("tr") { v =>
+                        v.el("th") { v => v.text("Conversation") }
+                        v.el("th") { v => v.attr("style", "width:110px"); v.text("Status") }
+                        v.el("th") { v => v.attr("style", "width:100px"); v.text("Channel") }
+                        v.el("th") { v => v.attr("style", "width:140px"); v.text("Updated") }
+                    }
+                }
+                v.el("tbody") { v =>
+                    for i in 0..s.support_convs.len() {
+                        let c = s.support_convs[i]
+                        v.el("tr", key: c.id) { v =>
+                            v.el("td") { v => v.attr("data-slot", "title"); v.text(c.subject) }
+                            v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, c.status) }
+                            v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_label(c.channel)) }
+                            v.el("td", class: "muted") { v => v.attr("data-slot", "value"); v.text(fmt_datetime(c.updated_at)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_operator(s: State, view: str, mut v: web.View<Msg>) {
+    page_header(mut v, if view == "health" { "Health" } else { "Operator" }) { v =>
+        btn_link(mut v, "/operator", "Review queue", if view == "queue" { "" } else { "ui-btn--ghost" })
+        btn_link(mut v, "/operator?view=health", "Health", if view == "health" { "" } else { "ui-btn--ghost" })
+    }
+    if view == "health" {
+        if s.op_st is .Loading { skel(mut v, 240u64, 16u64) }
+        else { v.pre(class: "ui-pre") { v => v.text(if s.op_health_raw.is_empty() { "OK" } else { s.op_health_raw }) } }
+        return
+    }
+    if s.op_st is .Loading && s.op_workspaces.is_empty() {
+        table_skeleton(mut v, [("Workspace", "180px"), ("Standing", "110px"), ("Score", "80px"), ("Limit", "110px"), ("Reason", "")], 4u64)
+        return
+    }
+    if s.op_workspaces.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "Queue is clear") }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.attr("style", "width:180px"); v.text("Workspace") }
+                    v.el("th") { v => v.attr("style", "width:110px"); v.text("Standing") }
+                    v.el("th") { v => v.attr("style", "width:80px"); v.text("Score") }
+                    v.el("th") { v => v.attr("style", "width:110px"); v.text("Limit") }
+                    v.el("th") { v => v.text("Reason") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.op_workspaces.len() {
+                    let w = s.op_workspaces[i]
+                    v.el("tr", key: w.id) { v =>
+                        v.el("td") { v => v.attr("data-slot", "title"); v.text(w.name) }
+                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, w.step) }
+                        v.el("td", class: "tnum") { v =>
+                            v.attr("data-slot", "value")
+                            v.text(match w.score { .Some(sc) => fmt_f1(sc), .None => "—" })
+                        }
+                        v.el("td", class: "tnum") { v =>
+                            v.attr("data-slot", "meta")
+                            v.text(match w.daily_limit { .Some(l) => fmt_u64(l), .None => "—" })
+                        }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "sub"); v.text(w.reason) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_glass(s: State, mut v: web.View<Msg>) {
+    page_header_plain(mut v, "Glass")
+    let g = s.glass
+    v.div(class: "stack stack--lg") { v =>
+        v.div(class: "grid-4") { v =>
+            stat_card(mut v, "Signed up", "${fmt_u64(g.signed_up)} / ${fmt_u64(g.places_limit)}")
+            stat_card(mut v, "This week", fmt_u64(g.week_signups))
+            stat_card(mut v, "Held", fmt_u64(g.held))
+            stat_card(mut v, "Waitlist", fmt_u64(g.waiting))
+        }
+        v.div(class: "ui-card ui-card--lg") { v =>
+            section_header(mut v, "30-day activation funnel", false) { _v => }
+            let base = if g.funnel_signed_up == 0u64 { 1u64 } else { g.funnel_signed_up }
+            funnel_row(mut v, "Signed up", g.funnel_signed_up, base)
+            funnel_row(mut v, "Domain added", g.funnel_domain, base)
+            funnel_row(mut v, "Domain verified", g.funnel_verified, base)
+            funnel_row(mut v, "Key created", g.funnel_key, base)
+            funnel_row(mut v, "First send", g.funnel_send, base)
+        }
+    }
+}
+
+priv fn funnel_row(mut v: web.View<Msg>, label: str, val: u64, base: u64) {
+    v.div(class: "score-factor") { v =>
+        v.span { v => v.text(label) }
+        meter(mut v, val, base, "")
+        v.span(class: "right tnum") { v => v.text(fmt_u64(val)) }
+        v.span(class: "right faint tnum") { v => v.text(fmt_rate(val, base)) }
+    }
+}
+
+pub fn draw_design_sheet(s: State, mut v: web.View<Msg>) {
+    page_header_plain(mut v, "Design sheet")
+    v.div(class: "stack stack--lg") { v =>
+        v.div(class: "cluster") { v =>
+            btn(mut v, "ds-1", "Primary", .Noop, "ui-btn--primary")
+            btn(mut v, "ds-2", "Secondary", .Noop)
+            btn(mut v, "ds-3", "Ghost", .Noop, "ui-btn--ghost")
+            btn(mut v, "ds-4", "Danger", .Noop, "ui-btn--danger")
+            copy_btn(mut v, "nightmail", "Copy", false)
+            kbd(mut v, "⌘K")
+        }
+        v.div(class: "cluster cluster--md") { v =>
+            status_badge(mut v, "delivered")
+            status_badge(mut v, "bounced")
+            status_badge(mut v, "complained")
+            status_badge(mut v, "scheduled")
+            badge(mut v, "Verified", "ok")
+            badge(mut v, "Notice", "warn")
+            badge(mut v, "Revoked", "danger")
+        }
+        v.div(class: "cluster") { v =>
+            v.span(class: "muted") { v => v.text("PrivateAddress:") }
+            private_addr(mut v, "alex@example.com", s.privacy, true)
+            switch_btn(mut v, "ds-priv", "Privacy", s.privacy, .TogglePrivacy)
+        }
+    }
+}
+
+pub fn draw_not_found(mut v: web.View<Msg>) {
+    v.div(class: "ui-empty") { v =>
+        v.h1(class: "ui-page-header__title") { v => v.text("Page not found") }
+        btn_link(mut v, "/overview", "Return to overview")
+    }
+}

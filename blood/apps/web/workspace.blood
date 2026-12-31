@@ -1,0 +1,10 @@
+// Standalone Blood workspace for Nightmail's blood-web UI (Blood 0.0.28).
+// Kept separate from blood/workspace.blood so the web UI builds independently.
+Workspace {
+    toolchain: "0.0.28"
+    members: [
+        "ui",
+        "wasm",
+        "site",
+    ]
+}

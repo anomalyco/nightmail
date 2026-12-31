@@ -1,0 +1,366 @@
+/// Wave 1: API keys (API keys, agent tokens, app passwords) and SMTP & IMAP settings.
+namespace nm.ui
+
+priv fn resolve_addr_label(s: State, id: str) -> str {
+    for i in 0..s.addresses.len() { if s.addresses[i].id == id { return s.addresses[i].address.clone() } }
+    for i in 0..s.inboxes.len() { if s.inboxes[i].id == id { return s.inboxes[i].address.clone() } }
+    id.clone()
+}
+
+priv fn draw_key_access(s: State, k: ApiKey, mut v: web.View<Msg>) {
+    if k.access_type == "addresses" {
+        v.div(class: "cell-stack") { v =>
+            v.span(class: "trunc") { v =>
+                if k.access_all_addresses { v.text("All receiving addresses") }
+                else if k.access_address_ids.is_empty() { v.text("Created inboxes only") }
+                else {
+                    v.text("Addresses: ")
+                    for i in 0..k.access_address_ids.len() {
+                        if i > 0u64 { v.text(", ") }
+                        private_addr(mut v, resolve_addr_label(s, k.access_address_ids[i]), s.privacy)
+                    }
+                }
+            }
+            let mp = fmt_mail_perms(k.access_mail)
+            let suf = if vec_has(k.access_mail, "send") { " · SMTP" } else { "" }
+            v.span(class: "cell-sub") { v => v.text("${mp}${suf}") }
+        }
+    } else if k.access_type == "inbox" {
+        v.div(class: "cell-stack") { v =>
+            v.span(class: "trunc") { v =>
+                v.text("Inbox: ")
+                private_addr(mut v, resolve_addr_label(s, k.access_inbox_id), s.privacy)
+            }
+            v.span(class: "cell-sub") { v => v.text(fmt_mail_perms(k.access_mail)) }
+        }
+    } else {
+        let scope = if !k.sender_id.is_empty() { "A sender's domains · SMTP" }
+            else if k.domains.is_empty() { "All domains · SMTP" }
+            else { "${std.text.join(k.domains, ", ")} · SMTP" }
+        v.div(class: "cell-stack") { v =>
+            v.span { v => v.text(fmt_permissions(k.permissions)) }
+            v.span(class: "cell-sub") { v => v.text(scope) }
+        }
+    }
+}
+
+pub fn draw_api_keys(s: State, mut v: web.View<Msg>) {
+    if (s.me_st is .Ready) && !s.me.can_admin() { admin_only(mut v, "API keys"); return }
+    page_header(mut v, "API keys") { v =>
+        if s.keys_tab == "app" {
+            btn(mut v, "ck-btn", "Create app password", .OpenModal(.CreateKey("app")), "ui-btn--primary")
+        } else if s.keys_tab != "agent" {
+            btn(mut v, "ck-btn", "Create key", .OpenModal(.CreateKey("api")), "ui-btn--primary")
+        }
+    }
+
+    v.div(class: "cluster cluster--between") { v =>
+        v.attr("style", "margin-bottom:12px")
+        seg_tabs(mut v, "Credential type", s.keys_tab, [
+            ("all", "All"),
+            ("api", "API keys"),
+            ("agent", "Agent tokens"),
+            ("app", "App passwords"),
+        ]) { t => .KeysTab(t.clone()) }
+        check_row(mut v, "keys-inact", "Show inactive", s.keys_show_inactive) { b => .KeysShowInactive(b) }
+    }
+    if s.keys_tab == "agent" {
+        v.p(class: "muted") { v => v.attr("style", "margin-bottom:12px"); v.text("Temporary agent tokens are minted directly from an MCP OAuth approval, not from the dashboard.") }
+    }
+
+    if s.keys_st is .Loading && s.api_keys.is_empty() {
+        table_skeleton(mut v, [("Name", ""), ("Type", "120px"), ("Access", ""), ("Key prefix", "150px"), ("Last used", "130px"), ("", "44px")], 6u64, true)
+        return
+    }
+    if s.keys_st is .Failed {
+        error_state(mut v, s.keys_err)
+        return
+    }
+
+    let show_api = s.keys_tab == "all" || s.keys_tab == "api"
+    let show_agent = s.keys_tab == "all" || s.keys_tab == "agent"
+    let show_app = s.keys_tab == "all" || s.keys_tab == "app"
+
+    let count: u64 = 0u64
+    if show_api {
+        for i in 0..s.api_keys.len() {
+            if s.keys_show_inactive || s.api_keys[i].revoked_at.is_empty() { count += 1u64 }
+        }
+    }
+    if show_agent {
+        for i in 0..s.agent_tokens.len() {
+            if s.keys_show_inactive || s.agent_tokens[i].revoked_at.is_empty() { count += 1u64 }
+        }
+    }
+    if show_app {
+        for i in 0..s.app_passwords.len() {
+            if s.keys_show_inactive || s.app_passwords[i].revoked_at.is_empty() { count += 1u64 }
+        }
+    }
+
+    if count == 0u64 {
+        v.div(class: "ui-table-wrap") { v =>
+            empty_state(mut v, "No credentials", "Create a key to send email from your app or agent.")
+        }
+        return
+    }
+
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table ui-table--two-line") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Name") }
+                    v.el("th") { v => v.attr("style", "width:120px"); v.text("Type") }
+                    v.el("th") { v => v.text("Access") }
+                    v.el("th") { v => v.attr("style", "width:150px"); v.text("Key prefix") }
+                    v.el("th") { v => v.attr("style", "width:130px"); v.text("Last used") }
+                    v.el("th") { v => v.attr("style", "width:44px") }
+                }
+            }
+            v.el("tbody") { v =>
+                if show_api {
+                    for i in 0..s.api_keys.len() {
+                        let k = s.api_keys[i]
+                        let revoked = !k.revoked_at.is_empty()
+                        if revoked && !s.keys_show_inactive { continue }
+                        let kid = k.id.clone()
+                        let knm = k.name.clone()
+                        let kk = "k-${kid}"
+                        v.el("tr", key: kk) { v =>
+                            v.el("td") { v =>
+                                v.attr("data-slot", "title")
+                                v.div(class: "cell-stack") { v =>
+                                    v.span { v => v.text(knm) }
+                                    v.span(class: "cell-sub") { v =>
+                                        v.text(if revoked { "Revoked ${fmt_date(k.revoked_at)}" } else { "Created ${fmt_date(k.created_at)}" })
+                                    }
+                                }
+                            }
+                            v.el("td") { v => v.attr("data-slot", "hide"); v.text("API key") }
+                            v.el("td") { v =>
+                                v.attr("data-slot", "sub")
+                                draw_key_access(s, k, mut v)
+                            }
+                            v.el("td", class: "mono") { v => v.attr("data-slot", "meta"); v.text(if k.prefix.is_empty() { "—" } else { k.prefix }) }
+                            v.el("td") { v =>
+                                v.attr("data-slot", "value")
+                                if revoked { badge(mut v, "Revoked", "danger") }
+                                else if k.last_used_at.is_empty() { v.text("Never") }
+                                else { v.text(fmt_date(k.last_used_at)) }
+                            }
+                            v.el("td", class: "cell-actions") { v =>
+                                v.attr("data-slot", "actions")
+                                if !revoked {
+                                    row_menu(mut v, s.open_menu, "ak:${kid}", "Key actions") { v =>
+                                        menu_item(mut v, "ed-${kid}", "pencil", "Edit", .OpenModal(.Qa(.EditKey(kid.clone()))))
+                                        menu_item(mut v, "rev-${kid}", "ban", "Revoke key", .OpenModal(.ConfirmDelete("api-key", kid.clone(), knm.clone())), true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if show_agent {
+                    for i in 0..s.agent_tokens.len() {
+                        let t = s.agent_tokens[i]
+                        let revoked = !t.revoked_at.is_empty()
+                        if revoked && !s.keys_show_inactive { continue }
+                        let tid = t.id.clone()
+                        let tp = t.purpose.clone()
+                        let atk = "at-${tid}"
+                        v.el("tr", key: atk) { v =>
+                            v.el("td") { v =>
+                                v.attr("data-slot", "title")
+                                v.div(class: "cell-stack") { v =>
+                                    v.span { v => v.text(tp) }
+                                    v.span(class: "cell-sub") { v => v.text("Expires ${fmt_datetime(t.expires_at)} UTC") }
+                                }
+                            }
+                            v.el("td") { v => v.attr("data-slot", "hide"); v.text("Agent token") }
+                            v.el("td") { v =>
+                                v.attr("data-slot", "sub")
+                                v.div(class: "cell-stack") { v =>
+                                    v.span { v => v.text(fmt_permissions(t.permissions)) }
+                                    v.span(class: "cell-sub") { v =>
+                                        v.text(if t.domains.is_empty() { "All domains" } else { std.text.join(t.domains, ", ") })
+                                    }
+                                }
+                            }
+                            v.el("td", class: "faint") { v => v.attr("data-slot", "meta"); v.text("—") }
+                            v.el("td") { v =>
+                                v.attr("data-slot", "value")
+                                if revoked { badge(mut v, "Revoked", "danger") }
+                                else if t.last_used_at.is_empty() { v.text("Never") }
+                                else { v.text(fmt_date(t.last_used_at)) }
+                            }
+                            v.el("td", class: "cell-actions") { v =>
+                                v.attr("data-slot", "actions")
+                                if !revoked {
+                                    row_menu(mut v, s.open_menu, "at:${tid}", "Token actions") { v =>
+                                        menu_item(mut v, "revt-${tid}", "ban", "Revoke token", .OpenModal(.ConfirmDelete("agent-token", tid.clone(), tp.clone())), true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if show_app {
+                    draw_app_password_rows(s, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_app_password_rows(s: State, mut v: web.View<Msg>) {
+    for i in 0..s.app_passwords.len() {
+        let p = s.app_passwords[i]
+        let revoked = !p.revoked_at.is_empty()
+        if revoked && !s.keys_show_inactive { continue }
+        let pid = p.id.clone()
+        let pnm = p.name.clone()
+        let comp = "${p.inbox_id}:${pid}"
+        let apk = "ap-${pid}"
+        v.el("tr", key: apk) { v =>
+            v.el("td") { v =>
+                v.attr("data-slot", "title")
+                v.div(class: "cell-stack") { v =>
+                    v.span { v => v.text(pnm) }
+                    v.span(class: "cell-sub") { v => v.text("Created ${fmt_date(p.created_at)}") }
+                }
+            }
+            v.el("td") { v => v.attr("data-slot", "hide"); v.text("App password") }
+            v.el("td") { v =>
+                v.attr("data-slot", "sub")
+                v.div(class: "cell-stack") { v =>
+                    v.span { v => v.text(std.text.join(p.protocols, ", ")) }
+                    if !p.inbox_address.is_empty() {
+                        v.span(class: "cell-sub") { v => private_addr(mut v, p.inbox_address, s.privacy) }
+                    }
+                }
+            }
+            v.el("td", class: "faint") { v => v.attr("data-slot", "meta"); v.text("—") }
+            v.el("td") { v =>
+                v.attr("data-slot", "value")
+                v.text(if p.last_used_at.is_empty() { "Never" } else { fmt_date(p.last_used_at) })
+            }
+            v.el("td", class: "cell-actions") { v =>
+                v.attr("data-slot", "actions")
+                if !revoked {
+                    row_menu(mut v, s.open_menu, "ap:${pid}", "Password actions") { v =>
+                        menu_item(mut v, "revp-${pid}", "ban", "Revoke", .OpenModal(.ConfirmDelete("app-password", comp.clone(), pnm.clone())), true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_smtp_imap(s: State, mut v: web.View<Msg>) {
+    if (s.me_st is .Ready) && !s.me.has_mail_servers() {
+        empty_state(mut v, "Page not found", "SMTP & IMAP is not enabled on this installation.")
+        return
+    }
+    if (s.me_st is .Ready) && !s.me.can_admin() { admin_only(mut v, "SMTP & IMAP"); return }
+
+    let smtp = if s.me.smtp_host.is_empty() { "smtp.nightmail.dev" } else { s.me.smtp_host.clone() }
+    let imap = if s.me.imap_host.is_empty() { "imap.nightmail.dev" } else { s.me.imap_host.clone() }
+
+    page_header_plain(mut v, "SMTP & IMAP")
+
+    v.div(class: "stack stack--xl") { v =>
+        v.div(class: "grid-2") { v =>
+            // Outbound SMTP card
+            v.section(id: "smtp", class: "ui-card ui-card--lg") { v =>
+                v.div(class: "cluster cluster--nowrap") { v =>
+                    v.attr("style", "align-items:flex-start")
+                    ic(mut v, "send", "sm")
+                    v.div(class: "stack stack--xs") { v =>
+                        v.h2(class: "ui-section-header__title") { v => v.text("Outbound SMTP") }
+                        v.p(class: "muted") { v =>
+                            v.text("Send from any app or service. Any ")
+                            v.link("/api-keys", class: "link-u") { v => v.text("API key") }
+                            v.text(" with send permission works as the password.")
+                        }
+                    }
+                }
+                v.el("dl", class: "ui-dl") { v =>
+                    v.el("dt") { v => v.text("Host") }
+                    v.el("dd", class: "cluster cluster--between") { v =>
+                        v.code { v => v.text(smtp) }
+                        copy_btn(mut v, smtp)
+                    }
+                    v.el("dt") { v => v.text("Ports") }
+                    v.el("dd", class: "mono") { v => v.text("465 (TLS) · 587 (STARTTLS)") }
+                    v.el("dt") { v => v.text("Username") }
+                    v.el("dd", class: "cluster cluster--between") { v =>
+                        v.code { v => v.text("apikey") }
+                        copy_btn(mut v, "apikey")
+                    }
+                }
+                v.div(class: "cluster") { v =>
+                    v.attr("style", "margin-top:auto")
+                    btn(mut v, "mk-smtp", "Create SMTP login", .OpenModal(.CreateKey("smtp")))
+                    copy_btn(mut v, "SMTP_HOST=${smtp}\nSMTP_PORT=465\nSMTP_USER=apikey\nSMTP_PASS=<api-key>", "Copy .env", false)
+                }
+            }
+
+            // Inbox IMAP & SMTP card
+            v.section(id: "imap", class: "ui-card ui-card--lg") { v =>
+                v.div(class: "cluster cluster--nowrap") { v =>
+                    v.attr("style", "align-items:flex-start")
+                    ic(mut v, "inbox", "sm")
+                    v.div(class: "stack stack--xs") { v =>
+                        v.h2(class: "ui-section-header__title") { v => v.text("Inbox IMAP & SMTP") }
+                        v.p(class: "muted") { v => v.text("Read and send as an inbox from a mail app.") }
+                    }
+                }
+                v.el("dl", class: "ui-dl") { v =>
+                    v.el("dt") { v => v.text("IMAP server") }
+                    v.el("dd") { v =>
+                        v.div(class: "cluster cluster--between") { v =>
+                            v.code { v => v.text(imap) }
+                            copy_btn(mut v, imap)
+                        }
+                        v.div(class: "mono faint") { v => v.text("993 (TLS) · 143 (STARTTLS)") }
+                    }
+                    v.el("dt") { v => v.text("SMTP server") }
+                    v.el("dd") { v =>
+                        v.code { v => v.text(smtp) }
+                        v.div(class: "mono faint") { v => v.text("465 (TLS) · 587 (STARTTLS)") }
+                    }
+                    v.el("dt") { v => v.text("Username") }
+                    v.el("dd", class: "muted") { v => v.text("The inbox's address") }
+                }
+                v.div { v =>
+                    v.attr("style", "margin-top:auto")
+                    btn(mut v, "mk-app", "Create app password", .OpenModal(.CreateKey("app")))
+                }
+            }
+        }
+
+        // App passwords section
+        v.section(class: "stack stack--sm") { v =>
+            section_header(mut v, "App passwords", false) { _v => }
+            if s.app_passwords.is_empty() {
+                empty_state(mut v, "No app passwords")
+            } else {
+                v.div(class: "ui-table-wrap") { v =>
+                    v.el("table", class: "ui-table ui-table--two-line") { v =>
+                        v.el("thead") { v =>
+                            v.el("tr") { v =>
+                                v.el("th") { v => v.text("Name") }
+                                v.el("th") { v => v.attr("style", "width:120px"); v.text("Type") }
+                                v.el("th") { v => v.text("Access") }
+                                v.el("th") { v => v.attr("style", "width:100px"); v.text("Prefix") }
+                                v.el("th") { v => v.attr("style", "width:130px"); v.text("Last used") }
+                                v.el("th") { v => v.attr("style", "width:44px") }
+                            }
+                        }
+                        v.el("tbody") { v => draw_app_password_rows(s, mut v) }
+                    }
+                }
+            }
+        }
+    }
+}

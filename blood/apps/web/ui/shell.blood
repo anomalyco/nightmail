@@ -1,0 +1,480 @@
+/// AppShell (desktop sidebar >=900px, compact topbar + scrolling tabs <900px),
+/// workspace switcher, More menu/sheet, ⌘K CommandMenu, Score/Connect/Help/CRUD modals, and sign-in gate.
+namespace nm.ui
+
+priv fn nav_row(mut v: web.View<Msg>, href: str, label: str, icon_name: str, active: bool, locked: bool, native: bool = false) {
+    v.link(href, class: "sidenav__row") { v =>
+        if active { v.aria(.Current("page")) }
+        if native { v.attr("data-native", "") }
+        if !icon_name.is_empty() {
+            v.span(class: "sidenav__icon") { v => ic(mut v, icon_name) }
+        }
+        v.span(class: "sidenav__label") { v => v.text(label) }
+        if locked {
+            v.span(class: "sidenav__lock", title: "Owners and admins only") { v => ic(mut v, "lock", "xs") }
+        }
+    }
+}
+
+priv fn nav_group(s: State, mut v: web.View<Msg>, key: str, label: str, icon_name: str, body: (mut web.View<Msg>) -> ()) {
+    let open = s.is_group_open(key)
+    let gk = "grp-${key}"
+    v.el("button", key: gk, class: "sidenav__row") { v =>
+        v.attr("type", "button")
+        v.aria(.Expanded(open))
+        v.on_click(.ToggleGroup(key.clone()))
+        v.span(class: "sidenav__icon") { v => ic(mut v, icon_name) }
+        v.span(class: "sidenav__label") { v => v.text(label) }
+        v.span(class: "sidenav__chev") { v => ic(mut v, "chevron-right", "xs") }
+    }
+    if open {
+        v.div(class: "sidenav__group-rows") { v => body(mut v) }
+    }
+}
+
+priv fn draw_ws_switcher(s: State, mut v: web.View<Msg>, menu_id: str) {
+    let name = if s.me_st is .Ready { s.me.workspace_name() } else { "Workspace" }
+    let is_open = s.open_menu == menu_id
+    v.div(class: "ui-menu-wrap", id: "") { v =>
+        v.attr("style", "width:100%;min-width:0")
+        let wk = "ws-${menu_id}"
+        v.el("button", key: wk, class: "ws-trigger", label: "Switch workspace") { v =>
+            v.attr("type", "button")
+            v.aria(.Expanded(is_open))
+            v.on(web.CLICK, stop: true) { _e => .Some(.ToggleMenu(menu_id.clone())) }
+            v.span(class: "ws-trigger__avatar", decorative: true) { v =>
+                if s.me_st is .Ready { v.text(initial_of(name)) }
+            }
+            v.span(class: "ws-trigger__name") { v =>
+                if s.me_st is .Ready { v.text(name) } else { skel(mut v, 76u64, 12u64) }
+            }
+            v.span(class: "ws-trigger__chev") { v => ic(mut v, "chevron-down", "xs") }
+        }
+        if is_open {
+            v.div(class: "ui-menu-backdrop") { v => v.on_click(.CloseOverlays) }
+            v.div(class: "ui-menu ui-menu--left", role: "menu") { v =>
+                if !s.me.email.is_empty() {
+                    v.div(class: "ui-menu__label") { v =>
+                        private_addr(mut v, s.me.email, s.privacy)
+                    }
+                    v.div(class: "ui-menu__sep") { _v => }
+                }
+                v.div(class: "ui-menu__label") { v => v.text("Workspaces") }
+                for i in 0..s.me.workspaces.len() {
+                    let ws = s.me.workspaces[i]
+                    let cur = ws.id == s.me.workspace_id
+                    let wid = ws.id.clone()
+                    let wname = ws.name.clone()
+                    menu_item(mut v, "wsp-${wid}", if cur { "check" } else { "" }, wname, .SwitchWorkspace(wid))
+                }
+                v.div(class: "ui-menu__sep") { _v => }
+                menu_item(mut v, "ws-onb", "send", "Get started", .Go("/onboarding"))
+                menu_item(mut v, "ws-out", "log-out", "Sign out", .SignOut)
+            }
+        }
+    }
+}
+
+priv fn draw_sidebar(s: State, mut v: web.View<Msg>) {
+    let locked = (s.me_st is .Ready) && !s.me.can_admin()
+    let show_smtp = !(s.me_st is .Ready) || s.me.has_mail_servers()
+    let show_flows = !(s.me_st is .Ready) || s.me.flows_on
+    let show_senders = !(s.me_st is .Ready) || s.me.senders_on
+    v.aside(id: "app-sidebar", class: "sidenav") { v =>
+        if s.sidebar_hidden { v.attr("data-hidden", "true") }
+        v.div(class: "sidenav__head") { v =>
+            draw_ws_switcher(s, mut v, "ws-desk")
+        }
+        v.div(class: "sidenav__search") { v =>
+            v.el("button", key: "sb-search", class: "search-trigger", label: "Search or jump") { v =>
+                v.attr("type", "button")
+                v.on_click(.OpenModal(.Command))
+                ic(mut v, "search", "sm")
+                v.span(class: "search-trigger__label") { v => v.text("Search") }
+                v.span(class: "search-trigger__kbd") { v => v.text("⌘K") }
+            }
+        }
+        v.nav(class: "sidenav__nav", label: "Main navigation") { v =>
+            nav_row(mut v, "/overview", "Overview", "layout-grid", s.route is .Overview, false)
+            nav_row(mut v, "/logs", "Logs", "scroll-text", (s.route is .Logs) || (s.route is .LogDetail(_)), false)
+            nav_group(s, mut v, "inbound", "Inbound", "inbox") { v =>
+                let rtab = match s.route { .Receiving(t) => t.clone(), _ => "" }
+                nav_row(mut v, "/receiving", "Addresses", "", rtab == "addresses" || (s.route is .AddressDetail(_)), false)
+                nav_row(mut v, "/receiving?tab=inboxes", "Inboxes", "", rtab == "inboxes" || (s.route is .InboxDetail(_)), false)
+                nav_row(mut v, "/receiving?tab=threads", "Threads", "", rtab == "threads" || (s.route is .ThreadDetail(_)), false)
+                nav_row(mut v, "/receiving?tab=rules", "Rules", "", rtab == "rules" || (s.route is .RuleNew) || (s.route is .RuleDetail(_)), locked)
+                nav_row(mut v, "/receiving?tab=destinations", "Destinations", "", rtab == "destinations" || (s.route is .InboundWebhookDetail(_)), locked)
+                nav_row(mut v, "/receiving?tab=routes", "Routes", "", rtab == "routes", locked)
+                nav_row(mut v, "/receiving?tab=trace", "Trace", "", rtab == "trace", locked)
+                if show_flows {
+                    nav_row(mut v, "/flows", "Flows", "", (s.route is .Flows) || (s.route is .FlowDetail(_)) || (s.route is .FlowReview(_, _)), false)
+                }
+            }
+            nav_group(s, mut v, "outbound", "Outbound", "send") { v =>
+                let is_c = (s.route is .Campaigns) || (s.route is .CampaignNew) || (s.route is .CampaignEdit(_)) || (s.route is .CampaignReview(_))
+                nav_row(mut v, "/campaigns", "Campaigns", "", is_c, false)
+                nav_row(mut v, "/campaigns/templates", "Templates", "", (s.route is .Templates) || (s.route is .TemplateEdit(_)), false)
+                nav_row(mut v, "/newsletters", "Newsletters", "", (s.route is .Newsletters) || (s.route is .NewsletterNew) || (s.route is .NewsletterDetail(_)), false)
+                nav_row(mut v, "/audience", "Audience", "", (s.route is .Audience(_)) || (s.route is .ContactDetail(_)) || (s.route is .ListDetail(_)) || (s.route is .SegmentDetail(_)), false)
+                if show_senders {
+                    nav_row(mut v, "/senders", "Senders", "", s.route is .Senders, locked)
+                }
+            }
+            nav_row(mut v, "/domains", "Domains", "globe", (s.route is .Domains) || (s.route is .DomainDetail(_)), locked)
+            nav_row(mut v, "/api-keys", "API keys", "key-round", s.route is .ApiKeys, locked)
+            if show_smtp {
+                nav_row(mut v, "/smtp-imap", "SMTP & IMAP", "server", s.route is .SmtpImap, locked)
+            }
+            nav_row(mut v, "/docs", "Docs", "book-open", false, false, true)
+            nav_group(s, mut v, "settings", "Settings", "settings") { v =>
+                let sec = match s.route { .Settings(x) => x.clone(), _ => "" }
+                nav_row(mut v, "/settings", "General", "", sec == "general", false)
+                nav_row(mut v, "/settings/members", "Members", "", sec == "members", locked)
+                nav_row(mut v, "/settings/sending", "Sending", "", sec == "sending", locked)
+                nav_row(mut v, "/settings/webhooks", "Webhooks", "", sec == "webhooks" || (s.route is .WebhookDetail(_)), locked)
+                nav_row(mut v, "/settings/activity", "Activity", "", sec == "activity", locked)
+                nav_row(mut v, "/settings/billing", "Billing", "", sec == "billing", false)
+                nav_row(mut v, "/settings/account", "Account", "", sec == "account" || (s.route is .McpApproval(_)), false)
+            }
+            // Staff items append at the bottom so rows above never shift when /v1/me resolves.
+            if s.me_st is .Ready && s.me.is_staff() {
+                nav_row(mut v, "/support", "Support", "life-buoy", (s.route is .Support) || (s.route is .SupportDetail(_)), false)
+                nav_group(s, mut v, "operator", "Operator", "shield-check") { v =>
+                    let ov = match s.route { .Operator(x) => x.clone(), _ => "" }
+                    nav_row(mut v, "/operator", "Review queue", "", ov == "queue", false)
+                    nav_row(mut v, "/operator?view=health", "Health", "", ov == "health", false)
+                    nav_row(mut v, "/operator?view=signups", "Sign-ups", "", ov == "signups" || ov == "waitlist", false)
+                    nav_row(mut v, "/operator?view=abuse", "Abuse", "", ov == "abuse", false)
+                    nav_row(mut v, "/operator?view=actions", "Actions", "", ov == "actions", false)
+                    nav_row(mut v, "/operator/feedback", "Feedback", "", (s.route is .Feedback) || (s.route is .FeedbackDetail(_)), false)
+                }
+                nav_row(mut v, "/glass", "Glass", "gauge", s.route is .Glass, false)
+            }
+        }
+    }
+}
+
+priv fn draw_more_menu(s: State, mut v: web.View<Msg>, menu_id: str) {
+    let is_open = s.open_menu == menu_id
+    v.div(class: "ui-menu-wrap") { v =>
+        let mk = "more-${menu_id}"
+        v.el("button", key: mk, class: "topbar-btn topbar-btn--icon", label: "More", title: "More") { v =>
+            v.attr("type", "button")
+            v.aria(.Expanded(is_open))
+            v.on(web.CLICK, stop: true) { _e => .Some(.ToggleMenu(menu_id.clone())) }
+            ic(mut v, "ellipsis", "sm")
+        }
+        if is_open {
+            v.div(class: "ui-menu-backdrop") { v => v.on_click(.CloseOverlays) }
+            v.div(class: "ui-menu", role: "menu") { v =>
+                menu_item(mut v, "mm-agent", "bot", "Connect your agent", .OpenModal(.ConnectAgent))
+                menu_item(mut v, "mm-score", "shield-check", "Sender score", .OpenModal(.Score))
+                menu_item(mut v, "mm-help", "circle-question-mark", "Help", .OpenModal(.Help))
+                theme_toggle_btn(mut v, true)
+                v.div(class: "ui-menu__sep") { _v => }
+                v.div(class: "ui-menu__row") { v =>
+                    v.span { v => v.text("Privacy mode") }
+                    switch_btn(mut v, "mm-priv", "Privacy mode", s.privacy, .TogglePrivacy)
+                }
+                v.div(class: "ui-menu__sep") { _v => }
+                v.div(class: "ui-menu__links") { v =>
+                    v.link("/pricing") { v => v.attr("data-native", ""); v.text("Pricing") }
+                    v.link("/legal/terms") { v => v.attr("data-native", ""); v.text("Terms") }
+                    v.link("/legal/privacy") { v => v.attr("data-native", ""); v.text("Privacy") }
+                    v.link("/legal") { v => v.attr("data-native", ""); v.text("Legal") }
+                }
+                if s.me_st is .Ready && s.me.multi_tenant {
+                    v.div(class: "ui-menu__sep") { _v => }
+                    menu_item(mut v, "mm-out", "log-out", "Sign out", .SignOut)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_score_pill(s: State, mut v: web.View<Msg>) {
+    v.div(class: "topbar-score") { v =>
+        if s.score_st is .Ready {
+            v.el("button", key: "score-pill", class: "score-pill", label: "View sender score") { v =>
+                v.attr("type", "button")
+                v.on_click(.OpenModal(.Score))
+                v.span { v => v.text("Sender score") }
+                if s.score.score is .Some(sc) {
+                    v.el("b") { v => v.text(fmt_f0(sc)) }
+                    let tone = status_tone(s.score.grade)
+                    dot(mut v, tone)
+                    let gcls = "score-pill__grade ui-status--${tone}"
+                    v.span(class: gcls) { v => v.text(s.score.grade) }
+                } else {
+                    v.span(class: "faint") { v => v.text("New") }
+                }
+            }
+        } else if s.score_st is .Loading {
+            skel(mut v, 118u64, 14u64)
+        }
+    }
+}
+
+priv fn compact_tab(mut v: web.View<Msg>, href: str, label: str, active: bool, native: bool = false) {
+    v.link(href, class: "app-tab") { v =>
+        if active { v.aria(.Current("page")) }
+        if native { v.attr("data-native", "") }
+        v.text(label)
+    }
+}
+
+pub fn draw_shell(s: State, mut v: web.View<Msg>, page: (mut web.View<Msg>) -> ()) {
+    let (grp, lbl, grp_href) = route_crumb(s.route)
+    v.div(class: "app-shell") { v =>
+        v.link("#main-content", class: "skip-link") { v => v.text("Skip to content") }
+
+        // Compact (<900px) top bar on the deep frame.
+        v.header(class: "compact-topbar") { v =>
+            wordmark(mut v, "/overview")
+            v.span(class: "compact-topbar__div", decorative: true) { _v => }
+            draw_ws_switcher(s, mut v, "ws-mob")
+            v.div(class: "topbar__end") { v =>
+                v.el("button", key: "mob-search", class: "topbar-btn topbar-btn--icon", label: "Search or jump") { v =>
+                    v.attr("type", "button")
+                    v.on_click(.OpenModal(.Command))
+                    ic(mut v, "search", "md")
+                }
+                draw_more_menu(s, mut v, "more-mob")
+            }
+        }
+
+        // Desktop (>=900px) sidebar.
+        draw_sidebar(s, mut v)
+
+        // Rounded main panel.
+        v.div(class: "app-panel") { v =>
+            // Compact scrolling tab row (<900px).
+            v.nav(class: "app-tabs", label: "Pages") { v =>
+                compact_tab(mut v, "/overview", "Overview", s.route is .Overview)
+                compact_tab(mut v, "/logs", "Logs", (s.route is .Logs) || (s.route is .LogDetail(_)))
+                compact_tab(mut v, "/receiving", "Mail routing", (s.route is .Receiving(_)) || (s.route is .InboxDetail(_)) || (s.route is .AddressDetail(_)))
+                compact_tab(mut v, "/campaigns", "Campaigns", (s.route is .Campaigns) || (s.route is .CampaignNew) || (s.route is .CampaignEdit(_)) || (s.route is .CampaignReview(_)) || (s.route is .Templates))
+                compact_tab(mut v, "/newsletters", "Newsletters", s.route is .Newsletters)
+                compact_tab(mut v, "/audience", "Audience", (s.route is .Audience(_)) || (s.route is .ContactDetail(_)))
+                compact_tab(mut v, "/domains", "Domains", (s.route is .Domains) || (s.route is .DomainDetail(_)))
+                compact_tab(mut v, "/api-keys", "API keys", s.route is .ApiKeys)
+                compact_tab(mut v, "/senders", "Senders", s.route is .Senders)
+                compact_tab(mut v, "/smtp-imap", "SMTP & IMAP", s.route is .SmtpImap)
+                compact_tab(mut v, "/docs", "Docs", false, true)
+                compact_tab(mut v, "/settings", "Settings", (s.route is .Settings(_)) || (s.route is .WebhookDetail(_)))
+            }
+
+            // Desktop panel top bar (>=900px).
+            v.header(class: "topbar panel-topbar") { v =>
+                let tlbl = if s.sidebar_hidden { "Show sidebar" } else { "Hide sidebar" }
+                v.el("button", key: "sb-toggle", class: "topbar__toggle", label: tlbl, title: tlbl) { v =>
+                    v.attr("type", "button")
+                    v.attr("aria-controls", "app-sidebar")
+                    v.aria(.Expanded(!s.sidebar_hidden))
+                    v.on_click(.ToggleSidebar)
+                    ic(mut v, "panel-left", "sm")
+                }
+                v.nav(class: "topbar__crumbs", label: "Breadcrumb") { v =>
+                    if !grp.is_empty() {
+                        v.link(grp_href, class: "topbar__crumb") { v => v.text(grp) }
+                        v.span(class: "topbar__crumb-sep", decorative: true) { v => v.text("/") }
+                    }
+                    v.span(class: "topbar__crumb") { v =>
+                        v.aria(.Current("page"))
+                        v.text(lbl)
+                    }
+                }
+                v.div(class: "topbar__end") { v =>
+                    draw_score_pill(s, mut v)
+                    v.el("button", key: "tb-help", class: "topbar-btn") { v =>
+                        v.attr("type", "button")
+                        v.on_click(.OpenModal(.Help))
+                        ic(mut v, "circle-question-mark", "sm")
+                        v.span { v => v.text("Help") }
+                    }
+                    draw_more_menu(s, mut v, "more-desk")
+                }
+            }
+
+            // App-wide standing / billing banners (only when restricted or paused).
+            v.div(class: "app-notices") { v =>
+                if s.me_st is .Ready {
+                    if s.me.standing_step == "restrict" || s.me.standing_step == "pause" || s.me.standing_step == "warn" {
+                        alert_box(mut v, if s.me.standing_step == "warn" { "warn" } else { "danger" },
+                            "Sending standing: ${fmt_label(s.me.standing_step)}",
+                            "Open Sender score for the cause and current limits.")
+                    }
+                    if s.me.billing_sending == "paused" {
+                        alert_box(mut v, "danger", "Sending paused — add credit", "Your prepaid balance reached zero. Top up in Settings → Billing.")
+                    }
+                }
+            }
+
+            v.main(id: "main-content", class: "page-surface", tab: .Skip) { v =>
+                page(mut v)
+            }
+        }
+
+        draw_modal(s, mut v)
+        toast_host(s, mut v)
+    }
+}
+
+priv fn draw_sign_in_consent(mut v: web.View<Msg>) {
+    v.p(class: "ui-field__hint") { v =>
+        v.text("By continuing you agree to the ")
+        v.link("/legal/terms", class: "link-u") { v => v.attr("data-native", ""); v.text("Terms of Service") }
+        v.text(" and ")
+        v.link("/legal/privacy", class: "link-u") { v => v.attr("data-native", ""); v.text("Privacy Policy") }
+        v.text(". We’ll email you product news and service status. Unsubscribe any time.")
+    }
+}
+
+priv fn draw_auth_notice(s: State, mut v: web.View<Msg>) {
+    if !s.me_err.is_empty() {
+        alert_box(mut v, "danger", s.me_err)
+        return
+    }
+    let ac = s.qa.auth_code
+    if ac == "google_required" {
+        alert_box(mut v, "danger", "Nightmail requires Google sign-in. Try again and choose Google at Anomaly account. Still can’t sign in? Email support@nightmail.dev.")
+    } else if ac == "method_required" {
+        alert_box(mut v, "danger", "Sign in again using the authentication method required by this installation. Still can’t sign in? Email support@nightmail.dev.")
+    } else if ac == "interaction_required" {
+        alert_box(mut v, "info", "Your identity provider needs you to complete sign-in. Try again and follow its prompts.")
+    } else if ac == "account_limit" {
+        alert_box(mut v, "danger", "This browser has the most accounts it can hold. Sign out of one to add another.")
+    } else if ac == "error" {
+        alert_box(mut v, "danger", "Sign-in didn’t finish. Check that you used your invited or approved account. Still can’t sign in? Email support@nightmail.dev.")
+    } else if !s.qa.inv_id.is_empty() {
+        alert_box(mut v, "info", "You have a workspace invitation", "Sign in with an emailed link to the invited address, or its Google account. You join only after you confirm.")
+    } else if s.qa.auth_has_link {
+        alert_box(mut v, "info", "There’s a place for you", "Sign in with any account to take it. The link works once.")
+    }
+}
+
+pub fn draw_sign_in(s: State, mut v: web.View<Msg>) {
+    let is_wait = s.qa.auth_code == "waitlist"
+    let is_nf = s.route is .NotFound(_)
+    let is_conn = s.route is .Connect(_)
+    let ready_place = s.qa.auth_place == "held" || s.qa.auth_place == "ready"
+    v.div(class: "solo-shell") { v =>
+        v.header(class: "solo-bar") { v =>
+            v.link("/", class: "wordmark", label: "nightmail") { v =>
+                v.attr("data-native", "")
+                v.span(class: "nm-wordmark", decorative: true) { _v => }
+            }
+            theme_toggle_btn(mut v, false)
+        }
+        v.main(class: "solo-main") { v =>
+            v.div(class: "solo-col") { v =>
+                if is_wait {
+                    v.div(class: "stack stack--sm") { v =>
+                        v.h1(class: "solo-title") { v => v.text(if ready_place { "Confirm your email" } else { "Nightmail is full for now" }) }
+                        if s.qa.auth_link_expired {
+                            alert_box(mut v, "info", "That sign-in link was already used or has expired. Ask for a new one below.")
+                        }
+                        if ready_place {
+                            v.p(class: "muted") { v => v.text("Enter your address to receive a one-time sign-in link.") }
+                        } else {
+                            v.p { v =>
+                                if !s.qa.auth_pos.is_empty() {
+                                    v.text("You’re number ${s.qa.auth_pos} on the waitlist. We’ll email you as soon as a place opens.")
+                                } else {
+                                    v.text("You’re on the waitlist. We’ll email you as soon as a place opens.")
+                                }
+                            }
+                            v.p(class: "muted") { v => v.text("Got an email saying you’re in? Sign in with that address, or get a sign-in link sent to it.") }
+                        }
+                    }
+                    if s.signin_sent {
+                        alert_box(mut v, "ok", "Check your inbox", "If ${s.signin_email} has a place waiting, a sign-in link is on the way.")
+                    } else {
+                        v.div(class: "stack stack--sm") { v =>
+                            field_input(mut v, "si-email", "Email", s.signin_email, "you@company.com", .Email, "") { move x => .SignInEmail(move x) }
+                            if !s.me_err.is_empty() { v.p(class: "ui-field__error") { v => v.text(s.me_err) } }
+                            btn(mut v, "si-link", "Send sign-in link", .SubmitSignIn, if ready_place { "ui-btn--primary" } else { "" })
+                        }
+                    }
+                    btn(mut v, "si-switch", if s.qa.auth_busy { "Redirecting…" } else { "Use a different account" },
+                        .Qa(.StartSignIn(true, false)), if ready_place { "ui-btn--ghost" } else { "ui-btn--primary" }, s.qa.auth_busy)
+                    v.div(class: "cluster cluster--md") { v =>
+                        v.link("/", class: "muted link-u") { v => v.attr("data-native", ""); v.text("Homepage") }
+                        v.link("/docs", class: "muted link-u") { v => v.attr("data-native", ""); v.text("Docs") }
+                    }
+                } else if is_nf {
+                    v.div(class: "stack stack--sm") { v =>
+                        v.h1(class: "solo-title") { v => v.text("Page not found") }
+                        v.p(class: "muted") { v => v.text("That page does not exist.") }
+                    }
+                    draw_auth_notice(s, mut v)
+                    v.div(class: "cluster") { v =>
+                        btn(mut v, "si-go", if s.qa.auth_busy { "Redirecting…" } else { "Sign in" }, .Qa(.StartSignIn(false, false)), "ui-btn--primary", s.qa.auth_busy)
+                        btn_link(mut v, "/", "Go to Nightmail", "", true)
+                    }
+                    draw_sign_in_consent(mut v)
+                } else {
+                    v.div(class: "stack stack--sm") { v =>
+                        v.h1(class: "solo-title") { v => v.text(if is_conn { "Sign in to approve your agent" } else { "Sign in to Nightmail" }) }
+                        if is_conn {
+                            v.p(class: "muted") { v => v.text("Sign in to review the request and give your agent its own API key.") }
+                        }
+                    }
+                    draw_auth_notice(s, mut v)
+                    btn(mut v, "si-go", if s.qa.auth_busy { "Redirecting…" } else { "Continue to sign in" },
+                        .Qa(.StartSignIn(false, false)), "ui-btn--primary ui-btn--lg", s.qa.auth_busy)
+                    draw_sign_in_consent(mut v)
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_session_error(s: State, mut v: web.View<Msg>) {
+    v.div(class: "solo-shell") { v =>
+        v.header(class: "solo-bar") { v =>
+            v.link("/", class: "wordmark", label: "nightmail") { v =>
+                v.attr("data-native", "")
+                v.span(class: "nm-wordmark", decorative: true) { _v => }
+            }
+            theme_toggle_btn(mut v, false)
+        }
+        v.main(class: "solo-main") { v =>
+            v.div(class: "solo-col") { v =>
+                v.h1(class: "solo-title") { v => v.text("Couldn’t check your session") }
+                alert_box(mut v, "warn", if s.me_err.is_empty() { "Nightmail couldn’t verify your session." } else { s.me_err })
+                btn(mut v, "se-retry", "Try again", .RetryRoute, "ui-btn--primary")
+            }
+        }
+    }
+}
+
+pub fn draw_invitation_review(s: State, mut v: web.View<Msg>) {
+    v.div(class: "solo-shell") { v =>
+        v.header(class: "solo-bar") { v =>
+            v.link("/", class: "wordmark", label: "nightmail") { v =>
+                v.attr("data-native", "")
+                v.span(class: "nm-wordmark", decorative: true) { _v => }
+            }
+            theme_toggle_btn(mut v, false)
+        }
+        v.main(class: "solo-main") { v =>
+            v.div(class: "solo-col") { v =>
+                v.div(class: "ui-card ui-card--lg stack stack--md") { v =>
+                    v.h1(class: "solo-title") { v => v.text("Join ${s.qa.inv_ws_name}") }
+                    v.p(class: "muted") { v =>
+                        let who = if s.qa.inv_by.is_empty() { "A teammate" } else { s.qa.inv_by.clone() }
+                        let role = if s.qa.inv_role.is_empty() { "member" } else { s.qa.inv_role.clone() }
+                        v.text("${who} invited you to join as ${role}.")
+                    }
+                    if !s.qa.inv_err.is_empty() { alert_box(mut v, "danger", s.qa.inv_err) }
+                    v.div(class: "cluster") { v =>
+                        btn(mut v, "inv-join", if s.qa.inv_busy { "Joining…" } else { "Join workspace" }, .Qa(.AcceptInvite), "ui-btn--primary", s.qa.inv_busy)
+                        btn(mut v, "inv-no", "Cancel", .Qa(.DismissInvite), "", s.qa.inv_busy)
+                    }
+                }
+            }
+        }
+    }
+}
+

@@ -1,0 +1,579 @@
+/// QA-pass modal submission and HTTP response handlers.
+namespace nm.ui
+
+pub fn submit_qa_modal(mut s: State, qm: QaModal, mut c: web.Cmds<Msg>) {
+    match qm {
+        .RescheduleEmail(id, _) => {
+            let at = s.draft.a.trim()
+            if at.is_empty() { s.draft.error = "Enter a UTC send time (ISO-8601), like 2027-01-05T15:00:00Z."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("scheduledAt"); w.str(at); w.end_object()
+            api_post_json(mut s, mut c, "/v1/emails/${url_encode(id)}/reschedule", w.finish(), .Qa(.RescheduleEmail(id.clone())))
+        },
+        .EditKey(id) => {
+            let nm = s.draft.a.trim()
+            if nm.is_empty() { s.draft.error = "Enter a name."; return }
+            let is_ws = true
+            let is_sender = false
+            for i in 0..s.api_keys.len() {
+                if s.api_keys[i].id == id {
+                    is_ws = s.api_keys[i].access_type == "workspace"
+                    is_sender = !s.api_keys[i].sender_id.is_empty()
+                    break
+                }
+            }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("name"); w.str(nm)
+            if is_ws && !is_sender {
+                perms_json(mut w, s.draft.perm)
+                let doms = split_csv_list(s.draft.b)
+                w.key("domains"); w.begin_array()
+                for i in 0..doms.len() { w.str(doms[i]) }
+                w.end_array()
+            }
+            w.end_object()
+            api_patch_json(mut s, mut c, "/v1/api-keys/${url_encode(id)}", w.finish(), .Qa(.UpdateApiKey))
+        },
+        .ChangeDomainName(old_id, old_nm) => {
+            let name = std.text.ascii_lower_str(s.draft.a.trim())
+            if name.is_empty() || !name.contains(".") || name == old_nm {
+                s.draft.error = "Enter a different valid domain name."
+                return
+            }
+            s.draft.busy = true
+            s.qa.dom_replace_old_id = old_id.clone()
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("name"); w.str(name); w.end_object()
+            api_post_json(mut s, mut c, "/v1/domains", w.finish(), .CreateDomain)
+        },
+        .EditAddress(id) => {
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            let dn = s.draft.a.trim()
+            w.key("displayName"); if dn.is_empty() { w.null() } else { w.str(dn) }
+            let als = split_csv_list(s.draft.b)
+            w.key("aliases"); w.begin_array()
+            for i in 0..als.len() { w.str(als[i]) }
+            w.end_array()
+            w.key("requireDmarc"); w.bool(s.draft.flag1)
+            w.end_object()
+            api_patch_json(mut s, mut c, "/v1/inbound/addresses/${url_encode(id)}", w.finish(), .Qa(.UpdateAddress(id.clone())))
+        },
+        .EditTopic(id) => {
+            let nm = s.draft.a.trim()
+            if nm.is_empty() { s.draft.error = "Enter a topic name."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("name"); w.str(nm); w.key("description"); w.str(s.draft.b.trim()); w.end_object()
+            api_patch_json(mut s, mut c, "/v1/topics/${url_encode(id)}", w.finish(), .Qa(.UpdateTopic))
+        },
+        .EditList(id) => {
+            let nm = s.draft.a.trim()
+            if nm.is_empty() { s.draft.error = "Enter a list name."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("name"); w.str(nm); w.key("description"); w.str(s.draft.b.trim()); w.end_object()
+            api_patch_json(mut s, mut c, "/v1/lists/${url_encode(id)}", w.finish(), .Qa(.UpdateList(id.clone())))
+        },
+        .EditNewsletter(id) => {
+            let nm = s.draft.a.trim(); let fr = s.draft.b.trim()
+            if nm.is_empty() || !fr.contains("@") { s.draft.error = "Enter a name and From address."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("name"); w.str(nm)
+            w.key("from"); w.str(fr)
+            let fn_ = s.draft.c.trim()
+            w.key("fromName"); if fn_.is_empty() { w.null() } else { w.str(fn_) }
+            w.end_object()
+            api_patch_json(mut s, mut c, "/v1/newsletters/${url_encode(id)}", w.finish(), .Qa(.UpdateNewsletter(id.clone())))
+        },
+        .EditWebhook(id) => {
+            let url = s.draft.a.trim()
+            if !url.starts_with("https://") && !url.starts_with("http://") { s.draft.error = "Enter an https:// endpoint URL."; return }
+            if s.qa.wh_events.is_empty() { s.draft.error = "Select at least one event type."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("url"); w.str(url)
+            w.key("description"); w.str(s.draft.b.trim())
+            w.key("eventTypes"); w.begin_array()
+            for i in 0..s.qa.wh_events.len() { w.str(s.qa.wh_events[i]) }
+            w.end_array()
+            w.end_object()
+            api_patch_json(mut s, mut c, "/v1/webhooks/${url_encode(id)}", w.finish(), .Qa(.UpdateWebhook(id.clone())))
+        },
+        .EditInboundWebhook(id) => {
+            let url = s.draft.a.trim()
+            if !url.starts_with("https://") && !url.starts_with("http://") { s.draft.error = "Enter an https:// endpoint URL."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if url != s.qa.inb_wh.url { w.key("url"); w.str(url) }
+            w.key("description"); w.str(s.draft.b.trim())
+            if !s.draft.c.is_empty() && s.draft.c != s.qa.inb_wh.format { w.key("format"); w.str(s.draft.c) }
+            w.end_object()
+            api_patch_json(mut s, mut c, "/v1/inbound/webhooks/${url_encode(id)}", w.finish(), .Qa(.InbWhUpdate(id.clone())))
+        },
+        .CreateInboundWebhook => {
+            let url = s.draft.a.trim()
+            if !url.starts_with("https://") && !url.starts_with("http://") { s.draft.error = "Enter an https:// endpoint URL."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("url"); w.str(url)
+            if !s.draft.b.trim().is_empty() { w.key("description"); w.str(s.draft.b.trim()) }
+            if !s.draft.c.is_empty() { w.key("format"); w.str(s.draft.c) }
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/inbound/webhooks", w.finish(), .Qa(.InbWhCreate))
+        },
+        .ConfirmResubscribe(cid, tid, _) => {
+            let ev = s.draft.a.trim()
+            if !s.draft.flag1 { s.draft.error = "Confirm that this contact asked to subscribe again."; return }
+            if ev.is_empty() { s.draft.error = "Enter how they gave renewed consent (evidence)."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("status"); w.str("subscribed")
+            if !tid.is_empty() { w.key("topicId"); w.str(tid) }
+            w.key("source"); w.str("dashboard")
+            w.key("evidence"); w.str(ev)
+            w.key("confirmResubscribe"); w.bool(true)
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/contacts/${url_encode(cid)}/consent", w.finish(), .UpdateConsent(cid.clone()))
+        },
+        .ConfirmMemberRole(mid, role, _) => {
+            s.modal = .None
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("role"); w.str(role); w.end_object()
+            api_patch_json(mut s, mut c, "/v1/workspaces/current/members/${url_encode(mid)}", w.finish(), .W3(.UpdateMember))
+        },
+        .BulkSubscribe(lid, _) => {
+            let ev = s.draft.a.trim()
+            if s.qa.bulk_plan_id.is_empty() || s.qa.bulk_matched == 0u64 { return }
+            if ev.is_empty() { s.draft.error = "Enter how these contacts agreed to receive marketing email."; return }
+            if !s.draft.flag1 { s.draft.error = "Confirm these contacts opted in to marketing email."; return }
+            if s.qa.bulk_need_resub && !s.draft.flag2 { s.draft.error = "Confirm renewed consent for prior opt-outs."; return }
+            s.draft.busy = true
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("planId"); w.str(s.qa.bulk_plan_id)
+            w.key("evidence"); w.str(ev)
+            w.key("confirmResubscribe"); w.bool(s.draft.flag2)
+            w.end_object()
+            api_post_json(mut s, mut c, "/v1/audience-query/apply", w.finish(), .Qa(.BulkApply(lid.clone())))
+        },
+        .ConfirmFlowActivate(fid, rid, _) => {
+            s.modal = .None
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("digest"); w.str(s.w3.flow_review.digest); w.end_object()
+            api_post_json(mut s, mut c, "/v1/flows/${url_encode(fid)}/approvals/${url_encode(rid)}/confirm", w.finish(), .W3(.FlowConfirm(fid.clone())))
+        },
+        .UseRecipe(rid) => {
+            if s.qa.recipe_addr.is_empty() { s.draft.error = "Choose a receiving address to attach this rule to."; return }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("recipe"); w.str(rid)
+            w.key("addresses"); w.begin_array(); w.str(s.qa.recipe_addr); w.end_array()
+            w.key("params"); w.begin_object()
+            for i in 0..s.w3.recipes.len() {
+                if s.w3.recipes[i].id != rid { continue }
+                for j in 0..s.w3.recipes[i].fields.len() {
+                    let fl = s.w3.recipes[i].fields[j]
+                    let val = ""
+                    for k in 0..s.qa.recipe_vals.len() {
+                        if s.qa.recipe_vals[k].0 == fl.name { val = s.qa.recipe_vals[k].1.trim(); break }
+                    }
+                    if val.is_empty() { continue }
+                    w.key(fl.name)
+                    if fl.ftype == "senders" {
+                        let items = split_csv_list(val)
+                        w.begin_array()
+                        for m in 0..items.len() { w.str(items[m]) }
+                        w.end_array()
+                    } else {
+                        w.str(val)
+                    }
+                }
+            }
+            w.end_object()
+            w.end_object()
+            s.draft.busy = true
+            api_post_json(mut s, mut c, "/v1/rules/recipes", w.finish(), .W3(.CreateFromRecipe))
+        },
+        .None => {},
+    }
+}
+
+pub fn handle_qa_ok(mut s: State, move kind: QaReq, body: [u8], mut c: web.Cmds<Msg>) {
+    let cur = std.json.Cursor.new(body)
+    match move kind {
+        .RescheduleEmail(id) => {
+            s.draft.busy = false; s.modal = .None
+            s.push_toast("Scheduled email moved.", false)
+            if s.route is .LogDetail(_) {
+                api_get(mut s, mut c, "/v1/emails/${url_encode(id)}/detail", .EmailDetail(id))
+            } else {
+                fetch_logs(mut s, mut c, "")
+            }
+        },
+        .CheckInboundDomain(id) => {
+            s.push_toast("MX records checked.", false)
+            api_get(mut s, mut c, "/v1/inbound/domains", .InboundDomains)
+            api_get(mut s, mut c, "/v1/inbound/domains/${url_encode(id)}/hosts", .ReceivingHosts(id.clone()))
+            api_get(mut s, mut c, "/v1/domains/${url_encode(id)}", .DomainDetail(id))
+        },
+        .UpdateApiKey => {
+            s.draft.busy = false; s.modal = .None
+            s.push_toast("API key saved.", false)
+            fetch_keys(mut s, mut c)
+        },
+        .UpdateAddress(_) => {
+            s.draft.busy = false; s.modal = .None
+            s.push_toast("Address saved.", false)
+            api_get(mut s, mut c, "/v1/inbound/addresses?limit=100", .InboundAddresses)
+        },
+        .CreateRuleScript(key) => {
+            s.w3.rule_new_key = ""
+            s.push_toast("Rule created.", false)
+            c.navigate("/receiving/rules/${url_encode(key)}")
+        },
+        .InbWhDetail => {
+            s.qa.inb_wh = decode_webhook_obj(cur)
+            s.qa.inb_wh_st = .Ready
+        },
+        .InbWhUpdate(id) => {
+            s.draft.busy = false
+            let sec = j_str(cur, "secret")
+            let vt = j_str(cur, "verificationToken")
+            s.qa.inb_wh = decode_webhook_obj(cur)
+            if !sec.is_empty() {
+                s.modal = .Secret(SecretBanner {
+                    title: "Signing secret rotated",
+                    note: "Update your receiver with the new secret.",
+                    secret: sec,
+                    extra_label: if vt.is_empty() { "" } else { "Verification token" },
+                    extra_value: vt,
+                })
+            } else {
+                s.modal = .None
+                s.push_toast("Inbound webhook updated.", false)
+            }
+            api_get(mut s, mut c, "/v1/inbound/webhooks/${url_encode(id)}", .Qa(.InbWhDetail))
+        },
+        .InbWhCreate => {
+            s.draft.busy = false
+            let sec = j_str(cur, "secret")
+            let vt = j_str(cur, "verificationToken")
+            if !sec.is_empty() {
+                s.modal = .Secret(SecretBanner {
+                    title: "Inbound webhook created",
+                    note: "Copy the signing secret now.",
+                    secret: sec,
+                    extra_label: if vt.is_empty() { "" } else { "Verification token" },
+                    extra_value: vt,
+                })
+            } else {
+                s.modal = .None
+                s.push_toast("Inbound webhook created.", false)
+            }
+            api_get(mut s, mut c, "/v1/inbound/webhooks", .InboundWebhooks)
+        },
+        .InbWhDeleteDetach => {
+            s.qa.inb_wh_detach_needed = false
+            s.push_toast("Inbound webhook detached and deleted.", false)
+            c.navigate("/receiving?tab=destinations")
+        },
+        .ContactDetail(id) => {
+            let d = decode_contact_detail(body)
+            let em = d.email.clone()
+            s.w3.contact_name_draft = d.name.clone()
+            s.qa.contact = move d
+            s.qa.contact_st = .Ready
+            api_get(mut s, mut c, "/v1/contacts/${url_encode(id)}/consent", .W3(.ConsentEvents))
+            if em.len() >= 3u64 {
+                api_get(mut s, mut c, "/v1/logs?limit=10&search=${url_encode(em)}", .Qa(.ContactLogs))
+            }
+        },
+        .ContactLogs => {
+            let (rows, _n) = decode_logs(body)
+            s.qa.contact_logs = move rows
+        },
+        .SegmentDetail(id) => {
+            apply_segment_detail(mut s, body)
+            api_post_json(mut s, mut c, "/v1/segments/${url_encode(id)}/preview", "{}", .W3(.SegmentPreview))
+        },
+        .UpdateTopic => {
+            s.draft.busy = false; s.modal = .None
+            s.push_toast("Topic saved.", false)
+            fetch_topics(mut s, mut c)
+        },
+        .UpdateList(_) => {
+            s.draft.busy = false; s.modal = .None
+            s.push_toast("List saved.", false)
+            api_get(mut s, mut c, "/v1/lists?limit=100", .Lists)
+        },
+        .LookupAddListMember(lid) => {
+            let (rows, _n) = decode_contacts(body)
+            if rows.is_empty() {
+                s.push_toast("No contact found with that email. Add or import them first.", true)
+                return
+            }
+            let cid = rows[0].id.clone()
+            s.qa.list_mem_add_email = ""
+            let w = std.json.Writer.new()
+            w.begin_object(); w.key("contactIds"); w.begin_array(); w.str(cid); w.end_array(); w.end_object()
+            api_post_json(mut s, mut c, "/v1/lists/${url_encode(lid)}/members", w.finish(), .W3(.AddListMember(lid)))
+        },
+        .BulkPlan => {
+            s.qa.bulk_plan_id = j_str(cur, "id")
+            s.qa.bulk_matched = j_u64(cur, "matched")
+            s.qa.bulk_need_resub = j_bool(cur, "requiresResubscribeConfirmation")
+            s.qa.bulk_st = .Ready
+        },
+        .BulkApply(lid) => {
+            let aff = j_u64(cur, "affected")
+            s.draft.busy = false; s.modal = .None
+            s.push_toast("${fmt_u64(aff)} contacts marked subscribed.", false)
+            if !lid.is_empty() {
+                fetch_list_members(mut s, mut c, lid, "")
+                api_get(mut s, mut c, "/v1/lists?limit=100", .Lists)
+            } else {
+                fetch_contacts(mut s, mut c, "")
+            }
+        },
+        .CampPreview => { s.qa.camp_preview_html = j_str(cur, "html") },
+        .CampPoll(cid) => {
+            let cp = decode_campaign_obj(cur)
+            if j_obj(cur, "delivery") is .Some(dl) {
+                s.qa.camp_delivery_total = j_u64(dl, "total")
+                s.qa.camp_delivery_expanded = j_u64(dl, "expanded")
+            }
+            s.camp_detail = move cp
+            api_get(mut s, mut c, "/v1/campaigns/${url_encode(cid)}/stats", .W3(.CampStats))
+        },
+        .TplPreview => { s.qa.tpl_preview_html = j_str(cur, "html") },
+        .UseTemplate => {
+            let cp = decode_campaign_obj(cur)
+            s.push_toast("Draft created from template.", false)
+            c.navigate("/campaigns/${url_encode(cp.id)}/edit")
+        },
+        .TplRestore => {
+            s.push_toast("Template restored.", false)
+            fetch_templates(mut s, mut c)
+            if s.route is .TemplateEdit(tid) {
+                api_get(mut s, mut c, "/v1/templates/${url_encode(tid)}", .W3(.TplDetail))
+            }
+        },
+        .NewsletterDetail(_) => {
+            s.qa.nl = decode_newsletter_detail(body)
+            s.qa.nl_st = .Ready
+        },
+        .NewsletterIssues => { s.qa.nl_issues = decode_campaigns(body) },
+        .UpdateNewsletter(id) => {
+            s.draft.busy = false; s.modal = .None
+            s.push_toast("Newsletter saved.", false)
+            fetch_newsletters(mut s, mut c, "")
+            if s.route is .NewsletterDetail(_) {
+                api_get(mut s, mut c, "/v1/newsletters/${url_encode(id)}", .Qa(.NewsletterDetail(id)))
+            }
+        },
+        .FlowContact(cid) => {
+            let em = j_str(cur, "email")
+            let nm = j_str(cur, "name")
+            if !em.is_empty() {
+                let exists = false
+                for i in 0..s.qa.flow_contacts.len() { if s.qa.flow_contacts[i].0 == cid { exists = true; break } }
+                if !exists { s.qa.flow_contacts.push((cid, em, nm)) }
+            }
+        },
+        .FlowTemplates => {
+            let tpls = decode_templates(body)
+            let out: Vec<(str, str)> = []
+            for i in 0..tpls.len() {
+                let lbl = if !tpls[i].subject.is_empty() { tpls[i].subject.clone() } else { tpls[i].name.clone() }
+                if !lbl.is_empty() { out.push((tpls[i].id.clone(), lbl)) }
+            }
+            s.qa.flow_tpl_subjects = move out
+        },
+        .UpdateWebhook(_) => {
+            s.draft.busy = false
+            let sec = j_str(cur, "secret")
+            if !sec.is_empty() {
+                s.modal = .Secret(SecretBanner { title: "Signing secret rotated", note: "Update your receiver with the new secret.", secret: sec })
+            } else {
+                s.modal = .None
+                s.push_toast("Webhook saved.", false)
+            }
+            api_get(mut s, mut c, "/v1/webhooks", .Webhooks)
+        },
+        .SupSession => {
+            let _ = apply_pending_url_now(mut s)
+            let uid = if body.len() > 0u64 && body[0u64] == '{' { j_str(cur, "id") } else { "" }
+            if uid.is_empty() {
+                s.signed_out = true
+                s.me_st = .Ready
+                s.qa.boot_fetched = true
+                if s.route is .SupportContinue(cid, mid) {
+                    fetch_sup_continue(mut s, mut c, cid, mid)
+                }
+            } else {
+                s.signed_out = false
+                if s.route is .SupportContinue(cid, mid) {
+                    s.me_st = .Idle
+                    fetch_sup_continue(mut s, mut c, cid, mid)
+                } else {
+                    s.me_st = .Loading
+                    api_get(mut s, mut c, "/v1/me", .Me)
+                }
+            }
+        },
+        .SupContPending => {
+            s.qa.sc_subject = j_str_or(cur, "subject", "(no subject)")
+            s.qa.sc_received_at = j_str(cur, "receivedAt")
+            s.qa.sc_state = "ready"
+            s.qa.sc_busy = false; s.qa.sc_answering = false
+        },
+        .SupContClaim => { s.qa.sc_state = "claimed"; s.qa.sc_busy = false; s.qa.sc_answering = false },
+        .SupContSignInLink => {
+            let a = j_str(cur, "address")
+            if !a.is_empty() { s.qa.sc_address = a }
+            s.qa.sc_state = "sent"; s.qa.sc_busy = false; s.qa.sc_answering = false
+        },
+        .SupContAnswerEmail => {
+            let out = j_str(cur, "outcome")
+            let a = j_str(cur, "address")
+            if !a.is_empty() { s.qa.sc_address = a }
+            s.qa.sc_state = if out == "answered" { "went" }
+                else if out == "already_answered" { "already" }
+                else { "answered" }
+            s.qa.sc_busy = false; s.qa.sc_answering = false
+        },
+        .SupActionGet => {
+            s.qa.sa = decode_support_action(body)
+            s.qa.sa_st = .Ready; s.qa.sa_unavail = false; s.qa.sa_err = ""
+        },
+        .SupActionDecide => {
+            s.qa.sa = decode_support_action(body)
+            s.qa.sa_busy = false; s.qa.sa_err = ""
+        },
+        .SenderAction(note) => {
+            s.push_toast(note, false)
+            api_get(mut s, mut c, "/v1/senders", .Senders)
+        },
+        .HealthForSignIn => {
+            let orig = j_str(cur, "origin")
+            if orig.is_empty() {
+                s.qa.auth_busy = false
+                s.me_err = "Couldn’t load this installation’s address."
+            } else {
+                s.qa.instance_origin = orig.clone()
+                post_sign_in_account(mut s, mut c, orig, s.qa.auth_pending_select, s.qa.auth_pending_google)
+            }
+        },
+        .SignInAccount => {
+            let url = j_str(cur, "url")
+            if url.starts_with("https://") {
+                c.load(url)
+            } else {
+                s.qa.auth_busy = false
+                s.me_err = "Invalid sign-in redirect."
+            }
+        },
+        .SendFeedback => {
+            s.draft.busy = false; s.draft.error = ""; s.draft.d = ""
+            s.qa.help_sent = true
+        },
+        .InviteGet => {
+            let st = j_str(cur, "status")
+            if st == "pending" {
+                s.qa.inv_ws_name = j_str_or(cur, "workspaceName", "workspace")
+                let nm = j_str(cur, "inviterName")
+                let em = j_str(cur, "inviterEmail")
+                s.qa.inv_by = if !nm.is_empty() { nm } else { em }
+                s.qa.inv_role = j_str_or(cur, "role", "member")
+                s.qa.inv_st = .Ready
+            } else {
+                let clean = strip_query_key(s.raw_url, "invitation")
+                s.qa.inv_id = ""; s.qa.inv_st = .Idle
+                replace_url(mut s, mut c, clean)
+            }
+        },
+        .InviteAccept => {
+            let wid = j_str(cur, "workspaceId")
+            let clean = strip_query_key(s.raw_url, "invitation")
+            s.qa.inv_id = ""; s.qa.inv_st = .Idle; s.qa.inv_busy = false; s.qa.inv_err = ""
+            if !wid.is_empty() { s.selected_ws = wid }
+            s.me_st = .Loading; s.qa.boot_fetched = false
+            replace_url(mut s, mut c, if clean == "/" { "/overview" } else { clean })
+            api_get(mut s, mut c, "/v1/me", .Me)
+        },
+    }
+}
+
+pub fn handle_qa_err(mut s: State, move kind: QaReq, err: web.NetError, msg: str) {
+    let code = match err { .Status(sc, _) => sc, _ => 0u16 }
+    let ecode = api_error_code(err)
+    match move kind {
+        .ContactDetail(_) => { s.qa.contact_st = .Failed },
+        .SegmentDetail(_) => { s.qa.seg_st = .Failed },
+        .InbWhDetail => { s.qa.inb_wh_st = .Failed },
+        .NewsletterDetail(_) => { s.qa.nl_st = .Failed },
+        .BulkPlan => { s.qa.bulk_st = .Failed; s.qa.bulk_err = msg.clone() },
+        .SupSession => {
+            let _ = apply_pending_url_now(mut s)
+            if s.route is .SupportContinue(_, _) {
+                s.me_st = .Idle; s.qa.sc_busy = false; s.qa.sc_answering = false; s.qa.sc_state = "failed"
+            } else {
+                s.me_st = .Failed; s.me_err = msg.clone()
+            }
+        },
+        .SupContPending | .SupContClaim => {
+            s.qa.sc_busy = false; s.qa.sc_answering = false
+            let addr = api_error_detail_str(err, "address")
+            if !addr.is_empty() { s.qa.sc_address = addr }
+            s.qa.sc_state = if code == 401u16 { "signin" }
+                else if code == 404u16 { "other" }
+                else if code == 429u16 { "limit" }
+                else if ecode == "MAILBOX_SIGN_IN_REQUIRED" { if s.qa.sc_address.is_empty() { "other" } else { "mailbox" } }
+                else if code == 422u16 { "invalid" }
+                else { "failed" }
+        },
+        .SupContSignInLink => {
+            s.qa.sc_busy = false; s.qa.sc_answering = false
+            s.qa.sc_state = if code == 429u16 { "links" } else { "failed" }
+        },
+        .SupContAnswerEmail => {
+            s.qa.sc_busy = false; s.qa.sc_answering = false
+            s.qa.sc_state = if code == 429u16 { "busy" } else if code == 404u16 || code == 422u16 { "invalid" } else { "failed" }
+        },
+        .SupActionGet => {
+            s.qa.sa_st = .Failed
+            s.qa.sa_unavail = code == 404u16 || code == 403u16 || code == 422u16
+            s.qa.sa_err = msg.clone()
+        },
+        .SupActionDecide => { s.qa.sa_busy = false; s.qa.sa_err = msg.clone() },
+        .HealthForSignIn => { s.qa.auth_busy = false; s.me_err = "Couldn’t start sign-in. Try again." },
+        .SignInAccount => {
+            s.qa.auth_busy = false
+            s.me_err = if ecode == "AUTH_STATE_LIMIT" { "Too many sign-ins from this network just now. Try again in a moment." } else { msg.clone() }
+        },
+        .SendFeedback => { s.draft.busy = false; s.draft.error = msg.clone() },
+        .InviteGet => {
+            s.qa.inv_st = .Failed
+            if !s.signed_out && code != 401u16 { s.push_toast(msg, true) }
+        },
+        .InviteAccept => { s.qa.inv_busy = false; s.qa.inv_err = msg.clone() },
+        .ContactLogs | .CampPreview | .CampPoll(_) | .TplPreview | .NewsletterIssues | .FlowContact(_) | .FlowTemplates => {},
+        .RescheduleEmail(_) | .UpdateApiKey | .UpdateAddress(_) | .UpdateTopic | .UpdateList(_)
+        | .UpdateNewsletter(_) | .UpdateWebhook(_) | .InbWhUpdate(_) | .InbWhCreate | .BulkApply(_) => {
+            s.draft.busy = false
+            if s.modal is .None { s.push_toast(msg, true) } else { s.draft.error = msg.clone() }
+        },
+        _ => { if code != 401u16 { s.push_toast(msg, true) } },
+    }
+}

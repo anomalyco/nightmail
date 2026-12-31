@@ -1,0 +1,104 @@
+/// Root `blood-web` v4 `App` for Nightmail's dashboard.
+namespace nm.ui
+
+pub fn app() -> web.App<State, Msg, Props> {
+    web.App.from("nightmail", init, draw, on).on_mount(on_mount).listen(listen)
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    if s.route is .SupportContinue(cid, mid) {
+        draw_support_continue(s, cid, mid, mut v)
+        return
+    }
+    if !s.qa.inv_id.is_empty() && (s.qa.inv_st is .Ready) {
+        draw_invitation_review(s, mut v)
+        return
+    }
+    if s.route is .Home {
+        if !s.qa.auth_code.is_empty() || s.qa.auth_has_link || !s.qa.inv_id.is_empty() {
+            draw_sign_in(s, mut v)
+        } else {
+            draw_home(s, mut v)
+        }
+        return
+    }
+    if s.signed_out {
+        draw_sign_in(s, mut v)
+        return
+    }
+    if s.me_st is .Failed {
+        draw_session_error(s, mut v)
+        return
+    }
+    if s.route is .SupportAction(id) {
+        draw_support_action(s, id, mut v)
+        return
+    }
+    if s.route is .Onboarding {
+        draw_onboarding(s, mut v)
+        return
+    }
+    if s.route is .Connect(_) {
+        draw_connect(s, mut v)
+        return
+    }
+    draw_shell(s, mut v) { v =>
+        if (s.me_st is .Ready) && is_staff_route(s.route) && !s.me.is_staff() {
+            let (_g, lbl, _h) = route_crumb(s.route)
+            if s.me.staff_sign_in {
+                page_header_plain(mut v, lbl)
+                empty_state_action(mut v, "Google sign-in required", "Staff tools require signing in with Google.",
+                    "staff-google", if s.qa.auth_busy { "Redirecting…" } else { "Sign in with Google" }, .Qa(.StartSignIn(false, true)))
+            } else {
+                staff_only(mut v, lbl)
+            }
+            return
+        }
+        match s.route {
+            .Overview => draw_overview(s, mut v),
+            .Logs => draw_logs(s, mut v),
+            .LogDetail(id) => draw_log_detail(s, id, mut v),
+            .Domains => draw_domains(s, mut v),
+            .DomainDetail(id) => draw_domain_detail(s, id, mut v),
+            .ApiKeys => draw_api_keys(s, mut v),
+            .SmtpImap => draw_smtp_imap(s, mut v),
+            .Receiving(tab) => draw_receiving(s, tab, mut v),
+            .AddressDetail(id) => draw_address_detail(s, id, mut v),
+            .InboxDetail(id) => draw_inbox_detail(s, id, mut v),
+            .RuleNew => draw_new_rule(s, mut v),
+            .RuleDetail(key) => draw_rule_detail_v3(s, key, mut v),
+            .ThreadDetail(id) => draw_thread_detail(s, id, mut v),
+            .InboundWebhookDetail(id) => draw_inbound_webhook_detail(s, id, mut v),
+            .Senders => draw_senders(s, mut v),
+            .Flows => draw_flows(s, mut v),
+            .FlowDetail(id) => draw_flow_detail(s, id, mut v),
+            .FlowReview(fid, rid) => draw_flow_review(s, fid, rid, mut v),
+            .Audience(tab) => draw_audience(s, tab, mut v),
+            .ContactDetail(id) => draw_contact_detail(s, id, mut v),
+            .ListDetail(id) => draw_list_detail(s, id, mut v),
+            .SegmentDetail(id) => draw_segment_detail(s, id, mut v),
+            .Campaigns => draw_campaigns(s, mut v),
+            .CampaignNew => draw_campaign_editor(s, "", mut v),
+            .CampaignEdit(id) => draw_campaign_editor(s, id, mut v),
+            .CampaignReview(id) => draw_campaign_review(s, id, mut v),
+            .Templates => draw_templates(s, mut v),
+            .TemplateEdit(id) => draw_template_editor(s, id, mut v),
+            .Newsletters => draw_newsletters(s, mut v),
+            .NewsletterNew => draw_newsletter_new(s, mut v),
+            .NewsletterDetail(id) => draw_newsletter_detail(s, id, mut v),
+            .Settings(sec) => draw_settings(s, sec, mut v),
+            .WebhookDetail(id) => draw_webhook_detail(s, id, mut v),
+            .McpApproval(id) => draw_mcp_approval(s, id, mut v),
+            .Support => draw_support_inbox_v3(s, false, mut v),
+            .SupportDetail(id) => draw_support_detail(s, id, false, mut v),
+            .Feedback => draw_support_inbox_v3(s, true, mut v),
+            .FeedbackDetail(id) => draw_support_detail(s, id, true, mut v),
+            .Operator(view) => draw_operator_v3(s, view, mut v),
+            .OpWorkspace(id) => draw_op_workspace(s, id, mut v),
+            .OpCluster(id) => draw_op_cluster(s, id, mut v),
+            .Glass => draw_glass_v3(s, mut v),
+            .DesignSheet => draw_design_sheet(s, mut v),
+            _ => draw_not_found(mut v),
+        }
+    }
+}

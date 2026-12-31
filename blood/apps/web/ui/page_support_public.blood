@@ -1,0 +1,175 @@
+/// Public/customer-facing support email link pages (no WebSocket required):
+///   - `/support/continue/:conversation/:message` (claim, sign-in link, or answer by email)
+///   - `/support/actions/:id` (confirm or decline a proposed support action)
+namespace nm.ui
+
+pub fn draw_support_continue(s: State, cid: str, mid: str, mut v: web.View<Msg>) {
+    let st = s.qa.sc_state
+    let addr = if s.qa.sc_address.is_empty() { "your email address" } else { s.qa.sc_address.clone() }
+    let title = if st == "claimed" { "Your email will be answered" }
+        else if st == "other" { "This link is for another account" }
+        else if st == "limit" { "Too many open conversations" }
+        else if st == "signin" || st == "mailbox" { "Choose how to continue" }
+        else if st == "sent" { "Check your inbox" }
+        else if st == "links" { "Too many sign-in links" }
+        else if st == "answered" { "You’ll be answered by email" }
+        else if st == "went" { "Answered by email" }
+        else if st == "already" { "Already answered" }
+        else if st == "busy" { "Too many requests" }
+        else if st == "invalid" { "This link doesn’t work" }
+        else if st == "failed" { "Couldn’t continue your email" }
+        else { "Continue your support email" }
+    let body = if st == "claimed" { "The reply goes to your account’s email address." }
+        else if st == "other" || st == "signin" { "Sign in with the account for the address you wrote from." }
+        else if st == "limit" { "Try again once an earlier support conversation ends." }
+        else if st == "mailbox" { "This sign-in doesn’t confirm you can read mail at ${addr}, the address this conversation was started from." }
+        else if st == "sent" { "If ${addr} has a Nightmail account, we’ve sent it a sign-in link. It works once, for 30 minutes." }
+        else if st == "links" { "Use a link already in your inbox, or try again later." }
+        else if st == "answered" { "We’ll answer by email at ${addr}." }
+        else if st == "went" { "We’ve answered by email at ${addr}." }
+        else if st == "already" { "We’ve already answered by email at ${addr}." }
+        else if st == "busy" { "Try again in a few minutes." }
+        else if st == "invalid" { "Open the link from the support email again." }
+        else if st == "failed" { "Try again in a moment." }
+        else { "Confirm you wrote this email. Support then reads your account to answer it, by email." }
+    let show_instead = st == "other" || st == "signin" || st == "mailbox"
+
+    v.div(class: "solo-shell") { v =>
+        v.header(class: "solo-bar") { v =>
+            wordmark(mut v, "/overview")
+            theme_toggle_btn(mut v, false)
+        }
+        v.main(class: "solo-main") { v =>
+            v.div(class: "solo-col") { v =>
+                v.div(class: "ui-card ui-card--lg stack stack--md") { v =>
+                    v.h1(class: "solo-title") { v => v.text(title) }
+                    v.p(class: "muted sc-body") { v => v.text(body) }
+                    v.div(class: "sc-slot") { v =>
+                        if st == "loading" {
+                            v.div(class: "stack stack--xs") { v => skel(mut v, 240u64, 14u64); skel(mut v, 160u64, 12u64) }
+                        } else if st == "ready" {
+                            v.div(class: "cell-stack") { v =>
+                                v.span(class: "fw-med") { v => v.text(s.qa.sc_subject) }
+                                if !s.qa.sc_received_at.is_empty() {
+                                    v.span(class: "cell-sub") { v => v.text("Received ${fmt_datetime(s.qa.sc_received_at)} UTC") }
+                                }
+                            }
+                        } else if show_instead {
+                            v.p(class: "ui-field__hint") { v =>
+                                v.text("With a sign-in, support can look at your account to answer. By email, you get a general answer that looks at no account.")
+                            }
+                        }
+                    }
+                    let ack = "sc-act-${st}"
+                    v.div(key: ack, class: "cluster sc-actions") { v =>
+                        if st == "ready" {
+                            btn(mut v, "sc-go", if s.qa.sc_busy { "Confirming…" } else { "Continue" }, .Qa(.SupContClaim(cid.clone(), mid.clone())), "ui-btn--primary", s.qa.sc_busy)
+                        } else if st == "mailbox" {
+                            btn(mut v, "sc-lnk", if s.qa.sc_busy && !s.qa.sc_answering { "Sending…" } else { "Email me a sign-in link" }, .Qa(.SupContLink(cid.clone(), mid.clone())), "ui-btn--primary", s.qa.sc_busy)
+                        } else if st == "signin" {
+                            btn(mut v, "sc-si", if s.qa.auth_busy { "Redirecting…" } else { "Sign in" }, .Qa(.StartSignIn(false, false)), "ui-btn--primary", s.qa.auth_busy || s.qa.sc_busy)
+                        } else if st == "failed" {
+                            btn(mut v, "sc-rt", "Try again", .Qa(.SupContRetry(cid.clone(), mid.clone())), "ui-btn--primary")
+                        } else if st != "loading" {
+                            btn_link(mut v, "/overview", "Done", "ui-btn--primary")
+                        }
+                        if show_instead {
+                            btn(mut v, "sc-em", if s.qa.sc_answering { "Sending…" } else { "Answer me by email instead" }, .Qa(.SupContAnswer(cid.clone(), mid.clone())), "sc-instead", s.qa.sc_busy)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sup_action_title(kind: str) -> str {
+    if kind == "retry_webhook_delivery" { "Retry a webhook delivery?" }
+    else if kind == "test_webhook" { "Send a test webhook?" }
+    else if kind == "retry_inbound_delivery" { "Retry an inbound webhook delivery?" }
+    else if kind == "test_inbound_webhook" { "Send a test to your inbound webhook?" }
+    else if kind == "redeliver_message" { "Redeliver a received message?" }
+    else if kind == "pause_campaign" { "Pause a campaign?" }
+    else { "Make this change?" }
+}
+
+priv fn sup_action_verb(kind: str) -> str {
+    if kind == "retry_webhook_delivery" || kind == "retry_inbound_delivery" { "Retry delivery" }
+    else if kind == "test_webhook" || kind == "test_inbound_webhook" { "Send test" }
+    else if kind == "redeliver_message" { "Redeliver" }
+    else if kind == "pause_campaign" { "Pause campaign" }
+    else { "Confirm" }
+}
+
+priv fn sup_action_outcome(a: SupportAction) -> (str, str) {
+    if a.status == "running" { ("info", "Sending the test…") }
+    else if a.status == "declined" { ("muted", "Declined.") }
+    else if a.status == "expired" { ("muted", "Expired. Ask support again if you still want it.") }
+    else if a.status == "failed" {
+        if a.err_code == "SUPPORT_ACTION_OUTCOME_UNKNOWN" {
+            ("warn", "Outcome unknown: the test may have reached your endpoint. Check its logs before testing again.")
+        } else {
+            ("danger", "Didn’t run: ${if a.err_msg.is_empty() { "it failed." } else { a.err_msg }}")
+        }
+    } else if a.kind == "pause_campaign" { ("ok", "Campaign paused.") }
+    else if a.kind == "redeliver_message" { ("info", "Redelivery queued.") }
+    else if a.kind == "test_inbound_webhook" {
+        if a.result_code >= 200u64 && a.result_code < 300u64 { ("ok", "Test message delivered (HTTP ${a.result_code}).") }
+        else { ("danger", "Your endpoint didn’t accept the test.") }
+    } else if a.deliv_status == "delivered" { ("ok", "Delivered.") }
+    else if a.deliv_status == "failed" { ("danger", "Your endpoint didn’t accept it.") }
+    else if a.deliv_status == "paused" { ("warn", "Queued, and held while the webhook is paused.") }
+    else { ("info", "Queued.") }
+}
+
+pub fn draw_support_action(s: State, id: str, mut v: web.View<Msg>) {
+    v.div(class: "solo-shell") { v =>
+        v.header(class: "solo-bar") { v =>
+            wordmark(mut v, "/overview")
+            theme_toggle_btn(mut v, false)
+        }
+        v.main(class: "solo-main") { v =>
+            v.div(class: "solo-col") { v =>
+                v.div(class: "ui-card ui-card--lg stack stack--md", role: "dialog") { v =>
+                    if s.qa.sa_st is .Loading {
+                        v.h1(class: "solo-title") { v => v.text("Loading proposed change…") }
+                        skel(mut v, 260u64, 14u64)
+                    } else if s.qa.sa_st is .Failed {
+                        v.h1(class: "solo-title") { v => v.text(if s.qa.sa_unavail { "Change not available" } else { "Couldn’t load this change" }) }
+                        v.p(class: "muted") { v =>
+                            if s.qa.sa_unavail {
+                                v.text("Nightmail support proposed this to another account, or it no longer exists. Open the link signed in to the account you use with support.")
+                            } else { v.text(s.qa.sa_err) }
+                        }
+                        v.div(class: "cluster") { v =>
+                            btn_link(mut v, "/overview", "Close")
+                            if !s.qa.sa_unavail { btn(mut v, "sa-rt", "Try again", .RetryRoute, "ui-btn--primary") }
+                        }
+                    } else {
+                        let a = s.qa.sa
+                        let open = a.status == "proposed"
+                        v.h1(class: "solo-title") { v => v.text(sup_action_title(a.kind)) }
+                        if !a.summary.is_empty() { v.p { v => v.text(a.summary) } }
+                        if open {
+                            v.p(class: "muted") { v => v.text("Proposed by Nightmail support · expires ${fmt_datetime(a.expires_at)} UTC") }
+                        } else {
+                            let (tone, txt) = sup_action_outcome(a)
+                            alert_box(mut v, tone, txt)
+                        }
+                        if !s.qa.sa_err.is_empty() { alert_box(mut v, "danger", s.qa.sa_err) }
+                        let sak = "sa-act-${a.status}"
+                        v.div(key: sak, class: "cluster") { v =>
+                            if open {
+                                btn(mut v, "sa-ok", if s.qa.sa_busy { "Working…" } else { sup_action_verb(a.kind) }, .Qa(.SupActionDecide(id.clone(), "confirm")), "ui-btn--primary", s.qa.sa_busy)
+                                btn(mut v, "sa-no", "Decline", .Qa(.SupActionDecide(id.clone(), "decline")), "", s.qa.sa_busy)
+                                btn_link(mut v, "/overview", "Not now", "ui-btn--ghost")
+                            } else {
+                                btn_link(mut v, "/overview", "Close", "ui-btn--primary")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,118 @@
+/// Wave 1: Clean, cardless, single-path Onboarding:
+/// 1. Send your first email -> 2. Connect your agent / API key -> 3. Open dashboard.
+/// `Skip` sits in the top bar.
+namespace nm.ui
+
+pub fn draw_onboarding(s: State, mut v: web.View<Msg>) {
+    let dom = if !s.me.builtin_domain.is_empty() {
+        s.me.builtin_domain.clone()
+    } else if !s.domains.is_empty() {
+        s.domains[0].name.clone()
+    } else { "" }
+    let origin = if s.me.origin.is_empty() { "https://nightmail.dev" } else { s.me.origin.clone() }
+
+    v.div(class: "solo-shell") { v =>
+        v.header(class: "solo-bar") { v =>
+            wordmark(mut v, "/overview")
+            v.div(class: "cluster") { v =>
+                theme_toggle_btn(mut v, false)
+                btn(mut v, "onb-skip", "Skip", .OnbSkip, "ui-btn--ghost")
+            }
+        }
+        v.main(class: "solo-main") { v =>
+            v.div(class: "solo-col") { v =>
+                // Quiet inline step indicator (no cards, no chrome).
+                v.div(class: "onb-steps") { v =>
+                    v.span(class: if s.onb_step == 0u8 { "onb-step--on" } else { "onb-step--done" }) { v =>
+                        v.text(if s.onb_step > 0u8 { "1. Sent" } else { "1. Send" })
+                    }
+                    v.span { v => v.text("→") }
+                    v.span(class: if s.onb_step == 1u8 { "onb-step--on" } else if s.onb_step > 1u8 { "onb-step--done" } else { "" }) { v =>
+                        v.text("2. Connect")
+                    }
+                    v.span { v => v.text("→") }
+                    v.span(class: if s.onb_step >= 2u8 { "onb-step--on" } else { "" }) { v =>
+                        v.text("3. Dashboard")
+                    }
+                }
+
+                if s.onb_step == 0u8 {
+                    v.div(class: "stack stack--sm") { v =>
+                        v.h1(class: "solo-title") { v => v.text("Send your first email") }
+                        v.p(class: "muted") { v =>
+                            if dom.is_empty() {
+                                v.text("Preparing your sending address…")
+                            } else {
+                                v.text("Sends from ")
+                                v.code { v => v.text("hello@${dom}") }
+                                v.text(" so you can verify delivery right away.")
+                            }
+                        }
+                    }
+                    v.div(class: "stack stack--md") { v =>
+                        let to_val = if s.onb_to.is_empty() { s.me.email.clone() } else { s.onb_to.clone() }
+                        field_input(mut v, "onb-to", "To", to_val, "you@example.com", .Email, "") { move x => .OnbTo(move x) }
+                        if !s.onb_err.is_empty() {
+                            v.p(class: "ui-field__error", role: "alert") { v => v.text(s.onb_err) }
+                        }
+                        v.div(class: "cluster") { v =>
+                            btn(mut v, "onb-send", if s.onb_busy { "Sending…" } else { "Send test email" },
+                                .OnbSendTest, "ui-btn--primary ui-btn--lg", s.onb_busy || dom.is_empty())
+                            btn(mut v, "onb-next0", "Continue without sending", .OnbStep(1u8), "ui-btn--ghost")
+                        }
+                    }
+                } else if s.onb_step == 1u8 {
+                    v.div(class: "stack stack--sm") { v =>
+                        v.h1(class: "solo-title") { v => v.text("Connect your agent") }
+                        v.p(class: "muted") { v =>
+                            if !s.onb_sent_id.is_empty() {
+                                v.text("Test email queued. Next, give your agent the MCP URL or create an API key.")
+                            } else {
+                                v.text("Point your coding agent at Nightmail's MCP server, or create an API key.")
+                            }
+                        }
+                    }
+                    v.div(class: "stack stack--md") { v =>
+                        v.div(class: "ui-field") { v =>
+                            v.span(class: "ui-field__label") { v => v.text("MCP server") }
+                            code_copy(mut v, "${origin}/mcp")
+                        }
+                        v.div(class: "onb-rule") { _v => }
+                        v.div(class: "ui-field") { v =>
+                            v.span(class: "ui-field__label") { v => v.text("API key") }
+                            let active_key = ""
+                            for i in 0..s.api_keys.len() {
+                                if s.api_keys[i].revoked_at.is_empty() { active_key = s.api_keys[i].name.clone(); break }
+                            }
+                            if !s.onb_key_secret.is_empty() {
+                                code_copy(mut v, s.onb_key_secret)
+                                v.span(class: "ui-field__hint") { v => v.text("Copy it now. It won't be shown again.") }
+                            } else if !active_key.is_empty() {
+                                v.p(class: "muted") { v =>
+                                    v.text("You already created an API key (${active_key}). Manage it in ")
+                                    v.link("/api-keys", class: "link-u") { v => v.text("API keys") }
+                                    v.text(".")
+                                }
+                            } else {
+                                btn(mut v, "onb-key", if s.onb_busy { "Creating…" } else { "Create API key" }, .OnbCreateKey, "", s.onb_busy)
+                            }
+                        }
+                        if !s.onb_err.is_empty() {
+                            v.p(class: "ui-field__error", role: "alert") { v => v.text(s.onb_err) }
+                        }
+                        v.div(class: "cluster") { v =>
+                            btn(mut v, "onb-open", "Open dashboard", .OnbSkip, "ui-btn--primary ui-btn--lg")
+                            btn(mut v, "onb-back", "Back", .OnbStep(0u8), "ui-btn--ghost")
+                        }
+                    }
+                } else {
+                    v.div(class: "stack stack--md") { v =>
+                        v.h1(class: "solo-title") { v => v.text("You're ready to send") }
+                        btn(mut v, "onb-done", "Open dashboard", .OnbSkip, "ui-btn--primary ui-btn--lg")
+                    }
+                }
+            }
+        }
+        toast_host(s, mut v)
+    }
+}

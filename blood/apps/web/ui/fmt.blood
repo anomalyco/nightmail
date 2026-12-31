@@ -1,0 +1,627 @@
+/// Pure formatting, timestamp, URL-encoding, privacy-masking, and label helpers (caps: []).
+namespace nm.ui
+
+pub const PRIVATE_TITLE: str = "Hidden for privacy. Press Shift+P to reveal addresses."
+
+/// Formats an unsigned integer with ASCII comma grouping (e.g. 10022 -> "10,022").
+pub fn fmt_u64(n: u64) -> str {
+    let raw = "${n}"
+    let len = raw.len()
+    if len <= 3u64 { return raw }
+    let out = std.bytes.Bytes.with_capacity(len + len / 3u64)
+    let rem = len % 3u64
+    for i in 0..len {
+        if i > 0u64 && (i % 3u64) == rem {
+            out.push_byte(',')
+        }
+        out.push_byte(raw.byte(i))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Formats `num / den` matching React's `rateDigits`/`rateText`:
+/// 0 decimals at exact 0% or >=100%, else `digits` decimals (1 for delivered/bounced,
+/// 2 for complaints), extending up to 4 decimals when rounding would otherwise show 0%.
+pub fn fmt_rate(num: u64, den: u64, digits: u64 = 1u64) -> str {
+    if den == 0u64 || num == 0u64 { return "0%" }
+    if num >= den {
+        let pct = (num * 100u64 + den / 2u64) / den
+        return "${fmt_u64(pct)}%"
+    }
+    let rate = num.to_f64() / den.to_f64()
+    let d = digits
+    let scale: u64 = 1u64
+    for _i in 0..d { scale = scale * 10u64 }
+    while d < 4u64 && (rate * (scale * 100u64).to_f64() + 0.5).to_u64() == 0u64 {
+        d += 1u64
+        scale = scale * 10u64
+    }
+    let scaled = (rate * (scale * 100u64).to_f64() + 0.5).to_u64()
+    if d == 0u64 { return "${scaled}%" }
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let fs = "${frac}"
+    let pad = ""
+    while pad.len() + fs.len() < d { pad.push("0") }
+    "${whole}.${pad}${fs}%"
+}
+
+/// Formats a float in `[0, 1000]` to 1 decimal place (e.g. 86.4 -> "86.4").
+pub fn fmt_f1(x: f64) -> str {
+    let neg = x < 0.0
+    let ax = if neg { 0.0 - x } else { x }
+    let tenths = (ax * 10.0 + 0.5).to_u64()
+    let w = tenths / 10u64
+    let f = tenths % 10u64
+    if neg { "-${w}.${f}" } else { "${w}.${f}" }
+}
+
+/// Formats a float rounded to the nearest whole number (e.g. 86.4 -> "86").
+pub fn fmt_f0(x: f64) -> str {
+    let ax = if x < 0.0 { 0.0 } else { x }
+    let w = (ax + 0.5).to_u64()
+    "${w}"
+}
+
+/// Formats a ratio `0..1` as a percentage with 2 decimals (for bounce/complaint factor rates).
+pub fn fmt_ratio_pct(r: f64) -> str {
+    let ax = if r < 0.0 { 0.0 } else { r }
+    let bp = (ax * 10000.0 + 0.5).to_u64()
+    let w = bp / 100u64
+    let f = bp % 100u64
+    if f < 10u64 { "${w}.0${f}%" } else { "${w}.${f}%" }
+}
+
+/// Formats delta between `cur` and `prev` with comma grouping (e.g. "-6%", "+51,730%", "" when prev is 0).
+pub fn fmt_delta(cur: u64, prev: u64) -> str {
+    if prev == 0u64 { return "" }
+    if cur >= prev {
+        let pct = ((cur - prev) * 100u64 + prev / 2u64) / prev
+        if pct == 0u64 { "0%" } else { "+${fmt_u64(pct)}%" }
+    } else {
+        let pct = ((prev - cur) * 100u64 + prev / 2u64) / prev
+        if pct == 0u64 { "0%" } else { "-${fmt_u64(pct)}%" }
+    }
+}
+
+/// Formats Nightmail billing micro-cents string (1 cent = 1,000,000 uc; $1 = 100,000,000 uc).
+pub fn fmt_uc_usd(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() { return "$0.00" }
+    let neg = s.byte(0u64) == '-'
+    let digits = if neg { s[1u64..s.len()].clone() } else { s }
+    let uc = std.num.parse_u64(digits) ?? 0u64
+    let cents = (uc + 500_000u64) / 1_000_000u64
+    let dollars = cents / 100u64
+    let rem = cents % 100u64
+    let d = fmt_u64(dollars)
+    let c = if rem < 10u64 { "0${rem}" } else { "${rem}" }
+    let out = if neg { "-$" } else { "$" }
+    out.push(d); out.push("."); out.push(c)
+    out
+}
+
+/// Formats whole cents as USD (e.g. 2500 -> "$25.00").
+pub fn fmt_cents(cents: u64) -> str {
+    let d = fmt_u64(cents / 100u64)
+    let r = cents % 100u64
+    let out = "$"
+    out.push(d)
+    if r > 0u64 { out.push("."); if r < 10u64 { out.push("0") }; out.push("${r}") }
+    out
+}
+
+/// Formats byte counts cleanly (e.g. 214000000 -> "214 MB").
+pub fn fmt_bytes(b: u64) -> str {
+    if b >= 1_000_000_000u64 {
+        let t = (b / 100_000_000u64)
+        "${t / 10u64}.${t % 10u64} GB"
+    } else if b >= 1_000_000u64 {
+        "${b / 1_000_000u64} MB"
+    } else if b >= 1_000u64 {
+        "${b / 1_000u64} KB"
+    } else {
+        "${b} B"
+    }
+}
+
+priv fn pad2(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+priv fn month_short(m: u64) -> str {
+    match m {
+        1u64 => "Jan",
+        2u64 => "Feb",
+        3u64 => "Mar",
+        4u64 => "Apr",
+        5u64 => "May",
+        6u64 => "Jun",
+        7u64 => "Jul",
+        8u64 => "Aug",
+        9u64 => "Sep",
+        10u64 => "Oct",
+        11u64 => "Nov",
+        12u64 => "Dec",
+        _ => "",
+    }
+}
+
+/// Converts epoch milliseconds (UTC) into RFC 3339 `YYYY-MM-DDTHH:MM:00.000Z` (minute-aligned).
+pub fn iso_minute_from_ms(ms: i64) -> str {
+    let safe_ms = if ms < 0i64 { 0i64 } else { ms }
+    let secs = safe_ms / 1000i64
+    let days = secs / 86400i64
+    let rem = (secs % 86400i64).to_u64()
+    let hh = rem / 3600u64
+    let mm = (rem % 3600u64) / 60u64
+    let d = std.time.civil_from_days(days)
+    let mo: u8 = d.month
+    let dy: u8 = d.day
+    "${d.year}-${pad2(mo.to_u64())}-${pad2(dy.to_u64())}T${pad2(hh)}:${pad2(mm)}:00.000Z"
+}
+
+/// Extracts `(date_part, time_part)` from an ISO-8601 or Postgres timestamp
+/// (`2026-12-30T18:38:49.338Z` or `2026-12-30 12:38:05.574-05`) -> `("Dec 30", "18:38:49")`.
+pub fn fmt_ts_parts(ts: str) -> (str, str) {
+    if ts.len() < 10u64 { return (ts.clone(), "") }
+    if !ts.is_char_boundary(10u64) { return (ts.clone(), "") }
+    let mo = std.num.parse_u64(ts[5u64..7u64]) ?? 0u64
+    let dy = std.num.parse_u64(ts[8u64..10u64]) ?? 0u64
+    let mname = month_short(mo)
+    let dpart = if mname.is_empty() { ts[0u64..10u64].clone() } else { "${mname} ${dy}" }
+    let tpart = if ts.len() >= 19u64 && ts.is_char_boundary(11u64) && ts.is_char_boundary(19u64) {
+        ts[11u64..19u64].clone()
+    } else {
+        ""
+    }
+    (dpart, tpart)
+}
+
+/// Formats `2026-12-30T...` as `Dec 30, 2026`.
+pub fn fmt_date(ts: str) -> str {
+    if ts.is_empty() { return "—" }
+    if ts.len() < 10u64 || !ts.is_char_boundary(10u64) { return ts.clone() }
+    let yr = ts[0u64..4u64].clone()
+    let mo = std.num.parse_u64(ts[5u64..7u64]) ?? 0u64
+    let dy = std.num.parse_u64(ts[8u64..10u64]) ?? 0u64
+    let mname = month_short(mo)
+    if mname.is_empty() { ts[0u64..10u64].clone() } else { "${mname} ${dy}, ${yr}" }
+}
+
+/// Formats `2026-12-30T18:38:49Z` as `Dec 30, 18:38 UTC`.
+pub fn fmt_datetime(ts: str) -> str {
+    if ts.is_empty() { return "—" }
+    let (d, t) = fmt_ts_parts(ts)
+    if t.len() >= 5u64 {
+        "${d}, ${t[0u64..5u64]}"
+    } else {
+        d
+    }
+}
+
+/// Short axis tick label for a chart bucket timestamp.
+pub fn fmt_axis_tick(ts: str, range: str) -> str {
+    let (d, t) = fmt_ts_parts(ts)
+    if range == "24h" && t.len() >= 5u64 {
+        let hm = t[0u64..5u64].clone()
+        if hm == "00:00" { d } else { hm }
+    } else {
+        d
+    }
+}
+
+/// Turns `snake_case` / `kebab-case` / `UPPER` into sentence case (`delivery_delayed` -> `Delivery delayed`).
+pub fn fmt_label(raw: str) -> str {
+    if raw.is_empty() { return "—" }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '_' || b == '-' {
+            out.push_byte(' ')
+        } else if i == 0u64 && b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else if i > 0u64 && b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Maps a status string to a visual tone: `"ok"`, `"warn"`, `"danger"`, `"info"`, or `"muted"`.
+pub fn status_tone(st: str) -> str {
+    if st == "risky" || st == "spam" || st == "preparing" { return "warn" }
+    if st == "done" { return "ok" }
+    if st == "rendering_failed" { return "danger" }
+    if st == "exited" || st == "canceled" { return "muted" }
+    let s = std.text.ascii_lower_str(st)
+    match s {
+        "delivered" | "delivery" | "received" | "verified" | "success" | "ready" | "active" | "ok"
+        | "sent" | "published" | "subscribed" | "approved" | "completed" | "live" | "a" | "b" => "ok",
+        "bounced" | "delayed" | "delivery_delayed" | "scheduled" | "pending" | "paused"
+        | "notice" | "warn" | "warning" | "low" | "grace" | "queued" | "sending"
+        | "quarantine" | "starting" | "c" | "unknown" | "draft" => "warn",
+        "complained" | "complaint" | "rejected" | "failed" | "error" | "revoked"
+        | "suppressed" | "restrict" | "restricted" | "held" | "denied" | "spam"
+        | "expired" | "unsubscribed" | "d" | "f" => "danger",
+        "accepted" | "dispatch_attempt" | "opened" | "clicked" | "processing" => "info",
+        _ => "muted",
+    }
+}
+
+/// Human-friendly label for email/log/domain statuses.
+pub fn status_label(st: str) -> str {
+    if st == "exited" { return "Stopped" }
+    if st == "rendering_failed" { return "Render failed" }
+    if st == "acceptance_unknown" { return "Unknown" }
+    if st == "risky" { return "Risky" }
+    let s = std.text.ascii_lower_str(st)
+    match s {
+        "delivery_delayed" => "Delayed",
+        "dispatch_attempt" => "Dispatch attempt",
+        "delivery" => "Delivered",
+        "not_started" => "Pending",
+        "off" => "Off",
+        _ => fmt_label(st),
+    }
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+/// RFC 3986 percent-encoding for URL path segments and query parameter values.
+pub fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper(b >> 4u8))
+            out.push_byte(hex_upper(b & 15u8))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Returns true if `value` is a mailbox address (non-wildcard chars before `@`).
+pub fn is_mailbox(value: str) -> bool {
+    let at: u64 = value.len()
+    for i in 0..value.len() {
+        if value.byte(i) == '@' { at = i }
+    }
+    if at == 0u64 || at >= value.len() { return false }
+    for i in 0..at {
+        if value.byte(i) != '*' { return true }
+    }
+    false
+}
+
+/// Returns the first 2 Unicode scalar values of `value` when it is a mailbox address.
+/// The remainder is deliberately NOT returned or placed in the DOM while masked.
+pub fn masked_prefix(value: str) -> Option<str> {
+    if !is_mailbox(value) { return .None }
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while pos < value.len() && count < 2u64 {
+        let dec = std.text.decode_char(value, pos)
+        if dec.len == 0u64 { break }
+        pos += dec.len
+        count += 1u64
+    }
+    .Some(value[0u64..pos].clone())
+}
+
+/// Returns the first uppercase ASCII character for a workspace avatar badge.
+pub fn initial_of(name: str) -> str {
+    let s = name.trim()
+    if s.is_empty() { return "N" }
+    let b = s.byte(0u64)
+    if b >= 'a' && b <= 'z' {
+        let out = std.bytes.Bytes.with_capacity(1u64)
+        out.push_byte(b - 32u8)
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    let dec = std.text.decode_char(s, 0u64)
+    if dec.len > 0u64 { s[0u64..dec.len].clone() } else { "N" }
+}
+
+/// Escapes a CSV cell (RFC 4180).
+pub fn csv_cell(s: str) -> str {
+    let needs = s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")
+    if !needs { return s.clone() }
+    let inner = s.replace("\"", "\"\"")
+    "\"${inner}\""
+}
+
+/// Case-insensitive ASCII substring check.
+pub fn contains_ci(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    std.text.ascii_lower_str(hay).contains(std.text.ascii_lower_str(needle))
+}
+
+/// Returns the number of days for a range token ("24h", "7d", "30d").
+pub fn range_days(r: str) -> i64 {
+    match r {
+        "24h" => 1i64,
+        "7d" => 7i64,
+        _ => 30i64,
+    }
+}
+
+/// Splits a comma-separated list into trimmed non-empty entries.
+pub fn split_csv_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let t = parts[i].trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+/// Formats a `permissions` list into Nightmail's human label.
+pub fn fmt_permissions(perms: [str]) -> str {
+    let has_m = false
+    let has_s = false
+    let has_r = false
+    for i in 0..perms.len() {
+        if perms[i] == "manage" { has_m = true }
+        else if perms[i] == "send" { has_s = true }
+        else if perms[i] == "read" { has_r = true }
+    }
+    if has_m { "Full access" }
+    else if has_r && has_s { "Read and send" }
+    else if has_s { "Send only" }
+    else if has_r { "Read only" }
+    else { "Custom" }
+}
+/// Parses a UTC ISO-8601 timestamp ("YYYY-MM-DDTHH:MM:SS...") into epoch milliseconds (0 on failure).
+pub fn parse_iso_ms(ts: str) -> i64 {
+    if ts.len() < 16u64 || !ts.is_char_boundary(16u64) { return 0i64 }
+    let yr = (std.num.parse_i64(ts[0u64..4u64]) ?? 1970i64).to_i32()
+    let mo = (std.num.parse_u64(ts[5u64..7u64]) ?? 1u64).to_u8()
+    let dy = (std.num.parse_u64(ts[8u64..10u64]) ?? 1u64).to_u8()
+    let hh = std.num.parse_i64(ts[11u64..13u64]) ?? 0i64
+    let mm = std.num.parse_i64(ts[14u64..16u64]) ?? 0i64
+    let ss = if ts.len() >= 19u64 && ts.is_char_boundary(19u64) { std.num.parse_i64(ts[17u64..19u64]) ?? 0i64 } else { 0i64 }
+    if mo < 1u8 || mo > 12u8 || dy < 1u8 || dy > 31u8 { return 0i64 }
+    let d_opt: Option<std.time.Date> = try std.time.date(yr, mo, dy)
+    let .Some(d) = d_opt else { return 0i64 }
+    let days = std.time.days_from_civil(d)
+    (days * 86400i64 + hh * 3600i64 + mm * 60i64 + ss) * 1000i64
+}
+
+/// Fast sqrt for non-negative f64 (used by Fritsch-Carlson monotone spline clamping).
+pub fn f64_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let g = if x > 1.0 { x * 0.5 } else { 1.0 }
+    for _i in 0..10u64 { g = 0.5 * (g + x / g) }
+    g
+}
+
+/// Normalizes an RFC 8628 device code (`[BCDFGHJKLMNPQRSTVWXZ]{8}`) into `XXXX-XXXX`, or `""` if invalid.
+pub fn read_device_code(raw: str) -> str {
+    let alpha = "BCDFGHJKLMNPQRSTVWXZ"
+    let out = std.bytes.Bytes.with_capacity(9u64)
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '-' { continue }
+        let u = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+        let ok = false
+        for j in 0..alpha.len() { if alpha.byte(j) == u { ok = true; break } }
+        if !ok { return "" }
+        if out.len() == 4u64 { out.push_byte('-') }
+        out.push_byte(u)
+        if out.len() > 9u64 { return "" }
+    }
+    if out.len() == 9u64 { std.text.from_utf8_lossy(out.view_of()) } else { "" }
+}
+
+/// Formats a future ISO timestamp as `In N min` / `In N h` relative to `now_ms`.
+pub fn fmt_expires_in(ts: str, now_ms: i64) -> str {
+    let at = parse_iso_ms(ts)
+    if at <= 0i64 { return fmt_datetime(ts) }
+    let diff = at - now_ms
+    let mins = if diff <= 60_000i64 { 1i64 } else { (diff + 30_000i64) / 60_000i64 }
+    if mins < 90i64 { "In ${mins} min" } else { "In ${(mins + 30i64) / 60i64} h" }
+}
+
+pub fn is_received_status(st: str) -> bool {
+    st == "received" || st == "spam"
+}
+
+pub fn is_valid_logs_status(st: str) -> bool {
+    st == "queued" || st == "attempting" || st == "accepted" || st == "sent"
+        || st == "delivered" || st == "bounced" || st == "complained" || st == "rejected"
+        || st == "rendering_failed" || st == "delayed" || st == "suppressed" || st == "canceled"
+        || st == "acceptance_unknown" || st == "simulated" || st == "scheduled"
+        || st == "received" || st == "spam"
+}
+
+pub fn is_liftable_suppression(reason: str) -> bool {
+    reason == "hard_bounce" || reason == "soft_bounce" || reason == "transient" || reason == "email_validation"
+}
+
+pub fn fmt_mail_perms(mail: [str]) -> str {
+    let has_r = false; let has_s = false; let has_m = false; let has_c = false
+    for i in 0..mail.len() {
+        if mail[i] == "read" { has_r = true }
+        else if mail[i] == "send" { has_s = true }
+        else if mail[i] == "modify" { has_m = true }
+        else if mail[i] == "create" { has_c = true }
+    }
+    if has_r && has_s && has_c { "Read, reply and create inboxes" }
+    else if has_r && has_s { "Read and reply" }
+    else if has_s { "Reply only" }
+    else if has_c && !has_r { "Create inboxes" }
+    else if has_r && has_m { "Read and manage mail" }
+    else if has_r { "Read only" }
+    else { "Scoped mail" }
+}
+
+/// True when HTML contains a remote `http(s)://` or protocol-relative `//` image/background source.
+pub fn has_remote_images(html: str) -> bool {
+    let lo = std.text.ascii_lower_str(html)
+    if lo.contains("<img") {
+        let pos: u64 = 0u64
+        while pos < lo.len() {
+            let i = lo.find_from("<img", pos) ?? lo.len()
+            if i >= lo.len() { break }
+            let end = lo.find_from(">", i) ?? lo.len()
+            let tag = lo[i..end].clone()
+            if tag.contains("http://") || tag.contains("https://") || tag.contains("=\"//") || tag.contains("='//") {
+                return true
+            }
+            pos = end + 1u64
+        }
+    }
+    lo.contains("url(http://") || lo.contains("url(https://") || lo.contains("url(\"http") || lo.contains("url('http")
+        || lo.contains("background=\"http") || lo.contains("background='http")
+}
+
+/// Neutralizes remote image loads in untrusted email HTML so the sandboxed iframe emits zero
+/// CSP violation console errors before the user explicitly clicks "Load images".
+pub fn strip_remote_images(html: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(html.len() + 64u64)
+    let lo = std.text.ascii_lower_str(html)
+    let n = html.len()
+    let i: u64 = 0u64
+    let ph = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='28'%3E%3Crect width='120' height='28' rx='4' fill='%23f4f4f5' stroke='%23d4d4d8'/%3E%3Ctext x='60' y='18' text-anchor='middle' font-family='sans-serif' font-size='10' fill='%2371717a'%3EImage blocked%3C/text%3E%3C/svg%3E"
+    while i < n {
+        if html.byte(i) == '<' && i + 4u64 <= n && lo[i..(i + 4u64)] == "<img" {
+            let end = lo.find_from(">", i) ?? n
+            let tag = html[i..end].clone()
+            let tlo = lo[i..end].clone()
+            if tlo.contains("http://") || tlo.contains("https://") || tlo.contains("=\"//") || tlo.contains("='//") {
+                // Rewrite src= / srcset= attributes on this <img> tag to data-blocked-* and supply a crisp placeholder.
+                let cleaned = tag.replace("srcset=", "data-blocked-srcset=")
+                    .replace("SRCSET=", "data-blocked-srcset=")
+                    .replace(" src=", " data-blocked-src=")
+                    .replace(" SRC=", " data-blocked-src=")
+                    .replace("\nsrc=", "\ndata-blocked-src=")
+                    .replace("\tsrc=", "\tdata-blocked-src=")
+                let self_close = cleaned.ends_with("/")
+                let head = if self_close { cleaned[0u64..(cleaned.len() - 1u64)].clone() } else { cleaned }
+                out.push_str(head)
+                out.push_str(" src=\"")
+                out.push_str(ph)
+                out.push_str("\"")
+                if self_close { out.push_byte('/') }
+                if end < n { out.push_byte('>') }
+                i = if end < n { end + 1u64 } else { n }
+                continue
+            }
+        }
+        out.push_byte(html.byte(i))
+        i += 1u64
+    }
+    let res = std.text.from_utf8_lossy(out.view_of())
+    res.replace("url(https://", "url(data:,")
+        .replace("url(http://", "url(data:,")
+        .replace("url(\"https://", "url(\"data:,")
+        .replace("url(\"http://", "url(\"data:,")
+        .replace("url('https://", "url('data:,")
+        .replace("url('http://", "url('data:,")
+        .replace("background=\"http", "data-blocked-bg=\"http")
+        .replace("background='http", "data-blocked-bg='http")
+}
+
+/// Parses the first line of pasted CSV into trimmed header column names (handles simple quotes).
+pub fn parse_csv_headers(csv: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = csv.lines()
+    let first = ""
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() { first = t; break }
+    }
+    if first.is_empty() { return out }
+    let cur = std.bytes.Bytes.new()
+    let in_q = false
+    for i in 0..first.len() {
+        let b = first.byte(i)
+        if b == '"' { in_q = !in_q }
+        else if b == ',' && !in_q {
+            let h = std.text.from_utf8_lossy(cur.view_of()).trim()
+            if !h.is_empty() { out.push(h) }
+            cur.clear()
+        } else { cur.push_byte(b) }
+    }
+    let last = std.text.from_utf8_lossy(cur.view_of()).trim()
+    if !last.is_empty() { out.push(last) }
+    out
+}
+
+/// Detects the default (email_col, name_col) from CSV headers.
+pub fn guess_csv_cols(headers: [str]) -> (str, str) {
+    let em = ""; let nm = ""
+    for i in 0..headers.len() {
+        let lo = std.text.ascii_lower_str(headers[i])
+        if em.is_empty() && (lo == "email" || lo == "email_address" || lo == "email address" || lo == "e-mail") {
+            em = headers[i].clone()
+        }
+        if nm.is_empty() && (lo == "name" || lo == "full_name" || lo == "full name") {
+            nm = headers[i].clone()
+        }
+    }
+    if em.is_empty() {
+        for i in 0..headers.len() {
+            if contains_ci(headers[i], "email") { em = headers[i].clone(); break }
+        }
+    }
+    (em, nm)
+}
+
+/// Returns true if `s` is a valid lowercase rule key (`^[a-z0-9][a-z0-9-]{0,62}$`).
+pub fn is_valid_rule_key(k: str) -> bool {
+    if k.is_empty() || k.len() > 63u64 { return false }
+    for i in 0..k.len() {
+        let b = k.byte(i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if i == 0u64 { if !alnum { return false } }
+        else if !alnum && b != '-' { return false }
+    }
+    true
+}
+
+/// Builds the canonical `/logs?...` URL matching current filter state.
+pub fn build_logs_url(s: State) -> str {
+    let parts: Vec<str> = []
+    if !s.logs_dir.is_empty() { parts.push("view=${url_encode(s.logs_dir)}") }
+    if !s.logs_status.is_empty() { parts.push("status=${url_encode(s.logs_status)}") }
+    if !s.logs_stream.is_empty() { parts.push("stream=${url_encode(s.logs_stream)}") }
+    if s.logs_range != "30d" && !s.logs_range.is_empty() { parts.push("range=${url_encode(s.logs_range)}") }
+    let q = s.logs_search.trim()
+    if q.len() >= 3u64 { parts.push("q=${url_encode(q)}") }
+    if s.logs_page > 1u64 { parts.push("page=${s.logs_page}") }
+    if parts.is_empty() { "/logs" } else { "/logs?${std.text.join(parts, "&")}" }
+}
+
+pub fn default_webhook_events() -> Vec<str> {
+    [
+        "email.sent", "email.delivered", "email.bounced", "email.complained",
+        "email.rejected", "email.rendering_failed", "email.delivery_delayed",
+    ]
+}
+
+pub fn all_webhook_events() -> [str; 11] {
+    [
+        "email.sent", "email.delivered", "email.bounced", "email.complained",
+        "email.rejected", "email.rendering_failed", "email.delivery_delayed",
+        "email.opened", "email.clicked", "contact.subscription_changed", "account.standing.changed",
+    ]
+}
+
+pub fn vec_has(xs: [str], want: str) -> bool {
+    for i in 0..xs.len() { if xs[i] == want { return true } }
+    false
+}

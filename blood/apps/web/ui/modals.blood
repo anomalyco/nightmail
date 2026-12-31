@@ -1,0 +1,632 @@
+/// Shell dialogs: CommandMenu, Sender score, Connect agent, Help, Secret, CSV export, and CRUD modals.
+namespace nm.ui
+
+priv fn draw_command_menu(s: State, mut v: web.View<Msg>) {
+    let items = build_commands(s)
+    v.div(class: "ui-dialog-backdrop") { v =>
+        v.div(class: "ui-dialog-scrim", decorative: true) { v => v.on_click(.CloseOverlays) }
+        v.div(class: "ui-dialog cmd-dialog", role: "dialog", label: "Command menu") { v =>
+            v.attr("aria-modal", "true")
+            v.div(class: "cmd-field") { v =>
+                ic(mut v, "search", "sm")
+                v.field("cmd-input", "Search commands", s.cmd_query, kind: .Search, class: "cmd-input", placeholder: "Search pages and actions…") { move q => .CmdQuery(move q) }
+                kbd(mut v, "Esc")
+            }
+            v.div(class: "cmd-list", role: "listbox") { v =>
+                if items.is_empty() {
+                    v.p(class: "muted") { v => v.attr("style", "padding:16px;text-align:center"); v.text("No matching pages or actions.") }
+                } else {
+                    for i in 0..items.len() {
+                        let it = items[i]
+                        let sel = i == s.cmd_idx
+                        let href = it.href.clone()
+                        let act = it.action.clone()
+                        let lbl = it.label.clone()
+                        let icn = it.icon.clone()
+                        let hint = it.hint.clone()
+                        if act == "native" {
+                            v.link(href, class: "cmd-item") { v =>
+                                v.attr("data-native", "")
+                                v.aria(.Selected(sel))
+                                ic(mut v, icn, "sm")
+                                v.span { v => v.text(lbl) }
+                                v.span(class: "faint") { v => ic(mut v, "arrow-up-right", "xs") }
+                            }
+                        } else {
+                            let msg: Msg = if act == "score" { .OpenModal(.Score) }
+                                else if act == "agent" { .OpenModal(.ConnectAgent) }
+                                else if act == "privacy" { .TogglePrivacy }
+                                else { .Go(href) }
+                            let cik = "ci-${i}"
+                            v.el("button", key: cik, class: "cmd-item", role: "option") { v =>
+                                v.attr("type", "button")
+                                v.aria(.Selected(sel))
+                                v.on_click(msg.clone())
+                                ic(mut v, icn, "sm")
+                                v.span { v => v.text(lbl) }
+                                if !hint.is_empty() { kbd(mut v, hint) } else { v.span { _v => } }
+                            }
+                        }
+                    }
+                }
+            }
+            v.div(class: "cmd-foot") { v =>
+                v.span { v => v.text("↑↓ Move") }
+                v.span { v => v.text("↵ Open") }
+                v.span { v => v.text("Esc Close") }
+            }
+        }
+    }
+}
+
+priv fn draw_score_modal(s: State, mut v: web.View<Msg>) {
+    dialog(mut v, "Sender score", true, false,
+        { v =>
+            let sc = s.score
+            if sc.score is .Some(val) {
+                let tone = status_tone(sc.grade)
+                v.div(class: "score-hero") { v =>
+                    v.span(class: "score-hero__num tnum") { v => v.text(fmt_f1(val)) }
+                    badge(mut v, "Grade ${sc.grade}", tone)
+                    if !sc.next_grade.is_empty() {
+                        v.span(class: "muted") { v => v.text("Next: ${sc.next_grade} at ${sc.next_at}") }
+                    }
+                }
+                v.div(class: "cluster muted") { v =>
+                    v.span { v => v.text("${fmt_u64(sc.last_30d)} emails in 30 days") }
+                    v.span { v => v.text("·") }
+                    if sc.unlimited {
+                        v.span { v => v.text("No daily cap (${fmt_u64(sc.per_minute)}/min)") }
+                    } else if sc.daily_limit is .Some(dl) {
+                        v.span { v => v.text("${fmt_u64(dl)}/day limit") }
+                    }
+                }
+            } else {
+                alert_box(mut v, "info", "Calibrating", "Send ${fmt_u64(sc.needed)} emails to receive your first sender grade.")
+            }
+            for i in 0..sc.standing_reasons.len() {
+                alert_box(mut v, status_tone(sc.standing_step), "Standing: ${fmt_label(sc.standing_step)}", sc.standing_reasons[i])
+            }
+            if !sc.factors.is_empty() {
+                v.div(class: "stack stack--xs") { v =>
+                    v.p(class: "ui-section-header__title ui-section-header__title--muted") { v => v.text("Factors") }
+                    for i in 0..sc.factors.len() {
+                        let f = sc.factors[i]
+                        v.div(class: "score-factor") { v =>
+                            v.span { v => v.text(f.label) }
+                            if f.score is .Some(fs) {
+                                let p = (fs + 0.5).to_u64()
+                                let tone = if p >= 80u64 { "ok" } else if p >= 60u64 { "warn" } else { "danger" }
+                                meter(mut v, p, 100u64, tone)
+                                v.span(class: "right tnum") { v => v.text(fmt_f1(fs)) }
+                            } else {
+                                meter(mut v, 0u64, 100u64, "")
+                                v.span(class: "right faint") { v => v.text("Neutral") }
+                            }
+                            v.span(class: "right faint tnum") { v => v.text("${f.weight}%") }
+                        }
+                    }
+                }
+            }
+        },
+        { v => btn(mut v, "sc-close", "Close", .CloseOverlays) }
+    )
+}
+
+pub fn modal_err(s: State, mut v: web.View<Msg>) {
+    if !s.draft.error.is_empty() {
+        alert_box(mut v, "danger", s.draft.error)
+    }
+}
+
+pub fn modal_foot(s: State, mut v: web.View<Msg>, submit_label: str) {
+    btn(mut v, "m-cancel", "Cancel", .CloseOverlays)
+    btn(mut v, "m-ok", if s.draft.busy { "Saving…" } else { submit_label }, .SubmitModal, "ui-btn--primary", s.draft.busy)
+}
+
+pub fn draw_modal(s: State, mut v: web.View<Msg>) {
+    match s.modal {
+        .None => {},
+        .Command => draw_command_menu(s, mut v),
+        .Score => draw_score_modal(s, mut v),
+        .ConnectAgent => {
+            let origin = if s.me.origin.is_empty() { "https://nightmail.dev" } else { s.me.origin.clone() }
+            let mcp_url = "${origin}/mcp"
+            let snippet = "Connect Nightmail's MCP server at ${mcp_url} and sign in, or run with an API key from /api-keys."
+            dialog(mut v, "Connect your agent", false, false,
+                { v =>
+                    v.p(class: "muted") { v => v.text("Add Nightmail's MCP endpoint to OpenCode or any MCP client.") }
+                    v.div(class: "ui-field") { v =>
+                        v.span(class: "ui-field__label") { v => v.text("MCP URL") }
+                        code_copy(mut v, mcp_url)
+                    }
+                    v.div(class: "ui-field") { v =>
+                        v.span(class: "ui-field__label") { v => v.text("Prompt") }
+                        code_copy(mut v, snippet)
+                    }
+                },
+                { v =>
+                    btn_link(mut v, "/connect", "Approve device code")
+                    btn(mut v, "ca-close", "Done", .CloseOverlays, "ui-btn--primary")
+                }
+            )
+        },
+        .Help => {
+            dialog(mut v, "Help", false, false,
+                { v =>
+                    v.p(class: "muted") { v =>
+                        v.text("Browse the docs, email ")
+                        v.link("mailto:support@nightmail.dev", class: "link-u") { v => v.text("support@nightmail.dev") }
+                        v.text(", or send a note to the team below. Replies go to your account email.")
+                    }
+                    if s.qa.help_sent {
+                        alert_box(mut v, "ok", "Message sent", "Thanks — our team received your note and will reply by email if it needs an answer.")
+                    } else {
+                        modal_err(s, mut v)
+                        field_input(mut v, "h-msg", "Message or feedback", s.draft.d, "What happened, or what are you trying to do?", .Area,
+                            "Include a request ID (req_…) if a call failed. Keys and tokens are stripped automatically.") { move x => .DraftD(move x) }
+                    }
+                },
+                { v =>
+                    btn_link(mut v, "/docs", "Open docs", "", true)
+                    if s.qa.help_sent {
+                        btn(mut v, "h-close", "Done", .CloseOverlays, "ui-btn--primary")
+                    } else {
+                        btn(mut v, "h-close", "Close", .CloseOverlays)
+                        btn(mut v, "h-send", if s.draft.busy { "Sending…" } else { "Send note" }, .Qa(.SubmitFeedback), "ui-btn--primary", s.draft.busy)
+                    }
+                }
+            )
+        },
+        .Secret(sb) => {
+            dialog(mut v, sb.title, false, false,
+                { v =>
+                    v.p(class: "muted") { v => v.text(sb.note) }
+                    code_copy(mut v, sb.secret)
+                    if !sb.extra_label.is_empty() {
+                        v.div(class: "ui-field") { v =>
+                            v.span(class: "ui-field__label") { v => v.text(sb.extra_label) }
+                            code_copy(mut v, sb.extra_value)
+                        }
+                    }
+                },
+                { v => btn(mut v, "sec-done", "Done", .CloseOverlays, "ui-btn--primary") }
+            )
+        },
+        .ExportCsv => {
+            let csv = "id,direction,at,status,from,to,subject\n"
+            for i in 0..s.logs.len() {
+                let r = s.logs[i]
+                csv.push("${csv_cell(r.id)},${csv_cell(r.direction)},${csv_cell(r.at)},${csv_cell(r.status)},${csv_cell(r.from_addr)},${csv_cell(r.to_first)},${csv_cell(r.subject)}\n")
+            }
+            dialog(mut v, "Export visible logs (CSV)", true, false,
+                { v =>
+                    v.pre(class: "ui-pre") { v => v.attr("style", "max-height:280px"); v.text(csv) }
+                    v.p(class: "ui-field__hint") { v => v.text("Copy the CSV above to save it locally.") }
+                },
+                { v =>
+                    copy_btn(mut v, csv, "Copy CSV", false)
+                    btn(mut v, "exp-close", "Close", .CloseOverlays)
+                }
+            )
+        },
+        .AddDomain => {
+            dialog(mut v, "Add domain", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "d-name", "Domain", s.draft.a, "mail.example.com", .Text, "A subdomain keeps your root domain's reputation separate.") { move x => .DraftA(move x) }
+                },
+                { v => modal_foot(s, mut v, "Add domain") }
+            )
+        },
+        .CreateKey(kind) => draw_create_key_modal(s, kind, mut v),
+        .CreateSender => {
+            dialog(mut v, "Create sender", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "sn-name", "Name", s.draft.a, "Acme Corp", .Text, "") { move x => .DraftA(move x) }
+                    field_input(mut v, "sn-ref", "Client reference", s.draft.b, "cust_123", .Text, "Optional unique ID in your system.") { move x => .DraftB(move x) }
+                    field_input(mut v, "sn-lim", "Daily limit", s.draft.c, "1000", .Number, "Required. Whole number of recipients per rolling 24h (0 or more).") { move x => .DraftC(move x) }
+                    field_input(mut v, "sn-dom", "Domains", s.draft.d, "mail.example.com", .Text, "Comma-separated workspace domains.") { move x => .DraftD(move x) }
+                    if s.qa.sender_force_needed {
+                        check_row(mut v, "sn-force", "Move domain anyway (pending mail may be canceled or rejected, and campaigns may fail)", s.qa.sender_force) { b => .Qa(.SenderForce(b)) }
+                    }
+                },
+                { v => modal_foot(s, mut v, "Create sender") }
+            )
+        },
+        .EditSender(_) => {
+            dialog(mut v, "Edit sender", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "es-name", "Name", s.draft.a, "", .Text, "") { move x => .DraftA(move x) }
+                    field_input(mut v, "es-ref", "Client reference", s.draft.b, "cust_123", .Text, "Optional unique ID in your system.") { move x => .DraftB(move x) }
+                    field_input(mut v, "es-lim", "Daily limit", s.draft.c, "1000", .Number, "Required whole number, 0 or more.") { move x => .DraftC(move x) }
+                    field_input(mut v, "es-dom", "Domains", s.draft.d, "mail.example.com", .Text, "Comma-separated workspace domains.") { move x => .DraftD(move x) }
+                    if s.qa.sender_force_needed {
+                        check_row(mut v, "es-force", "Move domain anyway (pending mail may be canceled or rejected, and campaigns may fail)", s.qa.sender_force) { b => .Qa(.SenderForce(b)) }
+                    }
+                },
+                { v => modal_foot(s, mut v, "Save") }
+            )
+        },
+        .CreateAddress => {
+            dialog(mut v, "Add address", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "ad-a", "Address", s.draft.a, "support@example.com", .Email, "") { move x => .DraftA(move x) }
+                    field_input(mut v, "ad-b", "Display name", s.draft.b, "Support", .Text, "") { move x => .DraftB(move x) }
+                },
+                { v => modal_foot(s, mut v, "Add address") }
+            )
+        },
+        .CreateInbox => {
+            dialog(mut v, "Create inbox", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "ib-a", "Name", s.draft.a, "CI sign-up", .Text, "") { move x => .DraftA(move x) }
+                    v.div(class: "ui-field") { v =>
+                        v.span(class: "ui-field__label") { v => v.text("Type") }
+                        select_box(mut v, "ib-b", "Inbox type", s.draft.b,
+                            [("ephemeral", "Ephemeral"), ("persistent", "Persistent"), ("sandbox", "Sandbox")], "") { x => .DraftB(x.clone()) }
+                    }
+                },
+                { v => modal_foot(s, mut v, "Create inbox") }
+            )
+        },
+        .CreateRoute => {
+            dialog(mut v, "Add route", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "rt-a", "Match", s.draft.a, "noreply@example.com", .Text, "") { move x => .DraftA(move x) }
+                    v.div(class: "ui-field") { v =>
+                        v.span(class: "ui-field__label") { v => v.text("Action") }
+                        seg_tabs(mut v, "Route action", s.qa.route_mode, [("dest", "Deliver to"), ("store", "Keep stored"), ("drop", "Drop")]) { m => .Qa(.RouteMode(m.clone())) }
+                    }
+                    if s.qa.route_mode == "dest" {
+                        let dopts: Vec<(str, str)> = []
+                        for i in 0..s.addresses.len() {
+                            let a = s.addresses[i]
+                            let lbl = if a.display_name.is_empty() { a.address.clone() } else { "${a.display_name} (${a.address})" }
+                            dopts.push((a.id.clone(), lbl))
+                        }
+                        for i in 0..s.inbound_webhooks.len() {
+                            let wh = s.inbound_webhooks[i]
+                            let lbl = if !wh.description.is_empty() { "${wh.description} (webhook)" } else { "${wh.url}" }
+                            dopts.push((wh.id.clone(), lbl))
+                        }
+                        for i in 0..s.endpoints.len() {
+                            let ep = s.endpoints[i]
+                            if ep.etype == "forward" { dopts.push((ep.id.clone(), "${ep.name} (forward)")) }
+                        }
+                        if !dopts.is_empty() {
+                            v.div(class: "ui-field") { v =>
+                                v.span(class: "ui-field__label") { v => v.text("Destinations") }
+                                v.div(class: "stack stack--xs") { v =>
+                                    v.attr("style", "max-height:160px;overflow-y:auto")
+                                    for i in 0..dopts.len() {
+                                        let (did, dlbl) = dopts[i]
+                                        let on = vec_has(s.qa.route_picks, did)
+                                        let dk = "rtp-${i}"
+                                        check_row(mut v, dk, dlbl, on) { _b => .Qa(.RouteTogglePick(did.clone())) }
+                                    }
+                                }
+                            }
+                        }
+                        field_input(mut v, "rt-b", "Target", s.draft.b, "inbox:support, forward:founders", .Text,
+                            "Optional comma-separated refs: inbox:<key>, webhook:<key>, forward:<name>, or IDs (or drop).") { move x => .DraftB(move x) }
+                    }
+                    field_input(mut v, "rt-c", "Note", s.draft.c, "", .Text, "") { move x => .DraftC(move x) }
+                },
+                { v => modal_foot(s, mut v, "Add route") }
+            )
+        },
+        .CreateEndpoint => {
+            dialog(mut v, "Add webhook destination", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "ep-a", "Name", s.draft.a, "crm", .Text, "Lowercase letters, digits, hyphens.") { move x => .DraftA(move x) }
+                    field_input(mut v, "ep-b", "URL", s.draft.b, "https://hooks.example.com/mail", .Url, "") { move x => .DraftB(move x) }
+                },
+                { v => modal_foot(s, mut v, "Add destination") }
+            )
+        },
+        .CreateContact => {
+            dialog(mut v, "Add contact", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "ct-a", "Email", s.draft.a, "alex@example.com", .Email, "") { move x => .DraftA(move x) }
+                    field_input(mut v, "ct-b", "Name", s.draft.b, "Alex Rivera", .Text, "") { move x => .DraftB(move x) }
+                    if !s.lists.is_empty() {
+                        let lopts: Vec<(str, str)> = [("", "No list")]
+                        for i in 0..s.lists.len() { lopts.push((s.lists[i].id.clone(), s.lists[i].name.clone())) }
+                        v.div(class: "ui-field") { v =>
+                            v.span(class: "ui-field__label") { v => v.text("List (optional)") }
+                            select_box(mut v, "ct-c", "List", s.draft.c, lopts, "") { x => .DraftC(x.clone()) }
+                        }
+                    }
+                },
+                { v => modal_foot(s, mut v, "Add contact") }
+            )
+        },
+        .ImportCsv => {
+            dialog(mut v, "Import contacts (CSV)", true, false,
+                { v =>
+                    modal_err(s, mut v)
+                    if !s.lists.is_empty() {
+                        let lopts: Vec<(str, str)> = [("", "No list (audience only)")]
+                        for i in 0..s.lists.len() { lopts.push((s.lists[i].id.clone(), s.lists[i].name.clone())) }
+                        v.div(class: "ui-field") { v =>
+                            v.span(class: "ui-field__label") { v => v.text("Add to list (optional)") }
+                            select_box(mut v, "csv-list", "List", s.draft.c, lopts, "") { x => .DraftC(x.clone()) }
+                        }
+                    }
+                    field_input(mut v, "csv-d", "CSV content", s.draft.d, "email,name\nalex@example.com,Alex", .Area,
+                        "Paste CSV with a header row.") { move x => .Qa(.CsvChanged(move x)) }
+                    if !s.qa.csv_headers.is_empty() {
+                        let eopts: Vec<(str, str)> = [("", "Select column…")]
+                        let nopts: Vec<(str, str)> = [("", "None")]
+                        for i in 0..s.qa.csv_headers.len() {
+                            let h = s.qa.csv_headers[i].clone()
+                            eopts.push((h.clone(), h.clone())); nopts.push((h.clone(), h))
+                        }
+                        v.div(class: "grid-2") { v =>
+                            v.div(class: "ui-field") { v =>
+                                v.span(class: "ui-field__label") { v => v.text("Email column") }
+                                select_box(mut v, "csv-em", "Email column", s.qa.csv_email_col, eopts, "") { x => .Qa(.CsvEmailCol(x.clone())) }
+                            }
+                            v.div(class: "ui-field") { v =>
+                                v.span(class: "ui-field__label") { v => v.text("Name column") }
+                                select_box(mut v, "csv-nm", "Name column", s.qa.csv_name_col, nopts, "") { x => .Qa(.CsvNameCol(x.clone())) }
+                            }
+                        }
+                    }
+                    if !s.draft.import_summary.is_empty() {
+                        alert_box(mut v, if s.draft.import_id.is_empty() { "warn" } else { "ok" }, s.draft.import_summary)
+                    }
+                    if !s.draft.import_id.is_empty() {
+                        field_input(mut v, "csv-ev", "Consent evidence (optional)", s.qa.csv_consent_ev, "Opted in at checkout", .Text,
+                            "Fill to mark unknown contacts as subscribed; leave blank to import without consent.") { move x => .Qa(.CsvConsentEv(move x)) }
+                    }
+                },
+                { v =>
+                    btn(mut v, "csv-cancel", "Cancel", .CloseOverlays)
+                    if s.draft.import_id.is_empty() {
+                        btn(mut v, "csv-prev", if s.draft.busy { "Checking…" } else { "Preview import" }, .SubmitModal, "ui-btn--primary", s.draft.busy)
+                    } else {
+                        btn(mut v, "csv-go", if s.draft.busy { "Importing…" } else { "Confirm import" }, .CommitCsvImport, "ui-btn--primary", s.draft.busy)
+                    }
+                }
+            )
+        },
+        .CreateList => {
+            dialog(mut v, "Create list", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "ls-a", "Name", s.draft.a, "Customers", .Text, "") { move x => .DraftA(move x) }
+                    field_input(mut v, "ls-b", "Description", s.draft.b, "", .Text, "") { move x => .DraftB(move x) }
+                },
+                { v => modal_foot(s, mut v, "Create list") }
+            )
+        },
+        .CreateSegment => {
+            dialog(mut v, "Create segment", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "sg-a", "Name", s.draft.a, "Example domain", .Text, "") { move x => .DraftA(move x) }
+                    v.div(class: "grid-2") { v =>
+                        v.div(class: "ui-field") { v =>
+                            v.span(class: "ui-field__label") { v => v.text("Field") }
+                            select_box(mut v, "sg-b", "Field", if s.draft.b.is_empty() { "email" } else { s.draft.b }, [
+                                ("email", "email"), ("firstName", "firstName"), ("plan", "plan"), ("country", "country"),
+                            ], "") { x => .DraftB(x.clone()) }
+                        }
+                        v.div(class: "ui-field") { v =>
+                            v.span(class: "ui-field__label") { v => v.text("Operator") }
+                            select_box(mut v, "sg-e", "Operator", if s.draft.e.is_empty() { "contains" } else { s.draft.e }, [
+                                ("contains", "contains"), ("eq", "equals"), ("neq", "not equals"),
+                            ], "") { x => .DraftE(x.clone()) }
+                        }
+                    }
+                    field_input(mut v, "sg-c", "Value", s.draft.c, "@example.com", .Text, "") { move x => .DraftC(move x) }
+                },
+                { v => modal_foot(s, mut v, "Create segment") }
+            )
+        },
+        .CreateTopic => {
+            dialog(mut v, "Create topic", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "tp-a", "Name", s.draft.a, "Product updates", .Text, "") { move x => .DraftA(move x) }
+                    field_input(mut v, "tp-b", "Description", s.draft.b, "", .Text, "") { move x => .DraftB(move x) }
+                    check_row(mut v, "tp-def", "Everyone subscribed gets it until they opt out (uncheck for opt-in only)", s.draft.flag1) { b => .DraftFlag1(b) }
+                },
+                { v => modal_foot(s, mut v, "Create topic") }
+            )
+        },
+        .AddSuppression => {
+            dialog(mut v, "Add suppressions", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "sp-a", "Email addresses", s.draft.a, "one@example.com, two@example.com", .Area, "Comma-separated. Suppressed addresses never receive mail.") { move x => .DraftA(move x) }
+                },
+                { v => modal_foot(s, mut v, "Suppress") }
+            )
+        },
+        .CreateTemplate => {
+            dialog(mut v, "Create template", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "tm-a", "Name", s.draft.a, "Monthly digest", .Text, "") { move x => .DraftA(move x) }
+                    field_input(mut v, "tm-b", "Description", s.draft.b, "", .Text, "") { move x => .DraftB(move x) }
+                },
+                { v => modal_foot(s, mut v, "Create template") }
+            )
+        },
+        .CreateNewsletter => {
+            dialog(mut v, "Create newsletter", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "nl-a", "Name", s.draft.a, "Release notes", .Text, "") { move x => .DraftA(move x) }
+                    field_input(mut v, "nl-b", "From address", s.draft.b, "news@example.com", .Email, "") { move x => .DraftB(move x) }
+                    field_input(mut v, "nl-c", "From name (optional)", s.draft.c, "Northwind", .Text, "") { move x => .DraftC(move x) }
+                },
+                { v => modal_foot(s, mut v, "Create newsletter") }
+            )
+        },
+        .InviteMember => {
+            dialog(mut v, "Invite member", false, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "im-a", "Email", s.draft.a, "teammate@example.com", .Email, "") { move x => .DraftA(move x) }
+                    v.div(class: "ui-field") { v =>
+                        v.span(class: "ui-field__label") { v => v.text("Role") }
+                        select_box(mut v, "im-b", "Role", s.draft.b,
+                            [("member", "Member"), ("admin", "Admin"), ("owner", "Owner")], "") { x => .DraftB(x.clone()) }
+                    }
+                },
+                { v => modal_foot(s, mut v, "Create invite") }
+            )
+        },
+        .CreateWebhook => {
+            dialog(mut v, "Add webhook", true, false,
+                { v =>
+                    modal_err(s, mut v)
+                    field_input(mut v, "wh-a", "Endpoint URL", s.draft.a, "https://example.com/webhooks/nightmail", .Url, "") { move x => .DraftA(move x) }
+                    field_input(mut v, "wh-b", "Description", s.draft.b, "Delivery events", .Text, "") { move x => .DraftB(move x) }
+                    draw_wh_events_picker(s, mut v)
+                },
+                { v => modal_foot(s, mut v, "Add webhook") }
+            )
+        },
+        .ConfirmDelete(kind, _id, lbl) => {
+            let is_revoke = kind == "api-key" || kind == "agent-token" || kind == "app-password" || kind == "invitation"
+            let verb = if is_revoke { "Revoke" }
+                else if kind == "cancel-email" { "Cancel send" }
+                else if kind == "flow-pause" { "Pause" }
+                else if kind == "member" { "Remove" }
+                else if kind == "inb-webhook-rotate" { "Rotate secret" }
+                else if kind == "inb-webhook-detach" { "Detach & delete" }
+                else { "Delete" }
+            let title = if kind == "cancel-email" { "Cancel scheduled email?" }
+                else if kind == "inb-webhook-rotate" { "Rotate signing secret?" }
+                else { "${verb} ${lbl}?" }
+            let desc = if kind == "domain" { "Sending from this domain stops immediately and its verification is removed. This cannot be undone." }
+                else if kind == "sender" { "Its assigned domains are unassigned and its sender-scoped API keys are revoked. This cannot be undone." }
+                else if kind == "cancel-email" { "“${lbl}” will not be sent. This cannot be undone." }
+                else if kind == "flow-pause" { "Nobody new starts it and no step runs until a new review is confirmed." }
+                else if kind == "member" { "${lbl} loses access to this workspace immediately." }
+                else if kind == "rule" { "This rule stops running on attached addresses and is removed from the active config." }
+                else if kind == "campaign" { "This draft campaign will be permanently deleted." }
+                else if kind == "inb-webhook-rotate" { "The current signing secret stops verifying new deliveries once rotated." }
+                else if kind == "inb-webhook-detach" { "Removes this webhook from any routes that deliver to it, then deletes it." }
+                else if kind == "invitation" { "The invitation link stops working immediately." }
+                else if is_revoke { "Anything using this credential stops working immediately, and queued mail it submitted is not sent." }
+                else { "This cannot be undone." }
+            dialog(mut v, title, false, true,
+                { v => v.p(class: "muted") { v => v.text(desc) } },
+                { v =>
+                    btn(mut v, "cd-no", "Cancel", .CloseOverlays)
+                    btn(mut v, "cd-yes", verb, .ConfirmDelete, "ui-btn--danger")
+                }
+            )
+        },
+        .Qa(qm) => draw_qa_modal(s, qm, mut v),
+    }
+}
+
+priv fn draw_create_key_modal(s: State, kind: str, mut v: web.View<Msg>) {
+    let is_snd = kind.starts_with("sender:")
+    let snd_name = "sender"
+    if is_snd {
+        let sid = kind[7u64..kind.len()].clone()
+        for i in 0..s.senders.len() { if s.senders[i].id == sid { snd_name = s.senders[i].name.clone(); break } }
+    }
+    let title = if kind == "app" { "Create app password" }
+        else if kind == "smtp" { "Create SMTP login" }
+        else if is_snd { "Create key for ${snd_name}" }
+        else { "Create API key" }
+    let app_opts = if kind == "app" { eligible_app_pw_mailboxes(s) } else { [] }
+    let app_empty = kind == "app" && app_opts.is_empty()
+    dialog(mut v, title, false, false,
+        { v =>
+            modal_err(s, mut v)
+            field_input(mut v, "ck-name", "Name", s.draft.a,
+                if kind == "app" { "Apple Mail" } else if kind == "smtp" { "App SMTP" } else { "Production" },
+                .Text, "") { move x => .DraftA(move x) }
+            if kind == "app" {
+                v.div(class: "ui-field") { v =>
+                    v.span(class: "ui-field__label") { v => v.text("Address or persistent inbox") }
+                    if app_opts.is_empty() {
+                        v.p(class: "ui-field__hint") { v => v.text("No permanent receiving addresses or persistent inboxes yet. Expiring and sandbox inboxes cannot use app passwords.") }
+                    } else {
+                        let cur = if s.draft.c.is_empty() { app_opts[0].0.clone() } else { s.draft.c.clone() }
+                        select_box(mut v, "ck-inb", "Inbox", cur, app_opts, "") { x => .DraftC(x.clone()) }
+                    }
+                }
+                v.div(class: "cluster cluster--md") { v =>
+                    check_row(mut v, "ck-imap", "IMAP (read)", s.draft.flag1) { b => .DraftFlag1(b) }
+                    check_row(mut v, "ck-smtp", "SMTP (send)", s.draft.flag2) { b => .DraftFlag2(b) }
+                }
+            } else if is_snd {
+                v.p(class: "muted") { v => v.text("It only sends, as this sender and from its domains.") }
+            } else {
+                if kind == "api" {
+                    v.div(class: "ui-field") { v =>
+                        v.span(class: "ui-field__label") { v => v.text("Scope") }
+                        select_box(mut v, "ck-sc", "Scope", s.qa.key_scope_mode, [
+                            ("workspace", "Workspace"), ("addresses", "Receiving addresses"), ("inbox", "One agent inbox"),
+                        ], "") { x => .Qa(.KeyScopeMode(x.clone())) }
+                    }
+                }
+                if kind == "api" && s.qa.key_scope_mode == "addresses" {
+                    let aopts: Vec<(str, str)> = [("", "All receiving addresses")]
+                    for i in 0..s.addresses.len() { if s.addresses[i].kind == "address" { aopts.push((s.addresses[i].id.clone(), s.addresses[i].address.clone())) } }
+                    v.div(class: "ui-field") { v =>
+                        v.span(class: "ui-field__label") { v => v.text("Address") }
+                        select_box(mut v, "ck-ad", "Address", s.draft.c, aopts, "") { x => .DraftC(x.clone()) }
+                    }
+                    v.div(class: "ui-field") { v =>
+                        v.span(class: "ui-field__label") { v => v.text("Mail access") }
+                        select_box(mut v, "ck-mp", "Mail access", if s.draft.perm == "read" { "read" } else { "read_send" }, [
+                            ("read", "Read only"), ("read_send", "Read and reply"),
+                        ], "") { x => .DraftPerm(x.clone()) }
+                    }
+                } else if kind == "api" && s.qa.key_scope_mode == "inbox" {
+                    let iopts: Vec<(str, str)> = []
+                    for i in 0..s.inboxes.len() { iopts.push((s.inboxes[i].id.clone(), s.inboxes[i].address.clone())) }
+                    v.div(class: "ui-field") { v =>
+                        v.span(class: "ui-field__label") { v => v.text("Inbox") }
+                        if iopts.is_empty() { v.p(class: "ui-field__hint") { v => v.text("No agent inboxes yet.") } }
+                        else {
+                            let cur = if s.draft.c.is_empty() { iopts[0].0.clone() } else { s.draft.c.clone() }
+                            select_box(mut v, "ck-ib", "Inbox", cur, iopts, "") { x => .DraftC(x.clone()) }
+                        }
+                    }
+                    v.div(class: "ui-field") { v =>
+                        v.span(class: "ui-field__label") { v => v.text("Mail access") }
+                        select_box(mut v, "ck-mp2", "Mail access", if s.draft.perm == "read" { "read" } else { "read_send" }, [
+                            ("read", "Read only"), ("read_send", "Read and reply"),
+                        ], "") { x => .DraftPerm(x.clone()) }
+                    }
+                } else {
+                    if kind != "smtp" {
+                        v.div(class: "ui-field") { v =>
+                            v.span(class: "ui-field__label") { v => v.text("Permissions") }
+                            select_box(mut v, "ck-perm", "Permissions", s.draft.perm, [
+                                ("send", "Send only"), ("read", "Read only"),
+                                ("read_send", "Read and send"), ("manage", "Full access"),
+                            ], "") { x => .DraftPerm(x.clone()) }
+                        }
+                    }
+                    field_input(mut v, "ck-dom", "Domains (optional)", s.draft.b, "mail.example.com", .Text,
+                        "Leave blank for all domains, or list comma-separated.") { move x => .DraftB(move x) }
+                }
+            }
+        },
+        { v =>
+            btn(mut v, "ck-no", "Cancel", .CloseOverlays)
+            btn(mut v, "ck-yes", if s.draft.busy { "Saving…" } else { "Create" }, .SubmitModal, "ui-btn--primary", s.draft.busy || app_empty)
+        }
+    )
+}

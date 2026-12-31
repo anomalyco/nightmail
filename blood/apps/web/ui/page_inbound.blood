@@ -1,0 +1,446 @@
+/// Wave 2: Inbound / Mail routing (Addresses, Inboxes, Rules, Destinations, Routes + detail views).
+namespace nm.ui
+
+priv fn standalone_inbound_webhooks(s: State) -> Vec<Webhook> {
+    let out: Vec<Webhook> = []
+    for i in 0..s.inbound_webhooks.len() {
+        let wh = s.inbound_webhooks[i]
+        let dup = false
+        for j in 0..s.endpoints.len() {
+            if s.endpoints[j].id == wh.id || (!wh.name.is_empty() && s.endpoints[j].name == wh.name) { dup = true; break }
+        }
+        if !dup { out.push(wh.clone()) }
+    }
+    out
+}
+
+priv fn resolve_route_target(s: State, r: MailRoute) -> str {
+    if r.to == "drop" { return "drop" }
+    if !r.to.is_empty() { return r.to.clone() }
+    if r.to_list.is_empty() { return "Keep stored" }
+    let parts: Vec<str> = []
+    for i in 0..r.to_list.len() {
+        let id = r.to_list[i]
+        let lbl = id.clone()
+        let hit = false
+        for j in 0..s.addresses.len() {
+            if s.addresses[j].id == id {
+                lbl = if !s.addresses[j].display_name.is_empty() { s.addresses[j].display_name.clone() } else { s.addresses[j].address.clone() }
+                hit = true; break
+            }
+        }
+        if !hit {
+            for j in 0..s.inbound_webhooks.len() {
+                if s.inbound_webhooks[j].id == id {
+                    lbl = if !s.inbound_webhooks[j].description.is_empty() { s.inbound_webhooks[j].description.clone() }
+                        else if !s.inbound_webhooks[j].name.is_empty() { s.inbound_webhooks[j].name.clone() }
+                        else { s.inbound_webhooks[j].url.clone() }
+                    hit = true; break
+                }
+            }
+        }
+        if !hit {
+            for j in 0..s.endpoints.len() {
+                if s.endpoints[j].id == id { lbl = s.endpoints[j].name.clone(); break }
+            }
+        }
+        parts.push(lbl)
+    }
+    std.text.join(parts, ", ")
+}
+
+pub fn draw_receiving(s: State, tab: str, mut v: web.View<Msg>) {
+    let title = if tab == "inboxes" { "Inboxes" }
+        else if tab == "rules" { "Rules" }
+        else if tab == "destinations" { "Destinations" }
+        else if tab == "threads" { "Threads" }
+        else if tab == "routes" { "Routes" }
+        else if tab == "trace" { "Trace" }
+        else { "Mail routing" }
+    page_header(mut v, title) { v =>
+        if tab == "inboxes" { btn(mut v, "add-inb", "Create inbox", .OpenModal(.CreateInbox), "ui-btn--primary") }
+        else if tab == "destinations" {
+            btn(mut v, "add-iwh", "Add inbound webhook", .OpenModal(.Qa(.CreateInboundWebhook)))
+            btn(mut v, "add-ep", "Add destination", .OpenModal(.CreateEndpoint), "ui-btn--primary")
+        }
+        else if tab == "routes" { btn(mut v, "add-rt", "Add route", .OpenModal(.CreateRoute), "ui-btn--primary") }
+        else if tab == "rules" { btn_link(mut v, "/receiving/rules/new", "New rule", "ui-btn--primary") }
+        else if tab != "threads" && tab != "trace" { btn(mut v, "add-addr", "Add address", .OpenModal(.CreateAddress), "ui-btn--primary") }
+    }
+
+    v.div(class: "split-nav") { v =>
+        v.nav(class: "subnav", label: "Mail routing sections") { v =>
+            sub_link(mut v, "/receiving", "Addresses", tab == "addresses" || tab.is_empty(), s.addresses.len())
+            sub_link(mut v, "/receiving?tab=inboxes", "Inboxes", tab == "inboxes", s.inboxes.len())
+            sub_link(mut v, "/receiving?tab=rules", "Rules", tab == "rules", s.rules.len())
+            sub_link(mut v, "/receiving?tab=destinations", "Destinations", tab == "destinations", s.endpoints.len() + standalone_inbound_webhooks(s).len())
+            sub_link(mut v, "/receiving?tab=threads", "Threads", tab == "threads", s.w3.threads.len())
+            sub_link(mut v, "/receiving?tab=routes", "Routes", tab == "routes", s.mail_routes.len())
+            sub_link(mut v, "/receiving?tab=trace", "Trace", tab == "trace", 0u64)
+        }
+        let rck = "rct-${tab}"
+        v.div(key: rck, class: "stack") { v =>
+            if s.inbound_st is .Loading && s.addresses.is_empty() && s.rules.is_empty() {
+                table_skeleton(mut v, [("Address", ""), ("Threads", "100px"), ("Unread", "100px"), ("Last message", "140px"), ("", "44px")], 5u64, true)
+            } else if tab == "inboxes" { draw_inboxes_tab(s, mut v) }
+            else if tab == "rules" { draw_rules_tab(s, mut v) }
+            else if tab == "destinations" { draw_destinations_tab(s, mut v) }
+            else if tab == "threads" { draw_threads_tab(s, mut v) }
+            else if tab == "trace" { draw_trace_tab(s, mut v) }
+            else if tab == "routes" { draw_routes_tab(s, mut v) }
+            else { draw_addresses_tab(s, mut v) }
+        }
+    }
+}
+
+pub fn sub_link(mut v: web.View<Msg>, href: str, label: str, active: bool, count: u64) {
+    v.link(href, class: "subnav__item") { v =>
+        if active { v.aria(.Current("page")) }
+        v.span { v => v.text(label) }
+        if count > 0u64 { v.span(class: "faint tnum") { v => v.text("${count}") } }
+    }
+}
+
+priv fn draw_addresses_tab(s: State, mut v: web.View<Msg>) {
+    if s.addresses.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No receiving addresses", "Add an address on a verified receiving domain.") }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table ui-table--two-line") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Address") }
+                    v.el("th") { v => v.attr("style", "width:100px"); v.text("Threads") }
+                    v.el("th") { v => v.attr("style", "width:100px"); v.text("Unread") }
+                    v.el("th") { v => v.attr("style", "width:140px"); v.text("Last message") }
+                    v.el("th") { v => v.attr("style", "width:44px") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.addresses.len() {
+                    let a = s.addresses[i]
+                    let aid = a.id.clone()
+                    let aaddr = a.address.clone()
+                    let is_inb = a.kind == "inbox"
+                    let href = if is_inb { "/receiving/inboxes/${url_encode(aid)}" } else { "/receiving/addresses/${url_encode(aid)}" }
+                    v.el("tr", key: aid, class: "is-link") { v =>
+                        v.on_click(.Go(href.clone()))
+                        v.el("td") { v =>
+                            v.attr("data-slot", "title")
+                            v.div(class: "cell-stack") { v =>
+                                v.div(class: "cluster cluster--xs") { v =>
+                                    v.link(href, class: "cell-link") { v => private_addr(mut v, aaddr, s.privacy, true) }
+                                    if is_inb { badge(mut v, "Inbox") }
+                                }
+                                if !a.display_name.is_empty() { v.span(class: "cell-sub") { v => v.text(a.display_name) } }
+                            }
+                        }
+                        v.el("td", class: "tnum") { v => v.attr("data-slot", "meta"); v.text("${a.threads}") }
+                        v.el("td", class: "tnum") { v => v.attr("data-slot", "value"); v.text("${a.unread}") }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "sub"); v.text(fmt_datetime(a.last_message_at)) }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            row_menu(mut v, s.open_menu, "ad:${aid}", "Address actions") { v =>
+                                menu_item(mut v, "add-${aid}", "trash", "Delete", .OpenModal(.ConfirmDelete("address", aid.clone(), aaddr.clone())), true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_inboxes_tab(s: State, mut v: web.View<Msg>) {
+    if s.inboxes.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No agent inboxes", "Create an ephemeral or persistent inbox for agents and tests.") }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table ui-table--two-line") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Inbox") }
+                    v.el("th") { v => v.attr("style", "width:100px"); v.text("Status") }
+                    v.el("th") { v => v.attr("style", "width:100px"); v.text("Messages") }
+                    v.el("th") { v => v.attr("style", "width:140px"); v.text("Expires") }
+                    v.el("th") { v => v.attr("style", "width:44px") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.inboxes.len() {
+                    let ib = s.inboxes[i]
+                    let iid = ib.id.clone()
+                    let inm = ib.name.clone()
+                    let href = "/receiving/inboxes/${url_encode(iid)}"
+                    v.el("tr", key: iid, class: "is-link") { v =>
+                        v.on_click(.Go(href.clone()))
+                        v.el("td") { v =>
+                            v.attr("data-slot", "title")
+                            v.div(class: "cell-stack") { v =>
+                                v.link(href, class: "cell-link") { v => v.text(inm) }
+                                v.span(class: "cell-sub") { v => private_addr(mut v, ib.address, s.privacy, true) }
+                            }
+                        }
+                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, ib.status) }
+                        v.el("td", class: "tnum") { v => v.attr("data-slot", "value"); v.text("${ib.messages}") }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(if ib.expires_at.is_empty() { "Never" } else { fmt_date(ib.expires_at) }) }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            row_menu(mut v, s.open_menu, "ib:${iid}", "Inbox actions") { v =>
+                                menu_item(mut v, "ibd-${iid}", "trash", "Delete", .OpenModal(.ConfirmDelete("inbox", iid.clone(), inm.clone())), true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_rules_tab(s: State, mut v: web.View<Msg>) {
+    if s.rules.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No rules configured") }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Rule") }
+                    v.el("th") { v => v.attr("style", "width:100px"); v.text("Status") }
+                    v.el("th") { v => v.text("Calls") }
+                    v.el("th") { v => v.attr("style", "width:150px"); v.text("Last matched") }
+                    v.el("th") { v => v.attr("style", "width:44px") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.rules.len() {
+                    let r = s.rules[i]
+                    let rk = r.key.clone(); let en = r.enabled
+                    let href = "/receiving/rules/${url_encode(rk)}"
+                    v.el("tr", key: rk, class: "is-link") { v =>
+                        v.on_click(.Go(href.clone()))
+                        v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.link(href, class: "cell-link") { v => v.text(rk) } }
+                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, if en { "active" } else { "paused" }) }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "sub"); v.text(if r.calls.is_empty() { "—" } else { std.text.join(r.calls, ", ") }) }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "meta"); v.text(fmt_datetime(r.last_matched_at)) }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            row_menu(mut v, s.open_menu, "rl:${rk}", "Rule actions") { v =>
+                                menu_item(mut v, "rlt-${rk}", if en { "pause" } else { "play" }, if en { "Disable" } else { "Enable" }, .W3(.ToggleRule(rk.clone(), !en)))
+                                menu_item(mut v, "rld-${rk}", "trash", "Delete", .OpenModal(.ConfirmDelete("rule", rk.clone(), rk.clone())), true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_destinations_tab(s: State, mut v: web.View<Msg>) {
+    v.section(class: "stack stack--sm") { v =>
+        section_header(mut v, "Endpoints", false) { _v => }
+        if s.endpoints.is_empty() {
+            v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No endpoints") }
+        } else {
+            v.div(class: "ui-table-wrap") { v =>
+                v.el("table", class: "ui-table") { v =>
+                    v.el("thead") { v =>
+                        v.el("tr") { v =>
+                            v.el("th") { v => v.attr("style", "width:140px"); v.text("Name") }
+                            v.el("th") { v => v.attr("style", "width:100px"); v.text("Type") }
+                            v.el("th") { v => v.text("Target") }
+                            v.el("th") { v => v.attr("style", "width:100px"); v.text("Status") }
+                            v.el("th") { v => v.attr("style", "width:44px") }
+                        }
+                    }
+                    v.el("tbody") { v =>
+                        for i in 0..s.endpoints.len() {
+                            let e = s.endpoints[i]
+                            let enm = e.name.clone()
+                            v.el("tr", key: e.id) { v =>
+                                v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.text(enm) }
+                                v.el("td") { v => v.attr("data-slot", "meta"); v.text(fmt_label(e.etype)) }
+                                v.el("td", class: "mono muted") { v => v.attr("data-slot", "sub"); v.text(e.target) }
+                                v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, e.status) }
+                                v.el("td", class: "cell-actions") { v =>
+                                    v.attr("data-slot", "actions")
+                                    row_menu(mut v, s.open_menu, "ep:${enm}", "Endpoint actions") { v =>
+                                        if e.etype != "forward" {
+                                            menu_item(mut v, "ept-${enm}", "send", "Send test", .W3(.TestEndpoint(enm.clone())))
+                                        }
+                                        if e.etype == "forward" && (e.status == "pending" || e.status == "expired" || e.status == "declined") {
+                                            menu_item(mut v, "epv-${enm}", "check", "Resend verification", .W3(.VerifyEndpoint(enm.clone())))
+                                        }
+                                        menu_item(mut v, "epd-${enm}", "trash", "Delete", .OpenModal(.ConfirmDelete("endpoint", enm.clone(), enm.clone())), true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let whs = standalone_inbound_webhooks(s)
+    if !whs.is_empty() {
+        v.section(class: "stack stack--sm") { v =>
+            section_header(mut v, "Inbound webhooks", false) { _v => }
+            v.div(class: "ui-table-wrap") { v =>
+                v.el("table", class: "ui-table") { v =>
+                    v.el("thead") { v =>
+                        v.el("tr") { v =>
+                            v.el("th") { v => v.text("URL") }
+                            v.el("th") { v => v.text("Description") }
+                            v.el("th") { v => v.attr("style", "width:100px"); v.text("Status") }
+                        }
+                    }
+                    v.el("tbody") { v =>
+                        for i in 0..whs.len() {
+                            let w = whs[i]
+                            let whref = "/receiving/webhooks/${url_encode(w.id)}"
+                            v.el("tr", key: w.id, class: "is-link") { v =>
+                                v.on_click(.Go(whref.clone()))
+                                v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.link(whref, class: "cell-link") { v => v.text(w.url) } }
+                                v.el("td", class: "muted") { v => v.attr("data-slot", "sub"); v.text(if w.description.is_empty() { "—" } else { w.description }) }
+                                v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, if w.paused { "paused" } else { "active" }) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_routes_tab(s: State, mut v: web.View<Msg>) {
+    if s.mail_routes.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No routing rules") }
+        return
+    }
+    v.div(class: "ui-table-wrap") { v =>
+        v.el("table", class: "ui-table") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    v.el("th") { v => v.text("Match") }
+                    v.el("th") { v => v.text("Target") }
+                    v.el("th") { v => v.attr("style", "width:100px"); v.text("Status") }
+                    v.el("th") { v => v.attr("style", "width:44px") }
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..s.mail_routes.len() {
+                    let r = s.mail_routes[i]
+                    let rid = r.id.clone()
+                    let pat = r.pattern.clone()
+                    v.el("tr", key: rid) { v =>
+                        v.el("td", class: "mono") { v => v.attr("data-slot", "title"); v.text(pat) }
+                        v.el("td", class: "muted") { v => v.attr("data-slot", "sub"); v.text(resolve_route_target(s, r)) }
+                        v.el("td") { v => v.attr("data-slot", "badge"); status_badge(mut v, if r.enabled { "active" } else { "paused" }) }
+                        v.el("td", class: "cell-actions") { v =>
+                            v.attr("data-slot", "actions")
+                            row_menu(mut v, s.open_menu, "rt:${rid}", "Route actions") { v =>
+                                menu_item(mut v, "rtt-${rid}", if r.enabled { "pause" } else { "play" }, if r.enabled { "Disable" } else { "Enable" }, .W3(.ToggleRoute(rid.clone(), !r.enabled)))
+                                menu_item(mut v, "rtd-${rid}", "trash", "Delete", .OpenModal(.ConfirmDelete("route", rid.clone(), pat.clone())), true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_address_detail(s: State, id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/receiving", "Addresses")
+    let found: Option<InboundAddress> = .None
+    for i in 0..s.addresses.len() {
+        if s.addresses[i].id == id { found = .Some(s.addresses[i].clone()); break }
+    }
+    let .Some(a) = found else {
+        page_header_plain(mut v, "Address")
+        if s.inbound_st is .Loading { empty_state(mut v, "Loading address…") }
+        else { empty_state_action(mut v, "Address not found", "This address was deleted or does not exist.", "ad-back", "Back to addresses", .Go("/receiving")) }
+        return
+    }
+    page_header(mut v, if a.display_name.is_empty() { a.address.clone() } else { a.display_name.clone() }) { v =>
+        copy_btn(mut v, a.address, "Copy address", false)
+        if a.kind == "address" { btn(mut v, "ad-ed", "Edit", .OpenModal(.Qa(.EditAddress(a.id.clone())))) }
+        btn(mut v, "ad-del", "Delete", .OpenModal(.ConfirmDelete("address", a.id.clone(), a.address.clone())), "ui-btn--danger")
+    }
+    v.div(class: "ui-card ui-card--lg") { v =>
+        v.el("dl", class: "ui-dl") { v =>
+            v.el("dt") { v => v.text("Address") }
+            v.el("dd") { v => private_addr(mut v, a.address, s.privacy, true) }
+            v.el("dt") { v => v.text("Domain") }
+            v.el("dd", class: "mono") { v => v.text(a.domain) }
+            v.el("dt") { v => v.text("Aliases") }
+            v.el("dd", class: "mono") { v => v.text(if a.aliases.is_empty() { "—" } else { std.text.join(a.aliases, ", ") }) }
+            v.el("dt") { v => v.text("Require DMARC") }
+            v.el("dd") { v => v.text(if a.require_dmarc { "Yes" } else { "No" }) }
+            v.el("dt") { v => v.text("Threads") }
+            v.el("dd") { v => v.text("${a.threads} (${a.unread} unread)") }
+        }
+    }
+}
+
+pub fn draw_inbox_detail(s: State, id: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/receiving?tab=inboxes", "Inboxes")
+    let title = id.clone()
+    let addr = ""; let can_sim = false
+    for i in 0..s.inboxes.len() {
+        if s.inboxes[i].id == id {
+            title = s.inboxes[i].name.clone(); addr = s.inboxes[i].address.clone()
+            can_sim = s.inboxes[i].itype == "sandbox" && s.inboxes[i].status == "active"
+            break
+        }
+    }
+    page_header(mut v, title) { v =>
+        if !addr.is_empty() { copy_btn(mut v, addr, "Copy address", false) }
+        if can_sim { btn(mut v, "ib-sim", "Simulate message", .SimulateInbox(id.clone())) }
+        btn(mut v, "ib-del", "Delete", .OpenModal(.ConfirmDelete("inbox", id.clone(), title.clone())), "ui-btn--danger")
+    }
+    if s.inbox_msgs_st is .Loading {
+        table_skeleton(mut v, [("Received", "150px"), ("From", "220px"), ("Subject", "")], 4u64)
+    } else if s.inbox_msgs.is_empty() {
+        v.div(class: "ui-table-wrap") { v => empty_state(mut v, "No messages yet", if can_sim { "Send mail to this inbox or simulate a test message." } else { "Send mail to this inbox to see it here." }) }
+    } else {
+        v.div(class: "ui-table-wrap") { v =>
+            v.el("table", class: "ui-table") { v =>
+                v.el("thead") { v =>
+                    v.el("tr") { v =>
+                        v.el("th") { v => v.attr("style", "width:150px"); v.text("Received") }
+                        v.el("th") { v => v.attr("style", "width:220px"); v.text("From") }
+                        v.el("th") { v => v.text("Subject") }
+                    }
+                }
+                v.el("tbody") { v =>
+                    for i in 0..s.inbox_msgs.len() {
+                        let m = s.inbox_msgs[i]
+                        let href = "/logs/${url_encode(m.id)}"
+                        v.el("tr", key: m.id, class: "is-link") { v =>
+                            v.on_click(.Go(href.clone()))
+                            v.el("td") { v => v.attr("data-slot", "meta"); ts_cell(mut v, m.received_at) }
+                            v.el("td") { v => v.attr("data-slot", "sub"); private_addr(mut v, m.from_addr, s.privacy) }
+                            v.el("td") { v => v.attr("data-slot", "title"); v.link(href, class: "cell-link") { v => v.text(m.subject) } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_rule_detail(s: State, key: str, mut v: web.View<Msg>) {
+    back_link(mut v, "/receiving?tab=rules", "Rules")
+    page_header(mut v, key) { v =>
+        btn(mut v, "rl-save", "Save rule", .SaveRule(key.clone()), "ui-btn--primary")
+    }
+    v.div(class: "stack stack--md") { v =>
+        v.field("rl-src", "Rule script", s.rule_source, kind: .Area, class: "ui-textarea ui-textarea--code", placeholder: "// Rule script") { move x => .RuleSource(move x) }
+        v.p(class: "ui-field__hint") { v => v.text("Plain-text code editor. Syntax highlighting and autocomplete (CodeMirror in React) are tracked in PARITY.md.") }
+    }
+}

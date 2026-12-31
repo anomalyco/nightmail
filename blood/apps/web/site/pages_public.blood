@@ -1,0 +1,300 @@
+/// Shared public-page chrome, Tier 0 Legal/404, and Tier 1 Home (0 B WASM).
+namespace nm.site
+
+pub fn pub_chrome(mut v: web.View<()>, active: str, narrow: bool, body: (mut web.View<()>) -> ()) {
+    let has_hero_cta = active == "pricing" || active == "home"
+    v.div(class: "pub-shell") { v =>
+        v.header(class: "pub-head") { v =>
+            v.link("/", class: "wordmark", label: "nightmail") { v =>
+                v.span(class: "nm-wordmark", decorative: true) { _v => }
+            }
+            v.nav(class: "pub-nav", label: "Site") { v =>
+                v.link("/pricing") { v => if active == "pricing" { v.aria(.Current("page")) }; v.text("Pricing") }
+                v.link("/compare") { v => if active == "compare" { v.aria(.Current("page")) }; v.text("Compare") }
+                v.link("/docs") { v => if active == "docs" { v.aria(.Current("page")) }; v.text("Docs") }
+                v.link("/legal") { v => if active == "legal" { v.aria(.Current("page")) }; v.text("Legal") }
+                v.link("/overview", class: if has_hero_cta { "ui-btn" } else { "ui-btn ui-btn--primary" }) { v => v.text("Dashboard") }
+            }
+        }
+        v.main(class: if narrow { "pub-main pub-main--narrow" } else { "pub-main" }) { v =>
+            body(mut v)
+        }
+        v.footer(class: "pub-foot") { v =>
+            v.span { v => v.text("Nightmail") }
+            v.div(class: "cluster cluster--md") { v =>
+                v.link("/pricing") { v => v.text("Pricing") }
+                v.link("/compare") { v => v.text("Compare") }
+                v.link("/docs") { v => v.text("Docs") }
+                v.link("/legal/terms") { v => v.text("Terms") }
+                v.link("/legal/privacy") { v => v.text("Privacy") }
+                v.link("/legal/acceptable-use") { v => v.text("Acceptable use") }
+                v.link("/legal/subprocessors") { v => v.text("Subprocessors") }
+            }
+        }
+    }
+}
+
+pub fn pub_copy_btn(mut v: web.View<()>, text: str, label: str = "Copy") {
+    v.el("button", class: "ui-btn ui-btn--sm") { v =>
+        v.attr("type", "button")
+        v.tap(.Copy { text: text.clone(), done: "Copied" })
+        v.text(label)
+    }
+}
+
+pub fn code_panel(mut v: web.View<()>, group: str, id: str, selected: bool, code: str) {
+    v.div(class: "stack stack--xs", role: "tabpanel", hidden: !selected) { v =>
+        v.attr("data-bw-panel-group", group)
+        v.attr("data-bw-panel-id", id)
+        v.pre(class: "ui-pre") { v => v.text(code) }
+        v.div { v => pub_copy_btn(mut v, code, "Copy") }
+    }
+}
+
+/// Clean Tier 1 (0 B WASM) public homepage (`/home.html`, canonical `/`) and `/index.md` twin.
+pub fn build_home_md(origin: str) -> str {
+    let desc = "$0.20 per 1,000 emails, sent or received via API. Free every month: 5,000 sent and 20,000 received."
+    "# Nightmail\n\n> ${desc}\n\nCanonical page: ${origin}/\n\n## What it costs\n\n- $0.20 per 1,000 emails, sent or received, after 5,000 sent and 20,000 received free every month. Each recipient counts as one email. Contacts and teammates: no charge.\n- Paid from prepaid credit. Top-ups start at $20 and expire 12 months after purchase.\n- Received mail kept past 90 days: $0.25 per GB a month after 1 GB free.\n\n## Links\n\n- [Pricing](${origin}/pricing.md)\n- [Compare](${origin}/compare.md)\n- [API documentation](${origin}/docs.md)\n- [OpenAPI 3.1](${origin}/openapi.json)\n- [Legal](${origin}/legal.md)\n"
+}
+
+pub fn add_home_page(mut site: web.build.Site, css_url: str, origin: str, modified: str, home_md: str, mut sitemap: Vec<SitemapEntry>) {
+    let title = "nightmail · Email infrastructure"
+    let desc = "$0.20 per 1,000 emails, sent or received via API. Free every month: 5,000 sent and 20,000 received."
+    let no_crumbs: [Crumb; 0] = []
+    let ld = ld_webpage(LdPageSpec {
+        path: "/",
+        title: title.clone(),
+        desc: desc.clone(),
+        modified: modified.clone(),
+        include_app: true,
+    }, no_crumbs, origin)
+    let meta = PageMeta {
+        title: title.clone(),
+        desc: desc.clone(),
+        canonical: abs_url(origin, "/"),
+        md_path: "/index.md",
+        md_title: "Nightmail, in Markdown",
+        json_ld: ld,
+    }
+    let h = pub_head(meta, css_url, origin)
+    let curl_snip = "curl -X POST ${origin}/v1/emails/send \\\n  -H \"Authorization: Bearer nm_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"from\":\"hello@example.com\",\"to\":\"you@example.com\",\"subject\":\"Hello\",\"text\":\"Sent from Nightmail.\"}'"
+    let ts_snip = "import { Nightmail } from '@nightmail/sdk'\nconst nm = new Nightmail({ apiKey: process.env.NIGHTMAIL_API_KEY })\nawait nm.emails.send({ from: 'hello@example.com', to: 'you@example.com', subject: 'Hello', text: 'Sent.' })"
+    let mcp_snip = "{\n  \"mcp\": { \"nightmail\": { \"type\": \"remote\", \"url\": \"${origin}/mcp\" } }\n}"
+
+    site.add_page("/home.html", h) { v =>
+        pub_chrome(mut v, "home", false) { v =>
+            v.div(class: "stack stack--xl") { v =>
+                v.section(class: "stack stack--md") { v =>
+                    v.h1(class: "pub-h1") { v => v.attr("style", "font-size:36px;line-height:42px;max-width:640px"); v.text("Email infrastructure for apps and agents.") }
+                    v.p(class: "pub-lead") { v => v.text("$0.20 per 1,000 emails, sent or received via API. Free every month: 5,000 sent and 20,000 received. No plans, no seat fees.") }
+                    v.div(class: "cluster") { v =>
+                        v.link("/overview", class: "ui-btn ui-btn--primary ui-btn--lg") { v => v.text("Open dashboard") }
+                        v.link("/pricing", class: "ui-btn ui-btn--lg") { v => v.text("Pricing") }
+                        v.link("/docs", class: "ui-btn ui-btn--ghost ui-btn--lg") { v => v.text("Read docs") }
+                    }
+                }
+
+                v.section(class: "stack stack--sm") { v =>
+                    v.div(class: "ui-tabs", role: "tablist", label: "Quickstart") { v =>
+                        let tabs: [(str, str, bool); 3] = [("curl", "cURL", true), ("ts", "TypeScript", false), ("mcp", "MCP", false)]
+                        for i in 0..3u64 {
+                            let (id, lbl, sel) = tabs[i]
+                            v.el("button", class: "ui-tab") { v =>
+                                v.attr("type", "button")
+                                v.tap(.Tab { group: "home-qs", panel: id.clone(), selected: sel })
+                                v.text(lbl)
+                            }
+                        }
+                    }
+                    code_panel(mut v, "home-qs", "curl", true, curl_snip)
+                    code_panel(mut v, "home-qs", "ts", false, ts_snip)
+                    code_panel(mut v, "home-qs", "mcp", false, mcp_snip)
+                }
+
+                v.div(class: "grid-3") { v =>
+                    v.div(class: "ui-card ui-card--lg") { v =>
+                        v.span(class: "fw-med") { v => v.text("Send & receive") }
+                        v.p(class: "muted") { v => v.text("HTTP API, SMTP/IMAP, inbound addresses, routing rules, and ephemeral agent inboxes.") }
+                    }
+                    v.div(class: "ui-card ui-card--lg") { v =>
+                        v.span(class: "fw-med") { v => v.text("Built for agents") }
+                        v.p(class: "muted") { v => v.text("Remote MCP server, scoped short-lived agent tokens, and device-code approval.") }
+                    }
+                    v.div(class: "ui-card ui-card--lg") { v =>
+                        v.span(class: "fw-med") { v => v.text("50,000 emails for $9") }
+                        v.p(class: "muted") { v =>
+                            v.text("Compare list prices against 34 providers. ")
+                            v.link("/compare", class: "link-u") { v => v.text("See comparisons →") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    site.add_raw("index.md", home_md)
+    sitemap.push(SitemapEntry { path: "/", lastmod: modified.clone() })
+}
+
+/// Emits `/legal` + 4 legal documents (Tier 0, 0 B JS) and their `.md` twins.
+/// Returns `false` if any legal document still contains an unresolved `{{` or `}}` token.
+pub fn add_legal_pages(
+    mut site: web.build.Site,
+    css_url: str,
+    origin: str,
+    repo_root: str,
+    now_ns: i64,
+    mut sitemap: Vec<SitemapEntry>,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let legal_dir = "${repo_root}/app/src/features/legal/content"
+    let pc_src = std.sys.Fs.read_text("${repo_root}/api/src/policy-changes.ts") ?? ""
+    let changes = parse_policy_changes(pc_src)
+    let specs: [(str, str, str); 4] = [
+        ("terms", "Terms of Service", "terms.md"),
+        ("privacy", "Privacy Policy", "privacy.md"),
+        ("acceptable-use", "Acceptable Use Policy", "acceptable-use.md"),
+        ("subprocessors", "Subprocessors", "subprocessors.md"),
+    ]
+    let parsed: Vec<LegalDoc> = []
+    let latest_iso = ""
+    let ok = true
+    for i in 0..4u64 {
+        let (slug, fb_title, fname) = specs[i]
+        let raw = std.sys.Fs.read_text("${legal_dir}/${fname}") ?? ""
+        let doc = parse_legal_doc(slug, raw, changes, now_ns)
+        if doc.title.is_empty() { doc.title = fb_title.clone() }
+        if doc.has_unresolved {
+            std.sys.Stdio.eprintln("nm.site: unresolved policy token in ${fname}")
+            ok = false
+        }
+        if !doc.updated_iso.is_empty() && (latest_iso.is_empty() || (std.text.cmp(doc.updated_iso, latest_iso) is .Greater)) {
+            latest_iso = doc.updated_iso.clone()
+        }
+        parsed.push(move doc)
+    }
+
+    let idx_title = "Legal · nightmail"
+    let idx_desc = "The terms and policies that apply to Nightmail: Terms of Service, Privacy Policy, Acceptable Use Policy, Subprocessors."
+    let idx_crumbs: [Crumb; 2] = [
+        Crumb { name: "Nightmail", path: "/" },
+        Crumb { name: "Legal", path: "/legal" },
+    ]
+    let idx_meta = PageMeta {
+        title: idx_title.clone(),
+        desc: idx_desc.clone(),
+        canonical: abs_url(origin, "/legal"),
+        md_path: "/legal.md",
+        json_ld: ld_webpage(LdPageSpec {
+            path: "/legal",
+            title: idx_title.clone(),
+            desc: idx_desc.clone(),
+            modified: latest_iso.clone(),
+        }, idx_crumbs, origin),
+    }
+    let ih = pub_head(idx_meta, css_url, origin)
+    site.add_page("/legal.html", ih) { v =>
+        pub_chrome(mut v, "legal", true) { v =>
+            v.div(class: "stack stack--lg") { v =>
+                v.div(class: "stack stack--xs") { v =>
+                    v.h1(class: "pub-h1") { v => v.text("Legal") }
+                    v.p(class: "muted") { v => v.text("Nightmail is provided by Anomaly Innovations, Inc. These are the terms and policies that apply to it.") }
+                }
+                v.div(class: "ui-table-wrap") { v =>
+                    v.el("table", class: "ui-table pub-table") { v =>
+                        v.el("thead") { v => v.el("tr") { v =>
+                            v.el("th") { v => v.text("Document") }
+                            v.el("th", class: "right") { v => v.text("Updated") }
+                        } }
+                        v.el("tbody") { v =>
+                            for i in 0..parsed.len() {
+                                let d = parsed[i]
+                                v.el("tr", class: "is-link") { v =>
+                                    v.el("td") { v => v.link("/legal/${d.slug}", class: "cell-link fw-med") { v => v.text(d.title) } }
+                                    v.el("td", class: "right faint") { v => v.text(if d.updated.is_empty() { "→" } else { d.updated }) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let idx_md = std.bytes.Bytes.new()
+    idx_md.push_str("# Legal\n\nCanonical page: ${origin}/legal\n\nThe terms and policies that apply to Nightmail.\n\n")
+    for i in 0..parsed.len() {
+        let d = parsed[i]
+        idx_md.push_str("- [${d.title}](${origin}/legal/${d.slug}.md): ${d.description} Updated ${d.updated}.\n")
+    }
+    site.add_raw("legal.md", std.text.from_utf8_lossy(idx_md.view_of()))
+    sitemap.push(SitemapEntry { path: "/legal", lastmod: latest_iso })
+
+    for i in 0..parsed.len() {
+        let d = parsed[i]
+        let path = "/legal/${d.slug}"
+        let full_t = "${d.title} · nightmail"
+        let full_d = if d.description.is_empty() { "Nightmail ${d.title}." } else { d.description.clone() }
+        let crumbs: [Crumb; 3] = [
+            Crumb { name: "Nightmail", path: "/" },
+            Crumb { name: "Legal", path: "/legal" },
+            Crumb { name: d.title.clone(), path: path.clone() },
+        ]
+        let meta = PageMeta {
+            title: full_t.clone(),
+            desc: full_d.clone(),
+            canonical: abs_url(origin, path),
+            md_path: "${path}.md",
+            json_ld: ld_webpage(LdPageSpec {
+                path: path.clone(),
+                title: full_t.clone(),
+                desc: full_d.clone(),
+                modified: d.updated_iso.clone(),
+            }, crumbs, origin),
+        }
+        let h = pub_head(meta, css_url, origin)
+        site.add_page("${path}.html", h) { v =>
+            pub_chrome(mut v, "legal", true) { v =>
+                v.div(class: "stack stack--md") { v =>
+                    v.div(class: "cluster cluster--between") { v =>
+                        v.link("/legal", class: "ui-back") { v => v.text("← Legal") }
+                        v.link("${path}.md", class: "faint mono") { v => v.text("Markdown ↗") }
+                    }
+                    v.el("article", class: "prose") { v =>
+                        v.header(class: "stack stack--xs") { v =>
+                            v.h1 { v => v.text(d.title) }
+                            if !d.updated.is_empty() || !d.effective.is_empty() {
+                                v.p(class: "pub-caption") { v =>
+                                    v.text("Last updated ${d.updated} · Effective ${d.effective}")
+                                }
+                            }
+                        }
+                        v.html(web.Html.trusted(d.html))
+                    }
+                }
+            }
+        }
+        let twin = "# ${d.title}\n\nCanonical page: ${origin}${path}\n\nUpdated ${d.updated}. Effective ${d.effective}.\n\n${d.markdown}\n"
+        site.add_raw("legal/${d.slug}.md", twin)
+        sitemap.push(SitemapEntry { path, lastmod: d.updated_iso.clone() })
+    }
+    ok
+}
+
+pub fn add_404_page(mut site: web.build.Site, css_url: str, origin: str) {
+    let meta = PageMeta {
+        title: "Not found · nightmail",
+        desc: "Page not found.",
+        noindex: true,
+    }
+    let h = pub_head(meta, css_url, origin)
+    site.add_page("/404.html", h) { v =>
+        pub_chrome(mut v, "", true) { v =>
+            v.div(class: "ui-empty") { v =>
+                v.h1(class: "pub-h1") { v => v.text("Page not found") }
+                v.p(class: "muted") { v => v.text("That page does not exist.") }
+                v.div(class: "cluster") { v =>
+                    v.link("/", class: "ui-btn ui-btn--primary") { v => v.text("Go to homepage") }
+                    v.link("/overview", class: "ui-btn") { v => v.text("Open dashboard") }
+                }
+            }
+        }
+    }
+}
