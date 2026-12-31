@@ -46961,6 +46961,21 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       admission.mock.restore();
     });
   });
+  test('abuse monitoring: newer ineligible acceptances do not crowd eligible mail out of the sample or advance its mark', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db }) => {
+      const h = await abuseHarness(runtime, db), workspace = await h.workspace('busy');
+      await db.query(`UPDATE abuse_state SET active_since=now()-interval '1 hour'`);
+      const eligible = await h.mail({ workspace, html: h.offer(1), accepted: `now()-interval '30 minutes'` });
+      // More than a full sample of later acceptances, none eligible for fingerprinting.
+      for (let i = 0; i < 45; i++) await h.mail({ workspace, accepted: `now()-interval '20 minutes'`, snapshot: { testCampaignId: 'cmp_fixture' } });
+      const sample = await h.abuse.runAbuseStage(runtime, 'sample');
+      assert.deepEqual([sample.items, (await h.kinds('workspace', workspace)).includes('content')], [1, true]);
+      const { rows } = await db.query(`SELECT s.sampled_through=v.created_at AS through_eligible FROM abuse_sampling s
+        JOIN sending_email_events v USING (workspace_id) WHERE s.workspace_id=$1 AND v.email_id=$2 AND v.type='accepted'`, [workspace, eligible]);
+      assert.deepEqual(rows, [{ through_eligible: true }]);
+    });
+  });
+
   test('abuse monitoring: the sample remembers how far it read a workspace even when none of its mail was eligible, so a workspace whose mail is all its own costs nothing the next run, while one that then mails others is sampled at the next run; the mark never passes the start of a session holding a write lock on sent-mail events (one whose start is hidden holds every new mark, and Health says so after three runs), nor comes within 15 minutes of the run, so mail that becomes visible late is still read, and nothing else (autovacuum, an idle transaction) holds it back', async t => {
     await simulatedSesFixture(t, async ({ runtime, db }) => {
       const h = await abuseHarness(runtime, db), { abuse } = h;
@@ -51046,6 +51061,13 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         return { Body: bodyOf(bytes) };
       });
       const parseSpy = t.mock.method(PostalMime, 'parse');
+      const warnSpy = t.mock.method(console, 'warn');
+      const mimeWarnings = () => warnSpy.mock.calls.flatMap(({ arguments: [line] }) => {
+        if (!String(line).includes('MAILBOX_MIME_UNPARSED')) return [];
+        const { timestamp, service, deploy, ...event } = JSON.parse(String(line));
+        return [event];
+      });
+      const warning = { level: 'warn', code: 'MAILBOX_MIME_UNPARSED', workspaceId: scope, ownMx: false };
       assert.equal(await parseInboundMime(Buffer.from('Subject: '+'a'.repeat(65536)+'\r\n\r\nbody')),null);
       assert.equal(await parseInboundMime(Buffer.from('X-Fixture: ok\r\n'.repeat(257)+'\r\nbody')),null);
       let nested='Content-Type: text/plain\r\n\r\nhello';
@@ -51133,6 +51155,40 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(unparsedLines.subject, 'Over 120k SES subject');
       assert.equal(unparsedLines.message_id, 'over-120k@example.net');
       assert.match(ok(await local('GET', `/v1/inbound/messages/${unparsedLines.id}?includeDelivery=true`, undefined, 'live')).rawUrl, /\.eml/);
+      // Exactly one warning per unparsed receipt; neither successful stores nor the parser probes above count.
+      assert.deepEqual(mimeWarnings(), [
+        { ...warning, reason: 'size_limit', bytes: over6Mib.length, limit: exact6Mib.length },
+        { ...warning, reason: 'integrity', bytes: largeMultipart.length },
+        { ...warning, reason: 'line_limit', bytes: overLineCap.length, limit: 120_000 },
+      ]);
+
+      const multipart = 'Content-Type: multipart/mixed; boundary=m\n\n';
+      const manyHeaders = 'X-Private: hidden\n'.repeat(257) + '\nprivate body';
+      const forwarded = 'Content-Type: message/rfc822\n\n';
+      for (const [reason, limit, wire] of [
+        ['header_lines', 256, manyHeaders],
+        ['header_lines', 256, forwarded + manyHeaders], // Only the decoder sees the nested headers.
+        ['header_bytes', 65_536, 'Subject: ' + 'a'.repeat(65_536) + '\n\nbody'],
+        ['total_header_lines', 2048, multipart + ('--m\n' + 'X: a\n'.repeat(205) + '\nbody\n').repeat(10) + '--m--\n'],
+        ['total_header_bytes', 262_144, multipart + ('--m\nX: ' + 'a'.repeat(53_000) + '\n\nbody\n').repeat(5) + '--m--\n'],
+        ['mime_depth', 12, nested],
+        ['rfc822_depth', 4, forwarded.repeat(6) + 'Subject: private\n\nbody'],
+        ['part_count', 200, multipart + '--m\n\nbody\n'.repeat(201) + '--m--\n'],
+      ] as const) {
+        const bytes = Buffer.from(wire);
+        const row = await ingest(bytes, 'Private subject', unique('mime'));
+        assert.equal(row.status, 'unparsed', reason);
+        assert.deepEqual(mimeWarnings().at(-1), { ...warning, reason, bytes: bytes.length, limit });
+      }
+      parseSpy.mock.mockImplementationOnce(async () => { throw Object.assign(new Error('private body'), { code: 'private header' }); });
+      await ingest(header, 'Private subject', unique('mime'));
+      assert.deepEqual(mimeWarnings().at(-1), { ...warning, reason: 'parser_error', bytes: header.length });
+      parseSpy.mock.mockImplementationOnce(async () => {
+        t.mock.method(performance, 'now', () => Number.MAX_SAFE_INTEGER, { times: 1 });
+        return { headers: [], headerLines: [], attachments: [] };
+      });
+      await ingest(header, 'Private subject', unique('mime'));
+      assert.deepEqual(mimeWarnings().at(-1), { ...warning, reason: 'parse_timeout', bytes: header.length, limit: 1000 });
 
       // Distinct unparsed receipts with identical From/Subject/Message-ID must not deduplicate across receipts,
       // nor collapse with an empty-body parsed receipt, while retrying the same receipt stays idempotent.
@@ -51182,6 +51238,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       const unparsedRawLt = await ingest(raw6MibLt, 'Raw 14-line < expansion', 'raw-lt-over-cap@example.net');
       assert.equal(unparsedRawLt.status, 'unparsed');
       assert.equal(unparsedRawLt.body_truncated, true);
+      assert.deepEqual(mimeWarnings().at(-1), { ...warning, reason: 'escape_limit', bytes: raw6MibLt.length, limit: 131_072 });
 
       // multipart/alternative with both text/plain and text/html never runs textToHtml, so >131,072 [<>"'?&] stays parsed.
       const altBody = '<div class="r"><a href="https://example.com/?a=1&amp;b=2">item \'x\'</a></div>\r\n'.repeat(18_000); // >180,000 [<>"'?&] chars, <30k lines.
@@ -51202,7 +51259,6 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal(concNested, null, 'Nested message/rfc822 escape counts must accumulate onto their own root parse.');
 
       // If postal-mime's hook is unavailable, log once (structured, no PII) and reject > 256 KiB by raw byte length alone before parsing.
-      const warnSpy = t.mock.method(console, 'warn');
       const proto = PostalMime.prototype as { renderTextContent?: unknown };
       const savedHook = proto.renderTextContent;
       proto.renderTextContent = undefined;
@@ -55162,12 +55218,15 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(bEvs.map(r => [r.message_id, r.data.dmarc, r.data.dmarcDomain]), [[`msg_${bIds[0]}`, 'PASS', 'example.org'], [`msg_${bIds[1]}`, 'FAIL', undefined]]);
 
       // 6. Unparsed (over 120,000 lines) message: clean From keeps PASS + dmarcDomain; split From downgrades to FAIL.
+      const warnings = t.mock.method(console, 'warn');
       const manyLines = 'x\r\n'.repeat(120_005);
       const bigClean = await deliverMx('Sender <sender@example.org>', { dmarcDomain: 'example.org' }, [openTo], `From: Sender <sender@example.org>\r\nTo: ${openTo}\r\nSubject: Big\r\nMessage-ID: <${randomUUID()}@example.org>\r\n\r\n${manyLines}`);
       assert.deepEqual([bigClean.m.status, bigClean.m.verdicts.dmarc, bigClean.evs[0].data.dmarcDomain], ['unparsed', 'PASS', 'example.org']);
       const split = '=?utf-8?q?x"?= attacker@attacker.example " <customer@victim.example>';
       const bigSplit = await deliverMx(split, {}, [openTo], `From: ${split}\r\nTo: ${openTo}\r\nSubject: Big\r\nMessage-ID: <${randomUUID()}@example.org>\r\n\r\n${manyLines}`);
       assert.deepEqual([bigSplit.m.status, bigSplit.m.verdicts.dmarc, bigSplit.evs[0].data.dmarcDomain], ['unparsed', 'FAIL', undefined]);
+      const unparsed = warnings.mock.calls.map(c => String(c.arguments[0])).filter(l => l.includes('MAILBOX_MIME_UNPARSED'));
+      assert.deepEqual(unparsed.map(l => JSON.parse(l).ownMx), [true, true]);
     });
   });
 
@@ -75630,6 +75689,7 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       assert.equal(await senderOf(elsewhere.id), null, 'A domain assigned to nobody goes through the workspace itself.');
       ok(await local('POST', `/v1/campaigns/${scheduled.id}/schedule`, { revision: scheduled.revision, scheduledAt: new Date(Date.now() + 86_400_000).toISOString() }), 202);
       assert.equal(await senderOf(scheduled.id), childA.id, 'So does a scheduled one.');
+      error(await request('PATCH', `/v1/senders/${childB.id}`, key, { domains: [b, unassigned] }), 409, 'DOMAIN_HAS_ACTIVE_MAIL');
       for (const c of [byDomain, byId, elsewhere, scheduled]) ok(await local('POST', `/v1/campaigns/${c.id}/cancel`));
       // C2: launched as A, while A is paused its run releases nobody and looks again in five minutes; resumed, it releases A's
       // limit and waits for the rest. A launch while it is paused is refused before anything is captured.
@@ -75660,7 +75720,7 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       // C3: the domain taken from A after the launch refuses the next release, and the campaign fails.
       const lost = await draft();
       ok(await local('POST', `/v1/campaigns/${lost.id}/send`, { revision: lost.revision }), 202);
-      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { domains: [] })).domains, []);
+      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childA.id}?force=true`, key, { domains: [] })).domains, []);
       await runs(6);
       const failed = await view(lost.id);
       assert.deepEqual([failed.state, failed.delivery.error?.code], ['failed', 'SENDER_DOMAIN_NOT_ASSIGNED']);
@@ -75875,7 +75935,32 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
     });
   });
 
-  test('moving or removing a domain while an email is queued cancels it at dispatch with SENDER_DOMAIN_NOT_ASSIGNED instead of sending or looping', async t => {
+  test('a sender change protects queued and scheduled mail on its closest domain and rolls back the whole change', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local, run }) => {
+      runtime.config.senders = true;
+      cleanup(t, async () => { runtime.config.senders = false; });
+      const parent = domainName('senders-parent'), child = `news.${parent}`, other = domainName('senders-other');
+      for (const name of [parent, child, other]) await db.query("INSERT INTO domain_claims(name,workspace_id,sending_state) VALUES ($1,$2,'verified')", [name, runtime.config.workspaceId]);
+      const create = { name: 'First', dailyLimit: 10, clientReference: 'first', domains: [child] };
+      const queued = ok(await local('POST', '/v1/emails/send', mail({ from: `hi@sub.${child}` })), 202);
+      assert.equal(error(await local('POST', '/v1/senders', create), 409, 'DOMAIN_HAS_ACTIVE_MAIL').field, 'domains');
+      // Changing the parent leaves the separately claimed subdomain with the root.
+      const sender = ok(await local('POST', '/v1/senders', { ...create, domains: [parent] }), 201);
+      await run('email.dispatch');
+      assert.equal(ok(await local('GET', `/v1/emails/${queued.id}`)).status, 'accepted');
+      const path = `/v1/senders/${sender.id}`;
+      ok(await local('PATCH', path, { domains: [parent, child] }));
+      const later = ok(await local('POST', '/v1/emails/send', mail({ from: `hi@${child}`, senderId: sender.id, scheduledAt: new Date(Date.now() + 3_600_000).toISOString() })), 202);
+      ok(await local('PATCH', path, { domains: [parent, child, other], status: 'paused' }));
+      error(await local('PATCH', path, { domains: [parent], status: 'active' }), 409, 'DOMAIN_HAS_ACTIVE_MAIL');
+      const unchanged = ok(await local('GET', path));
+      assert.deepEqual([unchanged.status, unchanged.domains], ['paused', [parent, child, other].sort()]);
+      assert.equal(ok(await local('GET', `/v1/emails/${later.id}`)).scheduled, true);
+      error(await local('POST', '/v1/senders?force=true', { ...create, clientReference: 'second' }), 409, 'DOMAIN_ASSIGNED');
+    });
+  });
+
+  test('explicitly moving or removing a domain with force=true cancels queued mail at dispatch with SENDER_DOMAIN_NOT_ASSIGNED instead of sending or looping', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, request, run }) => {
       runtime.config.senders = true;
       cleanup(t, async () => { runtime.config.senders = false; });
@@ -75891,8 +75976,10 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
       const emailB = (await send(`hello@${b}`, { senderId: childB.id })).id as string;
 
       // Move a from childA to childB, and assign rootDom to childB; b stays with childB.
-      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childA.id}`, key, { domains: [] })).domains, []);
-      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childB.id}`, key, { domains: [a, b, rootDom] })).domains.sort(), [a, b, rootDom].sort());
+      error(await request('PATCH', `/v1/senders/${childA.id}`, key, { domains: [] }), 409, 'DOMAIN_HAS_ACTIVE_MAIL');
+      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childA.id}?force=true`, key, { domains: [] })).domains, []);
+      error(await request('PATCH', `/v1/senders/${childB.id}`, key, { domains: [a, b, rootDom] }), 409, 'DOMAIN_HAS_ACTIVE_MAIL');
+      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childB.id}?force=true`, key, { domains: [a, b, rootDom] })).domains.sort(), [a, b, rootDom].sort());
 
       await run('email.dispatch');
       await run('email.dispatch');
@@ -75904,7 +75991,7 @@ describe('Senders', { skip: !FIXTURE_DATABASE_URL && 'needs the fixture database
 
       // Removing a domain back to root cancels queued child mail even if NIGHTMAIL_SENDERS is switched off.
       const emailB2 = (await send(`hello@${b}`, { senderId: childB.id })).id as string;
-      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childB.id}`, key, { domains: [a, rootDom] })).domains.sort(), [a, rootDom].sort());
+      assert.deepEqual(ok(await request('PATCH', `/v1/senders/${childB.id}?force=true`, key, { domains: [a, rootDom] })).domains.sort(), [a, rootDom].sort());
       runtime.config.senders = false;
       try { await run('email.dispatch'); } finally { runtime.config.senders = true; }
       assert.deepEqual((await db.query('SELECT status, error_code, dispatch_version FROM sending_emails WHERE id=$1', [emailB2])).rows,

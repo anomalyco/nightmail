@@ -388,13 +388,35 @@ function automated(email: Email | null, raw: Uint8Array, from: string) {
 }
 const hex = (bytes: ArrayBuffer) => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
 const HEADER_LINES = 256, TOTAL_HEADER_LINES = 2048, TOTAL_HEADER_LIMIT = 256 * 1024, MIME_DEPTH = 12, MIME_PARSE_MS = 1000;
-function withinMimeLimits(raw: Uint8Array,lineLimit=PARSE_LINE_LIMIT) {
-  let lines = 0, start = 0, headers = true, headerBytes = 0, headerLines = 0, totalHeaderBytes = 0, totalHeaderLines = 0;
+const RFC822_DEPTH = 4, MIME_PARTS = 200, FORWARDED_ADDRESSES = 256;
+// Receipt diagnostics are a closed set. Neither parser errors nor any part of the message belong in the log.
+const receiptLimits = {
+  size_limit: PARSE_LIMIT, line_limit: PARSE_LINE_LIMIT, header_lines: HEADER_LINES, header_bytes: HEADER_LIMIT,
+  total_header_lines: TOTAL_HEADER_LINES, total_header_bytes: TOTAL_HEADER_LIMIT, mime_depth: MIME_DEPTH,
+  rfc822_depth: RFC822_DEPTH, part_count: MIME_PARTS, forwarded_addresses: FORWARDED_ADDRESSES,
+  escape_limit: PARSE_ESCAPE_LIMIT, degraded_size_limit: DEGRADED_PARSE_LIMIT, parse_timeout: MIME_PARSE_MS,
+  parser_error: undefined, memory: undefined, structure: undefined, integrity: undefined,
+};
+type MimeReason = keyof typeof receiptLimits;
+class MimeLimit extends RangeError {
+  constructor(readonly reason: MimeReason) { super(reason); }
+}
+type HeaderCounts = { lines: number; bytes: number };
+// Use the same checks for the wire preflight and the parser's decoded parts (including forwarded mail).
+function countHeaderLine(part: HeaderCounts, total: HeaderCounts, bytes: number) {
+  if (++part.lines > HEADER_LINES) throw new MimeLimit('header_lines');
+  if ((part.bytes += bytes) > HEADER_LIMIT) throw new MimeLimit('header_bytes');
+  if (++total.lines > TOTAL_HEADER_LINES) throw new MimeLimit('total_header_lines');
+  if ((total.bytes += bytes) > TOTAL_HEADER_LIMIT) throw new MimeLimit('total_header_bytes');
+}
+function checkMimeLimits(raw: Uint8Array, lineLimit: number) {
+  let lines = 0, start = 0, headers = true;
+  const part = { lines: 0, bytes: 0 }, total = { lines: 0, bytes: 0 };
   const boundaries: string[] = [];
   const declared = new Set<string>();
   while (start < raw.length) {
     const lf = raw.indexOf(10, start), end = lf < 0 ? raw.length : lf;
-    if (++lines > lineLimit) return false;
+    if (++lines > lineLimit) throw new MimeLimit('line_limit');
     const length = end-start-(end>start && raw[end-1] === 13 ? 1 : 0);
     // Conservative preflight of possible RFC 2046 delimiters, without decoding
     // headers or bodies. Parser-side limits below remain authoritative for
@@ -406,15 +428,14 @@ function withinMimeLimits(raw: Uint8Array,lineLimit=PARSE_LINE_LIMIT) {
       const index=boundaries.lastIndexOf(key);
       if (declared.has(key)) {
         if (index>=0) boundaries.length=index+(closing?0:1);
-        else if (!closing && boundaries.push(key)>MIME_DEPTH) return false;
+        else if (!closing && boundaries.push(key)>MIME_DEPTH) throw new MimeLimit('mime_depth');
         headers=!closing; matched=true;
-        if (!closing) { headerLines = 0; headerBytes = 0; }
+        if (!closing) { part.lines = 0; part.bytes = 0; }
       }
     }
     if (!matched && headers) {
       headers = length>0;
-      const lineBytes = end - start + 1;
-      if (headers && (++headerLines>HEADER_LINES || (headerBytes+=lineBytes)>HEADER_LIMIT || ++totalHeaderLines>TOTAL_HEADER_LINES || (totalHeaderBytes+=lineBytes)>TOTAL_HEADER_LIMIT)) return false;
+      if (headers) countHeaderLine(part, total, end - start + 1);
       if (headers && length<=1024 && [32,9,67,99].includes(raw[start]!)) {
         const field=String.fromCharCode(...raw.subarray(start,start+length));
         if (/^(?:content-type:|[ \t])/i.test(field)) {
@@ -425,7 +446,6 @@ function withinMimeLimits(raw: Uint8Array,lineLimit=PARSE_LINE_LIMIT) {
     }
     start = end + 1;
   }
-  return true;
 }
 function countEscaped(value: string | undefined, count: number) {
   if (!value) return count;
@@ -461,7 +481,7 @@ function countHeaderEscaped(msg: Email, count: number) {
 }
 type InternalEntry = { type: 'text'; value: string } | { type: 'subMessage'; value: Email };
 type InternalParser = { textTypes: Set<string>; textMap: Map<unknown, { plain?: InternalEntry[]; html?: InternalEntry[] }> };
-const mimeBudget = (ms=MIME_PARSE_MS) => ({ count: 0, headerLines: 0, headerBytes: 0, partHeaders: new WeakMap<object, { lines: number; bytes: number }>(), lines: 0, deadline: performance.now() + ms });
+const mimeBudget = (ms=MIME_PARSE_MS) => ({ count: 0, headers: { lines: 0, bytes: 0 }, partHeaders: new WeakMap<object, HeaderCounts>(), lines: 0, deadline: performance.now() + ms });
 const escapeBudgetStore = new AsyncLocalStorage<ReturnType<typeof mimeBudget>>();
 const postalProto = PostalMime.prototype as unknown as {
   parse?: (this: unknown, buf: unknown) => Promise<Email>;
@@ -485,7 +505,7 @@ const guardedRenderTextContent = function (this: InternalParser) {
       const own = entry.html;
       for (const item of own || entry.plain || []) {
         count = item.type === 'subMessage' ? countHeaderEscaped(item.value, count) : !own ? countEscaped(item.value, count) : count;
-        if (count > PARSE_ESCAPE_LIMIT) { budget.count = count; throw new RangeError('MIME entity expansion limit exceeded'); }
+        if (count > PARSE_ESCAPE_LIMIT) { budget.count = count; throw new MimeLimit('escape_limit'); }
       }
     }
     budget.count = count;
@@ -508,11 +528,10 @@ const escapeGuardInstalled = (() => {
         if (this.currentNode.state === 'header' && line.length) {
           let part = budget.partHeaders.get(this.currentNode);
           if (!part) { part = { lines: 0, bytes: 0 }; budget.partHeaders.set(this.currentNode, part); }
-          const bytes = line.length + (br?.length ?? 0);
-          if (++part.lines > HEADER_LINES || (part.bytes += bytes) > HEADER_LIMIT || ++budget.headerLines > TOTAL_HEADER_LINES || (budget.headerBytes += bytes) > TOTAL_HEADER_LIMIT) throw new RangeError('MIME header count');
+          countHeaderLine(part, budget.headers, line.length + (br?.length ?? 0));
         }
         if (++budget.lines % 2048 === 0) await new Promise(resolve => setTimeout(resolve, 0));
-        if (performance.now() >= budget.deadline) throw new RangeError('MIME parse deadline');
+        if (performance.now() >= budget.deadline) throw new MimeLimit('parse_timeout');
       }
       return origLine.call(this, line, br, final);
     };
@@ -530,21 +549,35 @@ export const SMTP_WIRE_LIMIT=36*1024*1024;
 /** What the parser reads of a submission at once: submission-mime.ts lifts attachments out of larger ones. */
 export const SUBMISSION_PARSE_LIMIT=8*1024*1024;
 export async function parseInboundMime(raw: Uint8Array, mode:'receipt'|'submission'='receipt'): Promise<Email | null> {
+  const result = await parseMime(raw, mode);
+  return typeof result === 'string' ? null : result;
+}
+async function parseMime(raw: Uint8Array, mode:'receipt'|'submission'='receipt'): Promise<Email | MimeReason> {
   const submission=mode==='submission',budget=mimeBudget(submission?5000:MIME_PARSE_MS);
-  if (raw.byteLength > (submission?SUBMISSION_PARSE_LIMIT:PARSE_LIMIT) || !withinMimeLimits(raw,submission?150_000:PARSE_LINE_LIMIT)) return null;
-  if (!isPostalMimeEscapeGuardInstalled()) {
-    warnMissingEscapeGuard();
-    if (raw.byteLength > DEGRADED_PARSE_LIMIT) return null;
-  }
+  if (raw.byteLength > (submission?SUBMISSION_PARSE_LIMIT:PARSE_LIMIT)) return 'size_limit';
   try {
+    checkMimeLimits(raw, submission ? 150_000 : PARSE_LINE_LIMIT);
+    if (!isPostalMimeEscapeGuardInstalled()) {
+      warnMissingEscapeGuard();
+      if (raw.byteLength > DEGRADED_PARSE_LIMIT) return 'degraded_size_limit';
+    }
     const mail = await escapeBudgetStore.run(budget, () => PostalMime.parse(raw, {
       attachmentEncoding: 'arraybuffer', maxHeadersSize: TOTAL_HEADER_LIMIT, maxNestingDepth: MIME_DEPTH,
-      maxRfc822NestingDepth: 4, maxPartCount: 200, maxForwardedAddresses: 256,
+      maxRfc822NestingDepth: RFC822_DEPTH, maxPartCount: MIME_PARTS, maxForwardedAddresses: FORWARDED_ADDRESSES,
     }));
-    if(performance.now()>=budget.deadline)throw new RangeError('MIME parse deadline');
-    return !mail.attachments.some(a=>a.rfc822DepthExceeded) ? mail : null;
+    if (performance.now() >= budget.deadline) throw new MimeLimit('parse_timeout');
+    return mail.attachments.some(a=>a.rfc822DepthExceeded) ? 'rfc822_depth' : mail;
+  } catch (error) {
+    if (submission && performance.now() >= budget.deadline) throw new ApiError(503,'MIME_BUSY','Submission parser timed out.',undefined,true);
+    if (error instanceof MimeLimit) return error.reason;
+    switch ((error as { code?: unknown } | null)?.code) {
+      case 'EMAXNESTINGDEPTH': return 'mime_depth';
+      case 'EMAXHEADERSIZE': return 'total_header_bytes';
+      case 'EMAXPARTCOUNT': return 'part_count';
+      case 'EMAXFORWARDEDADDRESSES': return 'forwarded_addresses';
+      default: return 'parser_error';
+    }
   }
-  catch { if(submission && performance.now()>=budget.deadline)throw new ApiError(503,'MIME_BUSY','Submission parser timed out.',undefined,true);return null; }
 }
 
 const isMemoryBusy = (error: unknown) => error instanceof ApiError && (error.code === 'ISOLATE_MEMORY_BUSY' || error.code === 'MEMORY_CONCURRENCY_LIMIT');
@@ -558,6 +591,12 @@ const LARGE_MIME_WAIT_MS = 5_000;
 const LARGE_MIME_SCAN_MS = 5_000;
 const MiB = 1024 * 1024;
 export type LargeParsedMime = { mail: Email; index: MimePart; lifted: (LiftedPart | null)[] };
+type LargeMimeInput = {
+  prefix: Uint8Array;
+  sizeBytes: number;
+  readRange: (offset: number, length: number) => Promise<ReadableStream<Uint8Array>>;
+  workspaceId?: string;
+};
 /**
  * Parses a > PARSE_LIMIT (up to RAW_MESSAGE_LIMIT = 40 MiB) Bcc-scrubbed inbound message in bounded memory by scanning
  * the wire stream into a <= PARSE_LIMIT skeleton with attachments >= 64 KiB lifted out, then parsing only the skeleton
@@ -565,23 +604,17 @@ export type LargeParsedMime = { mail: Email; index: MimePart; lifted: (LiftedPar
  * a 6 MiB skeleton, inside isolateWorkingBytes = 64 MiB and maxWorkspaceBytes = 60 MiB). Returns null (caller stores as
  * unparsed) on un-liftable/malformed structure, > MAX_ATTACHMENTS, or isolate memory pressure; throws only on I/O errors.
  */
-export async function parseLargeInboundMime(input: {
-  prefix: Uint8Array;
-  sizeBytes: number;
-  readRange: (offset: number, length: number) => Promise<ReadableStream<Uint8Array>>;
-  workspaceId?: string;
-}): Promise<LargeParsedMime | null> {
-  if (input.sizeBytes > RAW_MESSAGE_LIMIT) return null;
-  if (canLiftLargeMime(input.prefix, HEADER_LIMIT) === null) return null;
-  const fallback = (reason: 'memory' | 'structure') => {
-    log('info', { code: 'MAILBOX_LARGE_MIME_UNPARSED', reason, ...(input.workspaceId && { workspaceId: input.workspaceId }), sizeBytes: input.sizeBytes });
-    return null;
-  };
+export async function parseLargeInboundMime(input: LargeMimeInput): Promise<LargeParsedMime | null> {
+  const result = await parseLargeMime(input);
+  return typeof result === 'string' ? null : result;
+}
+async function parseLargeMime(input: LargeMimeInput): Promise<LargeParsedMime | MimeReason> {
+  if (input.sizeBytes > RAW_MESSAGE_LIMIT || canLiftLargeMime(input.prefix, HEADER_LIMIT) === null) return 'size_limit';
   let lease: Awaited<ReturnType<typeof reserveMemory>>;
   try {
     lease = await reserveMemory(LARGE_MIME_BASE_BYTES, { route: 'mailbox.ingest.large', workspaceId: input.workspaceId, maxWaitMs: LARGE_MIME_WAIT_MS });
   } catch (error) {
-    if (isMemoryBusy(error)) return fallback('memory');
+    if (isMemoryBusy(error)) return 'memory';
     throw error;
   }
   let held = LARGE_MIME_BASE_BYTES, memoryDenied = false;
@@ -599,8 +632,8 @@ export async function parseLargeInboundMime(input: {
         skeletonLimit: PARSE_LIMIT,
         maxAttachments: MAX_ATTACHMENTS,
         maxDepth: MIME_DEPTH,
-        maxRfc822Depth: 4,
-        maxNodes: 200,
+        maxRfc822Depth: RFC822_DEPTH,
+        maxNodes: MIME_PARTS,
         maxHeaderBytes: HEADER_LIMIT,
         maxHeaderLines: HEADER_LINES,
         maxTotalHeaderBytes: TOTAL_HEADER_LIMIT,
@@ -622,23 +655,23 @@ export async function parseLargeInboundMime(input: {
     };
     input.prefix = new Uint8Array(0);
     const scanned = await scanLargeMime(scanInput);
-    if (!scanned) return fallback(memoryDenied || lease.released ? 'memory' : 'structure');
-    if (lease.released) return fallback('memory');
+    if (!scanned) return memoryDenied || lease.released ? 'memory' : 'structure';
+    if (lease.released) return 'memory';
     // PostalMime peaks around 5.3x on a 6 MiB HTML skeleton (measured ~31.5 MiB); reserve 6x + 4 MiB (max 40 MiB).
     const parseNeed = Math.max(LARGE_MIME_BASE_BYTES, scanned.skeleton.byteLength * 6 + 4 * MiB);
     if (parseNeed > held) {
-      if (!lease.tryResize(parseNeed)) return fallback('memory');
+      if (!lease.tryResize(parseNeed)) return 'memory';
       held = parseNeed;
     }
-    if (lease.released) return fallback('memory');
+    if (lease.released) return 'memory';
     let skeleton: Uint8Array | null = scanned.skeleton;
     scanned.skeleton = new Uint8Array(0);
-    const mail = await runInMemoryScope(held, () => parseInboundMime(skeleton!), () => lease.touch());
+    const mail = await runInMemoryScope(held, () => parseMime(skeleton!), () => lease.touch());
     skeleton = null;
-    if (lease.released) return fallback('memory');
-    if (!mail) return fallback('structure');
+    if (lease.released) return 'memory';
+    if (typeof mail === 'string') return mail;
     const lifted = matchLiftedAttachments(mail, scanned.lifted, scanned.nonce, MAX_ATTACHMENTS);
-    if (!lifted) return fallback('structure');
+    if (!lifted) return 'structure';
     return { mail, index: scanned.index, lifted };
   } finally {
     lease.release();
@@ -909,6 +942,7 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead,attem
   };
   let largeParsed:LargeParsedMime|null=null;
   let email:Email|null;
+  let reason: MimeReason | undefined;
   if(isLarge){
     const liftHeaderEnd=canLiftLargeMime(raw,HEADER_LIMIT);
     if(liftHeaderEnd!==null){
@@ -917,14 +951,18 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead,attem
       // 16 KiB wirePreview prefix so the 2 MiB scrub buffer can be GC'd.
       raw=new Uint8Array(raw.subarray(0,Math.min(raw.byteLength,Math.max(liftHeaderEnd,16384))));
       copied.bytes=raw;
-      largeParsed=await parseLargeInboundMime(scanInput).catch(error=>{
-        if(shouldFallbackRange(error,attempts)){log('warn',{code:'MAILBOX_LARGE_MIME_UNPARSED',reason:'integrity',workspaceId,sizeBytes});return null;}
+      const result=await parseLargeMime(scanInput).catch(error=>{
+        if(shouldFallbackRange(error,attempts)) return 'integrity' as const;
         throw mapS3ReadError(rewritten(error,p.notAfter));
       });
-    }
+      if (typeof result === 'string') reason = result;
+      else largeParsed = result;
+    } else reason = 'size_limit';
     email=largeParsed?.mail??null;
   } else {
-    email=await parseInboundMime(raw);
+    const result = await parseMime(raw);
+    if (typeof result === 'string') { reason = result; email = null; }
+    else email = result;
   }
 
   // Attachments are uploaded before the database commit with deterministic keys, so retries overwrite rather than duplicate.
@@ -1014,7 +1052,7 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead,attem
   } catch (error) {
     const rangeFallback = !!largeParsed && shouldFallbackRange(error, attempts);
     if (largeParsed && (isMemoryBusy(error) || rangeFallback)) {
-      log(rangeFallback ? 'warn' : 'info', { code: 'MAILBOX_LARGE_MIME_UNPARSED', reason: rangeFallback ? 'integrity' : 'memory', workspaceId, sizeBytes });
+      reason = rangeFallback ? 'integrity' : 'memory';
       // Keys are deterministic across retries, so never delete eagerly here (a stale attempt could delete a newer
       // retry's published objects); mail_candidate_uploads (staging.ts cleanCandidates) reclaims unreferenced R2/S3 keys.
       attachments.length = 0; email = null; largeParsed = null; skipAttachments = false; body = extractParsedBody(null, null);
@@ -1087,9 +1125,13 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead,attem
   }
   const preview=message.lifecycle==='kept'?wirePreview(raw,sizeBytes):undefined;
   const entry:IncomingBatchEntry={m:message,files:attachments,verifiedFrom,allowCreate:!receipt.notification.stagingEtag,replyAuthorVerified:verifiedAuthor,dmarcDomain,plan,platformHosts:runtime.config.multiTenant?platformHosts(runtime.config):null,preview};
-  return {entry,status,sizeBytes,rawMs};
+  return {entry,status,sizeBytes,rawMs,reason,ownMx};
 }
-const logIngested=(p:Planned,prepared:Prepared,rawMs:number,row:{wait_ms:number;hold_ms:number}|undefined,batch?:number)=>log('info',{code:'MAILBOX_MESSAGE_INGESTED',workspaceId:p.workspaceId,status:prepared.status,spam:p.spam,rawMs,waitMs:row?.wait_ms??0,holdMs:row?.hold_ms??0,lagMs:Date.now()-Date.parse(p.receipt.createdAt),bytes:prepared.sizeBytes,attachments:prepared.entry.files.length,...batch?{batch}:{}});
+function logIngested(p:Planned,prepared:Prepared,rawMs:number,row:{wait_ms:number;hold_ms:number}|undefined,batch?:number) {
+  const { reason, ownMx, sizeBytes: bytes } = prepared;
+  if (reason) log('warn', { code: 'MAILBOX_MIME_UNPARSED', workspaceId: p.workspaceId, ownMx, reason, bytes, limit: receiptLimits[reason] });
+  log('info',{code:'MAILBOX_MESSAGE_INGESTED',workspaceId:p.workspaceId,status:prepared.status,spam:p.spam,rawMs,waitMs:row?.wait_ms??0,holdMs:row?.hold_ms??0,lagMs:Date.now()-Date.parse(p.receipt.createdAt),bytes,attachments:prepared.entry.files.length,...batch?{batch}:{}});
+}
 // Keep the aggregate parser input at the old single-message ceiling; larger streaming
 // copies need the whole budget for the multipart Bcc scrub. Never wait on another request.
 let mimeBytes=0;

@@ -726,11 +726,20 @@ async function sampleWorkspace(runtime: Hosted, tx: AbuseTx, run: Run, workspace
   const readThrough = settled === null ? null : sql`INSERT INTO abuse_sampling(workspace_id,sampled_through) SELECT ${workspaceId},least(max(v.created_at),${settled}::timestamptz) FROM sending_email_events v
     WHERE v.workspace_id=${workspaceId} AND v.type='accepted' AND NOT v.simulated AND v.created_at>${floor} HAVING max(v.created_at) IS NOT NULL
     ON CONFLICT (workspace_id) DO UPDATE SET sampled_through=greatest(abuse_sampling.sampled_through,excluded.sampled_through),sampled_at=clock_timestamp()`;
-  const { rows: recent } = await tx.execute<{ id: string; review_id: string | null; campaign_id: string | null; subject: string; at: string }>(sql`WITH position AS (${samplePosition(workspaceId)}) SELECT e.id,e.review_id,e.campaign_id,e.subject,${utc(sql`v.created_at`)} AS at
-    FROM sending_email_events v JOIN sending_emails e ON e.workspace_id=v.workspace_id AND e.id=v.email_id
-    LEFT JOIN sending_campaign_reviews r ON r.workspace_id=e.workspace_id AND r.id=e.review_id
-    WHERE v.workspace_id=${workspaceId} AND v.type='accepted' AND NOT v.simulated AND v.created_at>${floor} AND NOT ${excluded(guards)} AND ${hostedAccepted(sql`e`)} AND NOT ${ownMail(sql`e`)}
-      AND e.created_at>=${run.since}::timestamptz AND (e.review_id IS NULL OR r.created_at>=${run.since}::timestamptz)
+  // Walk the workspace/time index newest first. LATERAL LIMIT 1 keeps each lookup on the email's primary key;
+  // otherwise Postgres can check every retained message's snapshot and recipients before sorting by acceptance.
+  // Only eligible messages count toward the 40, however many newer events we have to skip.
+  const { rows: recent } = await tx.execute<{ id: string; review_id: string | null; campaign_id: string | null; subject: string; at: string }>(sql`WITH position AS (${samplePosition(workspaceId)})
+    SELECT mail.*,${utc(sql`v.created_at`)} AS at
+    FROM (SELECT workspace_id,email_id,created_at FROM sending_email_events v
+      WHERE v.workspace_id=${workspaceId} AND v.type='accepted' AND NOT v.simulated AND v.created_at>${floor} AND NOT ${excluded(guards)}
+      ORDER BY v.created_at DESC) v
+    CROSS JOIN LATERAL (
+      SELECT e.id,e.review_id,e.campaign_id,e.subject FROM sending_emails e
+      LEFT JOIN sending_campaign_reviews r ON r.workspace_id=e.workspace_id AND r.id=e.review_id
+      WHERE e.workspace_id=v.workspace_id AND e.id=v.email_id AND ${hostedAccepted(sql`e`)} AND NOT ${ownMail(sql`e`)}
+        AND e.created_at>=${run.since}::timestamptz AND (e.review_id IS NULL OR r.created_at>=${run.since}::timestamptz)
+      LIMIT 1) mail
     ORDER BY v.created_at DESC LIMIT 40`);
   // Nothing to fingerprint (all its own mail, or not through the Hosted pool): recorded, so it is not read again for it.
   if (!recent.length) { if (readThrough) await tx.execute(readThrough); return null; }

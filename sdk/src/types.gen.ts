@@ -32111,7 +32111,12 @@ export type ListSendersResponse = ListSendersResponses[keyof ListSendersResponse
 export type CreateSenderData = {
     body: CreateSender;
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * Changing a domain’s sender while it has queued or scheduled mail or an active campaign returns 409 DOMAIN_HAS_ACTIVE_MAIL. Pass true to proceed: pending mail can be canceled or rejected and campaigns can fail.
+         */
+        force?: 'true' | 'false';
+    };
     url: '/v1/senders';
 };
 
@@ -32317,7 +32322,12 @@ export type UpdateSenderData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * Changing a domain’s sender while it has queued or scheduled mail or an active campaign returns 409 DOMAIN_HAS_ACTIVE_MAIL. Pass true to proceed: pending mail can be canceled or rejected and campaigns can fail.
+         */
+        force?: 'true' | 'false';
+    };
     url: '/v1/senders/{id}';
 };
 

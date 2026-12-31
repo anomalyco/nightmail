@@ -24,6 +24,7 @@ const DELETE_CANCEL_MAX = 5_000;
 const DailyLimit = z.number().int().min(0).max(100_000_000).describe('Per-sender ceiling on recipients in any rolling 24 hours (at most the workspace\u2019s own daily limit when it has one, 409 SENDER_LIMIT_EXCEEDS_WORKSPACE). Not a reservation: children\u2019s limits may sum above the workspace\u2019s daily limit, and the workspace\u2019s own daily, hourly and standing limits always cap total sends across all senders.');
 const DeletedSender = z.object({ id: z.string(), deleted: z.literal(true), revokedKeys: z.number().int().describe('Active API keys bound to this sender that were revoked.'), canceledEmails: z.number().int().describe('Queued or scheduled emails canceled when force=true was passed.') }).openapi('DeletedSender');
 const Domains = z.array(DomainName).max(50).describe('Domains of this workspace (domain names, as createDomain added them) assigned to it: their mail then goes only through it. Replaces what it had; a domain assigned to another child is refused (409 DOMAIN_ASSIGNED).');
+const DomainChange = z.object({ force: z.enum(['true', 'false']).default('false').describe('Changing a domain’s sender while it has queued or scheduled mail or an active campaign returns 409 DOMAIN_HAS_ACTIVE_MAIL. Pass true to proceed: pending mail can be canceled or rejected and campaigns can fail.') });
 export const Sender = z.object({
   id: z.string(), parentId: z.string().nullable().describe('Null for the root sender, the workspace itself.'), name: z.string(), clientReference: z.string().nullable(),
   status: z.enum(['active', 'paused']).describe('paused: its sends are refused with 403 SENDER_PAUSED and the mail it already queued waits until it is active again; other senders are unaffected. The root is always active.'),
@@ -104,7 +105,7 @@ async function fitsWorkspace(c: Ctx, tx: DbExecutor, workspaceId: string, limit:
   }
 }
 /** Assigns exactly `names` of the workspace's domains to the sender, and frees the others it had. */
-async function assignDomains(tx: DbExecutor, workspaceId: string, senderId: string, names: string[]) {
+async function assignDomains(tx: DbExecutor, workspaceId: string, senderId: string, names: string[], force: boolean) {
   const wanted = [...new Set(names)];
   const { rows } = await tx.execute<{ name: string; sender_id: string | null }>(sql`SELECT name, sender_id FROM domain_claims
     WHERE workspace_id = ${workspaceId} AND (name = ANY(${sql.param(wanted)}::text[]) OR sender_id = ${senderId}) ORDER BY name FOR UPDATE`);
@@ -112,8 +113,27 @@ async function assignDomains(tx: DbExecutor, workspaceId: string, senderId: stri
   if (missing) throw new ApiError(422, 'DOMAIN_NOT_FOUND', `This workspace has no domain ${missing}: add it first (createDomain).`, 'domains');
   const taken = rows.find(r => wanted.includes(r.name) && r.sender_id !== null && r.sender_id !== senderId);
   if (taken) throw new ApiError(409, 'DOMAIN_ASSIGNED', `${taken.name} is assigned to sender ${taken.sender_id}. Remove it there first.`, 'domains');
+  const changed = rows.filter(r => r.sender_id !== (wanted.includes(r.name) ? senderId : null)).map(r => r.name);
+  if (!changed.length) return;
+  if (!force) {
+    // Admission is locked before the senders. Resolve each pending From host once, including campaigns that
+    // haven't released a row yet. A more specific claim shields its mail from a change to an ancestor.
+    const { rows: [busy] } = await tx.execute<{ name: string }>(sql`
+      SELECT owner.name FROM (
+        SELECT lower(split_part(from_address,'@',2)) AS host, sender_id FROM sending_emails
+          WHERE workspace_id=${workspaceId} AND (status='queued' OR status='scheduled')
+        UNION
+        SELECT lower(split_part(draft->>'from','@',2)), sender_id FROM sending_campaigns
+          WHERE workspace_id=${workspaceId} AND state=ANY(${sql.param([...CAMPAIGN_ACTIVE])}::text[])
+      ) pending CROSS JOIN LATERAL (
+        SELECT name, sender_id FROM domain_claims WHERE workspace_id=${workspaceId}
+          AND (name=pending.host OR right(pending.host,length(name)+1)='.'||name) ORDER BY length(name) DESC LIMIT 1
+      ) owner
+      WHERE owner.name=ANY(${sql.param(changed)}::text[]) AND owner.sender_id IS NOT DISTINCT FROM pending.sender_id LIMIT 1`);
+    if (busy) throw new ApiError(409, 'DOMAIN_HAS_ACTIVE_MAIL', `${busy.name} has queued or scheduled mail or an active campaign. Wait for it to finish or cancel it first. Passing force=true can cancel or reject pending mail and fail campaigns.`, 'domains');
+  }
   await tx.execute(sql`UPDATE domain_claims SET sender_id = CASE WHEN name = ANY(${sql.param(wanted)}::text[]) THEN ${senderId} END
-    WHERE workspace_id = ${workspaceId} AND (name = ANY(${sql.param(wanted)}::text[]) OR sender_id = ${senderId})`);
+    WHERE workspace_id = ${workspaceId} AND name = ANY(${sql.param(changed)}::text[])`);
 }
 
 export function registerSenders(app: App) {
@@ -127,9 +147,10 @@ export function registerSenders(app: App) {
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/senders', operationId: 'createSender', summary: 'Create a sender', tags, security,
     description: 'A child sender under the root, sending from its own domains within a per-sender daily ceiling (children may overcommit; the workspace\u2019s own limits still cap total sends). Assign domains here or with updateSender, then send with senderId on sendEmail/sendEmailBatch or a key made for it (createApiKey senderId).',
-    request: { body: json(SenderInput) }, responses: { 201: response(Sender), ...errors } }), async c => {
+    request: { query: DomainChange, body: json(SenderInput) }, responses: { 201: response(Sender), ...errors } }), async c => {
     const a = actor(c, 'manage'), input = c.req.valid('json'), id = rowId('snd');
     await c.env.db.transaction(async tx => {
+      if (input.domains.length) await lockSendScope(tx, a.workspaceId);
       const root = await lockRoot(tx, a.workspaceId);
       if (input.parentId !== undefined && input.parentId !== root) {
         const { rows: [parent] } = await tx.execute(sql`SELECT FROM senders WHERE workspace_id = ${a.workspaceId} AND id = ${input.parentId}`);
@@ -138,7 +159,7 @@ export function registerSenders(app: App) {
       }
       await fitsWorkspace(c, tx, a.workspaceId, input.dailyLimit);
       await referenced(tx.execute(sql`INSERT INTO senders(id, workspace_id, parent_id, name, client_reference, daily_limit) VALUES (${id}, ${a.workspaceId}, ${root}, ${input.name}, ${input.clientReference ?? null}, ${input.dailyLimit})`));
-      if (input.domains.length) await assignDomains(tx, a.workspaceId, id, input.domains);
+      if (input.domains.length) await assignDomains(tx, a.workspaceId, id, input.domains, c.req.valid('query').force === 'true');
     });
     return c.json(view(await read(c.env.db, a.workspaceId, id)), 201);
   });
@@ -149,9 +170,10 @@ export function registerSenders(app: App) {
   });
   app.openapi(createRoute({ method: 'patch', path: '/v1/senders/{id}', operationId: 'updateSender', summary: 'Update a sender', tags, security,
     description: 'Rename a sender or change its clientReference; for a child also its daily limit (a higher one must still fit under the workspace\u2019s), its domains, or pause it (status paused: its sends are refused at once, and mail it already queued is held until it is resumed) and resume it. The root\u2019s limit and status are the workspace\u2019s own.',
-    request: { params: IdParams, body: json(SenderPatch) }, responses: { 200: response(Sender), ...errors } }), async c => {
+    request: { params: IdParams, query: DomainChange, body: json(SenderPatch) }, responses: { 200: response(Sender), ...errors } }), async c => {
     const a = actor(c, 'manage'), input = c.req.valid('json'), id = c.req.valid('param').id;
     await c.env.db.transaction(async tx => {
+      if (input.domains) await lockSendScope(tx, a.workspaceId);
       await lockRoot(tx, a.workspaceId);
       const { rows: [row] } = await tx.execute<{ parent_id: string | null; daily_limit: number | null }>(sql`SELECT parent_id, daily_limit FROM senders WHERE workspace_id = ${a.workspaceId} AND id = ${id} FOR UPDATE`);
       if (!row) notFound('Sender');
@@ -162,7 +184,7 @@ export function registerSenders(app: App) {
         client_reference = CASE WHEN ${input.clientReference !== undefined} THEN ${input.clientReference ?? null} ELSE client_reference END,
         daily_limit = coalesce(${input.dailyLimit ?? null}::int, daily_limit), status = coalesce(${input.status ?? null}, status), updated_at = now()
         WHERE workspace_id = ${a.workspaceId} AND id = ${id}`));
-      if (input.domains) await assignDomains(tx, a.workspaceId, id, input.domains);
+      if (input.domains) await assignDomains(tx, a.workspaceId, id, input.domains, c.req.valid('query').force === 'true');
     });
     return c.json(view(await read(c.env.db, a.workspaceId, id)), 200);
   });
