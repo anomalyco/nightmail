@@ -14,3 +14,9 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
   'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
 };
+
+/** Adds 'wasm-unsafe-eval' to script-src for HTML shells hosting a blood-web WASM island (never API or static pages). */
+export function withWasmCsp(csp: string): string {
+  if (csp.includes("'wasm-unsafe-eval'")) return csp;
+  return csp.replace(/(\bscript-src\s+[^;]+)/, "$1 'wasm-unsafe-eval'");
+}

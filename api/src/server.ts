@@ -13,6 +13,7 @@ import { clientIpHeader, clientNetworkHeader, legacyClientIpHeaders, publicOrigi
 import { oldDashboardReference } from './docs/dashboard-reference.js';
 import { isMissingComparePage, isMissingDocsPage, isMissingLegalPage, isPublicPage, movedPage, SITE_INDEX, withSiteIndex } from './docs/site-index.js';
 import { admissionDenied, admissionPeer, digest, guardPublicRequest, snsIngress } from './core/http.js';
+import { SECURITY_HEADERS, withWasmCsp } from './core/security-headers.js';
 import { ApiError, logError } from './core/errors.js';
 import { log, setLogContext } from './log.js';
 import { brotliCompress, constants, gzip } from 'node:zlib';
@@ -23,7 +24,8 @@ import { promisify } from 'node:util';
 // Hashed /assets/* are immutable and compressed once per process; fonts follow _headers; the HTML shell revalidates.
 const encoders = { br: (raw: Buffer) => promisify(brotliCompress)(raw, { params: { [constants.BROTLI_PARAM_QUALITY]: 9 } }), gzip: (raw: Buffer) => promisify(gzip)(raw, { level: 9 }) };
 const encoded = new Map<string, Promise<Buffer>>();
-async function dashboardFile(request: Request, path: string, response: Response) {
+const islandHtml = new Map<string, boolean>();
+async function dashboardFile(request: Request, path: string, response: Response, shellHasIsland = false) {
   if (!['GET', 'HEAD'].includes(request.method) || response.status !== 200) return response;
   // The public docs (the Docs page reads the 1.7 MB OpenAPI document) are the same for every reader: compress them too.
   // Exactly these paths: a longer one that only starts like them is a dashboard route, with its own answer below.
@@ -45,7 +47,21 @@ async function dashboardFile(request: Request, path: string, response: Response)
   headers.set('cache-control', asset ? 'public, max-age=31536000, immutable' : font ? 'public, max-age=86400, stale-while-revalidate=604800' : 'no-cache, no-transform');
   // Fonts load cross-origin too: in webmail, from the account emails (src/auth/customer-notices.ts), as app/public/_headers serves them.
   if (font) headers.set('access-control-allow-origin', '*');
-  if (!asset || !/\.(?:js|css|svg|json|map)$/.test(path)) return new Response(response.body, { status: 200, headers });
+  if (asset && path.endsWith('.wasm')) headers.set('content-type', 'application/wasm');
+  if (html) {
+    if (request.method === 'GET' && response.body && !headers.has('content-encoding')) {
+      const bytes = Buffer.from(await response.arrayBuffer());
+      const hasIsland = bytes.includes('data-bw-island');
+      if (path !== '/' && islandHtml.size < 1000) islandHtml.set(path, hasIsland);
+      if (hasIsland) headers.set('content-security-policy', withWasmCsp(headers.get('content-security-policy') ?? SECURITY_HEADERS['Content-Security-Policy']!));
+      return new Response(new Uint8Array(bytes), { status: 200, headers });
+    }
+    if (islandHtml.get(path) ?? (!isPublicPage(path) && shellHasIsland)) {
+      headers.set('content-security-policy', withWasmCsp(headers.get('content-security-policy') ?? SECURITY_HEADERS['Content-Security-Policy']!));
+    }
+    return new Response(response.body, { status: 200, headers });
+  }
+  if (!asset || !/\.(?:js|css|svg|json|map|wasm)$/.test(path)) return new Response(response.body, { status: 200, headers });
   return encode(request, path, response, headers, '');
 }
 // Brotli (or gzip) once per file per process; `version` separates bodies that can change under one path.
@@ -89,6 +105,8 @@ try {
   const pages = serveStatic({ root: publicRoot, rewriteRequestPath: path => `${path.replace(/\/+$/, '')}.html` });
   // "/" on a multi-tenant installation is the homepage: home.html, as the Worker answers it (src/worker.ts).
   const homepage = runtime.config.multiTenant && existsSync(`${publicRoot}home.html`) ? serveStatic({ path: `${publicRoot}home.html` }) : null;
+  const notFoundPage = existsSync(`${publicRoot}404.html`) ? serveStatic({ path: `${publicRoot}404.html` }) : null;
+  const shellHasIsland = existsSync(`${publicRoot}index.html`) && readFileSync(`${publicRoot}index.html`, 'utf8').includes('data-bw-island');
   // The website's own pages for /llms.txt, as the Worker adds them (src/docs/site-index.ts).
   const siteIndex = existsSync(`${publicRoot}${SITE_INDEX.slice(1)}`) ? readFileSync(`${publicRoot}${SITE_INDEX.slice(1)}`, 'utf8') : '';
   const app = createApp({ fallback: async (c, next) => {
@@ -96,7 +114,10 @@ try {
     if (!['GET', 'HEAD'].includes(c.req.method) || /^\/(?:health|v1|api|mcp|\.well-known|unsubscribe|i|docs\/(?:operations|tags))(?:\/|$)/.test(c.req.path) || ['/openapi.json', '/docs.md', '/llms.txt'].includes(c.req.path)) return next();
     const old = oldDashboardReference(c.req.path, c.req.method);
     if (old) return old;
-    if (homepage && c.req.path === '/') { const response = await homepage(c, next); if (response) return response; }
+    if (homepage && c.req.path === '/') {
+      const q = new URL(c.req.url).searchParams;
+      if (!q.has('auth') && !q.has('link') && !q.has('invitation')) { const response = await homepage(c, next); if (response) return response; }
+    }
     return assets(c, async () => {
       // A build file, link-preview card or font that isn't there is not found, never the shell (as on the Worker, src/worker.ts).
       if (/^\/(?:assets|og|fonts)\//.test(c.req.path)) { c.res = new Response(null, { status: 404, headers: { 'cache-control': 'no-store' } }); return; }
@@ -108,10 +129,19 @@ try {
         if (shell && renamed) { c.res = new Response(null, { status: 301, headers: { location: renamed + new URL(c.req.url).search, 'cache-control': 'public, max-age=3600' } }); return; }
         // A comparison, an operation or a legal document with no page of its own is not found, and a signed-in screen stays
         // out of search, as on the Worker (src/worker.ts, site-index.ts).
-        if (shell) c.res = isMissingComparePage(c.req.path) || isMissingDocsPage(c.req.path) || isMissingLegalPage(c.req.path) ? new Response(shell.body, { status: 404, headers: shell.headers }) : shell;
+        if (shell && (isMissingComparePage(c.req.path) || isMissingDocsPage(c.req.path) || isMissingLegalPage(c.req.path))) {
+          const missing = notFoundPage ? await notFoundPage(c, next) : null;
+          const page = missing ?? shell;
+          c.res = new Response(page.body, { status: 404, headers: page.headers });
+        } else if (shell) {
+          c.res = shell;
+        }
         if (shell && !isPublicPage(c.req.path)) c.res.headers.set('x-robots-tag', 'noindex');
       });
-      if (response) c.res = response;
+      if (response) {
+        c.res = response;
+        if (!isPublicPage(c.req.path)) c.res.headers.set('x-robots-tag', 'noindex');
+      }
     });
   } });
   // Coarse per-process admission guard; trusted proxy/WAF controls remain necessary for distributed abuse.
@@ -133,7 +163,7 @@ try {
     const path = getPath(request);
     let answer = await guardPublicRequest(path, headers, await digest(address), async () => app.fetch(new Request(request, { headers }), path === '/internal/v1/analytics' ? { ...runtime, analyticsPeer: { ip: client ?? '' } } : runtime));
     if (path === '/llms.txt' && request.method === 'GET' && answer.ok && siteIndex) { const head = new Headers(answer.headers); head.delete('content-length'); answer = new Response(withSiteIndex(await answer.text(), siteIndex), { status: answer.status, headers: head }); }
-    const response = await dashboardFile(request, path, answer);
+    const response = await dashboardFile(request, path, answer, shellHasIsland);
     // A size rejection can leave upload bytes unread. Do not offer that HTTP/1 socket for reuse, and close it in stages.
     if (response.status === 413 && !connection.incoming.readableEnded && 'shouldKeepAlive' in connection.outgoing) {
       connection.outgoing.shouldKeepAlive = false;

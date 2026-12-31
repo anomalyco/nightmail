@@ -9,6 +9,7 @@ import { durableInboxWake } from './mailbox/inboxes/wake.js';
 import { ROOM_PEER_HEADER } from './campaigns/room-protocol.js';
 import type { PlatformReply, SupportPlatformApi, SupportPlatformRpc } from './support/platform.js';
 import * as admission from './core/admission.js';
+import { SECURITY_HEADERS, withWasmCsp } from './core/security-headers.js';
 import * as logging from './log.js';
 import { healthService, legacySlugs, requestHeaderNames, setting } from './brand.js';
 import { oldDashboardReference } from './docs/dashboard-reference.js';
@@ -30,9 +31,10 @@ const allowLimit = (limiter: RateLimit, options: RateLimitOptions, code: string)
 // doing: a Content-Encoding the client accepts has the runtime encode the body (brotli, else gzip). (no-transform kept
 // Cloudflare's analytics beacon off these pages; Web Analytics is now off for the zone. The pages served before the
 // Worker, the price, docs and legal pages, are compressed by Cloudflare.)
-function untransformed(response: Response, request: Request, status = response.status): Response {
+function untransformed(response: Response, request: Request, status = response.status, allowWasm = false): Response {
   const headers = new Headers(response.headers), cache = headers.get('cache-control') ?? 'public, max-age=0, must-revalidate';
   if (!/\bno-transform\b/.test(cache)) headers.set('cache-control', `${cache}, no-transform`);
+  if (allowWasm) headers.set('content-security-policy', withWasmCsp(headers.get('content-security-policy') ?? SECURITY_HEADERS['Content-Security-Policy']!));
   if ((response.status === 200 || response.status === 304) && !headers.has('content-encoding')) {
     const encoding = clientEncoding(request), etag = headers.get('etag');
     headers.append('vary', 'accept-encoding');
@@ -42,6 +44,18 @@ function untransformed(response: Response, request: Request, status = response.s
     if (encoding && response.status === 200) { headers.set('content-encoding', encoding); headers.delete('content-length'); }
   }
   return fastSecure(new Response(response.body, { status, statusText: status === response.status ? response.statusText : '', headers }));
+}
+
+// The SPA fallback shell (index.html): allow WebAssembly compilation only when it hosts a blood-web island
+// (dist/_headers sets 'wasm-unsafe-eval' on / for GET/HEAD/304; inspect the small HTML body on 200 GET as well).
+async function shellResponse(shell: Response, request: Request, status = shell.status): Promise<Response> {
+  if (shell.headers.get('content-security-policy')?.includes("'wasm-unsafe-eval'")) return untransformed(shell, request, status, true);
+  if (shell.status === 200 && request.method === 'GET' && shell.body && shell.headers.get('content-type')?.startsWith('text/html') && !shell.headers.has('content-encoding')) {
+    const bytes = await shell.arrayBuffer();
+    const hasIsland = new TextDecoder().decode(bytes).includes('data-bw-island');
+    return untransformed(new Response(bytes, { status: shell.status, statusText: shell.statusText, headers: shell.headers }), request, status, hasIsland);
+  }
+  return untransformed(shell, request, status);
 }
 
 // What the client accepts. Cloudflare tells every Worker "br, gzip" and keeps the client's own header in
@@ -595,22 +609,25 @@ export default {
       // A hashed build file, a link-preview card (og/<name>-<hash>.png: app/link-card.ts) or a font that isn't there is not
       // found, never the shell: app/public/_headers gives /assets/* and /fonts/* a lifetime only on the files that exist.
       if (/^\/(?:assets|og|fonts)\//.test(pathname)) return fastSecure(new Response(null, { status: 404, headers: { 'cache-control': 'no-store' } }));
-      const home = pathname === '/' && ('MULTI_TENANT' in env ? env.MULTI_TENANT : undefined) === 'true';
+      // OAuth callback errors/waitlist (?auth=), sign-in links (?link=) and invitations (?invitation=) need the SPA shell.
+      const home = pathname === '/' && !url.searchParams.has('auth') && !url.searchParams.has('link') && !url.searchParams.has('invitation')
+        && ('MULTI_TENANT' in env ? env.MULTI_TENANT : undefined) === 'true';
       if (home) { const page = await assets.fetch(new Request(new URL('/home', url), request)); if (page.ok || page.status === 304) return untransformed(page, request); }
-      // The price, comparison, docs and legal pages are files, served before this Worker (wrangler configs: not in
-      // run_worker_first); one reaches it only when there is no such file: not found below, or moved.
-      const shell = await assets.fetch(new Request(new URL('/', url), request));
       // An operation's reference page under its old name moves to the new one (site-index.ts, RENAMED_OPERATIONS), and
       // /alternatives to /compare (movedPage).
       const renamed = movedPage(pathname);
       if (renamed) return fastSecure(new Response(null, { status: 301, headers: { location: renamed + url.search, 'cache-control': 'public, max-age=3600' } }));
-      // A comparison the build has no page for (app/price-pages.ts writes one per entry, served before the Worker): not
-      // found, so search engines drop it rather than index the dashboard's shell under its address (a soft 404). The
-      // shell still says so to a person: its price pages show "Page not found" for an unknown comparison. So is an operation
-      // or a legal document with no page (app/site-pages.ts).
-      if (isMissingComparePage(pathname) || isMissingDocsPage(pathname) || isMissingLegalPage(pathname)) return untransformed(shell, request, 404);
+      // The price, comparison, docs and legal pages are files, served before this Worker (wrangler configs: not in
+      // run_worker_first); one reaches it only when there is no such file: not found below, so search engines drop it
+      // rather than index the dashboard's shell (a soft 404). Prefer a static 404.html when the build emits one.
+      if (isMissingComparePage(pathname) || isMissingDocsPage(pathname) || isMissingLegalPage(pathname)) {
+        const missing = await assets.fetch(new Request(new URL('/404', url), { method: request.method }));
+        if (missing.ok) return untransformed(missing, request, 404);
+        return shellResponse(await assets.fetch(new Request(new URL('/', url), request)), request, 404);
+      }
+      const shell = await assets.fetch(new Request(new URL('/', url), request));
       // A signed-in screen (site-index.ts): a crawler sees the sign-in under its address, so it stays out of search.
-      const page = untransformed(shell, request);
+      const page = await shellResponse(shell, request);
       if (!isPublicPage(pathname)) page.headers.set('x-robots-tag', 'noindex');
       return page;
     }

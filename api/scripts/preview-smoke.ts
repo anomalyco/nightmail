@@ -36,11 +36,12 @@ for (const route of unique) {
   else if (!id) failures.push(`${method} ${route.path}: HTTP ${response.status} ${type || '(no content type)'} without x-request-id: the Worker did not answer (an uncaught error? see the wrangler log).`);
   else if (response.status >= 500 && !(response.status === 503 && code && notReady.has(code))) failures.push(`${method} ${route.path}: HTTP ${response.status} ${code ?? ''} (${id}) from the Worker on an anonymous request; see this request ID in the wrangler log.`);
 }
-// The homepage and the dashboard still come from assets.
+// The homepage and the dashboard still come from assets (React's #root or blood-web's island/public shell).
+const isAppHtml = (html: string) => html.includes('<div id="root"') || html.includes('data-bw-island="nightmail"') || html.includes('class="pub-shell"');
 for (const path of ['/', '/overview', '/logs', '/settings']) {
   const response = await fetch(origin + path, { signal: AbortSignal.timeout(20_000) });
   const html = await response.text();
-  if (response.status !== 200 || !html.includes('<div id="root"')) failures.push(`GET ${path}: expected the dashboard HTML from assets, got HTTP ${response.status}.`);
+  if (response.status !== 200 || !isAppHtml(html)) failures.push(`GET ${path}: expected the dashboard HTML from assets, got HTTP ${response.status}.`);
 }
 // Each price page is its own HTML file (app/price-pages.ts): assets answer its address with it (its own og:url and title,
 // and noindex until it is published). A comparison that doesn't exist is the Worker's: the dashboard's HTML, as 404
@@ -48,8 +49,8 @@ for (const path of ['/', '/overview', '/logs', '/settings']) {
 for (const [path, own] of [['/pricing', true], ['/compare', true], ['/compare/mailchimp', true], ['/compare/resend', true], ['/compare/does-not-exist', false], ['/pricing/does-not-exist', false], ['/alternatives/does-not-exist', false], ['/email-for-ai-agents', true], ['/cheapest-email-api', true], ['/cheapest-email-api/nothing', false], ['/free-email-api', true], ['/free-email-api/nothing', false]] as const) {
   const response = await fetch(origin + path, { signal: AbortSignal.timeout(20_000) });
   const html = await response.text();
-  const page = new RegExp(`<meta property="og:url" content="[^"]*${path}" />`).test(html);
-  if (response.status !== (own ? 200 : 404) || !html.includes('<div id="root"') || page !== own) failures.push(`GET ${path}: expected ${own ? 'its own page from assets' : 'the dashboard HTML as 404 from the Worker'}, got HTTP ${response.status}.`);
+  const page = new RegExp(`<meta property="og:url" content="[^"]*${path}"\\s*/?>`).test(html);
+  if (response.status !== (own ? 200 : 404) || !isAppHtml(html) || page !== own) failures.push(`GET ${path}: expected ${own ? 'its own page from assets' : 'the dashboard HTML as 404 from the Worker'}, got HTTP ${response.status}.`);
 }
 // Their Markdown twins, and llms.txt with the site's own pages under the API's (src/docs/site-index.ts).
 for (const [path, type, text] of [['/compare/resend.md', 'text/markdown', '# Nightmail vs Resend'], ['/compare.md', 'text/markdown', '# Nightmail costs less than each of these'], ['/llms-full.txt', 'text/plain', '## Nightmail vs Mailchimp'], ['/llms.txt', 'text/markdown', '/compare/resend.md']] as const) {
@@ -78,7 +79,7 @@ const twins = new Map<string, boolean>();
 for (const path of listed) {
   const { response, body: html } = await fetchKept(path), robots = response.headers.get('x-robots-tag') ?? '';
   if (response.status !== 200 || /noindex/i.test(robots) || /<meta name="robots" content="[^"]*noindex/i.test(html)) failures.push(`GET ${path} (in sitemap.xml): expected an indexable 200, got HTTP ${response.status}${robots ? `, X-Robots-Tag: ${robots}` : ''}${/<meta name="robots"/.test(html) ? ', a robots meta' : ''}.`);
-  if (path !== '/' && !new RegExp(`<meta property="og:url" content="[^"]*${path}" />`).test(html)) failures.push(`GET ${path} (in sitemap.xml): its HTML doesn't name it as its og:url.`);
+  if (path !== '/' && !new RegExp(`<meta property="og:url" content="[^"]*${path}"\\s*/?>`).test(html)) failures.push(`GET ${path} (in sitemap.xml): its HTML doesn't name it as its og:url.`);
   const twin = /<link rel="alternate" type="text\/markdown" href="https?:\/\/[^/"]+([^"]+)"/.exec(html)?.[1];
   if (!twin) { failures.push(`GET ${path} (in sitemap.xml): its head names no Markdown twin.`); continue; }
   if (!twins.has(twin)) {

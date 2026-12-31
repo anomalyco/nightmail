@@ -2273,6 +2273,13 @@ test('Cloudflare static files: build files and fonts get a lifetime, and a missi
     assert.equal(sent(path).get('cache-control'),undefined,`${path} keeps the revalidating default`);
     assert.ok(sent(path).get('content-security-policy'),`${path} keeps the security headers`);
   }
+  const { SECURITY_HEADERS, withWasmCsp } = await import('./src/core/security-headers.js');
+  const baseCsp = SECURITY_HEADERS['Content-Security-Policy']!;
+  assert.equal(Object.keys(SECURITY_HEADERS).length, 6);
+  assert.ok(!baseCsp.includes("'wasm-unsafe-eval'"), 'default CSP stays free of wasm-unsafe-eval');
+  const wasmCsp = withWasmCsp(baseCsp);
+  assert.match(wasmCsp, /script-src [^;]*'wasm-unsafe-eval'/);
+  assert.equal(withWasmCsp(wasmCsp), wasmCsp, 'withWasmCsp is idempotent');
 });
 /** Settle one tagged feedback message whose ingestion returns `outcome`, as the queue consumer does: its retry delay, 'ack', 'retired' (routine unmatched) or 'archived'. */
 async function settleOne(attempts:number,outcome:{ok:boolean;error?:string},item:import('./src/core/types.js').FeedbackItem={region:'us-east-2',topicArn:'fixture',messageId:'fixture',message:{}}){
