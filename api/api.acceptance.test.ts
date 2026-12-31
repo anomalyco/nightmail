@@ -12657,17 +12657,12 @@ describe('Hosted MCP OAuth and tools', () => {
       const toolAs = async (bearer: string, name: string, args: Json) => { const r = ok(await request('POST', '/mcp?codemode=true', bearer, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { confirm: true, ...args } } }, rpcHeaders)).result; assert.equal(r.isError, false, redact(r)); };
       const tool = (name: string, args: Json) => toolAs(token, name, args);
       const slack = 'https://hooks.slack.com/services/T0FIXTURE/B0FIXTURE/fixturefixturefixture';
-      // The approval creates each kind of URL endpoint and a forward to an address on a domain of the workspace's, and
-      // changes them; a person's endpoint it may neither change nor delete.
-      const wid = runtime.config.workspaceId, domain = unique('held').replaceAll('_', '-') + '.example';
-      await db.query('INSERT INTO operation_domains(id,name,workspace_id,region) VALUES($1,$2,$3,$4)', [unique('dom'), domain, wid, REGION]);
-      // A bare self-hosted operation_domains row (before SES verification) cannot skip forward confirmation.
-      error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'unverified-self', address: `ops@${domain}`, preverify: true }), 422, 'PREVERIFY_NOT_ALLOWED');
-      await db.query('INSERT INTO ses_region_discovery(workspace_id,region,report) VALUES($1,$2,$3::jsonb) ON CONFLICT (workspace_id,region) DO UPDATE SET report=excluded.report', [wid, REGION, JSON.stringify({ domains: [{ name: domain, verificationStatus: 'SUCCESS', sendingEnabled: true }] })]);
-      for (const body of [{ type: 'webhook', name: 'helpdesk', url: 'https://example.com/hooks/helpdesk' }, { type: 'slack', name: 'alerts', url: slack }, { type: 'forward', name: 'escalate', address: `ops@${domain}`, preverify: true }])
+      // The approval can create an external forward; a person's endpoint is still protected.
+      const wid = runtime.config.workspaceId;
+      for (const body of [{ type: 'webhook', name: 'helpdesk', url: 'https://example.com/hooks/helpdesk' }, { type: 'slack', name: 'alerts', url: slack }, { type: 'forward', name: 'escalate', address: 'ops@outside.example' }])
         await tool('createEndpoint', { body });
       ok(await local('POST', '/v1/endpoints', { type: 'webhook', name: 'untouched', url: 'https://example.com/hooks/untouched' }), 201);
-      ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'untouched-fwd', address: `owner@${domain}`, preverify: true }), 201);
+      ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'untouched-fwd', address: 'owner@outside.example', preverify: true }), 201);
       // An API key created by an MCP approval stays restricted to endpoints that approval created (ENDPOINT_NOT_OWNED),
       // while the owner/admin's own MCP sign-in may test and edit workspace endpoints (matching updateApiKey).
       const grantKey = ok(await request('POST', '/mcp?codemode=true', token, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'createApiKey', arguments: { confirm: true, body: { name: 'endpoint-owner-key', permissions: ['manage'] } } } }, rpcHeaders)).result.structuredContent.secret as string;
@@ -12680,8 +12675,8 @@ describe('Hosted MCP OAuth and tools', () => {
       await refused('setEndpointReplyForwarding', { name: 'untouched-fwd', body: { enabled: true } });
       error(await request('PUT', '/v1/endpoints/untouched-fwd/reply-forwarding', grantKey, { enabled: false }), 403, 'ENDPOINT_NOT_OWNED');
       error(await request('PUT', '/v1/endpoints/untouched-fwd/reply-forwarding', grantKey, { enabled: true }), 403, 'ENDPOINT_NOT_OWNED');
-      // Headless grant-tied API keys cannot auto-verify a forward to the approving user's proven mailbox.
-      error(await request('POST', '/v1/endpoints', grantKey, { type: 'forward', name: 'tied-self', address: AUTH_EMAIL, preverify: true }), 422, 'PREVERIFY_NOT_ALLOWED');
+      const tied = ok(await request('POST', '/v1/endpoints', grantKey, { type: 'forward', name: 'tied-self', address: AUTH_EMAIL, preverify: true }), 201);
+      assert.deepEqual([tied.status, tied.confirmation], ['ready', 'skipped']);
       const untouched = (ok(await local('GET', '/v1/inbound/webhooks')).data as Json[]).find(h => h.key === 'untouched')!;
       await refused('updateInboundWebhook', { webhookId: untouched.id, body: { url: 'https://example.net/hooks/stolen' } });
       await refused('updateInboundWebhook', { webhookId: untouched.id, body: { description: 'Events' } });
@@ -12747,6 +12742,7 @@ describe('Hosted MCP OAuth and tools', () => {
       assert.match(held.nextStep, /sending its URL again/);
       assert.equal((await endpoint('untouched')).status, 'ready', 'An endpoint the approval never changed keeps delivering.');
       // A forward has no URL to send again: it is paused without the mark and resumes as any paused endpoint does.
+      assert.equal((await endpoint('tied-self')).status, 'paused');
       const forward = await endpoint('escalate');
       assert.equal(forward.status, 'paused'); assert.match(forward.nextStep, /^Deliveries are held\. Resume with updateEndpoint \{ "paused": false \}\./);
       assert.deepEqual((await db.query("SELECT paused,reconfirm FROM mailbox_webhooks WHERE workspace_id=$1 AND key='escalate'", [wid])).rows, [{ paused: true, reconfirm: false }]);
@@ -38395,7 +38391,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       // member, refused the same way while it sends to members only; to a member's own address, sent.
       runtime.config.builtinScope='members';runtime.config.linkHost='links.builtin-fixture.example';
       const forwarder=ok(await local('POST','/v1/inbound/addresses',{address:`forward@${host}`}),201);
-      assert.deepEqual(error(await local('POST','/v1/endpoints',{type:'forward',name:'builtin-outsider',address:'stranger@example.net',from:forwarder.id}),422,'BUILTIN_DOMAIN_RECIPIENT').details,[{notMembers:['stranger@example.net'],sendsTo:'workspaceMembers',nextStep:{operationId:'createDomain',method:'POST',path:'/v1/domains'}}]);
+      assert.deepEqual(error(await local('POST','/v1/endpoints',{type:'forward',name:'builtin-outsider',address:'stranger@example.net',from:forwarder.id,preverify:false}),422,'BUILTIN_DOMAIN_RECIPIENT').details,[{notMembers:['stranger@example.net'],sendsTo:'workspaceMembers',nextStep:{operationId:'createDomain',method:'POST',path:'/v1/domains'}}]);
       assert.equal((await db.query("SELECT count(*)::int AS n FROM mailbox_webhooks WHERE workspace_id=$1 AND key='builtin-outsider'",[wid])).rows[0].n,0,'Nothing is kept.');
       ok(await local('POST','/v1/endpoints',{type:'forward',name:'builtin-member',address:AUTH_EMAIL,from:forwarder.id,preverify:false}),201);
       assert.match((await db.query("SELECT snapshot->>'text' AS text FROM sending_emails WHERE workspace_id=$1 AND subject=$2 ORDER BY created_at DESC LIMIT 1",[wid,`Confirm email forwarding from forward@${host}`])).rows[0].text,/https:\/\/links\.builtin-fixture\.example\/v1\/forwarding\/confirm\/fwd_/);
@@ -39738,6 +39734,32 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
     assert.deepEqual(understandAddress('support', []), { address: 'support' });
   });
 
+  test('forwards: external recipients are ready without a mailbox or email; deletion never refunds the 50 creations per workspace per day', async t => {
+    await simulatedSesFixture(t, async ({ runtime, db, local }) => {
+      const wid = runtime.config.workspaceId;
+      const create = (name: string, extra: Json = {}) => local('POST', '/v1/endpoints', { type: 'forward', name, address: `${name}@outside.example`, ...extra });
+      // A failed confirmation request must roll back the creation and its budget debit.
+      error(await create('pending', { preverify: false }), 422, 'FORWARD_SENDER_REQUIRED');
+      for (const [name, extra] of [['default', {}], ['automatic', { preverify: 'auto', createSender: true }], ['explicit', { preverify: true }]] as const) {
+        const made = ok(await create(name, extra), 201);
+        assert.deepEqual([made.status, made.confirmation, made.expiresAt, made.requestFrom, made.createdSender], ['ready', 'skipped', null, null, undefined]);
+        assert.deepEqual((await db.query('SELECT verified,preverified_by,expires_at,proof_hash,requested_at,request_from FROM mailbox_webhooks WHERE workspace_id=$1 AND id=$2', [wid, made.id])).rows,
+          [{ verified: true, preverified_by: `user_${manager!.userId}`, expires_at: null, proof_hash: null, requested_at: null, request_from: null }]);
+        error(await local('POST', `/v1/endpoints/${name}/verification`, {}), 409, 'ALREADY_CONFIRMED');
+      }
+      assert.equal((await db.query('SELECT FROM mailboxes WHERE workspace_id=$1', [wid])).rowCount, 0);
+      assert.equal((await db.query('SELECT FROM sending_emails WHERE workspace_id=$1', [wid])).rowCount, 0);
+      assert.equal((await db.query("SELECT FROM api_request_budgets WHERE workspace_id=$1 AND key_id LIKE 'forward-verification%'", [wid])).rowCount, 0);
+      ok(await local('DELETE', '/v1/endpoints/default'));
+      for (let i = 4; i <= 50; i++) ok(await create(`recipient-${i}`), 201);
+      error(await create('default'), 429, 'FORWARD_LIMIT');
+      error(await create('another', { preverify: false }), 429, 'FORWARD_LIMIT');
+      ok(await local('POST', '/v1/endpoints', { type: 'webhook', name: 'another', url: 'https://example.com/hook' }), 201);
+      await db.query("UPDATE api_request_budgets SET window_start=window_start-interval '1 day' WHERE workspace_id=$1 AND key_id='forward-create'", [wid]);
+      assert.equal(ok(await create('default'), 201).status, 'ready');
+    });
+  });
+
   test('forwards: with no permanent address to send the confirmation from, the 422 names an address to create at a host that receives now, never one that would turn receiving on; created, the forward goes out from it', async t => {
     await simulatedSesFixture(t, async ({ runtime, db, local, run }) => {
       const wid = runtime.config.workspaceId;
@@ -39748,7 +39770,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const networkGuard = globalThis.fetch;
       t.after(() => { globalThis.fetch = networkGuard; });
       globalThis.fetch = async (input: RequestInfo | URL) => { assert.equal(new URL(String(input)).hostname, 'cloudflare-dns.com'); return Response.json({ Status: 3 }); };
-      // Whatever addresses the fixture workspace starts with are gone: like ws_73c67cd4, it has no permanent address.
+      // This workspace has no permanent address.
       await db.query("UPDATE mailboxes SET kind='inbox' WHERE workspace_id=$1", [wid]);
       const name = `${unique('fwd')}.example`, tokens = ['tokena', 'tokenb', 'tokenc'];
       const identity = { proven: true, mx: null, note: null, ses: { VerificationStatus: 'SUCCESS', VerifiedForSendingStatus: true, DkimAttributes: { SigningEnabled: true, Status: 'SUCCESS', Tokens: tokens, SigningAttributesOrigin: 'AWS_SES', SigningHostedZone: 'dkim.amazonses.com' } } };
@@ -39756,7 +39778,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         VALUES ($1,$2,$2,'verified','off',true,$3,now(),now())`, [name, wid, JSON.stringify(identity)]);
       const ownDomain = unique('dom');
       await db.query('INSERT INTO operation_domains(id,workspace_id,name,region) VALUES ($1,$2,$3,$4)', [ownDomain, wid, name, REGION]);
-      const forward = (extra: Json = {}) => local('POST', '/v1/endpoints', { type: 'forward', name: 'team', address: 'team@outside.example', ...extra });
+      const forward = (extra: Json = {}) => local('POST', '/v1/endpoints', { type: 'forward', preverify: false, name: 'team', address: 'team@outside.example', ...extra });
       const hosts = async () => (await db.query('SELECT id, name, receiving_host, status FROM mailbox_domains WHERE workspace_id=$1 ORDER BY id', [wid])).rows;
       const notReceiving = { reason: 'domain_not_receiving', domain: name, domainId: ownDomain };
 
@@ -39766,7 +39788,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const none = error(await forward(), 422, 'FORWARD_SENDER_REQUIRED');
       assert.equal(none.field, 'from');
       assert.deepEqual(none.details, [notReceiving]);
-      assert.ok(none.message.startsWith(`Forwarding first emails the recipient a confirmation request from one of your permanent addresses, and this workspace has none yet. It needs an address at ${name}, which doesn’t receive mail yet. Turn receiving on at ${name} or a subdomain of it with POST /v1/inbound/domains/${ownDomain}/hosts`), none.message);
+      assert.ok(none.message.startsWith(`A confirmation request needs one of your permanent addresses, and this workspace has none yet. It needs an address at ${name}, which doesn’t receive mail yet. Turn receiving on at ${name} or a subdomain of it with POST /v1/inbound/domains/${ownDomain}/hosts`), none.message);
 
       // Its built-in domain receives, but stopped sending when its own domain verified: no address there is offered either,
       // and one it already has there isn't taken as the sender (the send would refuse it: OWN_DOMAIN_VERIFIED).
@@ -39781,7 +39803,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       const hello = ok(await local('POST', '/v1/inbound/addresses', { address: `hello@${builtin}` }), 201);
       const unable = error(await forward(), 422, 'FORWARD_SENDER_REQUIRED');
       assert.deepEqual(unable.details, [notReceiving]);
-      assert.ok(unable.message.startsWith('Forwarding first emails the recipient a confirmation request from one of your permanent addresses, and none of them can send it to team@outside.example.'), unable.message);
+      assert.ok(unable.message.startsWith('A confirmation request needs one of your permanent addresses, and none of them can send it to team@outside.example.'), unable.message);
 
       // Its own domain receives at a subdomain: the address is offered there.
       const reply = `reply.${name}`;
@@ -39800,7 +39822,8 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.equal(box.receiving, undefined, 'Creating it turned no receiving host on.');
       assert.deepEqual(await hosts(), before);
       const made = ok(await forward({ from: suggested }), 201);
-      assert.equal(made.status, 'pending');
+      assert.deepEqual([made.status, made.confirmation, made.requestFrom], ['pending', 'emailed', box.address]);
+      assert.ok(Date.parse(made.expiresAt) - Date.now() > 6 * 86_400_000, 'The confirmation link lives 7 days.');
       assert.equal((await db.query('SELECT request_from FROM mailbox_webhooks WHERE workspace_id=$1 AND key=$2', [wid, 'team'])).rows[0].request_from, box.address);
       // The support agent's resend (support-actions.ts) is the dashboard's Send again: for the workspace's owner, through the
       // forward's own sending code, once in 10 minutes per forward, on the customer's trail and the conversation's timeline.
@@ -39857,81 +39880,34 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.equal(stray.receiving?.turnedOn, true);
       // The address builder's case where the refusal named this domain: the address it makes there (turning receiving on, as
       // its address step warned) is the one that asks.
-      const asked = ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'stray-team', address: 'stray@outside.example', from: stray.address }), 201);
+      const asked = ok(await local('POST', '/v1/endpoints', { type: 'forward', preverify: false, name: 'stray-team', address: 'stray@outside.example', from: stray.address }), 201);
       assert.equal(asked.status, 'pending');
       assert.equal((await db.query('SELECT request_from FROM mailbox_webhooks WHERE workspace_id=$1 AND key=$2', [wid, 'stray-team'])).rows[0].request_from, stray.address);
       await db.query("UPDATE mailboxes SET created_at=now()-interval '1 day' WHERE workspace_id=$1 AND id=$2", [wid, stray.id]);
-      ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'team-3', address: 'third@outside.example' }), 201);
+      ok(await local('POST', '/v1/endpoints', { type: 'forward', preverify: false, name: 'team-3', address: 'third@outside.example' }), 201);
       assert.equal((await db.query('SELECT request_from FROM mailbox_webhooks WHERE workspace_id=$1 AND key=$2', [wid, 'team-3'])).rows[0].request_from, box.address);
       // The next suggestion skips the address now taken.
       await db.query("UPDATE mailboxes SET kind='inbox' WHERE workspace_id=$1 AND id = ANY($2)", [wid, [box.id, stray.id]]);
-      assert.deepEqual(error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'team-2', address: 'other@outside.example' }), 422, 'FORWARD_SENDER_REQUIRED').details, [{ suggestedFrom: `forward-2@${reply}` }]);
+      assert.deepEqual(error(await local('POST', '/v1/endpoints', { type: 'forward', preverify: false, name: 'team-2', address: 'other@outside.example' }), 422, 'FORWARD_SENDER_REQUIRED').details, [{ suggestedFrom: `forward-2@${reply}` }]);
       // The address builder's order: a new address first, then its forward, which asks from it (the only one that can).
       const fresh = ok(await local('POST', '/v1/inbound/addresses', { address: `orders@${reply}` }), 201);
-      assert.equal(ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'orders-team', address: 'orders@outside.example' }), 201).status, 'pending');
+      assert.equal(ok(await local('POST', '/v1/endpoints', { type: 'forward', preverify: false, name: 'orders-team', address: 'orders@outside.example' }), 201).status, 'pending');
       assert.equal((await db.query('SELECT request_from FROM mailbox_webhooks WHERE workspace_id=$1 AND key=$2', [wid, 'orders-team'])).rows[0].request_from, fresh.address);
 
-      // auto: ready at once on a domain this workspace verified, emailed anywhere else; the answer says which, and who asked.
-      // (A subdomain of its own verified domain: the domain itself receives here now, and a forward there would loop.)
-      const own = ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'own-auto', address: `ops@team.${name}`, preverify: 'auto' }), 201);
-      assert.deepEqual([own.status, own.confirmation, own.requestFrom], ['ready', 'skipped', null]);
-      // A child or intermediate host claimed by another workspace, or a closer non-sending claim here, cannot inherit preverify.
-      const otherChildWs = unique('ws');
-      await db.query('INSERT INTO workspaces(id,name,slug) VALUES ($1,$1,$1)', [otherChildWs]);
-      // Account-scoped (BYO) claims bypass elect_domain_proof's exclusive-overlap trigger and are still matched by hostOwners.
-      await db.query("INSERT INTO domain_claims(name,workspace_id,claim_scope) VALUES ($1,$2,'account')", [`child.${name}`, otherChildWs]);
-      await db.query('INSERT INTO domain_claims(name,workspace_id) VALUES ($1,$2)', [`pending.${name}`, wid]);
-      try {
-        for (const [k, addr] of [['child-other', `ops@child.${name}`], ['deep-other', `ops@deep.child.${name}`], ['child-pending', `ops@pending.${name}`]] as const)
-          error(await local('POST', '/v1/endpoints', { type: 'forward', name: k, address: addr, preverify: true }), 422, 'PREVERIFY_NOT_ALLOWED');
-      } finally {
-        await db.query('DELETE FROM domain_claims WHERE (workspace_id=$1 AND name=$2) OR (workspace_id=$3 AND name=$4)', [otherChildWs, `child.${name}`, wid, `pending.${name}`]);
-        await db.query('DELETE FROM workspaces WHERE id=$1', [otherChildWs]);
+      // Hosted forwards skip confirmation for external recipients even when a sender is available.
+      const beforeForwards = await confirmations();
+      for (const preverify of ['auto', true] as const) {
+        const outside = ok(await local('POST', '/v1/endpoints', { type: 'forward', name: `outside-${preverify}`, address: 'team@outside.example', preverify, from: box.id }), 201);
+        assert.deepEqual([outside.status, outside.confirmation, outside.requestFrom], ['ready', 'skipped', null]);
       }
-      // An NS-delegated child/intermediate zone, or a failed NS lookup, fails closed (no ancestor preverify).
-      const prevDnsFetch = globalThis.fetch;
-      globalThis.fetch = async (input: RequestInfo | URL) => {
-        const u = new URL(String(input));
-        assert.equal(u.hostname, 'cloudflare-dns.com');
-        const qname = u.searchParams.get('name');
-        if (qname === `del.${name}` && u.searchParams.get('type') === 'NS')
-          return Response.json({ Status: 0, Answer: [{ name: `del.${name}.`, type: 2, data: 'ns1.other.example.' }] });
-        if (qname === `err.${name}` && u.searchParams.get('type') === 'NS')
-          return Response.json({ Status: 2 });
-        return Response.json({ Status: 3 });
-      };
-      try {
-        for (const [k, addr] of [['child-del', `ops@del.${name}`], ['deep-del', `ops@sub.del.${name}`], ['child-err', `ops@err.${name}`]] as const)
-          error(await local('POST', '/v1/endpoints', { type: 'forward', name: k, address: addr, preverify: true }), 422, 'PREVERIFY_NOT_ALLOWED');
-      } finally {
-        globalThis.fetch = prevDnsFetch;
-      }
-      const outside = ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'outside-auto', address: 'auto@outside.example', preverify: 'auto' }), 201);
-      assert.deepEqual([outside.status, outside.confirmation, outside.requestFrom], ['pending', 'emailed', fresh.address]);
-      assert.ok(Date.parse(outside.expiresAt) - Date.now() > 6 * 86_400_000, 'forward confirmation link lives 7 days');
-      assert.equal(error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'outside-true', address: 'true@outside.example', preverify: true }), 422, 'PREVERIFY_NOT_ALLOWED').field, 'preverify');
-      // The calling user's own recently proven mailbox auto-verifies by default; an unproved (e.g. GitHub-only) address does not.
-      const selfProven = ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'self-proven', address: AUTH_EMAIL }), 201);
-      assert.deepEqual([selfProven.status, selfProven.confirmation], ['ready', 'skipped']);
-      await db.query('UPDATE nightmail_users SET mailbox_proved=NULL, mailbox_proved_at=NULL WHERE id=$1', [manager!.userId]);
-      try {
-        error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'self-unproved', address: AUTH_EMAIL, preverify: true }), 422, 'PREVERIFY_NOT_ALLOWED');
-      } finally {
-        await db.query('UPDATE nightmail_users SET mailbox_proved=email, mailbox_proved_at=now() WHERE id=$1', [manager!.userId]);
-      }
-      // A 30-day decline/stop blocks both owned-domain and own-proven-mailbox preverification.
-      const declinedOwn = `stopped@team.${name}`;
-      for (const addr of [declinedOwn, AUTH_EMAIL.toLowerCase()]) {
-        const h = createHash('sha256').update(addr).digest('hex');
-        await db.query('INSERT INTO mail_forward_declines(workspace_id,address_hash) VALUES ($1,$2)', [wid, h]);
-        error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'declined-' + h.slice(0, 6), address: addr, preverify: true }), 409, 'FORWARD_DECLINED');
-        await db.query('DELETE FROM mail_forward_declines WHERE workspace_id=$1 AND address_hash=$2', [wid, h]);
-      }
+      assert.equal(await confirmations(), beforeForwards);
+      error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'loop', address: `boss@${reply}`, preverify: true }), 422, 'FORWARD_LOOP');
 
-      // An address made with its forward: the address first, and its recipient is asked by it, in one request; the route
-      // names the forward at once.
-      const desk = ok(await local('POST', '/v1/inbound/addresses', { address: `desk@${reply}`, flow: { forward: { name: 'desk-fwd', address: 'desk@outside.example', preverify: 'auto' }, deliver: ['forward:desk-fwd'] } }), 201);
-      assert.deepEqual([desk.forward.name, desk.forward.status, desk.forward.confirmation, desk.forward.requestFrom], ['desk-fwd', 'pending', 'emailed', desk.address]);
+      // A new address or an existing one can create and route to an immediate forward in one request.
+      const desk = ok(await local('POST', '/v1/inbound/addresses', { address: `desk@${reply}`, flow: { forward: { name: 'desk-fwd', address: 'desk@outside.example' }, deliver: ['forward:desk-fwd'] } }), 201);
+      assert.deepEqual([desk.forward.name, desk.forward.status, desk.forward.confirmation, desk.forward.requestFrom], ['desk-fwd', 'ready', 'skipped', null]);
+      const change = ok(await local('PATCH', `/v1/inbound/addresses/${fresh.id}/flow`, { forward: { name: 'new-orders', address: 'orders@outside.example', preverify: true }, deliver: ['forward:new-orders'] }));
+      assert.deepEqual([change.forward.status, change.forward.confirmation, change.route.to], ['ready', 'skipped', [change.forward.id]]);
       assert.deepEqual((ok(await local('GET', '/v1/routing/routes'), 200).data as Json[]).find(r => r.match === desk.address)?.to, [desk.forward.id]);
       // Refused as a whole when the forward can't be made: nothing is created.
       error(await local('POST', '/v1/inbound/addresses', { address: `desk2@${reply}`, flow: { forward: { name: 'desk-fwd', address: 'other@outside.example' } } }), 409);
@@ -39947,13 +39923,14 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
         claim: (await db.query("SELECT receiving_state, receiving_host, identity->>'receivingChoice' AS choice FROM domain_claims WHERE workspace_id=$1 AND name=$2", [wid, name])).rows[0],
         address: (await db.query('SELECT count(*)::int AS n FROM mailbox_addresses WHERE workspace_id=$1 AND address=$2', [wid, at2])).rows[0].n,
         forwards: (await db.query("SELECT key FROM mailbox_webhooks WHERE workspace_id=$1 AND type='forward' ORDER BY key", [wid])).rows.map((r: Json) => r.key),
+        creations: (await db.query("SELECT used FROM api_request_budgets WHERE workspace_id=$1 AND key_id='forward-create'", [wid])).rows[0].used,
         emails: (await db.query('SELECT count(*)::int AS n FROM sending_emails WHERE workspace_id=$1', [wid])).rows[0].n,
         jobs: (await db.query('SELECT count(*)::int AS n FROM jobs WHERE workspace_id=$1', [wid])).rows[0].n,
         audit: (await db.query('SELECT count(*)::int AS n FROM audit_events WHERE workspace_id=$1', [wid])).rows[0].n,
       });
       const untouched = await state();
       const make = (flow: Json) => local('POST', '/v1/inbound/addresses', { address: at2, flow });
-      const fwd = (name: string, address: string) => ({ name, address, preverify: 'auto' });
+      const fwd = (name: string, address: string) => ({ name, address, preverify: false });
       // The address itself, refused after receiving was written (an address retired here earlier).
       await db.query("INSERT INTO mail_retired_addresses(workspace_id,address,until) VALUES ($1,$2,now()+interval '1 hour')", [wid, at2]);
       error(await make({ forward: fwd('fresh-fwd', 'fresh@outside.example'), deliver: ['forward:fresh-fwd'] }), 409, 'ADDRESS_RETIRED');
@@ -39972,7 +39949,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       // The route, after the forward and its email: it names something that doesn't exist.
       error(await make({ forward: fwd('fresh-fwd', 'fresh@outside.example'), deliver: ['forward:fresh-fwd', 'forward:ghost'] }), 422, 'UNKNOWN_DESTINATION');
       assert.deepEqual(await state(), untouched, 'Refused at the route: nothing left, the email included.');
-      // Then the same request, valid: receiving on at the host, the address, its forward asked by it, the route.
+      // With confirmation requested: receiving on at the host, the address, its forward asked by it, the route.
       const made2 = ok(await make({ forward: fwd('fresh-fwd', 'fresh@outside.example'), deliver: ['forward:fresh-fwd'] }), 201);
       assert.deepEqual([made2.receiving?.turnedOn, made2.receiving?.status, made2.forward.status, made2.forward.requestFrom], [true, 'waiting_for_mx', 'pending', at2]);
       assert.deepEqual((await db.query('SELECT status FROM mailbox_domains WHERE workspace_id=$1 AND receiving_host=$2', [wid, fresh2])).rows, [{ status: 'waiting_for_mx' }]);
@@ -39982,13 +39959,13 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       // offer, refused as before and nothing is made.
       await db.query("UPDATE mailboxes SET kind='inbox' WHERE workspace_id=$1 AND kind<>'inbox'", [wid]);
       const hostsNow = await hosts();
-      const created = ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'made-sender', address: 'made@outside.example', createSender: true }), 201);
+      const created = ok(await local('POST', '/v1/endpoints', { type: 'forward', preverify: false, name: 'made-sender', address: 'made@outside.example', createSender: true }), 201);
       assert.deepEqual([created.status, created.confirmation, created.createdSender?.address, created.requestFrom], ['pending', 'emailed', `forward-2@${reply}`, `forward-2@${reply}`]);
       assert.deepEqual(await hosts(), hostsNow, 'Nothing turned on.');
       await db.query("UPDATE mailboxes SET kind='inbox' WHERE workspace_id=$1 AND kind<>'inbox'", [wid]);
       const hostsBefore = await hosts();
       await db.query("UPDATE mailbox_domains SET status='waiting_for_mx' WHERE workspace_id=$1 AND name=$2", [wid, reply]);
-      assert.deepEqual(error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'no-sender', address: 'none@outside.example', createSender: true }), 422, 'FORWARD_SENDER_REQUIRED').details, [notReceiving]);
+      assert.deepEqual(error(await local('POST', '/v1/endpoints', { type: 'forward', preverify: false, name: 'no-sender', address: 'none@outside.example', createSender: true }), 422, 'FORWARD_SENDER_REQUIRED').details, [notReceiving]);
       assert.equal((await db.query("SELECT count(*)::int AS n FROM mailbox_webhooks WHERE workspace_id=$1 AND key='no-sender'", [wid])).rows[0].n, 0);
       await db.query("UPDATE mailbox_domains SET status='active' WHERE workspace_id=$1 AND name=$2", [wid, reply]);
       assert.deepEqual(await hosts(), hostsBefore);
@@ -39998,7 +39975,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       await db.query("UPDATE mailboxes SET kind='inbox' WHERE workspace_id=$1 AND id = ANY($2)", [wid, [fresh.id, hello.id]]);
       await db.query("UPDATE domain_claims SET sending_state='failed' WHERE workspace_id=$1 AND name=$2", [wid, name]);
       runtime.config.builtinScope = 'members';
-      assert.deepEqual(error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'outsider', address: 'stranger@outside.example' }), 422, 'FORWARD_SENDER_REQUIRED').details, [{ reason: 'builtin_members_only' }]);
+      assert.deepEqual(error(await local('POST', '/v1/endpoints', { type: 'forward', preverify: false, name: 'outsider', address: 'stranger@outside.example' }), 422, 'FORWARD_SENDER_REQUIRED').details, [{ reason: 'builtin_members_only' }]);
       assert.deepEqual(error(await local('POST', '/v1/endpoints', { type: 'forward', name: 'member', address: AUTH_EMAIL, preverify: false }), 422, 'FORWARD_SENDER_REQUIRED').details, [{ suggestedFrom: `forward@${builtin}` }]);
       runtime.config.builtinScope = 'anyone';
     });
@@ -40011,7 +39988,7 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       ]);
       const wid = runtime.config.workspaceId;
       const parent = `${unique('fwdp')}.email`, label = unique('fwdl'), builtin = `${label}.${parent}`;
-      const prevBuiltin = { multiTenant: runtime.config.multiTenant, builtinDomain: runtime.config.builtinDomain, builtinScope: runtime.config.builtinScope };
+      const prevBuiltin = { multiTenant: runtime.config.multiTenant, builtinDomain: runtime.config.builtinDomain, builtinScope: runtime.config.builtinScope, linkHost: runtime.config.linkHost };
       t.after(() => { Object.assign(runtime.config, prevBuiltin); });
       Object.assign(runtime.config, { multiTenant: true, builtinDomain: parent, builtinScope: 'members' });
       runtime.mailR2 = { write: true, name: 'fake', bucket: { put: async () => {}, get: async () => null } } as unknown as typeof runtime.mailR2;
@@ -40043,21 +40020,33 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.deepEqual(ok(await local('POST', '/v1/routing/test', { envelope: { to: [`legacy@${builtin}`] } })).recipients[0].warnings, []);
 
       // Helper to insert a forward-eligible inbound message, queue a routed forward delivery, run it and return outcome.
-      const deliverForward = async (label: string, recipient: string) => {
+      const deliverForward = async (label: string, recipient: string, endpoint = hookId, from = 'ana@example.org') => {
         const mid = unique('msg'), thr = unique('thr'), del = unique('mwd'), seq = Math.floor(Math.random() * 1e9);
         await db.query(`INSERT INTO mail_threads(id,workspace_id,subject,message_count,last_message_at) VALUES($1,$2,$3,1,now())`, [thr, wid, `Subj ${label}`]);
         await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,subject,from_address,"to",envelope_to,verdicts,text,received_at)
-          VALUES($1,$2,'inbound',$3,$4,$5,'ana@example.org',$6::jsonb,$7::jsonb,'{"forwardEligible":true,"dmarc":"PASS"}','Body',now())`,
-          [mid, wid, thr, REGION, `Subj ${label}`, JSON.stringify([{ name: null, address: recipient }]), JSON.stringify([recipient])]);
+          VALUES($1,$2,'inbound',$3,$4,$5,$6,$7::jsonb,$8::jsonb,'{"forwardEligible":true,"dmarc":"PASS"}','Body',now())`,
+          [mid, wid, thr, REGION, `Subj ${label}`, from, JSON.stringify([{ name: null, address: recipient }]), JSON.stringify([recipient])]);
         const payload = { id: unique('mev'), type: 'message.received', messageId: mid, data: { recipients: [recipient], junk: false } };
         await db.query(`INSERT INTO mailbox_webhook_deliveries(id,workspace_id,webhook_id,event_seq,routed,payload,created_at,updated_at) VALUES($1,$2,$3,$4,true,$5::jsonb,clock_timestamp(),clock_timestamp())`,
-          [del, wid, hookId, seq, JSON.stringify(payload)]);
+          [del, wid, endpoint, seq, JSON.stringify(payload)]);
         await mailboxEventJobs['mailbox.webhook']!(runtime, { deliveryId: del, generation: 0 }, { id: unique('job'), workspaceId: wid, attempts: 1 }).catch(() => {});
         const delivery = (await db.query('SELECT id,status,last_error,attempt_count FROM mailbox_webhook_deliveries WHERE id=$1', [del])).rows[0];
         const sent = (await db.query(`SELECT e.id,e.from_address,e.status,m.sender_mailbox_id,m.region FROM mail_forward_once f JOIN sending_emails e ON e.id=f.email_id
-          LEFT JOIN mail_messages m ON m.sending_email_id=e.id AND m.direction='outbound' WHERE f.workspace_id=$1 AND f.message_id=$2 AND f.endpoint=$3`, [wid, mid, hookId])).rows[0] ?? null;
+          LEFT JOIN mail_messages m ON m.sending_email_id=e.id AND m.direction='outbound' WHERE f.workspace_id=$1 AND f.message_id=$2 AND f.endpoint=$3`, [wid, mid, endpoint])).rows[0] ?? null;
         return { mid, delivery, sent };
       };
+
+      // Readiness never grants permission to deliver to a nonmember from the built-in domain.
+      const sender = ok(await local('POST', '/v1/inbound/addresses', { address: `forward@${builtin}` }), 201);
+      const external = ok(await local('POST', '/v1/endpoints', { type: 'forward', name: 'external', address: 'outside@example.net' }), 201);
+      assert.deepEqual([external.status, external.confirmation], ['ready', 'skipped']);
+      runtime.config.linkHost = 'links.builtin-fixture.example';
+      const unsupported = await deliverForward('external-reply-to', sender.address, external.id);
+      assert.deepEqual([unsupported.delivery.last_error, unsupported.sent], ['BUILTIN_DOMAIN_UNSUPPORTED', null]);
+      // A same-domain Reply-To passes the input check, reaching the independent members-only recipient check.
+      const refused = await deliverForward('nonmember', sender.address, external.id, otherBuiltinInbox.address);
+      assert.deepEqual([refused.delivery.status, refused.delivery.last_error, refused.sent], ['failed', 'BUILTIN_DOMAIN_RECIPIENT', null]);
+      runtime.config.linkHost = prevBuiltin.linkHost;
 
       // 2. Verify an own domain (sending + receiving), with NO mailbox rows on it yet.
       const own = `${unique('ownfwd')}.example`, ownDomainId = unique('dom'), ownMdom = unique('mdom');
@@ -40069,6 +40058,10 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       ok(await local('POST', '/v1/routing/routes', { match: `sales@${own}`, to: ['forward:team'] }), 201);
       ok(await local('POST', '/v1/routing/routes', { match: `*@${own}`, to: ['forward:team'] }), 201);
 
+      // The very same forward can deliver from a verified sending domain, without any confirmation or request_from.
+      const ready = await deliverForward('immediate', `sales@${own}`, external.id);
+      assert.deepEqual([ready.delivery.status, ready.sent?.from_address], ['delivered', `sales@${own}`]);
+
       // (a) Bare routed address on the own domain: mailbox-less send from sales@own, resolved region stored on mail_messages.
       assert.deepEqual(ok(await local('POST', '/v1/routing/test', { envelope: { to: [`sales@${own}`] } })).recipients[0].warnings, []);
       const bare = await deliverForward('bare', `sales@${own}`);
@@ -40076,6 +40069,9 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.deepEqual([bare.sent.from_address, bare.sent.sender_mailbox_id, bare.sent.region], [`sales@${own}`, null, REGION]);
       await run('email.dispatch');
       assert.equal((await db.query('SELECT status FROM sending_emails WHERE id=$1', [bare.sent.id])).rows[0].status, 'accepted');
+      const { rows: [copy] } = await db.query("SELECT status,to_addresses,snapshot->>'text' AS text FROM sending_emails WHERE id=$1", [ready.sent.id]);
+      assert.deepEqual([copy.status, copy.to_addresses], ['accepted', ['outside@example.net']]);
+      assert.match(copy.text, /Stop these forwards: \S+\/v1\/forwarding\/stop\//);
 
       // (b) Catch-all address on the own domain: sent from the addressed own-domain recipient and delivered.
       assert.deepEqual(ok(await local('POST', '/v1/routing/test', { envelope: { to: [`random@${own}`] } })).recipients[0].warnings, []);
@@ -54769,7 +54765,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.equal((await forwardSender(runtime.db,wid,p.address,p.address)).id,p.id);
         assert.notEqual((await forwardSender(runtime.db,wid,p.address,null)).id,p.id);
         for(const inbox of [lease,quiet])assert.notEqual((await forwardSender(runtime.db,wid,inbox.address,inbox.address)).id,inbox.id);
-        const forward=(name:string,from:string)=>local('POST','/v1/endpoints',{type:'forward',name,address:'team@outside.example',from});
+        const forward=(name:string,from:string)=>local('POST','/v1/endpoints',{type:'forward',name,address:'team@outside.example',from,preverify:false});
         assert.match(error(await forward('lease-forward',lease.address),422,'FORWARD_SENDER_REQUIRED').message,/is an expiring inbox, which only replies/);
         assert.match(error(await forward('quiet-forward',quiet.address),422,'FORWARD_SENDER_REQUIRED').message,/with sending off/);
         const asked=ok(await forward('unified-forward',p.address),201);
@@ -60623,7 +60619,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         // A rule may name a forward still waiting for its recipient (it forwards mail received once they agree); one that
         // stops being confirmed after a rule was saved with it no longer blocks other saves.
         // From the other address, so its confirmation email isn't the one the forward tests below read for box.
-        await call('POST', '/v1/endpoints', { type: 'forward', name: 'recipe-fwd', address: 'recipes@example.net', from: other.id }, 201);
+        await call('POST', '/v1/endpoints', { type: 'forward', name: 'recipe-fwd', address: 'recipes@example.net', from: other.id, preverify: false }, 201);
         const forward = await call('POST', recipes, { recipe: 'forward', params: { to: 'recipe-fwd' }, addresses: [box.id] }, 201);
         await db.query("UPDATE mailbox_webhooks SET verified=true WHERE workspace_id=$1 AND key='recipe-fwd'", [wid]);
         await db.query("UPDATE mailbox_webhooks SET verified=false,declined_at=now() WHERE workspace_id=$1 AND key='recipe-fwd'", [wid]);
@@ -61305,11 +61301,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           await call('DELETE', '/v1/inbound/webhooks/' + hook.id);
         }
       });
-      await t.test('rituals: forwards wait for recipient verification, rewrite From via the inbox and suppress loops and repeats',async()=>{
+      await t.test('rituals: forwards with preverify false wait for recipient verification, rewrite From via the inbox and suppress loops and repeats',async()=>{
         const {mailboxEventJobs}=await import('./src/mailbox/events.js');const root='/v1/rules',dest='/v1/endpoints',address='teammate@example.net';
-        const d=await call('POST',dest,{type:'forward',name:'team',address,from:box.id},201);assert.equal(d.status,'pending');assert.match(d.nextStep,/Only the recipient can confirm/);
-        error(await local('POST',dest,{type:'forward',name:'outside',address:'x@example.net',preverify:true}),422,'PREVERIFY_NOT_ALLOWED');
-        runtime.config.multiTenant=true;try{error(await local('POST',dest,{type:'forward',name:'outside-hosted',address:'x@example.net',preverify:true}),422,'PREVERIFY_NOT_ALLOWED');}finally{runtime.config.multiTenant=false;}
+        const d=await call('POST',dest,{type:'forward',name:'team',address,from:box.id,preverify:false},201);assert.equal(d.status,'pending');assert.match(d.nextStep,/Only the recipient can confirm/);
         const config={rituals:[{key:'forward',source:'export default function route(email,ctx){endpoints.team() }'}],attachments:[{ritual:'forward',target:box.id}]};
         // A rule may call it while it waits: nothing reaches the recipient until they allow it (the forward tests below).
         await call('PUT',root,config);await call('PUT',root,{});
@@ -61365,15 +61359,16 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         for(const headers of foreign)assert.equal((await page('POST',stop,'choice=decline',headers)).status,403,JSON.stringify(headers));
         assert.equal((await call('GET',`${dest}/team`)).status,'ready','Another site could not stop it.');
         // Stopping one forward also declines sibling forwards to the same recipient in this workspace and blocks queued dispatch.
-        const {encrypt:encTarget}=await import('./src/webhooks/crypto.js'),sibId='con_'+randomUUID().replaceAll('-','');
-        await db.query("INSERT INTO mailbox_webhooks(id,workspace_id,type,key,encrypted_target,event_types,verified) VALUES($1,$2,'forward','team-sib',$3,'[]',true)",[sibId,wid,await encTarget(runtime,address,`${wid}:endpoint:${sibId}`)]);
+        const sibling=await call('POST',dest,{type:'forward',name:'team-sib',address},201);
+        assert.deepEqual([sibling.status,sibling.confirmation],['ready','skipped']);
         const sibQueued=(await db.query('SELECT email_id FROM mail_forward_once WHERE message_id=$1 AND endpoint=$2',[busy.id,hookId])).rows[0].email_id;
         assert.equal((await page('POST',stop,'choice=decline',{origin:'null','sec-fetch-site':'same-origin'})).status,200);assert.equal((await call('GET',`${dest}/team`)).status,'declined');assert.equal((await call('GET',`${dest}/team-sib`)).status,'declined');error(await local('POST',`${dest}/team/verification`,{}),409,'FORWARD_DECLINED');
         // Even if the endpoint row were still marked verified, mail_forward_declines cancels queued dispatch to that recipient.
         await db.query("UPDATE mailbox_webhooks SET verified=true,declined_at=NULL WHERE workspace_id=$1 AND id=$2",[wid,hookId]);
         await (await import('./src/sending/dispatcher.js')).dispatchDue(runtime,REGION);
         assert.equal((await db.query('SELECT status FROM sending_emails WHERE id=$1',[sibQueued])).rows[0].status,'canceled');
-        await db.query('DELETE FROM mailbox_webhooks WHERE workspace_id=$1 AND id=$2',[wid,sibId]);
+        await call('DELETE',`${dest}/team-sib`);
+        error(await local('POST',dest,{type:'forward',name:'team-sib',address}),409,'FORWARD_DECLINED');
         await db.query('DELETE FROM mail_forward_declines WHERE workspace_id=$1',[wid]);await db.query("UPDATE mailbox_webhooks SET verified=true,declined_at=NULL WHERE workspace_id=$1 AND key='team' AND type='forward'",[wid]);
         const mid='forward-loop';raw.set(mid,Buffer.from(`From: Agent <a@example.org>\r\nX-Bane-Loop: synthetic\r\nSubject: Loop\r\n\r\nHello`));await submit(mid,[box.address]);await run('mailbox.ingest',{sesMessageId:mid});await expandFixtureOutbox(runtime,wid);const loop=(await db.query('SELECT id FROM mail_messages WHERE workspace_id=$1 AND ses_message_id=$2',[wid,mid])).rows[0];await assert.rejects(send(loop.id));assert.equal((await db.query('SELECT FROM mail_forward_once WHERE message_id=$1',[loop.id])).rowCount,0);await call('PUT',root,{});
       });
@@ -61438,9 +61433,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           assert.ok(forwarded?.headers.some((h:Json)=>h.name==='X-Nightmail-Loop' && h.value.startsWith('v1.1.')),'A forward carries X-Nightmail-Loop.');
         }finally{await call('PUT','/v1/rules',{});}
       });
-      // Forwards send each message whole, from a route as from a rule. Each recipient here confirms through the emailed link.
+      // Create a forward with optional confirmation and follow the same link the recipient gets.
       const confirmedForward=async(name:string,address:string)=>{
-        await call('POST','/v1/endpoints',{type:'forward',name,address,from:box.id},201);
+        await call('POST','/v1/endpoints',{type:'forward',name,address,from:box.id,preverify:false},201);
         const request=(await db.query(`SELECT e.snapshot->>'text' AS text FROM mail_messages m JOIN sending_emails e ON e.id=m.sending_email_id
           WHERE m.workspace_id=$1 AND m.direction='outbound' AND m.subject=$2 AND m."to" @> $3::jsonb ORDER BY m.created_at DESC LIMIT 1`,[wid,'Confirm email forwarding from '+box.address,JSON.stringify([{address}])])).rows[0];
         const token=/forwarding\/confirm\/(fwd_[0-9a-f]{64})/.exec(request.text)![1];
@@ -61518,10 +61513,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         };
         const choose=(token:string,choice:'allow'|'decline')=>rawFetch(new Request(`${PUBLIC_ORIGIN}/v1/forwarding/confirm/${token}`,{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded',origin:PUBLIC_ORIGIN},body:'choice='+choice}));
         const mail=(mid:string,to:string,at?:string)=>receive(mid,[to],`From: Ana <ana@example.org>\r\nSubject: ${mid}\r\nMessage-ID: <${mid}@example.org>\r\n\r\nHello`,at);
-        // A receipt time 1 ms after the forward's Allow, at the receipt's own precision (the provider's milliseconds). Taken
-        // from the clock the moment Allow came from a different clock, and in the same millisecond, it would read as earlier,
-        // and the message would rightly not be forwarded: a test that means "after Allow" says so.
-        const afterAllow=async(hook:string)=>(await db.query(`SELECT to_char((confirmed_at+interval '1 millisecond') AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at FROM mailbox_webhooks WHERE id=$1`,[hook])).rows[0].at as string;
+        // SES timestamps have millisecond precision. Choose a millisecond strictly after creation or Allow.
+        const afterReady=async(hook:string)=>(await db.query(`SELECT to_char((coalesce(confirmed_at,created_at)+interval '1 millisecond') AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at FROM mailbox_webhooks WHERE id=$1`,[hook])).rows[0].at as string;
         // A delivery held at its own attachment read, with this test's call the only one sending it: nothing has claimed it
         // before, only the read of this message's attachment waits, and a delivery that ends without that read fails with
         // its state and the jobs that touched it.
@@ -61545,7 +61538,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
         // 1. Before Allow: a route names the forward while it waits. Mail to the address is received and kept as any other
         // (stored at once, no refusal, bounce or hold), no delivery is recorded for the forward and nothing reaches them.
-        const made=await call('POST','/v1/endpoints',{type:'forward',name:'later',address:'later@example.net',from:box.id,preverify:'auto'},201);
+        const made=await call('POST','/v1/endpoints',{type:'forward',name:'later',address:'later@example.net',from:box.id,preverify:false},201);
         assert.deepEqual([made.status,made.confirmation,made.requestFrom],['pending','emailed',box.address]);
         const hookId=made.id as string;
         assert.deepEqual((await route('later@receive.example',['forward:later'],'later')).to,[hookId]);
@@ -61563,7 +61556,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         const token=await tokenFor('later@example.net');
         assert.equal((await choose(token,'allow')).status,200);
         assert.equal(await status('later'),'ready');
-        const late=await mail('fwd-after-allow','later@receive.example',await afterAllow(hookId));
+        const late=await mail('fwd-after-allow','later@receive.example',await afterReady(hookId));
         assert.deepEqual(await forwardDelivery(hookId,late.id),{status:'delivered',last_error:null,routed:true});
         const seq=(await db.query("SELECT seq FROM mailbox_events WHERE workspace_id=$1 AND message_id=$2 AND type='message.received' ORDER BY seq LIMIT 1",[wid,early.id])).rows[0].seq;
         await mailboxEventJobs['mailbox.fanout']!(runtime,{[String(seq)]:[{id:hookId,recipient:'later@receive.example',junk:false}]},{id:unique('job'),workspaceId:wid,attempts:1});
@@ -61576,18 +61569,18 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
         // 3. The link works once, for its own forward only, and not after it lapsed or once its forward is gone.
         assert.equal((await choose(token,'allow')).status,410,'Used once.');
-        await call('POST','/v1/endpoints',{type:'forward',name:'other',address:'other@example.net',from:box.id},201);
+        await call('POST','/v1/endpoints',{type:'forward',name:'other',address:'other@example.net',from:box.id,preverify:false},201);
         assert.equal(await status('other'),'pending','Allowing one forward left the other waiting.');
-        await call('POST','/v1/endpoints',{type:'forward',name:'lapsed',address:'lapsed@example.net',from:box.id},201);
+        await call('POST','/v1/endpoints',{type:'forward',name:'lapsed',address:'lapsed@example.net',from:box.id,preverify:false},201);
         const lapsed=await tokenFor('lapsed@example.net');
         await db.query("UPDATE mailbox_webhooks SET expires_at=now()-interval '1 minute' WHERE workspace_id=$1 AND key='lapsed'",[wid]);
         assert.equal((await choose(lapsed,'allow')).status,410);
         assert.equal(await status('lapsed'),'expired');
-        await call('POST','/v1/endpoints',{type:'forward',name:'gone',address:'gone@example.net',from:box.id},201);
+        await call('POST','/v1/endpoints',{type:'forward',name:'gone',address:'gone@example.net',from:box.id,preverify:false},201);
         const gone=await tokenFor('gone@example.net');
         await call('DELETE','/v1/endpoints/gone');
         // Made again under the same name and address: the old link is not its link.
-        await call('POST','/v1/endpoints',{type:'forward',name:'gone',address:'gone@example.net',from:box.id},201);
+        await call('POST','/v1/endpoints',{type:'forward',name:'gone',address:'gone@example.net',from:box.id,preverify:false},201);
         assert.equal((await choose(gone,'allow')).status,410);
         assert.equal(await status('gone'),'pending');
         // A new link replaces the old one.
@@ -61612,23 +61605,25 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
 
         // 5. A decline, or the stop link once allowed, ends it at once: nothing more is forwarded, a delivery already
         // recorded included.
-        await call('POST','/v1/endpoints',{type:'forward',name:'nope',address:'nope@example.net',from:box.id},201);
+        await call('POST','/v1/endpoints',{type:'forward',name:'nope',address:'nope@example.net',from:box.id,preverify:false},201);
         await route('nope@receive.example',['forward:nope'],'nope');
         assert.equal((await choose(await tokenFor('nope@example.net'),'decline')).status,200);
         assert.equal(await status('nope'),'declined');
+        error(await local('POST','/v1/endpoints',{type:'forward',name:'nope-tag',address:'nope+tag@example.net'}),409,'FORWARD_DECLINED');
         const nopeHook=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='nope'",[wid])).rows[0].id;
         const declined=await mail('fwd-declined','nope@receive.example');
         assert.deepEqual(await forwardDelivery(nopeHook,declined.id),{status:'failed',last_error:'CONNECTOR_UNAVAILABLE',routed:true});
         error(await local('POST','/v1/routing/routes',{match:'nope-again@receive.example',to:['forward:nope']}),422,'FORWARD_NOT_CONFIRMED');
-        // A decline that comes while a delivery fetches its attachments stops that message too: the send reads the forward
-        // again, under a lock the decline waits for.
-        await call('POST','/v1/endpoints',{type:'forward',name:'inflight',address:'inflight@example.net',from:box.id},201);
+        // A ready forward still refuses mail received before creation, even if it was ingested later.
+        const inflight=await call('POST','/v1/endpoints',{type:'forward',name:'inflight',address:'inflight@example.net'},201);
+        const heldHook=inflight.id as string;
         await route('inflight@receive.example',['forward:inflight'],'inflight');
-        assert.equal((await choose(await tokenFor('inflight@example.net'),'allow')).status,200);
-        const heldHook=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='inflight'",[wid])).rows[0].id;
+        const old=await mail('fwd-before-creation','inflight@receive.example',new Date(Date.parse(inflight.createdAt)-1000).toISOString());
+        assert.equal((await forwardDelivery(heldHook,old.id)).last_error,'FORWARD_BEFORE_ALLOW');
+        // Stop while a delivery fetches attachments: the send rechecks under the same recipient lock.
         const pdf=Buffer.from('%PDF-1.4\n% in-flight fixture\n%%EOF\n');
         const attached=await receive('fwd-inflight',['inflight@receive.example'],['From: Ana <ana@example.org>','To: inflight@receive.example','Subject: fwd-inflight','Message-ID: <fwd-inflight@example.org>','MIME-Version: 1.0','Content-Type: multipart/mixed; boundary="m"','',
-          '--m','Content-Type: text/plain; charset=utf-8','','Report attached.','--m','Content-Type: application/pdf','Content-Transfer-Encoding: base64','Content-Disposition: attachment; filename="report.pdf"','',pdf.toString('base64'),'--m--',''].join('\r\n'),await afterAllow(heldHook));
+          '--m','Content-Type: text/plain; charset=utf-8','','Report attached.','--m','Content-Type: application/pdf','Content-Transfer-Encoding: base64','Content-Disposition: attachment; filename="report.pdf"','',pdf.toString('base64'),'--m--',''].join('\r\n'),await afterReady(heldHook));
         assert.equal(attached.attachment_count,1);
         const held=await heldAtAttachment(it,heldHook,attached.id);
         assert.equal((await rawFetch(new Request(await forwardStopUrl(runtime,heldHook,PUBLIC_ORIGIN),{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded',origin:PUBLIC_ORIGIN},body:'choice=decline'}))).status,200);
@@ -61646,11 +61641,60 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.deepEqual(await forwardedTo('later@example.net'),['fwd-after-allow']);
         assert.deepEqual([...await forwardedTo('nope@example.net'),...await forwardedTo('gone@example.net'),...await forwardedTo('lapsed@example.net')],[]);
         // Rules may name a waiting forward too, never a declined one.
-        await call('POST','/v1/endpoints',{type:'forward',name:'ruled',address:'ruled@example.net',from:box.id},201);
+        await call('POST','/v1/endpoints',{type:'forward',name:'ruled',address:'ruled@example.net',from:box.id,preverify:false},201);
         try{
           await call('PUT','/v1/rules',{rituals:[{key:'forward-ruled',source:'export default function route(email,ctx){endpoints.ruled() }'}],attachments:[{ritual:'forward-ruled',target:box.id}]});
           assert.match(error(await local('PUT','/v1/rules',{rituals:[{key:'forward-nope',source:'export default function route(email,ctx){endpoints.nope() }'}],attachments:[{ritual:'forward-nope',target:box.id}]}),422).message,/declined or stopped/);
         }finally{await call('PUT','/v1/rules',{});}
+        // Removing a stopped or declined endpoint cannot reset the recipient's cooldown, even under a new name.
+        for(const name of ['later','nope']){
+          await call('DELETE',`/v1/routing/routes/${name}`);
+          await call('DELETE',`/v1/endpoints/${name}`);
+          for(const options of [{},{preverify:true},{preverify:false}])
+            error(await local('POST','/v1/endpoints',{type:'forward',name:`new-${name}`,address:`${name.toUpperCase()}@example.net`,...options}),409,'FORWARD_DECLINED');
+        }
+        // A Stop recorded on a forward created without confirmation lasts for 30 days as well.
+        const target='inflight@example.net', hash=createHash('sha256').update(target).digest('hex');
+        const again={type:'forward',name:'after-stop',address:target};
+        await db.query("UPDATE mail_forward_declines SET declined_at=now()-interval '29 days' WHERE workspace_id=$1 AND address_hash=$2",[wid,hash]);
+        error(await local('POST','/v1/endpoints',again),409,'FORWARD_DECLINED');
+        await db.query("UPDATE mail_forward_declines SET declined_at=now()-interval '31 days' WHERE workspace_id=$1 AND address_hash=$2",[wid,hash]);
+        assert.equal((await call('POST','/v1/endpoints',again,201)).status,'ready');
+      });
+      await t.test('forwards: Stop covers Gmail aliases, plus tags on any domain and copies already queued for an alias',async it=>{
+        const {forwardStopUrl}=await import('./src/webhooks/endpoints.js');
+        const create=(name:string,address:string)=>call('POST','/v1/endpoints',{type:'forward',name,address},201);
+        const stop=async(id:string)=>assert.equal((await rawFetch(new Request(await forwardStopUrl(runtime,id,PUBLIC_ORIGIN),{
+          method:'POST',headers:{'content-type':'application/x-www-form-urlencoded',origin:PUBLIC_ORIGIN},body:'choice=decline',
+        }))).status,200);
+        const refused=async(address:string)=>error(await local('POST','/v1/endpoints',{type:'forward',name:'alias-retry',address}),409,'FORWARD_DECLINED');
+        const original=await create('alias-original','a.lice+1@googlemail.com'),alias=await create('alias-existing','alice+2@gmail.com');
+        await route('alias@receive.example',['forward:alias-existing'],'alias');
+        const mail=(mid:string)=>receive(mid,['alias@receive.example'],`From: Ana <ana@example.org>\r\nSubject: ${mid}\r\nMessage-ID: <${mid}@example.org>\r\n\r\nHello`);
+        const queued=await mail('alias-queued');
+        assert.equal((await forwardDelivery(alias.id,queued.id)).status,'delivered');
+        const waiting=await mail('alias-waiting');
+        await stop(original.id);
+        assert.equal((await call('GET','/v1/endpoints/alias-existing')).status,'declined');
+        await call('DELETE','/v1/endpoints/alias-original');
+        for(const address of ['alice@gmail.com','a.lice@gmail.com','alice+2@gmail.com','alice@googlemail.com'])await refused(address);
+        assert.deepEqual(await forwardDelivery(alias.id,waiting.id),{status:'failed',last_error:'CONNECTOR_UNAVAILABLE',routed:true});
+
+        // Even a stale ready row can't queue another copy or release the one already in the outbound queue.
+        await db.query('UPDATE mailbox_webhooks SET verified=true,declined_at=NULL WHERE workspace_id=$1 AND id=$2',[wid,alias.id]);
+        const after=await mail('alias-after');
+        assert.equal((await forwardDelivery(alias.id,after.id)).last_error,'CONNECTOR_UNAVAILABLE');
+        assert.equal((await db.query('SELECT FROM mail_forward_once WHERE endpoint=$1 AND message_id=$2',[alias.id,after.id])).rowCount,0);
+        assert.deepEqual(await dispatchedForward(it,queued.id,alias.id),[]);
+        assert.equal((await db.query('SELECT e.status FROM sending_emails e JOIN mail_forward_once f ON f.email_id=e.id WHERE f.endpoint=$1 AND f.message_id=$2',[alias.id,queued.id])).rows[0].status,'canceled');
+
+        // Both hashes were written. A legacy literal-only row still protects its exact address.
+        const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
+        assert.equal((await db.query('DELETE FROM mail_forward_declines WHERE workspace_id=$1 AND address_hash=$2',[wid,sha('alice@gmail.com')])).rowCount,1);
+        await refused('a.lice+1@googlemail.com');
+        await stop((await create('alias-other','bob@outside.example')).id);
+        await refused('bob+2@outside.example');
+        assert.equal((await create('alias-dotted','b.ob@outside.example')).status,'ready');
       });
       await t.test('forwards: newsletters and notifications reach a confirmed recipient without changing the automated flag',async()=>{
         const hookId=(await db.query("SELECT id FROM mailbox_webhooks WHERE workspace_id=$1 AND key='whole'",[wid])).rows[0].id as string;
@@ -62062,9 +62106,12 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
           // 11. A business domain whose provider signs only with its own default name: accepted on aligned SPF with that
           // signature, only for a forward whose test showed the same, only with the same tenant's signature, and never again
           // once a reply from the domain carried aligned DKIM.
-          const corp=await confirmedForward('corp','kim@corp.example'),desk='desk@receive.example',kim=from('kim@corp.example');
+          const ready=await call('POST','/v1/endpoints',{type:'forward',name:'corp',address:'kim@corp.example'},201);
+          const corp=ready.id as string,desk='desk@receive.example',kim=from('kim@corp.example');
           await route(desk,['forward:corp'],'corp');
-          await call('PUT',setting('corp'),{enabled:true});
+          // Skipping confirmation never enables replies. The recipient must still pass the setup test.
+          assert.deepEqual([ready.confirmation,(await call('GET',setting('corp'))).status],['skipped','off']);
+          assert.equal((await call('PUT',setting('corp'),{enabled:true})).status,'testing');
           const corpTest=(await db.query('SELECT copy_id FROM mail_forward_copies WHERE workspace_id=$1 AND is_setup_test AND recipient=$2',[wid,'kim@corp.example'])).rows[0].copy_id;
           const fromKim=(mid:string,ref:string,sigs:string[])=>reply(mid,{from:'kim@corp.example',to:desk,refs:[ref],sigs});
           await take('rtf-fb-test',[desk],fromKim('rtf-fb-test',corpTest,[sig('corp.onmicrosoft.com')]),kim);

@@ -4,12 +4,10 @@
 // panel draws it: the email at the top, an optional rule that forks it two ways, and the destination slots below.
 // Saving makes any new destination first (createEndpoint, or createInboundAddress for a new inbox; kept for a retry),
 // then writes the flow in one version. A new address is createInboundAddress with its flow: when any of it fails,
-// nothing is created. A new forward asks its recipient from an address the workspace has; with none that can, the
-// API's refusal names where one could, and only when the new address is there is it made first, to ask. Whatever a
-// Save made before the flow was saved (the address, a forward waiting for its recipient) the dialog then says, and so
-// does closing. An address that exists is setInboundAddressFlow with only what changed and the version the builder
-// read, so a change made meanwhile is shown, never overwritten. The API keeps a paused route paused and gives
-// this address its own copy of a rule another address shares.
+// nothing is created. A single new forward can be created in that flow. If a Save fails after creating destinations
+// separately, the dialog says which were created. An existing address uses setInboundAddressFlow with only what
+// changed and the version the builder read, so a change made meanwhile is shown, never overwritten. The API keeps
+// a paused route paused and gives this address its own copy of a rule another address shares.
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { useQueryClient } from '@tanstack/react-query'
@@ -454,8 +452,7 @@ function AddressBuilderDialog({ open, onOpenChange, domains, initial = '', addre
 
   /** Makes the new destinations a draft names (each once: a retry reuses what an earlier try made) and says how a rule
    *  and a route name each slot. New names are chosen for both slots before either is made, so they never collide.
-   *  `forwards`: a new forward is left to the new address's own request (createInboundAddress's flow.forward), which makes
-   *  it after the address so its recipient is asked by it; without it, the forward is made here, asked by `from`. */
+   *  With `forwards`, the flow creates the forward in the same transaction; otherwise create it here. */
   async function realize(sides: Side[], ownKey: string | null | undefined, from: string | undefined, endpoints: NewEndpoint[], forwards?: { name: string; address: string }[]): Promise<Record<Side, Resolved>> {
     const o = overview.data!, taken = new Set([...o.endpoints.map(e => e.name), ...[...made.current.values()].map(m => m.name)])
     const names: Partial<Record<Side, string>> = {}
@@ -499,8 +496,6 @@ function AddressBuilderDialog({ open, onOpenChange, domains, initial = '', addre
         thing = { id: box.id, name: box.address, key: box.key }
         made.current.set(cache, thing)
       } else if (!thing) {
-        // The API decides whether its recipient is asked (not on a domain this workspace verified) and who asks; the route
-        // or rule names it at once, and it forwards mail received from the moment they agree.
         const sender = forwardFrom?.id ?? from
         const body = { type, name: names[side]!, address: value, preverify: 'auto', ...(sender ? { from: sender } : { createSender: true }) }
         const created = await request<Endpoint>('/v1/endpoints', { method: 'POST', body, idempotencyKey: idempotencyFor(attempt(cache), body), scope })
@@ -541,7 +536,7 @@ function AddressBuilderDialog({ open, onOpenChange, domains, initial = '', addre
       const needsOwn = draft.split && sides.some(side => draft[side] === 'own')
       if (!editing) {
         const local = form.address.trim().toLowerCase().split('@')[0]!
-        // Made by an earlier Save that waited for a forward's recipient: it keeps its key (given one if a rule now names it).
+        // An address made by an earlier Save keeps its key (given one if a rule now names it).
         const ownKey = saved ? (needsOwn && !saved.key ? await keyed(saved) : saved.key) : needsOwn ? freeName(local, ownKeys()) : null
         const value = form.address.trim().toLowerCase(), sender = form.publicAddress.trim().toLowerCase()
         const create = async (flow: Record<string, unknown>) => {
@@ -558,14 +553,13 @@ function AddressBuilderDialog({ open, onOpenChange, domains, initial = '', addre
         const flowOf = (r: Record<Side, Resolved>) => { const rule = plannedRule(r); return { ...(endpoints.length ? { endpoints } : {}), ...(forwards.length ? { forward: { ...forwards[0]!, preverify: 'auto' } } : {}), ...(rule ? { split: rule, deliver: [] } : r.then.route !== null ? { deliver: r.then.route } : {}) } }
         if (saved || sides.filter(side => draft[side] === 'new:forward').length > 1) {
           // The address exists (an earlier Save made it, then failed), or two new forwards, which one request can't make:
-          // the address first, then each forward, asked by it, then its flow.
+          // the address first, then each forward, then its flow.
           const self = saved ?? await create({})
           const flow = flowOf(await realize(sides, ownKey, self.expiresAt ? undefined : self.id, endpoints))
           if (Object.keys(flow).length) await request(`/v1/inbound/addresses/${encodeURIComponent(self.id)}/flow`, { method: 'PATCH', body: flow, scope })
           await refresh()
         } else {
-          // A new address and its flow in one call: its new endpoints, and a new forward made after the address and asked
-          // by it, named by the route or rule at once (it forwards mail received from the moment its recipient agrees).
+          // The new address, its endpoints and its flow are saved together.
           const self = await create(flowOf(await realize(sides, ownKey, undefined, endpoints, forwards)))
           if (self.forward?.status === 'pending') setWaiting({ address: self.forward.target, from: self.forward.requestFrom ?? null })
         }
@@ -573,7 +567,7 @@ function AddressBuilderDialog({ open, onOpenChange, domains, initial = '', addre
       } else {
         if (!base || !opened || !saved) return
         const ownKey = needsOwn ? await keyed(saved) : saved.key
-        // One new forward goes in the flow change: made after nothing else fails, asked by this address when it can.
+        // A single new forward can be created in the flow change.
         const endpoints: NewEndpoint[] = [], forwards: { name: string; address: string }[] = []
         const r = await realize(sides, ownKey, saved.id, endpoints, sides.filter(side => draft[side] === 'new:forward').length === 1 ? forwards : undefined)
         const rule = plannedRule(r)

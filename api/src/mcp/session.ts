@@ -3,7 +3,7 @@ import type { Tool } from '@modelcontextprotocol/server';
 
 // Bump when an agent must reread instructions (e.g. a new recipient-confirmation rule).
 // Do not bump for a wording clarification that leaves the required behavior unchanged.
-const INSTRUCTION_VERSION = 1;
+const INSTRUCTION_VERSION = 2;
 
 // Walk schema positions only. A property named "description", or the literal in a const/default,
 // is data. Keep tuple and literal array order; required/enum and union alternatives are sets.

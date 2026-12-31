@@ -3755,7 +3755,7 @@ export const listRoutes = <ThrowOnError extends boolean = false>(options?: Optio
 /**
  * Route a recipient
  *
- * Example: { "match": "support@acme.com", "to": ["inbox:support", "webhook:helpdesk", "forward:team"] } keeps the Support inbox, adds a webhook and forwards each message whole to a forward endpoint once its recipient allows it. Mail is routed by the new version as soon as this returns. Test first with testRouting.
+ * Example: { "match": "support@acme.com", "to": ["inbox:support", "webhook:helpdesk", "forward:team"] } keeps the Support inbox, adds a webhook and forwards each message whole to the forward endpoint when it is ready. Mail is routed by the new version as soon as this returns. Test first with testRouting.
  */
 export const createRoute = <ThrowOnError extends boolean = false>(options: Options<CreateRouteData, ThrowOnError>): RequestResult<CreateRouteResponses, CreateRouteErrors, ThrowOnError> => (options.client ?? client).post<CreateRouteResponses, CreateRouteErrors, ThrowOnError>({
     security: [
@@ -4118,7 +4118,7 @@ export const listEndpoints = <ThrowOnError extends boolean = false>(options?: Op
 /**
  * Create an endpoint
  *
- * Create a named Slack, Discord, webhook or forward endpoint. Slack and Discord URLs are credentials: stored encrypted, pinned to the provider host and never returned. A webhook endpoint is a route-only inbound webhook; its signing secret is returned once. A forward emails its recipient a single-use confirmation link (7 days); it stays pending until they choose Allow. By default (preverify: auto), an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox is ready at once, and any other address is emailed. A rule calls it as endpoints.<name>() and a route forwards to it as forward:<name>, also while it waits: the recipient gets each message received from the moment they allow it, whole (text, HTML and attachments), and none received before.
+ * Create a named Slack, Discord, webhook or forward endpoint. Slack and Discord URLs are credentials: stored encrypted, pinned to the provider host and never returned. A webhook endpoint is a route-only inbound webhook; its signing secret is returned once. A forward is ready immediately by default, with no confirmation email or sender mailbox required to create it. Set preverify to false to email a 7-day confirmation link instead. A rule calls endpoints.<name>() and a route uses forward:<name>. Only mail received from creation (or from Allow if confirmation was requested) is forwarded, with text, HTML and attachments. Each workspace can create up to 50 forwards per day.
  */
 export const createEndpoint = <ThrowOnError extends boolean = false>(options: Options<CreateEndpointData, ThrowOnError>): RequestResult<CreateEndpointResponses, CreateEndpointErrors, ThrowOnError> => (options.client ?? client).post<CreateEndpointResponses, CreateEndpointErrors, ThrowOnError>({
     security: [
@@ -4191,7 +4191,7 @@ export const getEndpoint = <ThrowOnError extends boolean = false>(options: Optio
 /**
  * Edit an endpoint
  *
- * Edit an endpoint: its name, type, URL, pause state, rate or retry policy. Send only what changes. URLs and headers are write-only: an omitted url keeps the current one, and none is ever returned. Moving an inbound-format webhook to a new URL rotates its signing secret and returns secret and verificationToken once. A forward’s address is fixed (its recipient confirmed it); create a new forward instead. An owner or admin’s own MCP sign-in may edit any endpoint (any non-descriptive delivery change ties it to that approval); an API key created by an MCP approval edits only endpoints that approval created that no other owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).
+ * Edit an endpoint: its name, type, URL, pause state, rate or retry policy. Send only what changes. URLs and headers are write-only: an omitted url keeps the current one, and none is ever returned. Moving an inbound-format webhook to a new URL rotates its signing secret and returns secret and verificationToken once. A forward’s address is fixed; create a new forward instead. An owner or admin’s own MCP sign-in may edit any endpoint (any non-descriptive delivery change ties it to that approval); an API key created by an MCP approval edits only endpoints that approval created that no other owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).
  */
 export const updateEndpoint = <ThrowOnError extends boolean = false>(options: Options<UpdateEndpointData, ThrowOnError>): RequestResult<UpdateEndpointResponses, UpdateEndpointErrors, ThrowOnError> => (options.client ?? client).patch<UpdateEndpointResponses, UpdateEndpointErrors, ThrowOnError>({
     security: [

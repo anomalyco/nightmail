@@ -5289,7 +5289,7 @@ export type Endpoint = {
      */
     expiresAt: string | null;
     /**
-     * A forward: the address that emailed its recipient to confirm. null when none was asked (preverified) and for other types.
+     * Address that sent the confirmation request. null when confirmation was skipped and for other endpoint types.
      */
     requestFrom: string | null;
     /**
@@ -5320,7 +5320,7 @@ export type CreatedEndpoint = Endpoint & {
      */
     secret?: string;
     /**
-     * A forward: emailed, its recipient was asked to confirm (requestFrom names the address that asked); skipped, preverified and ready at once.
+     * Forwards: skipped (default) means ready immediately; emailed means the recipient must choose Allow in the message from requestFrom.
      */
     confirmation?: 'emailed' | 'skipped';
     /**
@@ -5378,19 +5378,19 @@ export type CreateEndpoint = {
      */
     name: string;
     /**
-     * Recipient. They confirm with an emailed link unless preverify applies.
+     * Recipient address outside the workspace’s receiving hosts.
      */
     address: string;
     /**
-     * Receiving address ID (mbx_…) or address that sends the confirmation request. Mail a route forwards for an address whose domain cannot send falls back to it too; addresses on a verified sending domain forward from the addressed recipient itself. Defaults to the oldest permanent receiving address.
+     * Only with preverify: false. Receiving address ID (mbx_…) or address to send the confirmation from. Defaults to the oldest usable permanent address. Also serves as a fallback sender for forwarded mail.
      */
     from?: string;
     /**
-     * Skip the emailed confirmation. true: only for an address on a domain this workspace has verified, or the calling user’s own recently proven sign-in mailbox (not GitHub-only or declined); refused anywhere else. auto (default): skipped where that applies, and the recipient emailed everywhere else; false: always email a confirmation link. confirmation in the answer says which happened.
+     * auto (default) or true: ready immediately without emailing the recipient. false: email a single-use link and wait for the recipient to choose Allow.
      */
     preverify?: boolean | 'auto';
     /**
-     * With no from and no permanent address that can send the confirmation request, create the one FORWARD_SENDER_REQUIRED would suggest (forward@ at a host that receives mail now; never one that turns receiving on) and send it from there, in the same request. createdSender names it. Refused as before when none can be offered.
+     * Only with preverify: false and no from. If no permanent address can send the confirmation, create one at a host that already receives mail and return it as createdSender. Fails with FORWARD_SENDER_REQUIRED if no such host is available.
      */
     createSender?: boolean;
 };
@@ -6339,7 +6339,7 @@ export type CreatedInboundAddress = InboundAddress & {
      */
     forward?: Endpoint & {
         /**
-         * emailed: its recipient was asked to confirm (requestFrom names who asked); skipped: preverified, ready at once.
+         * skipped (default): ready immediately. emailed: waiting for the recipient to choose Allow in the message from requestFrom.
          */
         confirmation: 'emailed' | 'skipped';
     };
@@ -6417,7 +6417,7 @@ export type CreateInboundAddressFlow = {
         url: string;
     }>;
     /**
-     * A new forward, made after the address: its recipient is asked by the new address. deliver and split may name it at once (forward:<name>; <name> in split params): mail received from the moment they allow it is forwarded, never mail received before. The answer’s forward says whether they were emailed.
+     * A new forward. Use forward:<name> in deliver or <name> in split params. Only mail received from creation (or from Allow if confirmation was requested) is forwarded.
      */
     forward?: {
         /**
@@ -6425,11 +6425,11 @@ export type CreateInboundAddressFlow = {
          */
         name: string;
         /**
-         * Recipient. They confirm with an emailed link, sent from the new address when it can send it (else as createEndpoint picks one), unless preverify applies.
+         * Recipient address outside the workspace’s receiving hosts.
          */
         address: string;
         /**
-         * As createEndpoint takes it: auto (default) skips the confirmation only for an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox.
+         * auto (default) or true: ready immediately without emailing the recipient. false: send a 7-day confirmation link from this address if possible, otherwise from another usable address.
          */
         preverify?: boolean | 'auto';
     };
@@ -6503,7 +6503,7 @@ export type InboundAddressFlow = {
      */
     forward?: Endpoint & {
         /**
-         * emailed: its recipient was asked to confirm (requestFrom names who asked); skipped: preverified, ready at once.
+         * skipped (default): ready immediately. emailed: waiting for the recipient to choose Allow in the message from requestFrom.
          */
         confirmation: 'emailed' | 'skipped';
     };
@@ -6533,7 +6533,7 @@ export type SetInboundAddressFlow = {
         url: string;
     }>;
     /**
-     * A new forward: its recipient is asked by this address when it can send the request (else as createEndpoint picks one). deliver and split may name it at once: mail received from the moment they allow it is forwarded, never mail received before. The answer’s forward says whether they were emailed.
+     * A new forward. Use forward:<name> in deliver or <name> in split params. Only mail received from creation (or from Allow if confirmation was requested) is forwarded.
      */
     forward?: {
         /**
@@ -6541,11 +6541,11 @@ export type SetInboundAddressFlow = {
          */
         name: string;
         /**
-         * Recipient. They confirm with an emailed link, sent from the new address when it can send it (else as createEndpoint picks one), unless preverify applies.
+         * Recipient address outside the workspace’s receiving hosts.
          */
         address: string;
         /**
-         * As createEndpoint takes it: auto (default) skips the confirmation only for an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox.
+         * auto (default) or true: ready immediately without emailing the recipient. false: send a 7-day confirmation link from this address if possible, otherwise from another usable address.
          */
         preverify?: boolean | 'auto';
     };

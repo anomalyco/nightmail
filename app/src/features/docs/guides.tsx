@@ -243,7 +243,7 @@ export const guides: Guide[] = [
           ['Slack', <code key="c">{endpointPayloads.slack.signature('support')}</code>, 'Encrypted URL; plain text, no mentions or previews.'],
           ['Discord', <code key="c">{endpointPayloads.discord.signature('alerts')}</code>, 'Encrypted URL; plain text, no mentions.'],
           ['Webhook', <code key="c">{endpointPayloads.webhook.signature('crm')}</code>, <>Signed HTTPS JSON; secret revealable by admins, URL plain text (query/tokens masked). Defaults to <code>message.received</code>.</>],
-          ['Forward', <code key="c">{endpointPayloads.forward.signature('team')}</code>, 'Whole email with attachments; needs recipient confirmation. Encrypted address.'],
+          ['Forward', <code key="c">{endpointPayloads.forward.signature('team')}</code>, 'Whole email with attachments. Ready immediately by default; set preverify to false to require confirmation. Encrypted address.'],
         ]} />
       </Section>
       <Section title="Routes or rules?">
@@ -444,7 +444,7 @@ export const guides: Guide[] = [
           ['Domain', 'Domain receiving at the same host'],
           ['Email address', 'Persistent inbox + route (when attached to webhook/forward)'],
           ['Webhook endpoint', <>Route-only webhook (<code>format: &quot;inbound&quot;</code>, 30 s timeout, custom headers)</>],
-          ['Email / group endpoint', 'One forward per recipient (unverified domains confirm by email)'],
+          ['Email / group endpoint', 'One forward per recipient, ready immediately'],
           ['Slack / Discord endpoint', 'Endpoint + Post to Slack/Discord rule'],
           ['Catch-all', <><code>*@domain</code> route</>],
           ['IMAP mailbox', <>Persistent inbox (+ app password with <code>--create-app-passwords</code>)</>],

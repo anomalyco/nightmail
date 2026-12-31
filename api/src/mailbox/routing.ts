@@ -22,8 +22,8 @@ const Address = z.string().trim().toLowerCase().max(254);
 // A forward is the second alternative, so a client written for inboxes and webhooks keeps validating against the first.
 const Destination = z.union([
   z.string().max(128).regex(/^(?:(?:mbx|mwh)_[a-zA-Z0-9_-]+|(?:inbox|webhook):[a-z0-9][a-z0-9-]{0,62})$/).describe('An inbox (mbx_… or inbox:<key>) or a webhook (mwh_… or webhook:<key>).'),
-  z.string().max(128).regex(/^(?:con_[a-zA-Z0-9_-]+|forward:[a-z0-9][a-z0-9-]{0,62})$/).describe('A forward endpoint (con_… or forward:<name>) its recipient confirmed: it gets the whole message, as a rule\'s endpoints.<name>() call sends it.'),
-]).describe('An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>) or a forward (con_… or forward:<name>; one still waiting for its recipient forwards mail received from the moment they allow it).');
+  z.string().max(128).regex(/^(?:con_[a-zA-Z0-9_-]+|forward:[a-z0-9][a-z0-9-]{0,62})$/).describe('A forward endpoint (con_… or forward:<name>): it gets the whole message, as a rule\'s endpoints.<name>() call sends it.'),
+]).describe('An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>) or a forward (con_… or forward:<name>; only mail received once the forward is ready is sent).');
 export const RouteFields = z
   .object({
     key: RoutingKey.nullable().optional(),
@@ -577,7 +577,7 @@ export function registerRouting(app: App) {
       operationId: 'createRoute',
       summary: 'Route a recipient',
       description:
-        'Example: { "match": "support@acme.com", "to": ["inbox:support", "webhook:helpdesk", "forward:team"] } keeps the Support inbox, adds a webhook and forwards each message whole to a forward endpoint once its recipient allows it. Mail is routed by the new version as soon as this returns. Test first with testRouting.',
+        'Example: { "match": "support@acme.com", "to": ["inbox:support", "webhook:helpdesk", "forward:team"] } keeps the Support inbox, adds a webhook and forwards each message whole to the forward endpoint when it is ready. Mail is routed by the new version as soon as this returns. Test first with testRouting.',
       request: { headers: ifMatch, body: json(RouteFields.openapi('CreateMailRoute')) },
       responses: { 201: response(MailRoute), ...errors },
     }),

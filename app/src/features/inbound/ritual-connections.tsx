@@ -94,8 +94,6 @@ export function EndpointDialog({ open, onOpenChange, onCreated, onSaved, editing
     try {
       if (editing) onSaved?.(await request<Endpoint & WebhookSecrets>(`/v1/endpoints/${encodeURIComponent(editing.name)}`, { method: 'PATCH', body: changes }))
       else {
-        // The API decides whether the recipient is asked (auto: not on a domain this workspace verified) and, with no address
-        // that can ask, makes one (createSender): the answer says which, and who asked.
         const sendFrom = sender ?? from
         const body = { type, name: finalName, ...(type === 'forward' ? { address: value, preverify: 'auto', ...(sendFrom ? { from: sendFrom } : { createSender: true }) } : { url: value }) }
         onCreated?.(await request<Endpoint & { secret?: string }>('/v1/endpoints', { method: 'POST', body, idempotencyKey: idempotencyFor(attempt, body) }))
@@ -133,9 +131,7 @@ export function EndpointDialog({ open, onOpenChange, onCreated, onSaved, editing
         <Input value={name} onChange={e => { setName(e.target.value.toLowerCase().replace(/[\s_]+/g, '-')); if (serverError('name')) setError(null) }} placeholder={editing ? editing.name : suggested || (type === 'forward' ? 'team' : type === 'webhook' ? 'crm' : type === 'discord' ? 'alerts' : 'support')} autoComplete="off" aria-invalid={!!(nameError || serverError('name')) || undefined} />
       </Field>
       {dropsHeaders && <Alert tone="warning">A new URL drops the custom headers set on this webhook over the API.</Alert>}
-      {/* Who asks the recipient: one of the workspace's addresses (with none, the API makes one). On a domain this
-          workspace verified nobody is asked, and the answer says so. */}
-      {!editing && type === 'forward' && (boxes.items.length > 0 || Boolean(boxSearch)) && <Field label="Confirmation from">
+      {!editing && type === 'forward' && (boxes.items.length > 0 || Boolean(boxSearch)) && <Field label="Confirmation sender (no email will be sent)">
         <div className="stack">
           {(boxes.hasMore || Boolean(boxSearch)) && <SearchField aria-label="Search addresses" placeholder="Search addresses" value={boxSearch} onChange={event => setBoxSearch(event.target.value)} />}
           <Select mask value={from} onValueChange={setFrom} options={[{ value: '', label: 'Oldest address' }, ...boxes.items.map(a => ({ value: a.id, label: a.address }))]} />
@@ -194,22 +190,19 @@ export function ForwardSenderOffer({ error, onCreated }: { error: unknown; onCre
     : need.reason === 'builtin_members_only' ? { to: '/domains', label: 'Add your domain' }
     : { to: '/receiving', label: 'Set up receiving' }
   return <Alert tone="info" title={need.reason === 'builtin_members_only' ? 'It can’t ask them yet' : 'It needs an address to send from'}>
-    {need.suggested ? <>Forwarding first emails them a request to confirm, from one of your addresses, and you don’t have one yet. It can come from <span className="forward-sender-offer__from"><PrivateAddress value={need.suggested} /></span>, a new address.</>
+    {need.suggested ? <>The confirmation email needs a sender. It can come from <span className="forward-sender-offer__from"><PrivateAddress value={need.suggested} /></span>, a new address.</>
       : need.reason === 'domain_not_receiving' && need.domain ? <>The request to confirm comes from one of your addresses at {need.domain}, which doesn’t receive mail yet.</>
       : need.reason === 'builtin_members_only' ? <>Your built-in domain emails only members of this workspace. Forward to your sign-in address, or add your own domain.</>
-      : <>Forwarding first emails them a request to confirm, from one of your addresses, and no domain of yours receives mail yet.</>}
+      : <>Set up a receiving address to send the confirmation email.</>}
     {need.suggested && <div className="cluster forward-sender-offer"><Button size="sm" variant="primary" loading={busy} onClick={() => void create()}>Create it and continue</Button></div>}
     {next && <div className="cluster forward-sender-offer"><ButtonLink size="sm" to={next.to}>{next.label}</ButtonLink></div>}
     {failed !== null && <p className="ui-field__error" role="alert">{errorText(failed)}</p>}
   </Alert>
 }
-/** A new forward waits for its recipient: said once wherever a forward is made. Nothing else waits for them: mail
- *  received from the moment they agree is forwarded. */
+/** Shown only for a forward that requested confirmation. */
 export function AwaitingConfirm({ address, from }: { address: string; from?: string | null }) {
   return <Alert tone="info">We emailed <PrivateAddress value={address} />{from ? <> from <PrivateAddress value={from} /></> : null} to confirm. Forwarding starts once they agree.</Alert>
 }
-/** What creating a forward did: asked its recipient (from which address, and whether that address is new), or nothing
- *  to ask (on a domain this workspace verified). */
 function ForwardAsked({ endpoint }: { endpoint: Endpoint }) {
   if (endpoint.status !== 'pending') return null
   return <>

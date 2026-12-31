@@ -81,7 +81,6 @@ function GettingStarted({ overview, onCreate }: { overview: Overview; onCreate: 
   return <ol className="rcv-steps">
     {step(1, live.length > 0, 'Receive on a domain', !live.length && <ButtonLink variant="primary" to={sendOnly[0] ? `/domains/${sendOnly[0].id}` : '/domains'}>Set up receiving</ButtonLink>)}
     {step(2, false, 'Create an address', <Button variant={live.length ? 'primary' : 'secondary'} disabled={!live.length} onClick={onCreate}>New address</Button>)}
-    {/* Rules run on an address, and a forward asks its recipient from one: both wait on the second step, as it waits on the first. */}
     {step(3, false, 'Add a rule or a destination', <div className="cluster"><Button variant="secondary" disabled>New rule</Button><Button variant="secondary" disabled>New destination</Button></div>)}
     <li className="rcv-steps__aside"><ButtonLink variant="ghost" to="/receiving/inboxes">Try an agent inbox</ButtonLink></li>
   </ol>
