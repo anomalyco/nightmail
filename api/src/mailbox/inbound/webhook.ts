@@ -105,7 +105,7 @@ function priority(headers: Record<string, string>) {
   return /^[12]\b|^high|^urgent/.test(value) ? 'high' : /^[45]\b|^low|^non-urgent/.test(value) ? 'low' : 'normal';
 }
 /** inbound.new's documented email.received body, field for field. Nightmail adds rawUrl when raw is too large to inline. */
-function inboundPayload(m: RenderMessage, parts: Part[], raw: string | null, root: string, recipient: string, endpoint: { id: string; name: string }) {
+function inboundPayload(m: RenderMessage, parts: Part[], raw: string | null, root: string, recipient: string, endpoint: { id: string; name: string }, routedJunk?: boolean) {
   const from = group([{ name: m.fromName, address: m.fromAddress }]),
     to = group(m.to),
     receivedAt = new Date(m.receivedAt).toISOString(),
@@ -128,7 +128,10 @@ function inboundPayload(m: RenderMessage, parts: Part[], raw: string | null, roo
       subject: m.subject,
       receivedAt,
       threadId: m.threadId,
-      spam: { isJunk: m.spam, reason: m.spam ? ('ses_spam' as const) : null },
+      spam: (() => {
+        const isJunk = routedJunk ?? m.spam;
+        return { isJunk, reason: isJunk ? (m.spam ? ('ses_spam' as const) : ('guard_rule' as const)) : null };
+      })(),
       parsedData: {
         messageId,
         date: m.sentAt ? new Date(m.sentAt).toISOString() : receivedAt,
@@ -222,10 +225,15 @@ async function send(runtime: Runtime, w: string, h: ClaimedWebhook, secret: stri
         html = truncateUtf8(message.html ?? '', text.truncated ? 0 : BODY_INLINE_LIMIT - text.bytes);
       const truncated = text.truncated || html.truncated;
       const compact = { ...message, text: message.text === null ? null : text.value, html: message.html === null ? null : html.value };
-      const body = inboundPayload(compact, parts, raw, root, event.data.recipients?.[0] ?? message.envelopeTo[0] ?? message.to[0]?.address ?? '', {
-        id: h.webhook_id,
-        name: h.name ?? h.webhook_id,
-      });
+      const body = inboundPayload(
+        compact,
+        parts,
+        raw,
+        root,
+        event.data.recipients?.[0] ?? message.envelopeTo[0] ?? message.to[0]?.address ?? '',
+        { id: h.webhook_id, name: h.name ?? h.webhook_id },
+        event.data.junk,
+      );
       if(truncated)Object.assign(body.email,{bodyTruncated:true,messageUrl:root});
       if(Buffer.byteLength(JSON.stringify(body))>POST_LIMIT){
         Object.assign(body.email.parsedData,{raw:null,rawUrl:root+'/raw'});
