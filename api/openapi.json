@@ -12881,10 +12881,10 @@
                       "type": "string",
                       "maxLength": 128,
                       "pattern": "^(?:con_[a-zA-Z0-9_-]+|forward:[a-z0-9][a-z0-9-]{0,62})$",
-                      "description": "A forward endpoint (con_… or forward:<name>) its recipient confirmed: it gets the whole message, as a rule's endpoints.<name>() call sends it."
+                      "description": "A forward endpoint (con_… or forward:<name>): it gets the whole message, as a rule's endpoints.<name>() call sends it."
                     }
                   ],
-                  "description": "An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>) or a forward (con_… or forward:<name>; one still waiting for its recipient forwards mail received from the moment they allow it)."
+                  "description": "An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>) or a forward (con_… or forward:<name>; only mail received once the forward is ready is sent)."
                 },
                 "maxItems": 10
               }
@@ -12966,10 +12966,10 @@
                             "type": "string",
                             "maxLength": 128,
                             "pattern": "^(?:con_[a-zA-Z0-9_-]+|forward:[a-z0-9][a-z0-9-]{0,62})$",
-                            "description": "A forward endpoint (con_… or forward:<name>) its recipient confirmed: it gets the whole message, as a rule's endpoints.<name>() call sends it."
+                            "description": "A forward endpoint (con_… or forward:<name>): it gets the whole message, as a rule's endpoints.<name>() call sends it."
                           }
                         ],
-                        "description": "An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>) or a forward (con_… or forward:<name>; one still waiting for its recipient forwards mail received from the moment they allow it)."
+                        "description": "An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>) or a forward (con_… or forward:<name>; only mail received once the forward is ready is sent)."
                       },
                       "maxItems": 10
                     }
@@ -13108,10 +13108,10 @@
                       "type": "string",
                       "maxLength": 128,
                       "pattern": "^(?:con_[a-zA-Z0-9_-]+|forward:[a-z0-9][a-z0-9-]{0,62})$",
-                      "description": "A forward endpoint (con_… or forward:<name>) its recipient confirmed: it gets the whole message, as a rule's endpoints.<name>() call sends it."
+                      "description": "A forward endpoint (con_… or forward:<name>): it gets the whole message, as a rule's endpoints.<name>() call sends it."
                     }
                   ],
-                  "description": "An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>) or a forward (con_… or forward:<name>; one still waiting for its recipient forwards mail received from the moment they allow it)."
+                  "description": "An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>) or a forward (con_… or forward:<name>; only mail received once the forward is ready is sent)."
                 },
                 "maxItems": 10
               }
@@ -13175,10 +13175,10 @@
                       "type": "string",
                       "maxLength": 128,
                       "pattern": "^(?:con_[a-zA-Z0-9_-]+|forward:[a-z0-9][a-z0-9-]{0,62})$",
-                      "description": "A forward endpoint (con_… or forward:<name>) its recipient confirmed: it gets the whole message, as a rule's endpoints.<name>() call sends it."
+                      "description": "A forward endpoint (con_… or forward:<name>): it gets the whole message, as a rule's endpoints.<name>() call sends it."
                     }
                   ],
-                  "description": "An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>) or a forward (con_… or forward:<name>; one still waiting for its recipient forwards mail received from the moment they allow it)."
+                  "description": "An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>) or a forward (con_… or forward:<name>; only mail received once the forward is ready is sent)."
                 },
                 "maxItems": 10
               }
@@ -13748,7 +13748,7 @@
               "string",
               "null"
             ],
-            "description": "A forward: the address that emailed its recipient to confirm. null when none was asked (preverified) and for other types."
+            "description": "Address that sent the confirmation request. null when confirmation was skipped and for other endpoint types."
           },
           "nextStep": {
             "type": "string",
@@ -13814,7 +13814,7 @@
                   "emailed",
                   "skipped"
                 ],
-                "description": "A forward: emailed, its recipient was asked to confirm (requestFrom names the address that asked); skipped, preverified and ready at once."
+                "description": "Forwards: skipped (default) means ready immediately; emailed means the recipient must choose Allow in the message from requestFrom."
               },
               "createdSender": {
                 "type": "object",
@@ -13973,12 +13973,12 @@
                 "type": "string",
                 "maxLength": 254,
                 "format": "email",
-                "description": "Recipient. They confirm with an emailed link unless preverify applies."
+                "description": "Recipient address outside the workspace’s receiving hosts."
               },
               "from": {
                 "type": "string",
                 "maxLength": 254,
-                "description": "Receiving address ID (mbx_…) or address that sends the confirmation request. Mail a route forwards for an address whose domain cannot send falls back to it too; addresses on a verified sending domain forward from the addressed recipient itself. Defaults to the oldest permanent receiving address."
+                "description": "Only with preverify: false. Receiving address ID (mbx_…) or address to send the confirmation from. Defaults to the oldest usable permanent address. Also serves as a fallback sender for forwarded mail."
               },
               "preverify": {
                 "anyOf": [
@@ -13993,12 +13993,12 @@
                   }
                 ],
                 "default": "auto",
-                "description": "Skip the emailed confirmation. true: only for an address on a domain this workspace has verified, or the calling user’s own recently proven sign-in mailbox (not GitHub-only or declined); refused anywhere else. auto (default): skipped where that applies, and the recipient emailed everywhere else; false: always email a confirmation link. confirmation in the answer says which happened."
+                "description": "auto (default) or true: ready immediately without emailing the recipient. false: email a single-use link and wait for the recipient to choose Allow."
               },
               "createSender": {
                 "type": "boolean",
                 "default": false,
-                "description": "With no from and no permanent address that can send the confirmation request, create the one FORWARD_SENDER_REQUIRED would suggest (forward@ at a host that receives mail now; never one that turns receiving on) and send it from there, in the same request. createdSender names it. Refused as before when none can be offered."
+                "description": "Only with preverify: false and no from. If no permanent address can send the confirmation, create one at a host that already receives mail and return it as createdSender. Fails with FORWARD_SENDER_REQUIRED if no such host is available."
               }
             },
             "required": [
@@ -16627,7 +16627,7 @@
                           "emailed",
                           "skipped"
                         ],
-                        "description": "emailed: its recipient was asked to confirm (requestFrom names who asked); skipped: preverified, ready at once."
+                        "description": "skipped (default): ready immediately. emailed: waiting for the recipient to choose Allow in the message from requestFrom."
                       }
                     },
                     "required": [
@@ -16798,7 +16798,7 @@
                 "type": "string",
                 "maxLength": 254,
                 "format": "email",
-                "description": "Recipient. They confirm with an emailed link, sent from the new address when it can send it (else as createEndpoint picks one), unless preverify applies."
+                "description": "Recipient address outside the workspace’s receiving hosts."
               },
               "preverify": {
                 "anyOf": [
@@ -16813,7 +16813,7 @@
                   }
                 ],
                 "default": "auto",
-                "description": "As createEndpoint takes it: auto (default) skips the confirmation only for an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox."
+                "description": "auto (default) or true: ready immediately without emailing the recipient. false: send a 7-day confirmation link from this address if possible, otherwise from another usable address."
               }
             },
             "required": [
@@ -16821,7 +16821,7 @@
               "address"
             ],
             "additionalProperties": false,
-            "description": "A new forward, made after the address: its recipient is asked by the new address. deliver and split may name it at once (forward:<name>; <name> in split params): mail received from the moment they allow it is forwarded, never mail received before. The answer’s forward says whether they were emailed."
+            "description": "A new forward. Use forward:<name> in deliver or <name> in split params. Only mail received from creation (or from Allow if confirmation was requested) is forwarded."
           },
           "deliver": {
             "anyOf": [
@@ -16845,10 +16845,10 @@
                       "type": "string",
                       "maxLength": 128,
                       "pattern": "^(?:con_[a-zA-Z0-9_-]+|forward:[a-z0-9][a-z0-9-]{0,62})$",
-                      "description": "A forward endpoint (con_… or forward:<name>) its recipient confirmed: it gets the whole message, as a rule's endpoints.<name>() call sends it."
+                      "description": "A forward endpoint (con_… or forward:<name>): it gets the whole message, as a rule's endpoints.<name>() call sends it."
                     }
                   ],
-                  "description": "An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>) or a forward (con_… or forward:<name>; one still waiting for its recipient forwards mail received from the moment they allow it)."
+                  "description": "An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>) or a forward (con_… or forward:<name>; only mail received once the forward is ready is sent)."
                 },
                 "maxItems": 10
               },
@@ -17003,7 +17003,7 @@
                       "emailed",
                       "skipped"
                     ],
-                    "description": "emailed: its recipient was asked to confirm (requestFrom names who asked); skipped: preverified, ready at once."
+                    "description": "skipped (default): ready immediately. emailed: waiting for the recipient to choose Allow in the message from requestFrom."
                   }
                 },
                 "required": [
@@ -17087,7 +17087,7 @@
                 "type": "string",
                 "maxLength": 254,
                 "format": "email",
-                "description": "Recipient. They confirm with an emailed link, sent from the new address when it can send it (else as createEndpoint picks one), unless preverify applies."
+                "description": "Recipient address outside the workspace’s receiving hosts."
               },
               "preverify": {
                 "anyOf": [
@@ -17102,7 +17102,7 @@
                   }
                 ],
                 "default": "auto",
-                "description": "As createEndpoint takes it: auto (default) skips the confirmation only for an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox."
+                "description": "auto (default) or true: ready immediately without emailing the recipient. false: send a 7-day confirmation link from this address if possible, otherwise from another usable address."
               }
             },
             "required": [
@@ -17110,7 +17110,7 @@
               "address"
             ],
             "additionalProperties": false,
-            "description": "A new forward: its recipient is asked by this address when it can send the request (else as createEndpoint picks one). deliver and split may name it at once: mail received from the moment they allow it is forwarded, never mail received before. The answer’s forward says whether they were emailed."
+            "description": "A new forward. Use forward:<name> in deliver or <name> in split params. Only mail received from creation (or from Allow if confirmation was requested) is forwarded."
           },
           "deliver": {
             "anyOf": [
@@ -17134,10 +17134,10 @@
                       "type": "string",
                       "maxLength": 128,
                       "pattern": "^(?:con_[a-zA-Z0-9_-]+|forward:[a-z0-9][a-z0-9-]{0,62})$",
-                      "description": "A forward endpoint (con_… or forward:<name>) its recipient confirmed: it gets the whole message, as a rule's endpoints.<name>() call sends it."
+                      "description": "A forward endpoint (con_… or forward:<name>): it gets the whole message, as a rule's endpoints.<name>() call sends it."
                     }
                   ],
-                  "description": "An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>) or a forward (con_… or forward:<name>; one still waiting for its recipient forwards mail received from the moment they allow it)."
+                  "description": "An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>) or a forward (con_… or forward:<name>; only mail received once the forward is ready is sent)."
                 },
                 "maxItems": 10
               },
@@ -49303,7 +49303,7 @@
         ],
         "operationId": "createRoute",
         "summary": "Route a recipient",
-        "description": "Example: { \"match\": \"support@acme.com\", \"to\": [\"inbox:support\", \"webhook:helpdesk\", \"forward:team\"] } keeps the Support inbox, adds a webhook and forwards each message whole to a forward endpoint once its recipient allows it. Mail is routed by the new version as soon as this returns. Test first with testRouting.",
+        "description": "Example: { \"match\": \"support@acme.com\", \"to\": [\"inbox:support\", \"webhook:helpdesk\", \"forward:team\"] } keeps the Support inbox, adds a webhook and forwards each message whole to the forward endpoint when it is ready. Mail is routed by the new version as soon as this returns. Test first with testRouting.",
         "parameters": [
           {
             "schema": {
@@ -52434,7 +52434,7 @@
         ],
         "operationId": "createEndpoint",
         "summary": "Create an endpoint",
-        "description": "Create a named Slack, Discord, webhook or forward endpoint. Slack and Discord URLs are credentials: stored encrypted, pinned to the provider host and never returned. A webhook endpoint is a route-only inbound webhook; its signing secret is returned once. A forward emails its recipient a single-use confirmation link (7 days); it stays pending until they choose Allow. By default (preverify: auto), an address on a domain this workspace has verified or the calling user’s own recently proven sign-in mailbox is ready at once, and any other address is emailed. A rule calls it as endpoints.<name>() and a route forwards to it as forward:<name>, also while it waits: the recipient gets each message received from the moment they allow it, whole (text, HTML and attachments), and none received before.",
+        "description": "Create a named Slack, Discord, webhook or forward endpoint. Slack and Discord URLs are credentials: stored encrypted, pinned to the provider host and never returned. A webhook endpoint is a route-only inbound webhook; its signing secret is returned once. A forward is ready immediately by default, with no confirmation email or sender mailbox required to create it. Set preverify to false to email a 7-day confirmation link instead. A rule calls endpoints.<name>() and a route uses forward:<name>. Only mail received from creation (or from Allow if confirmation was requested) is forwarded, with text, HTML and attachments. Each workspace can create up to 50 forwards per day.",
         "requestBody": {
           "required": true,
           "content": {
@@ -52780,7 +52780,7 @@
         ],
         "operationId": "updateEndpoint",
         "summary": "Edit an endpoint",
-        "description": "Edit an endpoint: its name, type, URL, pause state, rate or retry policy. Send only what changes. URLs and headers are write-only: an omitted url keeps the current one, and none is ever returned. Moving an inbound-format webhook to a new URL rotates its signing secret and returns secret and verificationToken once. A forward’s address is fixed (its recipient confirmed it); create a new forward instead. An owner or admin’s own MCP sign-in may edit any endpoint (any non-descriptive delivery change ties it to that approval); an API key created by an MCP approval edits only endpoints that approval created that no other owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).",
+        "description": "Edit an endpoint: its name, type, URL, pause state, rate or retry policy. Send only what changes. URLs and headers are write-only: an omitted url keeps the current one, and none is ever returned. Moving an inbound-format webhook to a new URL rotates its signing secret and returns secret and verificationToken once. A forward’s address is fixed; create a new forward instead. An owner or admin’s own MCP sign-in may edit any endpoint (any non-descriptive delivery change ties it to that approval); an API key created by an MCP approval edits only endpoints that approval created that no other owner’s rule or route uses (403 ENDPOINT_NOT_OWNED).",
         "parameters": [
           {
             "schema": {

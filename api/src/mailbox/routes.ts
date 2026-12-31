@@ -20,7 +20,7 @@ import { eventView, inboundEventTypes, latestCursor, readEvents, recordEvents } 
 import { queueReconcile,saveMailboxMx } from './setup.js';
 import { CLAIM_UNROUTED_INLINE, claimUnroutedBatch, checkRuleCapacity, checkTemporaryMailboxRouting, createMailbox, htmlToPlain, lockMailboxLane, permanentMailbox, pruneClaimUnrouted, queueClaimUnrouted, replyOnlyInbox, validateRule, ADDRESS, type Scope } from './store.js';
 import { currentVersion, detachDestination, registerRouting, RoutingKey } from './routing.js';
-import { applyFlow, CreateFlow, precheckFlowForward, registerAddressFlow, releaseAddress } from './inboxes/address-flow.js';
+import { applyFlow, CreateFlow, registerAddressFlow, releaseAddress } from './inboxes/address-flow.js';
 import { registerRituals } from '../rituals/routes.js';
 import { Endpoint, endpointRowOf, endpointView, Ok, registerInboundWebhooks } from '../webhooks/endpoints.js';
 import { AttachmentContentId, AttachmentContentType, AttachmentDisposition, AttachmentFilename, MAX_ATTACHMENT_BASE64 } from '../sending/outbound-content.js';
@@ -158,7 +158,7 @@ const CreatedInboundAddressSchema = InboundAddressSchema.extend({
     verified: z.boolean().describe('Whether the domain is verified. Until it is (its DNS records: getDomain), mail waits even with the MX record live.'),
     dns: z.array(z.object({ type: z.literal('MX'), name: z.string(), value: z.string(), priority: z.number() })).describe('The MX record to publish at the host, if it isn\u2019t already: mail arrives once it is.') })
     .optional().describe('Present while the host doesn\u2019t route mail here yet: hosted, an address on one of your own domains, verified or still being verified, turns receiving on at its host if it was off.'),
-  forward: Endpoint.extend({ confirmation: z.enum(['emailed', 'skipped']).describe('emailed: its recipient was asked to confirm (requestFrom names who asked); skipped: preverified, ready at once.') })
+  forward: Endpoint.extend({ confirmation: z.enum(['emailed', 'skipped']).describe('skipped (default): ready immediately. emailed: waiting for the recipient to choose Allow in the message from requestFrom.') })
     .optional().describe('The forward flow.forward made, as getEndpoint returns it.'),
 }).openapi('CreatedInboundAddress');
 const InboundEventSchema = z.object({ id: z.string(), cursor: z.string(), type: z.enum(inboundEventTypes), createdAt: z.string(), threadId: z.string().nullable(), messageId: z.string().nullable(), data: SuppressionEventData,
@@ -579,7 +579,6 @@ function registerAddresses(app: App) {
       if (identity.DkimAttributes?.SigningEnabled !== true || identity.DkimAttributes.Status !== 'SUCCESS') throw new ApiError(409, 'PUBLIC_DOMAIN_DKIM_NOT_READY', `Enable and verify DKIM signing for ${publicHost} in ${domain.region}.`, 'publicAddress');
       }
     }
-    const verifiedSelfHosted = await precheckFlowForward(c.env, scope.workspaceId, input.flow);
     // A failure inside this transaction rolled all of it back: its Idempotency-Key is released for a retry.
     const { row, runnable, claimQueued, forward, domain } = await c.env.db.transaction(async tx => { try {
       await lockMailboxLane(tx,scope.workspaceId, 'address');
@@ -600,7 +599,7 @@ function registerAddresses(app: App) {
         const [claimed] = await tx.insert(mailboxAddresses).values({ ...scope, address: publicAddress, mailboxId: created.id, kind: 'public' }).onConflictDoNothing().returning({ address: mailboxAddresses.address });
         if (!claimed) throw new ApiError(409, 'ADDRESS_TAKEN', `${publicAddress} already belongs to a mailbox.`, 'publicAddress');
       }
-      const flowed = input.flow ? await applyFlow(tx, c, scope.workspaceId, created, input.flow, await currentVersion(tx, scope.workspaceId), verifiedSelfHosted) : undefined;
+      const flowed = input.flow ? await applyFlow(tx, c, scope.workspaceId, created, input.flow, await currentVersion(tx, scope.workspaceId)) : undefined;
       const { queued: claimQueued } = await claimUnrouted(tx, scope, created, [created.address, ...input.aliases], created.rules, input.claimUnrouted);
       // Temporary addresses are agent working state, created at a high rate: only permanent ones are audited.
       if (input.ttlSeconds === undefined) await recordAudit(tx, c, { action: 'address.create', workspaceId: scope.workspaceId, target: { type: 'address', id: created.id }, after: { address: created.address, key: input.key ?? null, publicAddress: publicAddress ?? null, aliases: input.aliases.length, rules: created.rules.length } });

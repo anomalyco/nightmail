@@ -76,7 +76,7 @@ Don't:
 - **Your addresses only.** Receive mail only for domains and addresses you control.
 - **No bulk sign-ups elsewhere.** Don't use Nightmail inboxes (including short-lived agent inboxes and catch-all addresses) to mass-create accounts on other services, collect verification codes or free trials at scale, or get around another service's limits or terms.
 - **No mail bombing.** Don't sign other people up to lists, or use your addresses to flood someone else.
-- **Forwarding.** Forward only to people who agreed. A new outside forwarding address must confirm by email first. Don't create forwarding loops.
+- **Forwarding.** Forward only to people who agreed. Check the recipient’s address before you start forwarding. Don't create forwarding loops.
 - **Storage.** Don't use Nightmail to store files or data unrelated to email.
 - **IMAP and SMTP fair use.** Normal mail-client use is free. Downloads above 5 GB a day or 30 GB a month per inbox are slowed down. SMTP submission follows the same sending rules and limits as the API.
 - **Other people's mail.** Don't read or keep someone else's mail through Nightmail without the right to do so, for example by pointing a domain you don't own at Nightmail.

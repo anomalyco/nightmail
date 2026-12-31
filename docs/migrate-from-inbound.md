@@ -90,7 +90,7 @@ npx -y @nightmail/sdk@latest migrate-inbound --apply --secrets-out ./nightmail-s
 | Domain | Domain, receiving at the same host. Its DNS records are printed. |
 | Email address | Persistent inbox, plus a route when the address posts to a webhook or forwards. |
 | Webhook endpoint | Route-only webhook (`eventTypes: []`) with `format: "inbound"`, a 30-second timeout, default `retryAttempts: 3` (4 total attempts), and the same custom headers. |
-| Email and email group endpoints | One forward per recipient. Recipients on your own verified domains are ready at once; others confirm by email. |
+| Email and email group endpoints | One forward per recipient. New forwards are ready immediately without a confirmation email. Check the recipients before migrating. |
 | Slack or Discord webhook | Slack or Discord endpoint and a **Post to Slack** (or Discord) rule on the address. |
 | Catch-all | A `*@domain` route to the same destinations. A route calls a webhook once per email. For one call per recipient, route to an inbox and attach a [rule](/docs/rules.md) that calls the webhook. |
 | IMAP mailbox | Persistent inbox, with an app password if you pass `--create-app-passwords`, and its `imapsync` command. |

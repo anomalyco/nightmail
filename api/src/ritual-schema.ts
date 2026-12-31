@@ -173,7 +173,7 @@ export const endpointPayloads: Record<EndpointType, { args: [number, number]; fi
   slack: { args: [1, 1], fields: ['text'], signature: name => `endpoints.${name}({ text })`, doc: 'Posts plain text to a Slack incoming webhook. Mentions and link previews are off.' },
   discord: { args: [1, 1], fields: ['content'], signature: name => `endpoints.${name}({ content })`, doc: 'Posts plain text to a Discord webhook. Mentions are off.' },
   webhook: { args: [0, 1], fields: null, signature: name => `endpoints.${name}(payload?)`, doc: 'Posts a signed JSON request: your payload as its body, or the message.received event without one.' },
-  forward: { args: [0, 0], fields: [], signature: name => `endpoints.${name}()`, doc: 'Forwards the message (text, HTML and attachments) from the receiving address. The recipient must have confirmed.' },
+  forward: { args: [0, 0], fields: [], signature: name => `endpoints.${name}()`, doc: 'Forwards the message (text, HTML and attachments) from the receiving address once the endpoint is ready.' },
 };
 
 export type RitualWorkspace = {
@@ -325,7 +325,7 @@ ${endpointCall(name)}({
   },
   {
     id: 'forward-team', name: 'Forward to a team address', needs: 'forward',
-    description: 'Forward authenticated, non-bulk mail to a confirmed address.',
+    description: 'Forward authenticated, non-bulk mail to an email address.',
     source: (name = 'team') => wrap(`
 if (email.auth.fromVerified && !email.flags.bulk) ${endpointCall(name)}()`),
   },
@@ -465,7 +465,7 @@ export const ritualRecipes: RitualRecipe[] = [
   },
   {
     id: 'forward', group: 'pass', name: 'Forward', stage: 2, decisions: false,
-    description: 'Each new email, forwarded to a person or team once they agree.',
+    description: 'Forward each new email to a person or team.',
     sentence: 'Forward new mail to {to}',
     fields: [{ name: 'to', type: 'forward', label: 'Forward to' }],
     source: p => wrap(`if (ctx.junk) return\n${endpointCall(p.to!)}()`),

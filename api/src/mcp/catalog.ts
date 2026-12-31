@@ -334,8 +334,8 @@ const DESCRIPTIONS: Record<string, string> = {
   updateRuleFromRecipe: 'Change a recipe rule’s fields or the addresses it runs on; passing recipe rewrites a script from that recipe.',
   updateRule: 'Turn a rule off (it keeps its addresses and stops running) or on again.',
   listRuleTemplates: 'Nine working starting points (Slack, Discord, JSON webhook, forward, newsletters, refund decision, block a domain, VIP allow-list, failed DMARC), filled in with this workspace’s endpoints.',
-  createEndpoint: 'Create a named endpoint (endpoints.<name>): slack/discord (write-only url), webhook (signed JSON; secret returned once) or forward (address). Forward recipients confirm by emailed link unless preverify skips it (auto, default: verified workspace domain or caller’s own recently proven mailbox); createSender makes the sender address. Only mail after Allow is forwarded.',
-  sendEndpointVerification: 'Email a forward recipient a new single-use confirmation link. Only the recipient can confirm by opening it and choosing Allow; poll getEndpoint for status.',
+  createEndpoint: 'Create a named Slack or Discord endpoint (write-only url), webhook (secret returned once) or forward (address). Forwards are ready immediately without email (preverify: auto or true). Set preverify: false to send a 7-day link and wait for Allow; only then do from and createSender apply. Limit: 50 new forwards per workspace per day.',
+  sendEndpointVerification: 'Resend a single-use link for a pending, expired or (after 30 days) declined forward. Only the recipient can confirm by opening it and choosing Allow; poll getEndpoint for status.',
   setEndpointReplyForwarding: 'Turn on or off a forward’s reply forwarding: forwarded mail then comes from the address it was sent to, and the recipient’s Reply or Reply all goes out from that address. Turning it on emails the recipient one test message; it turns on by itself when they reply to it. Poll getEndpointReplyForwarding for status and, when a reply was refused, what to fix. 404 if disabled for the workspace.',
   createInboxConnection: 'Create a least-privilege MCP connection limited to chosen inboxes. auth=key returns a bearer key once inside a ready config (OpenCode, Claude Code, Cursor or generic). auth=oauth is refused: a sign-in can’t be limited to inboxes.',
   createBillingTopUpLink: 'Returns a Stripe Checkout link for a person to open and pay; agents cannot pay. Share the link with an owner or admin. Amount in whole cents, $20 to $10,000, excluding tax; the link expires in 23 hours and credit appears once Stripe confirms the payment.',
@@ -547,7 +547,7 @@ Each tool call acts in one workspace: pass \`workspace\` (an ID or name), or the
 
 Plain listings summarize required and common fields. Use \`describe_tool({resource, action})\` for the full input and output schemas of a listed action, or pass known arguments directly.
 
-The remaining rows are human steps: OAuth consent, a forward recipient's confirmation link, browser redirects and account administration. Tools that start one return its status and the next step.
+The remaining rows are human steps: OAuth consent, a forward recipient's optional confirmation link, browser redirects and account administration. Tools that start one return its status and the next step.
 
 | Code Mode operation | Plain tool · action · toolset, or why it is a human step |
 |---|---|

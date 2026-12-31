@@ -917,8 +917,8 @@ fn endpoint_fields(body: &Map<String, Value>) -> Option<Change> {
     Some(fields)
 }
 
-/// A createEndpoint body (endpoints.ts CreateEndpoint) for a Slack, Discord or webhook endpoint. A forward emails its
-/// recipient: TypeScript's.
+/// A createEndpoint body for a Slack, Discord or webhook endpoint. TypeScript handles all forward creation,
+/// including recipient cooldowns, the daily creation limit and optional confirmation.
 fn new_endpoint(body: &Map<String, Value>) -> Option<(String, EndpointSpec)> {
     let kind = one_of(body.get("type")?, &["slack", "discord", "webhook"])?;
     let name = body.get("name")?.as_str()?;
@@ -1797,7 +1797,7 @@ async fn change_endpoint(
     if q.url.is_some() && row.kind == "forward" {
         return Err(invalid(
             "FORWARD_ADDRESS_FIXED",
-            "A forward address cannot change. Create a new forward endpoint so its recipient can confirm.",
+            "A forward address cannot change. Create a new forward endpoint for the new address.",
             "url",
         ));
     }

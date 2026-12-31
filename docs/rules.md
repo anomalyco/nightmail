@@ -36,7 +36,7 @@ A recipe is a sentence with blanks. Filling them in writes the rule's script, an
 | Group | Recipe (`id`) | Fields | Writes |
 |---|---|---|---|
 | Tell your team | Post to Slack (`slack`), Post to Discord (`discord`) | `channel`: a Slack or Discord endpoint | `if (ctx.junk) return`, then a post with the sender and subject |
-| Pass it on | Forward (`forward`), Send to your app (`webhook`) | `to`: a forward (one still waiting for its recipient forwards mail from the moment they allow it); `app`: a webhook endpoint | `if (ctx.junk) return`, then the endpoint call |
+| Pass it on | Forward (`forward`), Send to your app (`webhook`) | `to`: a forward (ready by default); `app`: a webhook endpoint | `if (ctx.junk) return`, then the endpoint call |
 | Keep out junk | Junk newsletters (`junk-newsletters`), Block senders (`block-senders`), Always let VIPs in (`allow-senders`), Junk failed DMARC (`junk-failed-dmarc`) | `senders`: addresses and `@domains`, up to 100 | `junk`, `block` or `allow` plus the `vip` label |
 | Sort with AI | Label by meaning (`label-by-meaning`), Alert by meaning (`alert-by-meaning`) | `meaning`, like `a refund request`; `label`, or `channel`: a Slack or Discord endpoint | an AI decision, `Does this email look like a refund request?`, acted on at 0.7 |
 
@@ -191,7 +191,7 @@ Every endpoint is called the same way, by name; its type decides the payload, an
 | `webhook` | `endpoints.crm({ … })` or `endpoints.crm()` | Any record: it arrives as the signed request's JSON body, with `Idempotency-Key`. Without one, the webhook gets the `message.received` event. |
 | `forward` | `endpoints.team()` | None: it forwards this message whole (text, HTML and attachments) from the receiving address. |
 
-Hyphenated names use quotes: `endpoints["support-hook"]({ … })`. A script can never contain a URL or credential; saving fails if it does. An endpoint must exist (and a forward must not be declined) before a rule that calls it can be saved; a forward still waiting for its recipient forwards mail received from the moment they allow it. Each endpoint can be called at most three times per recipient of a message.
+Hyphenated names use quotes: `endpoints["support-hook"]({ … })`. A script can never contain a URL or credential; saving fails if it does. An endpoint must exist (and a forward must not be declined) before a rule that calls it can be saved; a forward sends only mail received once it is ready. Each endpoint can be called at most three times per recipient of a message.
 
 ### AI decisions
 
@@ -282,7 +282,7 @@ export default function route(email, ctx) {
 }
 ```
 
-**Forward to a team address** (the recipient confirmed by email)
+**Forward to a team address**
 
 ```js
 export default function route(email, ctx) {
@@ -351,7 +351,7 @@ Both `decisions(…)` calls are answered by the same single AI request.
 | `slack` | `url`: the incoming webhook URL | Created. The URL is a credential: stored encrypted, pinned to `hooks.slack.com`, never returned. |
 | `discord` | `url`: the webhook URL | Created. Same handling, pinned to `discord.com`. |
 | `webhook` | `url`, optional `headers`, `timeoutSeconds`, `retryAttempts` | Created. Returns its signing secret once. URL is stored in plain text (origin and path shown to managers with query strings, capability paths and token-like segments masked); signing secret and custom headers are AES-256-GCM encrypted. Replacing a webhook URL drops custom headers unless resent. Also usable from routes as `webhook:<name>`. See [/docs/endpoints.md](/docs/endpoints.md). |
-| `forward` | `address`, optional `from` (the receiving address that asks), `preverify` | The recipient chooses Allow in the emailed link, or at once with `preverify` for an address on a domain this workspace verified. Routes then deliver to it as `forward:<name>` (or its `con_…` ID), with no rule. |
+| `forward` | `address`, optional `preverify`, `from`, `createSender` | Ready immediately by default. Set `preverify: false` to email the recipient a confirmation link. A route can deliver to `forward:<name>` (or its `con_…` ID) without a rule. |
 
 `getEndpoint` returns `status` (`ready`, `pending`, `expired`, `declined`, `paused`) and a `nextStep` for people and agents. `updateEndpoint` changes the rate, retry policy, pause state or URL; `testEndpoint` posts a fixed test message; `deleteEndpoint` refuses while a rule or route uses it. Endpoint URLs are write-only, so a Slack, Discord or webhook endpoint that was paused because the approval that created or changed it was removed resumes only after its URL is sent again: `updateEndpoint { "url": "…", "paused": false }` (`ENDPOINT_URL_REQUIRED` otherwise, also for `testEndpoint`). A forward paused the same way resumes with `{ "paused": false }`: its address is shown and cannot change.
 
@@ -359,11 +359,11 @@ Both `decisions(…)` calls are answered by the same single AI request.
 
 ```mermaid
 stateDiagram-v2
-  [*] --> pending: createEndpoint (forward)<br/>emails a single-use link
-  [*] --> ready: preverify (true or auto), own verified domain
+  [*] --> ready: default, auto or true
+  [*] --> pending: preverify false, email a single-use link
   pending --> ready: recipient opens link, chooses Allow
   pending --> declined: chooses Decline
-  pending --> expired: 24 hours pass
+  pending --> expired: 7 days pass
   expired --> pending: sendEndpointVerification
   ready --> declined: stop link in any forwarded message
   declined --> pending: sendEndpointVerification after 30 days
@@ -371,14 +371,14 @@ stateDiagram-v2
 
 ![The page a forward recipient sees: who asks, where mail would go, Allow or Decline](images/rules/forward-confirm.png)
 
-- **The link alone confirms.** No Nightmail account is needed: team aliases and external addresses work. The token is a random 256-bit value, stored only as a hash, valid once for 24 hours.
-- **Only mail from the moment they allow it.** A rule or route may name a forward while it waits; nothing reaches the recipient until they choose Allow, and then only mail received from that moment: mail received before is never forwarded, whenever its delivery runs. Declining, or the stop link later, stops it at once. With `preverify: "auto"`, an address on a domain the workspace verified is ready at once and any other is emailed (`confirmation` in the answer says which); `createSender` makes the address that asks when the workspace has none that can (an address at a host that receives mail now; never one that turns receiving on).
+- **Ready by default.** Omitting `preverify` or setting it to `"auto"` or `true` creates a ready forward without sending email (`confirmation: "skipped"`). Only mail received from creation onward can be forwarded.
+- **Optional confirmation.** With `preverify: false`, Nightmail emails a single-use link valid for 7 days (`confirmation: "emailed"`). A rule or route can name the pending forward immediately. It will forward only mail received after the recipient chooses **Allow**. No account is needed. See [confirmation sender options](endpoints.md#confirmation-lifecycle).
 - **The workspace cannot confirm for the recipient.** The confirmation email is sealed: the copy in the workspace's sent mail, thread view and email content API shows the link as withheld.
 - **Scanners cannot confirm.** Opening the link only shows the request; a same-origin form POST records the choice.
-- **Abuse limits.** 20 requests per workspace per day, 3 per address per workspace per day and 5 per address per day across all workspaces. Declining, or the stop link in any forwarded message, blocks that workspace from asking the address again for 30 days.
-- **What is forwarded.** Ingest records `verdicts.forwardEligible` from the [forwarding checks](endpoints.md#what-gets-forwarded). These allow newsletters and automated notifications while blocking loops, bounces and auto-replies. Each message is forwarded once per endpoint, whether a rule, a route or both send it there. A forward is sent and billed like any other mail from that address, so the workspace's sending limits apply to it and there is no separate daily budget; each endpoint forwards at most 1,000 an hour (`429 FORWARD_LIMIT`), which stops a runaway loop.
+- **Abuse limits.** Each workspace can create 50 forwards per day. Confirmation emails have separate daily limits: 20 per workspace, 3 per address in a workspace and 5 per address across all workspaces. Decline and the Stop link in every copy block forwarding to that address from the workspace for 30 days, even after deletion.
+- **What is forwarded.** Ingest records `verdicts.forwardEligible` from the [forwarding checks](endpoints.md#what-gets-forwarded). These allow newsletters and automated notifications while blocking loops, bounces and auto-replies. Each message is forwarded once per endpoint, whether a rule, a route or both send it there. Forwarded messages count toward the workspace's sending limits and billing. Each endpoint forwards at most 1,000 messages an hour (`429 FORWARD_LIMIT`) to stop runaway loops.
 - **Whole messages.** A forward carries the message's text, its HTML through the same allow-list as every received HTML passed on (formatting, links, tables and inline `cid:` images stay; scripts, forms, styles and remote embeds don't) and its attachments, inline images included. Attachments go along up to what one sent message may carry, in their order: 100 files and 25 MiB decoded in all. Any other, and any type SES won't deliver (such as `.exe`), is named at the end of the forward instead. On hosted Nightmail a forwarded file is someone else's, so each must also pass the content screen's attachment check whatever the sender's standing (a standard image, PDF, office document, archive, audio, video or plain-text file whose name, type and content agree; inline files only as raster images), or it is named instead. A message stored only in part (`bodyTruncated`) says so there too.
-- **Headers.** From is the receiving address the mail was sent to (or, for a route on a pattern, catch-all or an address without an inbox of its own, the one that asked the recipient to confirm), with the original sender in the display name (`Ana` when author-verified, otherwise `ana at example.org`); Reply-To is the original Reply-To or From, so a reply reaches the sender. SES signs with the workspace's domain, so SPF and DKIM align with From and the forward passes DMARC whatever the original sender's policy. Keeping the original From with `Resent-*` fields would fail DMARC (a `p=reject` sender's mail would be refused), and SES sends only from verified identities. Every forward carries `Auto-Submitted: auto-generated` to discourage replies and a signed `X-Nightmail-Loop` token. The loop header stops a returning copy, even if another forwarder drops `Auto-Submitted`. A forward to a receiving host of the workspace itself is refused when it is created (`FORWARD_LOOP`).
+- **Headers.** From is the receiving address when it can send, otherwise a [usable workspace sender](endpoints.md#what-gets-forwarded), with the original sender in the display name (`Ana` when author-verified, otherwise `ana at example.org`); Reply-To is the original Reply-To or From, so a reply reaches the sender. SES signs with the workspace's domain, so SPF and DKIM align with From and the forward passes DMARC whatever the original sender's policy. Keeping the original From with `Resent-*` fields would fail DMARC (a `p=reject` sender's mail would be refused), and SES sends only from verified identities. Every forward carries `Auto-Submitted: auto-generated` to discourage replies and a signed `X-Nightmail-Loop` token. The loop header stops a returning copy, even if another forwarder drops `Auto-Submitted`. A forward to a receiving host of the workspace itself is refused when it is created (`FORWARD_LOOP`).
 
 ### Retries and rate limits
 
