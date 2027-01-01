@@ -632,7 +632,7 @@ export async function assertBuiltinStillSends(runtime: Runtime, db: DbExecutor, 
  * step. Nothing is read for a send from any other domain, or while the built-in domain sends to anyone.
  */
 const isSimulatorAddress = (r: string) => { const low = r.toLowerCase(); return low.indexOf('@') > 0 && low.endsWith('@simulator.amazonses.com'); };
-export async function assertBuiltinRecipients(runtime: Runtime, db: DbExecutor, workspaceId: string, mails: { from: string; recipients: string[] }[], batch = false, reply?: BuiltinReply): Promise<{ replyGranted: boolean }> {
+export async function assertBuiltinRecipients(runtime: Runtime, db: DbExecutor, workspaceId: string, mails: { from: string; recipients: string[] }[], batch = false, reply?: BuiltinReply, recordReply = true): Promise<{ replyGranted: boolean }> {
   const none = { replyGranted: false };
   const sent = mails.map((m, index) => ({ index, host: m.from.split('@')[1]!.toLowerCase(), recipients: m.recipients })).filter(m => isBuiltinHost(runtime.config, m.host));
   if (!sent.length) return none;
@@ -654,7 +654,7 @@ export async function assertBuiltinRecipients(runtime: Runtime, db: DbExecutor, 
   const found = sent.map(m => ({ index: m.index, host: m.host, notMembers: [...new Set(m.recipients.filter(r => !isSimulatorAddress(r) && !members.has(r.toLowerCase())))] })).filter(m => m.notMembers.length);
   if (!found.length) return none;
   // The one exception (off unless NIGHTMAIL_BUILTIN_REPLIES): a thread reply to the sender of the message it answers.
-  const refused = reply && runtime.config.builtinReplies && !batch && mails.length === 1 ? await builtinReplyException(runtime, db, workspaceId, mails[0]!.recipients, reply, sent[0]!.host) : null;
+  const refused = reply && runtime.config.builtinReplies && !batch && mails.length === 1 ? await builtinReplyException(runtime, db, workspaceId, mails[0]!.recipients, reply, sent[0]!.host, recordReply) : null;
   if (refused === true) return { replyGranted: true };
   const first = found[0]!, error = builtinRefusal(runtime.config, { code: 'BUILTIN_DOMAIN_RECIPIENT', host: first.host, notMembers: first.notMembers });
   if (batch) error.field = `emails.${first.index}.to`;
@@ -680,10 +680,11 @@ export type BuiltinReplyRefusal = 'replies_off' | 'extra_recipient' | 'not_recei
  * are cheap: many workspaces must not each get their own allowance to the same person), for support its own count across
  * every workspace instead. Everything else a send meets (screening, standing, limits, suppression) still applies. Runs
  * under the workspace's send locks and, for anyone but support, a lock for the recipient, so the counts can't race
- * (support's count is approximate: see below). True when allowed (and recorded in builtin_replies, in the send's
- * transaction), else the condition that failed: a code for the log and plain words for the caller, never the numbers.
+ * (support's count is approximate: see below). True when allowed (and recorded in builtin_replies when `record` is true,
+ * in the send's transaction; false keeps the pre-send screening pass read-only), else the condition that failed: a code
+ * for the log and plain words for the caller, never the numbers.
  */
-export async function builtinReplyException(runtime: Runtime, db: DbExecutor, workspaceId: string, recipients: string[], reply: BuiltinReply, host: string): Promise<true | { reason: BuiltinReplyRefusal; text: string }> {
+export async function builtinReplyException(runtime: Runtime, db: DbExecutor, workspaceId: string, recipients: string[], reply: BuiltinReply, host: string, record = true): Promise<true | { reason: BuiltinReplyRefusal; text: string }> {
   const caps = runtime.config.builtinReplies!, refuse = (reason: BuiltinReplyRefusal, text: string) => ({ reason, text });
   if (recipients.length !== 1) return refuse('extra_recipient', 'A reply to someone outside the workspace may go only to the sender of the message it answers, alone: no other recipients, cc or bcc.');
   const to = recipients[0]!.toLowerCase();
@@ -694,7 +695,7 @@ export async function builtinReplyException(runtime: Runtime, db: DbExecutor, wo
   const ours = (domain: string) => platformHosts(runtime.config).some(h => domain === h || domain.endsWith(`.${h}`));
   // Replies to one person from every workspace take turns, so the count across workspaces holds (the send locks are per
   // workspace). Not replies to support: its count takes no lock (below).
-  await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${to}, 57501)) ${ours(to.split('@')[1] ?? '') ? sql`WHERE ${to}::text NOT IN ${supportAddresses}` : sql``}`);
+  if (record) await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${to}, 57501)) ${ours(to.split('@')[1] ?? '') ? sql`WHERE ${to}::text NOT IN ${supportAddresses}` : sql``}`);
   const { rows: [m] } = await db.execute<{ from_address: string; automated: boolean; spam: boolean; verified: boolean; unverified: boolean; reply_to: { address: string }[];
     answered: boolean; addressed: boolean; today: number; recipient_today: number; suppressed: boolean; support: boolean }>(sql`SELECT lower(m.from_address) AS from_address, m.automated, m.spam,
       l.reply_author_verified AS verified, 'unverified'=ANY(l.labels) AS unverified, m.reply_to,
@@ -735,7 +736,7 @@ export async function builtinReplyException(runtime: Runtime, db: DbExecutor, wo
   // (support/src/limits.ts mailPerDay).
   if (support && (await db.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM builtin_replies r WHERE r.recipient IN ${supportAddresses} AND r.created_at>now()-interval '1 day'`)).rows[0]!.n >= caps.supportPerDay)
     return refuse('support_cap', used);
-  await db.execute(sql`INSERT INTO builtin_replies(workspace_id,message_id,recipient) VALUES(${workspaceId},${reply.messageId},${to})`);
+  if (record) await db.execute(sql`INSERT INTO builtin_replies(workspace_id,message_id,recipient) VALUES(${workspaceId},${reply.messageId},${to})`);
   return true;
 }
 /** The send_admission policy for a granted reply: the members-only caps, without its member check (the TypeScript check

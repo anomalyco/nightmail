@@ -20,10 +20,13 @@ export const RoutingKey = z
   .describe('Stable key you choose (lowercase letters, digits, hyphens). Config files refer to inbox:<key>, webhook:<key> and forward:<name>.');
 const Address = z.string().trim().toLowerCase().max(254);
 // A forward is the second alternative, so a client written for inboxes and webhooks keeps validating against the first.
-const Destination = z.union([
-  z.string().max(128).regex(/^(?:(?:mbx|mwh)_[a-zA-Z0-9_-]+|(?:inbox|webhook):[a-z0-9][a-z0-9-]{0,62})$/).describe('An inbox (mbx_… or inbox:<key>) or a webhook (mwh_… or webhook:<key>).'),
-  z.string().max(128).regex(/^(?:con_[a-zA-Z0-9_-]+|forward:[a-z0-9][a-z0-9-]{0,62})$/).describe('A forward endpoint (con_… or forward:<name>): it gets the whole message, as a rule\'s endpoints.<name>() call sends it.'),
-]).describe('An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>) or a forward (con_… or forward:<name>; only mail received once the forward is ready is sent).');
+const InboxOrWebhook = z.string().max(128).regex(/^(?:(?:mbx|mwh)_[a-zA-Z0-9_-]+|(?:inbox|webhook):[a-z0-9][a-z0-9-]{0,62})$/).describe('An inbox (mbx_… or inbox:<key>) or a webhook (mwh_… or webhook:<key>).');
+const ForwardRef = z.string().max(128).regex(/^(?:con_[a-zA-Z0-9_-]+|forward:[a-z0-9][a-z0-9-]{0,62})$/).describe('A forward endpoint (con_… or forward:<name>): it gets the whole message, as a rule\'s endpoints.<name>() call sends it.');
+const ForwardEmail = z.email().max(254).toLowerCase().describe('A plain email address outside the workspace’s receiving hosts. Reuses the workspace’s existing forward to that address or creates one with the same checks and limits as createEndpoint.');
+const Destination = z.union([InboxOrWebhook, ForwardRef])
+  .describe('An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>) or a forward (con_… or forward:<name>; only mail received once the forward is ready is sent).');
+const DestinationInput = z.union([InboxOrWebhook, ForwardRef, ForwardEmail])
+  .describe('An inbox (mbx_… or inbox:<key>), a webhook (mwh_… or webhook:<key>), a forward (con_… or forward:<name>; only mail received once the forward is ready is sent), or a plain email address to forward to.');
 export const RouteFields = z
   .object({
     key: RoutingKey.nullable().optional(),
@@ -31,9 +34,9 @@ export const RouteFields = z
       'Recipient, case-insensitive: an address (support@acme.com), a local-part pattern (reply+*@acme.com, *-invoices@acme.com) or a catch-all (*@acme.com, or @acme.com). The most specific route wins: exact address, then the pattern with the most literal characters, then the plus-address base, then the catch-all, then the domain default.',
     ),
     to: z
-      .union([z.literal('drop'), z.array(Destination).max(10)])
+      .union([z.literal('drop'), z.array(DestinationInput).max(10)])
       .describe(
-        "Up to 10 destinations (inboxes, webhooks and forwards, a forward waiting for its recipient included), [] to keep mail stored without an inbox (readable by ID), or 'drop' to discard it. A route for an inbox's own address replaces its default delivery, so list the inbox to keep it.",
+        "Up to 10 destinations (inboxes, webhooks, forwards — including a forward waiting for its recipient — or plain email addresses, which reuse or create a forward endpoint), [] to keep mail stored without an inbox (readable by ID), or 'drop' to discard it. A route for an inbox's own address replaces its default delivery, so list the inbox to keep it.",
       ),
     subaddresses: z.boolean().optional().describe('Also route user+tag@host here when nothing more specific matches. Default true.'),
     enabled: z.boolean().optional().describe('A disabled route is skipped; its mail falls through to the next tier. Default true.'),
@@ -43,7 +46,7 @@ export const RouteFields = z
 export const MailRoute = RouteFields.extend({
   id: z.string(),
   key: RoutingKey.nullable(),
-  to: RouteFields.shape.to.describe("Inbox, webhook and forward IDs, [] to keep, or 'drop'."),
+  to: z.union([z.literal('drop'), z.array(Destination).max(10)]).describe("Inbox, webhook and forward IDs, [] to keep, or 'drop'."),
   subaddresses: z.boolean(),
   enabled: z.boolean(),
   note: z.string(),
@@ -314,13 +317,17 @@ export async function save(
   checkRoutes(after);
   const previous = new Map(before.map((r) => [r.id, r])),
     kept = new Set(after.map((r) => r.id));
-  const warnings = await resolveDestinations(
-    tx,
-    w,
-    after.filter((r) => !same(previous.get(r.id), r)),
-    lenient,
-    previous,
-  );
+  const changed = after.filter((r) => !same(previous.get(r.id), r));
+  if (!lenient) {
+    const emails = [...new Set(changed.flatMap((r) => (Array.isArray(r.to) ? r.to.filter((ref) => ref.includes('@')) : [])))];
+    if (emails.length) {
+      const { ensureForwardEndpoint } = await import('../webhooks/endpoints.js');
+      const byEmail = new Map<string, string>();
+      for (const email of emails) byEmail.set(email, (await ensureForwardEndpoint(tx, c, w, email)).ref);
+      for (const r of changed) if (Array.isArray(r.to)) r.to = r.to.map((ref) => byEmail.get(ref) ?? ref);
+    }
+  }
+  const warnings = await resolveDestinations(tx, w, changed, lenient, previous);
   const diff = [
     ...before.filter((r) => !kept.has(r.id)).map((r) => ({ before: r, after: null })),
     ...after.filter((r) => !same(previous.get(r.id), r)).map((r) => ({ before: previous.get(r.id) ?? null, after: r })),
@@ -466,7 +473,7 @@ export function registerRouting(app: App) {
     options: Parameters<typeof save>[6] = {},
   ) => {
     const w = receivingAdmin(c, 'change routes').workspaceId;
-    const result = await c.env.db.transaction(async (tx) => {
+    const run = async (tx: DbExecutor) => {
       await lockMailboxLane(tx, w, 'address');
       // Hold the approval before any route row: a removal disables an approval's routes after it has taken the approval.
       if (c.get('actor').grantId) await (await import('../rituals/routes.js')).holdReceiving(tx, c);
@@ -474,7 +481,8 @@ export function registerRouting(app: App) {
       checkVersion(c, version);
       const routes = await listRoutes(tx, w);
       return save(tx, c, w, version, routes, await change(routes, tx, version), options);
-    });
+    };
+    const result = options.dryRun ? await rolledBack(c.env.db, run) : await c.env.db.transaction(run);
     c.header('ETag', `"${result.version}"`);
     return result;
   };
@@ -577,7 +585,7 @@ export function registerRouting(app: App) {
       operationId: 'createRoute',
       summary: 'Route a recipient',
       description:
-        'Example: { "match": "support@acme.com", "to": ["inbox:support", "webhook:helpdesk", "forward:team"] } keeps the Support inbox, adds a webhook and forwards each message whole to the forward endpoint when it is ready. Mail is routed by the new version as soon as this returns. Test first with testRouting.',
+        'Example: { "match": "support@acme.com", "to": ["inbox:support", "webhook:helpdesk", "forward:team"] } keeps the Support inbox, adds a webhook and forwards each message whole to the forward endpoint when it is ready. You can also pass a plain email address in to to reuse or create a forward endpoint in one step. Mail is routed by the new version as soon as this returns. Test first with testRouting.',
       request: { headers: ifMatch, body: json(RouteFields.openapi('CreateMailRoute')) },
       responses: { 201: response(MailRoute), ...errors },
     }),
@@ -798,11 +806,17 @@ export function registerRouting(app: App) {
       if (!to?.length) throw fail(422, 'MISSING_RECIPIENTS', 'Supply envelope.to, a raw message with To or Cc addresses, or a messageId.', 'envelope');
       const read = async (tx: DbExecutor) =>
         (await tx.execute<{ p: RoutingInput }>(sql`SELECT mail_route_input(${w},${JSON.stringify(to)}::jsonb,true,${receivingPolicy(c.env.config)}::jsonb) AS p`)).rows[0]!.p;
-      let routing: RoutingInput,
+      const evaluate = async (tx: DbExecutor, routing: RoutingInput) => {
+        const matched = matchRouting(routing, to!, isSpamVerdict(spam), dmarc, received);
+        const { warnForwardSenders } = await import('../webhooks/endpoints.js');
+        await warnForwardSenders(c.env, tx, w, matched.recipients);
+        return matched.recipients;
+      };
+      let recipients: ReturnType<typeof matchRouting>['recipients'],
         version: number;
       if (input.config || input.version !== undefined) {
-        // Apply the candidate routes with the real write path, read the claim input, and roll it all back.
-        ({ routing, version } = await rolledBack(c.env.db, async (tx) => {
+        // Apply the candidate routes with the real write path, read the claim input, match and check senders, and roll it all back.
+        ({ recipients, version } = await rolledBack(c.env.db, async (tx) => {
           await lockMailboxLane(tx, w, 'address');
           const saved = await currentVersion(tx, w),
             routes = await listRoutes(tx, w);
@@ -812,16 +826,14 @@ export function registerRouting(app: App) {
             ? applyEntries(routes,input.config.routes)
             : await historical(tx, w, input.version!);
           await save(tx, c, w, saved, routes, candidate, { lenient: !input.config });
-          return { routing: await read(tx), version: input.version ?? saved };
+          return { recipients: await evaluate(tx, await read(tx)), version: input.version ?? saved };
         }));
       } else {
-        routing = await read(c.env.db);
+        const routing = await read(c.env.db);
         version = routing.version;
+        recipients = await evaluate(c.env.db, routing);
       }
-      const result = matchRouting(routing, to, isSpamVerdict(spam), dmarc, received);
-      const { warnForwardSenders } = await import('../webhooks/endpoints.js');
-      await warnForwardSenders(c.env, c.env.db, w, result.recipients);
-      return c.json({ version, unsaved: !!input.config, verdicts: { spam, dmarc }, message, recipients: result.recipients }, 200);
+      return c.json({ version, unsaved: !!input.config, verdicts: { spam, dmarc }, message, recipients }, 200);
     },
   );
 }

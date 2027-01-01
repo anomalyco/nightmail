@@ -66,7 +66,7 @@ async function testSender(c: Ctx, tx: DbExecutor, w: string, row: Row) {
   const { rows: [route] } = await tx.execute<{ match: string }>(sql`SELECT r.match FROM mail_routes r WHERE r.workspace_id=${w} AND r.enabled AND position('*' IN r.match)=0 AND jsonb_typeof(r.destinations)='array' AND r.destinations ? ${row.id}
     AND EXISTS(SELECT FROM mailbox_domains d WHERE d.workspace_id=r.workspace_id AND d.status='active' AND lower(coalesce(d.receiving_host,d.name))=split_part(r.match,'@',2)) ORDER BY r.created_at,r.id LIMIT 1`);
   const business = route && ADDRESS.test(route.match) ? route.match : null;
-  const chosen = await resolveForwardSender(c.env, tx, w, business ?? '', row.request_from);
+  const chosen = await resolveForwardSender(c.env, tx, w, business ?? '', row.request_from, undefined, { replies: 'setup' });
   return { box: chosen.box, from: business && chosen.recipientCanSend ? business : chosen.from };
 }
 /**

@@ -3755,7 +3755,7 @@ export const listRoutes = <ThrowOnError extends boolean = false>(options?: Optio
 /**
  * Route a recipient
  *
- * Example: { "match": "support@acme.com", "to": ["inbox:support", "webhook:helpdesk", "forward:team"] } keeps the Support inbox, adds a webhook and forwards each message whole to the forward endpoint when it is ready. Mail is routed by the new version as soon as this returns. Test first with testRouting.
+ * Example: { "match": "support@acme.com", "to": ["inbox:support", "webhook:helpdesk", "forward:team"] } keeps the Support inbox, adds a webhook and forwards each message whole to the forward endpoint when it is ready. You can also pass a plain email address in to to reuse or create a forward endpoint in one step. Mail is routed by the new version as soon as this returns. Test first with testRouting.
  */
 export const createRoute = <ThrowOnError extends boolean = false>(options: Options<CreateRouteData, ThrowOnError>): RequestResult<CreateRouteResponses, CreateRouteErrors, ThrowOnError> => (options.client ?? client).post<CreateRouteResponses, CreateRouteErrors, ThrowOnError>({
     security: [

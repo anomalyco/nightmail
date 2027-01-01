@@ -7,7 +7,7 @@ import { createRoute, z } from '@hono/zod-openapi';
 import { sql, and, desc, eq, lt } from 'drizzle-orm';
 import { ApiError, errors, wrapModuleLoad } from '../core/errors.js';
 import { chargeBudget, digest, id, IdParams, isoTime, json, nextCursor, page as pageSchema, randomSecret, readCursor, response, security } from '../core/http.js';
-import { canViewWebhookUrlPath, lasting, receivingAdmin, WEBHOOK_CHANGE, webhookUrlHint, WebhookUrlHint } from '../core/access.js';
+import { canViewWebhookUrlPath, hasWebhookUrlMask, lasting, receivingAdmin, WEBHOOK_CHANGE, webhookUrlHint, WebhookUrlHint } from '../core/access.js';
 import type { App, Ctx, ClaimedWebhook, DbExecutor, MailboxAccess, Runtime } from '../core/types.js';
 import { claimSends, hostTakesAddresses } from '../core/states.js';
 import { assertBuiltinRecipients, assertBuiltinStillSends } from '../domains/builtin-domain.js';
@@ -22,7 +22,7 @@ import { createMailbox, htmlToPlain, lockMailboxLane, permanentMailbox, sendsFor
 import { automatedFromName, mailAttachmentBytes, mailCopyReservation, prescreenDomainSend, prescreenMailboxSend, safeForwardHtml, screensMailboxSend, sendFromDomain, sendFromMailbox } from '../mailbox/send.js';
 import type { Prescreen } from '../sending/front-door.js';
 import { withMemory } from '../core/isolate-memory.js';
-import { AttachmentContentId, AttachmentContentType, blockedExtension, mailAddress } from '../sending/outbound-content.js';
+import { AttachmentContentId, AttachmentContentType, blockedExtension, displayNameAllowed, mailAddress } from '../sending/outbound-content.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 import { plusBase } from '../mailbox/routing-match.js';
 import { dmarcForwardable } from '../mailbox/ingest/receipts.js';
@@ -155,7 +155,7 @@ export async function endpointView(runtime: Runtime, w: string, r: EndpointRow, 
   const readyStep = r.type !== 'forward' ? `Call it from a rule: ${payload}.`
     : !r.last_error ? readyForward
     : r.last_error === 'FORWARD_SENDER_REQUIRED'
-      ? `Last forward failed (FORWARD_SENDER_REQUIRED): no usable sending address was available. Create a permanent address on a verified domain (POST /v1/inbound/addresses), or route mail on a verified domain, then redeliver failed messages with POST /v1/inbound/messages/{id}/redeliver. ${readyForward}`
+      ? `Last forward failed (FORWARD_SENDER_REQUIRED): forwarding needs a verified domain of your own. Verify a domain with POST /v1/domains, then redeliver failed messages with POST /v1/inbound/messages/{id}/redeliver. ${readyForward}`
       : `Last forward failed (${r.last_error}). Fix the cause and redeliver failed messages with POST /v1/inbound/messages/{id}/redeliver. ${readyForward}`;
   const nextStep = {
     ready: readyStep,
@@ -309,6 +309,45 @@ export async function createEndpointRecord(tx: DbExecutor, c: Ctx, w: string, sp
   const [row] = await tx.select().from(endpoints).where(and(eq(endpoints.workspaceId, w), eq(endpoints.id, endpointId)));
   return { row: row!, secret, createdSender };
 }
+async function freeForwardName(tx: DbExecutor, w: string, address: string): Promise<string> {
+  const slug = address.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 54).replace(/-+$/, '') || 'forward';
+  const taken = new Set((await tx.execute<{ key: string }>(sql`
+    SELECT key FROM mailbox_webhooks WHERE workspace_id=${w} AND key IS NOT NULL AND (key=${slug} OR starts_with(key, ${slug + '-'}))`)).rows.map(r => r.key));
+  if (!taken.has(slug)) return slug;
+  for (let n = 2; ; n++) {
+    const candidate = `${slug}-${n}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+/**
+ * Reuses the workspace's existing non-declined forward endpoint for `rawAddress`, or creates one through
+ * `createEndpointRecord` (the same permission, capacity, daily limit, loop and decline checks as POST /v1/endpoints).
+ * Caller runs inside a transaction; takes the address lane lock.
+ */
+export async function ensureForwardEndpoint(tx: DbExecutor, c: Ctx, w: string, rawAddress: string): Promise<{ id: string; name: string; ref: string; created: boolean }> {
+  receivingAdmin(c, 'create, change, test or delete endpoints');
+  const address = rawAddress.trim().toLowerCase();
+  await lockMailboxLane(tx, w, 'address');
+  const existing = (await tx.execute<{ id: string; key: string; encrypted_target: string }>(sql`
+    SELECT id, key, encrypted_target FROM mailbox_webhooks
+    WHERE workspace_id=${w} AND type='forward' AND key IS NOT NULL AND encrypted_target IS NOT NULL AND declined_at IS NULL
+    ORDER BY NOT verified, paused, created_at, id`)).rows;
+  for (const row of existing) {
+    const target = (await decrypt(c.env, row.encrypted_target, targetBinding(w, row.id))).trim().toLowerCase();
+    if (target === address) {
+      await checkExternal(tx, w, address);
+      await assertNotDeclined(tx, w, address, await forwardRecipientHashes(address));
+      return { id: row.id, name: row.key, ref: `forward:${row.key}`, created: false };
+    }
+  }
+  const name = await freeForwardName(tx, w, address);
+  const { row } = await createEndpointRecord(tx, c, w, { type: 'forward', key: name, address, preverify: 'auto' }, 'to');
+  await recordAudit(tx, c, {
+    action: 'endpoint.create', workspaceId: w, target: { type: 'endpoint', id: row.id },
+    after: { name, type: 'forward', address, preverified: row.verified },
+  });
+  return { id: row.id, name, ref: `forward:${name}`, created: true };
+}
 export type EndpointChange = {
   key?: string | null; type?: EndpointType; url?: string; headers?: HeaderList; paused?: boolean;
   name?: string | null; description?: string; eventTypes?: string[]; addressIds?: string[] | null; format?: StoredFormat; junk?: 'skip' | 'include'; include?: ('message' | 'raw')[];
@@ -319,9 +358,14 @@ const chat = (t: EndpointType) => t === 'slack' || t === 'discord';
 /** Changes any endpoint the caller locked with lockEndpoint. Only what the change names is written. */
 export async function changeEndpointRecord(tx: DbExecutor, c: Ctx, row: EndpointRecord, q: EndpointChange, nameField = 'name') {
   const w = row.workspaceId, label = row.key ?? row.id;
-  if (q.paused === false && q.url === undefined && needsUrl(row)) throw resumeNeedsUrl();
-  if (q.idempotent && row.type !== 'webhook') throw new ApiError(422, 'UNSUPPORTED_IDEMPOTENCY', 'Only webhook endpoints can declare that they deduplicate by Idempotency-Key.', 'idempotent');
   const retype = q.type !== undefined && q.type !== row.type ? q.type : undefined, type = retype ?? row.type;
+  let inputUrl = q.url;
+  if (inputUrl !== undefined && hasWebhookUrlMask(inputUrl)) {
+    if (row.type === 'webhook' && row.url !== null && inputUrl === webhookUrlHint(row.url, canViewWebhookUrlPath(c.get('actor')))) inputUrl = undefined;
+    else if (chat(row.type) && !retype && row.encryptedTarget !== null && inputUrl === webhookUrlHint(await decrypt(c.env, row.encryptedTarget, targetBinding(w, row.id)), false)) inputUrl = undefined;
+  }
+  if (q.paused === false && inputUrl === undefined && needsUrl(row)) throw resumeNeedsUrl();
+  if (q.idempotent && row.type !== 'webhook') throw new ApiError(422, 'UNSUPPORTED_IDEMPOTENCY', 'Only webhook endpoints can declare that they deduplicate by Idempotency-Key.', 'idempotent');
   if (retype && !(chat(row.type) && chat(retype))) throw new ApiError(422, 'ENDPOINT_TYPE_FIXED', `Only Slack and Discord endpoints switch type. Create a new ${retype} endpoint instead.`, 'type');
   if (retype && q.url === undefined) throw new ApiError(422, 'ENDPOINT_URL_REQUIRED', `Switching ${label} to ${retype === 'slack' ? 'Slack' : 'Discord'} needs its ${retype === 'slack' ? 'Slack incoming webhook' : 'Discord webhook'} URL.`, 'url');
   const misplaced = row.type === 'webhook' ? undefined : webhookOnly.find(k => q[k] !== undefined);
@@ -336,7 +380,7 @@ export async function changeEndpointRecord(tx: DbExecutor, c: Ctx, row: Endpoint
   if (rekey !== undefined) set.key = rekey;
   if (q.paused !== undefined) set.paused = q.paused;
   // A new URL answers a reconfirm mark; a forward has no URL to send again (its address is shown and fixed), so resuming clears it.
-  if (q.url !== undefined || (row.type === 'forward' && q.paused !== undefined)) set.reconfirm = false;
+  if (inputUrl !== undefined || (row.type === 'forward' && q.paused !== undefined)) set.reconfirm = false;
   // Shown once in the response: the new secret of a webhook that moved while inbound format, or switched to or from it,
   // and with it the verification token while it is inbound format. The token is only ever derived from a secret made
   // here, never read back from the stored one: switching format away and back would otherwise return the live token
@@ -353,7 +397,7 @@ export async function changeEndpointRecord(tx: DbExecutor, c: Ctx, row: Endpoint
     if (q.addressIds !== undefined) await ownAddresses(tx, w, q.addressIds, row.mailboxIds);
     if (!paused && (row.paused || !row.eventTypes.length !== !events.length)) await assertCapacity(tx, w, events.length ? 'subscribed' : 'routeOnly', row.id);
     if (junk === 'include') await enableRouting(tx, w);
-    const url = q.url === undefined ? undefined : webhookUrl(c.env, q.url), moved = url !== undefined && url !== row.url;
+    const url = inputUrl === undefined ? undefined : webhookUrl(c.env, inputUrl), moved = url !== undefined && url !== row.url;
     // A new URL drops the custom headers meant for the old one, unless new ones come with it. Moving an inbound-format
     // webhook, or switching a webhook to or from inbound format, also replaces its secret, which its verification token
     // is derived from: a secret never outlives the format or the URL its token was live on, so a webhook that left
@@ -376,8 +420,8 @@ export async function changeEndpointRecord(tx: DbExecutor, c: Ctx, row: Endpoint
     if (rekey && row.name === row.key && q.name === undefined) set.name = rekey;
   } else {
     if (retype) set.type = retype;
-    if (q.url !== undefined) {
-      const nextUrl = pinnedUrl(type, q.url);
+    if (inputUrl !== undefined) {
+      const nextUrl = pinnedUrl(type, inputUrl);
       const sameUrl = !retype && !row.reconfirm && row.encryptedTarget !== null && (await decrypt(c.env, row.encryptedTarget, targetBinding(w, row.id))) === nextUrl;
       if (!sameUrl) deliveryChanged = true;
       set.encryptedTarget = await encrypt(c.env, nextUrl, targetBinding(w, row.id));
@@ -1145,6 +1189,17 @@ const FORWARDS_PER_HOUR = 1000;
 const ReplyAddress = mailAddress();
 type Received = typeof mailMessages.$inferSelect;
 const forwardBlocked = () => new ApiError(422, 'FORWARD_BLOCKED', 'This message did not pass forwarding checks for junk, viruses, DMARC, parsing, loops, bounces or auto-replies.');
+/** Original sender display name validated with the send path's own rule; falls back to the address, then 'Sender'. */
+function forwardFromName(m: Pick<Received, 'fromName' | 'fromAddress' | 'verdicts'>): string {
+  const clean = (value: string) => [...value.replaceAll('@', ' at ').replace(/[\x00-\x1f<>\x7f]/g, ' ').trim()].slice(0, 100).join('').trim();
+  const verified = (m.verdicts as { ritualVerified?: boolean }).ritualVerified && m.fromName;
+  for (const raw of [verified || '', m.fromAddress || '']) {
+    if (!raw) continue;
+    const candidate = clean(raw);
+    if (candidate && displayNameAllowed(candidate)) return candidate;
+  }
+  return 'Sender';
+}
 /**
  * The received attachments a forward carries, copied into sending uploads in order, as many as one sent message may
  * (SEND_LIMITS.attachments files, 25 MiB decoded together). The rest (over those limits, a type SES does not deliver, or past the workspace's
@@ -1154,7 +1209,7 @@ const forwardBlocked = () => new ApiError(422, 'FORWARD_BLOCKED', 'This message 
  * the copies are made before the send's transaction (resolveAttachments); an upload a failed attempt leaves unused
  * expires with ordinary attachment retention.
  */
-export async function forwardAttachments(runtime: Runtime, w: string, m: Received) {
+export async function forwardAttachments(runtime: Runtime, w: string, m: Received, source: 'forward' | 'relay' = 'forward') {
   const rows = m.attachmentCount ? await runtime.db.select().from(mailAttachments).where(and(eq(mailAttachments.workspaceId, w), eq(mailAttachments.messageId, m.id))).orderBy(mailAttachments.id) : [];
   const mime = rows.length ? await wrapModuleLoad(() => import('../sending/mime.js')) : undefined;
   const storeAttachmentBytes = mime?.storeAttachmentBytes;
@@ -1166,21 +1221,35 @@ export async function forwardAttachments(runtime: Runtime, w: string, m: Receive
   }
   const htmlChecks = rows.length && mime?.hostedContentRulesActive(runtime.config, { contentRules: rulesOverride }) ? await wrapModuleLoad(() => import('../screening/screened-html.js')) : undefined;
   const screened = htmlChecks ? (rulesOverride === 'standard_only'
-    ? (fn: string, ct: string, bytes: Uint8Array, inline: boolean) => { htmlChecks.shownAttachment(fn, ct, bytes, inline); return {}; }
-    : htmlChecks.screenedAttachment) : undefined;
+    ? (fn: string, ct: string, bytes: Uint8Array, inline: boolean) => htmlChecks.mailAppAttachment(fn, ct, bytes, inline, false)
+    : htmlChecks.forwardedAttachment) : undefined;
   const files: Awaited<ReturnType<NonNullable<typeof storeAttachmentBytes>>>[] = [], left: string[] = [], contentIds = new Set<string>();
   let bytes = 0;
   for (const file of rows) {
     const filename = file.filename.replace(/[\x00-\x1f\x7f/\\]/g, '_').slice(0, 200) || 'attachment';
     if (files.length >= FORWARD_FILES || !file.sizeBytes || bytes + file.sizeBytes > SEND_LIMITS.attachmentBytes || blockedExtension(filename)) { left.push(filename); continue; }
     const contentId = file.contentId && AttachmentContentId.safeParse(file.contentId).success && !contentIds.has(file.contentId) ? file.contentId : undefined;
-    const metadata = { filename, contentType: AttachmentContentType.safeParse(file.contentType).success ? file.contentType : 'application/octet-stream',
-      disposition: contentId && file.disposition === 'inline' ? 'inline' as const : 'attachment' as const, contentId };
+    const metadata: { filename: string; contentType: string; disposition: 'inline' | 'attachment'; contentId: string | undefined } = {
+      filename, contentType: AttachmentContentType.safeParse(file.contentType).success ? file.contentType : 'application/octet-stream',
+      disposition: contentId && file.disposition === 'inline' ? 'inline' : 'attachment', contentId,
+    };
     try {
       // The file and its stored copy count against the isolate's memory budget (isolate-memory.ts).
       files.push(await withMemory(await mailCopyReservation(runtime, w, file), async () => {
         const content = await mailAttachmentBytes(runtime, w, m.region ?? '', file);
-        if (screened) Object.assign(metadata, screened(metadata.filename, metadata.contentType, content, metadata.disposition === 'inline'));
+        if (screened) {
+          const checked = screened(metadata.filename, metadata.contentType, content, metadata.disposition === 'inline');
+          metadata.filename = checked.filename;
+          metadata.contentType = AttachmentContentType.safeParse(checked.contentType).success ? checked.contentType : 'application/octet-stream';
+          if (metadata.disposition === 'inline' && !checked.inline) {
+            metadata.disposition = 'attachment';
+            metadata.contentId = undefined;
+          }
+          // An operator turned outbound content rules on for forwards: leave out a file admission would refuse, rather than the whole forward.
+          if (source === 'forward' && (rulesOverride === 'enforce' || rulesOverride === 'standard_only')) {
+            htmlChecks!.hostedAttachment(metadata, content, rulesOverride === 'enforce', false);
+          }
+        }
         return storeAttachmentBytes!(runtime, { workspaceId: w }, metadata, content);
       }));
     } catch (e) {
@@ -1189,7 +1258,7 @@ export async function forwardAttachments(runtime: Runtime, w: string, m: Receive
       left.push(filename); continue;
     }
     bytes += file.sizeBytes;
-    if (contentId) contentIds.add(contentId);
+    if (metadata.contentId) contentIds.add(metadata.contentId);
   }
   return { files, left };
 }
@@ -1270,9 +1339,9 @@ function forwardSenderMissing(state: ForwardDomainState) {
   }
   if (state.builtinStopped) {
     return new ApiError(422, 'FORWARD_SENDER_REQUIRED',
-      `No usable sending address for this forward: ${state.builtin} can no longer send. Verify a domain of your own (POST /v1/domains) and create a permanent address on it.`, 'from');
+      `Forwarding needs a verified domain of your own: ${state.builtin} can no longer send. Verify a domain with POST /v1/domains.`, 'from');
   }
-  return new ApiError(422, 'FORWARD_SENDER_REQUIRED', 'Forwarding sends from one of the workspace’s permanent addresses, and it has none now.', 'from');
+  return new ApiError(422, 'FORWARD_SENDER_REQUIRED', 'Forwarding needs a verified domain of your own. Verify a domain with POST /v1/domains.', 'from');
 }
 
 export type ForwardSenderChoice = {
@@ -1295,8 +1364,9 @@ export type ForwardSenderChoice = {
  *    instead of an unrelated `request_from` or older workspace mailbox — without creating a mailbox row per alias.
  * 3. `request_from`'s mailbox when usable (for recipients on receiving-only, pending-subdomain or built-in domains,
  *    or when no recipient is supplied).
- * 4. The workspace's oldest usable permanent non-inbox sender.
- * 5. Otherwise 422 FORWARD_SENDER_REQUIRED with an actionable message.
+ * 4. Mailbox-less send from forward@ on an own verified sending domain (one that receives, for reply forwarding).
+ * 5. With no such domain, the workspace's oldest usable permanent non-inbox sender.
+ * 6. Otherwise 422 FORWARD_SENDER_REQUIRED with an actionable message.
  */
 export async function resolveForwardSender(
   runtime: Pick<Runtime, 'config'>,
@@ -1305,12 +1375,13 @@ export async function resolveForwardSender(
   recipient: string,
   requestFrom: string | null,
   preloaded?: ForwardDomainState,
+  options?: { replies?: 'setup' | 'deliver' },
 ): Promise<ForwardSenderChoice> {
   const state = preloaded ?? await workspaceForwardDomains(runtime, tx, w);
   const target = recipient.trim().toLowerCase();
   const base = target ? plusBase(target) : '';
   const asked = requestFrom?.trim().toLowerCase() || null;
-  const recipientCanSend = !!target && state.canSendAddress(target);
+  const recipientCanSend = !!target && ReplyAddress.safeParse(target).success && state.canSendAddress(target);
   const candidates = [...new Set([target, base, asked ?? ''].filter(Boolean))];
   const matched = candidates.length
     ? (await tx.execute<{ id: string; address: string }>(sql`
@@ -1346,12 +1417,36 @@ export async function resolveForwardSender(
   const askedBox = await pickUsable(matched.filter(row => !isRecipientRow(row.address)));
   if (askedBox) return { from: askedBox.address, box: askedBox, recipientCanSend };
 
-  // 4. Fallback to the workspace's oldest usable permanent sender (keeping the inbox filter).
+  // 4. Mailbox-less send from forward@ on the recipient's own verified domain (when its local part wasn't sendable)
+  //    or the workspace's first verified own sending domain, instead of borrowing an unrelated mailbox or failing.
+  //    Reply forwarding needs an address that receives, so it takes a receiving host that can send.
+  const fallbackDomains = [
+    ...(target && state.isOwnVerified(target) ? [hostPart(target)] : []),
+    ...state.ownDomains,
+  ];
+  const forwardOn = (domains: string[]): ForwardSenderChoice | undefined => {
+    for (const domain of domains) {
+      const candidate = `forward@${domain}`;
+      if (ReplyAddress.safeParse(candidate).success && state.isOwnVerified(candidate)) return { from: candidate, box: null, recipientCanSend };
+    }
+    return undefined;
+  };
+  if (options?.replies) {
+    const hosts = (await tx.execute<{ host: string }>(sql`SELECT DISTINCT lower(coalesce(receiving_host,name)) AS host FROM mailbox_domains WHERE workspace_id=${w} AND status='active' ORDER BY 1`)).rows.map(r => r.host);
+    const receiving = forwardOn([...fallbackDomains.filter(d => hosts.includes(d)), ...hosts]);
+    if (receiving) return receiving;
+    if (options.replies === 'setup' && state.ownDomains.length) throw new ApiError(422, 'FORWARD_SENDER_REQUIRED',
+      'Reply forwarding needs a domain that both sends and receives mail. Turn on receiving for one of your verified domains.', 'from');
+  }
+  const forward = forwardOn(fallbackDomains);
+  if (forward) return forward;
+
+  // 5. No own verified sending domain: keep the fallback to the workspace's oldest usable permanent sender.
   const senders = await permanentSenders(tx, w, 20, state.builtinStopped ? state.builtin : null);
   const oldestUsable = senders.find(box => (box.kind !== 'inbox' || box.address.toLowerCase() === asked) && state.canSendMailbox(box.address));
   if (oldestUsable) return { from: oldestUsable.address, box: oldestUsable, recipientCanSend };
 
-  // 5. No usable sender exists.
+  // 6. No usable sender exists.
   throw forwardSenderMissing(state);
 }
 
@@ -1410,7 +1505,7 @@ export async function warnForwardSenders(runtime: Runtime, db: DbExecutor, w: st
         if (state.isBuiltin(chosen.from) && fwd.encrypted_target) {
           const to = await decrypt(runtime, fwd.encrypted_target, targetBinding(w, fwd.id));
           const why = await cannotAsk(runtime, db, w, chosen.from, to);
-          if (why) r.warnings.push(`${label} cannot deliver (${why}): ${chosen.from} cannot send to this forward's recipient under the built-in domain's limits.`);
+          if (why) r.warnings.push(`${label} cannot deliver (${why}): ${chosen.from} cannot send to this forward's recipient under the built-in domain's limits. Forwarding needs a verified domain of your own (POST /v1/domains).`);
         }
       } catch (error) {
         if (error instanceof ApiError) r.warnings.push(`${label} cannot deliver (${error.code}): ${error.message}`);
@@ -1467,7 +1562,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
   const token = Buffer.from(await crypto.subtle.sign('HMAC', loop, new TextEncoder().encode(w + ':' + first.id))).toString('base64url');
   const actor = { workspaceId: w, keyId: 'forward:' + endpointId, permissions: ['send' as const], domains: [] };
   const buildForwardDraft = async (db: DbExecutor, m: typeof mailMessages.$inferSelect) => {
-    const chosen = await resolveForwardSender(runtime, db, w, recipient, requestFrom), { box, from: senderAddress } = chosen;
+    let chosen = await resolveForwardSender(runtime, db, w, recipient, requestFrom);
     const relay = (await db.execute<{ on: boolean; own: boolean; taken: boolean }>(sql`SELECT ws.relay_replies_enabled AND h.relay_replies_enabled AND h.relay_replies_status='on' AS on,
         ws.relay_replies_enabled AND EXISTS(SELECT FROM mail_relay_replies r WHERE r.workspace_id=h.workspace_id AND r.message_id=${m.id} AND r.recipient=${address}) AS taken,
         EXISTS(SELECT FROM mailbox_domains d WHERE d.workspace_id=h.workspace_id AND d.status='active' AND lower(coalesce(d.receiving_host,d.name))=split_part(${recipient},'@',2)) AS own
@@ -1477,9 +1572,14 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
     // What the reply path took from this recipient (a reply, also the one to a setup test), and with replies on any mail of their own, is never forwarded back to them.
     if (relay?.taken || (replies && (m.fromAddress ?? '').toLowerCase() === address)) return null;
     // The address the mail was sent to, when it is one of this workspace's and can still send: a pattern's or a catch-all's has no mailbox of its own.
-    const business = replies && relay!.own && chosen.recipientCanSend && ReplyAddress.safeParse(recipient).success ? recipient.toLowerCase() : senderAddress;
+    const recipientIsBusiness = !!(replies && relay!.own && chosen.recipientCanSend && ReplyAddress.safeParse(recipient).success);
+    if (replies && !recipientIsBusiness && !chosen.box) {
+      chosen = await resolveForwardSender(runtime, db, w, recipient, requestFrom, undefined, { replies: 'deliver' });
+    }
+    const { box, from: senderAddress } = chosen;
+    const business = recipientIsBusiness ? recipient.toLowerCase() : senderAddress;
     const stopUrl = await forwardStopUrl(runtime, endpointId, await linkOrigin(runtime, db, w, replies ? business : senderAddress, 'forward'));
-    const sender = (((m.verdicts as { ritualVerified?: boolean }).ritualVerified && m.fromName) || m.fromAddress || 'Sender').replaceAll('@', ' at ').replace(/[\x00-\x1f<>\x7f]/g, ' ').slice(0, 100);
+    const sender = forwardFromName(m);
     const replyTo = [...new Set((m.replyTo.length ? m.replyTo.map(a => a.address) : [m.fromAddress ?? '']).map(a => a.toLowerCase()))]
       .filter(a => a !== address && a !== senderAddress && ReplyAddress.safeParse(a).success).slice(0, 10);
     const notes = [
@@ -1488,6 +1588,16 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
     ].join(' ');
     const text = (m.text || (m.html ? htmlToPlain(m.html) : '')).slice(0, FORWARD_BODY);
     const rich = m.html ? safeForwardHtml(m.html) : null;
+    const checkHtml = async (candidate: string): Promise<string | null> => {
+      try {
+        const { validateHtmlUrls } = await wrapModuleLoad(() => import('../sending/mime.js'));
+        await validateHtmlUrls(candidate);
+        return candidate;
+      } catch (e) {
+        if (e instanceof ApiError && !e.retryable && e.status < 500) return null;
+        throw e;
+      }
+    };
     const footer = `<div style="margin-top:24px;padding-top:8px;border-top:1px solid #ddd;color:#666;font-size:12px">Forwarded by ${escapeHtml(senderAddress)}.${notes ? ' ' + escapeHtml(notes) : ''} <a href="${escapeHtml(stopUrl)}">Stop these forwards</a></div>`;
     if (replies) {
       const list = (values: { address: string }[]) => values.map(v => v.address.toLowerCase()), to = list(m.to), cc = list(m.cc), wire = (v: string | null) => !!v && /^[\x21-\x3b\x3d\x3f-\x7e]{1,900}$/.test(v);
@@ -1497,6 +1607,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
       const lines = replies.copyLines(others, notes, stopUrl, business), copyId = replies.newCopyId(business);
       const ancestors = await replies.inboxAncestors(db, w, address, [...snapshot.references, ...wire(m.inReplyTo) ? [m.inReplyTo!] : []]);
       const quiet = 'color:#666;font-size:12px';
+      const replyHtml = rich && rich.length <= FORWARD_BODY ? await checkHtml(`${rich}<div style="margin-top:24px;padding-top:8px;border-top:1px solid #ddd;${quiet}">${escapeHtml(lines.footer)} <a href="${escapeHtml(stopUrl)}">Stop these forwards</a></div>`) : null;
       return {
         box,
         copy: { copyId, business, snapshot },
@@ -1508,7 +1619,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
           to: [address], cc: [], bcc: [], replyTo: [],
           subject: m.subject.slice(0, 998) || '(no subject)',
           text: `${text || '(No plain text)'}\n\n--\n${lines.footer}\n${lines.stop}`,
-          ...(rich && rich.length <= FORWARD_BODY ? { html: `${rich}<div style="margin-top:24px;padding-top:8px;border-top:1px solid #ddd;${quiet}">${escapeHtml(lines.footer)} <a href="${escapeHtml(stopUrl)}">Stop these forwards</a></div>` } : {}),
+          ...(replyHtml ? { html: replyHtml } : {}),
           inReplyTo: ancestors.at(-1) ?? (wire(m.inReplyTo) ? m.inReplyTo : null), references: [copyId, ...snapshot.references, ...ancestors], autoSubmitted: 'auto-generated' as const,
           headers: [{ name: loopHeader, value: 'v1.1.' + token }, { name: 'X-Auto-Response-Suppress', value: 'All' }],
           attachments: files,
@@ -1517,6 +1628,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
         },
       };
     }
+    const forwardHtml = rich && rich.length <= FORWARD_BODY ? await checkHtml(rich + footer) : null;
     return {
       box,
       copy: null,
@@ -1528,7 +1640,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
         to: [address], cc: [], bcc: [], replyTo,
         subject: m.subject.slice(0, 998) || '(no subject)',
         text: `${text || '(No plain text)'}\n\n--\nForwarded by ${senderAddress}.${notes ? ' ' + notes : ''} Stop these forwards: ${stopUrl}`,
-        ...(rich && rich.length <= FORWARD_BODY ? { html: rich + footer } : {}),
+        ...(forwardHtml ? { html: forwardHtml } : {}),
         inReplyTo: null, references: [], autoSubmitted: 'auto-generated' as const,
         headers: [{ name: loopHeader, value: 'v1.1.' + token }],
         attachments: files,

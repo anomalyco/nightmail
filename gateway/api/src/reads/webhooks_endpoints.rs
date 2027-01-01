@@ -777,7 +777,7 @@ fn endpoint_next_step(
             match raw.last_error.as_deref() {
                 None | Some("") => ready_forward,
                 Some("FORWARD_SENDER_REQUIRED") => format!(
-                    "Last forward failed (FORWARD_SENDER_REQUIRED): no usable sending address was available. Create a permanent address on a verified domain (POST /v1/inbound/addresses), or route mail on a verified domain, then redeliver failed messages with POST /v1/inbound/messages/{{id}}/redeliver. {ready_forward}"
+                    "Last forward failed (FORWARD_SENDER_REQUIRED): forwarding needs a verified domain of your own. Verify a domain with POST /v1/domains, then redeliver failed messages with POST /v1/inbound/messages/{{id}}/redeliver. {ready_forward}"
                 ),
                 Some(code) => format!(
                     "Last forward failed ({code}). Fix the cause and redeliver failed messages with POST /v1/inbound/messages/{{id}}/redeliver. {ready_forward}"
@@ -1319,7 +1319,7 @@ mod tests {
         assert_eq!(
             step(json!("FORWARD_SENDER_REQUIRED")),
             format!(
-                "Last forward failed (FORWARD_SENDER_REQUIRED): no usable sending address was available. Create a permanent address on a verified domain (POST /v1/inbound/addresses), or route mail on a verified domain, then redeliver failed messages with POST /v1/inbound/messages/{{id}}/redeliver. {ready}"
+                "Last forward failed (FORWARD_SENDER_REQUIRED): forwarding needs a verified domain of your own. Verify a domain with POST /v1/domains, then redeliver failed messages with POST /v1/inbound/messages/{{id}}/redeliver. {ready}"
             )
         );
         assert_eq!(

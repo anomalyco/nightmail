@@ -585,6 +585,8 @@ fn safe_int(value: &Value) -> Option<i64> {
 }
 
 /// `api/src/mailbox/routing.ts Destination`: an inbox, webhook or forward by ID or by key.
+/// Plain email addresses (accepted by `DestinationInput`) intentionally return `false` so `prepare` returns `None`
+/// and defers them to TypeScript, which reuses or creates the forward endpoint.
 pub(super) fn is_destination(text: &str) -> bool {
     if text.len() > 128 {
         return false;
@@ -2504,10 +2506,10 @@ impl ForwardState {
         }
         if self.builtin_stopped {
             return format!(
-                "No usable sending address for this forward: {builtin} can no longer send. Verify a domain of your own (POST /v1/domains) and create a permanent address on it."
+                "Forwarding needs a verified domain of your own: {builtin} can no longer send. Verify a domain with POST /v1/domains."
             );
         }
-        "Forwarding sends from one of the workspace\u{2019}s permanent addresses, and it has none now."
+        "Forwarding needs a verified domain of your own. Verify a domain with POST /v1/domains."
             .to_owned()
     }
 }
@@ -2662,7 +2664,21 @@ async fn resolve_forward_sender(
             return Ok(Ok(found.address));
         }
     }
-    // 4. Fallback to the workspace's oldest usable permanent sender (keeping the inbox filter).
+    // 4. Mailbox-less send from forward@ on the recipient's own verified domain (when its local part wasn't sendable)
+    //    or the workspace's first verified own sending domain, instead of borrowing an unrelated mailbox or failing.
+    if !target.is_empty() && state.is_own_verified(&target) {
+        let candidate = format!("forward@{}", host_part(&target));
+        if reply_address(&candidate) && state.is_own_verified(&candidate) {
+            return Ok(Ok(candidate));
+        }
+    }
+    for domain in &state.own {
+        let candidate = format!("forward@{domain}");
+        if reply_address(&candidate) && state.is_own_verified(&candidate) {
+            return Ok(Ok(candidate));
+        }
+    }
+    // 5. No own verified sending domain: keep the fallback to the workspace's oldest usable permanent sender.
     let exclude = if state.builtin_stopped {
         state.builtin.as_deref()
     } else {
@@ -2861,7 +2877,7 @@ async fn warn_forward_senders(
             };
             if let Some(why) = cannot_ask(db, settings, workspace, &from, &to).await? {
                 recipient.warnings.push(format!(
-                    "{label} cannot deliver ({why}): {from} cannot send to this forward's recipient under the built-in domain's limits."
+                    "{label} cannot deliver ({why}): {from} cannot send to this forward's recipient under the built-in domain's limits. Forwarding needs a verified domain of your own (POST /v1/domains)."
                 ));
             }
         }

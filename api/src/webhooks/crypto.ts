@@ -4,7 +4,7 @@ import { eq, sql, isNull, lt, desc, and } from 'drizzle-orm';
 import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import { timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
-import { actor, canViewWebhookUrlPath, lasting, WEBHOOK_CHANGE, webhookUrlHint } from '../core/access.js';
+import { actor, canViewWebhookUrlPath, hasWebhookUrlMask, lasting, WEBHOOK_CHANGE, webhookUrlHint } from '../core/access.js';
 import { denied, unrestrictedRequired, restrictedArea, requiredOf, wrapModuleLoad, ApiError, transientDatabaseError, databaseConflict } from '../core/errors.js';
 import { digest, id, rowId } from '../core/http.js';
 import { log } from '../log.js';
@@ -86,12 +86,20 @@ export async function metadata(runtime: Runtime, row: typeof webhooks.$inferSele
 // The single endpoint rule for sending and inbound webhooks: public HTTPS DNS names only, never
 // credentials, IP literals, internal TLDs or this installation itself.
 export function webhookUrl(runtime: Pick<Runtime, 'config'>, value: string) {
+  if (hasWebhookUrlMask(value)) throw new ApiError(422, 'INVALID_WEBHOOK_URL', 'Enter the full webhook URL, not a masked placeholder. Omit url to keep the saved URL.', 'url');
   let url: URL; try { url = new URL(value); } catch { throw new ApiError(422, 'INVALID_WEBHOOK_URL', 'A public HTTPS webhook URL is required.', 'url'); }
   const host = url.hostname.toLowerCase();
   if (url.protocol !== 'https:' || url.username || url.password || url.hash || isIP(host.replace(/^\[|\]$/g, '')) || !host.includes('.') || /(^|\.)(localhost|local|internal|invalid|test|home|lan|arpa)$/.test(host) || host.endsWith('.')) throw new ApiError(422, 'INVALID_WEBHOOK_URL', 'Webhook endpoints must use public HTTPS DNS names without credentials or fragments.', 'url');
   const own = [runtime.config.publicUrl, ...(runtime.config.previousOrigins ?? []), runtime.config.sesFeedbackUrl].flatMap(value => value ? [new URL(value).hostname.toLowerCase().replace(/\.$/, '')] : []);
   if (own.includes(host)) throw new ApiError(422, 'INVALID_WEBHOOK_URL', 'Webhook endpoints cannot point back at this installation.', 'url');
   return url.toString();
+}
+/** Resolves `url` on a webhook update: returns `undefined` (unchanged) when the caller sent back the exact masked form
+ *  of `stored` shown to them, otherwise validates with `webhookUrl` (rejecting any other masked URL). */
+export function updatedWebhookUrl(runtime: Pick<Runtime, 'config'>, value: string | undefined, stored: string, showPath: boolean): string | undefined {
+  if (value === undefined) return undefined;
+  if (hasWebhookUrlMask(value) && value === webhookUrlHint(stored, showPath)) return undefined;
+  return webhookUrl(runtime, value);
 }
 type BreakerEntry = { count: number; until: number; holdMs: number };
 export type OpenWebhookBreaker = { until: number; holdMs: number };

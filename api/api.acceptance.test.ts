@@ -40102,21 +40102,18 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.equal((await db.query('SELECT count(*)::int AS n FROM mailbox_messages WHERE workspace_id=$1 AND mailbox_id=$2', [wid, sendInbox.id])).rows[0].n, 0, 'Nothing filed in inbox Sent.');
       assert.equal((await db.query("SELECT count(*)::int AS n FROM mailbox_events WHERE workspace_id=$1 AND mailbox_id=$2 AND type='message.queued'", [wid, sendInbox.id])).rows[0].n, 0, 'No message.queued emitted for inbox.');
 
-      // (d) Closer pending claim on a subdomain (sub.own under verified own) is NOT chosen for mailbox-less send;
-      // routing/test and rules/test both warn with FORWARD_SENDER_REQUIRED and delivery fails with FORWARD_SENDER_REQUIRED.
+      // (d) Closer pending claim on a subdomain (sub.own under verified own) is NOT chosen as From; instead it falls back
+      // mailbox-less to forward@<own> (the first verified own sending domain) with no dry-run warnings.
       const sub = `sub.${own}`, subDomainId = unique('dom'), subMdom = unique('mdom');
       await db.query(`INSERT INTO domain_claims(name,workspace_id,connection_id,sending_state,receiving_state,receiving_host,ever_proven) VALUES ($1,$2,$2,'pending','active',$1,true)`, [sub, wid]);
       await db.query('INSERT INTO operation_domains(id,workspace_id,name,region) VALUES ($1,$2,$3,$4)', [subDomainId, wid, sub, REGION]);
       await db.query(`INSERT INTO mailbox_domains(id,workspace_id,domain_id,name,region,receiving_host,status,catch_all,enabled_at) VALUES ($1,$2,$3,$4,$5,$4,'active','store',now())`, [subMdom, wid, subDomainId, sub, REGION]);
       ok(await local('POST', '/v1/routing/routes', { match: `sales@${sub}`, to: ['forward:team'] }), 201);
-      const subRouteWarn = ok(await local('POST', '/v1/routing/test', { envelope: { to: [`sales@${sub}`] } })).recipients[0].warnings as string[];
-      assert.equal(subRouteWarn.length, 1);
-      assert.match(subRouteWarn[0]!, /FORWARD_SENDER_REQUIRED/);
-      const subRulesWarn = ok(await local('POST', '/v1/rules/test', { mime: `From: Ana <ana@example.org>\r\nTo: sales@${sub}\r\nSubject: Sub\r\n\r\nHi` })).recipients[0].warnings as string[];
-      assert.equal(subRulesWarn.length, 1);
-      assert.match(subRulesWarn[0]!, /FORWARD_SENDER_REQUIRED/);
-      const subFail = await deliverForward('sub-pending', `sales@${sub}`);
-      assert.deepEqual([subFail.delivery.status, subFail.delivery.last_error], ['failed', 'FORWARD_SENDER_REQUIRED']);
+      assert.deepEqual(ok(await local('POST', '/v1/routing/test', { envelope: { to: [`sales@${sub}`] } })).recipients[0].warnings, []);
+      assert.deepEqual(ok(await local('POST', '/v1/rules/test', { mime: `From: Ana <ana@example.org>\r\nTo: sales@${sub}\r\nSubject: Sub\r\n\r\nHi` })).recipients[0].warnings, []);
+      const subSent = await deliverForward('sub-pending', `sales@${sub}`);
+      assert.deepEqual([subSent.delivery.status, subSent.delivery.last_error], ['delivered', null]);
+      assert.deepEqual([subSent.sent.from_address, subSent.sent.sender_mailbox_id], [`forward@${own}`, null]);
 
       // (e) Redelivering a delivery that previously failed with OWN_DOMAIN_VERIFIED re-sends it from the own domain.
       const priorMid = unique('msg'), priorThr = unique('thr'), priorDel = unique('mwd');
@@ -40133,15 +40130,21 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.deepEqual((await db.query('SELECT status,last_error FROM mailbox_webhook_deliveries WHERE id=$1', [priorDel])).rows[0], { status: 'delivered', last_error: null });
       assert.equal((await db.query('SELECT e.from_address FROM mail_forward_once f JOIN sending_emails e ON e.id=f.email_id WHERE f.message_id=$1 AND f.endpoint=$2', [priorMid, hookId])).rows[0].from_address, `sales@${own}`);
 
-      // (f) No usable sender on retired built-in route: routing/test warns, delivery fails with FORWARD_SENDER_REQUIRED,
-      // and GET /v1/endpoints/team surfaces it in nextStep.
-      const testWarn = ok(await local('POST', '/v1/routing/test', { envelope: { to: [`legacy@${builtin}`] } })).recipients[0].warnings as string[];
-      assert.equal(testWarn.length, 1);
-      assert.match(testWarn[0]!, /FORWARD_SENDER_REQUIRED/);
-      assert.match(testWarn[0]!, new RegExp(own.replace(/\./g, '\\.')));
-      const noSender = await deliverForward('no-sender', `legacy@${builtin}`);
-      assert.deepEqual([noSender.delivery.status, noSender.delivery.last_error], ['failed', 'FORWARD_SENDER_REQUIRED']);
-      assert.equal(noSender.sent, null);
+      // (f) Retired built-in route with a verified own domain and no mailboxes: sends mailbox-less from forward@<own>
+      // with no warning. A prior failed FORWARD_SENDER_REQUIRED delivery still surfaces in GET /v1/endpoints/team nextStep.
+      assert.deepEqual(ok(await local('POST', '/v1/routing/test', { envelope: { to: [`legacy@${builtin}`] } })).recipients[0].warnings, []);
+      const legacySent = await deliverForward('legacy-builtin', `legacy@${builtin}`);
+      assert.deepEqual([legacySent.delivery.status, legacySent.delivery.last_error], ['delivered', null]);
+      assert.deepEqual([legacySent.sent.from_address, legacySent.sent.sender_mailbox_id], [`forward@${own}`, null]);
+      const noSenderMid = unique('msg'), noSenderThr = unique('thr'), noSenderDel = unique('mwd');
+      await db.query('INSERT INTO mail_threads(id,workspace_id,subject,message_count,last_message_at) VALUES($1,$2,$3,1,now())', [noSenderThr, wid, 'Prior no sender']);
+      await db.query(`INSERT INTO mail_messages(id,workspace_id,direction,thread_id,region,subject,from_address,"to",envelope_to,verdicts,text,received_at)
+        VALUES($1,$2,'inbound',$3,$4,'Prior no sender','ana@example.org',$5::jsonb,$6::jsonb,'{"forwardEligible":true,"dmarc":"PASS"}','Retry legacy',now())`,
+        [noSenderMid, wid, noSenderThr, REGION, JSON.stringify([{ name: null, address: `legacy@${builtin}` }]), JSON.stringify([`legacy@${builtin}`])]);
+      await db.query(`INSERT INTO mailbox_webhook_deliveries(id,workspace_id,webhook_id,event_seq,routed,status,attempt_count,last_error,payload,created_at,updated_at)
+        VALUES($1,$2,$3,$4,true,'failed',1,'FORWARD_SENDER_REQUIRED',$5::jsonb,clock_timestamp(),clock_timestamp())`,
+        [noSenderDel, wid, hookId, Math.floor(Math.random() * 1e9), JSON.stringify({ id: unique('mev'), type: 'message.received', messageId: noSenderMid, data: { recipients: [`legacy@${builtin}`], junk: false } })]);
+      const noSender = { mid: noSenderMid, delivery: { id: noSenderDel } };
       assert.match(ok(await local('GET', '/v1/endpoints/team')).nextStep, /FORWARD_SENDER_REQUIRED/);
 
       // (g) Mailbox-less sends enforce the same per-thread (10/10m) and per-recipient (20/hr) reply-loop guards.
@@ -40192,16 +40195,18 @@ describe('SIMULATED SES: real SDK transport and direct event fanout', () => {
       assert.deepEqual([cross.sent.from_address, cross.sent.sender_mailbox_id], [`alerts@${own2}`, null]);
       assert.equal((await db.query('SELECT count(*)::int AS n FROM mailbox_addresses WHERE workspace_id=$1 AND address=$2', [wid, `alerts@${own2}`])).rows[0].n, 0);
       await db.query('UPDATE mailbox_webhooks SET request_from=$3 WHERE workspace_id=$1 AND id=$2', [wid, hookId, helloInbox.address]);
-      // A recipient on a pending subdomain (cannot send) still falls back to request_from, then oldest usable permanent sender.
+      // A recipient on a pending subdomain (cannot send) falls back to request_from, then mailbox-less forward@<first verified own domain>.
+      const firstOwn = [own, own2].sort()[0]!;
       assert.equal((await resolveForwardSender(runtime, runtime.db, wid, `sales@${sub}`, fwdAddr.address)).from, fwdAddr.address);
-      assert.equal((await resolveForwardSender(runtime, runtime.db, wid, `sales@${sub}`, `deleted@${own}`)).from, ops.address);
-      // And legacy@<builtin> now falls back to ops@own, clears the warning, redelivers cleanly, and clears GET nextStep.
+      const subFallback = await resolveForwardSender(runtime, runtime.db, wid, `sales@${sub}`, `deleted@${own}`);
+      assert.deepEqual([subFallback.from, subFallback.box], [`forward@${firstOwn}`, null]);
+      // And a prior failed legacy@<builtin> delivery redelivers mailbox-less from forward@<firstOwn> and clears GET nextStep.
       assert.deepEqual(ok(await local('POST', '/v1/routing/test', { envelope: { to: [`legacy@${builtin}`] } })).recipients[0].warnings, []);
       assert.deepEqual(ok(await local('POST', `/v1/inbound/messages/${noSender.mid}/redeliver`, {}), 202), { queued: 1 });
       const retryJob = (await db.query(`SELECT id,payload FROM jobs WHERE workspace_id=$1 AND type='mailbox.webhook' AND payload->>'deliveryId'=$2 ORDER BY created_at DESC LIMIT 1`, [wid, noSender.delivery.id])).rows[0];
       await mailboxEventJobs['mailbox.webhook']!(runtime, retryJob.payload, { id: retryJob.id, workspaceId: wid, attempts: 1 });
       assert.deepEqual((await db.query('SELECT status,last_error FROM mailbox_webhook_deliveries WHERE id=$1', [noSender.delivery.id])).rows[0], { status: 'delivered', last_error: null });
-      assert.equal((await db.query('SELECT e.from_address FROM mail_forward_once f JOIN sending_emails e ON e.id=f.email_id WHERE f.message_id=$1 AND f.endpoint=$2', [noSender.mid, hookId])).rows[0].from_address, ops.address);
+      assert.equal((await db.query('SELECT e.from_address FROM mail_forward_once f JOIN sending_emails e ON e.id=f.email_id WHERE f.message_id=$1 AND f.endpoint=$2', [noSender.mid, hookId])).rows[0].from_address, `forward@${firstOwn}`);
       assert.doesNotMatch(ok(await local('GET', '/v1/endpoints/team')).nextStep, /Last forward failed/);
     });
   });
@@ -50578,7 +50583,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await login(smtp.secret)).status, 200);
       // Any active workspace key with send (and address-scoped key with send on a receiving address) relays over SMTP, never IMAP.
       const refused = [await login(smtp.secret, 'imap'), await login(smtp.secret, 'smtp', 'alerts@relay.example'), await login(addressKey.secret, 'imap')];
-      for (const permissions of [['read', 'send'], ['send', 'manage'], ['read', 'send', 'manage']]) for (const domains of [['relay.example'], []]) {
+      for (const permissions of [['read', 'send'], ['manage'], ['read', 'manage'], ['send', 'manage'], ['read', 'send', 'manage']]) for (const domains of [['relay.example'], []]) {
         const k = await key({ permissions, domains });
         assert.equal((await login(k.secret)).status, 200, JSON.stringify({ permissions, domains }));
         refused.push(await login(k.secret, 'imap'));
@@ -50587,7 +50592,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.equal((await login(readSendAddr.secret)).status, 200);
       refused.push(await login(readSendAddr.secret, 'imap'));
       // Keys without send, agent-setup keys, agent tokens, provisioning-only keys and agent-inbox keys stay refused.
-      for (const permissions of [['read'], ['manage']]) refused.push(await login((await key({ permissions, domains: [] })).secret));
+      for (const permissions of [['read']]) refused.push(await login((await key({ permissions, domains: [] })).secret));
       const agentSetupKey = await key({ permissions: ['read', 'send', 'manage'], domains: [] });
       await db.query("UPDATE api_keys SET agent_setup_id='setup_fixture' WHERE id=$1", [agentSetupKey.id]);
       refused.push(await login(agentSetupKey.secret));
@@ -61835,8 +61840,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         try{assert.deepEqual(await forwardDelivery(hookId,m.id),{status:'delivered',last_error:null,routed:true});}finally{runtime.config.hostedScreen=prior;}
         const sent=(await db.query("SELECT id,text,html FROM mail_messages WHERE workspace_id=$1 AND direction='outbound' AND subject='Screened files'",[wid])).rows[0];
         assert.match(sent.html,/<p>Four files\.<\/p>/);assert.doesNotMatch(sent.html,/<script|alert\(/i);
-        assert.deepEqual((await db.query('SELECT filename,content_type FROM mail_attachments WHERE message_id=$1',[sent.id])).rows,[{filename:'photo.png',content_type:'image/png'}]);
-        assert.deepEqual(/Not attached: (.+) \(over the 100-file/.exec(sent.text)![1]!.split(', ').sort(),['fake.pdf','page.html','tool.exe']);
+        assert.deepEqual((await db.query('SELECT filename,content_type FROM mail_attachments WHERE message_id=$1 ORDER BY filename',[sent.id])).rows,[{filename:'fake.pdf',content_type:'text/plain'},{filename:'photo.png',content_type:'image/png'}]);
+        assert.deepEqual(/Not attached: (.+) \(over the 100-file/.exec(sent.text)![1]!.split(', ').sort(),['page.html','tool.exe']);
       });
       // Reply through forwards (src/mailbox/relay/). Off for every workspace until an operator turns it on; then a forward's
       // own switch turns on when its recipient's reply to a test copy passes the sender check. Every received message below

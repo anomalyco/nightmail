@@ -22,7 +22,7 @@ import { rolledBack } from '../../core/idempotency.js';
 /** The two-way rules the dashboard's address builder draws (ritual-schema.ts splitRecipes). */
 const SPLITS = ['split', 'split-by-meaning'] as const;
 const Deliver = RouteFields.shape.to.nullable()
-  .describe("Where the address's mail goes: the destinations of the route for its own address, as createRoute takes them (inbox, webhook and forward IDs or keys, [] to keep it without an inbox, or 'drop'). Creates the route when there is none; null deletes it.");
+  .describe("Where the address's mail goes: the destinations of the route for its own address, as createRoute takes them (inbox, webhook and forward IDs or keys, plain email addresses to forward to, [] to keep it without an inbox, or 'drop'). Creates the route when there is none; null deletes it.");
 const Split = z.object({
   recipe: z.enum(SPLITS).describe('split, or split-by-meaning to let the AI decide.'),
   params: RecipeInputParams.describe('The fields createRuleFromRecipe takes for this recipe: split { test, value, then, otherwise }, split-by-meaning { meaning, then, otherwise }.'),

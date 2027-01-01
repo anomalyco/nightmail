@@ -2,7 +2,7 @@ import { recordAudit, auditInsert, auditContext } from '../auth/audit.js';
 import { approvalField, approvalTies, tiedNextStep, tieAllows } from '../mcp/approval-ties.js';
 import { z, createRoute } from '@hono/zod-openapi';
 import { and, eq, lt, desc, sql, asc } from 'drizzle-orm';
-import { WebhookUrlHint, webhookUrlHint } from '../core/access.js';
+import { canViewWebhookUrlPath, hasWebhookUrlMask, WebhookUrlHint, webhookUrlHint } from '../core/access.js';
 import { ApiError, redactCapabilityData, notFound, errors } from '../core/errors.js';
 import { region } from '../core/ses.js';
 import { id, rowId, security, PageQuery, page, response, json, IdParams, chargeBudget, readCursor, nextCursor } from '../core/http.js';
@@ -13,7 +13,7 @@ import { withRegionSettings } from '../ses/region-state.js';
 import { eventTypes, deliveries, webhooks, type PublishedEvent, deliveryAttempts } from '../db/operations.js';
 import { webhookUserAgent, webhookTestHeaders } from '../brand.js';
 import { eventSchema } from '../ses/feedback.js';
-import { WebhookHeaderViews, WebhookHeaders, outwardEvent, scoped, webhookUrl, now, workspaceActor, metadata, webhookManager, secretBinding, webhookSecret, encrypt, encryptWebhookHeaders, webhookHeadersChanged, assertCanRevealWebhookSecret, holdWebhook, ownWebhook, recordWebhookTie, sameNullableStringSet, sameStringSet, REVEALS_PER_MINUTE, recordWebhookSecret as recordSecret, decrypt, hmac, postWebhook, webhookBreaker, breakerDeferral, isEndpointFailure } from './crypto.js';
+import { WebhookHeaderViews, WebhookHeaders, outwardEvent, scoped, updatedWebhookUrl, webhookUrl, now, workspaceActor, metadata, webhookManager, secretBinding, webhookSecret, encrypt, encryptWebhookHeaders, webhookHeadersChanged, assertCanRevealWebhookSecret, holdWebhook, ownWebhook, recordWebhookTie, sameNullableStringSet, sameStringSet, REVEALS_PER_MINUTE, recordWebhookSecret as recordSecret, decrypt, hmac, postWebhook, webhookBreaker, breakerDeferral, isEndpointFailure } from './crypto.js';
 import { notSentTls } from './endpoint-delivery.js';
 
 const webhookSchema = z.object({ id: z.string(), url: WebhookUrlHint, description: z.string(), eventTypes: z.array(z.enum(eventTypes)), regions: z.array(z.string()).nullable(), paused: z.boolean(), headers: WebhookHeaderViews, createdAt: z.string(), updatedAt: z.string(), approval: approvalField }).openapi('Webhook');
@@ -97,7 +97,8 @@ export function registerWebhooks(app: App) {
     const a = workspaceActor(c); return c.json(await metadata(c.env, await getWebhook(c.env, a, c.req.valid('param').id), a), 200);
   });
   app.openapi(createRoute({ method: 'patch', path: '/v1/webhooks/{id}', operationId: 'updateWebhook', tags: ['Webhooks'], security, description: 'Only supplied fields change. Sending url on a webhook held after its MCP approval was removed clears the hold, rotates its signing secret and returns the new secret in the response.', request: { params: IdParams, body: json(webhookPatch) }, responses: { 200: response(webhookSchema.extend({ secret: z.string().optional().describe('New signing secret, returned when sending url takes over a webhook held after its MCP approval was removed. Read it again with revealWebhookSecret.') }).openapi('UpdatedWebhook')), ...errors } }), async c => {
-    const a = webhookManager(c), current = await getWebhook(c.env, a, c.req.valid('param').id), { headers, ...body } = c.req.valid('json'); if (body.url) body.url = webhookUrl(c.env, body.url);
+    const a = webhookManager(c), current = await getWebhook(c.env, a, c.req.valid('param').id), { headers, ...body } = c.req.valid('json');
+    if (body.url !== undefined && !hasWebhookUrlMask(body.url)) body.url = webhookUrl(c.env, body.url);
     if (body.regions?.length) { const runtime = await withRegionSettings(c.env, a.workspaceId); body.regions.forEach(r => region(runtime, r)); }
     const { row, rotatedSecret } = await c.env.db.transaction(async tx => {
       // Same lock order as createWebhook (advisory lock -> approval -> webhook row) so resuming enforces the active cap without deadlocking.
@@ -108,6 +109,8 @@ export function registerWebhooks(app: App) {
         .from(webhooks).where(and(scoped(webhooks, a), eq(webhooks.id, current.id))).for('update');
       if (!found) return notFound('Webhook');
       const locked = found.row;
+      const nextUrl = updatedWebhookUrl(c.env, body.url, locked.url, canViewWebhookUrlPath(a));
+      if (nextUrl === undefined) delete body.url; else body.url = nextUrl;
       if (locked.reconfirm && body.paused === false && !body.url) throw webhookNeedsUrl();
       if (locked.paused && body.paused === false && found.active >= MAX_ACTIVE_WEBHOOKS)
         throw new ApiError(409,'WEBHOOK_LIMIT_REACHED',`A workspace can have at most ${MAX_ACTIVE_WEBHOOKS} active operation webhook endpoints. Pause or delete one first.`);
