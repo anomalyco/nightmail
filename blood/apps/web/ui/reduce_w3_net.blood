@@ -28,10 +28,10 @@ pub fn handle_w3_ok(mut s: State, move kind: W3Req, body: [u8], mut c: web.Cmds<
             s.w3.del_confirm = ""
             s.push_toast(if s.w3.deletion.requested { "Deletion requested." } else { "Deletion cancelled." }, false)
         },
-        .ConnectionGet => { s.w3.conn = decode_connection(body) },
+        .ConnectionGet => { s.w3.conn = decode_connection(body); s.w3.conn_st = .Ready },
         .ConnectionVerify => { s.w3.conn = decode_connection(body); s.push_toast("AWS connection checked.", false) },
         .ConnectionRemove => { s.push_toast("Connection disconnected.", false); api_get(mut s, mut c, "/v1/connection", .W3(.ConnectionGet)) },
-        .Regions => { s.w3.regions = decode_regions(body) },
+        .Regions => { s.w3.regions = decode_regions(body); s.w3.regions_st = .Ready },
         .ProvisionRegion(r) => { s.push_toast("Provisioning ${r}…", false); api_get(mut s, mut c, "/v1/regions", .W3(.Regions)) },
         .Agents => { s.w3.agents = decode_agents(body); s.w3.agent_st = .Ready },
         .AgentDetail => { s.w3.agent_detail = decode_agent_obj(cur); s.w3.agent_st = .Ready },
@@ -357,7 +357,9 @@ pub fn handle_w3_err(mut s: State, move kind: W3Req, err: web.NetError, msg: str
         },
         .UpdateSegment => { s.qa.seg_err = msg.clone() },
         .CheckRule => { s.w3.rule_check_ok = false; s.w3.rule_check_msg = msg.clone(); s.qa.rule_diags = [] },
-        .Ledger | .Payments | .DeletionGet | .ConnectionGet | .Regions
+        .ConnectionGet => { if !(s.w3.conn_st is .Ready) { s.w3.conn_st = .Failed } },
+        .Regions => { if !(s.w3.regions_st is .Ready) { s.w3.regions_st = .Failed } },
+        .Ledger | .Payments | .DeletionGet
         | .FlowStats | .FlowEnrollments | .CampStats | .ConsentEvents
         | .OpWsBilling | .OpWsTimeline | .GlassActivity | .RuleHistory | .Recipes
         | .OpWaitlist | .OpAbuseAlerts | .InbWhDeliveries => {},
