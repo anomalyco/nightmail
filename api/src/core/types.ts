@@ -324,7 +324,7 @@ export type AppEnv = { Bindings: Runtime; Variables: { actor: Actor; boundedBody
   accountRequestMetrics?: AccountRequestMetrics;
   rateLimitedWorkspace?: string; // The verified credential's workspace, when the budget refuses it before the actor is set.
   /** The error code and field a failed request answered with, for its request log line. `unmatched`: no route did. */
-  failure?: { code: string; mcpStale?: import('../mcp/session.js').StaleReason; field?: string; databaseCode?: string; unmatched?: boolean; origin?: { originClass: string; fetchSite?: string }; attachmentTypes?: AttachmentTypes; reason?: string; steps?: Record<string, number | string | number[]> };
+  failure?: { code: string; mcpStale?: import('../mcp/session.js').StaleReason; field?: string; databaseCode?: string; unmatched?: boolean; origin?: { originClass: string; fetchSite?: string }; attachmentTypes?: AttachmentTypes; imageCheck?: ImageCheckCounts; reason?: string; steps?: Record<string, number | string | number[]> };
   /** The inbound mail server's config pull or recording probe, every few seconds from each server: counted apart from requests
    *  (counters.ts countProbe), logged only when it fails, and then without a request ID. */
   probe?: 'config' | 'probe';
@@ -373,3 +373,5 @@ export type JobHandler = ((runtime: Runtime, payload: Record<string, unknown>, j
 
 /** A refused attachment's declared type, the type its bytes are and its name's extension. */
 export type AttachmentTypes = { declaredType: string; detectedType: string; extension: string };
+/** Numeric counts from a CONTENT_IMAGE_ONLY refusal, safe for request logs (never content or URLs). */
+export type ImageCheckCounts = { words: number; wordsNeeded: number | null; images: number; unsizedImages: number; imageArea: number | null };

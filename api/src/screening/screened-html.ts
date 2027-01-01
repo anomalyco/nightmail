@@ -11,8 +11,9 @@
 // 300 characters of plain text, which is screened like the rest. Text the markup would draw without screened words
 // (list markers with letters or chosen numbers, list items without text) is left out, images count by their declared
 // size against the words beside them, and the bidi controls, directions and layout properties that reorder what a
-// client draws are removed from every textual field and element. Senders off probation keep their markup; the image rule
-// and the picture checks on attachments (hostedCopy, shownAttachment) apply to them too, as the screen reads no picture.
+// client draws are removed from every textual field and element. Senders off content probation keep their markup and are
+// not refused for CONTENT_IMAGE_ONLY; size/style budgets, the SVG-in-CSS ban and attachment picture checks still apply
+// (hostedCopy, assertKeptHtml, shownAttachment).
 import { defaultTreeAdapter, html as spec, serializeOuter, type DefaultTreeAdapterMap } from 'parse5';
 import { boundedHtmlFragment } from '../sending/bounded-html.js';
 import { blockedExtension, trimTrailingDotsSpaces } from '../sending/outbound-content.js';
@@ -50,13 +51,18 @@ function wordsNeeded(imageArea: number) {
   return n;
 }
 /** Refused under the image rule: the words the message has beside its pictures and the fewest it needs, as counted. */
-function imageOnly(words: number, imageArea: number) {
+function imageOnly(words: number, imageArea: number, images = 0, unsizedImages = 0) {
   const needed = wordsNeeded(imageArea);
   const has = words === 0 ? 'no words' : words === 1 ? '1 word' : `${words} words`;
+  const unsized = unsizedImages > 0
+    ? ` ${unsizedImages === 1 ? '1 image has' : `${unsizedImages} images have`} no declared width or height and ${unsizedImages === 1 ? 'counts' : 'count'} as 600x400.`
+    : '';
   const error = new ApiError(422, 'CONTENT_IMAGE_ONLY', needed === undefined
     ? `This message has ${has} beside its images, which are too large for any amount of text. Use smaller images.`
-    : `This message has ${has} beside its images and needs at least ${needed}. Add body text or use smaller images.`);
+    : `This message has ${has} beside its images and needs at least ${needed} while on probation. Add body text or use smaller images.${unsized}`);
   error.details = [{ words, wordsNeeded: needed ?? null }];
+  const rounded = Math.round(imageArea);
+  error.imageCheck = { words, wordsNeeded: needed ?? null, images, unsizedImages, imageArea: Number.isSafeInteger(rounded) ? rounded : null };
   return error;
 }
 
@@ -1138,7 +1144,7 @@ export function probationCopy<T extends { subject: string; text?: string; fromNa
   return copy.html ? { ...copy, html: screenedHtml(copy.html, copy.previewText) } : copy;
 }
 /**
- * The image rule for a message delivered as written (a sender off probation): the words the light desktop reading
+ * Kept-markup image-ratio check (retained for unit tests; hostedCopy uses assertKeptHtml): the words the light desktop reading
  * shows, against every picture the markup can draw in some client, which the probation copy would have left out:
  * images however hidden or dropped, inside conditional comments and inline SVG, backgrounds, and images style sheets draw.
  */
@@ -1147,10 +1153,19 @@ export function assertKeptImages(html: string) {
   pass(html, undefined, stats, true);
   if (tooFewWords(stats.imageArea, stats.words)) throw imageOnly(stats.words, stats.imageArea);
 }
-/** A Hosted message as it is delivered: on probation the copy the screen read, otherwise as written under the image rule. */
+/**
+ * Checks HTML delivered as written (a sender off content probation): size, tree and style-sheet budgets, plus the
+ * SVG-in-CSS ban. The image-to-word ratio (CONTENT_IMAGE_ONLY) is enforced only on content probation.
+ */
+export function assertKeptHtml(html: string) {
+  const stats: HtmlStats = { words: 0, imageArea: 0, images: 0, hiddenWords: 0, recoloredWords: 0 };
+  pass(html, undefined, stats, true);
+}
+/** A Hosted message as it is delivered: on probation the copy the screen read (with the image-to-word rule),
+ *  otherwise as written after checking size/style budgets and the SVG-in-CSS ban. */
 export function hostedCopy<T extends { subject: string; text?: string; fromName?: string; previewText?: string; html?: string }>(s: T, probation: boolean): T {
   if (probation) return probationCopy(s);
-  if (s.html) assertKeptImages(s.html);
+  if (s.html) assertKeptHtml(s.html);
   return s;
 }
 export function screenedHtmlStats(html: string) {
@@ -1212,7 +1227,7 @@ function pass(html: string, previewText?: string, stats?: HtmlStats, kept = fals
   };
   collect(root);
   const styles = inliner(sheets, survey(root), kept);
-  let seenText = false, words = 0, imageArea = 0, lightOnlyArea = 0, darkOnlyArea = 0;
+  let seenText = false, words = 0, imageArea = 0, images = 0, unsizedImages = 0, lightOnlyArea = 0, darkOnlyArea = 0;
   // Kept markup: an element's own background image, and every picture under a node this reading leaves out.
   const attribute = (element: Element, name: string) => element.attrs.find(a => a.name === name)?.value;
   // Kept markup: a picture whose size delivered CSS could change (its own style, or a sheet rule, media queries included,
@@ -1357,8 +1372,12 @@ function pass(html: string, previewText?: string, stats?: HtmlStats, kept = fals
         // The size a client draws it at: the larger of the attribute and the style (a minimum could only enlarge it,
         // so none is kept), a full-width picture when neither is declared.
         for (const property of ['min-width', 'min-height']) declared.delete(property);
-        const area = full ?? drawnArea(name => node.attrs.find(a => a.name === name)?.value, name => declared.get(name));
+        const attrW = node.attrs.find(a => a.name === 'width')?.value, attrH = node.attrs.find(a => a.name === 'height')?.value;
+        const styleW = declared.get('width'), styleH = declared.get('height');
+        if (full === undefined && lengthOf(attrW) === undefined && lengthOf(attrH) === undefined && lengthOf(styleW) === undefined && lengthOf(styleH) === undefined) unsizedImages++;
+        const area = full ?? drawnArea(name => name === 'width' ? attrW : attrH, name => name === 'width' ? styleW : styleH);
         if (nodeLightOnly) lightOnlyArea += area; else imageArea += area;
+        images++;
         if (stats) stats.images++;
       }
       const applied = [...declared].map(([property, value]) => `${property}:${value}`).join(';');
@@ -1390,7 +1409,7 @@ function pass(html: string, previewText?: string, stats?: HtmlStats, kept = fals
   // Math.max propagates NaN, so an unmeasurable hidden or dark-mode image is still refused.
   if (kept) imageArea += Math.max(lightOnlyArea, darkOnlyArea);
   if (stats) Object.assign(stats, { words, imageArea });
-  else if (tooFewWords(imageArea, words)) throw imageOnly(words, imageArea);
+  else if (tooFewWords(imageArea, words)) throw imageOnly(words, imageArea, images, unsizedImages);
   if (previewText) {
     const preheader = defaultTreeAdapter.createElement('div', HTML, [{ name: 'data-bane-preview', value: 'true' }, { name: 'data-skip-in-text', value: 'true' }, { name: 'style', value: PREHEADER_STYLE }]);
     defaultTreeAdapter.appendChild(preheader, defaultTreeAdapter.createTextNode(previewText));

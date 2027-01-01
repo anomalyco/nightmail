@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use regex::Regex;
-use serde_json::json;
 use unicode_normalization::UnicodeNormalization;
 use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 use url::Url;
@@ -4150,6 +4149,9 @@ pub(crate) enum HtmlScreenError {
     ImageOnly {
         words: usize,
         words_needed: Option<u64>,
+        images: usize,
+        unsized_images: usize,
+        image_area: Option<u64>,
     },
     /// `422 ATTACHMENT_TYPE_UNSCREENABLE`: `data:image/svg` URL inside a `<style>` or `style` attr.
     SvgDataStyle,
@@ -4167,18 +4169,30 @@ impl HtmlScreenError {
             Self::ImageOnly {
                 words,
                 words_needed,
+                images,
+                unsized_images,
+                image_area,
             } => {
                 let has = match words {
                     0 => String::from("no words"),
                     1 => String::from("1 word"),
                     n => format!("{n} words"),
                 };
+                let unsized_note = match unsized_images {
+                    0 => String::new(),
+                    1 => String::from(
+                        " 1 image has no declared width or height and counts as 600x400.",
+                    ),
+                    n => format!(
+                        " {n} images have no declared width or height and count as 600x400."
+                    ),
+                };
                 let message = match words_needed {
                     None => format!(
                         "This message has {has} beside its images, which are too large for any amount of text. Use smaller images."
                     ),
                     Some(needed) => format!(
-                        "This message has {has} beside its images and needs at least {needed}. Add body text or use smaller images."
+                        "This message has {has} beside its images and needs at least {needed} while on probation. Add body text or use smaller images.{unsized_note}"
                     ),
                 };
                 let mut f = Failure::known(
@@ -4186,10 +4200,15 @@ impl HtmlScreenError {
                     "CONTENT_IMAGE_ONLY",
                     message,
                 );
-                f.details = Some(Box::new(Details::Json(json!([{
-                    "words": words,
-                    "wordsNeeded": words_needed,
-                }]))));
+                f.details = Some(Box::new(Details::ImageOnly([
+                    crate::respond::ImageCheckCounts {
+                        words,
+                        words_needed,
+                        images,
+                        unsized_images,
+                        image_area,
+                    },
+                ])));
                 f
             }
             Self::SvgDataStyle => Failure::known(
@@ -4223,7 +4242,8 @@ pub(crate) fn screened_html(
 }
 
 /// `screened-html.ts assertKeptImages`: enforces the SVG-in-CSS ban and the image-to-word ratio for
-/// a message delivered as written (`kept = true`).
+/// a message delivered as written (`kept = true`). Kept for unit coverage of the kept-markup pass.
+#[cfg(test)]
 pub(crate) fn assert_kept_images(html: &str) -> Result<(), HtmlScreenError> {
     with_default_budget(DEFAULT_HTML_BUDGET, || {
         let _ = pass_document(html, None, true)?;
@@ -4231,8 +4251,19 @@ pub(crate) fn assert_kept_images(html: &str) -> Result<(), HtmlScreenError> {
     })
 }
 
+/// `screened-html.ts assertKeptHtml`: enforces size/style budgets and the SVG-in-CSS ban for a
+/// message delivered as written (`kept = true`). The image-to-word ratio applies only on probation.
+pub(crate) fn assert_kept_html(html: &str) -> Result<(), HtmlScreenError> {
+    with_default_budget(DEFAULT_HTML_BUDGET, || {
+        match pass_document(html, None, true) {
+            Ok(_) | Err(HtmlScreenError::ImageOnly { .. }) => Ok(()),
+            Err(err) => Err(err),
+        }
+    })
+}
+
 /// `screened-html.ts hostedCopy` for the HTML part alone: returns `Ok(Some(rewritten))` on
-/// probation, or `Ok(None)` when kept as written after checking images and stylesheet SVG URLs.
+/// probation, or `Ok(None)` when kept as written after checking budgets and stylesheet SVG URLs.
 pub(crate) fn hosted_copy_html(
     html: &str,
     preview_text: Option<&str>,
@@ -4244,7 +4275,7 @@ pub(crate) fn hosted_copy_html(
     if probation {
         screened_html(html, preview_text).map(Some)
     } else {
-        assert_kept_images(html).map(|()| None)
+        assert_kept_html(html).map(|()| None)
     }
 }
 
@@ -5848,6 +5879,8 @@ fn pass_document(
     let mut sizing_steps = 0usize;
     let mut seen_text = false;
     let mut words = 0usize;
+    let mut images = 0usize;
+    let mut unsized_images = 0usize;
     let mut image_area = if kept {
         sheet_image_area(&sheets).map_err(|()| screen_limit_err())?
     } else {
@@ -6300,19 +6333,29 @@ fn pass_document(
                 if tag == "img" {
                     declared.remove("min-width");
                     declared.remove("min-height");
-                    let area = full.unwrap_or_else(|| {
-                        drawn_area(
-                            attr_of(&clean_attrs, "width"),
-                            attr_of(&clean_attrs, "height"),
-                            declared.get("width"),
-                            declared.get("height"),
-                        )
-                    });
+                    let attr_w = attr_of(&clean_attrs, "width");
+                    let attr_h = attr_of(&clean_attrs, "height");
+                    let style_w = declared.get("width");
+                    let style_h = declared.get("height");
+                    let area = match full {
+                        Some(v) => v,
+                        None => {
+                            if length_of(attr_w).is_none()
+                                && length_of(attr_h).is_none()
+                                && length_of(style_w).is_none()
+                                && length_of(style_h).is_none()
+                            {
+                                unsized_images += 1;
+                            }
+                            drawn_area(attr_w, attr_h, style_w, style_h)
+                        }
+                    };
                     if node_light_only {
                         light_only_area += area;
                     } else {
                         image_area += area;
                     }
+                    images += 1;
                 }
 
                 if !kept {
@@ -6369,9 +6412,15 @@ fn pass_document(
         };
     }
     if too_few_words(image_area, words) {
+        let rounded = js_round(image_area);
+        let safe_area = (rounded.is_finite() && (0.0..=9_007_199_254_740_991.0).contains(&rounded))
+            .then_some(rounded as u64);
         return Err(HtmlScreenError::ImageOnly {
             words,
             words_needed: words_needed(image_area),
+            images,
+            unsized_images,
+            image_area: safe_area,
         });
     }
     if kept {
@@ -6742,6 +6791,9 @@ mod tests {
             Err(HtmlScreenError::ImageOnly {
                 words: 1,
                 words_needed: None,
+                images: 1,
+                unsized_images: 0,
+                image_area: None,
             })
         );
     }
@@ -6764,6 +6816,9 @@ mod tests {
             Err(HtmlScreenError::ImageOnly {
                 words: 1,
                 words_needed: None,
+                images: 1,
+                unsized_images: 0,
+                image_area: None,
             })
         );
         assert_eq!(
@@ -6771,6 +6826,9 @@ mod tests {
             Err(HtmlScreenError::ImageOnly {
                 words: 1,
                 words_needed: None,
+                images: 1,
+                unsized_images: 0,
+                image_area: None,
             })
         );
     }
@@ -6935,6 +6993,47 @@ mod tests {
         // Empty HTML is passed through untouched (matching TS `hostedCopy`).
         assert_eq!(hosted_copy_html("", Some("preview"), true), Ok(None));
         assert_eq!(hosted_copy_html("", None, false), Ok(None));
+        // Standard sending keeps image-heavy HTML and CSS-sized logos without CONTENT_IMAGE_ONLY,
+        // while still rejecting SVG data URLs in CSS.
+        assert_eq!(
+            hosted_copy_html(
+                r#"<!doctype html><img src="https://x.example/logo.png" width="120" style="max-height:60px"><p>Hi</p>"#,
+                None,
+                false,
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            hosted_copy_html(
+                "<!doctype html><style>body{background:url(data:image/svg+xml,x)}</style><p>Hi</p>",
+                None,
+                false,
+            ),
+            Err(HtmlScreenError::SvgDataStyle)
+        );
+        // Unsized image on probation names the 600x400 default in the refusal message.
+        let unsized_err = screened_html(
+            r#"<!doctype html><img src="https://x.example/a.png"><p>Hi</p>"#,
+            None,
+        )
+        .unwrap_err()
+        .into_failure(None);
+        let req_id = RequestId::new();
+        assert!(
+            unsized_err
+                .body(&req_id)
+                .contains("1 image has no declared width or height and counts as 600x400.")
+        );
+        assert_eq!(
+            unsized_err.image_check(),
+            Some(crate::respond::ImageCheckCounts {
+                words: 1,
+                words_needed: Some(28),
+                images: 1,
+                unsized_images: 1,
+                image_area: Some(240_000),
+            })
+        );
     }
 
     #[test]

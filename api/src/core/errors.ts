@@ -5,7 +5,7 @@ import { schemaIssues as describeSchemaIssues, errorCodeOf, errorTypeOf, stackFr
 import { API_FIELD_NAMES } from '../api-field-names.js';
 import { productName } from '../brand.js';
 import { flowsPrefix } from '../flows/gate.js';
-import type { AttachmentTypes, Permission, Ctx, Actor } from './types.js';
+import type { AttachmentTypes, ImageCheckCounts, Permission, Ctx, Actor } from './types.js';
 
 export class ApiError extends Error {
   /** Structured detail for errors that have several parts, such as rule compile diagnostics. */
@@ -22,6 +22,8 @@ export class ApiError extends Error {
   retryAfterSeconds?: number;
   /** What the request log may say about a refused attachment (screened-html.ts attachmentTypes): types, never its name or content. */
   attachmentTypes?: AttachmentTypes;
+  /** Numeric counts for a refused CONTENT_IMAGE_ONLY send (screened-html.ts), never message content or URLs. */
+  imageCheck?: ImageCheckCounts;
   /** Which condition refused it, as a fixed code the request log may carry (builtin-domain.ts BuiltinReplyRefusal), never text. */
   logReason?: string;
   /** Per-step wall times (integer ms), per-attempt timings, and active step label (`at`) logged on failure. */

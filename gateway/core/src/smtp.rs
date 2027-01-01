@@ -38,6 +38,9 @@ pub enum SubmitError {
     /// The API refused an attachment: its words name the file and say why (printable ASCII, one line).
     #[error("550 5.6.1 {0}")]
     Attachment(String),
+    /// The API refused the message content with an actionable explanation (printable ASCII, one line).
+    #[error("550 5.7.1 {0}")]
+    Content(String),
     #[error("550 5.7.1 Rejected")]
     Rejected,
 }
@@ -719,6 +722,9 @@ mod tests {
                 SubmitError::SealedUnavailable,
                 SubmitError::Attachment(
                     "Message not sent: attachment \"a.pdf\" is a Windows program".into(),
+                ),
+                SubmitError::Content(
+                    "This message has 1 word beside its images and needs at least 28 while on probation.".into(),
                 ),
                 SubmitError::Rejected,
             ]

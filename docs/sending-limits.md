@@ -94,10 +94,11 @@ A workspace in its evaluation, in the growth pace, or below good standing (a dai
 
 Every message is screened either way. In good standing it goes out as written, and the screen reads all of it: text that CSS hides or that only a media query, dark mode or Outlook shows, what style sheets draw (generated content, with its `var()` and `attr()` values, however escaped), and elements that CSS displays though clients hide them by default. CSS too complex to read within the screen's budget is refused (422 `CONTENT_TOO_LARGE_TO_SCREEN`).
 
-The screen reads no picture, so every sender keeps the picture rules, in good standing too:
+While on content probation, a message also needs **words beside images**: a 200 × 200 logo needs none, and every further 600 × 300 px of images needs 25 words (422 `CONTENT_IMAGE_ONLY`, whose message and `details[0]` say how many words the message has and how many it needs; an image with no declared width or height counts as 600 × 400). Once a workspace leaves content probation (in good standing, or via the early graduation above on its own verified domain), `CONTENT_IMAGE_ONLY` is no longer enforced; `POST /v1/emails/check` still reports `image-ratio` as an advisory warning with numeric `words` and `wordsNeeded` in `evidence`.
 
-- **Words beside images.** A 200 × 200 logo needs none; every further 600 × 300 px of images needs 25 words (422 `CONTENT_IMAGE_ONLY`, whose message and `details[0]` say how many words the message has and how many it needs). For a message delivered as written, every picture it can show counts, including images that are hidden, only some clients show, backgrounds and images its style sheets draw (mutually exclusive `@media (prefers-color-scheme: dark)` light/dark class swaps count the larger of the two schemes rather than both); an image whose size its CSS could change (its own `style`, or any style sheet rule, media queries included, that could select it) counts at full size, at least 600 × 400.
-- **No SVG**, and inline images only as PNG, JPEG, GIF, WebP or BMP whose bytes match (422 `ATTACHMENT_TYPE_UNSCREENABLE`). A mail app's other inline parts go out as ordinary attachments.
+Every sender keeps the SVG and inline-image rule, in good standing too:
+
+- **No SVG** (including `data:image/svg+xml` URLs in styles), and inline images only as PNG, JPEG, GIF, WebP or BMP whose bytes match (422 `ATTACHMENT_TYPE_UNSCREENABLE`). A mail app's other inline parts go out as ordinary attachments.
 
 ## Campaign list probe
 
