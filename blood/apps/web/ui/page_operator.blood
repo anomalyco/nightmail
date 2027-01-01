@@ -4,6 +4,7 @@ namespace nm.ui
 
 pub fn draw_operator_v3(s: State, view: str, mut v: web.View<Msg>) {
     let title = if view == "health" { "Health" }
+        else if view == "controls" { "Controls" }
         else if view == "signups" || view == "waitlist" { "Sign-ups" }
         else if view == "abuse" { "Abuse" }
         else if view == "actions" { "Actions" }
@@ -14,6 +15,7 @@ pub fn draw_operator_v3(s: State, view: str, mut v: web.View<Msg>) {
         v.nav(class: "subnav", label: "Operator sections") { v =>
             sub_link(mut v, "/operator", "Review queue", view == "queue" || view.is_empty(), s.op_workspaces.len())
             sub_link(mut v, "/operator?view=health", "Health", view == "health", s.w3.op_health.alerts.len())
+            sub_link(mut v, "/operator?view=controls", "Controls", view == "controls", s.ctl.nav_count)
             sub_link(mut v, "/operator?view=signups", "Sign-ups", view == "signups" || view == "waitlist", 0u64)
             sub_link(mut v, "/operator?view=abuse", "Abuse", view == "abuse", s.w3.op_abuse.len())
             sub_link(mut v, "/operator?view=actions", "Actions", view == "actions", 0u64)
@@ -22,6 +24,7 @@ pub fn draw_operator_v3(s: State, view: str, mut v: web.View<Msg>) {
         let ovk = "opv-${view}"
         v.div(key: ovk, class: "stack stack--md") { v =>
             if view == "health" { draw_op_health(s, mut v) }
+            else if view == "controls" { draw_op_controls(s, mut v) }
             else if view == "signups" || view == "waitlist" { draw_op_signups(s, mut v) }
             else if view == "abuse" { draw_op_abuse(s, mut v) }
             else if view == "actions" { draw_op_actions(s, mut v) }
@@ -271,7 +274,8 @@ priv fn draw_op_actions(s: State, mut v: web.View<Msg>) {
 
 pub fn draw_op_workspace(s: State, id: str, mut v: web.View<Msg>) {
     back_link(mut v, "/operator", "Operator")
-    if s.w3.op_ws_st is .Loading { page_header_plain(mut v, "Loading workspace…"); return }
+    // Waits for controls too, so their section doesn't push the page down once shown.
+    if (s.w3.op_ws_st is .Loading) || ((s.w3.op_ws_st is .Ready) && s.ctl.hold) { page_header_plain(mut v, "Loading workspace…"); return }
     if s.w3.op_ws_st is .Failed { error_state(mut v, "Could not load workspace."); return }
     let d = s.w3.op_ws
     page_header(mut v, d.name) { v =>
@@ -345,6 +349,8 @@ pub fn draw_op_workspace(s: State, id: str, mut v: web.View<Msg>) {
                 }
             }
         }
+
+        draw_ws_controls(s, mut v)
 
         v.div(class: "grid-2") { v =>
             v.div(class: "ui-card") { v =>

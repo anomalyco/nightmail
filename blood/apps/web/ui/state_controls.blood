@@ -1,0 +1,391 @@
+/// Operator runtime controls: models, state, messages and decoders for `/v1/operator/controls`.
+/// Everything shown comes from the API's catalog; no control key is known here.
+namespace nm.ui
+
+/// A control's value: `text` for a choice or a number (as written), `items` for a list.
+@derive(Eq, Show, Default)
+pub struct CtlValue {
+    pub text: str = ""
+    pub items: Vec<str> = []
+}
+
+@derive(Eq, Show, Default)
+pub struct CtlChoice {
+    pub value: str = ""
+    pub label: str = ""
+    pub effect: str = ""
+    pub critical: bool = false
+}
+
+@derive(Eq, Show, Default)
+pub struct CtlActive {
+    pub id: str = ""
+    pub value: CtlValue = CtlValue {}
+    pub workspace_id: str = ""
+    pub workspace_name: str = ""
+    pub source: str = ""
+    pub partition: str = ""
+    pub reason: str = ""
+    pub created_ms: i64 = 0i64
+    pub expires_at: str = ""
+    pub expires_ms: i64 = 0i64
+    pub critical: bool = false
+}
+
+@derive(Eq, Show, Default)
+pub struct Ctl {
+    pub key: str = ""
+    pub group: str = ""
+    pub label: str = ""
+    pub description: str = ""
+    pub kind: str = "" // "choice" | "number" | "list"
+    pub fallback: CtlValue = CtlValue {}
+    pub value: CtlValue = CtlValue {}
+    pub scope: str = "" // "workspace" | "global" | "partition"
+    pub sources: Vec<str> = []
+    pub choices: Vec<CtlChoice> = []
+    pub min: str = ""
+    pub max: str = ""
+    pub step: str = ""
+    pub unit: str = ""
+    pub placeholder: str = ""
+    pub suggestions: Vec<str> = []
+    pub default_minutes: u64 = 0u64
+    pub max_minutes: u64 = 0u64
+    pub diverts: str = ""
+    pub unavailable: str = ""
+    pub active: Vec<CtlActive> = []
+}
+
+@derive(Eq, Show, Default)
+pub struct CtlCatalog {
+    pub groups: Vec<(str, str)> = []
+    pub controls: Vec<Ctl> = []
+    pub active_count: u64 = 0u64
+    pub held_mail: u64 = 0u64
+    pub can_edit: bool = false
+}
+
+/// The open change dialog. Busy and error live in `State.draft`, like every other dialog.
+@derive(Eq, Show, Default)
+pub struct CtlEdit {
+    pub ctl: Ctl = Ctl {}
+    pub value: CtlValue = CtlValue {}
+    pub touched: bool = false
+    pub entry: str = ""
+    pub workspace_id: str = ""
+    pub source: str = ""
+    pub partition: str = ""
+    pub minutes: u64 = 0u64
+    pub reason: str = ""
+}
+
+@derive(Eq, Show, Default)
+pub struct CtlState {
+    pub st: LoadKind = .Idle
+    pub err: str = ""
+    pub scope: str = "" // workspace the catalog was read for; "" = everyone
+    pub seq: u64 = 0u64 // newest read; older answers are dropped
+    pub cat: CtlCatalog = CtlCatalog {}
+    pub nav_count: u64 = 0u64
+    pub now_ms: i64 = 0i64
+    pub query: str = ""
+    pub expanded: bool = false
+    pub resetting: str = ""
+    pub hold: bool = false // the workspace page waits for its first read
+    pub settling: bool = false // a change landed and its re-read is in flight
+    pub edit: CtlEdit = CtlEdit {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum CtlModal {
+    Edit
+    ReleaseHeld
+}
+
+@derive(Eq, Show)
+pub enum CtlReq {
+    Load(u64)
+    Saved(str) // scope of the view it was made from
+    Cleared(str, str) // (scope, label)
+    Released(str)
+}
+
+@derive(Eq, Show)
+pub enum CtlMsg {
+    Reload
+    Tick
+    Query(str)
+    ToggleAll
+    Open(str, str) // (key, active id to start from or "")
+    AskRelease
+    Reset(str, str) // (key, active id)
+    Value(str)
+    Entry(str)
+    AddEntry(str)
+    RemoveEntry(u64)
+    Workspace(str)
+    Source(str)
+    Partition(str)
+    Minutes(u64)
+    Reason(str)
+}
+
+// ── Decoding ──
+
+priv fn ctl_value(c: std.json.Cursor, key: str) -> CtlValue {
+    let .Some(v) = j_obj(c, key) else { return CtlValue {} }
+    match v.kind() ?? .Null {
+        .Array => CtlValue { items: j_strs(c, key) },
+        .Str => CtlValue { text: v.as_str() ?? "" },
+        .Number => CtlValue { text: j_raw(c, key) },
+        _ => CtlValue {},
+    }
+}
+
+pub fn decode_ctl(c: std.json.Cursor) -> Ctl {
+    let choices: Vec<CtlChoice> = []
+    if j_obj(c, "choices") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            choices.push(CtlChoice {
+                value: j_str(el, "value"), label: j_str(el, "label"),
+                effect: j_str(el, "effect"), critical: j_bool(el, "critical"),
+            })
+        }
+    }
+    let active: Vec<CtlActive> = []
+    if j_obj(c, "active") is .Some(arr) {
+        let cur = arr
+        while true {
+            let .Some(el) = (cur.next_elem() ?? .None) else { break }
+            let exp = j_str(el, "expiresAt")
+            active.push(CtlActive {
+                id: j_str(el, "id"),
+                value: ctl_value(el, "value"),
+                workspace_id: j_str(el, "workspaceId"),
+                workspace_name: j_str(el, "workspaceName"),
+                source: j_str(el, "source"),
+                partition: j_str(el, "partition"),
+                reason: j_str(el, "reason"),
+                created_ms: parse_iso_ms(j_str(el, "createdAt")),
+                expires_ms: parse_iso_ms(exp),
+                expires_at: exp,
+                critical: j_str(el, "severity") == "critical",
+            })
+        }
+    }
+    Ctl {
+        key: j_str(c, "key"),
+        group: j_str(c, "group"),
+        label: j_str(c, "label"),
+        description: j_str(c, "description"),
+        kind: j_str(c, "kind"),
+        fallback: ctl_value(c, "default"),
+        value: ctl_value(c, "value"),
+        scope: j_str(c, "scope"),
+        sources: j_strs(c, "sources"),
+        choices,
+        min: j_raw(c, "min"),
+        max: j_raw(c, "max"),
+        step: j_raw(c, "step"),
+        unit: j_str(c, "unit"),
+        placeholder: j_str(c, "placeholder"),
+        suggestions: j_strs(c, "suggestions"),
+        default_minutes: j_u64(c, "defaultMinutes"),
+        max_minutes: j_u64(c, "maxMinutes"),
+        diverts: j_str(c, "diverts"),
+        unavailable: j_str(c, "unavailable"),
+        active,
+    }
+}
+
+/// `None` when the body is not a controls catalog.
+pub fn decode_ctl_catalog(bytes: [u8]) -> Option<CtlCatalog> {
+    let c = std.json.Cursor.new(bytes)
+    let .Some(arr) = j_obj(c, "controls") else { return .None }
+    let controls: Vec<Ctl> = []
+    let cur = arr
+    while true {
+        let .Some(el) = (cur.next_elem() ?? .None) else { break }
+        controls.push(decode_ctl(el))
+    }
+    let groups: Vec<(str, str)> = []
+    if j_obj(c, "groups") is .Some(gs) {
+        let gc = gs
+        while true {
+            let .Some(el) = (gc.next_elem() ?? .None) else { break }
+            groups.push((j_str(el, "id"), j_str(el, "label")))
+        }
+    }
+    // A control whose group is not listed still shows.
+    for i in 0..controls.len() {
+        let known = false
+        for g in 0..groups.len() { if groups[g].0 == controls[i].group { known = true; break } }
+        if !known { groups.push((controls[i].group.clone(), fmt_label(controls[i].group))) }
+    }
+    .Some(CtlCatalog {
+        groups, controls,
+        active_count: j_u64(c, "activeCount"),
+        held_mail: j_u64(c, "heldMail"),
+        can_edit: j_bool(c, "canEdit"),
+    })
+}
+
+/// Reads an HTTP `Date` header (`Fri, 01 Jan 2027 14:18:00 GMT`) as epoch ms, 0 when unreadable.
+pub fn ctl_http_date_ms(h: str) -> i64 {
+    let parts = std.text.split_whitespace(h)
+    if parts.len() < 5u64 { return 0i64 }
+    let months = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    let at = months.find(parts[2]) ?? 99u64
+    if at >= 36u64 { return 0i64 }
+    if parts[2].len() != 3u64 || parts[1].len() != 2u64 { return 0i64 }
+    let mo = at / 3u64 + 1u64
+    let pad = if mo < 10u64 { "0" } else { "" }
+    parse_iso_ms("${parts[3]}-${pad}${mo}-${parts[1]}T${parts[4]}Z")
+}
+
+// ── Reading the catalog ──
+
+pub fn ctl_find(cat: CtlCatalog, key: str) -> Option<u64> {
+    for i in 0..cat.controls.len() { if cat.controls[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Every change in force as `(control, change)` indexes, newest first.
+pub fn ctl_active_rows(cat: CtlCatalog) -> Vec<(u64, u64)> {
+    let rows: Vec<(u64, u64)> = []
+    for i in 0..cat.controls.len() {
+        for j in 0..cat.controls[i].active.len() {
+            let at = cat.controls[i].active[j].created_ms
+            rows.push((i, j))
+            let k = rows.len() - 1u64
+            while k > 0u64 && cat.controls[rows[k - 1u64].0].active[rows[k - 1u64].1].created_ms < at {
+                rows.swap(k, k - 1u64)
+                k -= 1u64
+            }
+        }
+    }
+    rows
+}
+
+pub fn ctl_num(raw: str) -> Option<f64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let n: Option<f64> = try std.num.parse_f64(t)
+    if n is .Some(x) && x.is_finite() { return n }
+    .None
+}
+
+pub fn ctl_value_text(ctl: Ctl, val: CtlValue) -> str {
+    if ctl.kind == "list" {
+        return if val.items.is_empty() { "None" } else { std.text.join(val.items, ", ") }
+    }
+    if ctl.kind == "number" {
+        return if ctl.unit.is_empty() { val.text.clone() } else { "${val.text} ${ctl.unit}" }
+    }
+    for i in 0..ctl.choices.len() {
+        if ctl.choices[i].value == val.text { return ctl.choices[i].label.clone() }
+    }
+    val.text.clone()
+}
+
+pub fn ctl_is_critical(ctl: Ctl, val: CtlValue) -> bool {
+    for i in 0..ctl.choices.len() {
+        if ctl.choices[i].value == val.text { return ctl.choices[i].critical }
+    }
+    false
+}
+
+pub fn ctl_tone(ctl: Ctl) -> str {
+    for i in 0..ctl.active.len() { if ctl.active[i].critical { return "danger" } }
+    "warn"
+}
+
+pub fn ctl_editable(ctl: Ctl) -> bool {
+    ctl.unavailable.is_empty() && (ctl.kind == "choice" || ctl.kind == "number" || ctl.kind == "list")
+}
+
+/// Index of the change made in exactly this scope.
+pub fn ctl_exact(ctl: Ctl, ws: str, source: str, partition: str) -> Option<u64> {
+    for i in 0..ctl.active.len() {
+        let a = ctl.active[i]
+        if a.workspace_id == ws && a.source == source && a.partition == partition { return .Some(i) }
+    }
+    .None
+}
+
+/// The value in force for a scope, narrowest change first.
+pub fn ctl_effective(ctl: Ctl, ws: str, source: str, partition: str) -> CtlValue {
+    let tries: Vec<(str, str, str)> = [
+        (ws.clone(), source.clone(), partition.clone()), (ws.clone(), "", ""), ("", source.clone(), ""), ("", "", ""),
+    ]
+    for i in 0..tries.len() {
+        if ctl_exact(ctl, tries[i].0, tries[i].1, tries[i].2) is .Some(k) { return ctl.active[k].value.clone() }
+    }
+    ctl.fallback.clone()
+}
+
+pub fn ctl_matches(ctl: Ctl, group: str, q: str) -> bool {
+    let words = std.text.split_whitespace(q)
+    if words.is_empty() { return true }
+    let hay = "${ctl.label} ${ctl.description} ${ctl.key} ${group} ${ctl_value_text(ctl, ctl.value)}"
+    for i in 0..words.len() { if !contains_ci(hay, words[i]) { return false } }
+    true
+}
+
+pub fn ctl_source_label(src: str) -> str {
+    if src == "api" || src == "smtp" || src == "imap" { std.text.ascii_upper_str(src) } else { fmt_label(src) }
+}
+
+/// `90` -> "90m", `240` -> "4h", `1440` -> "24h", `4320` -> "3d".
+pub fn ctl_preset_label(m: u64) -> str {
+    if m > 1440u64 && m % 1440u64 == 0u64 { "${m / 1440u64}d" }
+    else if m >= 60u64 && m % 60u64 == 0u64 { "${m / 60u64}h" }
+    else { "${m}m" }
+}
+
+/// Durations offered for a control: the presets it allows, plus its own default.
+pub fn ctl_presets(ctl: Ctl) -> Vec<u64> {
+    let all: [u64; 6] = [60u64, 240u64, 1440u64, 4320u64, 10080u64, 43200u64]
+    let out: Vec<u64> = []
+    for i in 0..6u64 { if all[i] <= ctl.max_minutes { out.push(all[i]) } }
+    let d = ctl.default_minutes
+    if d > 0u64 && d <= ctl.max_minutes && !out.contains(d) { out.push(d); out.sort_u64() }
+    out
+}
+
+pub fn ctl_time_left(expires_ms: i64, now_ms: i64) -> str {
+    let diff = expires_ms - now_ms
+    if expires_ms <= 0i64 { return "—" }
+    if diff <= 0i64 { return "Expired" }
+    let m = ((diff + 30_000i64) / 60_000i64).to_u64()
+    if m < 1u64 { return "<1m" }
+    if m < 60u64 { return "${m}m" }
+    if m < 600u64 { return if m % 60u64 == 0u64 { "${m / 60u64}h" } else { "${m / 60u64}h ${m % 60u64}m" } }
+    let h = (m + 30u64) / 60u64
+    if h <= 24u64 { return "${h}h" }
+    let d = h / 24u64
+    if h % 24u64 == 0u64 { "${d}d" } else { "${d}d ${h % 24u64}h" }
+}
+
+pub fn ctl_held_text(n: u64) -> str {
+    if n == 1u64 { "1 email held" }
+    else if n >= 10_000u64 { "10,000+ emails held" }
+    else { "${fmt_u64(n)} emails held" }
+}
+
+/// Why a typed number can't be saved, or "".
+pub fn ctl_number_error(ctl: Ctl, raw: str) -> str {
+    let .Some(n) = ctl_num(raw) else { return "Enter a number." }
+    let lo = ctl_num(ctl.min)
+    let hi = ctl_num(ctl.max)
+    let under = match lo { .Some(x) => n < x, .None => false }
+    let over = match hi { .Some(x) => n > x, .None => false }
+    if under || over {
+        if (lo is .Some(_)) && (hi is .Some(_)) { return "Enter a number from ${ctl.min} to ${ctl.max}." }
+        return if under { "Enter ${ctl.min} or more." } else { "Enter ${ctl.max} or less." }
+    }
+    ""
+}

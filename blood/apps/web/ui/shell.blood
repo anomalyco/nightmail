@@ -143,6 +143,7 @@ priv fn draw_sidebar(s: State, mut v: web.View<Msg>) {
                     let ov = match s.route { .Operator(x) => x.clone(), _ => "" }
                     nav_row(mut v, "/operator", "Review queue", "", ov == "queue", false)
                     nav_row(mut v, "/operator?view=health", "Health", "", ov == "health", false)
+                    nav_row(mut v, "/operator?view=controls", "Controls", "", ov == "controls", false)
                     nav_row(mut v, "/operator?view=signups", "Sign-ups", "", ov == "signups" || ov == "waitlist", false)
                     nav_row(mut v, "/operator?view=abuse", "Abuse", "", ov == "abuse", false)
                     nav_row(mut v, "/operator?view=actions", "Actions", "", ov == "actions", false)

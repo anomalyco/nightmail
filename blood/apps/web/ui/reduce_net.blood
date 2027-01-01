@@ -22,7 +22,10 @@ priv fn order_latest(move rows: Vec<LogEntry>) -> Vec<LogEntry> {
 pub fn handle_http(mut s: State, raw_id: u64, move res: Result<web.Response, web.NetError>, mut c: web.Cmds<Msg>) {
     let .Some(kind) = take_pending(mut s, raw_id) else { c.skip_draw(); return }
     match move res {
-        .Ok(resp) => handle_ok(mut s, move kind, resp.body, mut c),
+        .Ok(resp) => {
+            if kind is .Ctl(_) { ctl_sync_clock(mut s, resp.header("date") ?? "") }
+            handle_ok(mut s, move kind, resp.body, mut c)
+        },
         .Err(err) => handle_err(mut s, move kind, err, mut c),
     }
 }
@@ -553,6 +556,7 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
         .DeviceDecide(verb) => { s.qa.device_busy = false; s.device_done = if verb == "approve" { "approved" } else { "denied" } },
         .W3(wk) => handle_w3_ok(mut s, move wk, body, mut c),
         .Qa(qk) => handle_qa_ok(mut s, move qk, body, mut c),
+        .Ctl(ck) => handle_ctl_ok(mut s, move ck, body, mut c),
     }
 }
 
@@ -626,6 +630,7 @@ priv fn handle_err(mut s: State, move kind: ReqKind, err: web.NetError, mut c: w
         },
         .W3(wk) => { if !is_401 { handle_w3_err(mut s, move wk, err, msg) } },
         .Qa(qk) => handle_qa_err(mut s, move qk, err, msg),
+        .Ctl(ck) => handle_ctl_err(mut s, move ck, msg),
         _ => { if !is_401 { s.push_toast(msg, true) } },
     }
 }
