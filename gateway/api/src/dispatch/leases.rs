@@ -160,15 +160,20 @@ WHERE partition_key = $1
 RETURNING partition_key",
 );
 
-/// The `dispatch.owner` overrides in force, newest version first: the order [`owner_from_rows`]
-/// breaks ties in. Read-only, and the row's `reason` is never selected.
+/// The `dispatch.owner` overrides and global `divert.dispatch = true` overrides in force. Global
+/// diversions sort first so `LIMIT 200` cannot drop one behind `dispatch.owner` rows; the rest are
+/// newest version first, the order [`owner_from_rows`] breaks ties in. Read-only, and the row's
+/// `reason` is never selected.
 static LEASE_OWNER_OVERRIDES: Statement = Statement::read(
     "disp_r9_lease_owner_overrides",
     &[],
-    "SELECT id, value, scope, (extract(epoch FROM expires_at) * 1000)::float8 AS \"expiresAtMs\", version::int AS version
+    "SELECT id, key, value, scope, (extract(epoch FROM expires_at) * 1000)::float8 AS \"expiresAtMs\", version::int AS version
 FROM runtime_overrides
-WHERE key = 'dispatch.owner' AND ended_at IS NULL AND expires_at > now()
-ORDER BY version DESC, created_at DESC, id DESC
+WHERE (key = 'dispatch.owner'
+    OR (jsonb_typeof(value) = 'object' AND value->'divert'->'dispatch' = 'true'::jsonb AND (scope->>'workspaceId') IS NULL))
+  AND ended_at IS NULL AND expires_at > now()
+ORDER BY (jsonb_typeof(value) = 'object' AND value->'divert'->'dispatch' = 'true'::jsonb AND (scope->>'workspaceId') IS NULL) DESC,
+         version DESC, created_at DESC, id DESC
 LIMIT 200",
 );
 
@@ -294,6 +299,9 @@ enum OwnerScope {
     Global,
     /// One canonical partition key: a whole key, or the unsharded base that every shard of it shares.
     Partition(String),
+    /// A global `divert.dispatch = true` row: every partition is `Worker`, outranking any
+    /// `dispatch.owner` row.
+    DivertAll,
 }
 
 /// One `dispatch.owner` row that parsed. Its `reason` is never read.
@@ -1396,6 +1404,7 @@ fn owner_from_rows(
             continue;
         }
         let score = match &row.scope {
+            OwnerScope::DivertAll => return DispatchOwner::Worker,
             OwnerScope::Global => 0_u8,
             OwnerScope::Partition(key) if key.as_str() == partition.as_str() => 2,
             OwnerScope::Partition(key) if key.as_str() == partition.base_key() => 1,
@@ -1423,10 +1432,56 @@ fn owner_from_rows(
 /// One row of [`LEASE_OWNER_OVERRIDES`]. A column that does not decode drops the row, as a value
 /// that does not parse does.
 fn owner_row(row: &Row) -> Option<OwnerRow> {
+    let key: &str = row.try_get("key").ok()?;
     let value: Value = row.try_get("value").ok()?;
     let scope: Option<Value> = row.try_get("scope").ok()?;
     let expires_at_ms: f64 = row.try_get("expiresAtMs").ok()?;
-    parse_owner(&value, scope.as_ref(), expires_at_ms)
+    parse_owner_row(key, &value, scope.as_ref(), expires_at_ms)
+}
+
+fn parse_owner_row(
+    key: &str,
+    value: &Value,
+    scope: Option<&Value>,
+    expires_at_ms: f64,
+) -> Option<OwnerRow> {
+    if is_global_dispatch_divert(value, scope) {
+        return Some(OwnerRow {
+            owner: DispatchOwner::Worker,
+            scope: OwnerScope::DivertAll,
+            expires_at_ms: parse_owner_expiry(expires_at_ms)?,
+        });
+    }
+    if key == OWNER_OVERRIDE_KEY {
+        return parse_owner(value, scope, expires_at_ms);
+    }
+    None
+}
+
+fn is_global_dispatch_divert(value: &Value, scope: Option<&Value>) -> bool {
+    let diverted = value
+        .as_object()
+        .and_then(|obj| obj.get("divert"))
+        .and_then(Value::as_object)
+        .and_then(|divert| divert.get("dispatch"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !diverted {
+        return false;
+    }
+    match scope {
+        Some(Value::Object(obj)) => obj.get("workspaceId").is_none_or(Value::is_null),
+        _ => true,
+    }
+}
+
+fn parse_owner_expiry(expires_at_ms: f64) -> Option<i64> {
+    if !expires_at_ms.is_finite() || !(0.0..=MAX_EXPIRES_AT_MS).contains(&expires_at_ms) {
+        return None;
+    }
+    // Rounded up, so that `expires_at_ms > now` over whole milliseconds answers as a comparison of
+    // the fractional value does.
+    Some(expires_at_ms.ceil() as i64)
 }
 
 /// A row is dropped, never repaired: the value is the string `"rust"` or `"worker"` and nothing
@@ -1438,12 +1493,7 @@ fn parse_owner(value: &Value, scope: Option<&Value>, expires_at_ms: f64) -> Opti
         _ => return None,
     };
     let scope = parse_owner_scope(scope)?;
-    if !expires_at_ms.is_finite() || !(0.0..=MAX_EXPIRES_AT_MS).contains(&expires_at_ms) {
-        return None;
-    }
-    // Rounded up, so that `expires_at_ms > now` over whole milliseconds answers as a comparison of
-    // the fractional value does.
-    let expires_at_ms = expires_at_ms.ceil() as i64;
+    let expires_at_ms = parse_owner_expiry(expires_at_ms)?;
     Some(OwnerRow {
         owner,
         scope,
@@ -2649,6 +2699,38 @@ mod tests {
                 .matches("(e.lease_until IS NULL OR e.lease_until < now())")
                 .count(),
             2
+        );
+    }
+
+    #[test]
+    fn global_dispatch_divert_outranks_owner_rows_until_expiry() {
+        let shard = PartitionKey::parse(SHARD).unwrap();
+        let divert = parse_owner_row(
+            "screen.classifier",
+            &json!({ "value": "flag", "divert": { "dispatch": true } }),
+            Some(&json!({ "source": "api" })),
+            (NOW_MS + 1_000) as f64,
+        )
+        .unwrap();
+        assert_eq!(divert.scope, OwnerScope::DivertAll);
+        // Workspace-scoped divert does not become a global partition override.
+        assert!(
+            parse_owner_row(
+                "screen.classifier",
+                &json!({ "value": "flag", "divert": { "dispatch": true } }),
+                Some(&json!({ "workspaceId": "ws_1" })),
+                FAR_MS,
+            )
+            .is_none()
+        );
+        let rows = [rust_for(Some(SHARD)), rust_for(None), divert];
+        assert_eq!(
+            owner_from_rows(&rows, std::slice::from_ref(&shard), &shard, NOW_MS),
+            DispatchOwner::Worker
+        );
+        assert_eq!(
+            owner_from_rows(&rows, &[], &shard, NOW_MS + 1_000),
+            DispatchOwner::Rust
         );
     }
 }

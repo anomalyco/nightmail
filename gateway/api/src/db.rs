@@ -446,6 +446,7 @@ pub fn statements() -> Vec<&'static Statement> {
     all.extend(crate::writes::statements());
     all.extend(crate::sends::statements());
     all.extend(crate::dispatch::statements());
+    all.extend(crate::divert::statements());
     all
 }
 
