@@ -15,6 +15,7 @@ import { mentionFor, sendMentioned } from '../mention.js';
 import { evaluateMx, foldMxMinutes, measureMx, mxBlind, MxHealth, type MxMemory, type MxSample } from './mx.js';
 import { alertWords, span } from './explain.js';
 import { heldStream } from '../../sending/hosted-sending.js';
+import { isCritical } from '../controls/index.js';
 
 // Health: the system says when something falls behind (docs/operations.md is the runbook).
 //
@@ -372,8 +373,8 @@ export function evaluate(sample: Sample, memory: Memory, now: number, diskBytes:
     if (screenSettingIssues.length) screenParts.push(`invalid classifier setting${screenSettingIssues.length === 1 ? '' : 's'}: ${screenSettingIssues.map(id).join(', ')}`);
     if (screenParts.length) find('screen-unavailable', null, screenOutage ? screenCalls!.failures : screenSettingIssues.length, `${screenParts.join('; ')}.`, SCREEN.remindMinutes, 'critical');
     if (activeOverrides?.length) {
-      const hasBypassAll = activeOverrides.some(o => o.key === 'screen.classifier' && o.value === 'bypass_all');
-      find('runtime-override', null, activeOverrides.length, `${count(activeOverrides.length)} active override${activeOverrides.length === 1 ? '' : 's'}: ${activeOverrides.map(o => `${id(o.key)} ${id(String(o.value))}`).join(', ')}.`, OVERRIDES.remindMinutes, hasBypassAll ? 'critical' : 'warning');
+      const hasBypassAll = activeOverrides.some(o => isCritical(o.key, o.value));
+      find('runtime-override', null, activeOverrides.length, `${count(activeOverrides.length)} active override${activeOverrides.length === 1 ? '' : 's'}: ${activeOverrides.map(o => `${id(o.key)} ${Array.isArray(o.value) ? `${count(o.value.length)} set` : id(String(o.value))}`).join(', ')}.`, OVERRIDES.remindMinutes, hasBypassAll ? 'critical' : 'warning');
     }
     for (const domain of heldDomains ?? []) find('link-domain-held', domain, 1, `Marketing releases using ${id(domain)} are paused after a confirmed DBL listing.`, DATABASE.remindMinutes);
     if (supportAiToday !== undefined && supportAiToday >= SUPPORT_AI.dailyLineUsd)
@@ -606,7 +607,7 @@ export async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: Q
         'ok', count(*) FILTER (WHERE outcome = 'ok')::int,
         'workspaces', count(DISTINCT workspace_id) FILTER (WHERE outcome = ANY(${sql.param([...SCREEN.outageOutcomes])}::text[]) AND workspace_id IS NOT NULL)::int
       ) FROM content_screen_calls WHERE created_at >= now() - make_interval(mins => ${SCREEN.windowMinutes})) AS "screenCalls",
-      coalesce((SELECT json_agg(json_build_object('id', id, 'key', key, 'value', value, 'scope', scope, 'expiresAt', to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')) ORDER BY version DESC, created_at DESC)
+      coalesce((SELECT json_agg(json_build_object('id', id, 'key', key, 'value', CASE WHEN jsonb_typeof(value) = 'object' AND value ? 'divert' THEN value->'value' ELSE value END, 'scope', scope, 'expiresAt', to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')) ORDER BY version DESC, created_at DESC)
         FROM runtime_overrides WHERE ended_at IS NULL AND expires_at > now()), '[]'::json) AS "activeOverrides",
       (SELECT count(*) FROM pg_stat_activity WHERE datname=current_database())::int AS connections,
       current_setting('max_connections')::int AS "maxConnections",(SELECT count(*) FROM ${activity} AND xact_start<now()-interval '1 minute')::int AS "longTransactions",

@@ -1,4 +1,5 @@
 import { runtimeLine } from '../protocol/admission.js';
+import { routeMatches } from './divert.js';
 import { digest, id, secureResponse } from '../core/admission.js';
 import { log } from '../log.js';
 import { routeTemplate } from '../analytics-events.js';
@@ -174,6 +175,19 @@ export function setOriginSampleRateOverride(origin: string, rate: number | undef
     return;
   }
   sampleRateOverride = { origin, rate, expiresAt };
+}
+
+let diverted: { origin: string; rules: { routes: string[]; expiresAt: number }[] } | undefined;
+/** Routes kept on the Worker for everyone by runtime controls in force (src/operator/controls/). The Rust server
+ *  hands these back itself too; answering here saves the hop and covers a Rust build that predates it. */
+export function setOriginDiversions(origin: string, rules: { routes: string[]; expiresAt: number }[]) {
+  if (!rules.length) { if (!origin || diverted?.origin === origin) diverted = undefined; return; }
+  diverted = { origin, rules };
+}
+function originDiverted(origin: string, method: string, path: string) {
+  if (!diverted || diverted.origin !== origin) return false;
+  const now = Date.now();
+  return diverted.rules.some(rule => now < rule.expiresAt && rule.routes.some(selector => routeMatches(selector, method, path)));
 }
 
 function originSampleRate(env: object): number {
@@ -409,6 +423,7 @@ export function originRequest(env: object, request: Request, url: URL, headers: 
 
   const bearer = headers.get('authorization')?.match(/^Bearer (.+)$/i);
   if (!bearer?.[1] || !apiKeyBearer.test(bearer[1])) return;
+  if (originDiverted(url.origin, method, path)) return;
   const rate = originSampleRate(env);
   if (rate === 0 || (rate < 1 && Math.random() >= rate)) return;
 
