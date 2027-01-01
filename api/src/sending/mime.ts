@@ -352,7 +352,7 @@ export function renderedMimeHeaders(block:string) {
   }
   return headers;
 }
-/** The Hosted content rules a message goes out under: the probation copy, as written under the image rule, or as written. */
+/** The Hosted content rules a message goes out under: the probation copy, as written (SVG-in-CSS and inline-image checks, no image-to-word ratio), or as written. */
 export type ContentRules = 'probation' | 'standard' | null;
 export type ClassifierMode = 'enforce' | 'flag' | 'bypass_hosted' | 'bypass_all';
 export type ContentRulesMode = 'enforce' | 'standard_only' | 'off';

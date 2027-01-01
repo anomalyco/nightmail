@@ -234,7 +234,7 @@ pub(crate) fn precompute_html_only(html: &str) -> Prescreen {
         let standard = if timed_out || !crate::html::check_budget_now() {
             Err(HtmlScreenError::TimedOut)
         } else {
-            html_screen::assert_kept_images(html)
+            html_screen::assert_kept_html(html)
         };
         let timed_out = timed_out || matches!(standard, Err(HtmlScreenError::TimedOut));
         entry.standard = Some(standard);
@@ -1967,7 +1967,7 @@ impl Pass<'_, '_> {
         }
     }
 
-    async fn assert_kept_images(
+    async fn assert_kept_html(
         &mut self,
         workspace: &str,
         html: &str,
@@ -1982,7 +1982,7 @@ impl Pass<'_, '_> {
                 }
                 let owned = html.to_owned();
                 let res = Self::run_html(*budget, workspace, move || {
-                    html_screen::assert_kept_images(&owned)
+                    html_screen::assert_kept_html(&owned)
                 })
                 .await?;
                 if matches!(res, Err(HtmlScreenError::TimedOut)) {
@@ -2299,7 +2299,7 @@ async fn queue_mailbox_email(
             }
             Some(ContentRules::Standard) => {
                 if let Some(raw_html) = html {
-                    pass.assert_kept_images(workspace, raw_html)
+                    pass.assert_kept_html(workspace, raw_html)
                         .await?
                         .map_err(|err| err.into_failure(None))?;
                 }

@@ -7194,6 +7194,9 @@ test('mail gateway: SMTP queues dispatchable content with a single database conn
   assert.deepEqual(smtpReply(422,'ATTACHMENT_CONTENT_MISMATCH','Message not sent: attachment "Rechnung März.pdf" is a Windows program, whatever it is called, and programs are never sent.\r\n250 2.0.0 ok'),
     {code:'550 5.6.1',text:'Message not sent: attachment "Rechnung M?rz.pdf" is a Windows program, whatever it is called, and programs are never sent.??250 2.0.0 ok'});
   assert.equal(smtpReply(422,'ATTACHMENT_TYPE_UNSCREENABLE','Message not sent: '+'x'.repeat(600))!.text.length,400);
+  assert.deepEqual(smtpReply(422,'CONTENT_IMAGE_ONLY','This message has 1 word beside its images and needs at least 28 while on probation.'),
+    {code:'550 5.7.1',text:'This message has 1 word beside its images and needs at least 28 while on probation.'});
+  assert.deepEqual(smtpReply(422,'CONTENT_IMAGE_ONLY',''),{code:'550 5.7.1',text:'Message has too little text beside its images'});
   assert.deepEqual([smtpReply(422,'UNSUPPORTED_ATTACHMENT_TYPE',''),smtpReply(422,'INLINE_ATTACHMENT_INVALID','An inline attachment needs a contentId.'),smtpReply(422,'MIME_LIMIT','Message could not be safely parsed.'),smtpReply(422,'VALIDATION_FAILED','x'),smtpReply(402,'BALANCE_EMPTY','x')?.code,smtpReply(429,'REQUEST_RATE_LIMITED','x')?.code,smtpReply(403,'PROTOCOL_DENIED','x'),smtpReply(503,'MAIL_STORE_UNAVAILABLE','x')],
     [{code:'550 5.6.1',text:'Attachment refused'},{code:'550 5.6.1',text:'An inline attachment needs a contentId.'},{code:'550 5.6.1',text:'Message could not be safely parsed.'},{code:'550 5.7.1',text:'Rejected'},'451 4.7.1','451 4.7.1',null,null]);
   // plain, attachment, large text, blind, 25 MiB, 100 recipients (two), signed, forwarded, two without a copy, no quota.
@@ -24387,6 +24390,7 @@ describe('Transactional sending, idempotency and scoped authorization', () => {
       assert.deepEqual(['unsubscribe-header','unsubscribe-post','unsubscribe-link','postal-address','script'].map(id=>{const f=bad.findings.find((f:Json)=>f.ruleId===id);return [f.fix,f.fixIn];}),
         [['Add one-click unsubscribe.','message'],['Add one-click unsubscribe.','message'],['Add an unsubscribe link.','message'],['Add your postal address to the footer.','message'],['Remove the scripts.','message']]);
       assert.equal(bad.domainId,null,'A From domain that is not one of the workspace\u2019s has no ID to link.');
+      assert.deepEqual(bad.findings.find((f:Json)=>f.ruleId==='image-ratio')?.evidence,{words:7,wordsNeeded:28});
       const bytes=ok(await check({...good,html:undefined,text:'é'.repeat(32769)})).findings.find((f:Json)=>f.ruleId==='screen-bytes');
       assert.deepEqual(bytes.evidence,{screenedBytes:65538,limitBytes:65536,remainingBytes:-2});assert.equal(bytes.severity,'error');
       error(await check({...good,html:'<div>'.repeat(400)}),413,'EMAIL_CHECK_LIMIT_EXCEEDED');
@@ -44005,11 +44009,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         // 600 x 400 is 200,000 px past the free logo, 27.8 times 7,200 px, so 28 words; 600 x 300 beside a 200 x 200 logo is 25 exactly.
         for (const [pictures,needed] of [['<img src="https://x.invalid/hero.png" width="600" height="400">',28],['<img src="https://x.invalid/logo.png" width="200" height="200"><img src="https://x.invalid/hero.png" width="600" height="300">',25]] as const)
           for (const check of [screenedHtml,assertKeptImages]) {
-            assert.deepEqual(said(()=>check(`${pictures}<p>${some(needed-1)}</p>`)),{code:'CONTENT_IMAGE_ONLY',message:`This message has ${needed-1} words beside its images and needs at least ${needed}. Add body text or use smaller images.`,details:[{words:needed-1,wordsNeeded:needed}]},`${pictures}: ${needed-1} words`);
+            assert.deepEqual(said(()=>check(`${pictures}<p>${some(needed-1)}</p>`)),{code:'CONTENT_IMAGE_ONLY',message:`This message has ${needed-1} words beside its images and needs at least ${needed} while on probation. Add body text or use smaller images.`,details:[{words:needed-1,wordsNeeded:needed}]},`${pictures}: ${needed-1} words`);
             assert.equal(said(()=>check(`${pictures}<p>${some(needed)}</p>`)),undefined,`${pictures}: ${needed} words pass`);
           }
         assert.deepEqual([said(()=>screenedHtml('<img src="https://x.invalid/hero.png"><p>Hi</p>'))?.message,said(()=>screenedHtml('<img src="https://x.invalid/hero.png">'))?.message],
-          ['This message has 1 word beside its images and needs at least 28. Add body text or use smaller images.','This message has no words beside its images and needs at least 28. Add body text or use smaller images.']);
+          ['This message has 1 word beside its images and needs at least 28 while on probation. Add body text or use smaller images. 1 image has no declared width or height and counts as 600x400.','This message has no words beside its images and needs at least 28 while on probation. Add body text or use smaller images. 1 image has no declared width or height and counts as 600x400.']);
         // A size that is no number (a bare "%", or digits past any number times a zero side) never lets pictures through: a
         // "%" declares nothing, so the picture counts at full width, and an area that is no number is too large for any text.
         const hero='src="https://x.invalid/hero.png"',huge='9'.repeat(400);
@@ -44678,9 +44682,9 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       }
       // An image refusal says, in its message and details, the words the message has beside its images and the fewest it needs.
       assert.deepEqual(['imageOnly','banner','fillerWords'].map(s=>[refusals.get(s)?.message,refusals.get(s)?.details]),[
-        ['This message has 2 words beside its images and needs at least 28. Add body text or use smaller images.',[{words:2,wordsNeeded:28}]],
-        ['This message has 2 words beside its images and needs at least 20. Add body text or use smaller images.',[{words:2,wordsNeeded:20}]],
-        ['This message has no words beside its images and needs at least 28. Add body text or use smaller images.',[{words:0,wordsNeeded:28}]]]);
+        ['This message has 2 words beside its images and needs at least 28 while on probation. Add body text or use smaller images.',[{words:2,wordsNeeded:28}]],
+        ['This message has 2 words beside its images and needs at least 20 while on probation. Add body text or use smaller images.',[{words:2,wordsNeeded:20}]],
+        ['This message has no words beside its images and needs at least 28 while on probation. Add body text or use smaller images. 1 image has no declared width or height and counts as 600x400.',[{words:0,wordsNeeded:28}]]]);
       const report=await runDispatcher(runtime,{region:REGION,accountId:acct,batchSize:24,lanes:1,gate:initialGate()});
       const rows=(await db.query('SELECT id,subject,status,error_code FROM sending_emails WHERE id=ANY($1)',[ids])).rows as {id:string;subject:string;status:string;error_code:string|null}[];
       for (const r of rows) outcome[idToSubject.get(r.id) ?? r.subject]=r.error_code??r.status;
@@ -44866,11 +44870,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         assert.ok(!screened.get(`${name} hybridOutlook`)!.includes('Tap the button above'),'The mobile-only block is left out of the copy and so of its screen.');
       }
       // Good standing, recorded by the standing job with no operator involved: the same messages go out as written, media
-      // queries and dark-mode rules included, and the attachment allowlist no longer applies. The screen reads no picture,
-      // so the image rule and the SVG and inline-image checks stay: a picture-only message or an inline SVG is refused.
+      // queries and dark-mode rules included, and the attachment allowlist and image-to-word ratio no longer apply. The SVG
+      // (including data:image/svg+xml in styles) and inline-image checks stay.
       await stage('');
       assert.equal(await probation(),null);
-      assert.deepEqual(await send('good',common),{hybridOutlook:'accepted',darkMode:'accepted',imageOnly:'CONTENT_IMAGE_ONLY',svgInline:'ATTACHMENT_TYPE_UNSCREENABLE',fakePdf:'accepted'});
+      assert.deepEqual(await send('good',common),{hybridOutlook:'accepted',darkMode:'accepted',imageOnly:'accepted',svgInline:'ATTACHMENT_TYPE_UNSCREENABLE',fakePdf:'accepted'});
       for (const [subject,html] of Object.entries(responsive)) assert.equal(delivered.get(`good ${subject}`)!.html,html,`${subject}: delivered as written`);
       assert.ok(/@media only screen and \(max-width:480px\)/.test(delivered.get('good hybridOutlook')!.html!) && /prefers-color-scheme: dark/.test(delivered.get('good darkMode')!.html!));
       assert.deepEqual(delivered.get('good fakePdf')!.files,['invoice.pdf']);
@@ -44887,7 +44891,11 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         // at full size: the CSS is delivered as written, so it is measured as written.
         {subject:'minSizedLogo',html:'<p>Receipt.</p>\n<img width="100" height="100"\n     style="min-width:600px;min-height:400px"\n     src="https://images.example.test/message.png">'},
         {subject:'darkSizedLogo',html:'<style>@media (prefers-color-scheme: dark){.hero{width:600px!important;height:400px!important}}</style><p>Receipt.</p><img class="hero" width="100" height="100" src="https://images.example.test/message.png">'}];
-      assert.deepEqual(await send('good',pictures),Object.fromEntries(pictures.map(m=>[m.subject,'CONTENT_IMAGE_ONLY'])));
+      assert.deepEqual(await send('good',pictures),Object.fromEntries(pictures.map(m=>[m.subject,'accepted'])));
+      assert.deepEqual(await send('good',[
+        {subject:'cssSizedLogo',html:'<img src="https://cdn.brand.example/logo.png" width="120" height="auto" style="max-height:60px"><p>Happy New Year!</p>'},
+        {subject:'svgDataStyle',html:'<style>body{background:url(data:image/svg+xml;base64,PHN2Zz4=)}</style><p>Hello</p>'},
+      ]),{cssSizedLogo:'accepted',svgDataStyle:'ATTACHMENT_TYPE_UNSCREENABLE'});
       // A logo no CSS can resize keeps the size its attributes declare, even beside a rule for other elements.
       assert.deepEqual(await send('good',[{subject:'plainLogo',html:'<style>.banner{width:600px;height:400px}</style><p>Receipt.</p><img class="logo" width="100" height="100" src="https://images.example.test/logo.png">'}]),{plainLogo:'accepted'});
       // How hidden copy stays screened when the markup is kept (src/screening/classifier.ts readHtml): the screen reads every text node
@@ -45010,7 +45018,7 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
         { subject: 'darkMode', html: responsive.darkMode },
         { subject: 'imageOnly', html: '<img src="https://cdn.brand.example/hero.png" width="600" height="400"><p>Click here</p>' },
         { subject: 'spam', html: `<p>${copy}</p><div style="display:none">SampleMarker</div>` },
-      ]), { darkMode: 'accepted', imageOnly: 'CONTENT_IMAGE_ONLY', spam: 'CONTENT_REJECTED_SPAM' });
+      ]), { darkMode: 'accepted', imageOnly: 'accepted', spam: 'CONTENT_REJECTED_SPAM' });
       assert.equal(delivered.get('grad darkMode')!.html, responsive.darkMode, 'graduated eval sender keeps @media/dark-mode HTML');
     }));
   });

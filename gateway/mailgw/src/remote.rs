@@ -479,7 +479,14 @@ fn submit_error(status: u16, error: &Value) -> SubmitError {
             | "ATTACHMENT_METADATA_INVALID"
             | "INLINE_ATTACHMENT_INVALID"
             | "MIME_LIMIT",
-        ) => SubmitError::Attachment(reply_text(error["message"].as_str().unwrap_or_default())),
+        ) => SubmitError::Attachment(reply_text(
+            error["message"].as_str().unwrap_or_default(),
+            "Attachment refused",
+        )),
+        (422, "CONTENT_IMAGE_ONLY") => SubmitError::Content(reply_text(
+            error["message"].as_str().unwrap_or_default(),
+            "Message has too little text beside its images",
+        )),
         (_, "SEALED_MESSAGE_SIZE") => SubmitError::SealedTooLarge,
         (_, "SEALED_MAIL_UNAVAILABLE") => SubmitError::SealedUnavailable,
         // The API refused the request's signature: one older than this gateway, while a deploy is in progress. The
@@ -494,7 +501,7 @@ fn submit_error(status: u16, error: &Value) -> SubmitError {
 }
 /// API text as one SMTP reply line (RFC 5321 4.5.3.1.5: at most 512 octets with its code): printable ASCII, other
 /// characters (a file name's accents, line breaks) as '?', cut at 400 characters.
-fn reply_text(message: &str) -> String {
+fn reply_text(message: &str, fallback: &str) -> String {
     let mut text: String = message
         .chars()
         .map(|c| {
@@ -510,7 +517,7 @@ fn reply_text(message: &str) -> String {
         text.push_str("...");
     }
     if text.trim().is_empty() {
-        "Attachment refused".into()
+        fallback.into()
     } else {
         text
     }

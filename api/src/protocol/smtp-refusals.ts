@@ -20,10 +20,10 @@ import { narrowed, type SupportMeta } from '../support/deliverability.js';
 
 const ATTACHMENT = new Set(['ATTACHMENT_CONTENT_MISMATCH', 'ATTACHMENT_TYPE_UNSCREENABLE', 'UNSUPPORTED_ATTACHMENT_TYPE', 'ATTACHMENT_METADATA_INVALID', 'INLINE_ATTACHMENT_INVALID', 'MIME_LIMIT']);
 /** API text as the gateway puts it on one reply line (remote.rs reply_text): printable ASCII, anything else '?', at most 400 characters. */
-const replyText = (message: string) => {
+const replyText = (message: string, fallback = 'Attachment refused') => {
   const text = [...message].map(c => c === ' ' || /^[\x21-\x7e]$/.test(c) ? c : '?').join('');
   const cut = text.length > 400 ? `${text.slice(0, 397)}...` : text;
-  return cut.trim() ? cut : 'Attachment refused';
+  return cut.trim() ? cut : fallback;
 };
 /**
  * The gateway's SMTP reply to an API refusal, mirroring remote.rs submit_error and core/src/smtp.rs SubmitError (change
@@ -32,6 +32,7 @@ const replyText = (message: string) => {
  */
 export function smtpReply(status: number, code: string, message: string): { code: string; text: string } | null {
   if (status === 422 && ATTACHMENT.has(code)) return { code: '550 5.6.1', text: replyText(message) };
+  if (status === 422 && code === 'CONTENT_IMAGE_ONLY') return { code: '550 5.7.1', text: replyText(message, 'Message has too little text beside its images') };
   if (code === 'SEALED_MESSAGE_SIZE') return { code: '552 5.3.4', text: 'Signed or encrypted messages can be at most 8 MiB' };
   if (code === 'SEALED_MAIL_UNAVAILABLE') return { code: '550 5.7.1', text: 'Signed or encrypted mail is not available for this sender yet' };
   if (status === 403 && code === 'PROTOCOL_DENIED') return null;

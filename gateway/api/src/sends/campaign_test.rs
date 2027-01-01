@@ -1224,7 +1224,7 @@ impl Message {
     fn hosted_copy(&self, probation: bool) -> Result<Option<Self>, html_screen::HtmlScreenError> {
         if !probation {
             if let Some(html) = self.html.as_deref() {
-                html_screen::assert_kept_images(html)?;
+                html_screen::assert_kept_html(html)?;
             }
             return Ok(None);
         }

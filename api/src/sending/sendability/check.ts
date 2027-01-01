@@ -82,7 +82,7 @@ async function content(mail:CheckMail, from:string, read:Awaited<ReturnType<type
   if (html && text.trim() && visible.trim() && (overlap??0)<0.25) add('part-mismatch','warning',52,'Text and HTML tell different stories',`Only ${Math.round(100*(overlap??0))}% word-set overlap between alternatives.`, 'Make the plain-text version say the same as the HTML.',{similarity:overlap??0});
   if (html) {
     const stats=screenedHtmlStats(html), alt=read?.images.filter(i=>!i.alt).length??0;
-    if (!stats.imageRulePasses) add('image-ratio','warning',20,'Images outweigh readable copy',`${stats.words} visible words; the declared image area calls for ${stats.wordsRequiredByImages}.`,'Put the main message in text, not only in images.');
+    if (!stats.imageRulePasses) add('image-ratio','warning',20,'Images outweigh readable copy',`${stats.words} visible words; the declared image area calls for ${stats.wordsRequiredByImages}.`,'Put the main message in text, not only in images.',{words:stats.words,...(Number.isSafeInteger(stats.wordsRequiredByImages)?{wordsNeeded:stats.wordsRequiredByImages}:{})});
     if (alt) add('image-alt','info',6,'Images without descriptive alt text',`${alt} image(s) have empty or missing alternatives.`, 'Describe informative images; decorative images can keep empty alt text.',{images:alt});
     if (stats.hiddenWords || stats.recoloredWords || /[\u034f\u200b\u200c\u2060\ufeff](?:[\u034f\u200b\u200c\u2060\ufeff\s\u00a0]){3}/u.test(visible)) add('hidden-text','warning',16,'Hidden or hard-to-read text','The HTML contains hidden words, very low contrast, tiny type or repeated invisible padding.','Remove hidden or hard-to-read text.');
   }
