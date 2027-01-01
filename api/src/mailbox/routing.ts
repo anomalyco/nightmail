@@ -806,11 +806,17 @@ export function registerRouting(app: App) {
       if (!to?.length) throw fail(422, 'MISSING_RECIPIENTS', 'Supply envelope.to, a raw message with To or Cc addresses, or a messageId.', 'envelope');
       const read = async (tx: DbExecutor) =>
         (await tx.execute<{ p: RoutingInput }>(sql`SELECT mail_route_input(${w},${JSON.stringify(to)}::jsonb,true,${receivingPolicy(c.env.config)}::jsonb) AS p`)).rows[0]!.p;
-      let routing: RoutingInput,
+      const evaluate = async (tx: DbExecutor, routing: RoutingInput) => {
+        const matched = matchRouting(routing, to!, isSpamVerdict(spam), dmarc, received);
+        const { warnForwardSenders } = await import('../webhooks/endpoints.js');
+        await warnForwardSenders(c.env, tx, w, matched.recipients);
+        return matched.recipients;
+      };
+      let recipients: ReturnType<typeof matchRouting>['recipients'],
         version: number;
       if (input.config || input.version !== undefined) {
-        // Apply the candidate routes with the real write path, read the claim input, and roll it all back.
-        ({ routing, version } = await rolledBack(c.env.db, async (tx) => {
+        // Apply the candidate routes with the real write path, read the claim input, match and check senders, and roll it all back.
+        ({ recipients, version } = await rolledBack(c.env.db, async (tx) => {
           await lockMailboxLane(tx, w, 'address');
           const saved = await currentVersion(tx, w),
             routes = await listRoutes(tx, w);
@@ -820,16 +826,14 @@ export function registerRouting(app: App) {
             ? applyEntries(routes,input.config.routes)
             : await historical(tx, w, input.version!);
           await save(tx, c, w, saved, routes, candidate, { lenient: !input.config });
-          return { routing: await read(tx), version: input.version ?? saved };
+          return { recipients: await evaluate(tx, await read(tx)), version: input.version ?? saved };
         }));
       } else {
-        routing = await read(c.env.db);
+        const routing = await read(c.env.db);
         version = routing.version;
+        recipients = await evaluate(c.env.db, routing);
       }
-      const result = matchRouting(routing, to, isSpamVerdict(spam), dmarc, received);
-      const { warnForwardSenders } = await import('../webhooks/endpoints.js');
-      await warnForwardSenders(c.env, c.env.db, w, result.recipients);
-      return c.json({ version, unsaved: !!input.config, verdicts: { spam, dmarc }, message, recipients: result.recipients }, 200);
+      return c.json({ version, unsaved: !!input.config, verdicts: { spam, dmarc }, message, recipients }, 200);
     },
   );
 }

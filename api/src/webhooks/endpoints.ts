@@ -331,7 +331,7 @@ export async function ensureForwardEndpoint(tx: DbExecutor, c: Ctx, w: string, r
   const existing = (await tx.execute<{ id: string; key: string; encrypted_target: string }>(sql`
     SELECT id, key, encrypted_target FROM mailbox_webhooks
     WHERE workspace_id=${w} AND type='forward' AND key IS NOT NULL AND encrypted_target IS NOT NULL AND declined_at IS NULL
-    ORDER BY NOT verified, created_at, id`)).rows;
+    ORDER BY NOT verified, paused, created_at, id`)).rows;
   for (const row of existing) {
     const target = (await decrypt(c.env, row.encrypted_target, targetBinding(w, row.id))).trim().toLowerCase();
     if (target === address) {
@@ -1209,7 +1209,7 @@ function forwardFromName(m: Pick<Received, 'fromName' | 'fromAddress' | 'verdict
  * the copies are made before the send's transaction (resolveAttachments); an upload a failed attempt leaves unused
  * expires with ordinary attachment retention.
  */
-export async function forwardAttachments(runtime: Runtime, w: string, m: Received) {
+export async function forwardAttachments(runtime: Runtime, w: string, m: Received, source: 'forward' | 'relay' = 'forward') {
   const rows = m.attachmentCount ? await runtime.db.select().from(mailAttachments).where(and(eq(mailAttachments.workspaceId, w), eq(mailAttachments.messageId, m.id))).orderBy(mailAttachments.id) : [];
   const mime = rows.length ? await wrapModuleLoad(() => import('../sending/mime.js')) : undefined;
   const storeAttachmentBytes = mime?.storeAttachmentBytes;
@@ -1244,6 +1244,10 @@ export async function forwardAttachments(runtime: Runtime, w: string, m: Receive
           if (metadata.disposition === 'inline' && !checked.inline) {
             metadata.disposition = 'attachment';
             metadata.contentId = undefined;
+          }
+          // An operator turned outbound content rules on for forwards: leave out a file admission would refuse, rather than the whole forward.
+          if (source === 'forward' && (rulesOverride === 'enforce' || rulesOverride === 'standard_only')) {
+            htmlChecks!.hostedAttachment(metadata, content, rulesOverride === 'enforce', false);
           }
         }
         return storeAttachmentBytes!(runtime, { workspaceId: w }, metadata, content);
@@ -1360,8 +1364,9 @@ export type ForwardSenderChoice = {
  *    instead of an unrelated `request_from` or older workspace mailbox — without creating a mailbox row per alias.
  * 3. `request_from`'s mailbox when usable (for recipients on receiving-only, pending-subdomain or built-in domains,
  *    or when no recipient is supplied).
- * 4. The workspace's oldest usable permanent non-inbox sender.
- * 5. Otherwise 422 FORWARD_SENDER_REQUIRED with an actionable message.
+ * 4. Mailbox-less send from forward@ on an own verified sending domain (one that receives, for reply forwarding).
+ * 5. With no such domain, the workspace's oldest usable permanent non-inbox sender.
+ * 6. Otherwise 422 FORWARD_SENDER_REQUIRED with an actionable message.
  */
 export async function resolveForwardSender(
   runtime: Pick<Runtime, 'config'>,
@@ -1370,6 +1375,7 @@ export async function resolveForwardSender(
   recipient: string,
   requestFrom: string | null,
   preloaded?: ForwardDomainState,
+  options?: { replies?: 'setup' | 'deliver' },
 ): Promise<ForwardSenderChoice> {
   const state = preloaded ?? await workspaceForwardDomains(runtime, tx, w);
   const target = recipient.trim().toLowerCase();
@@ -1413,16 +1419,27 @@ export async function resolveForwardSender(
 
   // 4. Mailbox-less send from forward@ on the recipient's own verified domain (when its local part wasn't sendable)
   //    or the workspace's first verified own sending domain, instead of borrowing an unrelated mailbox or failing.
+  //    Reply forwarding needs an address that receives, so it takes a receiving host that can send.
   const fallbackDomains = [
     ...(target && state.isOwnVerified(target) ? [hostPart(target)] : []),
     ...state.ownDomains,
   ];
-  for (const domain of fallbackDomains) {
-    const candidate = `forward@${domain}`;
-    if (ReplyAddress.safeParse(candidate).success && state.isOwnVerified(candidate)) {
-      return { from: candidate, box: null, recipientCanSend };
+  const forwardOn = (domains: string[]): ForwardSenderChoice | undefined => {
+    for (const domain of domains) {
+      const candidate = `forward@${domain}`;
+      if (ReplyAddress.safeParse(candidate).success && state.isOwnVerified(candidate)) return { from: candidate, box: null, recipientCanSend };
     }
+    return undefined;
+  };
+  if (options?.replies) {
+    const hosts = (await tx.execute<{ host: string }>(sql`SELECT DISTINCT lower(coalesce(receiving_host,name)) AS host FROM mailbox_domains WHERE workspace_id=${w} AND status='active' ORDER BY 1`)).rows.map(r => r.host);
+    const receiving = forwardOn([...fallbackDomains.filter(d => hosts.includes(d)), ...hosts]);
+    if (receiving) return receiving;
+    if (options.replies === 'setup' && state.ownDomains.length) throw new ApiError(422, 'FORWARD_SENDER_REQUIRED',
+      'Reply forwarding needs a domain that both sends and receives mail. Turn on receiving for one of your verified domains.', 'from');
   }
+  const forward = forwardOn(fallbackDomains);
+  if (forward) return forward;
 
   // 5. No own verified sending domain: keep the fallback to the workspace's oldest usable permanent sender.
   const senders = await permanentSenders(tx, w, 20, state.builtinStopped ? state.builtin : null);
@@ -1545,7 +1562,7 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
   const token = Buffer.from(await crypto.subtle.sign('HMAC', loop, new TextEncoder().encode(w + ':' + first.id))).toString('base64url');
   const actor = { workspaceId: w, keyId: 'forward:' + endpointId, permissions: ['send' as const], domains: [] };
   const buildForwardDraft = async (db: DbExecutor, m: typeof mailMessages.$inferSelect) => {
-    const chosen = await resolveForwardSender(runtime, db, w, recipient, requestFrom), { box, from: senderAddress } = chosen;
+    let chosen = await resolveForwardSender(runtime, db, w, recipient, requestFrom);
     const relay = (await db.execute<{ on: boolean; own: boolean; taken: boolean }>(sql`SELECT ws.relay_replies_enabled AND h.relay_replies_enabled AND h.relay_replies_status='on' AS on,
         ws.relay_replies_enabled AND EXISTS(SELECT FROM mail_relay_replies r WHERE r.workspace_id=h.workspace_id AND r.message_id=${m.id} AND r.recipient=${address}) AS taken,
         EXISTS(SELECT FROM mailbox_domains d WHERE d.workspace_id=h.workspace_id AND d.status='active' AND lower(coalesce(d.receiving_host,d.name))=split_part(${recipient},'@',2)) AS own
@@ -1555,7 +1572,12 @@ async function sendForward(runtime: Runtime, w: string, endpointId: string, addr
     // What the reply path took from this recipient (a reply, also the one to a setup test), and with replies on any mail of their own, is never forwarded back to them.
     if (relay?.taken || (replies && (m.fromAddress ?? '').toLowerCase() === address)) return null;
     // The address the mail was sent to, when it is one of this workspace's and can still send: a pattern's or a catch-all's has no mailbox of its own.
-    const business = replies && relay!.own && chosen.recipientCanSend && ReplyAddress.safeParse(recipient).success ? recipient.toLowerCase() : senderAddress;
+    const recipientIsBusiness = !!(replies && relay!.own && chosen.recipientCanSend && ReplyAddress.safeParse(recipient).success);
+    if (replies && !recipientIsBusiness && !chosen.box) {
+      chosen = await resolveForwardSender(runtime, db, w, recipient, requestFrom, undefined, { replies: 'deliver' });
+    }
+    const { box, from: senderAddress } = chosen;
+    const business = recipientIsBusiness ? recipient.toLowerCase() : senderAddress;
     const stopUrl = await forwardStopUrl(runtime, endpointId, await linkOrigin(runtime, db, w, replies ? business : senderAddress, 'forward'));
     const sender = forwardFromName(m);
     const replyTo = [...new Set((m.replyTo.length ? m.replyTo.map(a => a.address) : [m.fromAddress ?? '']).map(a => a.toLowerCase()))]

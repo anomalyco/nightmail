@@ -437,7 +437,8 @@ export function forwardedAttachment(filename: string, contentType: string, bytes
   const placeholder = !name || /^attachment(?:-\d+)?$/i.test(name);
   const base = !placeholder ? name : ext === 'ics' ? 'invite' : found && RASTER.has(found) ? 'image' : name || 'attachment';
   return { filename: `${trimTrailingDotsSpaces(base.slice(0, 199 - ext.length)) || 'attachment'}.${ext}`, contentType: outType, inline: checked.inline };
-}/** Bytes with a markup tag anywhere: '<' then a letter, '/', '!' or '?'. */
+}
+/** Bytes with a markup tag anywhere: '<' then a letter, '/', '!' or '?'. */
 function tagged(bytes: Uint8Array) {
   for (let i = bytes.indexOf(0x3c); i >= 0 && i < bytes.length - 1; i = bytes.indexOf(0x3c, i + 1)) {
     const next = bytes[i + 1]! | 0x20;

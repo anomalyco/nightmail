@@ -43,9 +43,26 @@ export const displayText = (s: string) => s.replace(INVISIBLE, (ch, i, whole: st
 function normalizedCss(value:string){
   return value.replace(/\/\*[\s\S]*?(?:\*\/|$)/g,'').replace(/\\([0-9a-f]{1,6})\s?|\\([^\r\n])/gi,(_,h,c)=>h?String.fromCodePoint(Math.min(0x10ffff,parseInt(h,16))):c).toLowerCase();
 }
-const HIDING_DECL = /(?:^|[;{])\s*(?:display\s*:\s*none\b|visibility\s*:\s*(?:hidden|collapse)\b|color\s*:\s*transparent\b|clip\s*:\s*(?!auto\b)\S|clip-path\s*:\s*(?!none\b)\S|(?:text-indent|left|right|top|bottom|margin(?:-left|-right|-top|-bottom)?)\s*:\s*-\d{3,}|(?:max-)?(?:width|height)\s*:\s*0(?:\.0+)?(?:[a-z%]+)?\s*(?:;|!|$))/;
+const HIDING_DECL = /^(?:display\s*:\s*none\b|visibility\s*:\s*(?:hidden|collapse)\b|color\s*:\s*transparent\b|clip\s*:\s*(?!auto\b)\S|clip-path\s*:\s*(?!none\b)\S|(?:text-indent|left|right|top|bottom|margin(?:-left|-right|-top|-bottom)?)\s*:\s*-\d{3,}|(?:max-)?(?:width|height)\s*:\s*0(?:\.0+)?(?:[a-z%]+)?\s*(?:!|$))/;
+const CSS_NUMBER = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d{1,3})?)\s*([a-z%]*)$/;
+function parseCssNumber(raw: string): [number, string] | undefined {
+  const compact = raw.length > 64 ? raw.replace(/^0+(?=\d)/, '').replace(/(\.\d{1,16})\d+/, '$1') : raw;
+  if (compact.length > 64) return undefined;
+  const m = CSS_NUMBER.exec(compact);
+  return m ? [Number(m[1]), m[2]!] : undefined;
+}
 const cssColor = (value: string | undefined) => value?.trim().toLowerCase().replace(/\s+/g, '').replace(/^(?:white|#fff|#ffffffff|rgb\(255,255,255\)|rgba\(255,255,255,1(?:\.0+)?\))$/, '#ffffff') || undefined;
-const cssValue = (css: string, property: string) => css ? new RegExp('(?:^|[;{])\\s*' + property + '\\s*:\\s*([^;!}]+)').exec(css)?.[1] : undefined;
+function cssValue(css: string, property: string) {
+  if (!css) return undefined;
+  for (const decl of css.split(/[;{}]/)) {
+    const colon = decl.indexOf(':');
+    if (colon === -1 || decl.slice(0, colon).trim() !== property) continue;
+    const rest = decl.slice(colon + 1), bang = rest.indexOf('!');
+    const val = bang === -1 ? rest : rest.slice(0, bang);
+    if (val) return val;
+  }
+  return undefined;
+}
 /** The background an element paints, or undefined when its parent's shows through. */
 function backgroundOf(css: string, attr?: string) {
   const bg = cssColor(cssValue(css, 'background-color') ?? cssValue(css, 'background')) ?? cssColor(attr);
@@ -54,27 +71,82 @@ function backgroundOf(css: string, attr?: string) {
 const ABSOLUTE_FONT_SIZE = /^(?:xx-small|x-small|small|medium|large|x-large|xx-large|xxx-large|initial)$/;
 function hidesCss(css: string) {
   if (!css) return false;
-  if (HIDING_DECL.test(css)) return true;
-  for (const m of css.matchAll(/(?:^|[;{])\s*opacity\s*:\s*(\d*\.?\d+)\s*([a-z%]*)/g)) {
-    if (Number(m[1]) < (m[2] === '%' ? 10 : 0.1)) return true;
+  for (const decl of css.split(/[;{}]/)) {
+    const colon = decl.indexOf(':');
+    if (colon === -1) continue;
+    if (HIDING_DECL.test(decl.trim())) return true;
+    if (decl.slice(0, colon).trim() === 'opacity') {
+      const rest = decl.slice(colon + 1), bang = rest.indexOf('!');
+      const parsed = parseCssNumber((bang === -1 ? rest : rest.slice(0, bang)).trim());
+      if (parsed && parsed[0] < (parsed[1] === '%' ? 10 : 0.1)) return true;
+    }
   }
   const fg = cssColor(cssValue(css, 'color'));
   return !!fg && fg === backgroundOf(css);
 }
+const RELATIVE_FONT_SIZE = /^(?:inherit|unset|revert|revert-layer|smaller|larger|math)$/;
 /** Whether text at this element is zero/sub-2px sized, letting descendants with an explicit non-relative size show. */
 function fontSizeState(css: string, inherited: boolean): boolean {
-  let raw: string | undefined;
-  for (const m of css.matchAll(/(?:^|[;{])\s*font-size\s*:\s*([^;!}]+)/g)) raw = m[1]!.trim();
-  if (!raw) return inherited;
-  if (ABSOLUTE_FONT_SIZE.test(raw)) return false;
-  const m = /^(\d*\.?\d+)\s*([a-z%]*)$/.exec(raw);
-  if (!m) return inherited;
-  const n = Number(m[1]), unit = m[2]!;
+  if (!css) return inherited;
+  let state = inherited, important = false;
+  for (const decl of css.split(/[;{}]/)) {
+    const colon = decl.indexOf(':');
+    if (colon === -1 || decl.slice(0, colon).trim() !== 'font-size') continue;
+    const rest = decl.slice(colon + 1), bang = rest.indexOf('!');
+    const isImportant = bang !== -1 && rest.slice(bang + 1).trim() === 'important';
+    if ((bang !== -1 && !isImportant) || (important && !isImportant)) continue;
+    const val = (bang === -1 ? rest : rest.slice(0, bang)).trim();
+    const next = fontSizeOf(val, inherited);
+    if (next === undefined) continue;
+    state = next; important = isImportant;
+  }
+  return state;
+}
+/** Whether a font-size value hides text, or undefined when a browser would ignore the value. */
+function fontSizeOf(val: string, inherited: boolean): boolean | undefined {
+  if (ABSOLUTE_FONT_SIZE.test(val)) return false;
+  if (RELATIVE_FONT_SIZE.test(val) || /^(?:calc|clamp|min|max|var)\(/.test(val)) return inherited;
+  const parsed = parseCssNumber(val);
+  if (!parsed) return undefined;
+  const [n, unit] = parsed;
+  if (n < 0) return undefined;
   if (n === 0) return true;
+  if (!unit) return undefined;
   if (unit === 'em' || unit === '%' || unit === 'ex' || unit === 'ch') return inherited;
   if (unit === 'px') return n < 2;
   if (unit === 'pt') return n < 1.5;
   if (unit === 'rem') return n < 0.125;
+  return false;
+}
+/** Linear scan for a `bgcolor` or `background` attribute or style on a `<body>` or `<html>` start tag. */
+function hasPageBackground(html: string): boolean {
+  let i = 0;
+  while (i < html.length) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) return false;
+    if (html.startsWith('<!--', lt)) {
+      const end = html.indexOf('-->', lt + 4);
+      if (end === -1) return false;
+      i = end + 3;
+      continue;
+    }
+    if (!/[a-z]/i.test(html[lt + 1] ?? '')) { i = lt + 1; continue; }
+    // The tag ends at the first '>' outside a quoted attribute value.
+    let j = lt + 1, quote = '', prev = '';
+    for (; j < html.length; j++) {
+      const ch = html[j]!;
+      if (quote) { if (ch === quote) quote = ''; continue; }
+      if (ch === '>') break;
+      if ((ch === '"' || ch === "'") && prev === '=') quote = ch;
+      if (ch > ' ') prev = ch;
+    }
+    const tag = html.slice(lt + 1, Math.min(j, lt + 6)).toLowerCase();
+    if ((tag.startsWith('body') || tag.startsWith('html')) && (tag.length === 4 || !/[a-z0-9_-]/.test(tag[4]!))) {
+      const attrs = html.slice(lt + 5, j).toLowerCase();
+      if (attrs.includes('bgcolor') || attrs.includes('background')) return true;
+    }
+    i = j + 1;
+  }
   return false;
 }
 /** Simple top-level class/id rules in `<style>` blocks that explicitly hide content or shrink it to zero. Never fetches CSS. */
@@ -137,7 +209,7 @@ export function visibleMail(text: string | null, html: string | null, extract = 
   // elements matched by explicit hiding rules rather than every element with a class or id.
   const hasStylesheet=!!html && /<(?:style|link)\b/i.test(html);if(hasStylesheet)hiddenContent=true;
   // The page behind the text: white, unless a stylesheet or the <body> (which a fragment drops) may paint it.
-  const page = hasStylesheet || /<(?:body|html)\b[^>]*(?:bgcolor|background)/i.test(html ?? '') ? undefined : '#ffffff';
+  const page = hasStylesheet || (!!fragment && !!html && hasPageBackground(html)) ? undefined : '#ffffff';
   function walk(n: DefaultTreeAdapterMap['childNode'], tinyFont: boolean, behind: string | undefined): string {
     if (n.nodeName === '#text' && 'value' in n) {
       if (tinyFont) { if (n.value.trim()) hiddenContent = true; return ''; }

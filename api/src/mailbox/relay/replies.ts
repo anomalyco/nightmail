@@ -243,7 +243,7 @@ export function noticeText(reason: string, recipient: string, business: string) 
  */
 async function noteSender(runtime: Runtime, tx: DbExecutor, w: string, business: string, requestFrom: string | null) {
   const { resolveForwardSender } = await import('../../webhooks/endpoints.js'), { automatedFromName, sendFromDomain, sendFromMailbox } = await import('../send.js'), { renderNotice } = await import('../../auth/customer-notices.js');
-  const { box, from } = await resolveForwardSender(runtime, tx, w, business, requestFrom);
+  const { box, from } = await resolveForwardSender(runtime, tx, w, business, requestFrom, undefined, { replies: 'deliver' });
   const send = (msg: Omit<Parameters<typeof sendFromMailbox>[2], 'mailbox'>) =>
     box ? sendFromMailbox(runtime, tx, { ...msg, mailbox: box }) : sendFromDomain(runtime, tx, msg);
   return { box, from, fromName: await automatedFromName(tx, w, box ?? { address: from, displayName: null }, from), renderNotice, send };
@@ -400,7 +400,7 @@ export const relayReplyJob: JobHandler = async (runtime, payload, job) => {
   }
   const copy = reply.copy_id ? (await db.execute<Copy>(sql`SELECT copy_id,endpoint_id,recipient,business_address,snapshot,thread_id,is_setup_test,expires_at<=now() AS expired FROM mail_forward_copies WHERE workspace_id=${w} AND copy_id=${reply.copy_id}`)).rows[0] ?? null : null;
   const business = copy?.business_address ?? m?.envelopeTo.find(a => ADDRESS.test(a)) ?? '';
-  const files = reply.decision === 'relay' && m ? await (await import('../../webhooks/endpoints.js')).forwardAttachments(runtime, w, m) : { files: [], left: [] };
+  const files = reply.decision === 'relay' && m ? await (await import('../../webhooks/endpoints.js')).forwardAttachments(runtime, w, m, 'relay') : { files: [], left: [] };
   const act = (work: (tx: DbExecutor, forward: Forward | null) => Promise<{ outcome: string; emailId?: string | null }>) => db.transaction(async tx => {
     // One reply, one action: the same reply in another receipt waits here and then sees this one's outcome.
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${w + ':' + reply.reply_key}, 62917))`);
