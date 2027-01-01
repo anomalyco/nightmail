@@ -540,6 +540,7 @@ async function main() {
     if (url.includes('/v1/campaigns')) return 290;
     if (url.includes('/v1/inbound/domains')) return 240;
     if (url.includes('/v1/agent-tokens')) return 310;
+    if (url.includes('/v1/connection')) return 340;
     return 120;
   };
 
@@ -688,7 +689,7 @@ async function main() {
 
     // Throttled out-of-order CLS pass on core routes
     if (bloodProxy) bloodProxy.setDelay(true);
-    for (const name of ['Overview', 'Logs', 'Domains', 'API keys', 'SMTP & IMAP']) {
+    for (const name of ['Overview', 'Logs', 'Domains', 'API keys', 'SMTP & IMAP', 'Settings sending']) {
       const r = routes.find(x => x.name === name);
       if (!r) continue;
       const m = await measureRoute({
