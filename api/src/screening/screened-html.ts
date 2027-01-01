@@ -11,8 +11,9 @@
 // 300 characters of plain text, which is screened like the rest. Text the markup would draw without screened words
 // (list markers with letters or chosen numbers, list items without text) is left out, images count by their declared
 // size against the words beside them, and the bidi controls, directions and layout properties that reorder what a
-// client draws are removed from every textual field and element. Senders off probation keep their markup; the image rule
-// and the picture checks on attachments (hostedCopy, shownAttachment) apply to them too, as the screen reads no picture.
+// client draws are removed from every textual field and element. Senders off content probation keep their markup and are
+// not refused for CONTENT_IMAGE_ONLY; size/style budgets, the SVG-in-CSS ban and attachment picture checks still apply
+// (hostedCopy, assertKeptHtml, shownAttachment).
 import { defaultTreeAdapter, html as spec, serializeOuter, type DefaultTreeAdapterMap } from 'parse5';
 import { boundedHtmlFragment } from '../sending/bounded-html.js';
 import { blockedExtension, trimTrailingDotsSpaces } from '../sending/outbound-content.js';
@@ -60,7 +61,8 @@ function imageOnly(words: number, imageArea: number, images = 0, unsizedImages =
     ? `This message has ${has} beside its images, which are too large for any amount of text. Use smaller images.`
     : `This message has ${has} beside its images and needs at least ${needed} while on probation. Add body text or use smaller images.${unsized}`);
   error.details = [{ words, wordsNeeded: needed ?? null }];
-  error.imageCheck = { words, wordsNeeded: needed ?? null, images, unsizedImages, imageArea: Number.isFinite(imageArea) ? Math.round(imageArea) : null };
+  const rounded = Math.round(imageArea);
+  error.imageCheck = { words, wordsNeeded: needed ?? null, images, unsizedImages, imageArea: Number.isSafeInteger(rounded) ? rounded : null };
   return error;
 }
 
@@ -1142,7 +1144,7 @@ export function probationCopy<T extends { subject: string; text?: string; fromNa
   return copy.html ? { ...copy, html: screenedHtml(copy.html, copy.previewText) } : copy;
 }
 /**
- * The image rule for a message delivered as written (a sender off probation): the words the light desktop reading
+ * Kept-markup image-ratio check (retained for unit tests; hostedCopy uses assertKeptHtml): the words the light desktop reading
  * shows, against every picture the markup can draw in some client, which the probation copy would have left out:
  * images however hidden or dropped, inside conditional comments and inline SVG, backgrounds, and images style sheets draw.
  */

@@ -539,9 +539,36 @@ pub enum Details {
     Recipients(Vec<Recipient>),
     /// CONTENT_TOO_LARGE_TO_SCREEN's entry (screening/classifier.ts refused), keys in TypeScript's order.
     ScreenLimit(Vec<ScreenLimit>),
+    /// CONTENT_IMAGE_ONLY's entry: serializes only `words` and `wordsNeeded` in `error.details`, while
+    /// carrying the remaining numeric counts for the request log line without growing `Failure`.
+    ImageOnly([ImageCheckCounts; 1]),
     /// Dynamic `required.scope` override (not serialized as `error.details`); keeps `Failure` under 128 bytes.
     #[serde(skip)]
     RequiredScope(String),
+}
+
+/// Numeric counts from a `CONTENT_IMAGE_ONLY` refusal (api/src/core/types.ts `ImageCheckCounts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ImageCheckCounts {
+    pub words: usize,
+    #[serde(rename = "wordsNeeded")]
+    pub words_needed: Option<u64>,
+    #[serde(skip_serializing)]
+    pub images: usize,
+    #[serde(skip_serializing)]
+    pub unsized_images: usize,
+    #[serde(skip_serializing)]
+    pub image_area: Option<u64>,
+}
+
+impl Failure {
+    /// Numeric counts from a `CONTENT_IMAGE_ONLY` refusal, for the request line only.
+    pub fn image_check(&self) -> Option<ImageCheckCounts> {
+        match self.details.as_deref() {
+            Some(Details::ImageOnly([counts])) => Some(*counts),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

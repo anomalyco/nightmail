@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use regex::Regex;
-use serde_json::json;
 use unicode_normalization::UnicodeNormalization;
 use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 use url::Url;
@@ -4150,7 +4149,9 @@ pub(crate) enum HtmlScreenError {
     ImageOnly {
         words: usize,
         words_needed: Option<u64>,
+        images: usize,
         unsized_images: usize,
+        image_area: Option<u64>,
     },
     /// `422 ATTACHMENT_TYPE_UNSCREENABLE`: `data:image/svg` URL inside a `<style>` or `style` attr.
     SvgDataStyle,
@@ -4168,7 +4169,9 @@ impl HtmlScreenError {
             Self::ImageOnly {
                 words,
                 words_needed,
+                images,
                 unsized_images,
+                image_area,
             } => {
                 let has = match words {
                     0 => String::from("no words"),
@@ -4197,10 +4200,15 @@ impl HtmlScreenError {
                     "CONTENT_IMAGE_ONLY",
                     message,
                 );
-                f.details = Some(Box::new(Details::Json(json!([{
-                    "words": words,
-                    "wordsNeeded": words_needed,
-                }]))));
+                f.details = Some(Box::new(Details::ImageOnly([
+                    crate::respond::ImageCheckCounts {
+                        words,
+                        words_needed,
+                        images,
+                        unsized_images,
+                        image_area,
+                    },
+                ])));
                 f
             }
             Self::SvgDataStyle => Failure::known(
@@ -5871,6 +5879,7 @@ fn pass_document(
     let mut sizing_steps = 0usize;
     let mut seen_text = false;
     let mut words = 0usize;
+    let mut images = 0usize;
     let mut unsized_images = 0usize;
     let mut image_area = if kept {
         sheet_image_area(&sheets).map_err(|()| screen_limit_err())?
@@ -6346,6 +6355,7 @@ fn pass_document(
                     } else {
                         image_area += area;
                     }
+                    images += 1;
                 }
 
                 if !kept {
@@ -6402,10 +6412,15 @@ fn pass_document(
         };
     }
     if too_few_words(image_area, words) {
+        let rounded = js_round(image_area);
+        let safe_area = (rounded.is_finite() && (0.0..=9_007_199_254_740_991.0).contains(&rounded))
+            .then_some(rounded as u64);
         return Err(HtmlScreenError::ImageOnly {
             words,
             words_needed: words_needed(image_area),
+            images,
             unsized_images,
+            image_area: safe_area,
         });
     }
     if kept {
@@ -6776,7 +6791,9 @@ mod tests {
             Err(HtmlScreenError::ImageOnly {
                 words: 1,
                 words_needed: None,
+                images: 1,
                 unsized_images: 0,
+                image_area: None,
             })
         );
     }
@@ -6799,7 +6816,9 @@ mod tests {
             Err(HtmlScreenError::ImageOnly {
                 words: 1,
                 words_needed: None,
+                images: 1,
                 unsized_images: 0,
+                image_area: None,
             })
         );
         assert_eq!(
@@ -6807,7 +6826,9 @@ mod tests {
             Err(HtmlScreenError::ImageOnly {
                 words: 1,
                 words_needed: None,
+                images: 1,
                 unsized_images: 0,
+                image_area: None,
             })
         );
     }
@@ -7002,6 +7023,16 @@ mod tests {
             unsized_err
                 .body(&req_id)
                 .contains("1 image has no declared width or height and counts as 600x400.")
+        );
+        assert_eq!(
+            unsized_err.image_check(),
+            Some(crate::respond::ImageCheckCounts {
+                words: 1,
+                words_needed: Some(28),
+                images: 1,
+                unsized_images: 1,
+                image_area: Some(240_000),
+            })
         );
     }
 

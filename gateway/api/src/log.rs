@@ -114,6 +114,18 @@ impl RequestLine<'_> {
             if let Some(code) = &failure.database_code {
                 fields.push(("databaseCode", code.as_str().into()));
             }
+            if let Some(ic) = failure.image_check() {
+                fields.push((
+                    "imageCheck",
+                    json!({
+                        "words": ic.words,
+                        "wordsNeeded": ic.words_needed,
+                        "images": ic.images,
+                        "unsizedImages": ic.unsized_images,
+                        "imageArea": ic.image_area,
+                    }),
+                ));
+            }
         }
         if let Some(workspace) = self.workspace {
             fields.push(("workspace", workspace.into()));
