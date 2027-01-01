@@ -8,7 +8,7 @@ import type { Runtime, DbExecutor } from '../core/types.js';
 import { type EmailSnapshot, type CampaignDraft, type ReviewedRecipient, attachments, type EmailStatus } from '../db/sending.js';
 import { checkedDispatchAttachments, originAllowed, approvedOriginUser, statusForEvent, rank, publicEventType, queueSimulatedFeedback } from './events.js';
 import { resolveHostedContentPolicy, sharedFormatRefusal, isAuditedSkipVerdict, hasUsableScreenVerdict, screenSourceOf, verifiedAttachment, sizeCheck, inlineMessage } from './mime.js';
-import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
+import { controlRows, dispatchDivertedWorkspaces, loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
 import { materializeCampaignEmail } from '../campaigns/materialize.js';
 import { recipientIneligibleReasonSql } from './front-door.js';
 import { type TenantState, pauseCampaign, terminalColumns, terminalEvents, finishCampaigns, reopenQueuedCampaigns, operationWebhookFanoutCtes, simulatedFeedbackCtes } from '../core/states.js';
@@ -57,19 +57,86 @@ const rustConnectionSupportedSql = (connAlias: string, tagPrefix: string): SQL =
 export function rustDispatchResidualSql(emailAlias = 'e', connAlias = 'pc', tagPrefix: string = TAG_PREFIX): SQL {
   return sql`NOT coalesce((${sql.raw(rustRowSupportedSql(emailAlias))} AND ${rustConnectionSupportedSql(connAlias, tagPrefix)}), false)`;
 }
+type DispatchFlow = 'run' | 'transactional_only' | 'hold';
+type DispatchFlowFilter = { holdAll: true } | { holdAll: false; global: DispatchFlow; held: string[]; running: string[]; txOnly: string[] };
+
+/** Effective `dispatch.flow` across workspaces (workspace overrides global; newest row wins). Null when unrestricted. */
+function resolveDispatchFlow(runtime: Runtime): DispatchFlowFilter | null {
+  const rows = controlRows(runtime, 'dispatch.flow');
+  if (!rows.length) return null;
+  let global: DispatchFlow | undefined;
+  const byWorkspace = new Map<string, DispatchFlow>();
+  for (const row of rows) {
+    if (row.source) continue;
+    if (row.workspaceId) {
+      if (!byWorkspace.has(row.workspaceId)) byWorkspace.set(row.workspaceId, row.value);
+    } else if (global === undefined) {
+      global = row.value;
+    }
+  }
+  const base: DispatchFlow = global ?? 'run';
+  const held: string[] = [], running: string[] = [], txOnly: string[] = [];
+  for (const [wid, value] of byWorkspace) {
+    if (value === base) continue;
+    if (value === 'hold') held.push(wid);
+    else if (value === 'run') running.push(wid);
+    else txOnly.push(wid);
+  }
+  if (base === 'run' && !held.length && !txOnly.length) return null;
+  if (base === 'hold' && !running.length && !txOnly.length) return { holdAll: true };
+  return { holdAll: false, global: base, held, running, txOnly };
+}
+
+/** SQL predicate (with leading space) excluding rows held by `dispatch.flow` during owner discovery. */
+function dispatchFlowRowSql(flow: Exclude<DispatchFlowFilter, { holdAll: true }>, alias: SQL, wid: SQL): SQL {
+  const parts: SQL[] = [];
+  if (flow.global === 'hold') {
+    const allowed = [...flow.running, ...flow.txOnly];
+    parts.push(sql`${wid} = ANY(${sql.param(allowed)}::text[])`);
+    if (flow.txOnly.length) {
+      parts.push(flow.running.length
+        ? sql`(NOT (${wid} = ANY(${sql.param(flow.txOnly)}::text[])) OR NOT ${heldStream(alias)})`
+        : sql`NOT ${heldStream(alias)}`);
+    }
+  } else {
+    if (flow.held.length) parts.push(sql`NOT (${wid} = ANY(${sql.param(flow.held)}::text[]))`);
+    if (flow.global === 'transactional_only') {
+      parts.push(flow.running.length
+        ? sql`(${wid} = ANY(${sql.param(flow.running)}::text[]) OR NOT ${heldStream(alias)})`
+        : sql`NOT ${heldStream(alias)}`);
+    } else if (flow.txOnly.length) {
+      parts.push(sql`(NOT (${wid} = ANY(${sql.param(flow.txOnly)}::text[])) OR NOT ${heldStream(alias)})`);
+    }
+  }
+  return sql` AND ${sql.join(parts, sql` AND `)}`;
+}
+
+function dispatchFlowMarketingHeldSql(flow: Exclude<DispatchFlowFilter, { holdAll: true }> | null): SQL {
+  const base = sql`hosted_marketing_held(q.workspace_id)`;
+  if (!flow) return base;
+  if (flow.global === 'transactional_only') {
+    return flow.running.length ? sql`(${base} OR NOT (q.workspace_id = ANY(${sql.param(flow.running)}::text[])))` : sql`true`;
+  }
+  return flow.txOnly.length ? sql`(${base} OR q.workspace_id = ANY(${sql.param(flow.txOnly)}::text[]))` : base;
+}
 export async function leaseDue(runtime: Runtime, transport: DispatchTransport | (() => Promise<DispatchTransport>), region: string, limit: number, gate:GateState, deferred: DeferredStream[], runClients: Map<string, SESv2Client>, accountId?: string, priorityOnly = false, readQuota = false, allowance?: Allowance, residualOnly = false): Promise<Leased[]> {
   const queued = sql`region = ${region} AND status = 'queued' AND screened`;
   const available = sql`(lease_until IS NULL OR lease_until < statement_timestamp())`;
   const transactional = sql`(e.snapshot->>'kind' = 'transactional')`;
   const priority = sql`ORDER BY ${transactional} DESC, created_at, id`;
   const mx=runtime.config.multiTenant, liveMx=mx && !isSimulatedSes(runtime);
+  if (liveMx) await loadRuntimeOverrides(runtime);
+  const flow = mx ? resolveDispatchFlow(runtime) : null;
+  if (flow?.holdAll) { gate.ownerCursor = undefined; return []; }
+  const flowRow = flow ? dispatchFlowRowSql(flow, sql`sending_emails`, sql`sending_emails.workspace_id`) : sql``;
   const filterResidual = residualOnly && liveMx;
-  const residualRow = filterResidual ? sql`NOT coalesce(${sql.raw(rustRowSupportedSql('sending_emails'))}, false)` : sql``;
+  const diverted = filterResidual ? dispatchDivertedWorkspaces(runtime) : [];
+  const residualRow = filterResidual ? sql`(NOT coalesce(${sql.raw(rustRowSupportedSql('sending_emails'))}, false) OR sending_emails.snapshot->'workerDispatch' = 'true'::jsonb)` : sql``;
   const notDeleting = (wid: SQL) => mx ? sql`AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = ${wid})` : sql``;
   const rustUnsupportedWsCte = filterResidual
     ? sql`rust_unsupported_ws AS MATERIALIZED (SELECT DISTINCT pc.workspace_id FROM ${sendingConnections(runtime)} pc WHERE pc.region = ${region} AND pc.aws_account_id = ${accountId} AND pc.paused_at IS NULL ${notDeleting(sql`pc.workspace_id`)} AND NOT coalesce(${rustConnectionSupportedSql('pc', TAG_PREFIX)}, false)), `
     : sql``;
-  const residualExists = filterResidual ? sql`(${residualRow} OR sending_emails.workspace_id IN (SELECT workspace_id FROM rust_unsupported_ws))` : sql``;
+  const residualExists = filterResidual ? sql`(${residualRow} OR sending_emails.workspace_id IN (SELECT workspace_id FROM rust_unsupported_ws)${diverted.length ? sql` OR sending_emails.workspace_id = ANY(${sql.param(diverted)}::text[])` : sql``})` : sql``;
   const cost=sql`jsonb_array_length(e.to_addresses||e.cc_addresses||e.bcc_addresses)`;
   const domain=sql`lower(split_part(e.from_address,'@',2))`;
   const tick=sql`date_trunc('minute',statement_timestamp())`;
@@ -82,7 +149,7 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport | 
     ${deferred.length ? sql`AND ${transactional} BETWEEN (o.workspace_id=ANY(${sql.param(deferred.filter(d=>d.stream==='marketing').map(d=>d.workspace_id))}::text[])) AND NOT (o.workspace_id=ANY(${sql.param(deferred.filter(d=>d.stream==='transactional').map(d=>d.workspace_id))}::text[]))` : sql``}
     -- A paused child sender's queued mail waits for it to be resumed: never a candidate here, so never locked.
     AND ${senderSends(sql`e`)}
-    ${filterResidual ? sql`AND NOT coalesce((${sql.raw(rustRowSupportedSql('e'))} AND o.rust_conn_supported), false)` : sql``}`;
+    ${filterResidual ? sql`AND (NOT coalesce((${sql.raw(rustRowSupportedSql('e'))} AND o.rust_conn_supported), false) OR e.snapshot->'workerDispatch' = 'true'::jsonb${diverted.length ? sql` OR o.workspace_id = ANY(${sql.param(diverted)}::text[])` : sql``})` : sql``}`;
   // Look up each due stream separately: the immediate ordered index contains no future mail,
   // and the scheduled index can stop at this statement's cutoff. Merge only bounded pages.
   const page = (size: SQL, lock = false, exclude = sql``) => {
@@ -102,14 +169,14 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport | 
       -- This window is the region's oldest transactional rows, so a paused sender's or pending-deletion
       -- workspace's backlog at its head would hide every other workspace's transactional mail from a priority-only run.
       AND ${senderSends(sql`sending_emails`)}
-      ${notDeleting(sql`sending_emails.workspace_id`)}
+      ${notDeleting(sql`sending_emails.workspace_id`)}${flowRow}
       ${filterResidual ? sql`AND ${residualExists}` : sql`` }
     ORDER BY created_at, id LIMIT ${limit}
   ) t`;
   const seekResidual = filterResidual ? sql`AND ${available} AND ${residualExists}` : sql``;
   const seek=(after:SQL)=>sql`SELECT workspace_id FROM (
-    (SELECT workspace_id FROM sending_emails WHERE ${queued} AND scheduled_at IS NULL AND workspace_id>${after} ${notDeleting(sql`sending_emails.workspace_id`)} ${seekResidual} ORDER BY workspace_id LIMIT 1) UNION ALL
-    (SELECT workspace_id FROM sending_emails WHERE ${queued} AND scheduled_at<=statement_timestamp() AND workspace_id>${after} ${notDeleting(sql`sending_emails.workspace_id`)} ${seekResidual} ORDER BY workspace_id LIMIT 1)
+    (SELECT workspace_id FROM sending_emails WHERE ${queued} AND scheduled_at IS NULL AND workspace_id>${after} ${notDeleting(sql`sending_emails.workspace_id`)}${flowRow} ${seekResidual} ORDER BY workspace_id LIMIT 1) UNION ALL
+    (SELECT workspace_id FROM sending_emails WHERE ${queued} AND scheduled_at<=statement_timestamp() AND workspace_id>${after} ${notDeleting(sql`sending_emails.workspace_id`)}${flowRow} ${seekResidual} ORDER BY workspace_id LIMIT 1)
     ) heads ORDER BY workspace_id LIMIT 1`;
   const queuedOwners = priorityOnly ? sql`SELECT NULL::text AS workspace_id, 0 AS step WHERE false` : sql`SELECT n.workspace_id,1 FROM (${seek(sql`${gate.ownerCursor??''}`)}) n
       UNION ALL SELECT n.workspace_id,o.step+1 FROM queued_owners o CROSS JOIN LATERAL (${seek(sql`o.workspace_id`)}) n WHERE o.step<${limit}`;
@@ -117,7 +184,7 @@ export async function leaseDue(runtime: Runtime, transport: DispatchTransport | 
   const txUnheld = sql`(NOT ${heldStream(sql`e`)})`;
   // Transactional has buckets of its own only where marketing paces at the full pool rate (owners.split_tx, migration 457).
   const split = sql`(o.split_tx AND ${txUnheld})`;
-  const ownersSql = mx ? sql`SELECT q.workspace_id,hosted_marketing_held(q.workspace_id) AS marketing_held,${liveMx?sql`(pc.kind='shared' AND NOT w.exempt_hosted_quotas)`:sql`false`} AS customer ${liveMx?sql`,p.cap,p.tx_cap,coalesce(p.pool_paced AND g.key IS NULL,false) AS split_tx,p.cap-coalesce(bm.used,0) AS mkt_remaining,p.tx_cap-coalesce(bt.used,0) AS tx_remaining,g.cap-g.used AS growth_left,pc.kind='shared' AS required_screen,
+  const ownersSql = mx ? sql`SELECT q.workspace_id,${dispatchFlowMarketingHeldSql(flow)} AS marketing_held,${liveMx?sql`(pc.kind='shared' AND NOT w.exempt_hosted_quotas)`:sql`false`} AS customer ${liveMx?sql`,p.cap,p.tx_cap,coalesce(p.pool_paced AND g.key IS NULL,false) AS split_tx,p.cap-coalesce(bm.used,0) AS mkt_remaining,p.tx_cap-coalesce(bt.used,0) AS tx_remaining,g.cap-g.used AS growth_left,pc.kind='shared' AS required_screen,
     (${!!runtime.config.trustedPool} AND pc.pool_tier='trusted' AND NOT pc.legacy_names) AS trusted${filterResidual ? sql`,${rustConnectionSupportedSql('pc', TAG_PREFIX)} AS rust_conn_supported` : sql``}`:sql``}
     FROM all_owners q JOIN ${sendingConnections(runtime)} pc USING(workspace_id)
     ${liveMx?sql`LEFT JOIN workspaces w ON w.id=q.workspace_id
@@ -275,10 +342,11 @@ export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachm
   if (mail.simulated && !isSimulatedSes(runtime)) throw new ApiError(409, 'SES_MODE_CHANGED', 'This message was queued for simulated delivery. Submit it again to send through SES.');
   if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime);
   const source = mail.campaignId ? 'campaign' : screenSourceOf(mail.actorKeyId, mail.snapshot);
+  const overrides = screenPolicyOverrides(runtime, mail.workspaceId, source);
   const policy = resolveHostedContentPolicy(runtime.config, {
     source, shared: !!leased.owner.tenantName, poolTier: leased.owner.poolTier, legacyNames: leased.owner.legacyNames,
     from: mail.from, probation: !!leased.owner.probation, simulated: isSimulatedSes(runtime), kind: mail.snapshot.kind, screen: mail.snapshot.screen,
-  }, screenPolicyOverrides(runtime, mail.workspaceId, source));
+  }, overrides);
   // Mail queued before screen-at-accept (migration 459), or by an older isolate during the rollout, has no verdict. It never
   // goes out unscreened: it leaves the mail room's queue (screened = false) for the screen sweep.
   if (policy.screened) {
@@ -288,10 +356,30 @@ export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachm
       const review = leased.review, progress = review?.screen;
       const probation = policy.rules === 'probation';
       const verified = progress?.verified, template = progress?.template;
-      const judged = verified?.probation === probation && template?.threshold !== undefined && template.spam < template.threshold &&
+      const flagOnly = overrides.classifierMode === 'flag';
+      const htmlRewriteOff = probation && overrides.htmlRewrite === 'off';
+      const truncated = overrides.screenBudget === 'truncate';
+      const baseThreshold = runtime.config.screen?.jevf.threshold;
+      const templateThreshold = overrides.threshold ?? baseThreshold ?? template?.threshold;
+      const recordedCutoff = verified?.threshold ?? baseThreshold ?? template?.threshold;
+      const verifiedCutoffOk = flagOnly || (!verified?.flagged && (templateThreshold === undefined || (
+        verified?.maxSpam !== undefined ? verified.maxSpam < templateThreshold : recordedCutoff === undefined || templateThreshold >= recordedCutoff
+      )));
+      const judged = verified?.probation === probation &&
+        Boolean(verified.htmlRewriteOff) === htmlRewriteOff &&
+        (!verified.truncated || truncated) &&
+        verifiedCutoffOk &&
+        template?.threshold !== undefined &&
+        (flagOnly || template.spam < templateThreshold!) &&
         progress && progress.contentHash === review?.reviewHash && mail.reviewOrdinal !== null &&
         mail.reviewOrdinal > verified.after && mail.reviewOrdinal <= progress.screenedThrough;
-      if (!judged && !isAuditedSkipVerdict(verdict) && !(verdict?.status === 'passed' && verdict.campaignCopy && (verdict.rules === 'probation') === probation)) throw new HeldForScreen();
+      const copyJudged = verdict?.status === 'passed' && verdict.campaignCopy &&
+        (verdict.rules === 'probation') === probation &&
+        Boolean(verdict.htmlRewriteOff) === htmlRewriteOff &&
+        (!verdict.truncated || truncated) &&
+        (flagOnly || (!verdict.flagged && (templateThreshold === undefined || verdict.spam === undefined || verdict.spam < templateThreshold) &&
+          !(progress?.relaxed && template && progress.contentHash === review?.reviewHash && templateThreshold !== undefined && template.spam >= templateThreshold)));
+      if (!judged && !isAuditedSkipVerdict(verdict) && !copyJudged) throw new HeldForScreen();
     } else if (!hasUsableScreenVerdict(verdict)) throw new HeldForScreen();
   }
   let rows: AttachmentRow[] | undefined;
@@ -310,7 +398,8 @@ export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachm
   // hostedCopy / attachment checks here.
   const { rules } = policy;
   const delivery=rules ? await import('../screening/screened-html.js') : undefined;
-  if (delivery && (mail.snapshot.deferredCampaign || s.screenVerdict?.rules !== rules)) s = delivery.hostedCopy(s, rules==='probation');
+  const checkOpts = { ...overrides, workspaceId: mail.workspaceId };
+  if (delivery && (mail.snapshot.deferredCampaign || s.screenVerdict?.rules !== rules)) s = delivery.hostedCopy(s, rules==='probation', checkOpts);
   let parts: Attachment[] = [];
   rows ??= checkedDispatchAttachments(s.attachments, await loadAttachments(mail));
   const files: { row: AttachmentRow; bytes: Uint8Array }[] = [];
@@ -321,7 +410,7 @@ export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachm
     // any other sender's is checked only for pictures (no SVG, inline parts as raster images); a mail app's goes out as
     // what its bytes are (screened-html.ts hostedAttachment). A part that can't be inline goes out as an ordinary
     // attachment, without the Content-ID its HTML could show it by.
-    const shown = delivery ? delivery.hostedAttachment(row, body, rules==='probation', !!s.mailApp) : { filename: row.filename, contentType: row.contentType, inline: row.disposition === 'inline' };
+    const shown = delivery ? delivery.hostedAttachment(row, body, rules==='probation', !!s.mailApp, checkOpts) : { filename: row.filename, contentType: row.contentType, inline: row.disposition === 'inline' };
     const contentId = row.contentId && (shown.inline || row.disposition !== 'inline') ? row.contentId : undefined;
     parts.push({ FileName: shown.filename, RawContent: body, ContentType: shown.contentType, ContentDisposition: shown.inline ? 'INLINE' : 'ATTACHMENT', ContentTransferEncoding: 'BASE64', ...(contentId ? { ContentId: contentId } : {}) });
   }

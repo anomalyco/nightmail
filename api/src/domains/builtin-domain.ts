@@ -15,6 +15,7 @@ import { tagKey, hasTags } from '../core/resource-tags.js';
 import { builtinSettingUp, platformHosts, releasedClaimCleanup } from './claims.js';
 import type { IdentityFacts } from '../core/states.js';
 import type { ReadyConnection } from '../ses/byo/credentials.js';
+import { logControlPass, readControl } from '../operator/overrides.js';
 
 /**
  * Built-in domains. Every Hosted workspace gets a subdomain of NIGHTMAIL_BUILTIN_DOMAIN (nightmail.email in production),
@@ -263,6 +264,10 @@ export async function builtinBreaker(runtime: Runtime) {
     return false;
   }
   const trip = { line: decision.line, ...decision.counted, windowHours, worst: decision.worst };
+  if (await readControl(runtime, 'builtin.breaker') === 'log') {
+    logControlPass('builtin.breaker', { reason: 'BUILTIN_PARENT_TRIPPED', line: decision.line, recipients: decision.counted.recipients, bounces: decision.counted.bounces, complaints: decision.counted.complaints, ...(decision.worst ? { worstWorkspaceId: decision.worst } : {}) });
+    return false;
+  }
   const paused = await runtime.db.transaction(async tx => {
     const { rows: [row] } = await tx.execute<{ at: string }>(sql`UPDATE builtin_parent SET ok=false,problem=coalesce(problem,'reputation'),tripped_at=now(),trip=${JSON.stringify(trip)}::jsonb
       WHERE name=${parent} AND tripped_at IS NULL RETURNING tripped_at::text AS at`);

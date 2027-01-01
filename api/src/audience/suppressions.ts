@@ -8,6 +8,7 @@ import { IdempotencyHeaders, idempotent, idempotentRequest } from '../core/idemp
 import { recordAudit } from '../auth/audit.js';
 import { LIFTABLE_SUPPRESSION_REASONS, type LiftableSuppressionReason, MANUAL_SUPPRESSION_REASON } from '../db/audience.js';
 import { GOOD_STANDING } from '../standing-model.js';
+import { readControl } from '../operator/overrides.js';
 import { complainedElsewhere, hygieneLists, sharedBouncedElsewhere, staticRiskSql } from './hygiene/lists.js';
 import { AUDIENCE_READ_SECONDS, CONTACT_BATCH_MAX, Email, withAudienceReadMemory } from './schemas.js';
 
@@ -15,6 +16,7 @@ export const SUPPRESSION_BATCH_MAX = CONTACT_BATCH_MAX;
 export const SUPPRESSION_LIFTS_PER_DAY = 10;
 export const SUPPRESSION_LIFT_COOLDOWN_DAYS = 30;
 const LIFTABLE_SET = new Set<string>(LIFTABLE_SUPPRESSION_REASONS);
+const BOUNCE_LIFT_SET = new Set<string>(['hard_bounce', 'soft_bounce', 'transient']);
 
 const Suppression = z.object({
   email: z.string().openapi({ format: 'email' }),
@@ -170,7 +172,7 @@ async function removeManualSuppression(tx: DbExecutor, c: Ctx, identity: Actor, 
   });
 }
 
-async function checkLocalLiftEligibility(db: DbExecutor, multiTenant: boolean, wid: string, email: string, lock: boolean) {
+async function checkLocalLiftEligibility(db: DbExecutor, multiTenant: boolean, wid: string, email: string, lock: boolean, mode: 'on' | 'relaxed' = 'on') {
   // When `lock` is true, lock the contact row so concurrent SES feedback or duplicate lift requests serialize cleanly.
   const { rows: [row] } = await db.execute<{ id: string; suppressed: boolean; suppression_reason: string | null }>(sql`
     SELECT id, suppressed, suppression_reason
@@ -195,6 +197,7 @@ async function checkLocalLiftEligibility(db: DbExecutor, multiTenant: boolean, w
     );
   }
   const previousReason = row.suppression_reason as LiftableSuppressionReason;
+  const relaxed = mode === 'relaxed' && BOUNCE_LIFT_SET.has(previousReason);
 
   // Hosted standing guards apply to ALL Hosted workspaces (including BYO / awaiting_role, since suppressions are
   // workspace-wide and an owner can switch connections between BYO and shared). Self-hosted (!multiTenant) skips them.
@@ -217,14 +220,14 @@ async function checkLocalLiftEligibility(db: DbExecutor, multiTenant: boolean, w
       LEFT JOIN sender_standing s ON s.workspace_id = ${wid}`);
     if (state?.conn_blocked || state?.sponsor_hold || state?.marketing_hold
       || (state?.pause_kind !== null && state?.pause_kind !== undefined)
-      || (state?.step && state.step !== 'ok' && state.step !== 'notice')) {
+      || (!relaxed && state?.step && state.step !== 'ok' && state.step !== 'notice')) {
       throw new ApiError(
         409,
         'SUPPRESSION_LIFT_BLOCKED',
         'Suppressions cannot be lifted while this workspace has an active sending warning, restriction, hold or pause.',
       );
     }
-    if (previousReason === 'hard_bounce') {
+    if (previousReason === 'hard_bounce' && !relaxed) {
       const score = state?.score === null || state?.score === undefined ? null : Number(state.score);
       if (!state || state.phase !== 'graded' || state.daily_limit !== null || score === null || score < GOOD_STANDING) {
         throw new ApiError(
@@ -252,7 +255,7 @@ async function checkLocalLiftEligibility(db: DbExecutor, multiTenant: boolean, w
       'This address hard-bounced again after an earlier self-serve lift and is locked. Ask support to review it, or have the recipient send an authenticated reply.',
     );
   }
-  if (history?.cooldown_until) {
+  if (!relaxed && history?.cooldown_until) {
     throw new ApiError(
       409,
       'SUPPRESSION_LIFT_COOLDOWN',
@@ -265,33 +268,39 @@ async function checkLocalLiftEligibility(db: DbExecutor, multiTenant: boolean, w
 
 async function performSuppressionLift(c: Ctx, identity: Actor, email: string, note: string) {
   const wid = identity.workspaceId, multiTenant = c.env.config.multiTenant;
+  const mode = multiTenant ? await readControl(c.env, 'suppressions.lift', wid) : 'on';
+  if (mode === 'off') {
+    throw new ApiError(409, 'SUPPRESSION_LIFT_BLOCKED', 'Self-serve suppression lifting is temporarily disabled. Contact support for help.');
+  }
   // 1. Check workspace-local eligibility first so 404/409 local refusals do not consume the daily budget.
-  await checkLocalLiftEligibility(c.env.db, multiTenant, wid, email, false);
+  const local = await checkLocalLiftEligibility(c.env.db, multiTenant, wid, email, false, mode);
 
   // 2. Commit the workspace daily cap in its own statement BEFORE opening the cross-workspace lookup + lift
   //    transaction, so no later refusal or database error can roll back the charge and allow free negative probes.
-  const { rows: [charged] } = await c.env.db.execute<{ used: number }>(sql`
-    INSERT INTO api_request_budgets AS b(workspace_id, key_id, window_start, used)
-    VALUES (${wid}, 'suppression-lift', date_trunc('day', now()), 1)
-    ON CONFLICT (workspace_id, key_id) DO UPDATE SET
-      used = CASE WHEN b.window_start = excluded.window_start THEN b.used + 1 ELSE 1 END,
-      window_start = excluded.window_start
-    WHERE b.window_start <> excluded.window_start OR b.used < ${SUPPRESSION_LIFTS_PER_DAY}
-    RETURNING used`);
-  if (!charged) {
-    const now = new Date(), nextUtcDay = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
-    const err = new ApiError(
-      429,
-      'SUPPRESSION_LIFT_LIMIT',
-      `This workspace has reached the limit of ${SUPPRESSION_LIFTS_PER_DAY} self-serve suppression lifts per UTC day. Try again tomorrow or contact support.`,
-    );
-    err.retryAfterSeconds = Math.max(1, Math.ceil((nextUtcDay - now.getTime()) / 1000));
-    throw err;
+  if (!(mode === 'relaxed' && BOUNCE_LIFT_SET.has(local.previousReason))) {
+    const { rows: [charged] } = await c.env.db.execute<{ used: number }>(sql`
+      INSERT INTO api_request_budgets AS b(workspace_id, key_id, window_start, used)
+      VALUES (${wid}, 'suppression-lift', date_trunc('day', now()), 1)
+      ON CONFLICT (workspace_id, key_id) DO UPDATE SET
+        used = CASE WHEN b.window_start = excluded.window_start THEN b.used + 1 ELSE 1 END,
+        window_start = excluded.window_start
+      WHERE b.window_start <> excluded.window_start OR b.used < ${SUPPRESSION_LIFTS_PER_DAY}
+      RETURNING used`);
+    if (!charged) {
+      const now = new Date(), nextUtcDay = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+      const err = new ApiError(
+        429,
+        'SUPPRESSION_LIFT_LIMIT',
+        `This workspace has reached the limit of ${SUPPRESSION_LIFTS_PER_DAY} self-serve suppression lifts per UTC day. Try again tomorrow or contact support.`,
+      );
+      err.retryAfterSeconds = Math.max(1, Math.ceil((nextUtcDay - now.getTime()) / 1000));
+      throw err;
+    }
   }
 
   // 3. Re-verify under FOR UPDATE, run the cross-workspace shared-pool guard, and apply the lift atomically.
   return c.env.db.transaction(async tx => {
-    const { row, previousReason } = await checkLocalLiftEligibility(tx, multiTenant, wid, email, true);
+    const { row, previousReason } = await checkLocalLiftEligibility(tx, multiTenant, wid, email, true, mode);
     if (multiTenant) {
       const { rows: [elsewhere] } = await tx.execute<{ blocked: boolean }>(sql`
         SELECT (${sharedBouncedElsewhere(sql`${email}::text`, sql`${wid}::text`)}

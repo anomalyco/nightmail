@@ -316,6 +316,21 @@ async fn guarded(
     if crate::origin::shadow_send(&request).is_some() && !owned.settings.hosted_sends.is_shadow() {
         return shadow_noop(&RequestId::new());
     }
+    if owned.settings.multi_tenant
+        && !proxy.reads_only()
+        && !proxy.is_shadow()
+        && crate::origin::shadow_send(&request).is_none()
+        && let Some((rules, now_ms)) = owned.shared.divert.active_for_request(&owned.db).await
+        && crate::divert::matches_request(
+            &rules,
+            now_ms,
+            request.method(),
+            request.uri().path(),
+            || credential(&request),
+        )
+    {
+        return pass_through(proxy, owned, peer, &guard, request).await;
+    }
     if owned.settings.sends
         && let Some(head) = send_head(&request)
     {

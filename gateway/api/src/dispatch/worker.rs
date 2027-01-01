@@ -741,6 +741,43 @@ WHERE (SELECT ok FROM lease_ok) AND e.workspace_id = x.workspace_id AND e.id = x
 RETURNING e.id"#,
 );
 
+/// Hands queued rows declined as `Unsupported::ContentRules` to the TypeScript dispatcher by
+/// marking `snapshot.workerDispatch = true` and clearing `lease_until`. Fenced by the partition
+/// lease like [`HOLD_UNSCREENED`].
+static HANDOFF_WORKER: Statement = Statement::write(
+    "disp_r9_work_handoff_worker",
+    HOLD_UNSCREENED_PARAMS,
+    r#"WITH lease_ok AS MATERIALIZED (
+  SELECT EXISTS (
+    SELECT 1 FROM dispatch_partition_leases dpl
+    WHERE dpl.partition_key = $1 AND dpl.owner_host = $2 AND dpl.owner_slot = $3 AND dpl.epoch = $4
+      AND dpl.lease_until > clock_timestamp()
+  ) AS ok
+)
+UPDATE sending_emails e SET snapshot = e.snapshot || '{"workerDispatch":true}'::jsonb, lease_until = NULL
+FROM jsonb_to_recordset($5::jsonb) x(workspace_id text, id text, version int, status text)
+WHERE (SELECT ok FROM lease_ok) AND e.workspace_id = x.workspace_id AND e.id = x.id AND e.dispatch_version = x.version AND e.status = x.status
+RETURNING e.id"#,
+);
+
+/// Releases already-staged rows for a workspace with an active `divert.dispatch` override back to
+/// the queue without sending them. Fenced by the partition lease like [`HOLD_UNSCREENED`].
+static RELEASE_DIVERTED: Statement = Statement::write(
+    "disp_r9_work_release_diverted",
+    HOLD_UNSCREENED_PARAMS,
+    r#"WITH lease_ok AS MATERIALIZED (
+  SELECT EXISTS (
+    SELECT 1 FROM dispatch_partition_leases dpl
+    WHERE dpl.partition_key = $1 AND dpl.owner_host = $2 AND dpl.owner_slot = $3 AND dpl.epoch = $4
+      AND dpl.lease_until > clock_timestamp()
+  ) AS ok
+)
+UPDATE sending_emails e SET lease_until = NULL
+FROM jsonb_to_recordset($5::jsonb) x(workspace_id text, id text, version int, status text)
+WHERE (SELECT ok FROM lease_ok) AND e.workspace_id = x.workspace_id AND e.id = x.id AND e.dispatch_version = x.version AND e.status = x.status
+RETURNING e.id"#,
+);
+
 const FINISH_CAMPAIGNS_PARAMS: &[Type] = &[Type::JSONB];
 
 /// `core/states.ts finishCampaigns`: a campaign whose last row left the queue becomes `done`. It
@@ -766,6 +803,8 @@ pub(crate) fn statements() -> Vec<&'static Statement> {
         &HYDRATE_SNAPSHOTS,
         &CHECK_STATUS,
         &HOLD_UNSCREENED,
+        &HANDOFF_WORKER,
+        &RELEASE_DIVERTED,
         &FINISH_CAMPAIGNS,
     ]
 }
@@ -1723,6 +1762,8 @@ impl WorkerInner {
             .overrides
             .load(OverrideExec::Pool(&self.owned.db), true)
             .await;
+        let divert_rules = self.owned.shared.divert.load(&self.owned.db).await;
+        let divert_now_ms = crate::clock::unix_ms();
         let hosted = settings.hosted_send.as_ref();
         let context = PrepareContext {
             partition,
@@ -1744,6 +1785,8 @@ impl WorkerInner {
         let mut dropped: Vec<String> = Vec::new();
         let mut unsupported: HashMap<&'static str, usize> = HashMap::new();
         let mut unscreened: Vec<Value> = Vec::new();
+        let mut handoff: Vec<Value> = Vec::new();
+        let mut diverted: Vec<Value> = Vec::new();
         let mut corrupt: Vec<NewDlqEntry> = Vec::new();
         let mut share_wait: Vec<String> = Vec::new();
         let mut share_left = customer_share_left(bucket, self.customer_share_percent);
@@ -1753,6 +1796,11 @@ impl WorkerInner {
                 dropped.push(queue.email_id.clone());
                 continue;
             };
+            if crate::divert::dispatch_diverted(&divert_rules, &queue.workspace_id, divert_now_ms) {
+                diverted.push(queued_row_ref(queue));
+                dropped.push(queue.email_id.clone());
+                continue;
+            }
             match prepare_row(&context, queue, local, meta) {
                 Verdict::Send(prepared) => {
                     if prepared.kind == SesEmailKind::Marketing
@@ -1770,15 +1818,13 @@ impl WorkerInner {
                 }
                 Verdict::Unsupported(why) => {
                     *unsupported.entry(why.as_str()).or_default() += 1;
+                    if why == Unsupported::ContentRules {
+                        handoff.push(queued_row_ref(queue));
+                    }
                     dropped.push(queue.email_id.clone());
                 }
                 Verdict::HoldUnscreened => {
-                    unscreened.push(json!({
-                        "workspace_id": queue.workspace_id,
-                        "id": queue.email_id,
-                        "version": queue.dispatch_version,
-                        "status": "queued",
-                    }));
+                    unscreened.push(queued_row_ref(queue));
                     dropped.push(queue.email_id.clone());
                 }
                 Verdict::Corrupt(code) => corrupt.push(NewDlqEntry {
@@ -1809,6 +1855,28 @@ impl WorkerInner {
                     ("reasons", Value::Object(reasons)),
                 ],
             );
+        }
+        if !diverted.is_empty() {
+            self.fenced_queue_update(
+                lease,
+                &RELEASE_DIVERTED,
+                diverted,
+                "info",
+                "DISPATCH_ROW_DIVERTED",
+                "released",
+            )
+            .await;
+        }
+        if !handoff.is_empty() {
+            self.fenced_queue_update(
+                lease,
+                &HANDOFF_WORKER,
+                handoff,
+                "warn",
+                "DISPATCH_WORKER_HANDOFF",
+                "marked",
+            )
+            .await;
         }
         if !unscreened.is_empty() {
             self.hold_unscreened(lease, unscreened).await;
@@ -2116,6 +2184,26 @@ impl WorkerInner {
 
     /// `dispatcher.ts`: mail without a usable screen verdict goes to the screen sweep.
     async fn hold_unscreened(&self, lease: &OwnedLease, rows: Vec<Value>) {
+        self.fenced_queue_update(
+            lease,
+            &HOLD_UNSCREENED,
+            rows,
+            "warn",
+            "DISPATCH_SCREEN_REQUIRED",
+            "held",
+        )
+        .await;
+    }
+
+    async fn fenced_queue_update(
+        &self,
+        lease: &OwnedLease,
+        statement: &'static Statement,
+        rows: Vec<Value>,
+        level: &'static str,
+        code: &'static str,
+        updated_field: &'static str,
+    ) {
         let count = rows.len();
         let input = Json(Value::Array(rows));
         let (key, host, slot) = (
@@ -2123,23 +2211,22 @@ impl WorkerInner {
             lease.owner_host.as_str(),
             lease.owner_slot.as_str(),
         );
-        let held = self
+        let updated = self
             .owned
             .db
-            .query(
-                &HOLD_UNSCREENED,
-                &[&key, &host, &slot, &lease.epoch, &input],
-            )
+            .query(statement, &[&key, &host, &slot, &lease.epoch, &input])
             .await;
         crate::log::write(
-            "warn",
+            level,
             vec![
-                ("code", "DISPATCH_SCREEN_REQUIRED".into()),
+                ("code", code.into()),
                 ("partition", key.into()),
                 ("count", count.into()),
                 (
-                    "held",
-                    held.as_ref().map_or(Value::Null, |rows| rows.len().into()),
+                    updated_field,
+                    updated
+                        .as_ref()
+                        .map_or(Value::Null, |rows| rows.len().into()),
                 ),
             ],
         );
@@ -3398,6 +3485,15 @@ impl Unsupported {
             Self::Tenant => "tenant",
         }
     }
+}
+
+fn queued_row_ref(queue: &QueueRow) -> Value {
+    json!({
+        "workspace_id": queue.workspace_id,
+        "id": queue.email_id,
+        "version": queue.dispatch_version,
+        "status": "queued",
+    })
 }
 
 /// What the hydrate statement read for one email.
@@ -5251,7 +5347,19 @@ mod tests {
     #[test]
     fn statements_are_prefixed_unique_and_declare_every_parameter() {
         let all = statements();
-        assert_eq!(all.len(), 9);
+        assert_eq!(all.len(), 11);
+        for fenced in [&HOLD_UNSCREENED, &HANDOFF_WORKER, &RELEASE_DIVERTED] {
+            assert!(fenced.sql.contains("FROM dispatch_partition_leases dpl"));
+            assert!(fenced.sql.contains("dpl.lease_until > clock_timestamp()"));
+            assert!(fenced.sql.contains("WHERE (SELECT ok FROM lease_ok)"));
+            assert!(fenced.sql.contains("lease_until = NULL"));
+        }
+        assert!(
+            HANDOFF_WORKER
+                .sql
+                .contains(r#"e.snapshot || '{"workerDispatch":true}'::jsonb"#)
+        );
+        assert!(!RELEASE_DIVERTED.sql.contains("snapshot"));
         let mut names: Vec<&str> = all.iter().map(|statement| statement.name).collect();
         names.sort_unstable();
         names.dedup();

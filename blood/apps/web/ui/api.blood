@@ -391,7 +391,9 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
         },
         .Operator(view) => {
             s.op_st = .Loading
-            if view == "health" { api_get(mut s, mut c, "/v1/operator/health", .W3(.OpHealth)) }
+            fetch_controls(mut s, mut c, "")
+            if view == "controls" { s.op_st = .Ready }
+            else if view == "health" { api_get(mut s, mut c, "/v1/operator/health", .W3(.OpHealth)) }
             else if view == "signups" || view == "waitlist" {
                 api_get(mut s, mut c, "/v1/operator/signups", .W3(.OpSignups))
                 api_get(mut s, mut c, "/v1/operator/waitlist?limit=100", .W3(.OpWaitlist))
@@ -403,6 +405,7 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
         },
         .OpWorkspace(id) => {
             s.w3.op_ws_st = .Loading; s.w3.op_reason = ""
+            fetch_controls(mut s, mut c, id)
             api_get(mut s, mut c, "/v1/operator/workspaces/${url_encode(id)}", .W3(.OpWsDetail(id.clone())))
             api_get(mut s, mut c, "/v1/operator/billing/${url_encode(id)}", .W3(.OpWsBilling))
             api_get(mut s, mut c, "/v1/operator/workspaces/${url_encode(id)}/timeline?limit=30", .W3(.OpWsTimeline))

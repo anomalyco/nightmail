@@ -38,7 +38,7 @@ export type EmailSnapshot = {
   /** Content-screen verdict recorded at accept time so the dispatcher never re-screens queued mail. 'platform': the
    *  dashboard's test email, whose words are fixed by us and which goes only to the signed-in person (sending/front-door.ts
    *  platformTestVerdict); reason says so. */
-  screenVerdict?: { status: 'passed' | 'skipped' | 'platform'; campaignCopy?: true; reason?: 'platform test email' | `override:${string}`; spam?: number; model?: string; digest?: string; rules?: 'probation' | 'standard' | null };
+  screenVerdict?: { status: 'passed' | 'skipped' | 'platform'; campaignCopy?: true; reason?: 'platform test email' | `override:${string}`; spam?: number; model?: string; digest?: string; rules?: 'probation' | 'standard' | null; flagged?: true; htmlRewriteOff?: true; truncated?: true };
   /** Sent campaign emails keep only their unsubscribe URL; the body is re-rendered from the frozen review on read. */
   unsubscribeUrl?: string;
   /** A sent required notice's email, which has no unsubscribe URL to keep: its body is re-rendered the same way. */
@@ -59,6 +59,8 @@ export type EmailSnapshot = {
   topicId?: string;
   /** A marketing send's own unsubscribe or preference page (sending/outbound-content.ts): the footer links there with unsubscribe_token; List-Unsubscribe keeps the one-click address. */
   unsubscribePageUrl?: string;
+  /** Set when the Rust dispatcher hands a queued row back to the Worker dispatcher. */
+  workerDispatch?: true;
 };
 export type CampaignDraft = {
   regionPinned?: boolean;

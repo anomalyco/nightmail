@@ -8,6 +8,7 @@ import { placeholderKeys } from '../campaigns/materialize.js';
 import { renderCampaignContent } from '../campaigns/views.js';
 import type { TemplateDraft } from '../db/templates.js';
 import { topics as topicTable } from '../db/audience.js';
+import { loadRuntimeOverrides } from '../operator/overrides.js';
 import { actorJson, admission, refusal, type Admitted, type Refused } from '../sending/admission.js';
 import { workspacePostalAddress } from '../sending/front-door.js';
 import { interpolate, validateHtmlUrls, validateInterpolationTemplate } from '../sending/mime.js';
@@ -39,6 +40,7 @@ const SENDER_REFUSALS = new Set(['SENDER_DOMAIN_NOT_VERIFIED', 'PLATFORM_SENDER_
  * transaction it runs in a savepoint rolled back at once; on the pool it is one statement, and its lock ends with it.
  */
 async function senderRefusal(runtime: Runtime, db: DbExecutor, workspaceId: string, from: string): Promise<string | null> {
+  if (runtime.config.multiTenant) await loadRuntimeOverrides(runtime, { db });
   const decision = await admission(runtime, workspaceId, actorJson({ keyId: 'flow', domains: [] }), { stage: 'launch', locks: 'none', billable: 0, autoPause: true,
     mails: [{ host: from.split('@')[1]!.toLowerCase(), kind: 'marketing', attachments: [], bodyBytes: 0 }] });
   const read = async () => (await db.execute<{ s: Admitted | Refused }>(sql`SELECT ${decision} AS s`)).rows[0]!.s;

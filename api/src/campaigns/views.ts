@@ -20,6 +20,7 @@ import { activeFeedbackLag } from '../sending/events.js';
 import { rampHistory } from './stats.js';
 import { attachmentRows, type AttachmentFacts, interpolate, withPreheader } from '../sending/mime.js';
 import { type Footer, campaignTopic, footerParts, prepare } from '../sending/front-door.js';
+import { controlValue, readControl } from '../operator/overrides.js';
 
 export const emailColumns = {
   untrustedContent: sentUntrustedContent,
@@ -378,7 +379,8 @@ export async function campaignWithFooter(runtime: Runtime, a: Actor, campaignId:
 // A draft's topic counts its opt-outs as not eligible, archived or not: archiving lets none of them through.
 export const displayAudience = async (runtime: Runtime, a: Actor, draft: CampaignDraft, spec: z.infer<typeof AudienceSpec>) => {
   const [m, topic] = await Promise.all([wrapModuleLoad(() => import('../audience/counts.js')), campaignTopic(runtime.db, a.workspaceId, draft, false)]);
-  return m.countCampaignAudienceForDisplay(runtime.db, a, spec, draft.requiredNotice === true, topic);
+  const skipRisk = !runtime.config.multiTenant || (await readControl(runtime, 'hygiene.mode', a.workspaceId)) !== 'off';
+  return m.countCampaignAudienceForDisplay(runtime.db, a, spec, draft.requiredNotice === true, topic, skipRisk);
 };
 type DisplayAudience = ReturnType<typeof displayAudience>;
 
@@ -397,7 +399,8 @@ export async function savedCampaignAudience(runtime: Runtime, a: Actor, row: typ
   if (!row.draft.requiredNotice && row.draft.from) {
     const audienceMod = await wrapModuleLoad(() => import('../audience/counts.js'));
     const lastSent = await audienceMod.listLastSent(runtime.db, a, audience.data.listId);
-    const neverMailed = await audienceMod.countNeverMailed(runtime.db, a, audience.data, false, lastSent, await campaignTopic(runtime.db, a.workspaceId, row.draft, false));
+    const skipRisk = !runtime.config.multiTenant || controlValue(runtime, 'hygiene.mode', a.workspaceId) !== 'off';
+    const neverMailed = await audienceMod.countNeverMailed(runtime.db, a, audience.data, false, lastSent, await campaignTopic(runtime.db, a.workspaceId, row.draft, false), skipRisk);
     readiness = await sendReadiness(runtime, runtime.db, a, row, { recipients: counts.eligible, matched: counts.matched, risky: counts.risky, neverMailed, lastSent }, { loadLinkBudget });
   }
   return AudienceCounts.parse({ ...counts, readiness });

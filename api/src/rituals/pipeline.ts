@@ -10,6 +10,7 @@ import { matchRouting, plusBase, type RoutingInput } from '../mailbox/routing-ma
 import type { mailMessages, mailAttachments } from '../db/mailbox.js';
 import { JobDeferred } from '../core/jobs.js';
 import { loopHeaderNames } from '../brand.js';
+import { readControl } from '../operator/overrides.js';
 
 const key = z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/),
   bounded = z.string().min(1).max(254);
@@ -174,8 +175,9 @@ export function projectEmail(
   m: Omit<typeof mailMessages.$inferInsert, 'threadId'> & { threadId?: string },
   files: Partial<typeof mailAttachments.$inferInsert>[],
   fromVerified: boolean,
+  stripHidden = true,
 ) {
-  const visible = visibleMail(m.text ?? null, m.html ?? null, 'links'),
+  const visible = visibleMail(m.text ?? null, m.html ?? null, 'links', stripHidden),
     mailbox = (a: { address: string; name?: string | null }) => ({
       ...a,
       local: a.address.split('@')[0],
@@ -324,6 +326,8 @@ export async function ritualPipeline(
   const evaluateLive = options?.evaluateLive === true;
   const base = matchRouting(input, email.envelope.to, email.spam.junk, email.auth.dmarc.toUpperCase(), email.receivedAt),
     p = input.programs!;
+  const mode = !preview && runtime.config.multiTenant ? await readControl(runtime, 'rules.engine', w) : 'on';
+  if (mode === 'bypass') return { plan: { ...base }, trace: [], steps: 0, answers: recorded ?? {}, omenCalls: 0, acted: [] };
   const owner=(key:string)=>p.owners?.[key]??null, active=(key:string)=>!owner(key)||input.grants?.includes(owner(key)!);
   const bindingKey=(b:Config['attachments'][number])=>'attachment:'+b.target+':'+b.ritual;
   const skipped=new Set<string>();
@@ -372,7 +376,10 @@ export async function ritualPipeline(
       warnings: skipped.has(r.address)?['Skipped a rule whose receiving approval is no longer active.']:[],
     });
     let failed=false;
-    const fail=(why:string)=>{failed=true;d.junk=true;d.refs=[];d.actions={};d.bodies={};d.labels=['ritual-error'];d.warnings.push(why);};
+    const fail=(why:string)=>{
+      if(mode==='skip_errors'){if(!d.labels.includes('ritual-error')&&d.labels.length<10)d.labels.push('ritual-error');d.warnings.push(why);return;}
+      failed=true;d.junk=true;d.refs=[];d.actions={};d.bodies={};d.labels=['ritual-error'];d.warnings.push(why);
+    };
     const execute = (ir: RitualIR, key: string, kind: string,binding:Config['attachments'][number]) => {
       const opt=optIn(r.address,r.route), deps=['ritual:'+key,bindingKey(binding),...inputsFor(ir,opt)];
       if(deps.some(k=>!active(k))){

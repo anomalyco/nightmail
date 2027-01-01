@@ -33,6 +33,7 @@ import { registerLogs } from '../logs/routes.js';
 import { registerInboundOverview } from './inbound/overview.js';
 import { AddressState, assertInboundRecipients, createInboundThreadRoute, InboundAddressId, inboundReplyTarget, queueInboundThreadMessage, registerInboundThreadReads, replyToInboundThreadRoute, visibleThreadAddresses } from './inbound/threads.js';
 import { inboxKeyBearer, inboxKeyPrefix, legacyAddressOperations, productName } from '../brand.js';
+import { readControl } from '../operator/overrides.js';
 import { claimMxHost, claimMxHosts, followMxJob, receivingIssueSchema } from '../domains/hosted.js';
 import { rememberHostRemoval } from '../domains/claims.js';
 import { addHost, enableHosted, listHosts, planReceiving, receiveInTransaction, removeHost, updateHost } from '../domains/receiving/hosts.js';
@@ -797,7 +798,8 @@ export function registerMailbox(app: App) {
     const computed = replyRecipients(original, own, body.replyAll);
     const to = body.to ?? computed.to, cc = body.cc ?? computed.cc;
     if (body.expectedRecipients) assertInboundRecipients(body.expectedRecipients, { to, cc, bcc: body.bcc });
-    assertReplyable(original, to, body.allowAutomated);
+    const allowAutomated = body.allowAutomated || (c.env.config.multiTenant && await readControl(c.env, 'mailbox.automated_replies', mailbox.workspaceId, { db }) === 'off');
+    assertReplyable(original, to, allowAutomated);
     const parentId = await replyParentId(db, original);
     const quote = body.quote ? quoted(original) : null;
     return {

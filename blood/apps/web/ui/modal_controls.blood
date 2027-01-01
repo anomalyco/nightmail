@@ -1,0 +1,195 @@
+/// Dialogs for changing a runtime control and releasing held mail.
+namespace nm.ui
+
+pub fn draw_ctl_modal(s: State, m: CtlModal, mut v: web.View<Msg>) {
+    match m {
+        .Edit => draw_ctl_edit(s, mut v),
+        .ReleaseHeld => draw_ctl_release(s, mut v),
+    }
+}
+
+priv fn ctl_foot(s: State, mut v: web.View<Msg>, label: str, busy: str, danger: bool) {
+    if !s.draft.error.is_empty() {
+        v.p(class: "ctl-err", role: "alert") { v => v.text(s.draft.error) }
+    }
+    btn(mut v, "m-cancel", "Cancel", .CloseOverlays)
+    btn(mut v, "m-ok", if s.draft.busy { busy } else { label }, .SubmitModal,
+        if danger { "ui-btn--danger" } else { "ui-btn--primary" }, s.draft.busy)
+}
+
+priv fn draw_ctl_release(s: State, mut v: web.View<Msg>) {
+    let reach = if s.ctl.scope.is_empty() { "across all workspaces" } else { "for ${s.w3.op_ws.name}" }
+    dialog(mut v, "Release held mail?", false, true,
+        { v =>
+            v.p(class: "muted") { v =>
+                v.text("${ctl_held_text(s.ctl.cat.held_mail)} ${reach}. Released mail goes out without the classifier's check, oldest first.")
+            }
+            v.div(class: "ui-field") { v =>
+                v.span(class: "ui-field__label") { v => v.text("Limit") }
+                let lim: Vec<(str, str)> = [("min", "1"), ("max", "500"), ("step", "1")]
+                v.field("ctl-limit", "Limit", s.ctl.edit.value.text, web.FieldOptions { kind: .Number, class: "ui-input ctl-num", attrs: lim }) { move x => .Ctl(.Value(move x)) }
+                v.span(class: "ui-field__hint") { v => v.text("Up to 500 at a time.") }
+            }
+            field_input(mut v, "ctl-why", "Reason", s.ctl.edit.reason, "", .Text, "At least 10 characters.") { move x => .Ctl(.Reason(move x)) }
+        },
+        { v => ctl_foot(s, mut v, "Release", "Releasing…", true) }
+    )
+}
+
+priv fn draw_ctl_edit(s: State, mut v: web.View<Msg>) {
+    let e = s.ctl.edit
+    let ctl = e.ctl
+    let scoped = !s.ctl.scope.is_empty()
+    let ws = e.workspace_id.trim()
+    let now = ctl_effective(ctl, ws, e.source, e.partition.trim())
+    let critical = ctl_is_critical(ctl, e.value)
+    let replaces = ctl_exact(ctl, ws, e.source, e.partition.trim()) is .Some(_)
+    dialog(mut v, ctl.label, false, false,
+        { v =>
+            v.div(class: "stack stack--xs") { v =>
+                if !ctl.description.is_empty() { v.p(class: "muted") { v => v.text(ctl.description) } }
+                if scoped {
+                    v.p(class: "ui-field__hint") { v =>
+                        v.text("Applies only to ")
+                        v.span(class: "fw-med ctl-strong") { v => v.text(s.w3.op_ws.name) }
+                        v.text(".")
+                    }
+                }
+            }
+            if ctl.kind == "choice" { ctl_choices(mut v, e, now) }
+            else if ctl.kind == "number" { ctl_number(mut v, e) }
+            else { ctl_list(mut v, e) }
+
+            let ask_ws = !scoped && ctl.scope == "workspace"
+            let ask_src = !ctl.sources.is_empty()
+            if ask_ws || ask_src {
+                v.div(class: if ask_ws && ask_src { "grid-2 ctl-pair" } else { "stack" }) { v =>
+                    if ask_ws {
+                        field_input(mut v, "ctl-wsid", "Workspace ID (optional)", e.workspace_id, "Everyone", .Text, "") { move x => .Ctl(.Workspace(move x)) }
+                    }
+                    if ask_src {
+                        let opts: Vec<(str, str)> = [("", "All sources")]
+                        for i in 0..ctl.sources.len() { opts.push((ctl.sources[i].clone(), ctl_source_label(ctl.sources[i]))) }
+                        v.div(class: "ui-field") { v =>
+                            v.span(class: "ui-field__label") { v => v.text("Source (optional)") }
+                            select_box(mut v, "ctl-src", "Source", e.source, opts, "") { x => .Ctl(.Source(x.clone())) }
+                        }
+                    }
+                }
+            }
+            if !scoped && ctl.scope == "partition" {
+                field_input(mut v, "ctl-part", "Partition (optional)", e.partition, "All partitions", .Text, "account:region") { move x => .Ctl(.Partition(move x)) }
+            }
+
+            let presets = ctl_presets(ctl)
+            if !presets.is_empty() {
+                let items: Vec<(str, str)> = []
+                for i in 0..presets.len() { items.push(("${presets[i]}", ctl_preset_label(presets[i]))) }
+                v.div(class: "ui-field ctl-dur") { v =>
+                    v.span(class: "ui-field__label") { v => v.text("Duration") }
+                    seg_tabs(mut v, "Duration", "${e.minutes}", items) { x => .Ctl(.Minutes(std.num.parse_u64(x) ?? 0u64)) }
+                }
+            }
+            field_input(mut v, "ctl-reason", "Reason (optional)", e.reason, "", .Text, "") { move x => .Ctl(.Reason(move x)) }
+            if replaces || !ctl.diverts.is_empty() {
+                v.div(class: "stack stack--xs") { v =>
+                    if replaces { v.p(class: "ui-field__hint") { v => v.text("Replaces the change in force for this scope.") } }
+                    if !ctl.diverts.is_empty() {
+                        v.p(class: "ui-field__hint break") { v => v.text("Moves from the Rust server to the Worker while changed: ${ctl.diverts}.") }
+                    }
+                }
+            }
+        },
+        { v => ctl_foot(s, mut v, "Apply", "Applying…", critical) }
+    )
+}
+
+priv fn ctl_choices(mut v: web.View<Msg>, e: CtlEdit, now: CtlValue) {
+    let ctl = e.ctl
+    v.div(class: "ctl-choices", role: "radiogroup", label: ctl.label) { v =>
+        for i in 0..ctl.choices.len() {
+            let o = ctl.choices[i]
+            let on = o.value == e.value.text
+            let ck = "cc-${o.value}"
+            v.el("button", key: ck, class: "ctl-choice", role: "radio") { v =>
+                v.attr("type", "button")
+                v.aria(.Checked(on))
+                if o.critical { v.attr("data-critical", "true") }
+                v.on_click(.Ctl(.Value(o.value.clone())))
+                v.span(class: "ctl-radio", decorative: true) { _v => }
+                v.span(class: "ctl-choice__text") { v =>
+                    v.span(class: "cluster") { v =>
+                        v.span(class: "fw-med") { v => v.text(o.label) }
+                        if o.value == now.text { badge(mut v, "Current") }
+                        else if o.value == ctl.fallback.text { badge(mut v, "Default") }
+                        if o.critical { badge(mut v, "Critical", "danger") }
+                    }
+                    if !o.effect.is_empty() { v.span(class: "cell-sub") { v => v.text(o.effect) } }
+                }
+            }
+        }
+    }
+}
+
+priv fn ctl_number(mut v: web.View<Msg>, e: CtlEdit) {
+    let ctl = e.ctl
+    let attrs: Vec<(str, str)> = []
+    if !ctl.min.is_empty() { attrs.push(("min", ctl.min.clone())) }
+    if !ctl.max.is_empty() { attrs.push(("max", ctl.max.clone())) }
+    attrs.push(("step", if ctl.step.is_empty() { "any" } else { ctl.step.clone() }))
+    let range = if !ctl.min.is_empty() && !ctl.max.is_empty() { "${ctl.min} to ${ctl.max} · " }
+        else if !ctl.min.is_empty() { "At least ${ctl.min} · " }
+        else if !ctl.max.is_empty() { "At most ${ctl.max} · " }
+        else { "" }
+    v.div(class: "ui-field") { v =>
+        v.span(class: "ui-field__label") { v => v.text("Value") }
+        v.div(class: "cluster cluster--nowrap") { v =>
+            v.field("ctl-num", "Value", e.value.text, web.FieldOptions { kind: .Number, class: "ui-input ctl-num", attrs: attrs.clone() }) { move x => .Ctl(.Value(move x)) }
+            if !ctl.unit.is_empty() { v.span(class: "muted") { v => v.text(ctl.unit) } }
+        }
+        v.span(class: "ui-field__hint") { v => v.text("${range}Default ${ctl_value_text(ctl, ctl.fallback)}") }
+    }
+}
+
+priv fn ctl_list(mut v: web.View<Msg>, e: CtlEdit) {
+    let ctl = e.ctl
+    v.div(class: "ui-field") { v =>
+        v.span(class: "ui-field__label") { v => v.text("Entries") }
+        if !e.value.items.is_empty() {
+            v.ul(key: "ctl-items", class: "ctl-items") { v =>
+                for i in 0..e.value.items.len() {
+                    let it = e.value.items[i]
+                    let ik = "ci-${it}"
+                    v.li(key: ik) { v =>
+                        v.code(class: "break grow") { v => v.text(it) }
+                        icon_btn(mut v, "ci-x", "x", "Remove ${it}", .Ctl(.RemoveEntry(i)), "ui-btn--sm")
+                    }
+                }
+            }
+        }
+        v.div(key: "ctl-add", class: "cluster cluster--nowrap") { v =>
+            v.on(web.KEY_DOWN) { ev => if ev.key == "Enter" && !ev.composing { .Some(.Ctl(.AddEntry(""))) } else { .None } }
+            v.field("ctl-entry", "New entry", e.entry, class: "ui-input", placeholder: ctl.placeholder, autocomplete: "off") { move x => .Ctl(.Entry(move x)) }
+            btn(mut v, "ctl-add-go", "Add", .Ctl(.AddEntry("")))
+        }
+        let left: Vec<str> = []
+        for i in 0..ctl.suggestions.len() {
+            if !vec_has(e.value.items, ctl.suggestions[i]) { left.push(ctl.suggestions[i].clone()) }
+        }
+        if !left.is_empty() {
+            v.div(key: "ctl-sugg", class: "cluster cluster--xs ctl-sugg", label: "Suggestions") { v =>
+                for i in 0..left.len() {
+                    let sg = left[i].clone()
+                    let sk = "cs-${sg}"
+                    let tip = "Add ${sg}"
+                    v.el("button", key: sk, class: "ui-btn ui-btn--sm ctl-chip", label: tip) { v =>
+                        v.attr("type", "button")
+                        v.on_click(.Ctl(.AddEntry(sg.clone())))
+                        ic(mut v, "plus", "xs")
+                        v.span(class: "mono trunc") { v => v.text(sg) }
+                    }
+                }
+            }
+        }
+    }
+}

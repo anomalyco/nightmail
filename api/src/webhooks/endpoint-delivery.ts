@@ -5,6 +5,7 @@ import { JobDeferred } from '../core/jobs.js';
 import { ActionRetry, endpointPolicy, failedBeforeSending, ORIGIN_TLS_HOLD_MS, replaySafe, statusRetryAfterMs } from '../rituals/retry.js';
 import { receivingPolicy } from '../mailbox/ingest/input.js';
 import type { EndpointType } from '../ritual-schema.js';
+import { readControl } from '../operator/overrides.js';
 export { ActionRetry } from '../rituals/retry.js';
 
 type Sent = { status: number; retryAfter?: string | null; parked?: true };
@@ -89,6 +90,8 @@ export async function deliverEndpoint(runtime: Runtime, w: string, h: ClaimedWeb
     if (!row.allowed) throw new ApiError(403, 'GRANT_REVOKED', 'The receiving grant is no longer active.');
     // Endpoint changed since claim: defer without spending an attempt so reclaim reads fresh URL/headers/secret and ties.
     if (row.stale) throw new JobDeferred(new Date().toISOString(), undefined, true);
+    if (runtime.config.multiTenant && await readControl(runtime, row.type === 'forward' ? 'forward.delivery' : 'webhooks.delivery', w) === 'hold')
+      throw new JobDeferred(new Date(Date.now() + 60_000).toISOString(), undefined, true);
     try { return await send(); } catch (e) { throw keepAttempts(e); }
   }
   const fence = await runtime.db.transaction(async tx => {
@@ -99,6 +102,8 @@ export async function deliverEndpoint(runtime: Runtime, w: string, h: ClaimedWeb
     if (!row.current || row.paused) return { policy, done: true, parked: true as const };
     if (!row.allowed) throw new ApiError(403, 'GRANT_REVOKED', 'The receiving grant is no longer active.');
     if (row.stale) throw new JobDeferred(new Date().toISOString(), undefined, true);
+    if (runtime.config.multiTenant && await readControl(runtime, row.type === 'forward' ? 'forward.delivery' : 'webhooks.delivery', w, { db: tx }) === 'hold')
+      throw new JobDeferred(new Date(Date.now() + 60_000).toISOString(), undefined, true);
     // The action ID (the delivery ID) is stable across retries: it fences replays here and is the Idempotency-Key a webhook receives.
     const inserted = await tx.execute(sql`INSERT INTO mail_action_attempts VALUES(${w},${h.delivery_id},'sending') ON CONFLICT(delivery_id,workspace_id) DO NOTHING RETURNING state`);
     const prior = inserted.rowCount ? null : (await tx.execute<{ state: string }>(sql`SELECT state FROM mail_action_attempts WHERE workspace_id=${w} AND delivery_id=${h.delivery_id} FOR UPDATE`)).rows[0]!.state;

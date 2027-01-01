@@ -1,0 +1,259 @@
+/// Operator runtime controls: `/operator?view=controls` and the section on a workspace's page.
+namespace nm.ui
+
+pub fn draw_op_controls(s: State, mut v: web.View<Msg>) {
+    if s.ctl.st is .Failed {
+        v.div(class: "ui-table-wrap") { v => error_state(mut v, s.ctl.err) }
+        return
+    }
+    if !(s.ctl.st is .Ready) {
+        v.div(class: "stack stack--sm") { v =>
+            section_header(mut v, "In force", false) { _v => }
+            table_skeleton(mut v, [("Control", ""), ("Value", "140px"), ("Scope", "160px"), ("Time left", "100px")], 2u64)
+        }
+        v.div(class: "stack stack--sm") { v =>
+            section_header(mut v, "All controls", false) { _v => }
+            table_skeleton(mut v, [("Control", ""), ("Value", "200px")], 6u64, true)
+        }
+        return
+    }
+    ctl_notices(s, mut v)
+    v.section(key: "ctl-live", class: "stack stack--sm") { v =>
+        section_header(mut v, "In force", false) { v =>
+            if !s.ctl.cat.can_edit { badge(mut v, "Read only") }
+        }
+        if s.ctl.cat.active_count == 0u64 {
+            v.div(class: "ui-table-wrap ctl-none") { v => v.text("No changes in force. Every control is at its default.") }
+        } else {
+            ctl_active_table(s, mut v)
+        }
+    }
+    v.section(key: "ctl-all", class: "stack stack--md ctl-all") { v =>
+        ctl_search(s, mut v)
+        ctl_groups(s, mut v)
+    }
+}
+
+pub fn draw_ws_controls(s: State, mut v: web.View<Msg>) {
+    if s.ctl.st is .Idle { return }
+    v.section(key: "ctl-ws", class: "ui-card ui-card--lg", label: "Controls") { v =>
+        section_header(mut v, "Controls", false) { v =>
+            if (s.ctl.st is .Ready) && !s.ctl.cat.controls.is_empty() {
+                let lbl = if s.ctl.expanded { "Show fewer" } else { "Show all ${s.ctl.cat.controls.len()}" }
+                v.el("button", key: "ctl-toggle", class: "ui-btn ui-btn--sm") { v =>
+                    v.attr("type", "button")
+                    v.aria(.Expanded(s.ctl.expanded))
+                    v.on_click(.Ctl(.ToggleAll))
+                    v.text(lbl)
+                }
+            }
+        }
+        if s.ctl.st is .Failed {
+            v.div(class: "cluster cluster--between", role: "alert") { v =>
+                v.span(class: "muted") { v => v.text("Couldn't load controls. ${s.ctl.err}") }
+                btn(mut v, "ctl-retry", "Try again", .Ctl(.Reload), "ui-btn--sm")
+            }
+            return
+        }
+        if !(s.ctl.st is .Ready) {
+            v.div { v => v.aria(.Busy(true)); skel(mut v, 220u64) }
+            return
+        }
+        ctl_notices(s, mut v)
+        if s.ctl.cat.active_count > 0u64 { ctl_active_table(s, mut v) }
+        else if !s.ctl.expanded { v.p(class: "muted") { v => v.text("No changes in force for this workspace.") } }
+        if s.ctl.expanded {
+            ctl_search(s, mut v)
+            ctl_groups(s, mut v)
+        }
+    }
+}
+
+priv fn ctl_notices(s: State, mut v: web.View<Msg>) {
+    if s.ctl.cat.held_mail > 0u64 {
+        v.div(key: "ctl-held", class: "ui-alert ui-alert--warn ctl-alert", role: "status") { v =>
+            dot(mut v, "warn")
+            v.div(class: "ui-alert__body") { v =>
+                v.span(class: "ui-alert__title") { v => v.text(ctl_held_text(s.ctl.cat.held_mail)) }
+                v.span(class: "muted") { v => v.text("Waiting for the classifier.") }
+            }
+            if s.ctl.cat.can_edit { btn(mut v, "ctl-release", "Release held mail", .Ctl(.AskRelease), "ui-btn--sm") }
+        }
+    }
+}
+
+priv fn ctl_th(mut v: web.View<Msg>, label: str, cls: str) {
+    v.el("th", class: cls) { v => v.text(label) }
+}
+
+priv fn ctl_row_btn(mut v: web.View<Msg>, key: str, text: str, label: str, move msg: Msg, disabled: bool) {
+    v.button(key, text, move msg, class: "ui-btn ui-btn--sm", label: label, disabled: disabled)
+}
+
+priv fn ctl_status(mut v: web.View<Msg>, tone: str, text: str) {
+    let cls = "ui-status ui-status--${tone} ctl-status"
+    v.span(class: cls, title: text) { v =>
+        dot(mut v, tone)
+        v.span(class: "ctl-status__text") { v => v.text(text) }
+    }
+}
+
+priv fn ctl_active_table(s: State, mut v: web.View<Msg>) {
+    let rows = ctl_active_rows(s.ctl.cat)
+    let scoped = !s.ctl.scope.is_empty()
+    let can = s.ctl.cat.can_edit
+    v.div(class: "ui-table-wrap ctl-box") { v =>
+        v.el("table", class: "ui-table ctl-table ctl-active", label: "Changes in force") { v =>
+            v.el("thead") { v => v.el("tr") { v =>
+                ctl_th(mut v, "Control", "ctl-c1")
+                ctl_th(mut v, "Value", "ctl-c2")
+                ctl_th(mut v, "Scope", "ctl-c3")
+                ctl_th(mut v, "Time left", "ctl-c4")
+                ctl_th(mut v, "Reason", "ctl-why")
+                if can { ctl_th(mut v, "", if scoped { "ctl-c5 ctl-c5--wide" } else { "ctl-c5" }) }
+            } }
+            v.el("tbody") { v =>
+                for r in 0..rows.len() {
+                    let ctl = s.ctl.cat.controls[rows[r].0]
+                    let a = ctl.active[rows[r].1]
+                    let inherited = scoped && a.workspace_id.is_empty()
+                    let rk = "ca-${a.id}"
+                    v.el("tr", key: rk) { v =>
+                        v.el("td", class: "cell-wrap") { v =>
+                            v.attr("data-slot", "title")
+                            if can && ctl_editable(ctl) {
+                                let tip = "Change ${ctl.label}"
+                                v.button("ca-open", ctl.label, .Ctl(.Open(ctl.key.clone(), a.id.clone())), class: "ctl-open", title: tip)
+                            } else {
+                                v.span(class: "fw-med") { v => v.text(ctl.label) }
+                            }
+                        }
+                        v.el("td", class: "cell-wrap") { v =>
+                            v.attr("data-slot", "badge")
+                            ctl_status(mut v, if a.critical { "danger" } else { "warn" }, ctl_value_text(ctl, a.value))
+                        }
+                        v.el("td", class: "cell-wrap ctl-scope") { v =>
+                            v.attr("data-slot", "sub")
+                            if !a.partition.is_empty() {
+                                v.span(class: "mono") { v => v.text(a.partition) }
+                            } else if a.workspace_id.is_empty() {
+                                v.span(class: if scoped { "muted" } else { "" }) { v => v.text("Everyone") }
+                            } else if scoped {
+                                v.text("This workspace")
+                            } else {
+                                let href = "/operator/workspaces/${url_encode(a.workspace_id)}"
+                                v.link(href, class: "link-u") { v =>
+                                    v.text(if a.workspace_name.is_empty() { a.workspace_id } else { a.workspace_name })
+                                }
+                            }
+                            if !a.source.is_empty() {
+                                v.span(class: "muted ctl-src") { v => v.text(ctl_source_label(a.source)) }
+                            }
+                        }
+                        let until = "Until ${fmt_datetime(a.expires_at)} UTC"
+                        v.el("td", class: "tnum ctl-left", title: until) { v =>
+                            v.attr("data-slot", "meta")
+                            v.text(ctl_time_left(a.expires_ms, s.ctl.now_ms))
+                        }
+                        v.el("td", class: "cell-wrap muted ctl-why") { v => v.attr("data-slot", "sub"); v.text(a.reason) }
+                        if can {
+                            v.el("td", class: "right ctl-do") { v =>
+                                v.attr("data-slot", "actions-end")
+                                if inherited {
+                                    if ctl_editable(ctl) {
+                                        ctl_row_btn(mut v, "ca-chg", "Change", "Change ${ctl.label} for this workspace", .Ctl(.Open(ctl.key.clone(), a.id.clone())), false)
+                                    }
+                                } else {
+                                    if s.ctl.resetting == a.id { v.aria(.Busy(true)) }
+                                    ctl_row_btn(mut v, "ca-reset", "Reset", "Reset ${ctl.label}",
+                                        .Ctl(.Reset(ctl.key.clone(), a.id.clone())), !s.ctl.resetting.is_empty())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ctl_search(s: State, mut v: web.View<Msg>) {
+    v.div(key: "ctl-find", class: "ui-search ctl-search") { v =>
+        ic(mut v, "search", "sm")
+        v.field("ctl-q", "Search controls", s.ctl.query, kind: .Search, class: "ui-input", placeholder: "Search controls", autocomplete: "off") { move q => .Ctl(.Query(move q)) }
+    }
+}
+
+priv fn ctl_groups(s: State, mut v: web.View<Msg>) {
+    let cat = s.ctl.cat
+    let shown: u64 = 0u64
+    for g in 0..cat.groups.len() {
+        let gid = cat.groups[g].0
+        let glabel = cat.groups[g].1
+        let hits: Vec<u64> = []
+        for i in 0..cat.controls.len() {
+            if cat.controls[i].group == gid && ctl_matches(cat.controls[i], glabel, s.ctl.query) { hits.push(i) }
+        }
+        if hits.is_empty() { continue }
+        shown += hits.len()
+        let gk = "cg-${gid}"
+        v.section(key: gk, class: "stack stack--sm") { v =>
+            section_header(mut v, glabel, !s.ctl.scope.is_empty()) { _v => }
+            v.div(class: "ui-table-wrap") { v =>
+                v.el("table", class: "ui-table ui-table--two-line ctl-table ctl-list", label: glabel) { v =>
+                    v.el("tbody") { v =>
+                        for h in 0..hits.len() { ctl_row(mut v, cat.controls[hits[h]], cat.can_edit, s.ctl.scope) }
+                    }
+                }
+            }
+        }
+    }
+    if shown == 0u64 {
+        v.div(key: "ctl-empty", class: "ui-table-wrap") { v =>
+            empty_state(mut v, if cat.controls.is_empty() { "No controls available" } else { "No controls match" })
+        }
+    }
+}
+
+priv fn ctl_row(mut v: web.View<Msg>, ctl: Ctl, can: bool, scope: str) {
+    let changed = !ctl.active.is_empty()
+    let off = !ctl.unavailable.is_empty()
+    let tone = ctl_tone(ctl)
+    let rk = "cr-${ctl.key}"
+    let rcls = if !changed { "" } else if tone == "danger" { "ctl-row--danger" } else { "ctl-row--warn" }
+    // The change behind the value shown, and how many others apply in narrower scopes.
+    let direct = (ctl_exact(ctl, scope, "", "") is .Some(_)) || (ctl_exact(ctl, "", "", "") is .Some(_))
+    let narrow: u64 = 0u64
+    for i in 0..ctl.active.len() {
+        let a = ctl.active[i]
+        if !a.source.is_empty() || !a.partition.is_empty() || (scope.is_empty() && !a.workspace_id.is_empty()) { narrow += 1u64 }
+    }
+    let text = ctl_value_text(ctl, ctl.value)
+    v.el("tr", key: rk, class: rcls) { v =>
+        if changed { v.attr("data-changed", "true") }
+        v.el("td", class: "cell-wrap") { v =>
+            v.attr("data-slot", "title")
+            v.div(class: "cluster") { v =>
+                v.span(class: if off { "muted" } else { "fw-med" }) { v => v.text(ctl.label) }
+                if changed { badge(mut v, "Changed", tone) }
+                if off { badge(mut v, "Unavailable") }
+            }
+            v.div(class: "cell-sub") { v => v.text(ctl.description) }
+            if off { v.div(class: "cell-sub ctl-off") { v => v.text(ctl.unavailable) } }
+        }
+        v.el("td", class: "cell-wrap ctl-val") { v =>
+            v.attr("data-slot", "meta")
+            if direct { ctl_status(mut v, if ctl_is_critical(ctl, ctl.value) { "danger" } else { "warn" }, text) }
+            else { v.span(class: if off { "faint" } else { "" }, title: text) { v => v.text(text) } }
+            if narrow > 0u64 {
+                v.div(class: "cell-sub") { v => v.text(if narrow == 1u64 { "+1 scoped change" } else { "+${narrow} scoped changes" }) }
+            }
+        }
+        if can {
+            v.el("td", class: "right ctl-act") { v =>
+                v.attr("data-slot", "value")
+                ctl_row_btn(mut v, "cr-chg", "Change", "Change ${ctl.label}", .Ctl(.Open(ctl.key.clone(), "")), !ctl_editable(ctl))
+            }
+        }
+    }
+}

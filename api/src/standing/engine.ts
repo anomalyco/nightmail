@@ -11,7 +11,7 @@ import { queueTenantStatus, resumeHostedConnection, tenantStatusDrift, terminalC
 import { dailyLimit, ESTABLISHED, GOOD_STANDING, establishedBy, EVALUATION, evaluated, FREEZE_FLOOR, moveScore, nextGrowth, nextStanding, noticeReasons, quality, stepRank, type DayEvidence, type GrowthHour, type DomainAuth, type Factor, type LadderInput, type Reason, type ScoreState, type Step, type TrackRecord, type Window } from '../standing-model.js';
 import { DISPLAY_SCORE_ID_PREFIX, DISPLAY_SCORE_JOB } from './sender-score.js';
 import { productName } from '../brand.js';
-import { getStandingAutoPauseMode, loadRuntimeOverrides } from '../operator/overrides.js';
+import { controlValue, getStandingAutoPauseMode, loadRuntimeOverrides, logControlPass } from '../operator/overrides.js';
 import { checkSignInMail, standingAlert } from '../operator/alerts.js';
 import { emailAccepted, emailBounced, emailComplained, emailDelivered, emailHas, hasRealRecipient } from '../sending/outcomes.js';
 
@@ -719,7 +719,8 @@ async function evaluateCandidates(
   for (const row of rows) {
     if (!await renewActiveLease(runtime.db, options.lease)) return { evaluatedIds, changed, leaseLost: true };
     const ladderOnly = Boolean(options.deferDueScores && row.evidence_due);
-    const input = ladderInput(row);
+    const ignoreScreen = runtime.config.multiTenant && controlValue(runtime, 'standing.screen_rejections', row.workspace_id) === 'off';
+    const input = ladderInput(row, ignoreScreen);
     const prev = { step: row.step, reasons: row.reasons, since: row.since, clearSince: row.clear_since, pauseKind: row.pause_kind };
     let next = nextStanding(prev, input, now);
     // The connection hold is the truth for a pause: one set outside the ladder (operator script, AWS) is a pause here,
@@ -736,7 +737,14 @@ async function evaluateCandidates(
       catch (error) { if (!isLockBusy(error) && !isTimedOut(error)) throw error; }
       next = { ...next, step: 'warn', pauseKind: null, ...(prev.step === 'warn' ? { since: prev.since } : {}) };
     }
-    if (!row.paused_at && next.step === 'pause' && getStandingAutoPauseMode(runtime, row.workspace_id) === 'monitor_only') {
+    const autoPauseMode = getStandingAutoPauseMode(runtime, row.workspace_id);
+    if (!row.paused_at && autoPauseMode === 'freeze' && stepRank(next.step) > stepRank(prev.step)) {
+      const target = row.legacy_hold && !row.exempt && stepRank(prev.step) < stepRank('restrict') ? 'restrict' : prev.step;
+      if (stepRank(next.step) > stepRank(target)) {
+        logControlPass('standing.auto_pause', { workspaceId: row.workspace_id, mode: 'freeze', kind: 'step', from: target, to: next.step, reasons: next.reasons.map(r => r.code), screened: input.screened, rejected: input.rejected });
+        next = target === prev.step ? { ...prev, clearSince: null } : { ...next, step: target, pauseKind: null };
+      }
+    } else if (!row.paused_at && next.step === 'pause' && autoPauseMode === 'monitor_only') {
       log('warn', { code: 'STANDING_AUTO_PAUSE_SUPPRESSED', workspaceId: row.workspace_id, reasons: next.reasons.map(r => r.code), screened: input.screened, rejected: input.rejected });
       const capped = prev.step === 'restrict' ? 'restrict' : 'warn';
       next = { ...next, step: capped, pauseKind: null, ...(prev.step === capped ? { since: prev.since } : {}) };
@@ -758,12 +766,22 @@ async function evaluateCandidates(
     let established = false;
     let growth: ReturnType<typeof nextGrowth> | undefined;
     if (!ladderOnly) {
-      q = quality(row.days ?? [], row.domains ?? [], row.screened_workspace, today);
+      // Zero rejections in memory rather than dropping the content factor, so senders with zero rejections keep their score.
+      const scoreDays = ignoreScreen ? (row.days ?? []).map(d => d.rejected ? { ...d, rejected: 0 } : d) : (row.days ?? []);
+      q = quality(scoreDays, row.domains ?? [], row.screened_workspace, today);
       // Mail older than the 180 days of evidence counts as resolved: it has had its results.
       const counted = evaluated(row.days ?? []), mail = { accepted: row.accepted_total, resolved: counted.resolved + Math.max(0, row.accepted_total - counted.accepted) };
       moved = moveScore({ phase: row.phase, firstRecipients: row.first_recipients, calibratedAt: row.calibrated_at, score: row.score === null ? null : Number(row.score), dayScore: row.day_score === null ? null : Number(row.day_score), scoreDay: row.score_day }, q.target, mail, now);
       strikeCapped = !!row.strike_until && Date.parse(row.strike_until) > now.getTime();
-      limits = dailyLimit({ phase: moved.phase, score: moved.score, band: row.band_limit, step: next.step, strikeCapped, acceptedDay: Number(row.accepted_day) });
+      const limitArgs = { phase: moved.phase, score: moved.score, band: row.band_limit, step: next.step, strikeCapped, acceptedDay: Number(row.accepted_day) };
+      limits = dailyLimit(limitArgs);
+      if (autoPauseMode === 'freeze') {
+        const held = dailyLimit({ ...limitArgs, freezeScore: true });
+        if (held.band !== limits.band || held.limit !== limits.limit) {
+          logControlPass('standing.auto_pause', { workspaceId: row.workspace_id, mode: 'freeze', kind: 'limit', from: held.limit, to: limits.limit, fromBand: held.band, toBand: limits.band, score: moved.score });
+          limits = held;
+        }
+      }
       // The growth pace, for new senders only: a workspace graded now or on the pace with a track record from before its
       // evaluation, or an operator override, skips or leaves it (ESTABLISHED). The last completed hour is counted only
       // while it can still raise an allowance that limits.
@@ -889,14 +907,15 @@ async function evaluateCandidates(
   return { evaluatedIds, changed, leaseLost: false };
 }
 
-function ladderInput(row: Pick<Candidate, 'win' | 'screen'>): LadderInput {
+function ladderInput(row: Pick<Candidate, 'win' | 'screen'>, ignoreScreen = false): LadderInput {
   const n = (w: Window | undefined) => Object.fromEntries(Object.entries(w ?? zero).map(([k, v]) => [k, Number(v)])) as Window;
-  return { day: n(row.win?.day), week: n(row.win?.week), screened: Number(row.screen?.screened ?? 0), rejected: Number(row.screen?.rejected ?? 0) };
+  return { day: n(row.win?.day), week: n(row.win?.week), screened: Number(row.screen?.screened ?? 0), rejected: ignoreScreen ? 0 : Number(row.screen?.rejected ?? 0) };
 }
 /** The live 24-hour and 7-day figures for one workspace (an owner's release re-checks them). */
 export async function liveLadder(runtime: Runtime, wid: string) {
+  if (runtime.config.multiTenant) await loadRuntimeOverrides(runtime);
   const [row] = await candidates(runtime, 1, { only: wid });
-  return row ? ladderInput(row) : null;
+  return row ? ladderInput(row, runtime.config.multiTenant && controlValue(runtime, 'standing.screen_rejections', wid) === 'off') : null;
 }
 /**
  * One run: evaluate current workspaces and urgent ladder steps first (so pauses never wait behind slow scans), then

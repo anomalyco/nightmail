@@ -269,6 +269,25 @@ fn connection_supported_sql() -> &'static str {
     "pc.template_version IS DISTINCT FROM 'v5' AND pc.feedback_topic_arn = 'arn:aws:sns:' || $1 || ':' || $2 || ':' || $7 || CASE WHEN pc.legacy_names = false AND coalesce(pc.pool_tier, '') <> '' THEN '-' || pc.pool_tier ELSE '' END || '-feedback'"
 }
 
+/// Excludes rows handed off to the TypeScript dispatcher (`snapshot.workerDispatch = true`).
+/// Kept separate from [`supported_sql`], whose body is pinned by an acceptance test.
+fn not_worker_dispatch_sql(alias: &str) -> String {
+    format!("({alias}.snapshot->'workerDispatch' IS DISTINCT FROM 'true'::jsonb)")
+}
+
+/// Excludes workspaces with an active workspace-scoped `divert.dispatch = true` override.
+/// Uncorrelated so Postgres evaluates it as a hashed subplan over the active partial index, and
+/// filtered with `IS NOT NULL` so `NOT IN` cannot be poisoned by `NULL`.
+fn not_diverted_workspace_sql(column: &str) -> String {
+    format!(
+        "{column} NOT IN (SELECT ro.scope->>'workspaceId' FROM runtime_overrides ro \
+         WHERE ro.ended_at IS NULL AND ro.expires_at > now() \
+         AND jsonb_typeof(ro.value) = 'object' \
+         AND ro.value->'divert'->'dispatch' = 'true'::jsonb \
+         AND (ro.scope->>'workspaceId') IS NOT NULL)"
+    )
+}
+
 /// Whether a workspace belongs to this shard. The hash is widened first: `abs` of the smallest
 /// `int4` is out of range.
 fn shard_sql(column: &str) -> String {
@@ -279,15 +298,17 @@ fn shard_sql(column: &str) -> String {
 /// scheduled.
 fn seek_sql(after: &str) -> String {
     let supported = supported_sql("s");
+    let not_handed_off = not_worker_dispatch_sql("s");
+    let not_diverted = not_diverted_workspace_sql("s.workspace_id");
     format!(
         "SELECT heads.workspace_id FROM (
         (SELECT s.workspace_id FROM sending_emails s WHERE s.region = $1 AND s.status = 'queued' AND s.screened
-          AND {supported} AND s.scheduled_at IS NULL AND s.workspace_id > {after}
+          AND {supported} AND {not_handed_off} AND {not_diverted} AND s.scheduled_at IS NULL AND s.workspace_id > {after}
           AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = s.workspace_id)
           ORDER BY s.workspace_id LIMIT 1)
         UNION ALL
         (SELECT s.workspace_id FROM sending_emails s WHERE s.region = $1 AND s.status = 'queued' AND s.screened
-          AND {supported} AND s.scheduled_at <= statement_timestamp() AND s.workspace_id > {after}
+          AND {supported} AND {not_handed_off} AND {not_diverted} AND s.scheduled_at <= statement_timestamp() AND s.workspace_id > {after}
           AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = s.workspace_id)
           ORDER BY s.workspace_id LIMIT 1)
       ) heads ORDER BY heads.workspace_id LIMIT 1"
@@ -299,6 +320,7 @@ fn seek_sql(after: &str) -> String {
 fn page_sql(variant: PullVariant, size: &str, lock: bool, exclude: &str) -> String {
     let transactional = transactional_sql("e");
     let supported = supported_sql("e");
+    let not_handed_off = not_worker_dispatch_sql("e");
     let priority = if variant == PullVariant::LeasePriority {
         // A range on the indexed expression stays an index condition; equality to true does not.
         format!(" AND {transactional} > false")
@@ -310,7 +332,7 @@ fn page_sql(variant: PullVariant, size: &str, lock: bool, exclude: &str) -> Stri
         format!(
             "SELECT * FROM (SELECT e.id, {transactional} AS transactional, e.created_at FROM sending_emails e
           WHERE e.region = $1 AND e.status = 'queued' AND e.screened AND e.workspace_id = o.workspace_id
-            AND {supported} AND {unleased} AND (NOT o.marketing_held OR NOT {held}){priority}
+            AND {supported} AND {not_handed_off} AND {unleased} AND (NOT o.marketing_held OR NOT {held}){priority}
             AND {sender} AND {schedule}{exclude}
           ORDER BY {transactional} DESC, e.created_at, e.id LIMIT {size}{lock}) arm",
             unleased = unleased_sql("e"),
@@ -353,12 +375,15 @@ fn pull_sql(variant: PullVariant) -> String {
         "SELECT t.workspace_id FROM (
         SELECT s.workspace_id, s.created_at, s.id FROM sending_emails s
         WHERE s.region = $1 AND s.status = 'queued' AND s.screened AND (s.snapshot->>'kind') = 'transactional'
-          AND {supported} AND (s.scheduled_at IS NULL OR s.scheduled_at <= statement_timestamp()) AND {unleased}
+          AND {supported} AND {not_handed_off} AND {not_diverted}
+          AND (s.scheduled_at IS NULL OR s.scheduled_at <= statement_timestamp()) AND {unleased}
           AND {shard} AND {sender}
           AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = s.workspace_id)
         ORDER BY s.created_at, s.id LIMIT $3::int
       ) t GROUP BY t.workspace_id ORDER BY min(t.created_at), min(t.id) LIMIT {owners}",
         supported = supported_sql("s"),
+        not_handed_off = not_worker_dispatch_sql("s"),
+        not_diverted = not_diverted_workspace_sql("s.workspace_id"),
         unleased = unleased_sql("s"),
         shard = shard_sql("s.workspace_id"),
         sender = sender_sql("s"),
@@ -421,6 +446,7 @@ fn pull_sql(variant: PullVariant) -> String {
         AND pc.paused_at IS NULL AND {connection_supported}
         AND hosted_sponsor_hold(q.workspace_id) IS DISTINCT FROM 'pause'
         AND NOT EXISTS (SELECT 1 FROM workspace_deletion_requests dr WHERE dr.workspace_id = q.workspace_id)
+        AND {owner_not_diverted}
         AND {shard}
         AND (p.cap IS NULL OR p.cap - coalesce(bm.used, 0) > 0
           OR (p.pool_paced AND g.key IS NULL AND p.tx_cap - coalesce(bt.used, 0) > 0))
@@ -491,6 +517,7 @@ fn pull_sql(variant: PullVariant) -> String {
     ) meta ON true
     ORDER BY (leased.snapshot->>'kind' = 'transactional') DESC, leased.created_at, leased.id",
         connection_supported = connection_supported_sql(),
+        owner_not_diverted = not_diverted_workspace_sql("q.workspace_id"),
         shard = shard_sql("q.workspace_id"),
         min_page = MIN_OWNER_PAGE,
         candidate_page = page_sql(variant, "(SELECT b.page FROM bounds b)", false, ""),
@@ -2029,6 +2056,9 @@ mod tests {
             assert!(sql.contains("jsonb_typeof(e.snapshot->'attachments') = 'array'"));
             assert!(sql.contains("e.snapshot->'mime'"));
             assert!(sql.contains("e.snapshot->'raw'"));
+            assert!(sql.contains("e.snapshot->'workerDispatch' IS DISTINCT FROM 'true'::jsonb"));
+            assert!(sql.contains("ro.value->'divert'->'dispatch' = 'true'::jsonb"));
+            assert!(sql.contains("(ro.scope->>'workspaceId') IS NOT NULL"));
             assert!(sql.contains("leased.snapshot - ARRAY['text','html','raw','mime','template']"));
             assert!(sql.contains("measured.bytes > 65536"));
             assert!(

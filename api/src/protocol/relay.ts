@@ -129,7 +129,7 @@ export async function relaySubmit(c: Ctx, p: Submitted) {
     const draft = messages([])[0]!;
     assertBuiltinInput(rt.config, [{ ...draft, attachments: files }]);
     await checkRelayed(rt, a, draft);
-    if (kind === 'key') await enforceRelayRecipientLimit(rt.db, key.workspace_id, sender, allRecipients, false);
+    if (kind === 'key') await enforceRelayRecipientLimit(rt.db, key.workspace_id, sender, allRecipients, false, rt);
   }
   // One file decoded at a time, each let go once it is stored (scoped to a.senderId when a.senderBound is set).
   const attachments: string[] = [];
@@ -141,6 +141,6 @@ export async function relaySubmit(c: Ctx, p: Submitted) {
     const actor: Actor = { keyId: k.id, workspaceId: k.workspace_id, permissions: ['send'], domains: k.domains, ...(senderId ? { senderId, senderBound: true as const } : {}) };
     c.set('actor', actor);
     return actor;
-  }, senderId, kind === 'key' ? tx => enforceRelayRecipientLimit(tx, key.workspace_id, sender, allRecipients, true) : undefined);
+  }, senderId, kind === 'key' ? tx => enforceRelayRecipientLimit(tx, key.workspace_id, sender, allRecipients, true, rt) : undefined);
   return first!;
 }

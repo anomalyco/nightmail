@@ -543,6 +543,7 @@ pub fn draw_modal(s: State, mut v: web.View<Msg>) {
             )
         },
         .Qa(qm) => draw_qa_modal(s, qm, mut v),
+        .Ctl(cm) => draw_ctl_modal(s, cm, mut v),
     }
 }
 

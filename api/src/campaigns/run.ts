@@ -20,8 +20,8 @@ import { loadParse5, unsubscribePlaceholder, findCampaign, loadScreen, probeSize
 import { originAllowed, FEEDBACK_LAG_HOLD_MS } from '../sending/events.js';
 import { listMailedCleanly, campaignHealth, rampHistory, rampBatch, rampHealth } from './stats.js';
 import { campaignMessage } from './views.js';
-import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
-import { keyedOrigin, type RunRow, campaignScreened, currentScreen, screenCampaignStep, campaignRejected, placeholderKeys, staticMessage, reviewedMail, recipientChunk, staleReview, SCREEN_AHEAD, screenAhead, saveScreen, isSupportedContentHash, unsupportedHashFormat, readRun } from './materialize.js';
+import { controlValue, loadRuntimeOverrides, logControlPass, readControl, screenPolicyOverrides } from '../operator/overrides.js';
+import { keyedOrigin, type RunRow, campaignScreened, currentScreen, templateUnscreened, screenCampaignStep, campaignRejected, placeholderKeys, staticMessage, reviewedMail, recipientChunk, staleReview, SCREEN_AHEAD, screenAhead, saveScreen, isSupportedContentHash, unsupportedHashFormat, readRun } from './materialize.js';
 import { type AttachmentFacts, validateInterpolationTemplate, validateHtmlUrls, sizeCheck, withPreheader } from '../sending/mime.js';
 import { marketingFooter, actorAssets, campaignTopic, requiredNoticesAllowed } from '../sending/front-door.js';
 import { campaignRef, cancelCampaignWork, reserveCampaign, deliveredBefore, backgroundFailure, failureLevel } from './launch.js';
@@ -110,9 +110,10 @@ async function finalizeCapture(runtime: Runtime, a: Actor, row: RunRow, jobId: s
  * (avoiding 40001 conflicts). Static campaigns validate addresses and stamp s1: content_hash inline during capture.
  */
 async function captureStep(runtime: Runtime, a: Actor, row: RunRow, jobId: string) {
-  const screenState = campaignScreened(runtime, row.account?.kind === 'shared', screenPolicyOverrides(runtime, a.workspaceId, 'campaign')) ? currentScreen(row) : undefined;
-  if (screenState !== undefined && screenState?.template?.threshold === undefined) return screenCampaignStep(runtime, a, row);
-  if (screenState?.template && screenState.template.spam >= screenState.template.threshold!) return campaignRejected(runtime, a, row, screenState);
+  const screenOverrides = screenPolicyOverrides(runtime, a.workspaceId, 'campaign');
+  const screenState = campaignScreened(runtime, row.account?.kind === 'shared', screenOverrides) ? currentScreen(row) : undefined;
+  if (screenState !== undefined && templateUnscreened(runtime, row, screenState, screenOverrides)) return screenCampaignStep(runtime, a, row);
+  if (screenState?.template && screenOverrides.classifierMode !== 'flag' && screenState.template.spam >= (screenOverrides.threshold ?? runtime.config.screen?.jevf.threshold ?? screenState.template.threshold!)) return campaignRejected(runtime, a, row, screenState);
 
   const review = row.review;
   const draft = review.draft;
@@ -144,6 +145,7 @@ async function captureStep(runtime: Runtime, a: Actor, row: RunRow, jobId: strin
     : undefined;
   const audienceMod = await wrapModuleLoad(() => import('../audience/counts.js'));
   const topic = await campaignTopic(runtime.db, a.workspaceId, draft, false);
+  const skipRisk = !runtime.config.multiTenant || (await readControl(runtime, 'hygiene.mode', a.workspaceId)) !== 'off';
   const started = Date.now();
   let aborted = false;
 
@@ -153,6 +155,7 @@ async function captureStep(runtime: Runtime, a: Actor, row: RunRow, jobId: strin
       const counts = await audienceMod.snapshotCampaignAudience(tx, a, audienceSpec, row.reviewId!, propertyKeys, draft.requiredNotice === true, {
         large: true,
         topic,
+        skipRisk,
         staticStamp,
         // The list probe's sample leads only where the probe applies (Hosted shared sending, live).
         ...row.account?.kind === 'shared' && !row.simulated ? { leading: probeSize } : {},
@@ -202,9 +205,10 @@ async function captureStep(runtime: Runtime, a: Actor, row: RunRow, jobId: strin
 // preparing: validate the next chunk of frozen recipients (every substitution, URL and MIME size) and keep only each
 // message's digest; when the whole list is validated the campaign moves to its schedule or straight to sending.
 async function prepareStep(runtime: Runtime, a: Actor, row: RunRow, jobId: string) {
-  const state = campaignScreened(runtime, row.account?.kind === 'shared', screenPolicyOverrides(runtime, a.workspaceId, 'campaign')) ? currentScreen(row) : undefined;
-  if (state !== undefined && state?.template?.threshold === undefined) return screenCampaignStep(runtime, a, row);
-  if (state?.template && state.template.spam >= state.template.threshold!) return campaignRejected(runtime, a, row, state);
+  const screenOverrides = screenPolicyOverrides(runtime, a.workspaceId, 'campaign');
+  const state = campaignScreened(runtime, row.account?.kind === 'shared', screenOverrides) ? currentScreen(row) : undefined;
+  if (state !== undefined && templateUnscreened(runtime, row, state, screenOverrides)) return screenCampaignStep(runtime, a, row);
+  if (state?.template && screenOverrides.classifierMode !== 'flag' && state.template.spam >= (screenOverrides.threshold ?? runtime.config.screen?.jevf.threshold ?? state.template.threshold!)) return campaignRejected(runtime, a, row, state);
   const ref = campaignRef(a, row.id), review = row.review;
   await runtime.db.transaction(async db => {
     const campaign = await findCampaign(db, a, row.id, true);
@@ -379,6 +383,9 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
   // Any quarantine on a ramped campaign ends its open ramp window: that pre-pause batch is done with, so a resume
   // starts a fresh hour on the same step instead of re-evaluating those ordinals. `rampStep` is passed by the ramp check.
   const guardLines = rampLines(runtime.config.rampLines);
+  const autoPauseLog = runtime.config.multiTenant && controlValue(runtime, 'campaigns.auto_pause', a.workspaceId) === 'log';
+  const feedbackHold = !runtime.config.multiTenant || controlValue(runtime, 'campaigns.feedback_hold', a.workspaceId) !== 'off';
+  const rampOn = !runtime.config.multiTenant || controlValue(runtime, 'send.ramp', a.workspaceId) !== 'off';
   const quarantine = async (unhealthy: { code: string; message: string }, rampStep?: number) => {
     const paused = await runtime.db.transaction(async tx => {
       const moved = await tx.execute(hosted ? quarantineCampaign(ref, unhealthy) : pauseCampaign(ref, unhealthy));
@@ -416,23 +423,29 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
     }
     if (Date.parse(row.probeWaitUntil) > dbNow) await hold('list_probe', row.probeWaitUntil);
     // Hold before passing the list probe when safety feedback is >= 5 min behind so a probe cannot clear blind.
-    if (row.autoPause && (row.priorityLagMs ?? 0) >= FEEDBACK_LAG_HOLD_MS) {
+    if (feedbackHold && row.autoPause && (row.priorityLagMs ?? 0) >= FEEDBACK_LAG_HOLD_MS) {
       return hold('feedback_lag', new Date(dbNow + 60_000).toISOString());
     }
     const unhealthy = await campaignHealth(runtime.db, a, row, true, probe, guardLines);
-    if (unhealthy) return quarantine(unhealthy);
+    if (unhealthy) {
+      if (autoPauseLog) logControlPass('campaigns.auto_pause', { workspaceId: a.workspaceId, campaignId: row.id, reason: unhealthy.code, check: 'probe' });
+      else return quarantine(unhealthy);
+    }
     await runtime.db.execute(clearProbe(ref));
   } else if (probe !== null) probeLeft = probe - row.expanded;
   // Hold new releases (never a manual pause) when priority safety feedback (bounces/complaints) is >= 5 minutes behind
   // so auto-pause does not send blind; routine opens/clicks lagging never hold a send (unless running without a priority
   // queue), and stale samples (> 5 min old) expire. Queue-level lag is installation-wide because Cloudflare Queues
   // reports per-queue age, not per-workspace; workspaces with autoPause disabled are never held.
-  if (row.autoPause && (row.priorityLagMs ?? 0) >= FEEDBACK_LAG_HOLD_MS) {
+  if (feedbackHold && row.autoPause && (row.priorityLagMs ?? 0) >= FEEDBACK_LAG_HOLD_MS) {
     return hold('feedback_lag', new Date(dbNow + 60_000).toISOString());
   }
   if (row.autoPause && (!row.healthCheckedAt || nowMs - Date.parse(row.healthCheckedAt) >= AUTO_PAUSE.intervalMs)) {
     const unhealthy = await campaignHealth(runtime.db, a, row, hosted, undefined, guardLines);
-    if (unhealthy) return quarantine(unhealthy);
+    if (unhealthy) {
+      if (autoPauseLog) logControlPass('campaigns.auto_pause', { workspaceId: a.workspaceId, campaignId: row.id, reason: unhealthy.code, check: 'health' });
+      else return quarantine(unhealthy);
+    }
     // Recipient domains this campaign's mail mostly bounced at lately: the rest there is skipped (src/sending/guards.ts).
     await stopDeadDomains(runtime.db, a.workspaceId, row.id, guardLines).catch(() => log('warn', { code: 'CAMPAIGN_DOMAIN_STOP_FAILED', campaignId: row.id }));
     await runtime.db.execute(noteHealthChecked(ref));
@@ -446,7 +459,7 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
   // the workspace's history. A step's hour releases at most its ceiling; once the hour is over, its batch is checked when
   // its feedback is mature (RAMP_CHECK) and the campaign moves on, stays on the step for another hour or pauses.
   let rampLeft = Number.POSITIVE_INFINITY;
-  if (hosted && !row.simulated) {
+  if (hosted && !row.simulated && rampOn) {
     let step = row.rampStep ?? rampStart(await rampHistory(runtime.db, a.workspaceId)), from = row.rampFrom;
     let opened = row.rampStep !== null && row.rampWindowStartedAt ? Date.parse(row.rampWindowStartedAt) : null;
     if (row.rampStep === null) log('info', { code: 'CAMPAIGN_RAMP_PLACED', campaignId: row.id, step: step + 1, steps: RAMP.steps.length });
@@ -465,9 +478,10 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
         if (batch.waiting > 0) return hold('ramp', new Date(dbNow + Math.max(RAMP_CHECK.retryMs, drainDelayMs(batch.waiting, row.rate))).toISOString());
         if (batch.resolved < batch.accepted * RAMP_CHECK.resolved && dbNow < opened + RAMP_HOUR_MS + RAMP_CHECK.maxWaitMs) return hold('ramp', new Date(dbNow + RAMP_CHECK.retryMs).toISOString());
         const unhealthy = rampHealth(batch, step);
-        if (unhealthy) return quarantine(unhealthy, step);
-        // Proven by what the workspace's ramped campaigns released together, as they share the ceiling.
-        if (batch.released + shared >= RAMP.steps[step]!.ceilingPerHour * RAMP.advance) step++;
+        if (unhealthy) {
+          if (autoPauseLog) logControlPass('campaigns.auto_pause', { workspaceId: a.workspaceId, campaignId: row.id, reason: unhealthy.code, check: 'ramp', rampStep: step + 1 });
+          else return quarantine(unhealthy, step);
+        } else if (batch.released + shared >= RAMP.steps[step]!.ceilingPerHour * RAMP.advance) step++; // Proven by what the workspace's ramped campaigns released together, as they share the ceiling.
       }
       opened = null;
     }
@@ -491,17 +505,18 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
   // Screened campaigns release only recipients whose copies have verdicts; a refused share past the screen's restrict
   // line (src/standing-model.ts) pauses the campaign once, for its owner to review.
   let screenedThrough = Number.POSITIVE_INFINITY;
-  let state = campaignScreened(runtime, hosted, screenPolicyOverrides(runtime, a.workspaceId, 'campaign')) ? currentScreen(row) : undefined;
-  if (state !== undefined && state?.template?.threshold === undefined) {
+  const screenOverrides = screenPolicyOverrides(runtime, a.workspaceId, 'campaign');
+  let state = campaignScreened(runtime, hosted, screenOverrides) ? currentScreen(row) : undefined;
+  if (state !== undefined && templateUnscreened(runtime, row, state, screenOverrides)) {
     await screenCampaignStep(runtime, a, row);
     return 'again';
   }
   if (state?.template) {
-    if (state.template.spam >= state.template.threshold!) return campaignRejected(runtime, a, row, state);
+    if (screenOverrides.classifierMode !== 'flag' && state.template.spam >= (screenOverrides.threshold ?? runtime.config.screen?.jevf.threshold ?? state.template.threshold!)) return campaignRejected(runtime, a, row, state);
     const through = Math.min(row.total, row.expanded + SCREEN_AHEAD);
     if (state.screenedThrough < through) state = await screenAhead(runtime, a, row, state, through);
     const line = (await wrapModuleLoad(() => import('../standing-model.js'))).LADDER.screen.restrict[0];
-    if (!state.quarantined && state.rejected >= line.count && state.rejected / state.recipients >= line.rate) {
+    if (!state.quarantined && screenOverrides.classifierMode !== 'flag' && state.rejected >= line.count && state.rejected / state.recipients >= line.rate) {
       await saveScreen(runtime, a, row, { ...state, quarantined: true });
       return quarantine({ code: 'CONTENT_REJECTED_SPAM', message: `Paused: the content screen refused ${state.rejected} of ${state.recipients} recipients' copies as spam (the line is ${line.rate * 100}% and ${line.count}). Refused copies are never sent. Review the content and contact values before resuming.` });
     }

@@ -17,6 +17,7 @@ import { storageBinding } from '../ingest/input.js';
 import type { ReadyConnection } from '../../ses/byo/credentials.js';
 import { signedUrl } from '../inbound/threads.js';
 import { displayText, visibleMail } from './content.js';
+import { stripsHiddenContent } from '../../operator/overrides.js';
 import { sealStopTokens } from '../../core/capabilities.js';
 import {registerInboxFolders,LegacyRole,isLegacyRole,Role,Location,flagNames,flagsOf,inboxVisible as visible,locations} from './folders.js';
 import {registerInboxPasswords} from './passwords.js';
@@ -219,8 +220,8 @@ type Row = {
   direction:'inbound'|'outbound'; flags:number; labels:string[]; folders:z.infer<typeof Location>[]; modseq:string; uid:number|null; uid_validity:number|null; read: boolean; spam: boolean; held_reason: 'expired' | 'quota' | null; attachment_count: number; verdicts: Verdicts; html: string | null; text: string | null;
   region: string; binding: ReadyConnection | null; files: FileRow[]; candidate_count?: number;
 };
-function project(row: Row, extract?: string, hideFolders = false) {
-  const p = visibleMail(row.text == null ? null : sealStopTokens(row.text), row.html == null ? null : sealStopTokens(row.html), extract);
+function project(row: Row, extract?: string, hideFolders = false, stripHidden = true) {
+  const p = visibleMail(row.text == null ? null : sealStopTokens(row.text), row.html == null ? null : sealStopTokens(row.html), extract, stripHidden);
   const clean=(s:string)=>{const out=displayText(s);if(out!==s)p.hiddenContent=true;return out;};
   const name=row.from_name===null?null:clean(row.from_name),subject=sealStopTokens(clean(row.subject)),to=row.to.map(a=>({...a,name:a.name===null?null:clean(a.name)}));
   return {
@@ -543,7 +544,8 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
     if (!rows.length) throw absent();
     const present = rows.filter(r => r.id);
     const candidateCount = present[0]?.candidate_count ?? present.length;
-    const projected = present.slice(0, q.limit).map(r => project(r, q.extract, isDomainScoped(v)).message);
+    const stripHidden = await stripsHiddenContent(c.env, v.workspaceId, present.length > 0);
+    const projected = present.slice(0, q.limit).map(r => project(r, q.extract, isDomainScoped(v), stripHidden).message);
     const fitted = fitPageByBytes(projected, candidateCount > projected.length, PAGE_MAX_BYTES, 256);
     return c.json({ data: fitted.items, cursor: fitted.items.at(-1)?.cursor ?? q.after, hasMore: fitted.hasMore, servedAt: present[0]?.read_at ?? new Date().toISOString() }, 200);
   });
@@ -566,7 +568,8 @@ export function registerInboxes(app: App, access: (c: Ctx, p?: MailboxPermission
         FROM mailboxes b JOIN mailbox_messages l ON l.mailbox_id=b.id JOIN mail_messages m ON m.id=l.message_id AND m.workspace_id=b.workspace_id
         WHERE ${visible(v)} AND b.id=${id} AND m.id=${messageId} ${domainMessageFilter(v)}`)).rows[0];
       if (!r) throw absent();
-      const { message, text } = project(r, q.extract, isDomainScoped(v)), first = r.files[0], scanned = (r.verdicts.virus??(r.direction==='outbound'?'PASS':null)) === 'PASS';
+      const stripHidden = await stripsHiddenContent(c.env, v.workspaceId);
+      const { message, text } = project(r, q.extract, isDomainScoped(v), stripHidden), first = r.files[0], scanned = (r.verdicts.virus??(r.direction==='outbound'?'PASS':null)) === 'PASS';
       if(r.files.some(f=>displayText(f.filename)!==f.filename))message.hiddenContent=true;
       if (r.files.some(f => f.bucket !== first!.bucket)) throw absent();
       // One S3 client for every link; R2 links are Nightmail-signed and need no client or query.

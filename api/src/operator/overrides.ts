@@ -9,17 +9,18 @@
  */
 import { z } from '@hono/zod-openapi';
 import { sql } from 'drizzle-orm';
-import { setOriginSampleRateOverride } from '../adapters/origin-edge.js';
+import { setOriginDiversions, setOriginSampleRateOverride } from '../adapters/origin-edge.js';
 import { ApiError, databaseCodeOf, notFound } from '../core/errors.js';
 import { id } from '../core/http.js';
 import type { DbExecutor, Runtime } from '../core/types.js';
 import { log } from '../log.js';
 import type { ClassifierMode, ContentRulesMode, ScreenPolicyOverrides } from '../sending/mime.js';
+import { CONTROLS, controlOf, divertOf, isCritical, parseControlValue, storedValue, unwrapValue, type ControlKey, type Divert, type ValueOf } from './controls/index.js';
 import type { ReadyConnection } from '../ses/byo/credentials.js';
 import { regionPattern } from '../ses/region-state.js';
 
 export type ClassifierTarget = 'auto' | 'primary' | 'secondary';
-export type StandingAutoPauseMode = 'on' | 'monitor_only';
+export type StandingAutoPauseMode = 'on' | 'monitor_only' | 'freeze';
 export type DispatchOwner = 'worker' | 'rust';
 
 // Matches gateway/api/src/dispatch/leases.rs MAX_EXPIRES_AT_MS (2^53 ms, exact in float8).
@@ -52,15 +53,8 @@ export function dispatchPartitionKey(region: string, accountId?: string, shard?:
   return parseDispatchPartitionKey(shard ? `${accountId}:${region}:${shard.index}/${shard.count}` : `${accountId}:${region}`)?.raw;
 }
 
-export const OVERRIDE_KEYS = [
-  'screen.classifier',
-  'screen.content_rules',
-  'screen.classifier_target',
-  'standing.auto_pause',
-  'origin.read_sample_rate',
-  'dispatch.owner',
-] as const;
-export type OverrideKey = (typeof OVERRIDE_KEYS)[number];
+export const OVERRIDE_KEYS = CONTROLS.map(c => c.key) as [ControlKey, ...ControlKey[]];
+export type OverrideKey = ControlKey;
 
 export const OverrideScopeSchema = z.object({
   workspaceId: z.string().trim().min(1).max(100).optional(),
@@ -86,7 +80,7 @@ export const OverrideValueSchemas = {
   'screen.classifier': z.enum(['enforce', 'flag', 'bypass_hosted', 'bypass_all']),
   'screen.content_rules': z.enum(['enforce', 'standard_only', 'off']),
   'screen.classifier_target': z.enum(['auto', 'primary', 'secondary']),
-  'standing.auto_pause': z.enum(['on', 'monitor_only']),
+  'standing.auto_pause': z.enum(['on', 'monitor_only', 'freeze']),
   'origin.read_sample_rate': z.number().finite().min(0).max(1),
   'dispatch.owner': z.enum(['worker', 'rust']),
 } as const;
@@ -100,6 +94,8 @@ export const RuntimeOverrideInput = z.discriminatedUnion('key', [
   z.object({ key: z.literal('dispatch.owner'), value: OverrideValueSchemas['dispatch.owner'], scope: DispatchOwnerScopeSchema.nullable().optional(), ...common }).strict(),
 ]);
 export type RuntimeOverrideInput = z.infer<typeof RuntimeOverrideInput>;
+/** Any catalog control, already validated (src/operator/controls-routes.ts). */
+export type ControlInput = { key: ControlKey; value: string | number | string[]; scope?: AnyOverrideScope | null; minutes: number; reason: string; ticketRef?: string };
 
 export const RuntimeOverrideEndInput = z.object({
   reason: OverrideReason,
@@ -144,10 +140,11 @@ export const ReleaseHeldResultSchema = z.object({
 export type CachedOverride = {
   id: string;
   key: OverrideKey;
-  value: string | number;
+  value: string | number | string[];
   scope: AnyOverrideScope | null;
   expiresAtMs: number;
   version: number;
+  divert?: Divert;
 };
 
 const CACHE_TTL_MS = 15_000;
@@ -174,6 +171,9 @@ function syncOriginOverride(publicUrl: string | undefined, rows: CachedOverride[
   if (!publicUrl) return;
   const globalRate = rows.find(r => r.key === 'origin.read_sample_rate' && !r.scope);
   setOriginSampleRateOverride(publicUrl, globalRate ? Number(globalRate.value) : undefined, globalRate?.expiresAtMs ?? 0);
+  setOriginDiversions(publicUrl, rows.flatMap(r => Array.isArray(r.divert?.routes)
+    ? [{ routes: r.divert.routes, expiresAt: r.expiresAtMs, ...(r.scope && 'workspaceId' in r.scope && r.scope.workspaceId ? { scoped: true } : {}) }]
+    : []));
 }
 
 // Matches gateway/api/src/dispatch/leases.rs parse_owner_scope: null/undefined = global,
@@ -189,9 +189,23 @@ function parseDispatchOwnerScope(raw: unknown): { ok: true; scope: DispatchOwner
 }
 
 function parseCachedRow(row: { id: string; key: string; value: unknown; scope: unknown; expiresAtMs: number; version: number }): CachedOverride | null {
-  if (!Object.hasOwn(OverrideValueSchemas, row.key)) return null;
+  const declared = controlOf(row.key);
+  if (!declared) return null;
   const key = row.key as OverrideKey;
-  const value = OverrideValueSchemas[key].safeParse(row.value);
+  if (!declared.legacy) {
+    const parsed = parseControlValue(declared, unwrapValue(row.value));
+    const expiresAtMs = Number(row.expiresAtMs);
+    if (!parsed.ok || !Number.isFinite(expiresAtMs)) return null;
+    let scope: OverrideScope | null = null;
+    if (row.scope !== null && row.scope !== undefined) {
+      const parsedScope = OverrideScopeSchema.safeParse(row.scope);
+      if (!parsedScope.success) return null;
+      if (parsedScope.data.workspaceId || parsedScope.data.source) scope = parsedScope.data;
+    }
+    const divert = divertOf(row.value);
+    return { id: row.id, key, value: parsed.value, scope, expiresAtMs, version: Number(row.version), ...(divert ? { divert } : {}) };
+  }
+  const value = OverrideValueSchemas[key as keyof typeof OverrideValueSchemas].safeParse(row.value);
   if (!value.success) return null;
   let scope: AnyOverrideScope | null = null;
   if (row.scope !== null && row.scope !== undefined) {
@@ -271,7 +285,7 @@ export function loadRuntimeOverrides(runtime: OverrideRuntime, options?: { force
       const { rows: raw } = await executor.execute<{ id: string; key: string; value: unknown; scope: unknown; expiresAtMs: number; version: number }>(sql`
         SELECT id, key, value, scope, (extract(epoch FROM expires_at) * 1000)::float8 AS "expiresAtMs", version::int AS version
         FROM runtime_overrides
-        WHERE ended_at IS NULL AND expires_at > now()
+        WHERE ended_at IS NULL AND expires_at > statement_timestamp()
         ORDER BY version DESC, created_at DESC, id DESC
         LIMIT 200`);
       if (savepoint) {
@@ -343,7 +357,7 @@ export function peekDispatchOwnerOverrides(scope: object | undefined, now = Date
   if (!scope) return [];
   const hit = cache.get(scope);
   if (!hit || now - hit.fetchedAt >= CACHE_TTL_MS) return [];
-  return activeOnly(hit.rows, now).filter(r => r.key === 'dispatch.owner');
+  return activeOnly(hit.rows, now).filter(r => r.key === 'dispatch.owner' || divertsAllDispatch(r));
 }
 
 /** Synchronous view of whether `partitionKey` (or its base `<account>:<region>`) has a freshly cached live row in
@@ -408,6 +422,7 @@ export function clearRuntimeOverridesCache(runtime?: OverrideRuntime) {
     leaseCache.delete(key);
   }
   setOriginSampleRateOverride(runtime?.config.publicUrl ?? '', undefined);
+  setOriginDiversions(runtime?.config.publicUrl ?? '', []);
 }
 
 function matchOverride(rows: CachedOverride[], key: OverrideKey, ctx?: { workspaceId?: string; source?: string }): CachedOverride | undefined {
@@ -445,19 +460,80 @@ export function screenPolicyOverrides(runtime: OverrideRuntime, workspaceId?: st
   ) : rows;
   const classifier = matchOverride(classifierRows, 'screen.classifier', ctx);
   const contentRules = matchOverride(rows, 'screen.content_rules', ctx);
+  const onOutage = source === 'campaign' || source === 'inbound' ? undefined : matchOverride(rows, 'screen.on_outage', ctx);
+  const threshold = source === 'inbound' ? undefined : matchOverride(rows, 'screen.threshold', ctx);
+  const imageRatio = matchOverride(rows, 'content.image_ratio', ctx);
+  const htmlRewrite = matchOverride(rows, 'content.html_rewrite', ctx);
+  const attachments = source === 'forward' ? undefined : matchOverride(rows, 'content.attachments', ctx);
+  const screenBudget = matchOverride(rows, 'content.screen_budget', ctx);
   return {
     ...(classifier ? { classifierMode: classifier.value as ClassifierMode, classifierOverrideId: classifier.id } : {}),
     ...(contentRules ? { contentRules: contentRules.value as ContentRulesMode } : {}),
+    ...(onOutage ? { onOutage: onOutage.value as ScreenPolicyOverrides['onOutage'], onOutageOverrideId: onOutage.id } : {}),
+    ...(threshold ? { threshold: Number(threshold.value) } : {}),
+    ...(imageRatio ? { imageRatio: imageRatio.value as ScreenPolicyOverrides['imageRatio'] } : {}),
+    ...(htmlRewrite ? { htmlRewrite: htmlRewrite.value as ScreenPolicyOverrides['htmlRewrite'] } : {}),
+    ...(attachments ? { attachments: attachments.value as ScreenPolicyOverrides['attachments'] } : {}),
+    ...(screenBudget ? { screenBudget: screenBudget.value as ScreenPolicyOverrides['screenBudget'] } : {}),
   };
 }
 
+const SCREEN_OVERRIDE_KEYS = new Set<OverrideKey>([
+  'screen.classifier', 'screen.content_rules', 'screen.on_outage', 'screen.threshold',
+  'content.image_ratio', 'content.html_rewrite', 'content.attachments', 'content.screen_budget',
+]);
 export function hasAnyActiveScreenOverride(runtime: OverrideRuntime): boolean {
-  return peekRuntimeOverrides(runtime).some(r => r.key === 'screen.classifier' || r.key === 'screen.content_rules');
+  return peekRuntimeOverrides(runtime).some(r => SCREEN_OVERRIDE_KEYS.has(r.key));
 }
 
 export function getClassifierTargetOverride(runtime: OverrideRuntime, workspaceId?: string, source?: string): ClassifierTarget {
   const match = matchOverride(peekRuntimeOverrides(runtime), 'screen.classifier_target', { workspaceId, source });
   return match ? (match.value as ClassifierTarget) : 'auto';
+}
+
+/** The row in force for a catalog control, or undefined. Reads the cache: await loadRuntimeOverrides first. */
+export function control<K extends ControlKey>(runtime: OverrideRuntime, key: K, workspaceId?: string, source?: string): { id: string; value: ValueOf<K> } | undefined {
+  if (!runtime?.config?.multiTenant || !runtime.db) return undefined;
+  const hit = cache.get(scopeOf(runtime));
+  if (!hit?.rows.length) return undefined;
+  const match = matchOverride(activeOnly(hit.rows), key, { workspaceId, source });
+  return match ? { id: match.id, value: match.value as ValueOf<K> } : undefined;
+}
+
+/** A catalog control's value in force, or its default. Reads the cache: await loadRuntimeOverrides first. */
+export function controlValue<K extends ControlKey>(runtime: OverrideRuntime, key: K, workspaceId?: string, source?: string): ValueOf<K> {
+  return control(runtime, key, workspaceId, source)?.value ?? (controlOf(key)!.default as ValueOf<K>);
+}
+
+/** Loads (cached) and answers one control. Pass `db` when inside a transaction. */
+export async function readControl<K extends ControlKey>(runtime: OverrideRuntime, key: K, workspaceId?: string, options?: { db?: DbExecutor; source?: string }): Promise<ValueOf<K>> {
+  if (runtime?.config?.multiTenant) await loadRuntimeOverrides(runtime, options?.db ? { db: options.db } : undefined);
+  return controlValue(runtime, key, workspaceId, options?.source);
+}
+
+/** Whether inbox text drops what looks hidden (inbox.hidden_content). */
+export async function stripsHiddenContent(runtime: OverrideRuntime, workspaceId: string, needed = true): Promise<boolean> {
+  return !needed || await readControl(runtime, 'inbox.hidden_content', workspaceId) !== 'off';
+}
+
+/** Every row in force for one control, whatever its scope. Reads the cache. */
+export function controlRows<K extends ControlKey>(runtime: OverrideRuntime, key: K): { id: string; value: ValueOf<K>; workspaceId?: string; source?: string }[] {
+  if (!runtime?.config?.multiTenant || !runtime.db) return [];
+  return peekRuntimeOverrides(runtime).filter(r => r.key === key && !(r.scope && 'partition' in r.scope))
+    .map(r => ({ id: r.id, value: r.value as ValueOf<K>, ...(r.scope as OverrideScope | null ?? {}) }));
+}
+
+/** Records that a control in log mode let through what it would have stopped. IDs and codes only. */
+export function logControlPass(key: ControlKey, fields: { workspaceId?: string; reason?: string; [field: string]: unknown }) {
+  log('warn', { ...fields, code: 'CONTROL_PASSED', control: key });
+}
+
+const divertsAllDispatch = (r: CachedOverride) => r.divert?.dispatch === true && !(r.scope && 'workspaceId' in r.scope && r.scope.workspaceId);
+/** Workspaces whose queued mail this dispatcher takes while Rust owns the partition (gateway/api/src/dispatch/puller.rs skips them). */
+export function dispatchDivertedWorkspaces(runtime: OverrideRuntime): string[] {
+  const ids = new Set<string>();
+  for (const r of peekRuntimeOverrides(runtime)) if (r.divert?.dispatch === true && r.scope && 'workspaceId' in r.scope && r.scope.workspaceId) ids.add(r.scope.workspaceId);
+  return [...ids];
 }
 
 export function getStandingAutoPauseMode(runtime: OverrideRuntime, workspaceId?: string): StandingAutoPauseMode {
@@ -480,6 +556,8 @@ export function resolveDispatchOwner(
 ): DispatchOwner {
   const parsedKey = parseDispatchPartitionKey(partitionKey);
   if (!parsedKey) return 'worker';
+  // A control only this dispatcher honors, in force for everyone, outranks any owner row (leases.rs does the same).
+  if (overrides.some(row => divertsAllDispatch(row) && row.expiresAtMs > now)) return 'worker';
   let best: DispatchOwner = 'worker', bestScore = -1;
   for (const row of overrides) {
     if (row.key !== 'dispatch.owner') continue;
@@ -500,28 +578,29 @@ export function resolveDispatchOwner(
 }
 
 export const overrideSeverity = (key: string, value: unknown): 'warning' | 'critical' =>
-  key === 'screen.classifier' && value === 'bypass_all' ? 'critical' : 'warning';
+  isCritical(key, unwrapValue(value)) ? 'critical' : 'warning';
 
 // ----- Persistence helpers shared by operator routes and scripts/override.ts ------------------------------------------
 
 const iso = (column: string) => sql.raw(`to_char(${column} AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`);
-const overrideColumns = sql`id, key, value, scope, reason, ticket_ref AS "ticketRef", created_by AS "createdBy",
+const overrideColumns = sql`id, key, CASE WHEN jsonb_typeof(value) = 'object' AND value ? 'divert' THEN value->'value' ELSE value END AS value, scope, reason, ticket_ref AS "ticketRef", created_by AS "createdBy",
   ${iso('created_at')} AS "createdAt", ${iso('expires_at')} AS "expiresAt",
   ${iso('ended_at')} AS "endedAt", ended_by AS "endedBy", version::int AS version,
   (ended_at IS NULL AND expires_at > statement_timestamp()) AS active`;
-const lockOverrides = (tx: DbExecutor) => tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('runtime_overrides', 0))`);
+const MAX_ACTIVE_OVERRIDES = 200;
+export const lockOverrides = (tx: DbExecutor) => tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('runtime_overrides', 0))`);
 
 export async function listRuntimeOverrides(db: DbExecutor, includeEnded = false): Promise<RuntimeOverride[]> {
   const where = includeEnded
-    ? sql`ended_at IS NULL AND expires_at > now() OR coalesce(ended_at, expires_at) > now() - interval '7 days'`
-    : sql`ended_at IS NULL AND expires_at > now()`;
+    ? sql`ended_at IS NULL AND expires_at > statement_timestamp() OR coalesce(ended_at, expires_at) > now() - interval '7 days'`
+    : sql`ended_at IS NULL AND expires_at > statement_timestamp()`;
   return (await db.execute<RuntimeOverride>(sql`SELECT ${overrideColumns} FROM runtime_overrides
     WHERE ${where}
-    ORDER BY (ended_at IS NULL AND expires_at > now()) DESC, version DESC, created_at DESC, id DESC
+    ORDER BY (ended_at IS NULL AND expires_at > statement_timestamp()) DESC, version DESC, created_at DESC, id DESC
     LIMIT 200`)).rows;
 }
 
-export async function setRuntimeOverride(tx: DbExecutor, input: RuntimeOverrideInput, actor: string) {
+export async function setRuntimeOverride(tx: DbExecutor, input: RuntimeOverrideInput | ControlInput, actor: string) {
   const rawScope = 'scope' in input ? input.scope : undefined;
   const scope = rawScope
     ? 'partition' in rawScope
@@ -538,12 +617,18 @@ export async function setRuntimeOverride(tx: DbExecutor, input: RuntimeOverrideI
     WHERE key = ${input.key}
       AND scope IS NOT DISTINCT FROM ${scopeJson}::jsonb
       AND ended_at IS NULL AND expires_at > statement_timestamp()
-    RETURNING id, value, version::int AS version`);
+    RETURNING id, CASE WHEN jsonb_typeof(value) = 'object' AND value ? 'divert' THEN value->'value' ELSE value END AS value, version::int AS version`);
+  if (!prior.length) {
+    const { rows: [active] } = await tx.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM runtime_overrides WHERE ended_at IS NULL AND expires_at > statement_timestamp()`);
+    if ((active?.n ?? 0) >= MAX_ACTIVE_OVERRIDES) {
+      throw new ApiError(409, 'OVERRIDE_LIMIT_REACHED', `At most ${MAX_ACTIVE_OVERRIDES} runtime overrides can be active at once. Clear one before adding another.`);
+    }
+  }
   const { rows: [next] } = await tx.execute<{ v: number }>(sql`SELECT (coalesce(max(version), 0) + 1)::int AS v FROM runtime_overrides`);
   const { rows: [row] } = await tx.execute<RuntimeOverride>(sql`
     WITH stamp AS (SELECT statement_timestamp() AS now)
     INSERT INTO runtime_overrides (id, key, value, scope, reason, ticket_ref, created_by, created_at, expires_at, version)
-    SELECT ${id('ovr')}, ${input.key}, ${JSON.stringify(input.value)}::jsonb, ${scopeJson}::jsonb, ${input.reason}, ${input.ticketRef ?? null},
+    SELECT ${id('ovr')}, ${input.key}, ${JSON.stringify(storedValue(controlOf(input.key), input.value, !!scope))}::jsonb, ${scopeJson}::jsonb, ${input.reason}, ${input.ticketRef ?? null},
       ${actor}, stamp.now, stamp.now + make_interval(mins => ${input.minutes}), ${next!.v}
     FROM stamp
     RETURNING ${overrideColumns}`);

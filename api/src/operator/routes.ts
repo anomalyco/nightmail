@@ -19,6 +19,7 @@ import { ScreenComparison, screenComparison } from '../screening/comparison.js';
 import { diskAlertSetup } from './disk-alert.js';
 import { registerOperatorLists } from './lists.js';
 import { registerMxLevers } from './mx-levers.js';
+import { registerControls } from './controls-routes.js';
 import { registerOperatorReparseAppended } from './reparse-appended.js';
 import { ReleaseHeldInput, ReleaseHeldResultSchema, RuntimeOverrideEndInput, RuntimeOverrideInput, RuntimeOverrideSchema, endRuntimeOverride, listRuntimeOverrides, loadRuntimeOverrides, releaseHeldMailTx, setRuntimeOverride, wakeReleasedPartitions } from './overrides.js';
 import { log } from '../log.js';
@@ -256,6 +257,7 @@ export const hostedWorkspaceOf = (db: DbExecutor, id: string) => hostedWorkspace
 export function registerOperator(app: App) {
   registerOperatorLists(app);
   registerMxLevers(app);
+  registerControls(app);
   registerOperatorReparseAppended(app);
   app.openapi(createRoute({ hide: true, tags: ['Operator'], security, method: 'get', path: '/v1/operator/overrides', operationId: 'operatorListOverrides',
     description: 'Lists active break-glass runtime overrides (and optionally those ended or expired in the last 7 days).',

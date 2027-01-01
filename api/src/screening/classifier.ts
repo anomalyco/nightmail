@@ -5,9 +5,12 @@ import type { EmailSnapshot } from '../db/sending.js';
 import { errorTypeOf, log } from '../log.js';
 import { keepScreenCall, outbound } from './calls.js';
 import { cssRules, selectorList, selectorSubjects, stringEnd, unescapeCss, VISIBLE_WORDS } from './screened-html.js';
-import { formattedSender } from '../sending/mime.js';
+import { formattedSender, type ScreenBudgetMode } from '../sending/mime.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 import { getClassifierTargetOverride } from '../operator/overrides.js';
+
+/** Runtime controls in force for one screening (src/operator/controls/screening.ts). */
+export type ScreenOptions = { threshold?: number; screenBudget?: ScreenBudgetMode };
 
 // The outbound gate asks whether the mail would deceive or harm its recipient. JevF judges every window.
 
@@ -44,9 +47,9 @@ export function decisiveVerdict(a: ScreenResult, b: ScreenResult): ScreenResult 
   return a.spam >= b.spam ? a : b;
 }
 // Verdicts for a different question, endpoint, model or cutoff cannot be reused.
-function policyKey(settings: Config['screen']) {
+function policyKey(settings: Config['screen'], threshold?: number) {
   const model = settings?.jevf;
-  return ['harm-v1', model ? [model.endpoint, model.model, model.threshold] : null];
+  return ['harm-v1', model ? [model.endpoint, model.model, threshold ?? model.threshold] : null];
 }
 // Bulk invitations repeat identical content, so one verdict serves every copy for an hour.
 // Insertion order is age order: the first key is always the oldest entry.
@@ -76,14 +79,14 @@ const tooManyHosts = (linkHosts: number, index?: number) =>
     { linkHosts, linkHostLimit: MAX_SIGNALS }, index);
 // Repeat link signals and a little preceding context in each window. Split on
 // UTF-8 boundaries; a clean result is meaningful only after the last window.
-function completeBodies(content: string, links: string, limitBytes: number, scope: 'message' | 'campaign' = 'message') {
+function completeBodies(content: string, links: string, limitBytes: number, scope: 'message' | 'campaign' = 'message', truncate = false) {
   const bytes = Buffer.from(content), prefix = links ? links+'\n' : '', most = chunksFor(limitBytes);
   if (bytes.length > limitBytes) throw tooLarge(bytes.length, limitBytes, scope);
   if (Buffer.byteLength(links) > MAX_SIGNAL_BYTES) throw tooManyHosts(links.split('\n').length);
   const bodies: string[] = [], width = MAX_BODY - Buffer.byteLength(prefix);
   let start = 0;
   do {
-    if (bodies.length === most) throw tooLarge(bytes.length, limitBytes, scope);
+    if (bodies.length === most) { if (truncate) break; throw tooLarge(bytes.length, limitBytes, scope); }
     let end = Math.min(bytes.length, start + width);
     while (end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--;
     bodies.push(prefix + bytes.toString('utf8', start, end));
@@ -335,22 +338,74 @@ export function screenTextSignals(visible: string, text?: string, rawPart?: stri
   return { content:[rendered,plain,raw].filter(Boolean).join('\n'), textHtmlOverlap:overlap(plain,rendered) };
 }
 export type ScreenMeasure = { signals: string[]; content: string; textHtmlOverlap?: number; screenedBytes: number };
+function capSignals(all: string[]): string[] {
+  const out: string[] = [];
+  let used = 0;
+  for (const signal of all) {
+    const size = Buffer.byteLength(signal) + (out.length ? 1 : 0);
+    if (out.length >= MAX_SIGNALS || used + size > MAX_SIGNAL_BYTES) break;
+    out.push(signal);
+    used += size;
+  }
+  return out;
+}
+function truncateUtf8(content: string, limitBytes: number): string {
+  const buf = Buffer.from(content);
+  if (buf.length <= limitBytes) return content;
+  let end = limitBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+  return buf.toString('utf8', 0, end);
+}
+// screenTextSignals joins projected parts (HTML text, plain text, raw) with '\n' and strips inner newlines.
+// Split the byte budget evenly across parts and lend unused space so one part cannot crowd another out.
+function truncateContent(content: string, limitBytes: number): string {
+  if (Buffer.byteLength(content) <= limitBytes) return content;
+  const parts = content.split('\n');
+  if (parts.length <= 1) return truncateUtf8(content, limitBytes);
+  const sizes = parts.map(p => Buffer.byteLength(p));
+  const caps = new Array<number>(parts.length).fill(0);
+  let remaining = Math.max(0, limitBytes - (parts.length - 1));
+  let open = parts.map((_, i) => i);
+  while (open.length) {
+    const share = Math.floor(remaining / open.length);
+    const next: number[] = [];
+    let settled = false;
+    for (const i of open) {
+      if (sizes[i]! <= share) { caps[i] = sizes[i]!; remaining -= sizes[i]!; settled = true; }
+      else next.push(i);
+    }
+    if (!settled) {
+      const extra = remaining - share * open.length;
+      for (let k = 0; k < open.length; k++) caps[open[k]!] = share + (k < extra ? 1 : 0);
+      break;
+    }
+    open = next;
+  }
+  return parts.map((p, i) => truncateUtf8(p, caps[i]!)).join('\n');
+}
 /** What the screen reads of a message, measured without asking the classifier: the same text and link signals it sends. */
-export async function measureScreen(snapshot: Pick<EmailSnapshot, 'html' | 'text' | 'raw'>): Promise<ScreenMeasure> {
-  const read=snapshot.html ? await readHtml(snapshot.html) : undefined;
+export async function measureScreen(snapshot: Pick<EmailSnapshot, 'html' | 'text' | 'raw'>, options?: ScreenOptions): Promise<ScreenMeasure> {
+  const truncate = options?.screenBudget === 'truncate';
+  const read = snapshot.html
+    ? await readHtml(truncate && snapshot.html.length > 512 * 1024 ? snapshot.html.slice(0, 512 * 1024) : snapshot.html)
+    : undefined;
   const signals=read ? [...read.mismatches,...read.hosts] : [];
   const {content,textHtmlOverlap}=screenTextSignals(read?.text ?? '',snapshot.text,snapshot.raw);
   return { signals, content, textHtmlOverlap, screenedBytes: Buffer.byteLength(content) };
 }
 /** Refuses a message the screen cannot read within a limit, with the measured size; `index` names a batch item. */
-export function assertScreenable(measure: ScreenMeasure, limitBytes: number, scope: 'message' | 'campaign' = 'message', index?: number) {
+export function assertScreenable(measure: ScreenMeasure, limitBytes: number, scope: 'message' | 'campaign' = 'message', index?: number, options?: ScreenOptions) {
+  if (options?.screenBudget === 'truncate') return;
   if (measure.signals.length>MAX_SIGNALS || Buffer.byteLength(measure.signals.join('\n'))>MAX_SIGNAL_BYTES) throw tooManyHosts(measure.signals.length,index);
   if (measure.screenedBytes>limitBytes) throw tooLarge(measure.screenedBytes,limitBytes,scope,index);
 }
-async function body(snapshot: EmailSnapshot, limitBytes: number, scope: 'message' | 'campaign' = 'message') {
-  const measure=await measureScreen(snapshot);
-  assertScreenable(measure,limitBytes,scope);
-  return { bodies:completeBodies(measure.content,measure.signals.join('\n'),limitBytes,scope), textHtmlOverlap:measure.textHtmlOverlap };
+async function body(snapshot: EmailSnapshot, limitBytes: number, scope: 'message' | 'campaign' = 'message', options?: ScreenOptions) {
+  const truncate = options?.screenBudget === 'truncate';
+  const measure=await measureScreen(snapshot, options);
+  assertScreenable(measure,limitBytes,scope,undefined,options);
+  const content = truncate ? truncateContent(measure.content, limitBytes) : measure.content;
+  const signals = truncate ? capSignals(measure.signals) : measure.signals;
+  return { bodies:completeBodies(content,signals.join('\n'),limitBytes,scope,truncate), textHtmlOverlap:measure.textHtmlOverlap };
 }
 // ----- Classifier request records -------------------------------------------------------------------------------------
 // One CONTENT_SCREEN_CALL line per classifier request: how long it took to the response headers (headersMs) and to the end
@@ -445,8 +500,9 @@ export async function jevQuestions(endpoint:string,apiKey:string,model:string,st
 /** One window, one verdict. Each actual request has its own deadline, campaign charge and record. */
 // `until`: no caller waits for the answer (screenHeldMail), so a request has the configured deadline (JEVF_DEADLINE_MS),
 // cut to what is left of the run's budget, but never below the accept path's.
-async function evaluate(runtime: Runtime, state: unknown, call: ScreenCall | undefined, window: number, windows: number, sample: number, charge?: () => Promise<void>, until?: number, refund?: () => Promise<void>): Promise<ScreenResult> {
+async function evaluate(runtime: Runtime, state: unknown, call: ScreenCall | undefined, window: number, windows: number, sample: number, charge?: () => Promise<void>, until?: number, refund?: () => Promise<void>, thresholdOverride?: number): Promise<ScreenResult> {
   const screenCfg = runtime.config.screen!, settings = screenCfg.jevf, secondary = screenCfg.secondary;
+  const threshold = thresholdOverride ?? settings.threshold;
   const timing: CallTiming = { classifier: 'jevf' };
   const deadline = Math.min(settings.deadlineMs, until === undefined ? DEADLINE_MS : Math.max(DEADLINE_MS, until - Date.now()));
   let charged = false;
@@ -471,11 +527,11 @@ async function evaluate(runtime: Runtime, state: unknown, call: ScreenCall | und
     const parsed = await jevQuestions(endpoint,apiKey,model,state,QUESTIONS,deadline,timing) as { model?: unknown; answers?: { harm?: { noul?: unknown } } } | null;
     const score = parsed?.answers?.harm?.noul;
     if (typeof score !== 'number' || !Number.isFinite(score) || score < 0 || score > 1) { timing.outcome='invalid'; throw new ApiError(503, 'CONTENT_SCREEN_UNAVAILABLE', 'The content classifier returned no valid harm score.', undefined, true); }
-    timing.outcome = 'ok'; timing.score = score; timing.threshold = settings.threshold;
+    timing.outcome = 'ok'; timing.score = score; timing.threshold = threshold;
     if (!useSecondary && secondary) primaryBreakers.delete(settings.endpoint);
     // Only a model identifier may enter verdicts or logs; an upstream can return arbitrary strings.
     timing.model = typeof parsed?.model === 'string' && /^[a-zA-Z0-9._:/-]{1,100}$/.test(parsed.model) ? parsed.model : model;
-    return { spam: score, model: timing.model, threshold: settings.threshold };
+    return { spam: score, model: timing.model, threshold };
   } catch (error) {
     if (!useSecondary && secondary) {
       if (isBreakerFailure(timing)) {
@@ -506,14 +562,36 @@ function classifierState(snapshot: EmailSnapshot, required: boolean, textHtmlOve
  *  `until`: screened after accept (screenHeldMail) by then, with the configured deadline rather than the accept path's. */
 /** A snapshot's verdict key (its verdict's digest): everything screenSnapshot sends the classifier for it, and the policy
  *  and workspace it is judged under. Two snapshots with one key get the same answer. */
-export async function screenKey(runtime: Runtime, snapshot: EmailSnapshot, required = false) {
+export async function screenKey(runtime: Runtime, snapshot: EmailSnapshot, required = false, options?: ScreenOptions) {
   const from = formattedSender(snapshot.from, snapshot.fromName), recipients = snapshot.to.length + snapshot.cc.length + snapshot.bcc.length;
-  return digest(JSON.stringify([runtime.config.workspaceId,policyKey(runtime.config.screen),required,from,snapshot.kind,snapshot.subject,snapshot.text,snapshot.html,snapshot.raw,recipients]));
+  const parts: unknown[] = [runtime.config.workspaceId,policyKey(runtime.config.screen,options?.threshold),required,from,snapshot.kind,snapshot.subject,snapshot.text,snapshot.html,snapshot.raw,recipients];
+  if (options?.screenBudget === 'truncate') {
+    const limits = runtime.config.screenLimits;
+    parts.push(`truncate:${snapshot.testCampaignId || snapshot.testFlowId ? limits.campaignBytes : limits.messageBytes}`);
+  }
+  return digest(JSON.stringify(parts));
 }
-export async function screenSnapshot(runtime: Runtime, snapshot: EmailSnapshot, required=false, call?: ScreenCall, until?: number): Promise<ScreenResult | null> {
+/** Returns a cached verdict or an already in-flight accept-path lookup without starting a classifier request. */
+export async function peekScreenVerdict(runtime: Runtime, snapshot: EmailSnapshot, required = false, options?: ScreenOptions): Promise<ScreenResult | null> {
+  if (!runtime.config.screen) return null;
+  const key = await screenKey(runtime, snapshot, required, options);
+  const hit = cache.get(key);
+  if (hit) {
+    if (hit.expires > Date.now()) return hit.result;
+    cache.delete(key);
+  }
+  const existing = flights.get(runtime.storage)?.get(key);
+  if (!existing) return null;
+  try { return await existing; }
+  catch (error) {
+    if (error instanceof ApiError && error.code === 'CONTENT_SCREEN_UNAVAILABLE') return null;
+    throw error;
+  }
+}
+export async function screenSnapshot(runtime: Runtime, snapshot: EmailSnapshot, required=false, call?: ScreenCall, until?: number, options?: ScreenOptions): Promise<ScreenResult | null> {
   const settings = runtime.config.screen;
   if (!settings) return null;
-  const key = await screenKey(runtime, snapshot, required);
+  const key = await screenKey(runtime, snapshot, required, options);
   const now = Date.now();
   const hit = cache.get(key);
   if (hit && hit.expires > now) return hit.result;
@@ -522,7 +600,7 @@ export async function screenSnapshot(runtime: Runtime, snapshot: EmailSnapshot, 
   let pending=flights.get(runtime.storage);if(!pending){pending=new Map();flights.set(runtime.storage,pending);}
   const flight=until === undefined ? key : `held:${key}`, existing=pending.get(flight);if(existing)return existing;
   const limits=runtime.config.screenLimits, test=!!(snapshot.testCampaignId || snapshot.testFlowId);
-  const lookup=body(snapshot,test ? limits.campaignBytes : limits.messageBytes,test ? 'campaign' : 'message').then(async ({bodies,textHtmlOverlap})=>{
+  const lookup=body(snapshot,test ? limits.campaignBytes : limits.messageBytes,test ? 'campaign' : 'message',options).then(async ({bodies,textHtmlOverlap})=>{
     const state=classifierState(snapshot,required,textHtmlOverlap);
     // Screen all windows of a long email in parallel (bounded to WINDOW_CONCURRENCY so Worker sockets stay bounded).
     const results: ScreenResult[] = new Array(bodies.length);
@@ -530,7 +608,7 @@ export async function screenSnapshot(runtime: Runtime, snapshot: EmailSnapshot, 
     await Promise.all(Array.from({ length: Math.min(bodies.length, WINDOW_CONCURRENCY) }, async () => {
       while (next < bodies.length) {
         const w = next++;
-        results[w] = await evaluate(runtime, state(bodies[w]!), call, w, bodies.length, 1, undefined, until);
+        results[w] = await evaluate(runtime, state(bodies[w]!), call, w, bodies.length, 1, undefined, until, undefined, options?.threshold);
       }
     }));
     return { ...results.reduce(decisiveVerdict), digest: key };
@@ -555,7 +633,7 @@ export async function screenInbound(runtime: Runtime, mail: { from: string; from
   const html = mail.html ? mail.html.slice(0, INBOUND_HTML_CHARS) : '', text = (mail.text ?? '').slice(0, INBOUND_TEXT_CHARS);
   let read: Awaited<ReturnType<typeof readHtml>> | undefined;
   if (html) try { read = await readHtml(html); } catch { read = undefined; }
-  const shown = read?.text ?? (html && !text ? html.replace(/<[^>]*>/g, ' ') : '');
+  const shown = read?.text ?? (html && !text ? html.replace(/<[^<>]*>/g, ' ') : '');
   const signals: string[] = [];
   let signalBytes = 0;
   for (const signal of read ? [...read.mismatches, ...read.hosts] : []) {
@@ -587,9 +665,12 @@ export type CampaignScreen = {
   /** The review content it belongs to (sending_campaign_reviews.content_hash). */
   contentHash: string; probation: boolean;
   /** The campaign's own copy, placeholders unresolved. Preparing reviews without a cutoff predate harm and are screened again. */
-  template: { key: string; spam: number; model: string; threshold?: number } | null;
-  /** The suffix JevF judged under these delivery rules. Earlier checkpoints have no proof of the rendered copy. */
-  verified?: { after: number; probation: boolean };
+  template: { key: string; spam: number; model: string; threshold?: number; truncated?: true; htmlRewriteOff?: true } | null;
+  /** Set once copies were screened while a runtime control relaxed the classifier; a template that fails later then refuses them too. */
+  relaxed?: true;
+  /** The suffix JevF judged under these delivery rules. Earlier checkpoints have no proof of the rendered copy.
+   *  Optional fields are written only when a runtime control relaxes or changes screening. */
+  verified?: { after: number; probation: boolean; threshold?: number; maxSpam?: number; flagged?: true; htmlRewriteOff?: true; truncated?: true };
   /** Recipients whose copies have verdicts, in send order, and how many of them were refused as spam. */
   screenedThrough: number; recipients: number; rejected: number;
   /** Classifier outages in a row, for the wait before the next attempt; whether the refused share paused it once. */
@@ -601,23 +682,25 @@ export type CampaignScreen = {
  * (the unsubscribe footer's link and the List-Unsubscribe headers) generated for the placeholder link
  * (src/campaigns/materialize.ts screenedAs) rather than the recipient's. The recipient's address isn't part of it.
  */
-export async function copyKey(runtime: Runtime, snapshot: EmailSnapshot): Promise<string> {
+export async function copyKey(runtime: Runtime, snapshot: EmailSnapshot, options?: ScreenOptions): Promise<string> {
   const settings = runtime.config.screen;
-  return digest(JSON.stringify([policyKey(settings), snapshot.kind, snapshot.from, snapshot.fromName ?? null, snapshot.replyTo,
-    snapshot.subject, snapshot.html ?? null, snapshot.text ?? null, snapshot.raw ?? null, snapshot.headers, snapshot.attachments, snapshot.tracking]));
+  const parts: unknown[] = [policyKey(settings), snapshot.kind, snapshot.from, snapshot.fromName ?? null, snapshot.replyTo,
+    snapshot.subject, snapshot.html ?? null, snapshot.text ?? null, snapshot.raw ?? null, snapshot.headers, snapshot.attachments, snapshot.tracking];
+  if (options?.screenBudget === 'truncate') parts.push(`truncate:${runtime.config.screenLimits.campaignBytes}`);
+  return digest(JSON.stringify(parts));
 }
 /** What the classifier is sent for one campaign copy, request by request: what screenSnapshot sends for that copy as
  *  required Hosted mail to its one recipient, with the campaign limit. */
 export type ScreenInput = { requests: unknown[] };
 /** A campaign copy's screen input, refused past the campaign limit. */
-export async function screenInput(runtime: Runtime, snapshot: EmailSnapshot): Promise<ScreenInput> {
-  const { bodies, textHtmlOverlap } = await body(snapshot, runtime.config.screenLimits.campaignBytes, 'campaign');
+export async function screenInput(runtime: Runtime, snapshot: EmailSnapshot, options?: ScreenOptions): Promise<ScreenInput> {
+  const { bodies, textHtmlOverlap } = await body(snapshot, runtime.config.screenLimits.campaignBytes, 'campaign', options);
   const state = classifierState({ ...snapshot, to: ['recipient'], cc: [], bcc: [] }, true, textHtmlOverlap);
   return { requests: bodies.map(state) };
 }
 /** One window of a campaign copy. Reserves its review's budget before the request and refunds on CONTENT_SCREEN_UNAVAILABLE. */
-export async function screenWindow(runtime: Runtime, input: ScreenInput, window: number, call?: ScreenCall, _key?: string, charge?: () => Promise<void>, until?: number, refund?: () => Promise<void>): Promise<ScreenResult> {
+export async function screenWindow(runtime: Runtime, input: ScreenInput, window: number, call?: ScreenCall, _key?: string, charge?: () => Promise<void>, until?: number, refund?: () => Promise<void>, options?: ScreenOptions): Promise<ScreenResult> {
   const settings = runtime.config.screen;
   if (!settings) throw new ApiError(503, 'CONTENT_SCREEN_UNAVAILABLE', 'Hosted content screening is unavailable.', undefined, true);
-  return evaluate(runtime, input.requests[window], call, window, input.requests.length, CAMPAIGN_SAMPLE, charge, until, refund);
+  return evaluate(runtime, input.requests[window], call, window, input.requests.length, CAMPAIGN_SAMPLE, charge, until, refund, options?.threshold);
 }

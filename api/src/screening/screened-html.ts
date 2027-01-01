@@ -18,6 +18,14 @@ import { defaultTreeAdapter, html as spec, serializeOuter, type DefaultTreeAdapt
 import { boundedHtmlFragment } from '../sending/bounded-html.js';
 import { blockedExtension, trimTrailingDotsSpaces } from '../sending/outbound-content.js';
 import { ApiError } from '../core/errors.js';
+import { logControlPass } from '../operator/overrides.js';
+
+export type ContentCheckOptions = {
+  imageRatio?: 'on' | 'log' | 'off';
+  htmlRewrite?: 'on' | 'off';
+  attachments?: 'on' | 'log' | 'off';
+  workspaceId?: string;
+};
 
 type Node = DefaultTreeAdapterMap['childNode'];
 type Element = DefaultTreeAdapterMap['element'];
@@ -432,12 +440,22 @@ function sameType(contentType: string, delivered: string) {
 /** The name, type and disposition a Hosted sender's file goes out under, or why it doesn't: a mail app's by its bytes
  *  (mailAppAttachment), others' on probation by the allowlist (screenedAttachment), otherwise by the picture checks
  *  (shownAttachment). Accepting a send and dispatching it both ask. */
-export function hostedAttachment(file: { filename: string; contentType: string; disposition: string }, bytes: Uint8Array, probation: boolean, mailApp: boolean): DeliveredAttachment {
+export function hostedAttachment(file: { filename: string; contentType: string; disposition: string }, bytes: Uint8Array, probation: boolean, mailApp: boolean, options?: ContentCheckOptions): DeliveredAttachment {
   const inline = file.disposition === 'inline';
-  if (mailApp) return mailAppAttachment(file.filename, file.contentType, bytes, inline, probation);
-  if (probation) return { ...screenedAttachment(file.filename, file.contentType, bytes, inline), inline };
-  shownAttachment(file.filename, file.contentType, bytes, inline);
-  return { filename: file.filename, contentType: file.contentType, inline };
+  const mode = options?.attachments ?? 'on';
+  if (mode === 'off') return { filename: file.filename, contentType: file.contentType, inline };
+  try {
+    if (mailApp) return mailAppAttachment(file.filename, file.contentType, bytes, inline, probation);
+    if (probation) return { ...screenedAttachment(file.filename, file.contentType, bytes, inline), inline };
+    shownAttachment(file.filename, file.contentType, bytes, inline);
+    return { filename: file.filename, contentType: file.contentType, inline };
+  } catch (error) {
+    if (mode === 'log' && error instanceof ApiError) {
+      logControlPass('content.attachments', { workspaceId: options?.workspaceId, reason: error.code, ...(error.attachmentTypes ? { attachmentTypes: error.attachmentTypes } : {}) });
+      return { filename: file.filename, contentType: file.contentType, inline };
+    }
+    throw error;
+  }
 }
 /** A record's own entry, never an inherited one: tag, attribute and property names come from the message. */
 const own = <T>(record: Record<string, T>, key: string): T | undefined => Object.hasOwn(record, key) ? record[key] : undefined;
@@ -1122,11 +1140,17 @@ function refuseSvgData(parent: Parent) {
 /** The elements that draw a picture: images, inline SVG, image inputs and Office VML with a source. */
 const isPicture = (element: Element) => { const tag = element.tagName; return tag === 'img' || tag === 'image' || tag === 'svg' || (tag === 'input' && element.attrs.find(a => a.name === 'type')?.value.toLowerCase() === 'image') || (/:(?:imagedata|image|fill)$/.test(tag) && element.attrs.some(a => a.name === 'src')); };
 type State = { fontPx: number; color: Rgb; background: Rgb };
-export function screenedHtml(html: string, previewText?: string): string {
-  let copy = pass(html, previewText);
+const emptyStats = (): HtmlStats => ({ words: 0, imageArea: 0, images: 0, hiddenWords: 0, recoloredWords: 0 });
+export function screenedHtml(html: string, previewText?: string, options?: ContentCheckOptions): string {
+  const imageRatio = options?.imageRatio ?? 'on', relax = imageRatio !== 'on';
+  const firstStats = relax ? emptyStats() : undefined;
+  let copy = pass(html, previewText, firstStats);
+  if (firstStats && imageRatio === 'log' && tooFewWords(firstStats.imageArea, firstStats.words)) {
+    logControlPass('content.image_ratio', { workspaceId: options?.workspaceId, reason: 'CONTENT_IMAGE_ONLY', words: firstStats.words, images: firstStats.images });
+  }
   // Misnested formatting elements can make a parser read the serialized tree back differently; the copy is read again
   // until it reads as itself, so a client parses exactly what was screened.
-  for (let i = 0; i < 2; i++) { const again = pass(copy, previewText); if (again === copy) break; copy = again; }
+  for (let i = 0; i < 2; i++) { const again = pass(copy, previewText, relax ? emptyStats() : undefined); if (again === copy) break; copy = again; }
   return copy;
 }
 /** What the probation pass read of an HTML body, for the support lint (src/standing/deliverability.ts). */
@@ -1138,10 +1162,21 @@ export type HtmlStats = { words: number; imageArea: number; images: number; hidd
  */
 /** A probation message as it is delivered and screened: every textual field without the bidi controls that reorder it,
  *  the markup reduced to what a client shows as text, the campaign preheader added back from its own field. */
-export function probationCopy<T extends { subject: string; text?: string; fromName?: string; previewText?: string; html?: string }>(s: T): T {
+export function probationCopy<T extends { subject: string; text?: string; fromName?: string; previewText?: string; html?: string }>(s: T, options?: ContentCheckOptions): T {
   let copy = s;
   for (const key of ['subject', 'text', 'fromName', 'previewText'] as const) { const value = copy[key]; if (value !== undefined) copy = { ...copy, [key]: screenedText(value) }; }
-  return copy.html ? { ...copy, html: screenedHtml(copy.html, copy.previewText) } : copy;
+  if (!copy.html) return copy;
+  if (options?.htmlRewrite === 'off') {
+    const stats = emptyStats();
+    pass(copy.html, undefined, stats, true);
+    const imageRatio = options.imageRatio ?? 'on';
+    if (imageRatio !== 'off' && tooFewWords(stats.imageArea, stats.words)) {
+      if (imageRatio === 'log') logControlPass('content.image_ratio', { workspaceId: options.workspaceId, reason: 'CONTENT_IMAGE_ONLY', words: stats.words, images: stats.images });
+      else throw imageOnly(stats.words, stats.imageArea, stats.images);
+    }
+    return copy;
+  }
+  return { ...copy, html: screenedHtml(copy.html, copy.previewText, options) };
 }
 /**
  * Kept-markup image-ratio check (retained for unit tests; hostedCopy uses assertKeptHtml): the words the light desktop reading
@@ -1149,7 +1184,7 @@ export function probationCopy<T extends { subject: string; text?: string; fromNa
  * images however hidden or dropped, inside conditional comments and inline SVG, backgrounds, and images style sheets draw.
  */
 export function assertKeptImages(html: string) {
-  const stats: HtmlStats = { words: 0, imageArea: 0, images: 0, hiddenWords: 0, recoloredWords: 0 };
+  const stats = emptyStats();
   pass(html, undefined, stats, true);
   if (tooFewWords(stats.imageArea, stats.words)) throw imageOnly(stats.words, stats.imageArea);
 }
@@ -1158,13 +1193,13 @@ export function assertKeptImages(html: string) {
  * SVG-in-CSS ban. The image-to-word ratio (CONTENT_IMAGE_ONLY) is enforced only on content probation.
  */
 export function assertKeptHtml(html: string) {
-  const stats: HtmlStats = { words: 0, imageArea: 0, images: 0, hiddenWords: 0, recoloredWords: 0 };
+  const stats = emptyStats();
   pass(html, undefined, stats, true);
 }
 /** A Hosted message as it is delivered: on probation the copy the screen read (with the image-to-word rule),
  *  otherwise as written after checking size/style budgets and the SVG-in-CSS ban. */
-export function hostedCopy<T extends { subject: string; text?: string; fromName?: string; previewText?: string; html?: string }>(s: T, probation: boolean): T {
-  if (probation) return probationCopy(s);
+export function hostedCopy<T extends { subject: string; text?: string; fromName?: string; previewText?: string; html?: string }>(s: T, probation: boolean, options?: ContentCheckOptions): T {
+  if (probation) return probationCopy(s, options);
   if (s.html) assertKeptHtml(s.html);
   return s;
 }

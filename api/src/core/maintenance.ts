@@ -10,6 +10,7 @@ import { expireDomainClaims } from '../domains/hosted.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 import { isReconciledUploadKey, UPLOAD_PREFIX } from './storage-keys.js';
 import { foldSendingTallies, recountSendingTallies } from '../sending/tallies.js';
+import { readControl } from '../operator/overrides.js';
 
 // Rows per delete statement: small enough to finish well inside Hyperdrive's 60 s statement limit on 1 vCPU.
 const RETENTION_BATCH = 5000;
@@ -601,6 +602,11 @@ const retentionLog = (scope: string, run: Retired, complete = run.complete) =>
   log(run.failed.length ? 'warn' : 'info', { code: complete ? 'RETENTION_COMPLETED' : 'RETENTION_PARTIAL', scope, deleted: run.deleted, waiting: run.waiting,
     failed: run.failed, unreached: run.unreached });
 const startAt = (drains: Drain[], name: string | null | undefined) => Math.max(0, drains.findIndex(d => d.name === name));
+const retentionHeld = async (runtime: Runtime, scope: string) => {
+  if (!runtime.config.multiTenant || await readControl(runtime, 'retention.cleanup') !== 'hold') return false;
+  log('info', { code: 'RETENTION_HELD', scope });
+  return true;
+};
 const leaseFor = (budgetMs: number) => sql`now() + make_interval(secs => ${(budgetMs + LEASE_GRACE_MS) / 1000})`;
 
 /**
@@ -613,12 +619,14 @@ const leaseFor = (budgetMs: number) => sql`now() + make_interval(secs => ${(budg
  * hourlyUpkeep reports it.
  */
 export async function cleanup(runtime: Runtime, budgetMs = RETENTION_BUDGET_MS) {
+  // A held cleanup deletes nothing; folding tallies and reconciling counts still run.
+  const held = await retentionHeld(runtime, 'hourly');
   const ceiling = Date.now() + budgetMs, failed: string[] = [];
   const { rows: [state] } = await runtime.db.execute<{ next_step: string | null }>(sql`INSERT INTO retention_state(scope,lease_until) VALUES('hourly',${leaseFor(budgetMs)})
     ON CONFLICT(scope) DO UPDATE SET lease_until=excluded.lease_until RETURNING next_step`);
   let next: string | null = null, through: string[] = [];
   try {
-    const inboxComplete = await sweepInboxes(runtime, Math.min(60_000, Math.floor(budgetMs / 5)));
+    const inboxComplete = held || await sweepInboxes(runtime, Math.min(60_000, Math.floor(budgetMs / 5)));
     // A durable daily election prevents two reconcilers from applying the same
     // snapshot difference. Dispatch continues adding deltas while this runs.
     try { await foldSendingTallies(runtime, Math.min(10_000, Math.max(1_000, ceiling - Date.now()))); }
@@ -629,11 +637,11 @@ export async function cleanup(runtime: Runtime, budgetMs = RETENTION_BUDGET_MS) 
         WHERE job_schedule.next_wake_at<=now() RETURNING 1) SELECT reconcile_sending_depth(),reconcile_asset_usage(),reconcile_ingest_turns() FROM elected`);
     } catch (error) { failed.push('reconcile'); logError(error, { code: 'RETENTION_STEP_FAILED', table: 'reconcile' }, 'warn'); }
     let claims: number | undefined;
-    if (runtime.config.multiTenant && Date.now() < ceiling) {
+    if (runtime.config.multiTenant && !held && Date.now() < ceiling) {
       try { claims = await expireDomainClaims(runtime, Math.min(ceiling, Date.now() + 60_000)); }
       catch (error) { failed.push('domain_claims'); logError(error, { code: 'RETENTION_STEP_FAILED', table: 'domain_claims' }, 'warn'); }
     }
-    const drains = await retentionDrains(runtime), run = await retire(runtime, drains, Math.max(0, ceiling - Date.now()), startAt(drains, state?.next_step));
+    const drains = held ? [] : await retentionDrains(runtime), run = await retire(runtime, drains, Math.max(0, ceiling - Date.now()), startAt(drains, state?.next_step));
     if (claims) run.deleted.other = { domain_claims: claims, ...run.deleted.other };
     run.failed.unshift(...failed);
     retentionLog('hourly', run, inboxComplete && run.complete && !failed.length);
@@ -663,6 +671,7 @@ export async function retentionTick(runtime: Runtime, budgetMs = SENT_BUDGET_MS)
   if (!state) return;
   let next: string | null = null, slow: string[] = [];
   try {
+    if (await retentionHeld(runtime, 'sent')) return;
     const drains = (await retentionDrains(runtime)).filter(d => d.lane === 'sent' && !(d.name in state.held));
     const run = await retire(runtime, drains, budgetMs, startAt(drains, state.next_step));
     retentionLog('sent', run);
@@ -709,6 +718,7 @@ export async function recountLists(runtime: Runtime, budgetMs = 60_000, statemen
 
 /** Received-mail events and webhook deliveries alone (the hourly run includes them): for checks that run just these. */
 export async function pruneMailboxEvents(runtime: Runtime, budgetMs = 60_000) {
+  if (await retentionHeld(runtime, 'inbound')) return;
   const names = new Set(['mailbox_events', 'mail_ignored_staging', 'mailbox_webhook_deliveries_paused_expired', 'mailbox_webhook_deliveries']);
   retentionLog('inbound', await retire(runtime, (await retentionDrains(runtime)).filter(d => names.has(d.name)), budgetMs));
 }

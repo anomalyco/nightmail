@@ -17,6 +17,7 @@ import { UC_PER_CENT } from '../money.js';
 import { BILLING_LIMITS, CREDIT, dollars } from '../rates.js';
 import type { AutoRechargeSettings, PaymentView } from '../types.js';
 import { productName } from '../../brand.js';
+import { readControl } from '../../operator/overrides.js';
 
 /** The Stripe API version Nightmail is written against. Create the webhook endpoint with the same version. */
 export const STRIPE_API_VERSION = '2026-10-28.endive';
@@ -720,11 +721,19 @@ export async function reconcileAttempt(runtime: Runtime, attemptId: string): Pro
     if (invoice && !await closeInvoice(cfg, invoice, a.idempotency_key)) { await touch(runtime, a.id); return a.status; }
     return failAttempt(runtime, a.id, 'stale', 'The charge did not finish within a day.', 'canceled', false);
   }
-  if (!invoice) return a.age_s < RETRY_STOP_S ? chargeSavedCard(runtime, a.id) : failAttempt(runtime, a.id, 'lost', 'Stripe has no invoice for this charge.', 'failed', false);
+  const rechargeHeld = a.kind === 'recharge' && runtime.config.multiTenant && await readControl(runtime, 'billing.auto_recharge', a.workspace_id) === 'hold';
+  if (!invoice) {
+    if (a.age_s >= RETRY_STOP_S) return failAttempt(runtime, a.id, 'lost', 'Stripe has no invoice for this charge.', 'failed', false);
+    if (rechargeHeld) { await touch(runtime, a.id); return a.status; }
+    return chargeSavedCard(runtime, a.id);
+  }
   if (!a.stripe_invoice) await runtime.db.execute(sql`UPDATE billing_payment_attempts SET stripe_invoice=${invoice.id}, status='pending' WHERE id=${a.id} AND status IN ${open} AND stripe_invoice IS NULL`);
   if (invoice.status === 'void' || invoice.status === 'uncollectible') return failAttempt(runtime, a.id, `invoice_${invoice.status}`, 'Stripe closed the invoice without a payment.', 'failed', false);
   const invoiceAge = Date.now() / 1000 - Number(invoice.created ?? 0);
-  if (a.age_s < RETRY_STOP_S && (invoice.status === 'draft' || invoiceAge < 3600)) return chargeSavedCard(runtime, a.id);
+  if (a.age_s < RETRY_STOP_S && (invoice.status === 'draft' || invoiceAge < 3600)) {
+    if (rechargeHeld) { await touch(runtime, a.id); return a.status; }
+    return chargeSavedCard(runtime, a.id);
+  }
   if (!await closeInvoice(cfg, invoice, a.idempotency_key)) {
     const again = await stripeRequest(cfg, 'GET', `/v1/invoices/${encodeURIComponent(invoice.id)}`, { expand: ['payments'] });
     if (again.status === 'paid') return settleInvoice(runtime, a.id, again);

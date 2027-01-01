@@ -1,0 +1,294 @@
+/// Operator runtime controls: loading, the change dialog, reset and releasing held mail.
+namespace nm.ui
+
+pub const CTL_TICK_MS: i64 = 30_000i64
+
+priv fn ctl_load(mut s: State, mut c: web.Cmds<Msg>) {
+    s.ctl.seq += 1u64
+    let url = if s.ctl.scope.is_empty() { "/v1/operator/controls" } else { "/v1/operator/controls?workspaceId=${url_encode(s.ctl.scope)}" }
+    if !(s.ctl.st is .Ready) { s.ctl.st = .Loading; s.ctl.err = "" }
+    api_get(mut s, mut c, url, .Ctl(.Load(s.ctl.seq)))
+}
+
+/// Called on entering an operator page: `scope` is "" for the console, or the workspace shown.
+pub fn fetch_controls(mut s: State, mut c: web.Cmds<Msg>, scope: str) {
+    if s.me.operator.is_empty() { return }
+    if s.ctl.scope != scope {
+        s.ctl.scope = scope.clone()
+        s.ctl.cat = CtlCatalog {}
+        s.ctl.st = .Idle
+    }
+    s.ctl.query = ""; s.ctl.expanded = false
+    s.ctl.resetting = ""; s.ctl.settling = false
+    s.ctl.hold = !scope.is_empty()
+    ctl_load(mut s, mut c)
+}
+
+priv fn ctl_mutate(mut s: State, mut c: web.Cmds<Msg>, method: web.Method, url: str, move json: str, move kind: CtlReq) {
+    let req = web.Request { method, url: url.clone(), body: .Json(move json) }
+        .with_header("Idempotency-Key", next_idem(mut s))
+    send_req(mut s, mut c, move req, .Ctl(move kind))
+}
+
+pub fn ctl_on_screen(s: State) -> bool {
+    match s.route {
+        .Operator(view) => view == "controls",
+        .OpWorkspace(_) => true,
+        _ => false,
+    }
+}
+
+pub fn listen_controls(s: State, mut sub: web.Subs<Msg>) {
+    if (s.ctl.st is .Ready) && s.ctl.cat.active_count > 0u64 && ctl_on_screen(s) {
+        sub.every("ctl-tick", std.time.millis(CTL_TICK_MS), .Ctl(.Tick))
+    }
+}
+
+/// `s.now_ms` stops at page load, so time left follows the server's clock.
+pub fn ctl_sync_clock(mut s: State, date: str) {
+    let at = ctl_http_date_ms(date)
+    if at > 0i64 { s.ctl.now_ms = at }
+    else if s.ctl.now_ms < s.now_ms { s.ctl.now_ms = s.now_ms }
+}
+
+priv fn ctl_write_scope(mut w: std.json.Writer, ws: str, source: str, partition: str) {
+    if !ws.is_empty() { w.key("workspaceId"); w.str(ws) }
+    if !source.is_empty() { w.key("source"); w.str(source) }
+    if !partition.is_empty() { w.key("partition"); w.str(partition) }
+}
+
+priv fn ctl_rescope(mut s: State) {
+    s.draft.error = ""
+    if s.ctl.edit.touched { return }
+    let e = s.ctl.edit
+    let next = ctl_effective(e.ctl, e.workspace_id.trim(), e.source, e.partition.trim())
+    s.ctl.edit.value = next
+}
+
+priv fn ctl_add_entry(mut s: State, raw: str) {
+    let t = std.text.join(std.text.split_whitespace(raw), " ")
+    if !t.is_empty() && !vec_has(s.ctl.edit.value.items, t) { s.ctl.edit.value.items.push(t) }
+    s.ctl.edit.touched = true
+    s.draft.error = ""
+}
+
+priv fn ctl_open(mut s: State, key: str, from: str) {
+    if !s.ctl.cat.can_edit { return }
+    let .Some(i) = ctl_find(s.ctl.cat, key) else { return }
+    let ctl = s.ctl.cat.controls[i].clone()
+    if !ctl_editable(ctl) { return }
+    let e = CtlEdit { minutes: ctl.default_minutes, workspace_id: s.ctl.scope.clone(), value: ctl.value.clone() }
+    for j in 0..ctl.active.len() {
+        if !from.is_empty() && ctl.active[j].id == from {
+            let a = ctl.active[j]
+            if e.workspace_id.is_empty() { e.workspace_id = a.workspace_id.clone() }
+            e.source = a.source.clone()
+            e.partition = a.partition.clone()
+            e.value = a.value.clone()
+        }
+    }
+    e.ctl = ctl
+    s.ctl.edit = e
+    s.draft = FormDraft {}
+    s.open_menu = ""
+    s.modal = .Ctl(.Edit)
+}
+
+pub fn on_ctl(mut s: State, move msg: CtlMsg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Reload => ctl_load(mut s, mut c),
+        .Tick => {
+            s.ctl.now_ms += CTL_TICK_MS
+            let expired = false
+            for i in 0..s.ctl.cat.controls.len() {
+                for j in 0..s.ctl.cat.controls[i].active.len() {
+                    let at = s.ctl.cat.controls[i].active[j].expires_ms
+                    if at > 0i64 && at <= s.ctl.now_ms { expired = true }
+                }
+            }
+            if expired && !s.ctl.settling { ctl_load(mut s, mut c) }
+        },
+        .Query(q) => { s.ctl.query = q },
+        .ToggleAll => { s.ctl.expanded = !s.ctl.expanded; s.ctl.query = "" },
+        .Open(key, from) => ctl_open(mut s, key, from),
+        .AskRelease => {
+            if !s.ctl.cat.can_edit || s.ctl.cat.held_mail == 0u64 { return }
+            let n = if s.ctl.cat.held_mail > 500u64 { 500u64 } else { s.ctl.cat.held_mail }
+            s.draft = FormDraft {}
+            s.ctl.edit = CtlEdit { value: CtlValue { text: "${n}" } }
+            s.open_menu = ""
+            s.modal = .Ctl(.ReleaseHeld)
+        },
+        .Reset(key, id) => {
+            if !s.ctl.cat.can_edit || !s.ctl.resetting.is_empty() { return }
+            let .Some(i) = ctl_find(s.ctl.cat, key) else { return }
+            let ctl = s.ctl.cat.controls[i].clone()
+            for j in 0..ctl.active.len() {
+                let a = ctl.active[j]
+                if a.id != id { continue }
+                // On a workspace page only that workspace's own changes can be reset.
+                if !s.ctl.scope.is_empty() && a.workspace_id != s.ctl.scope { return }
+                let w = std.json.Writer.new()
+                w.begin_object()
+                ctl_write_scope(mut w, a.workspace_id, a.source, a.partition)
+                w.end_object()
+                s.ctl.resetting = id.clone()
+                let kind = CtlReq.Cleared(s.ctl.scope.clone(), ctl.label.clone())
+                ctl_mutate(mut s, mut c, .Post, "/v1/operator/controls/${url_encode(key)}/clear", w.finish(), kind)
+                return
+            }
+        },
+        .Value(x) => { s.ctl.edit.value.text = x; s.ctl.edit.touched = true; s.draft.error = "" },
+        .Entry(x) => { s.ctl.edit.entry = x },
+        .AddEntry(x) => {
+            if x.is_empty() {
+                let typed = s.ctl.edit.entry.clone()
+                s.ctl.edit.entry = ""
+                ctl_add_entry(mut s, typed)
+            } else {
+                ctl_add_entry(mut s, x)
+            }
+        },
+        .RemoveEntry(i) => {
+            let _ = s.ctl.edit.value.items.try_remove(i)
+            s.ctl.edit.touched = true
+            s.draft.error = ""
+        },
+        .Workspace(x) => { if s.ctl.scope.is_empty() { s.ctl.edit.workspace_id = x; ctl_rescope(mut s) } },
+        .Source(x) => { s.ctl.edit.source = x; ctl_rescope(mut s) },
+        .Partition(x) => { s.ctl.edit.partition = x; ctl_rescope(mut s) },
+        .Minutes(m) => { s.ctl.edit.minutes = m; s.draft.error = "" },
+        .Reason(x) => {
+            s.ctl.edit.reason = x
+            if s.draft.error.is_empty() { c.skip_draw() } else { s.draft.error = "" }
+        },
+    }
+}
+
+pub fn submit_ctl_modal(mut s: State, m: CtlModal, mut c: web.Cmds<Msg>) {
+    if !s.ctl.cat.can_edit { return }
+    let scope = s.ctl.scope.clone()
+    let w = std.json.Writer.new()
+    if m is .ReleaseHeld {
+        let n = std.num.parse_u64(s.ctl.edit.value.text.trim()) ?? 0u64
+        if n < 1u64 || n > 500u64 { s.draft.error = "Enter a limit from 1 to 500."; return }
+        let why = s.ctl.edit.reason.trim()
+        if std.text.char_count(why) < 10u64 { s.draft.error = "Enter a reason of at least 10 characters."; return }
+        w.begin_object()
+        w.key("limit"); w.u64(n)
+        ctl_write_scope(mut w, scope, "", "")
+        w.key("reason"); w.str(why)
+        w.end_object()
+        s.draft.busy = true
+        ctl_mutate(mut s, mut c, .Post, "/v1/operator/screen/release-held", w.finish(), .Released(scope))
+        return
+    }
+    if s.ctl.edit.ctl.kind == "list" && !s.ctl.edit.entry.trim().is_empty() {
+        let typed = s.ctl.edit.entry.clone()
+        s.ctl.edit.entry = ""
+        ctl_add_entry(mut s, typed)
+    }
+    let e = s.ctl.edit.clone()
+    let ws = if !scope.is_empty() { scope.clone() } else if e.ctl.scope == "workspace" { e.workspace_id.trim() } else { "" }
+    let source = if e.ctl.sources.is_empty() { "" } else { e.source.clone() }
+    let partition = if e.ctl.scope == "partition" && scope.is_empty() { e.partition.trim() } else { "" }
+    if e.ctl.kind == "number" {
+        let bad = ctl_number_error(e.ctl, e.value.text)
+        if !bad.is_empty() { s.draft.error = bad; return }
+    } else if e.ctl.kind == "list" {
+        if e.value.items.is_empty() { s.draft.error = "Add at least one entry."; return }
+    } else if e.value.text.is_empty() {
+        s.draft.error = "Choose a value."; return
+    }
+    w.begin_object()
+    w.key("value")
+    if e.ctl.kind == "number" { w.f64(ctl_num(e.value.text) ?? 0.0) }
+    else if e.ctl.kind == "list" {
+        w.begin_array()
+        for i in 0..e.value.items.len() { w.str(e.value.items[i]) }
+        w.end_array()
+    } else { w.str(e.value.text) }
+    ctl_write_scope(mut w, ws, source, partition)
+    if e.minutes > 0u64 { w.key("minutes"); w.u64(e.minutes) }
+    let why = e.reason.trim()
+    if !why.is_empty() { w.key("reason"); w.str(why) }
+    w.end_object()
+    s.draft.busy = true
+    ctl_mutate(mut s, mut c, .Put, "/v1/operator/controls/${url_encode(e.ctl.key)}", w.finish(), .Saved(scope))
+}
+
+priv fn ctl_settle(mut s: State) {
+    if !s.ctl.settling { return }
+    s.ctl.settling = false
+    s.ctl.resetting = ""
+    if s.modal is .Ctl(_) { s.draft.busy = false; s.modal = .None }
+}
+
+pub fn handle_ctl_ok(mut s: State, move kind: CtlReq, body: [u8], mut c: web.Cmds<Msg>) {
+    let cur = std.json.Cursor.new(body)
+    match move kind {
+        .Load(seq) => {
+            if seq != s.ctl.seq { c.skip_draw(); return }
+            s.ctl.hold = false
+            ctl_settle(mut s)
+            let .Some(cat) = decode_ctl_catalog(body) else {
+                s.ctl.st = .Failed; s.ctl.err = "Could not read the controls."; return
+            }
+            if s.ctl.scope.is_empty() { s.ctl.nav_count = cat.active_count }
+            for i in 0..cat.controls.len() {
+                for j in 0..cat.controls[i].active.len() {
+                    let made = cat.controls[i].active[j].created_ms
+                    if made > s.ctl.now_ms { s.ctl.now_ms = made }
+                }
+            }
+            s.ctl.cat = cat
+            s.ctl.st = .Ready
+            s.ctl.err = ""
+        },
+        .Saved(scope) => {
+            let label = match j_obj(cur, "control") { .Some(k) => j_str(k, "label"), .None => "Control" }
+            let shadowed = j_u64(cur, "shadowed")
+            let note = if shadowed == 1u64 { "1 narrower setting still applies in its scope." }
+                else if shadowed > 1u64 { "${shadowed} narrower settings still apply in their scopes." }
+                else { "" }
+            s.push_toast(if note.is_empty() { "${label} changed." } else { "${label} changed. ${note}" }, false)
+            if scope != s.ctl.scope { return }
+            s.ctl.settling = true
+            ctl_load(mut s, mut c)
+        },
+        .Cleared(scope, label) => {
+            s.push_toast("${label} reset.", false)
+            if scope != s.ctl.scope { return }
+            s.ctl.settling = true
+            ctl_load(mut s, mut c)
+        },
+        .Released(scope) => {
+            let n = j_u64(cur, "released")
+            s.push_toast(if n == 0u64 { "No held mail was released." } else if n == 1u64 { "Released 1 email." } else { "Released ${fmt_u64(n)} emails." }, false)
+            if scope != s.ctl.scope { return }
+            s.ctl.settling = true
+            ctl_load(mut s, mut c)
+        },
+    }
+}
+
+pub fn handle_ctl_err(mut s: State, move kind: CtlReq, msg: str) {
+    match move kind {
+        .Load(seq) => {
+            if seq != s.ctl.seq { return }
+            s.ctl.hold = false
+            ctl_settle(mut s)
+            if s.ctl.st is .Ready {
+                if ctl_on_screen(s) { s.push_toast(msg, true) }
+            } else {
+                s.ctl.st = .Failed
+                s.ctl.err = msg.clone()
+            }
+        },
+        .Cleared(_, _) => { s.ctl.resetting = ""; s.push_toast(msg, true) },
+        .Saved(_) | .Released(_) => {
+            s.draft.busy = false
+            if s.modal is .Ctl(_) { s.draft.error = msg.clone() } else { s.push_toast(msg, true) }
+        },
+    }
+}

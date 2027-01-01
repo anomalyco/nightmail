@@ -818,7 +818,15 @@ async function planIngest(runtime:Runtime,job:JobContext,sesMessageId:string,poo
   const verdicts: Verdicts = { spf: verdict(notification.receipt?.spfVerdict), dkim: verdict(notification.receipt?.dkimVerdict), dmarc: verdict(notification.receipt?.dmarcVerdict), spam: verdict(notification.receipt?.spamVerdict), virus: verdict(notification.receipt?.virusVerdict) };
   const screened=await contentScreened(runtime,workspaceId,receipt,notification,verdicts,sesMessageId,sourceKey,notAfter,pool);
   if(screened)verdicts.spam='FAIL';
-  const spam=isSpamVerdict(verdicts.spam);
+  const rawSpam=isSpamVerdict(verdicts.spam);
+  let spam=rawSpam;
+  if(rawSpam && runtime.config.multiTenant){
+    const { loadRuntimeOverrides, controlValue, logControlPass } = await import('../../operator/overrides.js');
+    await loadRuntimeOverrides(runtime);
+    const mode = controlValue(runtime, 'inbound.spam', workspaceId);
+    spam = isSpamVerdict(verdicts.spam, mode);
+    if(!spam && mode==='log') logControlPass('inbound.spam', { workspaceId, messageId: messageRowId, reason: verdicts.spam ?? 'missing' });
+  }
   let quarantine=verdicts.virus!=='PASS'?'MAILBOX_VIRUS_QUARANTINED':spam && receipt.spamPolicy==='quarantine'?'MAILBOX_SPAM_QUARANTINED':null;
   // Reply through forwards: a reply to one of this workspace's forwarded copies, proven from that copy's recipient, is not
   // quarantined as spam, so it reaches the reply path, which relays it or tells its sender why not. A short reply reads
@@ -861,7 +869,7 @@ async function planIngest(runtime:Runtime,job:JobContext,sesMessageId:string,poo
   if(initiallyKept&&unverifiedKept)throw new JobDeferred(new Date(Date.now()+60000).toISOString());
   const client=await pool.get(receipt);
   const stores=(input:IngestInput)=>receivedMailStore(runtime,workspaceId,input,client,{messageId:messageRowId,sesMessageId},possibleKept);
-  return {workspaceId,receipt,notification,sesMessageId,sourceKey,notAfter,messageRowId,verdicts,spam,sesTimestamp,receivedAt,plan,initiallyKept,unverifiedKept,mightKeep:initiallyKept||possibleKept,s3:client,
+  return {workspaceId,receipt,notification,sesMessageId,sourceKey,notAfter,messageRowId,verdicts,spam,rawSpam,sesTimestamp,receivedAt,plan,initiallyKept,unverifiedKept,mightKeep:initiallyKept||possibleKept,s3:client,
     store:stores(initiallyKept?keptReceipt:needsDefault||receipt.delivery?.lifecycle==='kept'?{...receipt,delivery:undefined}:receipt),keptStore:stores(keptReceipt)};
 }
 /** Whether the top-level header block (up to HEADER_LIMIT) contains a bare CR not followed by LF. */
@@ -1107,7 +1115,7 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead,attem
   // A forward can be queued later than this first store (a reopened receipt, another receipt of the same email,
   // rules saved meanwhile) and reads these verdicts from the stored message. Forward eligibility is recorded for
   // every message; the author check by any workspace that routes, not only one whose rules already run.
-  verdicts.forwardEligible = forwardEligibility(message, email?.headers ?? []);
+  verdicts.forwardEligible = !p.rawSpam && forwardEligibility(message, email?.headers ?? []);
   // Reply through forwards: decided here, before the store, from the complete header fields (a message too large to parse
   // is read by its header block, and is then answered with a notice instead of relayed). The job it queues acts once the message is stored.
   if(receipt.relay){
@@ -1116,7 +1124,7 @@ async function prepareMessage(runtime:Runtime,p:Planned,head:RawObjectHead,attem
   }
   let plan=dmarcDowngraded && receipt.routing ? matchRouting(receipt.routing,receipt.recipients,p.spam,verdicts.dmarc??'',p.receivedAt) : p.plan;
   if(receipt.routing)Object.assign(verdicts,{ritualVerified:verifiedAuthor});
-  if(receipt.routing?.programs){const {ritualPipeline,projectEmail}=await import('../../rituals/pipeline.js');const evaluated=await ritualPipeline(runtime,workspaceId,receipt.routing,projectEmail(message,attachments,verifiedAuthor),undefined,false,receipt.createdAt);plan=evaluated.plan;Object.assign(verdicts,{ritualScores:evaluated.answers},evaluated.omenCalls?{omenCalls:evaluated.omenCalls}:{},evaluated.acted.length?{ritualsActed:evaluated.acted}:{});}
+  if(receipt.routing?.programs){const [{ritualPipeline,projectEmail},stripHidden]=await Promise.all([import('../../rituals/pipeline.js'),runtime.config.multiTenant?import('../../operator/overrides.js').then(ov=>ov.readControl(runtime,'inbox.hidden_content',workspaceId).then(v=>v!=='off')):Promise.resolve(true)]);const evaluated=await ritualPipeline(runtime,workspaceId,receipt.routing,projectEmail(message,attachments,verifiedAuthor,stripHidden),undefined,false,receipt.createdAt);plan=evaluated.plan;Object.assign(verdicts,{ritualScores:evaluated.answers},evaluated.omenCalls?{omenCalls:evaluated.omenCalls}:{},evaluated.acted.length?{ritualsActed:evaluated.acted}:{});}
   if(!p.initiallyKept&&keptRoute(receipt,plan)){
     if(p.unverifiedKept)throw new JobDeferred(new Date(Date.now()+60000).toISOString());
     // A denied or missing object fails now instead of retrying as an outage for two days.

@@ -8,6 +8,7 @@ mod clock;
 mod config;
 mod db;
 mod dispatch;
+mod divert;
 mod emails;
 mod guard;
 mod health;
@@ -236,6 +237,12 @@ async fn run(config: config::Config, limits: server::Limits) -> Result<(), Stopp
         // No new periodic writes. A write in flight finishes alongside the HTTP drain.
         drop(stopping);
     };
+    let divert_enabled = owned.as_ref().is_some_and(|o| o.settings.multi_tenant)
+        && !proxy.reads_only()
+        && !proxy.is_shadow();
+    if divert_enabled && let Some(owned) = &owned {
+        owned.shared.divert.enable();
+    }
     let serve = server::serve(
         listener,
         routes::router(proxy, owned.clone()),
@@ -249,10 +256,21 @@ async fn run(config: config::Config, limits: server::Limits) -> Result<(), Stopp
     };
 
     let jit = owned.start();
+    let divert_shutdown = shutdown.clone();
+    let divert_refresh = async {
+        if divert_enabled {
+            owned
+                .shared
+                .divert
+                .refresh_every(&owned.db, divert_shutdown)
+                .await;
+        }
+    };
     tokio::join!(
         serve,
         owned.db.sweep_every(shutdown.clone()),
         health::flush_every(&owned, shutdown),
+        divert_refresh,
     );
     if let Some(dispatcher) = dispatcher {
         dispatcher.shutdown(end).await;

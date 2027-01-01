@@ -1009,6 +1009,7 @@ pub(crate) struct SharedState {
     imports: Arc<Mutex<ImportBudget>>,
     hygiene: Mutex<Option<CachedHygiene>>,
     pub(crate) overrides: Arc<crate::sends::overrides::OverridesCache>,
+    pub(crate) divert: Arc<crate::divert::DivertCache>,
     pub(crate) jevf: Arc<crate::sends::jevf::JevfState>,
     cdp: crate::cdp::Renderer,
 }
@@ -1075,6 +1076,7 @@ impl SharedState {
             })),
             hygiene: Mutex::new(None),
             overrides: Arc::default(),
+            divert: Arc::default(),
             jevf: Arc::default(),
             cdp: crate::cdp::Renderer::default(),
         }

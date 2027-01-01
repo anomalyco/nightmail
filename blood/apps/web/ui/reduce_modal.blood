@@ -355,6 +355,7 @@ pub fn submit_modal(mut s: State, mut c: web.Cmds<Msg>) {
             api_post_json(mut s, mut c, "/v1/webhooks", w.finish(), .CreateWebhook)
         },
         .Qa(qm) => submit_qa_modal(mut s, qm, mut c),
+        .Ctl(cm) => submit_ctl_modal(mut s, cm, mut c),
         _ => {},
     }
 }

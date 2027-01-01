@@ -15,6 +15,7 @@ import { PREVIEW_READ_SECONDS, previewSegmentCounts } from './segments.js';
 import { registerAudienceImports } from './imports.js';
 import { noteEnqueued } from '../core/jobs.js';
 import { eraseContactFlowData } from '../flows/erase.js';
+import { readControl } from '../operator/overrides.js';
 
 const defaultConsentSource = (identity: Actor) => identity.credential === 'dashboard' ? 'dashboard' : identity.credential === 'mcp' ? 'mcp' : identity.credential === 'agentToken' ? 'agent-token' : 'api';
 
@@ -456,11 +457,12 @@ export function registerAudience(app: App) {
   });
   app.openapi(createRoute({ method: 'post', path: '/v1/segments/{id}/preview', operationId: 'previewSegment', tags: ['Audience'], security, description: `Count active contacts matching a segment (optionally within one list). Unknown observation history is never classified as inactive. Counts separate suppressed and other non-consenting contacts. ${readLimitNote(PREVIEW_READ_SECONDS)}`, request: { params: IdParams, body: json(z.object({ listId: z.string().min(1).max(120).optional() }).strict()) }, responses: { 200: response(Counts), ...errors } }), async c => {
     const identity = actor(c), segmentId = c.req.valid('param').id, listId = c.req.valid('json').listId;
+    const skipRisk = !c.env.config.multiTenant || (await readControl(c.env, 'hygiene.mode', identity.workspaceId)) !== 'off';
     return await withAudienceReadMemory(c, async () => {
       const result = await budgetedRead(c.env.db, async tx => {
         const segment = await findSegment(tx, identity, segmentId);
         if (listId) await findList(tx, identity, listId);
-        return previewSegmentCounts(tx, identity, segment.rule, listId);
+        return previewSegmentCounts(tx, identity, segment.rule, listId, skipRisk);
       }, readLimit(PREVIEW_READ_SECONDS));
       return new Response(JSON.stringify(result), { status: 200, headers: { 'content-type': 'application/json; charset=UTF-8' } });
     }) as never;
