@@ -88,11 +88,23 @@ priv fn draw_general(s: State, mut v: web.View<Msg>) {
 priv fn draw_sending(s: State, mut v: web.View<Msg>) {
     page_header_plain(mut v, "Sending")
     let cn = s.w3.conn
+    // Both reads settle before either shows, so a late connection never pushes the regions table down.
+    let loading = (s.w3.conn_st is .Idle) || (s.w3.conn_st is .Loading) || (s.w3.regions_st is .Idle) || (s.w3.regions_st is .Loading)
     v.div(class: "ui-card ui-card--lg") { v =>
+        if loading { v.aria(.Busy(true)) }
         section_header(mut v, "Connection", false) { v =>
-            if cn.present { status_badge(mut v, cn.state) }
+            if !loading && cn.present { status_badge(mut v, cn.state) }
         }
-        if cn.present {
+        if loading {
+            v.el("dl", class: "ui-dl") { v =>
+                v.el("dt") { v => v.text("Mode") }
+                v.el("dd") { v => skel(mut v, 140u64) }
+                v.el("dt") { v => v.text("Region") }
+                v.el("dd") { v => skel(mut v, 80u64) }
+                v.el("dt") { v => v.text("Tenant") }
+                v.el("dd") { v => skel(mut v, 56u64) }
+            }
+        } else if cn.present {
             v.el("dl", class: "ui-dl") { v =>
                 v.el("dt") { v => v.text("Mode") }
                 v.el("dd") { v => v.text(if cn.kind == "byo" { "Bring your own AWS SES" } else { "Hosted mail (shared)" }) }
@@ -128,7 +140,7 @@ priv fn draw_sending(s: State, mut v: web.View<Msg>) {
         }
     }
 
-    if !s.w3.regions.is_empty() {
+    if !loading && !s.w3.regions.is_empty() {
         v.section(class: "stack stack--sm") { v =>
             section_header(mut v, "SES regions", false) { _v => }
             v.div(class: "ui-table-wrap") { v =>

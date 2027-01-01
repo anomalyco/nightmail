@@ -17,7 +17,9 @@ pub struct W3State {
     pub deletion: DeletionReq = DeletionReq {}
     pub del_confirm: str = ""
     pub conn: ConnectionInfo = ConnectionInfo {}
+    pub conn_st: LoadKind = .Idle
     pub regions: Vec<RegionInfo> = []
+    pub regions_st: LoadKind = .Idle
     pub aws_acct_draft: str = ""
     pub agents: Vec<ConnectedAgent> = []
     pub agent_detail: ConnectedAgent = ConnectedAgent {}

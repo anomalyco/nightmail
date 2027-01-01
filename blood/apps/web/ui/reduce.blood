@@ -338,6 +338,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.inboxes = []
             s.lists = []; s.segments = []; s.topics = []; s.suppressions = []; s.senders = []
             s.onb_conn_started = false; s.onb_skipped = false; s.onb_step = 0u8
+            s.w3.conn = ConnectionInfo {}; s.w3.conn_st = .Idle; s.w3.regions = []; s.w3.regions_st = .Idle
             s.onb_sent_id = ""; s.onb_key_secret = ""; s.onb_err = ""
             s.me_st = .Loading; s.score_st = .Loading; s.qa.boot_fetched = false
             api_get(mut s, mut c, "/v1/me", .Me)
