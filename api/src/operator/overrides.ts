@@ -171,7 +171,9 @@ function syncOriginOverride(publicUrl: string | undefined, rows: CachedOverride[
   if (!publicUrl) return;
   const globalRate = rows.find(r => r.key === 'origin.read_sample_rate' && !r.scope);
   setOriginSampleRateOverride(publicUrl, globalRate ? Number(globalRate.value) : undefined, globalRate?.expiresAtMs ?? 0);
-  setOriginDiversions(publicUrl, rows.flatMap(r => Array.isArray(r.divert?.routes) && !(r.scope && 'workspaceId' in r.scope && r.scope.workspaceId) ? [{ routes: r.divert.routes, expiresAt: r.expiresAtMs }] : []));
+  setOriginDiversions(publicUrl, rows.flatMap(r => Array.isArray(r.divert?.routes)
+    ? [{ routes: r.divert.routes, expiresAt: r.expiresAtMs, ...(r.scope && 'workspaceId' in r.scope && r.scope.workspaceId ? { scoped: true } : {}) }]
+    : []));
 }
 
 // Matches gateway/api/src/dispatch/leases.rs parse_owner_scope: null/undefined = global,
@@ -283,7 +285,7 @@ export function loadRuntimeOverrides(runtime: OverrideRuntime, options?: { force
       const { rows: raw } = await executor.execute<{ id: string; key: string; value: unknown; scope: unknown; expiresAtMs: number; version: number }>(sql`
         SELECT id, key, value, scope, (extract(epoch FROM expires_at) * 1000)::float8 AS "expiresAtMs", version::int AS version
         FROM runtime_overrides
-        WHERE ended_at IS NULL AND expires_at > now()
+        WHERE ended_at IS NULL AND expires_at > statement_timestamp()
         ORDER BY version DESC, created_at DESC, id DESC
         LIMIT 200`);
       if (savepoint) {
@@ -509,6 +511,11 @@ export async function readControl<K extends ControlKey>(runtime: OverrideRuntime
   return controlValue(runtime, key, workspaceId, options?.source);
 }
 
+/** Whether inbox text drops what looks hidden (inbox.hidden_content). */
+export async function stripsHiddenContent(runtime: OverrideRuntime, workspaceId: string, needed = true): Promise<boolean> {
+  return !needed || await readControl(runtime, 'inbox.hidden_content', workspaceId) !== 'off';
+}
+
 /** Every row in force for one control, whatever its scope. Reads the cache. */
 export function controlRows<K extends ControlKey>(runtime: OverrideRuntime, key: K): { id: string; value: ValueOf<K>; workspaceId?: string; source?: string }[] {
   if (!runtime?.config?.multiTenant || !runtime.db) return [];
@@ -580,15 +587,16 @@ const overrideColumns = sql`id, key, CASE WHEN jsonb_typeof(value) = 'object' AN
   ${iso('created_at')} AS "createdAt", ${iso('expires_at')} AS "expiresAt",
   ${iso('ended_at')} AS "endedAt", ended_by AS "endedBy", version::int AS version,
   (ended_at IS NULL AND expires_at > statement_timestamp()) AS active`;
-const lockOverrides = (tx: DbExecutor) => tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('runtime_overrides', 0))`);
+const MAX_ACTIVE_OVERRIDES = 200;
+export const lockOverrides = (tx: DbExecutor) => tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('runtime_overrides', 0))`);
 
 export async function listRuntimeOverrides(db: DbExecutor, includeEnded = false): Promise<RuntimeOverride[]> {
   const where = includeEnded
-    ? sql`ended_at IS NULL AND expires_at > now() OR coalesce(ended_at, expires_at) > now() - interval '7 days'`
-    : sql`ended_at IS NULL AND expires_at > now()`;
+    ? sql`ended_at IS NULL AND expires_at > statement_timestamp() OR coalesce(ended_at, expires_at) > now() - interval '7 days'`
+    : sql`ended_at IS NULL AND expires_at > statement_timestamp()`;
   return (await db.execute<RuntimeOverride>(sql`SELECT ${overrideColumns} FROM runtime_overrides
     WHERE ${where}
-    ORDER BY (ended_at IS NULL AND expires_at > now()) DESC, version DESC, created_at DESC, id DESC
+    ORDER BY (ended_at IS NULL AND expires_at > statement_timestamp()) DESC, version DESC, created_at DESC, id DESC
     LIMIT 200`)).rows;
 }
 
@@ -610,6 +618,12 @@ export async function setRuntimeOverride(tx: DbExecutor, input: RuntimeOverrideI
       AND scope IS NOT DISTINCT FROM ${scopeJson}::jsonb
       AND ended_at IS NULL AND expires_at > statement_timestamp()
     RETURNING id, CASE WHEN jsonb_typeof(value) = 'object' AND value ? 'divert' THEN value->'value' ELSE value END AS value, version::int AS version`);
+  if (!prior.length) {
+    const { rows: [active] } = await tx.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM runtime_overrides WHERE ended_at IS NULL AND expires_at > statement_timestamp()`);
+    if ((active?.n ?? 0) >= MAX_ACTIVE_OVERRIDES) {
+      throw new ApiError(409, 'OVERRIDE_LIMIT_REACHED', `At most ${MAX_ACTIVE_OVERRIDES} runtime overrides can be active at once. Clear one before adding another.`);
+    }
+  }
   const { rows: [next] } = await tx.execute<{ v: number }>(sql`SELECT (coalesce(max(version), 0) + 1)::int AS v FROM runtime_overrides`);
   const { rows: [row] } = await tx.execute<RuntimeOverride>(sql`
     WITH stamp AS (SELECT statement_timestamp() AS now)

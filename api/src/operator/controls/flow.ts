@@ -24,7 +24,7 @@ export const flowControls = [
     description: 'API routes the Worker answers instead of the Rust server.', pattern: ROUTE_SELECTOR, placeholder: 'POST /v1/emails/send',
     suggestions: ['*', 'sends', 'writes', 'reads', '/v1/emails', '/v1/contacts', '/v1/campaigns', '/v1/domains', '/v1/inboxes', '/v1/inbound', '/v1/routing', '/v1/webhooks'] }),
   list({ key: 'jobs.hold', group: 'flow', label: 'Held background jobs', scope: 'workspace',
-    description: 'Job types that wait in the queue without using up retries.',
+    description: "Job types that wait in the queue without using up retries. A workspace's list adds to everyone's.",
     pattern: /^[a-z0-9][a-zA-Z0-9_.:-]{0,63}$/, placeholder: 'mailbox.webhook',
     suggestions: ['mailbox.webhook', 'operation.webhook', 'mailbox.ingest', 'campaign.run', 'sending.release', 'operation.ses', 'domain.verify', 'domain.setupCheck', 'hygiene.resolveDomains', 'audience.listRisk', 'maintenance.domainDns', 'mail.deleteObjects'],
     defaultMinutes: 240, maxMinutes: 10080 }),

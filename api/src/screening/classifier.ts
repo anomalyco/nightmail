@@ -356,22 +356,41 @@ function truncateUtf8(content: string, limitBytes: number): string {
   while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
   return buf.toString('utf8', 0, end);
 }
+// screenTextSignals joins projected parts (HTML text, plain text, raw) with '\n' and strips inner newlines.
+// Split the byte budget evenly across parts and lend unused space so one part cannot crowd another out.
+function truncateContent(content: string, limitBytes: number): string {
+  if (Buffer.byteLength(content) <= limitBytes) return content;
+  const parts = content.split('\n');
+  if (parts.length <= 1) return truncateUtf8(content, limitBytes);
+  const sizes = parts.map(p => Buffer.byteLength(p));
+  const caps = new Array<number>(parts.length).fill(0);
+  let remaining = Math.max(0, limitBytes - (parts.length - 1));
+  let open = parts.map((_, i) => i);
+  while (open.length) {
+    const share = Math.floor(remaining / open.length);
+    const next: number[] = [];
+    let settled = false;
+    for (const i of open) {
+      if (sizes[i]! <= share) { caps[i] = sizes[i]!; remaining -= sizes[i]!; settled = true; }
+      else next.push(i);
+    }
+    if (!settled) {
+      const extra = remaining - share * open.length;
+      for (let k = 0; k < open.length; k++) caps[open[k]!] = share + (k < extra ? 1 : 0);
+      break;
+    }
+    open = next;
+  }
+  return parts.map((p, i) => truncateUtf8(p, caps[i]!)).join('\n');
+}
 /** What the screen reads of a message, measured without asking the classifier: the same text and link signals it sends. */
 export async function measureScreen(snapshot: Pick<EmailSnapshot, 'html' | 'text' | 'raw'>, options?: ScreenOptions): Promise<ScreenMeasure> {
   const truncate = options?.screenBudget === 'truncate';
-  let read: Awaited<ReturnType<typeof readHtml>> | undefined;
-  let fallback = '';
-  if (snapshot.html) {
-    if (truncate) {
-      try { read = await readHtml(snapshot.html); }
-      catch (error) {
-        if (!(error instanceof ApiError) || error.code !== 'CONTENT_TOO_LARGE_TO_SCREEN') throw error;
-        fallback = snapshot.text ? '' : snapshot.html.slice(0, 512 * 1024).replace(/<[^<>]*>/g, ' ');
-      }
-    } else read = await readHtml(snapshot.html);
-  }
+  const read = snapshot.html
+    ? await readHtml(truncate && snapshot.html.length > 512 * 1024 ? snapshot.html.slice(0, 512 * 1024) : snapshot.html)
+    : undefined;
   const signals=read ? [...read.mismatches,...read.hosts] : [];
-  const {content,textHtmlOverlap}=screenTextSignals(read?.text ?? fallback,snapshot.text,snapshot.raw);
+  const {content,textHtmlOverlap}=screenTextSignals(read?.text ?? '',snapshot.text,snapshot.raw);
   return { signals, content, textHtmlOverlap, screenedBytes: Buffer.byteLength(content) };
 }
 /** Refuses a message the screen cannot read within a limit, with the measured size; `index` names a batch item. */
@@ -384,7 +403,7 @@ async function body(snapshot: EmailSnapshot, limitBytes: number, scope: 'message
   const truncate = options?.screenBudget === 'truncate';
   const measure=await measureScreen(snapshot, options);
   assertScreenable(measure,limitBytes,scope,undefined,options);
-  const content = truncate ? truncateUtf8(measure.content, limitBytes) : measure.content;
+  const content = truncate ? truncateContent(measure.content, limitBytes) : measure.content;
   const signals = truncate ? capSignals(measure.signals) : measure.signals;
   return { bodies:completeBodies(content,signals.join('\n'),limitBytes,scope,truncate), textHtmlOverlap:measure.textHtmlOverlap };
 }
@@ -546,8 +565,28 @@ function classifierState(snapshot: EmailSnapshot, required: boolean, textHtmlOve
 export async function screenKey(runtime: Runtime, snapshot: EmailSnapshot, required = false, options?: ScreenOptions) {
   const from = formattedSender(snapshot.from, snapshot.fromName), recipients = snapshot.to.length + snapshot.cc.length + snapshot.bcc.length;
   const parts: unknown[] = [runtime.config.workspaceId,policyKey(runtime.config.screen,options?.threshold),required,from,snapshot.kind,snapshot.subject,snapshot.text,snapshot.html,snapshot.raw,recipients];
-  if (options?.screenBudget === 'truncate') parts.push('truncate');
+  if (options?.screenBudget === 'truncate') {
+    const limits = runtime.config.screenLimits;
+    parts.push(`truncate:${snapshot.testCampaignId || snapshot.testFlowId ? limits.campaignBytes : limits.messageBytes}`);
+  }
   return digest(JSON.stringify(parts));
+}
+/** Returns a cached verdict or an already in-flight accept-path lookup without starting a classifier request. */
+export async function peekScreenVerdict(runtime: Runtime, snapshot: EmailSnapshot, required = false, options?: ScreenOptions): Promise<ScreenResult | null> {
+  if (!runtime.config.screen) return null;
+  const key = await screenKey(runtime, snapshot, required, options);
+  const hit = cache.get(key);
+  if (hit) {
+    if (hit.expires > Date.now()) return hit.result;
+    cache.delete(key);
+  }
+  const existing = flights.get(runtime.storage)?.get(key);
+  if (!existing) return null;
+  try { return await existing; }
+  catch (error) {
+    if (error instanceof ApiError && error.code === 'CONTENT_SCREEN_UNAVAILABLE') return null;
+    throw error;
+  }
 }
 export async function screenSnapshot(runtime: Runtime, snapshot: EmailSnapshot, required=false, call?: ScreenCall, until?: number, options?: ScreenOptions): Promise<ScreenResult | null> {
   const settings = runtime.config.screen;
@@ -626,9 +665,12 @@ export type CampaignScreen = {
   /** The review content it belongs to (sending_campaign_reviews.content_hash). */
   contentHash: string; probation: boolean;
   /** The campaign's own copy, placeholders unresolved. Preparing reviews without a cutoff predate harm and are screened again. */
-  template: { key: string; spam: number; model: string; threshold?: number } | null;
-  /** The suffix JevF judged under these delivery rules. Earlier checkpoints have no proof of the rendered copy. */
-  verified?: { after: number; probation: boolean };
+  template: { key: string; spam: number; model: string; threshold?: number; truncated?: true; htmlRewriteOff?: true } | null;
+  /** Set once copies were screened while a runtime control relaxed the classifier; a template that fails later then refuses them too. */
+  relaxed?: true;
+  /** The suffix JevF judged under these delivery rules. Earlier checkpoints have no proof of the rendered copy.
+   *  Optional fields are written only when a runtime control relaxes or changes screening. */
+  verified?: { after: number; probation: boolean; threshold?: number; maxSpam?: number; flagged?: true; htmlRewriteOff?: true; truncated?: true };
   /** Recipients whose copies have verdicts, in send order, and how many of them were refused as spam. */
   screenedThrough: number; recipients: number; rejected: number;
   /** Classifier outages in a row, for the wait before the next attempt; whether the refused share paused it once. */
@@ -642,9 +684,9 @@ export type CampaignScreen = {
  */
 export async function copyKey(runtime: Runtime, snapshot: EmailSnapshot, options?: ScreenOptions): Promise<string> {
   const settings = runtime.config.screen;
-  const parts: unknown[] = [policyKey(settings, options?.threshold), snapshot.kind, snapshot.from, snapshot.fromName ?? null, snapshot.replyTo,
+  const parts: unknown[] = [policyKey(settings), snapshot.kind, snapshot.from, snapshot.fromName ?? null, snapshot.replyTo,
     snapshot.subject, snapshot.html ?? null, snapshot.text ?? null, snapshot.raw ?? null, snapshot.headers, snapshot.attachments, snapshot.tracking];
-  if (options?.screenBudget === 'truncate') parts.push('truncate');
+  if (options?.screenBudget === 'truncate') parts.push(`truncate:${runtime.config.screenLimits.campaignBytes}`);
   return digest(JSON.stringify(parts));
 }
 /** What the classifier is sent for one campaign copy, request by request: what screenSnapshot sends for that copy as

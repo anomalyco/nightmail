@@ -177,17 +177,18 @@ export function setOriginSampleRateOverride(origin: string, rate: number | undef
   sampleRateOverride = { origin, rate, expiresAt };
 }
 
-let diverted: { origin: string; rules: { routes: string[]; expiresAt: number }[] } | undefined;
-/** Routes kept on the Worker for everyone by runtime controls in force (src/operator/controls/). The Rust server
- *  hands these back itself too; answering here saves the hop and covers a Rust build that predates it. */
-export function setOriginDiversions(origin: string, rules: { routes: string[]; expiresAt: number }[]) {
+type OriginDiversion = { routes: string[]; expiresAt: number; scoped?: boolean };
+let diverted: { origin: string; rules: OriginDiversion[] } | undefined;
+/** Routes kept on the Worker by runtime controls in force (src/operator/controls/). In owned mode the Rust server
+ *  enforces workspace-scoped rules itself; in other modes it skips diversion, so scoped rules also apply here. */
+export function setOriginDiversions(origin: string, rules: OriginDiversion[]) {
   if (!rules.length) { if (!origin || diverted?.origin === origin) diverted = undefined; return; }
   diverted = { origin, rules };
 }
-function originDiverted(origin: string, method: string, path: string) {
+function originDiverted(origin: string, method: string, path: string, includeScoped: boolean) {
   if (!diverted || diverted.origin !== origin) return false;
   const now = Date.now();
-  return diverted.rules.some(rule => now < rule.expiresAt && rule.routes.some(selector => routeMatches(selector, method, path)));
+  return diverted.rules.some(rule => (includeScoped || !rule.scoped) && now < rule.expiresAt && rule.routes.some(selector => routeMatches(selector, method, path)));
 }
 
 function originSampleRate(env: object): number {
@@ -423,7 +424,7 @@ export function originRequest(env: object, request: Request, url: URL, headers: 
 
   const bearer = headers.get('authorization')?.match(/^Bearer (.+)$/i);
   if (!bearer?.[1] || !apiKeyBearer.test(bearer[1])) return;
-  if (originDiverted(url.origin, method, path)) return;
+  if (originDiverted(url.origin, method, path, mode !== 'owned')) return;
   const rate = originSampleRate(env);
   if (rate === 0 || (rate < 1 && Math.random() >= rate)) return;
 

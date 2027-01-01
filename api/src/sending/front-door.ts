@@ -26,7 +26,7 @@ import { contentBytes, SEND_LIMITS } from './limits.js';
 import { SETUP_SENDER, SETUP_EMAIL } from '../ses/setup-email.js';
 import { isBuiltinHost, assertBuiltinStillSends, assertBuiltinInput, assertBuiltinRecipients, awaitBuiltinSetup, builtinReplyPolicy } from '../domains/builtin-domain.js';
 import { type SendRequest, loadScreen, loadSendingSesv2, sharedAttachmentAccess, domainAttachmentAccess, loadOpsUnsub, scope, SENDING_LIMITS, normalizeSender, ProtocolSendInput, BatchInput, SingleSendInput, batchContent, batchMemory, SendInput, Receipt } from './schemas.js';
-import { escaped, type AttachmentFacts, sesHeaders, validateHtmlUrls, sizeCheck, renderedMimeHeaders, formattedSender, type ContentRules, type ScreenPolicyOverrides, type AttachmentProblem, resolveHostedContentPolicy, sharedFormatRefusal, screenSourceOf, classifierModeFor, ownContent, verifiedAttachment, attachmentRefusal, refusedAttachments } from './mime.js';
+import { escaped, type AttachmentFacts, sesHeaders, validateHtmlUrls, sizeCheck, renderedMimeHeaders, formattedSender, type ContentRules, type ScreenPolicyOverrides, type AttachmentProblem, resolveHostedContentPolicy, stampedContentRules, sharedFormatRefusal, screenSourceOf, classifierModeFor, ownContent, verifiedAttachment, attachmentRefusal, refusedAttachments } from './mime.js';
 import { controlValue, hasAnyActiveScreenOverride, loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
 import { scheduledEvent, queueRelease } from './scheduled.js';
 
@@ -91,11 +91,10 @@ export function screenedAtDispatch(runtime: Runtime, shared: boolean, overrides?
 }
 /** The screen's refusal of one message, or undefined when it fits the per-message limit. */
 async function screenRefusal(runtime: Runtime, snapshot: EmailSnapshot, index?: number, overrides?: ScreenPolicyOverrides) {
-  if (overrides?.screenBudget === 'truncate') return undefined;
   const screen = await loadScreen();
   // A campaign test is a campaign's copy, and a flow test a flow email's: each has the campaign limit.
   const limits = runtime.config.screenLimits, test = !!(snapshot.testCampaignId || snapshot.testFlowId);
-  try { screen.assertScreenable(await screen.measureScreen(snapshot), test ? limits.campaignBytes : limits.messageBytes, test ? 'campaign' : 'message', index); }
+  try { screen.assertScreenable(await screen.measureScreen(snapshot, overrides), test ? limits.campaignBytes : limits.messageBytes, test ? 'campaign' : 'message', index, overrides); }
   catch (error) { if (error instanceof ApiError && error.code === 'CONTENT_TOO_LARGE_TO_SCREEN') return error; throw error; }
 }
 // A message from content the caller validated, before admission decides where it goes. `rows`: the attachments that
@@ -327,7 +326,7 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
   type ScreenTask = { index: number; message: Outgoing; copy: EmailSnapshot; hosted: boolean; required: boolean; flagOnly: boolean; rules: ContentRules; region: string; overrides: ScreenPolicyOverrides; onOutageOverrideId?: string };
   const passOnOutage = (task: ScreenTask) => {
     if (task.rules === 'probation') task.message.snapshot = task.copy;
-    task.message.snapshot.screenVerdict = { status: 'skipped', reason: `override:${task.onOutageOverrideId!}`, rules: task.rules };
+    task.message.snapshot.screenVerdict = { status: 'skipped', reason: `override:${task.onOutageOverrideId!}`, rules: stampedContentRules(task.rules, task.overrides) };
     task.message.screenSummary = { status: 'skipped' };
     task.message.countScreened = false;
     log('warn', { code: 'CONTENT_SCREEN_OUTAGE_PASSED', workspaceId: a.workspaceId, emailId: task.message.emailId, overrideId: task.onOutageOverrideId, region: task.region, kind: task.copy.kind });
@@ -368,7 +367,7 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
     }
     if (screened) {
       if (!prescreen?.collect) m.emailId ??= rowId('email');
-      const verdict = m.platformTestTo ? platformTestVerdict(m.snapshot, m.platformTestTo, rules) : undefined;
+      const verdict = m.platformTestTo ? platformTestVerdict(m.snapshot, m.platformTestTo, stampedContentRules(rules, overrides)) : undefined;
       if (verdict) {
         // The local rules above still ran (the copy a probation sender's mail goes out as); only the classifier is spared.
         if (rules === 'probation') m.snapshot = copy;
@@ -379,7 +378,7 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
       tasks.push({ index: i, message: m, copy, hosted, required, flagOnly: overrides.classifierMode === 'flag', rules, region: route.region, overrides, onOutageOverrideId });
     } else if (!prescreen?.collect && overrides.classifierOverrideId && resolveHostedContentPolicy(runtime.config, policyInput).screened) {
       if (rules === 'probation') m.snapshot = copy;
-      m.snapshot.screenVerdict = { status: 'skipped', reason: `override:${overrides.classifierOverrideId}`, rules };
+      m.snapshot.screenVerdict = { status: 'skipped', reason: `override:${overrides.classifierOverrideId}`, rules: stampedContentRules(rules, overrides) };
       m.screenSummary = { status: 'skipped' };
       m.countScreened = false;
     }
@@ -415,6 +414,14 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
         // Once BATCH_SCREEN_CONCURRENCY requests in a row found no classifier, the rest of the batch is held without asking:
         // at most 2 × BATCH_SCREEN_CONCURRENCY - 1 requests start after the last verdict, however large the batch.
         if (!underLocks && failing >= BATCH_SCREEN_CONCURRENCY) {
+          if (task.onOutageOverrideId) {
+            const cached = await screen.peekScreenVerdict(scopedRuntime, task.copy, task.required, task.overrides);
+            if (cached) {
+              const rejected = cached.spam >= cached.threshold && !task.flagOnly && (task.required || settings.mode === 'reject');
+              verdicts[pos] = { kind: 'judged', task, result: cached, rejected };
+              continue;
+            }
+          }
           verdicts[pos] = { kind: 'unavailable', task, message: 'Content screening is temporarily unavailable.', outage: true };
           continue;
         }
@@ -508,7 +515,7 @@ async function screenOutgoingAtAccept(runtime: Runtime, a: Actor, out: Outgoing[
       log('warn', { code: 'CONTENT_SPAM_SUSPECTED', workspaceId: a.workspaceId, emailId: v.task.message.emailId, spam: v.result.spam, model: v.result.model });
     }
     if (v.task.rules === 'probation') v.task.message.snapshot = v.task.copy;
-    v.task.message.snapshot.screenVerdict = { status: 'passed', spam: v.result.spam, model: v.result.model, digest: v.result.digest, rules: v.task.rules };
+    v.task.message.snapshot.screenVerdict = { status: 'passed', spam: v.result.spam, model: v.result.model, digest: v.result.digest, rules: stampedContentRules(v.task.rules, v.task.overrides) };
     v.task.message.screenSummary = { status: 'passed' };
     if (v.task.hosted && ownContent(a.keyId)) v.task.message.countScreened = true;
   }

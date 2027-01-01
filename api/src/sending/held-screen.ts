@@ -14,7 +14,7 @@ import type { EmailStatus, EmailSnapshot, CampaignDraft, ReviewedRecipient, emai
 import { idempotencyKey } from '../core/idempotency.js';
 import { loadScreen, BatchInput } from './schemas.js';
 import { materializeCampaignEmail, campaignVerdicts } from '../campaigns/materialize.js';
-import { resolveHostedContentPolicy, sharedFormatRefusal, screenSourceOf, ownContent, attachmentRows, verifiedAttachment } from './mime.js';
+import { resolveHostedContentPolicy, stampedContentRules, sharedFormatRefusal, screenSourceOf, ownContent, attachmentRows, verifiedAttachment } from './mime.js';
 import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
 import { flushScreenObservability, admitEmails } from './front-door.js';
 import { LINK_RECORD_RECHECK_MS } from '../campaigns/run.js';
@@ -121,7 +121,7 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
     const outageOverrideId = !snapshot.deferredCampaign && overrides.onOutage === 'pass' ? overrides.onOutageOverrideId : undefined;
     const passOutage = async (prepared: EmailSnapshot) => {
       await passHeld({ ...(rules === 'probation' ? prepared : snapshot),
-        screenVerdict: { status: 'skipped', reason: `override:${outageOverrideId!}`, rules } }, false);
+        screenVerdict: { status: 'skipped', reason: `override:${outageOverrideId!}`, rules: stampedContentRules(rules, overrides) } }, false);
       log('warn', { code: 'CONTENT_SCREEN_OUTAGE_PASSED', workspaceId: wid, emailId: id, overrideId: outageOverrideId, region: r.region, kind: snapshot.kind });
     };
     let preparedCopy: EmailSnapshot | undefined;
@@ -145,7 +145,7 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
             }
           }
           await passHeld({ ...(rules === 'probation' && !snapshot.deferredCampaign ? copy : snapshot),
-            screenVerdict: { status: 'skipped', reason: `override:${overrides.classifierOverrideId}`, rules: snapshot.deferredCampaign ? null : rules, ...(snapshot.deferredCampaign ? { campaignCopy: true } : {}) } }, false);
+            screenVerdict: { status: 'skipped', reason: `override:${overrides.classifierOverrideId}`, rules: snapshot.deferredCampaign ? null : stampedContentRules(rules, overrides), ...(snapshot.deferredCampaign ? { campaignCopy: true } : {}) } }, false);
           return;
         }
         await passHeld(snapshot, false); return;
@@ -187,6 +187,11 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
             FROM sending_campaigns c WHERE c.workspace_id=${wid} AND c.id=${r.campaign_id} AND v.workspace_id=c.workspace_id
               AND v.campaign_id=c.id AND v.id=${r.review_id} AND v.screen_budget IS NULL`);
         }
+        const progress = r.review_screen, cutoff = overrides.threshold ?? settings?.jevf.threshold;
+        if (progress?.relaxed && progress.template && progress.contentHash === r.review_hash && overrides.classifierMode !== 'flag' && cutoff !== undefined && progress.template.spam >= cutoff) {
+          await rejectHeld('CONTENT_REJECTED_SPAM', { spam: progress.template.spam, model: progress.template.model, threshold: cutoff });
+          return;
+        }
         const [verdict] = await campaignVerdicts(scopedRt, { workspaceId: wid, campaignId: r.campaign_id, reviewId: r.review_id }, [copy], Date.now() + 8000, overrides);
         if (!verdict) { await releaseHeld(); return; }
         if ('refused' in verdict) { await rejectHeld(verdict.refused.code); return; }
@@ -196,7 +201,12 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
           return;
         }
         if (verdict.spam >= verdict.threshold) log('warn', { code: 'CONTENT_SPAM_SUSPECTED', workspaceId: wid, emailId: id, campaignId: r.campaign_id, spam: verdict.spam, model: verdict.model });
-        await passHeld({ ...snapshot, screenVerdict: { status: 'passed', spam: verdict.spam, model: verdict.model, digest: verdict.key, campaignCopy: true, rules } }, !alreadyCounted && hosted);
+        await passHeld({ ...snapshot, screenVerdict: {
+          status: 'passed', spam: verdict.spam, model: verdict.model, digest: verdict.key, campaignCopy: true, rules,
+          ...(verdict.spam >= verdict.threshold ? { flagged: true as const } : {}),
+          ...(rules === 'probation' && overrides.htmlRewrite === 'off' ? { htmlRewriteOff: true as const } : {}),
+          ...(overrides.screenBudget === 'truncate' ? { truncated: true as const } : {}),
+        } }, !alreadyCounted && hosted);
         return;
       }
 
@@ -223,7 +233,7 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
         return;
       }
       if (result.spam >= result.threshold) log('warn', { code: 'CONTENT_SPAM_SUSPECTED', workspaceId: wid, emailId: id, spam: result.spam, model: result.model });
-      const nextSnap: EmailSnapshot = { ...(rules === 'probation' ? copy : snapshot), screenVerdict: { status: 'passed', spam: result.spam, model: result.model, digest: result.digest, rules } };
+      const nextSnap: EmailSnapshot = { ...(rules === 'probation' ? copy : snapshot), screenVerdict: { status: 'passed', spam: result.spam, model: result.model, digest: result.digest, rules: stampedContentRules(rules, overrides) } };
       await passHeld(nextSnap, hosted && ownContent(r.actor_key_id));
     } catch (error) {
       if (error instanceof ModuleLoadError) { await releaseHeld('other'); throw error; }

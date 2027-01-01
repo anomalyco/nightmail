@@ -393,7 +393,7 @@ node --import tsx scripts/override.ts apply content.image_ratio log --workspace 
 node --import tsx scripts/override.ts clear content.image_ratio --workspace ws_…
 ```
 
-Every change expires on its own (30 days at most) and is audited. Changes take effect within about 15 seconds. A workspace's setting wins over the one for everyone. `log` choices record what they would have stopped as `CONTROL_PASSED`. The catalog is `api/src/operator/controls/`.
+Every change expires on its own (30 days at most) and is audited. Changes take effect within about 15 seconds. A workspace's setting wins over the one for everyone (`jobs.hold` adds to it). At most 200 changes can be in force at once. `log` choices record what they would have stopped as `CONTROL_PASSED`. The catalog is `api/src/operator/controls/`.
 
 Controls the Rust server does not implement move the affected requests or queued mail to the Worker while they are changed, so the Rust server must run a release that knows this before they are relied on.
 

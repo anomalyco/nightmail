@@ -21,7 +21,7 @@ import { originAllowed, FEEDBACK_LAG_HOLD_MS } from '../sending/events.js';
 import { listMailedCleanly, campaignHealth, rampHistory, rampBatch, rampHealth } from './stats.js';
 import { campaignMessage } from './views.js';
 import { controlValue, loadRuntimeOverrides, logControlPass, readControl, screenPolicyOverrides } from '../operator/overrides.js';
-import { keyedOrigin, type RunRow, campaignScreened, currentScreen, screenCampaignStep, campaignRejected, placeholderKeys, staticMessage, reviewedMail, recipientChunk, staleReview, SCREEN_AHEAD, screenAhead, saveScreen, isSupportedContentHash, unsupportedHashFormat, readRun } from './materialize.js';
+import { keyedOrigin, type RunRow, campaignScreened, currentScreen, templateUnscreened, screenCampaignStep, campaignRejected, placeholderKeys, staticMessage, reviewedMail, recipientChunk, staleReview, SCREEN_AHEAD, screenAhead, saveScreen, isSupportedContentHash, unsupportedHashFormat, readRun } from './materialize.js';
 import { type AttachmentFacts, validateInterpolationTemplate, validateHtmlUrls, sizeCheck, withPreheader } from '../sending/mime.js';
 import { marketingFooter, actorAssets, campaignTopic, requiredNoticesAllowed } from '../sending/front-door.js';
 import { campaignRef, cancelCampaignWork, reserveCampaign, deliveredBefore, backgroundFailure, failureLevel } from './launch.js';
@@ -112,8 +112,8 @@ async function finalizeCapture(runtime: Runtime, a: Actor, row: RunRow, jobId: s
 async function captureStep(runtime: Runtime, a: Actor, row: RunRow, jobId: string) {
   const screenOverrides = screenPolicyOverrides(runtime, a.workspaceId, 'campaign');
   const screenState = campaignScreened(runtime, row.account?.kind === 'shared', screenOverrides) ? currentScreen(row) : undefined;
-  if (screenState !== undefined && screenState?.template?.threshold === undefined) return screenCampaignStep(runtime, a, row);
-  if (screenState?.template && screenOverrides.classifierMode !== 'flag' && screenState.template.spam >= (screenOverrides.threshold ?? screenState.template.threshold!)) return campaignRejected(runtime, a, row, screenState);
+  if (screenState !== undefined && templateUnscreened(runtime, row, screenState, screenOverrides)) return screenCampaignStep(runtime, a, row);
+  if (screenState?.template && screenOverrides.classifierMode !== 'flag' && screenState.template.spam >= (screenOverrides.threshold ?? runtime.config.screen?.jevf.threshold ?? screenState.template.threshold!)) return campaignRejected(runtime, a, row, screenState);
 
   const review = row.review;
   const draft = review.draft;
@@ -207,8 +207,8 @@ async function captureStep(runtime: Runtime, a: Actor, row: RunRow, jobId: strin
 async function prepareStep(runtime: Runtime, a: Actor, row: RunRow, jobId: string) {
   const screenOverrides = screenPolicyOverrides(runtime, a.workspaceId, 'campaign');
   const state = campaignScreened(runtime, row.account?.kind === 'shared', screenOverrides) ? currentScreen(row) : undefined;
-  if (state !== undefined && state?.template?.threshold === undefined) return screenCampaignStep(runtime, a, row);
-  if (state?.template && screenOverrides.classifierMode !== 'flag' && state.template.spam >= (screenOverrides.threshold ?? state.template.threshold!)) return campaignRejected(runtime, a, row, state);
+  if (state !== undefined && templateUnscreened(runtime, row, state, screenOverrides)) return screenCampaignStep(runtime, a, row);
+  if (state?.template && screenOverrides.classifierMode !== 'flag' && state.template.spam >= (screenOverrides.threshold ?? runtime.config.screen?.jevf.threshold ?? state.template.threshold!)) return campaignRejected(runtime, a, row, state);
   const ref = campaignRef(a, row.id), review = row.review;
   await runtime.db.transaction(async db => {
     const campaign = await findCampaign(db, a, row.id, true);
@@ -507,12 +507,12 @@ async function releaseStep(runtime: Runtime, a: Actor, row: RunRow, payload: Rec
   let screenedThrough = Number.POSITIVE_INFINITY;
   const screenOverrides = screenPolicyOverrides(runtime, a.workspaceId, 'campaign');
   let state = campaignScreened(runtime, hosted, screenOverrides) ? currentScreen(row) : undefined;
-  if (state !== undefined && state?.template?.threshold === undefined) {
+  if (state !== undefined && templateUnscreened(runtime, row, state, screenOverrides)) {
     await screenCampaignStep(runtime, a, row);
     return 'again';
   }
   if (state?.template) {
-    if (screenOverrides.classifierMode !== 'flag' && state.template.spam >= (screenOverrides.threshold ?? state.template.threshold!)) return campaignRejected(runtime, a, row, state);
+    if (screenOverrides.classifierMode !== 'flag' && state.template.spam >= (screenOverrides.threshold ?? runtime.config.screen?.jevf.threshold ?? state.template.threshold!)) return campaignRejected(runtime, a, row, state);
     const through = Math.min(row.total, row.expanded + SCREEN_AHEAD);
     if (state.screenedThrough < through) state = await screenAhead(runtime, a, row, state, through);
     const line = (await wrapModuleLoad(() => import('../standing-model.js'))).LADDER.screen.restrict[0];

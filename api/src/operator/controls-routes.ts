@@ -6,8 +6,8 @@ import { json, response, security } from '../core/http.js';
 import type { App, Config, DbExecutor } from '../core/types.js';
 import { log } from '../log.js';
 import { CONTROLS, CONTROL_GROUPS, MAX_MINUTES, controlOf, defaultMinutesOf, defaultOf, maxMinutesOf, parseControlValue, type Control, type ControlKey, type ControlValue } from './controls/index.js';
-import { endRuntimeOverride, listRuntimeOverrides, loadRuntimeOverrides, overrideSeverity, parseDispatchPartitionKey, setRuntimeOverride, type AnyOverrideScope, type ControlInput, type RuntimeOverride } from './overrides.js';
-import { mutate, operatorActor } from './routes.js';
+import { endRuntimeOverride, listRuntimeOverrides, loadRuntimeOverrides, lockOverrides, overrideSeverity, parseDispatchPartitionKey, setRuntimeOverride, type AnyOverrideScope, type ControlInput, type RuntimeOverride } from './overrides.js';
+import { mutate, operatorActor, writeOperatorAudit } from './routes.js';
 
 const Value = z.union([z.string().max(100), z.number(), z.array(z.string().max(200)).max(50)]);
 const Scope = {
@@ -117,7 +117,7 @@ async function changed(db: DbExecutor, config: Config, c: Control, scope: AnyOve
   const rows = (await listRuntimeOverrides(db)).filter(r => r.key === c.key);
   const s = scopeFields(scope);
   const breadth = (x: ReturnType<typeof scopeFields>) => (x.workspaceId ? 2 : 0) + (x.source ? 1 : 0) + (x.partition ? 1 : 0);
-  const shadowed = set ? rows.filter(r => {
+  const shadowed = set && c.key !== 'jobs.hold' ? rows.filter(r => {
     const o = scopeFields(r.scope);
     return breadth(o) > breadth(s) && (!s.workspaceId || o.workspaceId === s.workspaceId) && (!s.source || o.source === s.source);
   }).length : 0;
@@ -158,16 +158,16 @@ export function registerControls(app: App) {
     description: 'Returns one runtime control, in one scope, to its default. Clearing what is not set changes nothing.',
     request: { params: KeyParam, headers: Headers, body: json(ClearInput) }, responses: { 200: response(Changed), ...errors } }), async c => {
     const operator = await operatorActor(c, 'operator'), body = c.req.valid('json'), k = declared(c.req.valid('param').key);
-    const want = scopeFields(scopeFor(k, body));
-    const current = (await listRuntimeOverrides(c.env.db)).find(r => r.key === k.key && JSON.stringify(scopeFields(r.scope)) === JSON.stringify(want));
-    if (current) {
-      await mutate(c, operator, 'platform', body, async tx => {
-        const { row, audit } = await endRuntimeOverride(tx, current.id, operator.userId, body.reason || `${k.label} returned to default`);
-        return { result: row, audit };
-      });
-      log('info', { code: 'RUNTIME_OVERRIDE', action: 'end', id: current.id, key: k.key });
-    }
+    const scope = scopeFor(k, body), want = JSON.stringify(scopeFields(scope));
+    const ended = await mutate<RuntimeOverride | null>(c, operator, 'platform', body, async tx => {
+      await lockOverrides(tx);
+      const current = (await listRuntimeOverrides(tx)).find(r => r.active && r.key === k.key && JSON.stringify(scopeFields(r.scope)) === want);
+      if (!current) return { result: null, audit: { action: '' } };
+      const { row, audit } = await endRuntimeOverride(tx, current.id, operator.userId, body.reason || `${k.label} returned to default`);
+      return { result: row, audit };
+    }, (tx, audit) => audit.action ? writeOperatorAudit(tx, c, operator, 'platform', audit) : Promise.resolve());
+    if (ended) log('info', { code: 'RUNTIME_OVERRIDE', action: 'end', id: ended.id, key: k.key });
     await loadRuntimeOverrides(c.env, { force: true });
-    return c.json(await changed(c.env.db, c.env.config, k, scopeFor(k, body), false), 200);
+    return c.json(await changed(c.env.db, c.env.config, k, scope, false), 200);
   });
 }

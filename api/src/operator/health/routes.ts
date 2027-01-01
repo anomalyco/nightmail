@@ -793,8 +793,11 @@ export async function healthTick(runtime: Pick<Runtime, 'db' | 'config'>, input:
     });
     // The support AI past its daily line: one card to the operators' Slack that UTC day (operator-alerts.ts), however
     // many ticks find it. Health lists the warning itself.
-    const muteRow = config.multiTenant ? sample.database?.activeOverrides?.find(o => o.key === 'alerts.mute' && !o.scope && Array.isArray(o.value)) : undefined;
-    const muted = new Set(muteRow ? (muteRow.value as unknown[]).filter((v): v is string => typeof v === 'string') : []);
+    const muteValues = !config.multiTenant ? []
+      : sample.database
+        ? (sample.database.activeOverrides?.find(o => o.key === 'alerts.mute' && !o.scope && Array.isArray(o.value))?.value as unknown[] | undefined ?? [])
+        : await import('../overrides.js').then(ov => run(3, tx => ov.readControl(runtime, 'alerts.mute', undefined, { db: tx })).catch(() => ov.controlValue(runtime, 'alerts.mute')));
+    const muted = new Set(muteValues.filter((v): v is string => typeof v === 'string'));
     const isMuted = (key: string, kind: string) => muted.size > 0 && (muted.has('*') || muted.has(key) || muted.has(kind));
     const spend = findings.find(f => f.kind === 'support-ai-cost');
     if (spend && url && !isMuted(spend.key, spend.kind)) await run(1, tx => supportCostAlert(tx, spend.value, SUPPORT_AI.dailyLineUsd));

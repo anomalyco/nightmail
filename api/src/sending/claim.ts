@@ -356,12 +356,30 @@ export async function prepareMail(leased: Leased & { owner: Owner }, loadAttachm
       const review = leased.review, progress = review?.screen;
       const probation = policy.rules === 'probation';
       const verified = progress?.verified, template = progress?.template;
-      const templateThreshold = overrides.threshold ?? template?.threshold;
-      const judged = verified?.probation === probation && template?.threshold !== undefined &&
-        (overrides.classifierMode === 'flag' || template.spam < templateThreshold!) &&
+      const flagOnly = overrides.classifierMode === 'flag';
+      const htmlRewriteOff = probation && overrides.htmlRewrite === 'off';
+      const truncated = overrides.screenBudget === 'truncate';
+      const baseThreshold = runtime.config.screen?.jevf.threshold;
+      const templateThreshold = overrides.threshold ?? baseThreshold ?? template?.threshold;
+      const recordedCutoff = verified?.threshold ?? baseThreshold ?? template?.threshold;
+      const verifiedCutoffOk = flagOnly || (!verified?.flagged && (templateThreshold === undefined || (
+        verified?.maxSpam !== undefined ? verified.maxSpam < templateThreshold : recordedCutoff === undefined || templateThreshold >= recordedCutoff
+      )));
+      const judged = verified?.probation === probation &&
+        Boolean(verified.htmlRewriteOff) === htmlRewriteOff &&
+        (!verified.truncated || truncated) &&
+        verifiedCutoffOk &&
+        template?.threshold !== undefined &&
+        (flagOnly || template.spam < templateThreshold!) &&
         progress && progress.contentHash === review?.reviewHash && mail.reviewOrdinal !== null &&
         mail.reviewOrdinal > verified.after && mail.reviewOrdinal <= progress.screenedThrough;
-      if (!judged && !isAuditedSkipVerdict(verdict) && !(verdict?.status === 'passed' && verdict.campaignCopy && (verdict.rules === 'probation') === probation)) throw new HeldForScreen();
+      const copyJudged = verdict?.status === 'passed' && verdict.campaignCopy &&
+        (verdict.rules === 'probation') === probation &&
+        Boolean(verdict.htmlRewriteOff) === htmlRewriteOff &&
+        (!verdict.truncated || truncated) &&
+        (flagOnly || (!verdict.flagged && (templateThreshold === undefined || verdict.spam === undefined || verdict.spam < templateThreshold) &&
+          !(progress?.relaxed && template && progress.contentHash === review?.reviewHash && templateThreshold !== undefined && template.spam >= templateThreshold)));
+      if (!judged && !isAuditedSkipVerdict(verdict) && !copyJudged) throw new HeldForScreen();
     } else if (!hasUsableScreenVerdict(verdict)) throw new HeldForScreen();
   }
   let rows: AttachmentRow[] | undefined;

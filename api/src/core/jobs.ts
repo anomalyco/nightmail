@@ -164,7 +164,7 @@ export async function processJobs(runtime: Runtime, handlers: JobHandlerResolver
   const maximumClaims = Math.min(Math.max(1, limit), 100);
   const regionalRuntime = workspaceRuntimes(runtime);
   type Claimed = { id: string; workspace_id: string; type: string; payload: Record<string, unknown>; attempts: number; lease_fence: string; webhook: ClaimedWebhook | null;ingest:IngestInput|null;delete_binding:import('../ses/byo/credentials.js').ReadyConnection|null };
-  const isJobHeld = (job: Claimed) => runtime.config.multiTenant && controlValue(runtime, 'jobs.hold', job.workspace_id).includes(job.type);
+  const isJobHeld = (job: Claimed) => runtime.config.multiTenant && (controlValue(runtime, 'jobs.hold').includes(job.type) || controlValue(runtime, 'jobs.hold', job.workspace_id).includes(job.type));
   const jobFence = (job: Claimed) => and(eq(jobs.id, job.id), eq(jobs.attempts, job.attempts), eq(jobs.status, 'running'), sql`${jobs.leaseUntil}=${job.lease_fence}::timestamptz`, typeof job.payload.run === 'string' ? sql`${jobs.payload}->>'run' = ${job.payload.run}` : undefined);
   const stripLoadFailures = (payload: Record<string, unknown>) => '_loadFailures' in payload ? (() => { const { _loadFailures: _, ...rest } = payload; return rest; })() : payload;
   const complete = (job: Claimed, payload: Record<string, unknown>) => runtime.db.update(jobs).set({ status: 'completed', leaseUntil: null, lastError: null, ...(payload !== job.payload ? { payload } : {}) }).where(jobFence(job));

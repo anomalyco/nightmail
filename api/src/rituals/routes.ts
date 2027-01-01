@@ -33,7 +33,7 @@ import { buildRecipe, closest, endpointCall, endpointPayloads, recipeGroups, rec
 import { perThousandUsd, RATES } from '../billing/rates.js';
 import type { RoutingInput } from '../mailbox/routing-match.js';
 import { registerEndpoints } from '../webhooks/endpoints.js';
-import { readControl } from '../operator/overrides.js';
+import { stripsHiddenContent } from '../operator/overrides.js';
 import { registerRitualVersion } from './version.js';
 
 export const RULE_TEST_AI_PER_MINUTE = 20;
@@ -473,7 +473,7 @@ export function registerRituals(app: App) {
     if (evaluateLive && q.scores !== undefined)
       throw new ApiError(422, 'INVALID_TEST', 'Supply either scores or evaluateDecisions, not both.');
     if (evaluateLive) actor(c, 'manage');
-    const stripHidden = !(c.env.config.multiTenant && await readControl(c.env, 'inbox.hidden_content', w) === 'off');
+    const stripHidden = await stripsHiddenContent(c.env, w);
     let email: ReturnType<typeof projectEmail>,
       scores = q.scores,
       storedRecipients: Set<string> | null = null;

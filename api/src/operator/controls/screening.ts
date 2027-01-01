@@ -45,7 +45,7 @@ export const screeningControls = [
     description: 'The file-type allowlist for new senders and the SVG and inline-image checks.', default: 'on', divert: SENDS,
     choices: [on('Refuses files that fail.'), logOnly('Logs what it would refuse and delivers.'), off('Skips these checks. Banned file types stay banned.')] }),
   choice({ key: 'content.screen_budget', group: 'content', label: 'Oversized content', scope: 'workspace', sources: SOURCES,
-    description: 'Mail with more text or links than the classifier reads.', default: 'refuse', divert: SENDS,
+    description: 'Mail with more text or links than the classifier reads. Unreadable HTML is still refused.', default: 'refuse', divert: SENDS,
     choices: [
       { value: 'refuse', label: 'Refuse', effect: 'Refuses mail too large to screen.' },
       { value: 'truncate', label: 'Screen the start', effect: 'Screens the first part and delivers.' },

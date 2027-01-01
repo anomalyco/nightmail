@@ -130,9 +130,9 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
   if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime, { db });
   const screenOverrides = screenPolicyOverrides(runtime, a.workspaceId, 'campaign');
   let oversize: ApiError | undefined;
-  if (screenedAtDispatch(runtime, true, screenOverrides) && screenOverrides.screenBudget !== 'truncate') {
+  if (screenedAtDispatch(runtime, true, screenOverrides)) {
     const screen = await loadScreen();
-    try { screen.assertScreenable(await screen.measureScreen(await campaignCopy(runtime, draft, rendered)), cfg.screenLimits.campaignBytes, 'campaign'); }
+    try { screen.assertScreenable(await screen.measureScreen(await campaignCopy(runtime, draft, rendered), screenOverrides), cfg.screenLimits.campaignBytes, 'campaign', undefined, screenOverrides); }
     catch (error) { if (!(error instanceof ApiError) || error.code !== 'CONTENT_TOO_LARGE_TO_SCREEN') throw error; oversize = error; }
   }
   // The sender, a marketing hold, the balance (402 now, so the owner learns before the campaign waits) and the attachments.

@@ -85,12 +85,23 @@ export async function reconcilePayments(runtime: Runtime, budgetMs = RECONCILE_B
 export async function billingMinute(runtime: Runtime): Promise<void> {
   if (!configured(runtime)) return;
   await loadRuntimeOverrides(runtime);
-  const allHeld = controlValue(runtime, 'billing.auto_recharge') === 'hold'
-    && !controlRows(runtime, 'billing.auto_recharge').some(r => r.workspaceId && r.value === 'run');
-  if (!allHeld) {
+  const globalHeld = controlValue(runtime, 'billing.auto_recharge') === 'hold';
+  const byWorkspace = new Map<string, 'run' | 'hold'>();
+  for (const row of controlRows(runtime, 'billing.auto_recharge')) {
+    if (row.source || !row.workspaceId || byWorkspace.has(row.workspaceId)) continue;
+    byWorkspace.set(row.workspaceId, row.value);
+  }
+  const runIds = globalHeld ? [...byWorkspace].filter(([, v]) => v === 'run').map(([wid]) => wid) : [];
+  const heldIds = globalHeld ? [] : [...byWorkspace].filter(([, v]) => v === 'hold').map(([wid]) => wid);
+  if (!globalHeld || runIds.length) {
+    const scopeFilter = globalHeld
+      ? sql` AND a.workspace_id = ANY(${sql.param(runIds)}::text[])`
+      : heldIds.length
+        ? sql` AND NOT (a.workspace_id = ANY(${sql.param(heldIds)}::text[]))`
+        : sql``;
     const swept = await runtime.db.execute<{ id: string }>(sql`WITH due AS (
         SELECT a.workspace_id FROM billing_accounts a, billing_config c
-        WHERE c.singleton AND c.mode='enforce' AND ${rechargeDue} AND a.balance_uc+a.promo_uc < a.recharge_threshold_uc ORDER BY a.workspace_id LIMIT 50)
+        WHERE c.singleton AND c.mode='enforce' AND ${rechargeDue} AND a.balance_uc+a.promo_uc < a.recharge_threshold_uc${scopeFilter} ORDER BY a.workspace_id LIMIT 50)
       INSERT INTO jobs(id,type,workspace_id,payload) SELECT 'billing.recharge:'||workspace_id, 'billing.recharge', workspace_id, '{}' FROM due
       ON CONFLICT (id) DO UPDATE SET status='pending', attempts=0, available_at=now(), lease_until=NULL, last_error=NULL WHERE jobs.status IN ('completed','failed')
       RETURNING id`);
