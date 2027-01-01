@@ -14,6 +14,10 @@ pub struct W3State {
     pub ar_threshold: str = "10"
     pub ar_amount: str = "25"
     pub ar_cap: str = "500"
+    pub checkout_id: str = ""
+    pub checkout_polls: u64 = 0u64
+    pub checkout_note: str = ""
+    pub checkout_tone: str = ""
     pub deletion: DeletionReq = DeletionReq {}
     pub del_confirm: str = ""
     pub conn: ConnectionInfo = ConnectionInfo {}
@@ -127,6 +131,7 @@ pub struct W3State {
 pub enum W3Req {
     Ledger
     Payments
+    CheckoutPayment
     TopUp
     TopUpLink
     AutoRecharge
@@ -227,6 +232,7 @@ pub enum W3Req {
 pub enum W3Msg {
     // Settings
     BillingTab(str)
+    CheckoutPoll
     TopUpDollars(str)
     StartTopUp(str) // "checkout" | "link"
     ArEnabled(bool)

@@ -2280,6 +2280,8 @@ test('Cloudflare static files: build files and fonts get a lifetime, and a missi
   const wasmCsp = withWasmCsp(baseCsp);
   assert.match(wasmCsp, /script-src [^;]*'wasm-unsafe-eval'/);
   assert.equal(withWasmCsp(wasmCsp), wasmCsp, 'withWasmCsp is idempotent');
+  assert.equal(withWasmCsp(`${wasmCsp}, ${baseCsp}`), wasmCsp, 'joined policies collapse into the one that allows WASM');
+  assert.equal(withWasmCsp(`${baseCsp}, ${wasmCsp}`), wasmCsp);
 });
 /** Settle one tagged feedback message whose ingestion returns `outcome`, as the queue consumer does: its retry delay, 'ack', 'retired' (routine unmatched) or 'archived'. */
 async function settleOne(attempts:number,outcome:{ok:boolean;error?:string},item:import('./src/core/types.js').FeedbackItem={region:'us-east-2',topicArn:'fixture',messageId:'fixture',message:{}}){

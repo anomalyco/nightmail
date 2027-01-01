@@ -500,6 +500,17 @@ pub fn draw_modal(s: State, mut v: web.View<Msg>) {
             )
         },
         .ConfirmDelete(kind, _id, lbl) => {
+            if confirm_action_copy(kind, lbl) is .Some(copy) {
+                let (title, desc, verb) = copy
+                dialog(mut v, title, false, true,
+                    { v => v.p(class: "muted") { v => v.text(desc) } },
+                    { v =>
+                        btn(mut v, "cd-no", if kind == "cancel-campaign" { "Keep campaign" } else { "Cancel" }, .CloseOverlays)
+                        btn(mut v, "cd-yes", verb, .ConfirmDelete, "ui-btn--danger")
+                    }
+                )
+                return
+            }
             let is_revoke = kind == "api-key" || kind == "agent-token" || kind == "app-password" || kind == "invitation"
             let verb = if is_revoke { "Revoke" }
                 else if kind == "cancel-email" { "Cancel send" }
@@ -629,4 +640,19 @@ priv fn draw_create_key_modal(s: State, kind: str, mut v: web.View<Msg>) {
             btn(mut v, "ck-yes", if s.draft.busy { "Saving…" } else { "Create" }, .SubmitModal, "ui-btn--primary", s.draft.busy || app_empty)
         }
     )
+}
+/// (title, description, button) for actions that stop mail, charge or revoke access.
+priv fn confirm_action_copy(kind: str, lbl: str) -> Option<(str, str, str)> {
+    if kind == "cancel-campaign" { return .Some(("Cancel this campaign?", "Queued emails are canceled and remaining recipients won’t get it. You can’t undo this.", "Cancel campaign")) }
+    if kind == "disconnect" { return .Some(("Disconnect sending?", "Sending stops until you connect again. Domains, DNS records, API keys and received mail stay.", "Disconnect")) }
+    if kind == "remove-card" { return .Some(("Remove this card?", "${lbl} is removed and auto-recharge turns off.", "Remove card")) }
+    if kind == "agent" { return .Some(("Revoke ${lbl}?", "Its access and any keys, webhooks, endpoints, routes, rules or app passwords tied to it stop working at once. Reconnect the client to use it again.", "Revoke")) }
+    if kind == "webhook-rotate" { return .Some(("Rotate signing secret?", "The current signing secret stops verifying new deliveries once rotated.", "Rotate secret")) }
+    if kind == "provision" { return .Some(("Provision ${lbl}?", "Creates or repairs SES configuration sets and SNS feedback in ${lbl}. Email, DNS and production access don’t change.", "Provision")) }
+    if kind == "mail-from" { return .Some(("Remove custom MAIL FROM?", "Mail from ${lbl} goes back to the default MAIL FROM, amazonses.com.", "Remove")) }
+    if kind == "recv-host" { return .Some(("Stop receiving on ${lbl}?", "Its addresses and mail are kept.", "Remove")) }
+    if kind == "recv-off" { return .Some(("Stop receiving on ${lbl}?", "Mail for this domain is no longer accepted. Addresses and stored messages are kept.", "Turn off")) }
+    if kind == "sender-pause" { return .Some(("Pause ${lbl}?", "Its sends are refused, and mail it already queued waits until you resume it. Other senders are unaffected.", "Pause sender")) }
+    if kind == "sender-resume" { return .Some(("Resume ${lbl}?", "It can send again, and mail held while it was paused goes out.", "Resume sender")) }
+    .None
 }
