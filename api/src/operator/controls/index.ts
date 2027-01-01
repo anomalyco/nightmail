@@ -20,7 +20,7 @@ type Declared = (typeof screeningControls)[number] | (typeof flowControls)[numbe
   | (typeof inboundControls)[number] | (typeof platformControls)[number];
 export type ControlKey = Declared['key'];
 export type ValueOf<K extends ControlKey> = Extract<Declared, { key: K }> extends infer D
-  ? D extends ChoiceControl<infer V> ? V : D extends NumberControl ? number : D extends ListControl ? string[] : never
+  ? D extends { kind: 'choice'; default: infer V } ? V : D extends NumberControl ? number : D extends ListControl ? string[] : never
   : never;
 
 export const CONTROLS: readonly Control[] = [...screeningControls, ...flowControls, ...standingControls, ...inboundControls, ...platformControls];

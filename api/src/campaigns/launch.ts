@@ -23,7 +23,7 @@ import { editable, renderCampaignContent, sendReadiness } from './views.js';
 import { campaignCopy, placeholderKeys } from './materialize.js';
 import { distinctAttachmentIds } from '../sending/mime.js';
 import { workspacePostalAddress, requiredNoticesAllowed, campaignTopic, actorAssets, screenedAtDispatch, unavailableScreenError } from '../sending/front-door.js';
-import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
+import { controlValue, loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
 import { SEND_LIMITS } from '../sending/limits.js';
 
 export const campaignRef = (a: Pick<Actor, 'workspaceId'>, campaignId: string) => ({ workspaceId: a.workspaceId, id: campaignId });
@@ -130,7 +130,7 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
   if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime, { db });
   const screenOverrides = screenPolicyOverrides(runtime, a.workspaceId, 'campaign');
   let oversize: ApiError | undefined;
-  if (screenedAtDispatch(runtime, true, screenOverrides)) {
+  if (screenedAtDispatch(runtime, true, screenOverrides) && screenOverrides.screenBudget !== 'truncate') {
     const screen = await loadScreen();
     try { screen.assertScreenable(await screen.measureScreen(await campaignCopy(runtime, draft, rendered)), cfg.screenLimits.campaignBytes, 'campaign'); }
     catch (error) { if (!(error instanceof ApiError) || error.code !== 'CONTENT_TOO_LARGE_TO_SCREEN') throw error; oversize = error; }
@@ -160,6 +160,7 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
   const links = choice && !choice.shared ? choice.origin : undefined;
   const reviewId = id('review'), propertyKeys = placeholderKeys(draft, rendered);
   const audienceMod = await wrapModuleLoad(() => import('../audience/counts.js'));
+  const skipRisk = !runtime.config.multiTenant || controlValue(runtime, 'hygiene.mode', a.workspaceId) !== 'off';
   const smallList = await audienceMod.isSmallAudienceList(db, a, draft.audience.listId);
   let judgedRecipients: number | undefined;
   let queued: number;
@@ -170,7 +171,7 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
   if (smallList) {
     // The list probe's sample leads only where the probe applies (Hosted shared sending, live); elsewhere the order is the list's.
     const probed = runtime.config.multiTenant && !isSimulatedSes(runtime) && Boolean((await db.execute(sql`SELECT 1 WHERE ${sharedConnection(a.workspaceId)}`)).rowCount);
-    const counts = await audienceMod.snapshotCampaignAudience(db, a, draft.audience, reviewId, propertyKeys, draft.requiredNotice === true, { large: false, topic, ...probed ? { leading: probeSize } : {} }).catch(error => {
+    const counts = await audienceMod.snapshotCampaignAudience(db, a, draft.audience, reviewId, propertyKeys, draft.requiredNotice === true, { large: false, topic, skipRisk, ...probed ? { leading: probeSize } : {} }).catch(error => {
       // A statement past the database's limit (or cancelled) ends the launch; its transaction keeps nothing.
       if ([error, (error as { cause?: unknown })?.cause].some(e => (e as { code?: string } | null)?.code === '57014')) throw captureTimedOut();
       throw error;
@@ -180,7 +181,7 @@ export async function launch(runtime: Runtime, db: DbExecutor, a: Actor, campaig
     capturedAt = now();
     // Sync launch finalizes sending_campaigns in this same transaction, so capturedCount stays NULL (no pending finalizeCapture).
   } else {
-    const estimate = await audienceMod.estimateCampaignAudience(db, a, draft.audience, draft.requiredNotice === true, row.audienceEstimate ?? null, topic);
+    const estimate = await audienceMod.estimateCampaignAudience(db, a, draft.audience, draft.requiredNotice === true, row.audienceEstimate ?? null, topic, skipRisk);
     if (estimate.definitive === 'empty') throw audienceMod.emptyAudience(draft.requiredNotice === true);
     if (estimate.definitive === 'over_limit') throw new ApiError(422, 'AUDIENCE_LIMIT_EXCEEDED', 'Campaign reviews support at most 2,000,000 matching contacts. No recipients were truncated.');
     queued = estimate.queued;

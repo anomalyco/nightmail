@@ -22,8 +22,8 @@ export const CONTROL_GROUPS: { id: ControlGroup; label: string }[] = [
 export type Divert = { routes?: string[]; dispatch?: boolean };
 
 export type Choice = { value: string; label: string; effect: string; critical?: boolean };
-type Base = {
-  key: string;
+type Base<K extends string = string> = {
+  key: K;
   group: ControlGroup;
   label: string;
   description: string;
@@ -39,14 +39,14 @@ type Base = {
   /** Why the control does nothing on this installation, or null. */
   unavailable?: (config: Config) => string | null;
 };
-export type ChoiceControl<V extends string = string> = Base & { kind: 'choice'; default: V; choices: (Choice & { value: V })[]; defaultFor?: (config: Config) => V };
-export type NumberControl = Base & { kind: 'number'; default: number; min: number; max: number; step: number; integer?: boolean; unit?: string; defaultFor?: (config: Config) => number };
-export type ListControl = Base & { kind: 'list'; default: string[]; pattern: RegExp; placeholder: string; maxItems?: number; suggestions?: string[]; defaultFor?: (config: Config) => string[] };
+export type ChoiceControl<V extends string = string, K extends string = string> = Base<K> & { kind: 'choice'; default: V; choices: (Choice & { value: V })[]; defaultFor?: (config: Config) => V };
+export type NumberControl<K extends string = string> = Base<K> & { kind: 'number'; default: number; min: number; max: number; step: number; integer?: boolean; unit?: string; defaultFor?: (config: Config) => number };
+export type ListControl<K extends string = string> = Base<K> & { kind: 'list'; default: string[]; pattern: RegExp; placeholder: string; maxItems?: number; suggestions?: string[]; defaultFor?: (config: Config) => string[] };
 export type Control = ChoiceControl | NumberControl | ListControl;
 
-export const choice = <const V extends string>(c: Omit<ChoiceControl<V>, 'kind'>): ChoiceControl<V> => ({ kind: 'choice', ...c });
-export const number = (c: Omit<NumberControl, 'kind'>): NumberControl => ({ kind: 'number', ...c });
-export const list = (c: Omit<ListControl, 'kind' | 'default'>): ListControl => ({ kind: 'list', default: [], ...c });
+export const choice = <const K extends string, const V extends string>(c: Omit<ChoiceControl<V, K>, 'kind'>): ChoiceControl<V, K> => ({ kind: 'choice', ...c });
+export const number = <const K extends string>(c: Omit<NumberControl<K>, 'kind'>): NumberControl<K> => ({ kind: 'number', ...c });
+export const list = <const K extends string>(c: Omit<ListControl<K>, 'kind' | 'default'>): ListControl<K> => ({ kind: 'list', default: [], ...c });
 
 export const on = (effect: string): Choice & { value: 'on' } => ({ value: 'on', label: 'On', effect });
 export const logOnly = (effect: string): Choice & { value: 'log' } => ({ value: 'log', label: 'Log only', effect });

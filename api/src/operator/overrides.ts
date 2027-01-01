@@ -458,14 +458,30 @@ export function screenPolicyOverrides(runtime: OverrideRuntime, workspaceId?: st
   ) : rows;
   const classifier = matchOverride(classifierRows, 'screen.classifier', ctx);
   const contentRules = matchOverride(rows, 'screen.content_rules', ctx);
+  const onOutage = source === 'campaign' || source === 'inbound' ? undefined : matchOverride(rows, 'screen.on_outage', ctx);
+  const threshold = source === 'inbound' ? undefined : matchOverride(rows, 'screen.threshold', ctx);
+  const imageRatio = matchOverride(rows, 'content.image_ratio', ctx);
+  const htmlRewrite = matchOverride(rows, 'content.html_rewrite', ctx);
+  const attachments = source === 'forward' ? undefined : matchOverride(rows, 'content.attachments', ctx);
+  const screenBudget = matchOverride(rows, 'content.screen_budget', ctx);
   return {
     ...(classifier ? { classifierMode: classifier.value as ClassifierMode, classifierOverrideId: classifier.id } : {}),
     ...(contentRules ? { contentRules: contentRules.value as ContentRulesMode } : {}),
+    ...(onOutage ? { onOutage: onOutage.value as ScreenPolicyOverrides['onOutage'], onOutageOverrideId: onOutage.id } : {}),
+    ...(threshold ? { threshold: Number(threshold.value) } : {}),
+    ...(imageRatio ? { imageRatio: imageRatio.value as ScreenPolicyOverrides['imageRatio'] } : {}),
+    ...(htmlRewrite ? { htmlRewrite: htmlRewrite.value as ScreenPolicyOverrides['htmlRewrite'] } : {}),
+    ...(attachments ? { attachments: attachments.value as ScreenPolicyOverrides['attachments'] } : {}),
+    ...(screenBudget ? { screenBudget: screenBudget.value as ScreenPolicyOverrides['screenBudget'] } : {}),
   };
 }
 
+const SCREEN_OVERRIDE_KEYS = new Set<OverrideKey>([
+  'screen.classifier', 'screen.content_rules', 'screen.on_outage', 'screen.threshold',
+  'content.image_ratio', 'content.html_rewrite', 'content.attachments', 'content.screen_budget',
+]);
 export function hasAnyActiveScreenOverride(runtime: OverrideRuntime): boolean {
-  return peekRuntimeOverrides(runtime).some(r => r.key === 'screen.classifier' || r.key === 'screen.content_rules');
+  return peekRuntimeOverrides(runtime).some(r => SCREEN_OVERRIDE_KEYS.has(r.key));
 }
 
 export function getClassifierTargetOverride(runtime: OverrideRuntime, workspaceId?: string, source?: string): ClassifierTarget {

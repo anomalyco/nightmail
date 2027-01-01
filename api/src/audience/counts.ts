@@ -26,7 +26,7 @@ const engagedAt = sql`greatest(${contacts.lastOpenAt}, ${contacts.lastClickAt})`
 const neverMailed = (lastSent: string | null) => sql`(${contacts.observedSince} IS NULL AND ${lastSent === null ? sql`true` : sql`lm.created_at > ${lastSent}::timestamptz`})`;
 const tierSql = (lastSent: string | null) => sql`(CASE WHEN ${engagedAt} >= now() - make_interval(days => ${RAMP.plan.engagedDays}::int) THEN 0 WHEN ${neverMailed(lastSent)} THEN 2 ELSE 1 END)::smallint`;
 /** Of the audience a campaign would reach, how many were never mailed (tier 2); null when counting takes over a second. */
-export async function countNeverMailed(db: DbExecutor, identity: Actor, spec: z.infer<typeof AudienceSpec>, requiredNotice: boolean, lastSent: string | null, topic?: TopicRule | null): Promise<number | null> {
+export async function countNeverMailed(db: DbExecutor, identity: Actor, spec: z.infer<typeof AudienceSpec>, requiredNotice: boolean, lastSent: string | null, topic?: TopicRule | null, skipRisk = true): Promise<number | null> {
   const conditions = await audienceConditions(db, identity, spec, false, true);
   return (db as Database).transaction(async tx => {
     await tx.execute(sql`SAVEPOINT never_mailed`);
@@ -34,7 +34,7 @@ export async function countNeverMailed(db: DbExecutor, identity: Actor, spec: z.
       await tx.execute(sql`SET LOCAL statement_timeout = '1s'`);
       await tx.execute(sql`SET LOCAL enable_nestloop = off`);
       const [row] = (await tx.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM ${contacts} ${memberJoin(identity, spec.listId)} ${topicJoin(topic)}
-        WHERE ${and(scope(contacts, identity), isNull(contacts.deletedAt), ...conditions)} AND ${reachable(requiredNotice, topic)} AND ${neverMailed(lastSent)}`)).rows;
+        WHERE ${and(scope(contacts, identity), isNull(contacts.deletedAt), ...conditions)} AND ${reachable(requiredNotice, topic, skipRisk)} AND ${neverMailed(lastSent)}`)).rows;
       return row?.n ?? 0;
     } catch (error) {
       if (!statementTimedOut(error)) throw error;
@@ -55,22 +55,24 @@ const consented = (requiredNotice: boolean, topic?: TopicRule | null) => require
   : topic ? sql`(${contacts.marketingConsent} = 'subscribed' AND ${topicChoiceReaches(topic)})` : sql`${contacts.marketingConsent} = 'subscribed'`;
 const topicJoin = (topic?: TopicRule | null) => topicChoiceJoin(topic, sql`${contacts.workspaceId}`, sql`${contacts.id}`);
 const skipped = skippedRisk(sql`${contacts.risk}`, sql`${contacts.riskAllowed}`);
-const reachable = (requiredNotice: boolean, topic?: TopicRule | null) => sql`NOT ${contacts.suppressed} AND ${consented(requiredNotice, topic)} AND (${contacts.risk} IS NULL OR ${contacts.riskAllowed})`;
+const reachable = (requiredNotice: boolean, topic?: TopicRule | null, skipRisk = true) => skipRisk
+  ? sql`NOT ${contacts.suppressed} AND ${consented(requiredNotice, topic)} AND (${contacts.risk} IS NULL OR ${contacts.riskAllowed})`
+  : sql`NOT ${contacts.suppressed} AND ${consented(requiredNotice, topic)}`;
 /** Who campaigns skip as risky out of the reachable, by reason: counted aggregates named risky_<reason>. */
 const riskyColumns = (risk: SQL, risky: SQL = sql`true`) => sql.join(RISKS.map(r => sql`count(*) FILTER (WHERE ${risky} AND ${risk} = ${r})::int AS ${sql.identifier(`risky_${r}`)}`), sql`, `);
 type RiskyRow = { [K in `risky_${Risk}`]: number };
 const riskyOf = (row: RiskyRow) => riskCounts(RISKS.map(r => ({ risk: r, count: row[`risky_${r}`] })));
 export type AudienceCountsResult = { matched: number; eligible: number; suppressed: number; unsubscribed: number; risky: number; riskyByReason: RiskCounts; topicExcluded?: number; approximate?: true };
 /** Read-only counts of the live audience (the dashboard's pre-send check); nothing is frozen or locked. */
-export async function countCampaignAudience(db: DbExecutor, identity: Actor, spec: z.infer<typeof AudienceSpec>, requiredNotice = false, topic?: TopicRule | null): Promise<AudienceCountsResult> {
+export async function countCampaignAudience(db: DbExecutor, identity: Actor, spec: z.infer<typeof AudienceSpec>, requiredNotice = false, topic?: TopicRule | null, skipRisk = true): Promise<AudienceCountsResult> {
   const conditions = await audienceConditions(db, identity, spec, false);
   if (requiredNotice) topic = null;
   const [row] = (await db.execute<{ matched: number; eligible: number; suppressed: number; unsubscribed: number; excluded: number } & RiskyRow>(sql`SELECT count(*)::int AS matched,
-      count(*) FILTER (WHERE ${reachable(requiredNotice, topic)})::int AS eligible,
+      count(*) FILTER (WHERE ${reachable(requiredNotice, topic, skipRisk)})::int AS eligible,
       ${topic ? sql`count(*) FILTER (WHERE NOT ${contacts.suppressed} AND ${contacts.marketingConsent} = 'subscribed' AND NOT ${topicChoiceReaches(topic)})::int` : sql`0`} AS excluded,
       count(*) FILTER (WHERE ${contacts.suppressed})::int AS suppressed,
       count(*) FILTER (WHERE NOT ${contacts.suppressed} AND NOT (${consented(requiredNotice, topic)}))::int AS unsubscribed,
-      ${riskyColumns(sql`${contacts.risk}`, sql`NOT ${contacts.suppressed} AND ${consented(requiredNotice, topic)} AND ${skipped}`)}
+      ${riskyColumns(sql`${contacts.risk}`, skipRisk ? sql`NOT ${contacts.suppressed} AND ${consented(requiredNotice, topic)} AND ${skipped}` : sql`false`)}
     FROM ${contacts} ${topicJoin(topic)} WHERE ${and(scope(contacts, identity), isNull(contacts.deletedAt), ...conditions)}`)).rows;
   const risky = riskyOf(row!);
   return { matched: row!.matched, eligible: row!.eligible, suppressed: row!.suppressed, unsubscribed: row!.unsubscribed, risky: risky.total, riskyByReason: risky.byReason, ...topic ? { topicExcluded: row!.excluded } : {} };
@@ -129,15 +131,15 @@ async function riskyByHash<T>(db: DbExecutor, work: (db: DbExecutor) => Promise<
 }
 
 /** Display-only whole-list counts. The list tally includes every committed delta, not just its last fold. */
-export async function countCampaignAudienceForDisplay(db: DbExecutor, identity: Actor, spec: z.infer<typeof AudienceSpec>, requiredNotice = false, topic?: TopicRule | null): Promise<AudienceCountsResult> {
+export async function countCampaignAudienceForDisplay(db: DbExecutor, identity: Actor, spec: z.infer<typeof AudienceSpec>, requiredNotice = false, topic?: TopicRule | null, skipRisk = true): Promise<AudienceCountsResult> {
   if (identity.domains.length || spec.segmentId || spec.excludeListIds?.length || spec.excludeSegmentIds?.length) {
-    return countCampaignAudience(db, identity, spec, requiredNotice, topic);
+    return countCampaignAudience(db, identity, spec, requiredNotice, topic, skipRisk);
   }
   if (requiredNotice) topic = null;
   // Anchor to the scoped list so a missing or foreign list still returns 404, not the counts of an empty list.
   const { rows: [row] } = await riskyByHash(db, db => db.execute<{ subscribed: number; unsubscribed: number; unknown: number; suppressed: number; risky: Record<string, number> | null }>(sql`
     SELECT coalesce(sum(c.subscribed), 0)::int AS subscribed, coalesce(sum(c.unsubscribed), 0)::int AS unsubscribed,
-      coalesce(sum(c.unknown), 0)::int AS unknown, coalesce(sum(c.suppressed), 0)::int AS suppressed, ${listRisky(identity, spec.listId, requiredNotice, topic)} AS risky
+      coalesce(sum(c.unknown), 0)::int AS unknown, coalesce(sum(c.suppressed), 0)::int AS suppressed, ${skipRisk ? listRisky(identity, spec.listId, requiredNotice, topic) : sql`'{}'::jsonb`} AS risky
     FROM audience_lists l LEFT JOIN audience_list_counts c ON c.workspace_id = l.workspace_id AND c.list_id = l.id
     WHERE l.workspace_id = ${identity.workspaceId} AND l.id = ${spec.listId}
     GROUP BY l.id`), true);
@@ -174,6 +176,8 @@ export type SnapshotOptions = {
   leading?: (eligible: number) => number;
   /** The campaign's topic: its opt-outs are left out like the unsubscribed. */
   topic?: TopicRule | null;
+  /** Whether to skip unallowed risky contacts (default true; false when hygiene.mode is off). */
+  skipRisk?: boolean;
 };
 
 /** O(SYNC_CAPTURE_MAX_LIST_MEMBERS) PK Index-Only Scan (~0.5 ms regardless of whether the list has 2M or 20M members). */
@@ -204,6 +208,7 @@ export async function estimateCampaignAudience(
   requiredNotice: boolean,
   cachedEstimate: number | null,
   topic?: TopicRule | null,
+  skipRisk = true,
 ): Promise<{ queued: number; definitive?: 'empty' | 'over_limit'; risky?: { total: number; byReason: RiskCounts }; approximate?: true }> {
   const conditions = await audienceConditions(db, identity, spec, true);
   if (requiredNotice) topic = null;
@@ -212,7 +217,7 @@ export async function estimateCampaignAudience(
     if (hasTally) {
       const [tally] = (await riskyByHash(db, db => db.execute<{ subscribed: number; reachable: number; risky: Record<string, number> | null }>(sql`
         SELECT coalesce(sum(subscribed), 0)::int AS subscribed,
-               coalesce(sum(subscribed + unsubscribed + unknown), 0)::int AS reachable, ${listRisky(identity, spec.listId, requiredNotice, topic)} AS risky
+               coalesce(sum(subscribed + unsubscribed + unknown), 0)::int AS reachable, ${skipRisk ? listRisky(identity, spec.listId, requiredNotice, topic) : sql`'{}'::jsonb`} AS risky
         FROM audience_list_counts
         WHERE workspace_id = ${identity.workspaceId} AND list_id = ${spec.listId}`), false)).rows;
       // A topic's count is bounded in time; past it the launch judges the list's subscribers, an upper bound, as when
@@ -229,7 +234,7 @@ export async function estimateCampaignAudience(
     const [row] = (await db.execute<{ eligible: number }>(sql`
       SELECT count(*)::int AS eligible FROM (
         SELECT 1 FROM ${contacts} ${topicJoin(topic)}
-        WHERE ${and(scope(contacts, identity), isNull(contacts.deletedAt), ...conditions)} AND ${reachable(requiredNotice, topic)}
+        WHERE ${and(scope(contacts, identity), isNull(contacts.deletedAt), ...conditions)} AND ${reachable(requiredNotice, topic, skipRisk)}
         LIMIT ${SNAPSHOT_MAX_MATCHED + 1}
       ) bounded`)).rows;
     const eligible = row?.eligible ?? 0;
@@ -286,8 +291,8 @@ export async function snapshotCampaignAudience(
     count(*) FILTER (WHERE suppressed)::int AS suppressed,count(*) FILTER (WHERE NOT eligible AND NOT suppressed AND skipped_risk IS NULL)::int AS unsubscribed,
     ${riskyColumns(sql`skipped_risk`)}`;
   // The risk of a contact this capture skips for it alone: reachable but for its risk.
-  const topic = requiredNotice ? null : options?.topic;
-  const skippedRiskSql = sql`CASE WHEN NOT ${contacts.suppressed} AND ${consented(requiredNotice, topic)} AND ${skipped} THEN ${contacts.risk} END`;
+  const topic = requiredNotice ? null : options?.topic, skipRisk = options?.skipRisk !== false;
+  const skippedRiskSql = skipRisk ? sql`CASE WHEN NOT ${contacts.suppressed} AND ${consented(requiredNotice, topic)} AND ${skipped} THEN ${contacts.risk} END` : sql`NULL::text`;
   // The audience's contacts and list members are joined whole, by hash, whatever the statistics say. With stale ones
   // (tables autovacuum found empty, then a list imported before the next analyze) the planner expects one row on each
   // side and compares every contact with every member in a nested loop: minutes at 50,000 members, never done at
@@ -309,10 +314,10 @@ export async function snapshotCampaignAudience(
   await db.execute(sql`DROP TABLE IF EXISTS pg_temp.audience_snapshot, pg_temp.audience_ordered`);
   const staged = await wholeJoins(carriesEmail
     ? sql`CREATE TEMP TABLE audience_snapshot ON COMMIT DROP AS
-        SELECT ${rankExpr} AS rank, ${contacts.id} AS id, ${contacts.email} AS email, ${reachable(requiredNotice, topic)} AS eligible, ${contacts.suppressed} AS suppressed, ${skippedRiskSql} AS skipped_risk, ${order}
+        SELECT ${rankExpr} AS rank, ${contacts.id} AS id, ${contacts.email} AS email, ${reachable(requiredNotice, topic, skipRisk)} AS eligible, ${contacts.suppressed} AS suppressed, ${skippedRiskSql} AS skipped_risk, ${order}
         FROM ${contacts} ${memberJoin(identity, spec.listId)} ${topicJoin(topic)} WHERE ${and(scope(contacts, identity), isNull(contacts.deletedAt), ...conditions)} LIMIT ${SNAPSHOT_MAX_MATCHED + 1}`
     : sql`CREATE TEMP TABLE audience_snapshot ON COMMIT DROP AS
-        SELECT ${rankExpr} AS rank, ${contacts.id} AS id, ${reachable(requiredNotice, topic)} AS eligible, ${contacts.suppressed} AS suppressed, ${skippedRiskSql} AS skipped_risk, ${order}
+        SELECT ${rankExpr} AS rank, ${contacts.id} AS id, ${reachable(requiredNotice, topic, skipRisk)} AS eligible, ${contacts.suppressed} AS suppressed, ${skippedRiskSql} AS skipped_risk, ${order}
         FROM ${contacts} ${memberJoin(identity, spec.listId)} ${topicJoin(topic)} WHERE ${and(scope(contacts, identity), isNull(contacts.deletedAt), ...conditions)} LIMIT ${SNAPSHOT_MAX_MATCHED + 1}`);
   if ((staged.rowCount ?? 0) > SNAPSHOT_MAX_MATCHED) throw new ApiError(422, 'AUDIENCE_LIMIT_EXCEEDED', 'Campaign reviews support at most 2,000,000 matching contacts. No recipients were truncated.');
   const [snapshotRow] = (await db.execute<{ matched: number; eligible: number; suppressed: number; unsubscribed: number } & RiskyRow>(sql`SELECT ${counts} FROM audience_snapshot`)).rows;

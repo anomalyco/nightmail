@@ -15,6 +15,7 @@ import { webhookUserAgent, webhookTestHeaders } from '../brand.js';
 import { eventSchema } from '../ses/feedback.js';
 import { WebhookHeaderViews, WebhookHeaders, outwardEvent, scoped, webhookUrl, now, workspaceActor, metadata, webhookManager, secretBinding, webhookSecret, encrypt, encryptWebhookHeaders, webhookHeadersChanged, assertCanRevealWebhookSecret, holdWebhook, ownWebhook, recordWebhookTie, sameNullableStringSet, sameStringSet, REVEALS_PER_MINUTE, recordWebhookSecret as recordSecret, decrypt, hmac, postWebhook, webhookBreaker, breakerDeferral, isEndpointFailure } from './crypto.js';
 import { notSentTls } from './endpoint-delivery.js';
+import { readControl } from '../operator/overrides.js';
 
 const webhookSchema = z.object({ id: z.string(), url: WebhookUrlHint, description: z.string(), eventTypes: z.array(z.enum(eventTypes)), regions: z.array(z.string()).nullable(), paused: z.boolean(), headers: WebhookHeaderViews, createdAt: z.string(), updatedAt: z.string(), approval: approvalField }).openapi('Webhook');
 const webhookInput = z.object({ url: z.string().url().max(2048), description: z.string().max(500).default(''), eventTypes: z.array(z.enum(eventTypes)).min(1).max(eventTypes.length).default(['email.sent', 'email.delivered', 'email.bounced', 'email.complained', 'email.rejected', 'email.rendering_failed', 'email.delivery_delayed']), regions: z.array(z.string()).min(1).max(40).nullable().optional(), paused: z.boolean().default(false), headers: WebhookHeaders.optional() }).openapi('CreateWebhook');
@@ -250,6 +251,8 @@ export const webhookJob: JobHandler = async (runtime, payload, job) => {
     SELECT ${job.id}::text id,${job.workspaceId}::text workspace_id,${JSON.stringify(payload)}::jsonb payload,'operation.webhook'::text type
   ), ${webhookClaimCtes} ${claimedWithWebhooks}`)).rows[0]?.webhook;
   if (!delivery) return;
+  if (runtime.config.multiTenant && await readControl(runtime, 'webhooks.delivery', job.workspaceId) === 'hold')
+    throw new JobDeferred(new Date(Date.now() + 60_000).toISOString(), undefined, true);
   const start = Date.now(); let statusCode: number | null = null, error: string | null = null, retryable = true, afterMs = 0, breakerExhausted = false, caught: unknown;
   // Always fence before signing and posting, even when the claim saw owned = false: a tie, pause,
   // revocation, deletion or URL/header/secret change may have committed between claim and here.

@@ -59,6 +59,8 @@ export type EmailSnapshot = {
   topicId?: string;
   /** A marketing send's own unsubscribe or preference page (sending/outbound-content.ts): the footer links there with unsubscribe_token; List-Unsubscribe keeps the one-click address. */
   unsubscribePageUrl?: string;
+  /** Set when the Rust dispatcher hands a queued row back to the Worker dispatcher. */
+  workerDispatch?: true;
 };
 export type CampaignDraft = {
   regionPinned?: boolean;

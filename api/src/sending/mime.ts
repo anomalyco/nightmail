@@ -356,7 +356,22 @@ export function renderedMimeHeaders(block:string) {
 export type ContentRules = 'probation' | 'standard' | null;
 export type ClassifierMode = 'enforce' | 'flag' | 'bypass_hosted' | 'bypass_all';
 export type ContentRulesMode = 'enforce' | 'standard_only' | 'off';
-export type ScreenPolicyOverrides = { classifierMode?: ClassifierMode; contentRules?: ContentRulesMode; classifierOverrideId?: string };
+export type OnOutageMode = 'hold' | 'pass';
+export type ContentCheckMode = 'on' | 'log' | 'off';
+export type HtmlRewriteMode = 'on' | 'off';
+export type ScreenBudgetMode = 'refuse' | 'truncate';
+export type ScreenPolicyOverrides = {
+  classifierMode?: ClassifierMode;
+  contentRules?: ContentRulesMode;
+  classifierOverrideId?: string;
+  onOutage?: OnOutageMode;
+  onOutageOverrideId?: string;
+  threshold?: number;
+  imageRatio?: ContentCheckMode;
+  htmlRewrite?: HtmlRewriteMode;
+  attachments?: ContentCheckMode;
+  screenBudget?: ScreenBudgetMode;
+};
 const AUDITED_SKIP_REASON = /^override:[a-zA-Z0-9_-]{1,100}$/;
 /** True only for an audited break-glass skip verdict (`override:<id>`); legacy bare `{ status: 'skipped' }` stays unjudged. */
 export const isAuditedSkipVerdict = (v: EmailSnapshot['screenVerdict'] | undefined): boolean =>

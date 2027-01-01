@@ -117,6 +117,14 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
       }
     };
 
+    const checkOpts = { ...overrides, workspaceId: wid };
+    const outageOverrideId = !snapshot.deferredCampaign && overrides.onOutage === 'pass' ? overrides.onOutageOverrideId : undefined;
+    const passOutage = async (prepared: EmailSnapshot) => {
+      await passHeld({ ...(rules === 'probation' ? prepared : snapshot),
+        screenVerdict: { status: 'skipped', reason: `override:${outageOverrideId!}`, rules } }, false);
+      log('warn', { code: 'CONTENT_SCREEN_OUTAGE_PASSED', workspaceId: wid, emailId: id, overrideId: outageOverrideId, region: r.region, kind: snapshot.kind });
+    };
+    let preparedCopy: EmailSnapshot | undefined;
     try {
       if (mx && !conn && !r.simulated && !isSimulatedSes(runtime)) { await releaseHeld('connection'); return; }
       if (!policy.screened) {
@@ -126,14 +134,13 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
           let copy = snapshot;
           if (!snapshot.deferredCampaign && rules) {
             const delivery = await import('../screening/screened-html.js');
-            copy = delivery.hostedCopy(snapshot, rules === 'probation');
+            copy = delivery.hostedCopy(snapshot, rules === 'probation', checkOpts);
             if (snapshot.attachments.length) {
               const a: Actor = { workspaceId: wid, keyId: r.actor_key_id, permissions: ['manage'], domains: [] };
               const attRows = await attachmentRows(runtime.db, a, snapshot.attachments);
               for (const attRow of attRows) {
                 const body = await verifiedAttachment(runtime, attRow);
-                if (rules === 'standard') delivery.shownAttachment(attRow.filename, attRow.contentType, body, attRow.disposition === 'inline');
-                else delivery.screenedAttachment(attRow.filename, attRow.contentType, body, attRow.disposition === 'inline');
+                delivery.hostedAttachment(attRow, body, rules === 'probation', false, checkOpts);
               }
             }
           }
@@ -143,7 +150,7 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
         }
         await passHeld(snapshot, false); return;
       }
-      if (!settings) { await releaseHeld(); return; }
+      if (!settings && !outageOverrideId) { await releaseHeld(); return; }
       const refusal = sharedFormatRefusal(snapshot, policy);
       if (refusal) { await rejectHeld(refusal.code); return; }
       const scopedRt: Runtime = { ...runtime, config: { ...runtime.config, workspaceId: wid } };
@@ -172,7 +179,7 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
         }
         const delivery = rules ? await import('../screening/screened-html.js') : undefined;
         let copy = { ...materialized.keyed, to: [] as string[] };
-        if (delivery) copy = delivery.hostedCopy(copy, rules === 'probation');
+        if (delivery) copy = delivery.hostedCopy(copy, rules === 'probation', checkOpts);
         // A campaign released before screening was required may not have received its review budget.
         if (r.review_budget === null) {
           screen ??= await loadScreen();
@@ -180,14 +187,15 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
             FROM sending_campaigns c WHERE c.workspace_id=${wid} AND c.id=${r.campaign_id} AND v.workspace_id=c.workspace_id
               AND v.campaign_id=c.id AND v.id=${r.review_id} AND v.screen_budget IS NULL`);
         }
-        const [verdict] = await campaignVerdicts(scopedRt, { workspaceId: wid, campaignId: r.campaign_id, reviewId: r.review_id }, [copy], Date.now() + 8000);
+        const [verdict] = await campaignVerdicts(scopedRt, { workspaceId: wid, campaignId: r.campaign_id, reviewId: r.review_id }, [copy], Date.now() + 8000, overrides);
         if (!verdict) { await releaseHeld(); return; }
         if ('refused' in verdict) { await rejectHeld(verdict.refused.code); return; }
         const alreadyCounted = !!r.review_screen?.template && r.review_screen.contentHash === r.review_hash && (r.review_ordinal ?? Infinity) <= r.review_screen.screenedThrough;
-        if (verdict.spam >= verdict.threshold) {
+        if (verdict.spam >= verdict.threshold && overrides.classifierMode !== 'flag') {
           await rejectHeld('CONTENT_REJECTED_SPAM', { spam: verdict.spam, model: verdict.model, threshold: verdict.threshold }, !alreadyCounted && hosted);
           return;
         }
+        if (verdict.spam >= verdict.threshold) log('warn', { code: 'CONTENT_SPAM_SUSPECTED', workspaceId: wid, emailId: id, campaignId: r.campaign_id, spam: verdict.spam, model: verdict.model });
         await passHeld({ ...snapshot, screenVerdict: { status: 'passed', spam: verdict.spam, model: verdict.model, digest: verdict.key, campaignCopy: true, rules } }, !alreadyCounted && hosted);
         return;
       }
@@ -195,20 +203,21 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
       let copy = snapshot;
       if (rules) {
         const delivery = await import('../screening/screened-html.js');
-        copy = delivery.hostedCopy(snapshot, rules === 'probation');
+        copy = delivery.hostedCopy(snapshot, rules === 'probation', checkOpts);
         if (snapshot.attachments.length) {
           const attRows = await attachmentRows(runtime.db, a, snapshot.attachments);
           for (const attRow of attRows) {
             const body = await verifiedAttachment(runtime, attRow);
-            if (rules === 'standard') delivery.shownAttachment(attRow.filename, attRow.contentType, body, attRow.disposition === 'inline');
-            else delivery.screenedAttachment(attRow.filename, attRow.contentType, body, attRow.disposition === 'inline');
+            delivery.hostedAttachment(attRow, body, rules === 'probation', false, checkOpts);
           }
         }
       }
+      preparedCopy = copy;
+      if (!settings) { await passOutage(copy); return; }
       screen ??= await loadScreen();
       if (runtime.config.screen?.secondary) await loadRuntimeOverrides(runtime);
-      const result = await screen.screenSnapshot(scopedRt, copy, required, { emailId: id, workspaceId: wid, region: r.region, kind: copy.kind, required }, deadline);
-      if (!result) { await releaseHeld(); return; }
+      const result = await screen.screenSnapshot(scopedRt, copy, required, { emailId: id, workspaceId: wid, region: r.region, kind: copy.kind, required }, deadline, overrides);
+      if (!result) { if (outageOverrideId) await passOutage(copy); else await releaseHeld(); return; }
       if (result.spam >= result.threshold && overrides.classifierMode !== 'flag' && (required || settings.mode === 'reject')) {
         await rejectHeld('CONTENT_REJECTED_SPAM', { spam: result.spam, model: result.model, threshold: result.threshold }, hosted && ownContent(r.actor_key_id));
         return;
@@ -218,6 +227,10 @@ export async function screenHeldMail(runtime: Runtime, limit = HELD_SCREEN_LIMIT
       await passHeld(nextSnap, hosted && ownContent(r.actor_key_id));
     } catch (error) {
       if (error instanceof ModuleLoadError) { await releaseHeld('other'); throw error; }
+      if (error instanceof ApiError && error.code === 'CONTENT_SCREEN_UNAVAILABLE' && outageOverrideId && preparedCopy) {
+        await passOutage(preparedCopy);
+        return;
+      }
       if (error instanceof ApiError && !error.retryable && error.code !== 'CONTENT_SCREEN_UNAVAILABLE') {
         await rejectHeld(error.code);
         return;

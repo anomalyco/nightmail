@@ -1159,13 +1159,15 @@ export async function forwardAttachments(runtime: Runtime, w: string, m: Receive
   const mime = rows.length ? await wrapModuleLoad(() => import('../sending/mime.js')) : undefined;
   const storeAttachmentBytes = mime?.storeAttachmentBytes;
   let rulesOverride: 'enforce' | 'standard_only' | 'off' | undefined;
+  let standardAttachments = false;
   if (rows.length && runtime.config.multiTenant) {
     const ov = await wrapModuleLoad(() => import('../operator/overrides.js'));
     await ov.loadRuntimeOverrides(runtime);
     rulesOverride = ov.screenPolicyOverrides(runtime, w, 'forward').contentRules;
+    standardAttachments = ov.controlValue(runtime, 'forward.attachments', w) === 'standard';
   }
   const htmlChecks = rows.length && mime?.hostedContentRulesActive(runtime.config, { contentRules: rulesOverride }) ? await wrapModuleLoad(() => import('../screening/screened-html.js')) : undefined;
-  const screened = htmlChecks ? (rulesOverride === 'standard_only'
+  const screened = htmlChecks ? (rulesOverride === 'standard_only' || (standardAttachments && rulesOverride !== 'enforce')
     ? (fn: string, ct: string, bytes: Uint8Array, inline: boolean) => { htmlChecks.shownAttachment(fn, ct, bytes, inline); return {}; }
     : htmlChecks.screenedAttachment) : undefined;
   const files: Awaited<ReturnType<NonNullable<typeof storeAttachmentBytes>>>[] = [], left: string[] = [], contentIds = new Set<string>();

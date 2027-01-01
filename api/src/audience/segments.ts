@@ -112,7 +112,7 @@ function compilePropertyRule(rule: PropertyRule): SQL {
 // before PostgreSQL has analyzed the new row distribution.
 export function inList(identity: Actor, listId: string): SQL { return sql`EXISTS (SELECT 1 FROM ${listMembers} WHERE ${scope(listMembers, identity)} AND ${listMembers.listId} = ${listId} AND ${listMembers.contactId} = ${contacts.id} OFFSET 0)`; }
 export const PREVIEW_SMALL_LIST = 5000, PREVIEW_VERY_LARGE_LIST = 100_000, PREVIEW_READ_SECONDS = 15;
-export async function previewSegmentCounts(db: DbExecutor, identity: Actor, rule: SegmentRule, listId?: string) {
+export async function previewSegmentCounts(db: DbExecutor, identity: Actor, rule: SegmentRule, listId?: string, skipRisk = true) {
   const ruleSql = compileRule(rule);
   let fromSql: SQL;
   if (listId) {
@@ -136,7 +136,7 @@ export async function previewSegmentCounts(db: DbExecutor, identity: Actor, rule
       count(*) FILTER (WHERE suppressed)::int AS suppressed,
       count(*) FILTER (WHERE NOT suppressed AND marketing_consent <> 'subscribed')::int AS unsubscribed,
       count(*) FILTER (WHERE NOT suppressed AND marketing_consent = 'subscribed' AND risky)::int AS risky
-    FROM (SELECT ${contacts.suppressed} AS suppressed, ${contacts.marketingConsent} AS marketing_consent, ${skippedRisk(sql`${contacts.risk}`, sql`${contacts.riskAllowed}`)} AS risky FROM ${fromSql}) bounded`);
+    FROM (SELECT ${contacts.suppressed} AS suppressed, ${contacts.marketingConsent} AS marketing_consent, ${skipRisk ? skippedRisk(sql`${contacts.risk}`, sql`${contacts.riskAllowed}`) : sql`false`} AS risky FROM ${fromSql}) bounded`);
   return row!;
 }
 // One INSERT ... SELECT captures membership, consent and only referenced personalization values.

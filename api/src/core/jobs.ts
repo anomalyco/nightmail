@@ -5,6 +5,7 @@ import { ApiError, databaseCodeOf, databaseConflict, databaseUnavailable, logErr
 import { rowId } from './http.js';
 import { log } from '../log.js';
 import { countDatabaseError } from '../operator/health/counters.js';
+import { controlValue, loadRuntimeOverrides } from '../operator/overrides.js';
 import type { ClaimedWebhook, DbExecutor, JobBatchOutcome, JobHandler, Runtime } from './types.js';
 import { jobs } from '../db/core.js';
 import { resolveRegionRuntime } from '../ses/region-state.js';
@@ -16,6 +17,7 @@ export const WEBHOOK_ATTEMPTS = 10;
 /** An inbound webhook delivery gets its first attempt plus the webhook's retries (9 by default, today's 10 attempts). */
 export const mailboxWebhookAttempts = (hook?: Pick<ClaimedWebhook, 'retry_attempts'> | null) => 1 + (hook?.retry_attempts ?? WEBHOOK_ATTEMPTS - 1);
 const LOAD_ERROR_THRESHOLD = 6;
+const JOB_HOLD_MS = 60_000;
 export async function wakeWebhooks(runtime:Runtime,count:number) {
   if (count) try { await runtime.wake?.(count,'webhook'); } catch { log('warn',{code:'QUEUE_WAKE_FAILED',message:'Webhook jobs remain durable.'}); }
 }
@@ -162,6 +164,7 @@ export async function processJobs(runtime: Runtime, handlers: JobHandlerResolver
   const maximumClaims = Math.min(Math.max(1, limit), 100);
   const regionalRuntime = workspaceRuntimes(runtime);
   type Claimed = { id: string; workspace_id: string; type: string; payload: Record<string, unknown>; attempts: number; lease_fence: string; webhook: ClaimedWebhook | null;ingest:IngestInput|null;delete_binding:import('../ses/byo/credentials.js').ReadyConnection|null };
+  const isJobHeld = (job: Claimed) => runtime.config.multiTenant && controlValue(runtime, 'jobs.hold', job.workspace_id).includes(job.type);
   const jobFence = (job: Claimed) => and(eq(jobs.id, job.id), eq(jobs.attempts, job.attempts), eq(jobs.status, 'running'), sql`${jobs.leaseUntil}=${job.lease_fence}::timestamptz`, typeof job.payload.run === 'string' ? sql`${jobs.payload}->>'run' = ${job.payload.run}` : undefined);
   const stripLoadFailures = (payload: Record<string, unknown>) => '_loadFailures' in payload ? (() => { const { _loadFailures: _, ...rest } = payload; return rest; })() : payload;
   const complete = (job: Claimed, payload: Record<string, unknown>) => runtime.db.update(jobs).set({ status: 'completed', leaseUntil: null, lastError: null, ...(payload !== job.payload ? { payload } : {}) }).where(jobFence(job));
@@ -225,6 +228,7 @@ export async function processJobs(runtime: Runtime, handlers: JobHandlerResolver
     };
     const handlerPayload = stripLoadFailures(job.payload);
     try {
+      if (isJobHeld(job)) throw new JobDeferred(new Date(Date.now() + JOB_HOLD_MS).toISOString(), undefined, true);
       let handler: JobHandler | undefined;
       try { handler = typeof handlers === 'function' ? await handlers(job.type) : handlers[job.type]; }
       catch (error) { throw error instanceof ModuleLoadError ? error : new ModuleLoadError(error); }
@@ -422,11 +426,12 @@ export async function processJobs(runtime: Runtime, handlers: JobHandlerResolver
       }
       claims += claimedRows.length;
       drainIngest += claimedRows.filter(j=>j.type==='mailbox.ingest').length;
+      if (runtime.config.multiTenant) await loadRuntimeOverrides(runtime);
       // Group >= 2 same-workspace mailbox.ingest jobs claimed together when the handler supports batching.
       const ingestByWs = new Map<string, Claimed[]>();
       const singles: Claimed[] = [];
       for (const job of claimedRows) {
-        if (job.type === 'mailbox.ingest') {
+        if (job.type === 'mailbox.ingest' && !isJobHeld(job)) {
           let list = ingestByWs.get(job.workspace_id);
           if (!list) { list = []; ingestByWs.set(job.workspace_id, list); }
           list.push(job);

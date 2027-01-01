@@ -32,6 +32,7 @@ import { sealCapabilities } from '../core/capabilities.js';
 export { sealCapabilities };
 import { builtinRefusal, isBuiltinHost } from '../domains/builtin-domain.js';
 import { ownsUploadKey } from '../core/storage-keys.js';
+import { readControl } from '../operator/overrides.js';
 
 /** An address or inbox has no hourly or daily send cap: the workspace's sending limits apply (standing, pacing, the
  * evaluation). Only the loop guards are per address. perHour and perDay are deprecated and shown as set (these values
@@ -239,7 +240,7 @@ function storedBody(message: Pick<OutgoingMessage, 'text' | 'html' | 'sealed'>) 
 
 /** Enforces the loop guards. There is no hourly or daily cap per address: the send admission applies the workspace's
  * limits. Caller holds the mailbox row lock. */
-async function enforceLimits(tx: DbExecutor, message: OutgoingMessage) {
+async function enforceLimits(runtime: Runtime, tx: DbExecutor, message: OutgoingMessage) {
   const limits = sendLimitsFor(message.mailbox), stored = message.mailbox.sendLimits;
   // A deprecated cap set to 0 was the documented way to turn an address's sending off, and still is. A mail-client
   // submission never read perDay (a persistent inbox without send.enabled stores 0 there).
@@ -248,6 +249,11 @@ async function enforceLimits(tx: DbExecutor, message: OutgoingMessage) {
   // Forwarded copies are governed by FORWARDS_PER_HOUR and forward loop protections, not mailbox reply-loop guards.
   if (message.forwardedCopy) return;
   const recipients = [...message.to, ...message.cc, ...message.bcc];
+  if (runtime.config.multiTenant && await readControl(runtime, 'mailbox.loop_guard', message.scope.workspaceId, { db: tx }) === 'off') {
+    if (limits.perRecipientPerHour === 0 && recipients.length) throw new ApiError(429, 'RECIPIENT_SEND_LIMIT', `This mailbox already sent 0 messages to ${recipients[0]} in the last hour. This guards against reply loops.`, undefined, true);
+    if (message.threadId && limits.perThreadPer10Minutes === 0) throw new ApiError(429, 'THREAD_LOOP_SUSPECTED', 'This mailbox sent 0 messages in this conversation in the last 10 minutes. Wait before replying again.', undefined, true);
+    return;
+  }
   // Counted here, per recipient: an address without a cap can send thousands an hour, so no list of them leaves the database.
   // Forwarded copies (recorded in mail_forward_once) do not consume the mailbox's own reply-loop budget.
   const { rows: [counts] } = await tx.execute<{ thread: number; recent: Record<string, number> }>(sql`SELECT
@@ -271,7 +277,7 @@ async function enforceLimits(tx: DbExecutor, message: OutgoingMessage) {
  * any of the mailbox's addresses in the last hour (deduplicated by sending_email_id). With `lock = true`, takes
  * FOR NO KEY UPDATE on the mailbox row before send_admission's locks, matching sendFromMailbox's lock order.
  */
-export async function enforceRelayRecipientLimit(db: DbExecutor, workspaceId: string, from: string, recipients: string[], lock = true) {
+export async function enforceRelayRecipientLimit(db: DbExecutor, workspaceId: string, from: string, recipients: string[], lock = true, runtime?: Runtime) {
   const unique = [...new Set(recipients.map(r => r.toLowerCase()))];
   if (!unique.length) return;
   const { rows: [box] } = await db.execute<{ id: string; send_limits: Partial<SendLimits> | null }>(sql`
@@ -281,6 +287,7 @@ export async function enforceRelayRecipientLimit(db: DbExecutor, workspaceId: st
     ${lock ? sql`FOR NO KEY UPDATE OF m` : sql``}`);
   if (!box) return;
   const limit = { ...DEFAULT_SEND_LIMITS, ...(box.send_limits ?? {}) }.perRecipientPerHour;
+  if (limit > 0 && runtime?.config.multiTenant && await readControl(runtime, 'mailbox.loop_guard', workspaceId, { db }) === 'off') return;
   const { rows } = await db.execute<{ address: string; sent: number }>(sql`
     WITH addrs AS (
       SELECT lower(address) AS address, ((reverse(lower(split_part(address,'@',2)))||'.') COLLATE "C") AS rev_host
@@ -388,7 +395,7 @@ export async function screensMailboxSend(runtime: Runtime, screen?: boolean, act
   const [{ mayScreenAtAccept }, { loadRuntimeOverrides, screenPolicyOverrides }, { screenSourceOf }] = await wrapModuleLoad(() => Promise.all([import('../sending/front-door.js'), import('../operator/overrides.js'), import('../sending/mime.js')]));
   if (!isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime);
   const source = screenSourceOf(actor?.keyId);
-  const overrides = source === 'forward' ? screenPolicyOverrides(runtime, actor?.workspaceId, source) : screenPolicyOverrides(runtime);
+  const overrides = screenPolicyOverrides(runtime, actor?.workspaceId, source);
   return mayScreenAtAccept(runtime, [{ kind: 'transactional', screen: !!screen }], overrides, source);
 }
 /**
@@ -438,7 +445,7 @@ export async function sendFromMailbox(runtime: Runtime, tx: DbExecutor, message:
     if(!current.sendLimits.perDay)throw new ApiError(403,'EPHEMERAL_SEND_DISABLED','Replies are off for this inbox: turn them on with PATCH /v1/inboxes/{id} and {"send": {"enabled": true}} (sandbox inboxes never send), or reply from an address or inbox that sends.');
     if(replyOnly&&!recipients.every(r=>locked.replyAuthors?.includes(r.toLowerCase())))throw new ApiError(403,'RECIPIENT_NOT_ALLOWED','Replies may go only to authors in this inbox and thread.');
   }
-  await enforceLimits(tx, message);
+  await enforceLimits(runtime, tx, message);
   // Shared-pool archives follow the hosted mail store; inbox archives use R2 whenever it is bound. An address a mail app
   // opens (retention forever, migration 632) keeps its sent mail as a persistent inbox does: its Sent folder has bodies.
   const lifecycle=sentLifecycle(current);
@@ -561,7 +568,8 @@ export async function sendFromDomain(runtime: Runtime, tx: DbExecutor, message: 
   const recipients = [...message.to, ...message.cc, ...message.bcc];
   if (!recipients.length) throw new ApiError(422, 'RECIPIENT_REQUIRED', 'Add at least one recipient.', 'to');
   if (recipients.length > 50) throw new ApiError(422, 'TOO_MANY_RECIPIENTS', 'At most 50 recipients across to, cc and bcc.', 'to');
-  if (!message.forwardedCopy) await enforceDomainLimits(tx, message.scope.workspaceId, message.from, message.threadId, recipients);
+  if (!message.forwardedCopy && !(runtime.config.multiTenant && await readControl(runtime, 'mailbox.loop_guard', message.scope.workspaceId, { db: tx }) === 'off'))
+    await enforceDomainLimits(tx, message.scope.workspaceId, message.from, message.threadId, recipients);
   const { domainRegion, headers, fromName, requests } = await domainRequests(runtime, tx, message);
   const { queueMailboxEmail } = await wrapModuleLoad(() => import('../sending/front-door.js'));
   const held = await lockSendScope(tx, message.scope.workspaceId);

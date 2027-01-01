@@ -6,6 +6,7 @@ import type { DbExecutor, JobHandler } from '../core/types.js';
 import { mailboxEvents, mailMessages } from '../db/mailbox.js';
 import { addressedToDomains, oneOf } from '../domains/mail.js';
 import { inboundHookClaim,JobDeferred,mailboxWebhookAttempts,retryDatabaseFailures } from '../core/jobs.js';
+import { readControl } from '../operator/overrides.js';
 
 export const inboundEventTypes = ['message.received', 'message.junk', 'message.stored', 'message.queued', 'message.sent', 'message.delivered', 'message.delayed', 'message.bounced', 'message.complained', 'message.failed', 'thread.updated', 'address.created', 'address.deleted', 'inbox.created', 'inbox.deleted', 'message.held', 'inbox.quota_exceeded'] as const;
 type MailboxEventType = typeof inboundEventTypes[number];
@@ -81,6 +82,8 @@ const loadWebhookCrypto = lazyModule(() => import('../webhooks/crypto.js'));
 const webhookJob: JobHandler = async (runtime, payload, job) => {
   const delivery=job.webhook!==undefined?job.webhook:(await runtime.db.execute<import('../core/types.js').ClaimedWebhook>(sql`WITH claimed AS (SELECT ${job.id}::text AS id,${job.workspaceId}::text AS workspace_id,'mailbox.webhook' AS type,${JSON.stringify(payload)}::jsonb AS payload),${inboundHookClaim} SELECT * FROM inbound_hooks WHERE blocked IS NULL`)).rows[0];
   if(!delivery)return;
+  if (runtime.config.multiTenant && await readControl(runtime, delivery.type === 'forward' ? 'forward.delivery' : 'webhooks.delivery', job.workspaceId) === 'hold')
+    throw new JobDeferred(new Date(Date.now() + 60_000).toISOString(), undefined, true);
   const maxAttempts = mailboxWebhookAttempts(delivery);
   let breakerExhausted = false;
   let cryptoMod: Awaited<ReturnType<typeof loadWebhookCrypto>> | undefined;

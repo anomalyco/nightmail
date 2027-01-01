@@ -20,7 +20,8 @@ import { checkedDispatchAttachments, FEEDBACK_LAG_FRESH_MS } from '../sending/ev
 import { campaignMessage } from './views.js';
 import { attachmentRows, sizeCheck, resolveHostedContentPolicy, withPreheader } from '../sending/mime.js';
 import { marketingFooter, screenedAtDispatch, type Footer } from '../sending/front-door.js';
-import { screenPolicyOverrides } from '../operator/overrides.js';
+import { loadRuntimeOverrides, screenPolicyOverrides } from '../operator/overrides.js';
+import type { ScreenPolicyOverrides } from '../sending/mime.js';
 
 export async function visibleEmailContent(runtime: Runtime,a: Actor,row: typeof emails.$inferSelect, untrustedContent: boolean) {
   // Sent campaign emails store a stub; queued ones have no body yet (html/text null, as before).
@@ -227,9 +228,10 @@ export type CopyVerdict = (ScreenResult & { key: string }) | { refused: ApiError
  * so an upstream outage cannot permanently exhaust a clean campaign's budget. Returns, per copy, its verdict, the refusal of a copy over the campaign limit, or null when
  * the deadline came first.
  */
-export async function campaignVerdicts(runtime: Runtime, ref: CampaignScreenRef, copies: EmailSnapshot[], deadline: number): Promise<CopyVerdict[]> {
+export async function campaignVerdicts(runtime: Runtime, ref: CampaignScreenRef, copies: EmailSnapshot[], deadline: number, overrides?: ScreenPolicyOverrides): Promise<CopyVerdict[]> {
   if (!runtime.config.screen) throw new ApiError(503, 'CONTENT_SCREEN_UNAVAILABLE', 'Hosted content screening is unavailable.', undefined, true);
-  const screen = await loadScreen(), keys = await Promise.all(copies.map(copy => screen.copyKey(runtime, copy)));
+  const opts = overrides ?? screenPolicyOverrides(runtime, ref.workspaceId, 'campaign');
+  const screen = await loadScreen(), keys = await Promise.all(copies.map(copy => screen.copyKey(runtime, copy, opts)));
   // A plain loop: no closure here may hold the copies, which are as large as a message, past this call.
   const distinct = new Map<string, EmailSnapshot>();
   for (let i = 0; i < copies.length; i++) if (!distinct.has(keys[i]!)) distinct.set(keys[i]!, copies[i]!);
@@ -242,7 +244,7 @@ export async function campaignVerdicts(runtime: Runtime, ref: CampaignScreenRef,
   const inputs = new Map<string, import('../screening/classifier.js').ScreenInput>(), refusals = new Map<string, ApiError>();
   for (const [key, copy] of distinct) {
     if (rows.get(key)?.judged) continue;
-    try { inputs.set(key, await screen.screenInput(runtime, copy)); }
+    try { inputs.set(key, await screen.screenInput(runtime, copy, opts)); }
     catch (error) { if (error instanceof ApiError && error.code === 'CONTENT_TOO_LARGE_TO_SCREEN') refusals.set(key, error); else throw error; }
   }
   if (inputs.size) {
@@ -269,7 +271,7 @@ export async function campaignVerdicts(runtime: Runtime, ref: CampaignScreenRef,
       let row = rows.get(key)!;
       while (!row.judged && Date.now() < deadline) {
         if (runtime.config.screen?.secondary) await (await import('../operator/overrides.js')).loadRuntimeOverrides(runtime);
-        const result = await screen.screenWindow(runtime, input, row.windows, call, key, charge, deadline, refund);
+        const result = await screen.screenWindow(runtime, input, row.windows, call, key, charge, deadline, refund, opts);
         const winner = row.threshold === null || row.model === null ? result : screen.decisiveVerdict({ spam: row.spam, model: row.model, threshold: row.threshold }, result);
         const [moved] = (await runtime.db.execute<Row>(sql`UPDATE sending_campaign_screens SET windows=windows+1,spam=${winner.spam},model=${winner.model},threshold=${winner.threshold},
           judged_at=CASE WHEN windows+1>=requests THEN clock_timestamp() END
@@ -329,19 +331,24 @@ const screenRef = (a: Actor, row: RunRow): CampaignScreenRef => ({ workspaceId: 
 // preparing, before any recipient: the campaign's own copy, placeholders unresolved, is screened first as an early
 // refusal, and the review gets its budget: enough requests to screen every recipient's copy on its own, and a few retries.
 export async function screenCampaignStep(runtime: Runtime, a: Actor, row: RunRow) {
+  if (runtime.config.multiTenant && !isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime);
+  const overrides = screenPolicyOverrides(runtime, a.workspaceId, 'campaign');
   const limits = runtime.config.screenLimits, screen = await loadScreen();
   const rules = campaignRules(runtime, row), fresh: CampaignScreen = { contentHash: row.review.hash, probation: rules === 'probation', template: null, screenedThrough: 0, recipients: 0, rejected: 0, failures: 0, quarantined: false };
   const state = currentScreen(row) ?? await saveScreen(runtime, a, row, fresh);
   await runtime.db.execute(sql`UPDATE sending_campaign_reviews SET screen_budget=${(Math.max(row.total, 1) + 10) * screen.chunksFor(limits.campaignBytes)} WHERE workspace_id=${a.workspaceId} AND id=${row.reviewId} AND screen_budget IS NULL`);
   const own = await campaignCopy(runtime, row.review.draft, row.review.rendered, row.review.version);
   let verdict: CopyVerdict;
-  try { [verdict] = await campaignVerdicts(runtime, screenRef(a, row), [rules ? (await import('../screening/screened-html.js')).hostedCopy(own, rules === 'probation') : own], Date.now() + SCREEN_BUDGET_MS); }
+  try { [verdict] = await campaignVerdicts(runtime, screenRef(a, row), [rules ? (await import('../screening/screened-html.js')).hostedCopy(own, rules === 'probation', { ...overrides, workspaceId: a.workspaceId }) : own], Date.now() + SCREEN_BUDGET_MS, overrides); }
   catch (error) { return screenOutage(runtime, a, row, state, error); }
   if (!verdict) return;
   if ('refused' in verdict) throw verdict.refused;
   const done = await saveScreen(runtime, a, row, { ...state, template: verdict, failures: 0 });
   log('info', { code: 'CAMPAIGN_TEMPLATE_SCREENED', campaignId: row.id, spam: verdict.spam, model: verdict.model, threshold: verdict.threshold });
-  if (verdict.spam >= verdict.threshold) await campaignRejected(runtime, a, row, done);
+  if (verdict.spam >= verdict.threshold) {
+    if (overrides.classifierMode === 'flag') log('warn', { code: 'CONTENT_SPAM_SUSPECTED', workspaceId: a.workspaceId, campaignId: row.id, spam: verdict.spam, model: verdict.model });
+    else await campaignRejected(runtime, a, row, done);
+  }
 }
 // sending, before a release: the next recipients' copies are rendered as delivered and screened, each distinct one
 // once, and the release never goes past the last recipient whose copy has a verdict (dispatch refuses a copy the screen
@@ -350,6 +357,9 @@ export async function screenCampaignStep(runtime: Runtime, a: Actor, row: RunRow
 // a digest of each is kept. The completed prefix is checkpointed about every second; the time budget is checked after
 // each group, so a pass always gets at least one copy through however long it takes.
 export async function screenAhead(runtime: Runtime, a: Actor, row: RunRow, state: CampaignScreen, through: number): Promise<CampaignScreen> {
+  if (runtime.config.multiTenant && !isSimulatedSes(runtime)) await loadRuntimeOverrides(runtime);
+  const overrides = screenPolicyOverrides(runtime, a.workspaceId, 'campaign'), flagOnly = overrides.classifierMode === 'flag';
+  const checkOpts = { ...overrides, workspaceId: a.workspaceId };
   const { draft, rendered, version } = row.review, started = Date.now(), ref = screenRef(a, row), screen = await loadScreen();
   const assets = await attachmentRows(runtime.db, a, draft.attachments);
   const probation = campaignRules(runtime, row) === 'probation';
@@ -359,10 +369,10 @@ export async function screenAhead(runtime: Runtime, a: Actor, row: RunRow, state
   const verdictOf = async (recipient: ReviewedRecipient) => {
     const keyed = screenedAs(runtime, await campaignMessage(runtime, draft, recipient, false, assets, rendered, true, !rendered.html?.includes('{{'), version), draft);
     // The copy as the dispatcher keys it (probation senders' rewritten, src/sending/claim.ts prepareMail).
-    const copy = probationCopy ? probationCopy({ ...keyed, to: [] }) : { ...keyed, to: [] };
-    const size = Buffer.byteLength(copy.html ?? '') + Buffer.byteLength(copy.text ?? ''), form = await screen.copyKey(runtime, copy);
+    const copy = probationCopy ? probationCopy({ ...keyed, to: [] }, checkOpts) : { ...keyed, to: [] };
+    const size = Buffer.byteLength(copy.html ?? '') + Buffer.byteLength(copy.text ?? ''), form = await screen.copyKey(runtime, copy, overrides);
     let verdict = forms.get(form);
-    if (!verdict) { verdict = campaignVerdicts(runtime, ref, [copy], Number.POSITIVE_INFINITY).then(([one]) => one ?? null); forms.set(form, verdict); }
+    if (!verdict) { verdict = campaignVerdicts(runtime, ref, [copy], Number.POSITIVE_INFINITY, overrides).then(([one]) => one ?? null); forms.set(form, verdict); }
     return { verdict: await verdict, size };
   };
   const verified = state.verified?.probation === probation ? state.verified : { after: state.screenedThrough, probation };
@@ -398,8 +408,10 @@ export async function screenAhead(runtime: Runtime, a: Actor, row: RunRow, state
         for (const [i, { verdict, size }] of results.entries()) {
           largest = Math.max(largest, size);
           if (!verdict) throw new ApiError(503, 'CONTENT_SCREEN_UNAVAILABLE', 'A copy was left without a verdict.', undefined, true);
-          const spamRefused = 'spam' in verdict && verdict.spam >= verdict.threshold;
+          const spamFlagged = 'spam' in verdict && verdict.spam >= verdict.threshold;
+          const spamRefused = spamFlagged && !flagOnly;
           const refused = spamRefused || 'refused' in verdict;
+          if (spamFlagged && flagOnly) log('warn', { code: 'CONTENT_SPAM_SUSPECTED', workspaceId: a.workspaceId, campaignId: row.id, spam: verdict.spam, model: verdict.model });
           if (refused) {
             rejectedOrdinals.push(group[i]!.ordinal);
             if (spamRefused) rejected++;

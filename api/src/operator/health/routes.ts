@@ -190,7 +190,7 @@ const Health = z.object({
     slots: z.array(z.object({ slot: z.string(), version: z.number().int().nullable(), ready: z.boolean(), drained: z.boolean(), stopping: z.boolean(), ageSeconds: z.number().int().nullable(), reason: z.string().nullable(), stale: z.boolean() })) }).nullable().optional()
     .describe('Hosted: the own MX levers in force (src/operator/mx-levers.ts) and the version of the rules each slot applied at its last pull; stale: no confirmed apply for 30 seconds. Null: they could not be read.'),
   overrides: z.array(z.object({ id: z.string(), key: z.string(), value: z.unknown(), scope: z.unknown().nullable(), createdBy: z.string(), expiresAt: z.string(), version: z.number().int(), severity: z.enum(['warning', 'critical']) })).optional()
-    .describe('Hosted: active break-glass runtime overrides currently in force (critical for screen.classifier=bypass_all, warning otherwise).'),
+    .describe('Hosted: active break-glass runtime overrides currently in force (critical for choices the control catalog marks critical, such as screen.classifier=bypass_all, warning otherwise).'),
 }).openapi('OperatorHealth');
 type Health = z.infer<typeof Health>;
 type Measured = Omit<Health, 'generatedAt' | 'stale' | 'delivery' | 'alerts' | 'settings' | 'devClaimSuffix' | 'mxControls' | 'overrides'>;
@@ -603,9 +603,9 @@ export async function measure(runtime: Pick<Runtime, 'db' | 'config'>, queues: Q
         FROM abuse_alerts WHERE created_at>now()-interval '2 days') AS "abuseUndelivered",
       ${abuse?.abuseLag ?? sql`NULL`} AS "abuseBehind",${abuse ? sql`(SELECT sample_held FROM abuse_state WHERE id='monitor')` : sql`NULL`} AS "abuseSampleHeld",
       (SELECT json_build_object(
-        'failures', count(*) FILTER (WHERE outcome = ANY(${sql.param([...SCREEN.outageOutcomes])}::text[]))::int,
+        'failures', count(*) FILTER (WHERE outcome <> 'ok')::int,
         'ok', count(*) FILTER (WHERE outcome = 'ok')::int,
-        'workspaces', count(DISTINCT workspace_id) FILTER (WHERE outcome = ANY(${sql.param([...SCREEN.outageOutcomes])}::text[]) AND workspace_id IS NOT NULL)::int
+        'workspaces', count(DISTINCT workspace_id) FILTER (WHERE outcome <> 'ok' AND workspace_id IS NOT NULL)::int
       ) FROM content_screen_calls WHERE created_at >= now() - make_interval(mins => ${SCREEN.windowMinutes})) AS "screenCalls",
       coalesce((SELECT json_agg(json_build_object('id', id, 'key', key, 'value', CASE WHEN jsonb_typeof(value) = 'object' AND value ? 'divert' THEN value->'value' ELSE value END, 'scope', scope, 'expiresAt', to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')) ORDER BY version DESC, created_at DESC)
         FROM runtime_overrides WHERE ended_at IS NULL AND expires_at > now()), '[]'::json) AS "activeOverrides",
@@ -793,12 +793,15 @@ export async function healthTick(runtime: Pick<Runtime, 'db' | 'config'>, input:
     });
     // The support AI past its daily line: one card to the operators' Slack that UTC day (operator-alerts.ts), however
     // many ticks find it. Health lists the warning itself.
+    const muteRow = config.multiTenant ? sample.database?.activeOverrides?.find(o => o.key === 'alerts.mute' && !o.scope && Array.isArray(o.value)) : undefined;
+    const muted = new Set(muteRow ? (muteRow.value as unknown[]).filter((v): v is string => typeof v === 'string') : []);
+    const isMuted = (key: string, kind: string) => muted.size > 0 && (muted.has('*') || muted.has(key) || muted.has(kind));
     const spend = findings.find(f => f.kind === 'support-ai-cost');
-    if (spend && url) await run(1, tx => supportCostAlert(tx, spend.value, SUPPORT_AI.dailyLineUsd));
+    if (spend && url && !isMuted(spend.key, spend.kind)) await run(1, tx => supportCostAlert(tx, spend.value, SUPPORT_AI.dailyLineUsd));
     const known = new Map(held.map(a => [a.key, a]));
     if (ses.failure && !known.has('ses-unread:section')) log('warn', { code: 'SES_HEALTH_UNREADABLE', cause: ses.failure, ms: ses.ms, statements: ses.statements });
-    const critical = findings.filter(f => f.severity === 'critical');
-    const canClear = (a: Held) => wasPaged(a) && a.age - a.unseen >= TICK.longMinutes * 60;
+    const critical = findings.filter(f => f.severity === 'critical' && !isMuted(f.key, f.kind));
+    const canClear = (a: Held) => wasPaged(a) && a.age - a.unseen >= TICK.longMinutes * 60 && !isMuted(a.key, a.kind);
     // As before, an overflow card stands for all its keys and only counts as sent if Slack accepted it.
     const fit = <T extends { key: string }>(state: 'open' | 'cleared', alerts: T[], room: number, line: (alert: T) => string): HealthCard[] => {
       if (!room) return [];

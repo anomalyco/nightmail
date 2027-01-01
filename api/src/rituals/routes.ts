@@ -33,6 +33,7 @@ import { buildRecipe, closest, endpointCall, endpointPayloads, recipeGroups, rec
 import { perThousandUsd, RATES } from '../billing/rates.js';
 import type { RoutingInput } from '../mailbox/routing-match.js';
 import { registerEndpoints } from '../webhooks/endpoints.js';
+import { readControl } from '../operator/overrides.js';
 import { registerRitualVersion } from './version.js';
 
 export const RULE_TEST_AI_PER_MINUTE = 20;
@@ -472,6 +473,7 @@ export function registerRituals(app: App) {
     if (evaluateLive && q.scores !== undefined)
       throw new ApiError(422, 'INVALID_TEST', 'Supply either scores or evaluateDecisions, not both.');
     if (evaluateLive) actor(c, 'manage');
+    const stripHidden = !(c.env.config.multiTenant && await readControl(c.env, 'inbox.hidden_content', w) === 'off');
     let email: ReturnType<typeof projectEmail>,
       scores = q.scores,
       storedRecipients: Set<string> | null = null;
@@ -481,7 +483,7 @@ export function registerRituals(app: App) {
       if (!m) throw new ApiError(404, 'NOT_FOUND', 'Stored inbound message not found.');
       const files = await c.env.db.select().from(mailAttachments).where(and(eq(mailAttachments.workspaceId, w), eq(mailAttachments.messageId, m.id)));
       const v = m.verdicts as typeof m.verdicts & { ritualVerified?: boolean; ritualScores?: Record<string, number> };
-      email = projectEmail(m, files, v.ritualVerified === true);
+      email = projectEmail(m, files, v.ritualVerified === true, stripHidden);
       if (!evaluateLive) scores ??= v.ritualScores;
       storedRecipients = new Set((m.envelopeTo ?? []).map((a) => a.toLowerCase()));
     } else {
@@ -520,6 +522,7 @@ export function registerRituals(app: App) {
           contentId: a.contentId,
         })),
         false,
+        stripHidden,
       );
     }
     if (q.to) email.envelope.to = q.to;

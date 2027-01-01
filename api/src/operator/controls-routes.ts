@@ -5,7 +5,7 @@ import { ApiError, errors, notFound } from '../core/errors.js';
 import { json, response, security } from '../core/http.js';
 import type { App, Config, DbExecutor } from '../core/types.js';
 import { log } from '../log.js';
-import { CONTROLS, CONTROL_GROUPS, MAX_MINUTES, controlOf, defaultMinutesOf, defaultOf, divertFor, maxMinutesOf, parseControlValue, type Control, type ControlKey, type ControlValue } from './controls/index.js';
+import { CONTROLS, CONTROL_GROUPS, MAX_MINUTES, controlOf, defaultMinutesOf, defaultOf, maxMinutesOf, parseControlValue, type Control, type ControlKey, type ControlValue } from './controls/index.js';
 import { endRuntimeOverride, listRuntimeOverrides, loadRuntimeOverrides, overrideSeverity, parseDispatchPartitionKey, setRuntimeOverride, type AnyOverrideScope, type ControlInput, type RuntimeOverride } from './overrides.js';
 import { mutate, operatorActor } from './routes.js';
 
@@ -82,10 +82,9 @@ export async function applyControl(tx: DbExecutor, input: ControlInput, actor: s
 }
 
 function diverts(c: Control): string | null {
-  if (c.key === 'origin.divert') return 'The listed routes';
-  const d = c.divert ?? divertFor(c, c.default, true);
+  const d = c.divert;
   if (!d) return null;
-  const parts = [...(d.routes ?? []).map(r => r === 'sends' ? 'sending' : r === '*' ? 'all API traffic' : r), ...(d.dispatch ? ['delivery'] : [])];
+  const parts = [...new Set([...(d.routes ?? []).map(r => r === 'sends' ? 'sending' : r === '*' ? 'all API traffic' : r.replace(/^[A-Z]+ /, '')), ...(d.dispatch ? ['delivery'] : [])])];
   return parts.length ? parts.join(', ') : null;
 }
 

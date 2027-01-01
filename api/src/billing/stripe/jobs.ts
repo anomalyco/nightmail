@@ -1,8 +1,12 @@
 import { sql } from 'drizzle-orm';
 import { id } from '../../core/http.js';
 import { log } from '../../log.js';
+import { JobDeferred } from '../../core/jobs.js';
 import type { JobHandler, Runtime } from '../../core/types.js';
+import { controlRows, controlValue, loadRuntimeOverrides, readControl } from '../../operator/overrides.js';
 import { chargeSavedCard, insertAttempt, lockAccount, reconcileAttempt, reconcileRefund, stripeConfig, stripeErrorFields } from './client.js';
+
+const RECHARGE_HOLD_MS = 5 * 60_000;
 
 /** Hosted and configured: the minute sweep and the recharge job do nothing on an installation without Stripe keys. */
 const configured = (runtime: Runtime) => runtime.config.multiTenant && !!runtime.config.billing?.stripe;
@@ -25,6 +29,10 @@ const rechargeDue = sql`${rechargeAccountReady}
  */
 export const rechargeJob: JobHandler = async (runtime, _payload, job) => {
   if (!configured(runtime)) { log('warn', { code: 'BILLING_RECHARGE_SKIPPED', workspaceId: job.workspaceId, reason: 'stripe_not_configured' }); return; }
+  if (await readControl(runtime, 'billing.auto_recharge', job.workspaceId) === 'hold') {
+    log('info', { code: 'BILLING_RECHARGE_HELD', workspaceId: job.workspaceId });
+    throw new JobDeferred(new Date(Date.now() + RECHARGE_HOLD_MS).toISOString());
+  }
   const attemptId = await runtime.db.transaction(async tx => {
     if (!await lockAccount(tx, job.workspaceId, false)) return null;
     const [a] = (await tx.execute<{ enforce: boolean; eligible: boolean; below: boolean; capped: boolean; amount_uc: string }>(sql`SELECT
@@ -76,13 +84,18 @@ export async function reconcilePayments(runtime: Runtime, budgetMs = RECONCILE_B
  */
 export async function billingMinute(runtime: Runtime): Promise<void> {
   if (!configured(runtime)) return;
-  const swept = await runtime.db.execute<{ id: string }>(sql`WITH due AS (
-      SELECT a.workspace_id FROM billing_accounts a, billing_config c
-      WHERE c.singleton AND c.mode='enforce' AND ${rechargeDue} AND a.balance_uc+a.promo_uc < a.recharge_threshold_uc ORDER BY a.workspace_id LIMIT 50)
-    INSERT INTO jobs(id,type,workspace_id,payload) SELECT 'billing.recharge:'||workspace_id, 'billing.recharge', workspace_id, '{}' FROM due
-    ON CONFLICT (id) DO UPDATE SET status='pending', attempts=0, available_at=now(), lease_until=NULL, last_error=NULL WHERE jobs.status IN ('completed','failed')
-    RETURNING id`);
-  if (swept.rows.length) try { await runtime.wake?.(swept.rows.length); } catch { log('warn', { code: 'QUEUE_WAKE_FAILED', message: 'Recharge jobs are durable; the scheduler will run them.' }); }
+  await loadRuntimeOverrides(runtime);
+  const allHeld = controlValue(runtime, 'billing.auto_recharge') === 'hold'
+    && !controlRows(runtime, 'billing.auto_recharge').some(r => r.workspaceId && r.value === 'run');
+  if (!allHeld) {
+    const swept = await runtime.db.execute<{ id: string }>(sql`WITH due AS (
+        SELECT a.workspace_id FROM billing_accounts a, billing_config c
+        WHERE c.singleton AND c.mode='enforce' AND ${rechargeDue} AND a.balance_uc+a.promo_uc < a.recharge_threshold_uc ORDER BY a.workspace_id LIMIT 50)
+      INSERT INTO jobs(id,type,workspace_id,payload) SELECT 'billing.recharge:'||workspace_id, 'billing.recharge', workspace_id, '{}' FROM due
+      ON CONFLICT (id) DO UPDATE SET status='pending', attempts=0, available_at=now(), lease_until=NULL, last_error=NULL WHERE jobs.status IN ('completed','failed')
+      RETURNING id`);
+    if (swept.rows.length) try { await runtime.wake?.(swept.rows.length); } catch { log('warn', { code: 'QUEUE_WAKE_FAILED', message: 'Recharge jobs are durable; the scheduler will run them.' }); }
+  }
   const elected = await runtime.db.execute(sql`INSERT INTO job_schedule(workspace_id, next_wake_at) VALUES ('billing:reconcile', now()+interval '5 minutes')
     ON CONFLICT (workspace_id) DO UPDATE SET next_wake_at=excluded.next_wake_at WHERE job_schedule.next_wake_at<=now() RETURNING 1`);
   if (elected.rows.length) await reconcilePayments(runtime);

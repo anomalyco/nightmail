@@ -6,13 +6,13 @@ export const standingControls = [
     choices: [
       { value: 'on', label: 'On', effect: 'Standing moves automatically.' },
       { value: 'monitor_only', label: 'No full pauses', effect: 'Stops new full pauses. Warnings and restrictions still apply.' },
-      { value: 'freeze', label: 'Freeze', effect: 'No automatic escalation or new score cap. Recovery still happens.' },
+      { value: 'freeze', label: 'Freeze', effect: 'No automatic escalation or tighter score cap. Recovery still happens.' },
     ] }),
   choice({ key: 'standing.screen_rejections', group: 'standing', label: 'Classifier refusals count', scope: 'workspace',
     description: 'Whether mail the classifier refused lowers standing.', default: 'on',
     choices: [on('Refusals count toward standing.'), off('Ignores classifier refusals, including recent ones.')] }),
   choice({ key: 'campaigns.auto_pause', group: 'standing', label: 'Campaign auto-pause', scope: 'workspace',
-    description: 'Pauses a campaign on high bounces or complaints.', default: 'on',
+    description: 'Pauses a campaign on high bounces, complaints, a failed list probe or blocklist replies.', default: 'on',
     choices: [on('Pauses unhealthy campaigns.'), logOnly('Logs what it would pause and keeps sending.')] }),
   choice({ key: 'campaigns.feedback_hold', group: 'standing', label: 'Campaign feedback-lag hold', scope: 'workspace',
     description: 'Holds campaigns while delivery reports are behind.', default: 'on',
@@ -22,5 +22,5 @@ export const standingControls = [
     choices: [on('Refuses bulk sending without DMARC.'), off('Lets sending through without it.')] }),
   choice({ key: 'send.ramp', group: 'standing', label: 'Marketing ramp', scope: 'workspace',
     description: 'Hourly pacing for a new sender’s marketing mail.', default: 'on', divert: SENDS,
-    choices: [on('Paces marketing mail.'), off('Skips ramp pacing.')] }),
+    choices: [on('Paces marketing mail.'), off('Skips ramp pacing. Other limits still apply.')] }),
 ];

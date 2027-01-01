@@ -348,9 +348,10 @@ export function limitRequest(o: { phase: ScoreState['phase'] | null; step: Step 
  * The limit admission enforces from the standing (before an operator override or a resume's restore); null is none.
  * `band` is the stored band, `acceptedDay` what SES accepted in the last 24 hours (what a freeze keeps).
  */
-export function dailyLimit(o: { phase: ScoreState['phase']; score: number | null; band: number | null; step: Step; strikeCapped: boolean; acceptedDay: number }) {
+export function dailyLimit(o: { phase: ScoreState['phase']; score: number | null; band: number | null; step: Step; strikeCapped: boolean; acceptedDay: number; freezeScore?: boolean }) {
   if (o.phase !== 'graded' || o.score === null) return { band: EVALUATION.limit as number | null, limit: EVALUATION.limit as number | null };
   let band = bandLimit(o.score, o.band);
+  if (o.freezeScore && rank(band) < rank(o.band)) band = o.band;
   // From warn up, and for as long as a strike halves it, the limit is frozen: no rises, and no limit becomes the last
   // 24 hours' accepted volume. The stored band is the reference, so the halving cannot drift between runs.
   if (stepRank(o.step) >= stepRank('warn') || o.strikeCapped) band = tighter(band, o.band ?? Math.max(FREEZE_FLOOR, o.acceptedDay));

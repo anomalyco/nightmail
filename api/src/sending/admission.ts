@@ -15,6 +15,7 @@ import type { SendScope } from './scope.js';
 import { productName } from '../brand.js';
 import { builtinPolicy, builtinRefusal } from '../domains/builtin-domain.js';
 import { RAMP } from '../standing-model.js';
+import { controlRows, controlValue } from '../operator/overrides.js';
 
 /**
  * Send admission: one decision for every kind of send, made by send_admission (migration 323) in the statement or
@@ -94,9 +95,45 @@ export type AdmissionRequest = {
   /** Replaces the installation's built-in policy for this one decision: only a reply builtinReplyException allowed. */
   builtin?: ReturnType<typeof builtinPolicy>;
 };
+/** Evaluates a cached workspace-scoped on/off control against a SQL workspace expression without querying the DB.
+ *  Returns a boolean when every workspace resolves the same way, or a SQL boolean expression otherwise. */
+function controlOffSql(runtime: Runtime, key: 'send.dmarc_gate' | 'send.ramp', workspaceId: SQL): SQL | boolean {
+  const rows = controlRows(runtime, key).filter(r => !r.source);
+  if (!rows.length) return false;
+  let globalOff = false, seenGlobal = false;
+  const byWorkspace = new Map<string, boolean>();
+  // controlRows keeps loadRuntimeOverrides' newest-first order, matching matchOverride's tie-break.
+  for (const r of rows) {
+    if (r.workspaceId) { if (!byWorkspace.has(r.workspaceId)) byWorkspace.set(r.workspaceId, r.value === 'off'); }
+    else if (!seenGlobal) { seenGlobal = true; globalOff = r.value === 'off'; }
+  }
+  const exceptions = [...byWorkspace.entries()].filter(([, off]) => off !== globalOff).map(([wid]) => wid);
+  if (!exceptions.length) return globalOff;
+  const inList = sql`${workspaceId} = ANY(${sql.param(exceptions)}::text[])`;
+  return globalOff ? sql`NOT (${inList})` : inList;
+}
 /** The send_admission(...) call. `actor` is a jsonb {id, domains, sender}; `assets` the attachment IDs the sender may use. */
 export async function admission(runtime: Runtime, workspaceId: SQL | string, actor: SQL, request: AdmissionRequest, extra?: SQL, assets: SQL = sql`'[]'::jsonb`) {
-  const req = sql`${JSON.stringify({ ...await policy(runtime), ...request, locks: typeof request.locks === 'string' ? request.locks : 'held' })}::jsonb${extra ? sql` || ${extra}` : sql``}`;
+  const body = { ...await policy(runtime), ...request, locks: typeof request.locks === 'string' ? request.locks : 'held' };
+  let patch: SQL = sql``;
+  // Cache-only reads: callers may hold a transaction, and with no control active the SQL and JSON stay unchanged.
+  if (runtime.config.multiTenant) {
+    if (body.requireDmarc) {
+      const off = typeof workspaceId === 'string'
+        ? controlValue(runtime, 'send.dmarc_gate', workspaceId) === 'off'
+        : controlOffSql(runtime, 'send.dmarc_gate', workspaceId);
+      if (off === true) body.requireDmarc = false;
+      else if (off !== false) patch = sql`${patch} || CASE WHEN ${off} THEN '{"requireDmarc":false}'::jsonb ELSE '{}'::jsonb END`;
+    }
+    if (body.ramp) {
+      const off = typeof workspaceId === 'string'
+        ? controlValue(runtime, 'send.ramp', workspaceId) === 'off'
+        : controlOffSql(runtime, 'send.ramp', workspaceId);
+      if (off === true) delete body.ramp;
+      else if (off !== false) patch = sql`${patch} || CASE WHEN ${off} THEN '{"ramp":null}'::jsonb ELSE '{}'::jsonb END`;
+    }
+  }
+  const req = sql`${JSON.stringify(body)}::jsonb${extra ? sql` || ${extra}` : sql``}${patch}`;
   return sql`send_admission(${workspaceId}, ${actor}, ${req}, ${assets})`;
 }
 // `sender`: the child sender the send goes through (senders/gate.ts sendThrough); none for the root. It is the only thing a

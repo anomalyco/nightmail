@@ -53,7 +53,7 @@ function hides(style:string){
   const fg=color('color');return !!fg && (fg===(color('background-color')??color('background')) || fg==='#ffffff');
 }
 /** HTML is parsed locally and never rendered, visited, or treated as instructions. */
-export function visibleMail(text: string | null, html: string | null, extract = '') {
+export function visibleMail(text: string | null, html: string | null, extract = '', stripHidden = true) {
   let hiddenContent = false;
   const strip=(s:string)=>{const out=displayText(s);if(out!==s)hiddenContent=true;return out;};
   const links: { text: string; href: string; mismatch: boolean }[] = [];
@@ -63,15 +63,19 @@ export function visibleMail(text: string | null, html: string | null, extract = 
     // not) shows Outlook other markup than this reads: flagged, never read as text.
     if (!('tagName' in n)) { if ('data' in n && /^\[if\b/i.test(n.data.trim())) hiddenContent = true; return ''; }
     const attr = (k: string) => n.attrs.find((a) => a.name === k)?.value;
+    // A frame shows another document (or its srcdoc), and a client that plays or embeds the element shows none of its fallback text.
+    if (['script', 'style', 'template', 'noscript', 'head', 'title', 'svg', 'math', 'iframe', 'noembed', 'noframes', 'object', 'applet', 'canvas', 'audio', 'video'].includes(n.tagName)) {
+      hiddenContent = true;
+      return '';
+    }
     if (
-      // A frame shows another document (or its srcdoc), and a client that plays or embeds the element shows none of its fallback text.
-      ['script', 'style', 'template', 'noscript', 'head', 'title', 'svg', 'math', 'iframe', 'noembed', 'noframes', 'object', 'applet', 'canvas', 'audio', 'video'].includes(n.tagName) || (n.tagName==='details' && attr('open')===undefined) || (hasStylesheet && (attr('class')!==undefined || attr('id')!==undefined)) ||
+      (n.tagName==='details' && attr('open')===undefined) || (hasStylesheet && (attr('class')!==undefined || attr('id')!==undefined)) ||
       attr('hidden') !== undefined ||
       attr('aria-hidden') === 'true' ||
       hides(attr('style')??'')
     ) {
       hiddenContent = true;
-      return '';
+      if (stripHidden) return '';
     }
     const s = n.childNodes.map(walk).join('');
     if (n.tagName === 'a' && links.length < 20 && extract.includes('links')) {
@@ -91,8 +95,10 @@ export function visibleMail(text: string | null, html: string | null, extract = 
   // No CSS engine: when a stylesheet exists, conservatively omit class/id-styled subtrees
   // rather than trusting text whose visibility depends on the cascade. Never fetch CSS.
   const hasStylesheet=!!html && /<(?:style|link)\b/i.test(html);if(hasStylesheet)hiddenContent=true;
-  const visible = fragment ? fragment.childNodes.map(walk).join('') : strip(text ?? '');
+  const walked = fragment ? fragment.childNodes.map(walk).join('') : null;
   if (html && !fragment) hiddenContent = true;
+  if (!stripHidden && text != null && displayText(text) !== text) hiddenContent = true;
+  const visible = stripHidden ? (walked ?? strip(text ?? '')) : (text?.trim() ? text : html ? htmlToPlain(html) : (text ?? ''));
   const PLAIN_URL = /\bhttps?:\/\/[^\s<>"'`]+/gi;
   if (extract.includes('links') && links.length < 20) {
     const seen = new Set(links.map(l => l.href));

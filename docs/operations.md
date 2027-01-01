@@ -372,8 +372,32 @@ operators' Slack gets one card that UTC day; the alert clears when the day ends.
 2. `SELECT conversation_id,agent,sum(turns),sum(cost_usd) FROM support_ai_usage WHERE at>=date_trunc('day',now(),'UTC') GROUP BY 1,2 ORDER BY 4 DESC LIMIT 10;`
 3. One conversation or many: one is a long chat or a loop (its transcript in Support); many is traffic.
 
-## Own MX
+### screen-unavailable
+The content classifier answered none of its requests in the last two minutes: at least five failures of any kind across two or more workspaces, or a classifier setting is invalid. Mail waits unscreened until it answers again.
 
+**An agent checks first**
+1. `SELECT outcome,count(*),count(DISTINCT workspace_id) FROM content_screen_calls WHERE created_at>now()-interval '15 minutes' GROUP BY 1 ORDER BY 2 DESC;` 401 or 403 is a revoked key, 429 a rate limit, 5xx or `timeout` an outage.
+2. How much mail waits: `SELECT count(*),min(created_at) FROM sending_emails WHERE NOT screened AND status IN ('queued','scheduled');`
+
+A person decides whether to wait or to let mail through with the `screen.on_outage` or `screen.classifier` [runtime control](#runtime-controls).
+
+### runtime-override
+A [runtime control](#runtime-controls) is changed from its default. Critical when the change turns off screening or holds all delivery. It clears when the last change expires or is reset.
+
+## Runtime controls
+Staff change checks, limits and traffic without a deploy, for everyone or one workspace, under Operator → Controls (`/operator?view=controls`), through `/v1/operator/controls`, or with the CLI when sign-in is down:
+
+```sh
+node --import tsx scripts/override.ts controls
+node --import tsx scripts/override.ts apply content.image_ratio log --workspace ws_… --for 6h --reason "…"
+node --import tsx scripts/override.ts clear content.image_ratio --workspace ws_…
+```
+
+Every change expires on its own (30 days at most) and is audited. Changes take effect within about 15 seconds. A workspace's setting wins over the one for everyone. `log` choices record what they would have stopped as `CONTROL_PASSED`. The catalog is `api/src/operator/controls/`.
+
+Controls the Rust server does not implement move the affected requests or queued mail to the Worker while they are changed, so the Rust server must run a release that knows this before they are relied on.
+
+## Own MX
 Our own inbound mail server runs on two hosts, slot A and slot B, behind one load balancer (`mx-infra/`). Each writes an
 `MX_HOST` record every 30 seconds with exact counts by minute; AWS forwards those, and its own view of the targets, to
 `POST /v1/events/mx` through the topic `NIGHTMAIL_MX_HEALTH_TOPIC` names (empty: off, and none of these alerts exist).
