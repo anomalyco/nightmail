@@ -20,6 +20,8 @@ pub fn decode_identity(bytes: [u8]) -> Identity {
         byo: j_bool(c, "byo"),
         flows_on: j_bool(c, "flows"),
         senders_on: j_bool(c, "senders"),
+        hosted_starting: j_str(c, "hostedSetup") == "starting",
+        focus_unset: j_has_key(c, "focus") && (j_obj(c, "focus") is .None),
     }
     if j_obj(c, "connection") is .Some(conn) {
         me.has_connection = true
@@ -28,11 +30,10 @@ pub fn decode_identity(bytes: [u8]) -> Identity {
         me.conn_state = j_str(conn, "state")
         me.sent_any = j_bool(conn, "sent")
         me.received_any = j_bool(conn, "received")
-        let bd = j_str(conn, "builtinDomain")
-        if !bd.is_empty() {
-            me.builtin_domain = bd
-        } else if j_obj(conn, "builtinDomain") is .Some(bdo) {
+        if j_obj(conn, "builtinDomain") is .Some(bdo) {
             me.builtin_domain = j_str(bdo, "name")
+            me.builtin_id = j_str(bdo, "id")
+            me.builtin_sending = j_str(bdo, "sending")
         }
         if j_obj(conn, "sendingLimit") is .Some(lim) {
             me.limit_cap = j_opt_u64(lim, "cap")

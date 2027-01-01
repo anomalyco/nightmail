@@ -34,6 +34,10 @@ pub struct Identity {
     pub conn_region: str = ""
     pub conn_state: str = ""
     pub builtin_domain: str = ""
+    pub builtin_id: str = ""
+    pub builtin_sending: str = ""
+    pub hosted_starting: bool = false
+    pub focus_unset: bool = false
     pub domains_total: u64 = 0u64
     pub domains_verified: u64 = 0u64
     pub sent_any: bool = false

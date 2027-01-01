@@ -557,6 +557,8 @@ async function main() {
     const dana = fx.sessions.dana.cookie;
     const ona = fx.sessions.ona?.cookie;
     const pia = fx.sessions.pia?.cookie;
+    // Her onboarding was skipped: an empty focus is how that is remembered.
+    await fx.db.query("UPDATE workspaces SET focus='{}' WHERE id='ws_skipped'");
 
     let routes = [
       { name: 'Overview', path: '/overview', compare: true, overlays: true, phone: true, dark: true },

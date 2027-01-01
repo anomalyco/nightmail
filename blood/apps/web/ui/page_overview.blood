@@ -349,7 +349,7 @@ priv fn draw_first_run(s: State, mut v: web.View<Msg>) {
                 if has_sent { ic(mut v, "check", "xs") } else { v.text("2") }
             }
             v.div(class: "cell-stack") { v =>
-                v.span(class: "fw-med") { v => v.text("Send a test email") }
+                v.span(class: "fw-med") { v => v.text("Send your first email") }
                 v.span(class: "cell-sub") { v => v.text(if has_sent { "Done" } else { "Check delivery" }) }
             }
         }

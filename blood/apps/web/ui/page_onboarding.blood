@@ -3,12 +3,116 @@
 /// `Skip` sits in the top bar.
 namespace nm.ui
 
+/// A workspace with nothing set up yet: its owner or admin is shown onboarding once, on the way to Overview.
+/// Sign-up starts Hosted mail itself, so having a connection doesn't mean onboarding was seen. Leaving it saves the
+/// workspace's focus (empty when skipped), which is what remembers it across visits.
+pub fn onb_due(s: State) -> bool {
+    let me = s.me
+    if s.onb_skipped || !me.multi_tenant || !me.can_admin() || !s.qa.inv_id.is_empty() { return false }
+    if !me.has_connection { return !is_solo_route(s.route) }
+    (s.route is .Overview) && me.conn_kind == "shared" && me.conn_state == "ready" && me.focus_unset
+        && me.domains_total == 0u64 && !me.sent_any && !me.received_any
+}
+
+/// Opens onboarding in place of the current page, keeping a landing link's `focus`.
+pub fn onb_enter(mut s: State, mut c: web.Cmds<Msg>) {
+    let (_p, qs) = split_path_query(s.raw_url)
+    let f = web.query(qs, "focus") ?? ""
+    s.qa.boot_fetched = true
+    c.navigate(if f.is_empty() { "/onboarding" } else { "/onboarding?focus=${url_encode(f)}" }, replace: true)
+}
+
+pub fn onb_leave(mut s: State, url: str, mut c: web.Cmds<Msg>) {
+    onb_seen(mut s, mut c)
+    c.navigate(url, replace: true)
+}
+
+pub fn onb_seen(mut s: State, mut c: web.Cmds<Msg>) {
+    s.onb_skipped = true
+    s.onb_wait = false
+    if s.me.multi_tenant && s.me.can_admin() && s.me.focus_unset {
+        s.me.focus_unset = false
+        let f = s.onb_focus.clone()
+        let known = f == "marketing" || f == "newsletter" || f == "developer" || f == "agents" || f == "personal"
+        api_patch_json(mut s, mut c, "/v1/settings/workspace", if known { "{\"focus\":[\"${f}\"]}" } else { "{\"focus\":[]}" }, .OnbSeen)
+    }
+}
+
+/// The domain the first email goes from, as (id, name): one of the workspace's own that sends, else its built-in
+/// one while that sends. Empty when there is none.
+pub fn onb_sender(s: State) -> (str, str) {
+    for i in 0..s.domains.len() {
+        if !s.domains[i].built_in && s.domains[i].ready { return (s.domains[i].id.clone(), s.domains[i].name.clone()) }
+    }
+    if s.me.builtin_sending == "ready" || s.me.builtin_sending == "pending" { return (s.me.builtin_id.clone(), s.me.builtin_domain.clone()) }
+    ("", "")
+}
+
+/// Hosted mail or the built-in domain is still being set up.
+pub fn onb_setting_up(s: State) -> bool {
+    if s.onb_ticks >= 60u64 || (!s.onb_err.is_empty() && !s.me.has_connection) { return false }
+    if s.me.hosted_starting || s.me.builtin_sending == "pending" { return true }
+    if s.me.builtin_sending == "ready" && s.me.builtin_id.is_empty() { return true }
+    s.me.multi_tenant && s.me.can_admin() && !s.me.has_connection
+}
+
+pub fn onb_loading(s: State) -> bool {
+    if !(s.me_st is .Ready) { return true }
+    let (_id, name) = onb_sender(s)
+    name.is_empty() && (onb_setting_up(s) || s.domains_st is .Loading || s.domains_st is .Idle)
+}
+
+pub fn onb_mail_pending(st: str) -> bool {
+    st == "queued" || st == "attempting" || st == "accepted" || st == "sent" || st == "deferred" || st == "delayed"
+}
+
+pub fn onb_polls(s: State) -> bool {
+    if !(s.route is .Onboarding) || !(s.me_st is .Ready) || s.signed_out { return false }
+    if onb_mail_pending(s.onb_status) { return s.onb_ticks < 80u64 }
+    s.onb_wait || onb_setting_up(s)
+}
+
+pub fn onb_tick(mut s: State, mut c: web.Cmds<Msg>) {
+    s.onb_ticks += 1u64
+    if onb_mail_pending(s.onb_status) {
+        let id = s.onb_sent_id.clone()
+        api_get(mut s, mut c, "/v1/emails/${url_encode(id)}", .OnbMail)
+        c.skip_draw()
+        return
+    }
+    if s.onb_wait {
+        s.onb_waited += 1u64
+        onb_try_send(mut s, mut c)
+        if !s.onb_wait { return }
+    }
+    api_get(mut s, mut c, "/v1/me", .Me)
+    if s.onb_ticks < 60u64 { c.skip_draw() }
+}
+
+/// Sends the first email once its domain sends. Pressed early, it waits up to 25 s and then goes to the API, which
+/// holds it until setup ends or says why not.
+pub fn onb_try_send(mut s: State, mut c: web.Cmds<Msg>) {
+    let (id, name) = onb_sender(s)
+    let late = s.onb_waited >= 25u64
+    let own = id != s.me.builtin_id
+    if !id.is_empty() && (own || late || s.me.builtin_sending == "ready") {
+        s.onb_wait = false
+        s.onb_busy = true
+        s.onb_err = ""
+        let req = web.Request.post("/v1/domains/${url_encode(id)}/test-send", .Json("{}")).with_header("Idempotency-Key", next_idem(mut s))
+        send_req(mut s, mut c, move req, .SendTestEmail)
+        return
+    }
+    if late || (name.is_empty() && !onb_loading(s)) {
+        s.onb_wait = false
+        s.onb_err = "Your sending address isn’t ready yet. Try again in a moment."
+        return
+    }
+    s.onb_wait = true
+    s.onb_err = ""
+}
+
 pub fn draw_onboarding(s: State, mut v: web.View<Msg>) {
-    let dom = if !s.me.builtin_domain.is_empty() {
-        s.me.builtin_domain.clone()
-    } else if !s.domains.is_empty() {
-        s.domains[0].name.clone()
-    } else { "" }
     let origin = if s.me.origin.is_empty() { "https://nightmail.dev" } else { s.me.origin.clone() }
 
     v.div(class: "solo-shell") { v =>
@@ -37,40 +141,62 @@ pub fn draw_onboarding(s: State, mut v: web.View<Msg>) {
                 }
 
                 if s.onb_step == 0u8 {
+                    let (_sid, dom) = onb_sender(s)
+                    let loading = onb_loading(s)
+                    let no_addr = (s.me_st is .Ready) && s.me.email.is_empty()
+                    let none = !loading && (dom.is_empty() || no_addr)
                     v.div(class: "stack stack--sm") { v =>
                         v.h1(class: "solo-title") { v => v.text("Send your first email") }
                         v.p(class: "muted") { v =>
-                            if dom.is_empty() {
+                            if loading {
                                 v.text("Preparing your sending address…")
+                            } else if no_addr {
+                                v.text("Connect your agent or create an API key to send.")
+                            } else if dom.is_empty() {
+                                v.text(if s.onb_err.is_empty() { "Add a domain of your own to start sending." } else { "Your sending address isn’t ready." })
                             } else {
-                                v.text("Sends from ")
+                                v.text("From ")
                                 v.code { v => v.text("hello@${dom}") }
-                                v.text(" so you can verify delivery right away.")
                             }
                         }
                     }
                     v.div(class: "stack stack--md") { v =>
-                        let to_val = if s.onb_to.is_empty() { s.me.email.clone() } else { s.onb_to.clone() }
-                        field_input(mut v, "onb-to", "To", to_val, "you@example.com", .Email, "") { move x => .OnbTo(move x) }
+                        if !none {
+                            v.div(class: "ui-field") { v =>
+                                v.span(class: "ui-field__label") { v => v.text("To") }
+                                v.div(class: "onb-to") { v => private_addr(mut v, s.me.email, s.privacy) }
+                            }
+                        }
                         if !s.onb_err.is_empty() {
                             v.p(class: "ui-field__error", role: "alert") { v => v.text(s.onb_err) }
                         }
                         v.div(class: "cluster") { v =>
-                            btn(mut v, "onb-send", if s.onb_busy { "Sending…" } else { "Send test email" },
-                                .OnbSendTest, "ui-btn--primary ui-btn--lg", s.onb_busy || dom.is_empty())
+                            if !none {
+                                let busy = s.onb_busy || s.onb_wait
+                                btn(mut v, "onb-send", if busy { "Sending…" } else { "Send email" },
+                                    .OnbSendTest, "ui-btn--primary ui-btn--lg", busy || !(s.me_st is .Ready))
+                            } else if !no_addr && s.me.can_admin() && (s.me.has_connection || !s.me.multi_tenant) {
+                                btn(mut v, "onb-dom", "Add domain", .OnbLeave("/domains?add"), "ui-btn--primary ui-btn--lg")
+                            }
                             btn(mut v, "onb-next0", "Continue without sending", .OnbStep(1u8), "ui-btn--ghost")
                         }
                     }
                 } else if s.onb_step == 1u8 {
                     v.div(class: "stack stack--sm") { v =>
                         v.h1(class: "solo-title") { v => v.text("Connect your agent") }
-                        v.p(class: "muted") { v =>
-                            if !s.onb_sent_id.is_empty() {
-                                v.text("Test email queued. Next, give your agent the MCP URL or create an API key.")
-                            } else {
-                                v.text("Point your coding agent at Nightmail's MCP server, or create an API key.")
+                        if !s.onb_sent_id.is_empty() {
+                            v.div(class: "cluster cluster--xs onb-status", role: "status") { v =>
+                                status_badge(mut v, if onb_mail_pending(s.onb_status) { "queued" } else { s.onb_status })
+                                if s.onb_status == "delivered" {
+                                    v.span(class: "muted") { v => v.text("Check your inbox.") }
+                                } else if onb_mail_pending(s.onb_status) {
+                                    v.span(class: "muted") { v => v.text("On its way to your inbox.") }
+                                } else {
+                                    btn(mut v, "onb-log", "View in Logs", .OnbLeave("/logs/${url_encode(s.onb_sent_id)}"), "ui-btn--ghost ui-btn--sm")
+                                }
                             }
                         }
+                        v.p(class: "muted") { v => v.text("Point your coding agent at Nightmail's MCP server, or create an API key.") }
                     }
                     v.div(class: "stack stack--md") { v =>
                         v.div(class: "ui-field") { v =>
