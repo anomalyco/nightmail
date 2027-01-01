@@ -13,14 +13,20 @@ runs:
         ./node_modules/.bin/playwright-core install --no-shell chromium
         chrome=$(node -p "require('playwright-core').chromium.executablePath()")
         echo "CLS_CHROME=$chrome" >> "$GITHUB_ENV"
-    # Vite embeds the full checkout's build identity. No prefix fallback or sharing with privileged deploy builds.
+    # Exact-SHA build cache. No prefix fallback or sharing with privileged deploy builds.
     - id: dist
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: app/dist
-        key: cls-dist-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+        key: cls-dist-v3-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+    - if: steps.dist.outputs.cache-hit != 'true'
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          ~/.cache/nightmail-blood/0.0.28
+          ~/.cache/blood
+        key: blood-0.0.28-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('blood/apps/web/package.lock') }}
     - if: steps.dist.outputs.cache-hit != 'true'
       shell: bash
-      working-directory: app
-      # Built for the fixture's address, so the reference pages are painted for it (app/site-pages.ts, scripts/cls.mjs).
-      run: VITE_PUBLIC_URL=http://127.0.0.1:47173 ./node_modules/.bin/vite build
+      # Built for the fixture's address, matching the deployed blood-web output in app/dist.
+      run: VITE_PUBLIC_URL=http://127.0.0.1:47173 CLEAN_TARGET=1 bash blood/apps/web/build.sh app/dist

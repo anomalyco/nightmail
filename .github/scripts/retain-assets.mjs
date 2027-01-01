@@ -15,7 +15,8 @@ const origins = { 'https://nightmail.dev': ['https://nightmail.dev', 'https://ba
 assert(origins, `Unknown origin ${process.argv[2]}`);
 let origin;
 const dist = 'app/dist', assets = join(dist, 'assets'), manifest = 'asset-history.json';
-const hashed = /^[\w.~\-]+-[\w-]{8}\.[a-zA-Z0-9]+$/;
+// Match both Vite (-<8>) and blood-web (.<12 hex>) hashed assets so open tabs survive cutover and deploys.
+const hashed = /^[\w.~\-]+(?:-[\w-]{8}|\.[0-9a-f]{12})\.[a-zA-Z0-9]+$/;
 const maxSize = 25 * 1024 * 1024, maxFiles = 20_000;
 const retryDelaysMs = [1_000, 3_000];
 const current = (await readdir(assets)).filter(name => hashed.test(name)).sort();

@@ -12,13 +12,12 @@ runs:
     - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ~/.bun/install/cache
-        key: release-bun-1.3.14-${{ github.ref_name }}-${{ runner.arch }}-${{ hashFiles('api/bun.lock', 'app/bun.lock', 'sdk/bun.lock') }}
+        key: release-bun-1.3.14-${{ github.ref_name }}-${{ runner.arch }}-${{ hashFiles('api/bun.lock', 'sdk/bun.lock') }}
     - shell: bash
       run: |
         (cd sdk && bun install --frozen-lockfile && bun run build) & sdk=$!
         (cd api && bun install --frozen-lockfile) & api=$!
-        (cd app && bun install --frozen-lockfile)
-        (cd app && bun run build)
+        CLEAN_TARGET=1 bash blood/apps/web/build.sh app/dist
         wait "$api"
         wait "$sdk"
         node .github/scripts/retain-assets.mjs "$VITE_PUBLIC_URL"

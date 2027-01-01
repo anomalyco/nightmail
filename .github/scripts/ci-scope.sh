@@ -48,7 +48,7 @@ while IFS= read -r -d '' path; do
     api/README.md|docs/mcp-coverage.md) acceptance=true ;;
     *.md) continue ;;
     api/*) api=true; acceptance=true ;;
-    app/*) dashboard=true ;;
+    app/*|blood/apps/web/*|blood/tools/ui-audit/*) dashboard=true ;;
     sdk/*|mcp/*) sdk=true; acceptance=true ;;
     support/*) support=true ;;
     gateway/*) gateway=true ;;
