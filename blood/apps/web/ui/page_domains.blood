@@ -317,7 +317,7 @@ pub fn draw_domain_detail(s: State, id: str, mut v: web.View<Msg>) {
                         v.code { v => v.text(d.mail_from) }
                         status_badge(mut v, if d.mail_from_status.is_empty() { "pending" } else { d.mail_from_status })
                     }
-                    v.div { v => btn(mut v, "mf-rm", "Remove MAIL FROM", .RemoveMailFrom(did.clone()), "ui-btn--sm") }
+                    v.div { v => btn(mut v, "mf-rm", "Remove MAIL FROM", .OpenModal(.ConfirmDelete("mail-from", did.clone(), d.name.clone())), "ui-btn--sm") }
                 } else {
                     v.p(class: "muted") { v => v.text("Align SPF with your own bounce subdomain.") }
                     v.div(class: "cluster cluster--nowrap") { v =>
@@ -340,7 +340,7 @@ pub fn draw_domain_detail(s: State, id: str, mut v: web.View<Msg>) {
                             status_badge(mut v, if ib_status.is_empty() { "off" } else { ib_status })
                         }
                     } else {
-                        switch_btn(mut v, "recv-sw", "Enable receiving", ib_on, .ToggleReceiving(did.clone(), !ib_on))
+                        switch_btn(mut v, "recv-sw", "Enable receiving", ib_on, if ib_on { .OpenModal(.ConfirmDelete("recv-off", did.clone(), d.name.clone())) } else { .ToggleReceiving(did.clone(), true) })
                     }
                 }
                 v.p(class: "muted") { v =>
@@ -366,7 +366,7 @@ pub fn draw_domain_detail(s: State, id: str, mut v: web.View<Msg>) {
                                 v.div(class: "cluster cluster--xs") { v =>
                                     status_badge(mut v, h.status)
                                     badge(mut v, h.catch_all)
-                                    btn(mut v, "rh-${hid}", "Remove", .RemoveReceivingHost(did.clone(), hid.clone()), "ui-btn--ghost ui-btn--sm")
+                                    btn(mut v, "rh-${hid}", "Remove", .OpenModal(.ConfirmDelete("recv-host", "${did}:${hid}", h.name.clone())), "ui-btn--ghost ui-btn--sm")
                                 }
                             }
                         }

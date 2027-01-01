@@ -15,8 +15,11 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
 };
 
-/** Adds 'wasm-unsafe-eval' to script-src for HTML shells hosting a blood-web WASM island (never API or static pages). */
+/** Adds 'wasm-unsafe-eval' to script-src for HTML shells hosting a blood-web WASM island (never API or static pages).
+ * Browsers enforce every comma-joined policy, and Workers Assets can answer `/` with two joined (the build's WASM policy
+ * and its default one), so each gets it and repeats collapse into one. */
 export function withWasmCsp(csp: string): string {
-  if (csp.includes("'wasm-unsafe-eval'")) return csp;
-  return csp.replace(/(\bscript-src\s+[^;]+)/, "$1 'wasm-unsafe-eval'");
+  const policies = csp.split(',').map(policy => policy.trim()).filter(Boolean)
+    .map(policy => policy.includes("'wasm-unsafe-eval'") ? policy : policy.replace(/(\bscript-src\s+[^;]+)/, "$1 'wasm-unsafe-eval'"));
+  return [...new Set(policies)].join(', ');
 }

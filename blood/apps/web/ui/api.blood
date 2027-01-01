@@ -351,10 +351,14 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
                 api_get(mut s, mut c, "/v1/activity?limit=50", .Activity)
             } else if sec == "sending" {
                 if s.w3.conn_st is .Idle || s.w3.conn_st is .Failed { s.w3.conn_st = .Loading }
-                if s.w3.regions_st is .Idle || s.w3.regions_st is .Failed { s.w3.regions_st = .Loading }
                 api_get(mut s, mut c, "/v1/connection", .W3(.ConnectionGet))
-                api_get(mut s, mut c, "/v1/regions", .W3(.Regions))
+                if s.me.multi_tenant { s.w3.regions_st = .Ready }
+                else {
+                    if s.w3.regions_st is .Idle || s.w3.regions_st is .Failed { s.w3.regions_st = .Loading }
+                    api_get(mut s, mut c, "/v1/regions", .W3(.Regions))
+                }
             } else if sec == "billing" {
+                take_checkout_return(mut s, mut c)
                 s.billing_st = .Loading
                 api_get(mut s, mut c, "/v1/billing", .Billing)
                 api_get(mut s, mut c, "/v1/billing/ledger?limit=20", .W3(.Ledger))

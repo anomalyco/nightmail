@@ -48,7 +48,7 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
             if s.route is .Home && !s.me.multi_tenant {
                 c.navigate("/overview", replace: true)
                 return
-            } else if s.me.multi_tenant && !s.me.has_connection && !s.onb_skipped && !is_solo_route(s.route) {
+            } else if s.me.multi_tenant && s.me.can_admin() && !s.me.has_connection && !s.onb_skipped && !is_solo_route(s.route) {
                 start_onboarding_conn(mut s, mut c)
                 c.navigate("/onboarding", replace: true)
                 return
@@ -517,9 +517,9 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
         .Billing => {
             s.billing = decode_billing(body); s.billing_st = .Ready
             s.w3.ar_enabled = s.billing.auto_enabled
-            s.w3.ar_threshold = "${s.billing.auto_threshold_cents / 100u64}"
-            s.w3.ar_amount = "${s.billing.auto_amount_cents / 100u64}"
-            s.w3.ar_cap = "${s.billing.auto_cap_cents / 100u64}"
+            s.w3.ar_threshold = dollars_input(s.billing.auto_threshold_cents)
+            s.w3.ar_amount = dollars_input(s.billing.auto_amount_cents)
+            s.w3.ar_cap = dollars_input(s.billing.auto_cap_cents)
         },
         .Activity => { s.activity = decode_activity(body) },
         .OpWorkspaces => { s.op_workspaces = decode_op_workspaces(body); s.op_st = .Ready },

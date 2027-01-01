@@ -38,10 +38,13 @@ for (const route of unique) {
 }
 // The homepage and the dashboard still come from assets (React's #root or blood-web's island/public shell).
 const isAppHtml = (html: string) => html.includes('<div id="root"') || html.includes('data-bw-island="nightmail"') || html.includes('class="pub-shell"');
-for (const path of ['/', '/overview', '/logs', '/settings']) {
+for (const path of ['/', '/overview', '/logs', '/settings', '/logs/premerge']) {
   const response = await fetch(origin + path, { signal: AbortSignal.timeout(20_000) });
   const html = await response.text();
   if (response.status !== 200 || !isAppHtml(html)) failures.push(`GET ${path}: expected the dashboard HTML from assets, got HTTP ${response.status}.`);
+  // A browser enforces every joined policy, so each must let the island compile its WebAssembly.
+  const csp = response.headers.get('content-security-policy') ?? '';
+  if (html.includes('data-bw-island="nightmail"') && !csp.split(',').every(policy => policy.includes("'wasm-unsafe-eval'"))) failures.push(`GET ${path}: a content security policy blocks WebAssembly: ${csp}`);
 }
 // Each price page is its own HTML file (app/price-pages.ts): assets answer its address with it (its own og:url and title,
 // and noindex until it is published). A comparison that doesn't exist is the Worker's: the dashboard's HTML, as 404

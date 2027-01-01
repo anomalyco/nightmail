@@ -393,6 +393,20 @@ pub fn run_confirm_delete(mut s: State, mut c: web.Cmds<Msg>) {
     else if kind == "member" { api_delete(mut s, mut c, "/v1/workspaces/current/members/${url_encode(id)}", .W3(.RemoveMember)) }
     else if kind == "inb-webhook" { api_delete(mut s, mut c, "/v1/inbound/webhooks/${url_encode(id)}", .W3(.InbWhDelete)) }
     else if kind == "inb-webhook-detach" { api_delete(mut s, mut c, "/v1/inbound/webhooks/${url_encode(id)}?detach=true", .Qa(.InbWhDeleteDetach)) }
+    else if kind == "cancel-campaign" { on(mut s, .CampaignAction(id, "cancel"), mut c) }
+    else if kind == "disconnect" { on_w3(mut s, .DisconnectConnection, mut c) }
+    else if kind == "remove-card" { on_w3(mut s, .RemoveCard, mut c) }
+    else if kind == "agent" { on_w3(mut s, .RevokeAgent(id), mut c) }
+    else if kind == "webhook-rotate" { on(mut s, .RotateWebhook(id), mut c) }
+    else if kind == "provision" { on_w3(mut s, .ProvisionRegion(id), mut c) }
+    else if kind == "mail-from" { on(mut s, .RemoveMailFrom(id), mut c) }
+    else if kind == "recv-off" { on(mut s, .ToggleReceiving(id, false), mut c) }
+    else if kind == "sender-pause" { on(mut s, .ToggleSenderStatus(id, "paused"), mut c) }
+    else if kind == "sender-resume" { on(mut s, .ToggleSenderStatus(id, "active"), mut c) }
+    else if kind == "recv-host" {
+        let sep = id.find(":") ?? id.len()
+        if sep < id.len() { on(mut s, .RemoveReceivingHost(id[0u64..sep].clone(), id[(sep + 1u64)..id.len()].clone()), mut c) }
+    }
     else if kind == "inb-webhook-rotate" { api_post_empty(mut s, mut c, "/v1/inbound/webhooks/${url_encode(id)}/rotate-secret", .W3(.InbWhRotate)) }
 }
 

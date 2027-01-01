@@ -81,6 +81,25 @@ pub fn split_path_query(raw: str) -> (str, str) {
     (clean, qs)
 }
 
+/// Links in emails and API answers name a settings section, or the sender score, after `#`
+/// (`/settings#billing`, `/overview#sender-score`). The router sees only path and query, so carry it in the query.
+pub fn with_anchor(live: str, hash: str) -> str {
+    let h = if hash.starts_with("#") { hash[1u64..hash.len()].clone() } else { hash.clone() }
+    if h.is_empty() { return live.clone() }
+    let (p, qs) = split_path_query(live)
+    let add = if (p == "/settings" || p == "/settings/workspace") && !settings_section(h).is_empty() { "section=${settings_section(h)}" }
+        else if p == "/overview" && h == "sender-score" { "score=1" }
+        else { "" }
+    if add.is_empty() { return live.clone() }
+    if qs.is_empty() { "${p}?${add}" } else { "${p}?${qs}&${add}" }
+}
+
+priv fn settings_section(name: str) -> str {
+    if name == "usage" { return "billing" }
+    if name == "members" || name == "sending" || name == "webhooks" || name == "activity" || name == "billing" || name == "account" { return name.clone() }
+    ""
+}
+
 pub fn parse_route(raw: str) -> Route {
     let (p, qs) = split_path_query(raw)
     if p == "/" { return .Home }
@@ -154,8 +173,11 @@ pub fn parse_route(raw: str) -> Route {
     if p == "/smtp-imap" { return .SmtpImap }
 
     if p == "/settings" || p == "/settings/workspace" {
-        let sec = web.query(qs, "section") ?? "general"
-        return .Settings(sec)
+        let sec = settings_section(web.query(qs, "section") ?? "")
+        if !sec.is_empty() { return .Settings(sec) }
+        // Back from Stripe Checkout.
+        if web.query(qs, "billing") is .Some(_) { return .Settings("billing") }
+        return .Settings("general")
     }
     if p == "/settings/members" { return .Settings("members") }
     if p == "/settings/sending" { return .Settings("sending") }

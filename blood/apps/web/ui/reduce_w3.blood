@@ -51,6 +51,42 @@ priv fn parse_dollars_cents(raw: str) -> Option<u64> {
     .Some(w * 100u64 + frac)
 }
 
+pub fn dollars_input(cents: u64) -> str {
+    let d = cents / 100u64
+    let r = cents % 100u64
+    if r == 0u64 { "${d}" } else if r < 10u64 { "${d}.0${r}" } else { "${d}.${r}" }
+}
+
+/// Back from Stripe Checkout (?billing=success&attempt=… or ?billing=canceled): say so, wait for the payment to
+/// settle, and clear the query so a reload doesn't repeat it.
+pub fn take_checkout_return(mut s: State, mut c: web.Cmds<Msg>) {
+    let (_p, qs) = split_path_query(s.raw_url)
+    let outcome = web.query(qs, "billing") ?? ""
+    if outcome.is_empty() { return }
+    let attempt = web.query(qs, "attempt") ?? ""
+    s.w3.billing_tab = "overview"
+    if outcome == "success" && !attempt.is_empty() && attempt.len() <= 100u64 {
+        s.w3.checkout_id = attempt.clone(); s.w3.checkout_polls = 0u64
+        s.w3.checkout_tone = ""; s.w3.checkout_note = "Confirming your payment…"
+        api_get(mut s, mut c, "/v1/billing/payments/${url_encode(attempt)}", .W3(.CheckoutPayment))
+    } else if outcome == "canceled" {
+        s.w3.checkout_tone = ""; s.w3.checkout_note = "Checkout canceled."
+    }
+    replace_url(mut s, mut c, "/settings/billing")
+}
+
+pub fn settle_checkout(mut s: State, tone: str, note: str, mut c: web.Cmds<Msg>) {
+    s.w3.checkout_id = ""
+    s.w3.checkout_tone = tone.clone(); s.w3.checkout_note = note.clone()
+    api_get(mut s, mut c, "/v1/billing", .Billing)
+    api_get(mut s, mut c, "/v1/billing/ledger?limit=20", .W3(.Ledger))
+    api_get(mut s, mut c, "/v1/billing/payments?limit=20", .W3(.Payments))
+}
+
+pub fn settle_checkout_lost(mut s: State) {
+    s.w3.checkout_id = ""; s.w3.checkout_note = ""; s.w3.checkout_tone = ""
+}
+
 pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
     match move msg {
         // ── Settings ──
@@ -58,6 +94,14 @@ pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
             s.w3.billing_tab = t.clone()
             if t == "ledger" { api_get(mut s, mut c, "/v1/billing/ledger?limit=30", .W3(.Ledger)) }
             else if t == "payments" { api_get(mut s, mut c, "/v1/billing/payments?limit=30", .W3(.Payments)) }
+        },
+        .CheckoutPoll => {
+            if s.w3.checkout_id.is_empty() { c.skip_draw(); return }
+            s.w3.checkout_polls += 1u64
+            if s.w3.checkout_polls > 30u64 { settle_checkout(mut s, "", "Your payment is still processing. Check Payments for its status.", mut c); return }
+            let id = s.w3.checkout_id.clone()
+            api_get(mut s, mut c, "/v1/billing/payments/${url_encode(id)}", .W3(.CheckoutPayment))
+            c.skip_draw()
         },
         .TopUpDollars(v) => { s.w3.topup_dollars = v; c.skip_draw() },
         .StartTopUp(mode) => {
@@ -82,9 +126,15 @@ pub fn on_w3(mut s: State, move msg: W3Msg, mut c: web.Cmds<Msg>) {
         .ArAmount(v) => { s.w3.ar_amount = v; c.skip_draw() },
         .ArCap(v) => { s.w3.ar_cap = v; c.skip_draw() },
         .SaveAutoRecharge => {
-            let th = parse_dollars_cents(s.w3.ar_threshold) ?? 1000u64
-            let am = parse_dollars_cents(s.w3.ar_amount) ?? 2500u64
-            let cp = parse_dollars_cents(s.w3.ar_cap) ?? 50000u64
+            let th_o = parse_dollars_cents(s.w3.ar_threshold)
+            let am_o = parse_dollars_cents(s.w3.ar_amount)
+            let cp_o = parse_dollars_cents(s.w3.ar_cap)
+            let valid = (th_o is .Some(_)) && (am_o is .Some(_)) && (cp_o is .Some(_))
+            if s.w3.ar_enabled && !valid { s.push_toast("Enter an amount in each auto-recharge field.", true); return }
+            // Turning it off keeps the saved amounts when a field was left blank.
+            let th = if s.w3.ar_enabled || valid { th_o ?? 0u64 } else { s.billing.auto_threshold_cents }
+            let am = if s.w3.ar_enabled || valid { am_o ?? 0u64 } else { s.billing.auto_amount_cents }
+            let cp = if s.w3.ar_enabled || valid { cp_o ?? 0u64 } else { s.billing.auto_cap_cents }
             let w = std.json.Writer.new()
             w.begin_object()
             w.key("enabled"); w.bool(s.w3.ar_enabled)

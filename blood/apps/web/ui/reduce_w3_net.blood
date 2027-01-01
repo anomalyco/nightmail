@@ -6,6 +6,18 @@ pub fn handle_w3_ok(mut s: State, move kind: W3Req, body: [u8], mut c: web.Cmds<
     match move kind {
         .Ledger => { s.w3.ledger = decode_ledger(body) },
         .Payments => { s.w3.payments = decode_payments(body) },
+        .CheckoutPayment => {
+            if s.w3.checkout_id.is_empty() || j_str(cur, "id") != s.w3.checkout_id { c.skip_draw(); return }
+            let st = j_str(cur, "status")
+            if st == "created" || st == "pending" || st == "requires_action" { c.skip_draw(); return }
+            if st == "succeeded" {
+                let note = if j_str(cur, "kind") == "setup" { "Card saved." } else { "${fmt_cents(j_u64(cur, "amountCents"))} added to your balance." }
+                settle_checkout(mut s, "ok", note, mut c)
+            } else {
+                let why = if j_obj(cur, "failure") is .Some(fl) { j_str(fl, "message") } else { "" }
+                settle_checkout(mut s, "danger", if why.is_empty() { "The payment didn’t go through." } else { why }, mut c)
+            }
+        },
         .TopUp | .SetupCard => {
             let url = j_str(cur, "checkoutUrl")
             if !url.is_empty() { c.load(url) }
@@ -357,6 +369,7 @@ pub fn handle_w3_err(mut s: State, move kind: W3Req, err: web.NetError, msg: str
         },
         .UpdateSegment => { s.qa.seg_err = msg.clone() },
         .CheckRule => { s.w3.rule_check_ok = false; s.w3.rule_check_msg = msg.clone(); s.qa.rule_diags = [] },
+        .CheckoutPayment => { if !s.w3.checkout_id.is_empty() && code == 404u16 { settle_checkout_lost(mut s) } },
         .ConnectionGet => { if !(s.w3.conn_st is .Ready) { s.w3.conn_st = .Failed } },
         .Regions => { if !(s.w3.regions_st is .Ready) { s.w3.regions_st = .Failed } },
         .Ledger | .Payments | .DeletionGet

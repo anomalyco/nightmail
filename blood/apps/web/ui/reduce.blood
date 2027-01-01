@@ -65,6 +65,7 @@ pub fn apply_url_params(mut s: State, raw: str) {
         if web.query(qs, "stream") is .Some(st) {
             if st == "transactional" || st == "marketing" || st.is_empty() { s.ov_stream = st }
         } else { s.ov_stream = "" }
+        if (web.query(qs, "score") ?? "") == "1" { s.modal = .Score }
     } else if s.route is .Onboarding {
         if web.query(qs, "step") is .Some(sp) {
             if sp == "1" { s.onb_step = 1u8 }
@@ -123,7 +124,7 @@ pub fn init(move p: Props) -> State {
 pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
     if env.now_ms > 0i64 { s.now_ms = env.now_ms }
     s.dark = env.dark
-    let live = "${env.path}${env.query}"
+    let live = with_anchor("${env.path}${env.query}", env.hash)
     if !env.path.is_empty() && live != s.raw_url {
         if s.raw_url.is_empty() {
             // Empty fallback index.html has no SSR DOM to adopt; apply the live URL immediately.
@@ -195,6 +196,9 @@ pub fn listen(s: State, mut sub: web.Subs<Msg>) {
         if (s.camp_detail_st is .Ready) && (s.camp_detail.state == "preparing" || s.camp_detail.state == "sending") {
             sub.every("camp-poll", std.time.millis(4000i64), .Qa(.CampPollTick(cid.clone())))
         }
+    }
+    if !s.w3.checkout_id.is_empty() {
+        sub.every("checkout-poll", std.time.millis(2000i64), .W3(.CheckoutPoll))
     }
     if s.toast is .Some(t) {
         sub.after("toast-${t.id}", std.time.millis(4000i64), .DismissToast(t.id))
@@ -339,6 +343,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.lists = []; s.segments = []; s.topics = []; s.suppressions = []; s.senders = []
             s.onb_conn_started = false; s.onb_skipped = false; s.onb_step = 0u8
             s.w3.conn = ConnectionInfo {}; s.w3.conn_st = .Idle; s.w3.regions = []; s.w3.regions_st = .Idle
+            s.w3.checkout_id = ""; s.w3.checkout_note = ""
             s.onb_sent_id = ""; s.onb_key_secret = ""; s.onb_err = ""
             s.me_st = .Loading; s.score_st = .Loading; s.qa.boot_fetched = false
             api_get(mut s, mut c, "/v1/me", .Me)

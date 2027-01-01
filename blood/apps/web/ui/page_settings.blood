@@ -112,11 +112,11 @@ priv fn draw_sending(s: State, mut v: web.View<Msg>) {
                 v.el("dd", class: "mono") { v => v.text(if cn.aws_region.is_empty() { "—" } else { cn.aws_region }) }
                 v.el("dt") { v => v.text("Tenant") }
                 v.el("dd") { v => status_badge(mut v, if cn.tenant.is_empty() { "ready" } else { cn.tenant }) }
-                if !cn.aws_account_id.is_empty() {
+                if cn.kind == "byo" && !cn.aws_account_id.is_empty() {
                     v.el("dt") { v => v.text("AWS account") }
                     v.el("dd", class: "mono") { v => v.text(cn.aws_account_id) }
                 }
-                if !cn.role_arn.is_empty() {
+                if cn.kind == "byo" && !cn.role_arn.is_empty() {
                     v.el("dt") { v => v.text("Role ARN") }
                     v.el("dd", class: "mono break") { v => v.text(cn.role_arn) }
                 }
@@ -133,14 +133,15 @@ priv fn draw_sending(s: State, mut v: web.View<Msg>) {
                         btn(mut v, "aws-ver", "Verify role", .W3(.VerifyConnection), "ui-btn--primary")
                     }
                 }
-                v.div { v => btn(mut v, "aws-disc", "Disconnect AWS", .W3(.DisconnectConnection), "ui-btn--danger ui-btn--sm") }
+                v.div { v => btn(mut v, "aws-disc", "Disconnect AWS", .OpenModal(.ConfirmDelete("disconnect", "", "")), "ui-btn--danger ui-btn--sm") }
             }
         } else {
             v.p(class: "muted") { v => v.text("No sending connection configured yet.") }
         }
     }
 
-    if !loading && !s.w3.regions.is_empty() {
+    // Hosted installations manage regions themselves and refuse provisioning.
+    if !loading && !s.me.multi_tenant && !s.w3.regions.is_empty() {
         v.section(class: "stack stack--sm") { v =>
             section_header(mut v, "SES regions", false) { _v => }
             v.div(class: "ui-table-wrap") { v =>
@@ -160,7 +161,7 @@ priv fn draw_sending(s: State, mut v: web.View<Msg>) {
                                 v.el("td", class: "right") { v =>
                                     v.attr("data-slot", "value")
                                     if r.enabled {
-                                        btn(mut v, "pr-${rnm}", "Provision", .W3(.ProvisionRegion(rnm.clone())), "ui-btn--sm")
+                                        btn(mut v, "pr-${rnm}", "Provision", .OpenModal(.ConfirmDelete("provision", rnm.clone(), rnm.clone())), "ui-btn--sm")
                                     }
                                 }
                             }
@@ -282,7 +283,7 @@ priv fn draw_webhooks(s: State, mut v: web.View<Msg>) {
                                 menu_item(mut v, "whe-${wid}", "pencil", "Edit", .OpenModal(.Qa(.EditWebhook(wid.clone()))))
                                 menu_item(mut v, "wht-${wid}", "send", "Send test", .TestWebhook(wid.clone()))
                                 menu_item(mut v, "whs-${wid}", "eye", "Reveal secret", .W3(.RevealWhSecret(wid.clone())))
-                                menu_item(mut v, "whr-${wid}", "refresh-cw", "Rotate secret", .RotateWebhook(wid.clone()))
+                                menu_item(mut v, "whr-${wid}", "refresh-cw", "Rotate secret", .OpenModal(.ConfirmDelete("webhook-rotate", wid.clone(), "")))
                                 menu_item(mut v, "whp-${wid}", if paused { "play" } else { "pause" }, if paused { "Resume" } else { "Pause" }, .W3(.ToggleWhPause(wid.clone(), !paused)))
                                 menu_item(mut v, "whd-${wid}", "trash", "Delete", .OpenModal(.ConfirmDelete("webhook", wid.clone(), wurl.clone())), true)
                             }
@@ -309,7 +310,7 @@ pub fn draw_webhook_detail(s: State, id: str, mut v: web.View<Msg>) {
             btn(mut v, "whd-ed", "Edit", .OpenModal(.Qa(.EditWebhook(id.clone()))), "ui-btn--sm")
             btn(mut v, "whd-ps", if wh.paused { "Resume" } else { "Pause" }, .W3(.ToggleWhPause(id.clone(), !wh.paused)), "ui-btn--sm")
             btn(mut v, "whd-sec", "Reveal secret", .W3(.RevealWhSecret(id.clone())), "ui-btn--sm")
-            btn(mut v, "whd-rot", "Rotate secret", .RotateWebhook(id.clone()), "ui-btn--sm")
+            btn(mut v, "whd-rot", "Rotate secret", .OpenModal(.ConfirmDelete("webhook-rotate", id.clone(), "")), "ui-btn--sm")
             btn(mut v, "whd-del", "Delete", .OpenModal(.ConfirmDelete("webhook", id.clone(), if wh.url.is_empty() { id.clone() } else { wh.url.clone() })), "ui-btn--danger ui-btn--sm")
         }
         if !wh.url.is_empty() {
@@ -453,6 +454,7 @@ priv fn draw_billing(s: State, mut v: web.View<Msg>) {
     }
 
     let b = s.billing
+    if !s.w3.checkout_note.is_empty() { alert_box(mut v, s.w3.checkout_tone, s.w3.checkout_note) }
     v.div(class: "grid-2") { v =>
         stat_card(mut v, "Available balance", if s.billing_st is .Ready { fmt_uc_usd(b.available_uc) } else { "—" })
         stat_card(mut v, "Month to date", if s.billing_st is .Ready { fmt_uc_usd(b.mtd_uc) } else { "—" })
@@ -476,6 +478,7 @@ priv fn draw_billing(s: State, mut v: web.View<Msg>) {
             btn(mut v, "tu-go", "Top up", .W3(.StartTopUp("checkout")), "ui-btn--primary")
             btn(mut v, "tu-lnk", "Create link", .W3(.StartTopUp("link")))
         }
+        credit_terms(mut v)
     }
     // Payment method & auto-recharge
     v.div(class: "ui-card ui-card--lg") { v =>
@@ -489,7 +492,7 @@ priv fn draw_billing(s: State, mut v: web.View<Msg>) {
             }
             v.div(class: "cluster cluster--xs") { v =>
                 btn(mut v, "pm-set", if b.card_last4.is_empty() { "Add card" } else { "Replace" }, .W3(.SetupCard), "ui-btn--sm")
-                if !b.card_last4.is_empty() { btn(mut v, "pm-rm", "Remove", .W3(.RemoveCard), "ui-btn--ghost ui-btn--sm") }
+                if !b.card_last4.is_empty() { btn(mut v, "pm-rm", "Remove", .OpenModal(.ConfirmDelete("remove-card", "", "${fmt_label(b.card_brand)} •••• ${b.card_last4}")), "ui-btn--ghost ui-btn--sm") }
             }
         }
         v.div(class: "onb-rule") { _v => }
@@ -502,7 +505,17 @@ priv fn draw_billing(s: State, mut v: web.View<Msg>) {
             field_input(mut v, "ar-am", "Add ($)", s.w3.ar_amount, "25", .Number, "") { move x => .W3(.ArAmount(move x)) }
             field_input(mut v, "ar-cp", "Monthly cap ($)", s.w3.ar_cap, "500", .Number, "") { move x => .W3(.ArCap(move x)) }
         }
+        credit_terms(mut v)
         v.div { v => btn(mut v, "ar-save", "Save auto-recharge", .W3(.SaveAutoRecharge)) }
+    }
+}
+
+/// Every way credit is added names the terms it is sold under (Terms §5.7).
+priv fn credit_terms(mut v: web.View<Msg>) {
+    v.p(class: "muted") { v =>
+        v.text("By adding credit you agree to the ")
+        v.link("/legal/terms#refunds-and-credit-expiry", class: "link-u") { v => v.attr("data-native", ""); v.text("refund and expiry terms") }
+        v.text(".")
     }
 }
 
@@ -569,7 +582,7 @@ priv fn draw_account(s: State, mut v: web.View<Msg>) {
                             v.span(class: "cell-sub") { v => v.text("${fmt_permissions(a.permissions)} · ${fmt_label(a.status)}") }
                         }
                         if a.status == "active" {
-                            btn(mut v, "ag-rev-${aid}", "Revoke", .W3(.RevokeAgent(aid.clone())), "ui-btn--sm")
+                            btn(mut v, "ag-rev-${aid}", "Revoke", .OpenModal(.ConfirmDelete("agent", aid.clone(), a.name.clone())), "ui-btn--sm")
                         }
                     }
                 }
@@ -601,7 +614,7 @@ priv fn draw_mcp_approval_inner(s: State, id: str, mut v: web.View<Msg>) {
     page_header(mut v, if a.name.is_empty() { "Connected agent" } else { a.name }) { v =>
         status_badge(mut v, a.status)
         if a.status == "active" {
-            btn(mut v, "mcp-rev", "Revoke", .W3(.RevokeAgent(id.clone())), "ui-btn--danger")
+            btn(mut v, "mcp-rev", "Revoke", .OpenModal(.ConfirmDelete("agent", id.clone(), a.name.clone())), "ui-btn--danger")
         }
     }
     v.div(class: "ui-card ui-card--lg") { v =>

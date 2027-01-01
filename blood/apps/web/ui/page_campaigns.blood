@@ -183,16 +183,16 @@ pub fn draw_campaign_review(s: State, id: str, mut v: web.View<Msg>) {
         if cp.state == "preparing" {
             if is_prep_sched { btn(mut v, "cp-unp", "Unschedule", .CampaignAction(id.clone(), "unschedule")) }
             btn(mut v, "cp-psp", "Pause", .CampaignAction(id.clone(), "pause"))
-            btn(mut v, "cp-canp", "Cancel", .CampaignAction(id.clone(), "cancel"), "ui-btn--danger")
+            btn(mut v, "cp-canp", "Cancel", .OpenModal(.ConfirmDelete("cancel-campaign", id.clone(), cp.name.clone())), "ui-btn--danger")
         } else if cp.state == "sending" {
             btn(mut v, "cp-pause", "Pause", .CampaignAction(id.clone(), "pause"))
-            btn(mut v, "cp-can", "Cancel", .CampaignAction(id.clone(), "cancel"), "ui-btn--danger")
+            btn(mut v, "cp-can", "Cancel", .OpenModal(.ConfirmDelete("cancel-campaign", id.clone(), cp.name.clone())), "ui-btn--danger")
         } else if cp.state == "paused" {
             btn(mut v, "cp-res", "Resume", .CampaignAction(id.clone(), "resume"), "ui-btn--primary")
-            btn(mut v, "cp-can2", "Cancel", .CampaignAction(id.clone(), "cancel"), "ui-btn--danger")
+            btn(mut v, "cp-can2", "Cancel", .OpenModal(.ConfirmDelete("cancel-campaign", id.clone(), cp.name.clone())), "ui-btn--danger")
         } else if cp.state == "scheduled" {
             btn(mut v, "cp-un", "Unschedule", .CampaignAction(id.clone(), "unschedule"))
-            btn(mut v, "cp-can3", "Cancel", .CampaignAction(id.clone(), "cancel"), "ui-btn--danger")
+            btn(mut v, "cp-can3", "Cancel", .OpenModal(.ConfirmDelete("cancel-campaign", id.clone(), cp.name.clone())), "ui-btn--danger")
         } else if cp.state == "draft" {
             if s.w3.camp_confirm_send {
                 btn(mut v, "cp-sno", "Cancel", .W3(.CampConfirmSend(false)))

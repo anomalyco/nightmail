@@ -69,7 +69,7 @@ pub fn draw_senders(s: State, mut v: web.View<Msg>) {
                                     menu_item(mut v, "sne-${sid}", "pencil", "Edit", .OpenModal(.EditSender(sid.clone())))
                                     menu_item(mut v, "snp-${sid}", if paused { "play" } else { "pause" },
                                         if paused { "Resume" } else { "Pause" },
-                                        .ToggleSenderStatus(sid.clone(), if paused { "active" } else { "paused" }))
+                                        .OpenModal(.ConfirmDelete(if paused { "sender-resume" } else { "sender-pause" }, sid.clone(), snm.clone())))
                                     menu_item(mut v, "snd-${sid}", "trash", "Delete", .OpenModal(.ConfirmDelete("sender", sid.clone(), snm.clone())), true)
                                 }
                             }
