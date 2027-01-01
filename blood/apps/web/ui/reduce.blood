@@ -67,6 +67,7 @@ pub fn apply_url_params(mut s: State, raw: str) {
         } else { s.ov_stream = "" }
         if (web.query(qs, "score") ?? "") == "1" { s.modal = .Score }
     } else if s.route is .Onboarding {
+        if web.query(qs, "focus") is .Some(f) { s.onb_focus = f }
         if web.query(qs, "step") is .Some(sp) {
             if sp == "1" { s.onb_step = 1u8 }
             else if sp == "2" { s.onb_step = 2u8 }
@@ -197,6 +198,9 @@ pub fn listen(s: State, mut sub: web.Subs<Msg>) {
             sub.every("camp-poll", std.time.millis(4000i64), .Qa(.CampPollTick(cid.clone())))
         }
     }
+    if onb_polls(s) {
+        sub.every("onb-poll", std.time.millis(1000i64), .OnbTick)
+    }
     if !s.w3.checkout_id.is_empty() {
         sub.every("checkout-poll", std.time.millis(2000i64), .W3(.CheckoutPoll))
     }
@@ -219,6 +223,7 @@ priv fn enter_route(mut s: State, raw: str, mut c: web.Cmds<Msg>) {
         s.logs_dir = ""; s.logs_status = ""; s.logs_stream = ""; s.logs_search = ""
         s.logs_page = 1u64; s.logs_cursors = []
     }
+    if (s.route is .Onboarding) && !(next is .Onboarding) && (s.me_st is .Ready) && !s.signed_out { onb_seen(mut s, mut c) }
     s.route = next
     s.open_menu = ""
     s.modal = .None
@@ -228,6 +233,10 @@ priv fn enter_route(mut s: State, raw: str, mut c: web.Cmds<Msg>) {
         s.me_st = .Loading
         s.qa.boot_fetched = false
         api_get(mut s, mut c, "/v1/me", .Me)
+        return
+    }
+    if (s.me_st is .Ready) && !s.signed_out && s.me.has_connection && onb_due(s) {
+        onb_enter(mut s, mut c)
         return
     }
     if (s.me_st is .Ready) && !s.signed_out && !(s.score_st is .Ready) && !is_solo_route(s.route) {
@@ -345,6 +354,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.w3.conn = ConnectionInfo {}; s.w3.conn_st = .Idle; s.w3.regions = []; s.w3.regions_st = .Idle
             s.w3.checkout_id = ""; s.w3.checkout_note = ""
             s.onb_sent_id = ""; s.onb_key_secret = ""; s.onb_err = ""
+            s.onb_status = ""; s.onb_focus = ""; s.onb_ticks = 0u64; s.onb_wait = false; s.onb_busy = false
             s.me_st = .Loading; s.score_st = .Loading; s.qa.boot_fetched = false
             api_get(mut s, mut c, "/v1/me", .Me)
         },
@@ -393,26 +403,12 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             api_post_json(mut s, mut c, "/api/auth/sign-out", "{}", .SignOut)
         },
 
-        .OnbTo(v) => { s.onb_to = v; c.skip_draw() },
+        .OnbTick => onb_tick(mut s, mut c),
+        .OnbLeave(url) => onb_leave(mut s, url, mut c),
         .OnbSendTest => {
-            let to = if s.onb_to.trim().is_empty() { s.me.email.clone() } else { s.onb_to.trim() }
-            if !to.contains("@") { s.onb_err = "Enter a recipient email address."; return }
-            let dom = if !s.me.builtin_domain.is_empty() {
-                s.me.builtin_domain.clone()
-            } else if !s.domains.is_empty() {
-                s.domains[0].name.clone()
-            } else { "" }
-            if dom.is_empty() { s.onb_err = "Your sending domain is still starting. Try again in a moment."; return }
-            s.onb_busy = true
-            s.onb_err = ""
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.key("from"); w.str("hello@${dom}")
-            w.key("to"); w.str(to)
-            w.key("subject"); w.str("Hello from Nightmail")
-            w.key("text"); w.str("Your first email from Nightmail arrived.")
-            w.end_object()
-            api_post_json(mut s, mut c, "/v1/emails/send", w.finish(), .SendTestEmail)
+            if s.onb_busy || s.onb_wait { return }
+            s.onb_waited = 0u64
+            onb_try_send(mut s, mut c)
         },
         .OnbCreateKey => {
             s.onb_busy = true
@@ -425,10 +421,10 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             api_post_json(mut s, mut c, "/v1/api-keys", w.finish(), .OnbCreateKey)
         },
         .OnbStep(st) => {
-            s.onb_step = st; s.onb_err = ""
+            s.onb_step = st; s.onb_err = ""; s.onb_wait = false
             replace_url(mut s, mut c, if st == 0u8 { "/onboarding" } else { "/onboarding?step=${st}" })
         },
-        .OnbSkip => { s.onb_skipped = true; c.navigate("/overview", replace: true) },
+        .OnbSkip => onb_leave(mut s, "/overview", mut c),
 
         .OvRange(r) => {
             if s.ov_range != r { s.ov_range = r; fetch_overview(mut s, mut c) }

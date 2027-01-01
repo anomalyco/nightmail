@@ -94,6 +94,8 @@ pub enum ReqKind {
     RevokeAppPassword
     SendTestEmail
     OnbCreateKey
+    OnbMail
+    OnbSeen
     Senders
     CreateSender
     UpdateSender
@@ -226,7 +228,11 @@ pub struct State {
     // Onboarding
     pub onb_step: u8 = 0u8 // 0 = send first email, 1 = connect agent / key, 2 = done
     pub onb_skipped: bool = false
-    pub onb_to: str = ""
+    pub onb_focus: str = ""
+    pub onb_status: str = ""
+    pub onb_ticks: u64 = 0u64
+    pub onb_wait: bool = false
+    pub onb_waited: u64 = 0u64
     pub onb_sent_id: str = ""
     pub onb_key_secret: str = ""
     pub onb_busy: bool = false
@@ -393,7 +399,8 @@ pub enum Msg {
     SignOut
 
     // Onboarding
-    OnbTo(str)
+    OnbTick
+    OnbLeave(str)
     OnbSendTest
     OnbCreateKey
     OnbStep(u8)

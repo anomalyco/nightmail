@@ -84,7 +84,8 @@ pub fn replace_url(mut s: State, mut c: web.Cmds<Msg>, url: str) {
 }
 
 pub fn start_onboarding_conn(mut s: State, mut c: web.Cmds<Msg>) {
-    if (s.me_st is .Ready) && s.me.multi_tenant && !s.me.has_connection && !s.onb_conn_started {
+    // A sign-up writes its own connection just after answering: wait for that one rather than racing it.
+    if (s.me_st is .Ready) && s.me.multi_tenant && s.me.can_admin() && !s.me.has_connection && !s.me.hosted_starting && !s.onb_conn_started {
         s.onb_conn_started = true
         api_post_json(mut s, mut c, "/v1/connection", "{\"kind\":\"shared\"}", .StartConnection)
     }

@@ -145,6 +145,8 @@ pub fn fetch_route(mut s: State, mut c: web.Cmds<Msg>) {
         },
         .Onboarding => {
             start_onboarding_conn(mut s, mut c)
+            if s.onb_status.is_empty() { s.onb_ticks = 0u64 }
+            if s.domains.is_empty() { s.domains_st = .Loading }
             api_get(mut s, mut c, "/v1/domains?limit=10&refresh=false", .Domains)
             api_get(mut s, mut c, "/v1/api-keys", .ApiKeys)
         },

@@ -47607,7 +47607,8 @@ ${Array.from({length:6},(_,i)=>`<tr><td id="templateSection${i+2}" style="paddin
       assert.deepEqual(first!.evidence, { people: 6, marketing: 0, plainText: 1, unsubscribe: 0, accountDays: 1, score: 0.2, senderHosts: 1, hostsPerDomain: 1, domainDays: null, silent: 0, otherWorkspaces: 0, card: false, listProbes: 0 });
       assert.deepEqual([second!.evidence.people, second!.evidence.marketing, second!.evidence.plainText, second!.evidence.unsubscribe, second!.evidence.score], [4, 1, 0, 1, null]);
       assert.deepEqual(await state(), before, 'No standing, limit, hold, queued mail or alert changed.');
-      const held = JSON.stringify((await db.query('SELECT * FROM sender_observations')).rows) + JSON.stringify((await db.query('SELECT * FROM sender_observation_reads')).rows);
+      // Timestamps are left out: 08:47:10.637Z holds '0.6' by chance.
+      const held = (JSON.stringify((await db.query('SELECT * FROM sender_observations')).rows) + JSON.stringify((await db.query('SELECT * FROM sender_observation_reads')).rows)).replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, '');
       for (const secret of ['recipient-fixture', 'example.net', 'quick question', 'short note', '0.6', '0.75']) assert.ok(!held.includes(secret), `${secret} is stored`);
 
       // Read once: a workspace is visited again only for mail past where it was read, and mail of the last two minutes waits.

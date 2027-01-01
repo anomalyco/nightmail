@@ -36,7 +36,6 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
             s.signed_out = false
             if !s.me.origin.is_empty() { s.qa.instance_origin = s.me.origin.clone() }
             s.selected_ws = s.me.workspace_id.clone()
-            if s.onb_to.is_empty() { s.onb_to = s.me.email.clone() }
             if !s.qa.inv_id.is_empty() && (s.qa.inv_st is .Idle) {
                 s.qa.inv_st = .Loading
                 let iid = s.qa.inv_id.clone()
@@ -44,16 +43,19 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
             }
             let first = !s.qa.boot_fetched
             s.qa.boot_fetched = true
-            // Self-hosted "/" opens Overview; hosted workspace without a connection opens onboarding.
+            // Self-hosted "/" opens Overview; a hosted workspace with nothing set up opens onboarding.
             if s.route is .Home && !s.me.multi_tenant {
                 c.navigate("/overview", replace: true)
                 return
-            } else if s.me.multi_tenant && s.me.can_admin() && !s.me.has_connection && !s.onb_skipped && !is_solo_route(s.route) {
+            } else if (first || !s.me.has_connection) && onb_due(s) {
                 start_onboarding_conn(mut s, mut c)
-                c.navigate("/onboarding", replace: true)
+                onb_enter(mut s, mut c)
                 return
             }
-            if s.route is .Onboarding { start_onboarding_conn(mut s, mut c) }
+            if s.route is .Onboarding {
+                start_onboarding_conn(mut s, mut c)
+                if s.onb_wait { onb_try_send(mut s, mut c) }
+            }
             if first {
                 if !is_solo_route(s.route) {
                     s.score_st = .Loading
@@ -229,12 +231,20 @@ priv fn handle_ok(mut s: State, move kind: ReqKind, body: [u8], mut c: web.Cmds<
         .RevokeAppPassword => { s.push_toast("App password revoked.", false); fetch_keys(mut s, mut c) },
         .SendTestEmail => {
             let cur = std.json.Cursor.new(body)
-            s.onb_sent_id = j_str_or(cur, "id", "sent")
+            s.onb_sent_id = j_str(cur, "id")
+            s.onb_status = j_str_or(cur, "status", "queued")
+            s.onb_ticks = 0u64
+            s.me.sent_any = true
             s.onb_busy = false
             s.onb_step = 1u8
-            replace_url(mut s, mut c, "/onboarding?step=1")
-            s.push_toast("Test email queued.", false)
+            if s.route is .Onboarding { replace_url(mut s, mut c, "/onboarding?step=1") }
         },
+        .OnbMail => {
+            let st = j_str(std.json.Cursor.new(body), "status")
+            if st.is_empty() || st == s.onb_status { c.skip_draw(); return }
+            s.onb_status = st
+        },
+        .OnbSeen => c.skip_draw(),
         .OnbCreateKey => {
             let cur = std.json.Cursor.new(body)
             s.onb_key_secret = j_str(cur, "secret")
@@ -579,6 +589,8 @@ priv fn handle_err(mut s: State, move kind: ReqKind, err: web.NetError, mut c: w
         .DomainDetail(_) => { s.dom_detail_st = .Failed },
         .ApiKeys => { if !is_401 { s.keys_st = .Failed; s.keys_err = msg } },
         .SendTestEmail | .OnbCreateKey => { s.onb_busy = false; s.onb_err = msg },
+        .StartConnection => { if !is_401 { s.onb_wait = false; s.onb_err = msg } },
+        .OnbMail | .OnbSeen => c.skip_draw(),
         .Senders => { s.senders_st = .Failed },
         .Flows => { s.flows_st = .Failed },
         .InboundAddresses | .InboundOverview => { s.inbound_st = .Failed },

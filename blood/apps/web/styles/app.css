@@ -1516,6 +1516,8 @@ h1, h2, h3, h4, p, ul, ol, dl, dd, figure { margin: 0; }
 }
 .onb-step--on { color: var(--color-text); font-weight: var(--font-weight-medium); }
 .onb-step--done { color: var(--color-success); }
+.onb-to { display: flex; align-items: center; min-height: var(--control-height); overflow-wrap: anywhere; }
+.onb-status { min-height: 24px; gap: var(--space-8); }
 .onb-rule { height: 1px; background: var(--color-border-muted); }
 
 /* ── Score dialog ── */
