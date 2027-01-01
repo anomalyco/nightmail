@@ -407,7 +407,37 @@ export function mailAppAttachment(filename: string, contentType: string, bytes: 
   return { filename: screenedName(filename), contentType: sameType(contentType, delivered), inline: inline && raster };
 }
 export type DeliveredAttachment = { filename: string; contentType: string; inline: boolean };
-/** Bytes with a markup tag anywhere: '<' then a letter, '/', '!' or '?'. */
+/** Types an unnamed forwarded text part may be delivered as beyond ATTACHMENT_TYPES' own. */
+const FORWARD_TEXT_ALIASES: Record<string, string> = { 'application/ics': 'ics', 'text/x-vcalendar': 'ics' };
+const ARCHIVE_EXTENSIONS = new Set(['zip', 'gz', '7z', 'rar']);
+/**
+ * A forwarded file on Hosted sending. Its sender's mail app labeled it, so it is judged by its bytes as a mail app's
+ * file on probation is (mailAppAttachment): programs, markup, SVG, attached emails and unknown extensions stay out,
+ * a mismatched type is relabeled and a non-raster inline part goes as an ordinary attachment. A part without an
+ * extension (ingest names unnamed ones attachment-N) gets the extension its bytes or declared type call for:
+ * an invite becomes invite.ics, a picture image.png. Unnamed archives and bytes with no standard extension stay out.
+ */
+export function forwardedAttachment(filename: string, contentType: string, bytes: Uint8Array, inline: boolean): DeliveredAttachment {
+  const { name, shown, extension, type } = labels(filename, contentType);
+  const checked = mailAppAttachment(filename, contentType, bytes, inline, true);
+  if (extension) return checked;
+  const found = signature(bytes);
+  let ext: string | undefined, outType = checked.contentType;
+  if (found) {
+    const delivered = outType.split(';')[0]!.trim().toLowerCase();
+    ext = Object.entries(ATTACHMENT_TYPES).find(([, entry]) => entry.family === found && entry.types.includes(delivered))?.[0];
+  } else {
+    const head = new TextDecoder().decode(bytes.subarray(0, 64)).replace(/^\uFEFF?\s*/, '').toUpperCase();
+    ext = head.startsWith('BEGIN:VCALENDAR') ? 'ics' : head.startsWith('BEGIN:VCARD') ? 'vcf'
+      : own(FORWARD_TEXT_ALIASES, type) ?? Object.entries(ATTACHMENT_TYPES).find(([, entry]) => !entry.family && (entry.types.includes(type) || (type !== 'text/plain' && entry.aliases?.includes(type))))?.[0] ?? 'txt';
+    const types = ATTACHMENT_TYPES[ext]!.types;
+    outType = sameType(contentType, types.includes(type) ? type : types[0]!);
+  }
+  if (!ext || ARCHIVE_EXTENSIONS.has(ext)) throw refusal('ATTACHMENT_CONTENT_MISMATCH', `attachment ${shown} has no file extension and is ${FAMILY_NAMES[found!]}`, attachmentTypes(type, extension, bytes));
+  const placeholder = !name || /^attachment(?:-\d+)?$/i.test(name);
+  const base = !placeholder ? name : ext === 'ics' ? 'invite' : found && RASTER.has(found) ? 'image' : name || 'attachment';
+  return { filename: `${trimTrailingDotsSpaces(base.slice(0, 199 - ext.length)) || 'attachment'}.${ext}`, contentType: outType, inline: checked.inline };
+}/** Bytes with a markup tag anywhere: '<' then a letter, '/', '!' or '?'. */
 function tagged(bytes: Uint8Array) {
   for (let i = bytes.indexOf(0x3c); i >= 0 && i < bytes.length - 1; i = bytes.indexOf(0x3c, i + 1)) {
     const next = bytes[i + 1]! | 0x20;

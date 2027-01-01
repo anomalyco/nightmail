@@ -19,7 +19,7 @@ import { assertBuiltinInput, isBuiltinHost } from '../domains/builtin-domain.js'
 
 /**
  * Outbound SMTP relay for apps. An app signs in to the mail gateway's SMTP with the username `apikey` and, as the
- * password, any active API key with `send` permission: a workspace key (including read+send, full-access, and
+ * password, any active API key allowed to send (`send` or `manage`, as in access.ts): a workspace key (including read+send, full-access, and
  * child-sender keys when senders are enabled; never an agent-setup key or agent token), or an address-scoped key with
  * `send` for receiving addresses (never an agent inbox key, which is reply-only). Its messages go through
  * POST /v1/emails/send (sending/front-door.ts admitRelayed): the same admission, limits, screening, billing,
@@ -50,7 +50,7 @@ function relayKey(runtime: Runtime, kind: Kind, match: SQL) {
   const cfg = runtime.config, budget = sql`${cfg.apiRateLimitPerMinute}::int AS max_requests`;
   return kind === 'api_key'
     ? sql`SELECT k.id,k.workspace_id,k.id AS key_id,'["send"]'::jsonb AS permissions,k.domains,k.sender_id,k.expires_at,${budget} FROM api_keys k WHERE ${match} AND k.revoked_at IS NULL
-        AND (k.expires_at IS NULL OR k.expires_at>now()) AND k.agent_setup_id IS NULL AND k.permissions ? 'send'
+        AND (k.expires_at IS NULL OR k.expires_at>now()) AND k.agent_setup_id IS NULL AND (k.permissions ? 'send' OR k.permissions ? 'manage')
         AND ${cfg.senders ? sql`true` : sql`k.sender_id IS NULL`} AND ${tieAllows(cfg, sql`k.workspace_id`, sql`k.id`, 'api_key')}`
     : sql`SELECT k.id,k.workspace_id,k.id AS key_id,'["send"]'::jsonb AS permissions,'[]'::jsonb AS domains,NULL::text AS sender_id,k.mailbox_ids,k.expires_at,${budget} FROM mailbox_keys k WHERE ${match} AND k.revoked_at IS NULL
         AND (k.expires_at IS NULL OR k.expires_at>now()) AND k.inbox_id IS NULL

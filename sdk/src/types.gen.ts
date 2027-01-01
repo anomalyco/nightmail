@@ -5004,9 +5004,9 @@ export type RoutingConfigFile = {
          */
         match: string;
         /**
-         * Up to 10 destinations (inboxes, webhooks and forwards, a forward waiting for its recipient included), [] to keep mail stored without an inbox (readable by ID), or 'drop' to discard it. A route for an inbox's own address replaces its default delivery, so list the inbox to keep it.
+         * Up to 10 destinations (inboxes, webhooks, forwards — including a forward waiting for its recipient — or plain email addresses, which reuse or create a forward endpoint), [] to keep mail stored without an inbox (readable by ID), or 'drop' to discard it. A route for an inbox's own address replaces its default delivery, so list the inbox to keep it.
          */
-        to: 'drop' | Array<string | string>;
+        to: 'drop' | Array<string | string | string>;
         /**
          * Also route user+tag@host here when nothing more specific matches. Default true.
          */
@@ -5054,9 +5054,9 @@ export type CreateMailRoute = {
      */
     match: string;
     /**
-     * Up to 10 destinations (inboxes, webhooks and forwards, a forward waiting for its recipient included), [] to keep mail stored without an inbox (readable by ID), or 'drop' to discard it. A route for an inbox's own address replaces its default delivery, so list the inbox to keep it.
+     * Up to 10 destinations (inboxes, webhooks, forwards — including a forward waiting for its recipient — or plain email addresses, which reuse or create a forward endpoint), [] to keep mail stored without an inbox (readable by ID), or 'drop' to discard it. A route for an inbox's own address replaces its default delivery, so list the inbox to keep it.
      */
-    to: 'drop' | Array<string | string>;
+    to: 'drop' | Array<string | string | string>;
     /**
      * Also route user+tag@host here when nothing more specific matches. Default true.
      */
@@ -5078,9 +5078,9 @@ export type UpdateMailRoute = {
      */
     match?: string;
     /**
-     * Up to 10 destinations (inboxes, webhooks and forwards, a forward waiting for its recipient included), [] to keep mail stored without an inbox (readable by ID), or 'drop' to discard it. A route for an inbox's own address replaces its default delivery, so list the inbox to keep it.
+     * Up to 10 destinations (inboxes, webhooks, forwards — including a forward waiting for its recipient — or plain email addresses, which reuse or create a forward endpoint), [] to keep mail stored without an inbox (readable by ID), or 'drop' to discard it. A route for an inbox's own address replaces its default delivery, so list the inbox to keep it.
      */
-    to?: 'drop' | Array<string | string>;
+    to?: 'drop' | Array<string | string | string>;
     /**
      * Also route user+tag@host here when nothing more specific matches. Default true.
      */
@@ -6434,9 +6434,9 @@ export type CreateInboundAddressFlow = {
         preverify?: boolean | 'auto';
     };
     /**
-     * Where the address's mail goes: the destinations of the route for its own address, as createRoute takes them (inbox, webhook and forward IDs or keys, [] to keep it without an inbox, or 'drop'). Creates the route when there is none; null deletes it.
+     * Where the address's mail goes: the destinations of the route for its own address, as createRoute takes them (inbox, webhook and forward IDs or keys, plain email addresses to forward to, [] to keep it without an inbox, or 'drop'). Creates the route when there is none; null deletes it.
      */
-    deliver?: 'drop' | Array<string | string> | null;
+    deliver?: 'drop' | Array<string | string | string> | null;
     split?: InboundAddressSplit;
 };
 
@@ -6550,9 +6550,9 @@ export type SetInboundAddressFlow = {
         preverify?: boolean | 'auto';
     };
     /**
-     * Where the address's mail goes: the destinations of the route for its own address, as createRoute takes them (inbox, webhook and forward IDs or keys, [] to keep it without an inbox, or 'drop'). Creates the route when there is none; null deletes it.
+     * Where the address's mail goes: the destinations of the route for its own address, as createRoute takes them (inbox, webhook and forward IDs or keys, plain email addresses to forward to, [] to keep it without an inbox, or 'drop'). Creates the route when there is none; null deletes it.
      */
-    deliver?: 'drop' | Array<string | string> | null;
+    deliver?: 'drop' | Array<string | string | string> | null;
     /**
      * The key of the two-way rule (split or split-by-meaning) on this address that split changes.
      */

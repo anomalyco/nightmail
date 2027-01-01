@@ -231,6 +231,10 @@ export function canViewWebhookUrlPath(a: Actor | undefined): boolean {
 const URL_MASK = '••••';
 const ENCODED_URL_MASK = '%E2%80%A2%E2%80%A2%E2%80%A2%E2%80%A2';
 const MASKED_HOST_PLACEHOLDER = 'nm-masked-host.';
+/** Whether a URL contains the webhook redaction mask `••••` (raw, percent-encoded or punycode-encoded). */
+export function hasWebhookUrlMask(value: string): boolean {
+  return value.includes(URL_MASK) || value.toUpperCase().includes(ENCODED_URL_MASK) || /(?:^|\/\/|\.)xn--nvgaaa(?=[.:/?#]|$)/i.test(value);
+}
 const CAPABILITY_URL_HOSTS = new Set([
   'hooks.slack.com', 'hooks.slack-gov.com',
   'discord.com', 'discordapp.com', 'ptb.discord.com', 'canary.discord.com',

@@ -700,7 +700,14 @@ function quoteStyle(value: string) {
 }
 function quoteUrl(value: string, image: boolean) {
   const url = value.replace(/[\x00-\x20\x7f]/g, '');
-  return (image ? /^(?:https?:|cid:)/i : /^(?:https?:|mailto:|tel:|#)/i).test(url) ? value.trim() : null;
+  if (!(image ? /^(?:https?:|cid:)/i : /^(?:https?:|mailto:|tel:|#)/i).test(url)) return null;
+  try {
+    const parsed = new URL(url, 'https://template.invalid/');
+    const allowed = image ? ['http:', 'https:', 'cid:'] : ['http:', 'https:', 'mailto:', 'tel:'];
+    return allowed.includes(parsed.protocol) ? value.trim() : null;
+  } catch {
+    return null;
+  }
 }
 // N6: the HTML tree builder re-opens formatting elements and clones them, so a few KB of received
 // HTML can grow by N x M nodes, and nesting makes its scope checks quadratic. Every quote is bounded

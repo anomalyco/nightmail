@@ -81,6 +81,7 @@ static GATE_TEST: Statement = crate::reads::read_statement_gated!(
     AND NOT (octet_length(e.url) <= 2048
       AND e.url ~ '^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?([.][a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[1-9][0-9]{0,3})?/[A-Za-z0-9._~%/!$&()*+,;=:@-]*([?][A-Za-z0-9._~%/!$&()*+,;=:@?-]*)?$'
       AND e.url !~ '^https://([a-z0-9.-]*[.])?xn--'
+      AND e.url !~* '%e2%80%a2'
       AND e.url !~ '^https://[a-z0-9.-]*[.]([0-9]+|0x[a-z0-9-]*|localhost|local|internal|invalid|test|home|lan|arpa)(:[0-9]+)?/'
       AND e.url !~ '^https://[a-z0-9.-]+:443/'
       AND split_part(substr(e.url, 9), '?', 1) !~ '//'

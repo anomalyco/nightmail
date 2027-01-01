@@ -43,38 +43,130 @@ export const displayText = (s: string) => s.replace(INVISIBLE, (ch, i, whole: st
 function normalizedCss(value:string){
   return value.replace(/\/\*[\s\S]*?(?:\*\/|$)/g,'').replace(/\\([0-9a-f]{1,6})\s?|\\([^\r\n])/gi,(_,h,c)=>h?String.fromCodePoint(Math.min(0x10ffff,parseInt(h,16))):c).toLowerCase();
 }
-function hides(style:string){
-  const css=normalizedCss(style);
-  if(/(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|color\s*:\s*transparent|(?:clip|clip-path)\s*:|(?:text-indent|left|right|top|bottom)\s*:\s*-\d{2,}|(?:width|height)\s*:\s*0(?:[a-z%]+)?\s*(?:;|!|$))/.test(css))return true;
-  for(const m of css.matchAll(/(?:font-size|opacity)\s*:\s*(\d*\.?\d+)\s*([a-z%]*)/g)){
-    const n=Number(m[1]);if(m[0].startsWith('opacity')?n<(m[2]==='%'?10:.1):n===0||m[2]==='px'&&n<2)return true;
+const HIDING_DECL = /(?:^|[;{])\s*(?:display\s*:\s*none\b|visibility\s*:\s*(?:hidden|collapse)\b|color\s*:\s*transparent\b|clip\s*:\s*(?!auto\b)\S|clip-path\s*:\s*(?!none\b)\S|(?:text-indent|left|right|top|bottom|margin(?:-left|-right|-top|-bottom)?)\s*:\s*-\d{3,}|(?:max-)?(?:width|height)\s*:\s*0(?:\.0+)?(?:[a-z%]+)?\s*(?:;|!|$))/;
+const cssColor = (value: string | undefined) => value?.trim().toLowerCase().replace(/\s+/g, '').replace(/^(?:white|#fff|#ffffffff|rgb\(255,255,255\)|rgba\(255,255,255,1(?:\.0+)?\))$/, '#ffffff') || undefined;
+const cssValue = (css: string, property: string) => css ? new RegExp('(?:^|[;{])\\s*' + property + '\\s*:\\s*([^;!}]+)').exec(css)?.[1] : undefined;
+/** The background an element paints, or undefined when its parent's shows through. */
+function backgroundOf(css: string, attr?: string) {
+  const bg = cssColor(cssValue(css, 'background-color') ?? cssValue(css, 'background')) ?? cssColor(attr);
+  return bg && !/^(?:transparent|none|inherit|initial|unset)$/.test(bg) ? bg : undefined;
+}
+const ABSOLUTE_FONT_SIZE = /^(?:xx-small|x-small|small|medium|large|x-large|xx-large|xxx-large|initial)$/;
+function hidesCss(css: string) {
+  if (!css) return false;
+  if (HIDING_DECL.test(css)) return true;
+  for (const m of css.matchAll(/(?:^|[;{])\s*opacity\s*:\s*(\d*\.?\d+)\s*([a-z%]*)/g)) {
+    if (Number(m[1]) < (m[2] === '%' ? 10 : 0.1)) return true;
   }
-  const color=(property:string)=>new RegExp('(?:^|[;{])\\s*'+property+'\\s*:\\s*([^;!}]+)').exec(css)?.[1].trim().replace(/\s+/g,'').replace(/^(?:white|#fff|rgb\(255,255,255\))$/,'#ffffff');
-  const fg=color('color');return !!fg && (fg===(color('background-color')??color('background')) || fg==='#ffffff');
+  const fg = cssColor(cssValue(css, 'color'));
+  return !!fg && fg === backgroundOf(css);
+}
+/** Whether text at this element is zero/sub-2px sized, letting descendants with an explicit non-relative size show. */
+function fontSizeState(css: string, inherited: boolean): boolean {
+  let raw: string | undefined;
+  for (const m of css.matchAll(/(?:^|[;{])\s*font-size\s*:\s*([^;!}]+)/g)) raw = m[1]!.trim();
+  if (!raw) return inherited;
+  if (ABSOLUTE_FONT_SIZE.test(raw)) return false;
+  const m = /^(\d*\.?\d+)\s*([a-z%]*)$/.exec(raw);
+  if (!m) return inherited;
+  const n = Number(m[1]), unit = m[2]!;
+  if (n === 0) return true;
+  if (unit === 'em' || unit === '%' || unit === 'ex' || unit === 'ch') return inherited;
+  if (unit === 'px') return n < 2;
+  if (unit === 'pt') return n < 1.5;
+  if (unit === 'rem') return n < 0.125;
+  return false;
+}
+/** Simple top-level class/id rules in `<style>` blocks that explicitly hide content or shrink it to zero. Never fetches CSS. */
+function stylesheetHiding(root: { childNodes: DefaultTreeAdapterMap['childNode'][] }) {
+  const hidden = new Set<string>(), tiny = new Set<string>(), sheets: string[] = [];
+  const collect = (nodes: DefaultTreeAdapterMap['childNode'][]) => {
+    for (const n of nodes) {
+      if (!('tagName' in n)) continue;
+      if (n.tagName === 'style') sheets.push(n.childNodes.map(c => 'value' in c ? c.value : '').join(''));
+      else if (n.childNodes.length) collect(n.childNodes);
+    }
+  };
+  collect(root.childNodes);
+  for (const raw of sheets) {
+    const css = normalizedCss(raw);
+    let i = 0;
+    while (i < css.length) {
+      while (i < css.length && /\s/.test(css[i]!)) i++;
+      if (i >= css.length) break;
+      if (css[i] === '@') {
+        while (i < css.length && css[i] !== '{' && css[i] !== ';') i++;
+        if (css[i] === ';') { i++; continue; }
+        if (css[i] === '{') {
+          let depth = 1; i++;
+          while (i < css.length && depth > 0) { if (css[i] === '{') depth++; else if (css[i] === '}') depth--; i++; }
+        }
+        continue;
+      }
+      const open = css.indexOf('{', i);
+      if (open === -1) break;
+      const prelude = css.slice(i, open);
+      let depth = 1, j = open + 1;
+      while (j < css.length && depth > 0) { if (css[j] === '{') depth++; else if (css[j] === '}') depth--; j++; }
+      const body = css.slice(open + 1, depth === 0 ? j - 1 : j);
+      i = j;
+      const isHidden = hidesCss(body), isTiny = !isHidden && fontSizeState(body, false);
+      if (!isHidden && !isTiny) continue;
+      const target = isHidden ? hidden : tiny;
+      for (const part of prelude.split(',')) {
+        const m = /^([a-z][a-z0-9-]*|\*)?([.#])([a-z0-9_-]+)$/.exec(part.trim());
+        if (m) target.add(`${m[1] && m[1] !== '*' ? m[1] : ''}${m[2]}${m[3]}`);
+      }
+    }
+  }
+  return { hidden, tiny };
+}
+function matchesSelector(set: Set<string>, tag: string, classes: string[], id: string | undefined) {
+  if (!set.size) return false;
+  if (id && (set.has('#' + id) || set.has(tag + '#' + id))) return true;
+  return classes.some(cls => set.has('.' + cls) || set.has(tag + '.' + cls));
 }
 /** HTML is parsed locally and never rendered, visited, or treated as instructions. */
 export function visibleMail(text: string | null, html: string | null, extract = '') {
   let hiddenContent = false;
   const strip=(s:string)=>{const out=displayText(s);if(out!==s)hiddenContent=true;return out;};
   const links: { text: string; href: string; mismatch: boolean }[] = [];
-  function walk(n: DefaultTreeAdapterMap['childNode']): string {
-    if (n.nodeName === '#text' && 'value' in n) return strip(n.value);
+  const fragment = html ? boundedHtmlFragment(html) : null;
+  const sheet = fragment ? stylesheetHiding(fragment) : { hidden: new Set<string>(), tiny: new Set<string>() };
+  // Keep flagging stylesheets as visibility-dependent (no full CSS engine; never fetch CSS), while dropping only
+  // elements matched by explicit hiding rules rather than every element with a class or id.
+  const hasStylesheet=!!html && /<(?:style|link)\b/i.test(html);if(hasStylesheet)hiddenContent=true;
+  // The page behind the text: white, unless a stylesheet or the <body> (which a fragment drops) may paint it.
+  const page = hasStylesheet || /<(?:body|html)\b[^>]*(?:bgcolor|background)/i.test(html ?? '') ? undefined : '#ffffff';
+  function walk(n: DefaultTreeAdapterMap['childNode'], tinyFont: boolean, behind: string | undefined): string {
+    if (n.nodeName === '#text' && 'value' in n) {
+      if (tinyFont) { if (n.value.trim()) hiddenContent = true; return ''; }
+      return strip(n.value);
+    }
     // An Outlook conditional comment ([if mso], or [if !mso]><!-- that reveals markup to everyone else, cut short or
     // not) shows Outlook other markup than this reads: flagged, never read as text.
     if (!('tagName' in n)) { if ('data' in n && /^\[if\b/i.test(n.data.trim())) hiddenContent = true; return ''; }
     const attr = (k: string) => n.attrs.find((a) => a.name === k)?.value;
+    const inlineCss = attr('style') ? normalizedCss(attr('style')!) : '';
+    const classes = (sheet.hidden.size || sheet.tiny.size) && attr('class') ? attr('class')!.toLowerCase().split(/\s+/).filter(Boolean) : [];
+    const id = (sheet.hidden.size || sheet.tiny.size) ? attr('id')?.trim().toLowerCase() : undefined;
+    const background = attr('background') ? 'image' : backgroundOf(inlineCss, attr('bgcolor')) ?? behind;
+    const fg = inlineCss ? cssColor(cssValue(inlineCss, 'color')) : undefined;
     if (
       // A frame shows another document (or its srcdoc), and a client that plays or embeds the element shows none of its fallback text.
-      ['script', 'style', 'template', 'noscript', 'head', 'title', 'svg', 'math', 'iframe', 'noembed', 'noframes', 'object', 'applet', 'canvas', 'audio', 'video'].includes(n.tagName) || (n.tagName==='details' && attr('open')===undefined) || (hasStylesheet && (attr('class')!==undefined || attr('id')!==undefined)) ||
+      ['script', 'style', 'template', 'noscript', 'head', 'title', 'svg', 'math', 'iframe', 'noembed', 'noframes', 'object', 'applet', 'canvas', 'audio', 'video'].includes(n.tagName) || (n.tagName==='details' && attr('open')===undefined) ||
       attr('hidden') !== undefined ||
       attr('aria-hidden') === 'true' ||
-      hides(attr('style')??'')
+      matchesSelector(sheet.hidden, n.tagName, classes, id) ||
+      hidesCss(inlineCss) ||
+      (!!fg && fg === background)
     ) {
       hiddenContent = true;
       return '';
     }
-    const s = n.childNodes.map(walk).join('');
-    if (n.tagName === 'a' && links.length < 20 && extract.includes('links')) {
+    const nextTiny = fontSizeState(inlineCss, tinyFont || matchesSelector(sheet.tiny, n.tagName, classes, id));
+    const s = n.childNodes.map(c => walk(c, nextTiny, background)).join('');
+    if (n.tagName === 'a' && !(nextTiny && !s.trim()) && links.length < 20 && extract.includes('links')) {
       try {
         const url = new URL(attr('href') ?? '');
         if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) {
@@ -87,11 +179,7 @@ export function visibleMail(text: string | null, html: string | null, extract = 
     }
     return ['div', 'p', 'br', 'li', 'tr'].includes(n.tagName) ? `\n${s}\n` : s;
   }
-  const fragment = html ? boundedHtmlFragment(html) : null;
-  // No CSS engine: when a stylesheet exists, conservatively omit class/id-styled subtrees
-  // rather than trusting text whose visibility depends on the cascade. Never fetch CSS.
-  const hasStylesheet=!!html && /<(?:style|link)\b/i.test(html);if(hasStylesheet)hiddenContent=true;
-  const visible = fragment ? fragment.childNodes.map(walk).join('') : strip(text ?? '');
+  const visible = fragment ? fragment.childNodes.map(c => walk(c, false, page)).join('') : strip(text ?? '');
   if (html && !fragment) hiddenContent = true;
   const PLAIN_URL = /\bhttps?:\/\/[^\s<>"'`]+/gi;
   if (extract.includes('links') && links.length < 20) {

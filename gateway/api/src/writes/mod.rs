@@ -1405,7 +1405,7 @@ pub(crate) fn is_folder_role(s: &str) -> bool {
 /// etc.) returns `None` and passes through to TypeScript (which either normalizes or returns
 /// `422 INVALID_WEBHOOK_URL`).
 pub(crate) fn canonical_webhook_url(s: &str) -> Option<(String, String)> {
-    if s.len() > 2048 || !s.is_ascii() {
+    if s.len() > 2048 || !s.is_ascii() || s.to_ascii_lowercase().contains("%e2%80%a2") {
         return None;
     }
     let rest = s.strip_prefix("https://")?;
